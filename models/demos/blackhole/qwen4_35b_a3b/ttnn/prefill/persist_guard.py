@@ -24,6 +24,7 @@ import traceback
 LOG = logging.getLogger("qwen4.persist_guard")
 STRICT_ENV = "QWEN4_PREFILL_STRICT"
 BYTES_RAISE_ENV = "QWEN4_PERSIST_BYTES_RAISE"
+TRACE_ENV = "QWEN4_PERSIST_TRACE"  # 1: print the DRAM bytes per bank and the delta at every step of an SP4 request (attribution of a byte-net hit; diagnostic only)
 LATE: list = []  # (what, key) of every late allocation seen by this process
 ACTIVE = [0]  # 1 between an SP4 request's begin and its finish / abort (one prefill at a time): its carries are alive
 
@@ -61,6 +62,18 @@ def dram_bytes(mesh) -> int:
     import ttnn
 
     return ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
+
+
+_trace_last: list = [None]
+
+
+def trace(what: str, io) -> None:
+    """``QWEN4_PERSIST_TRACE=1``: one ``persist_trace`` line per call with the DRAM bytes per bank and the delta since the previous call (any step, any request)."""
+    if os.environ.get(TRACE_ENV) != "1":
+        return
+    b, last = dram_bytes(io.mesh), _trace_last[0]
+    _trace_last[0] = b
+    print(f"persist_trace {what} bytes_per_bank={b} delta={0 if last is None else b - last:+d}", flush=True)
 
 
 class Steady:

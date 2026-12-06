@@ -397,6 +397,7 @@ class LayerPF:
         return self.hcp[which].write(out, coef, R)
 
     def hand_off(self, carry, binding, n: int) -> dict:
+        persist_guard.trace(f"L{self.index} {self.kind} hand_off start (delta = the previous step)", self.io_getter())
         if self.kind == "gdn":
             gdn_hand_off(self.gp, carry, self.dec.mix, binding.user, n, self.mesh)
             return {"gdn_state": "state lane", "gdn_conv_ring": "3 raw rows"}
@@ -450,6 +451,7 @@ class PleView:
         return self.pf.zero_state()
 
     def hand_off(self, window, binding, n: int) -> dict:
+        persist_guard.trace("ple hand_off start (delta = the previous step)", self.io)
         p = self.model.parts
         lane_ring = getattr(
             self.model, "ple_lane", None
@@ -502,6 +504,7 @@ class Sp4Ops:
         """A fresh request starts with the empty n-gram history (a 1-token prompt must not see the previous request's last tokens)."""
         self._tail = np.full(2, self._eos, dtype=np.int64)
         persist_guard.request_begin()
+        persist_guard.trace(f"user{getattr(binding, 'user', '?')} begin_request", self.io)
 
     def abort_request(self, binding):
         persist_guard.request_end()
@@ -509,6 +512,7 @@ class Sp4Ops:
 
     # ---- inputs
     def stage(self, plan: sp4.ShardPlan, ci):
+        persist_guard.trace(f"chunk{ci.chunk.index} stage", self.io)
         t0 = time.perf_counter()
         io, m = self.io, plan.m
         ids = [torch.as_tensor(a, dtype=torch.int32).reshape(1, m).expand(4, m) for a in plan.split(ci.tokens)]
@@ -546,6 +550,7 @@ class Sp4Ops:
 
     # ---- head
     def head(self, row, binding):
+        persist_guard.trace("head", self.io)
         m, p = self.model, self.model.parts
         tile = headm.lane_tile(m.mesh, row, binding.user)
         m.R_head = tile  # the MTP tap: residual before the final mixer, lane = the user
@@ -556,11 +561,13 @@ class Sp4Ops:
         self.model.pos, self.model._pos_fed = int(n_tokens), None
         persist_guard.request_end()
         self.free_request()
+        persist_guard.trace("finish_request (tables freed)", self.io)
         self.steady.mark(
             "Sp4Ops.finish_request"
         )  # the same point of every request: this request's carries / head tensors alive, the previous ones freed
 
     def finish_head(self, gathered, row, binding):
+        persist_guard.trace("finish_head (after every layer hand-off)", self.io)
         m, p = self.model, self.model.parts
         m._cand = gathered
         if not p.can_resolve(gathered):

@@ -250,3 +250,27 @@ def test_a_decode_replay_while_an_sp4_request_is_in_flight_is_loud(monkeypatch, 
     monkeypatch.setenv(STRICT, "1")
     with expect_error(RuntimeError, "in flight"):
         drv.replay("t4")
+
+
+def test_trace_prints_bytes_and_delta_only_when_asked(monkeypatch, capsys):
+    seq = iter([1000, 1000, 1512])
+    monkeypatch.setattr(persist_guard, "dram_bytes", lambda mesh: next(seq))
+    persist_guard._trace_last[0] = None
+    io = SimpleNamespace(mesh="m")
+    persist_guard.trace("a", io)  # env unset: silent, probe not read
+    assert capsys.readouterr().out == ""
+    monkeypatch.setenv(persist_guard.TRACE_ENV, "1")
+    for what in ("a", "b", "c"):
+        persist_guard.trace(what, io)
+    assert capsys.readouterr().out.splitlines() == [
+        "persist_trace a bytes_per_bank=1000 delta=+0",
+        "persist_trace b bytes_per_bank=1000 delta=+0",
+        "persist_trace c bytes_per_bank=1512 delta=+512",
+    ]
+    ops = ops_with(SimpleNamespace(mesh="m", _const={}), [])  # the Sp4Ops hooks reach it
+    seq2 = iter([1600, 1600])
+    monkeypatch.setattr(persist_guard, "dram_bytes", lambda mesh: next(seq2))
+    ops.begin_request(SimpleNamespace(user=3))
+    ops.finish_request(None, 4)
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("persist_trace user3 begin_request") and "finish_request (tables freed)" in out[1]
