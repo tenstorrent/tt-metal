@@ -12,6 +12,7 @@ For every B in ``--users``:
 Lone smokes, one new kernel at a time: ``--users 4 --steps 1 --no-perf --stage producer`` (pack_copy), then ``--stage write`` (+ the packed gr_write
 reader), then ``--stage read`` (+ the packed absorbed gr_read).  Env: QWEN4_HC_WDTYPE (default bf8).
 """
+
 import argparse
 import json
 import os
@@ -43,6 +44,12 @@ ap.add_argument("--no-perf", action="store_true")
 ap.add_argument(
     "--stage", default="read", choices=["producer", "write", "read"], help="run the gate up to this consumer"
 )
+ap.add_argument("--save-pt", default=None, help="dir: save every case's packed payload and consumer outputs as .pt")
+ap.add_argument(
+    "--compare-pt",
+    default=None,
+    help="dir of a --save-pt run (the sim): torch.equal of this run's tensors vs the saved ones",
+)
 stage_n = {"producer": 1, "write": 2, "read": 3}
 args = ap.parse_args()
 signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
@@ -63,6 +70,19 @@ def emit(**r):
         fo.flush()
 
 
+def case_pt(users, step, **t):
+    """--save-pt / --compare-pt, one file per (users, step); returns {name: torch.equal vs saved} (None = not comparing)."""
+    t = {k: v.bfloat16().contiguous() for k, v in t.items()}
+    f = lambda d: os.path.join(d, f"pack_L{args.layer}_u{users}_{args.stage}_s{step}.pt")  # noqa: E731
+    if args.save_pt:
+        os.makedirs(args.save_pt, exist_ok=True)
+        torch.save(t, f(args.save_pt))
+    if args.compare_pt:
+        ref = torch.load(f(args.compare_pt))
+        return {k: torch.equal(v, ref[k]) for k, v in t.items()}
+    return None
+
+
 layout = grr.Layout(dev)
 sa = grr.prepare(dev, prepare_from(load_hc_weights(args.layer, "attn")), args.wdtype)
 sm = grr.prepare(dev, prepare_from(load_hc_weights(args.layer, "mlp")), args.wdtype)
@@ -74,6 +94,7 @@ for users in [int(x) for x in args.users.split(",")]:
         eq.update(write=True)
     if stage_n[args.stage] >= 3:
         eq.update(read_R=True, read_block=True, read_coef=True)
+    vs_ref = {}
     for step in range(args.steps):
         g = torch.Generator().manual_seed(9000 + 100 * users + step)
         x = (torch.randn(1, 1, 32, 2048, generator=g)).bfloat16()
@@ -87,19 +108,27 @@ for users in [int(x) for x in args.users.split(",")]:
         dense.pack = None
         ref_h, pk_h = host(ref), host(pk)
         eq["producer"] &= torch.equal(pk_h.bfloat16(), ar_pack.pack_torch(ref_h.bfloat16(), users))
+        saved = dict(packed=pk_h, unpacked=ref_h)
         zeroed = ref_h.clone()
         zeroed[:, :, users:] = 0  # what a packed consumer sees
         zd = up(zeroed.bfloat16(), (1, 1, 32, 2048))
         if stage_n[args.stage] >= 2:
             w_ref, w_pk = gr_write(zd, Rd, coef, memory_config=DRAM), gr_write(pk, Rd, coef, memory_config=DRAM)
             eq["write"] &= torch.equal(host(w_ref), host(w_pk))
+            saved["write_packed"] = host(w_pk)
         if stage_n[args.stage] >= 3:
             blk_ref, coef_ref, R_ref = grr.gr_read(Rd, sm, layout=layout, absorb=(zd, coef))
             blk, coef2, R_pk = grr.gr_read(Rd, sm, layout=layout, absorb=(pk, coef))
             eq["read_R"] &= torch.equal(host(R_ref), host(R_pk))
             eq["read_block"] &= torch.equal(host(blk_ref), host(blk))
             eq["read_coef"] &= torch.equal(host(coef_ref), host(coef2))
+            saved.update(read_R=host(R_pk), read_block=host(blk), read_coef=host(coef2))
+        e = case_pt(users, step, **saved)
+        if e is not None:
+            vs_ref[f"s{step}"] = e
     r = dict(users=users, wdtype=args.wdtype, steps=args.steps, bit_equal=eq, ok=all(eq.values()))
+    if args.compare_pt:
+        r.update(vs_saved_equal=all(all(v.values()) for v in vs_ref.values()), vs_saved=vs_ref)
     if not args.no_perf and args.stage == "read":
         kw = dict(reps=5, secs=args.secs, min_windows=6, replays=3)
 

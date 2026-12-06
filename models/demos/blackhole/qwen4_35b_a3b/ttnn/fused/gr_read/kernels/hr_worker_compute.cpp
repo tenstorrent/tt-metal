@@ -25,6 +25,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef HR_ABSORB
+#include "hr_absorb_mul.h"
+#endif
 
 ALWI void acquire_and_wait_dst() {
     tile_regs_acquire();
@@ -89,10 +92,10 @@ void kernel_main() {
         upd.reserve_back(branches);
         reconfig_data_format(c_red, c_coef);
         pack_reconfig_data_format(c_upd);
-        mul_bcast_cols_init(c_red, c_coef);
+        absorb_mul_init(c_red, c_coef);
         for (uint32_t b = 0; b < branches; ++b) {
             acquire_and_wait_dst();
-            mul_tiles_bcast_cols(c_red, c_coef, 0, b, 0);
+            absorb_mul_tile(c_red, c_coef, 0, b, 0);
             pack_tile(0, c_upd);
             commit_and_release_dst();
         }

@@ -4,6 +4,7 @@
 vs ``gr_write`` followed by ``gr_read`` on the new residual.  BIT gate (torch.equal on R', block, coef) on real layer weights (attn of
 ``--layer`` feeding its mlp read), 32 random rows and a B=4-like residual (rows >= 4 zero, reduced rows >= 4 zero); trace-replay time of the
 two forms (one JSON line per case).  Lone smoke first: ``--steps 1 --no-perf``.  Env: QWEN4_HC_WDTYPE (default bf8)."""
+
 import argparse
 import json
 import os
@@ -32,6 +33,16 @@ ap.add_argument(
 )
 ap.add_argument("--secs", type=float, default=2.0)
 ap.add_argument("--no-perf", action="store_true")
+ap.add_argument(
+    "--save-pt",
+    default=None,
+    help="dir: save every case's outputs (absorbed and chain R'/block/coef + input hash) as .pt",
+)
+ap.add_argument(
+    "--compare-pt",
+    default=None,
+    help="dir of a --save-pt run (the sim): torch.equal of this run's outputs vs the saved ones",
+)
 args = ap.parse_args()
 signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
 dev = open_dev()
@@ -41,6 +52,19 @@ up = lambda t, shape: ttnn.from_torch(  # noqa: E731
 )
 host = lambda t: ttnn.to_torch(t).float()  # noqa: E731
 fo = open(args.out, "a") if args.out else None
+
+
+def case_pt(layer, live, step, **t):
+    """--save-pt / --compare-pt: one file per (layer, live rows, step); returns torch.equal of every saved tensor (None = not comparing)."""
+    t = {k: v.bfloat16().contiguous() for k, v in t.items()}
+    f = lambda d: os.path.join(d, f"L{layer}_r{live}_s{step}.pt")  # noqa: E731
+    if args.save_pt:
+        os.makedirs(args.save_pt, exist_ok=True)
+        torch.save(t, f(args.save_pt))
+    if args.compare_pt:
+        ref = torch.load(f(args.compare_pt))
+        return {k: torch.equal(v, ref[k]) for k, v in t.items()}
+    return None
 
 
 def emit(**r):
@@ -57,6 +81,7 @@ for layer in [int(x) for x in args.layers.split(",")]:
     sm = grr.prepare(dev, prepare_from(load_hc_weights(layer, "mlp")), args.wdtype)
     for live in [int(x) for x in args.rows.split(",")]:
         eq = dict(R=True, block=True, coef=True)
+        vs_ref = {}
         for step in range(args.steps):
             g = torch.Generator().manual_seed(7000 + 100 * layer + step)
             R = make_residual(1000 * layer + step)
@@ -72,7 +97,15 @@ for layer in [int(x) for x in args.layers.split(",")]:
             eq["R"] &= torch.equal(host(R1), host(R1b))
             eq["block"] &= torch.equal(host(blk_ref), host(blk))
             eq["coef"] &= torch.equal(host(coef_ref), host(coef2))
+            ih = (R.float().sum().item(), red.float().sum().item())
+            e = case_pt(layer, live, step, R=host(R1b), block=host(blk), coef=host(coef2), R_chain=host(R1),
+                        block_chain=host(blk_ref), coef_chain=host(coef_ref), in_sums=torch.tensor(ih))  # fmt: skip
+            if e is not None:
+                vs_ref[f"s{step}"] = e
         r = dict(layer=layer, live_rows=live, wdtype=args.wdtype, steps=args.steps, bit_equal=eq)
+        if args.compare_pt:
+            r["vs_saved_equal"] = all(all(v.values()) for v in vs_ref.values())
+            r["vs_saved"] = vs_ref
         if not args.no_perf:
             _blk, coef = grr.gr_read(Rd, sa, layout=layout)
             kw = dict(reps=5, secs=args.secs, min_windows=6, replays=3)

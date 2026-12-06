@@ -125,6 +125,19 @@ def main():
         action="store_true",
         help="the verdict needs the live rows only (PACK: the dead rows are zero instead of junk)",
     )
+    ap.add_argument(
+        "--eager-only",
+        action="store_true",
+        help="no trace runs (the ttsim simulator has slow dispatch only): off == on eager, no replay gain",
+    )
+    ap.add_argument(
+        "--save-pt", default=None, help="dir: save the eager runs' (tokens, candidate rows) per B and flag as .pt"
+    )
+    ap.add_argument(
+        "--compare-pt",
+        default=None,
+        help="dir of a --save-pt run (the sim): the eager runs must equal the saved ones bit for bit",
+    )
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     base_env = json.loads(a.base_env)
@@ -142,7 +155,9 @@ def main():
     try:
         for b in [int(x) for x in a.b.split(",")]:
             res, us = {}, {"0": [], "1": []}
-            plan = [("eager", "0"), ("eager", "1")] + [("traced", f) for _ in range(a.repeat) for f in ("0", "1")]
+            plan = [("eager", "0"), ("eager", "1")]
+            if not a.eager_only:
+                plan += [("traced", f) for _ in range(a.repeat) for f in ("0", "1")]
             for mode, flag in plan:
                 env = dict(base_env, **{a.lever: flag})
                 if b != 32:
@@ -162,6 +177,15 @@ def main():
                     for k, v in saved.items():
                         os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
                 res.setdefault((mode, flag), outs)
+                if mode == "eager" and (a.save_pt or a.compare_pt):
+                    pt = {f"s{i}_{k}": v for i, (t, c) in enumerate(outs) for k, v in (("tokens", t), ("cand", c))}
+                    f = os.path.join(a.save_pt or a.compare_pt, f"insitu_L{a.layers}_B{b}_n{a.steps}_flag{flag}.pt")
+                    if a.save_pt:
+                        os.makedirs(a.save_pt, exist_ok=True)
+                        torch.save(pt, f)
+                    if a.compare_pt:
+                        ref = torch.load(f)
+                        emit(ev="vs_saved", B=b, flag=flag, equal=all(torch.equal(v, ref[k]) for k, v in pt.items()))
                 if rep:
                     us[flag].append(rep["median_us"])
                 emit(
@@ -181,18 +205,21 @@ def main():
                     sha=sha(outs, a.steps),
                 )
             n = a.steps
-            v = dict(
-                off_vs_on_eager=same(res[("eager", "0")], res[("eager", "1")], live, n),
-                off_vs_on_traced=same(res[("traced", "0")], res[("traced", "1")], live, n),
-                eager_vs_traced_off=same(res[("eager", "0")], res[("traced", "0")], live, n),
-                eager_vs_traced_on=same(res[("eager", "1")], res[("traced", "1")], live, n),
-                finite=all(bool(torch.isfinite(c).all()) for o in res.values() for _, c in o),
-            )
+            v = dict(off_vs_on_eager=same(res[("eager", "0")], res[("eager", "1")], live, n))
+            if not a.eager_only:
+                v.update(
+                    off_vs_on_traced=same(res[("traced", "0")], res[("traced", "1")], live, n),
+                    eager_vs_traced_off=same(res[("eager", "0")], res[("traced", "0")], live, n),
+                    eager_vs_traced_on=same(res[("eager", "1")], res[("traced", "1")], live, n),
+                )
+            v["finite"] = all(bool(torch.isfinite(c).all()) for o in res.values() for _, c in o)
             good = (
                 all(x["live"] and (x["all"] or a.live_only) for x in v.values() if isinstance(x, dict)) and v["finite"]
             )
             ok &= good
-            emit(ev="verdict", B=b, ok=good, sha_off=sha(res[("traced", "0")], n), **v)
+            emit(ev="verdict", B=b, ok=good, sha_off=sha(res[("eager" if a.eager_only else "traced", "0")], n), **v)
+            if a.eager_only:
+                continue
             saved = statistics.median(us["0"]) - statistics.median(us["1"])
             removed = PROGRAMS_REMOVED.get(a.lever, 0)
             emit(
