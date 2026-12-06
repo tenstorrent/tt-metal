@@ -25,6 +25,16 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_common.h"
 #include "params.h"
 
+// DATACOPY_Z_STRIDE_PER_TILE (driver template): the unpack to dest keeps main's per-tile srcA Z stride rewrite (Blackhole only)
+#ifndef DATACOPY_Z_STRIDE_PER_TILE
+#define DATACOPY_Z_STRIDE_PER_TILE 0
+#endif
+#ifdef ARCH_BLACKHOLE
+#define DATACOPY_UNPACK_ARGS , DATACOPY_Z_STRIDE_PER_TILE != 0
+#else
+#define DATACOPY_UNPACK_ARGS
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -85,7 +95,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t i = 0; i < num_tiles; ++i)
                     {
-                        _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest DATACOPY_UNPACK_ARGS>(
                             L1_ADDRESS(buffer_A[i]), formats.unpack_A_src, formats.unpack_A_dst);
                     }
                 }
