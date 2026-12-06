@@ -59,6 +59,10 @@ void kernel_main() {
     DataflowBuffer stat(cb_stat);
     DataflowBuffer sp(cb_sp);
 
+#ifdef HR_FAULT_STATS_DELAY
+    for (volatile uint32_t i = 0; i < HR_FAULT_STATS_DELAY; ++i) {
+    }  // FAULT INJECTION (tests/perf/hcdense/sim_inplace_fault.py only): the stats cores read R late
+#endif
 #ifdef HR_ABSORB
     {
         DeviceZoneScopedN("sr_read");

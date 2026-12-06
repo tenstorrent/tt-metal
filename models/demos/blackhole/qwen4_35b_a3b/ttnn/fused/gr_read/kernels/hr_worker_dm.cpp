@@ -159,12 +159,20 @@ void kernel_main() {
 #endif
         g.push_back(branches);
     }
+#if defined(HR_ABSORB) && defined(HR_FAULT_RNEW_EARLY)
+    {  // FAULT INJECTION (tests/perf/hcdense/sim_inplace_fault.py only): the R' write BEFORE the r flags
+        rw.wait_front(branches);
+        for (uint32_t b = 0; b < branches; ++b) {
+            noc.async_write(rw, rnew, x_bytes, {.offset_bytes = b * x_bytes}, {.page_id = hidden_tiles * b + c});
+        }
+    }
+#endif
     {
         DeviceZoneScopedN("wr_r");
         hr_wait_flags(r.get_write_ptr(), r_bytes, branches);
         r.push_back(branches);
     }
-#ifdef HR_ABSORB
+#if defined(HR_ABSORB) && !defined(HR_FAULT_RNEW_EARLY)
     {  // R' tiles (packed by the compute kernel next to the norm input) -> the new residual; the write barriers below
        // cover them. After the r flags on purpose: r exists only once every stats core has read its residual tiles, so
        // R' may overwrite R in place (rnew == residual, QWEN4_HC_R_L1: one L1 buffer instead of two); this core's own

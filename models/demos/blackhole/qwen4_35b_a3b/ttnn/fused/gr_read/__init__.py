@@ -304,6 +304,13 @@ def gr_read(
         absorb is not None and os.environ.get("QWEN4_ABSORB_HIFI2") == "1"
     ):  # measurement only: the 1-ulp-off program-fidelity multiply
         abs_defines.append(("HR_ABSORB_HIFI2", "1"))
+    if (
+        absorb is not None
+    ):  # fault injection for the sim ordering demo (tests/perf/hcdense/sim_inplace_fault.py); never set in production
+        if os.environ.get("QWEN4_HR_FAULT_RNEW_EARLY") == "1":
+            abs_defines.append(("HR_FAULT_RNEW_EARLY", "1"))
+        if int(os.environ.get("QWEN4_HR_FAULT_STATS_DELAY", "0")):
+            abs_defines.append(("HR_FAULT_STATS_DELAY", os.environ["QWEN4_HR_FAULT_STATS_DELAY"]))
     weights, gamma, wfmt, wtile = state["weights"], state["gamma"], state["wfmt"], state["wtile"]
     noc = layout.noc
     if gate_pipe is None:  # bf16: the up stream is on the critical path, so the gate follows the weight chunks

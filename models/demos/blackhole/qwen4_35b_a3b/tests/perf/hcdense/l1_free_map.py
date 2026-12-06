@@ -31,6 +31,12 @@ ap.add_argument("--layers", type=int, default=CFG.num_hidden_layers)
 ap.add_argument("--steps", type=int, default=1)
 ap.add_argument("--b", type=int, default=32)
 ap.add_argument("--out", default=None)
+ap.add_argument(
+    "--pad-bytes",
+    type=int,
+    default=0,
+    help="after the build: one more persistent L1 buffer of this many bytes per bank (a 1-page row-major tensor), to probe the exact spare: pass = it fits",
+)
 a = ap.parse_args()
 if a.b != 32:
     os.environ["QWEN4_B"] = str(a.b)
@@ -59,6 +65,16 @@ try:
         options=M.ModelOptions(split_trace=True, warm_calls=1, use_trace=False),
     )
     emit(ev="built", lowest=low())
+    if a.pad_bytes:
+        assert a.pad_bytes % 16 == 0
+        pad = ttnn.from_torch(  # noqa: F841 (kept alive: the allocation is the probe)
+            torch.zeros(1, 1, 1, a.pad_bytes // 2).bfloat16(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        emit(ev="pad", pad_bytes=a.pad_bytes, lowest=low())
     toks = torch.randint(0, CFG.vocab_size, (32, 40), generator=torch.Generator().manual_seed(0))
     toks[m.opts.live :] = 0
     m.reset_state()
