@@ -573,6 +573,84 @@ class MATMUL_IN1_ALT(TemplateParameter):
         return [MATMUL_IN1_ALT()]
 
 
+class MATMUL_PHASE_ELIDE(TemplateParameter):
+    """Blackhole matmul that runs the fidelity phases its operand formats can use (matmul_phase_fidelity in llk_matmul_forms.h)."""
+
+    def __init__(self, in0: DataFormat, in1: DataFormat):
+        self.in0 = in0
+        self.in1 = in1
+
+    def __repr__(self) -> str:
+        return f"MATMUL_PHASE_ELIDE({self.in0.name}, {self.in1.name})"
+
+    def convert_to_cpp(self) -> str:
+        return (
+            "#define MATMUL_PHASE_ELIDE\n"
+            f"constexpr DataFormat MATMUL_IN0_FORMAT = DataFormat::{self.in0.name};\n"
+            f"constexpr DataFormat MATMUL_IN1_FORMAT = DataFormat::{self.in1.name};"
+        )
+
+    @staticmethod
+    def fidelity(
+        formats, math_fidelity, dest_acc=None, throttle=0, transpose=None, keep=False
+    ):
+        """The fidelity the elided matmul runs, the same rule as matmul_phase_fidelity."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE or keep:
+            return math_fidelity
+        if formats.input_format != formats.input_format_B or transpose == Transpose.Yes:
+            return math_fidelity
+        # Bfp8_b x Bfp8_b HiFi3/HiFi4 with a 32-bit output or DEST runs faster on main's own forms (measured).
+        if (
+            formats.input_format == formats.input_format_B == DataFormat.Bfp8_b
+            and math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4)
+            and throttle == 0
+            and (
+                formats.output_format == DataFormat.Float32
+                or dest_acc == DestAccumulation.Yes
+            )
+        ):
+            return math_fidelity
+        lo_a_zero = formats.input_format_B == DataFormat.Bfp4_b
+        lo_b_zero = formats.input_format in (DataFormat.Bfp8_b, DataFormat.Bfp4_b)
+        if lo_a_zero and lo_b_zero:
+            return MathFidelity.LoFi
+        if lo_b_zero:
+            return (
+                MathFidelity.LoFi
+                if math_fidelity == MathFidelity.LoFi
+                else MathFidelity.HiFi2
+            )
+        if lo_a_zero and math_fidelity == MathFidelity.HiFi2:
+            return MathFidelity.LoFi
+        return math_fidelity
+
+    @staticmethod
+    def keeps_requested(tile_dims, dest_sync, math_fidelity) -> bool:
+        """Half sync 1x4 one k step at HiFi2 or HiFi3 on a tile with a partial K face (in0 tile width under 16): the elided form lands at 130.2 where the
+        requested one reads 128.7 to 129.3, so it keeps the requested fidelity. ttnn tiles are 16 or 32 wide, so no ttnn kernel reaches the cell.
+        """
+        return (
+            tile_dims.in0_tile_c_dim < 16
+            and dest_sync == DestSync.Half
+            and (tile_dims.rt_dim, tile_dims.ct_dim, tile_dims.kt_dim) == (1, 4, 1)
+            and math_fidelity in (MathFidelity.HiFi2, MathFidelity.HiFi3)
+        )
+
+    @staticmethod
+    def for_block(
+        formats, math_fidelity, dest_acc=None, throttle=0, transpose=None, keep=False
+    ) -> list:
+        """[MATMUL_PHASE_ELIDE(in0, in1)] where the elided fidelity is lower than the requested one, else []."""
+        if (
+            MATMUL_PHASE_ELIDE.fidelity(
+                formats, math_fidelity, dest_acc, throttle, transpose, keep
+            )
+            == math_fidelity
+        ):
+            return []
+        return [MATMUL_PHASE_ELIDE(formats.input_format, formats.input_format_B)]
+
+
 @dataclass
 class MATMUL_PROD_KEYS(TemplateParameter):
     """The forms of a cell are the ones the ttnn kernels select (helpers/matmul_prod_keys.py): no fused post flip, which ttnn does not run."""

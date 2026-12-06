@@ -38,7 +38,12 @@ constexpr std::uint32_t matmul_reuse_dir_k = MATMUL_REUSE_DIR;
 constexpr std::uint32_t matmul_reuse_dir_k = 0;
 #endif
 
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_PHASE_ELIDE)
+#include "llk_matmul_forms.h"
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = ckernel::matmul_phase_fidelity<MATH_FIDELITY, MATMUL_IN0_FORMAT, MATMUL_IN1_FORMAT>();
+#else
 constexpr ckernel::MathFidelity MATMUL_FIDELITY = MATH_FIDELITY;
+#endif
 
 #ifndef MATMUL_KEY_IN0
 #define MATMUL_KEY_IN0 DataFormat::Invalid
