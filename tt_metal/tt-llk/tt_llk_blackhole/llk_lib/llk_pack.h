@@ -344,7 +344,7 @@ inline void _llk_pack_reconfig_data_format_(
         pack_src_format, pack_dst_format, tile_size, tensor_shape.total_col_dim(), tensor_shape.total_num_faces(), partial_face);
 }
 
-// Legacy-argument overload: kept for the experimental/, 2_0/ and LLK test callers that still pass a flat
+// Legacy-argument overload: kept for the 2_0/ callers that still pass a flat
 // tile width and face count. New code passes a TensorShape.
 template <bool is_fp32_dest_acc_en>
 inline void _llk_pack_reconfig_data_format_(
@@ -412,7 +412,7 @@ inline void _llk_pack_hw_configure_(
     hal_lib::addr_mod::set_invariants();
 }
 
-// Legacy-argument overload: kept for the experimental/, 2_0/ and LLK test callers that still pass a flat
+// Legacy-argument overload: kept for the experimental/ and 2_0/ callers that still pass a flat
 // face geometry. New code passes a TensorShape.
 template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_hw_configure_(
@@ -500,7 +500,7 @@ inline void _llk_pack_init_(
     }
 }
 
-// Legacy-argument overload: kept for the experimental/, 2_0/ and LLK test callers that still pass a flat
+// Legacy-argument overload: kept for the experimental/ and LLK test callers that still pass a flat
 // face geometry. New code passes a TensorShape.
 template <
     PackMode pack_mode       = PackMode::Default,
