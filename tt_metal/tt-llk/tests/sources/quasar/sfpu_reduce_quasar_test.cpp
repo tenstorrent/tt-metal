@@ -106,7 +106,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else
         {
             // One-tile MOP, as copy_init programs it; the tile loop unpacks tile by tile.
-            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, 1);
+            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
         }
 
         // UNPACK is the producer in the chain only when it writes Dest; a SrcA unpack is not a dest client,
@@ -179,7 +179,7 @@ using namespace ckernel::sfpu;
 // known at compile time. TestConfig's compile_time_formats is what makes SFPU_IN a constant this
 // kernel can pass straight to calculate_reduce as a template argument. It is the Dest format the
 // SFPU reads, which on the SrcA route differs from MATH_FORMAT (the Src register format, Tf32 for Float32).
-constexpr DataFormat REDUCE_MATH_FORMAT = static_cast<DataFormat>(SFPU_IN);
+constexpr DataFormat REDUCE_DEST_FORMAT = static_cast<DataFormat>(SFPU_IN);
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -208,7 +208,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
         }
         _llk_math_eltwise_sfpu_init_();
-        ckernel::sfpu::init_reduce<POOL_TYPE, REDUCE_MATH_FORMAT, is_fp32_dest_acc_en>();
+        ckernel::sfpu::init_reduce<POOL_TYPE, REDUCE_DEST_FORMAT, is_fp32_dest_acc_en>();
 
         // Math is the SFPU link in the chain, and the FPU link too on the SrcA route.
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -268,7 +268,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             dest_sync,
                             is_fp32_dest_acc_en,
                             calculate_reduce,
-                            (POOL_TYPE, REDUCE_DIM, REDUCE_MATH_FORMAT, is_fp32_dest_acc_en, dest_sync),
+                            (POOL_TYPE, REDUCE_DIM, REDUCE_DEST_FORMAT, is_fp32_dest_acc_en, dest_sync),
                             DST_INDEX + tile,
                             VectorMode::RC_custom,
                             1 /*block_ct_dim: unused by the column reduce*/,
@@ -283,7 +283,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         dest_sync,
                         is_fp32_dest_acc_en,
                         calculate_reduce,
-                        (POOL_TYPE, REDUCE_DIM, REDUCE_MATH_FORMAT, is_fp32_dest_acc_en, dest_sync),
+                        (POOL_TYPE, REDUCE_DIM, REDUCE_DEST_FORMAT, is_fp32_dest_acc_en, dest_sync),
                         DST_INDEX,
                         VectorMode::RC_custom,
                         BLOCK_CT_DIM,

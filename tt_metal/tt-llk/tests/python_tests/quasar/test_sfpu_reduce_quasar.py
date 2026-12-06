@@ -71,6 +71,9 @@ _FLOAT_FORMAT_EPS = {
     DataFormat.Float32: 2.0**-24,
 }
 
+# A Src register keeps a Float32 operand as Tf32: 10 of its 23 mantissa bits.
+TF32_TRUNCATED_MANTISSA_BITS = 23 - 10
+
 
 def get_max_tiles(formats: InputOutputFormat) -> int:
     """Tiles a half-sync Dest holds at this format's width - the row reduce's block ceiling."""
@@ -249,7 +252,8 @@ def quantize_to_srca(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Ten
     """What the SFPU sees: a Float32 operand keeps 10 mantissa bits in a Src register (Tf32)."""
     if variant.unpack_to_dest or variant.formats.input_format != DataFormat.Float32:
         return src
-    return (src.view(torch.int32) & ~0x1FFF).view(torch.float32)
+    keep_tf32_bits = ~((1 << TF32_TRUNCATED_MANTISSA_BITS) - 1)
+    return (src.view(torch.int32) & keep_tf32_bits).view(torch.float32)
 
 
 def _reduce_test_config_kwargs(
@@ -336,10 +340,13 @@ def test_sfpu_reduce_quasar(
     The kernel writes only the axis it collapses and leaves the rest of the tile holding leftovers,
     so the assert compares just that axis - which is what a reduce's consumers read.
     """
-    # Not an axis: the unpack-to-dest engine cannot widen, so a 32-bit format needs a 32-bit Dest
-    # and a 16-bit format a 16-bit one - one legal value per format. Nothing is lost by a narrow
-    # Dest: the SFPU still folds in fp32 lanes and stores once per output element, so it only
-    # rounds what the packer would have rounded anyway.
+    # Not an axis: one Dest width per format, the one the host test's default cases use (32-bit
+    # for a 32-bit format, else 16-bit). For Int32 it is also the only legal width: Int32 has to
+    # unpack straight to Dest, which writes it only as Int32. Floats go through SrcA and the
+    # datacopy, which could widen Float16_b into a Float32 Dest, so for them the width is a
+    # choice, not a hardware limit. Nothing is lost by a narrow Dest: the SFPU still folds in fp32
+    # lanes and stores once per output element, so it only rounds what the packer would have
+    # rounded anyway.
     dest_acc = dest_acc_for(formats.input_format)
     variant = get_reduce_variant(formats, dest_acc)
 
