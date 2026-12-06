@@ -35,6 +35,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
@@ -95,6 +96,8 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 #        attention output stays 0, so they drift away from it: the router sees "a live-like row" (one more expert set, spread over the chips, not all in 0..63).
 #   moe: a 0/1 [32, 32] matmul (live rows identity, dead rows = row 0) on the MoE input of every layer incl. the MTP layer (41 small matmuls): the dead rows' router input IS live row 0's, so
 #        their top-k is row 0's and NO extra expert is activated (the kernel works on the union of the rows' experts; <= 32 rows per expert).
+#        ``QWEN4_MF_DEAD_FOLD=1`` (default off, needs the fused moe_front): the same effect without the matmuls: the front's token workers of the rows >= 2B read token 0's router logits
+#        (``V2Ctx.fold_dead``, ``live_tokens`` of fused/moe_front), so idx / scores of the dead rows are row 0's bit for bit; their x rows / shared partial are not copies of row 0 (never read).
 # Live rows are untouched either way (identity rows of an exact 0/1 matmul; dead rows never feed a live row: the QSA lane permutations and RowShift read only live rows, GDN / MoE are
 # row-wise); the matmuls would carry a NaN / Inf of a dead row into the live rows (0 * Inf), the dead rows are finite copies of live rows.
 DEAD_ROW_MODES = ("off", "ple", "moe")
@@ -105,6 +108,27 @@ def effective_dead_rows(mode: str, B: int) -> str:
     if mode not in DEAD_ROW_MODES:
         raise ValueError(f"v2_dead_rows must be one of {DEAD_ROW_MODES}, got {mode!r}")
     return mode if 2 * B < ROWS else "off"
+
+
+def check_gate_rows(mode: str, B: int, warn: bool = True) -> None:
+    """F-HC step 1 rule (D-130): ``QWEN4_HC_GATE_ROWS=1`` (row-limited HC read gate, ``model_build.gate_rows_on``) is validated with the default dead-row mode ``moe`` only.  With ``ple`` the
+    dead rows are meant to be "live-like" (their own router input, spread over the chips) and the limited gate leaves them junk, which changes the expert load: ValueError.  ``off`` (dead rows
+    zero) and B = 16 (``ple`` is then effectively ``off``: no dead rows) are not refused; ``off`` with dead rows (B < 16) logs a one-line warning (``warn``): perf only (D-130 follow-up).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import gate_rows_on
+
+    if not gate_rows_on():
+        return
+    eff = effective_dead_rows(mode, B)
+    if eff == "ple":
+        raise ValueError(
+            "QWEN4_HC_GATE_ROWS=1 is not supported with v2_dead_rows='ple' (the row-limited HC gate leaves the dead rows junk, 'ple' needs them live-like): "
+            "use v2_dead_rows='moe' (default, QWEN4_V2_DEAD_ROWS=moe) or unset QWEN4_HC_GATE_ROWS"
+        )
+    if eff == "off" and warn and 2 * B < ROWS:
+        logger.warning(
+            "QWEN4_HC_GATE_ROWS=1 with v2_dead_rows='off': the dead rows route junk through the MoE and may raise the busiest-chip expert count (perf only); use v2_dead_rows='moe'"
+        )
 
 
 def dead_fill_matrices(B: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -131,6 +155,7 @@ class V2Ctx:
     def __init__(self, mesh, B: int, h: int, shared: dict, pairs=None, dead_rows: str = "off"):
         self.mesh, self.B, self.h = mesh, B, h
         self.dead_rows = effective_dead_rows(dead_rows, B)
+        check_gate_rows(dead_rows, B, warn=False)  # backstop: ``MtpV2Model`` already checks before it builds the layers
         self.pairs = None if pairs is None else [int(p) for p in pairs]
         self.pd = None
         if self.pairs is not None:
@@ -139,6 +164,7 @@ class V2Ctx:
             self.pd = PerDevice(mesh)
         self.shift = RowShift(mesh, B)
         self.p_fill = self.p_dn_fill = None
+        self.fold = False  # ``fold_dead``: the dead rows are routed inside moe_front, no fill matmul
         if self.dead_rows != "off":
             fill, down_fill = dead_fill_matrices(B)
             self.p_fill = _dev(mesh, fill.reshape(1, 1, ROWS, ROWS))
@@ -181,8 +207,24 @@ class V2Ctx:
         return self._perms[key]
 
     def fill_dead(self, block):
-        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it)."""
-        return self.shift._mm(self.p_fill, block)
+        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it unless it IS ``block``: after ``fold_dead`` the fill is
+        inside moe_front and ``block`` itself is returned)."""
+        return block if self.fold else self.shift._mm(self.p_fill, block)
+
+    def fold_dead(self, layers) -> bool:
+        """``QWEN4_MF_DEAD_FOLD=1`` (default off), ``moe`` mode: every layer's fused moe_front routes the rows >= 2B by token 0's logits (idx / scores = row 0's, bit for bit), so the
+        0/1 fill matmul (one program per layer) is skipped.  All or nothing: a layer without the fused front keeps the matmul for all (the fold is undone).
+        """
+        self.fold = False
+        if self.dead_rows != "moe" or not moe_front_flag.dead_fold_enabled():
+            return False
+        layers = list(layers)
+        if all(getattr(layer, "set_dead_live", lambda n: False)(2 * self.B) for layer in layers):
+            self.fold = True
+        else:
+            for layer in layers:
+                getattr(layer, "set_dead_live", lambda n: False)(ROWS)
+        return self.fold
 
     def down(self, x):
         """``RowShift.down`` of the PLE second call (``ple`` mode: also fills the dead rows with row 0)."""
@@ -338,6 +380,11 @@ class MtpV2Model(Qwen4Model):
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         phase("v2_init_start")
+        o0 = kw.get("options")
+        if o0 is not None and o0.mtp_lanes:
+            check_gate_rows(
+                o0.v2_dead_rows, o0.live
+            )  # before the layers are built (the gate flag is read at layer build)
         super().__init__(*a, **kw)
         phase("v2_base_model_built")
         o = self.opts
@@ -379,6 +426,7 @@ class MtpV2Model(Qwen4Model):
         phase("v2_draft_built")
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
+            self.v2.fold_dead([*self.layers, self.draft.layer])
             self.draft.block_hook = self.v2.fill_dead
         self.expert_log = None  # ``ExpertLog`` (eager rounds only)
         self.ple_rows2 = self.ple_lane = None
@@ -424,7 +472,8 @@ class MtpV2Model(Qwen4Model):
             if self.v2.dead_rows == "moe":
                 moe_in = self.v2.fill_dead(block)
                 partial = layer.moe(moe_in, lc)
-                ttnn.deallocate(moe_in)
+                if moe_in is not block:
+                    ttnn.deallocate(moe_in)
             else:
                 partial = layer.moe(block, lc)
             if self.expert_log is not None:

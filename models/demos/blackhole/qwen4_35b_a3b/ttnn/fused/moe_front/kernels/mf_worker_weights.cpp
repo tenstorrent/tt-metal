@@ -16,8 +16,9 @@
 //      tensors the fast reduce reads.
 // A token worker leaves a status record (timeouts, polls of the logit wait) in page MF_STATUS_TOKEN + c of the status
 // tensor. Named compile-time args: cb_wr, cb_ws, cb_wdn, cb_lg, cb_ob, cb_sb, wdn_tiles, lg_page, do_shared,
-// do_topk, spin_limit, shared_delay_cycles. Compile-time args: TensorAccessorArgs(wr), (ws), (wd), (idx dram), (scores
-// dram), (status). Runtime args: 0 wr addr, 1 ws addr, 2 wd addr, 3 c, 4 idx dram addr, 5 scores dram addr, 6 drain noc
+// do_topk, spin_limit, shared_delay_cycles, live_tokens (32 = every token routes by its own row; < 32: the dead-row
+// fold). Compile-time args: TensorAccessorArgs(wr), (ws), (wd), (idx dram), (scores dram), (status). Runtime args:
+// 0 wr addr, 1 ws addr, 2 wd addr, 3 c, 4 idx dram addr, 5 scores dram addr, 6 drain noc
 // x, 7 drain noc y, 8 idx l1 addr, 9 scores l1 addr, 10 status addr, 11 wr page, 12 ws page, 13 wr tiles (this worker),
 // 14 ws tiles, 15 rot (the output tile streamed / computed / sent first: kg mod nw).
 
@@ -62,6 +63,8 @@ void kernel_main() {
     constexpr bool do_topk = get_named_compile_time_arg_val("do_topk") != 0;
     constexpr uint32_t tokens = 32;
     constexpr uint32_t slots = 8;
+    constexpr uint32_t live_tokens =
+        get_named_compile_time_arg_val("live_tokens");  // tokens >= this route like token 0
     constexpr auto wr_args = TensorAccessorArgs<0>();
     constexpr auto ws_args = TensorAccessorArgs<wr_args.next_compile_time_args_offset()>();
     constexpr auto wd_args = TensorAccessorArgs<ws_args.next_compile_time_args_offset()>();
@@ -170,12 +173,15 @@ void kernel_main() {
             DeviceZoneScopedN("wt_wait");
             w = mf_wait_flags(lg.get_write_ptr(), lg_page, slots, spin_limit);
         }
-        // the top-8 of row c of the 8 landed logit tiles, read in place
+        // the top-8 of row c of the 8 landed logit tiles, read in place (dead-row fold: a token c >= live_tokens takes
+        // the logits of row 0, so it routes like row 0; its idx / scores slot is still c.  live_tokens = 32: row c, as
+        // before)
+        const uint32_t src_row = (live_tokens >= tokens || c < live_tokens) ? c : 0;
         uint16_t ids[8], vals[8], scores[8];
         {
             DeviceZoneScopedN("wt_sel");
             mf::top8_tiles<slots>(
-                reinterpret_cast<const volatile uint32_t*>(lg.get_write_ptr()), lg_page / 4, c, ids, vals);
+                reinterpret_cast<const volatile uint32_t*>(lg.get_write_ptr()), lg_page / 4, src_row, ids, vals);
         }
         {
             DeviceZoneScopedN("wt_sm");

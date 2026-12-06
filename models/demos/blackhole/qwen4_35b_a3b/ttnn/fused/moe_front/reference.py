@@ -45,6 +45,12 @@ def router_top8(logits: torch.Tensor):
     return ids, scores
 
 
+def token_source_rows(live_tokens: int, tokens: int = 32) -> list[int]:
+    """The logit row token ``c`` routes by (``src_row`` of ``kernels/mf_worker_weights.cpp``): ``c``, or row 0 for the dead-row fold (``c >= live_tokens``).
+    ``idx`` / ``scores`` slot ``c`` is written either way."""
+    return [c if (live_tokens >= tokens or c < live_tokens) else 0 for c in range(tokens)]
+
+
 def stock_format(ids: torch.Tensor, scores: torch.Tensor):
     """-> (idx uint16-as-int32 [B, 8], scores bf16 [B, 8]) exactly what the stock moe_compute routing consumes."""
     return ids.to(torch.int32), scores

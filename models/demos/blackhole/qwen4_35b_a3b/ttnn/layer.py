@@ -134,6 +134,7 @@ class Hc:
         }
         self.state = grr.prepare(mesh, host_w, wdtype)
         self.layout, self.mesh = layout, mesh
+        self.gate_rows = None  # live rows (a prefix of the tile) of the gate's SFPU ops, None = the whole tile (QWEN4_HC_GATE_ROWS, ``ConverterLayer.set_hc_live_rows``)
 
     def read(self, residual, block_memory=None, absorb=None, rnew_memory=None, inplace=False):
         """-> (block [1,1,32,2048] bf16 TILE, coef [1,1,1,128] bf16 RM); with ``absorb=(reduced, coef_prev)`` also the new residual (3-tuple)."""
@@ -145,6 +146,7 @@ class Hc:
             absorb=absorb,
             rnew_memory=rnew_memory,
             inplace=inplace,
+            gate_rows=self.gate_rows,
         )
 
     def write(self, block_output, residual, coef, memory_config=None):
@@ -631,8 +633,19 @@ def block_weights_from_files(cfg, unit: Unit, chip: int) -> mb.BlockWeights:
 class MoeShard:
     """One chip-slice of the MoE sub-block: router (replicated) + the chip's 64 experts + its 128-column shared expert."""
 
-    def __init__(self, mesh, unit: Unit, cfg, chip: int, *, experts_fidelity="HiFi4", experts_chip: int | None = None):
-        """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices)."""
+    def __init__(
+        self,
+        mesh,
+        unit: Unit,
+        cfg,
+        chip: int,
+        *,
+        experts_fidelity="HiFi4",
+        experts_chip: int | None = None,
+        live: int | None = None,
+    ):
+        """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices). ``live``: the model's live users B
+        (``QWEN4_R1_FOLD``: the R1 reader builds its act tiles from the B live rows)."""
         self.chip = chip
         self.geo = es.Geo.from_config(
             cfg, ep=4, chip=chip if experts_chip is None else experts_chip
@@ -642,7 +655,7 @@ class MoeShard:
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
             math_fidelity=getattr(ttnn.MathFidelity, moe_front_flag.experts_fidelity(experts_fidelity)),
         )  # fmt: skip
-        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, moe_front_flag.block_opts())
+        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, moe_front_flag.block_opts(live))
 
     def partial(self, x, keep_routing=False):
         """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""

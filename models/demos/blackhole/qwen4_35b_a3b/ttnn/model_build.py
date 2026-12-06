@@ -34,6 +34,18 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 # above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
 # (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
 R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
+
+
+def gate_rows_on() -> bool:
+    """``QWEN4_HC_GATE_ROWS=1`` (default OFF): the HC read's gate (sigmoid / silu / product / branch sum) runs on the live rows only (``gr_read(..., gate_rows=n)``); read at layer build.
+
+    Use it with ``v2_dead_rows="moe"`` (``ModelOptions`` / ``QWEN4_V2_DEAD_ROWS``, the default; sim-validated, the MoE input of the dead rows is live row 0 whatever the HC read gives them).
+    ``v2_dead_rows="ple"`` raises a ValueError (``mtp_v2.check_gate_rows``): its dead rows must be live-like and the limited gate leaves them junk.  ``v2_dead_rows="off"`` (B < 16) is allowed with a one-line warning: the dead rows then route junk through the MoE and may raise the busiest-chip
+    expert count (perf only).  Plain decode: the 28 dead lanes go through the
+    MoE with a junk block (expert load measured unchanged in the sim; the silicon A/B is net of it)."""
+    return os.environ.get("QWEN4_HC_GATE_ROWS") == "1"
+
+
 RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
 
 
@@ -340,6 +352,7 @@ class ConverterLayer:
         unit = L.Unit(spec.index, b.weights_root)
         layout = b.shared.setdefault("gr_layout", L.grr.Layout(mesh))
         self.hc = {w: L.Hc(mesh, unit, w, layout, hc_wdtype()) for w in ("attn", "mlp")}
+        self.set_hc_live_rows(b.opts.live)
         if self.kind == "gdn":
             aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
             n_dram = int(
@@ -388,14 +401,21 @@ class ConverterLayer:
         ec = os.environ.get(
             "QWEN4_EXPERTS_CHIP"
         )  # diagnostics: routed-expert files of ANOTHER chip (slice-0 timing investigation)
-        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None)
+        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None, live=b.opts.live)
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
+
+    def set_hc_live_rows(self, n):
+        """The live rows (a prefix of the tile) of the HC reads' gate: ``QWEN4_HC_GATE_ROWS=1`` only (``gr_read(gate_rows=n)``; the dead rows then hold finite junk)."""
+        if gate_rows_on():
+            for h in self.hc.values():
+                h.gate_rows = n
 
     # ---- WP2 (MTP k=1): two rows per user ------------------------------------------------------------------------------------------------
     def enable_rows2(self, shift, shared):
         """``shared`` = ``BuildContext.shared`` of the model: the scratch gdn out and the pass-2 QSA inputs are shared across layers."""
         chip = self.mix.chip
+        self.set_hc_live_rows(2 * shift.live)  # rows B..2B-1 are the d rows
         if self.kind == "gdn":
             from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 
@@ -424,6 +444,7 @@ class ConverterLayer:
     def enable_v2(self, v2):
         """``v2`` = ``mtp_v2.V2Ctx`` (row shift, accept masks, lane permutations, shared scratch): GDN gets the role-keyed ring + commit, QSA the
         compact <-> (user, row) lane permutations around its lanes chain."""
+        self.set_hc_live_rows(getattr(v2, "live_rows", 2 * v2.B))  # k = 1: 2 B rows (k = 2 / 3: the round's (k + 1) B)
         if self.kind == "gdn":
             self.mix.enable_v2(v2)
         else:
@@ -481,6 +502,10 @@ class ConverterLayer:
             return self.moe_shard.partial(block)
         finally:
             tail.pack = None
+
+    def set_dead_live(self, n: int) -> bool:
+        """Dead-row fold (``QWEN4_MF_DEAD_FOLD``): the fused moe_front routes the tokens >= ``n`` like token 0; False when this layer has no fused front."""
+        return self.moe_shard.blk.set_dead_live(n)
 
     def hc_write(self, which, reduced, R, coef):
         return self.hc[which].write(

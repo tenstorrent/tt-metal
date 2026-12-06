@@ -66,3 +66,13 @@ def test_share_outputs_aliases_the_first_layer(monkeypatch):
     d = mk("d")
     F.share_outputs(other, d)
     assert d.tail.out == "do" and d.front.idx == "aidx"
+
+
+def test_r1_fold_is_off_by_default_and_needs_r1_and_small_b(monkeypatch):
+    SET(monkeypatch, **{F.ENV: "1", F.ENV_R1: "1", F.ENV_FOLD: None})
+    assert F.block_opts(4).r1_fold == 0 and F.fold_live(4) == 0  # default OFF
+    SET(monkeypatch, **{F.ENV_FOLD: "1"})
+    assert F.block_opts(4).r1_fold == 4 and F.block_opts(8).r1_fold == 8
+    assert F.block_opts(9).r1_fold == 0 and F.block_opts(32).r1_fold == 0 and F.block_opts(None).r1_fold == 0
+    SET(monkeypatch, **{F.ENV_R1: "0"})
+    assert F.block_opts(4).r1_fold == 0  # no tail, nothing to fold into

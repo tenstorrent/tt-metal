@@ -20,8 +20,15 @@
 //
 // compile args: [cb_act, cb_scores, cb_rm, num_tokens, top_k, stack_wt, local_lo, local_n, trim_k, has_shared,
 // row_bytes,
-//                TensorAccessorArgs(stack), (idx), (scores), (shared)]
+//                TensorAccessorArgs(stack), (idx), (scores), (shared), live_rows, cb_zero]
 //   trim_k = round((TRIM - 1) * 2^20); TRIM is applied to the bf16 BITS of each kept score (+ ULPs), 0 = off.
+//   live_rows = 0: `stack` is the TILIZED combine buffer (above).  live_rows = B in 1..8 (QWEN4_R1_FOLD, F-MOE b-fold):
+//   `stack` is the ROW_MAJOR combine buffer [top_k * num_tokens, H] itself (HEIGHT_SHARDED L1, page = one 4096 B row)
+//   and the tilize op is gone: act tile k is BUILT here from the B live rows (row k * num_tokens + t, columns c*32 ..
+//   c*32+31 = 64 B, two 32 B face rows: face 0 row t and face 1 row t), every other byte of the tile (rows >= B of
+//   faces 0/1, faces 2/3) is zeroed by NoC loopback writes from the 512 B zero page cb_zero (c_3): dead rows stay
+//   FINITE (0 x stale would be NaN if they were not). Rows >= B of the output tile = the shared partial's rows only.
+//   Same CB flow, no new cross-core sync.
 // runtime args: [stack_addr, idx_addr, scores_addr, shared_addr, c]
 
 #include <stdint.h>
@@ -50,12 +57,16 @@ void kernel_main() {
     constexpr auto idx_args = TensorAccessorArgs<stack_args.next_compile_time_args_offset()>();
     constexpr auto scores_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
     constexpr auto shared_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
+    constexpr uint32_t live_rows = get_compile_time_arg_val(shared_args.next_compile_time_args_offset());
+    constexpr uint32_t cb_zero = get_compile_time_arg_val(shared_args.next_compile_time_args_offset() + 1);
+    static_assert(live_rows <= 8, "the fold covers B <= 8 live rows (faces 0/1 only)");
 
     constexpr uint32_t tile_bytes = 32 * 32 * 2;
     constexpr uint32_t k_total = top_k + has_shared;
     constexpr uint32_t row_u16 = row_bytes / 2;
 
-    const auto s_stack = TensorAccessor(stack_args, stack_addr, tile_bytes);
+    constexpr uint32_t stack_page_bytes = live_rows ? stack_wt * 64 : tile_bytes;  // an RM row, or one tile
+    const auto s_stack = TensorAccessor(stack_args, stack_addr, stack_page_bytes);
     const auto s_idx = TensorAccessor(idx_args, idx_addr, row_bytes);
     const auto s_scores = TensorAccessor(scores_args, scores_addr, row_bytes);
 
@@ -72,8 +83,36 @@ void kernel_main() {
 
     cb_reserve_back(cb_act, k_total);
     const uint32_t act_l1 = get_write_ptr(cb_act);
-    for (uint32_t k = 0; k < top_k; ++k) {
-        noc_async_read(s_stack.get_noc_addr(k * stack_wt + c), act_l1 + k * tile_bytes, tile_bytes);
+    if constexpr (live_rows) {
+        // zero page (512 B), then, per tile, the bytes no live row writes: [B*32, 512) (face 0 tail) and [512 + B*32,
+        // 2048) (face 1 tail + faces 2/3), as NoC writes to this core's own L1 in <= 512 B chunks
+        cb_reserve_back(cb_zero, 1);
+        volatile tt_l1_ptr uint32_t* zero = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_zero));
+        for (uint32_t w = 0; w < 128; ++w) {
+            zero[w] = 0;
+        }
+        asm volatile("" ::: "memory");  // the zero page's stores are issued before a NoC command reads it
+        const uint32_t zero_l1 = get_write_ptr(cb_zero);
+        for (uint32_t k = 0; k < top_k; ++k) {
+            const uint32_t tile_l1 = act_l1 + k * tile_bytes;
+            noc_async_write(  // face 0 rows B..15: 512 - 32 B <= 480 B, one chunk
+                zero_l1,
+                get_noc_addr(my_x[noc_index], my_y[noc_index], tile_l1 + live_rows * 32),
+                512 - live_rows * 32);
+            for (uint32_t from = 512 + live_rows * 32; from < tile_bytes; from += 512) {
+                const uint32_t len = tile_bytes - from < 512 ? tile_bytes - from : 512;
+                noc_async_write(zero_l1, get_noc_addr(my_x[noc_index], my_y[noc_index], tile_l1 + from), len);
+            }
+            for (uint32_t t = 0; t < live_rows; ++t) {
+                const uint64_t row = s_stack.get_noc_addr(k * num_tokens + t, c * 64);
+                noc_async_read(row, tile_l1 + t * 32, 32);             // face 0 row t, columns 0..15
+                noc_async_read(row + 32, tile_l1 + 512 + t * 32, 32);  // face 1 row t, columns 16..31
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < top_k; ++k) {
+            noc_async_read(s_stack.get_noc_addr(k * stack_wt + c), act_l1 + k * tile_bytes, tile_bytes);
+        }
     }
     if constexpr (has_shared) {
         const auto s_shared = TensorAccessor(shared_args, shared_addr, tile_bytes);
@@ -112,6 +151,9 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();  // the act tiles
+    if constexpr (live_rows) {
+        noc_async_write_barrier();  // the zeroed parts (cb_zero is scratch like cb_rm: reserved, never pushed)
+    }
     cb_push_back(cb_scores, k_total);
     cb_push_back(cb_act, k_total);
 }

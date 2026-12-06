@@ -23,6 +23,15 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 
+// custom_mm audit 1 (E1): the stock bcast epilogue below re-inits the STOCK matmul after every pair (:113), so the next
+// pair runs custom_mm_block on a stock-programmed unpack/math pipeline (hang from the second pair) and a tiny cb_pre
+// breaks the stock bcast (LLK assert).  Only NO_EPI,USE_CUSTOM_MM is consistent; the real epilogue is
+// xg_cmm_compute.cpp (pass 2).
+#if defined(USE_CUSTOM_MM) && !defined(NO_EPI)
+#error \
+    "USE_CUSTOM_MM needs NO_EPI in xg_compute.cpp (stock bcast epilogue is not custom_mm safe): use xg_cmm_compute.cpp"
+#endif
+
 // NOTE: matmul_block_k<true> (row_mop) HUNG the device in the compute-only experiment (chip needed a board reset): the
 // template flag was removed; do not re-add it without the matching matmul_block_init<row_mop>.
 void kernel_main() {

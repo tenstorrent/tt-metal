@@ -36,6 +36,39 @@ ROW_BYTES = 16  # one routing row = top_k (8) u16, the L1-aligned page of the ro
 # B5-RINGLITE: ``local_lo`` is a COMPILE-time arg of the reader, so a mesh whose devices hold different expert slices needs one program per
 # device (a MeshProgramDescriptor). ``ttnn/mesh_slices.py`` sets this to the per-device first owned expert (mesh column order); None = SPMD.
 PER_DEVICE_LOCAL_LO: list[int] | None = None
+FOLD_MAX_LIVE = (
+    8  # b-fold: faces 0/1 only (rows 0..7 of a tile), and the shard-core fan-in grows with B (RESULT.md F-MOE)
+)
+ZERO_PAGE_BYTES = 512
+
+
+def fold_regions(live: int):
+    """Byte ranges of one 2048 B act tile in the fold: (live rows read, zeroed) as ``(start, stop)`` lists.  Live row t = face 0 row t
+    (cols 0..15, bytes ``32 t``) and face 1 row t (cols 16..31, bytes ``512 + 32 t``), 32 B each; everything else is zeroed in chunks of at
+    most ``ZERO_PAGE_BYTES``.  Mirror of the loops in ``xt_reader.cpp`` (the CPU test checks that they partition the tile).
+    """
+    assert 1 <= live <= FOLD_MAX_LIVE
+    reads = [(32 * t, 32 * t + 32) for t in range(live)] + [(512 + 32 * t, 512 + 32 * t + 32) for t in range(live)]
+    zeros = [(32 * live, 512)]
+    start = 512 + 32 * live
+    while start < TILE_BYTES:
+        zeros.append((start, min(start + ZERO_PAGE_BYTES, TILE_BYTES)))
+        start += ZERO_PAGE_BYTES
+    return reads, zeros
+
+
+def emulate_fold_tile(rows: torch.Tensor, live: int, c: int):
+    """Host mirror of one act tile of the fold: ``rows`` = the RM combine rows of ONE slot [32, H] bf16, tile column ``c``.  Returns the
+    [32, 32] tile the device ends up with in rows < ``live`` (dead rows zero), built through the face byte layout (not through a tilize).
+    """
+    buf = bytearray(TILE_BYTES)
+    seg = rows[:live, c * 32 : c * 32 + 32].contiguous().view(torch.int16)  # [live, 32]
+    for t in range(live):
+        raw = seg[t].numpy().tobytes()
+        buf[32 * t : 32 * t + 32] = raw[:32]  # face 0 row t
+        buf[512 + 32 * t : 512 + 32 * t + 32] = raw[32:]  # face 1 row t
+    faces = torch.frombuffer(buf, dtype=torch.bfloat16).reshape(4, 16, 16)
+    return torch.cat([torch.cat([faces[0], faces[1]], 1), torch.cat([faces[2], faces[3]], 1)], 0)
 
 
 def trim_constant(trim: float) -> int:
@@ -62,10 +95,20 @@ def emulate_score_tiles(idx, scores, local_lo, local_n, trim_k, has_shared):
 
 
 class RoutedTail:
-    """``__call__(stack, idx_l1, scores_l1, shared=None) -> out`` ([1,1,32,H] bf16 TILE, persistent, DRAM interleaved)."""
+    """``__call__(stack, idx_l1, scores_l1, shared=None) -> out`` ([1,1,32,H] bf16 TILE, persistent, DRAM interleaved).
 
-    def __init__(self, mesh, geo, trim: float = 1.0, with_shared: bool = False, grid=(8, 8), out_mem=None):
+    ``fold_live`` = B (1..8, default 0 = off): ``stack`` is then the ROW_MAJOR combine buffer [k*T, H] (no ``ttnn.tilize`` before the tail) and the
+    reader builds each act tile from the B live rows (``xt_reader.cpp``); rows >= B of the output are the shared partial's rows only.
+    """
+
+    def __init__(
+        self, mesh, geo, trim: float = 1.0, with_shared: bool = False, grid=(8, 8), out_mem=None, fold_live: int = 0
+    ):
         assert geo.tokens == TILE and geo.hidden % TILE == 0 and geo.top_k * 2 <= 32
+        assert 0 <= fold_live <= FOLD_MAX_LIVE, f"fold_live (B live rows) must be 0 (off) or 1..{FOLD_MAX_LIVE}"
+        self.fold_live = (
+            fold_live  # >0: ``stack`` is the ROW_MAJOR combine buffer, the tilize op is gone (F-MOE b-fold)
+        )
         self.mesh, self.geo, self.trim, self.with_shared = mesh, geo, trim, with_shared
         self.wt = geo.hidden // TILE
         assert grid[0] * grid[1] == self.wt, "one output tile per core"
@@ -105,11 +148,14 @@ class RoutedTail:
 
     def __call__(self, stack, idx_l1, scores_l1, shared=None):
         g, kt = self.geo, self.k_total
+        assert (stack.layout == ttnn.ROW_MAJOR_LAYOUT) == bool(
+            self.fold_live
+        ), "fold_live <=> `stack` is the ROW_MAJOR combine buffer"
         if self.with_shared:
             assert shared is not None
         else:
             shared = stack  # accessor args only, never read
-        cb_act, cb_scores, cb_rm, cb_out = 0, 1, 2, 16
+        cb_act, cb_scores, cb_rm, cb_zero, cb_out = 0, 1, 2, 3, 16
         out = self.packed_out(self.pack) if self.pack else self.out
         cbs = [
             self._cb(cb_act, TILE_BYTES, 2 * kt),
@@ -117,6 +163,8 @@ class RoutedTail:
             self._cb(cb_rm, ROW_BYTES, 2 * g.tokens),
             self._cb(cb_out, TILE_BYTES, 2),
         ]
+        if self.fold_live:
+            cbs.append(self._cb(cb_zero, ZERO_PAGE_BYTES, 1))
         n = self.grid[0] * self.grid[1]
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for y in range(self.grid[1]):
@@ -137,7 +185,7 @@ class RoutedTail:
             ct += [trim_constant(self.trim), 1 if self.with_shared else 0, ROW_BYTES]
             for t in (stack, idx_l1, scores_l1, shared):
                 ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-            return ct
+            return ct + [self.fold_live, cb_zero]
 
         writer_ct = [cb_out, self.pack] if self.pack else [cb_out, TILE_BYTES, n, self.wt, self.wt, 1, TILE_BYTES]
         writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args()
