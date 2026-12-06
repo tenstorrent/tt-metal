@@ -88,6 +88,15 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
     for (const Tensor* x : {&t.input_tensor, &t.output_tensor, &t.table, &t.rank_table, &t.inbox}) {
         TT_FATAL(x->buffer() != nullptr && x->device() == mesh_device, "sparse_kv_dispatch tensors must be on device");
     }
+    if (t.chunk_start_tensor.has_value()) {
+        const auto& start = *t.chunk_start_tensor;
+        TT_FATAL(
+            start.buffer() != nullptr && start.device() == mesh_device && start.dtype() == DataType::UINT32 &&
+                start.logical_volume() == 1 && start.memory_config().buffer_type() == BufferType::DRAM &&
+                start.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "sparse_kv_dispatch chunk_start_tensor must be a 1-element uint32 interleaved DRAM tensor on the input's "
+            "mesh device");
+    }
     if (t.replay_buffer.has_value()) {
         TT_FATAL(
             t.replay_buffer->buffer() != nullptr && t.replay_buffer->device() == mesh_device,
@@ -157,6 +166,24 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     TT_FATAL(p.sp_axis <= 1, "sparse_kv_dispatch sp_axis must be 0 or 1, got {}", p.sp_axis);
     TT_FATAL(p.replay <= 2, "sparse_kv_dispatch replay must be 0 (off), 1 (record) or 2 (replay), got {}", p.replay);
     TT_FATAL(p.replay == 0 || t.replay_buffer.has_value(), "sparse_kv_dispatch replay needs replay_buffer");
+    TT_FATAL(
+        p.active_from == 0 || t.chunk_start_tensor.has_value(),
+        "sparse_kv_dispatch active_from needs chunk_start_tensor");
+    // natural_landing puts owner o's rows at o * (max_rows / chips), where a full-layout gather of a cache of exactly
+    // max_rows / chips rows a chip puts them (owner order = the gather's rank order on sp_axis 0).
+    TT_FATAL(
+        !p.natural_landing ||
+            (t.output_tensor.padded_shape()[2] == p.max_rows &&
+             uint64_t{t.input_tensor.padded_shape()[2]} * t.input_tensor.device()->num_devices() == p.max_rows),
+        "sparse_kv_dispatch natural_landing: the output must have max_rows {} rows and the cache max_rows / chips a "
+        "chip (the gathered layout), got {} and {}",
+        p.max_rows,
+        t.output_tensor.padded_shape()[2],
+        t.input_tensor.padded_shape()[2]);
+    TT_FATAL(
+        !p.natural_landing || p.part == 0,
+        "sparse_kv_dispatch natural_landing sends every needed row (part ALL), got part {}",
+        p.part);
     TT_FATAL(
         p.replay != 2 || p.skip_exchange, "sparse_kv_dispatch replay=2 needs skip_exchange (an earlier call's slices)");
     if (p.replay != 0) {
@@ -262,6 +289,9 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.skip_exchange,
             p.sp_axis,
             p.replay,
+            p.active_from,
+            p.natural_landing,
+            t.chunk_start_tensor.has_value(),
             t.replay_buffer.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.replay_buffer->tensor_spec())
                                         : std::nullopt,
             t.rank_table.tensor_spec()));
@@ -320,7 +350,10 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program) {
+    bool single_program,
+    const std::optional<Tensor>& chunk_start_tensor,
+    uint32_t active_from,
+    bool natural_landing) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
@@ -345,7 +378,9 @@ Tensor sparse_kv_dispatch(
             .sp_axis = sp_axis,
             .replay = replay,
             .replay_generation = replay_generation,
-            .single_program = single_program},
+            .single_program = single_program,
+            .active_from = active_from,
+            .natural_landing = natural_landing},
         SparseKvDispatchInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,
@@ -353,7 +388,8 @@ Tensor sparse_kv_dispatch(
             .rank_table = rank_table,
             .inbox = inbox,
             .batch_index_tensor = batch_index_tensor,
-            .replay_buffer = replay_buffer});
+            .replay_buffer = replay_buffer,
+            .chunk_start_tensor = chunk_start_tensor});
 }
 
 }  // namespace ttnn::prim
