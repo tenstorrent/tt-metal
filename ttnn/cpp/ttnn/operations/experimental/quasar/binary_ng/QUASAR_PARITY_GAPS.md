@@ -40,7 +40,7 @@ wrong or could not build on Quasar raise "not supported" now:
 On Quasar the composites nextafter and floor_div raise in these cases. They call the compares, which run native,
 and their results are wrong:
 - nextafter, in every format: "nextafter is not supported on Quasar". It steps away from b, by a fixed
-  `hal::get_eps()` (2^-23) that is not one ULP of each value, so no element is right. In bf16 the step rounds away and
+  `sfpu_eps()` (2^-23) that is not one ULP of each value, so no element is right. In bf16 the step rounds away and
   the result is a; the census scored that within 1 ULP, which a nextafter always is, so it counted bf16 nextafter as
   passing on both factories.
 - floor_div with an fp32 operand: "floor_div: float32 is not supported on Quasar". Its results are wrong, and how many
