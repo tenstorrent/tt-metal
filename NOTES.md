@@ -15,6 +15,10 @@ done. All done in run 5079; nothing runs; no next step.
 - origin/ltx-rt = 71afe9c2c8b117ff101fdb7cd53a928335fcd8b8 at 07:45 (the landed head is still the tip).
 - Obligations o496 o497: progress and receipt filed. MESSAGE.md rewritten from scratch/MESSAGE-final.md.
 - No device job, no build, no code change in this run.
+- 08:10 the hand-off's scan of scratch/ sent the hand-off back once. Removed five finished one-off scripts
+  (handoff1388.py, wait1388.sh, landedcheck1388.sh, motionwatch1388.sh, patch1388.py; none was running) and
+  split scratch/motion1388.py into small functions with the rule's numbers named; its `note` output is
+  byte-identical before and after (18 scores in). scratch/headcheck1388.py unchanged.
 
 ## Earlier runs: done
 - `ROWS olderos-h3c-10seeds` posted (scratch/ROWS-h3c-10seeds.txt). RULE-H3C10.txt sha256 db56b4b0...d519.
