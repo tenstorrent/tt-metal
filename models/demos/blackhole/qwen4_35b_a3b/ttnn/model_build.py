@@ -30,6 +30,10 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
+# the residual R' of the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1; then in place after the first absorbed read of a stage: ONE 6 KB/bank buffer, the L1
+# above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
+# (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
+R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
 
 
@@ -458,14 +462,40 @@ class ConverterLayer:
             return self.hc[which].read(R, block_memory=self.mix.act_mc)
         return self.hc[which].read(R)
 
-    def mixer(self, block, ctx):
-        return self.mix.mixer(block, ctx.gdn_phase) if self.kind == "gdn" else self.mix.mixer(block)
+    supports_pack = True  # ``mixer(..., pack=B)`` returns the packed all-reduce payload, ``hc_write`` / ``hc_read_absorbed`` consume it (F-HC PACK)
 
-    def moe(self, block, ctx):
-        return self.moe_shard.partial(block)
+    def mixer(self, block, ctx, pack=None):
+        if self.kind == "gdn":
+            return self.mix.mixer(block, ctx.gdn_phase, pack=pack)
+        return self.mix.mixer(block, pack=pack)
+
+    def moe(self, block, ctx, pack=None):
+        """The block partial; ``pack`` = B: the R1 tail's packing writer (``experts_tail.RoutedTail.pack``, F-HC PACK) hands the all-reduce the packed
+        payload. Only a tail that has the writer (R1 on, ``xt_pack_writer`` merged): otherwise the partial stays unpacked (the consumers detect it).
+        """
+        tail = getattr(self.moe_shard.blk, "tail", None)
+        if not pack or tail is None or not hasattr(tail, "pack"):
+            return self.moe_shard.partial(block)
+        tail.pack = pack
+        try:
+            return self.moe_shard.partial(block)
+        finally:
+            tail.pack = None
 
     def hc_write(self, which, reduced, R, coef):
-        return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return self.hc[which].write(
+            reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )  # the 2 flushed writes per step stay DRAM: R_MEM would add a second L1 R
+
+    def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
+        """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced);
+        ``inplace`` (the caller's private residual buffer, R in L1 only): R' overwrites R."""
+        return self.hc[which].read(
+            R,
+            absorb=(reduced, coef_prev),
+            rnew_memory=R_MEM,
+            inplace=inplace and R_MEM is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
+        )
 
     def set_position(self, pos):
         if self.kind == "qsa" and self.owns_inputs:
