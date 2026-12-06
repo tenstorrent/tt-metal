@@ -23,6 +23,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import cmp_fuse as _CF
+from models.demos.blackhole.deepseek_v41_flash.tt import fused_owner_cmp as _OC
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import (
     HEAD_DIM,
     NH,
@@ -240,6 +241,14 @@ class SpecCompressedAttention(_PagedMixin, DSV41CompressedAttention):
         else:
             cs = self._lin(x, self.c_wcat, "CP", dtype=ttnn.float32)  # [1,1,T,1024] fp32 = [kv | score]
             if _CF.enabled() and _CF.ok(cs, self.prev_cs, U, n):
+                if _OC.enabled():
+                    # DSV41_FUSE_OWNER_CMP=1: shift .. RoPE rows below as one program, lat_pre (the clone of _compress_keep_pre) included; None: stock
+                    fused = _OC.owner_cmp(cs, self.prev_cs, self.c_norm, st["Cg"], st["Sg"], self.Pf, U, n, self.eps)
+                    if fused is not None:
+                        self.cs_block = cs
+                        self._cs_tile = True
+                        self._lat_pre = fused[0]
+                        return fused[1]
                 # DSV41_CMP_FUSE=1: the shifted block and the commit selection are pure data movement on the fp32 tiles (tt/cmp_fuse.py): no RM round trips; cs_block stays the TILE tensor
                 a = _CF.compress_shift(cs, self.prev_cs, U, n)
                 self.cs_block = cs
