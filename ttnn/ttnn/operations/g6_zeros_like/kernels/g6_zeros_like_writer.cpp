@@ -10,8 +10,8 @@
 //      banks, so each page is its own write.
 //   B: an in-bank run start_page + k * B, k < num_pages, B = the bank count; those pages are contiguous
 //      bytes in one bank, written in zero_scratch_bytes chunks from the same scratch.
-// A sharded output (CT arg shard_stride = N != 0) takes neither: the runtime args are a first shard id and a
-// shard count, the core's shards are first + k * N, and each shard (contiguous bytes at the output
+// A sharded output (CT arg shard_stride = N != 0) takes neither: the core's table entry is a first shard id and
+// a shard count, the core's shards are first + k * N, and each shard (contiguous bytes at the output
 // accessor's get_shard_noc_addr) is written straight from MEM_ZEROS. On an L1 output the host puts shard k
 // on its own core, so the writes are local.
 //
@@ -50,10 +50,20 @@ struct PageRange {
     uint32_t num_pages;
 };
 
+// The core's range lives in a common-runtime-arg table, not in per-core runtime args (Perf 1): common arg 0
+// is the output address, then one [start, count] pair per cell of the plan's core bounding box (CT args
+// table_x0, table_y0, table_w), row by row. Measured on the host: per-core runtime args are copied into the
+// program on every generic_op cache hit (~0.24 us per core; 80 cores: 26.6 vs 7.0 us per dispatch), a
+// common-arg table is not. Device time flat (L0 2056 -> 2056 ns, rm_bf16 481 -> 490 ns).
+constexpr uint32_t table_x0 = get_compile_time_arg_val(6);
+constexpr uint32_t table_y0 = get_compile_time_arg_val(7);
+constexpr uint32_t table_w = get_compile_time_arg_val(8);
+
 template <typename AccessorArgs>
 FORCE_INLINE auto setup(const AccessorArgs& output_args, uint32_t page_size, PageRange& range) {
-    range.start_page = get_arg_val<uint32_t>(0);
-    range.num_pages = get_arg_val<uint32_t>(1);
+    const uint32_t slot = (get_absolute_logical_y() - table_y0) * table_w + (get_absolute_logical_x() - table_x0);
+    range.start_page = get_common_arg_val<uint32_t>(1 + 2 * slot);
+    range.num_pages = get_common_arg_val<uint32_t>(2 + 2 * slot);
     return TensorAccessor(output_args, get_common_arg_val<uint32_t>(0), page_size);
 }
 
@@ -190,7 +200,7 @@ void kernel_main() {
     constexpr uint32_t bank_run_stride = get_compile_time_arg_val(3);
     constexpr uint32_t head_pages = get_compile_time_arg_val(4);
     constexpr uint32_t shard_stride = get_compile_time_arg_val(5);
-    constexpr auto output_args = TensorAccessorArgs<6>();
+    constexpr auto output_args = TensorAccessorArgs<9>();
     // The DRAM zero overload streams min(page_size, NOC_MAX_BURST_SIZE) bytes from the scratch per burst.
     static_assert(zero_scratch_bytes >= page_size);
     // A bank-run chunk ends on a page boundary, so a ragged last chunk is still whole pages.

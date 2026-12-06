@@ -70,7 +70,7 @@ MEM_ZEROS_HEAD_PAGES = 2
 
 CB_ZERO_PAGE = 0
 
-# Output buffer address: the only per-call value, a common runtime arg patched on every call.
+# Output buffer address: the only per-call value, common runtime arg 0 (the range table follows it).
 OUTPUT_ADDR_COMMON_ARG = 0
 
 
@@ -377,18 +377,57 @@ def cache_key(tensor):
     )
 
 
-class CachedProgram:
-    """A built descriptor whose only per-call input is the output buffer address."""
+# Runtime-arg words a kernel may take (common + unique); the range table must fit in it.
+MAX_RUNTIME_ARG_WORDS = 341
+# Held dispatch descriptors per program, one per output buffer address (Perf 1). A loop that allocates a new
+# output each call cycles through a few freed addresses, so a small memo hits; it is cleared when full.
+DESCRIPTOR_MEMO_SIZE = 64
 
-    def __init__(self, writer: ttnn.KernelDescriptor, cbs: list):
+
+def range_table(p: Plan):
+    """[x0, y0, w] and the table: one [start_page, num_pages] pair per cell of the cores' bounding box, row by
+    row; cells without a participating core are [0, 0]. The kernel reads its own cell (common args 1 + 2s)."""
+    xs = [c.core.x for c in p.cores]
+    ys = [c.core.y for c in p.cores]
+    x0, y0 = min(xs), min(ys)
+    w, h = max(xs) - x0 + 1, max(ys) - y0 + 1
+    table = [0] * (2 * w * h)
+    for c in p.cores:
+        slot = (c.core.y - y0) * w + (c.core.x - x0)
+        table[2 * slot] = c.start_page
+        table[2 * slot + 1] = c.num_pages
+    # A Blackhole worker grid (13 x 10) needs at most 1 + 260 words.
+    assert 1 + len(table) <= MAX_RUNTIME_ARG_WORDS, f"g6_zeros_like: range table of {w}x{h} cores does not fit"
+    return [x0, y0, w], table
+
+
+class CachedProgram:
+    """A built program whose only per-call input is the output buffer address (common runtime arg 0).
+
+    Perf 1: the dispatch object is a MeshProgramDescriptor held per output address, so a call with an address
+    seen before rebuilds nothing (no Python ProgramDescriptor rebuild, no C++ SPMD wrapper copy per call).
+    """
+
+    def __init__(self, writer: ttnn.KernelDescriptor, cbs: list, table: list):
         self._writer = writer
         self._cbs = cbs
+        self._table = table
+        self._memo: dict = {}
 
-    def descriptor_for(self, output_tensor) -> ttnn.ProgramDescriptor:
-        # ProgramDescriptor.kernels is exposed by value, so the address is patched on the held
-        # KernelDescriptor and the descriptor is assembled from it.
-        self._writer.common_runtime_args = [output_tensor.buffer_address()]
-        return ttnn.ProgramDescriptor(kernels=[self._writer], semaphores=[], cbs=self._cbs)
+    def descriptor_for(self, output_tensor):
+        address = output_tensor.buffer_address()
+        descriptor = self._memo.get(address)
+        if descriptor is None:
+            # ProgramDescriptor.kernels is exposed by value: patch the held KernelDescriptor, then assemble.
+            self._writer.common_runtime_args = [address] + self._table
+            descriptor = ttnn.MeshProgramDescriptor()
+            descriptor[ttnn.MeshCoordinateRange(output_tensor.device().shape)] = ttnn.ProgramDescriptor(
+                kernels=[self._writer], semaphores=[], cbs=self._cbs
+            )
+            if len(self._memo) >= DESCRIPTOR_MEMO_SIZE:
+                self._memo.clear()
+            self._memo[address] = descriptor
+        return descriptor
 
 
 def build(output_tensor) -> CachedProgram:
@@ -408,22 +447,21 @@ def build(output_tensor) -> CachedProgram:
         ],
     )
 
+    table_origin, table = range_table(p)
     writer_ct_args = [CB_ZERO_PAGE, p.page_size, zero_scratch_bytes, p.bank_run_stride, p.head_pages, p.shard_stride]
+    writer_ct_args.extend(table_origin)
     writer_ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
-    writer_rt_args = ttnn.RuntimeArgs()
-    for c in p.cores:
-        writer_rt_args[c.core.x][c.core.y] = [c.start_page, c.num_pages]
-
+    # No per-core runtime args: every core reads its range from the common-arg table (see the kernel's setup()).
     writer = ttnn.KernelDescriptor(
         kernel_source=WRITER_KERNEL,
         core_ranges=p.all_cores,
         compile_time_args=writer_ct_args,
-        runtime_args=writer_rt_args,
-        common_runtime_args=[output_tensor.buffer_address()],
+        runtime_args=ttnn.RuntimeArgs(),
+        common_runtime_args=[output_tensor.buffer_address()] + table,
         config=ttnn.DataMovementConfigDescriptor(processor=WRITER_PROCESSOR, noc=WRITER_NOC),
     )
-    return CachedProgram(writer, [cb_zero_page])
+    return CachedProgram(writer, [cb_zero_page], table)
 
 
 _PROGRAM_CACHE: dict = {}
@@ -438,5 +476,5 @@ def get_cached_program(output_tensor) -> CachedProgram:
     return program
 
 
-def get_program_descriptor(output_tensor) -> ttnn.ProgramDescriptor:
+def get_program_descriptor(output_tensor) -> ttnn.MeshProgramDescriptor:
     return get_cached_program(output_tensor).descriptor_for(output_tensor)
