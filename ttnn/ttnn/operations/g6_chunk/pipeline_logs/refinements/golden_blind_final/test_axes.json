@@ -1,0 +1,50 @@
+{
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op[1x1x512x18432-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op[1x1x2048x18432-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op[1x1x32x2560-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op_loose[L0-plain-1x1x512x18432-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op_loose[L1-cache_replay-1x1x32x2560-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op_loose[L2-repeat-1x1x2048x18432-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op_loose[L3-one_piece-1x1x32x2560-c1-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_chunk/test_golden.py::test_op_loose[L4-special_values-1x1x32x2560-c2-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE-memory_config=dram_interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "memory_config": "dram_interleaved",
+    "alignment": "tile_aligned"
+  }
+}
