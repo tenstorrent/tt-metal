@@ -15,7 +15,14 @@ namespace tt::tt_fabric::yukon {
 constexpr uint32_t kNumDmaQueues = 8;
 constexpr uint32_t kDmaQueueDepth = 8;
 constexpr uint32_t kCommonQueueDepth = 200;
-constexpr uint32_t kMaxChunkBytes = 4352;
+// Fabric max packet payload = min(default fabric packet payload, default NoC max packet). The Quasar NoC cmdbuf
+// MAX_BYTES_IN_PACKET register is left at reset (0 = hardware max, one burst = NOC_MAX_BURST_WORDS (256) *
+// NOC_WORD_BYTES (256) = 64 KiB; see quasar noc_parameters.h / noc_nonblocking_api_v2.h).
+constexpr uint32_t kFabricDefaultPacketPayloadBytes = 4352;  // EDM default_packet_payload_size_bytes
+constexpr uint32_t kQuasarNocDefaultMaxPacketBytes = 64 * 1024;
+constexpr uint32_t kMaxChunkBytes = kFabricDefaultPacketPayloadBytes < kQuasarNocDefaultMaxPacketBytes
+                                        ? kFabricDefaultPacketPayloadBytes
+                                        : kQuasarNocDefaultMaxPacketBytes;
 constexpr uint32_t kMaxScatterChunks = 4;
 constexpr uint32_t kMaxModules = 8;
 constexpr uint32_t kMaxClustersPerModule = 3;
