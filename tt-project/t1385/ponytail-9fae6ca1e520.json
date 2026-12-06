@@ -1,0 +1,13 @@
+{
+  "head": "9fae6ca1e52005225bebb433c77804e56456fbdb",
+  "verdict": "pass",
+  "findings": [
+    {
+      "severity": "note",
+      "file": "models/tt_dit/pipelines/minimax_h3/policy.py",
+      "line": 255,
+      "what": "The docstring still promises that a listed request whose first pass cannot run follows its request (stays text-only), but the only test of that path (1024x768) was deleted. It can still happen at 1344x768, e.g. MINIMAX_H3_LOWRES_SCALE=3/4 gives 63 latent columns, off the patch grid, so the job falls back to one pass and stays text-only. If someone later passes the stage that actually ran instead of the asked recipe, no test fails. Fix: keep the deleted test at size (1344, 768) with LOWRES_SCALE_ENV '3/4', or drop that clause from the docstring."
+    }
+  ],
+  "summary": "The two text-only tables become one size-keyed PROMPT_TEXT_ONLY. ErosMax v1t start-frame 8+3 is now text-only at 1344x768 only, Mystic 0.25 stays at 1344x768, and ErosMax v1t first+last 3+1 (low-res 3, forwards 3, refine 1) at 1344x768 is added. Checked: the one caller (pipeline_minimax_h3.py:2777) passes (width, height) and (LOWRES_STEPS, scheduler forwards, refine_steps) in table order for start-frame and first+last jobs alike. A held start-frame job maps to ('first',) through policy_anchors, the same as before this change. A held first+last job at 1344x768 loses its hold because it overflows the arena cap, and at other sizes it is not listed. Reference jobs return through _call_ref2va before this code runs. git grep finds no PROMPT_TEXT_ONLY_AT left. Comments match the code and commit data. The tests cover the new row, its =1 off switch, portrait, Mystic, and start-frame-alone 3+1. =0 and a bad value are covered by existing tests. The allowed test run passed (25 passed). Load assumed: one request at a time per pipeline process; the change is a table lookup."
+}

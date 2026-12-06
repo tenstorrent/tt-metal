@@ -1,0 +1,15 @@
+start picture ex1-first-768x1344.png: owl detail 1.56 (PIL luma, full range)
+v2 ErosMax v1t seed 42 text-only: t2va pictures in prompt 0, 41.832 s (first clip of the process), K 0.978 (kept at 25/50/75/100% 0.978 0.988 0.981 0.986), W letters 0.515 MARKET 0.477, owl detail at 0/24/120/last 1.33 1.86 1.85 1.90, crc32 66325599
+v2 ErosMax v1t seed 42 tree request: fl2va pictures in prompt 1, 25.053 s, K 0.967 (kept at 25/50/75/100% 0.967 0.979 0.974 0.984), W letters 0.507 MARKET 0.461, owl detail at 0/24/120/last 1.30 1.75 1.98 1.82, crc32 2252ffa3
+v2 ErosMax v1t seed 43 text-only: t2va pictures in prompt 0, 15.221 s, K 0.232 (kept at 25/50/75/100% 0.232 0.447 0.438 0.439), W letters 1.411 MARKET 1.781, owl detail at 0/24/120/last 1.35 2.04 2.20 2.40, crc32 e07fb16e
+v2 ErosMax v1t seed 43 tree request: fl2va pictures in prompt 1, 15.358 s, K 0.465 (kept at 25/50/75/100% 0.818 0.465 0.482 0.476), W letters 0.746 MARKET 0.852, owl detail at 0/24/120/last 1.33 1.76 1.97 1.78, crc32 0d8861b5
+v2 seed 42 lines: (b) K text 0.978 against tree 0.967, line 0.938: holds; (c) W store name letters text 0.515 against tree 0.507, line 0.523: holds; W MARKET sign text text 0.477 against tree 0.461, line 0.475: MISS
+v2 seed 43 lines: (b) K text 0.232 against tree 0.465, line 0.451: MISS; (c) W store name letters text 1.411 against tree 0.746, line 0.768: MISS; W MARKET sign text text 1.781 against tree 0.852, line 0.878: MISS
+v2 strips: /home/smarton/fasth3/private/blur-textonly/portrait/pair2-v2-strips.png
+v3 Mystic v1tm025 seed 42 text-only: t2va pictures in prompt 0, 39.372 s (first clip of the process), K 0.195 (kept at 25/50/75/100% 0.946 0.494 0.294 0.195), W letters 1.554 MARKET 1.745, owl detail at 0/24/120/last 1.31 1.81 2.18 2.11, crc32 e577510d
+v3 Mystic v1tm025 seed 42 tree request: fl2va pictures in prompt 1, 20.155 s, K 0.337 (kept at 25/50/75/100% 0.917 0.449 0.357 0.337), W letters 1.600 MARKET 1.911, owl detail at 0/24/120/last 1.29 1.41 2.03 1.72, crc32 dd9ea662
+v3 Mystic v1tm025 seed 43 text-only: t2va pictures in prompt 0, 15.057 s, K 0.211 (kept at 25/50/75/100% 0.238 0.211 0.216 0.245), W letters 1.126 MARKET 1.579, owl detail at 0/24/120/last 1.31 1.87 2.38 2.75, crc32 19cedf7a
+v3 Mystic v1tm025 seed 43 tree request: fl2va pictures in prompt 1, 16.172 s, K 0.256 (kept at 25/50/75/100% 0.439 0.256 0.430 0.423), W letters 0.984 MARKET 1.276, owl detail at 0/24/120/last 1.32 1.81 2.22 2.27, crc32 0973de61
+v3 seed 42 lines: (b) K text 0.195 against tree 0.337, line 0.327: MISS; (c) W store name letters text 1.554 against tree 1.600, line 1.648: holds; W MARKET sign text text 1.745 against tree 1.911, line 1.969: holds
+v3 seed 43 lines: (b) K text 0.211 against tree 0.256, line 0.248: MISS; (c) W store name letters text 1.126 against tree 0.984, line 1.013: MISS; W MARKET sign text text 1.579 against tree 1.276, line 1.314: MISS
+v3 strips: /home/smarton/fasth3/private/blur-textonly/portrait/pair2-v3-strips.png

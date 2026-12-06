@@ -131,3 +131,50 @@ Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
 - For the final hand-off's `followups` (not filed yet, the task is still open): (1) D3 if it did not fit; (2) a CPU test
   row for a held start-picture request (`MINIMAX_H3_FIRST_LATENT_HOLD=1`) under the text-only default; (3) optionally
   the low-res scale in the table's job key; (4) the default-on entry for whatever pair 2 changes.
+
+## State at 23:50 PST 12-05 (run 5019): the narrowing (N1) and the first+last 3+1 default (D3) wait for their head test
+
+- Pair 2 (owl, 768x1344, seeds 42 and 43; `evidence/pair2-TABLE.txt`, `ROWS portrait-pair2` posted): ErosMax misses
+  (seed 43 on all three lines, seed 42 on MARKET 0.477 against 0.475), Mystic misses (K on both seeds). By step 4 of
+  the 22:30 PST update: ErosMax's 8+3 default is narrowed to 1344x768, Mystic stays at 1344x768 (no commit).
+- 23:00 PST update: task 1380's `ROWS motion st31` is in (`/home/smarton/fasth3/private/blur-textonly/st31/TABLE.txt`),
+  so the first+last 3 small + 1 full default lands now; `ROWS motion st4` and `ROWS motion ero4` were not in when the
+  head went to its test: each gets its own later commit.
+- Landing head: branch `t1385-land2` = 193d8a4e73875fb25562e0f23641f5757a2fed7d on ltx-rt ef206bbfd4a5:
+  N1 ace3f96ccd60 "the ErosMax 8 + 3 start-frame job sends its prompt as text alone at 1344x768 only" and
+  D3 193d8a4e7387 "the ErosMax first+last job of 3 + 1 forwards at 1344x768 sends its prompt as text alone".
+  `PROMPT_TEXT_ONLY` is one size-keyed table now: v1t `((1344, 768), ("first",), 8, 8, 3)` and
+  `((1344, 768), ("first", "last"), 3, 3, 1)`; v1tm025 `((1344, 768), ("first",), 8, 8, 3)`. Every length.
+  (Superseded heads ea2e4f7cf04d / 9fae6ca1e520: same policy.py, without the restored fall-back test.)
+- Gates on 193d8a4e7387: file tests 117 pass; base-fail: with ef206bbfd4a5's policy.py
+  `test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default[job2-False]` fails (1 failed, 20 passed),
+  with N1's policy.py `...[job10-True]` fails (1 failed, 24 passed, 91 deselected); the restored
+  `test_a_listed_request_whose_first_pass_cannot_run_still_sends_its_prompt_as_text_alone` guards unchanged behaviour
+  (passes on the base too). `ttp checks --target origin/ltx-rt` (checks7): 4 checks passed. Slop: none. Added lines 31.
+  Ponytail (fresh opus subagent): pass, 0 findings (`ponytail-193d8a4e7387.json`, run 5019's `ponytail.json`).
+- Head test: chain `chain1385n2` (run 5019), blx04 job 225, submitted 23:26 PST, one model load, tree-193d8a4e7387
+  (`n2.head`): required `ex4-10-unset-s43`, `ex4-10-one-s43`, `ex4-5-unset-s42`, `ex4-10p-unset-s42`,
+  `ex4-10-st31u-s42`, `ex4-10-st31one-s42`; optional `ex4-10-e4u-s42`, `ex4-10-st4u-s42`. Expected prompt-encode
+  hashes are in `spot1385.py` (`EXPECT["n2"]`, twins against w2). Job count: 16 of the cap of 18.
+- Detached `land1385n2` (run 5019) = `land-n2.sh <run dir>`; log `land-n2.out`; rc file
+  `tt-project/state/runs/5019/land1385n2.rc`. By exit code:
+  - 0: head test passed, pushed, both commits on ltx-rt, `landed:` notes, notes to sulphur (`notes/sulphur-n1.txt`,
+    `notes/sulphur-d3.txt`, replies to 1261d57c3d748af4) and o497 progress posted (`evidence/posted-n2.txt`,
+    `evidence/landed-n2.txt`). Then: tp-commit the evidence files (`evidence/head-n2-SPOT.txt`, `head-n2-spot.out`,
+    `landed-n2.txt`, `posted-n2.txt`, `sulphur-n1.out`, `sulphur-d3.out`, `push-n2.out`, `push-n2.marker`, `wait20-n2`,
+    `land-n2.out`), switch the worktree back to `ttp/t1385-h3-start-picture-jobs-a-per-request-key-`, write the final
+    hand-off (`done`, the chat message, the `continue:` follow-up for st4 and ero4).
+  - 3: head test not passed, nothing pushed. Quote the last 20 lines and the first error line of
+    `/home/smarton/fasth3/data/t1385/out/n2/run.log` before naming a cause; a preempt past the chain's one resume is a
+    resubmit (`chain1385.sh chain1385n2b n2 ...`, 2 jobs left under the cap), not a finding.
+  - 4: a gate missed, nothing pushed. Most likely ltx-rt moved: rebase `t1385-land2` onto the tip, rerun the CPU tests,
+    checks, ponytail and a new head test on the new head (new `n2.head`, `prep1385.sh <sha>`), then rerun the script
+    with HEAD and BASE updated.
+  - 5: pushed but the subjects are not on ltx-rt: read `evidence/push-n2.out` and the push marker.
+  - 6: landed but a post failed: rerun `land-n2.sh` (posts only what `posted-n2.txt` lacks) or post by hand.
+- Open after this head: st4 (ErosMax first+last one pass 4: `(("first", "last"), 0, 4, 0)`) and ero4 (ErosMax 4+3 start
+  picture: `(("first",), 4, 4, 3)`), each its own small commit at 1344x768 once task 1380's `ROWS motion st4` /
+  `ROWS motion ero4` are posted and hold (tables under `/home/smarton/fasth3/private/blur-textonly/{st4,ero4}/`).
+- For the final hand-off's `followups`: (1) `continue:` st4 and ero4; (2) a CPU test row for a held start-picture
+  request (`MINIMAX_H3_FIRST_LATENT_HOLD=1`) under the text-only default; (3) optionally the low-res scale in the
+  table's job key.

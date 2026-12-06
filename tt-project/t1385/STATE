@@ -1,6 +1,9 @@
-t1385 STATE, 22:43 PST 12-05 (run 5006)
-landed: D1 3c7abf8888f2 + D2 ef206bbfd4a5 on ltx-rt at 22:31 PST; notes posted.
-running: portrait pair 2, blx04 jobs 213 (v2 ErosMax) and 214 (v3 Mystic), chains chain1385v2 / chain1385v3.
-probe: tt-project/t1385/wait-pair2.sh
-next: pair2_1385.py -> look at strips -> ROWS portrait-pair2 -> step 4 commit if the lines say so (NOTES.md, last section).
-open: D3 waits for task 1380's ROWS motion ero4|st31|st4 (branch t1385-full, cbfd1b181c06).
+t1385 STATE, 23:50 PST 12-05 (run 5019)
+landed: piece 1 3170ed33b257, piece 2 2e9396fa9340, D1 3c7abf8888f2, D2 ef206bbfd4a5 on ltx-rt (tip ef206bbfd4a5).
+to land: head 193d8a4e7387 (branch t1385-land2) = N1 ace3f96ccd60 (ErosMax 8+3 start picture text-only at 1344x768 only)
+  + D3 193d8a4e7387 (ErosMax first+last 3+1 text-only at 1344x768). Ponytail pass, checks7 pass, slop clean, 31 added lines.
+running: detached land1385n2 (run 5019) = land-n2.sh: waits for the head test (chain1385n2, blx04 job 225), gates, ttp push,
+  landed: notes, notes to sulphur, o497 progress. Log land-n2.out; ledger evidence/posted-n2.txt.
+probe: tt-project/harness/bin/ttp detach --check tt-project/state/runs/5019/land1385n2.rc
+next: NOTES.md, last section (per exit code of land-n2.sh).
+open: st4 (first+last one pass 4) and ero4 (4+3 start picture) wait for task 1380's ROWS motion st4 / ero4: own commits.

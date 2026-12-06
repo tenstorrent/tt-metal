@@ -42,6 +42,13 @@ EXPECT["y3"] = EXPECT["w3"]
 EXPECT["z2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43")} | {
     "ex4-10-e4u-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head")}
 EXPECT["z3"] = EXPECT["w3"]
+# n2: the head 193d8a4e7387 on ltx-rt ef206bbfd4a5. ErosMax: 8+3 start picture text-only at 1344x768 alone (every length),
+# the first+last 3 + 1 Euler job text-only at 1344x768 too with `1` as its off switch; 4+3 LCM and the first+last one pass
+# with their frames in the prompt.
+EXPECT["n2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43", "ex4-10-st31u-s42")} | {
+    "ex4-10-st31one-s42": ("787c85e6", "4bbaf901225284c8", "first+last 3+1 Euler with the frames in the prompt, job z2's key-unset clip on head 9039ff49a1e4"),
+    "ex4-10-e4u-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head"),
+    "ex4-10-st4u-s42": ("254d770c", "5ea5300ce0197711", "first+last one pass 4 with the frames in the prompt, job z2's clip on head 9039ff49a1e4")}
 
 
 def rec(label, token):
@@ -137,7 +144,7 @@ def main():
     # a head's unset clips at the spot shapes against the full head's clips: its text-only clips, or (z3: Mystic's cell is
     # 1344x768 alone, at every length) its frames-in-prompt clip at 768x1344
     twin, arms = {"x2": ("w2", "zero"), "x3": ("w3", "zero"), "y2": ("w2", "zero"), "y3": ("w3", "zero"), "z2": ("w2", "zero"),
-                  "z3": ("w3", {"5": "zero", "10p": "one"})}.get(label, (None, None))
+                  "z3": ("w3", {"5": "zero", "10p": "one"}), "n2": ("w2", {"5": "zero", "10p": "one"})}.get(label, (None, None))
     for shape in ("5", "10p") if twin else ():
         arm = arms[shape] if isinstance(arms, dict) else arms
         kind = "text-only" if arm == "zero" else "frames-in-prompt"
