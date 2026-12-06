@@ -562,6 +562,7 @@ class QsaShard:
         if QSA_CANONICAL_ROWS:
             self.check_equal_live(users, live_total, live_users)
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
+        self.margins = []
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
             rows_per_user=rows_per_user, **qsa_flag.chain_options(),
@@ -575,6 +576,15 @@ class QsaShard:
 
     def load_history(self, keys, values, blocks):
         self.chain.load_history(keys, values, blocks)
+
+    margin_probe = os.environ.get("QWEN4_QSA_MARGIN_PROBE") == "1"
+
+    def margin_summary(self) -> dict:
+        """``ksplit.margin_report`` over every probed step of this layer (see ``QsaChipStock.probe_margin``)."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+
+        rows = torch.cat([m.flatten() for step in self.margins for m in step])
+        return ksp.margin_report(rows, self.chain.sink_x)
 
     # ---- WP2 (MTP k=1, naive): QSA lanes == users in the existing kernels, so the d rows are a SECOND pass of the same chain ------------------
     def enable_rows2(self, shift, inp2: dict):
@@ -676,7 +686,13 @@ class QsaShard:
                 compute_kernel_config=self._perm_ckc,
             )
         self.chain.hidden = block
+        if (
+            self.margin_probe
+        ):  # QWEN4_QSA_MARGIN_PROBE=1 (plain chain, never in a trace): the K-split merge precondition on real data
+            self.chain.tap = (*self.chain.tap, "sparse")
         out = self.chain.run()
+        if self.margin_probe:
+            self.margins.append(self.chain.probe_margin())
         if permute:
             out = ttnn.matmul(
                 self.perm_out,

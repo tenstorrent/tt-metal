@@ -276,3 +276,58 @@ def test_kv_rows_layout():
     r = ksp.kv_rows(v, k)
     assert r.shape == (3, 5, ksp.KV_WIDTH) and (r[..., ksp.HD : ksp.K_COL] == 1).all()
     assert torch.equal(r[..., ksp.K_COL :], k.bfloat16()) and torch.equal(r[..., : ksp.HD], v.bfloat16())
+
+
+# ---- the merge precondition measured on real state (probe) -------------------------------------------------------------------------------------
+def test_row_max_logits():
+    g = torch.Generator().manual_seed(7)
+    q = torch.randn(3, 4, ksp.HD, generator=g)
+    kv = torch.randn(50, ksp.KV_WIDTH, generator=g)  # the LAST HD columns are the keys (544 layout; 512 works the same)
+    sel = torch.full((4, 20), ksp.SENT, dtype=torch.int64)
+    sel[0, :5] = torch.tensor([3, 7, 7, 9, 49])
+    sel[2, :20] = torch.arange(20)
+    got = ksp.row_max_logits(q, kv, sel, SCALE)
+    assert got.shape == (3, 4) and torch.isinf(got[:, 1]).all() and torch.isinf(got[:, 3]).all()
+    for h in range(3):
+        for lane in (0, 2):
+            tok = sel[lane][sel[lane] != ksp.SENT]
+            ref = max(float((q[h, lane].double() * kv[t, -ksp.HD :].double()).sum()) * SCALE for t in tok.tolist())
+            assert abs(float(got[h, lane]) - ref) < 1e-9
+    kv512 = torch.cat([kv[:, : ksp.HD], kv[:, ksp.K_COL :]], dim=1)
+    assert torch.equal(ksp.row_max_logits(q, kv512, sel, SCALE), got)
+
+
+def test_margin_report_and_sink_choice():
+    ok = ksp.margin_report(torch.tensor([[-20.0, 5.0], [12.0, -ksp.SENT * 0 - torch.inf]]), 40.0)
+    assert ok["ok"] and ok["max"] == 12.0 and ok["min"] == -20.0  # -inf (empty lane) ignored
+    assert not ksp.margin_report(torch.tensor([31.0]), 40.0)["ok"]  # upper: X - max < 10
+    assert not ksp.margin_report(torch.tensor([-36.0]), 40.0)["ok"]  # lower: exp(l - X) underflows
+    for hi, lo in [(31, 10), (60, 0), (20, -10), (-20, -50), (5, 5), (-30, -90 + 40)]:
+        x = ksp.choose_sink(hi, lo)
+        assert x is not None and x - hi >= ksp.MARGIN and x - lo <= ksp.EXP_UNDERFLOW, (hi, lo, x)
+        assert ksp.margin_report(torch.tensor([float(hi), float(lo)]), x)["ok"]
+    assert ksp.choose_sink(40, -26) is None  # spread 66 > 65: K = 1
+
+
+def test_d_column_guard_flags_a_violated_margin():
+    ks = ksp.KSplit(4, 4)
+    kv_plain, q, sel = _toy(4, 4, [900] * 4, seed=5)
+    assert ksp.d_column_ok(_split_run(kv_plain, q, sel, ks))
+    kv_plain, q, sel = _toy(4, 4, [900] * 4, seed=3, scale_logits=14.0)
+    assert not ksp.d_column_ok(_split_run(kv_plain, q, sel, ks))  # D columns ~ 1: the partials were self-normalized
+
+
+def test_strip_ones_and_sink_env(monkeypatch):
+    x = torch.randn(2, 3, ksp.KV_WIDTH)
+    y = ksp.strip_ones(x)
+    assert (
+        y.shape == (2, 3, 2 * ksp.HD)
+        and torch.equal(y[..., : ksp.HD], x[..., : ksp.HD])
+        and torch.equal(y[..., ksp.HD :], x[..., ksp.K_COL :])
+    )
+    z = torch.randn(2, 3, 2 * ksp.HD)
+    assert ksp.strip_ones(z) is z
+    monkeypatch.delenv(ksp.ENV_X, raising=False)
+    assert ksp.sink_x() == ksp.SINK_X
+    monkeypatch.setenv(ksp.ENV_X, "55")
+    assert ksp.sink_x() == 55.0

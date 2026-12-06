@@ -1,0 +1,117 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""b2-qsa F-QSA: the K-split launchers (and index_tail4 with key-less query-only pairs) on the MOCK device: program descriptors build, shapes are right and every
+kernel JIT-compiles (no kernel EXECUTES on a mock device: correctness is the chip gate). Run: env -u TT_VISIBLE_DEVICES python -m pytest --noconftest <this file>"""
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.pop("TT_VISIBLE_DEVICES", None)
+os.environ.setdefault(
+    "TT_METAL_MOCK_CLUSTER_DESC_PATH",
+    str(
+        Path(os.environ.get("TT_METAL_HOME", "/home/ttuser/ssinghal/main/tt-metal"))
+        / "tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_P150.yaml"
+    ),
+)
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4
+
+U32, BF, RM, TILE = ttnn.uint32, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+Y_WIDTH = 5248  # proj output: index_q 512 | index_k 128 | qg 4096 | k 256 | v 256
+
+
+@pytest.fixture(scope="module")
+def mesh():
+    # kernel sources are given as repo-relative paths: they resolve against the CWD (or TT_METAL_HOME), so run from the repo root
+    os.chdir(Path(__file__).resolve().parents[5])
+    m = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    yield m
+    ttnn.close_mesh_device(m)
+
+
+def up(mesh, t, dt, lay):
+    return ttnn.from_torch(t, dtype=dt, layout=lay, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def u32t(t):
+    return t.to(torch.int64).to(torch.uint32)
+
+
+@pytest.mark.parametrize("lanes,k", [(4, 8), (2, 16), (8, 8)])
+def test_selection_row_ks(mesh, lanes, k):
+    ks = ksp.KSplit(k, lanes)
+    ids = up(mesh, u32t(torch.randint(0, 100, (1, 1, 32, 512))), U32, RM)
+    offs = up(mesh, u32t(torch.zeros(1, 1, ks.rows, ks.body_cols)), U32, RM)
+    keep = up(mesh, u32t(torch.full((1, 1, ks.rows, ks.cols), ksp.SENT)), U32, RM)
+    fill = up(mesh, u32t(torch.zeros(1, 1, ks.rows, ks.cols)), U32, RM)
+    out = qsa_q4.selection_row_ks(ids, offs, keep, fill, row0=0, ks=ks)
+    assert tuple(out.shape) == (1, 1, ks.rows, ks.cols)
+
+
+@pytest.mark.parametrize("lanes,k", [(4, 8), (2, 16), (8, 8), (4, 2)])
+def test_post_attention_ks(mesh, lanes, k):
+    ks = ksp.KSplit(k, lanes)
+    att = up(mesh, torch.randn(1, 32, ks.rows, ksp.V_DIM).bfloat16(), BF, RM)
+    qg = up(mesh, torch.randn(1, 1, 32, Y_WIDTH).bfloat16(), BF, TILE)
+    tiles = [*ksp.group_matrices(0, ks), ksp.dead_tile(0, ks)]
+    consts = up(mesh, torch.cat(tiles, 0).reshape(1, 1, -1, 32).bfloat16(), BF, TILE)
+    out = qsa_q4.post_attention_ks(att, qg, consts, ks=ks, qg_first=20)
+    assert tuple(out.shape) == (1, 1, 32, 2048)
+
+
+@pytest.mark.parametrize("lanes,k", [(4, 8), (2, 16)])
+def test_main_tail_and_kv_stage_ks(mesh, lanes, k):
+    ks = ksp.KSplit(k, lanes)
+    y = up(mesh, torch.randn(1, 1, 32, Y_WIDTH).bfloat16(), BF, TILE)
+    g = up(mesh, torch.ones(1, 1, 1, 256).bfloat16(), BF, TILE)
+    cs = up(mesh, torch.randn(1, 1, 32, 64).bfloat16(), BF, TILE)
+    sq = up(mesh, torch.zeros(1, 32, ks.rows, ksp.KV_WIDTH).bfloat16(), BF, RM)
+    pool = up(mesh, torch.zeros(1, 1, lanes * 512, ksp.KV_WIDTH).bfloat16(), BF, RM)
+    rows = up(mesh, u32t(torch.arange(32).reshape(1, 1, 1, 32)), U32, RM)
+    v_first, k_first = (640 + 4096 + 256) // 32, (640 + 4096) // 32
+    stage = qsa_q4.kv_row_stage(y, rows, pool, lanes=range(lanes), v_first=v_first, ks=True)
+    out = qsa_q4.main_tail_live(
+        y, y, y, g, g, cs, cs, sq, live=(0, lanes), kv_stage=stage, qg_first=20, k_first=k_first, v_first=v_first, ks=ks
+    )
+    assert tuple(out.shape) == (1, 32, ks.rows, ksp.KV_WIDTH)
+
+
+def test_main_tail_ks_rejects_wrong_geometry(mesh):
+    ks = ksp.KSplit(8, 4)
+    y = up(mesh, torch.randn(1, 1, 32, Y_WIDTH).bfloat16(), BF, TILE)
+    g = up(mesh, torch.ones(1, 1, 1, 256).bfloat16(), BF, TILE)
+    cs = up(mesh, torch.randn(1, 1, 32, 64).bfloat16(), BF, TILE)
+    sq = up(mesh, torch.zeros(1, 32, 32, 512).bfloat16(), BF, RM)  # the plain 512-wide query
+    pool = up(mesh, torch.zeros(1, 1, 4 * 512, ksp.KV_WIDTH).bfloat16(), BF, RM)
+    rows = up(mesh, u32t(torch.arange(32).reshape(1, 1, 1, 32)), U32, RM)
+    stage = qsa_q4.kv_row_stage(y, rows, pool, lanes=range(4), v_first=(640 + 4096 + 256) // 32, ks=True)
+    try:
+        qsa_q4.main_tail_live(y, y, y, g, g, cs, cs, sq, live=(0, 4), kv_stage=stage, ks=ks)
+    except ValueError:
+        return
+    raise AssertionError("a 512-wide query was accepted for the K-split")
+
+
+@pytest.mark.parametrize("users,heads,query", [(2, 4, True), (3, 4, True), (4, 4, True), (2, 1, False), (8, 4, True)])
+def test_index_tail4_query_only_pairs(mesh, users, heads, query):
+    """users < heads: the extra index heads run on key-less query-only pairs (F-QSA b); every launch builds and compiles."""
+    pos = SimpleNamespace(
+        kv_block_start=up(mesh, u32t(torch.full((1, 1, 1, 32), 100)), U32, RM),
+        kv_row_hit=up(mesh, torch.zeros(1, 32, 32, 1).bfloat16(), BF, TILE),
+    )
+    y = up(mesh, torch.randn(1, 1, 32, Y_WIDTH).bfloat16(), BF, TILE)
+    g = up(mesh, torch.ones(1, 1, 1, 128).bfloat16(), BF, TILE)
+    t64 = lambda: up(mesh, torch.randn(1, 1, 32, 64).bfloat16(), BF, TILE)
+    ring = up(mesh, torch.zeros(1, users, 32, 128).bfloat16(), BF, TILE)
+    cache = up(mesh, torch.zeros(users, 1, 64, 128).bfloat16(), BF, TILE)
+    out = qsa_q4.index_tail4(
+        y, pos, g, g, t64(), t64(), t64(), t64(), ring, cache,
+        lanes=range(users), heads=heads, index_q_first=0, index_k_first=16, query=query,
+    )  # fmt: skip
+    assert tuple(out.shape) == (1, 1 if not query else heads, 32, 128)

@@ -25,6 +25,8 @@ from typing import Callable
 
 import torch
 
+from .. import ksplit as ksp
+
 INDEX_RATIO = 4  # tokens per compressed index key (cfg.index_compress_ratio)
 GDN_RING = 4
 PLE_SLOTS = 9
@@ -107,7 +109,7 @@ def snapshot(model, lane: int, n: int, read: Callable, devices: int = 4, qusers:
                 if d // 2 != pair:  # this chip serves the other pair's users
                     continue
                 ch = layer.mix.chain
-                kv = read(ch.kv, d)  # [1, qusers, ctx, 2hd]
+                kv = ksp.strip_ones(read(ch.kv, d))  # [1, qusers, ctx, 2hd] (the K-split pool's ones columns dropped)
                 snap[f"qsa_kv_rows[{li}]@{d}"] = kv.reshape(qusers, -1, kv.shape[-1])[qslot, :n].float()
                 idx = read(ch.idx, d)  # [qusers, 1, blocks, 128]
                 snap[f"qsa_index_keys[{li}]@{d}"] = idx.reshape(qusers, -1, idx.shape[-1])[
@@ -149,7 +151,7 @@ def nonowner_max_abs(
             if owners(d):
                 continue
             for name, t in (("kv", ch.kv), ("idx", ch.idx), ("ring", ch.ring)):
-                x = read(t, d).float().reshape(qusers, -1)[qslot]
+                x = ksp.strip_ones(read(t, d)).float().reshape(qusers, -1)[qslot]
                 out[f"{name}[{li}]@{d}"] = float(x.abs().max())
     return out
 

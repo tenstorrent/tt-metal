@@ -392,6 +392,7 @@ class QsaChipStock:
         mt_live=False,
         rows_per_user=1,
         ksplit=False,
+        sink_x=None,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -442,6 +443,9 @@ class QsaChipStock:
                 )
             k = ksp.pick_k(self.nl)
             self.ks = ksp.KSplit(k, self.nl) if k > 1 else None
+        self.sink_x = (
+            ksp.sink_x() if sink_x is None else float(sink_x)
+        )  # per-layer override of QWEN4_QSA_KSPLIT_X (ksplit.choose_sink)
         self.kv_cols = ksp.KV_WIDTH if self.ks else 2 * s.head_dim
         self.sq_buf = (
             ttnn.from_torch(
@@ -566,7 +570,7 @@ class QsaChipStock:
             _u32(offs.reshape(1, 1, ks.rows, -1)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
         )
         self.sink = ttnn.from_torch(  # [1,1,1,H]: the op multiplies the sink by the softmax scale, so the tensor holds X / scale
-            torch.full((1, 1, 1, 32), ksp.SINK_X / w_scale).bfloat16(),
+            torch.full((1, 1, 1, 32), self.sink_x / w_scale).bfloat16(),
             dtype=ttnn.bfloat16,
             layout=rm,
             device=dev,
@@ -638,9 +642,33 @@ class QsaChipStock:
             x = self.t.pop(n, None)
             if x is not None:
                 if n in self.tap:
-                    self.dbg[n] = ttnn.to_torch(x)
+                    self.dbg[n] = self._host_all(x) if self.dev.get_num_devices() > 1 else ttnn.to_torch(x)
                 if x is not self.sq_buf:  # the persistent sparse query lives as long as the chain
                     ttnn.deallocate(x)
+
+    @staticmethod
+    def _host_all(x):
+        """Per-device torch tensors of a mesh tensor (a list, one entry per device)."""
+        return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(x)]
+
+    def probe_margin(self):
+        """The merge precondition of the K-split on REAL state (plain chain only, outside a trace, after ``run()`` with ``"sparse"`` in ``tap``): per device the
+        [heads, lanes] row-max logits over the lane's selected tokens (``ksplit.row_max_logits``; feed them to ``ksplit.margin_report``).
+        """
+        if self.ks or self.sq_buf is None:
+            raise ValueError(
+                "probe_margin needs the plain mt_live chain (the K-split chain has no K=1 selection / query)"
+            )
+        s = self.s
+        many = self.dev.get_num_devices() > 1
+        sparse = self.dbg.pop("sparse")
+        sq_all, kv_all = self._host_all(self.sq_buf), self._host_all(self.kv)
+        out = []
+        for d, (sq, kv) in enumerate(zip(sq_all, kv_all)):
+            sel = (sparse[d] if many else sparse).reshape(TILE, -1)[self.row0 : self.row0 + self.nl].to(torch.int64)
+            q = sq.reshape(32, TILE, -1)[: s.q_heads, self.row0 : self.row0 + self.nl, s.head_dim :]
+            out.append(ksp.row_max_logits(q.float(), kv.reshape(-1, kv.shape[-1]), sel, s.head_dim**-0.5))
+        return out
 
     def free_all(self):
         self._free(*list(self.t))

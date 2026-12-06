@@ -177,7 +177,7 @@ if a.mask:
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    pre.write_mask = {w: (row_(f_, w), row_(1.0 - f_, w)) for w in (2 * pre.s.head_dim, pre.s.idx_dim)}
+    pre.write_mask = {w: (row_(f_, w), row_(1.0 - f_, w)) for w in (pre.kv_cols, pre.s.idx_dim)}
 outP = torch.zeros(total, U, H)
 t0 = time.time()
 pre.tap = ("smask",) if a.sel else ()

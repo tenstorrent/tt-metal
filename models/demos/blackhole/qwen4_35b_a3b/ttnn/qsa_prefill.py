@@ -135,14 +135,13 @@ class QsaPrefill:
     ):
         """``chain`` = the QsaChipStock whose pool this prefill fills; ``w`` = the chip's QsaWeights shard (same host weights the chain was built from);
         cos_tab / sin_tab [positions, rope] bf16 (the chain's StepInputs tables)."""
-        if getattr(chain, "ks", None):
-            raise NotImplementedError(
-                "QsaPrefill writes the plain 512-wide [V|K] pool rows; the K-split pool (544 wide, ones column, QWEN4_QSA_KSPLIT=1) needs the prefill to write [V|1|K] (F-QSA a follow-up)"
-            )
         self.dev, self.chain, self.s = dev, chain, chain.s
         self.cos, self.sin = cos_tab, sin_tab
         self.eps = chain.eps
         s = self.s
+        # pool row width: 512 = [V | K]; the K-split chain (QWEN4_QSA_KSPLIT, F-QSA a) keeps [V | ones(32) | K] = 544: the prefill writes the ones block too
+        self.kv_cols = chain.kv_cols
+        self.ones_cols = self.kv_cols - 2 * s.head_dim
         self.write = write
         d = w.dims
         self.dims = d
@@ -460,22 +459,37 @@ class QsaPrefill:
             self._free("q8", "k")
 
         def kv_write():
-            packed = ttnn.concat([T["v"], T["kr"]], dim=3, memory_config=DRAM)
+            wd = self.kv_cols
+            parts = [T["v"], T["kr"]]
+            if self.ones_cols:  # K-split pool row [V | 1 | K]
+                parts.insert(
+                    1,
+                    ttnn.ones(
+                        (1, 1, tp, self.ones_cols),
+                        dtype=ttnn.bfloat16,
+                        layout=tile,
+                        device=self.dev,
+                        memory_config=DRAM,
+                    ),
+                )
+            packed = ttnn.concat(parts, dim=3, memory_config=DRAM)
+            if self.ones_cols:
+                ttnn.deallocate(parts[1])
             r = ttnn.to_layout(packed, rm, memory_config=DRAM)
             if tp != t:
-                r = ttnn.slice(r, (0, 0, 0, 0), (1, 1, t, 2 * hd), memory_config=DRAM)
+                r = ttnn.slice(r, (0, 0, 0, 0), (1, 1, t, wd), memory_config=DRAM)
             if self.write_mask is not None:
-                old = ttnn.slice(ch.kv, (0, user, p0, 0), (1, user + 1, p0 + t, 2 * hd), memory_config=DRAM)
+                old = ttnn.slice(ch.kv, (0, user, p0, 0), (1, user + 1, p0 + t, wd), memory_config=DRAM)
                 new_t = blend_rows(
                     ttnn.to_layout(r, tile, memory_config=DRAM),
                     ttnn.to_layout(old, tile, memory_config=DRAM),
-                    self.write_mask[2 * hd],
+                    self.write_mask[wd],
                 )
                 ttnn.deallocate(old)
                 ttnn.deallocate(r)
                 r = ttnn.to_layout(new_t, rm, memory_config=DRAM)
                 ttnn.deallocate(new_t)
-            ttnn.experimental.slice_write(r, ch.kv, [0, user, p0, 0], [1, user + 1, p0 + t, 2 * hd], [1, 1, 1, 1])
+            ttnn.experimental.slice_write(r, ch.kv, [0, user, p0, 0], [1, user + 1, p0 + t, wd], [1, 1, 1, 1])
             ttnn.deallocate(packed)
             ttnn.deallocate(r)
 
@@ -501,10 +515,10 @@ class QsaPrefill:
                 )
             else:
                 lk = pr["lk"]
-                kv = ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, 2 * hd), memory_config=DRAM)
+                kv = ttnn.slice(ch.kv, (0, user, 0, 0), (1, user + 1, lk, self.kv_cols), memory_config=DRAM)
                 kv = ttnn.to_layout(kv, tile, memory_config=DRAM)
                 v = ttnn.slice(kv, (0, 0, 0, 0), (1, 1, lk, hd), memory_config=DRAM)
-                k = ttnn.slice(kv, (0, 0, 0, hd), (1, 1, lk, 2 * hd), memory_config=DRAM)
+                k = ttnn.slice(kv, (0, 0, 0, self.kv_cols - hd), (1, 1, lk, self.kv_cols), memory_config=DRAM)
                 qc, kc = self.mask_chunks
                 pc2 = (
                     ttnn.SDPAProgramConfig(

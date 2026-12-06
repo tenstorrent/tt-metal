@@ -455,8 +455,11 @@ def index_tail4(
     rows = fp.rows_of(projection)
     qb._window(projection, index_q_first, heads * qb.INDEX_HEAD_DIM, "index query")
     qb._window(projection, index_k_first, qb.INDEX_HEAD_DIM, "raw key")
-    if not 1 <= heads <= users:
-        raise ValueError("one query pair per head needs heads <= users")
+    if not 1 <= heads or (heads > users and not query):
+        raise ValueError("one query pair per head: heads >= 1 (and heads <= users unless query)")
+    npairs = max(
+        users, heads
+    )  # pairs j >= users are key-less QUERY-ONLY pairs (lane_count 0, do_query 1: the protocol of the MTP row-1 program, mirrored)
     block_start, row_hit = qb._position_inputs(position, rows)
     for label, weight in (("index_q_norm", index_q_norm), ("index_k_norm", index_k_norm)):
         qb._expect(weight, (1, 1, 1, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
@@ -477,12 +480,12 @@ def index_tail4(
     lane_tile_rows = cache_shape[2] // fp.TILE
     mesh = projection.device()
     out = fp.allocate((1, heads, rows, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, mesh)
-    pair_rows = -(-users // qb.LANE_COLUMNS)
-    qb._require_grid(mesh, min(users, qb.LANE_COLUMNS), 2 * pair_rows, "index_tail lanes")
-    norm_cores, rope_cores = qb._lane_cores(users, 0, 2), qb._lane_cores(users, 1, 2)
+    pair_rows = -(-npairs // qb.LANE_COLUMNS)
+    qb._require_grid(mesh, min(npairs, qb.LANE_COLUMNS), 2 * pair_rows, "index_tail lanes")
+    norm_cores, rope_cores = qb._lane_cores(npairs, 0, 2), qb._lane_cores(npairs, 1, 2)
     coords = qb.noc_coords(mesh, [*norm_cores, *rope_cores])
     norm_set, rope_set = qb._core_rows(norm_cores), qb._core_rows(rope_cores)
-    both = qb._rect(0, 0, min(users, qb.LANE_COLUMNS) - 1, 2 * pair_rows - 1)
+    both = qb._rect(0, 0, min(npairs, qb.LANE_COLUMNS) - 1, 2 * pair_rows - 1)
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], pages, both) for i, dt, pages in qb._INDEX_TAIL_CBS]
     cbs.append(
         ttnn.CBDescriptor(
@@ -500,8 +503,11 @@ def index_tail4(
     acc = fp.accessor_args
     xy = lambda c: coords[(c.x, c.y)]
     base = [lane - user for lane, user in zip(lanes, user_of)]  # per pair: ring / cache user = lane - base
-    pairs = range(users)  # pair j: lane lanes[j], 1 lane, query head j when j < heads
+    pairs = range(npairs)  # pair j: lane lanes[j], 1 lane (none for j >= users), query head j when j < heads
     q = lambda j: int(query and j < heads)
+    lane_of = lambda j: lanes[j] if j < users else lanes[0]  # key-less pairs: placeholder, never read (lane_count 0)
+    count = lambda j: int(j < users)
+    base_of = lambda j: base[j] if j < users else base[0]
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
@@ -530,17 +536,21 @@ def index_tail4(
                         rows,
                         index_q_first + qb.INDEX_TILES * j,
                         index_k_first,
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
-                        base[j],
+                        base_of(j),
                     ],
                 )
                 for j in pairs
             ],
         ),
         fp.compute_kernel(
-            qb.INDEX_TAIL["compute_norm"], norm_set, [], [(norm_cores[j], [1, q(j)]) for j in pairs], fp32_dest=True
+            qb.INDEX_TAIL["compute_norm"],
+            norm_set,
+            [],
+            [(norm_cores[j], [count(j), q(j)]) for j in pairs],
+            fp32_dest=True,
         ),
         fp.writer_kernel(
             INDEX_TAIL["writer_norm"],
@@ -558,10 +568,10 @@ def index_tail4(
                         rows,
                         lane_tile_rows,
                         *xy(rope_cores[j]),
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
-                        base[j],
+                        base_of(j),
                         qb.INDEX_TILES * j,
                     ],
                 )
@@ -582,8 +592,8 @@ def index_tail4(
                         block_sin.buffer_address(),
                         rows,
                         *xy(norm_cores[j]),
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
                     ],
                 )
@@ -594,7 +604,7 @@ def index_tail4(
             qb.INDEX_TAIL["compute_rope"],
             rope_set,
             [],
-            [(rope_cores[j], [1, q(j)]) for j in pairs],
+            [(rope_cores[j], [count(j), q(j)]) for j in pairs],
             fp32_dest=False,
         ),
         fp.writer_kernel(
@@ -611,10 +621,10 @@ def index_tail4(
                         row_hit.buffer_address(),
                         rows,
                         lane_tile_rows,
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
-                        base[j],
+                        base_of(j),
                         qb.INDEX_TILES * j,
                     ],
                 )

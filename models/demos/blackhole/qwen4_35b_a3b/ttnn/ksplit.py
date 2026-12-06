@@ -41,7 +41,10 @@ SINK_X = 40.0  # sink logit (the op multiplies the sink value by scale: the tens
 MARGIN = 10.0  # required X - l_max
 MAX_ROWS = 2 * TILE
 VALID_K = (2, 4, 8, 16, 32)
-ENV, ENV_K = "QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_K"  # default OFF
+ENV, ENV_K, ENV_X = "QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_K", "QWEN4_QSA_KSPLIT_X"  # default OFF
+EXP_UNDERFLOW = (
+    75.0  # X - row max logit above this: exp(l - X) underflows (fp32 min normal ~ e^-87), the row's D = 0 -> 0 / 0
+)
 
 
 @dataclass(frozen=True)
@@ -190,8 +193,58 @@ def merge_ref(att: torch.Tensor, ks: KSplit) -> torch.Tensor:
     return num / den
 
 
+def sink_x() -> float:
+    """The sink logit X of the chain: ``QWEN4_QSA_KSPLIT_X`` or ``SINK_X``."""
+    return float(os.environ.get(ENV_X, SINK_X))
+
+
 def logit_margin_ok(max_logit: float, sink_x: float = SINK_X) -> bool:
     return sink_x - max_logit >= MARGIN
+
+
+def row_max_logits(q_rows: torch.Tensor, kv_rows: torch.Tensor, sel: torch.Tensor, scale: float) -> torch.Tensor:
+    """The merge precondition measured: for every (head, lane) the MAX logit q . k * scale over the lane's selected tokens (``SENT`` entries skipped).
+    q_rows [H, lanes, HD] (normalized + roped queries), kv_rows [T, >= HD] (the pool rows; the LAST HD columns are the keys: works for the 512 and the 544 layout),
+    sel [lanes, W] token indices of the K=1 selection. Returns [H, lanes] float64 (-inf if a lane selected nothing)."""
+    h, lanes, hd = q_rows.shape
+    keys = kv_rows[:, -hd:].double()
+    out = torch.full((h, lanes), -torch.inf, dtype=torch.float64)
+    for lane in range(lanes):
+        tok = sel[lane][sel[lane] != SENT].to(torch.int64)
+        if tok.numel():
+            out[:, lane] = ((q_rows[:, lane].double() @ keys[tok].T) * scale).max(dim=1).values
+    return out
+
+
+def margin_report(row_max: torch.Tensor, sink: float = SINK_X) -> dict:
+    """``row_max`` [..] from ``row_max_logits`` (one or many steps / layers stacked): the K-split is exact iff every row max lies in
+    [sink - EXP_UNDERFLOW, sink - MARGIN] (upper: D_s << 1 so the sink dominates; lower: exp(l - X) must not underflow, else N = D = 0). Fallbacks, in order: raise X
+    (``choose_sink``), else K = 1."""
+    finite = row_max[torch.isfinite(row_max)]
+    hi, lo = float(finite.max()), float(finite.min())
+    return dict(
+        max=hi, min=lo, sink=sink, ok=bool(sink - hi >= MARGIN and sink - lo <= EXP_UNDERFLOW), x_for_max=hi + MARGIN, x_for_min=lo + EXP_UNDERFLOW,
+        suggested_sink=choose_sink(hi, lo),
+    )  # fmt: skip
+
+
+def choose_sink(row_max_hi: float, row_max_lo: float) -> float | None:
+    """A sink X that keeps every row max in the valid window, or None (spread > EXP_UNDERFLOW - MARGIN = 65: use K = 1). X is rounded up to a multiple of 5."""
+    if row_max_hi - row_max_lo > EXP_UNDERFLOW - MARGIN:
+        return None
+    x = row_max_hi + MARGIN + (EXP_UNDERFLOW - MARGIN - (row_max_hi - row_max_lo)) / 2  # centre the window
+    return float(-(-x // 5) * 5)
+
+
+def d_column_ok(att: torch.Tensor, limit: float = 1e-2) -> bool:
+    """Debug guard on the sparse_sdpa output [H, rows, V_DIM] of a K-split chain: with the sink dominating, the denominator columns are ~ sum exp(l - X) << 1;
+    a violated margin makes a partial self-normalized (its D column -> 1)."""
+    return bool((att[..., HD:].float().abs().amax() < limit).item())
+
+
+def strip_ones(x: torch.Tensor) -> torch.Tensor:
+    """A K-split pool tensor [.., 544] -> the plain [V | K] [.., 512] view (drops the ones columns); any other width is returned unchanged."""
+    return torch.cat([x[..., :HD], x[..., K_COL:]], dim=-1) if x.shape[-1] == KV_WIDTH else x
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------------

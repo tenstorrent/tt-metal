@@ -339,7 +339,7 @@ class LayerPF:
         if (
             wm is not None
         ):  # the pool of the lane lives on ONE pair: the other pair's chips must leave slot lane % 16 of their pool alone
-            qp.write_mask = {w: self._flag_rows(wm, w) for w in (2 * qp.s.head_dim, qp.s.idx_dim)}
+            qp.write_mask = {w: self._flag_rows(wm, w) for w in (qp.chain.kv_cols, qp.s.idx_dim)}
         try:
             out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t)  # [1,1,tp,2048], the chip's head half
         finally:
