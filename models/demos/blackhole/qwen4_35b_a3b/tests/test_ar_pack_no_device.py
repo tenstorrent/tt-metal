@@ -99,3 +99,31 @@ def test_is_packed_only_for_supported_widths():
 
     assert [ap.is_packed(T(64 * b)) for b in (2, 4, 8, 16, 32)] == [2, 4, 8, 16, None]
     assert ap.is_packed(T(2048)) is None and ap.is_packed(T(192)) is None
+
+
+def test_converter_layer_moe_sets_the_tail_pack_only_around_one_call_and_only_if_the_tail_has_it():
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import ConverterLayer
+
+    seen = []
+    tail = SimpleNamespace(pack=None)
+    shard = SimpleNamespace(
+        blk=SimpleNamespace(tail=tail), partial=lambda block: seen.append(tail.pack) or ("partial", block)
+    )
+    layer = SimpleNamespace(moe_shard=shard)
+    assert ConverterLayer.moe(layer, "x", None, pack=4) == ("partial", "x") and seen == [4] and tail.pack is None
+    ConverterLayer.moe(layer, "x", None)
+    assert seen == [4, None]  # no pack requested: the tail is left alone
+    old = SimpleNamespace()  # a tail without the packing writer (R1 off / not merged): the partial stays unpacked
+    layer = SimpleNamespace(
+        moe_shard=SimpleNamespace(blk=SimpleNamespace(tail=old), partial=lambda block: seen.append("plain"))
+    )
+    ConverterLayer.moe(layer, "x", None, pack=4)
+    ConverterLayer.moe(
+        SimpleNamespace(moe_shard=SimpleNamespace(blk=SimpleNamespace(tail=None), partial=lambda b: None)),
+        "x",
+        None,
+        pack=4,
+    )
+    assert seen[-1] == "plain" and not hasattr(old, "pack")

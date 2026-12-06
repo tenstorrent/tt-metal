@@ -434,7 +434,7 @@ class Qwen4Model:
             else:
                 R = layer.hc_write("attn", reduced, R, coef)
             block, coef, R = read(layer, "mlp", R, pend)
-            partial = layer.moe(block, lc)
+            partial = layer.moe(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "mlp", partial)
             if absorb:
                 pend = (layer, "mlp", reduced, coef)

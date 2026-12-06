@@ -406,8 +406,18 @@ class ConverterLayer:
             return self.mix.mixer(block, ctx.gdn_phase, pack=pack)
         return self.mix.mixer(block, pack=pack)
 
-    def moe(self, block, ctx):
-        return self.moe_shard.partial(block)
+    def moe(self, block, ctx, pack=None):
+        """The block partial; ``pack`` = B: the R1 tail's packing writer (``experts_tail.RoutedTail.pack``, F-HC PACK) hands the all-reduce the packed
+        payload. Only a tail that has the writer (R1 on, ``xt_pack_writer`` merged): otherwise the partial stays unpacked (the consumers detect it).
+        """
+        tail = getattr(self.moe_shard.blk, "tail", None)
+        if not pack or tail is None or not hasattr(tail, "pack"):
+            return self.moe_shard.partial(block)
+        tail.pack = pack
+        try:
+            return self.moe_shard.partial(block)
+        finally:
+            tail.pack = None
 
     def hc_write(self, which, reduced, R, coef):
         return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)

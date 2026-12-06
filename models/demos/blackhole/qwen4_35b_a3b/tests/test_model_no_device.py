@@ -322,6 +322,10 @@ class FakePackLayer(FakeLayer):
         self.log.append(("mixer_pack", self.i, pack))
         return ("partial", self.i, "attn")
 
+    def moe(self, block, ctx, pack=None):
+        self.log.append(("moe_pack", self.i, pack))
+        return ("partial", self.i, "mlp")
+
 
 def test_ar_pack_hands_the_mixers_B_only_when_on_legal_and_supported(monkeypatch):
     monkeypatch.delenv("QWEN4_AR_PACK", raising=False)
@@ -345,11 +349,11 @@ def test_ar_pack_hands_the_mixers_B_only_when_on_legal_and_supported(monkeypatch
         return log
 
     log = run(M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=True), FakePackLayer)
-    assert [e[2] for e in log if e[0] == "mixer_pack"] == [
-        4
-    ] * 40  # every attn / mixer seam; the MoE seams stay unpacked
+    assert [e[2] for e in log if e[0] == "mixer_pack"] == [4] * 40  # every mixer seam and every MoE seam
+    assert [e[2] for e in log if e[0] == "moe_pack"] == [4] * 40
     log = run(M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=False), FakePackLayer)
     assert [e[2] for e in log if e[0] == "mixer_pack"] == [None] * 40
+    assert [e[2] for e in log if e[0] == "moe_pack"] == [None] * 40
     log = run(
         M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=True), FakeLayer
     )  # a layer without pack support: untouched
