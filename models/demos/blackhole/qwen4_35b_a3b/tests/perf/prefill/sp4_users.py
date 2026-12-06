@@ -15,6 +15,10 @@ without ``row_index`` (``classify_rows`` does it); the old top-4 labels (``follo
 Contract profile: 4 layers (pair) = ``ct.TOLERANCES`` (quality gate), all 40 layers = ``ct.TOLERANCES_RING40`` (non-regression tripwire).
 ``--traced`` (gsm8k): decode steps replay captured traces (``ModelOptions.use_trace``; each of the 17 A|P|B variants is run eagerly once, then captured, so the first batch pays the
   captures); the SP4 prefill stays eager.  ``--resume``: batches whose ``<label>_b<i>.pt`` already exists are skipped (dumps are written atomically).
+``--v2`` (equal; WP0b, default off): the model is the PRODUCT MTP model ``MtpV2Model`` (``mtp_lanes``, ``--live`` B users in lanes 0..B-1 = ``users_of_pair`` B / 2 per QSA pair on the ring; SP4's ``SlotTable``
+  has B lanes).  Oracle = the model's own forced-round prompt feed (``feed_prompts``, V2 has no plain step); SP4 = B serial prefills (the V2 hand-off: role-keyed GDN conv ring, PLE ring
+  tensor); per user the contract (``contract.snapshot(v2=True)``) and, from EACH state, ONE V2 round with the same x / d / positions: y0 (and y1 where accepted) must be equal
+  (``wp0b_gate.py``); the drafts are reported (the draft layer's prompt slots are empty after SP4: MTP-SP4 WP1-3).
 ``--tap-router`` (equal, eager only): logging-only router tap (``router_tap.py``) -> ``OUT/router_tap/<label>.pt``; re-runs the oracle (nothing is read from or written to the oracle cache).
 """
 
@@ -26,8 +30,10 @@ import time
 import traceback
 from pathlib import Path
 
+import numpy as np  # noqa: E402
 import sp4_run as sr  # noqa: E402  (REPO on sys.path, SIGTERM handler, helpers)
 import torch  # noqa: E402
+import wp0b_gate  # noqa: E402
 
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3  # noqa: E402
@@ -139,20 +145,32 @@ def build(a):
     ms = msl.MeshSlices(mesh, chips)
     ms.install()
     holder: dict = {}
+    kw = dict(
+        chip=chips[0], layer_ids=layer_ids,
+        layer_factory=msl.layer_factory(ms, sp4_dev.sp4_layer_factory(mbd.default_layer_factory, chips, holder)),
+        parts_factory=msl.parts_factory(ms, sp4_dev.sp4_parts_factory(mbd.default_parts_factory)),
+        hooks=M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG),
+        log=lambda s: print("  " + s, flush=True),
+    )  # fmt: skip
     try:
-        model = M.Qwen4Model(
-            mesh, CFG, a.root, chip=chips[0], layer_ids=layer_ids,
-            layer_factory=msl.layer_factory(ms, sp4_dev.sp4_layer_factory(mbd.default_layer_factory, chips, holder)),
-            parts_factory=msl.parts_factory(ms, sp4_dev.sp4_parts_factory(mbd.default_parts_factory)),
-            hooks=M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG),
-            options=M.ModelOptions(split_trace=True, use_trace=a.traced, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap"),
-            log=lambda s: print("  " + s, flush=True),
-        )  # fmt: skip
+        if (
+            a.v2
+        ):  # WP0b: the product MTP model on the ring (lanes B, draft layer with per-device slice weights); decode state eager (SP4 hand-off check)
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
+
+            opts = M.ModelOptions(
+                live=a.live, split_trace=True, use_trace=False, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap", mtp_lanes=True, mesh_chips=tuple(chips),
+            )  # fmt: skip
+            model = MtpV2Model(mesh, CFG, a.root, options=opts, draft_factory=msl.draft_factory(ms), **kw)
+        else:
+            model = M.Qwen4Model(
+                mesh, CFG, a.root, options=M.ModelOptions(split_trace=True, use_trace=a.traced, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap"), **kw,
+            )  # fmt: skip
     finally:
         ms.uninstall()
     io = sp4_dev.MeshIO(mesh, chips, ms.topology, topo)
     holder["io"] = io
-    driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANES, g_offset=a.g_offset)
+    driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=a.live if a.v2 else LANES, g_offset=a.g_offset)
     return mesh, chips, model, io, driver
 
 
@@ -304,6 +322,129 @@ def run_equal(a, rec, model, io, driver, chips):
             gdn_skew=ct.gain_skew(rep, "gdn_state"), nonowner_ok=all(v == 0.0 for v in na.values()))  # fmt: skip
     for l in lanes:
         driver.release(f"u{l}")
+    return ok
+
+
+def run_equal_v2(a, rec, model, io, driver, chips):
+    """WP0b (``--v2``): SP4 prefill of ``--live`` B users into the ``MtpV2Model`` state vs the model's own forced-round prompt feed (the oracle; V2 has no plain step).
+    Per user: the contract (``snapshot(v2=True)``, QSA users per pair = B / 2), the first token, and ONE V2 round from EACH state with the oracle's x / d / positions n
+    (``wp0b_gate.py``: y0, and y1 where accepted, must agree; the drafts are reported only)."""
+    B, k, n = a.live, len(chips), a.n
+    h, lanes, vocab = B // 2, list(range(B)), CFG.vocab_size
+    prompts = [sr.prompt_tokens(n, a.seed + i, True) for i in range(B)]
+    p3, pool = gdn_p3.enabled(), ct.qsa_pool_users(model, io.read)
+    pos = np.full(B, n, dtype=np.int64)
+    tl = [
+        B + u if n % 2 == 0 else u for u in lanes
+    ]  # R_head lane of user u after the prompt feed: even n = the d row of the last forced pair, odd n = the x row of the single tail round
+
+    def snap(u):
+        return ct.snapshot(model, u, n, io.read, devices=k, qusers=h, p3=p3, v2=True, pool_users=pool)
+
+    def one_round(x, d):
+        """ONE V2 round (+ its commit, accept by the state's own y0 == d) from the current state; the logit rows of all 2B lanes (x rows 0..B-1 -> y0, d rows B..2B-1 -> y1)."""
+        ro, _ = model.round(x, d, pos)
+        rows = {}
+        marg = lane_margins(model, io, range(2 * B), rows)
+        model.commit(pos, (ro.y0 == d).numpy())
+        io.sync()
+        return dict(
+            y0=ro.y0.tolist(),
+            y1=ro.y1.tolist(),
+            d0=ro.d0.tolist(),
+            d1=ro.d1.tolist(),
+            marg=marg,
+            rows={l: r.bfloat16() for l, r in rows.items()},
+            secs=ro.wall_s,
+        )
+
+    cache = (
+        Path(a.cache) / f"v2users_{a.chips.replace(',', '')}_L{a.layer_ids.replace(',', '-')}_n{n}_s{a.seed}_B{B}.pt"
+    )
+    orc = torch.load(cache, weights_only=False) if cache.exists() and not a.no_cache else None
+    if orc is not None:
+        rec(ev="oracle_cached", path=str(cache))
+    else:  # the forced-round prompt feed, the state's snapshots at the round boundary, then the oracle's round
+        t0 = time.time()
+        x, d, pos_o, pf_s = model.feed_prompts(prompts)
+        io.sync()
+        if not (pos_o == n).all():
+            raise RuntimeError(f"feed_prompts ended at positions {pos_o.tolist()}, expected {n}")
+        frows = {}
+        fm, tp = lane_margins(model, io, tl, frows), lane_taps(model, io, tl)
+        snaps = {}
+        for u in lanes:
+            snaps[u] = snap(u)
+            for dv in range(k):  # the tap row of the lane the first token came from (the contract item reads lane u)
+                snaps[u][f"r_head_tap@{dv}"] = tp[tl[u]][dv]
+        rnd = one_round(x, d)
+        orc = dict(
+            x=x.tolist(), d=d.tolist(), first_m={u: fm[tl[u]] for u in lanes}, first_row={u: frows[tl[u]].bfloat16() for u in lanes},
+            tap0={u: tp[tl[u]] for u in lanes}, snaps=snaps, round=rnd, prefill_s=pf_s, secs=time.time() - t0,
+        )  # fmt: skip
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(orc, cache)
+        rec(ev="oracle", secs=round(orc["secs"], 1), prefill_s=round(pf_s, 2), x=orc["x"], d=orc["d"], y0=rnd["y0"], accepted=[int(rnd["y0"][u]) == orc["d"][u] for u in lanes])  # fmt: skip
+    profile = ct.TOLERANCES_RING40 if len(model.layer_ids) == CFG.num_hidden_layers else ct.TOLERANCES
+    rec(
+        ev="contract_profile",
+        name="ring40 (tripwire)" if profile is ct.TOLERANCES_RING40 else "pair4 (gate)",
+        layers=len(model.layer_ids),
+    )
+    # SP4: B serial prefills into one V2 state
+    model.reset_state()
+    io.sync()
+    res, marg, taps, frow = {}, {}, {}, {}
+    for u in lanes:
+        t0 = time.time()
+        r = driver.prefill_forward(prompts[u].tolist(), f"u{u}", user=u)
+        io.sync()
+        rw = {}
+        res[u], marg[u], taps[u] = r.first_token, lane_margins(model, io, [u], rw)[u], lane_taps(model, io, [u])[u]
+        frow[u] = rw[u]
+        rec(
+            ev="prefill",
+            lane=u,
+            n=n,
+            first=r.first_token,
+            wall_s=round(time.time() - t0, 3),
+            pos=getattr(model, "pos", None),
+        )
+    snaps = {u: snap(u) for u in lanes}
+    for u in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
+        for dv in range(k):
+            snaps[u][f"r_head_tap@{dv}"] = taps[u][dv]
+    nonown = (
+        {}
+    )  # BEFORE the round: a V2 round writes every lane's pool slot on the chips that serve its pair only, the masked hand-off must leave the other chips at 0
+    for u in lanes:
+        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, u // h)
+        nonown[u] = ct.nonowner_max_abs(model, u, io.read, k, qusers=h, owners=lambda dv, fl=fl: fl[dv] > 0.5, pool_users=pool) if fl is not None else {}  # fmt: skip
+    x, d, ro_ = torch.tensor(orc["x"], dtype=torch.int64), torch.tensor(orc["d"], dtype=torch.int64), orc["round"]
+    got = one_round(x, d)
+    cls0, cls1 = [], []
+    for u in lanes:
+        for cls, lane, key in ((cls0, u, "y0"), (cls1, B + u, "y1")):
+            cls.append(classify_rows([got[key][u]], [ro_[key][u]], ro_["rows"][lane].unsqueeze(0), [got["marg"][lane]], got["rows"][lane].unsqueeze(0), vocab, k)[0]["cls"])  # fmt: skip
+    gate = wp0b_gate.round_gate(orc["x"], orc["d"], ro_, got, cls0, cls1)
+    rec(ev="round", ok=gate["ok"], n=n, B=B, accepted=sum(gate["accepted"]), y0_equal=sum(gate["y0_equal"]), y1_equal_accepted=sum(e and c for e, c in zip(gate["y1_equal"], gate["accepted"])),
+        y0_class=gate["y0_class"], y1_class=gate["y1_class"], drafts_equal=gate["drafts_equal"], d0_equal=gate["d0_equal"], d1_equal=gate["d1_equal"],
+        oracle=dict(y0=ro_["y0"], y1=ro_["y1"], d0=ro_["d0"], d1=ro_["d1"]), sp4=dict(y0=got["y0"], y1=got["y1"], d0=got["d0"], d1=got["d1"]), secs=[round(ro_["secs"], 3), round(got["secs"], 3)])  # fmt: skip
+    ok = bool(gate["ok"])
+    for u in lanes:
+        rep = ct.compare(snaps[u], orc["snaps"][u], profile)
+        summ, na = ct.summary(rep), nonown[u]
+        cls1_old = wp0b_gate.first_class(res[u], orc["x"][u], marg[u]["gap"], sr.MARGIN_NEAR_TIE)
+        new1 = classify_rows(
+            [res[u]], [orc["x"][u]], orc["first_row"][u].unsqueeze(0), [marg[u]], frow[u].unsqueeze(0), vocab, k
+        )[0]
+        ok &= new1["cls"] in wp0b_gate.PASS and bool(summ["ok"]) and all(v == 0.0 for v in na.values())
+        fc = wp0b_gate.lane_classes(gate, u)
+        rec(ev="user", lane=u, n=n, first=res[u], first_oracle=orc["x"][u], first_class=cls1_old, first_class_new=new1["cls"], first_new=new1, first_margin=marg[u], first_margin_oracle=orc["first_m"][u],
+            follow_class=fc, follow_class_new=fc, y0=got["y0"][u], y0_oracle=ro_["y0"][u], y1=got["y1"][u], y1_oracle=ro_["y1"][u], draft=orc["d"][u], accepted=gate["accepted"][u],
+            tap_pcc=[round(ct.pcc(taps[u][0], orc["tap0"][u][0]), 6)], contract_ok=summ["ok"], kinds=summ["kinds"], gdn_skew=ct.gain_skew(rep, "gdn_state"), nonowner_ok=all(v == 0.0 for v in na.values()))  # fmt: skip
+    for u in lanes:
+        driver.release(f"u{u}")
     return ok
 
 
@@ -521,6 +662,12 @@ def main():
     )
     ap.add_argument("--resume", action="store_true", help="gsm8k: skip batches whose <label>_b<i>.pt dump exists")
     ap.add_argument(
+        "--v2",
+        action="store_true",
+        help="equal (WP0b): the MtpV2Model build (needs --live B in {4, 8, 16} and the 4-chip ring): SP4 prefill of B users into the V2 state, contract + one V2 round vs the forced-round oracle",
+    )
+    ap.add_argument("--live", type=int, default=None, help="--v2: the B live users (lanes 0..B-1, B / 2 per QSA pair)")
+    ap.add_argument(
         "--tap-router",
         action="store_true",
         help="equal: router tap (router_tap.py: logging only, eager): MoE input + router logits / top-8 of the last 3 rows, decode oracle vs SP4, per layer -> OUT/router_tap/<label>.pt",
@@ -537,6 +684,17 @@ def main():
 
     if a.qsa_mask is not None:
         os.environ[sp4_dev.QSA_MASK_ENV] = a.qsa_mask
+    if a.v2:
+        if (
+            a.mode != "equal"
+            or a.live not in (4, 8, 16)
+            or a.fabric != "ring"
+            or len(a.chips.split(",")) != 4
+            or a.traced
+            or a.tap_router
+        ):
+            raise SystemExit("--v2 needs --mode equal --live {4,8,16} --fabric ring --chips 0,1,2,3, eager (no --traced / --tap-router)")  # fmt: skip
+        a.lanes = ",".join(str(i) for i in range(a.live))  # the V2 round takes ALL B users
     rec(
         ev="args",
         **vars(a),
@@ -547,7 +705,9 @@ def main():
     mesh, chips, model, io, driver = build(a)
     try:
         rec(ev="built", secs=round(time.time() - t0, 1))
-        if a.mode == "equal":
+        if a.mode == "equal" and a.v2:
+            ok = run_equal_v2(a, rec, model, io, driver, chips)
+        elif a.mode == "equal":
             ok = run_equal(a, rec, model, io, driver, chips)
         elif a.mode == "gsm8k":
             ok = run_gsm8k(a, rec, model, io, driver)
