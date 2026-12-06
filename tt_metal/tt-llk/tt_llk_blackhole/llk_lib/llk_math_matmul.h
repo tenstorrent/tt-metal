@@ -59,6 +59,7 @@ inline void matmul_configure_addrmod(
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
+    const bool in1_alt      = in1_order == 1; // alternate the four DEST row groups of the in1 32x16 body
 
     // MVMUL does D = B*A
 
@@ -124,7 +125,17 @@ inline void matmul_configure_addrmod(
     }
     else
     {
-        if (is_in1_32x16)
+        if (in1_alt)
+        {
+            // second face of in1 next, srcb back to face 1 of in0, dest back to the tile base
+            addr_mod_t {
+                .srca = {.incr = 16, .clr = 0, .cr = 0},
+                .srcb = {.incr = 40, .clr = 0, .cr = 0},
+                .dest = {.incr = 0, .clr = 0, .cr = 1},
+            }
+                .set_with_bias<bias_write>(ADDR_MOD_1);
+        }
+        else if (is_in1_32x16)
         {
             addr_mod_t {
                 .srca = {.incr = 16, .clr = 0, .cr = 0},
@@ -157,7 +168,17 @@ inline void matmul_configure_addrmod(
         }
     }
 
-    if (is_in1_32x16)
+    if (in1_alt)
+    {
+        // jump from in0 face 0 (or 1) to face 2 (or 3) with the same in1 face
+        addr_mod_t {
+            .srca = {.incr = 0, .clr = 0, .cr = 0},
+            .srcb = {.incr = 24, .clr = 0, .cr = 0},
+            .dest = {.incr = 8, .clr = 0, .cr = 0},
+        }
+            .set_with_bias<bias_write>(ADDR_MOD_2);
+    }
+    else if (is_in1_32x16)
     {
         addr_mod_t {
             .srca = {.incr = 16, .clr = 0, .cr = 0}, .srcb = {.incr = 8, .clr = 0, .cr = 0}, .dest = {.incr = 0, .clr = 0, .cr = 1}, // cr=16
@@ -356,6 +377,7 @@ inline void matmul_configure_mop(
     const std::uint32_t replay_buf_len =
         ((is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16)) -
         (ROW_MOP ? 1 : 0);
+    const bool in1_alt = in1_order == 1;
 
     load_replay_buf(
         ckernel::math::replay_buf_offset,
@@ -370,6 +392,18 @@ inline void matmul_configure_mop(
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A0 // srca=srca, srcb+=8,  dest+=8
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B0A0 // srca+=16,  srcb+=8,  dest=0
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
+                }
+                else if (in1_alt)
+                {
+                    // the four DEST row groups in turn, so a group is rewritten 4 MVMULs later instead of 2
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B0A0 // dest 0
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B0A0 // dest 8, srcb to B2
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B2A0 // dest 16
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // B2A0 // dest 24, srca A1, srcb to B1, dest to base
+
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B1A1 // dest 0
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0); // B1A1 // dest 8, srcb to B3
+                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // B3A1 // dest 16
                 }
                 else
                 {
@@ -1163,6 +1197,10 @@ inline void _llk_math_matmul_init_(
     // in1=16x32 with transpose: K is in1 columns, so the pair passes matmul_supports_tensor_shapes, but the addr mods
     // step SrcA by 32 rows past the 16 the tile fills (stale SrcA, silently wrong)
     LLK_ASSERT(!(transpose && (in1_tile_r_dim == FACE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM)), "Transpose with input 1 dimensions 16x32 not supported");
+    LLK_ASSERT(
+        in1_order != 1 ||
+            ((in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM) && !((in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM))),
+        "in1_order 1 needs in1 32x16 tiles and in0 other than 16x32");
 
     if constexpr (THROTTLE_LEVEL > 0)
     {
