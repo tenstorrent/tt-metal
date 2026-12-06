@@ -52,7 +52,14 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim) {
     WAYPOINT("UPMW");
-    _llk_unpack_AB_matmul_(
+    // a run-time block keeps main's context 1 mask of 8 tiles
+    _llk_unpack_AB_matmul_<
+        0,
+        0,
+        false,
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
+        false,
+        8u>(
         base_address_a,
         base_address_b,
         tile_index_a,

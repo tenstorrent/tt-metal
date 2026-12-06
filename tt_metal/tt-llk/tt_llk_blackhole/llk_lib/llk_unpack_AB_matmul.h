@@ -335,7 +335,6 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB). A tile shorter than 32 rows is unpacked face by face.
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA). A tile shorter than 32 rows is unpacked face by face.
- * @tparam auto_ttsync, stream_narrow, stream_z, reuse_dir: Reserved, not read yet.
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ to restore the modified datum-count state.
  * @ref _llk_unpack_AB_matmul_ is the matching execute call.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
@@ -430,6 +429,9 @@ inline void _llk_unpack_AB_matmul_uninit_()
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles), which
+ *                         bounds the tiles of a row.
+ * @tparam max_row_tiles: The most tiles a row of the call can have; 8 or fewer needs only the low byte of the context 1 zmask.
  * @param base_address_a: L1 base address of operand A's tile buffer.
  * @param base_address_b: L1 base address of operand B's tile buffer.
  * @param tile_index_a: Starting tile index into operand A.
@@ -441,7 +443,6 @@ inline void _llk_unpack_AB_matmul_uninit_()
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
- * @tparam auto_ttsync, dest_max_tiles, hoist_rows, max_row_tiles, stream_z, reuse_dir, one_tile_calls: Reserved, not read yet.
  * @note Call @ref _llk_unpack_AB_matmul_init_ with matching template args before this function, and
  *       @ref _llk_unpack_AB_matmul_uninit_ after it to restore modified state.
  * @ref _llk_math_matmul_ on the math thread consumes the SrcA/SrcB tiles unpacked here.
@@ -477,6 +478,9 @@ inline void _llk_unpack_AB_matmul_(
 
     const bool reuse_a        = ct_dim >= rt_dim;
     const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
+    LLK_ASSERT((reuse_a ? ct_dim : rt_dim) <= dest_max_tiles, "matmul: a row has more tiles than DEST holds");
+    // a bit per tile of the row, which the 0xff form of main's code covers up to 8 tiles
+    constexpr std::uint32_t context_1_zmask = (max_row_tiles > 8) ? 0xffff : 0xff;
     // Only one operand is unpacked here (in0 when reusing A, else in1). One flag instead of two keeps the TRISC
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
@@ -596,7 +600,7 @@ inline void _llk_unpack_AB_matmul_(
             }
         }
 
-        TT_MOP(0, (reuse_a ? ct_dim : rt_dim) - 1, unp_cfg_context == 0 ? 0 : 0xff); // Run the MOP
+        TT_MOP(0, (reuse_a ? ct_dim : rt_dim) - 1, unp_cfg_context == 0 ? 0 : context_1_zmask); // Run the MOP
 
         // T6::SEMGET for context release
         t6_semaphore_get(semaphore::UNPACK_SYNC);
