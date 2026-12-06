@@ -50,16 +50,25 @@ SEEDS = [int(x) for x in (os.environ.get("T1388_SEEDS") or "42 43 44").split()]
 NODES = {"sv": "0 8 16 24 32", "a31": "3 small + 1 full", "b41": "4 small + 1 full", "tx": "one pass, text-only",
          "a31t": "3 small + 1 full, text-only", "f24": "3 small + 1 full from node 24",
          "f24t": "3 small + 1 full from node 24, text-only", "h3t": "one pass, 3 forwards on nodes 0 10 21 32",
-         "h3a": "one pass, 3 forwards on nodes 0 12 24 32", "h3b": "one pass, 3 forwards on nodes 0 14 28 32"}
+         "h3a": "one pass, 3 forwards on nodes 0 12 24 32", "h3b": "one pass, 3 forwards on nodes 0 14 28 32",
+         "h3c": "one pass, 3 forwards on nodes 0 8 24 32", "h3o": "nodes 0 10 21 32 with the 32 px decode tile overlap",
+         "h3tt": "nodes 0 10 21 32, text-only"}
 TWO = ("a31", "b41", "a31t")  # a small stage, the learned upscale and a refine pass
 LOW = ("f24", "f24t")  # a small stage, the learned upscale and the request's own last step at full size (no refine pass)
-ONE3 = ("h3t", "h3a", "h3b")  # the cut arm of 12-05 23:00 PST: one pass at full size, 3 forwards (job 227, with svr)
+# the cut arm of 12-05 23:00 PST: one pass at full size, 3 forwards (job 227, with svr); h3c, h3o and h3tt are the
+# arms of the 10-seed job of 12-06 (RULE-2P.txt, addition of 01:20 PST)
+ONE3 = ("h3t", "h3a", "h3b", "h3c", "h3o", "h3tt")
 SPEED = TWO + LOW + ONE3  # the arms that are read against 8.0 s and the blur line
 FACE = (240, 328, 224, 208)  # x, y, w, h: the head window of RULE-DIP.txt (task 1324's pose1324.py HEAD)
 ARM = os.environ.get("T1388_ARM") or "a31"
 if ARM not in NODES or ARM == "sv":
     sys.exit(f"T1388_ARM must be one of {' '.join(k for k in NODES if k != 'sv')}, not {ARM}")
 ARMS = ("sv", ARM)
+# The 10-seed job: seconds are read only from that job's own timed clips. T1388_SEC_SEEDS = the arm's seeds of the job,
+# T1388_SVR_SEEDS = svr's (unset: T1388_SEEDS). T1388_JOB names the job in the table's text.
+SEC_SEEDS = [int(x) for x in (os.environ.get("T1388_SEC_SEEDS") or "").split()] or SEEDS
+SVR_SEEDS = [int(x) for x in (os.environ.get("T1388_SVR_SEEDS") or "").split()] or SEEDS
+JOB = os.environ.get("T1388_JOB")
 OLD = "g" + "31"  # the table text below still names task 1357's arm; it is replaced by ARM when written
 W, H = 1344, 768
 FUR_BOX = "100,330,320,240"
@@ -417,7 +426,10 @@ def vb_rows():
 def seconds(arm, here=True):
     """Mean stage split over the arm's timed clips: small forwards + full forwards + set-up (the denoise stage's rest:
     schedule tables, the upscale, the refine noise) + text + picture + sound + decode + residue = clip."""
-    recs = [r for r in (record(arm, s, here=here) for s in SEEDS) if r and r.get("timed")]
+    seeds = SVR_SEEDS if arm == "svr" else SEC_SEEDS if arm == ARM else SEEDS
+    if arm == "sv" and here:  # a served record that is a link to svr's (seeds 45-51 of the 10-seed job) is svr's row
+        seeds = [s for s in seeds if not (OUT / f"{stem('sv', s)}.json").is_symlink()]
+    recs = [r for r in (record(arm, s, here=here) for s in seeds) if r and r.get("timed")]
     if not recs:
         return None
     low = int(recs[0].get("lowres_forwards") or 0)
@@ -459,7 +471,10 @@ def cmd_table():
             "f24t": "arm G: arm F with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)",
             "h3t": "cut arm: one pass at full size, 3 Euler forwards, the tree's own plan for 3 forwards (nodes 0 10 21 32)",
             "h3a": "cut arm: one pass at full size, 3 Euler forwards on nodes 0 12 24 32 (set by the driver in the request)",
-            "h3b": "cut arm: one pass at full size, 3 Euler forwards on nodes 0 14 28 32 (set by the driver in the request)"}[ARM]
+            "h3b": "cut arm: one pass at full size, 3 Euler forwards on nodes 0 14 28 32 (set by the driver in the request)",
+            "h3c": "cut arm: one pass at full size, 3 Euler forwards on nodes 0 8 24 32 (set by the driver in the request)",
+            "h3o": "arm h3t (nodes 0 10 21 32) with the decode's 32 px tile overlap (H3_VAE_TILE_OVERLAP=32 for the clip)",
+            "h3tt": "arm h3t (nodes 0 10 21 32) with the text-only prompt (MINIMAX_H3_PROMPT_KEYFRAMES=0)"}[ARM]
     w(f"Task 1388 (orders o496, o497): old Eros (h3-10eros, file q7a), arm {ARM} against served.")
     w(f"Hedgehog ex4, first+last frame, 10 s (243 frames), 1344x768, seeds {' '.join(map(str, SEEDS))}; one blx04 job,")
     w("one model load, every arm with the tree's own request (one thing changes per arm).")
@@ -472,9 +487,18 @@ def cmd_table():
         w("Served's side for this arm on seeds 42 43 44 is job 179's own served clips (same tree commit, same weights file),")
         w("reused by the coordinator's order of 21:55 PST 12-05; the arm's seconds come from another process and host load.")
     if ARM in ONE3:
-        w("Served's quality side for this arm is job 179's own served clips (same tree commit 8f7435b42188, same weights")
-        w("file). svr = served rendered again in the cut's own job (blx04 job 227, one load with the three cut arms): the")
-        w("arm's seconds are read against svr; svr's latents and frames against job 179's served clip:")
+        if JOB:
+            w("Served's quality side for this arm: on seeds 42 43 44 job 179's own served clips; on seeds 45-51 svr of the")
+            w(f"10-seed job ({JOB}), linked under served's name (same tree commit 8f7435b42188, same")
+            w("weights file). svr = served rendered again beside the arm. The arm's seconds are read against that job's svr")
+            w("(timed clips of seeds %s; the arm's of seeds %s). svr's latents and frames against the served clip of the"
+              % (" ".join(map(str, SVR_SEEDS)), " ".join(map(str, SEC_SEEDS))))
+            w("seed (job 227's svr on seeds 42 43 44; on seeds 45-51 svr is that clip, and the check against task 1357's")
+            w("record is below):")
+        else:
+            w("Served's quality side for this arm is job 179's own served clips (same tree commit 8f7435b42188, same weights")
+            w("file). svr = served rendered again in the cut's own job (blx04 job 227, one load with the three cut arms): the")
+            w("arm's seconds are read against svr; svr's latents and frames against job 179's served clip:")
         for s in SEEDS:
             v = (noise.get(str(s)) or {}).get("svr")
             w(f"  seed {s}: " + ("no svr clip" if not v else "latent %s / %s %s, frames (crc32) %s, start noise %s, weights digest %s" % (
@@ -484,14 +508,23 @@ def cmd_table():
     wn = {s: (record(ARM, s) or {}).get("warnings") for s in SEEDS}
     w("  the driver's warnings on the arm's records: " + ("; ".join(f"seed {s}: {', '.join(v)}" for s, v in wn.items() if v) or "none"))
     if ARM in ONE3:
-        w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the 3-forward request is not on that")
-        w("list (64 px), so the arm's decode is longer and differs from served's by that too (seconds table below).")
+        if ARM == "h3o":
+            w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the 3-forward request is not on that")
+            w("list (64 px). This arm's clips ran with H3_VAE_TILE_OVERLAP=32 set for the clip (the record's request_env: %s),"
+              % json.dumps(r0.get("request_env")))
+            w("the setting the tree reads at every job: it is a process setting, not a request key, so serving gets it for")
+            w("this request only from a cell on the tree's list.")
+        else:
+            w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the 3-forward request is not on that")
+            w("list (64 px), so the arm's decode is longer and differs from served's by that too (seconds table below).")
         w(f"  its record of seed {SEEDS[0]}: nodes {r0.get('main_pdd_nodes') or r0.get('pdd_main_nodes')}, video sigma "
           f"{' '.join('%.3f' % x for x in (r0.get('video_sigmas') or []))}, {len(r0.get('step_s') or [])} forwards, "
           f"{len(r0.get('noise_sha256') or [])} noise draw(s), small forwards {r0.get('lowres_forwards')}")
         w("  request: served's with num_inference_steps 4 (3 forwards) and no other key" + (
-            "." if ARM == "h3t" else "; the nodes are set by the driver in the request (main_pdd_nodes): serving has no key for"))
-        if ARM != "h3t":
+            "." if ARM == "h3t" else "; plus the decode setting above." if ARM == "h3o" else
+            "; plus MINIMAX_H3_PROMPT_KEYFRAMES=0." if ARM == "h3tt" else
+            "; the nodes are set by the driver in the request (main_pdd_nodes): serving has no key for"))
+        if ARM not in ("h3t", "h3o", "h3tt"):
             w("  them, so this arm on serving would need a tree change (a plan for 3 forwards on these nodes).")
     elif ARM in SPEED:
         w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the two-pass request does not (64 px),")
@@ -814,7 +847,8 @@ def cmd_table():
             "pass" if fp else "a first-pass MISS, as expected of %s (two different samples from one noise); " % (
                 {"tx": "another prompt", "a31t": "another step grid and prompt", "f24": "another size for 3 forwards",
                  "f24t": "another size for 3 forwards and another prompt", "h3t": "3 forwards instead of 4",
-                 "h3a": "3 forwards instead of 4", "h3b": "3 forwards instead of 4"}.get(ARM, "another step grid")) +
+                 "h3a": "3 forwards instead of 4", "h3b": "3 forwards instead of 4", "h3c": "3 forwards instead of 4",
+                 "h3o": "3 forwards instead of 4", "h3tt": "3 forwards instead of 4 and another prompt"}.get(ARM, "another step grid")) +
                               "reported, not a drop"))
     w("")
 
@@ -838,14 +872,15 @@ def cmd_table():
 
     # seconds
     w("Seconds per 10 s clip on the device (the record's whole pipeline call; timed clips: the first clip of each arm's")
-    w("block is left out, so %d clips an arm at most). Served's row is this task's own job (the same job as the arm);" % (len(SEEDS) - 1))
+    w("block is left out, so %d clips an arm at most). Served's row is this task's own job (the same job as the arm);" % (len(SEC_SEEDS) - 1))
     w("task 1357's job beside it. small forwards + full forwards + set-up + text + picture + sound + decode + residue = clip")
     w("(set-up = the denoise stage's rest: schedule tables, and for two passes the learned upscale and the refine noise)")
     sec = {a: seconds(a) for a in ARMS}
     sec["sv57"] = seconds("sv", here=False)
     if ARM in ONE3:
         sec["svr"] = seconds("svr")
-        w("svr = served rendered again in the arm's own job (blx04 job 227): the arm's seconds are read against it; sv = job")
+        w("svr = served rendered again in the arm's own job (%s): the arm's seconds are read against it; sv = job"
+          % (JOB or "blx04 job 227"))
         w("179's served clips (another process and host load).")
     for a in (*(("svr",) if ARM in ONE3 else ()), *ARMS, "sv57"):
         t = sec[a]
