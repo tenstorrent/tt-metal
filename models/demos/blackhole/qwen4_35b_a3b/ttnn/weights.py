@@ -23,6 +23,7 @@ from pathlib import Path
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache
 
 WEIGHTS_ROOT = Path(os.environ.get("QWEN4_WEIGHTS_ROOT", "/home/ttuser/ssinghal/qwen4_weights"))
 EP4_RING = 8  # converter ring (live DRAM banks); asserted on load
@@ -56,7 +57,12 @@ class Unit:
 
     def host(self, name: str, chip: int = 0):
         """The HOST ttnn tensor of the file (no device needed)."""
-        return ttnn.load_tensor(str(self.path(name, chip)))
+        path = self.path(name, chip)
+        host = ttnn.load_tensor(str(path))
+        page_cache.note(
+            path
+        )  # QWEN4_DROP_WEIGHT_CACHE: dropped from the page cache by the model build once the host tensor is gone
+        return host
 
     def torch(self, name: str, chip: int = 0):
         """Dequantized torch view of the file (what the device holds)."""

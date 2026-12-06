@@ -36,7 +36,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
@@ -508,6 +508,7 @@ class MtpV2Model(Qwen4Model):
             )
             phase("gdn_commit_constructed", layers=self.committer.layers)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
+        page_cache.drop_noted()  # QWEN4_DROP_WEIGHT_CACHE=1: the MTP layer's weight files too
         phase("v2_draft_built")
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":

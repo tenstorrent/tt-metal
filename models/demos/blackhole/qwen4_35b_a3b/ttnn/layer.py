@@ -33,7 +33,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
@@ -64,7 +64,12 @@ class Unit:
     def host(self, name: str, chip: int = 0):
         """The HOST ttnn tensor of the file (no device needed)."""
         e = self.entry(name)
-        return ttnn.load_tensor(str(self.dir / name / e["files"][str(chip)]["file"]))
+        path = self.dir / name / e["files"][str(chip)]["file"]
+        host = ttnn.load_tensor(str(path))
+        page_cache.note(
+            path
+        )  # QWEN4_DROP_WEIGHT_CACHE: dropped from the page cache by the model build once the host tensor is gone
+        return host
 
     def torch(self, name: str, chip: int = 0) -> torch.Tensor:
         """Dequantized torch view of the file (what the device holds)."""

@@ -49,6 +49,7 @@ from typing import Any, Callable, Generator, Sequence
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache
 
 USERS = 32  # one tile row of decode users
 
@@ -429,8 +430,11 @@ class Qwen4Model:
         for i in self.layer_ids:
             t1 = time.perf_counter()
             self.layers.append(layer_factory(LayerSpec(i, cfg.layer_types[i], build)))
+            page_cache.drop_noted()  # QWEN4_DROP_WEIGHT_CACHE=1: this layer's (and the parts') weight files leave the page cache, the PLE table stays
             self.log(f"layer {i} ({cfg.layer_types[i]}) built in {time.perf_counter() - t1:.2f}s")
         self.build_s = time.perf_counter() - t0
+        if page_cache.enabled():
+            self.log(f"weight page-cache drop-behind: {page_cache.stats}")
         self.stages = plan_stages(cfg, self.layer_ids, split=self.opts.split_trace, has_ple=self.parts.ple is not None)
         # persistent buffers (before any capture)
         self.uses_ple = any(st.ple for st in self.stages)  # the PLE layer is among the built layers
