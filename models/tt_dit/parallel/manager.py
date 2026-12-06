@@ -982,11 +982,15 @@ class CCLManager:
         mesh_axis: int | None,
         use_persistent_buffer: bool = False,
         rows: int | None = None,
+        topology: ttnn.Topology | None = None,
     ) -> ttnn.Tensor:
         """`rows`, with `use_persistent_buffer` on the line topology, gives the
         op one persistent intermediate for every row count up to it and lets it
         allocate its output per call, so varying row counts keep no buffers per
-        shape. Elsewhere it is ignored."""
+        shape. Elsewhere it is ignored.
+
+        `topology` overrides `reduce_scatter_topology` for this call; a Linear reduce-scatter without persistent
+        buffers keys its program on the width alone, so one program serves every row count."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -1000,7 +1004,8 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
 
-        if use_persistent_buffer and rows is not None and self.reduce_scatter_topology == ttnn.Topology.Linear:
+        topology = topology or self.reduce_scatter_topology
+        if use_persistent_buffer and rows is not None and topology == ttnn.Topology.Linear:
             intermediate, _ = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis, return_output_buffer=False, rows=rows)
             persistent_output_buffers = [intermediate]
         elif use_persistent_buffer:
@@ -1019,7 +1024,7 @@ class CCLManager:
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
-            topology=self.reduce_scatter_topology,
+            topology=topology,
             cluster_axis=mesh_axis,
             **self.get_rs_hyperparams(shape),
         )

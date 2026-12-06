@@ -704,6 +704,7 @@ class RowParallelLinear(Module):
         reduce_scatter_dim: int = -1,
         matmul_config=None,
         persistent_buffer_rows: int | None = None,
+        reduce_scatter_topology: ttnn.Topology | None = None,
     ) -> ttnn.Tensor:
         """
         Expects x to be column fractured.
@@ -717,6 +718,7 @@ class RowParallelLinear(Module):
         every row count up to it shares one persistent reduce-scatter
         intermediate on the line topology (see `CCLManager.reduce_scatter`), and
         the output gather of `gather_output` keeps no persistent pair.
+        `reduce_scatter_topology` overrides the CCL manager's reduce-scatter topology (see `CCLManager.reduce_scatter`).
         """
         if self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(self.weight.data)
@@ -774,6 +776,7 @@ class RowParallelLinear(Module):
                 mesh_axis=self.mesh_axis,
                 use_persistent_buffer=use_persistent_buffer,
                 rows=persistent_buffer_rows if dim != -2 else None,
+                topology=reduce_scatter_topology,
             )
             if gather_output:
                 output = self.ccl_manager.all_gather(

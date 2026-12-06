@@ -140,6 +140,7 @@ class LayerNorm(Module):
             else None
         )
         self.bias = Parameter(total_shape=shape, layout=layout, device=mesh_device) if self.use_bias else None
+        self._reciprocals: ttnn.Tensor | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         weight = state.pop("weight", None)
@@ -161,7 +162,11 @@ class LayerNorm(Module):
         if bias is not None:
             state["bias"] = bias.reshape(-1, 32) if self.use_row_major_workaround else bias.unsqueeze(0)
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, *, row_capacity: int | None = None) -> ttnn.Tensor:
+        """`row_capacity` (largest row count of dim -2, a multiple of 32) selects a program that serves every
+        row count up to it; its result is close to, not bit-identical with, the default one."""
+        if row_capacity is not None:
+            return self._forward_row_capacity(x, row_capacity)
         return ttnn.layer_norm(
             x,
             weight=self.weight.data if self.weight is not None else None,
@@ -169,6 +174,38 @@ class LayerNorm(Module):
             epsilon=self.norm_eps,
             compute_kernel_config=self.compute_kernel_config,
         )
+
+    def _forward_row_capacity(self, x: ttnn.Tensor, row_capacity: int) -> ttnn.Tensor:
+        if self.use_row_major_workaround:
+            msg = "row_capacity does not support the row-major workaround"
+            raise ValueError(msg)
+        shape = list(x.shape)
+        folded = [1, math.prod(shape[:-2]), *shape[-2:]]
+        if self._reciprocals is None:
+            # [1/1 .. 1/width], which the fused op's Welford update reads instead of dividing per sample.
+            recip = torch.tensor([1.0 / (i + 1) for i in range(self.embedding_dim)]).reshape(1, 1, 1, -1)
+            self._reciprocals = ttnn.from_torch(
+                recip,
+                dtype=ttnn.float32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+        # The fused distributed LayerNorm without a cluster axis normalizes each [1, batch, N, C] row locally.
+        x = ttnn.experimental.dit_fused_distributed_layernorm(
+            x if shape == folded else ttnn.reshape(x, folded),
+            None,
+            self.mesh_device,
+            [],
+            topology=ttnn.Topology.Linear,
+            epsilon=self.norm_eps,
+            weight=self.weight.data if self.weight is not None else None,
+            bias=self.bias.data if self.bias is not None else None,
+            compute_kernel_config=self.compute_kernel_config,
+            reciprocals=self._reciprocals,
+            row_capacity=row_capacity * folded[1],
+        )
+        return x if shape == folded else ttnn.reshape(x, shape)
 
 
 class DistributedRMSNorm(Module):
