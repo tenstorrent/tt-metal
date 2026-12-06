@@ -105,16 +105,15 @@ size_t usable_links(tt::tt_metal::distributed::MeshDevice* mesh, int32_t cluster
     return it->second;
 }
 
-// Bytes per L1 bank of an interleaved output the op allocates after planning (0 outside L1): it lands in the same free
-// block below the live tensors as the circular buffers, so the live budget leaves room for it.
+// Bytes per L1 bank of an interleaved output of `tiles` tiles the op allocates after planning (0 outside L1): it lands
+// in the same free block below the live tensors as the circular buffers, so the live budget leaves room for it.
 uint64_t l1_output_bytes_per_bank(
-    tt::tt_metal::distributed::MeshDevice* mesh, const MemoryConfig& out_mem, uint32_t Mt, uint32_t Nt, uint32_t G) {
+    tt::tt_metal::distributed::MeshDevice* mesh, const MemoryConfig& out_mem, uint64_t tiles) {
     if (out_mem.buffer_type() != tt::tt_metal::BufferType::L1) {
         return 0;
     }
     const auto& allocator = *mesh->allocator();
     const uint64_t banks = allocator.get_num_banks(tt::tt_metal::BufferType::L1);
-    const uint64_t tiles = static_cast<uint64_t>(Mt) * Nt / G;
     const uint64_t bytes = tt::div_up(tiles, banks) * tt::tile_size(tt::DataFormat::Float16_b);
     // the L1 free lists allocate in DRAM-alignment granules (see BankManager::init_allocators)
     return tt::round_up(bytes, uint64_t{allocator.get_alignment(tt::tt_metal::BufferType::DRAM)});
@@ -147,6 +146,8 @@ MatmulReduceScatterPrefillParams resolve_params(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<uint32_t>& l1_headroom,
     bool use_column_major_ccl,
+    uint32_t split_width,
+    const std::optional<MemoryConfig>& split_memory_config,
     bool output_preallocated) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
@@ -158,9 +159,12 @@ MatmulReduceScatterPrefillParams resolve_params(
 
     // operand checks, then the mesh
     check_operands(input_tensor, weight, memory_config);
+    check_output_memory_config(split_memory_config);
     const MemoryConfig out_mem = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+    const MemoryConfig split_mem = split_memory_config.value_or(out_mem);
 
     const uint32_t G = check_group(input_tensor, weight, cluster_axis, canonical_dim);
+    check_split(weight, canonical_dim, G, split_width);
     auto* mesh = input_tensor.device();
     const auto& a_shape = input_tensor.logical_shape();
     const uint32_t M = a_shape[-2];
@@ -218,7 +222,12 @@ MatmulReduceScatterPrefillParams resolve_params(
         .column_major_ccl = use_column_major_ccl,
     };
     // L1 tensors fill from the top; the CBs (staging included) and an L1 output share the free L1 below them
-    const uint64_t output = output_preallocated ? 0 : l1_output_bytes_per_bank(mesh, out_mem, Mt, Nt, G);
+    const uint64_t out_tiles = static_cast<uint64_t>(Mt) * Nt / G;
+    const uint64_t lo_tiles = static_cast<uint64_t>(plan_inputs.block_m) * (split_width / TILE_WIDTH);
+    const uint64_t output = output_preallocated ? 0
+                            : split_width == 0  ? l1_output_bytes_per_bank(mesh, out_mem, out_tiles)
+                                                : l1_output_bytes_per_bank(mesh, out_mem, lo_tiles) +
+                                                     l1_output_bytes_per_bank(mesh, split_mem, out_tiles - lo_tiles);
     // the mesh's semaphores and mailbox first, so the measurement sees them; rounded so the plan memo stays small
     ensure_mesh_resources(mesh);
     constexpr uint64_t kLiveL1Granule = 16 * 1024;
@@ -237,6 +246,8 @@ MatmulReduceScatterPrefillParams resolve_params(
                                                            : tt::tt_metal::MathFidelity::HiFi2,
         .math_approx_mode = compute_kernel_config.has_value() && compute_kernel_config->math_approx_mode,
         .output_memory_config = out_mem,
+        .split_width = split_width,
+        .split_memory_config = split_mem,
         .plan_inputs = plan_inputs,
     };
 }
@@ -269,9 +280,44 @@ Tensor experimental::matmul_reduce_scatter_prefill(
         memory_config,
         l1_headroom,
         use_column_major_ccl,
+        /*split_width=*/0,
+        /*split_memory_config=*/std::nullopt,
         output_tensor.has_value());
     record_last_plan(params);
-    return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, output_tensor, params);
+    return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, output_tensor, params).front();
+}
+
+std::vector<Tensor> experimental::matmul_reduce_scatter_prefill_split(
+    const Tensor& input_tensor,
+    const Tensor& weight,
+    uint32_t split_width,
+    int32_t cluster_axis,
+    int32_t scatter_dim,
+    ttnn::ccl::Topology topology,
+    const std::optional<int32_t>& num_links,
+    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<MemoryConfig>& split_memory_config,
+    const std::optional<uint32_t>& l1_headroom,
+    bool use_column_major_ccl) {
+    using namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill;
+    TT_FATAL(split_width > 0, "matmul_reduce_scatter_prefill_split: split_width must be positive");
+    const MatmulReduceScatterPrefillParams params = resolve_params(
+        input_tensor,
+        weight,
+        cluster_axis,
+        scatter_dim,
+        topology,
+        num_links,
+        compute_kernel_config,
+        memory_config,
+        l1_headroom,
+        use_column_major_ccl,
+        split_width,
+        split_memory_config,
+        /*output_preallocated=*/false);
+    record_last_plan(params);
+    return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, std::nullopt, params);
 }
 
 }  // namespace ttnn

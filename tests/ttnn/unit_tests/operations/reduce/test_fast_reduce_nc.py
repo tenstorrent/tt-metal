@@ -189,11 +189,18 @@ def test_fast_reduce_nc_with_prgm_caching(dims, device):
 
 @pytest.mark.parametrize("shape,dim,split", [((1, 4, 640, 576), 1, 512), ((3, 2, 96, 192), 0, 128)])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32])
-def test_fast_reduce_nc_split_with_prgm_caching(device, shape, dim, split, dtype):
+@pytest.mark.parametrize("cores", ["all", "sub_core_grids"])
+def test_fast_reduce_nc_split_with_prgm_caching(device, shape, dim, split, dtype, cores):
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
     config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    # sub_core_grids: an offset set of two ranges
+    sub_core_grids = (
+        ttnn.CoreRangeSet([ttnn.CoreRange((1, 0), (3, 1)), ttnn.CoreRange((5, 5), (6, 5))])
+        if cores == "sub_core_grids"
+        else None
     )
     keep_alive = []
     for seed in (13, 31):
@@ -210,7 +217,7 @@ def test_fast_reduce_nc_split_with_prgm_caching(device, shape, dim, split, dtype
         assert full.buffer_address() == output_buffer.buffer_address()
         ref = ttnn.to_torch(full)
         left, right = ttnn.experimental.fast_reduce_nc_split(
-            x, dim=dim, split_output_width=split, compute_kernel_config=config
+            x, dim=dim, split_output_width=split, compute_kernel_config=config, sub_core_grids=sub_core_grids
         )
         torch.testing.assert_close(ttnn.to_torch(left), ref[..., :split], rtol=0, atol=0)
         torch.testing.assert_close(ttnn.to_torch(right), ref[..., split:], rtol=0, atol=0)

@@ -76,7 +76,8 @@ void validate_output(const MatmulReduceScatterPrefillParams& attrs, const Matmul
     }
     const Tensor& output = *t.output_tensor;
     check_on_full_mesh(output, t.input_tensor.device(), "output_tensor");
-    const TensorSpec expected = MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(attrs, t);
+    TT_FATAL(attrs.split_width == 0, "matmul_reduce_scatter_prefill: a split output cannot be preallocated");
+    const TensorSpec expected = MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(attrs, t)[0];
     TT_FATAL(
         output.logical_shape() == expected.logical_shape(),
         "matmul_reduce_scatter_prefill: output_tensor shape {} does not match {}",
@@ -164,9 +165,15 @@ void check_operands(
     TT_FATAL(a_shape[-1] == w_shape[0], "matmul_reduce_scatter_prefill: K mismatch, A {} vs W {}", a_shape, w_shape);
     check_interleaved_tile(input_tensor, "input_tensor");
     check_interleaved_tile(weight, "weight");
+    check_output_memory_config(memory_config);
+}
+
+void check_output_memory_config(const std::optional<MemoryConfig>& memory_config) {
     TT_FATAL(
-        !memory_config.has_value() || memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED,
-        "matmul_reduce_scatter_prefill: a sharded output memory_config is not supported");
+        !memory_config.has_value() ||
+            (memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+             (memory_config->buffer_type() == BufferType::DRAM || memory_config->buffer_type() == BufferType::L1)),
+        "matmul_reduce_scatter_prefill: an output memory_config must be DRAM or L1 interleaved");
 }
 
 uint32_t check_group(const Tensor& input_tensor, const Tensor& weight, int32_t cluster_axis, int32_t scatter_dim) {
@@ -186,6 +193,20 @@ uint32_t check_group(const Tensor& input_tensor, const Tensor& weight, int32_t c
         extent,
         G);
     return G;
+}
+
+void check_split(const Tensor& weight, int32_t scatter_dim, uint32_t group, uint32_t split_width) {
+    if (split_width == 0) {
+        return;
+    }
+    const uint32_t n = weight.logical_shape()[-1];
+    const uint32_t width = scatter_dim == -2 ? n : n / group;
+    TT_FATAL(
+        split_width % tt::constants::TILE_WIDTH == 0 && split_width < width,
+        "matmul_reduce_scatter_prefill: split_width {} must be a multiple of {} below the output width {}",
+        split_width,
+        tt::constants::TILE_WIDTH,
+        width);
 }
 
 MatmulReduceScatterPrefillDeviceOperation::program_factory_t
@@ -219,6 +240,9 @@ MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     const uint32_t group = t.input_tensor.device()->shape()[attrs.cluster_axis];
     TT_FATAL(group > 0, "matmul_reduce_scatter_prefill: cluster_axis {} has no devices", attrs.cluster_axis);
+    // The framework builds and allocates the outputs before it validates: check their placement here, so no output is
+    // allocated somewhere the writer cannot address.
+    check_output_memory_config(attrs.output_memory_config);
     ttnn::Shape out_shape = t.input_tensor.logical_shape();
     const uint32_t n = t.weight.logical_shape()[-1];
     out_shape[-1] = n;
@@ -227,8 +251,20 @@ MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(
     } else {
         out_shape[-1] = n / group;
     }
-    return TensorSpec(
-        out_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), attrs.output_memory_config));
+    const auto spec = [&](uint32_t width, const MemoryConfig& memory_config) {
+        ttnn::Shape shape = out_shape;
+        shape[-1] = width;
+        return TensorSpec(shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), memory_config));
+    };
+    if (attrs.split_width == 0) {
+        return {spec(out_shape[-1], attrs.output_memory_config)};
+    }
+    // Check the split here too, so the second width cannot underflow.
+    check_split(t.weight, attrs.scatter_dim, group, attrs.split_width);
+    check_output_memory_config(attrs.split_memory_config);
+    return {
+        spec(attrs.split_width, attrs.output_memory_config),
+        spec(out_shape[-1] - attrs.split_width, attrs.split_memory_config)};
 }
 
 std::vector<TensorTopology> MatmulReduceScatterPrefillDeviceOperation::compute_output_topologies(
@@ -246,23 +282,28 @@ std::vector<TensorTopology> MatmulReduceScatterPrefillDeviceOperation::compute_o
         t.input_tensor.device()->shape(),
         static_cast<uint32_t>(t.input_tensor.logical_shape().rank()),
         attrs.scatter_dim);
-    return {std::move(output_topology).value_or(std::move(mm_topology))};
+    TensorTopology topology = std::move(output_topology).value_or(std::move(mm_topology));
+    return std::vector<TensorTopology>(attrs.split_width == 0 ? 1 : 2, topology);
 }
 
 MatmulReduceScatterPrefillDeviceOperation::tensor_return_value_t
 MatmulReduceScatterPrefillDeviceOperation::create_output_tensors(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     if (t.output_tensor.has_value()) {
-        return *t.output_tensor;
+        return {*t.output_tensor};
     }
-    return create_device_tensor(compute_output_specs(attrs, t), t.input_tensor.device());
+    std::vector<Tensor> outputs;
+    for (const TensorSpec& spec : compute_output_specs(attrs, t)) {
+        outputs.push_back(create_device_tensor(spec, t.input_tensor.device()));
+    }
+    return outputs;
 }
 
 }  // namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill
 
 namespace ttnn::prim {
 
-Tensor matmul_reduce_scatter_prefill(
+std::vector<Tensor> matmul_reduce_scatter_prefill(
     const Tensor& input_tensor,
     const Tensor& weight,
     const std::optional<Tensor>& output_tensor,
