@@ -15,7 +15,7 @@ chunk goes through the runtime's ``prefill_chunk``, its tokens rotated by its st
 Every layer's output, the global layers' K/V over all ``N`` positions and the local layers' exported rings (the newest
 ``window`` positions, decode's format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly,
 and the teacher-forced argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and
-the other session reads the document further on; the cache slots run interleaved so only the not-yet-compared rows stay
+the other session reads the document's tail; the cache slots run interleaved so only the not-yet-compared rows stay
 on host.
 """
 
@@ -93,7 +93,7 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
     n = resume_at + CONTINUATION
     document = json.loads(TTFT_DOC.read_text())["ids"]
     other_end = resume_at + 2 * CHUNK_SIZE if mode == "loaded_below" else resume_at
-    ids, other = document[:n], document[n : n + other_end]
+    ids, other = document[:n], document[-other_end:]
     assert len(other) == other_end, f"document has only {len(document)} tokens"
     max_seq_len = (-(-n // CHUNK_SIZE) + 2) * CHUNK_SIZE
     padded = ids + [0] * (max_seq_len - n)
