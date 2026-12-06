@@ -180,6 +180,7 @@ from .policy import (
     decodable_canvases,
     get_num_frames,
     image_keyframe_anchors,
+    pdd_step_nodes,
     prompt_keyframes,
     refine_denoise,
     refine_steps,
@@ -3056,7 +3057,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self._pdd is not None:
             # PDD: the node sigmas of the fine grid (top at grid_max_t, not 1), per modality shift.
             contract = self._pdd["contract"]
-            indices = comfy_h3.pdd_step_indices(contract, num_inference_steps - 1)
+            listed = pdd_step_nodes(self._lowres_weights(), num_inference_steps - 1)
+            indices = list(listed) if listed else comfy_h3.pdd_step_indices(contract, num_inference_steps - 1)
             weights = {}
             for modality, sched in (("video", scheduler), ("audio", audio_scheduler)):
                 nodes, weights[modality] = comfy_h3.pdd_plan(contract, indices, self._pdd["shifts"][modality])

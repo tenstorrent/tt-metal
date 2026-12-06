@@ -458,6 +458,23 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
     return sorted({(video_latent_num_frames(get_num_frames(s)), height, width) for s, width, height, _ in cells})
 
 
+#: The fine-grid nodes a job's forwards step through on a file with PDD heads, where they are not the file's plan
+#: (`pdd_step_indices`: the trained partition, else the balanced subset): per transformer file (header digest),
+#: forwards -> nodes. Old Eros (`h3-10eros`, trained on 0 8 16 24 32) at 3 forwards keeps served's first and last
+#: step, 0 8 and 24 32, and takes the two middle ones as one; the balanced 0 10 21 32 shares no step with the
+#: trained ones. Against served's 4 forwards from the same noise on 10 seeds of a 10 s 1344x768 first+last-frame clip
+#: it kept the pose, the still-pixel flicker, the background and the head fur at 7.70 s a clip for 9.54 s; the head
+#: travels over 1 px further in frames 1-8 on 7 of the seeds.
+PDD_STEP_NODES: Mapping[str, Mapping[int, tuple[int, ...]]] = {
+    EROS_MAX_BETA7_FIX1: {3: (0, 8, 24, 32)},
+}
+
+
+def pdd_step_nodes(weights: str | None, forwards: int) -> tuple[int, ...] | None:
+    """The nodes `PDD_STEP_NODES` lists for a job of `forwards` forwards on `weights`; None: the file's own plan."""
+    return PDD_STEP_NODES.get(weights, {}).get(forwards)
+
+
 #: `MINIMAX_H3_REFINE_STEPS=N` adds a refine pass of N forwards after every job's denoise (`scheduler.refine_sigmas`).
 #: Opt-in: no default table sets it, and unset or 0 runs none.
 REFINE_STEPS_ENV = "MINIMAX_H3_REFINE_STEPS"

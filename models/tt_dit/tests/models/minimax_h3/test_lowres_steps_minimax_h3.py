@@ -43,6 +43,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
+    EROS_MAX_BETA7_FIX1,
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC_025,
     FIRST_LATENT_HOLD_ENV,
@@ -784,6 +785,25 @@ def test_the_refine_pass_of_a_file_with_pdd_heads_steps_through_its_own_nodes(mo
     monkeypatch.setenv(REFINE_DENOISE_ENV, "0.1")
     with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS: two refine forwards start on one node"):
         pipeline._refine_schedulers()
+
+
+def test_old_eros_at_three_forwards_keeps_the_first_and_last_step_of_its_trained_four():
+    pipeline = _refine_pipeline()
+    contract = {"pdd_steps": 32, "pdd_step_indices": [0, 8, 16, 24, 32]}
+    pipeline._pdd = {"contract": contract, "shifts": {"video": 12.0, "audio": 3.0}}
+    pipeline._lowres_weights = lambda: EROS_MAX_BETA7_FIX1
+    trained = [schedule.sigmas for schedule in pipeline._build_schedulers(5)]
+    assert pipeline._pdd_active[0] == {"video": [0, 8, 16, 24, 32], "audio": [0, 8, 16, 24, 32]}
+    # `num_inference_steps` 4 is 3 forwards: nodes 0 8 24 32 rather than the balanced 0 10 21 32, per modality shift.
+    video, audio = pipeline._build_schedulers(4)
+    assert pipeline._pdd_active[0] == {"video": [0, 8, 24, 32], "audio": [0, 8, 24, 32]}
+    assert torch.equal(video.sigmas, trained[0][[0, 1, 3, 4]]) and torch.equal(audio.sigmas, trained[1][[0, 1, 3, 4]])
+    # Every other count of this file keeps the file's plan, and so does every other file at 3 forwards.
+    pipeline._build_schedulers(3)
+    assert pipeline._pdd_active[0]["video"] == [0, 16, 32]
+    pipeline._lowres_weights = lambda: EROS_MAX_V1_TURBO
+    pipeline._build_schedulers(4)
+    assert pipeline._pdd_active[0]["video"] == [0, 10, 21, 32]
 
 
 def test_a_refine_pass_under_a_forced_step_cache_is_refused_before_any_device_work(monkeypatch, expect_error):
