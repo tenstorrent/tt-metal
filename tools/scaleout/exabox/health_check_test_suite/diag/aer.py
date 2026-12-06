@@ -147,8 +147,9 @@ def repeated(windows: list[tuple[float, dict]], new: dict) -> dict[str, str]:
     """``{bdf: why}`` for the chips whose correctable errors are no one-off burst. *windows* holds ``(hours, aer_new
     result)`` per window (reset to reset), *new* the run's. A chip repeats when it is over the warn rate (REPEAT_MIN
     and CORR_PER_HOUR) in 2+ windows, or when its run's errors are REPEAT_MIN+ receiver errors only, over
-    CORR_PER_HOUR, and at that rate in every window long enough to show REPEAT_MIN of them at its run's rate (so a run
-    with one window, too)."""
+    CORR_PER_HOUR, and at that rate in every window long enough to show REPEAT_MIN of them at its run's rate. Windows
+    only split at resets, so a run can be one window: it needs 2 * REPEAT_MIN of them, or a burst would pass for a rate.
+    """
     run_hours = sum(h for h, _ in windows)
     out = {}
     for b, tot in new.items():
@@ -158,7 +159,7 @@ def repeated(windows: list[tuple[float, dict]], new: dict) -> dict[str, str]:
         steady = all(n >= max(1, CORR_PER_HOUR * h) or h * corr < REPEAT_MIN * run_hours for h, n in per)
         if over >= 2:
             out[b] = f"repeats, not a one-off burst: over {CORR_PER_HOUR:g}/h in {over} of {len(windows)} windows"
-        elif windows and tot.get("rxerr") == corr >= REPEAT_MIN and corr >= CORR_PER_HOUR * run_hours and steady:
+        elif windows and tot.get("rxerr") == corr >= 2 * REPEAT_MIN and corr >= CORR_PER_HOUR * run_hours and steady:
             out[b] = f"repeats, not a one-off burst: receiver errors only, over {CORR_PER_HOUR:g}/h throughout"
     return out
 

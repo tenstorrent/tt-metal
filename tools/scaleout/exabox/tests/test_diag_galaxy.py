@@ -308,6 +308,13 @@ class TestAer(unittest.TestCase):
                 self.assertEqual(c.status, WARN)
                 self.assertEqual(c.data["repeated"], {})
 
+    def test_three_receiver_errors_in_one_long_window_warn(self):
+        for windows in (((28, 3), (2, 0)), ((20, 3),)):
+            with self.subTest(windows=windows):
+                c = self._run(*windows)
+                self.assertEqual(c.status, WARN)
+                self.assertEqual(c.data["repeated"], {})
+
     def test_a_burst_then_too_few_to_keep_the_rate_warns(self):
         self.assertEqual(self._run((10, 8), (21.6, 1)).status, WARN)
 
