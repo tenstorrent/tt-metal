@@ -191,12 +191,14 @@ def checks(rows):
         else:
             commit._host[:32] = raw.view(np.int32)
             commit._upload()
+        tbl = commit.table_matches()  # audit L1 / Q11: the table on EVERY shard equals the host words
+        table_bad = [] if all(tbl) else [f"table_readback:{tbl}"]
         t0 = time.perf_counter()
         commit.run()
         ttnn.synchronize_device(mesh)
         dt = time.perf_counter() - t0
         want = gc.reference_commit(before, flags)
-        bad = []
+        bad = list(table_bad)
         dig = {}
         for i, ly in enumerate(layers):
             got = ly.read()

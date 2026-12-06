@@ -107,6 +107,13 @@ def l1_bytes() -> int:
     return 2 * TABLE_SCRATCH + RING_SETS * RING_PAGES_PER_SET * BF16_TILE + 2 * CHUNK
 
 
+def _state_memory_config(rows, mesh):
+    """The layout the kernel's page math assumes (one head per DRAM bank, shard ``[rows * 128, 128]``): ``gdn_step.state_memory_config``."""
+    from .. import gdn_step as gs
+
+    return gs.state_memory_config(rows, mesh)
+
+
 def _check_chunk():
     if CHUNK % FP32_TILE or ITEM_BYTES % CHUNK:
         raise ValueError(f"QWEN4_GDN_COMMIT_CHUNK {CHUNK} must be a multiple of {FP32_TILE} and divide {ITEM_BYTES}")
@@ -133,6 +140,7 @@ class GdnCommit:
         words = table_words(self.layers)
         self._host = np.zeros(words, dtype=np.int32)
         self._addresses = [self._layer_addresses(s) for s in shards]
+        self._check_unique_and_int32(self._addresses)
         for layer, a in enumerate(self._addresses):
             self._host[LANE_WORDS + LAYER_WORDS * layer : LANE_WORDS + LAYER_WORDS * layer + 7] = a
         self.table = ttnn.from_torch(
@@ -164,6 +172,7 @@ class GdnCommit:
                     raise ValueError(
                         f"layer {i}: {name} must be bf16 tile [1, 1, {self.rows}, {QKV_WIDTH}], got {t.shape} {t.dtype}"
                     )
+            want = _state_memory_config(self.rows, self.mesh)
             for name, t in (("state", s.state), ("snap", s.snap)):
                 if (
                     tuple(t.shape) != (HEADS, self.rows, HEAD_DIM, HEAD_DIM)
@@ -173,6 +182,13 @@ class GdnCommit:
                     raise ValueError(
                         f"layer {i}: {name} must be the head-major sharded [{HEADS}, {self.rows}, 128, 128] fp32 state "
                         f"(QWEN4_GDN_P3=1), got {t.shape} {t.dtype}"
+                    )
+                if (
+                    t.memory_config() != want
+                ):  # audit L2: the kernel's page_of() and the one-chunk-one-bank argument need exactly this layout
+                    raise ValueError(
+                        f"layer {i}: {name} layout {t.memory_config()} is not the head-major DRAM layout {want} "
+                        f"(gdn_step.state_memory_config)"
                     )
             same = lambda a, b: fp.accessor_args(a) == fp.accessor_args(b)  # noqa: E731
             if not all(same(r, ref.ring[0]) for r in s.ring):
@@ -193,6 +209,29 @@ class GdnCommit:
         a, b, c, w1 = (r.buffer_address() for r in s.ring)
         return [a, b, c, w1, s.w2.buffer_address(), s.snap.buffer_address(), s.state.buffer_address()]
 
+    def _check_unique_and_int32(self, addresses):
+        """Audit M2 / L1: the ``7 * layers`` buffers are distinct buffers (a layer-to-layer alias would be a race nothing guards) and every address fits the
+        host table's int32 words (the device reads them back as uint32, bit-preserving; a wrapped address would be a silent wrong write).
+        """
+        keys = [
+            (str(t.memory_config().buffer_type), a)
+            for s, row in zip(self.shards, addresses)
+            for t, a in zip((*s.ring, s.w2, s.snap, s.state), row)
+        ]
+        if len(set(keys)) != len(keys):
+            raise ValueError(
+                f"gdn_commit: {len(keys) - len(set(keys))} of the {len(keys)} layer buffers share an address"
+            )
+        if max(a for row in addresses for a in row) >= 1 << 31:
+            raise ValueError("gdn_commit: a buffer address does not fit the int32 table words")
+
+    def table_matches(self):
+        """Read the device table back (every shard of the mesh) and compare with the host words: one bool per shard."""
+        got = ttnn.to_torch(self.table, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        got = got.reshape(-1, len(self._host)).to(torch.int64) & 0xFFFFFFFF
+        want = torch.from_numpy(self._host.astype(np.int64) & 0xFFFFFFFF)
+        return [bool(torch.equal(g, want)) for g in got]
+
     def check_addresses(self):
         """The table's addresses still name the layers' buffers (a deallocated and reallocated tensor would move them): raises otherwise."""
         for layer, s in enumerate(self.shards):
@@ -205,10 +244,11 @@ class GdnCommit:
 
     # ---- per round --------------------------------------------------------------------------------------------------------------------
     def set_accept(self, acc):
-        """Flags of the round: ``acc`` [rows] (nonzero / True = the lane advanced 2).  Host to device copy; not traced."""
+        """Flags of the round: ``acc`` [rows] (nonzero / True = the lane advanced 2).  Host to device copy; not traced.  Re-verifies the buffer addresses."""
         acc = np.asarray(acc)
         if acc.shape != (self.rows,):
             raise ValueError(f"accept flags must be [{self.rows}], got {acc.shape}")
+        self.check_addresses()  # audit M2: every round, not only the first launch (about 210 host calls)
         self._host[: self.rows] = (acc != 0).astype(np.int32)
         self._upload()
 

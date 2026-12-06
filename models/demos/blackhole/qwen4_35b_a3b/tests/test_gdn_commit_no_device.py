@@ -210,13 +210,16 @@ class MC:
         return self._sharded
 
 
+STATE_MC = MC(ttnn.BufferType.DRAM, True)  # the one head-major layout the fake ``state_memory_config`` hands out
+
+
 class FT:
     _next = 0x1000
 
     def __init__(self, shape, dtype, layout, buf, sharded=False, kind="x"):
         self.shape, self.dtype, self.layout, self.kind = tuple(shape), dtype, layout, kind
         FT._next += 0x10000
-        self.addr, self.mc, self.host = FT._next, MC(buf, sharded), None
+        self.addr, self.mc, self.host = FT._next, STATE_MC if sharded else MC(buf, sharded), None
 
     def memory_config(self):
         return self.mc
@@ -254,6 +257,7 @@ def faked(monkeypatch):
         return out
 
     monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    monkeypatch.setattr(gc, "_state_memory_config", lambda rows, mesh: STATE_MC)
     monkeypatch.setattr(ttnn, "from_torch", from_torch)
     monkeypatch.setattr(
         ttnn,
@@ -349,6 +353,47 @@ def test_validation(faked):
         gc.GdnCommit(mixed, Mesh())
     with pytest.raises(ValueError, match="table scratch"):  # allow-pytest.raises: run with --noconftest
         gc.GdnCommit([Shard(4) for _ in range(61)], Mesh())
+
+
+def test_validation_audit_hardening(faked, monkeypatch):
+    # M2: two layers sharing a buffer address (same buffer type) is refused up front
+    twins = [Shard(4), Shard(4)]
+    twins[1].state.addr = twins[0].state.addr
+    with pytest.raises(ValueError, match="share an address"):  # allow-pytest.raises: run with --noconftest
+        gc.GdnCommit(twins, Mesh())
+    # L1: an address that does not fit the int32 table words
+    wide = Shard(4)
+    wide.ring[0].addr = 1 << 31
+    with pytest.raises(ValueError, match="int32"):  # allow-pytest.raises: run with --noconftest
+        gc.GdnCommit([wide], Mesh())
+    # L2: a sharded state that is not exactly the head-major layout
+    other = Shard(4)
+    other.snap.mc = MC(ttnn.BufferType.DRAM, True)
+    with pytest.raises(ValueError, match="head-major DRAM layout"):  # allow-pytest.raises: run with --noconftest
+        gc.GdnCommit([other], Mesh())
+    # M2: the addresses are re-verified by every set_accept, not only by the first run
+    shards = [Shard(4), Shard(4)]
+    c = gc.GdnCommit(shards, Mesh())
+    c.set_accept(np.array([1, 0, 1, 0]))
+    shards[1].snap.addr += 0x40
+    with pytest.raises(RuntimeError, match="moved"):  # allow-pytest.raises: run with --noconftest
+        c.set_accept(np.array([1, 0, 1, 0]))
+
+
+def test_table_readback(faked, monkeypatch):
+    c = gc.GdnCommit([Shard(4)], Mesh())
+    dev = c._host.astype(np.int64) & 0xFFFFFFFF
+    monkeypatch.setattr(ttnn, "ConcatMeshToTensor", lambda mesh, dim: None)
+    monkeypatch.setattr(ttnn, "to_torch", lambda t, mesh_composer=None: torch.from_numpy(np.stack([dev, dev])).int())
+    assert c.table_matches() == [True, True]
+    dev = dev.copy()
+    dev[36] ^= 1  # one shard disagrees
+    monkeypatch.setattr(
+        ttnn,
+        "to_torch",
+        lambda t, mesh_composer=None: torch.from_numpy(np.stack([c._host.astype(np.int64), dev]).astype(np.int64)),
+    )
+    assert c.table_matches() == [True, False]
 
 
 # ---- the V2 round driver ---------------------------------------------------------------------------------------------------------------
