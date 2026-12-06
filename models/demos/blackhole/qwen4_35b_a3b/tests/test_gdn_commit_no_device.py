@@ -360,6 +360,7 @@ def _v2_model(committer):
     calls = []
     m = MtpV2Model.__new__(MtpV2Model)
     m.committer, m.ple_lane, m.driver = committer, None, None
+    m._pending = True  # a round ran
     m.opts = SimpleNamespace(use_trace=False)
     m.v2 = SimpleNamespace(mutate_ring=False, set_accept=lambda acc: calls.append(("v2_masks", list(acc))))
     m.layers = [SimpleNamespace(commit_v2=lambda i=i: calls.append(("layer", i))) for i in range(3)]
@@ -377,6 +378,7 @@ def test_round_commit_with_the_batched_program_skips_the_per_layer_chain():
     m.commit(np.array([5, 6]), np.array([True, False]))
     assert calls == [("flags", [True, False]), ("run",)] and v2calls == []  # no mask uploads, no per-layer wheres
     m.v2.mutate_ring = True
+    m._pending = True
     with pytest.raises(ValueError, match="mutation"):  # allow-pytest.raises: run with --noconftest
         m.commit(np.array([5, 6]), np.array([True, False]))
 
@@ -416,3 +418,17 @@ def test_both_kernels_compile_and_the_plan_is_consistent_on_the_mock_device(rows
     out = r.stdout + r.stderr
     assert "PLAN PROBLEM" not in out, [ln for ln in out.splitlines() if "PLAN PROBLEM" in ln]
     assert "PLAN OK" in out and "COMPILED" in out, out[-3000:]
+
+
+def test_driver_enforces_one_commit_per_round():
+    """Audit 3, Q8: a commit is not idempotent and a replayed trace never runs Python, so the DRIVER counts: commit needs a pending round and clears it,
+    a second round needs the first committed."""
+    m, calls = _v2_model(None)
+    m.commit(np.array([5, 6]), np.array([True, False]))
+    assert not m._pending
+    with pytest.raises(RuntimeError, match="no uncommitted round"):  # allow-pytest.raises: run with --noconftest
+        m.commit(np.array([5, 6]), np.array([True, False]))
+    assert len(calls) == 4, "the refused second commit must not touch the device"
+    m._pending = True
+    with pytest.raises(RuntimeError, match="not committed"):  # allow-pytest.raises: run with --noconftest
+        m.round(None, None, None)

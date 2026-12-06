@@ -214,3 +214,109 @@ def test_unrun_paths_are_refused_without_the_opt_in(monkeypatch):
     monkeypatch.setattr(g, "UNRUN_OK", True)
     with pytest.raises(ValueError, match="l1_budget"):  # allow-pytest.raises: run with --noconftest
         g.run2(*[None] * 12)
+
+
+# ---- audit 3 host-side fixes (A3-1 .. A3-5, A3-8) ----------------------------------------------------------------------------------------------
+class FT:
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+
+def ring_args(layers=2, rows=32, **bad):
+    shapes = dict(
+        r0=(layers, 1, rows, 2048),
+        r1=(layers, 1, rows, 2048),
+        r2=(layers, 1, rows, 2048),
+        sa=(layers, 1, rows, 2048),
+        sb=(layers, 1, rows, 2048),
+    )
+    shapes.update(bad)
+    return [FT(shapes["r0"]), FT(shapes["r1"]), FT(shapes["r2"])], FT(shapes["sa"]), FT(shapes["sb"])
+
+
+def test_a3_1_ring_page_base_and_shapes_are_checked(monkeypatch):
+    monkeypatch.setattr(g, "UNRUN_OK", True)
+    ring, sa, sb = ring_args()
+    g.check_ring_pages(ring, sa, sb, 0, 32)
+    g.check_ring_pages(ring, sa, sb, 64, 32)  # layer 1 of 2
+    for base, msg in ((32, "multiple"), (-64, "multiple"), (128, "outside"), (192, "outside")):
+        with pytest.raises(ValueError, match=msg):  # allow-pytest.raises: run with --noconftest
+            g.check_ring_pages(ring, sa, sb, base, 32)
+    ring, sa, sb = ring_args(sa=(1, 1, 32, 2048))  # a stage tensor of another depth
+    with pytest.raises(ValueError, match="stage_a"):  # allow-pytest.raises: run with --noconftest
+        g.check_ring_pages(ring, sa, sb, 0, 32)
+    ring, sa, sb = ring_args(r2=(2, 1, 16, 2048))
+    with pytest.raises(ValueError, match=r"ring\[2\]"):  # allow-pytest.raises: run with --noconftest
+        g.check_ring_pages(ring, sa, sb, 0, 32)
+    ring, sa, sb = ring_args(rows=16)  # the host rows must match the ring's tile rows
+    with pytest.raises(ValueError, match="must be"):  # allow-pytest.raises: run with --noconftest
+        g.check_ring_pages(ring, sa, sb, 0, 32)
+
+
+def test_a3_1_stacked_ring_is_an_unrun_path(monkeypatch):
+    monkeypatch.setattr(g, "UNRUN_OK", False)
+    ring, sa, sb = ring_args()
+    g.check_ring_pages(ring, sa, sb, 0, 32)  # layer 0 of one program: the audited shape of use
+    with pytest.raises(RuntimeError, match="NEVER run"):  # allow-pytest.raises: run with --noconftest
+        g.check_ring_pages(ring, sa, sb, 64, 32)
+
+
+def test_a3_8_unrun_guard_reads_the_env_at_call_time(monkeypatch):
+    monkeypatch.setattr(g, "UNRUN_OK", None)
+    monkeypatch.delenv("QWEN4_GDN2_UNRUN_OK", raising=False)
+    with pytest.raises(RuntimeError, match="NEVER run"):  # allow-pytest.raises: run with --noconftest
+        g.require_unrun_ok("x")
+    monkeypatch.setenv("QWEN4_GDN2_UNRUN_OK", "1")  # set AFTER import: honoured
+    g.require_unrun_ok("x")
+
+
+def test_a3_2_flag_words_are_checked_on_the_host(monkeypatch):
+    import torch
+
+    g.check_flag_words(torch.tensor([0, 1, 1, 0]))
+    for bad in ([2, 0], [0, 7], [0xFFFFFFFF, 0]):
+        with pytest.raises(ValueError, match="0 or 1"):  # allow-pytest.raises: run with --noconftest
+            g.check_flag_words(torch.tensor(bad, dtype=torch.int64))
+    g.check_flag_words(torch.tensor([2, 0]), allow_nonbinary=True)  # the smoke's normalisation probe
+    with pytest.raises(ValueError, match="0 or 1"):  # allow-pytest.raises: run with --noconftest
+        g.alloc_sel(None, values=torch.tensor([0, 2]))  # refused before any device call
+
+
+def test_a3_2_commit_step_has_no_unvalidated_op_by_default(monkeypatch):
+    calls = []
+    for name in ("ne", "typecast", "to_layout", "transpose", "slice", "bitwise_xor", "where", "copy", "deallocate"):
+        monkeypatch.setattr(g.ttnn, name, lambda *a, _n=name, **k: calls.append(_n) or FT((1, 1, 32, 1)))
+    monkeypatch.setattr(g, "UNRUN_OK", False)
+    monkeypatch.setattr(g, "ACCEPT_NORM", "off")
+    sel, ring, acc = FT((1, 1, 1, 32)), [FT((1, 1, 32, 2048))] * 3, FT((1, 1, 1, 32))
+    g.commit_step(sel, ring, FT((1, 1, 32, 2048)), FT((1, 1, 32, 2048)), acc, 32)
+    assert "ne" not in calls and "where" in calls and "bitwise_xor" in calls
+    with pytest.raises(RuntimeError, match="NEVER run"):  # allow-pytest.raises: run with --noconftest
+        g.commit_step(sel, ring, FT((1, 1, 32, 2048)), FT((1, 1, 32, 2048)), acc, 32, normalise=True)
+    monkeypatch.setattr(g, "UNRUN_OK", True)
+    calls.clear()
+    g.commit_step(sel, ring, FT((1, 1, 32, 2048)), FT((1, 1, 32, 2048)), acc, 32, normalise=True)
+    assert calls[0] == "ne"
+
+
+def test_a3_5_step2_budget_accounts_for_the_fifth_ring_tensor():
+    extra = g.extra_ring_bytes_per_core(30, 110)
+    assert extra == -(-30 * 64 * 2048 // 110) and 35_000 < extra < 36_000  # the design doc's +35 KB per core
+    assert g.MODEL_L1_BUDGET_STEP2 == g.MODEL_L1_BUDGET - extra
+    need = g.l1_bytes(3, footprint="model")
+    g.check_l1(3, budget=g.MODEL_L1_BUDGET, footprint="model")  # a standalone run fits the 1-row kernel's bar
+    with pytest.raises(RuntimeError, match="exceed the L1 budget"):  # allow-pytest.raises: run with --noconftest
+        g.check_l1(
+            3, budget=g.MODEL_L1_BUDGET_STEP2, footprint="model"
+        )  # the model does not, by ~24 KB: loud, not a false pass
+    assert 24_000 < need - g.MODEL_L1_BUDGET_STEP2 < 25_000
+
+
+def test_a3_5_first_call_probe_names_the_clash():
+    def clash():
+        raise RuntimeError("static CB region clashes with L1 buffers")
+
+    msg = "do not fit next to the resident"
+    with pytest.raises(RuntimeError, match=msg):  # allow-pytest.raises: run with --noconftest
+        g.first_call_probe(clash)
+    assert g.first_call_probe(lambda: 7) == 7
