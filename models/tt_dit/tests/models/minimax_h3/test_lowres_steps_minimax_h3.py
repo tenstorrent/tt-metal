@@ -334,7 +334,7 @@ def _frame_request(
     number of stages before it. A request for the learned upscale runs in a process that loaded the upscaler, on
     the 4x8 mesh."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
-    for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV, SAMPLER_ENV):
+    for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV, REFINE_STEPS_ENV, SAMPLER_ENV):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -463,8 +463,16 @@ def _asks(lowres, refine, sampler="lcm"):
         ({"last_frame": True, "forwards": 3, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(3, 1, "euler")}, False),
         ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler"), "size": (768, 1344)}, False),
         ({"last_frame": True}, False),
-        ({"last_frame": True, "forwards": 4, "env": {}}, False),  # one pass
         ({"forwards": 3, "env": _asks(3, 1, "euler")}, False),  # a start frame alone
+        # A start and a last frame: one pass of 4 forwards with Euler at 10 s 1344x768 alone.
+        ({"last_frame": True, "forwards": 4, "env": {}}, True),
+        ({"last_frame": True, "forwards": 4, "env": {SAMPLER_ENV: "euler"}}, True),
+        ({"last_frame": True, "forwards": 4, "env": {SAMPLER_ENV: "lcm"}}, False),
+        ({"last_frame": True, "forwards": 4, "env": {}, "seconds": 5}, False),
+        ({"last_frame": True, "forwards": 4, "env": {}, "seconds": 15}, False),
+        ({"last_frame": True, "forwards": 4, "env": {PROMPT_KEYFRAMES_ENV: "1"}}, False),
+        ({"last_frame": True, "forwards": 4, "env": {}, "size": (768, 1344)}, False),
+        ({"last_frame": True, "forwards": 8, "env": {}}, False),
         # Mystic 0.25 on v1t, the same job.
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, True),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "seconds": 5}, True),
@@ -474,6 +482,7 @@ def _asks(lowres, refine, sampler="lcm"):
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 3, "env": _asks(3, 1, None)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 4, "env": {}}, False),
         ({"weights": EROS_MAX_BETA7_FIX1}, False),
         ({"weights": None}, False),
     ],
