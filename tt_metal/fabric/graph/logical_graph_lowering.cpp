@@ -228,20 +228,18 @@ private:
         }
         for (auto& [side, routers] : sides) {
             auto& [owners, aux] = routers;
-            if (aux.size() > owners.size()) {
-                // the design (Galaxy, 2 links per pair) has at most one more link than planes per side: an aux router
-                // with no owner left to pair with has no receive relay, so it lands only its own chip's traffic, and
-                // nothing splits onto it
-                log_warning(
-                    tt::LogFabric,
-                    "fabric graph: {} {} has {} link(s) on no routing plane but {} owning one: {} unpaired, landing "
-                    "only for this chip",
-                    side.first,
-                    *side.second,
-                    aux.size(),
-                    owners.size(),
-                    aux.size() - owners.size());
-            }
+            // the design (#65599) pairs each aux router with one owner: at most two links per plane on a side. An aux
+            // router with no owner left has no receive relay, and the peer, knowing nothing of this domain's planes,
+            // sends on its link anyway: whatever it sends there for another chip could go nowhere, and its sender
+            // would stall on credits. Refuse the topology at build instead.
+            TT_FATAL(
+                aux.size() <= owners.size(),
+                "fabric graph: {} {} has {} live inter-domain link(s) on no routing plane but only {} owning one: "
+                "more than two links per routing plane on an inter-domain side is not supported (#65599)",
+                side.first,
+                *side.second,
+                aux.size(),
+                owners.size());
             // an owner taking a down router's relay scatters what it receives onto that plane, through the same VC0
             // downstream register a split's credits come back on: it takes no split (with live links on the lowest
             // planes, such a side has no aux router anyway)

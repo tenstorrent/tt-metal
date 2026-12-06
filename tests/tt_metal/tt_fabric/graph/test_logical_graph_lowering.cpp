@@ -1664,10 +1664,19 @@ TEST(FabricGraphSplit, ADownLinkPastTheChipsPlanesHasNoRouter) {
 }
 
 TEST(FabricGraphSplit, AuxWithNoFreeOwnerTakesNoSplit) {
-    // plane 0 is down and relays into plane 1 (which scatters); plane 2's aux router pairs with no free owner
+    // chan 8 down, 9 and 10 live, on a chip routing two planes: the live links take planes 0 and 1, the down one
+    // plane 2, past the chip's planes. No aux router, so nothing splits.
     const auto [ports, g, rules] = lower_with_perimeter(chip0_north({false, true, true}));
     EXPECT_TRUE(splits_of(g).empty());
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphReceiveRelay, MoreThanTwoLinksPerPlaneIsRefused) {
+    // four live links on a side of a chip routing one plane: one owner, three aux routers. Only one pairs; the other
+    // two would have no receive relay, and the peer sends on them anyway. Refused at build.
+    EXPECT_ANY_THROW(lower_with_perimeter(chip0_north({true, true, true, true}), /*with_vc1=*/false, /*domain_planes=*/1));
+    // two links per plane is the design's limit
+    EXPECT_NO_THROW(lower_with_perimeter(chip0_north({true, true}), /*with_vc1=*/false, /*domain_planes=*/1));
 }
 
 }  // namespace
