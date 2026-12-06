@@ -2354,8 +2354,11 @@ struct RealDmaRouter {
             this);
     }
 
-    // One engine sweep; a slow queue's descriptors are hidden from it (rd parked at wr, restored after). Entries the
-    // sweep moves into the slow queue's ring land at wr, past the hidden ones, so restoring rd keeps them all.
+    // One engine sweep; a slow queue's descriptors are hidden from it (rd parked at wr, restored after).
+    // Precondition: the sweep must not move a common-queue entry into the slow queue. move_common runs before the pops
+    // in the same sweep, so a moved entry would land at wr == the parked rd and be executed ahead of the hidden ones,
+    // and restoring rd would then corrupt the ring. The test keeps the slow queue's ring full (wr - cpl_rd == depth)
+    // with no completions while it is slow, so move_common never has room to move into it; this checks that.
     void engine_step() {
         if (!slow) {
             engine.step();
@@ -2363,8 +2366,12 @@ struct RealDmaRouter {
         }
         yukon::SoftDmaQueue& q = env.shared.q[slow_queue];
         const uint32_t rd = q.rd;
-        q.rd = q.wr;
+        const uint32_t wr = q.wr;
+        q.rd = wr;
         engine.step();
+        if (q.wr != wr) {
+            ADD_FAILURE() << "engine moved a common-queue entry into the slow queue; the hook's precondition broke";
+        }
         q.rd = rd;
     }
 
