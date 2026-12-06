@@ -173,6 +173,8 @@ private:
     std::unique_ptr<ttnn::distributed::MeshToTensor> composer_;
     ttnn::Tensor device_tensor_;
     std::optional<TensorSpec> per_shard_spec_;
+    // span reads: the mapped host tensor each transfer lands in, allocated on the first span read and reused
+    std::optional<ttnn::Tensor> span_host_tensor_;
 
     std::vector<std::unique_ptr<distributed::D2HSocket>> sockets_;
     std::map<distributed::MeshCoordinate, CoreCoord> service_cores_;

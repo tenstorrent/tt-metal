@@ -212,6 +212,9 @@ class TtPrefillRuntime:
         # dflash branches are inert). Its tap closure + last-rank K/V caches are set there.
         self._on_layer_hidden = None
         self.drafter = None
+        # DFlash 2 raw tap export (PREFILL_DFLASH_TAPS), set by set_dflash_tap_export() before capture_trace().
+        self.tap_export = None
+        self._tap_capturing = False
         self._dflash_k_cache = None
         self._dflash_v_cache = None
         self.mtp_predictor = None
@@ -1110,16 +1113,19 @@ class TtPrefillRuntime:
             self._forward_traced(kv_caches)  # compile zero_padded_kv_cache + ack path (no real ack fires)
             ttnn.synchronize_device(self.mesh_device)
             controller.set_layer_ack_callback(self._on_layer_complete)
-        elif self._trace_d2h_service is not None:
+        elif self._trace_d2h_service is not None or self.tap_export is not None:
             # Same reason as above — the ack programs were not compiled by _prepare_trace's warm pass, and
             # a capture cannot absorb a program-cache miss. The D2H ack has no no-op stand-in (it is a
             # device op, not a callback), so this warm pass emits num_layers REAL records. The caller is
-            # required to drain them; see set_d2h_ack_service().
+            # required to drain them; see set_d2h_ack_service(). The tap export's programs are warmed here
+            # too; its one warm transfer is counted in tap_export.warmup_transfers for the reader to drop.
             self._forward_traced(kv_caches)
             ttnn.synchronize_device(self.mesh_device)
 
         controller.begin_capture()
+        self._tap_capturing = True
         out = self._forward_traced(kv_caches)
+        self._tap_capturing = False
         controller.end_capture()
         ttnn.synchronize_device(self.mesh_device)
         # Allocated inside the capture: the trace owns that address.
@@ -1694,6 +1700,9 @@ class TtPrefillRuntime:
             )
             if self.config.is_first_rank:
                 model_input = union.trunk
+        on_layer_hidden, staged_taps = self._on_layer_hidden, None
+        if self.tap_export is not None:
+            on_layer_hidden, staged_taps = self.tap_export.hook(self._on_layer_hidden)
         out = self.model.forward(
             model_input,
             kv_caches.kvpe,  # unwrap the engine-owned container to the primary MLA cache (mirrors prefill_chunk)
@@ -1712,11 +1721,13 @@ class TtPrefillRuntime:
             cache_user_id=0,
             metadata=self._trace_metadata,
             **self._seed_kwargs(self._trace_indices_in),
-            on_layer_hidden=self._on_layer_hidden,
+            on_layer_hidden=on_layer_hidden,
             mtp_union=union if self.mtp_predictor is not None else None,
             mtp_geometry=self._trace_mtp_geometry,
             input_is_embedded=union is not None and self.config.is_first_rank,
         )
+        if staged_taps is not None:
+            self.tap_export.send(staged_taps, self._trace_metadata_msg, warmup=not self._tap_capturing)
         if mtp:
             if union is not None:
                 union.deallocate()
@@ -2202,6 +2213,8 @@ class TtPrefillRuntime:
                 else:
                     ttnn.copy(indexer_indices, self._trace_indices_in)
                     ttnn.deallocate(indexer_indices)
+            if self.tap_export is not None:
+                self.tap_export.gate()
             self._controller.replay(variant=mtp_variant)
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
@@ -2386,6 +2399,14 @@ class TtPrefillRuntime:
             self.config.forward_chunks == 1 or self._controller is not None
         ), "use_trace: a packed runtime's set_d2h_ack_service() must run AFTER compile()"
         self._trace_d2h_service = d2h_service
+
+    def set_dflash_tap_export(self, tap_export) -> None:
+        """Register the DFlash 2 tap export (dflash_prefill/tap_export.py) for a traced one-chunk forward, before
+        capture_trace(): its sends are device ops recorded into the capture."""
+        assert self.config.use_trace, "PREFILL_DFLASH_TAPS exports from the traced forward only (PREFILL_USE_TRACE=1)"
+        assert self.config.forward_chunks == 1, "PREFILL_DFLASH_TAPS does not support packed forwards yet"
+        assert not self._trace_captured, "set_dflash_tap_export() must run BEFORE capture_trace()"
+        self.tap_export = tap_export
 
     def _kvpe_base_address(self, kv_caches: MlaKvCaches) -> int:
         """This stage's primary KV base DRAM address, the anchor of the KVPE stage. `.kvpe` is an
