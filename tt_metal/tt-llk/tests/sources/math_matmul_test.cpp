@@ -66,6 +66,11 @@ constexpr bool matmul_true_main_key = false;
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+#if defined(ARCH_BLACKHOLE) && (defined(MATMUL_ROW_LE_8) || defined(MATMUL_TRUE_MAIN))
+constexpr std::uint32_t matmul_max_row_tiles = 8;
+#elif defined(ARCH_BLACKHOLE)
+constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
+#endif
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_PACK_KEYS)
 // the cells that unpack per row, matmul_block's rule (matmul.h llk_matmul_unhoist_cell)
 constexpr bool matmul_unhoist_k = ckernel::matmul_unhoist_cell(
@@ -119,6 +124,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B           = params.buffer_B;
 #endif
 
+#ifdef ARCH_BLACKHOLE
+    // the test chooses the 8-bit stream at compile time, as a kernel's compile-time formats do
+#ifdef MATMUL_STREAM_NARROW
+    [[maybe_unused]] constexpr bool stream_narrow = !is_fp32_dest_acc_en;
+#else
+    [[maybe_unused]] constexpr bool stream_narrow = false;
+#endif
+#ifdef MATMUL_STREAM_Z
+    [[maybe_unused]] constexpr std::uint32_t stream_z = 4;
+#else
+    [[maybe_unused]] constexpr std::uint32_t stream_z = 0;
+#endif
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS 0, 0, false, stream_narrow, stream_z, matmul_reuse_dir_k
+#define MATMUL_UNPACK_TEMPLATE_ARGS \
+    0, 0, false, get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>(), matmul_hoist_rows, matmul_max_row_tiles, stream_z, matmul_reuse_dir_k
+#if defined(MATMUL_MAIN_ROW_MOP) && MATMUL_MAIN_ROW_MOP
+// main's row MOP consumes main's unpack sequence, as in the opt-in kernels: no keyed unpack form
+#undef MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#undef MATMUL_UNPACK_TEMPLATE_ARGS
+#define MATMUL_UNPACK_TEMPLATE_ARGS 0, 0, false, 16, !matmul_unhoist_k
+#endif
+#else
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#define MATMUL_UNPACK_TEMPLATE_ARGS
+#endif
+
     const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
     const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
@@ -141,7 +173,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             TILE_SIZE_UNPACK_A);
 #endif
 #line 114
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+        _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_INIT_TEMPLATE_ARGS>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -163,7 +195,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        _llk_unpack_AB_matmul_<>(
+                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_TEMPLATE_ARGS>(
                             L1_ADDRESS(buffer_A[0]),
                             L1_ADDRESS(buffer_B[0]),
                             j,
@@ -227,6 +259,9 @@ constexpr bool matmul_dd_main_end = false;
 #include "llk_math_matmul.h"
 #ifndef MATMUL_MAIN_ROW_MOP
 #define MATMUL_MAIN_ROW_MOP 0
+#endif
+#if MATMUL_MAIN_ROW_MOP
+#include "llk_math_matmul_main_rm_lib.h"
 #endif
 #ifdef MATMUL_SFPU_AFTER
 // an SFPU op after the matmul block in one kernel (init once at the start, as Metal's full inits do): a negation of every tile of the block
