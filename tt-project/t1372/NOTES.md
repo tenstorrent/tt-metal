@@ -104,3 +104,7 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
   ROWS note for part A (count the characters BEFORE posting, at most 900); the sulphur recipe note only if an arm
   holds; if none holds, the Mystic author's own setup as one arm; if HyperFlow 8 one pass keeps and no LightX2V arm
   holds, name the refine-pass code follow-up; the final message with both tables; `ttp obligation receipt o497`.
+- Correction to (i) above: 8+3 is about 14.0 s, +2.8 s over 4+3, not 13.3 s (the 6+3 clips cost +1.7 s for 2 more
+  small forwards; served Mystic 8+3 is 13.96 s). Estimate, not measured here.
+- Part B's answer text as handed off in run 4965: /home/smarton/fasth3/data/t1372/tmp/msgB.txt (result.json `message`).
+  The final message adds part A's table, the model card and sources lines and the spend rows.
