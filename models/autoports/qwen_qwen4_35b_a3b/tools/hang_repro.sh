@@ -2,9 +2,9 @@
 # Decode-hang repro for the served gpqa_cut8_172k stop (B=8, 3 active rows, ~102.4K, page-table reloads): a 9.5M
 # all-reduce iteration soak (2^23 lead) first, then the vLLM-block crossing cases (test_decode_stack --cross-pos), then fixed-position traced timing at long context.
 # A stall monitor runs live tt-triage once per case when the case prints nothing for STALL_S (default 120 s, under
-# devjob's HANG_S 300), so the dump shows which RISC waits on what before the watchdog kills the job.
+# devjob's HANG_S; see run_case), so the dump shows which RISC waits on what.
 # Run from the repo root under devjob:
-#   PRIO=1 SNAPSHOT=1 HANG_S=300 bash models/autoports/qwen_qwen4_35b_a3b/tools/devjob.sh hang_repro 6000 \
+#   PRIO=1 SNAPSHOT=1 HANG_S=900 bash models/autoports/qwen_qwen4_35b_a3b/tools/devjob.sh hang_repro 6000 \
 #     bash models/autoports/qwen_qwen4_35b_a3b/tools/hang_repro.sh <out_dir> [start_by_utc]
 set -u
 OUT=${1:-/tmp/hang_repro}
@@ -27,30 +27,52 @@ CASES=${CASES:-"STEP_AR CROSS_B8 CROSS_B3 FIXED LONG_B8"}
 want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 FIXED="$BASE --time-iters 200 --distinct"
 
-run_case() {  # name, command...: the case's output goes to the job log (devjob's hang watchdog sees it) and a file
+TB="python3 /home/ubuntu/bringup/tt-metal/models/autoports/qwen_qwen4_35b_a3b/tools/triage_big.py"
+triage() {  # name tag: live tt-triage (raised Cap'n Proto limit, see triage_big.py) -> $OUT/<name>_<tag>.*
+  local f="$OUT/${1}_$2"
+  timeout 120 $TB --probe 2>&1 | grep "^\[probe\]"
+  timeout 240 $TB --disable-progress --disable-colors --llm-output-path="$f.csv" --triage-summary-path="${f}_summary.txt" \
+    > "$f.txt" 2>&1
+  echo "[triage] $1 $2: rc=$? ($(wc -l < "$f.txt") lines, $(grep -c ": pass" "$f.txt") pass, $(grep -c ": FAIL" "$f.txt") FAIL) -> $f.*"
+  grep -E ": FAIL" "$f.txt" | head -n 5
+}
+
+# a case's output goes to the job log (devjob's hang watchdog sees it) and a file. The stall monitor arms at the
+# case's first [cross] / [soak] line (not during build / fill). EARLY_AT (a log pattern, default "step 2000:"): one
+# live triage on the healthy run, so the dump path is known to work. On a stall (no output for STALL_S): triage, wait
+# STALL_S, triage again (same waits = a hang, not slowness), then kill the case: rc 99, no further cases run
+run_case() {
   local name=$1
   shift
   local log="$OUT/$name.log"
-  echo "RUN $name"
+  echo "RUN $name $(date -u +%H:%M:%SZ)"
   : > "$log"
   "$@" > >(tee "$log") 2>&1 &
-  local pid=$! triaged=0
+  local pid=$! armed=0 early=0 hung=0
   while kill -0 $pid 2>/dev/null; do
     sleep 10
+    [ $armed = 0 ] && grep -qE "^\[(cross|soak)\]" "$log" && armed=1
+    if [ $early = 0 ] && [ -n "${EARLY_AT:-}" ] && grep -q -- "$EARLY_AT" "$log"; then
+      early=1
+      triage "$name" early
+    fi
     local age=$(( $(date +%s) - $(stat -c %Y "$log") ))
-    if [ $triaged = 0 ] && [ $age -ge "$STALL_S" ]; then
-      triaged=1
-      echo "[stall] $name: no output for ${age} s: live tt-triage -> $OUT/${name}_triage.*"
-      timeout 150 python3 /home/ubuntu/bringup/tt-metal/tools/tt-triage.py --disable-progress --disable-colors \
-        --llm-output-path="$OUT/${name}_triage.csv" --triage-summary-path="$OUT/${name}_triage_summary.txt" \
-        > "$OUT/${name}_triage.txt" 2>&1
-      echo "[stall] tt-triage rc=$? ($(wc -l < "$OUT/${name}_triage.txt") lines)"
-      grep -iE "waiting|stuck|hang|FAIL" "$OUT/${name}_triage_summary.txt" 2>/dev/null | head -n 20
+    if [ $armed = 1 ] && [ $age -ge "$STALL_S" ]; then
+      hung=1
+      echo "[stall] $name: no output for ${age} s ($(date -u +%H:%M:%SZ)), last line: $(tail -n 1 "$log" | cut -c1-160)"
+      triage "$name" stall1
+      sleep "$STALL_S"
+      triage "$name" stall2
+      echo "[stall] $name: killing the case (pid $pid) $(date -u +%H:%M:%SZ)"
+      kill $pid; sleep 5; kill -9 $pid 2>/dev/null
+      break
     fi
   done
   wait $pid
   local rc=$?
-  echo "rc=$rc ($name)"
+  [ $hung = 1 ] && rc=99
+  echo "rc=$rc ($name) $(date -u +%H:%M:%SZ)"
+  [ $rc = 99 ] && { echo "hang_repro: HANG in $name, stopping (boards need a reset)"; exit 99; }
   return $rc
 }
 
@@ -66,22 +88,18 @@ want CROSS_B3 && { run_case CROSS_B3 $CROSS --B 3; c3=$?; }
 if want FIXED; then  # every row active: B 3 only (B 8 x 100K+ positions exceeds the DRAM pool)
   run_case HANG_B3_100000 $FIXED --B 3 --time-pos 100000
 fi
-# step count, not position: the served run made ~100-110K consecutive replays with no prefill between. One trace, B=8
-# with 3 active rows from 4096, LONG_STEPS (default 140000) replays without a reset (positions reach ~144K, page-table
-# reloads every 1024 steps as served). Only when both crossing cases passed, and only if it can end by LONG_END_BY
-# (default 09:00Z 12-06) at LONG_EST_S (default 2700 s)
-LONG_STEPS=${LONG_STEPS:-140000}
+# step count, not position: one trace, B=8 with 3 active rows from 4096, LONG_STEPS replays without a reset, page-table
+# reloads every 1024 steps as served. hang_repro2 hung after step 45000 (pos ~49.1K). Cap: positions < max-ctx 172032
+# (row 2 starts at 4300: 167700 steps). Every case is gated to end by LONG_END_BY at its estimate.
+LONG_STEPS=${LONG_STEPS:-167000}
 LONG_END_BY=${LONG_END_BY:-2026-12-06 09:00}
-LONG_EST_S=${LONG_EST_S:-2700}
-if ! want LONG_B8; then
-  :
-elif [ $c8 = 0 ] && [ $c3 = 0 ]; then
-  if [ $(( $(date +%s) + LONG_EST_S )) -le "$(date -u -d "$LONG_END_BY" +%s)" ]; then
-    run_case LONG_B8 $BASE $NB --time-pos 4300 --cross-pos 4096,4200,4300 --cross-steps "$LONG_STEPS" --cross-every 1000 --B 8
-  else
-    echo "LONG_B8: skipped (would not end by $LONG_END_BY)"
-  fi
-else
-  echo "LONG_B8: skipped (a crossing case failed: rc $c8 / $c3)"
-fi
+fits() { [ $(( $(date +%s) + $2 )) -le "$(date -u -d "$LONG_END_BY" +%s)" ] || { echo "$1: skipped (would not end by $LONG_END_BY)"; return 1; }; }
+LONG="$BASE $NB --time-pos 4300 --cross-pos 4096,4200,4300 --cross-every 1000"
+want LONG_B8 && fits LONG_B8 2700 && run_case LONG_B8 $LONG --cross-steps "$LONG_STEPS" --B 8
+# discriminators: position (start just below the hang position: hangs again at ~49.1K = position, else step count /
+# accumulated), page-table reloads (full table loaded once), batch (B 16 programs, same 3 rows)
+want POS49_B8 && fits POS49_B8 600 && run_case POS49_B8 $BASE $NB --time-pos 48300 --cross-pos 48096,48200,48300 \
+  --cross-every 250 --cross-steps 4000 --B 8
+want PRELOAD_B8 && fits PRELOAD_B8 2700 && run_case PRELOAD_B8 $LONG --cross-preload --cross-steps "$LONG_STEPS" --B 8
+want LONG_B16 && fits LONG_B16 3000 && run_case LONG_B16 $LONG --cross-steps "$LONG_STEPS" --B 16
 echo "hang_repro done"

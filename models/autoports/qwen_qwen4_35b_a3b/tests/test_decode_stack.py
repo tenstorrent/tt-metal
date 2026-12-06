@@ -193,8 +193,8 @@ def cross(args, mesh, st, ds, B):
             bt[u, : nv * dpv] = full[u, : nv * dpv]
         return bt
 
-    for u in range(na):
-        have[u] = pos0[u] // VB + 1
+    for u in range(na):  # --cross-preload: every row's full table once, no reloads
+        have[u] = full.shape[1] // dpv if args.cross_preload else pos0[u] // VB + 1
     st.set_block_table(table())
     pos = pos0 + [-1] * (32 - na)
     st.decode.set(HS.DecodeState.rows([1] * 32, [p & 0xFFFFFFFF for p in pos], [(1, 1)] * 32, list(range(32)),
@@ -623,6 +623,11 @@ def main():
                    help="KV pool in 128-token device blocks (default B x max-ctx blocks; the served gpqa_cut8 pool: "
                    "5392 = 8 x 674 vLLM blocks). Slots past the pool get no blocks (idle rows only)")  # fmt: skip
     p.add_argument("--cross-steps", type=int, default=600)
+    p.add_argument(
+        "--cross-preload",
+        action="store_true",
+        help="--cross-pos: load every row's full block table once (no page-table reloads)",
+    )
     p.add_argument("--cross-every", type=int, default=25, help="--cross-pos: sync + progress line every N steps")
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
