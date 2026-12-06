@@ -22,7 +22,7 @@ ev497="task #1380 done: text-only keeps the background of ErosMax start-picture 
 for o in o496 o497; do
     [ -e "$BT/receipt-$o.posted" ] && continue
     if [ $o = o496 ]; then ev=$ev496; else ev=$ev497; fi
-    if "$T" obligation receipt --task 1380 $o "$ev" > "$BT/receipt-$o.out" 2>&1; then
+    if "$T" obligation receipt --task 1380 $o "$ev" > "$BT/receipt-$o.out" 2>&1 || "$T" obligation receipt $o "$ev" >> "$BT/receipt-$o.out" 2>&1; then
         TZ=America/Los_Angeles date '+%H:%M PST %m-%d' > "$BT/receipt-$o.posted"
         echo "$o receipt filed"
     else
