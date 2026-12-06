@@ -316,17 +316,28 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     }
     v_endif;
 
-    // Magnitude correction: reciprocal imprecision can cause floor() to be greater than the true floor value.
-    v_if(b > sfpi::vFloat(0.0f) && a > sfpi::vFloat(0.0f)) {
-        sfpi::vFloat diff = result - b;
-        v_if(diff >= sfpi::vFloat(0.0f)) { result = diff; }
-        v_endif;
-    }
+    // Magnitude correction: reciprocal imprecision can make floor() one too low, leaving |result| >= |b|.
+    // Gate it on the sign of b alone: for an exact multiple with a and b of opposite signs the raw
+    // result is b itself, which the sign correction above does not touch. A correct floor can also
+    // give a result that rounds to b (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26), so for
+    // opposite signs only correct when the remainder for the next quotient, computed from a, has the
+    // sign of b. With the same sign a correct floor leaves a - q * b exact, so those lanes always
+    // correct: there the product rounding in next could block a needed correction. Quasar's copy uses a single
+    // |result| >= |b| check without this guard, so there remainder(-1, 2^26) gives 0 (#68018).
+    sfpi::vFloat next = a - (floor_div + 1.0f) * b;
+    // Same-sign lanes always correct. a = -0.0 counts as negative here; its diff never passes the check below.
+    v_if((sfpi::as<sfpi::vInt>(a) ^ sfpi::as<sfpi::vInt>(b)) >= 0) { next = 0.0f; }
     v_endif;
-    v_if(b < sfpi::vFloat(0.0f) && a < sfpi::vFloat(0.0f)) {
-        sfpi::vFloat diff = result - b;
-        v_if(diff <= sfpi::vFloat(0.0f)) { result = diff; }
-        v_endif;
+    sfpi::vFloat diff = result - b;
+    v_if(b > sfpi::vFloat(0.0f)) {
+        v_and(diff >= sfpi::vFloat(0.0f));
+        v_and(next >= sfpi::vFloat(0.0f));
+        result = diff;
+    }
+    v_elseif(b < sfpi::vFloat(0.0f)) {
+        v_and(diff <= sfpi::vFloat(0.0f));
+        v_and(next <= sfpi::vFloat(0.0f));
+        result = diff;
     }
     v_endif;
 
