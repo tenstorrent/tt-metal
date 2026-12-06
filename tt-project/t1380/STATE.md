@@ -22,15 +22,13 @@ Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:
   259280 (bh-glx-110-a08u14) started 21:15:40 PST, 30 min limit, a dd job takes about 23 min there; one clip is on a blx04
   place since 21:08 PST (about 19 min a clip). 21:32 PST: 0 of 18 scores. TT Console's 3 clips are scored: dd 1/0/0.
 ## Per-shape motion rows (the 21:20 PST update; nothing else until the last shape is posted)
-- Detached `t1380post2` (run 5008, $D/postwait1380.sh) posts each shape the minute its 6 scores are in, model-free; it ends
-  0 = all three posted, 5 = a rule line misses on a shape (not sent: word that note by hand), 6 = a note too long,
-  4 = ttp failed, 3 = the list ended and a shape lacks scores, 7 = its 3 h deadline. Log: `tail -c 1500` of
-  tt-project/state/runs/5008/t1380post2.log. The on_pass_cmd of run 5005 was refused (it must write a final hand-off).
-- Per shape (motionpost1380.py --all --post): sulphur reply to 225e7f3275c94fe1 first, then `ROWS motion <shape>` and
-  `ROWS sulphur-note <shape>`; markers $BT/<shape>/{sulphur-note,motion-note,sulphur-note-row}.posted; refreshes TABLE.txt.
-  Print only: python3 -I $D/motionpost1380.py <shape>. By hand: bash $D/motionpost1380.sh (sends nothing twice).
+- Detached `t1380post2` (run 5008, $D/postwait1380.sh; log tt-project/state/runs/5008/t1380post2.log, `tail -c 1500`) posts each
+  shape the minute its 6 scores are in, model-free. Ends 0 = all three posted, 5 = a rule line misses (not sent: word that note
+  by hand), 6 = note too long, 4 = ttp failed, 3 = the list ended and a shape lacks scores, 7 = its 3 h deadline.
+- Per shape: sulphur reply to 225e7f3275c94fe1, then `ROWS motion <shape>` and `ROWS sulphur-note <shape>`; markers
+  $BT/<shape>/{sulphur-note,motion-note,sulphur-note-row}.posted. Print only: python3 -I $D/motionpost1380.py <shape>.
 - List ended and a shape lacks scores: only `ttp detach t1380c --idle-ok "waits on exabox Slurm jobs" --
-  tt-project/harness/bin/fasth3-score --list $BT/shapes-dd.txt` (scored clips are skipped). Posted so far: see the markers.
+  tt-project/harness/bin/fasth3-score --list $BT/shapes-dd.txt` (scored clips are skipped); then bash $D/motionpost1380.sh.
 ## Next (after the last shape is posted; details of each item: `git log -p -1 -- tt-project/t1380/STATE.md` shows the old text)
 1. `ROWS motion console` (dd 1/0/0: the score is not at its floor for every clip of this scene); `python_env/bin/python -I
    $D/table1380.py $BT/t10 > $BT/t10/TABLE.txt.tmp && mv` it over TABLE.txt (the shape tables are refreshed by the post).
