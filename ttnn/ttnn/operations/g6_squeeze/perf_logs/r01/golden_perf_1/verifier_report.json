@@ -1,0 +1,283 @@
+{
+  "summary": {
+    "total": 35,
+    "supported_pass": 0,
+    "supported_fail": 21,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 14
+  },
+  "by_category": {
+    "supported_fail": [
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x2048x3072-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x256x3072-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x2304x3072-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x32x2560-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x32x2560-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x8192x3072-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x8448x3072-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x66x128x32-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x66x128x256-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x130x256x256-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x130x256x32-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x258x512x256-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x258x512x128-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x514x1024x128-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x514x1024x64-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x514x1024x256-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x1026x2048x128-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x1026x2048x64-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op[1x1x131072-d1-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op_loose[1x1x2048x3072-d0-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_golden.py::test_op_loose[1x1x66x128x32-d0-dtype=BFLOAT16-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "failed",
+        "failure_category": "other"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_special_values_bit_exact[tile_1x1x32x2560]",
+        "test_name": "test_special_values_bit_exact[tile_1x1x32x2560]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_special_values_bit_exact[rm_1x1x66x128x32]",
+        "test_name": "test_special_values_bit_exact[rm_1x1x66x128x32]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_distinct_bit_patterns_page_order",
+        "test_name": "test_distinct_bit_patterns_page_order",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_input_unchanged_after_call",
+        "test_name": "test_input_unchanged_after_call",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_negative_dim",
+        "test_name": "test_negative_dim",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_output_metadata[tile_1x32x2560_d0]",
+        "test_name": "test_output_metadata[tile_1x32x2560_d0]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_output_metadata[rm_1x1x131072_d1]",
+        "test_name": "test_output_metadata[rm_1x1x131072_d1]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_no_host_round_trip",
+        "test_name": "test_no_host_round_trip",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_refusals[dim_of_size_32]",
+        "test_name": "test_refusals[dim_of_size_32]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_refusals[dim_4_out_of_range_rank4]",
+        "test_name": "test_refusals[dim_4_out_of_range_rank4]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_refusals[dim_5_out_of_range_rank4]",
+        "test_name": "test_refusals[dim_5_out_of_range_rank4]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_refusals[dim_minus5_out_of_range_rank4]",
+        "test_name": "test_refusals[dim_minus5_out_of_range_rank4]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_refusals[rank_2]",
+        "test_name": "test_refusals[rank_2]",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_squeeze/test_regression.py::test_refusals[l1_interleaved]",
+        "test_name": "test_refusals[l1_interleaved]",
+        "status": "passed"
+      }
+    ]
+  }
+}

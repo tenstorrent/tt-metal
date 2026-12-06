@@ -1,0 +1,9 @@
+{
+  "dtype": [
+    "BFLOAT16"
+  ],
+  "layout": [
+    "TILE",
+    "ROW_MAJOR"
+  ]
+}

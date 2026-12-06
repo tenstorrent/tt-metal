@@ -1,0 +1,10 @@
+{
+  "eval/golden_tests/g6_squeeze/test_golden.py::test_op_loose[1x1x2048x3072-d0-dtype=BFLOAT16-layout=TILE]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  },
+  "eval/golden_tests/g6_squeeze/test_golden.py::test_op_loose[1x1x66x128x32-d0-dtype=BFLOAT16-layout=ROW_MAJOR]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  }
+}
