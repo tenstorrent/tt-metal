@@ -711,6 +711,161 @@ jobs:
     with:
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.llk-ci-docker-image }}
 
+  # ===========================================================================
+  # Merge queue fail-fast
+  # ===========================================================================
+  # One job for each job that the status job below counts. The status job waits
+  # for all jobs, so a merge group with a failed job kept its place in the queue,
+  # and the groups behind it kept their runners, until the slowest job ended.
+  # Each job here cancels the run when its job fails or times out. The status job
+  # then fails at once and the queue removes the entry. They run on merge_group
+  # only. !cancelled() keeps them off when the queue itself cancels the run.
+  # Keep the list equal to required-jobs + optional-jobs of the status job. A job
+  # that is absent here only loses the fail-fast.
+
+  fail-fast-verify-time-budgets:
+    needs: verify-time-budgets
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.verify-time-budgets.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: verify-time-budgets
+
+  fail-fast-asan-build:
+    needs: asan-build
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.asan-build.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: asan-build
+
+  fail-fast-code-analysis:
+    needs: code-analysis
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.code-analysis.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: code-analysis
+
+  fail-fast-runtime-smoke-tests:
+    needs: runtime-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.runtime-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: runtime-smoke-tests
+
+  fail-fast-ttnn-smoke-tests:
+    needs: ttnn-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.ttnn-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: ttnn-smoke-tests
+
+  fail-fast-runtime-examples:
+    needs: runtime-examples
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.runtime-examples.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: runtime-examples
+
+  fail-fast-ttnn-examples:
+    needs: ttnn-examples
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.ttnn-examples.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: ttnn-examples
+
+  fail-fast-model-charts-sync:
+    needs: model-charts-sync
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.model-charts-sync.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: model-charts-sync
+
+  fail-fast-build-docs:
+    needs: build-docs
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.build-docs.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: build-docs
+
+  fail-fast-llk-smoke-tests:
+    needs: llk-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-smoke-tests
+
+  fail-fast-llk-quasar-tests:
+    needs: llk-quasar-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-quasar-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-quasar-tests
+
+  fail-fast-llk-hardware-free-tests:
+    needs: llk-hardware-free-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-hardware-free-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-hardware-free-tests
+
+  fail-fast-train-smoke-tests:
+    needs: train-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.train-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: train-smoke-tests
+
   # GitHub has so many design limitations it's not even funny.
   # This job is purely so we can capture the essence of the workflow as a whole in our status checks.
   workflow-status:
@@ -722,7 +877,8 @@ jobs:
       ${{
         always() &&
         contains(join(needs.*.result, ','), 'success') ||
-        contains(join(needs.*.result, ','), 'failure')
+        contains(join(needs.*.result, ','), 'failure') ||
+        (github.event_name == 'merge_group' && contains(join(needs.*.result, ','), 'cancelled'))
       }}
     needs:
       - asan-build

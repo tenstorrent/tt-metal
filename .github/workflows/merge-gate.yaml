@@ -869,6 +869,227 @@ jobs:
   # Status
   # ===========================================================================
 
+  # ===========================================================================
+  # Merge queue fail-fast
+  # ===========================================================================
+  # One job for each job that the status job below counts. The status job waits
+  # for all jobs, so a merge group with a failed job kept its place in the queue,
+  # and the groups behind it kept their runners, until the slowest job ended.
+  # Each job here cancels the run when its job fails or times out. The status job
+  # then fails at once and the queue removes the entry. They run on merge_group
+  # only. !cancelled() keeps them off when the queue itself cancels the run.
+  # Keep the list equal to required-jobs + optional-jobs of the status job. A job
+  # that is absent here only loses the fail-fast.
+
+  fail-fast-static-checks:
+    needs: static-checks
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.static-checks.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: static-checks
+
+  fail-fast-find-changes:
+    needs: find-changes
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.find-changes.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: find-changes
+
+  fail-fast-build:
+    needs: build
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.build.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: build
+
+  fail-fast-build-tsan:
+    needs: build-tsan
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.build-tsan.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: build-tsan
+
+  fail-fast-build-sweeps:
+    needs: build-sweeps
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.build-sweeps.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: build-sweeps
+
+  fail-fast-runtime-smoke-tests:
+    needs: runtime-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.runtime-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: runtime-smoke-tests
+
+  fail-fast-runtime-basic-tests:
+    needs: runtime-basic-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.runtime-basic-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: runtime-basic-tests
+
+  fail-fast-triage-tests:
+    needs: triage-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.triage-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: triage-tests
+
+  fail-fast-ttnn-smoke-tests:
+    needs: ttnn-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.ttnn-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: ttnn-smoke-tests
+
+  fail-fast-ttnn-basic-tests:
+    needs: ttnn-basic-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.ttnn-basic-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: ttnn-basic-tests
+
+  fail-fast-ttnn-merge-gate-tests:
+    needs: ttnn-merge-gate-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.ttnn-merge-gate-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: ttnn-merge-gate-tests
+
+  fail-fast-models-smoke-tests:
+    needs: models-smoke-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.models-smoke-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: models-smoke-tests
+
+  fail-fast-train-merge-gate-tests:
+    needs: train-merge-gate-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.train-merge-gate-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: train-merge-gate-tests
+
+  fail-fast-scaleout-unit-tests:
+    needs: scaleout-unit-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.scaleout-unit-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: scaleout-unit-tests
+
+  fail-fast-llk-build-quasar-perf:
+    needs: llk-build-quasar-perf
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-build-quasar-perf.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-build-quasar-perf
+
+  fail-fast-llk-unit-tests:
+    needs: llk-unit-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-unit-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-unit-tests
+
+  fail-fast-ttsim-quasar-merge-gate-tests:
+    needs: ttsim-quasar-merge-gate-tests
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.ttsim-quasar-merge-gate-tests.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: ttsim-quasar-merge-gate-tests
+
+  fail-fast-llk-perf-merge-gate-changes:
+    needs: llk-perf-merge-gate-changes
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-perf-merge-gate-changes.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-perf-merge-gate-changes
+
+  fail-fast-llk-perf-merge-gate:
+    needs: llk-perf-merge-gate
+    if: >-
+      ${{ !cancelled() && github.event_name == 'merge_group' &&
+          contains(fromJSON('["failure", "cancelled"]'), needs.llk-perf-merge-gate.result) }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/merge-queue-fail-fast.yaml
+    with:
+      failed-job: llk-perf-merge-gate
+
   # GitHub has so many design limitations it's not even funny.
   # This job is purely so we can capture the essence of the workflow as a whole in our status checks.
   workflow-status:
@@ -880,7 +1101,8 @@ jobs:
       ${{
         always() &&
         contains(join(needs.*.result, ','), 'success') ||
-        contains(join(needs.*.result, ','), 'failure')
+        contains(join(needs.*.result, ','), 'failure') ||
+        (github.event_name == 'merge_group' && contains(join(needs.*.result, ','), 'cancelled'))
       }}
 
     # LLK perf merge gate: llk-perf-merge-gate fails when it did not measure and compare, or on a
@@ -891,20 +1113,24 @@ jobs:
     needs: [static-checks, docker-images, find-changes, build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate-measure, llk-perf-merge-gate]
     runs-on: ubuntu-slim
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 5
+        with:
+          sparse-checkout: .github
       - name: Check if all jobs passed
-        uses: tenstorrent/tt-metal/.github/actions/workflow-status@main
+        uses: ./.github/actions/workflow-status
         with:
           required-jobs: "static-checks, find-changes"
           optional-jobs: "build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate"
         env:
           NEEDS_CONTEXT: "${{ toJSON(needs) }}"
       - if: (failure() && contains(join(needs.*.result, ','), 'failure') && github.event_name == 'merge_group')
-        uses: tenstorrent/tt-metal/.github/actions/slack-report-merge-gate@main
+        uses: ./.github/actions/slack-report-merge-gate
         with:
           slack_webhook_url: ${{ secrets.SLACK_METAL_INFRA_WEBHOOK_URL }}
           owner: ""
       - if: (failure() && contains(join(needs.*.result, ','), 'failure') && github.ref == 'refs/heads/main')
-        uses: tenstorrent/tt-metal/.github/actions/slack-report-merge-gate-main@main
+        uses: ./.github/actions/slack-report-merge-gate-main
         with:
           slack_webhook_url: ${{ secrets.SLACK_METAL_INFRA_WEBHOOK_URL }}
           owner: "U0AK4BVCFM0,S0985AN7TC5"
