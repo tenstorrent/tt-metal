@@ -35,6 +35,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_f
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -224,6 +225,13 @@ class GdnShard:
                 self.out_d = up(torch.zeros(1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, self.w_out.act_mc)
 
     def reset(self, init_state: torch.Tensor | None = None):
+        if (
+            init_state is None and reset_fast.device()
+        ):  # QWEN4_RESET=device: the zero state and ring written on the device into the same buffers
+            reset_fast.zero_(self.state)
+            for slot in self.ring:
+                reset_fast.zero_(slot)
+            return
         rows = self.rows
         state = torch.zeros(rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
         if gdn_p3.enabled():

@@ -39,7 +39,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
@@ -262,6 +262,9 @@ class PleLaneRing:
         return torch.from_numpy(m)
 
     def reset(self):
+        if reset_fast.device():  # QWEN4_RESET=device
+            reset_fast.zero_(self.ring)
+            return
         _upload(torch.zeros(SLOTS, STREAMS, ROWS, HIDDEN), self.ring)
 
     def set_taps(self, pos):

@@ -23,7 +23,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
@@ -532,6 +532,11 @@ class ConverterLayer:
         else:
             ch = self.mix.chain
             for t, dt in ((ch.kv, ttnn.bfloat16), (ch.idx, ttnn.bfloat16), (ch.ring, ttnn.bfloat16)):
+                if (
+                    reset_fast.device()
+                ):  # QWEN4_RESET=device: zeros written on the device into the same buffer, no host tensor
+                    reset_fast.zero_(t)
+                    continue
                 z = ttnn.from_torch(torch.zeros(tuple(t.shape)), dtype=dt, layout=t.layout)
                 ttnn.copy_host_to_device_tensor(z, t)
 

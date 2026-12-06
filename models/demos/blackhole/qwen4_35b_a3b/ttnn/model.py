@@ -49,6 +49,7 @@ from typing import Any, Callable, Generator, Sequence
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
 
 USERS = 32  # one tile row of decode users
 
@@ -398,6 +399,10 @@ class Qwen4Model:
             self.parts.ple_host.reset()
         self.pos = 0
         self._pos_fed = None
+        if (
+            reset_fast.device() and self.driver is not None
+        ):  # ttnn/reset_fast.py: the zeroing ran on the device queue; the batch starts after it
+            self.driver.sync()
 
     # ---- one stage ---------------------------------------------------------------------------------------------------------
     def _stage_body(self, st: Stage, ctx: StepCtx) -> Generator[Seam, Any, None]:
