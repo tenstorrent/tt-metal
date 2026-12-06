@@ -144,6 +144,34 @@ def test_pad_rm_subcoregrids(device, shape, padding, torch_padding, sub_core_gri
     assert_equal(torch_output_tensor, output_tensor)
 
 
+def test_pad_rm_subcoregrids_padded_input_height(device):
+    logical_shape = (1, 2, 2, 32)
+    padded_shape = (1, 2, 4, 32)
+    torch_input = torch.arange(256).reshape(padded_shape).bfloat16()
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    input_tensor = ttnn.reshape(input_tensor, ttnn.Shape(logical_shape), ttnn.Shape(padded_shape))
+    assert tuple(input_tensor.shape) == logical_shape
+    assert tuple(input_tensor.padded_shape) == padded_shape
+
+    # The second core starts at channel 1, whose first input row is page 4.
+    sub_core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+    output_tensor = ttnn.pad(
+        input_tensor,
+        padding=((0, 0), (0, 0), (0, 1), (0, 0)),
+        value=0,
+        use_multicore=True,
+        sub_core_grids=sub_core_grid,
+    )
+    expected = torch.nn.functional.pad(torch_input[:, :, : logical_shape[2], :], (0, 0, 0, 1))
+    assert_equal(expected, ttnn.to_torch(output_tensor))
+
+
 # ────────────────────────────────────────────────────────────────────────────────
 # Test: Tile-layout pad with sub_core_grids using legacy API (shape-based)
 # ────────────────────────────────────────────────────────────────────────────────
