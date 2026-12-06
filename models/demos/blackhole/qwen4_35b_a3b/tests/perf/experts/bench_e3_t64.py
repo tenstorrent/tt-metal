@@ -35,6 +35,20 @@ ap.add_argument(
     "--time", type=int, default=0, help="1: trace-time moe_compute (op_only) + the lean block per case (needs a chip)"
 )
 ap.add_argument("--cores", type=int, default=1, help="record the core set the placement picks")
+ap.add_argument(
+    "--active_sweep",
+    default="",
+    help="profile run: exactly A active local experts per call for each A in this list (A <= 8 x tokens)",
+)
+ap.add_argument(
+    "--op_only",
+    type=int,
+    default=0,
+    help="1: moe_compute alone (time + finite check), no tail / PCC (needed for tokens < 32)",
+)
+ap.add_argument(
+    "--pcc", type=int, default=1, help="0: skip the PCC cases of the first phase (tokens < 32 have no lean tail)"
+)
 a = ap.parse_args()
 fo = open(a.out, "a")
 
@@ -61,7 +75,7 @@ try:
         sharded_out=bool(a.sharded),
         ohsd=a.ohsd,
     )
-    cases = es.routing_cases(geo)[: a.cases]
+    cases = es.routing_cases(geo)[: a.cases] if a.pcc else []
     got, ref = [], (torch.load(a.ref) if a.ref else None)
 
     def grab(out):  # eager, post-op hook: the block's output rows as they are (bf16 bits)
@@ -79,8 +93,9 @@ try:
     if a.save:
         torch.save(got, a.save)
     rec(ev="sim_ref", mismatch=mismatch)
-    combine = se._moe_compute(*(se.pin_l1_routing() or (se._idx_l1, se._scores_l1))) if a.sharded else None
-    rec(ev="combine", shape=None if combine is None else list(combine.shape))
+    if a.pcc:
+        combine = se._moe_compute(*(se.pin_l1_routing() or (se._idx_l1, se._scores_l1))) if a.sharded else None
+        rec(ev="combine", shape=None if combine is None else list(combine.shape))
 
     # ---------------------------------------------------------------- core set the placement picks (this chip)
     if a.cores:
@@ -125,7 +140,7 @@ try:
         rec(**info)
 
     # ---------------------------------------------------------------- real-text routing (+ timing)
-    if a.real or a.time:
+    if a.real or a.time or a.active_sweep:
         se.route, se.fill = (
             "pinned",
             False,
@@ -143,21 +158,32 @@ try:
                         idx, sc = ri[t].to(torch.int64), rs[t].float()
                     cases2.append((f"real_L{layer}_t{t}", idx, sc))
         gr = torch.Generator().manual_seed(11)
-        for i in range(3):  # pessimistic bound: uniform random routing
+        for i in range(0 if a.active_sweep else 3):  # pessimistic bound: uniform random routing
             idx, sc = es.route_random(gr, geo)
             cases2.append((f"uniform{i}", idx.to(torch.int64), sc))
+        gs = torch.Generator().manual_seed(13)
+        for n in [int(v) for v in a.active_sweep.split(",") if v]:
+            if n > min(PER, a.tokens * geo.top_k):
+                rec(ev="skip", case=f"active{n}", reason=f"A={n} > min({PER}, tokens*top_k={a.tokens * geo.top_k})")
+                continue
+            idx, sc = es.route_active(gs, geo, n)
+            cases2.append((f"active{n}", idx.to(torch.int64), sc))
         for name, idx, sc in cases2:
             per_chip = []
             for c in range(G // PER):
                 m = (idx >= c * PER) & (idx < (c + 1) * PER)
                 per_chip.append((int(torch.unique(idx[m]).numel()), int(m.sum())))
-            cstar = max(range(len(per_chip)), key=lambda c: per_chip[c][0])
+            cstar = (
+                geo.local_lo // PER
+                if name.startswith("active")
+                else max(range(len(per_chip)), key=lambda c: per_chip[c][0])
+            )  # sweep cases: exactly A on THIS geo's chip
             # place the busiest chip's experts onto this device's weights (ring shift keeps the others off-chip)
             idx_r = (idx - cstar * PER + geo.local_lo) % G
             x = torch.randn(geo.tokens, geo.hidden, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
             se.set_inputs(x, idx_r, sc)
             row = dict(
-                ev="real" if name.startswith("real") else "uniform",
+                ev="real" if name.startswith("real") else ("active" if name.startswith("active") else "uniform"),
                 case=name,
                 tokens=a.tokens,
                 A_chip=[p[0] for p in per_chip],
@@ -167,9 +193,18 @@ try:
                 rows=per_chip[cstar][1],
             )
             if a.time:
-                for label, fn in (("moe_compute", se.op_only), ("lean_block", lambda: se.block(True))):
+                for label, fn in (("moe_compute", se.op_only),) + (
+                    () if a.op_only else (("lean_block", lambda: se.block(True)),)
+                ):
                     _first, med, mn, mx = es.time_trace(mesh, fn, reps=10, windows=12)
                     row[label] = dict(us=round(med, 1), min_us=round(mn, 1), max_us=round(mx, 1))
+            if a.op_only:  # moe_compute alone: finite combine buffer, no tail / oracle (tokens < 32 have no lean tail)
+                comb = se.op_only()
+                ttnn.synchronize_device(mesh)
+                row["finite"] = bool(torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(comb)[0]).float()).all())
+                rec(**row)
+                assert row["finite"], f"anomaly: {row}"
+                continue
             ref_q = es.reference_partial(
                 x, idx_r, sc, *[es.quantize_like_device(w, se.wdtype) for w in (se.w0, se.w1, se.w2)], geo
             )
