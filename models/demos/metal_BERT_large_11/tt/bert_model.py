@@ -4,7 +4,6 @@
 
 
 import torch
-from loguru import logger
 from tt_lib.utils import pad_activation, pad_weight
 
 import ttnn
@@ -106,19 +105,6 @@ class TtBertBatchDram:
                 self.model_config["SHARD_ORIENTATION"],
                 self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"],
             )
-        elif tt_embeddings.get_dtype() != self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"]:
-            logger.warning("Perf warning: On host conversion of dtype after embeddings")
-            embeddings = tt_embeddings.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch()
-            tt_embeddings = (
-                ttnn.Tensor(
-                    embeddings,
-                    # output of embeddings dtype should be same as op1
-                    self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"],
-                ).to(ttnn.TILE_LAYOUT)
-                # output config of embeddings should be same as op1_input
-                .to(self.device, self.model_config["OP1_FUSED_QKV_MM_INPUT_MEMCFG"])
-            )
-
         return tt_embeddings
 
     def model_attention_mask(self, input_ids, attention_mask=None, token_type_ids=None):
