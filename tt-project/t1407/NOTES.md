@@ -22,11 +22,22 @@
   the alley arms carry it. It changes nothing with H3_SOL_ATTN=0.
 - One sampler key for both passes (MINIMAX_H3_SAMPLER): "LCM small pass, Euler refine" needs a code change.
 
-## Next
-1. When mys.done exists: `tail -5 mys.results`; clips kept = `ls /home/smarton/fasth3/data/t1407/out/mys/*.json`.
-2. `bash post1407.sh` through harness/bin/fasth3-cpu (raw export, both near-copy measures, cadence.py, bgkept,
-   perframe, first.py, pairs, difference videos, face crops) -> /home/smarton/fasth3/private/mystic-twopass/.
-3. Judge by the rule; notes `ROWS mystic-2p hedgehog`, `ROWS mystic-2p alley`, `ROWS mystic-1p key0-vs-key1`.
-4. Step 6: if an arm holds every line, one reply to sulphur (`ttp note --reply 5cca2291542903ab`), note
-   `ROWS sulphur-note mystic-2p`, then dynamic_degree through fasth3-score --list. Else rows, look, recommendation.
-5. tp-commit, `ttp obligation receipt o497`, result.json with the answer in `message`.
+## Next (written 05:30 PST; the detached `post1407` runs the post step by itself once chain `mys` ends)
+1. `tail -5 mys.results; cat mys.done; ls /home/smarton/fasth3/data/t1407/out/mys/*.json | wc -l; ls .../out/mys/*.error`.
+   A failed job: quote the last 20 lines of its log and its first error line before naming a cause.
+   Clips missing after 3 jobs: relaunch `chain1407.sh` only if the rule's lines need them (alley fix arms go first).
+2. Read `/home/smarton/fasth3/private/mystic-twopass/rows/table.txt` (never whole: grep the `== `, ` -- lines`, `seed` rows)
+   and `log/post.log` for FAILED lines. `post1407.sh` resumes: rerun it through plain `bash` after any fix.
+3. Alley face window: `python -I -B post1407.py frame /tmp/a1.png <out>/mys-alley-10-A1-s6.yuv 150`, look, find the woman
+   beside the blue door, then `FACE=x,y,w,h bash post1407.sh` -> crops/face-alley-s<seed>.png; look at each sheet
+   (rule line (b): eyes and mouth in one piece at frames 120 150 152 154 180; AI look, named so).
+4. Look at the pairs of the candidate arms (pairs/pair-*.mp4: colour on top, frame minus previous x8 under it).
+5. Judge by RULE-NEARCOPY (candidates H3, H4t, H4e, H4x on hedgehog seeds 42 and 43; A2 and fix arms on the alley);
+   notes `ROWS mystic-2p hedgehog` (with cell hedgehog-4p3-text-alone), `ROWS mystic-2p alley`,
+   `ROWS mystic-1p key0-vs-key1`; figures from rows/table.json; both measures on every arm.
+6. Step 6: if an arm holds every line, one reply to sulphur (`ttp note --reply 5cca2291542903ab "<text>"`, at most 4000
+   chars, ends `[Authored by AI]`), note `ROWS sulphur-note mystic-2p`, then dynamic_degree of that arm and of one pass
+   on the alley seeds through `harness/bin/fasth3-score --list` (one list, at most 4 clips, detached). Else rows, look,
+   recommendation, and the code change described (not made): a per-pass sampler key, or the LCM re-noise.
+7. tp-commit the t1407 files (chain state too), `tp-commit --check`, `ttp obligation receipt o497 "<evidence>"`,
+   result.json with the whole answer in `message` and `no_push`.
