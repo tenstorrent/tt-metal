@@ -384,3 +384,18 @@ def test_ttft_sweep_stages_records_the_stage_replay_per_arm(monkeypatch):
     recs.clear()
     entry.ttft_sweep(m, WinDriver(m), None, [8], window=8, rec=lambda **k: recs.append(k))
     assert "stg_feed" not in recs[0]  # off by default
+
+
+def test_attach_lanes_plain_binds_all_carrier_rows_and_v2_binds_the_live_users(expect_error):
+    """Plain model at B < 32: pair 0 holds pool slots 0..15 (decode rows 0..B-1), so the SlotTable must have 32 lanes (lane l -> pair l // 16); a B-lane table would put lane 2 of a B=4 batch on pair 1.  B=1 cannot even build a 1-lane table (users % dp)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv
+
+    plain = SimpleNamespace(opts=SimpleNamespace(live=4, users=32))
+    v2 = SimpleNamespace(opts=SimpleNamespace(live=4, users=32), feed_prompts=lambda *a, **k: None)
+    assert entry.attach_lanes(plain) == 32 and entry.attach_lanes(v2) == 4
+    b = drv.SlotTable(entry.attach_lanes(plain), 1024, 2).bind("r", 2)
+    assert (b.dp_pair, b.qslot) == (0, 2)  # the plain decode reads lane 2 of a B = 4 batch from pair 0, slot 2
+    b = drv.SlotTable(entry.attach_lanes(v2), 1024, 2).bind("r", 2)
+    assert (b.dp_pair, b.qslot) == (1, 0)  # V2 balanced packing: B / 2 users per pair
+    with expect_error(ValueError, "do not split"):
+        drv.SlotTable(1, 1024, 2)

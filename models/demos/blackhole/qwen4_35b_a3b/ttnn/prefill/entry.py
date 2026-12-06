@@ -168,14 +168,21 @@ def sp4_build_kw(ms, chips, *, draft: bool = False):
     return kw, holder
 
 
+def attach_lanes(model) -> int:
+    """Lanes of the SlotTable (lane -> QSA pair = lane // (lanes / 2), pool slot = lane % (lanes / 2)).  V2 (balanced packing, B / 2 users per pair) = the live users B.  The plain model keeps
+    pool slots 0..15 on pair 0 and 16..31 on pair 1 whatever B is (B <= 16: pair 0 serves rows 0..B-1, pair 1 holds dead rows; ``sp4_users`` plain uses 32) = every row of the carrier tile.
+    """
+    return model.opts.live if hasattr(model, "feed_prompts") else model.opts.users
+
+
 def attach(model, mesh, ms, chips, holder, topo, *, chunk: int = 4096, g_offset=None):
-    """After the model is built: the SP4 ``PrefillDriver`` (lanes = the model's live users) + its ``MeshIO``.  ``topo`` = the ring topology the decode hooks use.  -> (driver, io)."""
+    """After the model is built: the SP4 ``PrefillDriver`` (lanes = ``attach_lanes``) + its ``MeshIO``.  ``topo`` = the ring topology the decode hooks use.  -> (driver, io)."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_dev
 
     io = sp4_dev.MeshIO(mesh, list(chips), ms.topology, topo)
     holder["io"] = io
     g = sp4_dev.PRODUCT_G_OFFSET if g_offset is None else g_offset
-    driver, _, _ = sp4_dev.build_driver(model, io, chunk, lanes=model.opts.live, g_offset=g)
+    driver, _, _ = sp4_dev.build_driver(model, io, chunk, lanes=attach_lanes(model), g_offset=g)
     return driver, io
 
 
