@@ -1,37 +1,40 @@
 # task 1388 notes (times PST)
 
 ## Done
-- Code LANDED: 8f7435b42188 on origin/ltx-rt (12-05 about 21:40). Sulphur note for it: ff434fb0edb51947 (about 22:29),
-  posted as `ROWS sulphur-note 8f7435b42188`.
-- Job 179 (12-05): arms a31 (A), b41 (B), tx (C), sv (served), seeds 42/43/44. A and B miss the rule: closed, no
-  note, no 10-seed job (Update 21:55). C misses only line d (head fur frame 24, -0.04).
-- Job 209 (22:27-22:30): arms a31t (D = A + text-only key), f24 (F = 3 small on nodes 0 8 16, learned upscale, last
-  stage nodes 24 -> 32, sigma 0.799, by keys alone), f24t (G = F + text-only key). 9 clips, no warnings, noise equal
-  to job 179's by hash. Seconds (2 timed clips, host load about 100): D 6.34, F 6.49, G 6.16; served 9.33 (job 179).
-- RULE-2P.txt: dated addition 22:08 for D, F, G before any clip (sha256 cc0e15c7...).
-- VBench fast dimensions (served, A, B, C; 3 clips each): none more than 0.01 under served
-  (imaging sv 0.7742, a31 0.7806, b41 0.7809, tx 0.7750; motion_smoothness all 0.9944-0.9946).
-- Scripts: tt-project/t1388/vb1388.sh (dd lists of at most 3 clips, Update 22:19), post1388.sh, measure1388.py.
+- Code LANDED: 8f7435b42188 on origin/ltx-rt (12-05 about 21:40). Sulphur note ff434fb0edb51947 (about 22:29).
+- Jobs 179 and 209: arms A, B, C, D, F, G on seeds 42/43/44. No two-pass arm meets the six conditions (pose jump on
+  seed 44 in all of them): they rest (23:00 addition): no 10-seed job, no recipe note. Rows notes: olderos-2p-arms2,
+  olderos-2p-pairs2 (posted).
+- Arm C (tx, text-only, one pass): dynamic_degree 6 of 6 at 23:40 12-05: served 0.0/1.0/1.0, tx 1.0/1.0/1.0.
+  `ROWS olderos-textonly-motion` posted; shape note to sulphur sent: 4a479f16b76345ae (reply to 225e7f3275c94fe1);
+  `ROWS sulphur-note olderos-textonly` posted. TABLE-tx.txt rerun: (g) holds; misses only line d.
+- `ROWS olderos-cuts` posted 23:34 12-05 (text: /tmp/t1388-cuts-note.txt). The one unmeasured cut that qualifies:
+  one pass at full size with 3 forwards (estimate 7.63 s).
+- RULE-2P.txt: addition of 23:35 12-05 for the cut arm, before any clip (sha256 5f58fa9f93cb...; copy before it:
+  /home/smarton/fasth3/data/t1388/RULE-2P.before-cut.txt).
+- Scripts for the cut arm (tt-project/t1388/): drive_t1388.py (arms svr h3t h3a h3b), measure1388.py (ONE3 arms:
+  svr identity rows, svr seconds row), post1388.sh (POST_NO_SCORES=1 starts no VBench).
 
-- Arms D/F/G rows: note `ROWS olderos-2p-arms2` posted 22:48 (text in state/runs/5010/note-arms2.txt). Six
-  conditions: D misses i ii iii; F and G miss i ii iii iv. NO arm qualifies: no 10-seed job, no recipe note
-  (cell best-arm-10seeds unrunnable). look-{a31t,f24,f24t}.json written (AI look), tables rerun with them.
+## Running (detached, run dir state/runs/5022)
+- c1388cut (pid 1460249): chain of ONE job, blx04 broker job 227 (submitted 23:36 12-05, 600 s, preemptable; 5th in
+  the queue at 23:42). Plan: svr, h3t, h3a, h3b x seeds 42 43 44 (12 clips). Ends: tt-project/t1388/c1388cut.done.
+  NO second job whatever it keeps (rule: at most this one job).
+- postcut (pid 2012053): post1388.sh loop for h3t h3a h3b (no scoring); after c1388cut.done a last pass, then
+  twopass/log/post-cut.done and state/runs/5022/postcut.rc. Tables: twopass/TABLE-h3{t,a,b}.txt, verdict-h3*.json.
+- Run 5010's post2 (pid 429607), vbc (337741), vbm (595574): new arms' VBench (exabox jobs 259413, 259416, 259420,
+  259421) -> twopass/log/post-q3b.done.
 
-## Running (detached, run dir state/runs/5010)
-- post2 (pid 429607): post1388.sh loop for a31t f24 f24t; writes twopass/log/rows-q3b.done after the full pass
-  (tables, pairs, crops), then starts scoring (vb1388.sh, key a31t_f24_f24t-42_43_44), then log/post-q3b.done.
-- vbc (pid 337741): dd lists cmotion-dd0 (sv s42-44; exabox job 259327) and cmotion-dd1 (tx s42-44; blx04's 4 places,
-  about 19 min a clip). Scores land in twopass/vb/q7a-ex4fl-10-{sv,tx}-s4x-raw.dd.r2.log; log/vb-cmotion.done at the end.
-- vbm (pid 595574): copies a score from .dd.r2.log into .dd.log. Old 36-row driver (pid 1012472): not mine to stop.
-
-## Next
-1. Arm C motion: when twopass/log/vb-cmotion.done exists, read the 6 dd scores (capped: grep -h '^VB '
-   twopass/vb/q7a-ex4fl-10-{sv,tx}-s4?-raw.dd*.log | cut -c1-300), post `ROWS olderos-textonly-motion` with all 6.
-   tx mean not lower than sv's by more than 0.10: send NOTE-TEXTONLY-DRAFT.txt line 7 (fill <SV>, <TX>) with
-   `ttp note --reply 225e7f3275c94fe1`, then `ROWS sulphur-note olderos-textonly` with its id. Lower by one clip
-   with the prompted action seen on the pair: `ROWS motion-one-clip olderos-textonly` and still send. Two or
-   more clips lower: no note, rows to the coordinator. Rerun TABLE-tx.txt.
-2. New arms' VBench (line g): post2 writes log/post-q3b.done (and state/runs/5010/post2.rc) after scoring and a
-   last pass; read the (g) lines of TABLE-{a31t,f24,f24t}.txt, fill HANDOFF-DRAFT.md's <FILL>.
-3. Hand-off: HANDOFF-DRAFT.md -> result.json (message, cells, spend, follow-ups); obligation receipts o496, o497;
-   tp-commit --check. Ledger #7481 open until 2026-12-20.
+## Next (wake when postcut.rc exists)
+1. Job 227: `tt-device-mcp status -j 227 | head -4`; `ls /home/smarton/fasth3/data/t1388/out/q7a | grep -c 'svr\|-h3'`
+   (12 if whole). Failed or short: last 20 lines + first error line of /var/log/tt-device-broker/2026-12-06_073616_227.log.
+2. Per arm a in h3t h3a h3b (capped): `sed -n '9,18p' TABLE-$a.txt` (svr identity, nodes), then
+   `grep -n -A14 '^Seconds per' TABLE-$a.txt`, `grep -n -A9 '^Six conditions' TABLE-$a.txt`, `grep -n -A4 '^(j)' ...`,
+   (d) rows with the as-served row, (c) flicker rows (export named), bgstab rows, brightness frame 0, last frame.
+3. Post `ROWS olderos-cut-arm`: TT Console row 2.39 / 2.45 / 2.31, BOX=100,330,320,240 MARGIN=16, as-served row under
+   each raw row, export beside each flicker row, six conditions per arm, `gap:`, `reconcile:`, `background:` lines.
+   An arm that meets all six: named to the coordinator with its request key (h3t: num_inference_steps 4 alone; h3a,
+   h3b need a tree change), AI look at its sheets, VBench for it (post1388.sh pass without POST_NO_SCORES),
+   follow-up for the hand-over. No note to sulphur, no 10-seed job, no default change.
+4. New arms' VBench: after log/post-q3b.done read the (g) lines of TABLE-{a31t,f24,f24t}.txt; fill HANDOFF-DRAFT.md.
+5. Hand-off: result.json in the run dir (message for the chat, cells, spend, follow-ups: 0.17 s decode overlap for
+   the 3-forward and two-pass requests; text-only tree default), receipts o496, o497, tp-commit --check.
