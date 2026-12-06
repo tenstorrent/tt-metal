@@ -57,8 +57,9 @@ Vc2DomainInputs vc2_domain_inputs(const LogicalGraph& g, RouterIndex router, con
     const auto chip = domain.domain_chip.at(port.node);
     Vc2DomainInputs vc2{.y = chip / shape[1], .x = chip % shape[1], .rows = shape[0], .cols = shape[1]};
     // its downstreams are on its own plane: a domain direction the chip has elsewhere but not there can't be routed. An
-    // aux router (#65598: an inter-domain router on a plane with no domain router on its chip) lands only its own chip's
-    // traffic (#65599), so it takes the chip's routers on any plane instead.
+    // aux router (#65598: an inter-domain router on a plane with no domain router on its chip) forwards nothing itself:
+    // its VC2 receiver relays everything into its owner's receive relay (#65599). Its VC2 grid inputs take the chip's
+    // routers on any plane, which it never uses.
     const bool aux = port.capability == EdgeCapability::INTERDOMAIN &&
                      std::none_of(g.routers.begin(), g.routers.end(), [&](const LogicalRouter& r) {
                          return r.port.node == port.node && r.port.plane == port.plane &&

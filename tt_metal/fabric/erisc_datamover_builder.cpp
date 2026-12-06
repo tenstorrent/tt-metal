@@ -1503,6 +1503,25 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
             my_eth_channel);
         named_args["INTER_DOMAIN_SCATTER"] = 1;
     }
+    if (inter_domain_receive_relay_) {
+        // an aux router: its VC2 receiver relays into the owner's receive relay (scenario 4)
+        TT_FATAL(
+            !inter_domain_scatter_ && !(inter_domain_relay_ && !inter_domain_relay_->split),
+            "inter-domain aux router {} chan {} also relays or scatters",
+            local_fabric_node_id,
+            my_eth_channel);
+        named_args["INTER_DOMAIN_RX_RELAY"] = 1;
+        named_args["INTER_DOMAIN_RX_RELAY_NUM_SLOTS"] = inter_domain_receive_relay_->num_slots;
+    }
+    if (inter_domain_receive_relayed_) {
+        // an owner: its idle VC0 receiver channel takes the aux router's VC2 arrivals (scenario 4)
+        TT_FATAL(
+            !inter_domain_scatter_ && !(inter_domain_relay_ && !inter_domain_relay_->split),
+            "inter-domain router {} chan {} takes a receive relay and also relays or scatters",
+            local_fabric_node_id,
+            my_eth_channel);
+        named_args["INTER_DOMAIN_RX_RELAYED"] = 1;
+    }
     named_args["CHANNEL_BUFFER_SIZE"] = static_cast<uint32_t>(this->channel_buffer_size);
     named_args["FABRIC_TENSIX_EXTENSION_MUX_MODE"] = this->has_tensix_extension;
     named_args["ENABLE_FIRST_LEVEL_ACK_VC0"] = final_enable_first_level_ack_vc0 ? 1 : 0;
@@ -1979,6 +1998,20 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
         rt_args.push_back(inter_domain_relay_->registration_addr);
         rt_args.push_back(inter_domain_relay_->location_info_addr);
         rt_args.push_back(static_cast<uint32_t>(config.tensix_relay_connection_buffer_index_id));
+    }
+
+    // Scenario 4 (router_init.hpp, InterDomainReceiveRelayArgs): on an aux router, where the owner's receive relay is;
+    // on an owner, the aux router it credits.
+    if (inter_domain_receive_relay_) {
+        TT_FATAL(!udm_mode, "inter-domain receive relay under UDM");
+        rt_args.push_back(inter_domain_receive_relay_->noc_x);
+        rt_args.push_back(inter_domain_receive_relay_->noc_y);
+        rt_args.push_back(inter_domain_receive_relay_->first_slot_addr);
+    } else if (inter_domain_receive_relayed_) {
+        TT_FATAL(!udm_mode, "inter-domain receive relay under UDM");
+        rt_args.push_back(inter_domain_receive_relayed_->aux_noc_x);
+        rt_args.push_back(inter_domain_receive_relayed_->aux_noc_y);
+        rt_args.push_back(0);
     }
 
     return rt_args;

@@ -1172,3 +1172,18 @@ static_assert(!is_inter_domain_scatter || (is_inter_domain_router && !is_inter_d
 #if !defined(FABRIC_2D)
 static_assert(!is_inter_domain_scatter, "scatter is 2D only (1D sparse multicast takes no scatter decision)");
 #endif
+// Scenario 4 (receive side, fewer planes than live links). An aux router (a live link on a plane its chip has no domain
+// router on) hands everything its VC2 receiver takes to the receive relay of a same-side router owning a plane: that
+// router's VC0 receiver channel (channel 0), idle on an inter-domain router (its peer sends only into VC2). The owner
+// lands and forwards those packets on its plane like its own VC2 arrivals (receiver key kReceiveRelayKey).
+constexpr bool is_inter_domain_rx_relay = NAMED_CT_ARG_OR("INTER_DOMAIN_RX_RELAY", 0) != 0;      // the aux router
+constexpr bool is_inter_domain_rx_relayed = NAMED_CT_ARG_OR("INTER_DOMAIN_RX_RELAYED", 0) != 0;  // the owner
+constexpr uint32_t inter_domain_rx_relay_num_slots = NAMED_CT_ARG_OR("INTER_DOMAIN_RX_RELAY_NUM_SLOTS", 0);
+// The aux's copy of the owner's free receive-relay slots, which the owner credits: VC0's second downstream register (a
+// perimeter router never forwards on VC0, and an aux router neither relays nor scatters)
+constexpr uint32_t inter_domain_rx_relay_credit_stream = vc_0_free_slots_from_downstream_edge_2_stream_id;
+static_assert(!(is_inter_domain_rx_relay || is_inter_domain_rx_relayed) || is_inter_domain_router);
+static_assert(!(is_inter_domain_rx_relay && is_inter_domain_rx_relayed), "an aux router owns no plane");
+static_assert(!(is_inter_domain_rx_relay && (is_inter_domain_relay || is_inter_domain_scatter)));
+static_assert(!(is_inter_domain_rx_relayed && (is_inter_domain_relay || is_inter_domain_scatter)));
+static_assert(!is_inter_domain_rx_relay || inter_domain_rx_relay_num_slots > 0);

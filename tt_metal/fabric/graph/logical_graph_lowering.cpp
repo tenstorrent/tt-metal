@@ -228,20 +228,23 @@ private:
         }
         for (auto& [side, routers] : sides) {
             auto& [owners, aux] = routers;
-            if (!aux.empty()) {
-                // scenario 4 (#65599): an aux router lands only what is for its own chip; the design (Galaxy, 2 links
-                // per pair) has at most one more link than planes per side
+            if (aux.size() > owners.size()) {
+                // the design (Galaxy, 2 links per pair) has at most one more link than planes per side: an aux router
+                // with no owner left to pair with has no receive relay, so it lands only its own chip's traffic, and
+                // nothing splits onto it
                 log_warning(
                     tt::LogFabric,
-                    "fabric graph: {} {} has {} link(s) on no routing plane: they deliver only to this chip{}",
+                    "fabric graph: {} {} has {} link(s) on no routing plane but {} owning one: {} unpaired, landing "
+                    "only for this chip",
                     side.first,
                     *side.second,
                     aux.size(),
-                    aux.size() > 1 ? " (more than the design's one; paired with owners in plane order)" : "");
+                    owners.size(),
+                    aux.size() - owners.size());
             }
             // an owner taking a down router's relay scatters what it receives onto that plane, through the same VC0
-            // downstream register a split's credits come back on: it takes no split (the aux router carries only what
-            // is for its own chip, as scenario 4)
+            // downstream register a split's credits come back on: it takes no split (with live links on the lowest
+            // planes, such a side has no aux router anyway)
             std::erase_if(owners, [&](RouterIndex o) { return forwarding_.contains({o, 0, side.second}); });
             std::sort(owners.begin(), owners.end(), [&](auto a, auto b) {
                 return g_.routers[a].port.plane < g_.routers[b].port.plane;

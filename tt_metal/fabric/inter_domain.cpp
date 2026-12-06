@@ -211,19 +211,9 @@ void connect_inter_domain(
         port.eth_chan,
         domain_id,
         peer.domain_id);
-    // an aux router's splits land where the peer's end forwards them on, or nowhere: only toward an end owning a plane
-    if (port.split_owner_chan) {
-        if (peer.owns_plane != 0) {
-            set_split(port, true);
-        } else {
-            log_info(
-                tt::LogFabric,
-                "inter-domain: {} eth channel {}: domain {}'s end has no plane, no split onto it",
-                port.node,
-                port.eth_chan,
-                peer.domain_id);
-        }
-    }
+    // splits onto an aux router run while it is connected: the peer's end forwards them on its plane, or (an aux router
+    // there too) relays them into its own owner's receive relay (scenario 4)
+    set_split(port, true);
 }
 
 void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chrono::milliseconds timeout) {

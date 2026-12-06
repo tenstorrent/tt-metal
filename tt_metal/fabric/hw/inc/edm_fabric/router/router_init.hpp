@@ -252,6 +252,14 @@ struct InterDomainRelayArgs {
     uint32_t teardown_word;
 };
 
+// Scenario 4 (erisc_datamover_builder.cpp, after the relay block): on an aux router, the owner's NoC coordinate and its
+// receive relay's first slot; on an owner, the aux router's NoC coordinate (first_slot_addr unused).
+struct InterDomainReceiveRelayArgs {
+    uint32_t noc_x;
+    uint32_t noc_y;
+    uint32_t first_slot_addr;
+};
+
 struct RuntimeArgs {
     std::array<size_t, MAX_NUM_SENDER_CHANNELS> connection_semaphores;
     std::array<size_t, MAX_NUM_SENDER_CHANNELS> producer_cursors;
@@ -261,6 +269,7 @@ struct RuntimeArgs {
     std::array<size_t, MAX_NUM_SENDER_CHANNELS> teardown_sems;
     [[no_unique_address]] std::conditional_t<udm_mode, RelayArgs, NoRelayArgs> relay;
     InterDomainRelayArgs inter_domain_relay{};  // read on a relaying router only
+    InterDomainReceiveRelayArgs inter_domain_receive_relay{};  // read on an aux router or an owner (scenario 4) only
 
     DownstreamArgs vc0() const { return of(vc0_args, 0); }
     DownstreamArgs vc1() const { return of(vc1_args, NUM_DOWNSTREAM_SENDERS_VC0); }
@@ -353,6 +362,15 @@ __attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
         r.registration = get_arg_val<uint32_t>(i++);
         r.location_info = get_arg_val<uint32_t>(i++);
         r.teardown_word = get_arg_val<uint32_t>(i++);
+    }
+    if constexpr (is_inter_domain_rx_relay || is_inter_domain_rx_relayed) {
+        if constexpr (!udm_mode && !has_inter_domain_relay_target) {
+            i++;  // the UDM block's "no relay" flag, which only a UDM router reads
+        }
+        auto& r = a.inter_domain_receive_relay;
+        r.noc_x = get_arg_val<uint32_t>(i++);
+        r.noc_y = get_arg_val<uint32_t>(i++);
+        r.first_slot_addr = get_arg_val<uint32_t>(i++);
     }
 }
 
