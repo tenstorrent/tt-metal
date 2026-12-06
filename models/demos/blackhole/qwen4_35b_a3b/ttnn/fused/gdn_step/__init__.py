@@ -236,6 +236,26 @@ def bank_placed_work(rows, mesh):
 
 
 SNAPOUT_ENV = "QWEN4_GDN_SNAPOUT"
+ROWBASE_ENV = "QWEN4_GDN_ROWBASE"
+
+
+def rowbase_enabled() -> bool:
+    """b2-gdn L-B (default OFF): the V2 / V1 two-row mixers run call 2 on the SAME projection with ``in_row_base = B`` (the kernel reads the d rows as lanes 0..B-1) and
+    write its gated rows into rows B..2B-1 of the same out tensor (``out_row_base = B``): no ``shift.up`` / ``shift.down`` / ``add`` programs.
+    """
+    return os.environ.get(ROWBASE_ENV, "0") == "1"
+
+
+def check_row_bases(rows, in_row_base, out_row_base) -> None:
+    for name, base in (("in_row_base", in_row_base), ("out_row_base", out_row_base)):
+        if not isinstance(base, int) or base < 0 or rows + base > fp.TILE:
+            raise ValueError(
+                f"gdn_step {name} must be an int with rows + base <= {fp.TILE} (one tile of lane rows), got {base} at rows {rows}"
+            )
+    if in_row_base and in_row_base < rows:
+        raise ValueError(
+            f"gdn_step in_row_base {in_row_base} < rows {rows}: the in-place row shift needs sources (rows >= base) disjoint from the lanes"
+        )
 
 
 def snapout_enabled() -> bool:
@@ -264,14 +284,29 @@ def check_state_out(recurrent, recurrent_out) -> None:
         )
 
 
-def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=None, recurrent_out=None):
+def run(
+    projected,
+    older,
+    newest,
+    taps,
+    constants,
+    norm,
+    recurrent,
+    out,
+    rows=None,
+    recurrent_out=None,
+    in_row_base=None,
+    out_row_base=None,
+):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
     this token lands in, [1,1,rows,2048] bf16; ``taps`` 4 x [1,1,1,2048] bf16; ``constants`` from ``constant_tiles``;
     ``norm`` [1,1,1,128] bf16; ``recurrent`` [rows,8,128,128] fp32 (updated in place); ``out`` [1,1,rows,1024] bf16
     (any memory layout the TensorAccessor addresses).  ``rows`` (live lanes, default = the logical rows of ``projected``): pass it with a
     full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT).  ``recurrent_out`` (L-A): another state tensor
-    of the same layout that receives the NEW state; ``recurrent`` is then only read (not updated in place)."""
+    of the same layout that receives the NEW state; ``recurrent`` is then only read (not updated in place).  ``in_row_base`` / ``out_row_base`` (L-B; give either or both):
+    lane L reads projection tile row L + in_row_base and writes its gated row to out tile row L + out_row_base (default 0); ``out`` keeps every other row.
+    """
 
     if rows is None:
         rows = fp.rows_of(projected)
@@ -287,6 +322,10 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         raise ValueError("gdn_step takes three older ring slots and four taps")
     if recurrent_out is not None:
         check_state_out(recurrent, recurrent_out)
+    row_bases = in_row_base is not None or out_row_base is not None
+    if row_bases:
+        in_row_base, out_row_base = in_row_base or 0, out_row_base or 0
+        check_row_bases(rows, in_row_base, out_row_base)
     mesh = projected.device()
     # head-major items, one head per core: the conv / l2 norm / k^T of a head are built once per core and shared by its lanes
     items = [(lane, head) for head in range(HEADS) for lane in range(rows)]
@@ -323,6 +362,12 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
     ):  # L-A: reader arg after write_flags, writer arg after the out address (kernels: GDN_STATE_OUT)
         out_defines = [("GDN_STATE_OUT", "1")]
         reader_state_out = writer_state_out = [recurrent_out.buffer_address()]
+    reader_row_base, writer_row_base = [], []
+    if (
+        row_bases
+    ):  # L-B: reader arg after the state_out one, writer arg after the state_out one (kernels: GDN_ROW_BASES)
+        out_defines.append(("GDN_ROW_BASES", "1"))
+        reader_row_base, writer_row_base = [in_row_base], [out_row_base]
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
     head_defines = [("GDN_VALUE_HEADS", str(HEADS)), ("GDN_QK_HEADS", str(QK_HEADS))]
@@ -425,14 +470,17 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         READER,
         cores,
         reader_cta,
-        [(w.core, [*reader_addrs, w.count, write_flags(w), *reader_state_out, *pairs(w)]) for w in work],
+        [
+            (w.core, [*reader_addrs, w.count, write_flags(w), *reader_state_out, *reader_row_base, *pairs(w)])
+            for w in work
+        ],
         defines=[*head_defines, *out_defines],
     )
     writer = fp.writer_kernel(
         WRITER,
         cores,
         writer_cta,
-        [(w.core, [*writer_addrs, *writer_state_out, w.count, *pairs(w)]) for w in work],
+        [(w.core, [*writer_addrs, *writer_state_out, *writer_row_base, w.count, *pairs(w)]) for w in work],
         defines=[*defines, *head_defines, *out_defines],
     )
     compute = fp.compute_kernel(

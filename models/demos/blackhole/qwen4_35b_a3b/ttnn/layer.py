@@ -244,18 +244,37 @@ class GdnShard:
         ttnn.deallocate(y)
         return proj
 
-    def step(self, proj, phase: int, out=None, state_in=None, state_out=None):
+    def step(self, proj, phase: int, out=None, state_in=None, state_out=None, **kw):
         """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
         output lands in ``self.out`` (or ``out``); consumes ``proj``.  ``state_in`` / ``state_out`` (L-A, ``QWEN4_GDN_SNAPOUT``): read the state from
-        ``state_in`` (default ``self.state``) and write the new one to ``state_out`` (default: in place over ``state_in``).
+        ``state_in`` (default ``self.state``) and write the new one to ``state_out`` (default: in place over ``state_in``).  ``kw``: ``_run``'s L-B arguments.
         """
         r = self.ring
         self._run(
-            proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], out, state_in, state_out
+            proj,
+            [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]],
+            r[phase % 4],
+            out,
+            state_in,
+            state_out,
+            **kw,
         )
 
-    def _run(self, proj, hist, write, out=None, state_in=None, state_out=None):
-        """``gdn_step``: reads the three conv history rows ``hist`` (oldest first), writes the current row to ``write``; consumes ``proj``."""
+    def _run(
+        self,
+        proj,
+        hist,
+        write,
+        out=None,
+        state_in=None,
+        state_out=None,
+        in_row_base=None,
+        out_row_base=None,
+        keep=False,
+    ):
+        """``gdn_step``: reads the three conv history rows ``hist`` (oldest first), writes the current row to ``write``; consumes ``proj`` (``keep``: a second
+        call reads it too).  ``in_row_base`` / ``out_row_base`` (L-B, ``QWEN4_GDN_ROWBASE``): lane L reads projection row L + in_row_base and writes out row L + out_row_base.
+        """
         # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
         # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
         w = proj.shape[-1]
@@ -272,8 +291,13 @@ class GdnShard:
             state_out is not None
         ):  # L-A (QWEN4_GDN_SNAPOUT): the new state goes to another tensor; the default call is unchanged
             rows_kw["recurrent_out"] = state_out
+        if in_row_base is not None:  # L-B (QWEN4_GDN_ROWBASE)
+            rows_kw["in_row_base"] = in_row_base
+        if out_row_base is not None:
+            rows_kw["out_row_base"] = out_row_base
         gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state if state_in is None else state_in, self.out if out is None else out, **rows_kw)  # fmt: skip
-        ttnn.deallocate(proj)
+        if not keep:
+            ttnn.deallocate(proj)
 
     def out_project(self, src=None, out_direct: bool | None = None):
         """out-projection of ``self.out`` (or ``src``) -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved."""
@@ -321,6 +345,8 @@ class GdnShard:
         After the call the state is S2 (the d row accepted); ``restore_rows2`` puts S1 back (rejected). The ring needs no rollback: the next
         step's phase (``phase + 1`` after a reject) never reads the slot the d row wrote."""
         proj = self.project(block)
+        if gs.rowbase_enabled():
+            return self._rowbase_pair(proj, lambda p, n, **kw: self.step(p, phase + n - 1, **kw))
         proj2 = self.shift.up(proj)
         if (
             gs.snapout_enabled()
@@ -340,6 +366,21 @@ class GdnShard:
         else:
             ttnn.deallocate(both)
         return res
+
+    def _rowbase_pair(self, proj, run):
+        """L-B (``QWEN4_GDN_ROWBASE``): the x-row call, the S1 snapshot (a copy, or written by call 1 under L-A), then the d-row call on the SAME projection with
+        ``in_row_base = out_row_base = B``: the kernel reads the d rows as lanes 0..B-1 and writes its gated rows to rows B..2B-1 of ``self.out`` (dead rows were zeroed at
+        allocation and stay zero), so ``shift.up`` / ``shift.down`` / ``add`` are not run.  ``run(proj, n, **kw)`` makes call ``n`` (1 or 2); consumes ``proj``.
+        """
+        b = self.rows
+        if gs.snapout_enabled():
+            run(proj, 1, state_out=self.snap, keep=True)
+            run(proj, 2, state_in=self.snap, state_out=self.state, in_row_base=b, out_row_base=b)
+        else:
+            run(proj, 1, keep=True)
+            ttnn.copy(self.state, self.snap)
+            run(proj, 2, in_row_base=b, out_row_base=b)
+        return self.out_project()
 
     def restore_rows2(self):
         ttnn.copy(self.snap, self.state)
@@ -364,6 +405,9 @@ class GdnShard:
         un-committed (``commit`` after the accept flags are known)."""
         a, b, c, w1 = self.ring
         proj = self.project(block)
+        if gs.rowbase_enabled():
+            hist, write = ([a, b, c], [b, c, w1]), (w1, self.w2)
+            return self._rowbase_pair(proj, lambda p, n, **kw: self._run(p, hist[n - 1], write[n - 1], **kw))
         proj2 = self.shift.up(proj)
         if (
             gs.snapout_enabled()

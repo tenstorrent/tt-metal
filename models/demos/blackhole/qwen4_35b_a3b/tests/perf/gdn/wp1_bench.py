@@ -13,6 +13,8 @@
   RB [snap -> state copy]                                                  the reject path's extra (host-triggered rollback trace)
   RR [pre, up, gdn_step A -> snap, gdn_step B snap -> state, down, add, post]   L-A (QWEN4_GDN_SNAPOUT): RN without the snapshot copy; RN2 / RR2 = second windows;
                                    alternating A/B: --only R0,RN,RR,RN2,RR2 -> snapout_saved_us_* (D-85 expected 12.8 us per layer at B = 4)
+  RW / RX [pre, gdn_step A, (copy,) gdn_step B with in/out row bases, post]  L-B alone / on top of L-A (no shift.up / shift.down / add); --only R0,RN,RW,RN2,RW2 -> rowbase_saved_us_RN_RW
+                                   (D-85 expected 9.0 us per layer at B = 4), --only R0,RR,RX,RR2,RX2 -> the increment over L-A
   RS [pre, up, gdn_step2, down, add, commit_step, post]                    both outcomes (sel ^= accept + ring fix-up always run)
   RSn [RS without commit_step]
   up / down = the 0/1 row-shift matmuls (x rows 0..B-1 | d rows B..2B-1 -> two B-lane projections, outputs merged back), common to both paths;
@@ -191,6 +193,20 @@ class Shard:
         ttnn.deallocate(proj2)
         self.merge(self.out_n, self.out_n2)
 
+    def rowbase(
+        self, snapout
+    ):  # b2-gdn L-B (QWEN4_GDN_ROWBASE): no shift.up / shift.down / add; call 2 on the SAME projection, rows B..2B-1 of the SAME out tensor
+        r = self.ring4
+        kw1 = dict(recurrent_out=self.snap) if snapout else {}
+        gs.run(self.view(self.proj32), [r[1], r[2], r[3]], r[0], self.taps, self.constants, self.norm, self.state_n, self.out_n, **kw1)  # fmt: skip
+        if snapout:
+            gs.run(self.view(self.proj32), [r[2], r[3], r[0]], r[1], self.taps, self.constants, self.norm, self.snap, self.out_n,
+                   recurrent_out=self.state_n, in_row_base=ROWS, out_row_base=ROWS)  # fmt: skip
+        else:
+            ttnn.copy(self.state_n, self.snap)
+            gs.run(self.view(self.proj32), [r[2], r[3], r[0]], r[1], self.taps, self.constants, self.norm, self.state_n, self.out_n,
+                   in_row_base=ROWS, out_row_base=ROWS)  # fmt: skip
+
     def rollback(self):
         ttnn.copy(self.snap, self.state_n)
 
@@ -255,6 +271,10 @@ UNITS = {
         s.post(),
     ),  # a second RN / RR window for the alternating A/B: --only R0,RN,RR,RN2,RR2
     "RR2": lambda s: (s.pre(), s.redirect(), s.post()),
+    "RW": lambda s: (s.pre(), s.rowbase(False), s.post()),  # L-B alone (state copy kept)
+    "RX": lambda s: (s.pre(), s.rowbase(True), s.post()),  # L-A + L-B
+    "RW2": lambda s: (s.pre(), s.rowbase(False), s.post()),
+    "RX2": lambda s: (s.pre(), s.rowbase(True), s.post()),
     "RB": lambda s: (s.rollback(),),
     "K1": lambda s: (s.commit_sel_only(),),  # accept mask + sel ^= accept: once per round, shared by every layer
     "K2": lambda s: (s.commit_ring_only(),),  # the ring fix-up of ONE layer (batchable over layers)
@@ -333,6 +353,15 @@ try:
         if {a, b} <= set(res):
             summary[f"snapout_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
             summary[f"snapout_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for a, b in (
+        ("RN", "RW"),
+        ("RN2", "RW2"),
+        ("RR", "RX"),
+        ("RR2", "RX2"),
+    ):  # L-B A/B windows: saved_us per layer = without - with (RN -> RW alone, RR -> RX on top of L-A)
+        if {a, b} <= set(res):
+            summary[f"rowbase_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+            summary[f"rowbase_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
     if {"R0", "RS"} <= set(res):
         summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
     if "RB" in res:

@@ -17,6 +17,7 @@ case $1 in
   *) echo "usage: $0 control|a1_write_in_place|a2_drop_tail_chunk|a3_reader_base_is_state|h1_read_state|h2_write_third_tensor"; exit 1;;
 esac
 for f in reader writer; do diff -u "$F/gdn_step/kernels/$f.cpp" $K/$f.cpp | grep -E '^[-+][^-+]' | head -4; done
+case $1 in control|h*) ;; *) if diff -rq "$F/gdn_step/kernels" $K > /dev/null; then echo "MUTANT $1: the edit did not apply"; exit 9; fi;; esac
 MUTFLAG=""; [ "$1" = h1_read_state ] && MUTFLAG="--mutant read_state"; [ "$1" = h2_write_third_tensor ] && MUTFLAG="--mutant write_snap"
 cd $W && /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run snapout_mut_$1 -t ${TMO:-300} -- env PYTHONPATH=$W QWEN4_GDN_KERNEL_DIR=$K TT_METAL_OPERATION_TIMEOUT_SECONDS=600 /home/ttuser/ssinghal/main/tt-metal/python_env/bin/python models/demos/blackhole/qwen4_35b_a3b/tests/perf/gdn/snapout_smoke.py --label sim_snapout_mut_$1 --rows 4 --steps 1 $MUTFLAG > $D/mut_$1.log 2>&1
 rc=$?

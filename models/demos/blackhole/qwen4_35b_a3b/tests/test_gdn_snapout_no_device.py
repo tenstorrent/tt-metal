@@ -90,11 +90,47 @@ def test_runtime_arg_order_matches_the_host():
     # reader: ..., newest, items, write_flags, [state_out], then the (lane, head) pairs; writer: state, out, [state_out], items, then the pairs
     names = re.findall(r"const uint32_t (\w+) = get_arg_val<uint32_t>\(arg\+\+\);", READER)
     i = names.index("items")
-    assert names[i : i + 3] == ["items", "write_flags", "state_out_addr"], names
+    assert names[i : i + 4] == ["items", "write_flags", "state_out_addr", "in_row_base"], names  # L-A then L-B
     w = re.findall(r"const uint32_t (\w+) = get_arg_val<uint32_t>\(arg\+\+\);", WRITER)
-    assert w[:4] == ["state_addr", "out_addr", "state_out_addr", "items"], w
-    guarded = r"#if GDN_STATE_OUT\s+const uint32_t state_out_addr = get_arg_val<uint32_t>\(arg\+\+\);\s+#endif"
-    assert re.search(guarded, READER) and re.search(guarded, WRITER)
+    assert w[:5] == ["state_addr", "out_addr", "state_out_addr", "out_row_base", "items"], w
+    for src, name in (
+        (READER, "state_out_addr"),
+        (WRITER, "state_out_addr"),
+        (READER, "in_row_base"),
+        (WRITER, "out_row_base"),
+    ):
+        define = "GDN_STATE_OUT" if name == "state_out_addr" else "GDN_ROW_BASES"
+        guarded = rf"#if {define}\s+const uint32_t {name} = get_arg_val<uint32_t>\(arg\+\+\);\s+#endif"
+        assert re.search(guarded, src), name
+    for src in (READER, WRITER):
+        assert "#ifndef GDN_ROW_BASES\n#define GDN_ROW_BASES 0\n#endif" in src
+
+
+def test_check_row_bases():
+    gs.check_row_bases(4, 4, 4)
+    gs.check_row_bases(16, 16, 16)
+    gs.check_row_bases(4, 0, 4)  # the x-row call may use one base only
+    for rows, i, o in (
+        (4, 3, 4),
+        (17, 17, 0),
+        (4, 4, 29),
+        (4, -1, 0),
+        (4, 4.0, 4),
+    ):  # in-place shift needs base >= rows; rows + base <= 32; ints
+        try:
+            gs.check_row_bases(rows, i, o)
+        except ValueError:
+            continue
+        raise AssertionError((rows, i, o))
+
+
+def test_row_base_kernel_pieces():
+    # the conv shift is guarded by the runtime base, uses the tile-row helper, and the writer keeps the SOURCE row at the lane and moves only the destination
+    assert "if (in_row_base) {" in READER and "shift_tile_rows(" in READER and "invalidate_l1_cache();" in READER
+    assert "tile_row_offset(lane + in_row_base)" in READER and "tile_row_offset(z_lane + in_row_base)" in READER
+    assert "{.page_id = page, .offset_bytes = dst_row_offset}" in WRITER
+    assert "{.offset_bytes = tile_offset + row_offset}," in WRITER
+    assert "rows == 1 && !GDN_ROW_BASES" in WRITER  # a base always takes the per-row path, also at one lane
 
 
 # ---- the mixers' call sequence (faked ops): the flag changes WHICH buffer each call reads / writes and removes the snapshot copy -----------------------------
@@ -127,12 +163,16 @@ def mixer(monkeypatch):
     )
     monkeypatch.setattr(ttnn, "copy", lambda a, b, **k: calls.append(("copy", a.name, b.name)))
     monkeypatch.setattr(ttnn, "deallocate", lambda *a, **k: None)
+    monkeypatch.setattr(ttnn, "reshape", lambda t, *a, **k: t)  # the B < 32 view of the projection
     monkeypatch.setattr(ttnn, "add", lambda a, b, **k: ("add", a, b))
 
     class P:
         def __init__(self, name):
             self.name = name
             self.shape = (1, 1, L.ROWS, 3136)
+
+        def memory_config(self):
+            return type("MC", (), {"is_sharded": lambda self: False})()
 
     class N(T):
         def __init__(self, name):
@@ -170,6 +210,88 @@ def test_mixer_rows2_flag_on_chains_through_snap_without_a_copy(monkeypatch, mix
     g, calls = mixer
     g.mixer_rows2(object(), 0)
     assert calls == [("run", "proj", "state", "snap"), ("run", "proj2", "snap", "state")]
+
+
+def test_rowbase_flag_default_off(monkeypatch):
+    monkeypatch.delenv(gs.ROWBASE_ENV, raising=False)
+    assert not gs.rowbase_enabled()
+    monkeypatch.setenv(gs.ROWBASE_ENV, "1")
+    assert gs.rowbase_enabled()
+
+
+def _kw_recorder(monkeypatch, g):
+    calls = []
+    monkeypatch.setattr(
+        gs,
+        "run",
+        lambda proj, hist, write, taps, consts, norm, state, out, **kw: calls.append(
+            (
+                proj.name,
+                [h.name for h in hist],
+                write.name,
+                state.name,
+                out.name,
+                dict(sorted((k, getattr(v, "name", v)) for k, v in kw.items())),
+            )
+        ),
+    )
+    for name in ("copy",):
+        monkeypatch.setattr(ttnn, name, lambda a, b, **k: calls.append(("copy", a.name, b.name)))
+    deallocated = []
+    monkeypatch.setattr(ttnn, "deallocate", lambda t, **k: deallocated.append(t.name))
+    g.shift = type("S", (), {"up": lambda s, p: calls.append("UP"), "down": lambda s, p: calls.append("DOWN")})()
+    monkeypatch.setattr(ttnn, "add", lambda *a, **k: calls.append("ADD"))
+    return calls, deallocated
+
+
+def test_mixer_v2_rowbase_runs_no_shift_or_add_and_keeps_the_projection_for_call_2(monkeypatch, mixer):
+    monkeypatch.setenv(gs.ROWBASE_ENV, "1")
+    monkeypatch.delenv(gs.SNAPOUT_ENV, raising=False)
+    g, _ = mixer
+    calls, dealloc = _kw_recorder(monkeypatch, g)
+    g.rows = 4
+    assert g.mixer_v2(object()) == "res"
+    assert calls == [
+        ("proj", ["a", "b", "c"], "w1", "state", "out", {}),
+        ("copy", "state", "snap"),
+        ("proj", ["b", "c", "w1"], "w2", "state", "out", {"in_row_base": 4, "out_row_base": 4}),
+    ]
+    assert dealloc == ["proj"]  # once, after call 2 (call 1 keeps it)
+
+
+def test_mixer_v2_rowbase_with_snapout(monkeypatch, mixer):
+    monkeypatch.setenv(gs.ROWBASE_ENV, "1")
+    monkeypatch.setenv(gs.SNAPOUT_ENV, "1")
+    g, _ = mixer
+    calls, dealloc = _kw_recorder(monkeypatch, g)
+    g.rows = 4
+    g.mixer_v2(object())
+    assert calls == [
+        ("proj", ["a", "b", "c"], "w1", "state", "out", {"recurrent_out": "snap"}),
+        (
+            "proj",
+            ["b", "c", "w1"],
+            "w2",
+            "snap",
+            "out",
+            {"in_row_base": 4, "out_row_base": 4, "recurrent_out": "state"},
+        ),
+    ]
+    assert dealloc == ["proj"]
+
+
+def test_mixer_rows2_rowbase_uses_the_two_ring_phases(monkeypatch, mixer):
+    monkeypatch.setenv(gs.ROWBASE_ENV, "1")
+    monkeypatch.delenv(gs.SNAPOUT_ENV, raising=False)
+    g, _ = mixer
+    calls, dealloc = _kw_recorder(monkeypatch, g)
+    g.rows = 4
+    g.mixer_rows2(object(), 0)
+    # call 1 at phase 0 reads [b, c, w1] and writes a; call 2 at phase 1 reads [c, w1, a] and writes b (the V1 rotation); both into self.out
+    assert calls[0] == ("proj", ["b", "c", "w1"], "a", "state", "out", {})
+    assert calls[1] == ("copy", "state", "snap")
+    assert calls[2] == ("proj", ["c", "w1", "a"], "b", "state", "out", {"in_row_base": 4, "out_row_base": 4})
+    assert "UP" not in calls and "DOWN" not in calls and "ADD" not in calls
 
 
 def test_mixer_rows2_flag_off_unchanged(monkeypatch, mixer):
