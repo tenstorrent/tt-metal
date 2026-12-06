@@ -52,3 +52,7 @@ G3. Spot pairs, start-picture recipes only (E3 and E4 are served at 10 s 1344x76
 What a commit says when G1-G3 hold for a recipe: text-only by default for that model and recipe at every length and
 size of its request kind. The note to sulphur names every shape measured (10 s 1344x768 with three seeds; for start
 pictures the two spot shapes with one seed) and says the others are not measured.
+
+Addition, 20:49 PST 12-05: the first line's time is wrong by eight minutes. The text above was written and committed
+at 20:47 PST 12-05 (tp-commit ae9ce3ca6439, sha256 72f2284e237bac6f56f7ed953e375a7f08ac81f83b4e76de80336146c34db760);
+nothing else changes.
