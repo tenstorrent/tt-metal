@@ -358,6 +358,17 @@ def test_t1392(mesh_device):
             read0, mode0 = MiniMaxH3TurboPipeline._read_transformer_state, MiniMaxH3TurboPipeline._dit_weight_mode
 
             def read_with_mystic(self):
+                if os.environ.get("T1392_PREMERGED"):  # task 1393: the same read and merges, made on CPU before the job (premerge1392.py)
+                    t0 = time.perf_counter()
+                    state, index = my.load_premerged(os.environ["T1392_PREMERGED"], {
+                        "adapter_digest": self._lora_digest, "adapter_strength": self.lora_strength, "mystic_sha256": my.MYSTIC_SHA256,
+                        "mystic_strength": 1.0, "commit": os.environ["T1392_COMMIT"]})  # fmt: skip
+                    got = index["merged"]
+                    self.merged_targets, self.merged_dense, self.merged_sets = got["targets"], got["dense"], got["sets"]
+                    MYSTIC_STATE.update(merged=got["mystic_keys"], premerged=os.environ["T1392_PREMERGED"], premerged_build_s=index["build_s"],
+                                        load_s=round(time.perf_counter() - t0, 1))  # fmt: skip
+                    logger.info(f"T1392 pre-merged state loaded: adapter {got['targets']} targets, {len(state)} tensors, {MYSTIC_STATE}")
+                    return state
                 state, generator, t0 = read0(self), torch.Generator().manual_seed(1), time.perf_counter()
                 for key, delta in my.mystic_deltas(my.MYSTIC, 1.0):
                     self._add_delta(state, key, delta, generator)

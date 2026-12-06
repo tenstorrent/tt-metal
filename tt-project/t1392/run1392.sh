@@ -69,6 +69,13 @@ E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32, the tree's default
 LEAFDIR=$E/$LEAFNAME; LEAF=$LEAFDIR/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 NEED=$LEAF; [ -z "$OWN" ] || NEED=  # an adapter label writes its own leaf on a miss: not an input
+# task 1393: on a miss the merged weights come from the folder premerge1393.sh made on CPU (job 212 spent 408 s of its
+# 600 s merging them with the device held); the driver's hook refuses a folder built from other inputs
+unset T1392_PREMERGED
+if [ -n "$OWN" ] && [ ! -e $LEAF ]; then
+  [ -e $R/premerged-au/index.json ] || { echo "T1392_INPUT missing $R/premerged-au/index.json (premerge1393.sh makes it)"; exit 3; }
+  export T1392_PREMERGED=$R/premerged-au
+fi
 O=$R/out/$LABEL
 export T1392_ROOT=$O T1392_LABEL=$LABEL T1392_CASES=$CASES T1392_FRAMES=$R6/frames T1392_FRAME=$R6/frames/ex4-first.png \
   T1392_END=$R6/frames/ex4-last.png T1392_REFPIC=$R6/frames/ex4-ref.png \
@@ -82,7 +89,7 @@ for f in $SRCFILE $T1392_ADAPTER $NEED $B/ttnn/ttnn/_ttnn.so $B/build_Release/li
   [ -e "$f" ] || { echo "T1392_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1392_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
-[ "$BUDGET" != check ] || { echo "T1392 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, file ${H3_TRANSFORMER_FILE:-none}, model folder $MINIMAX_H3_MODEL_PATH, adapter ${T1392_ADAPTER:-none}, leaf $([ -e $LEAF ] && echo converted || echo "not converted yet"), load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"; exit 0; }
+[ "$BUDGET" != check ] || { echo "T1392 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, file ${H3_TRANSFORMER_FILE:-none}, model folder $MINIMAX_H3_MODEL_PATH, adapter ${T1392_ADAPTER:-none}, pre-merged ${T1392_PREMERGED:-none}, leaf $([ -e $LEAF ] && echo converted || echo "not converted yet"), load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"; exit 0; }
 mkdir -p $R/tmp
 if [ "${T1392_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1392_${LABEL}_collect.py
@@ -98,7 +105,7 @@ mkdir -p $O/home $R/tmp; cd $O || exit 3
 for f in stopped done; do [ ! -e $O/$f ] || mv -f $O/$f $O/$f.old; done
 export T1392_COMMIT=$want
 export HOME=$O/home T1392_DEADLINE=$((START + BUDGET - 40)) T1392_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
-printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1392_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" file "${H3_TRANSFORMER_FILE:-none}" model "$MINIMAX_H3_MODEL_PATH" adapter "${T1392_ADAPTER:-none}" \
+printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1392_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" file "${H3_TRANSFORMER_FILE:-none}" model "$MINIMAX_H3_MODEL_PATH" adapter "${T1392_ADAPTER:-none}" premerged "${T1392_PREMERGED:-none}" \
   load_switches "$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1392_${LABEL}_job.py
 cp $DRIVER $DRV
