@@ -52,6 +52,7 @@ Two schedules:
 | Src rows per MVMUL | 2 | `2 * (1 + C) / C` |
 | Combo order | (a0 b0) (a0 b1) (a1 b1) (a1 b0) | row pair by row pair |
 
+- A block has 1, 2 or 4 combos; Dst cannot be stepped in thirds.
 - Reuse: A slabs are a two-bank FIFO on SrcB.
 - Reuse: b0 stays in its SrcA bank for the first and the last combo.
 - The unpacker skips b0's bank: the FPU releases it, the unpacker re-validates it unwritten.

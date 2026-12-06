@@ -155,12 +155,15 @@ def _block_shape(r_dim, p_dim, fp32_dest_acc_en=False):
     2 x 2 is preferred: it is the only shape whose slabs all fit the Src banks at once; it needs
     the 16-tile bfloat16 Dst. Otherwise the widest block that fits Dst, then as many row pairs
     as still fit.
+
+    A block has 1, 2 or 4 combos: compute steps Dst by a whole fraction of itself per combo and
+    has to be back at its start after the last one.
     """
     dst_combos = DST_COMBOS_FP32 if fp32_dest_acc_en else DST_COMBOS_BF16
     if dst_combos == 4 and r_dim % 2 == 0 and p_dim % 2 == 0:
         return 2, 2
-    c_dim = max(c for c in range(1, dst_combos + 1) if p_dim % c == 0)
-    return max(g for g in range(1, dst_combos // c_dim + 1) if r_dim % g == 0), c_dim
+    c_dim = max(c for c in (1, 2, 4) if c <= dst_combos and p_dim % c == 0)
+    return max(g for g in (1, 2, 4) if g * c_dim <= dst_combos and r_dim % g == 0), c_dim
 
 
 def _tail_steps(plan, math_fidelity, a_dtype, b_dtype):

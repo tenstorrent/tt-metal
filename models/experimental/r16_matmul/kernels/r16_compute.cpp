@@ -401,6 +401,8 @@ void kernel_main() {
 #endif
 
     static_assert(grid.tiles_per_block() <= DST_TILES);
+    // Dst is stepped by DST_ROWS / combos per combo and has to be back at row 0 after the last.
+    static_assert((DST_TILES / R16BlockGrid::TILES_PER_COMBO) % grid.combos() == 0);
     constexpr uint32_t a_tiles_per_kt = 2 * grid.g_dim;
     constexpr uint32_t a_chunks_per_block = kt_dim / a_chunk_kt;
     constexpr uint32_t b_tiles_per_kt = 2 * grid.c_dim;

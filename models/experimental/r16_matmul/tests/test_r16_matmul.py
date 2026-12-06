@@ -63,6 +63,8 @@ PCC_BAR = {
         (128, 128, 64, 1),  # two row pairs interleaved in one Dst block
         (256, 64, 64, 1),  # four row pairs interleaved
         (256, 256, 128, 1),  # several Dst blocks in sequence
+        (192, 64, 64, 1),  # three row pairs
+        (1536, 512, 96, 64),  # the same on the full grid
         (192, 384, 224, 64),  # non power-of-two tile counts, region groups split into rectangles
         (256, 512, 256, 64),
     ],
@@ -71,6 +73,19 @@ PCC_BAR = {
 def test_region_shapes(device, m, n, k, max_cores, fidelity):
     out, ref = _run(device, m, n, k, fidelity, "dram", max_cores)
     assert _worst_tile_pcc(out, ref) > PCC_BAR[fidelity]
+
+
+def test_shape_grid(device):
+    """Every M x N of a list of sizes: region and block shapes that no other test names."""
+    sizes = [64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048]
+    fidelities = list(PCC_BAR)
+    wrong = []
+    for i, (m, n) in enumerate((m, n) for m in sizes for n in sizes):
+        k, fidelity = (64, 96, 160)[i % 3], fidelities[i % len(fidelities)]
+        out, ref = _run(device, m, n, k, fidelity, "dram", seed=i)
+        if _worst_tile_pcc(out, ref) <= PCC_BAR[fidelity]:
+            wrong.append((m, n, k, fidelity.name))
+    assert not wrong
 
 
 @pytest.mark.parametrize("placement", ["dram", "l1", "sharded"])

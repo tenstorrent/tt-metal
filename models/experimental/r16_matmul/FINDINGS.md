@@ -28,6 +28,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | B13 | Hang on DRAM, 192x384x224 HiFi2 (LoFi passed) | A core sent A in one transaction for the whole strip and read B on the same NoC: its read requests never left | One transaction only when the kernel issues no reads at all | `test_region_shapes`, `test_no_unsharded_operand_read_before_arrival` |
 | B14 | Sharded LoFi 152 to 123 TFLOP/s after a refactor | Strip layout passed as a function argument: divisions at run time for every 1-tile piece of A | Layout is a compile-time template value | benchmark only |
 | B15 | Sharded LoFi 152 to 145; all kernels started 600 cycles late | Reading code made the NCRISC kernel 6.5 KB (H45) | No reading code compiled when all strips are owned; one copy of the read function | benchmark only |
+| B16 | All output tiles wrong for regions of 3 or 6 row pairs that are not 2x2 blocks: 6 of the 100 shapes of the test grid (M of 384, 768 or 1536 with some N, e.g. 1536x512, 768x768, 384x2048); no error raised; present since the first commit | The planner chose Dst blocks of 3 combos; compute steps Dst by 1024 / combos rows, which needs 1, 2 or 4 | Planner restricted; `static_assert` in the compute kernel | `test_shape_grid` (fails on the old planner), `test_region_shapes` (192x64x64, 1536x512x96) |
 
 - B3 was hidden by warm runs: strip memory still held the same operands.
 - B6 leaves the device wrong without a hang. Recovery: board reset, or one clean R16 run.
@@ -185,6 +186,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 ## 6. Method rules
 
 - Use new operand data in every run, or the poison test: same data hides early reads (H20).
+- After a planner or kernel change, run a grid of shapes: a class no test names can be wrong (B16).
 - Compare against stock's best config on L1, in `perf/compare_stock.py` (B8).
 - Time zones from each core's own go signal; the earliest core shifts otherwise.
 - Remove probe zones before timing: each costs 20 to 40 cycles (H25).
