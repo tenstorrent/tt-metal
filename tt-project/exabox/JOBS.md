@@ -315,5 +315,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 259613 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-06 04:03:46 PST | 12-06 04:26:18 PST | COMPLETED rc=0 | t1388 scoring 3 clips |
 | 259614 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 04:47:36 PST | 12-06 04:47:43 PST | COMPLETED rc=0 | t1388 scoring 2 clips |
 | 259664 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-06 04:26:24 PST | 12-06 04:49:56 PST | COMPLETED rc=0 | t1388 scoring 3 clips |
-| 259665 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-06 04:49:56 PST | - | RUNNING exit=0:0 | t1388 scoring 3 clips |
+| 259665 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-06 04:49:56 PST | 12-06 05:12:40 PST | COMPLETED rc=0 | t1388 scoring 3 clips |
 | 259666 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 04:48:09 PST | 12-06 04:48:16 PST | COMPLETED rc=0 | t1388 scoring 1 clips |
+| 259706 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 05:22:01 PST | 12-06 05:44:58 PST | COMPLETED rc=0 | t1405 scoring 3 clips |
+| 259709 | bh-glx-110-a02u14 | bh_sc36_6 | cpu | 12-06 05:26:19 PST | - | RUNNING exit=0:0 | t1405 scoring 3 clips |
