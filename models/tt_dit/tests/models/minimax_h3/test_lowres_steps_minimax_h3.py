@@ -45,6 +45,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPip
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC_025,
+    FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
     REFINE_DENOISE_ENV,
@@ -332,9 +333,16 @@ def _frame_request(
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
     number of noise draws. `log` takes the pipeline's log lines, and `in_stage` is called in each stage with the
     number of stages before it. A request for the learned upscale runs in a process that loaded the upscaler, on
-    the 4x8 mesh."""
+    the 4x8 mesh, with zeros of the full size standing in for its latent."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
-    for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV, REFINE_STEPS_ENV, SAMPLER_ENV):
+    for name in (
+        LOWRES_STEPS_ENV,
+        LOWRES_SCALE_ENV,
+        LOWRES_UPSCALE_ENV,
+        REFINE_STEPS_ENV,
+        SAMPLER_ENV,
+        FIRST_LATENT_HOLD_ENV,
+    ):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -343,7 +351,7 @@ def _frame_request(
     pipeline.trace_denoise = pipeline._warming = False
     pipeline._force_bucket = pipeline._force_pad_to = pipeline._pdd = pipeline._pdd_active = None
     pipeline.video_shift = pipeline.audio_shift = 3.0
-    pipeline.transformer_config = {"patch_size": PATCH}
+    pipeline.transformer_config, pipeline.arena_caps = {"patch_size": PATCH}, pipeline_minimax_h3.MiniMaxH3ArenaCaps()
     pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=CHANNELS)
     pipeline.audio_config["latent_channels"] = 3
     pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
@@ -351,8 +359,9 @@ def _frame_request(
     pipeline._lowres_weights = lambda: weights
     if log is not None:
         pipeline._log = log.append
-    if env.get(LOWRES_UPSCALE_ENV) == "learned":  # these tests' requests fall back to one pass: it is never called
+    if env.get(LOWRES_UPSCALE_ENV) == "learned":
         pipeline._latent_upscaler, pipeline.mesh_device.shape = True, (4, 8)
+        pipeline._learned_upscale = lambda latents, size: latents.new_zeros(*latents.shape[:3], *size)
     encoded, stages, draws = [], [], []
 
     def encode(vae, keyframes):  # each keyframe's rows say how far it was shrunk: 1.0 at the canvas size
@@ -432,9 +441,10 @@ def test_a_frame_request_with_an_unknown_prompt_form_is_refused_before_its_encod
 
 
 def _asks(lowres, refine, sampler="lcm"):
-    """The request keys of a low-res first pass of `lowres` forwards and a refine pass of `refine` under `sampler`
-    (None: the request names no sampler)."""
-    keys = {LOWRES_STEPS_ENV: str(lowres), LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: str(refine)}
+    """The request keys of a low-res first pass of `lowres` forwards (2/3 of the size, the learned upscale) and a
+    refine pass of `refine` under `sampler` (None: the request names no sampler)."""
+    keys = {LOWRES_STEPS_ENV: str(lowres), REFINE_STEPS_ENV: str(refine)}
+    keys |= {LOWRES_SCALE_ENV: "2/3", LOWRES_UPSCALE_ENV: "learned"}
     return keys if sampler is None else keys | {SAMPLER_ENV: sampler}
 
 
@@ -453,6 +463,16 @@ def _asks(lowres, refine, sampler="lcm"):
         ({"env": _asks(8, 2)}, False),
         ({"env": _asks(8, 0)}, False),
         ({"forwards": 4, "env": {}}, False),  # one pass
+        # A two-pass job is listed for the first pass it was measured with: 2/3 of the size, the learned upscale.
+        ({"env": _asks(8, 3) | {LOWRES_SCALE_ENV: "1/2"}}, False),
+        ({"env": _asks(8, 3) | {LOWRES_UPSCALE_ENV: "bicubic"}}, False),
+        ({"env": {LOWRES_STEPS_ENV: "8", LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: "3", SAMPLER_ENV: "lcm"}}, False),
+        ({"forwards": 4, "env": _asks(4, 3) | {LOWRES_UPSCALE_ENV: "trilinear"}}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler") | {LOWRES_SCALE_ENV: "1/2"}}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "env": _asks(8, 3) | {LOWRES_SCALE_ENV: "1/2"}}, False),
+        # The start frame held at latent 1 (`MINIMAX_H3_FIRST_LATENT_HOLD=1`) is the same start-frame job.
+        ({"env": _asks(8, 3) | {FIRST_LATENT_HOLD_ENV: "1"}}, True),
+        ({"env": _asks(8, 3) | {FIRST_LATENT_HOLD_ENV: "1", PROMPT_KEYFRAMES_ENV: "1"}}, False),
         # A start frame, 4 + 3 forwards with LCM: at 10 s 1344x768 alone.
         ({"forwards": 4, "env": _asks(4, 3)}, True),
         ({"forwards": 4, "env": _asks(4, 3, "euler")}, False),
@@ -476,6 +496,7 @@ def _asks(lowres, refine, sampler="lcm"):
         # A start and a last frame: one pass of 4 forwards with Euler at 10 s 1344x768 alone.
         ({"last_frame": True, "forwards": 4, "env": {}}, True),
         ({"last_frame": True, "forwards": 4, "env": {SAMPLER_ENV: "euler"}}, True),
+        ({"last_frame": True, "forwards": 4, "env": {LOWRES_SCALE_ENV: "1/2", LOWRES_UPSCALE_ENV: "bicubic"}}, True),
         ({"last_frame": True, "forwards": 4, "env": {SAMPLER_ENV: "lcm"}}, False),
         ({"last_frame": True, "forwards": 4, "env": {}, "seconds": 5}, False),
         ({"last_frame": True, "forwards": 4, "env": {}, "seconds": 15}, False),
@@ -647,9 +668,12 @@ def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monk
 
 def test_a_listed_request_whose_first_pass_cannot_run_still_sends_its_prompt_as_text_alone(monkeypatch):
     prompts = _prompt_encodes(monkeypatch)
-    # 3/4 of 1344x768 is not on the patch grid
-    asked = RECIPE | {LOWRES_STEPS_ENV: "8", LOWRES_SCALE_ENV: "3/4", SAMPLER_ENV: "lcm"}
-    _encoded, stages, _draws = _frame_request(monkeypatch, asked, weights=EROS_MAX_V1_TURBO, forwards=8)
+
+    def no_split(*shapes):  # a mesh the size's rows do not split over
+        raise ValueError("the target's 48 latent rows do not split over the mesh's rows")
+
+    monkeypatch.setattr(pipeline_minimax_h3, "chip_shapes", no_split)
+    _encoded, stages, _draws = _frame_request(monkeypatch, _asks(8, 3), weights=EROS_MAX_V1_TURBO, forwards=8)
 
     assert len(stages) == 1 and prompts == [("t2va", [])]  # one pass, as the request's kind sends its prompt
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from fractions import Fraction
 
 import numpy as np
 from PIL import Image
@@ -224,6 +225,12 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 #: only. Read per request; `1` keeps the frames in the prompt (the off switch of `PROMPT_TEXT_ONLY`). Unset,
 #: `prompt_keyframes` picks per job.
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
+LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
+#: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
+#: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
+#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
+#: latent whose full-size rows split over the mesh's rows.
+LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 
 #: The frame jobs whose prompt is text alone when the env is unset: per transformer file (header digest), each
 #: `((width, height), seconds, anchors, low-res forwards, forwards, refine forwards, sampler)` a request asks for:
@@ -231,14 +238,16 @@ PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 #: is unset. Every other frame job keeps its frames in the prompt. Each was judged against the frames-in-prompt
 #: request from the same noise at 10 s 1344x768 on three seeds (background kept, still-pixel flicker, fur detail,
 #: motion) under the listed sampler alone, the start-frame jobs (8 + 3 forwards, LCM) at 5 s on one seed too; no other
-#: length is measured.
+#: length is measured. Every low-res first pass ran at `PROMPT_TEXT_ONLY_FIRST_PASS`: a request that names another
+#: scale or upscale keeps its frames in the prompt.
 #: ErosMax's start-frame job of 4 + 3 forwards (LCM) keeps its background there on all three seeds (on none with the
 #: frame in the prompt) with 30% less flicker on the fur, and is listed at that length alone.
 #: ErosMax's jobs with a start and a last frame (3 + 1 forwards and one pass of 4, Euler) are level with their
 #: frames-in-prompt clips there (background kept, last frame within 0.2 dB) with 23% and 7% less flicker on the fur,
 #: and are listed at that length alone.
-#: Mystic 0.25's is listed for its flicker at 10 s, cut by over 60% on three seeds, though two lines miss there: the
-#: background is kept on 1 of 3 seeds (on none with the frames in the prompt) and the head fur at frame 120 falls 18%.
+#: Mystic 0.25's 8 + 3 start-frame job is listed for its flicker at 10 s, cut by over 60% on three seeds, though two
+#: lines miss there: the background is kept on 1 of 3 seeds (on none with the frames in the prompt) and the head fur
+#: at frame 120 falls 18%.
 #: Neither 8 + 3 start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only
 #: clip kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and
 #: flickered twice as much on one.
@@ -251,6 +260,9 @@ PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[st
     ),
     EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), None, ("first",), 8, 8, 3, "lcm"),),
 }
+#: The low-res first pass of every two-pass job in `PROMPT_TEXT_ONLY`: its `MINIMAX_H3_LOWRES_SCALE` and its
+#: `MINIMAX_H3_LOWRES_UPSCALE`.
+PROMPT_TEXT_ONLY_FIRST_PASS = (Fraction(2, 3), "learned")
 
 
 def prompt_keyframes(
@@ -263,18 +275,25 @@ def prompt_keyframes(
 ) -> bool:
     """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
     unless `PROMPT_TEXT_ONLY` lists `size` (width, height), the clip's length, the job's anchors, `recipe` and the
-    sampler the request names for `weights`. `recipe` is the forwards the request asks for (low-res first pass, whole
-    request, refine pass), so a shape whose first pass cannot run follows its request."""
+    sampler the request names for `weights`, and a two-pass request names `PROMPT_TEXT_ONLY_FIRST_PASS`. `recipe` is
+    the forwards the request asks for (low-res first pass, whole request, refine pass), so a shape whose first pass
+    cannot run follows its request."""
     asked = env.get(PROMPT_KEYFRAMES_ENV)
     if asked is not None:
         if asked not in ("0", "1"):
             raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
     job = (size, policy_anchors(keyframe_anchors), *recipe, env.get(SAMPLER_ENV, "euler"))
-    return not any(
+    if not any(
         (listed_size, *listed) == job
         and (seconds is None or video_latent_num_frames(get_num_frames(seconds)) == num_latent_frames)
         for listed_size, seconds, *listed in PROMPT_TEXT_ONLY.get(weights, ())
+    ):
+        return True
+    # A two-pass request's first pass: the low-res stage read its scale already, 1/2 when the request names none.
+    return bool(recipe[0]) and PROMPT_TEXT_ONLY_FIRST_PASS != (
+        Fraction(env.get(LOWRES_SCALE_ENV, "1/2")),
+        env.get(LOWRES_UPSCALE_ENV),
     )
 
 

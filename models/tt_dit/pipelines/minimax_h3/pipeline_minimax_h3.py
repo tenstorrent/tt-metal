@@ -156,6 +156,8 @@ from .policy import (
     EROS_MAX_BETA7_FIX1,
     EROS_MAX_V1_TURBO,
     FIRST_LATENT_HOLD_ENV,
+    LOWRES_SCALE_ENV,
+    LOWRES_UPSCALE_ENV,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -728,12 +730,6 @@ def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence
 
 
 LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
-LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
-#: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
-#: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
-#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
-#: latent whose full-size rows split over the mesh's rows.
-LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
 LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
