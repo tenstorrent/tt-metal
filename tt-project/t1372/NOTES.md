@@ -46,3 +46,15 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
 - Post step: post1372.sh <label> (the chain runs it after each job), table1372.py, fin1372.sh (detached as fin1372: waits for all1372.rc, runs both posts, sha256 of v1nm025).
 - Results: /home/smarton/fasth3/private/bg-kept/t1372/{erosmax4,mystic}/TABLE.txt, sheets/, pairs in /home/smarton/fasth3/private/bg-kept/t1372/pairs/.
 - Next step on wake: read b/lx/hf.results and both TABLE.txt, look at sheets/strip-s*.jpg and top-s*.jpg, judge, write the ROWS note, the answer and result.json. Spend of tasks 1109 1110 1111 1112 1361 1372 still to read.
+
+## State 2026-12-05 17:27 PST (light wake after the host reboot of 17:16 PST)
+- Before the reboot: chain b ended (blx04 job 088, exit 0, 9 arm clips of ErosMax v1t; post step rc 0 at 16:47 PST:
+  table /home/smarton/fasth3/private/bg-kept/t1372/erosmax4/TABLE.txt, not read or judged yet). Chain lx had started
+  at 16:47 PST and was still waiting on fasth3-box-health (no lx.state: no job of lx or hf was ever submitted).
+- The reboot (broker power cycle 17:12 PST after a chip left the PCIe bus; jobs 100-107 of the broker's list) killed
+  the drivers all1372 and fin1372 of run 4942. Relaunched 17:26 PST with the same commands in run 4962:
+  all1372 (skips b: b.done; runs lx, then hf) and fin1372 (waits for runs/4962/all1372.rc).
+- blx04 at 17:22 PST: broker up at build 15168ba23f3d, device not held, ltx-host job 110 running; fasth3-box-health
+  still exits 1 on sulphur's pause (ends 18:00 PST at the latest; its probe on installed.sha passes already).
+  The chain waits on that check and submits nothing before it passes.
+- Wait: `ttp detach --check tt-project/state/runs/4962/fin1372.rc`. Next step unchanged (see State 15:59 PST).
