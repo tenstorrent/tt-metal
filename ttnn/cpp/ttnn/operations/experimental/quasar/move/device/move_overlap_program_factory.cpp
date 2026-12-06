@@ -10,7 +10,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -37,14 +37,22 @@ std::vector<CoreRange> get_multicast_regions(const CoreRangeSet& all_cores, cons
         "all_cores should contain 1 or 2 ranges but has {}",
         all_cores.ranges().size());
     const CoreCoord logical_zero = {0, 0};
-    TT_ASSERT(logical_controller == logical_zero);
+    TT_FATAL(
+        logical_controller == logical_zero,
+        "the controller core must be at (0, 0) but is at ({}, {})",
+        logical_controller.x,
+        logical_controller.y);
 
     std::vector<CoreRange> logical_core_ranges;
     // splitting the controller-containing range adds one range to the input set
     logical_core_ranges.reserve(all_cores.ranges().size() + 1);
     // Either split can be empty (single row, single column, or controller only).
     auto split_core_range_containing_controller = [&](const CoreRange& controller_core_range) {
-        TT_ASSERT(controller_core_range.start_coord == logical_controller);
+        TT_FATAL(
+            controller_core_range.start_coord == logical_controller,
+            "the range holding the controller core must start at it, but starts at ({}, {})",
+            controller_core_range.start_coord.x,
+            controller_core_range.start_coord.y);
         if (controller_core_range.end_coord.x > logical_controller.x) {
             logical_core_ranges.push_back(
                 CoreRange(CoreCoord(logical_controller.x + 1, logical_controller.y), controller_core_range.end_coord));
@@ -116,8 +124,10 @@ ttnn::device_operation::ProgramArtifacts MoveOverlapProgramFactory::create_progr
 
     // Each page is read from src into the scratch CB and written from it to dst, so its CB slot must keep the
     // same alignment as the src/dst pages (64 B for DRAM on Blackhole), not just the L1 alignment.
-    const uint32_t page_alignment =
-        std::max({tt::tt_metal::hal::get_l1_alignment(), input.buffer()->alignment(), output.buffer()->alignment()});
+    const uint32_t page_alignment = std::max(
+        {tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
+         input.buffer()->alignment(),
+         output.buffer()->alignment()});
 
     const auto num_l1_banks = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
     const uint32_t size_per_l1_bank = tt::tt_metal::detail::calculate_bank_size_spread(

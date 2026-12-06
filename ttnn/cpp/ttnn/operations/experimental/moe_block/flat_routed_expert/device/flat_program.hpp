@@ -38,6 +38,8 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt_stl/optional_reference.hpp>
 
 #include "flat_routed_expert_device_operation_types.hpp"
 #include "flat_routed_expert_plan.hpp"
@@ -82,21 +84,23 @@ constexpr uint32_t kFlatYL1Args = 8 + 5 * 32;
 // Adds the flat routed expert's kernels, circular buffers and semaphores to `program`, the program descriptor of one
 // chip of `mesh_device` (every chip gets the same fragment: buffers are at lockstep addresses) for config `cfg` and
 // plan `p`. `t.output` is y. Its arena CBs are backed by `t.arena` (common/args_table.hpp arena_backed_cbs finds them).
+// `y_table` is the combine's hand-off row table, which the y writers read with cfg.y_l1.
 FlatProgramHandles add_flat_routed_expert_program(
     tt::tt_metal::ProgramDescriptor& program,
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
-    const FlatRoutedExpertInputs& t);
+    const FlatRoutedExpertInputs& t,
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table = std::nullopt);
 
 // `cfg` for a combine overlap: row-major bf16 y, the report args after the writers' own (cmb_rt), cumulative
 // counts in slot order without a go handshake; `y_l1`: the writers hand rows to the combine's L1 instead of DRAM.
 FlatRoutedExpertConfig with_combine_overlap(FlatRoutedExpertConfig cfg, const FlatRoutedExpertPlan& plan, bool y_l1);
 
 // Where the y writers report (the combine overlap): the collector core's NoC coordinates (virtual), the counts
-// array's L1 address there, and with cfg.y_l1 the L1 hand-off args (at most kFlatYL1Args; the writer index, arg 4,
-// is filled per writer). Written into every writer's per-core args (y_report_arg on) of a chip's descriptor, before its
-// programs merge: the caller's args table then holds them, their addresses as fixups.
+// array's L1 address there, and with cfg.y_l1 the L1 hand-off args (at most kFlatYL1Args; arg 4, the trailer writer
+// count, is filled here: every y writer). Written into every writer's per-core args (y_report_arg on) of a chip's
+// descriptor, before its programs merge: the caller's args table then holds them, their addresses as fixups.
 struct FlatCombineReport {
     tt::tt_metal::CoreCoord collector;
     uint32_t counts_addr = 0;
@@ -110,10 +114,7 @@ void set_flat_combine_report(
 
 // The schedule's local expert capacity (expert_schedule.hpp sizes its arrays by it): 16, 32 or 64.
 inline uint32_t flat_max_experts(const FlatRoutedExpertPlan& plan) {
-    if (plan.experts_per_chip <= 16) {
-        return 16;
-    }
-    return plan.experts_per_chip <= 32 ? 32 : 64;
+    return flat_schedule_max_experts(plan.experts_per_chip);
 }
 
 // The compile-time options that decide the schedule (kernels/flat_options.hpp, expert_schedule.hpp: expert capacity,

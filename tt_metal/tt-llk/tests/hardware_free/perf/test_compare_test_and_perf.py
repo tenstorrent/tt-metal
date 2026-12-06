@@ -511,6 +511,33 @@ def test_strict_overlap_report_names_blockers_and_partial_keys(capsys):
     assert "blockers  : formats (1)" in out
 
 
+def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypatch):
+    # The F32 and Int32 rows stay unmatched even without the axis, so they must
+    # not be listed as values that dropping input_dimensions would unlock.
+    left = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[128, 64]"), ("F32", "[128, 64]")],
+    )
+    right = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[64, 64]"), ("Int32", "[64, 64]")],
+    )
+    overlap = cmp.strict_overlap(left, right, frozenset())
+
+    assert overlap.unlocked_values("input_dimensions") == (
+        {"[128, 64]": 1},
+        {"[64, 64]": 1},
+    )
+
+    monkeypatch.setattr(cmp, "BLOCKER_DETAIL", True)
+    cmp.print_strict_overlap(overlap, False, cmp.arch_sides("blackhole", "quasar"))
+    out = capsys.readouterr().out
+
+    assert "detail input_dimensions (2):" in out
+    assert "B-only values: [128, 64] x1" in out
+    assert "Q-only values: [64, 64] x1" in out
+
+
 def test_tiny_matmul_pairs_with_wh_bh_math_matmul():
     left = {
         "matmul": Path("perf_matmul.py"),

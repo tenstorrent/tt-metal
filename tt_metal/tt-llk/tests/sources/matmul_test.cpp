@@ -36,22 +36,23 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 // Out of line on purpose: inlined into run_kernel, the ring paths change its register allocation and slow the real-buffer
 // loop below by 1-2% on short blocks (every point of the perf gate that regressed that way is back within noise).
-// ANY_PARTIAL_FACE=false passes literal false so the compiler drops the partial-face paths of _llk_unpack_AB_matmul_;
-// runtime flags there cost about 10 cycles per K step on short blocks.
+// ANY_PARTIAL_FACE=false passes the literal default tensor shape so the compiler drops the partial-face paths of
+// _llk_unpack_AB_matmul_; runtime shapes there cost about 10 cycles per K step on short blocks.
 template <bool ANY_PARTIAL_FACE, bool PERF_RING>
 __attribute__((noinline)) void unpack_tile_loop(
     std::uint32_t loop_factor,
     int num_blocks,
     std::uint32_t addr_a,
     std::uint32_t addr_b,
-    std::uint32_t tile_size_a,
     std::uint32_t tile_size_b,
-    bool partial_face_a,
-    bool partial_face_b,
+    const ckernel::TensorShape in0_tensor_shape,
+    const ckernel::TensorShape in1_tensor_shape,
     std::uint32_t ct_dim,
     std::uint32_t rt_dim,
     std::uint32_t kt_dim)
 {
+    const ckernel::TensorShape in0_shape = ANY_PARTIAL_FACE ? in0_tensor_shape : ckernel::DEFAULT_TENSOR_SHAPE;
+    const ckernel::TensorShape in1_shape = ANY_PARTIAL_FACE ? in1_tensor_shape : ckernel::DEFAULT_TENSOR_SHAPE;
     for (std::uint32_t loop = 0; loop < loop_factor; loop++)
     {
         for (int block = 0; block < num_blocks; ++block)
@@ -64,9 +65,9 @@ __attribute__((noinline)) void unpack_tile_loop(
                     PERF_RING ? 0 : j,
                     PERF_RING ? 0 : j * ct_dim,
                     tile_size_b,
-                    tile_size_a,
-                    ANY_PARTIAL_FACE && partial_face_b,
-                    ANY_PARTIAL_FACE && partial_face_a,
+                    tile_size_b, // in1 tiles sit in full-size L1 slots; TILE_SIZE_UNPACK_A is scaled for tiny in0
+                    in0_shape,
+                    in1_shape,
                     ct_dim,
                     rt_dim,
                     kt_dim);
@@ -83,7 +84,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t in0_tile_r_dim = params.in0_tile_r_dim;
+    const std::uint32_t in0_tile_c_dim = params.in0_tile_c_dim;
     const std::uint32_t in1_tile_r_dim = params.in1_tile_r_dim;
+    const std::uint32_t in1_tile_c_dim = params.in1_tile_c_dim;
 
     const bool PARTIAL_FACE_A = params.PARTIAL_FACE_A;
     const bool PARTIAL_FACE_B = params.PARTIAL_FACE_B;
@@ -103,6 +106,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B           = params.buffer_B;
 #endif
 
+    const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+    const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
+
     {
         START_PERF_MEASURE("INIT")
         if constexpr (MATMUL_FULL_TILES_V)
@@ -118,7 +124,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 4, // in0
                 TILE_SIZE_UNPACK_B,
                 TILE_SIZE_UNPACK_A);
-            _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, 4, 4, false, false);
+            _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         }
         else
         {
@@ -133,17 +139,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 num_faces_A, // in0
                 TILE_SIZE_UNPACK_B,
                 TILE_SIZE_UNPACK_A);
-            _llk_unpack_AB_matmul_init_<>(
-                UNPACK_TRANSPOSE_FACES,
-                CT_DIM,
-                RT_DIM,
-                KT_DIM,
-                in1_tile_r_dim < FACE_R_DIM ? in1_tile_r_dim : FACE_R_DIM,
-                in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
-                num_faces_B,     // in1
-                num_faces_A,     // in0
-                PARTIAL_FACE_B,  // in1
-                PARTIAL_FACE_A); // in0
+            _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
         }
         PROFILER_SYNC();
     }
@@ -197,9 +193,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 j,
                                 j * CT_DIM,
                                 TILE_SIZE_UNPACK_B,
-                                TILE_SIZE_UNPACK_A,
-                                PARTIAL_FACE_B,
-                                PARTIAL_FACE_A,
+                                TILE_SIZE_UNPACK_B, // in1 tiles sit in full-size L1 slots; TILE_SIZE_UNPACK_A is scaled for tiny in0
+                                in0_tensor_shape,
+                                in1_tensor_shape,
                                 CT_DIM,
                                 RT_DIM,
                                 KT_DIM);
@@ -212,32 +208,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 if (tile0_ring)
                 {
                     unpack_tile_loop<true, true>(
-                        LOOP_FACTOR,
-                        NUM_BLOCKS,
-                        addr_a,
-                        addr_b,
-                        TILE_SIZE_UNPACK_A,
-                        TILE_SIZE_UNPACK_B,
-                        PARTIAL_FACE_A,
-                        PARTIAL_FACE_B,
-                        CT_DIM,
-                        RT_DIM,
-                        KT_DIM);
+                        LOOP_FACTOR, NUM_BLOCKS, addr_a, addr_b, TILE_SIZE_UNPACK_B, in0_tensor_shape, in1_tensor_shape, CT_DIM, RT_DIM, KT_DIM);
                 }
                 else
                 {
                     unpack_tile_loop<true, false>(
-                        LOOP_FACTOR,
-                        NUM_BLOCKS,
-                        addr_a,
-                        addr_b,
-                        TILE_SIZE_UNPACK_A,
-                        TILE_SIZE_UNPACK_B,
-                        PARTIAL_FACE_A,
-                        PARTIAL_FACE_B,
-                        CT_DIM,
-                        RT_DIM,
-                        KT_DIM);
+                        LOOP_FACTOR, NUM_BLOCKS, addr_a, addr_b, TILE_SIZE_UNPACK_B, in0_tensor_shape, in1_tensor_shape, CT_DIM, RT_DIM, KT_DIM);
                 }
             }
             else
@@ -245,12 +221,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 if (tile0_ring)
                 {
                     unpack_tile_loop<false, true>(
-                        LOOP_FACTOR, NUM_BLOCKS, addr_a, addr_b, TILE_SIZE_UNPACK_A, TILE_SIZE_UNPACK_B, false, false, CT_DIM, RT_DIM, KT_DIM);
+                        LOOP_FACTOR, NUM_BLOCKS, addr_a, addr_b, TILE_SIZE_UNPACK_B, in0_tensor_shape, in1_tensor_shape, CT_DIM, RT_DIM, KT_DIM);
                 }
                 else
                 {
                     unpack_tile_loop<false, false>(
-                        LOOP_FACTOR, NUM_BLOCKS, addr_a, addr_b, TILE_SIZE_UNPACK_A, TILE_SIZE_UNPACK_B, false, false, CT_DIM, RT_DIM, KT_DIM);
+                        LOOP_FACTOR, NUM_BLOCKS, addr_a, addr_b, TILE_SIZE_UNPACK_B, in0_tensor_shape, in1_tensor_shape, CT_DIM, RT_DIM, KT_DIM);
                 }
             }
         }
@@ -277,8 +253,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t in1_tile_r_dim = params.in1_tile_r_dim;
     const std::uint32_t in1_tile_c_dim = params.in1_tile_c_dim;
 
-    const bool PARTIAL_FACE_MATH = params.PARTIAL_FACE_MATH;
-
     const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const int DST_INDEX                    = params.DST_INDEX;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -297,12 +271,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (MATMUL_FULL_TILES_V)
         {
             _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(
-                TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+                ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         }
         else
         {
             _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(
-                in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, PARTIAL_FACE_MATH, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+                ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim),
+                ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim),
+                UNPACK_TRANSPOSE_FACES,
+                CT_DIM,
+                RT_DIM);
         }
         PROFILER_SYNC();
     }

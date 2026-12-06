@@ -208,6 +208,12 @@ void kernel_main() {
     constexpr std::uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
     constexpr std::uint32_t dfb_ex2_global_id = tt::CBIndex::c_14;
     constexpr std::uint32_t dfb_ex2pe_id = tt::CBIndex::c_27;
+    // Where the mcast sender writes the combined statistic. With more than one core per group the
+    // sender reader copies it from dfb_ex / dfb_ex2 into dfb_ex_global / dfb_ex2_global (locally and to
+    // the receivers), so the reader is their only filler on every core. With one core per group there
+    // is no reader copy and compute writes the global buffer itself.
+    constexpr std::uint32_t dfb_ex_sender_out_id = num_cores_per_mcast_group > 1 ? dfb_ex_id : dfb_ex_global_id;
+    constexpr std::uint32_t dfb_ex2_sender_out_id = num_cores_per_mcast_group > 1 ? dfb_ex2_id : dfb_ex2_global_id;
 
     // interm cbs reuse
     constexpr std::uint32_t dfb_fusion_id = dfb_xmm_id;
@@ -258,8 +264,6 @@ void kernel_main() {
 
     DataflowBuffer dfb_beta(dfb_beta_id);
     DataflowBuffer dfb_eps(dfb_eps_id);
-    DataflowBuffer dfb_ex(dfb_ex_id);
-    DataflowBuffer dfb_ex2(dfb_ex2_id);
     DataflowBuffer dfb_ex2_global(dfb_ex2_global_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
@@ -489,14 +493,10 @@ void kernel_main() {
                     ReduceDim::REDUCE_SCALAR,
                     dfb_ex_external_id,
                     dfb_scaler_global_id,
-                    dfb_ex_global_id,
+                    dfb_ex_sender_out_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
                     compute_kernel_lib::ReduceInputBlockShape::col(dfb_ex_external_tiles_required));
-                if constexpr (num_cores_per_mcast_group > 1) {
-                    dfb_ex.reserve_back(1);
-                    dfb_ex.push_back(1);
-                }
             }
             // End Global Reduce
             // End Average Calc
@@ -651,14 +651,10 @@ void kernel_main() {
                     ReduceDim::REDUCE_SCALAR,
                     dfb_ex_external_id,
                     dfb_scaler_global_id,
-                    dfb_ex2_global_id,
+                    dfb_ex2_sender_out_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
                     compute_kernel_lib::ReduceInputBlockShape::col(dfb_ex_external_tiles_required));
-                if constexpr (num_cores_per_mcast_group > 1) {
-                    dfb_ex2.reserve_back(1);
-                    dfb_ex2.push_back(1);
-                }
             }
             // End Global Reduce
 

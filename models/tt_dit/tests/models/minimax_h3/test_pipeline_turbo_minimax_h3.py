@@ -26,7 +26,11 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
-from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import TURBO_NUM_FORWARDS, MiniMaxH3TurboPipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import (
+    TURBO_NUM_FORWARDS,
+    MiniMaxH3HyperFlowPipeline,
+    MiniMaxH3TurboPipeline,
+)
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....utils import tensor as tt_tensor
 from ....utils.video import Audio, export_video_audio_yuv
@@ -42,15 +46,17 @@ from .common_av import (
 )
 
 # A canvas and its shifts travel together: a wrong shift still completes, just on the wrong sigma grid.
+# No shifts: the pipeline's default for the adapter and task.
 WORKING_POINTS = {
-    "768p": {"size": (768, 1344), "video_shift": 6.0, "audio_shift": 3.0},
-    "544p": {"size": (544, 960), "video_shift": 12.0, "audio_shift": 3.0},
-    "hyperflow": {"size": (768, 1344), "video_shift": 12.0, "audio_shift": 3.0},
+    "768p": {"size": (768, 1344), "pipeline": MiniMaxH3TurboPipeline},
+    "544p": {"size": (544, 960), "pipeline": MiniMaxH3TurboPipeline, "video_shift": 12.0, "audio_shift": 3.0},
+    "hyperflow": {"size": (768, 1344), "pipeline": MiniMaxH3HyperFlowPipeline},
 }
 WORKING_POINT = os.environ.get("MINIMAX_H3_TURBO_POINT", "768p")
 HEIGHT, WIDTH = WORKING_POINTS[WORKING_POINT]["size"]
-VIDEO_SHIFT = WORKING_POINTS[WORKING_POINT]["video_shift"]
-AUDIO_SHIFT = WORKING_POINTS[WORKING_POINT]["audio_shift"]
+PIPELINE = WORKING_POINTS[WORKING_POINT]["pipeline"]
+VIDEO_SHIFT = WORKING_POINTS[WORKING_POINT].get("video_shift")
+AUDIO_SHIFT = WORKING_POINTS[WORKING_POINT].get("audio_shift")
 
 DURATIONS_S = (5, 10, 15)
 SEED = 0
@@ -137,7 +143,7 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
     else:
         ladder = {}
 
-    pipeline = MiniMaxH3TurboPipeline.create_pipeline(
+    pipeline = PIPELINE.create_pipeline(
         mesh_device=mesh_device,
         weights_dir=weights,
         task="ref2va" if is_ref2va else "t2va",
@@ -197,7 +203,10 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
         num_frames=num_frames,
         fps=MINIMAX_H3_FPS,
         num_inference_steps=NUM_INFERENCE_STEPS,
-        extra_lines=(f"adapter {Path(lora_path).name}", f"video shift {VIDEO_SHIFT}, audio shift {AUDIO_SHIFT}"),
+        extra_lines=(
+            f"adapter {Path(lora_path).name}",
+            f"video shift {pipeline.video_shift}, audio shift {pipeline.audio_shift}",
+        ),
     )
 
     check_audio_sanity(
