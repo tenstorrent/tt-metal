@@ -23,11 +23,11 @@ from models.tt_dit.layers.normalization import (
     RMSNorm,
     dram_group_norm_core_grid,
 )
+from models.tt_dit.parallel.config import vae_all_gather
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import tensor
-from models.tt_dit.utils.conv3d import aligned_channels, get_conv3d_config
+from models.tt_dit.utils.conv3d import ALIGNMENT, aligned_channels, get_conv3d_config
 from models.tt_dit.utils.substate import rename_substate
-from models.tt_dit.utils.tensor import local_device_to_torch
 
 
 @dataclass
@@ -190,10 +190,20 @@ class VaeRmsNorm(Module):
         return _apply_activation_fn(x * (norm * self.gamma.data), self.activation_fn)
 
 
+def _prepare_conv3d_weight(weight: torch.Tensor, *, c_in_block: int) -> torch.Tensor:
+    """``ttnn.experimental.prepare_conv3d_weights`` in torch, for a kernel depth of 1 and channels already
+    aligned: [C_out, C_in, kH, kW] -> [kH * kW * C_in, C_out], rows ordered (C_in block, kH, kW, channel
+    in block)."""
+    c_out, c_in, kh, kw = weight.shape
+    weight = weight.permute(2, 3, 1, 0).reshape(kh, kw, c_in // c_in_block, c_in_block, c_out)
+    return weight.permute(2, 0, 1, 3, 4).reshape(-1, c_out)
+
+
 class _VaeConv2dConv3d(Module):
-    """Conv2d implemented via conv3d with T=1. SP-aware (receives pre-padded input from
-    VaeConv2d), but no TP sharding — used only when ctx.tp_axis is None or tensor_parallel
-    is False.  Weights are stored in the prepared conv3d format (shape [k*k*C_in, C_out]).
+    """Conv2d implemented via conv3d with T=1. SP-aware (receives pre-padded input from VaeConv2d), with
+    channel TP as in ``Conv2d``: ``out_mesh_axis`` shards the output channels and gathers a channel-sharded
+    input; ``in_mesh_axis`` shards the input channels and reduce-scatters the partial sums on the output
+    channels. Each device stores its weight in the prepared conv3d format ([k*k*C_in, C_out] of its shard).
     """
 
     def __init__(
@@ -203,46 +213,50 @@ class _VaeConv2dConv3d(Module):
         *,
         kernel_size: int,
         stride: int,
-        padding: tuple[int, int, int, int],
+        in_mesh_axis: int | None = None,
+        out_mesh_axis: int | None = None,
         ctx: VaeContext,
     ) -> None:
         super().__init__()
 
-        in_channels = aligned_channels(in_channels)
-        self._aligned_in_channels = in_channels
+        assert in_mesh_axis is None or out_mesh_axis is None
+        in_mesh_axis_size = ctx.device.shape[in_mesh_axis] if in_mesh_axis is not None else 1
+        out_mesh_axis_size = ctx.device.shape[out_mesh_axis] if out_mesh_axis is not None else 1
+        assert (
+            in_mesh_axis_size == 1 or in_channels % (in_mesh_axis_size * ALIGNMENT) == 0
+        ), f"{in_channels} input channels do not split into tile-aligned shards over {in_mesh_axis_size} devices"
 
-        self.out_channels = out_channels
-        kernel_3d = (1, kernel_size, kernel_size)
-        self._kernel_3d = kernel_3d
+        self._in_channels = in_channels
+        self._aligned_in_channels = aligned_channels(in_channels)
+        self._local_in_channels = self._aligned_in_channels // in_mesh_axis_size
+        self._local_out_channels = out_channels // out_mesh_axis_size
+        self._in_mesh_axis = in_mesh_axis
+        self._in_mesh_axis_size = in_mesh_axis_size
+        self._out_mesh_axis = out_mesh_axis
+        self._out_mesh_axis_size = out_mesh_axis_size
+        self._kernel_3d = (1, kernel_size, kernel_size)
         self._stride_3d = (1, stride, stride)
+        self._ctx = ctx
 
-        # conv3d pads symmetrically, so asymmetric padding is applied to the input instead.
-        top, bottom, left, right = padding
-        if top == bottom and left == right:
-            self._input_padding = None
-            self._padding_3d = (0, top, left)
-        else:
-            self._input_padding = [(0, 0), (top, bottom), (left, right), (0, 0)]
-            self._padding_3d = (0, 0, 0)
+        # The weight is prepared for the C_in_block of this blocking; others must keep it.
+        self.conv_config = self._lookup_conv_config(ctx.h_factor, ctx.w_factor)
+        self._conv_configs = {(ctx.h_factor, ctx.w_factor): self.conv_config}
 
-        self.conv_config = get_conv3d_config(
-            in_channels,
-            out_channels,
-            kernel_3d,
-            ttnn.bfloat16,
-            grid_size=ctx.device.compute_with_storage_grid_size(),
-            h_factor=ctx.h_factor,
-            w_factor=ctx.w_factor,
-            T=1,
-            H=0,
-            W=0,
+        d = kernel_size * kernel_size * self._local_in_channels
+        self.weight = Parameter(
+            total_shape=[in_mesh_axis_size * d, out_channels],
+            mesh_axes=[in_mesh_axis, out_mesh_axis],
+            device=ctx.device,
+            pad_value=0,
+        )
+        # Under input-channel TP every device adds its bias to a partial sum, so only the first holds it.
+        self.bias = Parameter(
+            total_shape=[in_mesh_axis_size, out_channels],
+            mesh_axes=[in_mesh_axis, out_mesh_axis],
+            device=ctx.device,
+            pad_value=0,
         )
 
-        d = kernel_size * kernel_size * in_channels
-        self.weight = Parameter(total_shape=[d, out_channels], device=ctx.device, pad_value=0)
-        self.bias = Parameter(total_shape=[1, out_channels], device=ctx.device, pad_value=0)
-
-        self._ctx = ctx
         self.compute_kernel_config = ttnn.init_device_compute_kernel_config(
             ctx.device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4 if is_blackhole() else ttnn.MathFidelity.HiFi2,
@@ -251,31 +265,66 @@ class _VaeConv2dConv3d(Module):
             packer_l1_acc=False,
         )
 
+    def _lookup_conv_config(self, h_factor: int, w_factor: int) -> ttnn.Conv3dConfig:
+        return get_conv3d_config(
+            self._local_in_channels,
+            self._local_out_channels,
+            self._kernel_3d,
+            ttnn.bfloat16,
+            grid_size=self._ctx.device.compute_with_storage_grid_size(),
+            h_factor=h_factor,
+            w_factor=w_factor,
+            T=1,
+            H=0,
+            W=0,
+        )
+
+    def _conv_config(self) -> ttnn.Conv3dConfig:
+        key = (self._ctx.h_factor, self._ctx.w_factor)
+        config = self._conv_configs.get(key)
+        if config is None:
+            config = self._lookup_conv_config(*key)
+            assert config.C_in_block == self.conv_config.C_in_block, (
+                f"blocking for h_factor, w_factor = {key} has C_in_block {config.C_in_block}, the weight was "
+                f"prepared for {self.conv_config.C_in_block}"
+            )
+            self._conv_configs[key] = config
+        return config
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
             w = state["weight"]
             if w.dim() == 2:
                 w = w.reshape(w.shape[0], w.shape[1], 1, 1)
-            w = w.unsqueeze(2)  # [C_out, C_in, kH, kW] → [C_out, C_in, 1, kH, kW]
-            weight_tt = ttnn.from_torch(w, dtype=ttnn.bfloat16, pad_value=0)
-            prepared = ttnn.experimental.prepare_conv3d_weights(
-                weight_tensor=weight_tt,
-                C_in_block=self.conv_config.C_in_block,
-                device=self._ctx.device,
+            w = torch.nn.functional.pad(w, (0, 0, 0, 0, 0, self._aligned_in_channels - w.shape[1]))
+            state["weight"] = torch.cat(
+                [
+                    _prepare_conv3d_weight(shard, c_in_block=self.conv_config.C_in_block)
+                    for shard in w.chunk(self._in_mesh_axis_size, dim=1)
+                ]
             )
-            state["weight"] = local_device_to_torch(prepared)
         if "bias" in state:
-            state["bias"] = state["bias"].reshape(1, -1)
+            bias = state["bias"].reshape(1, -1)
+            state["bias"] = torch.cat([bias, bias.new_zeros(self._in_mesh_axis_size - 1, bias.shape[1])])
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, *, padding: tuple[int, int, int, int]) -> ttnn.Tensor:
+        """``padding`` is (top, bottom, left, right), the conv's own padding for this call."""
+        if self._out_mesh_axis_size != 1 and x.shape[-1] == self._in_channels // self._out_mesh_axis_size:
+            x = vae_all_gather(self._ctx.ccl_manager, x, cluster_axis=self._out_mesh_axis)
+
         if x.layout != ttnn.ROW_MAJOR_LAYOUT:
             x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
 
-        if self._input_padding is not None:
-            x = ttnn.pad(x, self._input_padding, value=0.0)
+        # conv3d pads symmetrically, so asymmetric padding is applied to the input instead.
+        top, bottom, left, right = padding
+        if top == bottom and left == right:
+            padding_3d = (0, top, left)
+        else:
+            x = ttnn.pad(x, [(0, 0), (top, bottom), (left, right), (0, 0)], value=0.0)
+            padding_3d = (0, 0, 0)
 
-        if x.shape[-1] != self._aligned_in_channels:
-            x = tensor.pad_single(x, dim=-1, back=self._aligned_in_channels - x.shape[-1])
+        if x.shape[-1] != self._local_in_channels:
+            x = tensor.pad_single(x, dim=-1, back=self._local_in_channels - x.shape[-1])
 
         n, h, w, c = x.shape
         x = ttnn.reshape(x, (n, 1, h, w, c))
@@ -285,11 +334,11 @@ class _VaeConv2dConv3d(Module):
             weight_tensor=self.weight.data,
             bias_tensor=self.bias.data,
             device=self._ctx.device,
-            config=self.conv_config,
-            output_channels=self.out_channels,
+            config=self._conv_config(),
+            output_channels=self._local_out_channels,
             kernel_size=self._kernel_3d,
             stride=self._stride_3d,
-            padding=self._padding_3d,
+            padding=padding_3d,
             padding_mode="zeros",
             dtype=ttnn.bfloat16,
             compute_kernel_config=self.compute_kernel_config,
@@ -298,13 +347,20 @@ class _VaeConv2dConv3d(Module):
         # [N, 1, H_out, W_out, C_out] → [N, H_out, W_out, C_out]
         # Tile-aligned channels: reshape is metadata-only (free). Non-aligned (e.g. C=3):
         # fall back to indexing which gathers into a fresh contiguous buffer.
-        if self.out_channels % 32 == 0:
+        if self._local_out_channels % 32 == 0:
             _, _, h2, w2, c2 = x.shape
             x = ttnn.reshape(x, (n, h2, w2, c2))
         else:
             x = x[:, 0, :, :, :]
 
-        return ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+
+        if self._in_mesh_axis is not None:
+            x = self._ctx.ccl_manager.reduce_scatter(
+                x, dim=-1, mesh_axis=self._in_mesh_axis, use_persistent_buffer=False
+            )
+
+        return x
 
 
 class VaeConv2d(Module):
@@ -329,9 +385,9 @@ class VaeConv2d(Module):
         self._ctx = ctx
         conv_padding, _, _ = self._spatial_padding()
 
-        # Use conv3d when requested and no TP is in play for this conv.
-        no_tp = ctx.tp_axis is None or not tensor_parallel
-        self._use_conv3d = ctx.use_conv3d and no_tp
+        in_mesh_axis = ctx.tp_axis if tensor_parallel and not out_is_greater else None
+        out_mesh_axis = ctx.tp_axis if tensor_parallel and out_is_greater else None
+        self._use_conv3d = ctx.use_conv3d
 
         if self._use_conv3d:
             self.inner = _VaeConv2dConv3d(
@@ -339,7 +395,8 @@ class VaeConv2d(Module):
                 out_channels,
                 kernel_size=kernel_size,
                 stride=stride,
-                padding=conv_padding,
+                in_mesh_axis=in_mesh_axis,
+                out_mesh_axis=out_mesh_axis,
                 ctx=ctx,
             )
         else:
@@ -350,8 +407,8 @@ class VaeConv2d(Module):
                 stride=stride,
                 padding=conv_padding,
                 mesh_device=ctx.device,
-                in_mesh_axis=ctx.tp_axis if tensor_parallel and not out_is_greater else None,
-                out_mesh_axis=ctx.tp_axis if tensor_parallel and out_is_greater else None,
+                in_mesh_axis=in_mesh_axis,
+                out_mesh_axis=out_mesh_axis,
                 ccl_manager=ctx.ccl_manager,
             )
 
@@ -416,7 +473,7 @@ class VaeConv2d(Module):
             x = ttnn.squeeze(x, 0)  # back to [N, H_local+pad, W_local+pad, C]
 
         if self._use_conv3d:
-            return self.inner.forward(x)
+            return self.inner.forward(x, padding=conv_padding)
         self.inner.padding = conv_padding
         return self.inner.forward(x, use_persistent_buffer=False)
 

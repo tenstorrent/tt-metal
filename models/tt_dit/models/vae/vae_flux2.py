@@ -152,7 +152,6 @@ class Flux2VaeDecoder(Module):
 
         Eager only: a trace captured under one context must not be replayed under the other.
         """
-        assert not self._ctx.use_conv3d, "the conv3d path fixes its padding at construction"
         self._ctx.h_mesh_axis = preset.h_mesh_axis
         self._ctx.h_factor = preset.h_factor
         self._ctx.w_mesh_axis = preset.w_mesh_axis
@@ -221,6 +220,7 @@ class Flux2VaeEncoder(Module):
         parallel_config: Flux2VaeParallelConfig,
         device: ttnn.MeshDevice,
         ccl_manager: CCLManager | None,
+        use_conv3d: bool = False,
         group_norm_max_block_rows: int | None = None,
     ) -> None:
         super().__init__()
@@ -233,6 +233,7 @@ class Flux2VaeEncoder(Module):
             h_factor=parallel_config.h_parallel.factor if parallel_config.h_parallel is not None else 1,
             w_mesh_axis=parallel_config.w_parallel.mesh_axis if parallel_config.w_parallel is not None else None,
             w_factor=parallel_config.w_parallel.factor if parallel_config.w_parallel is not None else 1,
+            use_conv3d=use_conv3d,
             group_norm_max_block_rows=group_norm_max_block_rows,
         )
 
