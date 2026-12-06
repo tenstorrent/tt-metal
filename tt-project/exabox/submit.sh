@@ -27,12 +27,13 @@
 #   submit.sh move [--dry] [--by WHO] <jobid>...   re-point pending jobs of ours to a cleared node of ours with a
 #       shorter line (remote/fh-move.sh has the rules); the job id stays; each move is a line in JOBS.md
 #   submit.sh automove [--dry]  for a schedule, every 5 min: each pending job of ours that was submitted for node
-#       "auto" goes to a node of ours that is free now (remote/fh-move.sh --auto); one JSON line per move
+#       "auto" goes to a node of ours that is free now (remote/fh-move.sh --auto); one JSON line per move; every
+#       remote call has a time limit, the run 200 s (FH_AUTOMOVE_S): a stalled connection ends it with exit 0
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
 # priority option (we never preempt); device job <= 30 min (default 10), build job <= 30 min, never 20.
 set -o pipefail
-ROOT=${FH_LOCAL_ROOT:-/home/smarton/fasth3/tt-metal}; X=$ROOT/tt-project/exabox; H=exabox-login; F=/data/smarton/fasth3
+ROOT=${FH_LOCAL_ROOT:-/home/smarton/fasth3/tt-metal}; X=$ROOT/tt-project/exabox; H=exabox-login; F=${FH_REMOTE_ROOT:-/data/smarton/fasth3}
 # One connection for every call (user msg #1120, 11-27: the login node refused new ssh connections with "Exceeded
 # MaxStartups"; the tunnel was fine): every ssh and rsync here goes over the shared master that fasth3-exabox-conn
 # keeps, and none opens its own. While it is down a call fails here at once with rc 255: never retry it in a loop
@@ -47,6 +48,7 @@ SSH="$CONN ssh"
 TTP=$ROOT/tt-project/harness/bin/ttp
 lk() { if [ -n "${TTP_RUN_DIR:-}${TTP_PROJECT:-}" ] && [ -z "${FH_LOCKED:-}" ]; then $TTP lock ${FH_LOCK_WAIT:+--timeout $FH_LOCK_WAIT} exabox -- "$@"; else "$@"; fi; }
 busy() { say "the exabox lock stayed busy: $1: retry_when: $TTP lock --probe exabox"; exit 75; }
+call=lk  # how jobs_md makes its remote call: automove sets its time-limited one
 lk1() { local what=$1 rc; shift; lk "$@"; rc=$?; [ $rc != 75 ] || busy "$what"; return $rc; }  # a busy lock ends the call
 say() { echo "[exabox] $*" >&2; }
 die() { say "$*"; exit 5; }
@@ -54,7 +56,7 @@ up() { $CONN up || { say "the shared connection to $H is down ($($CONN status 2>
 run_ok() { case $1 in ''|*[!A-Za-z0-9._-]*) die "bad run name '$1'";; esac; }
 jobs_md() {
   local tmp; tmp=$(mktemp)
-  if lk $SSH "cat $F/alloc.log 2>/dev/null; echo ----; TZ=UTC sacct -n -X -P -u \$USER -S \$(head -1 $F/alloc.log 2>/dev/null | cut -c1-10) \
+  if $call $SSH "cat $F/alloc.log 2>/dev/null; echo ----; TZ=UTC sacct -n -X -P -u \$USER -S \$(head -1 $F/alloc.log 2>/dev/null | cut -c1-10) \
       -o JobID,JobName,NodeList,Partition,Start,End,State,ExitCode 2>/dev/null | grep -vi topology" > $tmp 2>/dev/null; then
     python3 $X/jobs_md.py < $tmp > $X/JOBS.md.new && mv $X/JOBS.md.new $X/JOBS.md
     if [ -n "$(git -C $ROOT status --porcelain -- tt-project/exabox/JOBS.md)" ] || ! git -C $ROOT ls-files --error-unmatch tt-project/exabox/JOBS.md > /dev/null 2>&1; then
@@ -93,18 +95,40 @@ case ${1:-} in
     shift; for a in "$@"; do case $a in --dry|--by|[A-Za-z0-9#]*) ;; *) die "bad argument '$a'";; esac; case $a in *[!A-Za-z0-9#-]*) die "bad argument '$a'";; esac; done
     up; lk1 "nothing moved" rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $H:$F/bin/ || die "toolkit sync failed"
     lk1 "nothing moved" $SSH "bash $F/bin/fh-move.sh $*"; jobs_md > /dev/null; exit 0;;
-  automove)  # silent while the connection is down or the lock is busy: the next run of the schedule tries again
+  automove)  # no stdout while the connection is down or stalled or the lock is busy: the schedule's next run tries again
     [ -z "${2:-}" ] || [ "$2" = --dry ] || die "bad argument '$2'"
     $CONN up > /dev/null 2>&1 || exit 0
-    FH_LOCK_WAIT=${FH_LOCK_WAIT:-45}
-    lk rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $X/remote/fh-submit.sh $H:$F/bin/ 2>/dev/null; rc=$?
-    [ $rc = 0 ] || { [ $rc = 75 ] || [ $rc = 255 ] || say "automove: toolkit sync failed (rc $rc)"; exit 0; }
-    out=$(lk $SSH "bash $F/bin/fh-move.sh --auto ${2:-}" 2>/dev/null) || exit 0
-    [ -z "${2:-}" ] || { echo "$out"; exit 0; }
+    # A connection that reports up can be stalled: at 16:11 and 16:22 PST 12-05 the calls below hung on one until the
+    # schedule's 240 s kill (task 1374). So the run has FH_AUTOMOVE_S seconds, under the schedule's limit, and each
+    # remote call is cut inside the lock (am): a cut call frees the lock and ends the run with exit 0 (am_end).
+    end=$(( $(date +%s) + ${FH_AUTOMOVE_S:-200} )); ST=$ROOT/tt-project/state/exabox-conn/automove.cut
+    am() {  # am SECONDS command...: one remote call; its lock wait and its time both fit in what the run has left
+      local c=$1 s=$(( end - $(date +%s) - 5 )) w=${FH_LOCK_WAIT:-30}; shift
+      [ $s -ge 10 ] || return 124
+      [ $w -le $(( s / 2 )) ] || w=$(( s / 2 ))
+      [ $c -le $(( s - w )) ] || c=$(( s - w ))
+      FH_LOCK_WAIT=$w lk timeout -k 5 $c "$@"
+    }
+    am_end() {  # am_end RC WHAT: ends the run; a call cut by its time limit (124, 137 after the kill) is counted, and
+      local n   # the 3rd such run in a row reports it on stdout, once
+      case $1 in 124|137) ;; *) exit 0;; esac
+      say "automove: $2 got no answer in its time though the shared connection reports up: left for the next run"
+      n=$(( $(cat $ST 2>/dev/null || echo 0) + 1 )); { echo $n > $ST; } 2>/dev/null
+      [ $n != 3 ] || echo '{"text": "exabox auto-move: 3 runs in a row got no answer from exabox-login in their time while the shared connection reports up (a stalled link?). No pending job is moved until it answers; fasth3-exabox-conn diagnose gives the verdict.", "severity": "low", "key": "exabox-automove-stalled"}'
+      exit 0
+    }
+    am 60 rsync -a -e "ssh $SSHO" $X/remote/fh-move.sh $X/remote/fh-lib.sh $X/remote/fh-submit.sh $H:$F/bin/ 2>/dev/null; rc=$?
+    [ $rc = 0 ] || { [ $rc = 75 ] || [ $rc = 255 ] || [ $rc = 124 ] || [ $rc = 137 ] || say "automove: toolkit sync failed (rc $rc)"; am_end $rc "the toolkit sync"; }
+    if [ -n "${2:-}" ]; then out=$(am 90 $SSH "bash $F/bin/fh-move.sh --auto --dry" 2>/dev/null) || am_end $? "the dry run"; echo "$out"; exit 0; fi
+    # The moves run with their output in a file on the login node, so a call that is cut here cannot kill fh-move.sh
+    # between a move and its dependency update (its echo would get SIGPIPE); the next run brings the lines. A late
+    # run still going holds automove.lock, and this one then does nothing. fh-move.sh itself has 150 s there.
+    out=$(am 90 $SSH "cd $F || exit 3; exec 9> automove.lock; flock -n 9 || exit 0; timeout -k 5 150 bash bin/fh-move.sh --auto >> automove.out 2>/dev/null 9>&-; cat automove.out && : > automove.out" 2>/dev/null) || am_end $? "the move call"
+    rm -f $ST
     python3 $X/jobs_md.py --moves <<<"$out"
-    case $out in *"MOVED job"*) jobs_md > /dev/null 2>&1;; esac
+    case $out in *"MOVED job"*) call="am 45"; jobs_md > /dev/null 2>&1;; esac
     exit 0;;
-  ''|-h|--help) sed -n 2,33p "$0"; exit 0;;
+  ''|-h|--help) sed -n 2,34p "$0"; exit 0;;
 esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift

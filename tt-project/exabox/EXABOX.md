@@ -362,6 +362,11 @@ converted caches into that node's page cache, which helps the next device job on
   Never a held, keep-off or uncleared node; a device or build job only to our device nodes, a scoring job also
   to an idle `FH_CPU_ONLY` node; a job pinned with `--node <name>` and a job that is next on an idle node stay.
   It prints one JSON line per move, and nothing while the shared connection is down or the lock is busy.
+  Every remote call of it has a time limit and the run 200 s (`FH_AUTOMOVE_S`), under the schedule's 240 s: a
+  connection that reports up but does not answer ends the run with exit 0, and the 3rd such run in a row prints
+  one line (key `exabox-automove-stalled`). The moves write to `automove.out` on the login node, under
+  `automove.lock` and with 150 s of their own, so a call that is cut here stops no move half-way, and the next
+  run that gets through brings its lines (task 1374; test: `test_automove_time.sh`, CPU-only).
 - **Move a pending job to a freer node of ours:** `tt-project/exabox/submit.sh move [--dry] [--by WHO]
   <jobid>...` (`scontrol update JobId=<id> ReqNodeList=<node>`; only to a cleared node of ours with fewer of our
   jobs than are ahead of it; each move is logged in `alloc.log` and shown in JOBS.md). Leave a job where it is
