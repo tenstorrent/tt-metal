@@ -20,8 +20,8 @@ PART 2, text job. Fe = 4 small + 3 full Euler forwards.
 Keys: H4x's plus H3_SOL_DENSE_JOB=1, as you send for 10 s text; PROMPT_KEYFRAMES has no effect on a text job (we sent 1); the same load key.
 Market scene, closer face, seeds 6, 7, 8, same noise (P/rows/faces-look.txt, P/crops/): one pass as served garbles the eyes on seed 6 (frame 180) and seed 8 (frames 116-124 and 180); Fe keeps them whole on all three; seed 7 is whole in both. A2 (Fe with SAMPLER=lcm) also keeps them.
 Near copies, % of frames, as served / Fe: market 0 / 0, 0 / 0, 0 / 0.83; alley seeds 7, 8: 0.41 / 0.41, 0 / 0.83. Mean frame difference: market 2.28 / 2.92, 2.65 / 3.32, 2.94 / 2.57; alley 9.09 / 9.13, 8.53 / 8.94.
-Seconds: as served 9.01-9.16, Fe 10.11-10.90 (about +1.0), A2 10.73-11.46 (about +1.9).
-The held frame needs the picture in the prompt, so that reason for one pass does not apply to text jobs.
+Seconds: as served 9.01-9.16, Fe 10.11-10.90 (+1.0), A2 10.73-11.46 (+1.9).
+Text jobs have no held frame: it needs a prompt picture.
 Limits: 3 seeds, an AI look only, our own prompt.
-VBench of the 6 market clips: pending; a short second note brings it.
+VBench mean, as served / Fe: subject 0.957 / 0.954, background 0.964 / 0.954, imaging 0.745 / 0.756, smoothness 0.993 / 0.994, dynamic 1 / 1.
 [Authored by AI]
