@@ -1955,6 +1955,38 @@ tasks:
       a perf probe (the IV.1 interleaved probe tests/perf/test_iv1_interleave.py: >= 21 rounds, on vs off in ONE load, paired CIs and the stall rate), record
       it (core.probe write); only if it pays: the gate. NO separate off-side ladder: today''s committed code is measured (results/IL.0.json; IV.1''s interleaved
       runs). Measure on the resident runner. Run only the tests you add and the model-level checks.'
+- id: HW.2
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - HW.1
+  title: 'The host stall windows (DS41-527: ~40 % of runs, +4..+50 ms in layer calls 2 / 7 / 8 / 14): find the mechanism with timestamps and counters, then
+    fix it (investigation first; a fix becomes its own task)'
+  brief:
+    prior_work: 'results/HW.1_report.md (fencing and thread count do not pay; next suspect: the deferred engram jobs'' uploads through the 32 pinned dispatch
+      workers), results/IV.1_report.md section 3b, tests/perf/test_iv1_interleave.py, test_hw1_affinity.py, iv1_telemetry.py'
+    details: 'OWNER 2026-12-06: the ladder must be stable; the stalls are the cause. HW.1 ruled out thread collisions. Test, in order, on the IV.1 probe
+      (one load, >= 21 rounds), with steady-clock us timestamps: (1) the upload hypothesis: stamp every engram job''s fill / lookup_pack / upload start
+      and end and every per-chip write''s enqueue and completion, plus the main thread''s op calls; correlate with the slow layer-call windows. If the main
+      thread spins behind a dispatch worker busy with a multi-MB engram write, say exactly which call spins and on what. (2) the cache hypothesis: the EPYC
+      9354P has 8 CCDs, each its own 32 MB L3 (CPUs c and c+32 share a core; CCD k = cores 4k..4k+3). Read the main thread''s hardware counters (perf stat
+      -t on its tid, or perf_event_open from the probe: cycles, instructions, LLC / L3 misses, dTLB misses) inside windows vs outside; IPC dropping with
+      L3 misses rising means cache eviction by the engram lookups (random reads over a 200 GB table); then try the main thread on a CCD of its own (no pool,
+      no worker busy on that CCD''s L3) and MADV_HUGEPAGE on the resident engram table (THP is madvise-only here; 4 KB pages over 200 GB mean page walks
+      on every lookup). (3) anything else the data shows. Report the mechanism with evidence; then, if a fix is clear and inside the owner''s rules (no
+      engram upload via H2D stream / DRISC, serving never rebuilds, tt-d-gen contract, do not touch the MoE), prototype it in the probe and measure on vs
+      off interleaved (stall rate, walls, lookup_pack, device layer-1 wait); the shipped change becomes a separate perf task. Write results/HW.2_report.md.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.2_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
 - id: EC.1
   title: 'IV.1 fix 2: start each back-to-back chunk''s engram chain before the device reaches the chunk (ids read off CQ 0''s queue behind the previous
     chunk)'
@@ -1970,7 +2002,7 @@ tasks:
     change:
       IDS_READ_EARLY: 'on'
   deps:
-  - HW.1
+  - HW.2
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
