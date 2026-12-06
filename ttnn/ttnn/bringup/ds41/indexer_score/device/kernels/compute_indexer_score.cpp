@@ -29,6 +29,7 @@
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
 #include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
+#include "indexer_score_zones.hpp"   // diagnostic phase timers (IZ.1; off unless INDEXER_SCORE_ZONES)
 
 // qk subblock height (head rows per DEST pass).
 constexpr uint32_t heads_per_dest_pass = get_compile_time_arg_val(num_common_ct_args);
@@ -110,7 +111,11 @@ inline void emit_qk_matmul_block(uint32_t head_in_group, uint32_t q_row, uint32_
 template <uint32_t q_cb, uint32_t k_cb, uint32_t qk_cb>
 void matmul_relu_pass(uint32_t head_in_group, uint32_t q_row, uint32_t k_col) {
     CircularBuffer qk(qk_cb);
-    emit_qk_matmul_block<q_cb, k_cb>(head_in_group, q_row, k_col);
+    {
+        IZ_SCOPE(Mm);
+        emit_qk_matmul_block<q_cb, k_cb>(head_in_group, q_row, k_col);
+    }
+    IZ_SCOPE(Relu);
     qk.reserve_back(heads_per_dest_pass);
     tile_regs_wait();
     pack_block(0, qk_cb, heads_per_dest_pass);
@@ -163,7 +168,11 @@ void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t
 template <uint32_t q_cb, uint32_t k_cb, uint32_t qk_cb>
 void matmul_relu_pass_headmajor(
     uint32_t q_head, uint32_t pack_head, uint32_t r, uint32_t c, uint32_t col_in_batch, uint32_t cols) {
-    emit_qk_matmul_block<q_cb, k_cb>(q_head, r, c);
+    {
+        IZ_SCOPE(Mm);
+        emit_qk_matmul_block<q_cb, k_cb>(q_head, r, c);
+    }
+    IZ_SCOPE(Relu);
     tile_regs_wait();
     for (uint32_t d = 0; d < heads_per_dest_pass; ++d) {
         PACK((llk_matmul_pack<DST_ACCUM_MODE, true /*out_of_order*/, PackMode::Default>(
@@ -197,13 +206,20 @@ inline void accumulate_heads(uint32_t q_row, uint32_t k_col, uint32_t acc_slot) 
         // matmul<->eltwise reinit and the acc pack are per chunk, not per head
         for (uint32_t chunk = 0; chunk < heads_per_group; chunk += qk_batch_heads) {
             const uint32_t chunk_end = chunk + qk_batch_heads;
-            set_matmul_mode<cb_q, cb_k, cb_qk>();
+            {
+                IZ_SCOPE(MmCfg);
+                set_matmul_mode<cb_q, cb_k, cb_qk>();
+            }
             for (uint32_t head = chunk; head < chunk_end; head += heads_per_dest_pass) {
                 matmul_relu_pass<cb_q, cb_k, cb_qk>(head, q_row, k_col);
             }
-            set_mul_mode<cb_qk, cb_w, acc_cb>();
+            {
+                IZ_SCOPE(MulCfg);
+                set_mul_mode<cb_qk, cb_w, acc_cb>();
+            }
             // w is laid out [q_tiles_per_unit][num_heads] (see reader read_w_group)
             const uint32_t w_base = q_row * num_heads + group_start + chunk;
+            IZ_SCOPE(Mul);
             mul_accum_chunk<cb_qk, cb_w, acc_cb>(w_base, qk_batch_heads, first, acc_slot);
             first = false;
         }
@@ -247,7 +263,10 @@ inline void stamp_mask_tile(uint32_t slot, uint32_t k_tile, uint32_t partial_til
 inline void matmul_phase(uint32_t r, uint32_t col_base, uint32_t cols, uint32_t head_base) {
     const uint32_t batch_tiles = cols * reduce_heads;
     CircularBuffer qk(cb_qk);
-    set_matmul_mode<cb_q, cb_k, cb_qk>();
+    {
+        IZ_SCOPE(MmCfg);
+        set_matmul_mode<cb_q, cb_k, cb_qk>();
+    }
     qk.reserve_back(batch_tiles);
     for (uint32_t col_in_batch = 0; col_in_batch < cols; ++col_in_batch) {
         // hl walks this group's heads [head_base, +reduce_heads), packed head-major at hl.
@@ -270,8 +289,12 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
     // gates used only here: wait now (after the matmuls) so the reader reads w behind the latency-critical
     // q/k. Cumulative -> no-op once the resident group is in.
     CircularBuffer qk(cb_qk);
-    CircularBuffer(cb_w).wait_front(w_group_tiles);  // gates popped in kernel_main
-    set_mul_mode_custom<cb_qk, cb_w, cb_acc_strip>();
+    {
+        IZ_SCOPE(MulCfg);
+        CircularBuffer(cb_w).wait_front(w_group_tiles);  // gates popped in kernel_main
+        set_mul_mode_custom<cb_qk, cb_w, cb_acc_strip>();
+    }
+    IZ_SCOPE(Mul);
     qk.wait_front(batch_tiles);
     for (uint32_t sub_base = 0; sub_base < cols; sub_base += mul_ct_dim) {
         const uint32_t n_cols = (sub_base + mul_ct_dim <= cols) ? mul_ct_dim : (cols - sub_base);
@@ -292,7 +315,10 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
 /** PHASE 1+2 fallback for head-streaming / KC==1 (qk_col_batch == 1): each k-col runs accumulate_heads
  *  (matmul + STANDARD bcast-mul per head group). Reads cb_w by index, so wait the gates here. */
 inline void accumulate_row_streaming(uint32_t q_row, uint32_t slot_base) {
-    CircularBuffer(cb_w).wait_front(w_group_tiles);
+    {
+        IZ_SCOPE(QWait);  // (the gates' wait: resident after the first band)
+        CircularBuffer(cb_w).wait_front(w_group_tiles);
+    }
     for (uint32_t k_col = 0; k_col < k_tiles_per_unit; ++k_col) {
         accumulate_heads<cb_acc_strip>(q_row, k_col, slot_base + k_col);
     }
@@ -551,6 +577,7 @@ void kernel_main() {
     // Banded schedule: this core owns a (group-phase x band) rectangle. groups stream in num_groups phases
     // (group = row_group0 + p*group_stride); each walks num_bands k-bands (band = band0 + j). One cell ==
     // one QC x KC work unit.
+    IZ_INIT();
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
@@ -613,6 +640,9 @@ void kernel_main() {
     // max_bands for q-mcast lockstep: a phantom band [num_bands, max_bands) only drains the re-issued q
     // (no k/compute/output). Resident never pads.
     const uint32_t band_iters = stream_heads ? max_bands : num_bands;
+#ifdef IZ_ON
+    const uint32_t iz_loop_t0 = iz::clk();
+#endif
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
             for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
@@ -657,7 +687,9 @@ void kernel_main() {
             }
             // Fused + streamed k waits incrementally inside the matmul (overlap the DRAM read); all other
             // paths wait the whole chunk here.
+            IZ_COUNT(Units);
             if constexpr (!fuse_single || !fused_stream_k) {
+                IZ_SCOPE(KWait);
                 k.wait_front(k_chunk_tiles);
             }
             // Fused single-head: gate resident q by w IN PLACE once per group load (band 0; q is reused
@@ -728,6 +760,7 @@ void kernel_main() {
                         // wait q rows 0..q_row only (reader pushes per row), so row 0 runs while row 1
                         // arrives. Cumulative + non-consuming -> immediate once resident; no-op for g>0.
                         if constexpr (!stream_heads) {
+                            IZ_SCOPE(QWait);
                             q.wait_front((q_row + 1) * q_row_tiles);
                         }
                         const uint32_t slot_base = q_row * k_tiles_per_unit;
@@ -747,6 +780,9 @@ void kernel_main() {
                             accumulate_row_streaming(q_row, slot_base);
                         }
 
+#ifdef IZ_ON
+                        iz::Scope iz_mask(iz::Mask);
+#endif
 #ifdef INDEXER_SCORE_FP32_DEST
                         // Bring-up fork: the mul phase (either path) left srcA in cb_qk's format, Float32 under
                         // fp32 DEST, but the mask copies Float16_b -inf tiles (in bf16 DEST both are Float16_b, so
@@ -802,8 +838,13 @@ void kernel_main() {
                     }
                 } else {
 #ifdef INDEXER_SCORE_BMAX_COMPUTE
-                    block_max_rows<unit_strip>();  // PB.FBM: the block maxes first (the writer reads them per strip)
+                    {
+                        IZ_SCOPE(Bmax);
+                        block_max_rows<unit_strip>();  // PB.FBM: the block maxes first (the writer reads them per
+                                                       // strip)
+                    }
 #endif
+                    IZ_SCOPE(Until);
                     compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
                 }
             }
@@ -817,4 +858,19 @@ void kernel_main() {
             q.pop_front(q_group_tiles);
         }
     }
+#ifdef IZ_ON
+    iz::sums[iz::Loop] = iz::clk() - iz_loop_t0;
+    IZ_EMIT_ONE(MmCfg);
+    IZ_EMIT_ONE(Mm);
+    IZ_EMIT_ONE(Relu);
+    IZ_EMIT_ONE(MulCfg);
+    IZ_EMIT_ONE(Mul);
+    IZ_EMIT_ONE(Mask);
+    IZ_EMIT_ONE(Bmax);
+    IZ_EMIT_ONE(Until);
+    IZ_EMIT_ONE(KWait);
+    IZ_EMIT_ONE(QWait);
+    IZ_EMIT_ONE(Loop);
+    IZ_EMIT_ONE(Units);
+#endif
 }

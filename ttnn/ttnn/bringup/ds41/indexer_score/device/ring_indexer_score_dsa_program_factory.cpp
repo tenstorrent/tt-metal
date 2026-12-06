@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
 #include <unordered_map>
@@ -658,6 +659,14 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     }
     if (keys_gathered) {  // PB.KR: every shard already in k (the gathered buffer): no arrival gate, no k_local read
         reader_kernel.defines.emplace_back("INDEXER_SCORE_KEYS_GATHERED", "1");
+    }
+    // IZ.1 diagnostic: per-phase cycle sums in the three kernels (kernels/indexer_score_zones.hpp), active only under
+    // the device profiler; read when a program is built (clear the program cache to switch it within a process)
+    if (const char* zones = std::getenv("DS41_INDEXER_SCORE_ZONES");
+        zones != nullptr && zones[0] == '1') {  // diagnostic
+        reader_kernel.defines.emplace_back("INDEXER_SCORE_ZONES", "1");
+        writer_kernel.defines.emplace_back("INDEXER_SCORE_ZONES", "1");
+        compute_kernel.defines.emplace_back("INDEXER_SCORE_ZONES", "1");
     }
     if (cmax) {  // PB.FBM: compute max-reduces each score tile's rows; the reader makes its scaler; the writer copies
         reader_kernel.defines.emplace_back("INDEXER_SCORE_BMAX_COMPUTE", "1");

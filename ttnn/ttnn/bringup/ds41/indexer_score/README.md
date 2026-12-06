@@ -126,6 +126,16 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   `tests/unit/test_block_max_compute.py`; a reduce straight from the fp32 accumulator was 1 ulp low, DS41-389). No pin / bias. `ttnn.bringup.ds41.block_max_bf16(strip_major=True)`
   turns the output into `[Sq, NB]`. Hashed; works in the single, ranges and keys_gathered forms.
 
+## Diagnostics
+- Phase timers (IZ.1): env `DS41_INDEXER_SCORE_ZONES=1` (diagnostic, read when the program is built: clear the program
+  cache to switch it in a process) under the device profiler (`TT_METAL_DEVICE_PROFILER=1`) adds `INDEXER_SCORE_ZONES`
+  to the ring op's three kernels: per-phase cycle sums a RISC as timestamped data `IZ-<phase>`
+  (`device/kernels/indexer_score_zones.hpp`). Probe and analysis:
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py. Off by default (no timer code).
+- Measured (8x4, IZ.1, HiFi2 + fp32 DEST, q 32 x k 32, bfp4 q, bfp8 keys): ~6900-7000 cycles a 32 x 32 score tile
+  (math: qk matmul ~3990 = the HiFi2 floor, gate MAC ~1300, mode sets ~510, block max ~500 at the 1M block path);
+  256 query rows a chip light 88 of 110 cores at q chunk 32 (8 groups); q chunk 128 lights 110, bit-identical.
+
 ## Limits
 - fp32 DEST: DSA only (not MSA, not block pooling); `dst_full_sync_en` must stay False.
 - `natural_query_blocks`: axis ring only, block-cyclic layout required, no metadata (`chunk_start_idx_tensor`) path.

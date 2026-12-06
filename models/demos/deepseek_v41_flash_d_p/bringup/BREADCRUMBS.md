@@ -1763,3 +1763,43 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   no-rebuild, every wall rung, skip positions; F339 isolation reach: 3 changed functions, all reached). A first check
   failed only F339: the new fork unit test file's helpers counted as model code (core/isolation.py roots include the
   whole fork folder); the bit-identity test now lives in the model's tests/ only, no fork test file added.
+
+## IZ.1 (investigation, 2026-12-06): where the ring indexer score's time goes inside its kernels
+
+- Report: ledgers/galaxy_8x4-full/results/IZ.1_report.md (per-phase tables, config measurements, ranked fixes).
+- Full model load: not needed. The op probe at the model's shapes and configs answers it (random data; no model,
+  own open: the device profiler must be on at the open, and the resident runner refuses TT_METAL_* variables,
+  core/batch.py). 3 profiled opens (~1 min of device each) + 1 that failed to JIT-compile; the fork check ran on the
+  resident mesh (0 loads).
+- Diagnostic timers (fork ds41/indexer_score, off by default): kernels/indexer_score_zones.hpp. Cycle sums per phase a
+  RISC, emitted once at the end as timestamped data `IZ-<phase>`. Per-tile DeviceZoneScopedN would overflow the
+  125-zone L1 buffer (~1500 tiles a core). The define INDEXER_SCORE_ZONES is set by the ring factory only on env
+  DS41_INDEXER_SCORE_ZONES=1 (diagnostic) and compiles only under PROFILE_KERNEL. To switch it within one process,
+  clear the program cache.
+- Gotchas:
+  - A compute kernel does not see kernel_profiler.hpp before its body (trisck.cc includes it after chlkc_list.h), so
+    the timer header includes it itself.
+  - The input conversions (from_torch to bfp4 / bfp8) launch programs on >= 100 cores. The score programs are the ones
+    with more BRISC cores than TRISC cores (the gather's 4 worker cores).
+  - The safe runner's pre-pass prints an empty analysis first.
+- Findings:
+  - ~6900-7000 cycles a score tile on every form (not IS.1's ~19.5k).
+  - Math thread: qk matmul 3986 (the HiFi2 floor, 58 %), gate MAC 1304 (19 %), mode sets 510 (7.4 %), block max 504
+    (7 %, 1M only).
+  - The reader keeps up (cb_k waits 46-74 %; unpacker key waits 0.1-2 %). The ring gate is hidden (worst core 32 us at
+    1M).
+  - At 256 rows a chip only 88 of 110 cores run (DS41-519).
+  - Plain LoFi is inexact and, at 88 cores, slower (DS41-520).
+- Measured configs (256 rows, ms a call 131k / 1M): model 1.024 / 7.426; q chunk 128 0.943 / 6.414 (110 cores,
+  bit-identical); LoFi + q 128 0.836 / 5.228 (inexact in today's operand order).
+- Ranked fixes (report): (1) q chunk 128 at 256 rows, -3.0 ms a chunk at 1M, 2-4 h. (2) Exact LoFi (q in srcA) + bf16
+  relu tiles, -3.6..-5.7 ms a chunk at 1M, 20-30 h. (3) The per-row switch overhead at q chunk > 32, -1.6. (4) The k
+  multicast chain (only without 1). (5) The duplicate eltwise init. (6) The block max from the bf16 copy.
+- Per-chunk values (rule 20): none touched. The timers are a build-time define, off by default; no runtime args, no
+  host tables.
+- No model change: the probe and the fork check live in tests/perf; the kernels' default path is unchanged (fork check:
+  2 passed, exact on 32 chips).
+- Re-run: `TT_METAL_DEVICE_PROFILER=1 IZ1_VARIANTS=off,on scripts/run_safe_pytest.sh --run-all
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py` (configs: IZ1_VARIANTS=off,lofi,qc128,
+  lofi+qc128; phases of configs: on,on+lofi,on+qc128,on+lofi+qc128). Gate: `PYTHONPATH=$PWD python -m
+  models.demos.common.bringup gate IZ.1 --spec $BRINGUP_SPEC --check`.

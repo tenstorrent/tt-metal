@@ -1,0 +1,91 @@
+{
+ "used": [
+  {
+   "id": "K-30",
+   "how": "in0 (srcB) keeps 6 explicit bits, in1 (srcA) 4 at LoFi: explained the plain-LoFi error (keys in srcA truncated) and ranked the exact fix as q (bfp4) in srcA, keys in srcB",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-117",
+   "how": "the score's q chunk 32 at 8x4 is why 256 rows a chip make 8 query groups on 88 cores; measured q chunk 64 / 128 instead",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-389",
+   "how": "fix 6 (untilize from the bf16 block-max copy) relies on the copy using the untilize's own unpack / packer conversion (same bytes)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-384",
+   "how": "probe config uses ccl_beyond_grid with the 11 x 10 cap, so the score keeps 110 cores and the gather workers sit in column 11 (score programs identified by their 4 extra dataflow cores)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-508",
+   "how": "started from IS.1's open question (per-head handshakes?); the zones show the matmul at its HiFi2 floor and the handshakes small (relu pack hidden, mode sets 7.4 %)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-354",
+   "how": "built and ran every new kernel code path with TT_METAL_DEVICE_PROFILER=1 (the timers compile only under the profiler)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "K-54",
+   "how": "device profiler (TT_METAL_DEVICE_PROFILER=1) instead of Tracy for the zone run",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "The device profiler holds 125 zones a RISC in L1 (PROFILER_L1_OPTIONAL_MARKER_COUNT 250 markers): per-tile zones of a long kernel are dropped; sum cycles in the kernel and emit DeviceTimestampedData once (DS41-519's tooling, repo_map row)",
+  "A compute kernel does not see DeviceTimestampedData unless it includes api/debug/kernel_profiler.hpp itself (trisck.cc includes it after the kernel body)",
+  "The resident runner cannot run a device-profiler test (it refuses TT_METAL_* variables and shares only model test files): op-level zone probes need their own open",
+  "IS.1's '~19.5k cycles a score tile' (IS.1 report / BREADCRUMBS) was an inference over the wrong tile count; measured 6900-7000"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: investigation only; the ranked fixes change the q chunk / operand order / pack width, none pads work (q chunk 128 divides 256 rows exactly)"
+  }
+ ],
+ "cited_only": [
+  "DS41-519",
+  "DS41-520"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IZ.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T11:25:54",
+  "head": "5a44e4a9c94",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IZ.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IZ.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IZ.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_fork_check.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_score_zones.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/reader_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/writer_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp"
+  ]
+ }
+}

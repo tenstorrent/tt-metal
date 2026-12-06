@@ -17,6 +17,7 @@
 #include "api/tile_constants.h"
 
 #include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
+#include "indexer_score_zones.hpp"   // diagnostic phase timers (IZ.1; off unless INDEXER_SCORE_ZONES)
 #include "indexer_score_metadata.hpp"
 #include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
 
@@ -358,6 +359,7 @@ inline void write_shard_major_strip(
     const ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp>&
         shard_span,
     uint32_t valid_w EP_PARAM) {
+    IZ_SCOPE(WStrip);
     CircularBuffer cb(cb_out_strip);
 #ifndef INDEXER_SCORE_BLOCK_EPILOGUE
     cb.wait_front(k_tiles_per_unit);
@@ -408,6 +410,7 @@ inline void write_shard_major_strip(
 
         uint32_t src = cb.get_read_ptr();
         const uint32_t row_pitch = k_tiles_per_unit * frag_bytes;
+        IZ_SCOPE(WWrite);
         if (num_fragments != 0) {
             fence_note(
                 src + fragment_col[0] * frag_bytes,
@@ -529,6 +532,7 @@ inline void write_pooled_strip(
 }
 
 void kernel_main() {
+    IZ_INIT();
     fence_bytes = 0;
     constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
     constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
@@ -695,4 +699,6 @@ void kernel_main() {
         }
     }
     noc.async_write_barrier();
+    IZ_EMIT_ONE(WStrip);
+    IZ_EMIT_ONE(WWrite);
 }

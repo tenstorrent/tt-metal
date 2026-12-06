@@ -27,6 +27,7 @@
 
 #include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
 #include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
+#include "indexer_score_zones.hpp"   // diagnostic phase timers (IZ.1; off unless INDEXER_SCORE_ZONES)
 
 // Ring-fused indexer: the fused all-gather producer signals per-slab arrival into two direction semaphores;
 // the reader gates each band on ONLY the SP-shards that band's tiles land in (fine-grained overlap, see the
@@ -156,7 +157,11 @@ struct McastDir {
 template <uint32_t send_sem, uint32_t recv_sem, uint32_t valid_sem>
 inline void mcast_send(Noc noc, const McastDir& d, const CircularBuffer& cb, uint32_t bytes) {
     Semaphore<> s(send_sem);
-    s.wait(d.ndst);  // all receivers reserved their slot and signaled ready
+    {
+        IZ_SCOPE(RMSendW);
+        s.wait(d.ndst);  // all receivers reserved their slot and signaled ready
+    }
+    IZ_SCOPE(RMSend);
     s.set(0);
     noc.async_write_multicast(
         CoreLocalMem<uint32_t>(cb.get_write_ptr()),
@@ -175,6 +180,7 @@ inline void mcast_send(Noc noc, const McastDir& d, const CircularBuffer& cb, uin
 /** Receiver: slot already reserved at `addr`; set recv=INVALID, signal sender ready, wait VALID. */
 template <uint32_t send_sem, uint32_t recv_sem>
 inline void mcast_recv(Noc noc, const McastDir& d) {
+    IZ_SCOPE(RMRecv);
     Semaphore<> r(recv_sem);
     r.set(0);
     Semaphore<>(send_sem).up(noc, d.sx, d.sy, 1);
@@ -187,7 +193,10 @@ inline void mcast_recv(Noc noc, const McastDir& d) {
 template <uint32_t cb_id, uint32_t mcast_on, uint32_t send_sem, uint32_t recv_sem, uint32_t valid_sem, typename ReadFn>
 inline void read_block_or_mcast(Noc noc, uint32_t ntiles, uint32_t bytes, const McastDir& dir, ReadFn&& read_into) {
     CircularBuffer cb(cb_id);
-    cb.reserve_back(ntiles);
+    {
+        IZ_SCOPE(RKRes);
+        cb.reserve_back(ntiles);
+    }
     const uint32_t addr = cb.get_write_ptr();
     if constexpr (mcast_on) {
         if (dir.role == iscore::mcast_role_receiver) {  // wait the sender's mcast into this slot
@@ -196,8 +205,11 @@ inline void read_block_or_mcast(Noc noc, uint32_t ntiles, uint32_t bytes, const 
             return;
         }
     }
-    read_into(addr);
-    noc.async_read_barrier();
+    {
+        IZ_SCOPE(RKRead);
+        read_into(addr);
+        noc.async_read_barrier();
+    }
     if constexpr (mcast_on) {
         if (dir.role == iscore::mcast_role_sender) {  // broadcast the block to the rest of the rect
             mcast_send<send_sem, recv_sem, valid_sem>(noc, dir, cb, bytes);
@@ -594,6 +606,7 @@ struct FusedRingGate {
         const McastDir& k_dir,
         uint32_t k_batch_page_offset) const {
         if (k_mcast_on == 0 || k_dir.role == iscore::mcast_role_sender) {
+            IZ_SCOPE(RGate);
             gate_shard(physical_tile_start, k_tiles_in_unit, midpoint_tiles);
         }
         read_k_chunk_fused(
@@ -650,6 +663,7 @@ inline void read_k_chunk_streaming(
 }
 
 void kernel_main() {
+    IZ_INIT();
     constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
     constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
     constexpr uint32_t schedule_groups = get_named_compile_time_arg_val("schedule_groups");
@@ -969,6 +983,9 @@ void kernel_main() {
         // The receiver waits for the producer signal before the gate consumes k_local;
         // band visits come from the compact lane schedule.
         uint32_t fused_argidx = fused_common_base;
+#ifdef IZ_ON
+        const uint32_t iz_start_t0 = iz::clk();
+#endif
         RingSDPAOpReceiver fused_recv(
             /*wait_for_op_signal=*/true, fused_argidx, [](uint32_t index) {
                 return get_common_arg_val<uint32_t>(index);
@@ -993,8 +1010,23 @@ void kernel_main() {
                 slot_local_pages;
         }
         const FusedRingGate gate(fused_recv, local_slot_offset, slot_active);
-        run(&gate);
+#ifdef IZ_ON
+        iz::sums[iz::RStart] = iz::clk() - iz_start_t0;
+#endif
+        {
+            IZ_SCOPE(RLoop);
+            run(&gate);
+        }
     } else {
+        IZ_SCOPE(RLoop);
         run(nullptr);
     }
+    IZ_EMIT_ONE(RGate);
+    IZ_EMIT_ONE(RKRes);
+    IZ_EMIT_ONE(RKRead);
+    IZ_EMIT_ONE(RMSendW);
+    IZ_EMIT_ONE(RMSend);
+    IZ_EMIT_ONE(RMRecv);
+    IZ_EMIT_ONE(RStart);
+    IZ_EMIT_ONE(RLoop);
 }
