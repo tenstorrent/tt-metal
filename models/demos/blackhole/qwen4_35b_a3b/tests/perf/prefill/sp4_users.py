@@ -216,6 +216,19 @@ def run_equal(a, rec, model, io, driver, chips):
     for l in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
         for d in range(k):
             snaps[l][f"r_head_tap@{d}"] = taps[l][d]
+    if a.dump_snaps:
+        keep = ("gdn_conv_ring", "gdn_state", "r_head_tap", "ple_ring", "qsa_index_ring")
+        dd = OUT / "sp4snaps"
+        dd.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            dict(
+                n=n,
+                lanes=lanes,
+                snaps={l: {k: v for k, v in sn.items() if ct._item(k) in keep} for l, sn in snaps.items()},
+            ),
+            dd / f"{a.label}.pt",
+        )
+        rec(ev="snaps_dumped", path=str(dd / f"{a.label}.pt"))
     nonown = (
         {}
     )  # BEFORE the follow decode: B=32 decode steps write every lane's pool slot on every chip, only the masked SP4 hand-off leaves non-owner chips at 0
@@ -408,6 +421,12 @@ def main():
     ap.add_argument("--label", default="users")
     ap.add_argument("--cache", default=str(OUT / "oracle"))
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument(
+        "--dump-snaps",
+        action="store_true",
+        help="equal: save the SP4-side snapshot items (conv ring, R tap, GDN state, PLE ring, QSA index ring; not the big QSA pools) to OUT/sp4snaps/<label>.pt "
+        "for per-row CPU analysis of a contract shortfall (diagnostic only: no gate or tolerance changes)",
+    )
     ap.add_argument(
         "--g-offset", type=float, default=None, help="GDN prefill g += c (product: sp4_dev.PRODUCT_G_OFFSET = 2e-5)"
     )
