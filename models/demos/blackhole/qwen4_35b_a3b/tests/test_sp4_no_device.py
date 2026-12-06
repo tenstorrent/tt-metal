@@ -389,3 +389,16 @@ def test_backend_calls_begin_request_once_per_request():
     drv.release("r0")
     drv.prefill_forward(ids.tolist(), "r1", user=2)
     assert calls == [(k, 1) for k in range(K)] + [(k, 2) for k in range(K)]
+
+
+def test_gain_skew_reports_one_sided_gains():
+    rep = {
+        "items": {
+            f"gdn_state[{li}]@{d}": dict(gain=g)
+            for (li, d), g in {(0, 0): 0.99, (0, 1): 1.02, (1, 0): 0.97, (1, 1): 0.98}.items()
+        }
+    }
+    rep["items"]["qsa_kv_rows[3]@0"] = dict(gain=1.5)  # another kind: not counted
+    sk = ct.gain_skew(rep, "gdn_state")
+    assert (sk["n"], sk["below_1"], sk["above_1"]) == (4, 3, 1) and sk["worst"] == {"0": 1.02, "1": 0.97}
+    assert ct.gain_skew(rep, "nothing")["n"] == 0

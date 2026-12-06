@@ -191,6 +191,24 @@ def ok(report: dict) -> bool:
     return not report["missing"] and all(v["ok"] for v in report["items"].values())
 
 
+def gain_skew(report: dict, kind: str) -> dict:
+    """The <a,b>/<b,b> gain of every item of ``kind`` (per layer, per device) and its one-sidedness: gains that are ALL below (or all above) 1 would be a scale
+    error hiding inside the gain window; scatter of both signs is rounding noise.  ``worst`` = per layer the gain farthest from 1.
+    """
+    per: dict = {}
+    for k, v in report["items"].items():
+        if _item(k) == kind and "gain" in v:
+            per.setdefault(k.split("[")[1].split("]")[0], []).append(round(v["gain"], 4))
+    gains = [g for gs in per.values() for g in gs]
+    return dict(
+        n=len(gains),
+        below_1=sum(g < 1 for g in gains),
+        above_1=sum(g > 1 for g in gains),
+        mean=round(sum(gains) / len(gains), 4) if gains else None,
+        worst={li: max(gs, key=lambda g: abs(g - 1)) for li, gs in per.items()},
+    )
+
+
 def summary(report: dict) -> dict:
     """Worst PCC / gain deviation per item kind, the failing keys, and the missing keys (one JSON line)."""
     kinds: dict = {}

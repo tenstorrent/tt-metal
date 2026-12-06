@@ -63,13 +63,96 @@ def prompt_tokens(n: int, seed: int, text: bool = False) -> np.ndarray:
     return torch.randint(1000, CFG.vocab_size, (n,), generator=g).numpy().astype(np.int64)
 
 
+def gsm8k_prompt(seed: int, shots: int = 5) -> np.ndarray:
+    """lm-eval style few-shot GSM8K prompt (public test split from the HF cache, annotation-stripped solutions): ``shots`` solved examples then one question and
+    ``Answer:`` - the model's continuation is a chain-of-thought opening.  ~1K tokens; ``seed`` picks the examples."""
+    import glob
+    import re
+
+    import pyarrow as pa
+    from tokenizers import Tokenizer
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+
+    arrow = glob.glob(str(Path.home() / ".cache/huggingface/datasets/openai___gsm8k/main/0.0.0/*/gsm8k-test.arrow"))[0]
+    with open(arrow, "rb") as f:
+        table = pa.ipc.open_stream(f).read_all()
+    qs, ans = table.column("question").to_pylist(), table.column("answer").to_pylist()
+    off = (seed * (shots + 1)) % (len(qs) - shots - 1)
+    text = (
+        "".join(f"Question: {qs[i]}\nAnswer: {re.sub(r'<<[^>]*>>', '', ans[i])}\n\n" for i in range(off, off + shots))
+        + f"Question: {qs[off + shots]}\nAnswer:"
+    )
+    ids = Tokenizer.from_file(str(next(Path(SNAPSHOT).rglob("tokenizer.json")))).encode(text).ids
+    return np.asarray(ids, dtype=np.int64)
+
+
 def lane_tokens(tok: int, lane: int) -> torch.Tensor:
     t = torch.zeros(LANE_USERS, dtype=torch.int64)
     t[lane] = int(tok)
     return t
 
 
-def follow(model, first: int, lane: int, steps: int, io, devices: int, tap: bool = False, force=None):
+MARGIN_NEAR_TIE = 0.25  # logit units: two bf16 ulps of a logit in [16, 32)
+
+
+def lane_margin(model, io, lane: int) -> dict:
+    """Top-1 / top-2 logit of ``lane`` over the whole vocabulary, recomputed from the R_head tap with the model's own head (the greedy tail keeps only the
+    max per vocab shard).  ``ids`` are global ids (shard d holds ids [d * V/K, (d + 1) * V/K))."""
+    lg = model.parts.head_logits(model.R_head)
+    try:
+        v = torch.cat([io.read(lg, d).float().reshape(-1, int(lg.shape[-1]))[lane] for d in range(io.k)])
+    finally:
+        ttnn.deallocate(lg)
+    t = v.topk(2)
+    return dict(
+        v=[round(float(x), 4) for x in t.values],
+        ids=[int(i) for i in t.indices],
+        gap=round(float(t.values[0] - t.values[1]), 4),
+    )
+
+
+def classify_flips(own, ref, own_toks, ref_toks) -> list:
+    """Per compared token: 'same', 'near_tie' (the reference's top-2 gap or this run's gap is <= MARGIN_NEAR_TIE and the flipped token is among the
+    reference's top-2) or 'REAL' (neither)."""
+    out = []
+    for o, r, ot, rt in zip(own, ref, own_toks, ref_toks):
+        if ot == rt:
+            out.append("same")
+        else:
+            small = min(r["gap"], o["gap"]) <= MARGIN_NEAR_TIE
+            out.append("near_tie" if small and ot in r["ids"] else "REAL")
+    return out
+
+
+def cont_report(mode, first_p, m0, toks, taps, cm, oracle, ofm) -> dict:
+    """Greedy ('greedy': each run feeds its own argmax) or teacher-forced ('forced': both feed the oracle's tokens) continuation of the prefill-written state
+    vs the prefill-by-decode state.  Greedy: first divergence in the generated sequence [first token, step 0, step 1, ...] with the top-1/top-2 gaps of
+    both runs at that position; forced: per-step argmax agreement, tap PCC and gap difference (a slow drift of the state shows as a growing gap difference
+    / falling tap PCC)."""
+    ot, of, om = oracle["cont_tokens"], oracle["first"], oracle["cont_margins"]
+    mp = [m0] + cm  # margin of the position that produced sequence element j
+    mo = [ofm] + om
+    seq_p, seq_o = [first_p] + list(toks), [of] + list(ot)
+    pcc = [round(ct.pcc(x, y), 6) for x, y in zip(taps, oracle["cont_taps"])]
+    gd = [round(a["gap"] - b["gap"], 3) for a, b in zip(mp, mo)]
+    out = dict(mode=mode, steps=len(toks), tap_pcc=pcc, gap_diff=gd, mean_gap_diff=round(sum(gd) / len(gd), 4))
+    if mode == "greedy":
+        div = next((j for j, (x, y) in enumerate(zip(seq_p, seq_o)) if x != y), None)
+        out.update(first_divergence=div, margin_prefill=mp[div] if div is not None else None, margin_oracle=mo[div] if div is not None else None,
+                   cls=classify_flips([mp[div]], [mo[div]], [seq_p[div]], [seq_o[div]])[0] if div is not None else None,
+                   tokens=seq_p, oracle_tokens=seq_o)  # fmt: skip
+    else:
+        cls = classify_flips(cm, om, list(toks), list(ot))
+        out.update(
+            n_same=sum(c == "same" for c in cls),
+            flips=[(i, c) for i, c in enumerate(cls) if c != "same"],
+            real_flips=cls.count("REAL"),
+        )
+    return out
+
+
+def follow(model, first: int, lane: int, steps: int, io, devices: int, tap: bool = False, force=None, margins=None):
     """Continuation of ONE lane (the others feed 0): tokens + the lane's R tap after every step (+ the residual of every sub-block of the first step).
     Greedy (each step feeds its own argmax) or, with ``force`` (the oracle's tokens), teacher-forced: step i + 1 feeds force[i], so a near-tied argmax
     that flips once does not turn the rest of the comparison into two unrelated sequences (``toks`` stays the model's own argmax per step).
@@ -88,6 +171,8 @@ def follow(model, first: int, lane: int, steps: int, io, devices: int, tap: bool
         toks.append(int(r.tokens[lane]))
         tok = int(force[i]) if force is not None else toks[-1]
         taps.append(io.read(model.R_head, 0).float().reshape(4, -1, 2048)[:, lane].clone())
+        if margins is not None:
+            margins.append(lane_margin(model, io, lane))
     return toks, taps, resid
 
 
@@ -116,6 +201,22 @@ def main():
         "--save-snap", default=None, help="torch.save the SP4 snapshot of the last n here (offline per-head analysis)"
     )
     ap.add_argument("--text", action="store_true", help="real-text prompt (doc paragraphs) instead of random token ids")
+    ap.add_argument(
+        "--gsm8k", action="store_true", help="5-shot GSM8K prompt (~1K tokens, ends with 'Answer:'); --n is ignored"
+    )
+    ap.add_argument(
+        "--cont",
+        type=int,
+        default=0,
+        help="greedy + teacher-forced continuation gate of this many tokens after the last n (needs the oracle)",
+    )
+    ap.add_argument(
+        "--noise-chunk",
+        type=int,
+        default=0,
+        help="also prefill with this chunk size and compare with the main chunking (noise floor)",
+    )
+    ap.add_argument("--noise-n", default="", help="comma list of n for --noise-chunk (default: all)")
     ap.add_argument(
         "--qsa-mask",
         default=None,
@@ -182,10 +283,13 @@ def main():
         rec(ev="built", secs=round(time.time() - t0, 1), uploads=ms.stats)
         driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANE_USERS)
         ns = [int(x) for x in str(a.n).split(",")]
+        gsm = gsm8k_prompt(a.seed) if a.gsm8k else None
+        if gsm is not None:
+            ns = [len(gsm)]
         nmax = max(ns)
         assert not a.tap_resid or len(ns) == 1, "--tap-resid needs a single --n"
-        prompt_full = prompt_tokens(
-            nmax, a.seed, a.text
+        prompt_full = (
+            gsm if gsm is not None else prompt_tokens(nmax, a.seed, a.text)
         )  # decode is causal: the first n tokens of the longest prompt ARE the n-token prompt
         lane = a.lane
         p3 = lambda: (
@@ -224,6 +328,8 @@ def main():
         # prefill by decode steps; ONE pass over the longest prompt snapshots every requested n (the follow-up steps run once, after the last one)
         key = f"{a.chips.replace(',', '')}_L{'-'.join(map(str, layer_ids)) if len(layer_ids) < 8 else 'all'}_n{'-'.join(map(str, ns))}_s{a.seed}_lane{lane}"
         key += "_text" if a.text else ""
+        key += f"_gsm{a.seed}" if a.gsm8k else ""
+        key += f"_cont{a.cont}" if a.cont else ""
         cpath = Path(a.cache) / f"{key}.pt"
         oracle = None
         if not a.no_oracle:
@@ -234,7 +340,7 @@ def main():
                 t0 = time.time()
                 model.reset_state()
                 tok = None
-                snaps, firsts = {}, {}
+                snaps, firsts, fmarg, fol_m = {}, {}, {}, []
                 tap_o: dict = {}
                 if a.tap_resid:
                     for li, layer in zip(model.layer_ids, model.layers):
@@ -246,23 +352,36 @@ def main():
                         rec(ev="oracle_step", t=t, secs=round(time.time() - t0, 1))
                     if t + 1 in ns and t + 1 != nmax:
                         snaps[t + 1], firsts[t + 1] = snap(t + 1), tok
+                        fmarg[t + 1] = lane_margin(model, io, lane)
                 sn = snaps[nmax] = snap(nmax)
                 firsts[nmax] = tok
+                fmarg[nmax] = lane_margin(model, io, lane)
                 resid = None
                 if a.tap_resid:  # before the follow-up steps overwrite the tapped tensors
                     resid = {kk: _row(io.read(v, 0), lane) for kk, v in tap_o.items()}
                     tap_o.clear()
                     for layer in model.layers:
                         del layer.__dict__["hc_write"]
-                toks, taps, resid_f = follow(model, tok, lane, a.follow, io, k, tap=a.tap_resid)
-                oracle = dict(
-                    snaps=snaps, firsts=firsts, snap=sn, first=tok, follow=toks, taps=taps, secs=time.time() - t0
+                toks, taps, resid_f = follow(
+                    model, tok, lane, max(a.follow, a.cont), io, k, tap=a.tap_resid, margins=fol_m
                 )
+                oracle = dict(
+                    snaps=snaps, firsts=firsts, snap=sn, first=tok, follow=toks[: a.follow], taps=taps[: a.follow],
+                    secs=time.time() - t0, first_margins=fmarg, follow_margins=fol_m[: a.follow],
+                    cont_tokens=toks, cont_taps=taps, cont_margins=fol_m,
+                )  # fmt: skip
                 if resid is not None:
                     oracle["resid"], oracle["resid_f"] = resid, resid_f
                 cpath.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(oracle, cpath)
-                rec(ev="oracle", firsts=firsts, follow=toks, secs=round(oracle["secs"], 1))
+                rec(
+                    ev="oracle",
+                    firsts=firsts,
+                    follow=toks,
+                    secs=round(oracle["secs"], 1),
+                    first_margins=fmarg,
+                    follow_margins=fol_m[: a.follow],
+                )
             oracle.setdefault("snaps", {nmax: oracle["snap"]})  # caches of the single-n format
             oracle.setdefault("firsts", {nmax: oracle["first"]})
         # ------------------------------------------------------------------------------------------------ SP4 prefill
@@ -297,6 +416,9 @@ def main():
                     ops.profile.clear()
                 if rep_i + 1 < a.repeat:
                     driver.release("r0")
+            m_first = lane_margin(
+                model, io, lane
+            )  # R_head = the lane tile of the prefill head (before any follow-up step)
             if a.tap_resid and oracle is not None and "resid" in oracle:
                 ch = res.chunks[-1]
                 m = ch.n_pad // k
@@ -327,15 +449,29 @@ def main():
             if oracle is not None:
                 rep = ct.compare(sn, oracle["snaps"][n])
                 summ = ct.summary(rep)
+                om = oracle.get("first_margins", {}).get(n)
                 rec(ev="contract", n_req=n, ok=summ["ok"], kinds=summ["kinds"], missing=summ["missing"],
-                    first_ok=res.first_token == oracle["firsts"][n], prefill_first=res.first_token, oracle_first=oracle["firsts"][n])  # fmt: skip
+                    first_ok=res.first_token == oracle["firsts"][n], prefill_first=res.first_token, oracle_first=oracle["firsts"][n],
+                    first_margin_prefill=m_first, first_margin_oracle=om,
+                    first_class=classify_flips([m_first], [om], [res.first_token], [oracle["firsts"][n]])[0] if om else None)  # fmt: skip
+                for kind in ("gdn_state", "qsa_kv_rows", "qsa_index_keys"):
+                    rec(ev="gain_skew", n_req=n, kind=kind, **ct.gain_skew(rep, kind))
                 worst = sorted(((v.get("pcc", 1.0), kk) for kk, v in rep["items"].items()))[:12]
                 rec(ev="worst", n_req=n, items=[(round(p, 6), kk) for p, kk in worst])
                 if last:
                     # teacher-forced: the oracle's first token feeds both continuations (a random prompt has near-tied logits: the argmax may differ
                     # and would make the two continuations incomparable although the states agree)
+                    fm: list = []
                     toks, taps, resid_f = follow(
-                        model, oracle["first"], lane, a.follow, io, k, tap=a.tap_resid, force=oracle["follow"]
+                        model,
+                        oracle["first"],
+                        lane,
+                        a.follow,
+                        io,
+                        k,
+                        tap=a.tap_resid,
+                        force=oracle["follow"],
+                        margins=fm,
                     )
                     if resid_f is not None and "resid_f" in oracle:
                         rec(
@@ -350,6 +486,8 @@ def main():
                         )
                     same = [x == y for x, y in zip(toks, oracle["follow"])]
                     tap_pcc = [round(ct.pcc(x, y), 6) for x, y in zip(taps, oracle["taps"])]
+                    om = oracle.get("follow_margins")
+                    cls = classify_flips(fm, om, toks, oracle["follow"]) if om else None
                     rec(
                         ev="follow",
                         n_req=n,
@@ -358,11 +496,57 @@ def main():
                         same=same,
                         n_same=sum(same),
                         tap_pcc=tap_pcc,
+                        margin_prefill=fm,
+                        margin_oracle=om,
+                        flips=cls,
+                        real_flips=(cls.count("REAL") if cls else None),
                     )
             elif last:
                 toks, _, _ = follow(model, res.first_token, lane, a.follow, io, k)
                 rec(ev="follow", n_req=n, tokens=toks)
             driver.release("r0")
+            if (
+                a.cont and last and oracle is not None and "cont_tokens" in oracle
+            ):  # fresh prefill, then 'cont' decode steps from the prefill-written state
+                for mode in ("greedy", "forced"):
+                    model.reset_state()
+                    io.sync()
+                    r2 = driver.prefill_forward(prompt.tolist(), "r0", user=lane)
+                    io.sync()
+                    m0, cm = lane_margin(model, io, lane), []
+                    toks_c, taps_c, _ = follow(
+                        model, oracle["first"] if mode == "forced" else r2.first_token, lane, a.cont, io, k,
+                        force=oracle["cont_tokens"] if mode == "forced" else None, margins=cm,
+                    )  # fmt: skip
+                    driver.release("r0")
+                    rec(
+                        ev="cont",
+                        n_req=n,
+                        **cont_report(mode, r2.first_token, m0, toks_c, taps_c, cm, oracle, oracle["first_margins"][n]),
+                    )
+            if a.noise_chunk and (not a.noise_n or n in [int(x) for x in a.noise_n.split(",")]):
+                drv2, _, _ = sp4_dev.build_driver(model, io, a.noise_chunk, lanes=LANE_USERS)
+                model.reset_state()
+                io.sync()
+                r3 = drv2.prefill_forward(prompt.tolist(), "r1", user=lane)
+                io.sync()
+                sn2 = snap(n)
+                drv2.release("r1")
+                skew = lambda rp: {
+                    kd: ct.gain_skew(rp, kd) for kd in ("gdn_state", "qsa_kv_rows", "qsa_index_keys")
+                }  # noqa: E731
+                rp = ct.compare(sn2, sn)  # the other chunking vs the main one, same prompt, same weights
+                rec(ev="noise_floor", n_req=n, chunk_main=a.chunk, chunk_other=a.noise_chunk, first_other=r3.first_token, first_main=res.first_token,
+                    kinds=ct.summary(rp)["kinds"], skew=skew(rp))  # fmt: skip
+                if oracle is not None:
+                    rq = ct.compare(sn2, oracle["snaps"][n])
+                    rec(
+                        ev="noise_vs_oracle",
+                        n_req=n,
+                        chunk_other=a.noise_chunk,
+                        kinds=ct.summary(rq)["kinds"],
+                        skew=skew(rq),
+                    )
         ok = True
     except BaseException as e:  # noqa: BLE001
         rec(ev="error", err=repr(e)[:600], tb=traceback.format_exc()[-1800:])
