@@ -10,8 +10,14 @@
 // says when a worker credit is due: once per destination (on its last chunk) and only for ops that consumed a
 // transaction id. A completion means the data left the source, not that it landed.
 //
-// Common queue: a single kCommonQueueDepth-slot pool shared by all queues holds spillover (entries beyond a
-// queue's own kDmaQueueDepth). Use is a runtime knob (constructor argument), off by default.
+// Common queue: a single kCommonQueueDepth-slot pool shared by all queues holds spillover. Use is a runtime knob
+// (constructor argument), off by default. The engine keeps per-queue order by sending every later descriptor of a
+// queue to the common queue while an earlier one for that queue still waits there, even when the queue's own ring
+// has room again, and the common queue drains head first, so one slow queue can hold it. The tracker therefore
+// counts a push as spilled (occupying a common slot) when the queue already has kDmaQueueDepth in flight OR still has
+// a spilled record outstanding, and frees that slot only when that same record completes. This over-approximates the
+// engine's common-queue occupancy (a spilled entry may already have moved to the ring), never under-approximates it,
+// so a push the tracker admits never stalls the engine.
 //
 // Compiled for both the device kernel and host gtests: <cstdint>/<array> only, no heap, no device intrinsics.
 
@@ -27,6 +33,7 @@ struct InflightRecord {
     uint8_t txn_id;
     bool last_for_dest;
     bool counted;  // false for header-only ops that consume no transaction id
+    bool spilled;  // set by the tracker: this record holds a common-queue slot until it completes
 };
 
 class InflightTracker {
@@ -37,22 +44,26 @@ public:
         if (queue >= kNumDmaQueues) {
             return false;
         }
-        if (count_[queue] < kDmaQueueDepth) {
+        if (!would_spill(queue)) {
             return true;
         }
         return common_enabled_ && spilled_ < kCommonQueueDepth;
     }
 
-    // Pushing onto a queue that cannot accept is a caller bug; it is ignored (check can_push first).
+    // Pushing onto a queue that cannot accept is a caller bug; it is ignored (check can_push first). The record's
+    // `spilled` field is set here.
     void push(uint8_t queue, const InflightRecord& rec) {
         if (!can_push(queue)) {
             return;
         }
-        if (count_[queue] >= kDmaQueueDepth) {
+        InflightRecord r = rec;
+        r.spilled = would_spill(queue);
+        if (r.spilled) {
             spilled_++;
+            spilled_of_[queue]++;
         }
         auto& q = rings_[queue];
-        q.records[(q.head + count_[queue]) % kRingSize] = rec;
+        q.records[(q.head + count_[queue]) % kRingSize] = r;
         count_[queue]++;
     }
 
@@ -67,8 +78,9 @@ public:
         auto& q = rings_[queue];
         popped = q.records[q.head];
         q.head = (q.head + 1) % kRingSize;
-        if (count_[queue] > kDmaQueueDepth) {
+        if (popped.spilled) {
             spilled_--;
+            spilled_of_[queue]--;
         }
         count_[queue]--;
         credit_due = !error && popped.counted && popped.last_for_dest;
@@ -87,8 +99,13 @@ private:
     };
 
     std::array<Ring, kNumDmaQueues> rings_{};
+    // A push may land in the common queue: the queue's own depth is used up, or an earlier spilled entry of the queue
+    // may still wait in the common queue (the engine then queues behind it to keep order).
+    bool would_spill(uint8_t queue) const { return count_[queue] >= kDmaQueueDepth || spilled_of_[queue] != 0; }
+
     std::array<uint32_t, kNumDmaQueues> count_{};
-    uint32_t spilled_ = 0;  // entries beyond each queue's own kDmaQueueDepth, across all queues
+    std::array<uint32_t, kNumDmaQueues> spilled_of_{};  // outstanding spilled records per queue
+    uint32_t spilled_ = 0;  // outstanding spilled records across all queues (common-queue slots held)
     bool common_enabled_;
 };
 

@@ -883,24 +883,70 @@ TEST(Tracker, CommonPoolIsSharedAndFreedOnCompletion) {
         t.push(1, {1, 0, true, true});
     }
     EXPECT_FALSE(t.can_push(1));
-    // A completion on queue 0 returns one common slot, which queue 1 can use.
+    // Queue 0's first 8 completions are its own-depth records: they free no common slot.
     InflightRecord p{};
     bool credit = false;
     RouterStatus err = RouterStatus::Ok;
+    for (uint32_t i = 0; i < kDmaQueueDepth; i++) {
+        ASSERT_TRUE(t.on_completion(0, false, p, credit, err));
+        EXPECT_FALSE(p.spilled);
+        EXPECT_FALSE(t.can_push(1)) << i;
+    }
+    // Its first spilled record completing returns one common slot, which queue 1 can use.
     ASSERT_TRUE(t.on_completion(0, false, p, credit, err));
+    EXPECT_TRUE(p.spilled);
     EXPECT_TRUE(t.can_push(1));
     t.push(1, {1, 1, true, true});
     EXPECT_FALSE(t.can_push(1));
     EXPECT_FALSE(t.can_push(0));
-    // Draining queue 1 below its own depth does not free a common slot.
-    for (uint32_t i = 0; i < 3; i++) {
+    // Draining queue 1's own-depth records frees no common slot: its spilled record is still outstanding.
+    for (uint32_t i = 0; i < kDmaQueueDepth; i++) {
         ASSERT_TRUE(t.on_completion(1, false, p, credit, err));
+        EXPECT_FALSE(p.spilled);
     }
-    EXPECT_EQ(t.outstanding(1), kDmaQueueDepth + 1 - 3);
-    // Queue 1's single spilled entry freed exactly one common slot: one more push fits, then the pool is full.
+    EXPECT_EQ(t.outstanding(1), 1u);
+    EXPECT_FALSE(t.can_push(0));
+    EXPECT_FALSE(t.can_push(1)) << "queue 1 is below its depth but its earlier entry may still wait in common";
+    // Queue 1's spilled record completing frees exactly one common slot: one more push fits, then the pool is full.
+    ASSERT_TRUE(t.on_completion(1, false, p, credit, err));
+    EXPECT_TRUE(p.spilled);
     EXPECT_TRUE(t.can_push(0));
     t.push(0, {0, 0, true, true});
     EXPECT_FALSE(t.can_push(0));
+}
+
+// A queue below its own depth still spills while an earlier spilled record of it is outstanding (the engine would
+// queue the new descriptor behind it in the common queue), and returns to its own depth once that record completes.
+TEST(Tracker, PushBehindOutstandingSpillIsSpilled) {
+    InflightTracker t(true);
+    for (uint32_t i = 0; i < kDmaQueueDepth + 1; i++) {
+        t.push(3, {0, 0, true, true});
+    }
+    InflightRecord p{};
+    bool credit = false;
+    RouterStatus err = RouterStatus::Ok;
+    for (uint32_t i = 0; i < kDmaQueueDepth; i++) {
+        ASSERT_TRUE(t.on_completion(3, false, p, credit, err));
+    }
+    ASSERT_EQ(t.outstanding(3), 1u);
+    // Below depth, but the spilled record is outstanding: these pushes take common slots too.
+    for (uint32_t i = 0; i < kCommonQueueDepth - 1; i++) {
+        ASSERT_TRUE(t.can_push(3)) << i;
+        t.push(3, {0, 0, true, true});
+    }
+    EXPECT_FALSE(t.can_push(3));
+    EXPECT_TRUE(t.can_push(4));
+    // Drain queue 3 completely: every record but none of its own-depth slots was spilled.
+    uint32_t spilled = 0;
+    while (t.outstanding(3) != 0) {
+        ASSERT_TRUE(t.on_completion(3, false, p, credit, err));
+        spilled += p.spilled ? 1 : 0;
+    }
+    EXPECT_EQ(spilled, kCommonQueueDepth);
+    // With nothing spilled outstanding, the queue is back to its own depth first.
+    t.push(3, {0, 0, true, true});
+    ASSERT_TRUE(t.on_completion(3, false, p, credit, err));
+    EXPECT_FALSE(p.spilled);
 }
 
 // ---- Router core ----
@@ -2081,6 +2127,149 @@ TEST(SoftDmaDecode, Misses) {
     EXPECT_EQ(m, 3);
     EXPECT_EQ(l1, 0x10u);
     EXPECT_FALSE(a);
+}
+
+// ---- Router over the real soft-DMA backend and engine ----
+
+// Thrown by the spin hook when a submit has stalled for longer than any correct schedule needs: the host test fails
+// instead of hanging.
+struct SubmitStalled {};
+
+// RouterCore driven against the real SoftDmaBackend + SoftDmaEngine (common queue on). Queue `slow_queue` can be made
+// slow: while it is slow, the engine sweep skips its descriptors (they stay unexecuted in its ring), the way a
+// destination that is far behind looks to the rest of the engine.
+struct RealDmaRouter {
+    static constexpr uint32_t kSpinBudget = 10000;
+    MockEnv env;
+    FakeNoc noc;
+    yukon::SoftDmaEngine<FakeNoc> engine{env.shared, env.table, noc};
+    yukon::SoftDmaBackend backend{&env.shared};
+    yukon::DescriptorPoolStorage pool_storage{};
+    FakeInbound inbound;
+    FakeCredits credits;
+    FakeStatus status;
+    yukon::RouterConfig config;
+    yukon::RouterCore<yukon::SoftDmaBackend, FakeInbound, FakeCredits, FakeStatus, 32> core;
+    uint8_t slow_queue = 0xFF;
+    bool slow = false;
+    uint32_t spins = 0;
+    uint32_t stalled_submits = 0;
+
+    static yukon::RouterConfig Config() {
+        yukon::RouterConfig c{};
+        c.routes = IdentityRoutes();
+        c.routes.valid_node_mask = 0b111;  // nodes 0 (local), 1, 2 -> queues/modules 0, 1, 2
+        c.num_workers = 2;
+        c.slots_per_worker = 4;
+        c.common_queue_enabled = true;
+        c.max_chunk_bytes = 16;  // many descriptors per request
+        return c;
+    }
+
+    RealDmaRouter() :
+        config(Config()),
+        core(config, env.table, cluster_by_x, DecodeNoc, backend, inbound, credits, status, pool_storage) {
+        env.table.valid_module_mask = 0b111;
+        env.shared.module_index[2] = 3;
+        env.shared.module_relative_cores = 1;  // every module addresses its own cores with the same coordinates
+        backend.set_spin_hook(
+            [](void* ctx) {
+                auto* self = static_cast<RealDmaRouter*>(ctx);
+                if (self->spins++ == 0) {
+                    self->stalled_submits++;
+                }
+                if (self->spins > kSpinBudget) {
+                    throw SubmitStalled{};
+                }
+                self->engine_step();  // the engine keeps running while the router is stuck in submit
+            },
+            this);
+    }
+
+    // One engine sweep; a slow queue's descriptors are hidden from it (rd parked at wr, restored after). Entries the
+    // sweep moves into the slow queue's ring land at wr, past the hidden ones, so restoring rd keeps them all.
+    void engine_step() {
+        if (!slow) {
+            engine.step();
+            return;
+        }
+        yukon::SoftDmaQueue& q = env.shared.q[slow_queue];
+        const uint32_t rd = q.rd;
+        q.rd = q.wr;
+        engine.step();
+        q.rd = rd;
+    }
+
+    // Write of `chunks` 16 B descriptors from module 0's core (x 1) to `node`'s core (x 1, module-relative).
+    void write(uint8_t worker, uint8_t node, uint32_t chunks, uint8_t txn) {
+        auto& h = inbound.push(worker);
+        FillCommon(h, NOC_UNICAST_WRITE, static_cast<uint16_t>(chunks * 16), 1u << node);
+        h.src_noc_x = 1;
+        h.src_noc_y = static_cast<uint8_t>(2 + worker);
+        h.command_fields.unicast_write.noc_address = EncodeNoc(1, 4, 0x4000);
+        h.transaction_id = txn;
+    }
+
+    // Runs the router step; a stall past the spin budget is reported instead of hanging.
+    bool router_step(bool& stalled) {
+        spins = 0;
+        try {
+            return core.step();
+        } catch (const SubmitStalled&) {
+            stalled = true;
+            return false;
+        }
+    }
+};
+
+// Regression (final review I-1): with the common queue on, the engine routes every later descriptor of a queue to the
+// common queue while that queue has an entry waiting there (order preservation), even when the queue's own count is
+// below its depth. The tracker must count those as common-queue entries until they complete, or it admits more spills
+// than the common queue holds and the router stalls inside submit (it then never polls completions: deadlock).
+TEST(RouterOverSoftDma, SlowQueueWithCommonQueueNeverStalls) {
+    RealDmaRouter r;
+    constexpr uint8_t kA = 2, kB = 1;  // queue A is slow; queue B shares the common queue with it
+    r.slow_queue = kA;
+    r.slow = true;
+    bool stalled = false;
+
+    // A and B each fill their ring and spill one entry: common = [A, B].
+    r.write(0, kA, yukon::kDmaQueueDepth + 1, 1);
+    r.write(1, kB, yukon::kDmaQueueDepth + 1, 2);
+    ASSERT_TRUE(r.router_step(stalled));
+    // B's ring drains; its spilled entry stays queued behind A's (A's ring is full and A is slow).
+    for (uint32_t i = 0; i < yukon::kDmaQueueDepth; i++) {
+        r.engine_step();
+    }
+    // The router consumes B's completions, then sends B more: those go to the common queue behind B's waiting entry.
+    r.write(1, kB, yukon::kDmaQueueDepth - 1, 3);
+    ASSERT_TRUE(r.router_step(stalled));
+    ASSERT_TRUE(r.router_step(stalled));
+    ASSERT_FALSE(stalled);
+    // A burst to the slow queue: it may spill only into what the common queue really has left.
+    r.write(0, kA, yukon::kCommonQueueDepth, 4);
+    for (uint32_t i = 0; i < 4 && !stalled; i++) {
+        EXPECT_TRUE(r.router_step(stalled));
+    }
+    ASSERT_FALSE(stalled) << "router stalled in submit: common queue full while the tracker reported room";
+    EXPECT_EQ(r.env.shared.common_wr - r.env.shared.common_rd, yukon::kCommonQueueDepth);
+
+    // A recovers; everything drains with no stall, no fault, and one credit per request.
+    r.slow = false;
+    for (uint32_t i = 0; i < 2000 && !(r.core.idle() && yukon::soft_dma_idle(r.env.shared)); i++) {
+        ASSERT_TRUE(r.router_step(stalled));
+        r.engine_step();
+    }
+    EXPECT_TRUE(r.core.idle());
+    EXPECT_FALSE(stalled);
+    EXPECT_EQ(r.stalled_submits, 0u);
+    EXPECT_EQ(r.status.fails, 0u);
+    EXPECT_EQ(r.env.shared.mock_fault, 0u);
+    std::vector<std::pair<uint8_t, uint8_t>> credits = r.credits.decrements;
+    std::sort(credits.begin(), credits.end());
+    EXPECT_EQ(
+        credits,
+        (std::vector<std::pair<uint8_t, uint8_t>>{{0, 1}, {0, 4}, {1, 2}, {1, 3}}));
 }
 
 }  // namespace
