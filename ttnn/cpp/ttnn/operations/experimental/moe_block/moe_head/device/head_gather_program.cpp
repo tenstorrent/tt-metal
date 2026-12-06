@@ -225,7 +225,9 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
         const auto router_virtual_core = model.virtual_core(model.router_cores[router_core]);
         out.push_back(noc_word(router_virtual_core));
     }
-    const uint32_t tiles_per_payload = std::max<uint32_t>(1, model.payload / kFp32TileBytes);
+    // logits packet = the fabric payload rounded down to 64 B (router_fabric_sends.hpp splits sub-blocks by bytes)
+    const uint32_t packet_bytes = u32(model.max_payload_bytes);
+    TT_FATAL(packet_bytes > 0, "moe_head: fabric payload {} B", model.payload);
     TT_FATAL(
         destination_positions.size() * router_core_indices.size() <= model.port_words,
         "moe_head: the port's sub-block words: {} a port",
@@ -236,7 +238,7 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
              router_arena_arg("arr"),
              router_arrival0,
              model.expert_tiles,
-             tiles_per_payload,
+             packet_bytes,
              model.expert_tiles,
              std::min<uint32_t>(model.router_cores_per_link, u32(router_core_indices.size())),
              slots_free + kSlotFreeUnits * kFlagBytes * static_cast<uint32_t>(direction)}) {

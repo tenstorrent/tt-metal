@@ -244,6 +244,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 if (*router_iterations_done >= args.logits.router_counts_per_iteration * (logits_started_rounds + 1)) {
                     noc_async_writes_flushed();  // (the logits header's last packet left: re-routed here)
                     tell_started(logits_header, logits_started_targets, logits_fence.fence_address);
+                    logits_stream.forget_route();
                     ++logits_started_rounds;
                 }
             } else if (logits_started_rounds + 1 < router_logits_iterations) {
