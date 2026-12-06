@@ -204,6 +204,15 @@ PullAllGatherFactory::cached_program_t PullAllGatherFactory::create_at(
     uint32_t yukon_modules = 0;
 
     if (config.topology == Topology::AllToAll) {
+        // The only Yukon DE router builder today is the TT-sim mock, which places every module on one chip. Built
+        // per mesh device, it would start N router/mock-DMA pairs on this chip with only one sender to tear them
+        // down (the program would never complete), and its "peers" would be same-chip modules, not other devices.
+        // Refuse until a real per-device DE builder exists; the mocked-module gather is
+        // pull_all_gather::make_yukon_mock_gather_program. The code below stays compiled for that builder.
+        TT_FATAL(
+            false,
+            "pull_all_gather over a ttnn mesh with Topology::AllToAll needs a per-device Yukon DE router builder, "
+            "which does not exist yet (only the single-chip TT-sim mock; use make_yukon_mock_gather_program)");
         // Nothing forwards: the DE's Yukon router expands one peer-mask header into one DMA per peer. The router is
         // part of this program: build it (writes the DEs' L1 state) and run it beside the worker. The only Yukon DE
         // today is the TT-sim mock, where each module is one tensix column of a chip; this device's participant is

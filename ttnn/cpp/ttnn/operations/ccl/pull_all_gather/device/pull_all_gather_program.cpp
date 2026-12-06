@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// tt-metalium only (no ttnn headers): also compiled into test_yukon_router_sim, which drives the mocked-module gather.
+
 #include "pull_all_gather_program.hpp"
 
 #include <algorithm>
@@ -40,7 +42,10 @@ uint32_t max_routes(Topology topology) {
         case Topology::AllToAll: return tt::tt_fabric::fabric_max_routes<Topology::AllToAll>;
         case Topology::Mesh: return tt::tt_fabric::fabric_max_routes<Topology::Mesh>;
         case Topology::Torus: return tt::tt_fabric::fabric_max_routes<Topology::Torus>;
-        default: return tt::tt_fabric::fabric_max_routes<Topology::Linear>;
+        case Topology::NeighborExchange:
+        case Topology::Linear:
+        case Topology::Ring: return tt::tt_fabric::fabric_max_routes<Topology::Linear>;
+        default: TT_THROW("pull_all_gather: unsupported topology {}", static_cast<uint32_t>(topology));
     }
 }
 
