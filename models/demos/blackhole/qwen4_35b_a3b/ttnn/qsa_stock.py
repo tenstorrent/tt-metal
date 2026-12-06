@@ -467,6 +467,7 @@ class QsaChipStock:
         rows_per_user=1,
         ksplit=False,
         sink_x=None,
+        tail_fuse=False,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -505,6 +506,10 @@ class QsaChipStock:
         self.sel_pipe = sel_pipe and fused  # selection_row_pipe.cpp (rows pipelined per core)
         # main_tail into a PERSISTENT zero-initialised sparse query: only the live lanes' non-zero bytes are written (qsa_q4.main_tail_live)
         self.mt_live = mt_live and fused and kv_mode == "row"
+        # tail fusion (default OFF, QWEN4_QSA_TAILFUSE=1): main_tail_live joins the FIRST index_tail4 program (qsa_q4.tails_fused: one program instead of two; the main_tail step
+        # becomes a no-op). Only where both fit the compute grid (<= 16 lanes per chip, or 16 pairs per row program); otherwise the two programs stay separate.
+        self.tail_fuse = bool(tail_fuse) and fused and idx_tail and self.mt_live
+        self.tail_fused_runs = 0  # chain runs whose two tails were merged (tests / harness read it)
         # F-QSA (a) K-split (default OFF, QWEN4_QSA_KSPLIT=1): every lane = k virtual query tokens on 1/k of its selection (ksplit.py); the pool row is 544 wide
         # [V | ones | K], the sparse query [1, 32, lanes * k, 544], sparse_sdpa runs with the sink and v_dim 288, post_attention merges. k = 1 (e.g. 16 users
         # per chip: no gain) = the plain chain.
@@ -1008,6 +1013,25 @@ class QsaChipStock:
                 self._free("iq")
                 ttnn.deallocate(n)
 
+            def main_live_call():  # main_tail_live's arguments (kv_mode "row", mt_live): shared by the main_tail step and the fused tails
+                stage = qsa_q4.kv_row_stage(
+                    T["y"],
+                    I["mt_row"],
+                    self.kv_flat,
+                    lanes=range(self.row0, self.row0 + self.nl),
+                    v_first=f_v,
+                    ks=self.ks is not None,
+                )
+                return (T["y"], T["y"], T["y"], self.g_q, self.g_k, I["cos"], I["sin"], self.sq_buf), dict(
+                    live=(self.row0, self.row0 + self.nl),
+                    kv_stage=stage,
+                    eps=self.eps,
+                    qg_first=f_qg,
+                    k_first=f_k,
+                    v_first=f_v,
+                    ks=self.ks,
+                )
+
             def f_index_tail():
                 pos = SimpleNamespace(kv_block_start=I["it_pos"], kv_row_hit=I["mt_hit"])
                 args = (
@@ -1023,13 +1047,27 @@ class QsaChipStock:
                     self.idx,
                 )
                 kw = dict(eps=self.eps, index_q_first=o_iq // TILE, index_k_first=o_ik // TILE)
+                fuse = self.tail_fuse
+
+                def launch(lanes, *, user_of=None, query=True, heads=ih):
+                    nonlocal fuse
+                    if fuse and qsa_q4.tails_fit(self.dev, self.nl, qsa_q4.index_pairs(len(lanes), heads, query)):
+                        fuse = False  # main_tail joins the first index program only
+                        out, _ = qsa_q4.tails_fused(
+                            args, dict(lanes=lanes, user_of=user_of, heads=heads, query=query, **kw), *main_live_call()
+                        )
+                        T["sq"] = self.sq_buf
+                        self.tail_fused_runs += 1
+                        return out
+                    return qsa_q4.index_tail4(*args, lanes=lanes, user_of=user_of, heads=heads, query=query, **kw)
+
                 if (
                     self.draft and not self.draft_index_state
                 ):  # fix S: query only, pass 1's ring / compressed index rows stay as they are
-                    T["iqr"] = qsa_q4.index_tail4(*args, lanes=(), heads=ih, **kw)
+                    T["iqr"] = launch(())
                     return
                 if self.rpu == 1:
-                    T["iqr"] = qsa_q4.index_tail4(*args, lanes=range(self.row0, self.row0 + s.users), heads=ih, **kw)
+                    T["iqr"] = launch(range(self.row0, self.row0 + s.users))
                     return
                 # MTP: a user's rows share its ring / compressed cache, so they run in rpu programs (row 0 lanes with the index query, then row 1, 2, 3
                 # lanes): row r completes its block before row r + 1's key enters the ring, row r + 1 pools a ring that holds row r's key (block edge: up to
@@ -1037,7 +1075,7 @@ class QsaChipStock:
                 users = range(s.users)
                 for row in self.row_order or range(self.rpu):
                     lanes = [self.row0 + self.rpu * u + row for u in users]
-                    out = qsa_q4.index_tail4(*args, lanes=lanes, user_of=users, heads=ih, query=row == 0, **kw)
+                    out = launch(lanes, user_of=users, query=row == 0)
                     if row == 0:
                         T["iqr"] = out
                     else:
@@ -1079,6 +1117,13 @@ class QsaChipStock:
 
             def f_main_tail():
                 if self.kv_mode == "row":
+                    if self.mt_live:
+                        if self.tail_fuse and "sq" in T:  # the index_tail step ran main_tail_live in its program
+                            return
+                        a, kw = main_live_call()
+                        qsa_q4.main_tail_live(*a, **kw)
+                        T["sq"] = self.sq_buf  # generic_op's return value may be a new Python object on the same buffer
+                        return
                     stage = qsa_q4.kv_row_stage(
                         T["y"],
                         I["mt_row"],
@@ -1087,26 +1132,6 @@ class QsaChipStock:
                         v_first=f_v,
                         ks=self.ks is not None,
                     )
-                    if self.mt_live:
-                        qsa_q4.main_tail_live(
-                            T["y"],
-                            T["y"],
-                            T["y"],
-                            self.g_q,
-                            self.g_k,
-                            I["cos"],
-                            I["sin"],
-                            self.sq_buf,
-                            live=(self.row0, self.row0 + self.nl),
-                            kv_stage=stage,
-                            eps=self.eps,
-                            qg_first=f_qg,
-                            k_first=f_k,
-                            v_first=f_v,
-                            ks=self.ks,
-                        )
-                        T["sq"] = self.sq_buf  # generic_op's return value may be a new Python object on the same buffer
-                        return
                     T["sq"] = qsa_q4.main_tail(
                         T["y"],
                         T["y"],

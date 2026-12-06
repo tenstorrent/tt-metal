@@ -395,6 +395,48 @@ def segment_rows(scores, segments, width: int, positions=None):
     return fp.run_program([scores, *([positions] if masked else []), out], fp.program_descriptor([kernel], cbs=cbs))
 
 
+class Parts:
+    """The descriptor pieces of ONE program launch (``index_tail4`` / ``main_tail_live`` with ``build_only=True``): ``io`` = inputs first, the output last.
+    ``run()`` launches them as the program they came from; ``tails_fused`` launches the union of two."""
+
+    def __init__(self, kernels, cbs, semaphores, io):
+        self.kernels, self.cbs, self.semaphores, self.io = list(kernels), list(cbs), list(semaphores), list(io)
+
+    def run(self):
+        return fp.run_program(self.io, fp.program_descriptor(self.kernels, cbs=self.cbs, semaphores=self.semaphores))
+
+    def cores(self) -> set:
+        """Every core any kernel, CB or semaphore of the launch is placed on."""
+        found = set()
+        for item in (*self.kernels, *self.cbs, *self.semaphores):
+            for r in item.core_ranges.ranges():
+                found |= {(x, y) for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)}
+        return found
+
+    @property
+    def top(self) -> int:
+        """The number of core rows from row 0 down to the lowest row used."""
+        return 1 + max(y for _, y in self.cores())
+
+
+def index_pairs(users: int, heads: int, query: bool = True) -> int:
+    """``index_tail4``'s query-pair count (core pairs, two core rows each) for ``users`` key lanes and ``heads`` query heads."""
+    return max(users, heads if query else 1)
+
+
+def main_tail_rows(lanes: int) -> int:
+    """Core rows of ``main_tail_live`` + ``kv_row_stage`` for ``lanes`` live lanes: 2 (norm / rope) + 1 staging row per 8 lanes."""
+    return 3 + (lanes - 1) // qb.LANE_COLUMNS
+
+
+def tails_fit(mesh, lanes: int, npairs: int) -> bool:
+    """Whether ``main_tail_live`` (``lanes`` live lanes) and one ``index_tail4`` program of ``npairs`` pairs stack in the compute grid
+    (``tails_fused``): ``main_tail_rows(lanes) + 2 * ceil(npairs / 8)`` core rows, ``LOCAL_HEADS + 2`` columns."""
+    grid = mesh.compute_with_storage_grid_size()
+    rows = main_tail_rows(lanes) + 2 * -(-npairs // qb.LANE_COLUMNS)
+    return grid.x >= LOCAL_HEADS + 2 and grid.y >= rows
+
+
 INDEX_TAIL = {
     "reader_norm": fp.kernel_source("qsa_q4", "index_tail_reader_norm.cpp"),
     "writer_norm": fp.kernel_source("qsa_q4", "index_tail_writer_norm.cpp"),
@@ -421,6 +463,8 @@ def index_tail4(
     index_k_first: int = 16,
     user_of=None,
     query: bool = True,
+    first_row: int = 0,
+    build_only: bool = False,
 ):
     """``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
     key / compressed-cache update of the users in ``lanes`` (tile rows of ``projection``; user i = ``lanes[i]``), ONE program that replaces the
@@ -440,6 +484,9 @@ def index_tail4(
 
     ``lanes=()`` (D-69 fix S, draft passes): ALL pairs are key-less query-only pairs (lane_count 0, do_query 1 = the protocol of the pairs ``j >= users`` above): the program computes
     the ``heads`` index query heads of every tile row and touches neither the ring nor the compressed cache (they are only passed along).
+
+    ``first_row`` (default 0, tail fusion): the program's core rows start at this row (``2 * ceil(npairs / 8)`` rows from there; the kernels hold no grid constant, every core
+    coordinate is a runtime argument built here); ``build_only``: return the ``Parts`` of the launch instead of running it (``tails_fused`` merges them with ``main_tail_live``'s).
     """
 
     ttnn = qb.ttnn
@@ -490,11 +537,11 @@ def index_tail4(
     mesh = projection.device()
     out = fp.allocate((1, heads, rows, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, mesh)
     pair_rows = -(-npairs // qb.LANE_COLUMNS)
-    qb._require_grid(mesh, min(npairs, qb.LANE_COLUMNS), 2 * pair_rows, "index_tail lanes")
-    norm_cores, rope_cores = qb._lane_cores(npairs, 0, 2), qb._lane_cores(npairs, 1, 2)
+    qb._require_grid(mesh, min(npairs, qb.LANE_COLUMNS), first_row + 2 * pair_rows, "index_tail lanes")
+    norm_cores, rope_cores = qb._lane_cores(npairs, first_row, 2), qb._lane_cores(npairs, first_row + 1, 2)
     coords = qb.noc_coords(mesh, [*norm_cores, *rope_cores])
     norm_set, rope_set = qb._core_rows(norm_cores), qb._core_rows(rope_cores)
-    both = qb._rect(0, 0, min(npairs, qb.LANE_COLUMNS) - 1, 2 * pair_rows - 1)
+    both = qb._rect(0, first_row, min(npairs, qb.LANE_COLUMNS) - 1, first_row + 2 * pair_rows - 1)
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], pages, both) for i, dt, pages in qb._INDEX_TAIL_CBS]
     cbs.append(
         ttnn.CBDescriptor(
@@ -658,7 +705,8 @@ def index_tail4(
         compressed_cache,
         out,
     )
-    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+    parts = Parts(kernels, cbs, semaphores, io)
+    return parts if build_only else parts.run()
 
 
 MAIN_TAIL_LIVE = {
@@ -691,6 +739,7 @@ def main_tail_live(
     k_first=0,
     v_first=0,
     ks=None,
+    build_only: bool = False,
 ):
     """``qsa_block.main_tail`` (kv_stage form) into the PERSISTENT sparse-query buffer ``query`` [1, 32, rows, 512] bf16 ROW_MAJOR, which the caller zero-filled
     once: only the live lanes ``live = (lo, hi)`` of the 8 query heads are written, and only their non-zero bytes (the zero V half, the 24 absent heads
@@ -698,6 +747,7 @@ def main_tail_live(
     handoffs as ``main_tail`` (the two writer kernels are the *_live copies with two more runtime args). Returns ``query``.
     ``ks`` (``ksplit.KSplit``, F-QSA a): ``query`` is [1, 32, ks.rows, 544] and every live lane's q row is written to its ``ks.k`` virtual rows
     (*_live_ks writers: gather into scratch CB 29, one write per virtual row; same CB / semaphore protocol plus the scratch CB).
+    ``build_only``: return the ``Parts`` of the launch instead of running it (``tails_fused``).
     """
 
     ttnn = qb.ttnn
@@ -816,4 +866,41 @@ def main_tail_live(
         qg_ws, k_ws, v_ws, q_norm, k_norm, cos, sin, *kv_stage.io, query
     )  # the query last: run_program returns it
     semaphores = [fp.semaphore_descriptor(i, all_set) for i in range(3)]
-    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+    parts = Parts(kernels, cbs, semaphores, io)
+    return parts if build_only else parts.run()
+
+
+def tails_fused(index_args, index_kw, main_args, main_kw, *, _mutant=None):
+    """ONE program for ``index_tail4(*index_args, **index_kw)`` and ``main_tail_live(*main_args, **main_kw)`` (tail fusion): the two launches' kernels, CBs and semaphores
+    in one descriptor. ``main_tail_live`` keeps core rows 0 .. ``main_tail_rows(lanes) - 1``, ``index_tail4`` runs on the rows below (``first_row``), so the two bodies have
+    DISJOINT cores: CB indices and semaphore ids repeat across them but L1 is per core, every kernel sees only its own body's CBs / semaphores, and every cross-core NoC address
+    (norm -> rope core, key -> staging cores) is a core of its own body. The two bodies read the projection and write disjoint buffers (ring / compressed cache / index query vs
+    sparse query / KV rows), so the order of the two former programs does not matter. Returns ``(index query, main's query buffer)``; raises ValueError when the bodies would
+    share a core (the grid is too small: ``tails_fit``).
+    ``_mutant`` (sim ladder only; both skip the disjoint-cores check so the BUILD / RUN of a broken launch is exercised): ``"overlap"`` = the index body on row 0 (the rows of
+    main_tail), ``"swap_resources"`` = the core ranges of the two bodies' CBs and semaphores exchanged (the kernels stay).
+    """
+
+    main = main_tail_live(*main_args, build_only=True, **main_kw)
+    index = index_tail4(*index_args, first_row=0 if _mutant == "overlap" else main.top, build_only=True, **index_kw)
+    if _mutant == "swap_resources":
+        a, b = (
+            qb.ttnn.CoreRangeSet(list(x.cbs[0].core_ranges.ranges())) for x in (main, index)
+        )  # copies: the items alias their ranges
+        for item in (*main.cbs, *main.semaphores):
+            item.core_ranges = b
+        for item in (*index.cbs, *index.semaphores):
+            item.core_ranges = a
+    elif _mutant is None and main.cores() & index.cores():
+        raise ValueError(f"index_tail4 and main_tail_live share cores: {sorted(main.cores() & index.cores())[:4]} ...")
+    elif _mutant not in (None, "overlap"):
+        raise ValueError(f"unknown tail-fusion mutant {_mutant!r}")
+    merged = Parts(
+        [*main.kernels, *index.kernels],
+        [*main.cbs, *index.cbs],
+        [*main.semaphores, *index.semaphores],
+        qb._io(
+            *main.io[:-1], *index.io[:-1], main.io[-1], index.io[-1]
+        ),  # the index query last: run_program returns it
+    )
+    return merged.run(), main.io[-1]

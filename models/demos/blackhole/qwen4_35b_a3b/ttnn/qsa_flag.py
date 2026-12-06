@@ -10,6 +10,8 @@ the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_KSPLIT_K`` overrides the per-lane-count K table.  Off = the chain options and every plain token are unchanged.
 ``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3) in ``QsaShard`` / ``QsaChipStock`` / ``StepInputs``.
 ``QWEN4_QSA_DRAFT_SCRATCH=1`` (default OFF; D-69 fix S): draft passes 2 .. k on the same caches without clobbering pass 1's KV / ring / compressed index rows.
+``QWEN4_QSA_TAILFUSE=1`` (default OFF; D-116 item c): ``index_tail4`` and ``main_tail_live`` (+ kv_row_stage) in ONE program (qsa_q4.tails_fused: disjoint core rows) where both fit the
+compute grid (<= 16 lanes per chip); off, or 32 lanes = the two programs.
 """
 
 import os
@@ -18,6 +20,7 @@ ENV, ENV_FID, ENV_KSPLIT = "QWEN4_QSA_FAST", "QWEN4_QSA_SDPA_FID", "QWEN4_QSA_KS
 ENV_LIVE = "QWEN4_QSA_LIVE_LANES"
 ENV_ROWS34 = "QWEN4_QSA_ROWS34"
 ENV_DRAFT = "QWEN4_QSA_DRAFT_SCRATCH"
+ENV_TAILFUSE = "QWEN4_QSA_TAILFUSE"
 
 
 def ksplit_on() -> bool:
@@ -43,6 +46,10 @@ def draft_scratch_on() -> bool:
     return os.environ.get(ENV_DRAFT, "0") == "1"
 
 
+def tailfuse_on() -> bool:
+    return os.environ.get(ENV_TAILFUSE, "0") == "1"
+
+
 def check_rows_per_user(rpu: int, users: int, lane_cap: int) -> None:
     if rpu not in range(1, max_rows_per_user() + 1) or users * rpu > lane_cap:
         raise ValueError(
@@ -58,6 +65,8 @@ def chain_options() -> dict:
         opts.update(idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True)
     if ksplit_on():
         opts["ksplit"] = True
+    if tailfuse_on():
+        opts["tail_fuse"] = True
     if os.environ.get(ENV_FID):
         opts["fid_sdpa"] = os.environ[ENV_FID]
     return opts

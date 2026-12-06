@@ -70,6 +70,12 @@ def main():
     ap.add_argument("--head", type=int, default=0)
     ap.add_argument("--cap", type=int, default=8320)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument(
+        "--tailfuse",
+        type=int,
+        default=0,
+        help="D-116 (c): the ROWS chain (pass 1 and the draft passes) with tail_fuse; the plain control stays unfused",
+    )
     ap.add_argument("--save-dir", default=None, help="sim run: save the draft outputs of every round (.pt)")
     ap.add_argument(
         "--compare-dir", default=None, help="silicon run: bit-compare the draft outputs with the saved sim outputs"
@@ -92,10 +98,10 @@ def main():
     ok = True
     try:
 
-        def build(rows, split):
+        def build(rows, split, fuse=False):
             ch = QsaChipStock(
                 dev, ws, shape, 0, wdtype="bf8", sdpa_chunk=96, mask_out=False, kv_mode="row", rows_per_user=rows,
-                ksplit=bool(split), **FAST,
+                ksplit=bool(split), tail_fuse=fuse, **FAST,
             )  # fmt: skip
             ch.tap = ("sparse", "flat")
             blocks = qd.pool_blocks(case["raw"], cos, sin, ws.index_k_norm, ws.eps)
@@ -109,7 +115,7 @@ def main():
             return ch
 
         t0 = time.time()
-        plain, rows = build(1, 0), build(rpu, a.ksplit)  # plain K = 1 control first
+        plain, rows = build(1, 0), build(rpu, a.ksplit, bool(a.tailfuse))  # plain K = 1 control first
         rows.draft_index_state = bool(a.broken_state)
         summary(rung="DRAFT", event="init", rpu=rpu, users=U, live=live, hist=a.hist, passes=D, ks=a.ksplit,
                 broken_state=a.broken_state, s=round(time.time() - t0, 1))  # fmt: skip
@@ -244,6 +250,11 @@ def main():
             res.update(cmp_bit=int(cmp_bit), worst_pcc=f"{worst:.6f}", n_edge=len(edge_pcc),
                        edge_min_pcc=f"{min(edge_pcc, default=1.0):.6f}", clean_sel=int(clean_sel))  # fmt: skip
             good = good and cmp_bit and clean_sel and worst > (0.9995 if a.ksplit else 0.9999)
+            if (
+                a.tailfuse
+            ):  # the merged program ran in pass 1 and in every draft pass (a silent fallback would make the check vacuous)
+                good = good and rows.tail_fused_runs == (t + 1) * (1 + D)
+                res["tail_fused_runs"] = rows.tail_fused_runs
             ok &= bool(good)
             res["ok"] = int(good)
             if a.save_dir:
