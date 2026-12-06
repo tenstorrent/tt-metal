@@ -222,6 +222,19 @@ rows all in bounds:
 | long + long2 pooled, exp approx off (history, hdbatch_3) | 1598 | 0.0088 | 95.43 % | 0.0140 / 95.91 % | was DEFECT |
 | long2 alone, exp approx on (v1 0.0073 / 97.07 %) | 1299 | 0.0066 | 96.77 % | 0.0137 / 96.04 % | ok |
 | long alone, exp approx on | 299 | 0.0158 | 93.98 % | 0.0137 / 96.04 % | DEFECT |
+"long" alone: DEFECT (FAIL under the long rule as written; bound unchanged). Below the long rule in every build,
+decode-built included (hyb_long, 0e072380419: prefill to P0, teacher-forced decode for the rest of the 32K prompt; same
+scorer and bound 0.0137 / 96.04 %, n 299):
+| long build | KL | top-1 |
+|---|---|---|
+| prefill all (exp approx on) | 0.0158 | 93.98 % |
+| decode the last 1024 (P0 31744) | 0.0164 | 93.31 % |
+| decode the last 8192 (P0 24576) | 0.0151 | 92.64 % |
+| decode the last 16384 (P0 16384) | 0.0158 | 91.97 % |
+| decode-built (all but 16 tokens, p16_decbuild) | 0.0146 | 94.31 % |
+Not prefill-specific (no trend with the decoded range), so the gap is the port's decode precision on this text or text
+variance; long2 and the pooled long + long2 row pass. A third 32K text (long3) is being added to decide the rule on
+~1900 positions (doc/PRECISION.md).
 "long" alone stays a DEFECT (decode-built on the same text: 0.0146 / 94.31 %). Analysis: the 20 prefill-only top-1
 misses (vs decode-built) are all fp32 near-ties (top-1 / top-2 margin < 0.5) with no clustering by position or chunk
 boundary; the KL excess sits in ~10 positions. GDN state S after the prompt vs fp32, prefill-built / decode-built
