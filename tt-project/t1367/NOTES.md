@@ -98,7 +98,7 @@ See the dated lines below; the newest is last.
   - Outcome (iii), the end condition: neither grid holds a2 and g. Nothing further rendered, no third grid. The
     hand-off proposes resting the step-grid search; the softness work on old Eros stays open.
   - Beside task 1357's grid g31 (fur raw 1.55 / 1.72 / 1.46): g24 1.59 / 1.81 / 1.55 keeps its gain and its a2 miss;
-    g16 1.25 / 1.53 / 1.39 keeps about a third of it and still misses g. Served 1.15 / 1.36 / 1.24; TT Console's line
+    g16 1.25 / 1.53 / 1.39 keeps under half of it (+0.10 / +0.17 / +0.15 against +0.40 / +0.36 / +0.22) and misses g. Served 1.15 / 1.36 / 1.24; TT Console's line
     2.09 / 2.15 / 2.01.
   - Final `ROWS` note sent at 20:11 PST. No process of this task runs (the reporter job ended; no scoring list).
     Spend on record: task 1315 $31.13, task 1332 $27.17, task 1357 $28.48, task 1367 $20.40 before this run.
