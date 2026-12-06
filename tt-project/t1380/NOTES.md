@@ -47,10 +47,32 @@ Times are PST (America/Los_Angeles). Run 4966 started 17:32 PST 2026-12-05.
   Results: /home/smarton/fasth3/private/blur-textonly/t10 (clips, pf-fur, pf-chest, first, dark, bgkept, headdrop.json,
   motion.json, rows.jsonl, crops, pairs, pairs.jsonl, TABLE.txt, post.done).
 
+- 18:30 PST: job 129 started (submitted 18:17:54 PST), exit 0, runtime 224.2 s, log
+  /var/log/tt-device-broker/2026-12-06_021753_129.log. Three clips in out/full, warnings [], noise equal to the srv
+  text clips on all three seeds. No further device job (step 4's job does not run: line 1 fails).
+- 18:31 PST: two-arm table (t10/TABLE-two-arms-1831.txt); FIRST: note sent 18:37 PST.
+- 18:41 PST: post step run again (t1380post2): full-fidelity clips measured, six pair videos, crops regenerated at
+  original size (t10/crops/*-n4.jpg; shrunk copies t10/look/crops-*-w1900.jpg). TABLE.txt rebuilt 18:49 PST (222 lines).
+- 18:50 PST: three ROWS notes sent (head window; chest fur; flicker and background), each with the head-drop rows.
+- Reading: question 1 MISSES (line 1: +0.12 / +0.18 / -0.02; lines 2 to 5 hold); question 2 the switches COST
+  chest-fur detail (+0.25 / +0.10 / +0.59; seed 44 carries frame 120); H3 NO CHANGE; R7 fails; H4 OURS (weak).
+  Background: text-only kept_min 0.845 / 0.823 / 0.830, tree request 0.179 / 0.143 / 0.825, dense one pass (task
+  1372's m1/arms.tsv) 0.543 / 0.609 / 0.559.
+- 18:36 PST: VBench started detached (ttp detach t1380score; score1380.sh; logs t10/vb/*.log; done marker
+  t10/vb/score.done; rc file tt-project/state/runs/4966/t1380score.rc). Two rows scored on blx04, then the driver
+  sent 13 rows to exabox: Slurm job 259170 on bh-glx-110-a08u14, 21 min (CPU only, by fasth3-score, in
+  tt-project/exabox/JOBS.md). A second pass scores full-s43 and full-s44.
+- 19:00 PST: /home/smarton/fasth3/private/blur-textonly/ANSWER.txt written (VBENCH section still "scoring").
+  Obligation progress recorded for o496 and o497 at 19:01 PST.
+
 ## Next step
-1. When post.done exists: write/run table1380.py -> TABLE.txt; FIRST: note; ROWS note (BOX/MARGIN, Console's row, H3).
-2. When tt-project/t1380/all.done exists: rm t10/post.done, run post1380.sh again (it adds out/full's clips), table
-   again, question 2 of the rule, equal noise of full against srv text clips.
-3. VBench: fasth3-score --list on the raw exports (fast dimensions first). PSNR/PCC from t10/pairs.jsonl.
-4. Read by the rule (questions 1, 2, H3, R7); the 2x crop look; step 4 only if all five lines hold; ANSWER.txt;
-   obligation receipts o496/o497; result.json (cells list above).
+1. When tt-project/state/runs/4966/t1380score.rc exists (a later run: its own run dir; check t10/vb/score.done):
+   python_env/bin/python -I tt-project/t1380/table1380.py $R > $R/TABLE.txt.tmp && mv it over TABLE.txt
+   (R=/home/smarton/fasth3/private/blur-textonly/t10); read the VBench section (line 153 on).
+2. Replace ANSWER.txt's VBENCH section with the rows and the reading "not worse" (text-only against tree request,
+   three-seed mean per dimension; full fidelity beside); write ANSWER.sha256.
+3. Send the note to sulphur (draft: tt-project/t1380/sulphur-note.txt; ttp note --to sulphur "$(cat ...)"; under
+   4000 chars; ends [Authored by AI]).
+4. ttp obligation receipt o496 / o497 with the evidence; tp-commit --check; result.json status done with the full
+   answer in `message`, the 15 cells, the exabox job record, followups (tree key for the text-only prompt and the
+   step-4 shapes; matmul switches one at a time).

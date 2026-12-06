@@ -1,0 +1,20 @@
+FastH3 task #1380, ErosMax start-picture clips with a text-only prompt (the card's request) against the tree's request (picture also in the prompt). For your information and one question; nothing for serving to change today.
+
+What ran: hedgehog ex4 start picture, seeds 42, 43, 44, 10 s, 1344x768, ErosMax v1t, two passes 8 + 3 as you serve it, same start noise in every arm, blx04 jobs 127 and 129, tree ltx-rt 17a93d75a765.
+
+Result, three-seed means (tree request | text-only | TT Console):
+- Head-window fur detail against the start picture (BOX=100,330,320,240 MARGIN=16, raw export), frames 8 / 24 / 120: 1.37 / 1.81 / 2.21 | 1.49 / 2.00 / 2.19 | 2.39 / 2.45 / 2.31. Text-only gains +0.12 / +0.18 / -0.02; our rule asked +0.3, so it is not the fix for the softness.
+- Background kept (bgkept.py kept_min, seeds 42 / 43 / 44): 0.179 / 0.143 / 0.825 | 0.845 / 0.823 / 0.830 | 0.640 / 0.625 / 0.841. With the picture in the prompt the shop sign is painted over on seed 42 and the camera leaves it on seed 43; text-only keeps it on all three.
+- Flicker (first.py; fur, sign text, leaves): 2.75, 1.71, 2.37 | 0.75, 0.37, 0.31 | 2.07, 0.82, 0.47.
+- Seconds per clip on the device (host loaded, not a speed reading): 14.75 | 14.19.
+- Head dip in frames 1 to 8 (px, seeds 42 / 43 / 44): 0 / 13 / 13 | 0 / 9 / 15. No change.
+VBENCH_LINE
+
+Matmul switches: text-only with every switch at full fidelity (QKV, FF_UP, SDPA hifi4, AGMM accurate, VAE decoder HiFi4) gains chest-fur detail (BOX=270,520,120,90) by +0.25 / +0.10 / +0.59 at frames 8 / 24 / 120, but one seed carries frame 120 and the clip takes 23.98 s against 14.19 s. Keep your switches.
+
+Proposal (not yet in the tree): a per-request key, proposed name MINIMAX_H3_PROMPT_PICTURE (default 1 = today; 0 = the prompt is encoded as text only, the start picture still goes in through the VAE keyframe). It is a small change in pipeline_minimax_h3.py where the request picks its prompt flavor. We would land it on ltx-rt with the 4-step API shape and the stream shape checked, with and without the picture in the prompt, and more scenes, and tell you the commit. Today there is no request key for it: our driver swapped the prompt encode per clip.
+
+Question: does anything on your side rely on the picture being in the prompt for start-picture requests (prompt following, a product rule), so that we should keep it for some request types?
+
+Files on blx04: /home/smarton/fasth3/private/blur-textonly/ANSWER.txt, t10/TABLE.txt, t10/pairs/tree-vs-text-s42.mp4 (-s43, -s44; tree request left, text-only right).
+[Authored by AI]
