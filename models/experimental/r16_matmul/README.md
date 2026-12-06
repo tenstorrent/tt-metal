@@ -251,6 +251,27 @@ rms error against float32 torch, 2048x2048x512, 14 seeds:
 
 FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVMUL count exactly.
 
+### Sustained load (`perf/soak.py`)
+
+All other figures are single runs at the full 1000 MHz AI clock. Back to back on 64 cores:
+
+| Case | Single run | Sustained | AI clock, mean | Power, max |
+|---|---|---|---|---|
+| 1024x1024x1024 HiFi4, sharded | 62.5 | 47.7 | 813 MHz | 108 W |
+| 1024x1024x1024 HiFi2, sharded | 118 | 60.7 | 951 MHz | 107 W |
+| 1024x1024x1024 LoFi, sharded | 153 | 63.9 | 1000 MHz | 87 W |
+| 2048x2048x512 LoFi, sharded | 162 | 122.3 | 956 MHz | 102 W |
+| 1024x1024x1024 HiFi2, DRAM | 50.9 | 47.4 | 971 MHz | 103 W |
+| 1024x1024x1024 HiFi4, DRAM | 42 | 35.9 | 881 MHz | 106 W |
+
+- TFLOP/s. Sustained: a trace of 100 runs replayed for 30 to 600 s, gaps between runs included.
+- Power limit: the board holds about 100 W by lowering the AI clock. HiFi4 loses 19% of it.
+- Launch rate: a 64-core run repeats at most every 34 us, so shorter runs gain nothing.
+  - Launched from the host instead: 380 us per run, 5.6 TFLOP/s.
+- 10 minutes of HiFi4 at the limit: 10.07M runs, 100,746 outputs checked, no mismatch.
+  - A checked output equals the first output of the same operands bit for bit.
+  - Temperature settles at 61 to 62 C (limit 75 C); at most 134 A.
+
 ### Where the rest goes
 
 1024x1024x1024, LoFi, bfloat8_b, sharded: 9.7K cycles, 8.2K of them MVMUL.
@@ -333,6 +354,7 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 | `roofline.py --dtype bfloat8_b` | Targets for bfloat8_b operands. |
 | `perf/fp32_glitch_repro.py` | One wrong float32 accumulation, on `ttnn.matmul` and R16. |
 | `perf/dram_read_probe.py` | DRAM read rate by reader placement, NoC, request size and window. |
+| `perf/soak.py` | Runs back to back for a set time; checks outputs; reports sustained rate, clock, power, temperature. |
 | `TT_METAL_PROFILE_PERF_COUNTERS=1` with bench | Hardware FPU counter per core; checks the MVMUL count. |
 | `roofline.py` | Per-core limits and chip target for a shape. |
 | `tests/test_r16_matmul.py` | Per-tile PCC vs torch, stock parity, cache reuse, determinism, early reads, dtypes. |
@@ -367,7 +389,7 @@ run; `test_no_operand_read_before_arrival` does.
 - float32 Dst: HiFi4 hits the FPU erratum. HiFi2 and HiFi3 showed none, without a guarantee.
 - float32 Dst: blocks are 2x4 tiles, stream schedule (3 Src rows per MVMUL).
 - No bias, activation, batch, transpose or other dtypes; `ttnn.matmul` has them.
-- di/dt at full MVMUL rate on more than 48 cores: short runs pass; sustained load not tested.
+- Sustained load on 64 cores: correct for 10 minutes; the board's 100 W limit lowers the AI clock.
 
 ## Next steps
 
@@ -387,4 +409,5 @@ run; `test_no_operand_read_before_arrival` does.
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
 - Smaller first chunk: about 160 cycles off start-up.
 - Larger K: stream K in chunks, accumulate with the packer in L1.
-- Sustained-load test on 64 cores.
+- DRAM output with N of 1536 or 3072: start each grid column at a different column block.
+  - All region columns now write the same 4 of 12 banks at once (not confirmed).

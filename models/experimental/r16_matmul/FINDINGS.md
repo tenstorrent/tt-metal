@@ -115,6 +115,9 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | H71 | Unsharded, wide plan that fits against narrow plan that does not: the gain follows the read cost ratio. Ratio up to 0.6: +10% to +120% (7 shapes). Ratio above 1: -14% to -37% at HiFi2 (M of 256, N of 2560 to 4096) | measured, 19 shapes, HiFi2 and HiFi4 |
 | H72 | DRAM writes are slower with regions 12 tiles wide (N of 3072): 1024xNx256, sharded inputs, extra cycles over a sharded output: 116 B/cycle against 165 (N of 2560) and 177 (N of 4096) | measured, HiFi2 |
 | H73 | Likely cause of H72: C has a multiple of 12 tiles per row and DRAM has 12 banks, so the same column block of every region goes to the same 4 banks; writers of all grid columns then share them. Same for 6-tile regions with N of 1536 | read from the page to bank map; not tested |
+| H74 | Sustained load on 64 cores is power limited: the board's firmware lowers the AI clock to hold about 100 W. 1024x1024x1024 HiFi4 sharded: clock 673 to 1000 MHz, mean 815; 47.5 TFLOP/s sustained against 62.5 in a single run. LoFi at 87 W keeps 1000 MHz | measured, `perf/soak.py`, `tt_aiclk` and hwmon of the driver |
+| H75 | Trace replay launches a 64-core R16 run at most every 34 us; with a longer run the gap to the next is about 3 us. Sustained 1024x1024x1024 sharded: HiFi2 60.7 (single run 118), LoFi 63.9 (153). Launched from the host: 380 us per run | measured, 9 cases |
+| H76 | 10 minutes of HiFi4 on 64 cores at the power limit: 10.07M runs, 100,746 outputs equal bit for bit to the first of their operands, 5,038 operand sets, no mismatch. 61 to 62 C settled (limit 75 C), 110 W and 134 A at most. DRAM path and LoFi 2048x2048x512, 3 minutes each: no mismatch | measured |
 
 - Not verified: stock PCC differs between a sharded BFP8 tensor and its DRAM copy.
 - H32 is a residual risk for the chunk count: it follows the data on the same channel, which
@@ -122,7 +125,6 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
   at least 100 cycles after the count; no early read has been seen since B3.
 - Not analysed for every layout: the read path with a strip group cut into several rectangles
   puts several multicast senders on one NoC. Their trees were disjoint in the shapes tested.
-- Not tested: sustained full-rate load on 64 cores (di/dt); short runs pass.
 
 ## 3. Optimizations that worked
 
@@ -227,7 +229,6 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | P4 | Finish one combo of the second row pair early | about 100 cycles per block | estimate |
 | P5 | Pack overlap for float32 Dst blocks | not estimated | - |
 | P6 | BFP4 operands, BFP8 output | not estimated | - |
-| P7 | Sustained 64-core load test | - | not run |
 | P8 | Report H5 (doc says one instruction after `WRCFG`) | - | not reported |
 
 ## 6. Method rules
@@ -241,3 +242,4 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 - A wrong result without a hang can also leave device state behind (B6).
 - LoFi must stay bit-equal to stock on the same tensors (H24): cheapest full check.
 - Debug probes that worked: identity operand; per-k-step least-squares fit of each output tile.
+- Profiler figures are single runs at 1000 MHz. Quote sustained figures from `perf/soak.py` (H74, H75).
