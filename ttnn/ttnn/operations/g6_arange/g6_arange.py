@@ -14,7 +14,8 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_arange_program_descriptor import UNIT_ELEMS, create_program_descriptor
+from .g6_arange_program_descriptor import UNIT_ELEMS, create_program_descriptor, _split_word64
+from . import g6_arange_program_descriptor as _pd
 
 _INT64_MIN = -(2**63)
 _INT64_MAX_EXCL = 2**63
@@ -138,14 +139,31 @@ def g6_arange(start, end, step=1, *, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device
     return _dispatch(start, end, step, dtype, layout, device)
 
 
+# Per-signature memo: (device, grid, dtype, layout, n) -> (TensorSpec, ProgramDescriptor). A repeat call skips the
+# TensorSpec build and the descriptor build; it allocates a new buffer and patches the five scalar common args
+# (buffer address, start, step as 64-bit words, n) of the two data-movement kernels.
+_CALL_CACHE = {}
+
+
 def _dispatch(start, end, step, dtype, layout, device):
     n = _num_elements(start, end, step)
-    output = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([n]),
-        dtype,
-        layout,
-        device,
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
+    grid = device.compute_with_storage_grid_size()
+    key = (id(device), grid.x, grid.y, dtype, layout, n, (_pd.MAX_BLOCK_UNITS, _pd.STAGING_DEPTH, _pd.MIN_UNITS_PER_CORE, _pd.NUM_DM_RISCS))
+    hit = _CALL_CACHE.get(key)
+    if hit is not None:
+        spec, descriptor = hit
+        output = ttnn.allocate_tensor_on_device(spec, device)
+        start_lo, start_hi = _split_word64(start)
+        step_lo, step_hi = _split_word64(step)
+        common = [output.buffer_address(), start_lo, start_hi, step_lo, step_hi, n]
+        kernels = descriptor.kernels
+        for kernel in kernels:
+            kernel.common_runtime_args = common
+        descriptor.kernels = kernels
+        return ttnn.generic_op([output], descriptor)
+
+    spec = ttnn.TensorSpec(ttnn.Shape([n]), dtype, layout, ttnn.DRAM_MEMORY_CONFIG)
+    output = ttnn.allocate_tensor_on_device(spec, device)
     program_descriptor = create_program_descriptor(output, start, step, n, device)
+    _CALL_CACHE[key] = (spec, program_descriptor)
     return ttnn.generic_op([output], program_descriptor)
