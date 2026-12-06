@@ -70,7 +70,16 @@ void kernel_main() {
     uint32_t trid_to_wait = 1;
 
     for (uint32_t e = 0; e < num_sel; ++e) {
+#ifdef XS_E_LOCAL  // audit 2 E4: an id outside the local experts reads expert 0 (valid memory); the gate|up writer
+                   // zeroes that slot's scale
+        uint32_t eid = ids[1 + e];
+        if (eid >= XS_E_LOCAL) {
+            eid = 0;
+        }
+        uint32_t src = eid * expert_stride + reader_offset;
+#else
         uint32_t src = static_cast<uint32_t>(ids[1 + e]) * expert_stride + reader_offset;
+#endif
         for (uint32_t c = 0; c < cols; ++c) {
             noc_async_read_set_trid(trid);
             noc_async_read_one_packet_with_state_with_trid(w_base, src, l1_write, trid);

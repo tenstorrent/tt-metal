@@ -23,6 +23,9 @@
 #ifndef XS_MAX_ACTIVE
 #error "XS_MAX_ACTIVE must be defined"
 #endif
+#ifdef COMPUTE_ONLY
+#error "COMPUTE_ONLY is not a pass 2 mode (audit 2 E7): operands would be stale L1"
+#endif
 
 void kernel_main() {
     const uint32_t act_addr = get_arg_val<uint32_t>(0);
@@ -41,7 +44,7 @@ void kernel_main() {
     constexpr auto ids_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t tiny_bytes = ROWS * 64;
-    static_assert(ROWS == 1 || ROWS == 2 || ROWS == 4 || ROWS == 8, "custom_mm in0 height");
+    static_assert(ROWS == 2 || ROWS == 4 || ROWS == 8, "short in0 height (rows = 1 is refused: 32 B face pieces)");
 
     const auto s_act = TensorAccessor(act_args, act_addr, tiny_bytes);
     const auto s_out = TensorAccessor(out_args, out_addr, tiny_bytes);

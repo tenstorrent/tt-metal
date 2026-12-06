@@ -28,6 +28,15 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--save", default="")
 ap.add_argument("--ref", default="")
 ap.add_argument(
+    "--bad_id",
+    type=int,
+    default=-1,
+    help="corrupt the id of this expert slot to 9999 (out of range): the kernels must treat it as a zero contribution (audit 2 E4)",
+)
+ap.add_argument(
+    "--kernel_dir", default="", help="mutant kernels (a copy of the kernel dir with one edit): the failure must be seen"
+)
+ap.add_argument(
     "--time",
     type=int,
     default=0,
@@ -46,6 +55,10 @@ def rec(**k):
     fo.flush()
 
 
+if a.kernel_dir:
+    import pathlib
+
+    cmm.KERNEL_DIR = pathlib.Path(a.kernel_dir)
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=96 << 20)
 rep = ttnn.ReplicateTensorToMesh(mesh)
 rec(ev="open", actives=a.actives, readers=a.readers)
@@ -55,8 +68,8 @@ try:
     R, H, I = a.rows, geo.hidden, geo.inter
     w0, w1, w2 = es.slice_weights(geo, *es.make_weights(geo, seed=0))
     banks = mesh.dram_grid_size().x
-    gu = cmm.GateUpStreamCmm(mesh, H, I, rows=R, readers=a.readers)
-    dn = cmm.DownStreamCmm(mesh, H, I, rows=R, readers=a.readers)
+    gu = cmm.GateUpStreamCmm(mesh, H, I, geo.local_experts, rows=R, readers=a.readers)
+    dn = cmm.DownStreamCmm(mesh, H, I, geo.local_experts, rows=R, readers=a.readers)
     w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0[0], w1[0], banks))
     w_dn = xs.to_stream_tensor(mesh, xs.down_layout(w2[0], banks))
     ident = cmm.identity_tile(mesh)
@@ -97,6 +110,13 @@ try:
         ):
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(src, dtype=dt, layout=lay, mesh_mapper=rep), dst)
         A = int(ids[0, 0])
+        if a.bad_id >= 0:
+            assert a.bad_id < A, "--bad_id must name an active slot"
+            ids[0, 1 + a.bad_id] = 9999
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(ids, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), ids_t
+            )
+        bad = {j for j in range(A) if int(ids[0, 1 + j]) >= geo.local_experts}
         for rpt in range(a.calls):
             gu(x_t, ids_t, sc_t, w_gu, ident, act_t)
             ttnn.synchronize_device(mesh)
@@ -106,6 +126,10 @@ try:
             pa, ga, fin = [], [], True
             for j in range(A):
                 e = int(ids[0, 1 + j])
+                if j in bad:  # out-of-range id: the slot's act tiles must be exactly zero
+                    got = cmm.short_pages_to_rows(act_pages[j * (I // 32) : (j + 1) * (I // 32)], R)
+                    assert float(got.abs().max()) == 0.0, f"bad id slot {j}: act is not zero"
+                    continue
                 xr = x[:R].float()
                 ref_act = (
                     S32[e, :R].float()[:, None] * torch.nn.functional.silu(xr @ q0[e].float()) * (xr @ q1[e].float())
@@ -115,10 +139,11 @@ try:
                 pa.append(es.pcc(got, ref_act))
                 ga.append(float((got * ref_act).sum() / (ref_act * ref_act).sum()))
             row.update(
-                act_pcc_min=round(min(pa), 5),
-                act_gain_min=round(min(ga), 4),
-                act_gain_max=round(max(ga), 4),
+                act_pcc_min=round(min(pa), 5) if pa else None,
+                act_gain_min=round(min(ga), 4) if ga else None,
+                act_gain_max=round(max(ga), 4) if ga else None,
                 act_finite=fin,
+                bad_slots=sorted(bad),
             )
             bits = [act_pages[: A * (I // 32)].to(torch.bfloat16).view(torch.int16).clone()]
             if a.stage == "both":
@@ -129,6 +154,8 @@ try:
                 ref_out = torch.zeros(R, H)
                 for j in range(A):
                     e = int(ids[0, 1 + j])
+                    if j in bad:
+                        continue
                     xr = x[:R].float()
                     mid = (
                         (
@@ -153,6 +180,8 @@ try:
                 row["sim_equal"] = bool(same)
                 if not same:
                     MISMATCH.append(f"{name}#{rpt}")
+                if len(SAVED) == 1:  # audit 2 C6: the FIRST call after open vs the sim bits (DEST must start zero)
+                    rec(ev="first_call_vs_sim", case=name, equal=bool(same))
             if a.time:
                 for label, fn in (
                     ("gate_up", lambda: gu(x_t, ids_t, sc_t, w_gu, ident, act_t)),
@@ -165,12 +194,13 @@ try:
                         median=round(med, 2), min=round(mn, 2), max=round(mx, 2), tag="replay-only"
                     )
             rec(**row)
-            assert row["act_finite"] and row["act_pcc_min"] > 0.999, f"anomaly: {row}"
+            assert row["act_finite"] and (row["act_pcc_min"] is None or row["act_pcc_min"] > 0.999), f"anomaly: {row}"
             if a.stage == "both":
                 assert row["out_finite"] and row["out_pcc"] > 0.999, f"anomaly: {row}"
     if a.save:
         torch.save(SAVED, a.save)
-    rec(ev="sim_ref", mismatch=MISMATCH)
+    if ref is not None:  # audit 2 E8: no event (not an empty "no mismatch") when nothing was compared
+        rec(ev="sim_ref", compared=len(SAVED), mismatch=MISMATCH)
 except Exception as e:  # noqa: BLE001  a finding, verbatim
     rec(ev="exception", type=type(e).__name__, text=str(e)[:3000], tb=traceback.format_exc()[-1500:])
     rc = 1

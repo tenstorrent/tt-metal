@@ -35,8 +35,9 @@ ROWS_OK = (
 )  # rows = 1: the x gather's second face piece (32 B) is not 64 B aligned to its L1 slot (sim UndefinedBehavior in noc_cmd_ctrl: read alignment)
 
 
-def _defines(rows: int, extra=()):
-    return [("ROWS", str(rows)), ("XS_MAX_ACTIVE", str(MAX_ACTIVE))] + list(extra)
+def _defines(rows: int, experts: int):
+    """ROWS, the active-count clamp and the expert-id clamp (audit 2 E4: an id >= XS_E_LOCAL reads expert 0 with a zero scale)."""
+    return [("ROWS", str(rows)), ("XS_MAX_ACTIVE", str(MAX_ACTIVE)), ("XS_E_LOCAL", str(experts))]
 
 
 def identity_tile(mesh):
@@ -77,6 +78,16 @@ def short_pages_to_rows(pages: torch.Tensor, rows: int) -> torch.Tensor:
     return p.permute(2, 0, 1, 3).reshape(rows, P * TILE)
 
 
+def _need(t, name, dtype, layout, shape):
+    """Audit 2 E3: the dtype / layout / trailing shape the kernels' page arithmetic assumes (silent garbage otherwise)."""
+    assert t.dtype == dtype, f"{name}: dtype {t.dtype} != {dtype}"
+    assert t.layout == layout, f"{name}: layout {t.layout} != {layout}"
+    got = tuple(t.shape)
+    assert got[-len(shape) :] == tuple(shape) and all(
+        d == 1 for d in got[: -len(shape)]
+    ), f"{name}: shape {got} != {tuple(shape)}"
+
+
 def _check_rows(rows: int, fidelity):
     assert rows in ROWS_OK, f"custom_mm in0 tile height must be one of {ROWS_OK}, got {rows}"
     assert fidelity == ttnn.MathFidelity.LoFi, "custom_mm is LoFi only"
@@ -91,6 +102,7 @@ class GateUpStreamCmm(_BankStreamOp):
         mesh,
         hidden: int,
         inter: int,
+        experts: int,
         rows: int = 8,
         readers: int = 2,
         score_depth: int = 4,
@@ -98,12 +110,18 @@ class GateUpStreamCmm(_BankStreamOp):
     ):
         super().__init__(mesh, readers)
         _check_rows(rows, fidelity)
-        self.rows = rows
+        self.rows, self.hidden, self.experts = rows, hidden, experts
         self.kt, self.it = hidden // TILE, inter // TILE
+        assert hidden % TILE == 0 and inter % TILE == 0
         assert self.kt <= 255, "custom_mm: kt above 255 needs the in0 page to be exactly the two faces"
         self.P = self.it // self.banks
         assert self.P % readers == 0, f"{self.P} column pairs per bank do not split over {readers} readers"
         self.pairs = self.P // readers
+        # audit 2 E3: act page j * it + col0 + p is written by exactly one (core, pair): every one of the `it` pages per expert slot
+        assert self.pairs * len(self.assignments) == self.it, (
+            f"gate|up geometry: pairs {self.pairs} x cores {len(self.assignments)} != intermediate tiles {self.it} "
+            "(some act pages would stay unwritten)"
+        )
         self.col_bytes = self.kt * BFP4_TILE_BYTES
         self.expert_stride = 2 * self.P * self.col_bytes
         self.page_bytes = _page_bytes(self.kt, BFP4_TILE_BYTES)
@@ -112,19 +130,33 @@ class GateUpStreamCmm(_BankStreamOp):
     def weight_rows(self, experts: int) -> int:
         return experts * 2 * self.P * self.kt * TILE
 
+    def check_tensors(self, x, ids, scores, weights, ident, act):
+        R = self.rows
+        _need(x, "x", ttnn.bfloat16, ttnn.TILE_LAYOUT, (TILE, self.hidden))
+        _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
+        _need(scores, "scores", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.experts, TILE))
+        _need(ident, "identity", ttnn.bfloat4_b, ttnn.TILE_LAYOUT, (TILE, TILE))
+        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.it, R * TILE))
+        assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
+
     def __call__(self, x, ids, scores, weights, ident, act):
+        self.check_tensors(x, ids, scores, weights, ident, act)
         R, tiny = self.rows, self.rows * 64
         cb_x, cb_w, cb_idx, cb_meta, cb_ids, cb_scr, cb_sc, cb_id, cb_act = 0, 1, 2, 3, 4, 5, 6, 7, 16
         short = [R, TILE]
+        # audit 2 E5: init_short(cb_sc, cb_id) re-uses the unpack configuration of init_short(cb_x, cb_w) (no reconfig), so the swapped pair MUST have the
+        # same data format and page size: one definition each (dtype, page bytes), used for both CBs of a pair
+        x_fmt = (ttnn.bfloat16, tiny)  # cb_x and cb_sc (short bf16 tiles)
+        w_fmt = (ttnn.bfloat4_b, BFP4_TILE_BYTES)  # cb_w and cb_id (bfp4 32 x 32 tiles)
         cbs = [
-            self._cb(cb_x, ttnn.bfloat16, tiny, self.kt, tile=short),
-            self._cb(cb_w, ttnn.bfloat4_b, BFP4_TILE_BYTES, 3 * self.kt),
+            self._cb(cb_x, *x_fmt, self.kt, tile=short),
+            self._cb(cb_w, *w_fmt, 3 * self.kt),
             self._cb(cb_idx, ttnn.uint16, IDS_PAGE_BYTES, 1),
             self._cb(cb_meta, ttnn.bfloat16, 64, 1, tile=[1, TILE]),
             self._cb(cb_ids, ttnn.uint16, IDS_PAGE_BYTES, 1),
             self._cb(cb_scr, ttnn.bfloat16, 64 * MAX_ACTIVE, 1),
-            self._cb(cb_sc, ttnn.bfloat16, tiny, self.score_depth, tile=short),
-            self._cb(cb_id, ttnn.bfloat4_b, BFP4_TILE_BYTES, 1),
+            self._cb(cb_sc, *x_fmt, self.score_depth, tile=short),
+            self._cb(cb_id, *w_fmt, 1),
             self._cb(cb_act, ttnn.bfloat16, tiny, 2, tile=short),
         ]
         for i, cb in (
@@ -171,7 +203,7 @@ class GateUpStreamCmm(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_x, cb_w, cb_meta, cb_sc, cb_id, cb_act, self.kt, self.pairs]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R)
+        defs = _defines(R, self.experts)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xg_reader.cpp"),
@@ -214,6 +246,7 @@ class DownStreamCmm(_BankStreamOp):
         mesh,
         hidden: int,
         inter: int,
+        experts: int,
         rows: int = 8,
         readers: int = 2,
         num_buffers: int = 4,
@@ -221,11 +254,16 @@ class DownStreamCmm(_BankStreamOp):
     ):
         super().__init__(mesh, readers)
         _check_rows(rows, fidelity)
-        self.rows = rows
+        self.rows, self.experts = rows, experts
+        assert hidden % TILE == 0 and inter % TILE == 0
         self.kt = inter // TILE  # K tiles of a column = act tiles of an expert
         self.ht = hidden // TILE
         assert self.ht % (self.banks * readers) == 0
         self.cols = self.ht // self.banks // readers
+        # audit 2 E3: out page col0 + c is written by exactly one core
+        assert (
+            self.cols * len(self.assignments) == self.ht
+        ), f"down geometry: cols {self.cols} x cores {len(self.assignments)} != output tiles {self.ht} (some out pages would stay unwritten)"
         assert self.cols <= 4, "the output tiles of a core stay in DEST (4 FP32 tiles)"
         self.col_bytes = self.kt * BFP4_TILE_BYTES
         self.expert_stride = (self.ht // self.banks) * self.col_bytes
@@ -234,7 +272,15 @@ class DownStreamCmm(_BankStreamOp):
     def weight_rows(self, experts: int) -> int:
         return experts * self.ht * self.kt * TILE
 
+    def check_tensors(self, act, ids, weights, out):
+        R = self.rows
+        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.kt, R * TILE))
+        _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
+        _need(out, "out", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.ht, R * TILE))
+        assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
+
     def __call__(self, act, ids, weights, out):
+        self.check_tensors(act, ids, weights, out)
         R, tiny = self.rows, self.rows * 64
         cb_act, cb_w, cb_idx, cb_meta, cb_ids, cb_out = 0, 1, 2, 3, 4, 16
         short = [R, TILE]
@@ -284,7 +330,7 @@ class DownStreamCmm(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_act, cb_w, cb_meta, cb_out, self.kt, self.cols]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R)
+        defs = _defines(R, self.experts)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xd_reader.cpp"),

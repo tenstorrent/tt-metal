@@ -31,6 +31,12 @@
 #ifndef XS_MAX_ACTIVE
 #error "XS_MAX_ACTIVE must be defined"
 #endif
+#ifndef XS_E_LOCAL
+#error "XS_E_LOCAL must be defined (the expert-id clamp)"
+#endif
+#ifdef COMPUTE_ONLY
+#error "COMPUTE_ONLY is not a pass 2 mode (audit 2 E7): operands would be stale L1"
+#endif
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -84,12 +90,10 @@ void kernel_main() {
 
     cb_reserve_back(cb_x, kx);
     const uint32_t x_l1 = get_write_ptr(cb_x);
-#ifndef COMPUTE_ONLY
     for (uint32_t k = 0; k < kx; ++k) {
         noc_async_read(s_x.get_noc_addr(k, 0), x_l1 + k * tiny_bytes, face_bytes);
         noc_async_read(s_x.get_noc_addr(k, x_face1_offset), x_l1 + k * tiny_bytes + face_bytes, face_bytes);
     }
-#endif
     noc_async_read_barrier();
     cb_push_back(cb_x, kx);
     cb_push_back(cb_id, 1);
@@ -103,9 +107,20 @@ void kernel_main() {
     cb_reserve_back(cb_scr, 1);
     const uint32_t scr = get_write_ptr(cb_scr);
     for (uint32_t j = 0; j < num_sel; ++j) {
-        noc_async_read(s_scores.get_noc_addr(ids[1 + j]), scr + j * score_row_bytes, score_row_bytes);
+        const uint32_t eid = ids[1 + j] < XS_E_LOCAL ? ids[1 + j] : 0;  // audit 2 E4 (the readers clamp the same way)
+        noc_async_read(s_scores.get_noc_addr(eid), scr + j * score_row_bytes, score_row_bytes);
     }
     noc_async_read_barrier();
+    for (uint32_t j = 0; j < num_sel;
+         ++j) {  // an out-of-range id contributes nothing: its scale is zero, so its act tiles are zero
+        if (ids[1 + j] >= XS_E_LOCAL) {
+            volatile tt_l1_ptr uint16_t* row =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr + j * score_row_bytes);
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                row[r] = 0;
+            }
+        }
+    }
 
     // scale tile of expert j: row r = w[r] in all 32 columns (face 0 = columns 0..15, face 1 = columns 16..31)
     auto push_score = [&](uint32_t j) {
