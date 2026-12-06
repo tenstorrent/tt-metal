@@ -502,6 +502,13 @@ fixed 03:35Z so run_cost.py can attribute items).
   The flip is pending its tie gates at rpb 3 and rpb 4 (40 layers + head, B 1 / 8 / 32, est ~50 min of board). rpb 4
   also needs a traced 40-layer measurement (est ~30 min of board). That board time went to the served-hang
   investigation (coordinator decision, 12-06).
+  rpb 4 fits only at B <= 8. At rpb 4 the reader rectangles leave 29 free cores; the GR needs 32 glue cores at
+  B=16/32 (NG 32) and 16 at B <= 8. The rpb 4 weight-cache build fails at the B=16 variant ("29 free cores, needs 32",
+  rpb4_traced, 12-06 05:39Z). A release would be per-B: rpb 4 and AR lanes (6,8);(6,9) for B <= 8, rpb 3 for B 16/32,
+  two weight caches (the rpb 4 one with only the B 1/8 variants), and the generator choosing the cache and builder
+  rpb by max_batch_size. Est 3-4 agent-hours plus ~1.5 h of board (caches, ties at B 1/8, served check).
+  Not flipped for this release (coordinator decision). Traced B1/B8 rpb 3 vs rpb 4: rpb4_traced2 (queued 12-06
+  05:40Z); its numbers go in doc/MK_DESIGN.md.
 - Matvec fix 1b, more compute cores for the B=1 matvec chain (doc/MK_DESIGN.md "Fix 1b design"). Not done: the
   build condition was that rpb 4 land by ~01:00Z on 12-06. The rpb 4 fault's root cause was found at 02:26Z
   (CB_OUT NC-block overrun, fix fa830f81800 opt-in QMK_MV_OUT_ALIGN). Its gates and the traced rpb 4 stack
