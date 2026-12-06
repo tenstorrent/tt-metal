@@ -396,7 +396,7 @@ class DecodeStack:
         # QWEN4_RESTORE_FAST=1: swap only the references found by the last full walk (each checked by identity and by
         # refcount, else a full walk) and rebuild the CB descriptors once per program, only for programs with a CB bound
         # to a restored tensor. QWEN4_RESTORE_FAST_CHECK=1: then also run the full walk and the full rebind check
-        fast = os.environ.get("QWEN4_RESTORE_FAST", "0") == "1"
+        fast = os.environ.get("QWEN4_RESTORE_FAST", "1") == "1"  # default on: restore_park4 + b32_served
         if fast:
             self._parked = None  # not a place: the next park's recs are new dicts
             pt["ref_walk"] = self._swap_refs_fast(recs, new)
