@@ -196,13 +196,36 @@ def run_gsm8k(a, rec, model, io, driver):
         t0 = time.time()
         model.reset_state()
         io.sync()
-        first = None
+        first, fell_back = None, False
+        if (
+            0 < p < 128
+        ):  # n_pad = 128 path: validated per op on chip, not yet as an SP4 integration (QSA tp < n_pad glue, HC at 32 rows, unified at T = 128)
+            rec(
+                ev="small_n",
+                b=b,
+                p=p,
+                note="prefill below 128 tokens; an exception falls back to p = 0 (prefill by decode) for the whole batch",
+            )
         if p:
             first = []
-            for u in range(U):
-                r = driver.prefill_forward(prompts[u][:p], f"q{b}_{u}", user=u)
-                first.append(r.first_token)
-            io.sync()
+            try:
+                for u in range(U):
+                    r = driver.prefill_forward(prompts[u][:p], f"q{b}_{u}", user=u)
+                    first.append(r.first_token)
+                io.sync()
+            except (
+                Exception
+            ) as e:  # noqa: BLE001  host-side failure only; a hang / numerics failure is caught by the pair smoke (u_pair, N=40)
+                rec(ev="fallback", b=b, p=p, lane=len(first), err=repr(e)[:400], tb=traceback.format_exc()[-1200:],
+                    note="*** SP4 prefill FAILED: this batch runs with p = 0 (prefill by decode) ***")  # fmt: skip
+                for u in range(U):
+                    try:
+                        driver.release(f"q{b}_{u}")
+                    except Exception:  # noqa: BLE001  lanes after the failing one were never bound
+                        pass
+                model.reset_state()
+                io.sync()
+                p, first, fell_back = 0, None, True
         t1 = time.time()
 
         def step(t, fed):
@@ -218,7 +241,7 @@ def run_gsm8k(a, rec, model, io, driver):
             PF / f"{a.label}_b{b}.pt",
         )
         rec(ev="batch", b=b, p=p, plen_min=min(plen), plen_max=max(plen), prefilled_frac=round(p * U / sum(plen), 3),
-            prefill_s=round(t1 - t0, 1), decode_s=round(time.time() - t1, 1), first=first)  # fmt: skip
+            prefill_s=round(t1 - t0, 1), decode_s=round(time.time() - t1, 1), first=first, fell_back=fell_back)  # fmt: skip
     return True
 
 
