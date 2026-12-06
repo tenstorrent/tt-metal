@@ -81,3 +81,24 @@ See the dated lines below; the newest is last.
   - Wait: `bash tt-project/t1367/wait1367g.sh` (g16's 10 dynamic_degree rows). Next wake as written above: line g for
     g16 beside served (0.80), one more `ROWS` note with the verdict and the recommendation, then outcome (ii) or (iii),
     the spend line, `ttp obligation receipt o496`.
+
+## 20:15 PST 12-05, run 4988: final rows, outcome (iii), nothing left running
+
+  - g16's 10 dynamic_degree rows were in. Line g for g16 MISSES: dynamic_degree 0.60 against served 0.80 (limit
+    -0.10; seeds 43 and 51 turn static); the four other VBench scores hold. Second view (`grid10b/MOTION-g16.txt`,
+    decides nothing): moving frame pairs 23.7 against 24.4 of 80, both seeds sit at VBench's 20-of-80 threshold.
+  - The AI look (not a person's) closed lines b and h: `grid10b/look-g16.json` and `look-g24.json` (2x fur crops of
+    seeds 42-51 at frames 8, 24, 120 and the frames 0-11 sheets): no artifact that served lacks, no jump the measure
+    missed. Tables rebuilt with the table step only (`T1367_ARM=<arm> fasth3-cpu python -I measure1367.py table`),
+    not the whole `post1367.sh pass` (it would start the scoring lists again).
+  - Final rule lines (RULE-GRID10.txt sha256 15dde267..., unchanged, no line written):
+    g16: a1 a2 b c1 c2 d e1_raw f h hold; e1_as8 MISSES (frame 120, by 0.02); g MISSES.
+    g24: a1 b c1 c2 d e1_raw e1_as8 f h hold; a2 MISSES (7 of 10 seeds further, limit 5); g open (2 of 10 clips
+    scored, list not restarted as the 17:25 update ordered).
+  - Outcome (iii), the end condition: neither grid holds a2 and g. Nothing further rendered, no third grid. The
+    hand-off proposes resting the step-grid search; the softness work on old Eros stays open.
+  - Beside task 1357's grid g31 (fur raw 1.55 / 1.72 / 1.46): g24 1.59 / 1.81 / 1.55 keeps its gain and its a2 miss;
+    g16 1.25 / 1.53 / 1.39 keeps about a third of it and still misses g. Served 1.15 / 1.36 / 1.24; TT Console's line
+    2.09 / 2.15 / 2.01.
+  - Final `ROWS` note sent at 20:11 PST. No process of this task runs (the reporter job ended; no scoring list).
+    Spend on record: task 1315 $31.13, task 1332 $27.17, task 1357 $28.48, task 1367 $20.40 before this run.
