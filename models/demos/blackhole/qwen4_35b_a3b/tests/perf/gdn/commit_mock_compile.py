@@ -23,6 +23,8 @@ assert os.path.isfile(
 
 import torch  # noqa: E402
 
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), *[os.pardir] * 7))
+
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3  # noqa: E402
 
@@ -41,7 +43,9 @@ def check_plan(program, commit):
     kernels = {os.path.basename(k.kernel_source): [] for k in program.kernels}
     seen = []
     for k in program.kernels:
-        src = open(k.kernel_source).read()
+        src = open(
+            os.path.join(REPO, k.kernel_source)
+        ).read()  # repo-root-relative (an absolute path wins in os.path.join)
         role = dict(k.defines)["COMMIT_ROLE"]
         kcores = cores_of(k.core_ranges)
         seen.append((role, type(k.config).__name__, kcores))

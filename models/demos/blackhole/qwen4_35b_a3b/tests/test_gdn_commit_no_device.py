@@ -458,7 +458,12 @@ def test_both_kernels_compile_and_the_plan_is_consistent_on_the_mock_device(rows
     env = {k: v for k, v in os.environ.items() if k != "TT_VISIBLE_DEVICES"}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[5]) + os.pathsep + env.get("PYTHONPATH", "")
     r = subprocess.run(
-        [sys.executable, str(MOCK_SCRIPT), str(rows), str(layers)], env=env, capture_output=True, text=True, timeout=900
+        [sys.executable, str(MOCK_SCRIPT), str(rows), str(layers)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        cwd=str(Path(__file__).resolve().parents[5]),  # the kernel sources are repo-root-relative paths
     )
     out = r.stdout + r.stderr
     assert "PLAN PROBLEM" not in out, [ln for ln in out.splitlines() if "PLAN PROBLEM" in ln]
