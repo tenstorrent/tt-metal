@@ -590,12 +590,10 @@ class TestEndOpen(unittest.TestCase):
             "F15", self._fault_ids(phase("p", end(), check("eth_status_links_down", FAIL, "TRACE port 2 down")))
         )
 
-    def test_a_bus_bar_fault_tag_carries_the_chunk(self):
-        c = check(
-            "busbar_numeric", data={"chunk": 3, "chunks": 5, "aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}}
-        )
+    def test_a_bus_bar_fault_tag_names_its_step(self):
+        c = check("busbar_numeric", data={"aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}})
         lines = verdict_lines(report(phase("busbar", c)))
-        self.assertTrue(any("busbar(chunk3/5, numeric)" in x for x in lines), lines)
+        self.assertTrue(any("stage busbar(numeric)" in x for x in lines), lines)
 
     def test_f24_names_a_chip_and_f34_a_hang_with_none(self):
         self.assertIn("F24", self._fault_ids(phase("p", check("busbar_hang", parts=[CHIP]))))
@@ -604,12 +602,6 @@ class TestEndOpen(unittest.TestCase):
     def test_numeric_faults_are_their_own_family(self):
         c = check("busbar_numeric", data={"aiclk_mhz": {CHIP: 1350}, "vdd_min_mv": {CHIP: 700}})
         self.assertIn("Family numeric: 1 fault(s)", verdict_lines(report(phase("busbar", c))))
-
-    def test_a_numeric_row_prints_the_pinpoint_where_line(self):
-        pin = f"NUMERIC-PINPOINT {CHIP} tray 2 component=dram hits 3/5 (split core (1,2); detail)"
-        c = check("didt_runner_daily_after_reset", parts=[CHIP], data={"pinpoint": [pin]})
-        lines = verdict_lines(report(phase("busbar", c)))
-        self.assertIn(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}", lines)
 
 
 if __name__ == "__main__":

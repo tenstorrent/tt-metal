@@ -85,7 +85,8 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   Host paths (`--input-snapshot`, `--qsfp-descriptor`, `--triage-dir`) supplied
   before the separator are mounted read-only for you. The galaxy load's
   overrides go after the separator too, e.g.
-  `run_diag_docker.sh weekly -- --stage-config FILE`.
+  `run_diag_docker.sh weekly -- --stage-config FILE`, with FILE and its
+  `galaxy_dir` in-container paths (nothing after the separator is mounted).
 - The exit code is the suite's own: `1` on FAIL, `0` on PASS/WARN.
 
 ## Tiers

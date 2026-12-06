@@ -281,7 +281,7 @@ class TestStageConfig(unittest.TestCase):
         phase, cfg = end_open.call_args.args[2], end_open.call_args.args[1]
         self.assertEqual((phase.name, cfg["end_dbi_wall_s"]), ("post_test_reset", 3))
 
-    def test_smoke_is_derived_from_the_smoke_parts_or_given_directly(self):
+    def test_smoke_is_given_directly(self):
         self.assertTrue(stage_config('{"smoke": true}')["smoke"])
         self.assertNotIn("smoke", stage_config("{}"))
         with self.assertRaises(ValueError):
@@ -699,7 +699,7 @@ class TestBusbarPlan(unittest.TestCase):
         self.assertLessEqual(sum(s.quiet_s + s.load_s for s in plain), 300)
         self.assertEqual([s.name for s in BUSBAR_STEPS["smoke"]], [s.name for s in plain])
         self.assertTrue(all(s.load_s <= 5 for s in BUSBAR_STEPS["smoke"]))
-        self.assertLessEqual({t.load_mode for t in TIERS.values()} - {None}, set(BUSBAR_STEPS))
+        self.assertLessEqual({t.load_mode for t in TIERS.values()} - {""}, set(BUSBAR_STEPS))
 
 
 if __name__ == "__main__":

@@ -109,7 +109,7 @@ def _with_trays(args) -> str:
         if not parts:
             raise ValueError("--trays: need a stage config whose busbar_steps has a part step")
         for s in parts:
-            s["argv"] = [*s.get("argv", ()), "--trays", args.trays]
+            s["argv"] = [*(s.get("argv") or ()), "--trays", args.trays]
     return json.dumps(cfg)
 
 

@@ -527,12 +527,8 @@ def _qsfp_peer_down(report: dict, chips: Collection[str]) -> bool:
 
 
 def _stage_tag(name: str, c: dict) -> str:
-    """A bus-bar fault names its step and, from the check's data, the chunk it was found in."""
-    if name != "busbar":
-        return name
-    d = c.get("data") or {}
-    chunk = f"chunk{d['chunk']}/{d['chunks']}, " if d.get("chunk") else ""
-    return f"{name}({chunk}{c['name'].removeprefix('busbar_')})"
+    """A bus-bar fault names its step."""
+    return f"{name}({c['name'].removeprefix('busbar_')})" if name == "busbar" else name
 
 
 def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str]:
@@ -605,8 +601,6 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
             lines.append(f"  Cause: {cause}")
         if row and row.why:
             lines.append(f"  What: {row.why}")  # what the finding means, in one sentence
-        for pin in (c.get("data") or {}).get("pinpoint", ()):  # the numeric pinpoint: unit, core and k/N per chip
-            lines.append(f"  Where: {pin.removeprefix('NUMERIC-PINPOINT ')}")
         lines.append(f"  {'Repair' if c['status'] == FAIL else 'Note'}: {do}")
     lines += [f"  ... {n} more fault(s) on UBB{t}: all are in the report's checks" for t, n in sorted(hidden.items())]
     # One line per fault family with a fault. A fault joins the family of its

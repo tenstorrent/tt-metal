@@ -236,9 +236,10 @@ def nocwalk_lines(r, chips):
             + (f"byte {e['off']}, got {e['got']:#010x} want {e['want']:#010x}" if e["done"] else "did not finish")
             for e in c["examples"]
         )
+        asic = (parse_bdf_physical(m.get("pci")) or (0, 0))[1] or "?"
         out.append(
             f"NUMERIC FAIL {m['name']} chip "
-            f"{m.get('dev')}: NOC data check {WHY}: ASIC {(parse_bdf_physical(m.get('pci')) or (0, 0))[1] or '?'}, {c['bad']} bad words, "
+            f"{m.get('dev')}: NOC data check {WHY}: ASIC {asic}, {c['bad']} bad words, "
             f"{c['unfinished']} destinations unfinished, NOC0 {c['noc_bad'][0]} / NOC1 {c['noc_bad'][1]} failing "
             f"core-destinations; first: {ex}"
         )

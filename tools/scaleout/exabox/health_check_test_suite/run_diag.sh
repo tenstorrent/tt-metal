@@ -30,7 +30,7 @@
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #   full            weekly with gddr_act_all in place of gddr_act_c3 (also rerun after -glx_reset)
-#                   and the galaxy load at full length
+#                   and the galaxy load at plain length
 #                   + AER errors over the run + ETH status read
 #                   + sys-triage bundle, if the host has the package and BMC credentials:
 #                   everything, for the logs on a bug report
@@ -70,7 +70,7 @@ Tiers:
                     then gddr_retention 3 more times, each after -glx_reset
                   + HSC and chip recount around the tests + post-test reset + triage + QSFP tests
   full            weekly with gddr_act_all in place of gddr_act_c3 and the galaxy load at
-                  full length + AER errors over the run + ETH status + sys-triage:
+                  plain length + AER errors over the run + ETH status + sys-triage:
                   everything, for the logs on a bug report
   pre_bmc_reboot  Data collection before a BMC reboot: snapshot + triage + QSFP tests
                   + sys-triage. No resets, no tests.
