@@ -224,6 +224,57 @@ def _decode_window(model, io, n: int, steps: int) -> float | None:
     return round(w[len(w) // 2] * 1e3, 3)
 
 
+STEP_WIN = 16  # non-pipelined ``step`` calls of the diagnostic window
+
+
+def _step_window(model, io, pos0: int, steps: int = STEP_WIN) -> dict | None:
+    """``steps`` non-pipelined traced ``step()`` calls from ``pos0`` (the model's own tokens fed back): median wall ms and median HOST ms (``StepResult.host_s``: PLE lookup + uploads + D2H as seen by the
+    host) per step, the first two dropped.  None when a variant of the window is not captured (that step would capture instead of replay).
+    """
+    import torch
+
+    if not all(model._captured(p) for p in range(pos0, pos0 + steps)):
+        return None
+    cur, res = torch.as_tensor(model.last_tokens).reshape(-1), []
+    for pos in range(pos0, pos0 + steps):
+        r = model.step(cur, pos)
+        cur = torch.as_tensor(r.tokens).reshape(-1)
+        res.append(r)
+    _sync(io)
+    med = lambda v: round(sorted(v)[len(v) // 2] * 1e3, 3)  # noqa: E731
+    return dict(step_wall_ms=med([r.wall_s for r in res[2:]]), step_host_ms=med([r.host_s for r in res[2:]]))
+
+
+def _trace_sig(model, pos0: int, steps: int) -> str:
+    """Identity of the trace variants of positions pos0 .. pos0 + steps - 1: a hash of (stage key, trace handle) per position and stage (same keys AND the same captured handles = same replayed traces)."""
+    import hashlib
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import phases
+
+    ids = []
+    for p in range(pos0, pos0 + steps):
+        ctx = phases(model.cfg, p) if model.stages else None
+        ids += [(st.key(ctx), repr(model._traces.get(st.key(ctx), (None,))[0])) for st in model.stages]
+    return hashlib.md5(repr(ids).encode()).hexdigest()[:10]
+
+
+def _arm(model, io, n: int, window: int, diag: bool) -> dict:
+    """The measurements after ONE loaded state: the pipelined window (``win_ms``); with ``diag`` also a short non-pipelined step window (wall + host ms), then the trace signature of every position run
+    and the device-only replay figure (``rep_us``) at the last position (the replay rewrites that position's state, so it runs last).
+    """
+    out = dict(win_ms=_decode_window(model, io, n, window))
+    if out["win_ms"] is None:
+        return out
+    last = n + window - 1
+    if diag:
+        sw = _step_window(model, io, n + window)
+        out.update(sw or {})
+        last = n + window + STEP_WIN - 1 if sw else last
+        out["sig"] = _trace_sig(model, n, last - n + 1)
+    out["rep_us"] = _replay_us(model, last)
+    return out
+
+
 def _replay_us(model, pos: int) -> float | None:
     """Device-only us per full step (``replay_only_us``: back-to-back trace replays, no host feeds) at ``pos``: separates a device-side cost of the loaded state from the host / pipeline side."""
     try:
@@ -233,15 +284,16 @@ def _replay_us(model, pos: int) -> float | None:
 
 
 def ttft_sweep(
-    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, rec=print
-) -> list[dict]:
+    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, diag: bool = False, rec=print
+) -> list[dict]:  # fmt: skip
     """Per prompt length n (B = the model's live users, equal-length random token ids): seconds of SP4 (``prefill_batch``, serial users) vs the decode feed (plain: n traced steps;
     V2: ``feed_prompts`` traced forced rounds = H5b, and the eager feed for n <= ``v2_eager_max``).  The FIRST feed is cold (trace capture, one per process) and is reported
     separately (``feed_cold_s``).  One record per n through ``rec``; returns them.
     ``window`` > 0 (plain only): per n the order is feed, SP4, SP4, feed (ABBA: ``feed_s`` / ``feed_s2``, ``sp4_s`` / ``sp4_s2``) and after EACH state an equal decode window of ``window`` pipelined
     steps from position n with the same fixed tokens (``win_feed_ms`` / ``win_sp4_ms``: [first, second], None where the variants are not all captured yet): the steady decode cost after the SP4
     hand-off vs after the decode feed at identical positions, in one process (``win_delta_pct`` = SP4 vs feed, mean of the two); ``rep_feed_us`` / ``rep_sp4_us``: the device-only replay figure at the
-    window's last position right after each window (None where unavailable).
+    window's last position right after each window (None where unavailable).  ``diag`` (with ``window``): per state also ``STEP_WIN`` non-pipelined ``step`` calls (``diag_feed`` / ``diag_sp4``: per window
+    step_wall_ms, step_host_ms = the host side of a step, sig = trace identity of every position run) and ``sig_same`` = every window of the cell used the same traces.
     """
     v2 = hasattr(model, "feed_prompts") if v2 is None else v2
     B, rng = model.B if v2 else model.opts.live, random.Random(seed)
@@ -261,23 +313,23 @@ def ttft_sweep(
                 cold = _feed_plain(model, prompts, io)
                 r["feed_cold_s"] = round(cold, 3)
             if window:
-                fw, sw, fs, ss, fr, sr = [], [], [], [], [], []
+                arms, fs, ss = {"feed": [], "sp4": []}, [], []
                 for kind in ("feed", "sp4", "sp4", "feed"):  # ABBA
                     if kind == "feed":
                         fs.append(round(_feed_plain(model, prompts, io), 3))
                     else:
-                        ss.append(
-                            round(
-                                prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", strict=True).prefill_s,
-                                3,
-                            )
-                        )
-                    (fw if kind == "feed" else sw).append(_decode_window(model, io, n, window))
-                    (fr if kind == "feed" else sr).append(_replay_us(model, n + window - 1) if fw + sw and None not in fw + sw else None)  # fmt: skip
+                        ss.append(round(prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", strict=True).prefill_s, 3))  # fmt: skip
+                    arms[kind].append(_arm(model, io, n, window, diag))
+                fw, sw = [a["win_ms"] for a in arms["feed"]], [a["win_ms"] for a in arms["sp4"]]
                 r.update(
                     feed_s=fs[0], feed_s2=fs[1], sp4_s=ss[0], sp4_s2=ss[1], window=window, win_feed_ms=fw, win_sp4_ms=sw,
-                    rep_feed_us=fr, rep_sp4_us=sr,
+                    rep_feed_us=[a.get("rep_us") for a in arms["feed"]], rep_sp4_us=[a.get("rep_us") for a in arms["sp4"]],
                 )  # fmt: skip
+                if diag:
+                    keep = ("step_wall_ms", "step_host_ms", "sig")
+                    r.update({f"diag_{k}": [{x: a.get(x) for x in keep} for a in v] for k, v in arms.items()})
+                    sigs = {a.get("sig") for v in arms.values() for a in v}
+                    r["sig_same"] = (len(sigs) == 1) if None not in sigs else None
                 if None not in fw + sw:
                     r["win_delta_pct"] = round(100 * (sum(sw) / len(sw) / (sum(fw) / len(fw)) - 1), 2)
                 rec(**r)

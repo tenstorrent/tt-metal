@@ -228,13 +228,29 @@ def test_ttft_sweep_records():
 class WinModel(FakeModel):
     """can_pipeline from n >= 6; ``decode_pipelined`` remembers how the state was built (feed steps vs the SP4 driver) and is 10 % slower after SP4."""
 
+    stages, cfg, _traces = [], None, {}
+
     def __init__(self):
         super().__init__()
-        self.origin, self.windows = None, []
+        self.origin, self.windows, self.host = None, [], False
+        self.last_tokens = torch.zeros(USERS, dtype=torch.int64)
 
     def step(self, cur, pos):
+        r = super().step(cur, pos)
+        if (
+            self.host
+        ):  # the diagnostic non-pipelined window (after a decode window): 10 % more host time and wall after SP4
+            sp = self.origin == "sp4"
+            return SimpleNamespace(tokens=r.tokens, wall_s=0.0165 if sp else 0.015, host_s=0.0022 if sp else 0.002)
         self.origin = "feed"
-        return super().step(cur, pos)
+        return r
+
+    def reset_state(self):
+        super().reset_state()
+        self.host = False
+
+    def _captured(self, pos):
+        return pos >= 6
 
     def can_pipeline(self, pos, steps):
         return pos >= 6
@@ -245,6 +261,9 @@ class WinModel(FakeModel):
     def decode_pipelined(self, tokens, pos0, steps):
         assert tokens.shape == (USERS,) and int(tokens[0]) == 1000 and pos0 >= 6
         self.windows.append((self.origin, pos0, steps))
+        for h in self.hist:  # the window advances every lane's history
+            h.extend([0] * steps)
+        self.host = True
         w = 0.0132 if self.origin == "sp4" else 0.012
         return [
             SimpleNamespace(wall_s=100.0 if i < 2 else w) for i in range(steps)
@@ -283,3 +302,21 @@ def test_ttft_sweep_window_is_abba_with_an_equal_decode_window_after_each_state(
     assert (
         m2.windows == [] and "win_feed_ms" not in plain[0] and "feed_s2" not in plain[0]
     )  # window = 0: the old sweep, unchanged
+
+
+def test_ttft_sweep_diag_adds_the_host_step_window_and_the_trace_identity():
+    m, recs = WinModel(), []
+    entry.ttft_sweep(m, WinDriver(m), None, [4, 8], window=8, diag=True, rec=lambda **k: recs.append(k))
+    a, b = recs
+    assert a["sig_same"] is None  # n = 4: nothing measured, never reported as "same"
+    assert (
+        b["sig_same"] is True and len({d["sig"] for d in b["diag_feed"] + b["diag_sp4"]}) == 1
+    )  # the same traces in all four windows
+    assert [d["step_host_ms"] for d in b["diag_feed"]] == [2.0, 2.0] and [d["step_host_ms"] for d in b["diag_sp4"]] == [
+        2.2,
+        2.2,
+    ]
+    assert [d["step_wall_ms"] for d in b["diag_feed"]] == [15.0, 15.0] and [
+        d["step_wall_ms"] for d in b["diag_sp4"]
+    ] == [16.5, 16.5]
+    assert b["rep_feed_us"] == [14000.0, 14000.0] and b["rep_sp4_us"] == [14100.0, 14100.0]
