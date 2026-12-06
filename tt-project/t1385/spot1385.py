@@ -27,7 +27,11 @@ EROS = {"ex4-10-unset-s43": ("59241e14", "1f62b68aeae61fb1", "text-only, job 171
         "ex4-10-fl-s43": ("1de86237", "5d4763b2a68c66f4", "first+last 8+3, frames in the prompt, job 171"),
         "ex4-10-s6-s43": ("05363d28", "ba20fbc16736102f", "6+3, frames in the prompt, job 171"),
         "ex4-10-r2-s43": ("822f2c40", "73401b11328ee783", "8+2, frames in the prompt, job 171")}
+FRAMES = {"ex4-10-e4u-s42": ("93342498", "9752fa7027b812fd", "task 1380's TEXT arm, 4+3 LCM: this head must differ")}
 EXPECT = {"w2": EROS,
+          "x2": {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43")} | FRAMES,
+          "x3": {"ex4-10-unset-s43": ("43354526", "3f92cfd66036bc9d", "task 1380's text arm, job 156"),
+                 "ex4-10-one-s43": ("9fa0b903", "c6da4fddaeca9a62", "task 1380's tree arm, job 156")},
           "w3": {"ex4-10-unset-s43": ("43354526", "3f92cfd66036bc9d", "task 1380's text arm, job 156"),
                  "ex4-10-one-s43": ("9fa0b903", "c6da4fddaeca9a62", "task 1380's tree arm, job 156")}}
 
@@ -122,6 +126,17 @@ def main():
         p = (r.get("prompt") or [{}])[0]
         lines.append(f"HEAD {token}: crc32 {r['crc32']} latent {r['latent_sha256']} {'EQUALS' if eq else 'DIFFERS FROM'} {crc} {lat} "
                      f"({what}); prompt {p.get('ran')} with {p.get('pictures_in_prompt')} pictures; {r['render_s']} s; warnings {r['warnings']}")
+    twin = {"x2": "w2", "x3": "w3"}.get(label)  # the reduced head's unset clips against the full head's text-only clips
+    for shape in ("5", "10p") if twin else ():
+        r, t = rec(label, f"ex4-{shape}-unset-s42"), rec(twin, f"ex4-{shape}-zero-s42")
+        if r is None or t is None:
+            lines.append(f"HEAD ex4-{shape}-unset-s42: {'not kept' if r is None else twin + ' has no text-only clip'}")
+            continue
+        eq = (r["crc32"], r["latent_sha256"]) == (t["crc32"], t["latent_sha256"])
+        p = (r.get("prompt") or [{}])[0]
+        lines.append(f"HEAD ex4-{shape}-unset-s42: crc32 {r['crc32']} latent {r['latent_sha256']} {'EQUALS' if eq else 'DIFFERS FROM'} "
+                     f"{twin}'s text-only clip {t['crc32']} {t['latent_sha256']}; prompt {p.get('ran')} with "
+                     f"{p.get('pictures_in_prompt')} pictures; {r['render_s']} s; warnings {r['warnings']}")
     lines.append("SPOT " + label + ": " + ("no pair read" if not verdicts else "; ".join(f"{s} {'holds' if v else 'MISSES'}" for s, v in verdicts)))
     text = "\n".join(lines) + "\n"
     (OUT / label / "SPOT.txt").write_text(text)

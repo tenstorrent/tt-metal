@@ -58,12 +58,12 @@ JOB = os.environ.get("T1385_JOB", "")
 PLAN = [t for t in os.environ.get("T1385_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1385_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1385_LOAD_KEYS", "").split())
-MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025"}[LABEL]
+MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025", "x2": "v1t", "x3": "v1tm025"}[LABEL]
 PDD = False
 REFINE = 3
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
             "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": str(REFINE),
-            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL in ("p3", "w3") else {})}  # fmt: skip
+            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL in ("p3", "w3", "x3") else {})}  # fmt: skip
 # arm: (forwards asked, request switches, forwards that run, noise draws, PDD node the refine forward starts from)
 ARMS = {
     "unset": (8, TWO_PASS, 8 + REFINE, 2, None),
@@ -84,7 +84,7 @@ LAST_ARMS = ("fl", "st31u", "st4u")  # first+last requests
 # shape: (seconds, width, height, start picture)
 SHAPES = {"10": (10, 1344, 768, "first.png"), "5": (5, 1344, 768, "first.png"), "10p": (10, 768, 1344, "first-768x1344.png")}
 # the arms whose request, key unset, is text-only by default on the label's head
-TEXT_DEFAULT = {"p2": ("unset",), "p3": ("unset",), "w2": ("unset", "e4u", "st31u", "st4u"), "w3": ("unset",)}
+TEXT_DEFAULT = {"p2": ("unset",), "p3": ("unset",), "w2": ("unset", "e4u", "st31u", "st4u"), "w3": ("unset",), "x2": ("unset",), "x3": ("unset",)}
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
