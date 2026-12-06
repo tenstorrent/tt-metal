@@ -366,6 +366,11 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
   (Sp 8192: 2.44 vs 1.22 ms; Sp 1024: 1.12 vs 1.03 ms). Lead (not debugged): the dev path allocates per call
   (ttnn.empty table, weight upload, all_gather output); the growth over reps points at DRAM fragmentation or queue
   serialization. Stays opt-in.
+- GR fix 2 step A gr_inj NOT flipped (pf_grinj22, 2026-12-06 ~06:45Z, same-snapshot baselines): folded head r / n /
+  n16 == inject + head bitwise; logits bitwise equal (1K, 32K, 4K, 2K suffix). Kernel: folded head vs inject + head
+  3.634 vs 4.005 ms (Sl 8192), 1.004 vs 1.153 ms (Sl 2048). Model: 32K base 3.886 / 3.907 s vs 3.823 / 3.957 s (no
+  gain beyond noise); 2K suffix at ctx 8192 base 0.531 / 0.539 / 0.526 vs 0.509 / 0.505 / 0.513 s (-0.023 s, 1.8x the
+  0.013 s base spread: under the 2x flip bar). Stays opt-in.
 - Op-level profile (pf_prof23, d3cb7c9d01c; 32K plain 3.882 s, profiled 5.035 s): qsa 1.213, moe.experts 0.554, ccl
   0.476, gr.head 0.302, inject 0.262, gr (tail) 0.250, gdn.core 0.227, moe.combine 0.217, moe.tables 0.185, moe.route
   0.181, gdn.conv_gates 0.144, gdn.in_proj 0.143, moe.items 0.135, gr.w_down 0.132, gr.w_up 0.130, gr.mid 0.099,
@@ -414,7 +419,7 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
 | MoE fix 1b: moe_dev_plan (PfPlan kernel, host mock == host tables / items bitwise) | 4-5 | ~2 (not flipped: 32K +1.5 s, 1K suffix degrades per rep; 2K suffix -0.035 s) |
 | MoE fix 1c (experts kernel efficiency): bounded on paper, not built (DRAM-bound: ~820 MB / chip / 8192-token call) | 0.3 | 0.3 |
 | warm bucket cap (test_generator_accuracy max_seq_len 4096) | 0.3 | 0.3 |
-| GR fix 2 step A: gr_inj (inject folded into the GR head, PFGH_INJ) | 2 | ~0.8 CPU so far (device gate pf_grinj22 pending) |
+| GR fix 2 step A: gr_inj (inject folded into the GR head, PFGH_INJ) | 2 | ~1.2 (not flipped: bitwise, 2K suffix -0.023 s under the 2x-spread bar, 32K in noise) |
 | op-level profile marks (gr.* / gdn.*) + profile job | 0.3 | 0.3 |
 
 ## QSA prefill attention (owner: QSA prefill agent; tt/qsa_prefill.py, tt/qsa_prefill_weights.py, kernels/prefill/qsa_pf_*, tests/test_qsa_prefill.py)

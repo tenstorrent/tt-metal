@@ -489,7 +489,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   hidden-column slices and two cross-core reductions per 32-row block (sum of squares [32 x 4]; the partial
   d = n16 @ W_down [32 x 288] over K = 8192, which spans every core's slice; W_down / W_up do not fit one core's L1); the
   reduction latency over 64 row blocks per call is the risk. Built instead, in steps: inject folded into the GR head (A,
-  ~-0.15-0.2 s, device gate pf_grinj22 pending), the W_up matmul with the tail in its epilogue (B): not built; the
+  bitwise equal, 2K suffix -0.023 s (under the 2x-spread flip bar), 32K within noise: kept opt-in), the W_up matmul with the tail in its epilogue (B): not built; the
   op-level profile (pf_prof23, 32K: gr.w_up 0.130 s, tail 0.250 s) bounds it at ~-0.1 s, below the board window.
 
 - Prefill MoE host-overhead fixes (doc/PREFILL.md "Fix 1 re-scoped"), both built opt-in and measured, neither kept:
