@@ -1,0 +1,51 @@
+Task 1413 PLAN: lossless frame dumps (.yuv/.y4m/.rgb/.raw, older than 6 h) of done tasks 1299-1409; png/npy dirs found hold block tensors/audio/latents, not frame dumps: left alone
+t1299 (folder 1.9G): delete .yuv x7 1.3G = 1.3G
+t1302 (folder 12G): delete .yuv x2 0.8G = 0.8G
+t1315 (folder 21G): delete .yuv x57 21.4G = 21.4G
+t1316 (folder 20G): delete .yuv x24 9.0G = 9.0G
+t1317 (folder 3.6G): delete .yuv x10 3.1G = 3.1G
+t1320 (folder 18G): delete .yuv x3 1.1G = 1.1G
+t1328 (folder 4.4G): delete .yuv x3 1.1G = 1.1G
+t1332 (folder 4.8G): delete .yuv x12 4.5G = 4.5G
+t1334 (folder 5.6G): delete .yuv x12 4.5G = 4.5G
+t1351 (folder 12G): delete .yuv x6 2.3G = 2.3G
+t1352 (folder 6.2G): delete .yuv x10 3.8G = 3.8G
+t1356 (folder 15G): delete .yuv x8 3.0G = 3.0G
+t1357 (folder 18G): delete .yuv x6 2.3G = 2.3G
+t1361 (folder 24G): delete .yuv x29 10.9G = 10.9G
+t1369 (folder 19G): delete .yuv x20 7.5G = 7.5G
+t1372 (folder 207G): delete .yuv x27 10.2G = 10.2G
+t1386 (folder 214G): delete .yuv x3 1.1G = 1.1G
+t1388 (folder 24G): delete .yuv x2 0.8G = 0.8G
+TOTAL delete 88.7G in 241 files
+kept t1299: no mp4 export: 0.5G
+kept t1305: no mp4 export: 0.7G
+kept t1306: no mp4 export: 0.2G
+kept t1318: no mp4 export: 10.2G
+kept t1320: no mp4 export: 4.5G
+kept t1321: no mp4 export: 2.3G
+kept t1324: no mp4 export: 2.7G
+kept t1327: no mp4 export: 12.2G
+kept t1328: no mp4 export: 2.3G
+kept t1334: no mp4 export: 0.8G
+kept t1340: no mp4 export: 1.7G
+kept t1351: no mp4 export: 9.4G
+kept t1352: no mp4 export: 2.2G
+kept t1356: no mp4 export: 0.4G
+kept t1357: no mp4 export: 5.3G
+kept t1360: no mp4 export: 3.8G
+kept t1361: no mp4 export: 2.3G
+kept t1367: no mp4 export: 7.5G
+kept t1369: no mp4 export: 0.5G
+kept t1372: no mp4 export: 0.0G
+kept t1377: no mp4 export: 6.0G
+kept t1380: no mp4 export: 12.4G
+kept t1385: no mp4 export: 30.5G
+kept t1386: no mp4 export: 4.1G
+kept t1388: t1388 seed 44 kept: 0.8G
+kept t1388: no mp4 export: 9.8G
+kept t1392: no mp4 export: 1.5G
+kept t1400: no mp4 export: 4.5G
+kept t1402: no mp4 export: 6.8G
+kept t1405: no mp4 export: 18.6G
+Additional keep: files named q7a-ex4fl-10-(sv|b41|f24|e8)-s44* in any folder (task 1412 post step names them): 3 files kept. Delete list now 238 files.
