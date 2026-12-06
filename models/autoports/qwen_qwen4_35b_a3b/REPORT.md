@@ -1,4 +1,4 @@
-STATUS: current item: gpqa_cut8 served hang at pos ~102.4K (B=8, EngineCore stall; paper checks clear block tables, QSA plan, cache sizes, counters) -> hang_repro queued PRIO; gdn_abl on board | started at: 2026-12-05T23:24Z | next item: hang_repro (crossing 102400, fixed 100K/131K, 140K replays), restore_park4 (RESTORE_FAST), qsa_ctx, mv_relay2 (rpb4), midrd_revert, long3, pf_moeovl21 chain, abl_b32/gaps; board cutoff 09:30Z, then final_release + o1_final | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: decode hang (DEFECT, open): reproduced offline in the traced B=8 stack after ~45K uninterrupted steps (hang_repro2 LONG_B8; served B=8 hung at 102,185); not position-related (block-100 / 131072 crossings pass) -> hang_repro3 with triage dumps | started at: 2026-12-06T03:01Z | next item: hang triage + discriminators (no page-table reloads, B=16), mv_align/tie_align (OUT_ALIGN), long3 accuracy, prefill chain, abl_b32/gaps; board cutoff 09:30Z, then final_release + o1_final | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
