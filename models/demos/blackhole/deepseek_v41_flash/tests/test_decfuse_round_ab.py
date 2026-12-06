@@ -11,7 +11,9 @@ one process. Per runner, alternating off / on DECFUSE_ALT times from the same re
   - time: unprofiled replay wall of M (the greedy round), A (verify) and B (accept + commit + drafter), median of 3 x 20 replays after 3 warm ones.
 Programs per trace = device-operation ids issued inside its capture. Results: FD_OUT/decfuse_ab.json and DECFUSE_AB lines.
 Env: DECFUSE_FLAGS (comma list of flags switched on in the ON arm, NAME or NAME=VALUE, default both at 1), DECFUSE_ALT (alternations, default 3), DECFUSE_HOSTS_FILE
-(when set: '<host> decfuse <ts> TIMED start/end ...' lines around the timing loops), plus the FD_* variables of test_fusedec_round_prof.py.
+(when set: '<host> decfuse <ts> TIMED start/end ...' lines around the timing loops), DECFUSE_PCC_MIN (for fusions that are not bit-exact: an ON arm passes
+on logits PCC >= this vs the first off arm, its packs are reported but not required; off arms stay bit for bit), plus the FD_* variables of
+test_fusedec_round_prof.py.
 """
 
 import json
@@ -31,6 +33,7 @@ FLAGS = [f for f in os.environ.get("DECFUSE_FLAGS", "DSV41_FUSE_SWIGLU_GLUE,DSV4
 ALT = int(os.environ.get("DECFUSE_ALT", "3"))
 HOSTS = os.environ.get("DECFUSE_HOSTS_FILE", "")
 HOST_IP = os.environ.get("DECFUSE_HOST_IP", "10.82.97.43")
+PCC_MIN = float(os.environ.get("DECFUSE_PCC_MIN", "0"))
 
 
 def _log(m):
@@ -162,7 +165,18 @@ def test_decfuse_round_ab(mesh_device):
     _set_flags(False)
     _log(f"DECFUSE captured ON in {time.time() - t0:.0f} s; programs per trace {pc.n}")
 
-    res = dict(meta=dict(B=RP.B, layers=RP.LAYERS, max_ctx=RP.MAX_CTX, base=base.tolist(), flags=FLAGS, alt=ALT, host=socket.gethostname()))
+    res = dict(
+        meta=dict(
+            B=RP.B,
+            layers=RP.LAYERS,
+            max_ctx=RP.MAX_CTX,
+            base=base.tolist(),
+            flags=FLAGS,
+            alt=ALT,
+            pcc_min=PCC_MIN,
+            host=socket.gethostname(),
+        )
+    )
     ok_all = True
     for k in sorted(runners):
         r = runners[k]
@@ -209,10 +223,15 @@ def test_decfuse_round_ab(mesh_device):
                     chk = dict(arm=i, v=v, ref=True)
                 else:
                     chk = dict(
-                        arm=i, v=v, logits_bitexact=_eq(lg, ref[0]), logits_pcc=round(_pcc(lg, ref[0]), 7),
-                        pack1_equal=_eq(p1, ref[1]), pack2_equal=_eq(p2, ref[2]),
+                        arm=i,
+                        v=v,
+                        logits_bitexact=_eq(lg, ref[0]),
+                        logits_pcc=round(_pcc(lg, ref[0]), 7),
+                        pack1_equal=_eq(p1, ref[1]),
+                        pack2_equal=_eq(p2, ref[2]),
                     )
-                    ok_all &= chk["logits_bitexact"] and chk["pack1_equal"] and chk["pack2_equal"]
+                    exact = chk["logits_bitexact"] and chk["pack1_equal"] and chk["pack2_equal"]
+                    ok_all &= exact if (v == "off" or PCC_MIN <= 0) else chk["logits_pcc"] >= PCC_MIN
                 checks.append(chk)
                 # time (state advances replay to replay: same work every round)
                 fresh()
@@ -228,10 +247,18 @@ def test_decfuse_round_ab(mesh_device):
         dec.restore_states(snaps)
         med = {v: {nm: statistics.median([w[nm] for w in walls[v]]) for nm in walls[v][0]} for v in walls}
         res[f"k{k}"] = dict(
-            n=r.n, T=r.U * r.n, bucket=str(bucket), programs=progs, walls=walls, median=med,
-            saving_ms={nm: round(med["off"][nm] - med["on"][nm], 4) for nm in med["off"]}, checks=checks,
+            n=r.n,
+            T=r.U * r.n,
+            bucket=str(bucket),
+            programs=progs,
+            walls=walls,
+            median=med,
+            saving_ms={nm: round(med["off"][nm] - med["on"][nm], 4) for nm in med["off"]},
+            checks=checks,
         )
-        _log(f"DECFUSE_AB k={k} T={r.U * r.n} programs {progs} median {json.dumps(med)} saving {res[f'k{k}']['saving_ms']}")
+        _log(
+            f"DECFUSE_AB k={k} T={r.U * r.n} programs {progs} median {json.dumps(med)} saving {res[f'k{k}']['saving_ms']}"
+        )
         json.dump(res, open(os.path.join(out_dir, "decfuse_ab.json"), "w"), indent=1)
     r.tr = tr["off"][k]
     _log("DECFUSE_DONE ok=" + str(ok_all))
