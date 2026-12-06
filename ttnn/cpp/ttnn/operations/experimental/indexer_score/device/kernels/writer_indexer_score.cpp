@@ -81,69 +81,73 @@ inline void write_strip(
     cb.pop_front(k_tiles_per_unit);
 }
 
+/** A unit's physical columns grouped into runs of consecutive logical k-tiles; columns past the valid length
+ *  are dropped. Built once per unit and shared by the score strip and the block maxima. */
+struct LogicalRuns {
+    uint32_t col[k_tiles_per_unit];
+    uint32_t logical[k_tiles_per_unit];
+    uint32_t width[k_tiles_per_unit];
+    uint32_t count = 0;
+
+    template <typename Span>
+    void build(const Span& span, uint32_t valid_w) {
+        count = 0;
+        for (uint32_t c = 0; c < valid_w;) {
+            const uint32_t start = span.logical_tile(c);
+            if (start >= span.valid_k_len_tiles) {
+                ++c;
+                continue;
+            }
+            uint32_t w = 1;
+            while (c + w < valid_w) {
+                const uint32_t next = span.logical_tile(c + w);
+                if (next >= span.valid_k_len_tiles || next != start + w) {
+                    break;
+                }
+                ++w;
+            }
+            col[count] = c;
+            logical[count] = start;
+            width[count] = w;
+            ++count;
+            c += w;
+        }
+    }
+    void single(uint32_t start, uint32_t w) {
+        col[0] = 0;
+        logical[0] = start;
+        width[0] = w;
+        count = 1;
+    }
+};
+
 /** Scatter one shard-major packed strip back to logical K columns. Consecutive physical tiles map to short
  *  logical runs; coalesce each run so a KC-sized work unit needs only a few writes per output row rather than
  *  one write per score tile. */
 template <typename OutAcc>
 inline void write_shard_major_strip(
-    Noc noc,
-    const OutAcc& out_acc,
-    uint32_t page_row_start,
-    const ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp>&
-        shard_span,
-    uint32_t valid_w) {
+    Noc noc, const OutAcc& out_acc, uint32_t page_row_start, const LogicalRuns& runs, uint32_t valid_w) {
     CircularBuffer cb(cb_out_strip);
     cb.wait_front(k_tiles_per_unit);
     if (valid_w != 0) {
-        uint32_t fragment_col[k_tiles_per_unit];
-        uint32_t fragment_logical[k_tiles_per_unit];
-        uint32_t fragment_width[k_tiles_per_unit];
-        uint32_t num_fragments = 0;
-        for (uint32_t col = 0; col < valid_w;) {
-            const uint32_t logical_start = shard_span.logical_tile(col);
-            uint32_t width = 1;
-            if constexpr (!shard_block_cyclic || shard_key_stripes == shard_physical_sp) {
-                while (col + width < valid_w && shard_span.logical_tile(col + width) == logical_start + width) {
-                    ++width;
-                }
-            } else {
-                if (logical_start >= shard_span.valid_k_len_tiles) {
-                    ++col;
-                    continue;
-                }
-                while (col + width < valid_w) {
-                    const uint32_t next_logical = shard_span.logical_tile(col + width);
-                    if (next_logical >= shard_span.valid_k_len_tiles || next_logical != logical_start + width) {
-                        break;
-                    }
-                    ++width;
-                }
-            }
-            fragment_col[num_fragments] = col;
-            fragment_logical[num_fragments] = logical_start;
-            fragment_width[num_fragments] = width;
-            ++num_fragments;
-            col += width;
-        }
-
         uint32_t src = cb.get_read_ptr();
         const uint32_t row_pitch = k_tiles_per_unit * frag_bytes;
-        if (num_fragments != 0) {
+        if (runs.count != 0) {
             fence_note(
-                src + fragment_col[0] * frag_bytes,
+                src + runs.col[0] * frag_bytes,
                 row_pitch,
                 page_row_start,
-                fragment_logical[0] * frag_bytes,
-                fragment_width[0] * frag_bytes);
+                runs.logical[0] * frag_bytes,
+                runs.width[0] * frag_bytes);
         }
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
-            for (uint32_t fragment = 0; fragment < num_fragments; ++fragment) {
+            for (uint32_t fragment = 0; fragment < runs.count; ++fragment) {
                 noc.async_write<out_opts>(
-                    CoreLocalMem<uint32_t>(src + fragment_col[fragment] * frag_bytes),
+                    CoreLocalMem<uint32_t>(src + runs.col[fragment] * frag_bytes),
                     out_acc,
-                    fragment_width[fragment] * frag_bytes,
+                    runs.width[fragment] * frag_bytes,
                     {},
-                    {.page_id = page_row_start + rr, .offset_bytes = fragment_logical[fragment] * frag_bytes});
+                    {.page_id = page_row_start + rr, .offset_bytes = runs.logical[fragment] * frag_bytes});
             }
             src += row_pitch;
         }
@@ -240,6 +244,50 @@ inline void write_pooled_strip(
     cb.pop_front(blocks_per_unit);
 }
 
+// ---- block maxima output (block_max_out) --------------------------------------------------------------------
+// Compute pushes each q-row's KC pooled tiles, k-tile c's 32 row maxima in column 0 of tile c (row R at
+// (R/16)*POOL_FACE_ROW_STRIDE + (R%16)*FACE_WIDTH). Maxima page = one score row, ceil(T/32) bf16 entries, so k-tile
+// t's maximum is entry t. A NoC write keeps each byte at its offset within the 16-byte write-alignment word: each
+// row's run is staged at its destination's offset in that word, in a scratch row of block_max_row_bytes (the host's
+// pitch, for which it sizes the scratch CB): whole words, room for a run and its lead.
+static_assert(
+    !block_max_out || (block_max_row_bytes % NOC_DRAM_WRITE_ALIGNMENT_BYTES == 0 &&
+                       block_max_row_bytes >= k_tiles_per_unit * sizeof(uint16_t) + NOC_DRAM_WRITE_ALIGNMENT_BYTES - 2),
+    "indexer_score: block maxima scratch pitch");
+
+/** Write one q-row's block maxima: run i is the strip's tiles from runs.col[i], whose maxima go to entries from
+ *  runs.logical[i], runs.width[i] of them. */
+template <typename MaxAcc>
+inline void write_block_maxima(Noc noc, const MaxAcc& max_acc, uint32_t page_row_start, const LogicalRuns& runs) {
+    CircularBuffer cb(cb_block_max);
+    cb.wait_front(k_tiles_per_unit);
+    const auto* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_read_ptr());
+    const uint32_t scratch_addr = CircularBuffer(cb_pool_scratch).get_write_ptr();
+    for (uint32_t run = 0; run < runs.count; ++run) {
+        const uint32_t offset_bytes = runs.logical[run] * sizeof(uint16_t);
+        const uint32_t lead = offset_bytes % NOC_DRAM_WRITE_ALIGNMENT_BYTES;
+        for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+            auto* row = reinterpret_cast<uint16_t*>(scratch_addr + rr * block_max_row_bytes + lead);
+            const uint32_t datum = (rr / tt::constants::FACE_HEIGHT) * POOL_FACE_ROW_STRIDE +
+                                   (rr % tt::constants::FACE_HEIGHT) * tt::constants::FACE_WIDTH;
+            for (uint32_t i = 0; i < runs.width[run]; ++i) {
+                row[i] = src[(runs.col[run] + i) * POOL_TILE_HW + datum];
+            }
+        }
+        for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+            noc.async_write<out_opts>(
+                CoreLocalMem<uint32_t>(scratch_addr + rr * block_max_row_bytes + lead),
+                max_acc,
+                runs.width[run] * sizeof(uint16_t),
+                {},
+                {.page_id = page_row_start + rr, .offset_bytes = offset_bytes});
+        }
+        // Sent before the scratch is restaged or the CB pages are released.
+        noc.async_writes_flushed<out_opts>();
+    }
+    cb.pop_front(k_tiles_per_unit);
+}
+
 void kernel_main() {
     fence_bytes = 0;
     constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
@@ -266,6 +314,7 @@ void kernel_main() {
     uint32_t chunk_start_tiles = get_common_arg_val<uint32_t>(indexer_common::writer::ChunkStart);
     uint32_t straddle_q_tiles = get_common_arg_val<uint32_t>(indexer_common::writer::StraddleQ);
     uint32_t straddle_jump_tiles_rt = get_common_arg_val<uint32_t>(indexer_common::writer::StraddleJump);
+    const uint32_t block_max_from_tiles = get_common_arg_val<uint32_t>(indexer_common::writer::BlockMaxFrom);
     if constexpr (chunk_start_from_metadata) {
         // Take the reader's derivation, do not re-derive: kv_len_tiles decides how many output columns this
         // kernel drains, and compute produced its strips against the reader's value. One derivation, two
@@ -294,6 +343,12 @@ void kernel_main() {
 
     constexpr auto out_args = TensorAccessorArgs<num_common_ct_args + 6>();
     const auto out_acc = TensorAccessor(out_args, out_addr, page_bytes);
+    // The maxima tensor's accessor follows the metadata pair (the output's stands in without block maxima).
+    constexpr auto max_args = TensorAccessorArgs<metadata_args_base + 2>();
+    const auto max_acc = TensorAccessor(
+        max_args,
+        block_max_out ? get_common_arg_val<uint32_t>(indexer_common::writer::Count + shard_physical_sp) : 0,
+        k_len_tiles * sizeof(uint16_t));
 
     Noc noc;
 
@@ -335,6 +390,20 @@ void kernel_main() {
             // block-pool: this band's slice starts at block-column k_tile0/block_tiles, width valid_blocks.
             const uint32_t col_off_blocks = block_pool ? (k_tile0 / block_tiles) : 0;
             const uint32_t valid_blocks = block_pool ? (valid_w / block_tiles) : 0;  // == blocks_per_unit (no partial)
+            // The unit's runs of consecutive logical k-tiles (one plane when block_max_out).
+            LogicalRuns runs;
+            if constexpr (fused_ring_enabled && shard_block_cyclic) {
+                runs.build(shard_span, valid_w);
+            } else {
+                runs.single(k_tile0, valid_w);
+            }
+            // Below the length from which the maxima are read, compute pushes none (see block_max_from_length).
+            if (block_max_out && kv_len_tiles >= block_max_from_tiles) {
+                for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
+                    write_block_maxima(
+                        noc, max_acc, (group * q_tiles_per_unit + q_row) * tt::constants::TILE_HEIGHT, runs);
+                }
+            }
             for (uint32_t g = 0; g < num_out_groups; ++g) {
                 const uint32_t plane_row0 = g * sq_rows;
                 for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
@@ -354,7 +423,7 @@ void kernel_main() {
                             straddle_jump_keys);
                     } else {
                         if constexpr (fused_ring_enabled && shard_block_cyclic) {
-                            write_shard_major_strip(noc, out_acc, page_row_start, shard_span, valid_w);
+                            write_shard_major_strip(noc, out_acc, page_row_start, runs, valid_w);
                         } else {
                             write_strip(noc, out_acc, page_row_start, k_tile0, valid_w);
                         }
