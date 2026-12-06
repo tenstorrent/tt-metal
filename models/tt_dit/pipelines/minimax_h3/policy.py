@@ -248,6 +248,12 @@ LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 #: Mystic 0.25's 8 + 3 start-frame job is listed for its flicker at 10 s, cut by over 60% on three seeds, though two
 #: lines miss there: the background is kept on 1 of 3 seeds (on none with the frames in the prompt) and the head fur
 #: at frame 120 falls 18%.
+#: Mystic 0.25's start-frame job of 4 + 3 forwards (Euler) is listed at that length alone, on a still scene's rows
+#: against one pass of 4 with the frame in the prompt (three seeds: 7 grey levels brighter at frame 120, 33% less fur
+#: flicker, background kept 0.43 against 0.23). On an orbit three lines miss: the still pixels are darker at frame
+#: 120 (by 2.4 grey levels, by more than 2.0 on one seed), flicker is 5% higher in the detail window and 17% higher
+#: over the whole frame beside 11% more motion, and the background kept is lower on one seed of three (0.24 against
+#: 0.36).
 #: Neither 8 + 3 start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only
 #: clip kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and
 #: flickered twice as much on one.
@@ -258,7 +264,10 @@ PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[st
         ((1344, 768), 10, ("first", "last"), 3, 3, 1, "euler"),
         ((1344, 768), 10, ("first", "last"), 0, 4, 0, "euler"),
     ),
-    EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), None, ("first",), 8, 8, 3, "lcm"),),
+    EROS_MAX_V1_TURBO_MYSTIC_025: (
+        ((1344, 768), None, ("first",), 8, 8, 3, "lcm"),
+        ((1344, 768), 10, ("first",), 4, 4, 3, "euler"),
+    ),
 }
 #: The low-res first pass of every two-pass job in `PROMPT_TEXT_ONLY`: its `MINIMAX_H3_LOWRES_SCALE` and its
 #: `MINIMAX_H3_LOWRES_UPSCALE`.

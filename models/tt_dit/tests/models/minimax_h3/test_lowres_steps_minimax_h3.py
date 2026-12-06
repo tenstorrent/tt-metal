@@ -511,6 +511,7 @@ def _asks(lowres, refine, sampler="lcm"):
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "env": _asks(8, 3, "euler")}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "size": (768, 1344)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3, "euler")}, True),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 3, "env": _asks(3, 1, None)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 4, "env": {}}, False),
