@@ -285,8 +285,9 @@ def test_step_hooks_and_order_fused_stage():
 
 
 class FakeAbsorbLayer(FakeLayer):
-    def hc_read_absorbed(self, which, R, reduced, coef_prev):
+    def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
         self.log.append(("hc_read_absorbed", self.i, which, reduced))
+        self.log.append(("inplace", self.i, which, inplace))
         return ("blk", self.i, which), ("coef", self.i, which), Box(R.v + 1)
 
 
@@ -313,6 +314,9 @@ def test_hc_absorb_defers_writes_into_the_next_read_and_is_off_by_default(monkey
     names = [(e[0], e[1], e[2]) for e in log if e[0] in ("hc_read", "hc_read_absorbed", "hc_write", "allreduce", "ple")]
     assert names.index(("hc_read_absorbed", 0, "mlp")) == names.index(("allreduce", 0, "attn")) + 1
     assert ("hc_read_absorbed", 5, "attn", ("reduced", 4, "mlp")) in log
+    # R' may overwrite R only in a buffer an earlier absorbed read made: not the first absorbed read of the stage, nor the first after a flushed write (the PLE step)
+    flags = [e[3] for e in log if e[0] == "inplace"]
+    assert flags.count(False) == 2 and flags.count(True) == 76 and flags[0] is False
 
 
 class FakePackLayer(FakeLayer):

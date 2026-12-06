@@ -410,14 +410,20 @@ class Qwen4Model:
             {"pack": pack} if pack else {}
         )  # the mixers hand the all-reduce the packed payload (the consumers detect it by its width)
         pend = None  # (layer, which, reduced, coef): a write deferred into the next read (``hc_absorb``); R is the residual BEFORE it
+        priv = [
+            False
+        ]  # R is the buffer an absorbed read made (private to this chain): the next ones may update it in place (R in L1)
 
         def read(layer, which, R, pend):  # -> block, coef, R (the residual the read saw: R' when a write was absorbed)
             if pend is None:
                 block, coef = layer.hc_read(which, R)
                 return block, coef, R
-            return layer.hc_read_absorbed(which, R, pend[2], pend[3])
+            out = layer.hc_read_absorbed(which, R, pend[2], pend[3], **({"inplace": True} if priv[0] else {}))
+            priv[0] = True
+            return out
 
         def flush(R, pend):  # a pending write must be a program before anything else touches the residual
+            priv[0] = False
             return R if pend is None else pend[0].hc_write(pend[1], pend[2], R, pend[3])
 
         for i in ids:

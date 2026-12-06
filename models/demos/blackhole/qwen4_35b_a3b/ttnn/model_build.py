@@ -29,8 +29,9 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
-# the residual R' written by the HC write / the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1): the absorbed read reads R twice (stats + workers) and writes R', all of it
-# DRAM-latency bound at the start of the kernel (F-HC: +6.0 us in DRAM, +0.7 us in L1 over the plain read)
+# the residual R' of the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1; then in place after the first absorbed read of a stage: ONE 6 KB/bank buffer, the L1
+# above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
+# (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
 R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
 
@@ -423,11 +424,19 @@ class ConverterLayer:
             tail.pack = None
 
     def hc_write(self, which, reduced, R, coef):
-        return self.hc[which].write(reduced, R, coef, memory_config=R_MEM)
+        return self.hc[which].write(
+            reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )  # the 2 flushed writes per step stay DRAM: R_MEM would add a second L1 R
 
-    def hc_read_absorbed(self, which, R, reduced, coef_prev):
-        """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced)."""
-        return self.hc[which].read(R, absorb=(reduced, coef_prev), rnew_memory=R_MEM)
+    def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
+        """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced);
+        ``inplace`` (the caller's private residual buffer, R in L1 only): R' overwrites R."""
+        return self.hc[which].read(
+            R,
+            absorb=(reduced, coef_prev),
+            rnew_memory=R_MEM,
+            inplace=inplace and R_MEM is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
+        )
 
     def set_position(self, pos):
         if self.kind == "qsa" and self.owns_inputs:

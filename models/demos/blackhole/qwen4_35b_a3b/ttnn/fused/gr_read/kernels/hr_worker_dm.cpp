@@ -159,9 +159,16 @@ void kernel_main() {
 #endif
         g.push_back(branches);
     }
+    {
+        DeviceZoneScopedN("wr_r");
+        hr_wait_flags(r.get_write_ptr(), r_bytes, branches);
+        r.push_back(branches);
+    }
 #ifdef HR_ABSORB
     {  // R' tiles (packed by the compute kernel next to the norm input) -> the new residual; the write barriers below
-       // cover them
+       // cover them. After the r flags on purpose: r exists only once every stats core has read its residual tiles, so
+       // R' may overwrite R in place (rnew == residual, QWEN4_HC_R_L1: one L1 buffer instead of two); this core's own
+       // tiles (b, c) were read above and no other core reads them
         DeviceZoneScopedN("wr_rnew");
         rw.wait_front(branches);
         for (uint32_t b = 0; b < branches; ++b) {
@@ -169,11 +176,6 @@ void kernel_main() {
         }
     }
 #endif
-    {
-        DeviceZoneScopedN("wr_r");
-        hr_wait_flags(r.get_write_ptr(), r_bytes, branches);
-        r.push_back(branches);
-    }
     // the partial tiles go out in two phases: the 8 rank tiles as soon as the down matmul of the 4 rank chunks is done,
     // the inject tile (its 4 weight tiles come last) after; tile + flag tail travel as one packet stream (hr_common.h)
     const uint32_t land = part.get_write_ptr() + c * part_bytes;
