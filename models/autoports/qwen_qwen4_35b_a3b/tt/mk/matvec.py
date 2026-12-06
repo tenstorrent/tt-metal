@@ -21,8 +21,10 @@ import ttnn
 from .builder import DTYPES, NBANKS, TILE, Call, MkBuilder, Stage, tile_bytes
 
 # CB_OUT left at a multiple of 4 pages after every matvec (kernels/stages/matvec.hpp OUT_ALIGN; the rpb 4 fault);
-# QMK_MV_OUT_ALIGN=0 restores the old code
-OUT_ALIGN = int(os.environ.get("QMK_MV_OUT_ALIGN", "1"))
+# QMK_MV_OUT_ALIGN=1 turns it on
+OUT_ALIGN = int(
+    os.environ.get("QMK_MV_OUT_ALIGN", "0")
+)  # default off until the gates (owner / relay chains, layers, ties) pass
 
 FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
        "hifi4": ttnn.MathFidelity.HiFi4}  # fmt: skip
