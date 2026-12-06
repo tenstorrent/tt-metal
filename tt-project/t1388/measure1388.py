@@ -597,6 +597,20 @@ def cmd_table():
     w("  (d) %s: g31 mean >= served mean at each frame. Against Console's line g31 is %s: %s." % (
         word(ok), " / ".join(fmt(x, "%+.2f") for x in below),
         "the blur rule is NOT passed" if any(x is None or x < 0 for x in below) else "at or over the line at each frame"))
+    if ARM in ONE3:  # the order's own frames (message id 3131), from the same kept perframe texts
+        f2 = (6, 12, 24)
+        w("  the order's frames 6 / 12 / 24 (reported, not judged; same tool, window and exports):")
+        for s in seeds_ok:
+            w("    seed %d   served raw %s   %s raw %s" % (
+                s, " / ".join(fmt(col("fur", "sv", "raw", "detail", f, [s])[0]) for f in f2),
+                ARM, " / ".join(fmt(col("fur", ARM, "raw", "detail", f, [s])[0]) for f in f2)))
+        for a in ARMS:
+            for e, tag in (("raw", "raw"), ("as8", "as served")):
+                w("    mean %-4s %-9s %s" % (a, tag, " / ".join(fmt(mean(col("fur", a, e, "detail", f))) for f in f2)))
+        w("    TT Console (its own clips): %s" % " / ".join(
+            fmt(mean([con[s]["detail"].get(f) for s in con if con[s]])) for f in f2))
+        w("    brightness, whole frame, grey levels against the start picture, raw: " + "; ".join(
+            "%s %s" % (a, " / ".join(fmt(mean(col("whole", a, "raw", "luma", f)), "%+.1f") for f in f2)) for a in ARMS))
     w("")
 
     # (c) flicker
