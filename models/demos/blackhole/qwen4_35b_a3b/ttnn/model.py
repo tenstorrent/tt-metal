@@ -652,10 +652,13 @@ class Qwen4Model:
         on_step=None,
         warmup: int = 3,
         pipelined: bool = False,
+        prefilled=None,
     ):
         """Greedy decode of up to ``users`` prompts, ONE token per step for everyone: a prompt is fed token by token (teacher
         forcing, 'prefill by decode'; a real prefill is a later tier), then each lane generates ``new_tokens`` tokens. All lanes
         advance together, so they share the position (phase aligned). Dead lanes (fewer prompts than users) feed token 0.
+        ``prefilled`` (``prefill.entry.Prefilled`` with ``p > 0``, the state is already filled by the SP4 prefill of the first ``p`` tokens of every prompt, ``p <= min(len)``):
+        the loop starts at position ``p``; a lane of length ``p`` continues from the head's first token, a longer one teacher-forces its token ``p`` (``lockstep.decode``).
         """
         n = len(prompts)
         if not 0 < n <= self.opts.live:
@@ -666,13 +669,23 @@ class Qwen4Model:
         total = longest + new_tokens - 1
         if total > self.opts.context:
             raise ValueError(f"{total} positions exceed the allocated context {self.opts.context}")
-        self.reset_state()
+        p0 = prefilled.p if prefilled is not None else 0
+        if p0 and not 0 < p0 <= min(len(p) for p in prompts):
+            raise ValueError(f"hand-off position {p0} must be in [1, {min(len(p) for p in prompts)}]")
+        if not p0:
+            self.reset_state()
         cur = torch.zeros(self.opts.users, dtype=torch.int64)
-        for u, p in enumerate(prompts):
-            cur[u] = int(p[0])
         out = [[] for _ in range(n)]
+        for u, p in enumerate(prompts):
+            if not p0:
+                cur[u] = int(p[0])
+            elif len(p) == p0:  # the SP4 head's token after the whole prompt is this lane's first generated token
+                cur[u] = int(prefilled.first[u])
+                out[u].append(cur[u].item())
+            else:
+                cur[u] = int(p[p0])
         steps = []
-        for pos in range(total):
+        for pos in range(p0, total):
             if pipelined and pos + 1 >= longest and self.can_pipeline(pos, total - pos):
                 # every lane generates from here on and every variant is captured: device-fed tokens, lagged read (``decode_pipelined``)
                 for r in self.decode_pipelined(cur, pos, total - pos, on_step):

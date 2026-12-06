@@ -776,17 +776,26 @@ class MtpV2Model(Qwen4Model):
         return x, d, pos, time.perf_counter() - tp
 
     def generate_mtp(
-        self, prompts, new_tokens: int, *, draft_hook=None, on_round=None, prefill: str = "eager"
+        self, prompts, new_tokens: int, *, draft_hook=None, on_round=None, prefill: str = "eager", prefilled=None
     ) -> V2Result:
         """Greedy decode of B equal-length prompts with per-user advance.  ``draft_hook(round, emitted, d) -> d`` replaces the drafts (tests: an independent random
         accept / reject per user and round).  The emitted ids equal the plain greedy ids of the same build (the gate G1').
+        ``prefilled`` (``prefill.entry.Prefilled`` of ``prefill_batch``: the state is filled, x / d / pos given; the prompts may differ in length) replaces ``feed_prompts``.
         """
         B, host = self.B, (self.parts.ple_host if self.uses_ple else None)
-        if len(prompts) != B or len({len(p) for p in prompts}) != 1:
+        if len(prompts) != B or (prefilled is None and len({len(p) for p in prompts}) != 1):
             raise ValueError(f"{B} prompts of one length")
-        if len(prompts[0]) + new_tokens + 2 > self.opts.context:
+        if max(len(p) for p in prompts) + new_tokens + 2 > self.opts.context:
             raise ValueError("context too small")
-        x, d, pos, prefill_s = self.feed_prompts(prompts, prefill=prefill)
+        if prefilled is not None:
+            x, d, pos, prefill_s = (
+                prefilled.x.clone(),
+                prefilled.d.clone(),
+                np.array(prefilled.pos, dtype=np.int64),
+                prefilled.prefill_s,
+            )
+        else:
+            x, d, pos, prefill_s = self.feed_prompts(prompts, prefill=prefill)
         emitted = [[int(x[u])] for u in range(B)]
         tr = time.perf_counter()
         rounds = []

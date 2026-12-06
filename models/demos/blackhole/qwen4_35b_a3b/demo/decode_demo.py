@@ -7,8 +7,8 @@
     chips.sh run <task> -- python demo/decode_demo.py --mtp --live 4 --new-tokens 64 --trace-mb 1024   # MTP k=1 per-user advance (V2, B <= 16), one chip's slice
     chips.sh run <task> -- python demo/decode_demo.py --mtp --ring --live 4 --new-tokens 64 --trace-mb 1024   # the same on the real 1x4 ring (WP4: real acceptance)
 
-Prompts are fed token by token through decode steps ("prefill by decode"; a real prefill is a later tier), so every lane is at the same
-position. ``--prompts-file`` is a json list of token-id lists (the Qwen4 tokenizer needs ``xgrammar``; text prompts only when it loads).
+Prompts are fed token by token through decode steps ("prefill by decode") so every lane is at the same position, unless ``--prefill sp4`` (or ``QWEN4_PREFILL=sp4``,
+``--ring`` only): the 1x4 sequence-parallel prefill (``ttnn/prefill/entry.py``) fills the state, then the lanes decode from the common prefix (plain) or per user from their own n (--mtp). ``--prompts-file`` is a json list of token-id lists (the Qwen4 tokenizer needs ``xgrammar``; text prompts only when it loads).
 Without it, 32 random prompts of ``--prompt-len`` ids are used. With the identity hook one chip's partial stands in for the all-reduced
 one, so the generated ids are NOT meaningful: the run measures the per-chip work. The ring mode (or the lockstep harness of
 tests/perf/model/run_model.py for correctness) gives the real TP4 data flow.
@@ -146,7 +146,7 @@ def open_ring(a):
     return mesh, ms, hooks
 
 
-def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
+def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None, sp4=False):
     """``--mtp``: greedy decode with the MTP k=1 rounds of PER-USER advance (ttnn/mtp_v2.py, WP2b / WP4), B <= 16 users.  One chip's slice (``ms`` None, identity
     all-reduce: the loop's own acceptance is meaningless there, the replay-only figure is the number) or the real 1x4 ring (``ms`` + ``RingHooks``: the loop acceptance is
     REAL, every round asserts the devices agree on the verdict / draft rows)."""
@@ -171,13 +171,19 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
     if B > 16:
         raise SystemExit(f"--mtp needs B <= 16 (2 rows per user in the 32-row tile), got {B}")
     prompts = [p[: a.prompt_len] for p in prompts[:B]]
-    if len({len(p) for p in prompts}) != 1:
-        raise SystemExit("--mtp needs prompts of one length (use --prompt-len)")
+    if not sp4 and len({len(p) for p in prompts}) != 1:
+        raise SystemExit("--mtp needs prompts of one length (use --prompt-len), or --prefill sp4 (per-user hand-off)")
     kw = dict(chip=a.chip, layer_ids=list(range(a.layers)), options=opts, log=lambda s: print("  " + s, flush=True))
     if ms is not None:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
 
-        kw.update(chip=RING_CHIPS[0], hooks=hooks, **msl.ring_factories(ms, draft=True))
+        if sp4:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
+
+            fkw, holder = entry.sp4_build_kw(ms, RING_CHIPS, draft=True)
+        else:
+            fkw = msl.ring_factories(ms, draft=True)
+        kw.update(chip=RING_CHIPS[0], hooks=hooks, **fkw)
         ms.install()
     else:
         kw["hooks"] = M.SliceGatherHooks(a.chip)
@@ -188,12 +194,26 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
             ms.uninstall()
     print(f"built {a.layers} layers + MTP in {model.build_s:.1f}s; B={B} users x 2 rows, {a.new_tokens} new tokens, trace={opts.use_trace}, ring={ms is not None}", flush=True)  # fmt: skip
     stamps = []
-    res = model.generate_mtp(prompts, a.new_tokens, on_round=lambda r, ro: stamps.append(time.perf_counter()))
+    pf = None
+    if sp4:
+        driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk)
+        pf = entry.prefill_batch(
+            model,
+            prompts,
+            driver=driver,
+            io=io,
+            mode_="sp4",
+            rec=lambda **k: print("  prefill", json.dumps(k), flush=True),
+        )
+    res = model.generate_mtp(
+        prompts, a.new_tokens, on_round=lambda r, ro: stamps.append(time.perf_counter()), prefilled=pf
+    )
     acc = np.array([r["acc"] for r in res.rounds])
     tpr = float(1 + acc.mean())
     out = dict(ring=ms is not None, layers=a.layers, live=B, rows=2 * B, trace=opts.use_trace, rounds=len(res.rounds),
                tokens_per_round_per_user=round(tpr, 3), loop_acceptance=round(float(acc.mean()), 4),
-               alpha_per_user=[round(float(x), 3) for x in acc.mean(0)], prefill_s=round(res.prefill_s, 2), rounds_s=round(res.rounds_s, 2))  # fmt: skip
+               alpha_per_user=[round(float(x), 3) for x in acc.mean(0)], prefill_s=round(res.prefill_s, 2), rounds_s=round(res.rounds_s, 2),
+               prefill=pf.mode if pf is not None else "decode")  # fmt: skip
     steady = [b - x for x, b in zip(stamps, stamps[1:])][4:]
     if opts.use_trace and steady:
         med = statistics.median(steady)
@@ -233,6 +253,15 @@ def main():
         "--new-tokens", type=int, default=96, help="steady state starts after 36 steps (17 trace variants captured)"
     )
     ap.add_argument("--prompts-file", default=None)
+    ap.add_argument(
+        "--prefill",
+        choices=("decode", "sp4"),
+        default=None,
+        help="decode (prefill by decode, default) | sp4 (1x4 sequence-parallel prefill, --ring only); env QWEN4_PREFILL",
+    )
+    ap.add_argument(
+        "--prefill-chunk", type=int, default=4096, help="--prefill sp4: tokens per prefill chunk (multiple of 128)"
+    )
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--seed", type=int, default=0)
@@ -318,6 +347,11 @@ def main():
     if a.torch_threads:
         torch.set_num_threads(a.torch_threads)
     pipelined = not a.sync and os.environ.get("QWEN4_PIPELINED", "1") == "1"
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
+
+    sp4 = entry.mode(a.prefill) == "sp4"
+    if sp4 and not a.ring:
+        raise SystemExit("--prefill sp4 needs --ring (the 1x4 mesh)")
 
     prompts = load_prompts(a)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
@@ -339,7 +373,7 @@ def main():
                     raise SystemExit("--mtp-v1 is slice mode only")
                 run_mtp(a, mesh, prompts)
             else:
-                run_mtp_v2(a, mesh, prompts, ms, hooks)
+                run_mtp_v2(a, mesh, prompts, ms, hooks, sp4)
             return
         opts = M.ModelOptions.best(
             **({} if a.live is None else dict(live=a.live)),
@@ -357,7 +391,7 @@ def main():
         if a.ring:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
 
-            ring_kw = dict(msl.ring_factories(ms))
+            ring_kw, holder = entry.sp4_build_kw(ms, RING_CHIPS) if sp4 else (dict(msl.ring_factories(ms)), None)
             ms.install()
         try:
             model = M.Qwen4Model(
@@ -376,7 +410,18 @@ def main():
                 ms.uninstall()
         print(f"built {a.layers} layers in {model.build_s:.1f}s; {len(prompts)} prompts (lengths {sorted(set(map(len, prompts)))}), "
               f"{a.new_tokens} new tokens each, {model.variant_count()} trace variants", flush=True)  # fmt: skip
-        res = model.generate(prompts, a.new_tokens, pipelined=pipelined)
+        pf = None
+        if sp4:
+            driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk)
+            pf = entry.prefill_batch(
+                model,
+                prompts,
+                driver=driver,
+                io=io,
+                mode_="sp4",
+                rec=lambda **k: print("  prefill", json.dumps(k), flush=True),
+            )
+        res = model.generate(prompts, a.new_tokens, pipelined=pipelined, prefilled=pf)
         t = res.timings()
         pos, rep = replay_only(model, len(res.steps) - 1) if not a.no_trace else (None, None)
         for u in range(min(4, len(prompts))):
@@ -388,6 +433,10 @@ def main():
         )
         summary = dict(chip=a.chip, layers=a.layers, users=len(prompts), ring=a.ring, trace=not a.no_trace, pipelined=pipelined,
                        device_feed=opts.device_feed, early_positions=opts.early_positions, ple_mode=opts.ple_mode, **t)  # fmt: skip
+        if pf is not None:
+            summary.update(
+                prefill=pf.mode, prefill_p=pf.p, prefill_s=round(pf.prefill_s, 3), prefill_fell_back=pf.fell_back
+            )
         if "steady_median_ms" in t:
             print(f"steady state ({t['steady_steps']} replayed steps): median {t['steady_median_ms']} ms, min {t['steady_min_ms']} ms "
                   f"-> {t['tok_s_user_wall']} tok/s/user (wall, incl. host feeds + token readback), {t['tok_s_user_wall'] * 32:.0f} tok/s total")  # fmt: skip
