@@ -35,7 +35,8 @@ def _ballast(mesh_device, free_mib: float) -> list:
     """bf16 DRAM tensors, each taking the largest free block, until ``free_mib`` per bank is left free."""
     held = []
     while (d := _dram(mesh_device))["free_mib"] - free_mib > 1:
-        per_bank = min(d["free_mib"] - free_mib, d["largest_free_mib"]) * MIB
+        view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        per_bank = min(view.total_bytes_free_per_bank - free_mib * MIB, view.largest_contiguous_bytes_free_per_bank)
         rows = int(per_bank // (BALLAST_WIDTH * 2)) * d["banks"]
         if rows == 0:
             break
