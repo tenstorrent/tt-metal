@@ -109,19 +109,25 @@ ARMS = {
     "h3t": (3, {}, 3, 1, None),
     "h3a": (3, {}, 3, 1, None),
     "h3b": (3, {}, 3, 1, None),
+    # the coordinator's order of 01:06 PST 12-06 (the 10-seed job of h3t; RULE-2P.txt's block of 01:20 PST 12-06).
+    # h3c: 3 forwards on nodes 0 8 24 32 (served's first and last step). h3o: h3t with the 32 px decode tile overlap
+    # served old Eros has (the tree reads the key at every job). h3tt: h3t with the prompt as text alone.
+    "h3c": (3, {}, 3, 1, None),
+    "h3o": (3, {"H3_VAE_TILE_OVERLAP": "32"}, 3, 1, None),
+    "h3tt": (3, {"MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 3, 1, None),
 }
 TWO = {"2p4": ("v1t", "v1tb"), "a31": ("q7a",), "b41": ("q7a",), "a31t": ("q7a",)}  # two-pass arms and the labels that load the upscaler
 LOW = {"f24": ("q7a",), "f24t": ("q7a",)}  # arms with a low-res first stage and no refine pass (the upscaler is loaded)
-OLD_EROS_ENV = ("a31", "b41", "tx", "a31t", "f24", "f24t")  # the old-Eros arms that set request switches
+OLD_EROS_ENV = ("a31", "b41", "tx", "a31t", "f24", "f24t", "h3o", "h3tt")  # the old-Eros arms that set request switches
 # main-pass nodes of the file's 32-interval grid for the re-grid arms (served: 0, 8, 16, 24, 32)
 MAIN = {"g31": [0, 12, 24, 31, 32], "g30": [0, 12, 24, 30, 32], "g16": [0, 8, 16, 31, 32], "g24": [0, 8, 24, 31, 32],
-        "h3a": [0, 12, 24, 32], "h3b": [0, 14, 28, 32]}  # fmt: skip
+        "h3a": [0, 12, 24, 32], "h3b": [0, 14, 28, 32], "h3c": [0, 8, 24, 32]}  # fmt: skip
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
 # MINIMAX_H3_LOWRES_STEPS is a load switch of the old-Eros modes (serving sets it to 0 at load) and a request one for v1t
 REQUEST_KEYS = ("H3_SOL_DENSE_JOB", "MINIMAX_H3_SAMPLER", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_REFINE_STEPS",
-                "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_PROMPT_KEYFRAMES") + (() if PDD else ("MINIMAX_H3_LOWRES_STEPS",))  # fmt: skip
+                "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_PROMPT_KEYFRAMES", "H3_VAE_TILE_OVERLAP") + (() if PDD else ("MINIMAX_H3_LOWRES_STEPS",))  # fmt: skip
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile",
         "attention: ", "anchors=", "keyframe", "prompt encode", "ignored", "T1388", "low-res", "lowres", "LoFi",

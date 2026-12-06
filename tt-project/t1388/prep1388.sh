@@ -38,10 +38,19 @@ L=$R/dit_cache/minimax-h3/comfy_pruned_q7a_40265608072_resident_adaln
 # same weights are the 10eros-max file (equal size 40265608072 and equal safetensors header digest d17bd72c3ed4, the
 # `weights` field of task 1357's records): q7a.safetensors here is a link to our verified copy of it, so the file stem
 # the tree reads stays q7a, and the cache leaf is serving's leaf of that file (read only).
-if [ ! -e $L/TP4_0_SP8_1_mesh4x8_bf16 ]; then
-  [ -e $S7/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ] || { echo "T1388_PREP no old Eros leaf in serving's cache" >&2; exit 3; }
+# 12-06 00:39 PST: serving put its q7 folder back and removed minimax-h3-10eros, so the link of 12-05 broke (chain
+# c1388ten's first submit, 01:18 PST). The leaf is taken from whichever of serving's two folders holds it, the q7 one
+# first (the leaf task 1357's served records were made with).
+if [ ! -e $L/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ]; then
+  leaf=
+  for c in /home/sulphur/tt_dit_cache/minimax-h3-q7/minimax-h3/comfy_pruned_q7a_40265608072_resident_adaln \
+      $S7/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln; do
+    [ ! -e $c/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ] || { leaf=$c/TP4_0_SP8_1_mesh4x8_bf16; break; }
+  done
+  [ -n "$leaf" ] || { echo "T1388_PREP no old Eros leaf in serving's cache" >&2; exit 3; }
   mkdir -p $L; rm -f $L/TP4_0_SP8_1_mesh4x8_bf16
-  ln -s $S7/comfy_pruned_10Eros_Max_h3_8stepTURBO_beta7_fix1_40265608072_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16 $L/TP4_0_SP8_1_mesh4x8_bf16
+  ln -s $leaf $L/TP4_0_SP8_1_mesh4x8_bf16
+  echo "T1388_PREP old Eros leaf -> $leaf"
 fi
 [ "$(stat -c %s $OURS)" = 40265608072 ] && [ -e $OURS.sha256ok ] || { echo "T1388_PREP $OURS is not the verified old Eros file" >&2; exit 3; }
 [ -e $R/q7a.safetensors ] || ln -s $OURS $R/q7a.safetensors
