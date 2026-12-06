@@ -70,9 +70,13 @@ LEVER_DEFAULTS = (
     ("QWEN4_QSA_TAILFUSE", "1"),
     ("QWEN4_HC_GATE_ROWS", "1"),
     ("QWEN4_MF_DEAD_FOLD", "1"),
+    (
+        "QWEN4_V2_READ0",
+        "8",
+    ),  # D-162: the V2 verdict / draft rows come from device 0 only; the 4-device identity check runs on rounds 0..2, every 8th round and at the end of generate (mismatch aborts)
 )
 K1_LEVERS = frozenset(
-    {"QWEN4_GDN_SNAPOUT", "QWEN4_GDN_COMMIT", "QWEN4_HC_GATE_ROWS", "QWEN4_MF_DEAD_FOLD"}
+    {"QWEN4_GDN_SNAPOUT", "QWEN4_GDN_COMMIT", "QWEN4_HC_GATE_ROWS", "QWEN4_MF_DEAD_FOLD", "QWEN4_V2_READ0"}
 )  # the k = 1 round's levers (``QWEN4_MTP_K`` 2 | 3 is a different round: left alone)
 # D-151: HC read absorb + R in L1 (F-HC; bit-identical) only for the batches whose L1 margin passes the 8,192 B rule: B <= 16 (136,256 / 70,720 B with DEPTH_IN_ITEMS, rung 0), NOT B = 32 (5,184 B).
 HC_LEVERS = (("QWEN4_HC_ABSORB", "1"), ("QWEN4_HC_R_L1", "1"))

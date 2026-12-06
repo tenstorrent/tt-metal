@@ -907,7 +907,7 @@ def _clear_levers(monkeypatch):
 
 def _readers():
     """What the model reads: the flag readers that do not need the device (gdn_step's are checked through the env: importing it here would pin the p3 preset of the whole process)."""
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build, moe_front_flag, qsa_flag
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build, moe_front_flag, mtp_v2, qsa_flag
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 
     return dict(
@@ -915,6 +915,7 @@ def _readers():
         tailfuse=qsa_flag.tailfuse_on(),
         gate_rows=model_build.gate_rows_on(),
         dead_fold=moe_front_flag.dead_fold_enabled(),
+        read0=mtp_v2.read0_cadence(),  # D-162: 8 through best(), 0 = every round reads and compares all four devices
     )
 
 
@@ -924,7 +925,9 @@ def test_levers_are_off_for_the_raw_options_and_on_through_best(monkeypatch):
     assert not any(k in os.environ for k in LEVERS) and not any(_readers().values())
     o = M.ModelOptions.best()
     assert all(os.environ[k] == v for k, v in LEVERS.items())  # the whole set, OUTLINE = 2
-    assert all(_readers().values())
+    assert (
+        all(_readers().values()) and _readers()["read0"] == 8
+    )  # D-162: device-0 reads, full identity check every 8th round
     assert o.v2_dead_rows == "moe"  # GATE_ROWS needs the default dead-row mode
     assert "QWEN4_QSA_KSPLIT" not in os.environ  # K-split is not bit-identical: stays off
 
@@ -990,3 +993,22 @@ def test_hc_absorb_and_r_l1_follow_the_live_batch(monkeypatch, capsys):
     )
     M.apply_lever_defaults(4)
     assert capsys.readouterr().out == "" and "QWEN4_HC_ABSORB=1" in on
+
+
+def test_read0_default_on_prints_and_skips_other_k(monkeypatch, capsys):
+    """D-162: ``QWEN4_V2_READ0=8`` is a default-ON k = 1 lever: in the startup on-set print, off with NAME=0, left alone for the k = 2 | 3 rounds."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
+
+    _clear_levers(monkeypatch)
+    M._PRINTED.clear()
+    capsys.readouterr()
+    M.apply_lever_defaults(4)
+    assert "QWEN4_V2_READ0=8" in capsys.readouterr().out and mtp_v2.read0_cadence() == 8
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_V2_READ0", "0")  # an explicit 0 opts out: the old every-round full check
+    M.apply_lever_defaults(4)
+    assert mtp_v2.read0_cadence() == 0
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_MTP_K", "2")
+    M.apply_lever_defaults(4)
+    assert "QWEN4_V2_READ0" not in os.environ
