@@ -70,6 +70,17 @@ runtime.prefill_chunk with no sync between them, one sync at the end; wall / N (
 run adds no program, WALL_RUNS timed runs with misses refused, the median): b2b_wall_ms_p<p>, b2b_tok_s_p<p>,
 b2b_wall_ms_runs_p<p>, b2b_wall_ms_spread_p<p>, b2b_new_programs_p<p> (0), b2b_first_start_p<p>. Timing only.
 
+RB.1 (OWNER 2026-12-06): for the served entry, steady = back to back only: no synced steady timing; steady_wall_ms_p<p>,
+steady_tok_s_p<p>, steady_host_ms_p<p> carry the back-to-back wall (steady_wall_source_p<p> "back to back"), the
+device ms still from one profiled synced chunk. The RESUMED chunk back to back (tt-d-gen's pattern: a resumed chunk
+right behind another request's chunk, no sync): the point's request in slot 0 and another request in the KV cache's
+last slot (its ids chunk / 2 further), each a chain of contiguous chunks whose kinds alternate; a timed run = slot 0's
+previous chunk (synced, untimed), then LADDER_B2B_N rounds [steady chunk of request j % 2, resumed chunk of the other],
+no sync between, one at the end, every timed run 64 x (run mod 16) rows lower; the resumed chunk's share = the round's
+wall - the point's back-to-back steady wall: resumed_b2b_wall_ms_p<p>, resumed_b2b_tok_s_p<p> (4992 new rows at
+5120), resumed_b2b_pair_wall_ms_p<p>, resumed_b2b_new_programs_p<p> (0). The synced resumed wall stays (diagnostic).
+The private entry keeps its synced walls (no back-to-back path).
+
 PB.9C (OWNER 2026-11-21, the ladder's serving column; LADDER_SERVING=0 turns it off): per point also the steady chunk
 through THE SERVING ENTRY (the adapter's runtime over the same loaded model, adapter.build_runtime -> load_model; its
 KV cache of one slot at the load's max_seq): runtime.prefill_chunk(engine input, kv, slot 0, p, p + chunk) with the
@@ -259,7 +270,8 @@ def test_skip_positions(mesh_device, monkeypatch):
         rt = _runtime(mesh_device, layers, chunk, want)
         model = rt[0].model
     elif need_rt:  # PB.9C / PF.0: the same, slot 0 (+ the split's fresh slots with the serving column)
-        monkeypatch.setenv("WALLS_FRESH_SLOTS", str(1 + LC.SPLIT_RUNS if serve else 1))
+        # (+ RB.1's other request: the last slot, _other_slot)
+        monkeypatch.setenv("WALLS_FRESH_SLOTS", str(_other_slot(serve) + 1))
         rt = _runtime(mesh_device, layers, chunk, want)
         model = rt[0].model
     else:
@@ -367,9 +379,17 @@ def _free_serving(srv) -> None:
             ttnn.deallocate(t)
 
 
+def _other_slot(serve: bool) -> int:
+    """RB.1: the served slot of the resumed back-to-back's other request: the last slot of the runtime's KV cache
+    (slot 0 the point's request, 1..SPLIT_RUNS the serving column's fresh-split slots)."""
+    from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
+
+    return 1 + LC.SPLIT_RUNS if serve else 1
+
+
 def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("private",), serve=False) -> dict:
     """The point's chunks through each entry in ``entries`` (module docstring): {entry: {kind: result}}, plus
-    "serving" (PB.9C's column) when ``serve``."""
+    "serving" (PB.9C's column) when ``serve``. The served entry's steady wall is the back-to-back one (RB.1)."""
     from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
 
     b2b = None
@@ -377,7 +397,8 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
         nb = LC.b2b_n()
         top = min(int(model.max_seq), int(srv[0].config.max_seq_len))
         b2b = (nb, LC.b2b_base(p, chunk, nb, top))
-    last = p if b2b is None else max(p, b2b[1] + (b2b[0] - 1) * chunk)  # (the furthest chunk start)
+    off = chunk // 2  # RB.1: the other request reads the ids chunk / 2 further (a different stretch)
+    last = p if b2b is None else max(p, b2b[1] + (b2b[0] - 1) * chunk) + off  # (the furthest chunk start)
     g = PositionGolden(S, last, chunk)  # (random ids, seed 0, as test_profile's BRINGUP_POS; the text's ids repeat)
     ids = g.tokens()
     prev_t, cur_t = ids[p - chunk : p], ids[p : p + chunk]
@@ -410,20 +431,20 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
                 saved = model.state
                 sp = int(tuple(mesh.shape)[0])
 
-                def make(start):  # the engine's H2D payload (server order, as PB.9C): made before the clock
-                    pay = R.server_payload(
-                        ids[start : start + chunk].tolist(), start, start + chunk, chunk=chunk, sp=sp
-                    )
+                def make(start, shift=0):  # the engine's H2D payload (server order, as PB.9C): made before the clock
+                    toks = ids[start + shift : start + shift + chunk]
+                    assert len(toks) == chunk, f"the ids ({len(ids)}) end before {start + shift + chunk}"
+                    pay = R.server_payload(toks.tolist(), start, start + chunk, chunk=chunk, sp=sp)
                     return C.payload_tensor(mesh, pay)
 
-                def go(inp, start, write_start=None, section=False):
+                def go(inp, start, write_start=None, section=False, slot=0):
                     if section:
                         profiler.signpost("chunk_input")
                     try:
                         runtime.prefill_chunk(
                             inp,
                             kv,
-                            slot_id=0,
+                            slot_id=slot,
                             actual_start=start,
                             actual_end=start + chunk,
                             global_write_start=write_start,
@@ -447,9 +468,16 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
                 def fin(inp):
                     pass
 
-            out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin)
-            if entry == "served" and b2b is not None:
-                out[entry]["steady"]["b2b"] = _b2b_single(model, mesh, p, chunk, *b2b, make, go, fin)
+            if entry == "served" and b2b is not None:  # RB.1: steady = back to back only; resumed also back to back
+                out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin, kinds=("resumed",))
+                bb = _b2b_single(model, mesh, p, chunk, *b2b, make, go, fin)
+                out[entry].update(_entry_kinds(model, mesh, p, chunk, entry, make, go, fin, ("steady",), given=bb))
+                out[entry]["steady"]["b2b"] = bb
+                out[entry]["resumed"]["b2b"] = _b2b_resumed_single(
+                    model, mesh, p, chunk, *b2b, make, go, fin, bb["wall"], _other_slot(serve), off
+                )
+            else:
+                out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin)
         main = out[entries[0]]
         if serve and srv is not None and srv[2] is not None:  # PB.9C: the serving entry's wall (module docstring)
             out["serving"] = _serving_point(model, mesh, p, chunk, ids, srv, main, run, (prev_t, cur_t))
@@ -462,10 +490,14 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
     return out
 
 
-def _entry_kinds(model, mesh, p: int, chunk: int, entry: str, make, go, fin) -> dict:
+def _entry_kinds(
+    model, mesh, p: int, chunk: int, entry: str, make, go, fin, kinds=("steady", "resumed"), given=None
+) -> dict:
     """One entry's steady and resumed chunk at ``p`` (each after the real previous chunk): walls, the profiled run,
     the metrics (``_private`` suffix for the private entry). ``make(start)`` the input (untimed), ``go(inp, start,
-    write_start, section)`` the chunk, ``fin(inp)`` frees the input."""
+    write_start, section)`` the chunk, ``fin(inp)`` frees the input. ``kinds``: the kinds to run; ``given`` (RB.1:
+    the back-to-back steady timing, ladder_common.time_b2b's): its wall replaces the synced timing (no synced walls
+    run), the profiled run still gives the device ms."""
     suf = "" if entry == "served" else f"_{entry}"
     out = {}
 
@@ -481,22 +513,27 @@ def _entry_kinds(model, mesh, p: int, chunk: int, entry: str, make, go, fin) -> 
             fin(inp)
 
     for kind, ws, new in (("steady", None, chunk), ("resumed", p + REPLAY, chunk - REPLAY)):
+        if kind not in kinds:
+            continue
 
         def one_run():
             chunk_run(p - chunk)  # the real previous chunk, untimed
             return chunk_run(p, ws, timed=True)
 
-        w = warm_up(mesh, one_run)
-        assert w["warm"], f"p{p} {entry} {kind}: not warm after {len(w['walls'])} runs ({w['entries'][-5:]})"
-        walls = []
-        misses_allowed(mesh, False)  # F196: every timed run hit the program cache
-        try:
-            for _ in range(WALL_RUNS):
-                walls.append(one_run())
-        finally:
-            misses_allowed(mesh, True)
+        if given is not None:  # RB.1: the back-to-back wall (its warm-up built the programs)
+            walls, warm_walls, src = list(given["runs"]), [], "back to back"
+        else:
+            w = warm_up(mesh, one_run)
+            assert w["warm"], f"p{p} {entry} {kind}: not warm after {len(w['walls'])} runs ({w['entries'][-5:]})"
+            walls, warm_walls, src = [], w["walls"], "synced"
+            misses_allowed(mesh, False)  # F196: every timed run hit the program cache
+            try:
+                for _ in range(WALL_RUNS):
+                    walls.append(one_run())
+            finally:
+                misses_allowed(mesh, True)
         kept = sorted(walls)
-        wall = kept[len(kept) // 2]
+        wall = given["wall"] if given is not None else kept[len(kept) // 2]
 
         chunk_run(p - chunk)
         model.sync()
@@ -522,8 +559,12 @@ def _entry_kinds(model, mesh, p: int, chunk: int, entry: str, make, go, fin) -> 
         rec("wall_ms", wall)
         rec("wall_ms_runs", walls)
         rec("wall_ms_spread", round(kept[-1] - kept[0], 1))
-        rec("wall_warm_runs", len(w["walls"]))
-        rec("wall_settled", int(settled(w["walls"])))
+        rec("wall_source", src)
+        if given is None:
+            rec("wall_warm_runs", len(warm_walls))
+            rec("wall_settled", int(settled(warm_walls)))
+        else:
+            rec("wall_warm_runs", given["warm_runs"])
         rec("device_ms", round(dev["slowest"], 2))
         rec("device_slowest_chip", dev["slowest_chip"])
         rec("device_ms_secmax", round(dev["secmax"], 2))
@@ -537,8 +578,8 @@ def _entry_kinds(model, mesh, p: int, chunk: int, entry: str, make, go, fin) -> 
         rec("host_ms", round(wall - dev["slowest"], 1))
         out[kind] = {"wall": wall, "spread": round(kept[-1] - kept[0], 1), "tok_s": new / (wall / 1e3), **dev}
         print(
-            f"POINT p{p} {entry} {kind}: wall {wall} ms (runs {walls}, spread {kept[-1] - kept[0]:.1f}, warm-up "
-            f"{len(w['walls'])} runs, settled {settled(w['walls'])}), device {dev['slowest']:.2f} ms slowest chip "
+            f"POINT p{p} {entry} {kind}: wall {wall} ms ({src}; runs {walls}, spread {kept[-1] - kept[0]:.1f}, warm-up "
+            f"{len(warm_walls) if given is None else given['warm_runs']} runs), device {dev['slowest']:.2f} ms slowest chip "
             f"{dev['slowest_chip']} (sections' max summed {dev['secmax']:.2f}; "
             + ", ".join(f"{k} {v:.2f}" for k, v in sorted(dev["phases"].items(), key=lambda x: -x[1]))
             + f"), {new / (wall / 1e3):.0f} tok/s ({new} tokens), profiled run new programs {new_programs}",
@@ -588,6 +629,66 @@ def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fi
         flush=True,
     )
     return {**t, "chunks": n, "base": base}
+
+
+def _b2b_resumed_single(
+    model, mesh, p: int, chunk: int, n: int, base0: int, make, go, fin, steady_wall: float, other: int, off: int
+) -> dict:
+    """RB.1: the served entry's resumed chunk back to back (tests/packed/ladder_common's docstring): the point's
+    request in slot 0 and another request in slot ``other`` (its ids ``off`` further), each a chain of contiguous chunks
+    whose kinds alternate; each timed run: slot 0's previous chunk (untimed, synced), then ``n`` rounds [steady chunk
+    of the request j % 2, resumed chunk (write_start = start + 128) of the other one] through runtime.prefill_chunk with
+    no sync between, one at the end; pair = wall / n, the resumed share = pair - ``steady_wall`` (the point's
+    back-to-back steady wall). Every timed run starts 64 x (run mod 16) rows lower. Records resumed_b2b_*_p<p>."""
+    from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
+
+    nb = LC.rb_bases(base0, chunk)
+    slots, shifts = (0, other), (0, off)
+    run = [0]
+
+    def one_run():
+        base = base0 - 64 * (run[0] % nb)  # (every timed run at new positions)
+        run[0] += 1
+        inp = make(base - chunk)
+        try:
+            go(inp, base - chunk)  # slot 0's real previous chunk, untimed
+            model.sync()
+        finally:
+            fin(inp)
+        work = []  # (inp, start, write_start, slot)
+        try:
+            for j in range(n):
+                s = base + j * chunk
+                for r, ws in ((j % 2, None), (1 - j % 2, s + REPLAY)):  # the other request's steady, then resumed
+                    work.append((make(s, shifts[r]), s, ws, slots[r]))  # (the engine's H2D: before the clock)
+            model.sync()
+            t0 = time.time()
+            for inp, s, ws, slot in work:
+                go(inp, s, ws, slot=slot)
+            model.sync()
+            return round((time.time() - t0) * 1e3 / n, 1)
+        finally:
+            for inp, *_ in work:
+                fin(inp)
+
+    t = LC.resumed_share(LC.time_b2b(mesh, one_run), steady_wall, chunk - REPLAY)
+    metrics.record(f"resumed_b2b_wall_ms_p{p}", t["wall"], steady_b2b=steady_wall, pair=t["pair"])
+    metrics.record(f"resumed_b2b_tok_s_p{p}", t["tok_s"], new=t["new"])
+    metrics.record(f"resumed_b2b_pair_wall_ms_p{p}", t["pair"])
+    metrics.record(f"resumed_b2b_pair_wall_ms_runs_p{p}", t["pair_runs"])
+    metrics.record(f"resumed_b2b_pair_wall_ms_spread_p{p}", t["spread"])
+    metrics.record(f"resumed_b2b_warm_runs_p{p}", t["warm_runs"])
+    metrics.record(f"resumed_b2b_new_programs_p{p}", t["new_programs"])
+    metrics.record(f"resumed_b2b_first_start_p{p}", base0)
+    metrics.record("resumed_b2b_rounds", n)
+    print(
+        f"POINT p{p} served resumed back to back ({n} rounds [steady of the other request, resumed], slots 0 / {other},"
+        f" from {base0} (- 64 x run mod {nb}), no sync between): {t['pair']} ms a round (runs {t['pair_runs']}, "
+        f"spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs); resumed "
+        f"share {t['wall']} ms (- steady b2b {steady_wall}), {t['tok_s']:.0f} tok/s",
+        flush=True,
+    )
+    return {**t, "rounds": n, "base": base0, "bases": nb}
 
 
 def _serving_point(model, mesh, p: int, chunk: int, ids, srv, out: dict, run, toks) -> dict:
@@ -729,7 +830,9 @@ def _table(rows, chunk: int, entries=("served",)) -> str:
         {ph for r in res for ph in r["phases"]}, key=lambda ph: -max((r["phases"].get(ph, 0.0) for r in res), default=0)
     )
     head = ["point", "entry", "chunk", "tokens", "wall ms (spread)", "device ms", "host ms", "tok/s"]
-    head += ["serving wall ms", "back-to-back wall ms a chunk (spread)"] + [f"{ph} ms" for ph in phases]
+    head += ["serving wall ms", "back-to-back wall ms a chunk (spread; resumed: its share of a round)"] + [
+        f"{ph} ms" for ph in phases
+    ]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for p, res_p, why in rows:
         if why is not None:
@@ -749,6 +852,7 @@ def _table(rows, chunk: int, entries=("served",)) -> str:
                     f"{r['tok_s']:.0f}",
                     f"{r['serving_wall']:.1f}" if r.get("serving_wall") is not None else "-",
                     f"{r['b2b']['wall']:.1f} ({r['b2b']['spread']:.1f})" if r.get("b2b") is not None else "-",
+                    # (served steady: the wall column is this back-to-back wall, RB.1; resumed: the synced wall)
                 ] + [f"{r['phases'].get(ph, 0.0):.1f}" for ph in phases]
                 lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

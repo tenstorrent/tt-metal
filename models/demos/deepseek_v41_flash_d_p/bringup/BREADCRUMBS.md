@@ -1869,3 +1869,30 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   delta is 22.2 -> 19.3.
 - Per-chunk values (rule 20): no model code changed; the probe only stamps and times.
 - Re-run: the report's "Re-run" block.
+
+## RB.1 (OWNER 2026-12-06): resumed chunk measured back to back; steady = back to back only (test code only)
+
+- Files: tests/packed/ladder_common.py (packed_resumed_b2b, resumed_share, rb_bases; chunk(..., group)),
+  tests/packed/test_packed_walls.py (KV cache 2 x the segments' slots, text + SHIFT / 2), tests/test_skip_positions.py
+  (_b2b_resumed_single, _other_slot, _entry_kinds(kinds, given)). No model change.
+- Resumed b2b: two request sets (packed: slots [0, n) and [n, 2n), set 1's text k x SHIFT + SHIFT / 2; single served
+  entry: slot 0 and the KV cache's last slot, ids chunk / 2 further), each a chain of contiguous chunks whose kinds
+  alternate; round j = [steady chunk of set j % 2, resumed chunk (write_start = start + 128) of set 1 - j % 2], N =
+  LADDER_B2B_N rounds, no sync between, one at the end. So every steady chunk continues its own set's previous chunk
+  (real window / engram carry), and every timed chunk is in another slot set and at a new position than the one before.
+  Each timed run starts 64 x (run mod 16) rows lower (no position repeats run to run). Share = round wall - the rung's
+  b2b steady wall (resumed_b2b_wall_ms / _tok_s over len - 128 a segment; _pair_wall_ms = the round). Warm-up and
+  build check: time_b2b (timed runs refuse misses; _new_programs recorded).
+- Steady: the synced steady timing (warm-up + WALL_RUNS synced runs) is gone from the packed ladder and from the served
+  entry of test_skip_positions; the steady names (ladder_<path>_steady_wall_ms / ladder_<path>_tok_s / _host_exposed_ms,
+  steady_wall_ms / steady_tok_s / steady_host_ms) now carry the b2b wall (record extra source="back to back";
+  steady_wall_source_p<p>). Steady device ms / phases / gathers: one profiled synced chunk after the b2b runs. The
+  synced resumed wall stays (diagnostic). serving_extra_ms = serving wall (synced, acks) - the b2b steady wall. The
+  private entry (SKIP_ENTRY=both) keeps its synced walls (it has no b2b path).
+- DRAM: the ladder's KV cache now holds 2 x nmax slots (0.14 GiB a slot a chip, HS.4: >= 8.27 GiB free); the DRAM
+  probe gets nslots = 2 x nmax, so its serving figure still subtracts the unused slots.
+- Per-chunk values (rule 20): positions, slots, write_start of every timed chunk reach the device as the engine input
+  (make_packed_input / payload_tensor, before the clock) and the chunk descriptor of prefill_packed / prefill_chunk;
+  no test-side slicing, nothing new on the model path.
+- Host-only mock check of the chain (fake runtime, no device): slots / starts / write_starts as above.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate RB.1 --spec $BRINGUP_SPEC --check`.

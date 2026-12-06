@@ -29,7 +29,7 @@ layer (a segment) on the same command queue, no host sync), the same warm-up / m
 ``HostSplit``: the serving entry's host work item by item (wrapped callables, perf_counter ms per call).
 
 Back to back (BB.1, OWNER 2026-12-05: the engine runs a request's chunks back to back): per rung also the steady chunks
-measured BACK TO BACK, next to the synced steady wall. One timed run: the real previous chunk (untimed, synced), then
+measured BACK TO BACK (since RB.1 the only steady wall). One timed run: the real previous chunk (untimed, synced), then
 LADDER_B2B_N (default 3) consecutive chunks of the same requests (each segment at its next position: chunk j at
 base + j x its length, so every timed chunk is at a new position and carries its window / engram tail from the chunk
 just before), every engine input made before the clock, NO sync between them, one sync at the end; wall / N. base = h,
@@ -39,6 +39,28 @@ the harness's blocking ids readback would sync every chunk. Warm-up (``time_b2b`
 run adds no program-cache entry; then WALL_RUNS timed runs with program-cache misses refused (0 builds after warm-up,
 recorded as <...>b2b_new_programs), the median. Metrics: ladder_<path>_b2b_wall_ms_p<h>, ladder_<path>_b2b_tok_s_p<h>
 (packed); b2b_wall_ms_p<p>, b2b_tok_s_p<p> (test_skip_positions, the served entry). Timing only: no output read.
+
+Steady = back to back only (RB.1, OWNER 2026-12-06): the synced steady timing is gone; the steady metric names
+(ladder_<path>_steady_wall_ms_p<h>, ladder_<path>_tok_s_p<h>, ladder_<path>_host_exposed_ms_p<h>; test_skip_positions'
+steady_wall_ms_p<p>, steady_tok_s_p<p>, steady_host_ms_p<p>) carry the back-to-back wall (source "back to back"); the
+steady device ms / phases / gathers still come from one profiled synced chunk after the back-to-back runs (the
+real-time profiler needs a synced window). serving_extra_ms = the serving wall (synced, D2H acks) - that wall.
+
+Resumed back to back (RB.1, OWNER 2026-12-06: tt-d-gen runs a resumed chunk right behind another request's chunk, no
+sync): two sets of requests, set 0 in slots [0, n) and set 1 ("the other request(s)") in slots [n, 2n) (segment k of
+set 1 reads ``text`` from k x shift + shift / 2: a different stretch), each a chain of contiguous chunks whose kinds
+alternate. One timed run = LADDER_B2B_N rounds; round j = [the steady chunk of set j % 2, then the resumed chunk
+(write_start = start + 128: the bounded replay) of set 1 - j % 2], both at base + j x the segment's length; so every
+steady chunk continues its set's chunk just before it (the real window / engram carry), every timed chunk sits in a
+different slot set and at a new position than the chunk before it. Before the clock: set 0's real previous chunk
+(synced) and every engine input. NO sync between the 2N chunks, one at the end: pair = wall / N (a steady + a resumed
+chunk); the resumed chunk's share = pair - the same rung's back-to-back steady wall (resumed_b2b_wall_ms; tok/s over
+its new rows, length - 128 a segment). Every timed run starts 64 x (run mod 16) rows lower (``resumed_b2b``): no
+position of one timed run repeats in the next. Warm-up / timed runs / builds: ``time_b2b`` (0 builds after warm-up).
+Metrics: ladder_<path>_resumed_b2b_{wall_ms,tok_s,pair_wall_ms,new_programs,...}_p<h> (packed);
+resumed_b2b_{wall_ms,tok_s,pair_wall_ms,new_programs,...}_p<p> (test_skip_positions, the served entry, slot 0 and the
+other request's slot). The synced resumed wall stays as a diagnostic (ladder_<path>_resumed_wall_ms_p<h>,
+resumed_wall_ms_p<p>).
 """
 
 from __future__ import annotations
@@ -69,7 +91,8 @@ ITEM_VARS = ("LADDER_POS", "LADDER_CASES", "LADDER_SERVING", "LADDER_B2B_N")
 SERVING_RUNS = 5  # the serving wall: timed runs after its warm-up (median)
 REST = "rest: host Python between the wrapped calls (wall - the items)"
 B2B_N = 3  # BB.1: consecutive chunks a back-to-back timed run (LADDER_B2B_N)
-B2B_WARM = 2  # BB.1: back-to-back warm-up runs at least (after the synced steady walls: the programs are mostly built)
+B2B_WARM = 2  # BB.1: back-to-back warm-up runs at least (after the synced resumed walls: the programs are mostly built)
+RB_SHIFTS = 16  # RB.1: the resumed back-to-back runs start 64 x (run mod RB_SHIFTS) rows lower (no position repeats)
 
 
 def on() -> bool:
@@ -179,6 +202,28 @@ def time_b2b(mesh, one_run, runs: int | None = None) -> dict:
         "warm_runs": len(warm),
         "new_programs": -1 if e0 is None or e1 is None else e1 - e0,
     }
+
+
+def resumed_share(t: dict, steady_wall: float, new: int) -> dict:
+    """RB.1: a resumed back-to-back timing (``time_b2b`` of rounds [steady chunk, resumed chunk], wall a round) ->
+    the resumed chunk's share: pair - ``steady_wall`` (the rung's back-to-back steady wall), its tok/s over ``new``
+    rows (0 when the share is not positive: recorded, never hidden)."""
+    share = round(t["wall"] - steady_wall, 1)
+    return {
+        **t,
+        "pair": t["wall"],
+        "pair_runs": t["runs"],
+        "wall": share,
+        "steady_wall": steady_wall,
+        "new": new,
+        "tok_s": round(new / (share / 1e3), 1) if share > 0 else 0.0,
+    }
+
+
+def rb_bases(base: int, span: int) -> int:
+    """RB.1: how many different starts (64 rows apart, downwards from ``base``) the resumed back-to-back runs cycle
+    through: RB_SHIFTS, fewer only where the previous chunk would leave the history (base - 64 (k - 1) >= span)."""
+    return max(1, min(RB_SHIFTS, (base - span) // 64 + 1))
 
 
 def alloc_failure(e: BaseException) -> str | None:
@@ -442,15 +487,20 @@ def packed_ladder(
     rows = []
     it = [0]
 
-    def chunk(h: int, prev: bool, ws: bool, back=None):
+    def chunk(h: int, prev: bool, ws: bool, back=None, group: int = 0):
+        """``group`` (RB.1): 0 = the ladder's requests (slots [0, n)), 1 = the other requests (slots [n, 2n), text
+        from k x shift + shift / 2)."""
         order = [(k + it[0]) % n for k in range(n)]  # chunk position j holds segment order[j]
         segs, ids, sts = [], [], []
         for k in order:
             s = h - (0 if back is None else back[k]) - (lens[k] if prev else 0)
             w = s + REPLAY if (ws and not prev) else None
-            segs.append(Segment(k, s, s + lens[k], w))
-            ids.append(text[k * shift + s : k * shift + s + lens[k]].long())
-            sts.append(states[k])
+            slot = group * n + k
+            segs.append(Segment(slot, s, s + lens[k], w))
+            o = k * shift + group * (shift // 2) + s
+            assert o + lens[k] <= len(text), f"the text ({len(text)}) is too short for segment {k} at {s} (set {group})"
+            ids.append(text[o : o + lens[k]].long())
+            sts.append(states[k] if group == 0 else runtime.state(kv, slot))
         return make_desc(segs), ids, sts
 
     def harness(
@@ -528,7 +578,7 @@ def packed_ladder(
                 continue
             try:
                 row = {}
-                for kind, ws in (("steady", False), ("resumed", True)):
+                for kind, ws in (("resumed", True),):  # (the synced resumed wall: RB.1's diagnostic)
 
                     def one_run():
                         harness(h, True, ws)  # the real previous chunk, untimed
@@ -552,9 +602,10 @@ def packed_ladder(
                     for ph, ms in phases.items():
                         record(f"{pre}_device_ms_{ph}_p{h}", round(ms, 2))
                     print(
-                        f"LADDER {path} p{h} {kind}: wall {t['wall']} ms (runs {t['runs']}, spread {t['spread']}, "
-                        f"warm-up {t['warm_runs']}), device {dev:.2f} ms, {new / (t['wall'] / 1e3):.0f} new tok/s, "
-                        f"{gathers} history gathers traced in the timed chunk; phases (sections' slowest chip) "
+                        f"LADDER {path} p{h} {kind} (synced, diagnostic): wall {t['wall']} ms (runs {t['runs']}, "
+                        f"spread {t['spread']}, warm-up {t['warm_runs']}), device {dev:.2f} ms, "
+                        f"{new / (t['wall'] / 1e3):.0f} new tok/s, {gathers} history gathers traced in the timed "
+                        "chunk; phases (sections' slowest chip) "
                         + ", ".join(f"{k} {v:.2f}" for k, v in sorted(phases.items(), key=lambda x: -x[1])),
                         flush=True,
                     )
@@ -572,10 +623,58 @@ def packed_ladder(
                     f"LADDER {path} p{h} back to back ({b2b['chunks']} chunks from {b2b['base']}, serving entry, no "
                     f"sync between): {b2b['wall']} ms a chunk (runs {b2b['runs']}, spread {b2b['spread']}, warm-up "
                     f"{b2b['warm_runs']}, timed runs built {b2b['new_programs']} programs), "
-                    f"{sum(lens) / (b2b['wall'] / 1e3):.0f} new tok/s; synced steady {row['steady']['wall']} ms",
+                    f"{sum(lens) / (b2b['wall'] / 1e3):.0f} new tok/s",
                     flush=True,
                 )
-                st = row["steady"]
+                # steady = back to back only (RB.1): the device ms / phases / gathers of one profiled synced chunk
+                harness(h, True, False)
+                _, (dev, gathers, phases) = harness(h, False, False, prof=True)
+                it[0] += 1
+                row["steady"] = st = {
+                    "wall": b2b["wall"],
+                    "runs": b2b["runs"],
+                    "spread": b2b["spread"],
+                    "warm_runs": b2b["warm_runs"],
+                    "device": dev,
+                    "gathers": gathers,
+                    "new": sum(lens),
+                    "phases": phases,
+                    "source": "back to back",
+                }
+                pre = f"ladder_{path}_steady"
+                record(f"{pre}_wall_ms_p{h}", st["wall"], source="back to back")
+                record(f"{pre}_wall_ms_runs_p{h}", st["runs"], source="back to back")
+                record(f"{pre}_wall_ms_spread_p{h}", st["spread"], source="back to back")
+                record(f"{pre}_device_ms_p{h}", round(dev, 2))
+                record(f"{pre}_tok_s_p{h}", round(st["new"] / (st["wall"] / 1e3), 1), source="back to back")
+                for ph, ms in phases.items():
+                    record(f"{pre}_device_ms_{ph}_p{h}", round(ms, 2))
+                print(
+                    f"LADDER {path} p{h} steady: profiled synced chunk device {dev:.2f} ms, {gathers} history gathers "
+                    "traced; phases (sections' slowest chip) "
+                    + ", ".join(f"{k} {v:.2f}" for k, v in sorted(phases.items(), key=lambda x: -x[1])),
+                    flush=True,
+                )
+                row["resumed_b2b"] = rb = packed_resumed_b2b(runtime, kv, mesh, chunk, h, lens, top, it, b2b["wall"])
+                pre = f"ladder_{path}_resumed_b2b"
+                record(f"{pre}_wall_ms_p{h}", rb["wall"], steady_b2b=rb["steady_wall"], pair=rb["pair"])
+                record(f"{pre}_tok_s_p{h}", rb["tok_s"], new=rb["new"])
+                record(f"{pre}_pair_wall_ms_p{h}", rb["pair"])
+                record(f"{pre}_pair_wall_ms_runs_p{h}", rb["pair_runs"])
+                record(f"{pre}_pair_wall_ms_spread_p{h}", rb["spread"])
+                record(f"{pre}_warm_runs_p{h}", rb["warm_runs"])
+                record(f"{pre}_new_programs_p{h}", rb["new_programs"])
+                record(f"{pre}_rounds", rb["rounds"])
+                record(f"{pre}_first_start_p{h}", rb["base"])
+                print(
+                    f"LADDER {path} p{h} resumed back to back ({rb['rounds']} rounds [steady of the other set, resumed]"
+                    f" from {rb['base']} (- 64 x run mod {rb['bases']}), serving entry, no sync between): "
+                    f"{rb['pair']} ms a round (runs {rb['pair_runs']}, spread {rb['spread']}, warm-up "
+                    f"{rb['warm_runs']}, timed runs built {rb['new_programs']} programs); resumed share "
+                    f"{rb['wall']} ms (- steady b2b {rb['steady_wall']}), {rb['tok_s']:.0f} new tok/s; synced resumed "
+                    f"{row['resumed']['wall']} ms",
+                    flush=True,
+                )
                 record(f"ladder_{path}_tok_s_p{h}", round(st["new"] / (st["wall"] / 1e3), 1))
                 record(f"ladder_{path}_device_ms_p{h}", round(st["device"], 2))
                 record(f"ladder_{path}_host_exposed_ms_p{h}", round(st["wall"] - st["device"], 1))
@@ -662,6 +761,52 @@ def packed_b2b(runtime, kv, mesh, chunk, h: int, lens, top: int, it) -> dict:
                 ttnn.deallocate(inp)
 
     return {**time_b2b(mesh, one_run), "chunks": n, "base": base, "new": sum(lens)}
+
+
+def packed_resumed_b2b(runtime, kv, mesh, chunk, h: int, lens, top: int, it, steady_wall: float) -> dict:
+    """RB.1: the packed resumed chunk back to back at history ``h`` (module docstring): ``chunk(h, prev, ws, back,
+    group)`` the ladder's chunk maker (group 1: the other requests' slots). Each timed run: set 0's previous chunk
+    through the serving entry (synced), then N rounds [steady chunk of set j % 2, resumed chunk of set 1 - j % 2]
+    through prefill_packed (acks off), no sync between, one at the end; pair = wall / N; the resumed share = pair -
+    ``steady_wall``."""
+    import ttnn
+
+    model = runtime.model
+    n, nseg = b2b_n(), len(lens)
+    base0 = b2b_base(h, max(lens), n, top)
+    nb = rb_bases(base0, max(lens))
+    run = [0]
+
+    def one_run():
+        base = base0 - 64 * (run[0] % nb)  # (every timed run at new positions)
+        run[0] += 1
+        desc, ids, _ = chunk(base, True, False)
+        inp = runtime.make_packed_input(desc, ids)
+        try:
+            runtime.prefill_packed(inp, kv, desc, acks=False)  # set 0's real previous chunk, untimed
+            model.sync()
+        finally:
+            ttnn.deallocate(inp)
+        work = []
+        try:
+            for j in range(n):
+                back = [-j * lens[k] for k in range(nseg)]
+                for group, ws in ((j % 2, False), (1 - j % 2, True)):  # the other set's steady, then the resumed
+                    it[0] += 1  # (every chunk its own lane order)
+                    desc, ids, _ = chunk(base, False, ws, back, group)
+                    work.append((runtime.make_packed_input(desc, ids), desc))  # (the engine's H2D: before the clock)
+            model.sync()
+            t0 = time.time()
+            for inp, desc in work:
+                runtime.prefill_packed(inp, kv, desc, acks=False)
+            model.sync()
+            return round((time.time() - t0) * 1e3 / n, 1)
+        finally:
+            for inp, _ in work:
+                ttnn.deallocate(inp)
+
+    t = time_b2b(mesh, one_run)
+    return {**resumed_share(t, steady_wall, sum(lens) - nseg * REPLAY), "rounds": n, "base": base0, "bases": nb}
 
 
 SPLIT_RUNS = 7  # the host split: chunks measured (median per item), after the walls' warm-up
@@ -757,12 +902,12 @@ def ladder_table(path: str, title: str, rows: list) -> str:
     """The path's ladder table (markdown): the metric ladder_<path>_table (and printed)."""
     head = [
         "history",
-        "steady wall ms (spread)",
-        "new tok/s",
-        "back-to-back wall ms a chunk (spread)",
-        "back-to-back new tok/s",
-        "resumed wall ms",
-        "device ms",
+        "steady wall ms a chunk, back to back (spread)",
+        "steady new tok/s",
+        "resumed wall ms a chunk, back to back (round: steady + resumed, spread)",
+        "resumed new tok/s, back to back",
+        "resumed synced wall ms (diagnostic)",
+        "steady device ms",
         "exposed host ms",
         "serving wall ms (prefill entry + D2H ack)",
         "gathers traced",
@@ -777,11 +922,11 @@ def ladder_table(path: str, title: str, rows: list) -> str:
         sw = "-" if sv is None else f"{sv['wall']:.1f}"
         d = r.get("dram")
         dr = "-" if d is None else f"{d['peak_gib']} / {d['serving_gib']} / {d['free_gib']}"
-        bb = r.get("b2b")
-        bw = "-" if bb is None else f"{bb['wall']:.1f} ({bb['spread']:.1f})"
-        bt = "-" if bb is None else f"{bb['new'] / (bb['wall'] / 1e3):.0f}"
+        rb = r.get("resumed_b2b")
+        rw = "-" if rb is None else f"{rb['wall']:.1f} ({rb['pair']:.1f}, {rb['spread']:.1f})"
+        rt = "-" if rb is None else f"{rb['tok_s']:.0f}"
         lines.append(
-            f"| {h} | {st['wall']:.1f} ({st['spread']:.1f}) | {st['new'] / (st['wall'] / 1e3):.0f} | {bw} | {bt} | "
+            f"| {h} | {st['wall']:.1f} ({st['spread']:.1f}) | {st['new'] / (st['wall'] / 1e3):.0f} | {rw} | {rt} | "
             f"{rs['wall']:.1f} | "
             f"{st['device']:.1f} | {st['wall'] - st['device']:.1f} | {sw} | {st['gathers']} | {dr} |"
         )

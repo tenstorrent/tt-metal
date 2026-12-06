@@ -1,0 +1,46 @@
+{
+ "used": [
+  {
+   "id": "DS41-347",
+   "how": "every resumed back-to-back timed run starts 64 x (run mod 16) rows lower and alternates slot sets, so a position-keyed program build cannot hide behind a repeated position; time_b2b refuses misses in the timed runs",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-363",
+   "how": "the resumed chunk runs the one glued call like steady (replay rows as shifted served writes), so the resumed share is taken as round wall - the b2b steady wall at the same rung",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how the ladder should split a back-to-back pair into its two chunks (no device-side per-chunk stamp in the harness): taken as round - the b2b steady wall"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change (ladder_common.py, test_packed_walls.py, test_skip_positions.py); no kernel, fork or weight touched, nothing padded"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "RB.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T18:17:45",
+  "head": "9c40715932e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RB.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/RB.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py"
+  ]
+ }
+}

@@ -77,10 +77,15 @@ segment its own serving slot at history h, steady and resumed, the real previous
 one profiled run (device ms), the serving wall through runtime.prefill_packed with the D2H ack a layer and segment.
 Metrics ladder_<path>_{steady,resumed}_wall_ms_p<h>, ladder_<path>_tok_s_p<h>, ladder_<path>_device_ms_p<h>,
 ladder_<path>_host_exposed_ms_p<h>, ladder_<path>_serving_wall_ms_p<h>, fits_<path>_p<h>; the table: the metric
-ladder_<path>_table. BB.1 (OWNER 2026-12-05): beside the synced steady wall, the steady chunks BACK TO BACK (the
+ladder_<path>_table. BB.1 (OWNER 2026-12-05): the steady chunks BACK TO BACK (the
 engine's pattern: LADDER_B2B_N consecutive chunks of the same requests at their next positions through the serving
 entry, no sync between, one at the end, wall / N; ladder_common's docstring): ladder_<path>_b2b_wall_ms_p<h>,
-ladder_<path>_b2b_tok_s_p<h>, ladder_<path>_b2b_new_programs_p<h> (0).
+ladder_<path>_b2b_tok_s_p<h>, ladder_<path>_b2b_new_programs_p<h> (0). RB.1 (OWNER 2026-12-06): steady = back to back
+only (the steady names carry the b2b wall; no synced steady timing), and the RESUMED chunk back to back: N rounds of
+[a steady chunk of the other requests (slots [n, 2n), the KV cache holds 2 x the segments' slots), the resumed chunk],
+no sync between, one at the end; the resumed share = round wall - the b2b steady wall:
+ladder_<path>_resumed_b2b_wall_ms_p<h>, ladder_<path>_resumed_b2b_tok_s_p<h>, ladder_<path>_resumed_b2b_pair_wall_ms_p<h>,
+ladder_<path>_resumed_b2b_new_programs_p<h> (0); the synced resumed wall stays (diagnostic).
 
 PB.9X (PACKED_ROUTE): the fresh lane cases (lanes4x2k; lanes4x1600: four ~1.6k requests, padded lanes) go through THE
 SERVING ENTRY: the adapter's runtime (adapter.build_runtime through the model's one load path), the engine-owned KV
@@ -1028,17 +1033,20 @@ def _ladder(mesh, layers, monkeypatch) -> None:
     want = max(cap, int(S.data["target"]["seq"]))
     monkeypatch.setitem(S.data["target"], "seq", want)
     nmax = max(len(L.CASES[c]) for c in cases)
-    monkeypatch.setenv("WALLS_FRESH_SLOTS", str(nmax))  # (the runtime's KV cache: one slot a segment)
+    # (the runtime's KV cache: one slot a segment, twice: RB.1's resumed back to back runs the other requests' chunks
+    # in slots [n, 2n))
+    monkeypatch.setenv("WALLS_FRESH_SLOTS", str(2 * nmax))
     runtime, adapter, hf, params = SP._runtime(mesh, layers, CHUNK, want)
     model = runtime.model
     loaded = model.skip_mode
     if loaded != "decode":
         model.use_decoder_skip("decode")
     pos = L.positions()
-    ahead = max(2048 + CHUNK, L.b2b_n() * max(max(L.CASES[c]) for c in cases))  # (BB.1: the back-to-back chunks)
+    # (BB.1 / RB.1: the back-to-back chunks; RB.1's other requests read the text SHIFT / 2 further)
+    ahead = max(2048 + CHUNK, L.b2b_n() * max(max(L.CASES[c]) for c in cases) + SHIFT // 2)
     text = PositionGolden(S, (nmax - 1) * SHIFT + max(pos) + ahead, CHUNK).tokens()
     kv = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=hf, params=params)
-    dram_cb = _ladder_dram_probe(mesh, model, full_layers(), kv, nmax, runtime, want)  # PK8.1: DRAM a chip a rung
+    dram_cb = _ladder_dram_probe(mesh, model, full_layers(), kv, 2 * nmax, runtime, want)  # PK8.1: DRAM a chip a rung
     all_rows = []
     try:
         for case in cases:
