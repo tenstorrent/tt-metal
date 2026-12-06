@@ -90,8 +90,8 @@ class ModelOptions:
     mtp_pair_users: int | None = None  # live users served by the slice's QSA pair: lanes mode default B / 2 (balanced), plain default B (pair 0 takes all)
     # ---- WP4: the converter chips of a multi-device mesh, in device order (None = one slice); the MTP round needs the QSA pair of every device
     mesh_chips: tuple | None = None
-    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default OFF; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
-    v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "off"))
+    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
+    v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "moe"))
 
     def __post_init__(self):
         if not 1 <= self.live <= self.users:

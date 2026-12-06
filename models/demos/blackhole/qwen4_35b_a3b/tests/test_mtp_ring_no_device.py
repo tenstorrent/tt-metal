@@ -197,9 +197,9 @@ def test_dead_row_mode_validation_and_default(monkeypatch):
     with pytest.raises(ValueError, match="v2_dead_rows"):  # allow-pytest.raises: run with --noconftest
         effective_dead_rows("tok", 4)
     monkeypatch.delenv("QWEN4_V2_DEAD_ROWS", raising=False)
-    assert ModelOptions().v2_dead_rows == "off"  # default OFF
-    monkeypatch.setenv("QWEN4_V2_DEAD_ROWS", "moe")
-    assert ModelOptions().v2_dead_rows == "moe"
+    assert ModelOptions().v2_dead_rows == "moe"  # default moe (D-75), no-op at B = 16
+    monkeypatch.setenv("QWEN4_V2_DEAD_ROWS", "off")
+    assert ModelOptions().v2_dead_rows == "off"  # opt-out
     assert ModelOptions(v2_dead_rows="ple").v2_dead_rows == "ple"
 
 

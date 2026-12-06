@@ -340,6 +340,7 @@ def run_loop(mesh, a):
     for batch in a.batches.split(","):
         prompts = H.batch_prompts(a, batch)
         stamps, walls = [], []
+        m.phase_s = {}
         res = m.generate_mtp(
             prompts, a.new_tokens, on_round=lambda r, ro: (stamps.append(time.perf_counter()), walls.append(ro.wall_s))
         )
@@ -353,8 +354,13 @@ def run_loop(mesh, a):
                    tokens_per_round_per_user=round(tpr, 3), wall_per_round_ms_median=round(med * 1e3, 3),
                    round_wall_ms_median=round(statistics.median(walls[4:]) * 1e3, 3) if len(walls) > 4 else None,
                    tok_s_user_wall=round(tpr / med, 2), prefill_s=round(res.prefill_s, 1), **H.spreads(res.rounds, B))  # fmt: skip
+        ph = {
+            k: round(statistics.median(v[8:]) * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
+        }  # steady rounds, host ms (read_wait = the device round)
+        row["phase_ms"] = ph
         out.append(row)
         emit(**row)
+    m.phase_s = None
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
     tot = (rnd + com) / 1e3
     emit(ev="loop_replay_only", dead_rows=m.v2.dead_rows, live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
@@ -400,10 +406,142 @@ def run_experts(mesh, a):
     m.close()
 
 
+# ------------------------------------------------------------------------------------------------ hostbench
+def run_hostbench(mesh, a):
+    """WP7a, no model: what the per-round feeds of the V2 round cost on the ring.  The 21 per-lane QSA tables of the 2 pairs (``StepInputs.host_lanes``) are converted
+    (``PerDevice.hosts``), assembled (``from_host_shards``) and copied in place (``copy_host_to_device_tensor``) the way ``QsaShard.set_lane_pos`` does; compared with ONE
+    packed copy of the same bytes, with the 10 small mask tensors, and with the cost of a single tiny copy."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import lane_positions
+
+    B = a.live
+    h, n, ctx = B // 2, B, a.context + 128
+    pd = msl.PerDevice(mesh)
+    pairs = [int(c) // 2 for c in CHIPS]
+    g = torch.Generator().manual_seed(0)
+    cos, sin = torch.randn(ctx, 64, generator=g), torch.randn(ctx, 64, generator=g)
+    si = qs.StepInputs(qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, h, ctx), 0, cos, sin, h, 2)
+    rng = np.random.default_rng(0)
+
+    def lanes():
+        lp = lane_positions(rng.integers(100, 3000, size=B), B, h)
+        return {p: si.host_lanes(lp[16 * p : 16 * p + n]) for p in set(pairs)}
+
+    def med(fn, reps=50):
+        ts = []
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            fn()
+            ts.append(time.perf_counter() - t0)
+        return round(statistics.median(ts) * 1e6, 1)
+
+    def sync():
+        ttnn.synchronize_device(mesh)
+
+    by_pair = lanes()
+    names = list(by_pair[pairs[0]])
+    dev = {
+        nm: pd.upload(
+            [by_pair[p][nm][0] for p in pairs],
+            by_pair[pairs[0]][nm][1],
+            by_pair[pairs[0]][nm][2],
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for nm in names
+    }
+    emit(
+        ev="hb_setup",
+        live=B,
+        tensors=len(names),
+        bytes_per_pair=sum(t.numel() * t.element_size() for t, _, _ in by_pair[pairs[0]].values()),
+    )
+    emit(ev="hb_host_lanes_x2pairs_us", us=med(lanes, 30))
+    hosts = {
+        nm: pd.hosts([by_pair[p][nm][0] for p in pairs], by_pair[pairs[0]][nm][1], by_pair[pairs[0]][nm][2])
+        for nm in names
+    }
+    emit(
+        ev="hb_convert_all_us",
+        us=med(
+            lambda: [
+                pd.hosts([by_pair[p][nm][0] for p in pairs], by_pair[pairs[0]][nm][1], by_pair[pairs[0]][nm][2])
+                for nm in names
+            ],
+            30,
+        ),
+    )
+    emit(ev="hb_from_host_shards_all_us", us=med(lambda: [pd.shards(hosts[nm]) for nm in names], 30))
+    shards = {nm: pd.shards(hosts[nm]) for nm in names}
+
+    def copy_all():
+        for nm in names:
+            ttnn.copy_host_to_device_tensor(shards[nm], dev[nm])
+
+    emit(ev="hb_copy21_enqueue_us", us=med(copy_all, 30))
+    sync()
+
+    def copy_all_sync():
+        copy_all()
+        sync()
+
+    emit(ev="hb_copy21_plus_sync_us", us=med(copy_all_sync, 30))
+    emit(ev="hb_sync_idle_us", us=med(sync, 50))
+    big = ["keep_bits", "fill", "neg_mask"]
+    emit(
+        ev="hb_copy_big3_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(shards[nm], dev[nm]) for nm in big], sync()), 30),
+    )
+    small = [nm for nm in names if nm not in big]
+    emit(
+        ev="hb_copy_small18_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(shards[nm], dev[nm]) for nm in small], sync()), 30),
+        tensors=len(small),
+    )
+    one = small[0]
+    emit(
+        ev="hb_copy_one_tiny_plus_sync_us",
+        name=one,
+        us=med(lambda: (ttnn.copy_host_to_device_tensor(shards[one], dev[one]), sync()), 50),
+    )
+    # one packed copy of the same bytes per device (uint32 words, what a device-side unpack would receive)
+    words = [
+        torch.cat(
+            [
+                by_pair[p][nm][0].reshape(-1).view(torch.uint8)
+                if by_pair[p][nm][0].dtype != torch.bfloat16
+                else by_pair[p][nm][0].reshape(-1).view(torch.uint8)
+                for nm in names
+            ]
+        )
+        for p in pairs
+    ]
+    pad = (-words[0].numel()) % 4
+    packed = [torch.cat([w, torch.zeros(pad, dtype=torch.uint8)]).view(torch.int32).reshape(1, 1, 1, -1) for w in words]
+    pdev = pd.upload(packed, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+    emit(ev="hb_packed_bytes", bytes=packed[0].numel() * 4)
+    phost = pd.shards(pd.hosts(packed, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))
+    emit(ev="hb_copy_packed1_plus_sync_us", us=med(lambda: (ttnn.copy_host_to_device_tensor(phost, pdev), sync()), 50))
+    emit(ev="hb_pack_convert_us", us=med(lambda: pd.shards(pd.hosts(packed, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)), 50))
+    # the 10 small mask tensors (6 PLE taps + 2 writes + 2 accepts: tile bf16 [9,1,32,1] / [1,1,B,1])
+    masks = [torch.zeros(9, 1, 32, 1).bfloat16() for _ in range(8)] + [
+        torch.zeros(1, 1, B, 1).bfloat16(),
+        torch.zeros(1, B, 1, 1).bfloat16(),
+    ]
+    mdev = [ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh) for m in masks]
+    mhost = [ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for m in masks]
+    emit(
+        ev="hb_masks10_replicated_copy_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(hh, dd) for hh, dd in zip(mhost, mdev)], sync()), 50),
+    )
+    emit(ev="hb_done")
+
+
 # ------------------------------------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe"])
+    ap.add_argument(
+        "mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench"]
+    )
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--layer-ids", default=None)
     ap.add_argument("--live", type=int, default=4)
@@ -425,7 +563,7 @@ def main():
         "--dead-rows",
         choices=["off", "ple", "moe"],
         default=None,
-        help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else off)",
+        help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else moe)",
     )
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)
@@ -445,6 +583,8 @@ def main():
             H.run_g1(mesh, a, builder=make_builder(mesh, a))
         elif a.mode == "arprobe":
             run_arprobe(mesh, a)
+        elif a.mode == "hostbench":
+            run_hostbench(mesh, a)
         elif a.mode == "dup":
             run_dup(mesh, a)
         elif a.mode == "dupv2":

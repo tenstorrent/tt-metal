@@ -85,7 +85,7 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 # ---- WP5: dead rows that route like a live row -------------------------------------------------------------------------------------------------
 # The rows 2B..31 of the carrier are dead (their outputs are never read).  After the PLE injection they are EXACTLY zero (``keep_x`` + ``down`` only carry the live rows), so from layer 1
 # on every dead row has the same all-zero router input, whose top-k is a fixed set of ~7 experts in the id range 0..63: chip 0 works on ~6 more experts per layer than the others at
-# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default off):
+# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default moe (D-75; ``off`` = opt-out)):
 #   ple: the PLE ``down`` matrix also copies row 0 of the second call into the dead rows (free: a constant, no op added); the dead rows then carry user 0's d row from layer 1 on, but their
 #        attention output stays 0, so they drift away from it: the router sees "a live-like row" (one more expert set, spread over the chips, not all in 0..63).
 #   moe: a 0/1 [32, 32] matmul (live rows identity, dead rows = row 0) on the MoE input of every layer incl. the MTP layer (41 small matmuls): the dead rows' router input IS live row 0's, so
@@ -357,6 +357,7 @@ class MtpV2Model(Qwen4Model):
         self._cm = None  # the commit trace
         self._override = None  # prefill rounds (eager): (lane u tokens, lane B + u tokens | None) for the MTP token row
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
+        self.phase_s = None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
 
     def set_expert_log(self, log) -> None:
         self.expert_log = log
@@ -441,6 +442,12 @@ class MtpV2Model(Qwen4Model):
             self.parts.upload_ple_rows(st.view(torch.bfloat16), buf)
         return ctx_after
 
+    def _ph(self, name: str, t0: float) -> float:
+        t1 = time.perf_counter()
+        if self.phase_s is not None:
+            self.phase_s.setdefault(name, []).append(t1 - t0)
+        return t1
+
     def round(self, x: torch.Tensor, d: torch.Tensor, pos):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``."""
@@ -451,21 +458,28 @@ class MtpV2Model(Qwen4Model):
         pos = np.asarray(pos, dtype=np.int64)
         if int(pos.max()) + 2 > self.opts.context:
             raise ValueError(f"position {int(pos.max())} + 2 exceeds the context {self.opts.context}")
+        tp = time.perf_counter()
         ids = torch.zeros(users, dtype=torch.int64)
         ids[:n], ids[B : B + n] = x, d
         self.parts.upload_ids(ids, self.ids4)
+        tp = self._ph("ids", tp)
         self._feed_positions(pos)
+        tp = self._ph("lane_pos", tp)
         ctx_after = None
         if self.uses_ple:
             ctx_after = self._feed_ple_round(x, d)
+            tp = self._ph("ple_rows", tp)
             self.ple_lane.set_taps(pos)
+            tp = self._ph("ple_taps", tp)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+        tp = self._ph("stages_launch", tp)
         if self.check_chips:
             y, dd = self._read_rows_checked()
         else:
             y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
             dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        self._ph("read_wait", tp)
         self.stats["steps"] += 1
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
@@ -494,9 +508,11 @@ class MtpV2Model(Qwen4Model):
 
     def commit(self, pos, acc):
         """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on."""
+        tp = time.perf_counter()
         self.v2.set_accept(np.asarray(acc))
         if self.ple_lane is not None:
             self.ple_lane.set_writes(pos, acc)
+        tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
             if self._cm is None:
                 self._commit_body()  # eager (compile), a real commit
@@ -504,6 +520,7 @@ class MtpV2Model(Qwen4Model):
                 self._cm, _ = self.driver.capture(self._commit_body)  # records only
             else:
                 self.driver.replay(self._cm, blocking=False)
+                self._ph("commit_launch", tp)
         else:
             self._commit_body()
 
