@@ -1,3 +1,5 @@
+> Superseded 12-06 00:58 PST: the final chat message is MESSAGE.md (cut-arm rows added); the result.json field notes below still hold.
+
 # task 1388: draft of the final hand-off (fill the VBench lines, then copy into result.json)
 
 ## message (posted to the chat as is)
