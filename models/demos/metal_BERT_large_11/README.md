@@ -30,9 +30,8 @@ pytest --disable-warnings models/demos/metal_BERT_large_11/demo/demo.py::test_de
 To answer other questions, replace the entries of `demo/input_data.json`; the demo takes the first
 `BATCH_SIZE` of them.
 
-`test_demo_squadv2` scores the model on SQuAD v2 questions. It reads the dataset with
-`datasets.load_from_disk` from `/mnt/MLPerf/tt_dnn-models/squad_v2`, a Tenstorrent-internal path
-(`models/datasets/dataset_squadv2.py`); its test in `test_demo.py` runs on Wormhole only for now:
+`test_demo_squadv2` scores the model on SQuAD v2 questions, read from a local copy of the dataset
+by `models/datasets/dataset_squadv2.py`; its test in `test_demo.py` runs on Wormhole only for now:
 
 ```sh
 pytest --disable-warnings models/demos/metal_BERT_large_11/demo/demo.py::test_demo_squadv2 -k BATCH_SIZE
