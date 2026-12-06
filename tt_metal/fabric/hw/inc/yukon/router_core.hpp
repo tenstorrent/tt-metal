@@ -33,6 +33,9 @@
 // channels (one per sender DM), so the key is the core, not the channel. Each queue is FIFO, so this keeps a core's
 // requests to a given node in arrival order (and an atomic behind that core's earlier writes) while requests from
 // other cores, or to other nodes, may overtake a parked one.
+// Arrival order is the router's intake order (round-robin over the inbound channels), which follows issue order only
+// within one channel. So ordering is guaranteed per sender DM; a request issued from another DM on the same core is
+// ordered after earlier requests only if the earlier DM's request has completed (credit returned) before the handoff.
 //
 // Fail-stop: on any error the router reports once through Status, then never reads inbound slots or submits again,
 // and step() returns false. A config with more inbound slots than MaxInboundSlots fails at construction (BadConfig).

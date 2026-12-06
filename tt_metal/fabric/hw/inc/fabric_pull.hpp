@@ -27,8 +27,10 @@
 // publish to a dedicated per-DM router queue (owner decision R14); every other build keeps the EDM sender.
 #if defined(YUKON_FABRIC_WORKER)
 using FabricPullSender = tt::tt_fabric::yukon::YukonWorkerSender;
+inline constexpr bool kFabricPullYukonWorker = true;
 #else
 using FabricPullSender = tt::tt_fabric::WorkerToFabricEdmSender;
+inline constexpr bool kFabricPullYukonWorker = false;
 #endif
 
 namespace fabric_api = tt::tt_fabric::linear::experimental;
@@ -125,6 +127,15 @@ using FabricRequestRef =
 // L1 and forward the normal header+payload packet. Nothing is opened: link
 // parameters come from the connection table at
 // MEM_TENSIX_FABRIC_CONNECTIONS_BASE, indexed by the route's direction.
+//
+// Ordering (AllToAll / Yukon router): requests are ordered per sender DM. The
+// requests one DM publishes reach each destination in the order it issued them
+// (an atomic stays behind that DM's earlier writes). Every sender DM has its
+// own router queue, and the router orders a core's requests by the order it
+// takes them in from those queues, not by issue time across DMs. So a request
+// issued from another DM on the same core is ordered after an earlier request
+// only if that earlier DM's request has completed (its credit returned) before
+// the handoff to the second DM.
 class Fabric {
 public:
     Fabric() = default;
@@ -154,6 +165,7 @@ public:
         FabricDataflowBuffer& payload,
         uint64_t remote_noc_address,
         uint32_t size_bytes) {
+        static_assert(!kIsYukonHeader<PacketHeader> || kFabricPullYukonWorker, "Yukon requests need YUKON_FABRIC_WORKER");
         ASSERT(request->used > 0);
 
         // One transaction covering every route: the DFB read pointer advances
@@ -210,7 +222,9 @@ public:
         uint64_t remote_noc_address,
         uint32_t value,
         bool flush) {
+        static_assert(!kIsYukonHeader<PacketHeader> || kFabricPullYukonWorker, "Yukon requests need YUKON_FABRIC_WORKER");
         ASSERT(request->used > 0);
+        ASSERT(is_atomic_aligned(remote_noc_address));
 
         // Chip multicast excludes the source, so our own semaphore is bumped
         // here. The payload path's include_self is a local copy of the entry;
@@ -290,6 +304,7 @@ public:
         uint64_t sem_noc_address,
         uint32_t inc) {
         ASSERT(request->used > 0);
+        ASSERT(is_atomic_aligned(sem_noc_address));
         auto transaction = prepare_transaction(payload, request->source_read_completions);
 
         if (request->include_self) {
@@ -396,6 +411,10 @@ private:
         const FabricMcastRouteArgs<topology>& route,
         tt::tt_fabric::NocSendType type,
         uint8_t completions) {
+        static_assert(
+            topology != tt::tt_fabric::Topology::AllToAll || kFabricPullYukonWorker,
+            "AllToAll requests go to the Yukon router: build the kernel with yukon_worker_defines() "
+            "(YUKON_FABRIC_WORKER), or they are published to an EDM sender and hang");
         ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
 
         request->used = route.num_routes;
@@ -422,6 +441,7 @@ private:
             return route.num_routes;
         } else {
             // The router never decrements for the local node, so it is excluded here or the worker would wait forever.
+            ASSERT(route.routes[0].self_node < tt::tt_fabric::yukon::kMaxFabricNodes);
             return peers_count(tt::tt_fabric::yukon::remote_node_mask(route.routes[0].peer_mask, route.routes[0].self_node));
         }
     }
@@ -460,6 +480,7 @@ private:
             // Nothing forwards, so there are no hops to encode and the routing
             // dword is free to carry the mask itself. The DE turns each set bit
             // into one SWQ on that peer's target queue.
+            ASSERT(route.self_node < tt::tt_fabric::yukon::kMaxFabricNodes);
             packet_header->to_chip_peer_multicast(tt::tt_fabric::yukon::remote_node_mask(route.peer_mask, route.self_node));
         }
     }
@@ -549,6 +570,8 @@ private:
     static void validate_payload_fits(const Sender& sender, const FabricDataflowBuffer& payload, uint32_t size_bytes) {
         // A short send is fine; sending more than the entry holds is not.
         ASSERT(size_bytes > 0 && size_bytes <= payload.get_entry_size());
+        // The header's payload_size_bytes is 16-bit: a larger send would be silently truncated.
+        ASSERT(size_bytes <= std::numeric_limits<uint16_t>::max());
 #if defined(YUKON_FABRIC_WORKER)
         // Header-only publish: the router pulls the payload, so only the header occupies the slot.
         ASSERT(sizeof(tt::tt_fabric::YukonPacketHeader) <= sender.buffer_size_bytes);
@@ -556,6 +579,10 @@ private:
         ASSERT(size_bytes + sizeof(PACKET_HEADER_TYPE) <= sender.buffer_size_bytes);
 #endif
     }
+
+    // NoC atomics only hit word 0 of a 16 B block, so atomic and semaphore targets must be 16 B aligned (the L1
+    // address sits in the low bits of the NoC address).
+    static bool is_atomic_aligned(uint64_t noc_address) { return (noc_address & 0xF) == 0; }
 
     void finish_header_publication() const {
         // Every stateful call reuses its request slots. Wait until the NoC has
