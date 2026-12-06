@@ -1091,9 +1091,12 @@ TEST(InterDomain, RelayingPlanes) {
             Probe pr;
             while (in >> pr.from_asic >> pr.from_chan >> pr.to_asic >> pr.landing_asic >> pr.own_chan >>
                    pr.other_chan >> pr.scatter >> pr.odd) {
-                const Role role = p == me                                                 ? Role::Check
-                                  : d == *peer_domain && device_of.contains(pr.from_asic) ? Role::Send
-                                                                                          : Role::None;
+                Role role = Role::None;
+                if (p == me) {
+                    role = Role::Check;
+                } else if (d == *peer_domain && device_of.contains(pr.from_asic)) {
+                    role = Role::Send;
+                }
                 probes.emplace_back(role, pr);
             }
         }
