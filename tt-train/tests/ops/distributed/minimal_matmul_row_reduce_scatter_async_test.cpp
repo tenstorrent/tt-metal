@@ -413,6 +413,7 @@ void run(const Problem& p, const DeviceInputs& in, const RunOptions& opt) {
     const std::array<ttnn::Tensor, 2> buffers = {make_buffer(p.shape, in.rank4), make_buffer(p.shape, in.rank4)};
     const auto semaphores = make_semaphores(device);
     std::vector<ttnn::Tensor> outputs;
+    outputs.reserve(opt.num_calls);
     for (uint32_t i = 0; i < opt.num_calls; ++i) {
         outputs.push_back(call_op(in, i, buffers[i % 2], semaphores, opt));
     }
