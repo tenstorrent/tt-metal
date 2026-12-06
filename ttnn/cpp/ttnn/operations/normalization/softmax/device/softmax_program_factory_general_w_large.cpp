@@ -6,6 +6,7 @@
 // path must be built at -O3 (this factory sets the compute KernelSpec opt_level to O3, matching legacy).
 // At -O2 GCC fails to fold the LLK addrmod SETC16 inline-asm immediate in the larger fp32 TU and JIT aborts
 // with "impossible constraint in 'asm'"; at O3 it folds and no source workaround is needed.
+// See tenstorrent/tt-metal#67145.
 
 #include "softmax_device_operation.hpp"
 
