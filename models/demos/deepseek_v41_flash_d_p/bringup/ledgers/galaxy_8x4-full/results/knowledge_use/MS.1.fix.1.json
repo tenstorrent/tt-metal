@@ -1,0 +1,58 @@
+{
+ "used": [
+  {
+   "id": "DS41-530",
+   "how": "its Fix (share = per-run difference, report the stall rate) is what ladder_common.resumed_share / time_b2b now do; 21 runs (B2B_RUNS)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-527",
+   "how": "stall definition: runs above the lower quartile + 5 ms (the +8..+50 ms host CPU cluster), ladder_common.stall_rate",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-530",
+   "evidence": "its Fix's premise that >= 21 runs make the median robust does not hold for the resumed pair: MS.1, 3 runs of the same code at 131k, pair medians 179.3/182.2/184.0 (4x2k) and 183.0/188.2/183.2 (8x1k), stall rate 38-52 % (6-chunk pair window); q25 agree within 0.7 %. results/MS.1_report.md, DS41-531",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the stall rate grows with the timed window (a 6-chunk pair run stalls ~2-3x as often as a 3-chunk steady run), so a fixed-run-count median is not robust for longer windows"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-harness timing change only (tests/packed/ladder_common.py, test_packed_walls.py, test_skip_positions.py); no kernel, fork or weight touched, nothing padded"
+  }
+ ],
+ "cited_only": [
+  "DS41-526",
+  "DS41-531"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MS.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T22:40:09",
+  "head": "c37be9ef962",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MS.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MS.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py"
+  ]
+ }
+}

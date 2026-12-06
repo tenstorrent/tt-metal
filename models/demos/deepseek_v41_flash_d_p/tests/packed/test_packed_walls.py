@@ -1042,8 +1042,9 @@ def _ladder(mesh, layers, monkeypatch) -> None:
     if loaded != "decode":
         model.use_decoder_skip("decode")
     pos = L.positions()
-    # (BB.1 / RB.1: the back-to-back chunks; RB.1's other requests read the text SHIFT / 2 further)
-    ahead = max(2048 + CHUNK, L.b2b_n() * max(max(L.CASES[c]) for c in cases) + SHIFT // 2)
+    # (BB.1 / RB.1: the back-to-back chunks, MS.1: 2N a chain on the resumed rounds; the other requests read the text
+    # SHIFT / 2 further)
+    ahead = max(2048 + CHUNK, 2 * L.b2b_n() * max(max(L.CASES[c]) for c in cases) + SHIFT // 2)
     text = PositionGolden(S, (nmax - 1) * SHIFT + max(pos) + ahead, CHUNK).tokens()
     kv = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=hf, params=params)
     dram_cb = _ladder_dram_probe(mesh, model, full_layers(), kv, 2 * nmax, runtime, want)  # PK8.1: DRAM a chip a rung

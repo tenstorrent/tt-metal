@@ -67,8 +67,9 @@ LADDER_B2B_N (default 3) consecutive chunks of the same request in slot 0 (chunk
 that passes the slot's capacity: tests/packed/ladder_common.b2b_base; every timed chunk at a new position, its window /
 engram tail carried from the chunk just before), every engine input made before the clock, through
 runtime.prefill_chunk with no sync between them, one sync at the end; wall / N (ladder_common.time_b2b: warm-up until a
-run adds no program, WALL_RUNS timed runs with misses refused, the median): b2b_wall_ms_p<p>, b2b_tok_s_p<p>,
-b2b_wall_ms_runs_p<p>, b2b_wall_ms_spread_p<p>, b2b_new_programs_p<p> (0), b2b_first_start_p<p>. Timing only.
+run adds no program, B2B_RUNS (21, MS.1) timed runs with misses refused, the median): b2b_wall_ms_p<p>, b2b_tok_s_p<p>,
+b2b_wall_ms_runs_p<p>, b2b_wall_ms_spread_p<p>, b2b_new_programs_p<p> (0), b2b_first_start_p<p>; beside the median
+(MS.1) b2b_wall_ms_q25_p<p> and b2b_stall_rate_p<p> (runs above the lower quartile + 5 ms). Timing only.
 
 RB.1 (OWNER 2026-12-06): for the served entry, steady = back to back only: no synced steady timing; steady_wall_ms_p<p>,
 steady_tok_s_p<p>, steady_host_ms_p<p> carry the back-to-back wall (steady_wall_source_p<p> "back to back"), the
@@ -76,9 +77,12 @@ device ms still from one profiled synced chunk. The RESUMED chunk back to back (
 right behind another request's chunk, no sync): the point's request in slot 0 and another request in the KV cache's
 last slot (its ids chunk / 2 further), each a chain of contiguous chunks whose kinds alternate; a timed run = slot 0's
 previous chunk (synced, untimed), then LADDER_B2B_N rounds [steady chunk of request j % 2, resumed chunk of the other],
-no sync between, one at the end, every timed run 64 x (run mod 16) rows lower; the resumed chunk's share = the round's
-wall - the point's back-to-back steady wall: resumed_b2b_wall_ms_p<p>, resumed_b2b_tok_s_p<p> (4992 new rows at
-5120), resumed_b2b_pair_wall_ms_p<p>, resumed_b2b_new_programs_p<p> (0). The synced resumed wall stays (diagnostic).
+no sync between, one at the end, every timed run 64 x (run mod 16) rows lower; MS.1: then, timed apart in the same run,
+LADDER_B2B_N more rounds continuing both chains with steady chunks only (the run's own steady chunk = wall / 2N); the
+resumed chunk's share = the median over runs of the per-run difference (round's wall - that run's steady chunk):
+resumed_b2b_wall_ms_p<p> (_runs, _q25), resumed_b2b_tok_s_p<p> (4992 new rows at 5120), resumed_b2b_pair_wall_ms_p<p>
+(_q25), resumed_b2b_stall_rate_p<p> (pair runs), resumed_b2b_steady_wall_ms_p<p> (the in-run steady chunk),
+resumed_b2b_new_programs_p<p> (0). The synced resumed wall stays (diagnostic).
 The private entry keeps its synced walls (no back-to-back path).
 
 PB.9C (OWNER 2026-11-21, the ladder's serving column; LADDER_SERVING=0 turns it off): per point also the steady chunk
@@ -396,9 +400,11 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
     if "served" in entries and srv is not None:  # BB.1: the served entry's back-to-back chunks (module docstring)
         nb = LC.b2b_n()
         top = min(int(model.max_seq), int(srv[0].config.max_seq_len))
-        b2b = (nb, LC.b2b_base(p, chunk, nb, top))
+        # (MS.1: the resumed back to back runs 2N chunks a chain: its own base)
+        b2b = (nb, LC.b2b_base(p, chunk, nb, top), LC.b2b_base(p, chunk, 2 * nb, top))
     off = chunk // 2  # RB.1: the other request reads the ids chunk / 2 further (a different stretch)
-    last = p if b2b is None else max(p, b2b[1] + (b2b[0] - 1) * chunk) + off  # (the furthest chunk start)
+    # (the furthest chunk start)
+    last = p if b2b is None else max(p, b2b[1] + (b2b[0] - 1) * chunk, b2b[2] + (2 * b2b[0] - 1) * chunk) + off
     g = PositionGolden(S, last, chunk)  # (random ids, seed 0, as test_profile's BRINGUP_POS; the text's ids repeat)
     ids = g.tokens()
     prev_t, cur_t = ids[p - chunk : p], ids[p : p + chunk]
@@ -470,11 +476,11 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
 
             if entry == "served" and b2b is not None:  # RB.1: steady = back to back only; resumed also back to back
                 out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin, kinds=("resumed",))
-                bb = _b2b_single(model, mesh, p, chunk, *b2b, make, go, fin)
+                bb = _b2b_single(model, mesh, p, chunk, b2b[0], b2b[1], make, go, fin)
                 out[entry].update(_entry_kinds(model, mesh, p, chunk, entry, make, go, fin, ("steady",), given=bb))
                 out[entry]["steady"]["b2b"] = bb
                 out[entry]["resumed"]["b2b"] = _b2b_resumed_single(
-                    model, mesh, p, chunk, *b2b, make, go, fin, bb["wall"], _other_slot(serve), off
+                    model, mesh, p, chunk, b2b[0], b2b[2], make, go, fin, bb["wall"], _other_slot(serve), off
                 )
             else:
                 out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin)
@@ -622,8 +628,10 @@ def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fi
     metrics.record(f"b2b_first_start_p{p}", base)
     metrics.record("b2b_chunks", n)
     metrics.record(f"b2b_tok_s_p{p}", round(chunk / (t["wall"] / 1e3), 1))
+    LC.record_b2b_stats(metrics.record, "b2b", f"_p{p}", t)
     print(
-        f"POINT p{p} served back to back ({n} chunks from {base}, no sync between): {t['wall']} ms a chunk (runs "
+        f"POINT p{p} served back to back ({n} chunks from {base}, no sync between): {t['wall']} ms a chunk (q25 "
+        f"{t['q25']}, stall rate {t['stall_rate']}; runs "
         f"{t['runs']}, spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs), "
         f"{chunk / (t['wall'] / 1e3):.0f} tok/s",
         flush=True,
@@ -638,8 +646,10 @@ def _b2b_resumed_single(
     request in slot 0 and another request in slot ``other`` (its ids ``off`` further), each a chain of contiguous chunks
     whose kinds alternate; each timed run: slot 0's previous chunk (untimed, synced), then ``n`` rounds [steady chunk
     of the request j % 2, resumed chunk (write_start = start + 128) of the other one] through runtime.prefill_chunk with
-    no sync between, one at the end; pair = wall / n, the resumed share = pair - ``steady_wall`` (the point's
-    back-to-back steady wall). Every timed run starts 64 x (run mod 16) rows lower. Records resumed_b2b_*_p<p>."""
+    no sync between, one at the end; pair = wall / n; MS.1: then, timed apart in the same run, ``n`` more rounds
+    continuing both chains with steady chunks only, steady = wall / 2n; the resumed share = the median over runs of pair
+    - that run's steady (ladder_common.resumed_share; ``steady_wall``, the point's back-to-back steady wall, kept for
+    reference). Every timed run starts 64 x (run mod 16) rows lower. Records resumed_b2b_*_p<p>."""
     from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
 
     nb = LC.rb_bases(base0, chunk)
@@ -657,16 +667,19 @@ def _b2b_resumed_single(
             fin(inp)
         work = []  # (inp, start, write_start, slot)
         try:
-            for j in range(n):
+            for j in range(2 * n):  # rounds [0, n): steady + resumed (timed: pair); [n, 2n): steady + steady (timed)
                 s = base + j * chunk
-                for r, ws in ((j % 2, None), (1 - j % 2, s + REPLAY)):  # the other request's steady, then resumed
+                for r, ws in ((j % 2, None), (1 - j % 2, s + REPLAY if j < n else None)):  # other's steady, resumed
                     work.append((make(s, shifts[r]), s, ws, slots[r]))  # (the engine's H2D: before the clock)
-            model.sync()
-            t0 = time.time()
-            for inp, s, ws, slot in work:
-                go(inp, s, ws, slot=slot)
-            model.sync()
-            return round((time.time() - t0) * 1e3 / n, 1)
+            walls = []
+            for part in (work[: 2 * n], work[2 * n :]):
+                model.sync()
+                t0 = time.time()
+                for inp, s, ws, slot in part:
+                    go(inp, s, ws, slot=slot)
+                model.sync()
+                walls.append((time.time() - t0) * 1e3)
+            return round(walls[0] / n, 1), round(walls[1] / (2 * n), 1)
         finally:
             for inp, *_ in work:
                 fin(inp)
@@ -681,11 +694,15 @@ def _b2b_resumed_single(
     metrics.record(f"resumed_b2b_new_programs_p{p}", t["new_programs"])
     metrics.record(f"resumed_b2b_first_start_p{p}", base0)
     metrics.record("resumed_b2b_rounds", n)
+    LC.record_resumed_stats(metrics.record, "resumed_b2b", f"_p{p}", t)
     print(
         f"POINT p{p} served resumed back to back ({n} rounds [steady of the other request, resumed], slots 0 / {other},"
-        f" from {base0} (- 64 x run mod {nb}), no sync between): {t['pair']} ms a round (runs {t['pair_runs']}, "
-        f"spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs); resumed "
-        f"share {t['wall']} ms (- steady b2b {steady_wall}), {t['tok_s']:.0f} tok/s",
+        f" from {base0} (- 64 x run mod {nb}), then {n} rounds of steady chunks timed apart, no sync between): "
+        f"{t['pair']} ms a round (q25 {t['pair_q25']}, stall rate {t['stall_rate']}; runs {t['pair_runs']}, "
+        f"spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs); in-run steady "
+        f"{t['steady_inrun']} ms a chunk (stall rate {t['steady_inrun_stall_rate']}); resumed share {t['wall']} ms "
+        f"(median of per-run differences, q25 {t['q25']}; runs {t['runs']}; steady b2b {steady_wall}), "
+        f"{t['tok_s']:.0f} tok/s",
         flush=True,
     )
     return {**t, "rounds": n, "base": base0, "bases": nb}

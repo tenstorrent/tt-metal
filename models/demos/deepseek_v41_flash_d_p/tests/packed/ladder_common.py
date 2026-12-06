@@ -36,8 +36,10 @@ just before), every engine input made before the clock, NO sync between them, on
 pulled back (32-aligned) only where h + N x the longest segment passes the slots' capacity (``b2b_base``). They run
 through THE SERVING ENTRY without acks (adapter.prefill_packed / prefill_chunk, acks off: no per-layer host sync):
 the harness's blocking ids readback would sync every chunk. Warm-up (``time_b2b``): at least B2B_WARM runs and until a
-run adds no program-cache entry; then WALL_RUNS timed runs with program-cache misses refused (0 builds after warm-up,
-recorded as <...>b2b_new_programs), the median. Metrics: ladder_<path>_b2b_wall_ms_p<h>, ladder_<path>_b2b_tok_s_p<h>
+run adds no program-cache entry; then B2B_RUNS (21, MS.1) timed runs with program-cache misses refused (0 builds after
+warm-up, recorded as <...>b2b_new_programs), the median; beside it (MS.1, DS41-530) the lower quartile
+(<...>_wall_ms_q25_p<h>) and the stall rate (<...>_stall_rate_p<h>: the share of runs above the lower quartile +
+STALL_MS, 5 ms: DS41-527's host stall cluster). Metrics: ladder_<path>_b2b_wall_ms_p<h>, ladder_<path>_b2b_tok_s_p<h>
 (packed); b2b_wall_ms_p<p>, b2b_tok_s_p<p> (test_skip_positions, the served entry). Timing only: no output read.
 
 Steady = back to back only (RB.1, OWNER 2026-12-06): the synced steady timing is gone; the steady metric names
@@ -54,8 +56,12 @@ alternate. One timed run = LADDER_B2B_N rounds; round j = [the steady chunk of s
 steady chunk continues its set's chunk just before it (the real window / engram carry), every timed chunk sits in a
 different slot set and at a new position than the chunk before it. Before the clock: set 0's real previous chunk
 (synced) and every engine input. NO sync between the 2N chunks, one at the end: pair = wall / N (a steady + a resumed
-chunk); the resumed chunk's share = pair - the same rung's back-to-back steady wall (resumed_b2b_wall_ms; tok/s over
-its new rows, length - 128 a segment). Every timed run starts 64 x (run mod 16) rows lower (``resumed_b2b``): no
+chunk). MS.1: in the same run, after the pair's clock, N more rounds continue both chains with steady chunks only
+(round N + j: both sets' steady chunks, the same set order), timed apart: the run's own steady chunk = that wall / 2N.
+The resumed chunk's share = the median over the runs of the per-run difference pair - that run's steady chunk
+(resumed_b2b_wall_ms, its runs and lower quartile; tok/s over its new rows, length - 128 a segment); the stall rate is
+the pair runs'; the in-run steady chunk is resumed_b2b_steady_wall_ms (and _runs, _stall_rate). The chains need 2N
+chunks: base = b2b_base(h, longest, 2N, capacity). Every timed run starts 64 x (run mod 16) rows lower (``resumed_b2b``): no
 position of one timed run repeats in the next. Warm-up / timed runs / builds: ``time_b2b`` (0 builds after warm-up).
 Metrics: ladder_<path>_resumed_b2b_{wall_ms,tok_s,pair_wall_ms,new_programs,...}_p<h> (packed);
 resumed_b2b_{wall_ms,tok_s,pair_wall_ms,new_programs,...}_p<p> (test_skip_positions, the served entry, slot 0 and the
@@ -92,6 +98,8 @@ SERVING_RUNS = 5  # the serving wall: timed runs after its warm-up (median)
 REST = "rest: host Python between the wrapped calls (wall - the items)"
 B2B_N = 3  # BB.1: consecutive chunks a back-to-back timed run (LADDER_B2B_N)
 B2B_WARM = 2  # BB.1: back-to-back warm-up runs at least (after the synced resumed walls: the programs are mostly built)
+B2B_RUNS = 21  # MS.1: back-to-back timed runs (DS41-530: ~28 % of runs carry a +8..+50 ms host stall, DS41-527)
+STALL_MS = 5.0  # MS.1: a timed run is a stall run when it is above the runs' lower quartile + STALL_MS
 RB_SHIFTS = 16  # RB.1: the resumed back-to-back runs start 64 x (run mod RB_SHIFTS) rows lower (no position repeats)
 
 
@@ -167,12 +175,38 @@ def b2b_base(h: int, span: int, n: int, top: int) -> int:
     return base
 
 
+def median(xs) -> float:
+    """The median (the mean of the two middle values for an even count)."""
+    k = sorted(xs)
+    m = len(k) // 2
+    return k[m] if len(k) % 2 else round((k[m - 1] + k[m]) / 2, 2)
+
+
+def q25(xs) -> float:
+    """The lower quartile (linear between the order statistics; 21 runs: the 6th smallest)."""
+    k = sorted(xs)
+    x = (len(k) - 1) / 4
+    i = int(x)
+    return round(k[i] + (k[min(i + 1, len(k) - 1)] - k[i]) * (x - i), 2)
+
+
+def stall_rate(xs) -> float:
+    """MS.1 (DS41-527 / DS41-530): the share of runs above the lower quartile + STALL_MS (the host stall cluster)."""
+    lo = q25(xs)
+    return round(sum(1 for x in xs if x > lo + STALL_MS) / len(xs), 3)
+
+
 def time_b2b(mesh, one_run, runs: int | None = None) -> dict:
     """BB.1: the back-to-back wall. Warm-up: at least B2B_WARM runs and until a run adds no program-cache entry (at
-    most testing/profile.WALL_MAX_WARM); then ``runs`` (WALL_RUNS) timed runs with program-cache misses refused; the
-    median. {"wall", "runs", "spread", "warm_runs", "new_programs"} (new_programs: entries the timed runs added, 0;
-    -1 when the mesh cannot tell)."""
-    from models.demos.common.bringup.testing.profile import WALL_MAX_WARM, WALL_RUNS, cache_entries, misses_allowed
+    most testing/profile.WALL_MAX_WARM); then ``runs`` (B2B_RUNS, 21: MS.1) timed runs with program-cache misses
+    refused; the median, the lower quartile and the stall rate (``stall_rate``) beside it. {"wall", "runs", "spread",
+    "q25", "stall_rate", "warm_runs", "new_programs"} (new_programs: entries the timed runs added, 0; -1 when the mesh
+    cannot tell). ``one_run`` returns the run's wall, or (wall, steady) where the run also timed its own steady chunks
+    (MS.1, the resumed back to back): then also "steady_runs"."""
+    from models.demos.common.bringup.testing.profile import WALL_MAX_WARM, cache_entries, misses_allowed
+
+    def wall(r):
+        return r[0] if isinstance(r, tuple) else r
 
     warm = []
     e = cache_entries(mesh)
@@ -186,38 +220,71 @@ def time_b2b(mesh, one_run, runs: int | None = None) -> dict:
     else:
         raise AssertionError(f"back to back not warm after {len(warm)} runs")
     e0 = cache_entries(mesh)
-    walls = []
+    res = []
     misses_allowed(mesh, False)
     try:
-        for _ in range(runs or WALL_RUNS):
-            walls.append(one_run())
+        for _ in range(runs or B2B_RUNS):
+            res.append(one_run())
     finally:
         misses_allowed(mesh, True)
     e1 = cache_entries(mesh)
-    kept = sorted(walls)
-    return {
-        "wall": kept[len(kept) // 2],
+    walls = [wall(r) for r in res]
+    out = {
+        "wall": median(walls),
         "runs": walls,
-        "spread": round(kept[-1] - kept[0], 1),
+        "spread": round(max(walls) - min(walls), 1),
+        "q25": q25(walls),
+        "stall_rate": stall_rate(walls),
         "warm_runs": len(warm),
         "new_programs": -1 if e0 is None or e1 is None else e1 - e0,
     }
+    if res and isinstance(res[0], tuple):
+        out["steady_runs"] = [r[1] for r in res]
+    return out
 
 
 def resumed_share(t: dict, steady_wall: float, new: int) -> dict:
-    """RB.1: a resumed back-to-back timing (``time_b2b`` of rounds [steady chunk, resumed chunk], wall a round) ->
-    the resumed chunk's share: pair - ``steady_wall`` (the rung's back-to-back steady wall), its tok/s over ``new``
-    rows (0 when the share is not positive: recorded, never hidden)."""
-    share = round(t["wall"] - steady_wall, 1)
+    """RB.1 / MS.1: a resumed back-to-back timing (``time_b2b`` whose runs time N rounds [steady chunk, resumed chunk]
+    (pair = wall a round) and then, in the same run, 2N steady chunks of the same two sets (wall a chunk:
+    "steady_runs")) -> the resumed chunk's share: the median of the per-run differences pair - that run's steady
+    chunk (MS.1: not the difference of two medians, DS41-530); its lower quartile and tok/s over ``new`` rows (0 when
+    the share is not positive: recorded, never hidden). ``steady_wall``: the rung's back-to-back steady wall (kept for
+    reference). The stall rate is the pair runs'."""
+    diffs = [round(a - b, 1) for a, b in zip(t["runs"], t["steady_runs"])]
+    share = round(median(diffs), 1)
     return {
         **t,
         "pair": t["wall"],
         "pair_runs": t["runs"],
+        "pair_q25": t["q25"],
         "wall": share,
+        "runs": diffs,
+        "q25": q25(diffs),
+        "steady_inrun": median(t["steady_runs"]),
+        "steady_inrun_stall_rate": stall_rate(t["steady_runs"]),
         "steady_wall": steady_wall,
         "new": new,
         "tok_s": round(new / (share / 1e3), 1) if share > 0 else 0.0,
     }
+
+
+def record_b2b_stats(rec, pre: str, sfx: str, t: dict, **extra) -> None:
+    """MS.1: the stall rate and the lower-quartile wall beside a back-to-back median: <pre>_stall_rate<sfx>,
+    <pre>_wall_ms_q25<sfx> (``rec``: the module's record or metrics.record)."""
+    rec(f"{pre}_stall_rate{sfx}", t["stall_rate"], stall_ms=STALL_MS, runs=len(t["runs"]), **extra)
+    rec(f"{pre}_wall_ms_q25{sfx}", t["q25"], **extra)
+
+
+def record_resumed_stats(rec, pre: str, sfx: str, t: dict) -> None:
+    """MS.1: a resumed back-to-back timing's extra metrics (``resumed_share``'s): stall rate (pair runs), the share's
+    lower quartile and per-run values, the pair's lower quartile, the in-run steady chunk (median, runs, stall rate)."""
+    rec(f"{pre}_stall_rate{sfx}", t["stall_rate"], stall_ms=STALL_MS, runs=len(t["pair_runs"]), of="pair runs")
+    rec(f"{pre}_wall_ms_q25{sfx}", t["q25"], of="the per-run resumed shares")
+    rec(f"{pre}_wall_ms_runs{sfx}", t["runs"])
+    rec(f"{pre}_pair_wall_ms_q25{sfx}", t["pair_q25"])
+    rec(f"{pre}_steady_wall_ms{sfx}", t["steady_inrun"], source="the timed runs' own steady chunks")
+    rec(f"{pre}_steady_wall_ms_runs{sfx}", t["steady_runs"])
+    rec(f"{pre}_steady_stall_rate{sfx}", t["steady_inrun_stall_rate"], stall_ms=STALL_MS)
 
 
 def rb_bases(base: int, span: int) -> int:
@@ -619,9 +686,11 @@ def packed_ladder(
                 record(f"{pre}_chunks", b2b["chunks"])
                 record(f"{pre}_first_start_p{h}", b2b["base"])
                 record(f"{pre}_tok_s_p{h}", round(sum(lens) / (b2b["wall"] / 1e3), 1))
+                record_b2b_stats(record, pre, f"_p{h}", b2b)
                 print(
                     f"LADDER {path} p{h} back to back ({b2b['chunks']} chunks from {b2b['base']}, serving entry, no "
-                    f"sync between): {b2b['wall']} ms a chunk (runs {b2b['runs']}, spread {b2b['spread']}, warm-up "
+                    f"sync between): {b2b['wall']} ms a chunk (q25 {b2b['q25']}, stall rate {b2b['stall_rate']}; "
+                    f"runs {b2b['runs']}, spread {b2b['spread']}, warm-up "
                     f"{b2b['warm_runs']}, timed runs built {b2b['new_programs']} programs), "
                     f"{sum(lens) / (b2b['wall'] / 1e3):.0f} new tok/s",
                     flush=True,
@@ -647,6 +716,7 @@ def packed_ladder(
                 record(f"{pre}_wall_ms_spread_p{h}", st["spread"], source="back to back")
                 record(f"{pre}_device_ms_p{h}", round(dev, 2))
                 record(f"{pre}_tok_s_p{h}", round(st["new"] / (st["wall"] / 1e3), 1), source="back to back")
+                record_b2b_stats(record, pre, f"_p{h}", b2b, source="back to back")
                 for ph, ms in phases.items():
                     record(f"{pre}_device_ms_{ph}_p{h}", round(ms, 2))
                 print(
@@ -666,13 +736,16 @@ def packed_ladder(
                 record(f"{pre}_new_programs_p{h}", rb["new_programs"])
                 record(f"{pre}_rounds", rb["rounds"])
                 record(f"{pre}_first_start_p{h}", rb["base"])
+                record_resumed_stats(record, pre, f"_p{h}", rb)
                 print(
                     f"LADDER {path} p{h} resumed back to back ({rb['rounds']} rounds [steady of the other set, resumed]"
-                    f" from {rb['base']} (- 64 x run mod {rb['bases']}), serving entry, no sync between): "
-                    f"{rb['pair']} ms a round (runs {rb['pair_runs']}, spread {rb['spread']}, warm-up "
-                    f"{rb['warm_runs']}, timed runs built {rb['new_programs']} programs); resumed share "
-                    f"{rb['wall']} ms (- steady b2b {rb['steady_wall']}), {rb['tok_s']:.0f} new tok/s; synced resumed "
-                    f"{row['resumed']['wall']} ms",
+                    f" from {rb['base']} (- 64 x run mod {rb['bases']}), then {rb['rounds']} rounds of steady chunks "
+                    f"timed apart, serving entry, no sync between): {rb['pair']} ms a round (q25 {rb['pair_q25']}, "
+                    f"stall rate {rb['stall_rate']}; runs {rb['pair_runs']}, spread {rb['spread']}, warm-up "
+                    f"{rb['warm_runs']}, timed runs built {rb['new_programs']} programs); in-run steady "
+                    f"{rb['steady_inrun']} ms a chunk (stall rate {rb['steady_inrun_stall_rate']}); resumed share "
+                    f"{rb['wall']} ms (median of per-run differences, q25 {rb['q25']}; runs {rb['runs']}; steady b2b "
+                    f"{rb['steady_wall']}), {rb['tok_s']:.0f} new tok/s; synced resumed {row['resumed']['wall']} ms",
                     flush=True,
                 )
                 record(f"ladder_{path}_tok_s_p{h}", round(st["new"] / (st["wall"] / 1e3), 1))
@@ -767,13 +840,15 @@ def packed_resumed_b2b(runtime, kv, mesh, chunk, h: int, lens, top: int, it, ste
     """RB.1: the packed resumed chunk back to back at history ``h`` (module docstring): ``chunk(h, prev, ws, back,
     group)`` the ladder's chunk maker (group 1: the other requests' slots). Each timed run: set 0's previous chunk
     through the serving entry (synced), then N rounds [steady chunk of set j % 2, resumed chunk of set 1 - j % 2]
-    through prefill_packed (acks off), no sync between, one at the end; pair = wall / N; the resumed share = pair -
-    ``steady_wall``."""
+    through prefill_packed (acks off), no sync between, one at the end; pair = wall / N. MS.1: then, timed apart in
+    the same run, N more rounds continuing both chains (round N + j: both sets' steady chunks, the same set order),
+    steady = wall / 2N; the resumed share = the median over runs of pair - that run's steady (``resumed_share``).
+    ``steady_wall`` (the rung's back-to-back steady wall) is kept for reference."""
     import ttnn
 
     model = runtime.model
     n, nseg = b2b_n(), len(lens)
-    base0 = b2b_base(h, max(lens), n, top)
+    base0 = b2b_base(h, max(lens), 2 * n, top)  # (MS.1: 2N chunks a chain: the resumed rounds, then the steady ones)
     nb = rb_bases(base0, max(lens))
     run = [0]
 
@@ -789,18 +864,21 @@ def packed_resumed_b2b(runtime, kv, mesh, chunk, h: int, lens, top: int, it, ste
             ttnn.deallocate(inp)
         work = []
         try:
-            for j in range(n):
+            for j in range(2 * n):  # rounds [0, n): steady + resumed (timed: pair); [n, 2n): steady + steady (timed)
                 back = [-j * lens[k] for k in range(nseg)]
-                for group, ws in ((j % 2, False), (1 - j % 2, True)):  # the other set's steady, then the resumed
+                for group, ws in ((j % 2, False), (1 - j % 2, j < n)):  # the other set's steady, then the resumed
                     it[0] += 1  # (every chunk its own lane order)
                     desc, ids, _ = chunk(base, False, ws, back, group)
                     work.append((runtime.make_packed_input(desc, ids), desc))  # (the engine's H2D: before the clock)
-            model.sync()
-            t0 = time.time()
-            for inp, desc in work:
-                runtime.prefill_packed(inp, kv, desc, acks=False)
-            model.sync()
-            return round((time.time() - t0) * 1e3 / n, 1)
+            walls = []
+            for part in (work[: 2 * n], work[2 * n :]):
+                model.sync()
+                t0 = time.time()
+                for inp, desc in part:
+                    runtime.prefill_packed(inp, kv, desc, acks=False)
+                model.sync()
+                walls.append((time.time() - t0) * 1e3)
+            return round(walls[0] / n, 1), round(walls[1] / (2 * n), 1)
         finally:
             for inp, _ in work:
                 ttnn.deallocate(inp)

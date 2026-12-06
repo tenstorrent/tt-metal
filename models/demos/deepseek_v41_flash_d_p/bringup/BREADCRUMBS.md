@@ -1978,3 +1978,18 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Per-chunk values (rule 20): none touched (test files only).
 - Re-run: the report's "Re-run" block. Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IV.1 --spec
   $BRINGUP_SPEC --check`.
+
+## MS.1 fix 1: robust back-to-back timing (21 runs, stall rate, per-run resumed share)
+- Test harness only. Changed `ladder_common.time_b2b`, `resumed_share`, `packed_resumed_b2b` and `test_skip_positions._b2b_resumed_single`, plus the ladders' recording.
+- B2B_RUNS = 21. Every b2b median gets `_wall_ms_q25` and `_stall_rate` beside it; a stall run is one above q25 + 5 ms (DS41-527 / DS41-530).
+- Resumed share (DS41-530's Fix):
+  - Each timed run times its pair rounds, then N more rounds of steady chunks continuing both chains, behind its own sync and clock. The run's steady chunk is that wall / 2N.
+  - share = the median of the per-run differences.
+  - The rung's b2b steady wall stays as `steady_b2b` on the record. The resumed base is `b2b_base(h, span, 2N, cap)`, which equals h at 131k. The text / ids are extended to 2N chunks.
+- Every existing metric name is kept.
+- Needs the full model because the question is the 21-layer wall's run-to-run spread. One load for the walls in the gate, then 2 resident submits on the held model (2 min each).
+- Result: the gate passes. Three runs at 131k agree within 1 % only on 4x2k steady. The resumed pair medians spread 2.6-2.8 % (stall rate 38-52 %) while their q25 agree within 0.7 % (DS41-531). Numbers: results/MS.1_report.md.
+- Gotcha: the first gate attempt had determinism run in a fresh resident process. The gate then saw the runner as "dead after 0 s" and refused the shared walls process (F286). A plain re-run of `--check` went through (determinism reused).
+- Per-chunk values (rule 20): none touched (timing harness only; positions shift as before, 64 x run mod 16).
+- Also fixed 3 repo_map paths (the iv1 test files) to full paths.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MS.1 --spec $BRINGUP_SPEC --check`.
