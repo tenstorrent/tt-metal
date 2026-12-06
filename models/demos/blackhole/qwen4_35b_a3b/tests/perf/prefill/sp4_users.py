@@ -264,11 +264,11 @@ def run_gsm8k(a, rec, model, io, driver):
     sys.path.insert(0, str(Path(sr.__file__).resolve().parents[1] / "mtp"))
     from gsm8k_batches import load_rows
 
-    rows, tk = load_rows(192, 3)
+    rows, tk = load_rows(192, a.nq)
     prompts_all = [tk.encode(r[0]).ids for r in rows]
     order = sorted(range(len(rows)), key=lambda q: (len(prompts_all[q]), q)) if a.sorted else list(range(len(rows)))
     PF.mkdir(parents=True, exist_ok=True)
-    for b in [int(x) for x in a.batches.split(",")]:
+    for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
         U = a.users
         qidx = order[U * b : U * (b + 1)]
         prompts = [prompts_all[q] for q in qidx]
@@ -326,9 +326,60 @@ def run_gsm8k(a, rec, model, io, driver):
     return True
 
 
+def run_gsm_div(a, rec, model, io):
+    """Oracle logit gap at the FIRST DIVERGENCE of each own GSM8K generation (``--own-labels``) from the baseline generation: replay the baseline tokens
+    teacher-forced through the p = 0 decode path (the baseline state exactly, g_ctrl reproduces it 96/96), and at the step that produced generation token d read
+    the logit row.  gap = top-1 logit - logit of OUR token (rank-free; near_tie iff <= ``sr.MARGIN_NEAR_TIE``): near-tie flips = greedy chaos, larger gaps = a state error.
+    """
+    import gsm8k_compare as gc
+
+    base = gc.load(a.base_label)
+    owns = {lb: gc.load(lb) for lb in a.own_labels.split(",")}
+    for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
+        qs = [32 * b + u for u in range(32)]
+        ids = [base[q][0] for q in qs]
+        plen = [base[q][1] for q in qs]
+        need = {}  # step -> [(lane, label, d, own token)]
+        for u, q in enumerate(qs):
+            for lb, own in owns.items():
+                if q not in own:
+                    continue
+                g, h = own[q][0][plen[u] :], ids[u][plen[u] :]
+                d = next((i for i in range(min(len(g), len(h))) if g[i] != h[i]), None)
+                if d is not None:
+                    need.setdefault(plen[u] + d - 1, []).append((u, lb, d, g[d]))
+        if not need:
+            continue
+        model.reset_state()
+        io.sync()
+        t0 = time.time()
+        for t in range(max(need) + 1):
+            model.step(torch.tensor([x[t] for x in ids], dtype=torch.int64))
+            if t not in need:
+                continue
+            rows = {}
+            lane_margins(model, io, sorted({u for u, *_ in need[t]}), rows)
+            for u, lb, d, tok in need[t]:
+                r = rows[u].float()
+                top = r.topk(4)
+                gap = float(r.max() - r[tok])
+                rec(ev="div", own=lb, q=qs[u], lane=u, plen=plen[u], d=d, step=t, own_tok=tok, base_tok=ids[u][plen[u] + d],
+                    base_is_top1=int(top.indices[0]) == ids[u][plen[u] + d], top4=[int(i) for i in top.indices], top4_v=[round(float(x), 4) for x in top.values],
+                    oracle_logit_own=round(float(r[tok]), 4), oracle_gap=round(gap, 4), cls="near_tie" if gap <= sr.MARGIN_NEAR_TIE else "REAL")  # fmt: skip
+        io.sync()
+        rec(ev="div_batch", b=b, steps=max(need) + 1, secs=round(time.time() - t0, 1))
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["equal", "gsm8k"], required=True)
+    ap.add_argument("--mode", choices=["equal", "gsm8k", "gsm_div"], required=True)
+    ap.add_argument(
+        "--own-labels",
+        default="gsm_pf,gsm_pf_uni",
+        help="gsm_div: gsm_pf dumps whose first divergence from --base-label is measured",
+    )
+    ap.add_argument("--base-label", default="baseline")
     ap.add_argument("--chips", default="0,1,2,3")
     ap.add_argument("--fabric", default="ring", choices=["1d", "ring"])
     ap.add_argument("--layer-ids", default="all")
@@ -352,7 +403,13 @@ def main():
         default="auto",
         help="gsm8k: hand-off position (auto = min prompt length of the batch | 0 = prefill by decode | N)",
     )
-    ap.add_argument("--batches", default="0,1,2")
+    ap.add_argument("--batches", default=None, help="gsm8k: batch indices (default: all --nq of them)")
+    ap.add_argument(
+        "--nq",
+        type=int,
+        default=3,
+        help="gsm8k: 32-question batches of the question set (3 = the 96 of gsm8k_score.json; at most 5 eligible)",
+    )
     ap.add_argument(
         "--users",
         type=int,
@@ -387,7 +444,12 @@ def main():
     mesh, chips, model, io, driver = build(a)
     try:
         rec(ev="built", secs=round(time.time() - t0, 1))
-        ok = run_equal(a, rec, model, io, driver, chips) if a.mode == "equal" else run_gsm8k(a, rec, model, io, driver)
+        if a.mode == "equal":
+            ok = run_equal(a, rec, model, io, driver, chips)
+        elif a.mode == "gsm8k":
+            ok = run_gsm8k(a, rec, model, io, driver)
+        else:
+            ok = run_gsm_div(a, rec, model, io)
     except BaseException as e:  # noqa: BLE001
         rec(ev="error", err=repr(e)[:600], tb=traceback.format_exc()[-1800:])
         raise

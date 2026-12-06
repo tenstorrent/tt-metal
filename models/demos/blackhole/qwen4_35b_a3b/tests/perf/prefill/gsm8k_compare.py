@@ -53,7 +53,9 @@ def main():
     ap.add_argument("--own", required=True)
     ap.add_argument("--base", default="baseline")
     a = ap.parse_args()
-    rows, tk = load_rows(192, 3)
+    rows, tk = load_rows(
+        192, 5
+    )  # 160 eligible questions at most (prompt <= 90 tokens, reference >= 193 tokens); the compared set = the intersection of the two dumps
     own, base = load(a.own), load(a.base)
     qs = sorted(set(own) & set(base))
     recs = {}
@@ -65,7 +67,9 @@ def main():
             strict, flex = extract(sol)
             ref = to_float(re.search(r"####\s*(.+)", rows[q][1]).group(1))
             ok = lambda v: v is not None and abs(v - ref) < 1e-6  # noqa: E731
-            recs[name, q] = dict(strict=ok(strict), flex=ok(flex), sol=sol, gen=ids[plen:], term=term)
+            recs[name, q] = dict(
+                strict=ok(strict), flex=ok(flex), sv=strict, fv=flex, sol=sol, gen=ids[plen:], term=term
+            )
     n, res = len(qs), dict(own=a.own, base=a.base, n=len(qs))
     for name in ("own", "base"):
         for key in ("strict", "flex"):
@@ -83,6 +87,9 @@ def main():
         m = min(len(g), len(h))
         div.append(next((i for i in range(m) if g[i] != h[i]), None))
     res["same_generation"] = sum(d is None for d in div)
+    res["same_answer"] = {
+        k: sum(recs["own", q][v] == recs["base", q][v] for q in qs) for k, v in (("strict", "sv"), ("flex", "fv"))
+    }  # extracted answer equal (right or wrong)
     res["same_first_solution"] = sum(recs["own", q]["sol"] == recs["base", q]["sol"] for q in qs)
     res["diverge_within"] = {str(k): sum(d is not None and d < k for d in div) for k in (16, 64, 271)}
     dv = sorted(d for d in div if d is not None)
