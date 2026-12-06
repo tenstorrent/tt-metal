@@ -39,12 +39,21 @@ pytest --disable-warnings models/demos/metal_BERT_large_11/demo/demo.py::test_de
 
 ## Performance
 
-- End-to-end throughput at batch 8; its targets are Wormhole ones, so it runs on Wormhole only:
+Batch 8, `BFLOAT8_B-SHARDED`, full grid, Release build:
+
+| Card | End-to-end inference | Throughput | Device kernel time | Commit |
+|---|---|---|---|---|
+| Blackhole P100 (11x10) | 17.1 ms | 468 inputs/s | 11.7 ms (682 samples/s) | cf82b022924 |
+| Wormhole N150 (8x8) | 23.6 ms | 338 inputs/s | 20.3 ms (394 samples/s) | 0514ac2aff6 |
+
+On two P100 cores (`BFLOAT8_B-DRAM`, batch 7) one inference takes 439 ms.
+
+- End-to-end inference time with the program cache, against a per-architecture target:
 
 ```sh
 pytest models/demos/metal_BERT_large_11/tests/test_perf_bert11.py::test_perf_bare_metal_wh
 ```
-- Device kernel throughput of `test_bert.py` at batch 8:
+- Device kernel throughput of `test_bert.py`, against a per-architecture target:
 
 ```sh
 pytest models/demos/metal_BERT_large_11/tests/test_perf_device_bert.py::test_perf_device_bare_metal_wh
