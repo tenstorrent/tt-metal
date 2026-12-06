@@ -247,6 +247,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/buf_rw_common.h
     inc/hostdev/debug_ring_buffer_common.h
     inc/hostdev/dev_msgs.h
+    inc/hostdev/device_events.h
     inc/hostdev/device_print_common.h
     inc/hostdev/device_print_structures.h
     inc/hostdev/profiler_common.h

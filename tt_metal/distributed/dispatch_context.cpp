@@ -464,8 +464,8 @@ void DispatchContext::terminate_fast_dispatch(distributed::MeshDevice* mesh_devi
         dev->set_smc_dispatch_telemetry_slow_dispatch_enabled(true);
     }
 
-    // Skipped after an L1 ECC halt, as in DispatchKernelInitializer::teardown.
-    if (!metal_context.l1_ecc_halt_detected()) {
+    // Skipped after a device error, as in DispatchKernelInitializer::teardown.
+    if (!metal_context.device_error_detected()) {
         for (const auto& dev : active_devices) {
             for (int cq_id = 0; cq_id < dev->num_hw_cqs(); cq_id++) {
                 dev->command_queues_[cq_id].get()->terminate();
