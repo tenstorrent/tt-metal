@@ -12,6 +12,21 @@
 #include "tensor_shape.h"
 using namespace ckernel;
 
+// A 2x scaler write leaves the other half of each datum, which the reduce math multiplies (GAPOOL, or MVMUL for
+// REDUCE_ROW), so a SUM/AVG reduce with clear_data_src zeroes the scaler bank before each scaler write.
+template <PoolType POOL_TYPE>
+constexpr bool reduce_clears_scaler_bank_(const bool clear_data_src)
+{
+    return clear_data_src && POOL_TYPE != PoolType::MAX;
+}
+
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
+constexpr std::uint32_t reduce_scaler_bank_clear_op_()
+{
+    constexpr std::uint32_t scaler_unpacker = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>() ? p_unpacr::UNP_A : p_unpacr::UNP_B;
+    return TT_OP_UNPACR_NOP(scaler_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+}
+
 /**
  * @brief Builds the MOP for unpack reduce operations.
  *
@@ -35,10 +50,9 @@ inline void _llk_unpack_reduce_mop_config_(
     const std::uint32_t num_tiles,
     const bool clear_data_src)
 {
-    constexpr bool swap_operands            = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>();
-    constexpr std::uint32_t data_unpacker   = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
-    constexpr std::uint32_t scaler_unpacker = swap_operands ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-    constexpr std::uint32_t clr_mode        = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
+    constexpr bool swap_operands          = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>();
+    constexpr std::uint32_t data_unpacker = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
+    constexpr std::uint32_t clr_mode      = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
 
@@ -73,11 +87,10 @@ inline void _llk_unpack_reduce_mop_config_(
         ckernel_template temp(num_tiles, num_faces, clear_data_bank, unpack_data_face);
         temp.set_start_op(unpack_scaler);
         temp.set_last_inner_loop_instr(unpack_data_face_last);
-        if (clear_data_src && POOL_TYPE != PoolType::MAX)
+        if (reduce_clears_scaler_bank_<POOL_TYPE>(clear_data_src))
         {
-            // A 2x scaler write leaves the other half of each datum, which GAPOOL multiplies: zero the scaler's next bank.
-            temp.set_end_op(
-                TT_OP_UNPACR_NOP(scaler_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC));
+            // The next tile's scaler bank
+            temp.set_end_op(reduce_scaler_bank_clear_op_<POOL_TYPE, REDUCE_DIMENSION>());
         }
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
@@ -128,11 +141,10 @@ inline void _llk_unpack_reduce_init_(
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW));
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
     _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
-    if (clear_data_src && POOL_TYPE != PoolType::MAX)
+    if (reduce_clears_scaler_bank_<POOL_TYPE>(clear_data_src))
     {
         // The first tile's scaler bank; the MOP end op clears each later one.
-        constexpr std::uint32_t scaler_unpacker = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>() ? p_unpacr::UNP_A : p_unpacr::UNP_B;
-        TTI_UNPACR_NOP(scaler_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+        TTI_INSN((reduce_scaler_bank_clear_op_<POOL_TYPE, REDUCE_DIMENSION>()));
     }
 }
 

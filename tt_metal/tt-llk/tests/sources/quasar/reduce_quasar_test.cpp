@@ -127,8 +127,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // The pass above left SrcB written whole; reduce again on MxFp4_2x_B, set up as llk_unpack_AB_reduce_init does.
     _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM>(
         ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, true /*clear_data_src*/);
-    _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(formats.unpack_A_src, static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
-    _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(formats.unpack_B_src, static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
+    _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(formats.unpack_A_src, static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
+    _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false /*EN_32BIT_DEST*/>(formats.unpack_B_src, static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
     for (std::uint32_t i = 0; i < TILE_CNT; i += INPUT_NUM_TILES_IN_BLOCK)
     {
         _llk_unpack_reduce_<POOL_TYPE, REDUCE_DIM>(i, 0 /*start_l1_tile_idx_1*/, tensor_shape_A);

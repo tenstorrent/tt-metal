@@ -34,6 +34,17 @@ const FabricStaticSizedChannelsAllocator& stock_allocator(const FabricContext& f
     return *allocator;
 }
 
+void throw_if_any(const char* what, const std::vector<std::string>& problems) {
+    if (problems.empty()) {
+        return;
+    }
+    std::string all;
+    for (const auto& p : problems) {
+        all += "\n  " + p;
+    }
+    TT_THROW("fabric graph: {} {} problem(s):{}", problems.size(), what, all);
+}
+
 std::map<MeshId, ExpressAxis> express_axes(const ControlPlane& control_plane) {
     std::map<MeshId, ExpressAxis> axes;
     for (MeshId mesh : control_plane.get_mesh_graph().get_mesh_ids()) {
@@ -208,6 +219,19 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
         return make_protected_ring_queries(control_plane, node);
     });
+    const auto vc0_first_level_ack = [&](RouterIndex r) {  // as the router builder decides it
+        const auto& port = channels.logical.routers[r].port;
+        return port.capability != EdgeCapability::INTERMESH &&
+               fabric_context.need_deadlock_avoidance_support(
+                   control_plane, port.node, control_plane.routing_direction_to_eth_direction(*port.direction));
+    };
+    throw_if_any("first-level ACK", first_level_ack_problems(channels.logical, vc0_first_level_ack));
+    const bool has_rings = topology == Topology::Ring || topology == Topology::Torus;
+    const bool inter_domain_fabric = fabric_context.get_builder_context().get_intermesh_vc_config().inter_domain;
+    throw_if_any(
+        "bubble flow control", bubble_flow_control_problems(channels.logical, channels.enters_ring, [&](uint32_t vc) {
+            return has_rings && builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric);
+        }));
 
     // physical: addresses from the stock allocator, then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);
@@ -225,6 +249,10 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     for (const auto& p : domain_ports) {
         perimeter_chans[{p.port.node, *p.port.direction}].push_back(p.eth_chan);
     }
+    throw_if_any(
+        "channel buffer",
+        buffer_overlaps(
+            *graph_, fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes));
     graph_->eth_chans = bind_eth_channels(graph_->logical, [&](const FabricNodeId& node, RoutingDirection d) {
         const auto it = perimeter_chans.find({node, d});
         return it != perimeter_chans.end() ? it->second
