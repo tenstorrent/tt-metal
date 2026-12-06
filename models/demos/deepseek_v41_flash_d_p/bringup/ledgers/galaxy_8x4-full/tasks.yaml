@@ -6304,7 +6304,7 @@ tasks:
       the chips'' clock drops 2-4 % under load (DS41-505): judge by walls and device-clock stamps, never by rt device ms alone; report steady AND resumed,
       4x2k, 4x1792s, 8x1k and the single served entry, at 131072 and 1024000 at least. Run only the tests you add and the model-level checks (no fork regression
       suites on the 8x4).'
-  isolation_reach: &id001
+  isolation_reach:
   - models.demos.deepseek_v41_flash_d_p.tt.indexer:TtIndexer.scores
   - models.demos.deepseek_v41_flash_d_p.tt.packed_glued:GluedCall._index
 - id: IL.1
@@ -6397,4 +6397,6 @@ tasks:
       clock drops 2-4 % under load (DS41-505): judge by walls and device-clock stamps, never by rt device ms alone; report steady AND resumed, 4x2k, 4x1792s,
       8x1k and the single served entry, at 131072 and 1024000 at least. Run only the tests you add and the model-level checks (no fork regression suites
       on the 8x4).'
-  isolation_reach: *id001
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.indexer:TtIndexer.scores
+  - models.demos.deepseek_v41_flash_d_p.tt.packed_glued:GluedCall._index
