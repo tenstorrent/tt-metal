@@ -38,6 +38,16 @@ def parse():
     )
     ap.add_argument("--trace-mb", type=int, default=256)
     ap.add_argument(
+        "--experts",
+        action="store_true",
+        help="eager mode: also read the router ids after every layer's MoE (rows: live / all) and report the experts of this chip's id range [0, 64) that are active per layer (the bytes the expert kernel must stream)",
+    )
+    ap.add_argument(
+        "--full-profiler",
+        action="store_true",
+        help="replay mode without TT_METAL_TRACE_PROFILER (trace-only mode asserts on the custom kernels' zone markers: 'Start and end marker names do not match'); the regular profiler tolerates dropped markers",
+    )
+    ap.add_argument(
         "--names-only",
         action="store_true",
         help="eager mode without the device profiler (the simulator): rows are the graph-capture primitives (names and programs per step), us = 0",
@@ -66,7 +76,7 @@ if A.mode in ("eager", "replay") and not A.names_only:
     os.environ.update(
         TT_METAL_DEVICE_PROFILER="1", TT_METAL_PROFILER_MID_RUN_DUMP="1", TT_METAL_PROFILER_CPP_POST_PROCESS="1"
     )
-if A.mode == "replay":
+if A.mode == "replay" and not A.full_profiler:
     os.environ["TT_METAL_TRACE_PROFILER"] = "1"
 os.environ.setdefault("QWEN4_LAYER_IMPL", "")
 
@@ -77,6 +87,7 @@ def _term(*_):
 
 signal.signal(signal.SIGTERM, _term)
 
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 import ttnn  # noqa: E402
@@ -168,6 +179,25 @@ class Census:
         for r in rows:
             emit(ev="row", **r)
 
+    def expert_hook(self, orig, layer, layer_id):
+        """After the layer's MoE (outside the graph capture): the routed ids of every row (fused router output), unique ids per row group."""
+
+        def f(*a, **k):
+            out = orig(*a, **k)
+            if self.on:
+                try:
+                    t = self.model.parts.read_all(layer.moe_shard.blk.front.idx)
+                    ids = t.reshape(t.shape[0], -1, 8).to(torch.int64)[0].numpy()
+                    live = ids[: self.B]
+                    local = lambda x: int(((x >= 0) & (x < 64)).sum())  # noqa: E731  (this chip's expert ids: [0, 64))
+                    self.expert_rows.append(dict(layer=layer_id, all_rows=local(np.unique(ids)), live_rows=local(np.unique(live)), union_all=int(np.unique(ids).size), union_live=int(np.unique(live).size)))  # fmt: skip
+                except Exception as e:  # noqa: BLE001 - diagnostics must not stop the census
+                    if not self.expert_rows or "error" not in self.expert_rows[-1]:
+                        self.expert_rows.append(dict(layer=layer_id, error=f"{type(e).__name__}: {e}"))
+            return out
+
+        return f
+
     def wrap(self, obj, attr, seg_fn):
         orig = getattr(obj, attr)
 
@@ -199,6 +229,10 @@ class Census:
             self.wrap(layer, "mixer", seg(lambda a: "mixer"))
             self.wrap(layer, "moe", seg(lambda a: "moe"))
             self.wrap(layer, "hc_write", seg(lambda a: f"hc_write_{a[0]}"))
+        if A.experts:
+            self.expert_rows = []
+            for idx, layer in enumerate(m.layers):
+                layer.moe = self.expert_hook(layer.moe, layer, m.layer_ids[idx])
         for name, sub in (
             ("residual", "embed"),
             ("residual_from_token_row", "embed"),
@@ -263,6 +297,13 @@ def run_eager():
         c.on = False
         c.flush(dict(label="rest", layer=-1, kind="", sub="rest"), None)  # programs no wrapper claimed (should be none)
         rest = [r for r in c.rows if r["seg"] == "rest"]
+        if A.experts:
+            er = [r for r in c.expert_rows if "error" not in r]
+            emit(ev="experts", B=A.live, layers=len(er), errors=[r for r in c.expert_rows if "error" in r][:1],
+                 mean_active_all_rows=round(float(np.mean([r["all_rows"] for r in er])), 2) if er else None,
+                 mean_active_live_rows=round(float(np.mean([r["live_rows"] for r in er])), 2) if er else None,
+                 max_active_all_rows=max((r["all_rows"] for r in er), default=None), union_all_mean=round(float(np.mean([r["union_all"] for r in er])), 2) if er else None,
+                 per_layer=er)  # fmt: skip
         emit(ev="eager_done", B=A.live, programs=len(c.rows), rest_programs=len(rest), secs=round(time.time() - t0, 1), mismatch=c.mismatch, host=c.copies, traced=res.traced,
              by_stage={st: sum(1 for r in c.rows if r["stage"] == st) for st in "APB"})  # fmt: skip
     finally:
