@@ -1946,3 +1946,35 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - `gate IL.0 --check`: PASS (319 metrics ok: determinism_max_abs_diff 0, the 8192 reference, packed fast tier, deep
   sweep, strict no-rebuild, every wall rung, skip positions, served isolation; F339 reach: 3 changed functions,
   reached by the fast tier, deep sweep and served isolation).
+
+## IV.1 (fix 1, OWNER 2026-12-06): LoFi at 51k / 128k interleaved; where the b2b variance comes from (investigation)
+
+- Report: ledgers/galaxy_8x4-full/results/IV.1_report.md. No model change. New test files only:
+  `tests/perf/test_iv1_interleave.py`, `tests/perf/iv1_telemetry.py` and `tests/perf/iv1_tables.py` (offline).
+- Needs the full model because the questions are wall effects of the 21-layer host / device interplay. One load on
+  the resident runner. Six requests on the held model, 1869 timed runs, 0 builds after warm-up.
+- Method:
+  - the ladder's own b2b chunks through the serving entry;
+  - 21 rounds a cell, each running hifi2 / lofi / synced-lofi in a seeded random order (DS41-500);
+  - stamp level rotating chunk / layer / fine by round;
+  - main-thread rusage on every layer and chunk call;
+  - a separate telemetry process (sysfs AICLK / power, vmstat / PSI / TLB, the main thread's CPU and frequency).
+- Results:
+  - (1) No cell is slower with LoFi. Every paired CI contains 0 or is negative. 4x1792s resumed 131k reads lofi
+    -4.6 ms a round (DS41-530). IL.0 stands.
+  - (2) Not throttle (OV-128). Stall runs have the same stamp clock (1.321 vs 1.319 GHz) and the same AICLK telemetry.
+  - (3) The stalls are host side: the layer-1 engram wait (DS41-526, structural), process-wide host CPU windows
+    (DS41-527) and a rare swap class (DS41-528).
+  - (4) The 51k < 128k dip is real and device-side (DS41-529).
+- Fix tasks: in the report, section 5.
+- Gotchas:
+  - py-spy --native (blocking) makes the walls 5-10x longer. Use it for stacks only, never for timing.
+  - /proc/interrupts needs a read loop: one pread returns a partial page.
+  - perf_counter, time.monotonic and std::chrono::steady_clock share CLOCK_MONOTONIC, so the HS.3 chain_t stamps,
+    the telemetry rows and the run's host marks align directly.
+  - Stamp-to-host conversion drifts ~1.5 % at the idle-calibrated clock (DS41-505). Convert with the run's
+    effective clock.
+  - A faulthandler watchdog at +20 ms shows where the thread is, not where the time went.
+- Per-chunk values (rule 20): none touched (test files only).
+- Re-run: the report's "Re-run" block. Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IV.1 --spec
+  $BRINGUP_SPEC --check`.

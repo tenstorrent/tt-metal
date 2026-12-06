@@ -1,0 +1,94 @@
+{
+ "used": [
+  {
+   "id": "DS41-500",
+   "how": "every round runs the variants in a seeded random order, and A/B differences are paired per round (no fixed order)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-457",
+   "how": "judged the walls on 21 runs a side, not 10",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "stamp-to-host conversion uses each run's effective clock; the AICLK drop was tested as the throttle hypothesis and found equal in stall and normal runs",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-512",
+   "how": "read HS.3's chain_t (steady-clock us) per job to time the ids read and the chain against the run's host clock",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-523",
+   "how": "the probe reloads packed_common at import and never patches switch, so its call-time INDEXER_QK_FIDELITY switch holds (asserted on TtIndexer.score_ckc)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-524",
+   "how": "measured the serving entry (prefill_packed / prefill_chunk), not the harness clock, so the HS.3 chain is in the path",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that b2b chunks wait at layer 1 for the engram chain because the ids read is queued behind the previous chunk (now DS41-526)",
+  "what the b2b stall runs are: host CPU windows, not throttle (now DS41-527)",
+  "that the box swaps and the resident engram table can be swapped out (now DS41-528)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel, fork or weight change; test files only"
+  },
+  {
+   "id": "OV-128",
+   "answer": "done",
+   "evidence": "telemetry process (sysfs tt_aiclk / power / temp a chip, every 2-5.5 ms) plus stamp ticks over wall per run: stall runs 1.321 GHz effective vs 1.319, AICLK min / median 1204 / 1318 vs 1203 / 1314 MHz, so the slowdown does not track the clock; it is host CPU (+32.9 ms user a run). IV.1_report.md section 2"
+  },
+  {
+   "id": "OV-129",
+   "answer": "done",
+   "evidence": "the discrete stall is a 25-80 ms window of main-thread user CPU (ops ~3 ms instead of ~0.05), mostly in layer calls 2 / 8 / 14, with the engram pool's fill+lookup slower in the same runs (26.7 vs 10.1 ms); stall rate 23-30 % of runs; plus the structural layer-1 engram wait (DS41-526) and a rare swap class (DS41-528). Ladder fix stated in report section 5.1 (21 runs, stall rate, per-run share), serving fix tasks 5.2-5.4"
+  },
+  {
+   "id": "OV-130",
+   "answer": "done",
+   "evidence": "same-load synced vs b2b per chunk (report section 4): b2b adds the layer-1 engram wait and removes the prologue (net -0.1..-1.5 ms), and stalls hit synced chunks as often. With histories interleaved, 51k < 128k on packed cells is real (8x1k steady -1.38 ms [-2.28, -0.91]) and device-side (L2, L7-L11 stamp intervals; host enqueue equal), not a b2b or measurement defect; the other jumps are stall runs flipping 10-run medians. Before / after: not applied here (no model or ladder change in this task), fix tasks 5.1, 5.2 and 5.5"
+  }
+ ],
+ "cited_only": [
+  "DS41-359",
+  "DS41-526",
+  "DS41-530"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IV.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T21:57:29",
+  "head": "f86f9fed88f",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IV.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IV.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IV.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/iv1_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/iv1_telemetry.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iv1_interleave.py"
+  ]
+ }
+}
