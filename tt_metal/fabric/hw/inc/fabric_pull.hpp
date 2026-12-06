@@ -142,17 +142,7 @@ public:
     template <tt::tt_fabric::Topology topology>
     void set_async_write_multicast_state(
         FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
-        ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
-
-        request->used = route.num_routes;
-        request->source_read_completions = source_read_completions(route);
-        request->include_self = route.include_self ? 1u : 0u;
-        for (uint8_t r = 0; r < route.num_routes; ++r) {
-            auto* packet_header = &request->routes[r];
-            set_mcast_range<topology>(packet_header, route.routes[r]);
-            packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
-            request->direction[r] = route_direction<topology>(route.routes[r]);
-        }
+        set_multicast_state<topology>(request, route, tt::tt_fabric::NOC_UNICAST_WRITE, source_read_completions(route));
     }
 
     // size_bytes is the caller's: a partially filled entry sends only what it
@@ -207,26 +197,16 @@ public:
     template <tt::tt_fabric::Topology topology>
     void set_atomic_inc_multicast_state(
         FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
-        ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
-
-        request->used = route.num_routes;
-        request->source_read_completions = 0;  // header-only: no payload is pulled
-        request->include_self = route.include_self ? 1u : 0u;
-        for (uint8_t r = 0; r < route.num_routes; ++r) {
-            auto* packet_header = &request->routes[r];
-            set_mcast_range<topology>(packet_header, route.routes[r]);
-            // Header-only: size_bytes stays 0, which is what tells the
-            // router there is nothing to fetch.
-            packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_ATOMIC_INC;
-            request->direction[r] = route_direction<topology>(route.routes[r]);
-        }
+        // Header-only: size_bytes stays 0, which is what tells the router there is nothing to fetch.
+        set_multicast_state<topology>(request, route, tt::tt_fabric::NOC_UNICAST_ATOMIC_INC, /*completions=*/0);
     }
 
     // `flush` makes each destination drain its preceding NoC writes before the
     // increment lands. Exposed, not assumed: it costs the receiver that drain.
-    template <uint32_t MaxRoutes>
+    // The target must be 16 B aligned: NoC atomics only hit word 0 of a 16 B block.
+    template <typename PacketHeader, uint32_t MaxRoutes>
     void atomic_inc_multicast_with_state(
-        volatile tt::tt_fabric::FabricPullRequestSet<PACKET_HEADER_TYPE, MaxRoutes>* request,
+        volatile tt::tt_fabric::FabricPullRequestSet<PacketHeader, MaxRoutes>* request,
         uint64_t remote_noc_address,
         uint32_t value,
         bool flush) {
@@ -241,15 +221,194 @@ public:
 
         for (uint8_t r = 0; r < request->used; ++r) {
             auto& sender = sender_for(request->direction[r]);
-            fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::All>(
-                &sender,
-                &request->routes[r],
-                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{remote_noc_address, value, flush});
+            auto* packet_header = &request->routes[r];
+            if constexpr (kIsYukonHeader<PacketHeader>) {
+                // Set directly, not through to_noc_unicast_atomic_inc(): Quasar addresses need no NoC translation.
+                packet_header->command_fields.unicast_seminc.noc_address = remote_noc_address;
+                packet_header->command_fields.unicast_seminc.val = value;
+                packet_header->command_fields.unicast_seminc.flush = flush;
+                packet_header->payload_size_bytes = 0;
+                fabric_api::fabric_pull_publish(&sender, packet_header, /*src_l1_address=*/0, /*transaction_id=*/0);
+            } else {
+                fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::All>(
+                    &sender,
+                    packet_header,
+                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{remote_noc_address, value, flush});
+            }
         }
         finish_header_publication();
     }
 
+    // ---- multicast inline write (AllToAll) ----
+
+    // Header-only: the 32-bit value rides in the header, so no transaction id and no payload pull.
+    template <tt::tt_fabric::Topology topology>
+    void set_inline_write_multicast_state(
+        FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
+        static_assert(topology == tt::tt_fabric::Topology::AllToAll, "inline write is a pull-fabric (AllToAll) op");
+        set_multicast_state<topology>(request, route, tt::tt_fabric::NOC_UNICAST_INLINE_WRITE, /*completions=*/0);
+    }
+
+    template <uint32_t MaxRoutes>
+    void inline_write_multicast_with_state(
+        volatile tt::tt_fabric::FabricPullRequestSet<tt::tt_fabric::YukonPacketHeader, MaxRoutes>* request,
+        uint64_t remote_noc_address,
+        uint32_t value) {
+        ASSERT(request->used > 0);
+        if (request->include_self) {
+            noc_inline_dw_write(remote_noc_address, value, 0xF, noc_id_);
+        }
+        for (uint8_t r = 0; r < request->used; ++r) {
+            auto& sender = sender_for(request->direction[r]);
+            auto* packet_header = &request->routes[r];
+            packet_header->command_fields.unicast_inline_write.noc_address = remote_noc_address;
+            packet_header->command_fields.unicast_inline_write.value = value;
+            packet_header->payload_size_bytes = 0;
+            fabric_api::fabric_pull_publish(&sender, packet_header, /*src_l1_address=*/0, /*transaction_id=*/0);
+        }
+        finish_header_publication();
+    }
+
+    // ---- multicast fused write + atomic inc (AllToAll) ----
+
+    // Counted like a write: one transaction id, one source read per remote peer. Each destination gets the data,
+    // then (after the data lands) the semaphore increment; the semaphore must be 16 B aligned.
+    template <tt::tt_fabric::Topology topology>
+    void set_fused_write_atomic_multicast_state(
+        FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
+        static_assert(topology == tt::tt_fabric::Topology::AllToAll, "fused write+atomic is a pull-fabric (AllToAll) op");
+        set_multicast_state<topology>(
+            request, route, tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC, source_read_completions(route));
+    }
+
+    template <uint32_t MaxRoutes>
+    void fused_write_atomic_multicast_with_state(
+        volatile tt::tt_fabric::FabricPullRequestSet<tt::tt_fabric::YukonPacketHeader, MaxRoutes>* request,
+        FabricDataflowBuffer& payload,
+        uint64_t data_noc_address,
+        uint32_t size_bytes,
+        uint64_t sem_noc_address,
+        uint32_t inc) {
+        ASSERT(request->used > 0);
+        auto transaction = prepare_transaction(payload, request->source_read_completions);
+
+        if (request->include_self) {
+            // Local replica: data first, then the increment, so a local waiter never sees the count before the data.
+            noc_async_write<NOC_MAX_BURST_SIZE + 1, true, false>(
+                transaction.source_l1_address, data_noc_address, size_bytes, noc_id_, NOC_UNICAST_WRITE_VC + 1);
+            noc_async_write_barrier(noc_id_);
+            noc_semaphore_inc(sem_noc_address, inc, noc_id_);
+        }
+
+        for (uint8_t r = 0; r < request->used; ++r) {
+            auto& sender = sender_for(request->direction[r]);
+            validate_payload_fits(sender, payload, size_bytes);
+            auto* packet_header = &request->routes[r];
+            packet_header->command_fields.unicast_seminc_fused.noc_address = data_noc_address;
+            packet_header->command_fields.unicast_seminc_fused.semaphore_noc_address = sem_noc_address;
+            packet_header->command_fields.unicast_seminc_fused.val = inc;
+            packet_header->command_fields.unicast_seminc_fused.flush = true;
+            packet_header->payload_size_bytes = static_cast<uint16_t>(size_bytes);
+            fabric_api::fabric_pull_publish(
+                &sender, packet_header, transaction.source_l1_address, transaction.transaction_id);
+        }
+        finish_header_publication();
+
+        payload.commit_transaction();
+        payload.try_complete_front_transaction();
+    }
+
+    // ---- multicast scatter write (AllToAll) ----
+
+    static constexpr uint8_t kMaxScatterChunks = tt::tt_fabric::yukon::kMaxScatterChunks;
+    static_assert(kMaxScatterChunks == NOC_SCATTER_WRITE_MAX_CHUNKS, "scatter chunk limit must match the header");
+
+    // Counted like a write: one transaction id. The entry's first total_bytes are split into num_chunks contiguous
+    // chunks; chunk i (i < num_chunks - 1) is sizes[i] bytes to dst[i], and the last chunk takes the remainder.
+    template <tt::tt_fabric::Topology topology>
+    void set_scatter_write_multicast_state(
+        FabricRequestRef<topology> request, const FabricMcastRouteArgs<topology>& route) {
+        static_assert(topology == tt::tt_fabric::Topology::AllToAll, "scatter write is a pull-fabric (AllToAll) op");
+        set_multicast_state<topology>(
+            request, route, tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE, source_read_completions(route));
+    }
+
+    template <uint32_t MaxRoutes>
+    void scatter_write_multicast_with_state(
+        volatile tt::tt_fabric::FabricPullRequestSet<tt::tt_fabric::YukonPacketHeader, MaxRoutes>* request,
+        FabricDataflowBuffer& payload,
+        const uint64_t (&dst)[kMaxScatterChunks],
+        const uint16_t (&sizes)[kMaxScatterChunks - 1],
+        uint8_t num_chunks,
+        uint32_t total_bytes) {
+        ASSERT(request->used > 0);
+        ASSERT(num_chunks >= NOC_SCATTER_WRITE_MIN_CHUNKS && num_chunks <= kMaxScatterChunks);
+        auto transaction = prepare_transaction(payload, request->source_read_completions);
+
+        if (request->include_self) {
+            uint32_t offset = 0;
+            for (uint8_t i = 0; i < num_chunks; ++i) {
+                const uint32_t len = (i + 1 < num_chunks) ? sizes[i] : total_bytes - offset;
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, false>(
+                    transaction.source_l1_address + offset, dst[i], len, noc_id_, NOC_UNICAST_WRITE_VC + 1);
+                offset += len;
+            }
+        }
+
+        for (uint8_t r = 0; r < request->used; ++r) {
+            auto& sender = sender_for(request->direction[r]);
+            validate_payload_fits(sender, payload, total_bytes);
+            auto* packet_header = &request->routes[r];
+            auto& scatter = packet_header->command_fields.unicast_scatter_write;
+            scatter.chunk_count = num_chunks;
+            scatter.chunk_encoding = tt::tt_fabric::expand_encoding_to_all_chunks(
+                tt::tt_fabric::NocScatterWriteChunkEncoding::CHUNK_ENCODING_UNICAST_WRITE);
+            uint32_t used = 0;
+            for (uint8_t i = 0; i < kMaxScatterChunks; ++i) {
+                scatter.noc_address[i] = i < num_chunks ? dst[i] : 0;
+            }
+            for (uint8_t i = 0; i + 1 < kMaxScatterChunks; ++i) {
+                const uint16_t len = (i + 1 < num_chunks) ? sizes[i] : 0;
+                scatter.chunk_size[i] = len;
+                used += len;
+            }
+            ASSERT(used < total_bytes);  // the last chunk is non-empty
+            packet_header->payload_size_bytes = static_cast<uint16_t>(total_bytes);
+            fabric_api::fabric_pull_publish(
+                &sender, packet_header, transaction.source_l1_address, transaction.transaction_id);
+        }
+        finish_header_publication();
+
+        payload.commit_transaction();
+        payload.try_complete_front_transaction();
+    }
+
 private:
+    template <typename PacketHeader>
+    static constexpr bool kIsYukonHeader =
+        std::is_same_v<std::remove_cv_t<PacketHeader>, tt::tt_fabric::YukonPacketHeader>;
+
+    // One slot per route: range/mask, op type and direction. `completions` is the source-read count a payload op
+    // owes per transaction (0 for header-only ops).
+    template <tt::tt_fabric::Topology topology>
+    void set_multicast_state(
+        FabricRequestRef<topology> request,
+        const FabricMcastRouteArgs<topology>& route,
+        tt::tt_fabric::NocSendType type,
+        uint8_t completions) {
+        ASSERT(route.num_routes > 0 && route.num_routes <= tt::tt_fabric::fabric_max_routes<topology>);
+
+        request->used = route.num_routes;
+        request->source_read_completions = completions;
+        request->include_self = route.include_self ? 1u : 0u;
+        for (uint8_t r = 0; r < route.num_routes; ++r) {
+            auto* packet_header = &request->routes[r];
+            set_mcast_range<topology>(packet_header, route.routes[r]);
+            packet_header->noc_send_type = type;
+            request->direction[r] = route_direction<topology>(route.routes[r]);
+        }
+    }
+
     struct PreparedTransaction {
         uint32_t source_l1_address;
         uint32_t transaction_id;

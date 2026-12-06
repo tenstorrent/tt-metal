@@ -1226,6 +1226,39 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
 
 // clang-format off
 /**
+ * Pull publish (Yukon): stamps the pull fields and publishes an already-filled Yukon header. Every op goes through
+ * here -- header-only atomic and inline included -- because the router's ordering gate keys on src_noc_x/y.
+ * Header-only ops pass src_l1_address = 0 and transaction_id = 0 (they consume no transaction id).
+ *
+ * Return value: None
+ *
+ * | Argument                   | Description                             | Type                                      | Required |
+ * |----------------------------|-----------------------------------------|-------------------------------------------|----------|
+ * | client_interface           | Fabric sender to publish through        | SenderT*                                  | True     |
+ * | packet_header              | Filled Yukon header (peer_mask set)     | volatile YukonPacketHeader*               | True     |
+ * | src_l1_address             | Worker L1 address the DE reads from     | uint32_t                                  | True     |
+ * | transaction_id             | Source-read completion transaction id   | uint8_t                                   | True     |
+ */
+// clang-format on
+template <typename SenderT>
+FORCE_INLINE void fabric_pull_publish(
+    SenderT* client_interface,
+    volatile tt::tt_fabric::YukonPacketHeader* packet_header,
+    uint32_t src_l1_address,
+    uint8_t transaction_id) {
+    packet_header->src_l1_address = src_l1_address;
+    packet_header->transaction_id = transaction_id;
+    packet_header->src_noc_x = my_x[noc_index];
+    packet_header->src_noc_y = my_y[noc_index];
+
+    client_interface->wait_for_empty_write_slot();
+    // Header only: payload_size_bytes tells the router how much to pull, nothing rides along.
+    client_interface->template send_header_only_non_blocking_from_address<tt::tt_fabric::YukonPacketHeader>(
+        (uint32_t)(uintptr_t)packet_header);
+}
+
+// clang-format off
+/**
  * Pull multicast unicast write (stateful): publishes a header-only request. The DE copies the payload out of
  * `src_l1_address` itself, so no payload is sent from here. Updates only the fields selected by UpdateMask, stamps
  * the pull fields (source L1 address, transaction id, source NoC x/y), and publishes the 64B Yukon header.
@@ -1263,15 +1296,7 @@ FORCE_INLINE void fabric_pull_multicast_noc_unicast_write_with_state(
     if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
         packet_header->payload_size_bytes = static_cast<uint16_t>(size_bytes);
     }
-    packet_header->src_l1_address = src_l1_address;
-    packet_header->transaction_id = transaction_id;
-    packet_header->src_noc_x = my_x[noc_index];
-    packet_header->src_noc_y = my_y[noc_index];
-
-    client_interface->wait_for_empty_write_slot();
-    // Header only: payload_size_bytes tells the router how much to pull, nothing rides along.
-    client_interface->template send_header_only_non_blocking_from_address<tt::tt_fabric::YukonPacketHeader>(
-        (uint32_t)(uintptr_t)packet_header);
+    fabric_pull_publish(client_interface, packet_header, src_l1_address, transaction_id);
 }
 
 // clang-format off

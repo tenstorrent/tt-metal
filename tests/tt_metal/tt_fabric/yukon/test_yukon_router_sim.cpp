@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -57,14 +58,36 @@ void write_words(IDevice* dev, const CoreCoord& core, uint32_t addr, const std::
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(words.data()), words.size() * sizeof(uint32_t))));
 }
 
-// One worker sends num_writes back-to-back writes (distinct transaction ids 0..num_writes-1) to a peer node.
-void run_unicast_writes(
-    const std::vector<std::shared_ptr<distributed::MeshDevice>>& devices, MockModuleAxis axis, uint32_t num_writes) {
+// Sender modes; must match kernels/yukon_test_sender.cpp.
+constexpr uint32_t kModeWrites = 0;
+constexpr uint32_t kModeWritesAtomic = 1;
+constexpr uint32_t kModeInlineFusedScatter = 2;
+constexpr uint32_t kBytes = 4096;
+constexpr uint32_t kChunkPitch = 2048;
+constexpr uint32_t kScatterSizes[4] = {1024, 512, 1536, kBytes - 3072};
+constexpr uint32_t kFusedInc = 5;
+constexpr uint32_t kInlineValue = 0xC0FFEE01u;
+// Minimum destination bytes cleared before the run: covers the fused + scatter + semaphore + inline-value layout.
+constexpr uint32_t kDstClearBytes = 4 * kBytes;
+
+struct SenderRun {
+    IDevice* dev;
+    CoreCoord dst;
+    uint32_t dst_addr;
+    std::vector<uint32_t> pattern;  // producer pattern, num_writes entries of kBytes
+};
+
+// One worker drives the sender kernel in `mode` toward a peer node; num_writes DFB entries (transaction ids
+// 0..num_writes-1). Checks router status and mock-DMA faults; the caller checks destination memory.
+SenderRun run_sender(
+    const std::vector<std::shared_ptr<distributed::MeshDevice>>& devices,
+    MockModuleAxis axis,
+    uint32_t num_writes,
+    uint32_t mode) {
     auto mesh_device = devices[0];
     IDevice* dev = mesh_device->get_devices()[0];
 
     constexpr uint32_t kModules = 2;
-    constexpr uint32_t kBytes = 4096;
     const YukonRouterBuildResult build = build_yukon_router(dev, axis, kModules, /*common_queue_enabled=*/false);
 
     const YukonWorkerConnection& src = build.modules[0].workers[0];
@@ -77,7 +100,10 @@ void run_unicast_writes(
             pattern[e * words_per_write + i] = 0xA5000000u | (e << 16) | i;  // same pattern as yukon_test_producer.cpp
         }
     }
-    write_words(dev, dst.logical, dst_addr, std::vector<uint32_t>(pattern.size(), 0));
+    // 16 B aligned so the semaphores (atomic targets) placed at kBytes multiples are too.
+    EXPECT_EQ(dst_addr % 16, 0u);
+    const uint32_t clear_bytes = std::max(kDstClearBytes, num_writes * kBytes + 16);  // writes + trailing semaphore
+    write_words(dev, dst.logical, dst_addr, std::vector<uint32_t>(clear_bytes / sizeof(uint32_t), 0));
 
     // Worker: a producer fills one payload DFB entry; the sender sends it through Fabric (pull_all_gather's shape).
     namespace m2 = experimental;
@@ -100,7 +126,7 @@ void run_unicast_writes(
     };
     sender.dfb_bindings = {m2::ConsumerOf(kPayloadDfb, "payload")};
     sender.scratchpad_bindings = {{.scratchpad_spec_name = kRequests, .accessor_name = "fabric_requests"}};
-    sender.compile_time_args = {{"num_bytes", kBytes}, {"num_writes", num_writes}};
+    sender.compile_time_args = {{"num_bytes", kBytes}, {"num_writes", num_writes}, {"mode", mode}};
     for (const auto& [k, v] : defines) {
         sender.compiler_options.defines[k] = v;
     }
@@ -155,13 +181,52 @@ void run_unicast_writes(
         EXPECT_EQ(read_yukon_router_status(dev, build, m), RouterStatus::Ok) << "module " << m;
         EXPECT_EQ(read_yukon_mock_fault(dev, build, m), 0u) << "module " << m;
     }
-    EXPECT_EQ(read_words(dev, dst.logical, dst_addr, kBytes * num_writes), pattern);
+    return {dev, dst.logical, dst_addr, pattern};
 }
 
-TEST_P(YukonRouterSim, UnicastWrite) { run_unicast_writes(devices_, GetParam(), 1); }
+TEST_P(YukonRouterSim, UnicastWrite) {
+    const auto r = run_sender(devices_, GetParam(), 1, kModeWrites);
+    EXPECT_EQ(read_words(r.dev, r.dst, r.dst_addr, kBytes), r.pattern);
+}
 
 // Credits return per transaction id by NoC atomic; ids that are not multiples of 4 only work with the 16 B counter stride.
-TEST_P(YukonRouterSim, MultiTxnCredits) { run_unicast_writes(devices_, GetParam(), 6); }
+TEST_P(YukonRouterSim, MultiTxnCredits) {
+    const auto r = run_sender(devices_, GetParam(), 6, kModeWrites);
+    EXPECT_EQ(read_words(r.dev, r.dst, r.dst_addr, kBytes * 6), r.pattern);
+}
+
+// AllToAll atomic inc (Yukon header, header-only, no txn id): each write is followed by an inc of 1 on a 16 B aligned
+// semaphore through the same queue. Data and the final count must both land.
+TEST_P(YukonRouterSim, WritesThenAtomicInc) {
+    constexpr uint32_t kWrites = 2;
+    const auto r = run_sender(devices_, GetParam(), kWrites, kModeWritesAtomic);
+    EXPECT_EQ(read_words(r.dev, r.dst, r.dst_addr, kBytes * kWrites), r.pattern);
+    const uint32_t sem_addr = r.dst_addr + kWrites * kBytes;
+    EXPECT_EQ(sem_addr % 16, 0u);
+    EXPECT_EQ(read_words(r.dev, r.dst, sem_addr, 16), (std::vector<uint32_t>{kWrites, 0, 0, 0}));
+}
+
+// One inline write, one fused write+atomic (entry 0), one 4-chunk scatter (entry 1) to module 1.
+TEST_P(YukonRouterSim, InlineFusedScatter) {
+    const auto r = run_sender(devices_, GetParam(), 2, kModeInlineFusedScatter);
+    constexpr uint32_t kWords = kBytes / sizeof(uint32_t);
+    const std::vector<uint32_t> entry0(r.pattern.begin(), r.pattern.begin() + kWords);
+    const std::vector<uint32_t> entry1(r.pattern.begin() + kWords, r.pattern.end());
+
+    EXPECT_EQ(read_words(r.dev, r.dst, r.dst_addr, kBytes), entry0) << "fused data";
+    uint32_t offset = 0;
+    for (uint32_t c = 0; c < 4; c++) {
+        const std::vector<uint32_t> want(
+            entry1.begin() + offset / sizeof(uint32_t), entry1.begin() + (offset + kScatterSizes[c]) / sizeof(uint32_t));
+        EXPECT_EQ(read_words(r.dev, r.dst, r.dst_addr + kBytes + c * kChunkPitch, kScatterSizes[c]), want)
+            << "scatter chunk " << c;
+        offset += kScatterSizes[c];
+    }
+    const uint32_t sem_addr = r.dst_addr + kBytes + 4 * kChunkPitch;
+    EXPECT_EQ(sem_addr % 16, 0u);
+    EXPECT_EQ(read_words(r.dev, r.dst, sem_addr, 16), (std::vector<uint32_t>{kFusedInc, 0, 0, 0})) << "fused semaphore";
+    EXPECT_EQ(read_words(r.dev, r.dst, sem_addr + 16, 4), (std::vector<uint32_t>{kInlineValue})) << "inline value";
+}
 
 INSTANTIATE_TEST_SUITE_P(
     Axes,
