@@ -50,6 +50,8 @@ struct HeadShape {
     std::optional<uint32_t> latent;
     uint32_t fold = 1;
     uint32_t links = 2;
+    // gate / up holds DEST over a shard's K (a SiTU activation, long enough to hide)
+    bool gate_up_holds_dest = false;
     bool ring = false;  // the TP axis wraps
     std::array<uint32_t, 2> grid = kHeadGrid;
     uint32_t sp_rows = 1;     // mesh rows
@@ -83,6 +85,14 @@ struct HeadShape {
     bool operator==(const HeadShape&) const = default;
 };
 
+// The x gather's and the reduce-scatter's port packet group (a port stages and flushes this many packets at a time):
+// what the port sender's fabric packet headers leave - kPacketHeadersPerRisc less the blocking, routing-exchange and
+// logits headers and, with a latent, a header a latent destination and the latent's "started" header - at most
+// kMaxPortGroup. Small packets want the larger group: at GLM-5.3's 6 KB payload 8 over 4 is -2% moe_head (4x4 carve
+// 10k), at 12 KB nothing.
+inline constexpr uint32_t kMaxPortGroup = 8;
+uint32_t port_group(const HeadShape& shape);
+
 // A layout of the head; ordered field by field (the planner's tie order).
 struct HeadLayout {
     uint32_t engine_rows = 0;
@@ -95,6 +105,8 @@ struct HeadLayout {
     // row_chunks / router_iterations row chunks on the router cores of one iteration (a barrier across the TP ring
     // between iterations); 1 - all rows at once
     uint32_t router_iterations = 1;
+    // the x family sizes divide half the whole K's steps, not half a shard's
+    bool whole_k_families = false;
     auto operator<=>(const HeadLayout&) const = default;
 };
 

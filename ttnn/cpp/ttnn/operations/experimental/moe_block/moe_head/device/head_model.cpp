@@ -361,8 +361,9 @@ std::shared_ptr<const HeadModel> make_head_model(
         shape.hidden_dim / 32,
         shape.reduce_scatter_dim(),
         shape.links,
-        kDestTiles / row_tiles_per_core,
-        layout.compact_reduce_scatter_zones);
+        kWidePassTiles / row_tiles_per_core,
+        layout.compact_reduce_scatter_zones,
+        !shape.gate_up_holds_dest);
     SharedExpertArgs sizing_args;
     sizing_args.rows = shape.rows;
     sizing_args.hidden_dim = shape.hidden_dim;
@@ -381,6 +382,8 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.router_iterations = layout.router_iterations;
     sizing_args.arena_max = arena_cap_of(config.l1_free, config.cb_floor);
     sizing_args.w_dtype = shape.w_dtype;
+    sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
+    sizing_args.whole_k_families = layout.whole_k_families;
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
 
@@ -423,6 +426,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         }
     }
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
+    model.group = port_group(shape);
     model.tiles_per_packet =
         std::max<uint32_t>(1, std::min<uint32_t>(sizing.k_step_tiles, model.payload / kBf16TileBytes));
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {
