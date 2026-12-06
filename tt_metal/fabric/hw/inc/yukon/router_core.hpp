@@ -43,7 +43,8 @@
 //   Inbound: bool peek(uint8_t worker, const volatile YukonPacketHeader*& hdr); void release(uint8_t worker)
 //            (peek exposes the worker's next slot in fill order; the router derives the slot index itself)
 //   Credits: void decrement(uint8_t worker, uint8_t txn_id)
-//   Status:  void fail(RouterStatus, uint8_t queue, uint8_t dest, uint8_t worker, uint8_t txn, uint32_t detail)
+//   Status:  void fail(RouterStatus, uint8_t queue, uint8_t dest_module, uint8_t worker, uint8_t txn, uint32_t detail)
+//            (queue / dest_module are kNoQueue when the error is not tied to one destination)
 //
 // Compiled for both the device kernel and host gtests: <cstdint>/<array> only, no heap, no device intrinsics.
 
@@ -158,24 +159,35 @@ private:
         status_.fail(s, queue, dest, worker, txn, detail);
     }
 
-    // (1) Drain completions on every queue with work in flight and return credits that became due.
+    // Destination module reached through DMA queue `queue` (valid nodes map 1:1 to queues), for error reports;
+    // kNoQueue when no valid node uses the queue.
+    uint8_t module_of_queue(uint8_t queue) const {
+        for (uint32_t m = config_.routes.valid_node_mask; m != 0; m &= m - 1) {
+            const uint32_t node = static_cast<uint32_t>(__builtin_ctz(m));
+            if (config_.routes.queue_of_node[node] == queue) {
+                return config_.routes.module_of_node[node];
+            }
+        }
+        return kNoQueue;
+    }
+
+    // (1) Drain completions on every queue and return credits that became due. Idle queues are polled too: a
+    // completion on a queue with nothing in flight fail-stops at once (SpuriousCompletion) instead of waiting for the
+    // next submit and being matched to that descriptor, which would return its credit early.
     bool poll_completions() {
         for (uint8_t q = 0; q < kNumDmaQueues; q++) {
-            if (tracker_.outstanding(q) == 0) {
-                continue;
-            }
             bool error = false;
             while (backend_.poll_completion(q, error)) {
                 InflightRecord popped{};
                 bool credit_due = false;
                 RouterStatus err = RouterStatus::Ok;
                 if (!tracker_.on_completion(q, error, popped, credit_due, err)) {
-                    fail(err, q, q, kNoQueue, kNoQueue, 0);
+                    fail(err, q, module_of_queue(q), kNoQueue, kNoQueue, 0);
                     return false;
                 }
                 pool_.release(q, pool_.oldest(q));
                 if (error) {
-                    fail(RouterStatus::SwqError, q, q, popped.worker, popped.txn_id, 0);
+                    fail(RouterStatus::SwqError, q, module_of_queue(q), popped.worker, popped.txn_id, 0);
                     return false;
                 }
                 if (credit_due) {
@@ -284,14 +296,14 @@ private:
                     !pool_.acquire(dest_queue, slot)) {
                     // Unreachable when configured correctly: the expander and pool must agree on static fields and
                     // the gate above guarantees a free slot.
-                    fail(RouterStatus::BadConfig, queue, dest_queue, e.worker, h.transaction_id, 0);
+                    fail(RouterStatus::BadConfig, queue, config_.routes.module_of_node[node], e.worker, h.transaction_id, 0);
                     return false;
                 }
                 pool_.write_dynamic(dest_queue, slot, d.src_addr, d.dest_addr, d.transfer_size, d.end_data_in_desc != 0);
                 backend_.submit(dest_queue, pool_.slot_ref(dest_queue, slot));
                 tracker_.push(dest_queue, {e.worker, h.transaction_id, last, e.counted, false});
                 if (pool_.outstanding(dest_queue) != tracker_.outstanding(dest_queue)) {
-                    fail(RouterStatus::BadConfig, queue, dest_queue, e.worker, h.transaction_id, 1);
+                    fail(RouterStatus::BadConfig, queue, config_.routes.module_of_node[node], e.worker, h.transaction_id, 1);
                     return false;
                 }
                 e.expander.advance_for(node);

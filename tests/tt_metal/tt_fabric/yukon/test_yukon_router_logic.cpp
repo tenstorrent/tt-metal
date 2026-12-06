@@ -1446,6 +1446,39 @@ TEST(RouterCore, SpuriousCompletionFailStops) {
     EXPECT_EQ(f.status.queue, 2u);
 }
 
+// Regression (final review I-2): a completion on a queue with nothing in flight is caught on the step it appears,
+// not held until the next submit and matched to that descriptor (which would return the worker's credit while the
+// engine may still be reading its source).
+TEST(RouterCore, SpuriousCompletionOnIdleQueueFailStops) {
+    RouterFixture<> f;
+    f.backend.completions[3].push_back(false);  // stray completion, queue 3 idle
+    f.write(0, 1u << 3, 0x100, 6);
+    EXPECT_FALSE(f.core.step());
+    EXPECT_EQ(f.status.fails, 1u);
+    EXPECT_EQ(f.status.status, yukon::RouterStatus::SpuriousCompletion);
+    EXPECT_EQ(f.status.queue, 3u);
+    EXPECT_FALSE(f.steps(3));
+    EXPECT_TRUE(f.credits.decrements.empty());
+    EXPECT_TRUE(f.backend.log.empty());
+}
+
+// Errors on a queue report the queue's destination module (not the queue index) as dest.
+TEST(RouterCore, CompletionErrorReportsDestModule) {
+    yukon::RouterConfig c = MakeConfig();
+    c.routes.queue_of_node[2] = 5;  // node 2 -> queue 5, module 2 ...
+    c.routes.queue_of_node[5] = 2;  // ... node 5 -> queue 2, module 5 (queues stay distinct)
+    RouterFixture<> f(c);
+    f.write(1, 1u << 2, 0x100, 7);
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.backend.log.size(), 1u);
+    EXPECT_EQ(f.backend.log[0].queue, 5u);
+    f.backend.complete(5, /*error=*/true);
+    EXPECT_FALSE(f.core.step());
+    EXPECT_EQ(f.status.status, yukon::RouterStatus::SwqError);
+    EXPECT_EQ(f.status.queue, 5u);
+    EXPECT_EQ(f.status.dest, 2u);
+}
+
 // With the engine modelled as stalling when full, a router that respects its in-flight counters never stalls it,
 // even driven to saturation on every queue.
 TEST(RouterCore, NeverStallsWithCorrectCapacity) {
