@@ -1,0 +1,6 @@
+{
+  "head": "ef206bbfd4a500b25f7a7a35c7465c88fd794a3f",
+  "verdict": "pass",
+  "findings": [],
+  "summary": "The diff against origin/ltx-rt is correct: the ErosMax v1t start-frame 8+3 request is text-only at every length and size, the Mystic 0.25 one at 1344x768 at every length, and every other frame job (first+last, last only, other files, Mystic portrait, other step counts) keeps its frames in the prompt. The one caller passes (width, height) in the table's order, MINIMAX_H3_PROMPT_KEYFRAMES=0/1 still wins, reference jobs never reach the function, and no leftover of the old two_pass or length key remains. The one permitted test ran once: 21 passed; the rest of the test file, any device run and the quality numbers in the commit messages were not checked."
+}

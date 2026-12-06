@@ -86,7 +86,7 @@ SHAPES = {"10": (10, 1344, 768, "first.png"), "5": (5, 1344, 768, "first.png"), 
 # the arms whose request, key unset, is text-only by default on the label's head
 TEXT_DEFAULT = {"p2": ("unset",), "p3": ("unset",), "w2": ("unset", "e4u", "st31u", "st4u"), "w3": ("unset",), "x2": ("unset",), "x3": ("unset",), "y2": ("unset", "e4u", "st31u", "st4u"), "y3": ("unset",), "z2": ("unset",), "z3": ("unset",)}
 # the shapes a label's default holds at, where it is not every shape (z3: Mystic's cell is 10 s 1344x768 alone)
-TEXT_SHAPES = {"z3": ("10",)}
+TEXT_SHAPES = {"z3": ("10", "5")}
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))

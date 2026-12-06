@@ -134,12 +134,13 @@ def main():
         p = (r.get("prompt") or [{}])[0]
         lines.append(f"HEAD {token}: crc32 {r['crc32']} latent {r['latent_sha256']} {'EQUALS' if eq else 'DIFFERS FROM'} {crc} {lat} "
                      f"({what}); prompt {p.get('ran')} with {p.get('pictures_in_prompt')} pictures; {r['render_s']} s; warnings {r['warnings']}")
-    # a head's unset clips at the spot shapes against the full head's clips: its text-only clips, or (z3: Mystic's cell is 10 s
-    # 1344x768 alone) its frames-in-prompt clips
-    twin, arm = {"x2": ("w2", "zero"), "x3": ("w3", "zero"), "y2": ("w2", "zero"), "y3": ("w3", "zero"), "z2": ("w2", "zero"),
-                 "z3": ("w3", "one")}.get(label, (None, None))
-    kind = "text-only" if arm == "zero" else "frames-in-prompt"
+    # a head's unset clips at the spot shapes against the full head's clips: its text-only clips, or (z3: Mystic's cell is
+    # 1344x768 alone, at every length) its frames-in-prompt clip at 768x1344
+    twin, arms = {"x2": ("w2", "zero"), "x3": ("w3", "zero"), "y2": ("w2", "zero"), "y3": ("w3", "zero"), "z2": ("w2", "zero"),
+                  "z3": ("w3", {"5": "zero", "10p": "one"})}.get(label, (None, None))
     for shape in ("5", "10p") if twin else ():
+        arm = arms[shape] if isinstance(arms, dict) else arms
+        kind = "text-only" if arm == "zero" else "frames-in-prompt"
         r, t = rec(label, f"ex4-{shape}-unset-s42"), rec(twin, f"ex4-{shape}-{arm}-s42")
         if r is None or t is None:
             lines.append(f"HEAD ex4-{shape}-unset-s42: {'not kept' if r is None else twin + ' has no ' + kind + ' clip'}")

@@ -1,0 +1,21 @@
+{
+  "head": "9039ff49a1e49dd8f2b79bbee79db182e96fbc81",
+  "verdict": "pass",
+  "findings": [
+    {
+      "kind": "risk",
+      "severity": "note",
+      "where": "models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py:2781",
+      "case": "The caller now sends the low-res count the request asks for (the env value), not the count of the stage that really runs. ErosMax file, start picture, keys LOWRES_STEPS=8, LOWRES_SCALE=2/3, REFINE_STEPS=3, size 1024x768 (4:3), also 3:4 and 21:9 (3 of the 6 web sizes, see the test at test_lowres_steps_minimax_h3.py:589-592): the low-res pass cannot run, so the clip is one pass of 8 forwards with no refine pass, and its prompt is now text alone. Before commit 1 that clip kept its picture in the prompt. This one-pass text-only clip is not the two-pass job and was not measured. The same one-pass clip asked for without the low-res keys still keeps its picture. The commit message says this is meant and a test pins it (test file line 617), so it is a note: confirm the user wants it.",
+      "fix": "If the user wants text alone only when the two passes really run: at line 2781 pass `lowres[0] if isinstance(lowres, tuple) else 0` in place of `int(os.environ.get(LOWRES_STEPS_ENV, 0))`, and flip the test at line 617 to expect the picture in the prompt. If the user wants it as it is: no change."
+    },
+    {
+      "kind": "risk",
+      "severity": "suggestion",
+      "where": "models/tt_dit/pipelines/minimax_h3/policy.py:244",
+      "case": "The table key has no low-res scale. Mystic file, start picture, 10 s 1344x768, LOWRES_STEPS=8, REFINE_STEPS=3 and LOWRES_SCALE unset (so 1/2) or 1/2: the first pass runs at half size (42x24 latent, on the patch grid), a job that was not measured, and the prompt is text alone. The same holds for the ErosMax row. The key was already like this before these two commits (the old row had no scale either).",
+      "fix": "No change needed if servers always send the card's 2/3 with this recipe. Else add the scale to the recipe tuple and the two rows."
+    }
+  ],
+  "summary": "Read the diff, the caller, policy_anchors, get_num_frames, video_latent_num_frames, refine_steps, _lowres_stage, _resolve_explicit_canvas and the tests. The match is right: at the caller num_latent_frames is the full clip's count (72 for 10 s), width and height are the canvas size in pixels (not the low-res stage size), and the order (latent frames, width, height, anchors, low-res, forwards, refine) is the same on both sides; tuple shapes and type hints agree with the rows. A CPU sweep of prompt_keyframes over 5 files, 5 anchor sets, 9 recipes, 12 lengths and 5 sizes gave text alone only for ErosMax start picture 8+8+3 at every length and size, and for Mystic 0.25 start picture 8+8+3 at 10 s 1344x768 alone; each second count 4..15 gives a different latent count. Key 1 always puts pictures back, key 0 always takes them out. First+last frames, other step counts, other files stay with pictures; reference jobs never reach this code. A request with no pictures does not call the function at all. A bad MINIMAX_H3_LOWRES_STEPS value cannot newly crash: _lowres_stage already runs int() on it first for every picture request. The 22 CPU test cases pass, and they fail if the length, the size, the anchors, the step counts, the file, or the caller's width/height order is broken. Not checked: any device run, the clip quality numbers in the commit messages, that the served Mystic file's header digest equals the constant, warm-up and trace behaviour on a device, and the rest of the test file."
+}

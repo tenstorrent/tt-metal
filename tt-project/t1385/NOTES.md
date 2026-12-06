@@ -59,3 +59,28 @@ Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
   ErosMax ero4, st31, st4 still being scored (`.../shapes.dd.done` not there yet).
 - The note to sulphur for 2e9396fa9340 is 3ec73887bb21cca3 (given in the 21:36 PST note).
 - Next steps: as in the list above, from step 1.
+
+## State at 22:25 PST 12-05 (run 5006): the landing stack after the coordinator's 22:06 PST decisions
+
+- ltx-rt moved to 8f7435b42188 (21:58 PST). The earlier heads f4984e219a90 and 9039ff49a1e4 are dropped (jobs 194 and
+  196 cancelled while queued; they never ran).
+- Decisions (22:06 PST): ErosMax 8+3 start picture goes text-only at every length and size now; Mystic 0.25 8+3 start
+  picture only at 1344x768 (every length; 10 s and 5 s measured); E2-E4 (4+3, first+last) get their own later commit
+  when task 1380's `ROWS motion ero4|st31|st4` notes are in.
+- Landing stack on branch `t1385-land`, on 8f7435b42188: D1 = 3c7abf8888f273fa3784d6d89c8d2170dc716d82 (ErosMax),
+  D2 = ef206bbfd4a500b25f7a7a35c7465c88fd794a3f (Mystic; table `PROMPT_TEXT_ONLY_AT` keyed by size). 76 added lines.
+  CPU tests: 29 passed. Review of ef206bbfd4a5: pass, 0 findings (`tt-project/t1385/ponytail-ef206bbfd4a5.json`; the
+  landing run needs it as `$TTP_RUN_DIR/ponytail.json`). Review of 9039ff49a1e4 kept for its note on the sizes whose
+  low-res pass cannot run (`ponytail-9039ff49a1e4.json`).
+- Head test of ef206bbfd4a5: labels z2 (ErosMax, blx04 job 198) and z3 (Mystic, job 199); `z2.head`/`z3.head` under
+  `/home/smarton/fasth3/data/t1385/` name the head; detach names `chain1385z2b` and `chain1385z3b` (rc files in
+  `tt-project/state/runs/5006/`). Read with
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1385/spot1385.py z2`
+  (and `z3`): every clip must EQUAL its expected hash (z3: 5 s unset = text-only, 10 s 768x1344 unset = frames in prompt).
+- `ttp checks --target origin/ltx-rt` on ef206bbfd4a5: detach `checks5` from the worktree (checks4 ran in the project
+  root by mistake and did not run).
+- Portrait look (coordinator's item 3): `tt-project/t1385/portraitlook1385.py`, sheets under
+  `/home/smarton/fasth3/private/blur-textonly/portrait/` (ledger entry #7486), `ROWS portrait-look` posted 22:18 PST.
+- Next: when both chains ended and every hash equals: `ttp push --detach` from the worktree (if ltx-rt moved: rebase,
+  new head files, re-test), a `landed:` note per commit, one note to sulphur per commit (reply to 1261d57c3d748af4),
+  `ttp obligation progress o497`, result.json. E2-E4: a `followups` entry unless their motion rows are in and hold.
