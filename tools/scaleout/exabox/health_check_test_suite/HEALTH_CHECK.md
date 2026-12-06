@@ -1351,5 +1351,6 @@ pair all-gather (`fabric_repro.py`, with its data pattern `link_pattern.py` and 
 `stop_signal.py`), the end open's per-core NOC walk (`noc_walk.py` over `noc_a2a.py`) and the
 firmware reads (`fw_reads.py`). Each runs as a script from `galaxy/` or imports by its flat name
 with `galaxy/` on `sys.path`; imports stay inside `galaxy/`, the standard library and the
-device stack, except `noc_walk.py`, which takes `parse_bdf_physical` from `diag/galaxy.py`. A caller's own load programs live in its `galaxy_dir` (stage config) and run as
-`part` steps of the galaxy load.
+device stack, except `noc_walk.py`, which takes `parse_bdf_physical` from `diag/galaxy.py`. A
+caller's own load programs live in its `galaxy_dir` (stage config) and run as `part` steps of
+the galaxy load.

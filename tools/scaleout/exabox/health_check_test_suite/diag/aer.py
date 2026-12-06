@@ -91,7 +91,8 @@ def check_aer(
 
 
 def read_aer_totals(devices: Path = PCI_DEVICES) -> dict[str, dict[str, int]]:
-    """``{bdf: {corr, nonfatal, fatal}}`` totals for every Tenstorrent device; a counter that can't be read is left out."""
+    """``{bdf: {corr, nonfatal, fatal}}`` totals for every Tenstorrent device, with ``rxerr`` (the receiver errors among
+    the correctable ones) where sysfs lists it; a counter that can't be read is left out."""
     out: dict[str, dict[str, int]] = {}
     for dev in sorted(devices.glob("*")):
         try:
@@ -102,11 +103,13 @@ def read_aer_totals(devices: Path = PCI_DEVICES) -> dict[str, dict[str, int]]:
         counts = out[dev.name] = {}
         for kind, fname in KINDS.items():
             try:
-                m = re.search(r"^TOTAL_ERR_\w+\s+(\d+)", (dev / fname).read_text(), re.M)
+                text = (dev / fname).read_text()
             except OSError:
                 continue
-            if m:
+            if m := re.search(r"^TOTAL_ERR_\w+\s+(\d+)", text, re.M):
                 counts[kind] = int(m.group(1))
+            if kind == "corr" and (m := re.search(r"^RxErr\s+(\d+)", text, re.M)):
+                counts["rxerr"] = int(m.group(1))
     return out
 
 
@@ -125,6 +128,7 @@ def aer_new(before: dict, after: dict) -> dict[str, dict[str, int]]:
 # Correctable errors are normal background: over a run (aer_check) they WARN only at this many new ones and per hour.
 CORR_MIN = 2
 CORR_PER_HOUR = 6.0
+REPEAT_MIN = 3  # new correctable errors a window (reset to reset) needs to count toward a repeat
 
 
 def judge(new: dict, hours: float, corr_min: int = CORR_MIN) -> tuple[dict, dict]:
@@ -139,6 +143,27 @@ def judge(new: dict, hours: float, corr_min: int = CORR_MIN) -> tuple[dict, dict
     return bad, noisy
 
 
+def repeated(windows: list[tuple[float, dict]], new: dict) -> dict[str, str]:
+    """``{bdf: why}`` for the chips whose correctable errors are no one-off burst. *windows* holds ``(hours, aer_new
+    result)`` per window (reset to reset), *new* the run's. A chip repeats when it is over the warn rate (REPEAT_MIN
+    and CORR_PER_HOUR) in 2+ windows, or when its run's errors are REPEAT_MIN+ receiver errors only, over
+    CORR_PER_HOUR, and at that rate in every window long enough to show REPEAT_MIN of them at its run's rate. Windows
+    only split at resets, so a run can be one window: it needs 2 * REPEAT_MIN of them, or a burst would pass for a rate.
+    """
+    run_hours = sum(h for h, _ in windows)
+    out = {}
+    for b, tot in new.items():
+        corr = tot.get("corr", 0)
+        per = [(h, d.get(b, {}).get("corr", 0)) for h, d in windows]
+        over = sum(n >= REPEAT_MIN and n >= CORR_PER_HOUR * h for h, n in per)
+        steady = all(n >= max(1, CORR_PER_HOUR * h) or h * corr < REPEAT_MIN * run_hours for h, n in per)
+        if over >= 2:
+            out[b] = f"repeats, not a one-off burst: over {CORR_PER_HOUR:g}/h in {over} of {len(windows)} windows"
+        elif windows and tot.get("rxerr") == corr >= 2 * REPEAT_MIN and corr >= CORR_PER_HOUR * run_hours and steady:
+            out[b] = f"repeats, not a one-off burst: receiver errors only, over {CORR_PER_HOUR:g}/h throughout"
+    return out
+
+
 def unread(*reads: dict) -> dict[str, list[str]]:
     """The counters of each chip that one of *reads* did not have (a chip missing from a read misses them all)."""
     chips = {b for r in reads for b in r}
@@ -151,20 +176,23 @@ class AerWindow:
     counts or keep them, so mark() before each reset and rebase() after it; check() at the end."""
 
     def __init__(self, read=read_aer_totals):
-        self.read, self.new, self.t0 = read, {}, time.time()
+        self.read, self.new, self.windows = read, {}, []
+        self.t0 = self.t = time.time()
         self.first = self.last = read()
 
     def mark(self) -> None:
         now = self.read()
-        for bdf, d in aer_new(self.last, now).items():
+        new = aer_new(self.last, now)
+        for bdf, d in new.items():
             tot = self.new.setdefault(bdf, {})
             for k, n in d.items():
                 tot[k] = tot.get(k, 0) + n
+        self.windows.append(((time.time() - self.t) / 3600, new))
         self.last = now
 
     def rebase(self) -> None:
         """Count from the counters as a reset left them."""
-        self.last = self.read()
+        self.last, self.t = self.read(), time.time()
 
     def check(self) -> Check:
         self.mark()
@@ -175,28 +203,35 @@ class AerWindow:
                 details="no PCIe AER counter readable on any chip (AER off in the kernel or BIOS, or no chip on PCIe)",
                 ip="pcie",
             )
-        return aer_check(self.new, (time.time() - self.t0) / 3600, len(self.last), unread(self.first, self.last))
+        hours = (time.time() - self.t0) / 3600
+        return aer_check(self.new, hours, len(self.last), unread(self.first, self.last), self.windows)
 
 
-def aer_check(new: dict, hours: float, chips: int = 0, missing: dict | None = None) -> Check:
-    """Uncorrectable new errors FAIL, correctable ones at CORR_MIN and CORR_PER_HOUR WARN, and so do counters
-    *missing* at the start or the end of the window: errors on them were not counted."""
+def aer_check(
+    new: dict, hours: float, chips: int = 0, missing: dict | None = None, windows: list | None = None
+) -> Check:
+    """Uncorrectable new errors FAIL, and so do correctable ones that repeat over *windows* (repeated); others at
+    CORR_MIN and CORR_PER_HOUR WARN, and so do counters *missing* at the start or the end of the window: errors on
+    them were not counted."""
     missing = missing or {}
     bad, noisy = judge(new, hours)
-    status = FAIL if bad else WARN if noisy or missing else PASS
-    named = {b: new[b] for b in [*bad, *noisy]}
+    again = {b: why for b, why in repeated(windows or [], new).items() if b not in bad}
+    status = FAIL if bad or again else WARN if noisy or missing else PASS
+    named = {b: new[b] for b in [*bad, *again, *noisy]}
     not_read = [f"{b}: {', '.join(ks)} not read" for b, ks in missing.items()]
     return Check(
         name="pcie_aer_delta",
         status=status,
         details=(
-            "; ".join([*(f"{b}: {d}" for b, d in named.items()), *not_read]) or f"no new AER errors over {chips} chips"
+            "; ".join([*(f"{b}: {d}" + (f" ({again[b]})" if b in again else "") for b, d in named.items()), *not_read])
+            or f"no new AER errors over {chips} chips"
         ),
         data={
             "hours": hours,
             "new": [{**chip_fields(b), **d} for b, d in new.items()],
             "flagged": [{**chip_fields(b), **d} for b, d in named.items()],
             "missing": [{**chip_fields(b), "counters": ks} for b, ks in missing.items()],
+            "repeated": again,
             "blamed_chips": blamed(named),
         },
         ip="pcie",
