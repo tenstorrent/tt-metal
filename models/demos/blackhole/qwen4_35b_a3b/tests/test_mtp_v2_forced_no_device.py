@@ -144,3 +144,15 @@ def test_feed_forced_row_layout_and_stage_key(monkeypatch, expect_error):
     m._forced, m._bypass, m.stats = False, True, dict(eager=0)
     m._drive, m._stage_body = lambda g: seen.append("drive"), lambda st, ctx: st.name
     assert m._run_stage(B_, ctx) == (("B", 0, None), False) and seen[-1] == "drive" and m.stats["eager"] == 1
+
+
+@pytest.mark.parametrize("P", [2, 3, 8])
+def test_eager_bypass_is_the_legacy_override_prefill_without_trace_replay(P):
+    B = 4
+    prompts = np.random.default_rng(P).integers(0, V, (B, P)).tolist()
+    m = Fake(B)
+    res = m.generate_mtp(prompts, 12, prefill="eager_bypass")
+    assert res.tokens == Fake(B).generate_mtp(prompts, 12).tokens == [plain(p, 12) for p in prompts]
+    pair = [c for c in m.calls if c["override"] is not None]
+    assert len(pair) == len(range(0, P - 1, 2)) and all(c["eager"] and c["forced"] is None for c in pair)
+    assert all(not c["use_trace"] for c in pair) and m.opts.use_trace is True

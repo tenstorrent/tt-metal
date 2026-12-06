@@ -23,6 +23,8 @@ round asserts they are IDENTICAL on all devices (``ChipMismatch``).
 Prefill = forced-accept rounds over the prompt pairs (x = p[t], d = p[t+1], the MTP token row overridden by the true tokens so the draft KV is filled), one forced-reject round for an odd tail.
 ``generate_mtp(prefill="forced_traced")`` (B7 H5b): the forced pair rounds REPLAY a stage-B trace variant ``Bf`` whose draft reads the HOST-FED persistent ``forced_row`` instead of the
 resolved token row (same ops, no mid-stage read, no new sync); only the last pair of an even prompt (its d-row draft needs the model's own verdict) stays eager.
+``prefill="eager_bypass"`` = the legacy override rounds with the trace bypass (a captured trace is never replayed): the true-eager reference on a TRACED model after its first call (the plain
+``prefill="eager"`` of a second call replays the captured stage-B trace and ignores the override, see B7_PLAN H5b item 9).
 """
 
 from __future__ import annotations
@@ -732,8 +734,8 @@ class MtpV2Model(Qwen4Model):
         P = len(prompts[0])
         if P + new_tokens + 2 > self.opts.context:
             raise ValueError("context too small")
-        if prefill not in ("eager", "forced_traced"):
-            raise ValueError(f"prefill must be 'eager' | 'forced_traced', got {prefill!r}")
+        if prefill not in ("eager", "forced_traced", "eager_bypass"):
+            raise ValueError(f"prefill must be 'eager' | 'forced_traced' | 'eager_bypass', got {prefill!r}")
         tp = time.perf_counter()
         traced = self.opts.use_trace
         fast = prefill == "forced_traced" and bool(
@@ -754,7 +756,7 @@ class MtpV2Model(Qwen4Model):
                 self._override = (pr[:, t + 1], nxt2)
                 ro, ctx_after = (
                     self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, eager=True)
-                    if fast
+                    if fast or prefill == "eager_bypass"
                     else self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos)
                 )
             self.commit(pos, ones)
