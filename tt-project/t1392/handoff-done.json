@@ -1,0 +1,61 @@
+{
+ "status": "done",
+ "outcome": "kept",
+ "no_push": "look-only work: notes, drivers and measurements; no code change",
+ "summary": "Step 1c is answered and posted (ROWS mystic-s44-swap): on blx04 job 197, from the same noise as the served clips, no arm holds. Only holding the first latent keeps seed 44's sign (kept lowest 0.83 against 0.29, line 0.78), but it softens head fur at frames 8 and 120 (-10%, -8%) and drops the seed 42 control to 0.23 from 0.54; 4 small steps (0.37) and an Euler small pass (0.41) do not keep it. So the swap follows the hold of the start picture, not the first small steps, and holding it is no fix: no further arm, nothing lands. Part A is done: ROWS mystic-fullfile-motion posted, three pair files made, and the full-file Mystic A/B candidate sent to sulphur as note 114ccb0601b6d6b7 (ROWS sulphur-note mystic-fullfile). Part B (the Mystic author's setup) is NOT finished: its first device job, blx04 job 212 (arm AU), was submitted at 22:38 PST 12-05 and had not ended at this hand-off (broker status then: Job:     212 Owner:   smarton Status:  running  [PREEMPTABLE 10min] Command: bash /home/smarton/fasth3/tt-metal/tt-project/t1392/run1392.sh au 570 ex4s-10-f12-e); its CPU measures are set to run by themselves after it, and ROWS mystic-author is not posted. Spend: task #1392 about $41.5, over its $40 stop by the hand-off calls, which is why part B's read is a continue follow-up; task #1386's spend was not read (no cost line found in a capped read of its record). No code change, nothing pushed; tracked files committed in 2a4e7d8e2a78. ROWS mystic-s44-swap may show twice: the task record did not show the first post, so it was sent again. Job 212 ran from about 22:58 PST 12-05; this hand-off was written by tt-project/t1392/onpass1392.sh once its CPU measures (post1392b) had ended. No ttp notify was sent.",
+ "artifacts": [
+  "/home/smarton/fasth3/private/blur-textonly/mystic/swap44/job197/TABLE.txt",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/swap44/job197/pairs/",
+  "/home/smarton/fasth3/private/blur-textonly/mystic/swap44/job197/crops/",
+  "/home/smarton/fasth3/private/blur-textonly/mystic-fullfile/pairs/mystic-served-textonly-vs-fullfile-tree-s42.mp4",
+  "/home/smarton/fasth3/private/blur-textonly/mystic-fullfile/pairs/mystic-served-textonly-vs-fullfile-tree-s43.mp4",
+  "/home/smarton/fasth3/private/blur-textonly/mystic-fullfile/pairs/mystic-served-textonly-vs-fullfile-tree-s44.mp4",
+  "/home/smarton/fasth3/private/blur-textonly/mystic-author/RULE-AUTHOR.txt",
+  "tt-project/t1392/sulphur-note-fullfile.txt",
+  "tt-project/t1386/rows-note-1c.txt",
+  "tt-project/t1386/rows-note-motion-1b.txt",
+  "tt-project/t1392/NOTES.md"
+ ],
+ "metrics": {
+  "s44_kept_min_base": 0.292,
+  "s44_kept_min_H": 0.832,
+  "s44_kept_min_S4": 0.366,
+  "s44_kept_min_SE": 0.411,
+  "s44_line": 0.78,
+  "s42_kept_min_base": 0.536,
+  "s42_kept_min_H": 0.231,
+  "s42_kept_min_S4": 0.683,
+  "s42_kept_min_SE": 0.602,
+  "sulphur_note": "114ccb0601b6d6b7",
+  "part_b_job": 212,
+  "spend_task_1392_usd_about": 41.5,
+  "dollar_stop_usd": 40
+ },
+ "tried": [
+  {
+   "title": "H: first latent held (MINIMAX_H3_FIRST_LATENT_HOLD=1) on served Mystic text-only",
+   "outcome": "rejected",
+   "result": "seed 44 kept lowest 0.83 (line 0.78) but head fur -10% / -8% at frames 8 / 120 and seed 42 control 0.23 against 0.54"
+  },
+  {
+   "title": "S4: 4 small steps",
+   "outcome": "rejected",
+   "result": "seed 44 kept lowest 0.37; sign changes from frame 19"
+  },
+  {
+   "title": "SE: Euler small pass, LCM refine",
+   "outcome": "rejected",
+   "result": "seed 44 kept lowest 0.41; sign changes from frame 15; fur -28% / -36% / -8%"
+  }
+ ],
+ "context_gaps": [
+  "the keyframe's noise level has no switch in the tree, so step 1c's 'one arm stronger' was run as the first-latent hold only",
+  "where a task's spend is read from (the hand-off asks for task #1386's spend)"
+ ],
+ "followups": [
+  {
+   "title": "continue: part B of task #1392 (the Mystic author's arm, blx04 job 212): read its table, the end condition, ROWS mystic-author",
+   "spec": "Continue task #1392, part B only (order o497; exceptions #3283 and #3131 cover Mystic clips; the coordinator's update of 21:58 PST 12-05 to task #1392 holds as written for part B). Look-only: no code change, nothing pushed (no_push). State: tt-project/t1392/NOTES.md (section of run 5004). Part A (ROWS mystic-fullfile-motion, sulphur note 114ccb0601b6d6b7) and step 1c (ROWS mystic-s44-swap) are done and posted: do not redo them.\n1. Wait first: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5004/post1392b.rc` must pass (else hand off waiting on it, wake_tier standard). It covers blx04 job 212 (arm AU: bf16 base H3 + LightX2V v1.3 at 0.75 + Mystic V5 at 1.0 by the driver hook, 12 forwards in one pass; AU4 if the load and the 600 s allowed; hedgehog ex4, 10 s 1344x768, seeds 42/43/44; chain chain1392b of run 5004, unit log tt-project/t1392/au.log) and its CPU measures (tt-project/t1392/post1392b.sh, resumable, and table1392b.py -> /home/smarton/fasth3/private/blur-textonly/mystic-author/job212/TABLE.txt and log/post.log).\n2. A failed job: quote its last 20 log lines and first error line; fix the driver (known risk: drive_t1392.py line 645 passes weights=None to policy.step_cache_default for AU) and resubmit through tt-project/t1392/chain1392b.sh with `ttp detach <name> --idle-ok \"waits on the blx04 broker\"`. At most 3 blx04 jobs for part B in all (job 212 is the first); broker only, --preemptable, 600 s, never 1200; one model load per job; LINE: and WAIT20: notes; never a serving box.\n3. The two post scripts have not run on real clips: check log/post.log for FAILED lines (clip names; the served clips' path /home/smarton/fasth3/private/blur-textonly/mystic/clips/mys-ex4s-10-f8r3l-text-s<seed>-raw.mp4), fix and rerun. Read TABLE.txt capped; check the start noise against job 156 by hash; look at crops/s<seed>-fur-f8-24-120.jpg beside TT Console's (say it is an AI look).\n4. Rule file /home/smarton/fasth3/private/blur-textonly/mystic-author/RULE-AUTHOR.txt (never rewritten): lines A1-A4. End condition after the first job: A1 not met at any frame -> no further job.\n5. Post `ROWS mystic-author`: every line holds or misses, the TT Console row (head 2.39 / 2.45 / 2.31; kept 0.64 / 0.62 / 0.84; flicker 2.07), served Mystic's tree-request and text-only rows, each difference from the author's workflow, seconds a clip, the crops, pairs (served Mystic text-only left). Conclusion: whether Mystic's softness and repaint belong to the blend we serve or to the model.\n6. tp-commit t1392's files (au.state, au.log, au.done too; `tp-commit --check` lists none of yours); `ttp obligation progress o497`; hand-off with the spend of tasks #1386 and #1392 and of this one, and the pair files."
+  }
+ ]
+}
