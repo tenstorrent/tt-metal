@@ -641,7 +641,11 @@ class QsaShard:
         lane_pos = [int(x) for x in lane_pos]
         if pd is None:
             lp = lane_pos[self.global_row0 : self.global_row0 + n]
-            self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host_lanes(lp))
+            si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
+            self.chain.set_inputs(
+                self._lane_tables(si, cos)(lp)
+            )  # WP7a: after the first feed only the tables the chain reads
+            self._tables_created = True
             return
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")

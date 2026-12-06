@@ -37,6 +37,11 @@ def parse():
         "--warm-steps", type=int, default=0, help="decode steps before the census (0 = 16 eager / 24 traced)"
     )
     ap.add_argument("--trace-mb", type=int, default=256)
+    ap.add_argument(
+        "--names-only",
+        action="store_true",
+        help="eager mode without the device profiler (the simulator): rows are the graph-capture primitives (names and programs per step), us = 0",
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--prompt-len", type=int, default=8)
     ap.add_argument(
@@ -57,7 +62,7 @@ for k in (
     "TT_METAL_TRACE_PROFILER",
 ):
     os.environ.pop(k, None)
-if A.mode in ("eager", "replay"):
+if A.mode in ("eager", "replay") and not A.names_only:
     os.environ.update(
         TT_METAL_DEVICE_PROFILER="1", TT_METAL_PROFILER_MID_RUN_DUMP="1", TT_METAL_PROFILER_CPP_POST_PROCESS="1"
     )
@@ -95,6 +100,8 @@ def emit(**kw):
 def read_programs(mesh) -> list[dict]:
     """The programs of the last ``ReadDeviceProfiler``: dict(uid, kernel_ns, fw_ns, start_ns, end_ns, cores) in dispatch (eager) / trace order."""
     ttnn.synchronize_device(mesh)
+    if A.names_only:
+        return []
     ttnn.ReadDeviceProfiler(mesh)
     data = ttnn.get_latest_programs_perf_data() or {}
     out = []
@@ -152,6 +159,8 @@ class Census:
         names = [n["params"].get("name", "") for n in (cap or []) if n.get("node_type") == "function_start"]
         prim = [x for x in names if x.startswith("ttnn::prim::") or "DeviceOperation" in x]
         progs = read_programs(self.mesh)
+        if A.names_only:  # no profiler: one zero-time program per primitive of the capture
+            progs = [dict(kernel_ns=0, fw_ns=0, start_ns=0, end_ns=0, cores=0) for _ in prim]
         rows, ok = CT.make_rows(self.B, self.stage, seg, progs, CT.name_programs(prim, self.generic))
         self.rows += rows
         if not ok:

@@ -208,3 +208,38 @@ def test_qsa_shard_first_feed_creates_all_tables_then_only_the_used_ones():
         for d, pair in enumerate(pairs):
             ref = si.host_lanes(lp[16 * pair : 16 * pair + 2 * live])[name]
             assert torch.equal(host_view((per_device[d], ref[1], ref[2])), host_view(ref)), (name, d)
+
+
+class FakeChain(SimpleNamespace):
+    def set_inputs(self, host):
+        self.fed.append(host)
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_qsa_shard_single_chip_feed_matches_reference(full, monkeypatch):
+    """One chip (``pd`` None): the first feed is the full reference set, later feeds only the used tables (all 21 with ``QWEN4_FEED_FULL=1``); values equal ``host_lanes``."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import layer as L
+
+    monkeypatch.setenv("QWEN4_FEED_FULL", "1") if full else monkeypatch.delenv("QWEN4_FEED_FULL", raising=False)
+    cos, sin = tables(CTX)
+    users, live, rpu = 8, 4, 2
+    shard = L.QsaShard.__new__(L.QsaShard)
+    shard.live, shard.rpu, shard.row0, shard.lanes, shard.perm_in, shard.global_row0 = (
+        live,
+        rpu,
+        16,
+        users * rpu,
+        None,
+        16,
+    )
+    shard.shape = shape(users, CTX)
+    shard.chain = FakeChain(**vars(chain(inp={}, fed=[])))
+    si = qs.StepInputs(shard.shape, 16, cos, sin, live, rpu)
+    rng = np.random.default_rng(5)
+    for rnd in range(4):
+        lp = rng.integers(0, CTX - 1, size=32).tolist()
+        shard.set_lane_pos(lp, cos, sin)
+        fed = shard.chain.fed[-1]
+        want = 21 if rnd == 0 or full else 8
+        assert len(fed) == want
+        assert_same(si.host_lanes(lp[16 : 16 + live * rpu]), fed)

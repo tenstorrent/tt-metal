@@ -180,7 +180,12 @@ def run_g1(mesh, a, builder=None):
                         plain=ref[u][max(0, k - 2) : k + 3],
                     )
                     break
-    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()))
+    shards = [getattr(layer, "mix", None) for layer in m.layers if layer.kind == "qsa"] + [m.draft.layer]
+    fast = [
+        bool(getattr(s, "_fast_tables", None) and s._fast_tables[1] is not None) for s in shards
+    ]  # WP7a: the vectorised partial feed ran (QWEN4_FEED_FULL=1: none)
+    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()),
+         feed_full=os.environ.get("QWEN4_FEED_FULL") == "1", qsa_shards_on_fast_feed=f"{sum(fast)}/{len(fast)}")  # fmt: skip
     m.close()
 
 
