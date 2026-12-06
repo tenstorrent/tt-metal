@@ -39,7 +39,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
-    const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_A                       = params.buffer_A;
@@ -48,6 +47,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
         static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
+    // add_tiles / mul_tiles unpack one tile per call; INPUT / OUTPUT is 1 except for acc_to_dest.
+    const std::uint32_t num_tiles_per_call = ACC_TO_DEST ? 1 : INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
+
     {
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
@@ -59,7 +61,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
-        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, 1 /*num_tiles*/);
+        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_call);
         PROFILER_SYNC();
     }
     {
@@ -75,18 +77,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // add_tiles / mul_tiles unpack one tile per call, acc_to_dest included.
-                const std::uint32_t num_tiles_per_accum = INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
-                for (std::uint32_t block = 0; block < NUM_BLOCKS; block++)
+                // One call per input tile, acc_to_dest included.
+                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_call)
                 {
-                    for (std::uint32_t dest_idx = 0; dest_idx < OUTPUT_NUM_TILES_IN_BLOCK; dest_idx++)
-                    {
-                        for (std::uint32_t tile = 0; tile < num_tiles_per_accum; tile++)
-                        {
-                            const std::uint32_t i = block * INPUT_NUM_TILES_IN_BLOCK + dest_idx * num_tiles_per_accum + tile;
-                            _llk_unpack_binary_operands_(i, i, tensor_shape);
-                        }
-                    }
+                    _llk_unpack_binary_operands_(i, i, tensor_shape);
                 }
             }
         }
