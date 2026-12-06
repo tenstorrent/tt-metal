@@ -2764,20 +2764,21 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # are set up fully so there is only one place that decides the schedule.
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
-        # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS` are text
-        # cells). Ahead of a refine pass it may run every forward of the request: the card's two-pass recipe.
+        # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS` are text cells).
         forwards = scheduler.num_inference_steps
         lowres = (
             bool(keyframes)
             and LOWRES_STEPS_ENV in os.environ
             and self._lowres_stage(forwards, num_latent_frames, latent_height, latent_width)
         )
-        two_pass = (forwards, refine_steps(os.environ)) if isinstance(lowres, tuple) and lowres[0] == forwards else None
 
         # 2. Text (plus the vision block, for fl2va). A request that sends its prompt as text alone
         # (`policy.PROMPT_KEYFRAMES_ENV`, `policy.PROMPT_TEXT_ONLY`) encodes, and reuses, the text request's prompt.
         text_only = bool(keyframes) and not prompt_keyframes(
-            os.environ, self._lowres_weights(), keyframe_anchors, num_latent_frames, width, height, two_pass
+            os.environ,
+            self._lowres_weights(),
+            keyframe_anchors,
+            (int(os.environ.get(LOWRES_STEPS_ENV, 0)), forwards, refine_steps(os.environ)),
         )
         if text_only:
             self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
