@@ -62,7 +62,6 @@ jobs:
               echo "CPM cache: hit, $(du -sh .cpmcache | cut -f1)"; touch /tmp/cpm-unchanged;
               else echo "CPM cache: dependencies changed, dropping it"; rm -rf .cpmcache; fi
             - mkdir -p .cpmcache && cp /tmp/cpm-deps.sha256 .cpmcache/.deps.sha256
-          shell: bash
       - id: ctcache
         kind: shell
         shell:
@@ -72,8 +71,7 @@ jobs:
       - id: configure
         kind: shell
         shell:
-          # The pipelines below must fail the step when any stage fails.
-          shell: bash
+          # Bash is the default step shell, so a failing stage in the pipelines below fails the step.
           run:
             - mkdir -p .build/clang-tidy/fixes
             - >-
