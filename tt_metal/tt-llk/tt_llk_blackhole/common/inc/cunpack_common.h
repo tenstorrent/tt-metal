@@ -188,6 +188,9 @@ inline void reset_config_context()
     TTI_SETC16(UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32, 0x0000);
 }
 
+// Set once unpack_to_dest_tile_done has issued config writes that may still be in flight
+inline bool unpack_to_dest_restore_pending = false;
+
 // Sync on unpacker idle via waiting busy contexts counter 0
 inline void wait_for_idle()
 {
@@ -784,6 +787,13 @@ inline void configure_unpack_AB(
 
     // Check that unpacker is done (all contexts freed up) before starting hw configuration
     wait_for_idle();
+    // Contexts can be freed before unpack_to_dest_tile_done's config writes run; let those finish before the stores
+    // below overwrite the same registers
+    if (unpack_to_dest_restore_pending)
+    {
+        tensix_sync();
+        unpack_to_dest_restore_pending = false;
+    }
 
     // Reset address counters
     unpacker_addr_counter_init();
@@ -972,7 +982,7 @@ inline void wait_for_dest_available()
 // This pairs with set_dst_write_addr to bracket the unpack-to-dest section: rather than
 // snapshotting the prior register value into a GPR, we recompute the canonical baseline so the
 // restore is deterministic and order-independent.
-// Callers release UNPACK_SYNC after this returns, so configure_unpack_AB doesn't race these config writes.
+// configure_unpack_AB drains these config writes before its own stores to the same registers.
 inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint32_t unpack_dst_format)
 {
     t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
@@ -990,6 +1000,7 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
         cfg_reg_rmw_tensix<THCON_SEC0_REG5_Dest_cntx1_address_RMW>(4 * 16);
     }
     TTI_SETC16(SRCA_SET_Base_ADDR32, 0x4); // re-enable address bit swizzle
+    unpack_to_dest_restore_pending = true;
     // No TEN-3868 dummy unpack to SrcA here, unlike Wormhole: Blackhole's LLK sets SrcA's dvalid without an unpack
     // only in an UNPACR_NOP that also zeroes SrcA (UNP_ZEROSRC with SET_DVALID), and that clear moves both of SrcA's
     // bank pointers
