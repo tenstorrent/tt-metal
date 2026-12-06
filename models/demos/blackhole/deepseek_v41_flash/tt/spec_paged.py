@@ -18,6 +18,7 @@ import os
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import fused_key_chain as _KC
 from models.demos.blackhole.deepseek_v41_flash.tt import paged_ops as P
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import _FP4_FUSED, DIM, HEADS, DSV41DecodeIndexer, _cs_consts
@@ -282,9 +283,15 @@ class SpecIndexer(DSV41DecodeIndexer):
     def append_key_block(self, lat_pre, st):
         """lat_pre [1,1,R,512] bf16 tile: the block's pooled latents BEFORE RoPE; writes the keys of the group-completing rows."""
         U, n, R = self.T, self.n, self.R
-        k = ttnn.linear(lat_pre, self.wk, compute_kernel_config=self.ckc)  # [1,1,R,128]
-        k = ttnn.rms_norm(ttnn.typecast(k, ttnn.bfloat16), weight=self.k_norm_w, epsilon=self.k_eps)
-        k = ttnn.addcmul(ttnn.multiply(k, st["iCg"]), ttnn.matmul(k, self.P, compute_kernel_config=self.ckc), st["iSg"])
+        k = None
+        if _KC.enabled():  # DSV41_FUSE_KEY_CHAIN=1: the 6 programs below as one (None: not covered, stock chain)
+            k = _KC.key_chain(lat_pre, self.wk, self.k_norm_w, st["iCg"], st["iSg"], self.P, self.k_eps)
+        if k is None:
+            k = ttnn.linear(lat_pre, self.wk, compute_kernel_config=self.ckc)  # [1,1,R,128]
+            k = ttnn.rms_norm(ttnn.typecast(k, ttnn.bfloat16), weight=self.k_norm_w, epsilon=self.k_eps)
+            k = ttnn.addcmul(
+                ttnn.multiply(k, st["iCg"]), ttnn.matmul(k, self.P, compute_kernel_config=self.ckc), st["iSg"]
+            )
         if os.environ.get("DSV41_OL_KEYROWS", "0") == "1" and self.cs and getattr(self, "U_slab", None) in (None, U):
             from models.demos.blackhole.deepseek_v41_flash.tt import ol_idx
 
