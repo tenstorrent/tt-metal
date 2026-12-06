@@ -37,9 +37,10 @@ def _big(*a, **k):
 
 
 class _BigStruct(capnp.lib.capnp._StructModule):
+    # inspector_data reads inside `with open(...)`: read_packed streams lazily from the fd, which is closed by the time a
+    # large reply's later segments are read ("Bad file descriptor", hang_repro4 LOOP_B8_3). Read the bytes up front.
     def read_packed(self, file, *a, **k):
-        k.setdefault("traversal_limit_in_words", LIMIT_WORDS)
-        return super().read_packed(file, *a, **k)
+        return self.from_bytes_packed(file.read(), traversal_limit_in_words=LIMIT_WORDS)
 
 
 def patch():
