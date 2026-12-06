@@ -379,6 +379,10 @@ class MtpV2Model(Qwen4Model):
     """``Qwen4Model`` whose step is the V2 round (needs ``opts.mtp_lanes``, ``B = opts.live <= 16`` real users).  Plain stepping is NOT available (use a plain model of the
     same options minus ``mtp_lanes`` for the reference: G1')."""
 
+    RESET_DEFAULT = (
+        "host"  # CPU-tested only: QWEN4_RESET=device must be set explicitly until a chip check (ttnn/reset_fast.py)
+    )
+
     phase_s = (
         None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
     )

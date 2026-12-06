@@ -135,6 +135,10 @@ class MtpModel(Qwen4Model):
     and the trace tables for a second set, so one model instance runs prefill by plain steps, then rounds.  Needs ``B = opts.live <= 16``.
     """
 
+    RESET_DEFAULT = (
+        "host"  # CPU-tested only: QWEN4_RESET=device must be set explicitly until a chip check (ttnn/reset_fast.py)
+    )
+
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         if self.opts.device_feed or self.opts.early_positions:

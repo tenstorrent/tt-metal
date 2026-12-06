@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""``QWEN4_RESET=device`` (ttnn/reset_fast.py), CPU only: every reset site zeroes its tensors on the device (no host tensor, no host-to-device copy) in device mode and keeps the old upload in host mode (default)."""
+"""``QWEN4_RESET=device`` (ttnn/reset_fast.py), CPU only: every reset site zeroes its tensors on the device (no host tensor, no host-to-device copy) in device mode and keeps the old upload in host mode.  The default is per model: the plain Qwen4Model device, the MTP models host; an explicit QWEN4_RESET wins in both directions."""
 
 import os
 from types import SimpleNamespace
@@ -56,13 +56,49 @@ def host_calls(log):
     return [e for e in log if e[0] in ("from_torch", "h2d", "write_state")]
 
 
-def test_default_is_host_and_env_selects_device(monkeypatch):
+def test_default_is_host_outside_a_model_and_env_always_wins(monkeypatch):
     monkeypatch.delenv(reset_fast.ENV, raising=False)
-    assert not reset_fast.device()
-    monkeypatch.setenv(reset_fast.ENV, "device")
-    assert reset_fast.device()
-    monkeypatch.setenv(reset_fast.ENV, "host")
-    assert not reset_fast.device()
+    assert not reset_fast.device()  # no model: the old path
+    with reset_fast.model_default("device"):
+        assert reset_fast.device()
+        monkeypatch.setenv(reset_fast.ENV, "host")
+        assert not reset_fast.device()  # explicit host beats the model's device default
+        monkeypatch.delenv(reset_fast.ENV)
+    assert not reset_fast.device()  # restored
+    with reset_fast.model_default("host"):
+        assert not reset_fast.device()
+        monkeypatch.setenv(reset_fast.ENV, "device")
+        assert reset_fast.device()  # explicit device beats the model's host default
+
+
+def test_per_model_default_and_what_the_reset_sites_see(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_rows, mtp_vk
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model
+
+    assert Qwen4Model.RESET_DEFAULT == "device"
+    assert [m.RESET_DEFAULT for m in (mtp_v2.MtpV2Model, mtp_vk.MtpVkModel, mtp_rows.MtpModel)] == ["host"] * 3
+
+    def seen(cls, env=None):
+        """What the layers, the draft and the V2 PLE-lane ring see at reset time for a model of class ``cls``."""
+        saw = []
+        rec = lambda who: SimpleNamespace(reset=lambda: saw.append((who, reset_fast.device())))  # noqa: E731
+        m = object.__new__(cls)
+        m.layers, m.uses_ple, m.driver, m.pos, m._pos_fed = [rec("layer")], False, None, 5, 3
+        m.draft, m.ple_lane = rec("draft"), rec("ple_lane")
+        monkeypatch.delenv(reset_fast.ENV, raising=False)
+        if env:
+            monkeypatch.setenv(reset_fast.ENV, env)
+        cls.reset_state(m)
+        assert m.pos == 0 and reset_fast._default == ["host"]  # the model's default is left again
+        return dict(saw)
+
+    assert seen(Qwen4Model) == {"layer": True}
+    assert seen(Qwen4Model, "host") == {"layer": False}
+    for cls, sites in ((mtp_v2.MtpV2Model, {"layer", "draft", "ple_lane"}), (mtp_vk.MtpVkModel, {"layer", "ple_lane"})):
+        assert seen(cls) == dict.fromkeys(sites, False)  # unset: every site host
+        assert seen(cls, "device") == dict.fromkeys(sites, True)  # explicit: every site device
+        assert seen(cls, "host") == dict.fromkeys(sites, False)
+    assert seen(mtp_rows.MtpModel) == {"layer": False, "draft": False}
 
 
 def test_zero_fills_in_place_and_falls_back_per_layout(ops):
@@ -163,6 +199,7 @@ def test_reset_state_syncs_the_driver_only_in_device_mode(monkeypatch):
         pos=5,
         _pos_fed=3,
         driver=SimpleNamespace(sync=lambda: synced.append(1)),
+        RESET_DEFAULT="host",
     )
     monkeypatch.delenv(reset_fast.ENV, raising=False)
     Qwen4Model.reset_state(m)
@@ -170,6 +207,13 @@ def test_reset_state_syncs_the_driver_only_in_device_mode(monkeypatch):
     monkeypatch.setenv(reset_fast.ENV, "device")
     Qwen4Model.reset_state(m)
     assert synced == [1]
+    monkeypatch.delenv(reset_fast.ENV)
+    m.RESET_DEFAULT = "device"  # the plain model's own default syncs without the env
+    Qwen4Model.reset_state(m)
+    assert synced == [1, 1]
+    monkeypatch.setenv(reset_fast.ENV, "host")
+    Qwen4Model.reset_state(m)
+    assert synced == [1, 1]
 
 
 def test_forced_copy_method_skips_fill_without_caching_a_fallback(ops, monkeypatch):

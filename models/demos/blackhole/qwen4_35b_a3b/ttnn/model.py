@@ -392,19 +392,22 @@ class Qwen4Model:
         self.stats = dict(steps=0, captures=0, replays=0, eager=0)
 
     # ---- state ------------------------------------------------------------------------------------------------------------
+    RESET_DEFAULT = "device"  # what an unset QWEN4_RESET means for this model (ttnn/reset_fast.py); the MTP models override it with "host"
+
     def reset_state(self):
         """New batch: zero every layer's state, the PLE ring and the host n-gram contexts; position back to 0."""
-        for layer in self.layers:
-            layer.reset()
-        if self.uses_ple:
-            self.parts.reset_ple(torch.zeros(self.opts.users))
-            self.parts.ple_host.reset()
-        self.pos = 0
-        self._pos_fed = None
-        if (
-            reset_fast.device() and self.driver is not None
-        ):  # ttnn/reset_fast.py: the zeroing ran on the device queue; the batch starts after it
-            self.driver.sync()
+        with reset_fast.model_default(self.RESET_DEFAULT):
+            for layer in self.layers:
+                layer.reset()
+            if self.uses_ple:
+                self.parts.reset_ple(torch.zeros(self.opts.users))
+                self.parts.ple_host.reset()
+            self.pos = 0
+            self._pos_fed = None
+            if (
+                reset_fast.device() and self.driver is not None
+            ):  # ttnn/reset_fast.py: the zeroing ran on the device queue; the batch starts after it
+                self.driver.sync()
 
     # ---- one stage ---------------------------------------------------------------------------------------------------------
     def _stage_body(self, st: Stage, ctx: StepCtx) -> Generator[Seam, Any, None]:
