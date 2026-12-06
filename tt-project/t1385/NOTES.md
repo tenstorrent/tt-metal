@@ -128,3 +128,6 @@ Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
      `ttp push --detach`, `landed:` note, note to sulphur (`ttp note --reply 1261d57c3d748af4`).
   5. D3 (ErosMax 4+3 start picture, first+last 3+1 and one pass 4) still waits for task 1380's `ROWS motion`.
 - Job count: 15 of the cap of 18 in chain1385.sh after jobs 213 and 214.
+- For the final hand-off's `followups` (not filed yet, the task is still open): (1) D3 if it did not fit; (2) a CPU test
+  row for a held start-picture request (`MINIMAX_H3_FIRST_LATENT_HOLD=1`) under the text-only default; (3) optionally
+  the low-res scale in the table's job key; (4) the default-on entry for whatever pair 2 changes.
