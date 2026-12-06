@@ -90,12 +90,16 @@ class BConfig:
     @property
     def sdpa_split_k(self) -> int:
         """K virtual query tokens per user for stock sparse_sdpa at this B (1 = off); see SDPA_SPLIT_K for the measurements."""
-        return SDPA_SPLIT_K.get(self.qsa_users_per_pair, 1)
+        return SDPA_SPLIT_K.get(
+            self.qsa_lanes_per_pair, 1
+        )  # lanes (tokens) per chip: users x rows_per_user (MTP rounds count their two rows)
 
     @property
     def idx_tail4_ok(self) -> bool:
-        """qsa_q4.index_tail4 needs index heads (4) <= live users per chip (qsa_q4/__init__.py:318): B >= 8; B=4 (2 users per chip) falls back to the stock tail."""
-        return self.qsa_users_per_pair >= 4
+        """qsa_q4.index_tail4 accepts every B: with fewer users (lanes of one program) than index heads (4) the extra heads run on key-less QUERY-ONLY pairs
+        (lane_count 0, do_query 1; F-QSA b, Python only). Before that change B=4 (2 users per chip) was rejected and fell back to the stock tail.
+        """
+        return True
 
     @property
     def eltwise_tile(self) -> int:

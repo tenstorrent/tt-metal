@@ -51,4 +51,6 @@ def test_t1_properties():
     c = {b: bc.BConfig(b) for b in (4, 8, 16, 32)}
     assert [c[b].pipeline_mm_tile for b in c] == [32, 32, 32, 32]
     assert [c[b].sdpa_split_k for b in c] == [16, 8, 8, 1]
-    assert [c[b].idx_tail4_ok for b in c] == [False, True, True, True]
+    # MTP rounds: lanes (tokens) per chip = rows / 2 = B (two rows per user)
+    assert [bc.BConfig(b, 2).sdpa_split_k for b in (4, 8, 16, 32)] == [8, 8, 1, 1]
+    assert [c[b].idx_tail4_ok for b in c] == [True, True, True, True]  # F-QSA b: key-less query-only pairs

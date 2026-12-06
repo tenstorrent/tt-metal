@@ -16,12 +16,16 @@ the stock ``permute -> multiply -> add`` chain (``HCStock.write``, 3 programs, 1
 The coefficient operand ``injection`` is either the stock tile ``[1, 1, rows, 4]`` (every core reads that one tile: the
 hot spot of a 64-core program) or the coefficient vector ``coef`` = bf16 ROW_MAJOR ``[1, 1, 1, 128]`` (one 256 B page,
 element ``branch * 32 + row``), the form the fused ``gr_read`` emits.
+
+``block_output`` may be the PACKED all-reduce payload ``[1, 1, 32, 64 B]`` (``ar_pack``, F-HC PACK; bc form only): the reader
+gathers each tile's B live rows (2 reads of B * 32 B) and zeroes the dead rows; the arithmetic is unchanged.
 """
 
 from __future__ import annotations
 
 import ttnn
 
+from .. import ar_pack
 from .. import hc_program as fp
 
 NAME = "gr_write"
@@ -67,7 +71,12 @@ def rows_of(block_output, residual, injection) -> int:
             f"gr_write takes one tile row (1..{fp.TILE} rows), got {rows} padded {int(residual.padded_shape[2])}"
         )
     _expect(residual, (1, BRANCHES, rows, HIDDEN), "residual")
-    _expect(block_output, (1, 1, rows, HIDDEN), "block output")
+    if ar_pack.is_packed(block_output):
+        if rows != fp.TILE:
+            raise ValueError(f"gr_write takes a packed block output with 32 rows, got {rows}")
+        _expect(block_output, (1, 1, fp.TILE, int(block_output.shape[-1])), "packed block output")
+    else:
+        _expect(block_output, (1, 1, rows, HIDDEN), "block output")
     if not is_coef_vec(injection):
         _expect(injection, (1, 1, rows, BRANCHES), "injection")
     return rows
@@ -117,8 +126,14 @@ def _bc_program(block_output, residual, injection, output, *, cores: int, fp32_d
     accessors = fp.accessor_args(block_output) + fp.accessor_args(residual) + fp.accessor_args(injection)
     addrs = [block_output.buffer_address(), residual.buffer_address(), injection.buffer_address()]
     item = [(w.core, w.start // per_branch, (w.start % per_branch) * cols) for w in work]
+    packed = ar_pack.is_packed(block_output)
     reader = fp.reader_kernel(
-        k["reader"], grid, accessors, [(c, addrs + [b, first]) for c, b, first in item], named=named
+        k["reader"],
+        grid,
+        accessors,
+        [(c, addrs + [b, first]) for c, b, first in item],
+        defines=[("GW_PACK_USERS", str(packed))] if packed else (),
+        named=named,
     )
     writer = fp.writer_kernel(
         k["writer"],
@@ -149,8 +164,8 @@ def gr_write(
     output = fp.allocate((1, BRANCHES, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, memory_config)
     grid = mesh.compute_with_storage_grid_size()
     if variant == "unit":
-        if is_coef_vec(injection):
-            raise ValueError("gr_write unit form takes the injection tile")
+        if is_coef_vec(injection) or ar_pack.is_packed(block_output):
+            raise ValueError("gr_write unit form takes the injection tile and an unpacked block output")
         program = _unit_program(block_output, residual, injection, output, cores=cores or min(UNITS, grid.x * grid.y))
     else:
         cores = cores or grid.x * grid.y

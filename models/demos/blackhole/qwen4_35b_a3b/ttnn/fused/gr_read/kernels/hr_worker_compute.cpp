@@ -25,6 +25,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef HR_ABSORB
+#include "hr_absorb_mul.h"
+#endif
 
 ALWI void acquire_and_wait_dst() {
     tile_regs_acquire();
@@ -68,6 +71,57 @@ void kernel_main() {
     DataflowBuffer lr(c_lr);
     DataflowBuffer out(c_out);
 
+#ifdef HR_ABSORB
+    {
+        // R'[b] = R[b] + bf16(reduced * coef_b) (the gr_write "bc" arithmetic: FPU column-broadcast multiply packed to
+        // bf16, then FPU add), packed twice: into x (the norm input below) and into rw (the data-movement kernel writes
+        // it as the new residual)
+        DeviceZoneScopedN("wc_abs");
+        constexpr uint32_t c_xr = get_named_compile_time_arg_val("cb_xr");
+        constexpr uint32_t c_red = get_named_compile_time_arg_val("cb_red");
+        constexpr uint32_t c_coef = get_named_compile_time_arg_val("cb_coef");
+        constexpr uint32_t c_upd = get_named_compile_time_arg_val("cb_upd");
+        constexpr uint32_t c_rw = get_named_compile_time_arg_val("cb_rw");
+        DataflowBuffer xr(c_xr);
+        DataflowBuffer red(c_red);
+        DataflowBuffer coef(c_coef);
+        DataflowBuffer upd(c_upd);
+        DataflowBuffer rw(c_rw);
+        red.wait_front(1);
+        coef.wait_front(branches);
+        upd.reserve_back(branches);
+        reconfig_data_format(c_red, c_coef);
+        pack_reconfig_data_format(c_upd);
+        absorb_mul_init(c_red, c_coef);
+        for (uint32_t b = 0; b < branches; ++b) {
+            acquire_and_wait_dst();
+            absorb_mul_tile(c_red, c_coef, 0, b, 0);
+            pack_tile(0, c_upd);
+            commit_and_release_dst();
+        }
+        upd.push_back(branches);
+        red.pop_front(1);
+        coef.pop_front(branches);
+        xr.wait_front(branches);
+        upd.wait_front(branches);
+        x.reserve_back(branches);
+        rw.reserve_back(branches);
+        reconfig_data_format(c_xr, c_upd);
+        pack_reconfig_data_format(c_x);
+        binary_tiles_init<true, ckernel::EltwiseBinaryType::ELWADD>(c_xr, c_upd);
+        for (uint32_t b = 0; b < branches; ++b) {
+            acquire_and_wait_dst();
+            add_tiles(c_xr, c_upd, b, b, 0);
+            pack_tile(0, c_x);
+            pack_tile(0, c_rw);
+            commit_and_release_dst();
+        }
+        x.push_back(branches);
+        rw.push_back(branches);
+        xr.pop_front(branches);
+        upd.pop_front(branches);
+    }
+#endif
     // unit = x * r (column broadcast), per branch tile
     {
         DeviceZoneScopedN("wc_waitr");
