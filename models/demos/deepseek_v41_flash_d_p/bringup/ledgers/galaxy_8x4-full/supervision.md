@@ -341,3 +341,4 @@ Next: PL.2 (5120 single), CU.3, CU.3P.
 - 09:2x OWNER: once the gates are done and the pages are updated, an agent builds a table of 4x2k k tok/s progress since batching work started (packing, 2026-11-19 on), from the ledger's ladder results and git history.
 - 10:4x MP.2 (mhc_post tail: faster stream mix + shorter root tail) ACCEPTED (overseer): op -11..-19 us a call bit-identical; model -0.8..-1.6 ms a chunk; A/B up in most cells (e.g. single 1M steady 74.6/72.9, 4x1792s 256k b2b 86.1/83.1). Accept gate next.
 - 10:49 MP.2 PASS -> 2bcc9584833 (accept gate reused the agent's passes). Pushing; pages + 4x2k progress table by agents.
+- 10:5x Pushed 5bc7193e62b. Queued IZ.1 (indexer score kernel zone probe -> ranked fixes; investigation) and resumed --until IZ.1 while the pages / 4x2k table agents run (read-only).

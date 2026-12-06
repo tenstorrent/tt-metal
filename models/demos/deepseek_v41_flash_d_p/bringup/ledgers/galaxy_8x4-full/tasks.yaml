@@ -6183,3 +6183,36 @@ tasks:
       (no device ids), and a state readout (to_torch) after a chunk with the engram tail. If a side cannot be reached without
       a load-time change, say so with evidence instead of forcing it. A mismatch is HS.3''s bug: STOP and report. Keep the
       device time to ~10 minutes. Run your gate --check once; done.'
+- id: IZ.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - MP.2
+  title: 'Overseer 2026-12-06: where the ring indexer score''s time goes inside its kernel (22 ms a chunk at 1M, the largest non-MoE op): zone-timed probe,
+    then ranked fixes (investigation; report)'
+  brief:
+    prior_work: 'results/IS.1_report.md (the head sum is already an FPU eltwise MAC; the FPU-matmul head sum was slower; inference: per-head per-tile sequencing
+      bounds the op: DEST acquire / release, relu pack, CB handshakes, matmul <-> eltwise reconfigure with a packer STALLWAIT for STACC_RELU per batch;
+      1 x 1 out matmul blocks with kt = 4); results/WD.1_report.md section 2 (1.09 ms a call at 131k, 7.39 at 1M, ~27-31 % of HiFi2 peak; 3 calls a chunk);
+      known_issues DS41-508; ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp (matmul_relu_pass, mul_accum_chunk, set_matmul_mode
+      / set_mul_mode), the reader / writer kernels and ring_indexer_score_dsa_program_factory.cpp (grid: query groups x key bands, q / k multicast); the
+      full-key-range-per-group schedule (future tiles computed then masked).'
+    details: 'Measure, do not guess: put DeviceZoneScopedN zone markers in the compute kernel (per phase: qk matmul pass, relu pack, mul phase, reconfigure
+      / pack-relu switch, block-max reduce) and in the reader (key DRAM / ring waits) of ttnn.bringup.ds41.ring_indexer_score, and time ONE call at the
+      model''s shapes at 131072 and 1024000 (op level, the resident runner, minutes; the device profiler with zones on this one op only). Report per phase:
+      cycles per score tile, share of the call, and whether the reader keeps up (cores waiting on keys). Then rank concrete fixes by expected saving a chunk
+      at 131k and 1M (e.g. several heads per DEST acquire, fewer reconfigures per batch, bigger matmul blocks, skipping future tiles per group, the reader
+      / ring overlap), each with the evidence and an agent-hour estimate. Owner rules: 110 matmul cores at a time, native C++, determinism, the scores may
+      move only within the indexer''s top-k overlap gates. No model change in this task (zone markers only in a probe build or behind a compile flag, removed
+      or off by default after). Measure on the resident runner.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IZ.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
