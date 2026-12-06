@@ -240,7 +240,7 @@ inline void top32_perf_unpack_mock()
         // Stand in only for unpack's half of the unpack-to-Dest protocol. Math still
         // executes the same transpose/copy helpers measured by L1_TO_L1.
         (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
+        wait_for_dest_available_unpack_to_dest_max();
         t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
         _llk_unpack_set_srcb_dummy_valid_();
     }
@@ -587,7 +587,7 @@ inline void sort_chunk(std::uint32_t dst_tile, bool direction)
 
 inline void top32_perf_math_drain_direct(std::uint32_t dst_tile)
 {
-    math_unpack_to_dest_math_ready();
+    math_unpack_to_dest_math_ready_risc_ack();
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_tile);
     math::math_unpack_to_dest_tile_ready();
 }

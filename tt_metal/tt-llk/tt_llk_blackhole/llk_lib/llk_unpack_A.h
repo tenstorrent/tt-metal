@@ -30,6 +30,47 @@ constexpr std::uint32_t dest_reuse_dummy_unpack()
     return TT_OP_UNPACR_NOP(source, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
 }
 
+// _llk_unpack_A_block_ replays this per tile body from one context acquire; it adds the tile stride (SCRATCH_SEC0) to the
+// base address register of its context (half 0 is context 0, half 1 context 1).
+constexpr std::uint32_t block_replay_half_len(const std::uint32_t num_faces)
+{
+    return 2 + 2 * num_faces;
+}
+
+// The replay record takes start and length as immediates: one instantiation per legal face count.
+template <std::uint32_t base_address_reg, std::uint32_t start, std::uint32_t num_faces>
+inline void load_block_replay_half()
+{
+    static_assert(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    load_replay_buf(
+        start,
+        block_replay_half_len(num_faces),
+        []
+        {
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, base_address_reg);
+            // Also the one instruction between the config write and the UNPACR that consumes it
+            TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001);
+            for (std::uint32_t face = 0; face < num_faces; ++face)
+            {
+                TTI_UNPACR(p_srcs::SrcA, 0b1 /*Z inc*/, 0, 0, 0, 1 /* Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, 0, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+            }
+        });
+}
+
+template <std::uint32_t num_faces>
+inline void load_block_replay(const std::uint32_t context)
+{
+    if (context == 0)
+    {
+        load_block_replay_half<THCON_SEC0_REG3_Base_address_ADDR32, 0, num_faces>();
+    }
+    else
+    {
+        load_block_replay_half<THCON_SEC0_REG3_Base_cntx1_address_ADDR32, block_replay_half_len(num_faces), num_faces>();
+    }
+}
+
 } // namespace llk_unpack_a_detail
 
 /**
@@ -326,7 +367,8 @@ template <
     BroadcastType BType                          = BroadcastType::NONE,
     bool acc_to_dest                             = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest                          = false>
+    bool unpack_to_dest                          = false,
+    bool clear_block_record                      = true>
 inline void _llk_unpack_A_init_(
     const std::uint32_t transpose_of_faces          = 0,
     const std::uint32_t within_face_16x16_transpose = 0,
@@ -386,6 +428,12 @@ inline void _llk_unpack_A_init_(
 
     _llk_unpack_A_mop_config_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
         transpose_of_faces > 0, tensor_shape, unpack_src_format, unpack_dst_format);
+
+    // The replay buffer holds no block body after an init: _llk_unpack_A_block_ records its own at the first call of each context.
+    if constexpr (clear_block_record)
+    {
+        block_replay_body() = BlockReplayBody::None;
+    }
 }
 
 /**
@@ -414,6 +462,7 @@ inline void _llk_unpack_A_uninit_()
  * @tparam binary_reuse_dest: Reuse dest as a source operand, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam unpack_to_dest: Unpack directly into the dest register (32-bit datums).
  * @tparam z_stride_per_tile: Rewrite the canonical srcA Z stride around each unpack-to-dest tile, as main does (smaller callers).
+ * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (main's handshake); wait on UNPACK_TO_DEST instead.
  * @param address: L1 address of the source tile.
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
@@ -430,7 +479,8 @@ template <
     bool acc_to_dest                             = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest                          = false,
-    bool z_stride_per_tile                       = false>
+    bool z_stride_per_tile                       = false,
+    bool math_risc_ack                           = false>
 inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpack_src_format = 0, const std::uint32_t unpack_dst_format = 0)
 {
     LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
@@ -471,7 +521,14 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
             {
                 set_dst_write_addr(unp_cfg_context);
             }
-            wait_for_dest_available();
+            if constexpr (math_risc_ack)
+            {
+                wait_for_dest_available_unpack_to_dest_max();
+            }
+            else
+            {
+                wait_for_dest_available();
+            }
         }
     }
 
@@ -512,4 +569,134 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
 
     // Switch unpacker config context
     switch_config_context(unp_cfg_context);
+}
+
+// A block of four-face 32-bit tiles on unpack to dest takes one DEST slot handshake, which the math thread's block call must match.
+// tiles_back_to_back: the caller's tiles are uncompressed and tile_stride_16B is their size, so the unpacker's Z counter walks
+// from one tile into the next with no address write per tile.
+// The init is _llk_unpack_A_init_ with the same template args and transpose_of_faces 0.
+// math_risc_ack: the handshake of the per-tile unpack to dest loop, the math thread's u2d_math_risc_ack.
+template <
+    BroadcastType BType                          = BroadcastType::NONE,
+    bool acc_to_dest                             = false,
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    bool unpack_to_dest                          = false,
+    bool is_fp32_dest_acc_en                     = false,
+    bool tiles_back_to_back                      = false,
+    bool math_risc_ack                           = false>
+inline void _llk_unpack_A_block_(
+    const std::uint32_t address,
+    const std::uint32_t num_tiles,
+    const std::uint32_t tile_stride_16B,
+    const std::uint32_t unpack_src_format = 0,
+    const std::uint32_t unpack_dst_format = 0,
+    const std::uint32_t num_faces         = 4,
+    const std::uint32_t face_r_dim        = FACE_R_DIM)
+{
+    static_assert(
+        BType == BroadcastType::NONE && !acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
+        "_llk_unpack_A_block_ supports the plain SrcA datacopy path only");
+    LLK_ASSERT(num_tiles > 0, "A block has at least one tile");
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+    LLK_ASSERT(is_valid_L1_address(address + (num_tiles - 1) * tile_stride_16B), "L1 address of the last tile must be in valid L1 memory region");
+
+    if (should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
+    {
+        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+        {
+            _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false, math_risc_ack>(
+                address + tile * tile_stride_16B, unpack_src_format, unpack_dst_format);
+        }
+        return;
+    }
+
+    if constexpr (tiles_back_to_back)
+    {
+        LLK_ASSERT(
+            !IS_BFP_FORMAT(unpack_src_format) && tile_stride_16B == num_faces * face_r_dim * datum_size_in_bytes(unpack_src_format),
+            "Back to back tiles are uncompressed and tile_stride_16B apart");
+        std::uint32_t contexts_in_use = semaphore_read(semaphore::UNPACK_SYNC);
+        TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111); // Clear z/w start counters
+        volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
+        const std::uint32_t context            = unp_cfg_context;
+        while (contexts_in_use >= 2)
+        {
+            contexts_in_use = semaphore_read(semaphore::UNPACK_SYNC);
+        }
+        cfg[(context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        semaphore_post(semaphore::UNPACK_SYNC);
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+#pragma GCC unroll 0
+        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+        {
+            ckernel::ckernel_template::run();
+        }
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+        switch_config_context_from(context);
+        return;
+    }
+
+    // Tile stride into SCRATCH_SEC0 from the instruction stream, so the write is ordered behind the CFGSHIFTMASKs of an earlier block
+    TT_SETDMAREG(0, LOWER_HALFWORD(tile_stride_16B), 0, LO_16(p_gpr_unpack::TMP0));
+    TT_SETDMAREG(0, UPPER_HALFWORD(tile_stride_16B), 0, HI_16(p_gpr_unpack::TMP0));
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+    TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
+
+    std::uint32_t contexts_in_use = semaphore_read(semaphore::UNPACK_SYNC);
+    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111); // Clear z/w start counters
+    volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
+    std::uint32_t context                  = unp_cfg_context;
+    const std::uint32_t upk0_reg           = (context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+
+    // Each context replays its own half: record it at the first block call per context after an init.
+    const std::uint8_t record = static_cast<std::uint8_t>(block_replay_body());
+    if (__builtin_expect(record != num_faces, 0))
+    {
+        const std::uint8_t this_half = static_cast<std::uint8_t>(BLOCK_REPLAY_HALF_0 << context);
+        if (record != (num_faces | this_half))
+        {
+            switch (num_faces)
+            {
+                case 1:
+                    llk_unpack_a_detail::load_block_replay<1>(context);
+                    break;
+                case 2:
+                    llk_unpack_a_detail::load_block_replay<2>(context);
+                    break;
+                default:
+                    llk_unpack_a_detail::load_block_replay<4>(context);
+                    break;
+            }
+            const bool other_half_held = record == (num_faces | (this_half ^ (BLOCK_REPLAY_HALF_0 | BLOCK_REPLAY_HALF_1)));
+            block_replay_body()        = static_cast<BlockReplayBody>(other_half_held ? num_faces : (num_faces | this_half));
+        }
+    }
+
+    while (contexts_in_use >= 2)
+    {
+        contexts_in_use = semaphore_read(semaphore::UNPACK_SYNC);
+    }
+
+    // The body adds the stride before every tile, the first one included
+    cfg[upk0_reg] = address - tile_stride_16B;
+
+    // Trisc::SEMPOST for context acquire
+    semaphore_post(semaphore::UNPACK_SYNC);
+
+    // Hold the body's config write and its UNPACRs until the base address store from the RISC has landed
+    TTI_STALLWAIT(p_stall::STALL_UNPACK | p_stall::STALL_CFG, p_stall::TRISC_CFG);
+
+    const std::uint32_t half_len = llk_unpack_a_detail::block_replay_half_len(num_faces);
+    const std::uint32_t start    = (context == 0) ? 0 : half_len;
+    for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+    {
+        TT_REPLAY(start, half_len, 0, 0);
+    }
+
+    // T6::SEMGET for context release
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+
+    // Switch unpacker config context
+    switch_config_context_from(context);
 }
