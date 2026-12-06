@@ -15,12 +15,8 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda import kda_performance_model_test_utils as perf_model
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    assert_equal,
-    collect_accuracy_and_determinism_results,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
     run_for_blackhole(),
@@ -213,10 +209,10 @@ def test_chain_affine_transforms_contract_and_trace(zero_actual_start, device: t
     for name, golden, actual_tt, traced_tt in zip(("entry", "final"), expected, first, traced, strict=True):
         actual = ttnn.to_torch(actual_tt)
         assert_accurate(golden, actual, name=f"chained {name}", pcc_threshold=0.999, nrmse_threshold=0.004)
-        assert_bit_identical(actual, ttnn.to_torch(traced_tt), name=f"{name} trace replay")
+        assert_equal(actual, ttnn.to_torch(traced_tt), name=f"{name} trace replay", bitwise=True)
 
-    assert_bit_identical(snapshots[0], ttnn.to_torch(transforms_tt), name="transforms immutability")
-    assert_bit_identical(snapshots[1], ttnn.to_torch(initial_tt), name="initial_state immutability")
+    assert_equal(snapshots[0], ttnn.to_torch(transforms_tt), name="transforms immutability", bitwise=True)
+    assert_equal(snapshots[1], ttnn.to_torch(initial_tt), name="initial_state immutability", bitwise=True)
     ttnn.release_trace(device, trace_id)
 
 
@@ -322,10 +318,11 @@ def test_chain_affine_transforms_default_compute_config_matches_explicit_default
     explicit = _run(transforms_tt, initial_tt, compute_kernel_config=explicit_config, actual_start=zero_actual_start)
     assert device.num_program_cache_entries() == entries
     for name, implicit_output, explicit_output in zip(("entry", "final"), implicit, explicit, strict=True):
-        assert_bit_identical(
+        assert_equal(
             ttnn.to_torch(implicit_output),
             ttnn.to_torch(explicit_output),
             name=f"{name} implicit vs explicit compute defaults",
+            bitwise=True,
         )
 
 
@@ -337,7 +334,9 @@ def test_chain_affine_transforms_matches_composed_ttnn_baseline(zero_actual_star
         composed = _composed_ttnn_baseline(*host, device, compute_config)
     ttnn.synchronize_device(device)
     # Same arithmetic as the composed chain: an FP32-accumulated matmul over the whole key dimension and an FP32 add.
-    assert_bit_identical(ttnn.to_torch(composed).squeeze(0), ttnn.to_torch(fused[1]), name="fused vs composed TTNN")
+    assert_equal(
+        ttnn.to_torch(composed).squeeze(0), ttnn.to_torch(fused[1]), name="fused vs composed TTNN", bitwise=True
+    )
 
 
 def test_chain_affine_transforms_rejects_unsupported_compute_config(

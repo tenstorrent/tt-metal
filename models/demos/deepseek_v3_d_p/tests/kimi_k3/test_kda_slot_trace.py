@@ -18,7 +18,7 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import KDAConfig
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import all_zero_bits, assert_bit_identical, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     build_layer,
     kda_device_params,
@@ -29,6 +29,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     to_sp_input,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import fill_slabs_with_noise, run_kda_chunk
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
     KdaContractGeometry,
     KdaStates,
@@ -39,6 +40,12 @@ from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_P
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import TtK3KdaAttention
 
 pytestmark = run_for_blackhole()
+
+
+def _all_zero_bits(tensor: torch.Tensor) -> bool:
+    """Whether every byte is zero; unlike a value check, ``-0.0`` fails it."""
+    return not torch.any(tensor.detach().contiguous().view(torch.uint8))
+
 
 LAYER = 1
 # A second slab layer ahead of LAYER, so LAYER sits at position 1 of 2: the ops address slot * 2 + 1.
@@ -164,14 +171,14 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
     def check_chunk(label, index, slot, start, before, after):
         other = 1 - slot
         for got, want in zip(after[other], before[other], strict=True):
-            assert_bit_identical(want, got, name=f"{label} chunk {index}: slot {other} must be untouched")
+            assert_equal(want, got, name=f"{label} chunk {index}: slot {other} must be untouched", bitwise=True)
         assert any(
             not torch.equal(got, want) for got, want in zip(after[slot], before[slot], strict=True)
         ), f"{label} chunk {index}: slot {slot} did not advance"
         if start == 0:
             # Nothing reset the slot, so a head that matches the zero-carry run cannot have read it.
             assert not all(
-                all_zero_bits(shard) for shard in before[slot]
+                _all_zero_bits(shard) for shard in before[slot]
             ), f"{label} chunk {index}: head slot {slot} was already zero, so the test cannot see a stale read"
 
     # A stale slot must not pass for a zeroed one: noise in every slot before any request starts.
@@ -193,7 +200,9 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
             check_chunk("eager", index, slot, start, before, after)
             if start == 0:
                 for shard, (want, got) in enumerate(zip(fresh_head(index, start, length), observed, strict=True)):
-                    assert_bit_identical(want, got, name=f"eager head chunk {index} slot {slot} vs zero carry {shard}")
+                    assert_equal(
+                        want, got, name=f"eager head chunk {index} slot {slot} vs zero carry {shard}", bitwise=True
+                    )
             eager.append(observed)
 
         # One capture, recorded on slot 0 at a request head. Warm until program and resource state settle
@@ -214,7 +223,7 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
             observed = [valid_output(traced_output, start, length)] + after[slot]
             check_chunk("traced", index, slot, start, before, after)
             for shard, (want, got) in enumerate(zip(eager[index], observed, strict=True)):
-                assert_bit_identical(want, got, name=f"traced chunk {index} slot {slot} shard {shard}")
+                assert_equal(want, got, name=f"traced chunk {index} slot {slot} shard {shard}", bitwise=True)
 
         # A slot past the slabs (mid-request, so the carry would be read) reads and writes no slab byte.
         before = carries()
@@ -222,11 +231,11 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
         ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)
         for slot, (got_slot, want_slot) in enumerate(zip(carries(), before, strict=True)):
             for got, want in zip(got_slot, want_slot, strict=True):
-                assert_bit_identical(want, got, name=f"out-of-range slot wrote slot {slot}")
+                assert_equal(want, got, name=f"out-of-range slot wrote slot {slot}", bitwise=True)
         # No chunk touched the other layer's entries.
         for slot, (got_slot, want_slot) in enumerate(zip(carries(OTHER_LAYER), other_layer, strict=True)):
             for got, want in zip(got_slot, want_slot, strict=True):
-                assert_bit_identical(want, got, name=f"layer {OTHER_LAYER} slot {slot} was written")
+                assert_equal(want, got, name=f"layer {OTHER_LAYER} slot {slot} was written", bitwise=True)
     finally:
         if trace is not None:
             ttnn.release_trace(mesh_device, trace)
