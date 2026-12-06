@@ -44,6 +44,38 @@ void copy_row_half_to_face1(const Noc& noc, uint32_t l1_dst_addr, uint32_t eleme
 
 }  // namespace
 
+// Writes the scalar at element 0 of the front tile into one element of an output tile. Moving it to the
+// same in-tile offset keeps source and destination aligned alike; other cores' elements stay untouched.
+template <typename AccessorType>
+void write_stat_element(
+    const Noc& noc,
+    DataflowBuffer& dfb,
+    const AccessorType& accessor,
+    uint32_t page_id,
+    uint32_t idx_in_tile,
+    bool owner) {
+    dfb.wait_front(1);
+    if (owner) {
+        const uint32_t element_bytes = dfb.get_tile_size() / tt::constants::TILE_HW;
+        const uint32_t offset_bytes = idx_in_tile * element_bytes;
+        CoreLocalMem<uint16_t> tile(dfb.get_read_ptr());
+        for (uint32_t k = 0; k < element_bytes / sizeof(uint16_t); ++k) {
+            tile[(offset_bytes / sizeof(uint16_t)) + k] = tile[k];
+        }
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+        asm volatile("fence" ::: "memory");  // Quasar's NoC reads L1 directly: order the stores above first
+#endif
+        noc.async_write(
+            dfb,
+            accessor,
+            element_bytes,
+            {.offset_bytes = offset_bytes},
+            {.page_id = page_id, .offset_bytes = offset_bytes});
+        noc.async_write_barrier();
+    }
+    dfb.pop_front(1);
+}
+
 void kernel_main() {
     constexpr bool is_mcast_sender = get_named_compile_time_arg_val("is_mcast_sender") == 1;
     constexpr bool fuse_gamma = get_named_compile_time_arg_val("fuse_gamma") == 1;
@@ -88,6 +120,10 @@ void kernel_main() {
     constexpr auto gamma_args = TensorAccessorArgs<decltype(out_args)::next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<decltype(gamma_args)::next_compile_time_args_offset()>();
     constexpr auto input_mask_args = TensorAccessorArgs<decltype(beta_args)::next_compile_time_args_offset()>();
+#if defined(MEAN_OUT) || defined(RSTD_OUT)
+    constexpr auto mean_args = TensorAccessorArgs<decltype(input_mask_args)::next_compile_time_args_offset()>();
+    constexpr auto rstd_args = TensorAccessorArgs<decltype(mean_args)::next_compile_time_args_offset()>();
+#endif
 
     constexpr uint32_t block_w_minus_one = block_w - 1;
     constexpr uint32_t block_w_minus_two = block_w - 2;
@@ -115,6 +151,24 @@ void kernel_main() {
     const uint32_t input_mask_row_tile_start_id = get_arg_val<uint32_t>(10);
 #endif
 
+#if defined(MEAN_OUT) || defined(RSTD_OUT)
+    // Laid out by append_group_norm_mean_rstd_writer_args.
+    const uint32_t mean_addr = get_arg_val<uint32_t>(11);
+    const uint32_t rstd_addr = get_arg_val<uint32_t>(12);
+    const bool stats_owner = get_arg_val<uint32_t>(13) != 0;
+    const uint32_t stats_first_batch = get_arg_val<uint32_t>(14);
+    const uint32_t stats_first_group = get_arg_val<uint32_t>(15);
+    const uint32_t stats_width_tiles = get_arg_val<uint32_t>(16);
+#endif
+    // CB indices must match kGroupNormMeanOutCb / kGroupNormRstdOutCb in groupnorm_program_utils.hpp.
+#ifdef MEAN_OUT
+    DataflowBuffer dfb_mean_out(tt::CBIndex::c_18);
+    const auto mean_out = TensorAccessor(mean_args, mean_addr);
+#endif
+#ifdef RSTD_OUT
+    DataflowBuffer dfb_rstd_out(tt::CBIndex::c_12);
+    const auto rstd_out = TensorAccessor(rstd_args, rstd_addr);
+#endif
     constexpr uint32_t dfb_gamma_id = tt::CBIndex::c_5;
     constexpr uint32_t dfb_beta_id = tt::CBIndex::c_6;
     constexpr uint32_t dfb_input_mask_id = tt::CBIndex::c_28;
@@ -402,6 +456,26 @@ void kernel_main() {
                 noc.async_write_barrier();
                 dfb_out.pop_front(static_cast<uint16_t>(out_block_hw_normal));
             }
+
+#if defined(MEAN_OUT) || defined(RSTD_OUT)
+            {
+                // Element (n, g) of the [1, 1, N, num_groups] mean/rstd: its tile, then its face-ordered index.
+                using namespace tt::constants;
+                const uint32_t n = stats_first_batch + b;
+                const uint32_t g = stats_first_group + i;
+                const uint32_t page_id = ((n / TILE_HEIGHT) * stats_width_tiles) + (g / TILE_WIDTH);
+                const uint32_t h = n % TILE_HEIGHT;
+                const uint32_t w = g % TILE_WIDTH;
+                const uint32_t idx_in_tile = ((h / FACE_HEIGHT) * 2 * FACE_HW) + ((w / FACE_WIDTH) * FACE_HW) +
+                                             ((h % FACE_HEIGHT) * FACE_WIDTH) + (w % FACE_WIDTH);
+#ifdef MEAN_OUT
+                write_stat_element(noc, dfb_mean_out, mean_out, page_id, idx_in_tile, stats_owner);
+#endif
+#ifdef RSTD_OUT
+                write_stat_element(noc, dfb_rstd_out, rstd_out, page_id, idx_in_tile, stats_owner);
+#endif
+            }
+#endif
 
             if constexpr (GROUP_SIZE_IS_POWER_OF_2) {
                 if (row_offset == tile_width) {
