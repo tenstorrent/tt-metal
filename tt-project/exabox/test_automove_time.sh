@@ -34,7 +34,7 @@ chmod +x $R/harness/bin/fasth3-exabox-conn $S/bin/rsync $S/bin/sacct $S/remote/b
 B=16  # the run's time (FH_AUTOMOVE_S): short for the stalled runs, so each call is cut after about 6 s
 run() {  # run MODE [--dry]: sets out (stdout), err, rc and t (seconds)
   local t0=$(date +%s); echo $1 > $S/mode
-  out=$(STUB=$S PATH=$S/bin:$PATH FH_LOCKED=1 FH_LOCAL_ROOT=$S/root FH_REMOTE_ROOT=$S/remote FH_AUTOMOVE_S=$B \
+  out=$(STUB=$S PATH=$S/bin:$PATH FH_LOCKED=1 FH_LOCAL_ROOT=$S/root FH_REMOTE_ROOT=$S/remote FH_AUTOMOVE_S=$B FH_AUTOMOVE_V=1 \
     bash $X/submit.sh automove ${2:-} 2> $S/err); rc=$?; err=$(cat $S/err); t=$(( $(date +%s) - t0 ))
 }
 ok() { echo "ok   $1"; }
@@ -58,7 +58,7 @@ run ok
 wait $holder
 run ok
 { [ $rc = 0 ] && [[ $out == *'"key": "exabox-automove-moved-4242"'*'"key": "exabox-automove-moved-4243"'* ]] \
-  && [ ! -s $S/remote/automove.out ] && [ ! -e $cut ] && [ -s $R/exabox/JOBS.md ]; } \
+  && [ ! -s $S/remote/automove.out ] && [ ! -e $cut ] && [ -s $R/exabox/JOBS.md ] && [[ $err == *"move call was answered"* ]]; } \
   && ok "the next run that gets through brings the kept line and its own, empties the file and refreshes JOBS.md" || bad "working run"
 run ok --dry
 { [ $rc = 0 ] && [ "$out" = "job 7 (a): would move n1 -> n2" ] && [ "$(cat $S/moves)" = 4243 ]; } \

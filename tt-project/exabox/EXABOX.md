@@ -366,7 +366,7 @@ converted caches into that node's page cache, which helps the next device job on
   connection that reports up but does not answer ends the run with exit 0, and the 3rd such run in a row prints
   one line (key `exabox-automove-stalled`). The moves write to `automove.out` on the login node, under
   `automove.lock` and with 150 s of their own, so a call that is cut here stops no move half-way, and the next
-  run that gets through brings its lines (task 1374; test: `test_automove_time.sh`, CPU-only).
+  run that gets through brings its lines; `FH_AUTOMOVE_V=1` says on stderr that the move call was answered (task 1374; test: `test_automove_time.sh`, CPU-only).
 - **Move a pending job to a freer node of ours:** `tt-project/exabox/submit.sh move [--dry] [--by WHO]
   <jobid>...` (`scontrol update JobId=<id> ReqNodeList=<node>`; only to a cleared node of ours with fewer of our
   jobs than are ahead of it; each move is logged in `alloc.log` and shown in JOBS.md). Leave a job where it is

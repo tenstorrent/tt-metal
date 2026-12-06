@@ -124,6 +124,7 @@ case ${1:-} in
     # between a move and its dependency update (its echo would get SIGPIPE); the next run brings the lines. A late
     # run still going holds automove.lock, and this one then does nothing. fh-move.sh itself has 150 s there.
     out=$(am 90 $SSH "cd $F || exit 3; exec 9> automove.lock; flock -n 9 || exit 0; timeout -k 5 150 bash bin/fh-move.sh --auto >> automove.out 2>/dev/null 9>&-; cat automove.out && : > automove.out" 2>/dev/null) || am_end $? "the move call"
+    [ -z "${FH_AUTOMOVE_V:-}" ] || say "automove: the move call was answered (${#out} bytes of move lines)"
     rm -f $ST
     python3 $X/jobs_md.py --moves <<<"$out"
     case $out in *"MOVED job"*) call="am 45"; jobs_md > /dev/null 2>&1;; esac
