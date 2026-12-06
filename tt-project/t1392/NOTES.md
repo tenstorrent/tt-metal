@@ -87,3 +87,59 @@ Job 212, last 20 log lines:
     2026-12-06 07:02:44.627 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
     2026-12-06 07:02:44.627 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
     2026-12-06 07:02:44.628 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
+
+## Run 5028 (task #1396), 2026-12-06 about 01:15 PST: parts B and D read and posted; nothing left to run
+
+Part B (arm AU), posted 00:30 PST 12-06 as `ROWS mystic-author` (text: t1392/rows-note-author.txt):
+- blx04 job 228 (the second of at most 3) ended exit 7 by the driver's own time guard, not by an error:
+  /home/smarton/fasth3/data/t1392/out/au/stopped = "au-ex4s-10-f12-eu-s43-x: 46 s needed, 44 s left". The first weight
+  conversion took about 6 of its 10 minutes, so ONE clip exists (seed 42, 12 forwards). pytest: 1 passed in 482.50 s.
+  First error-level line of run.last.log (line 187, 00:25:06 PST): "error | Op | mesh_partition of tensor dim 3 along
+  mesh axis 0, which already shards dim 0 ...", an op log line after the clip, not the cause of the exit.
+- Read on seed 42 only: A1 (head fur 1.33/1.44/1.18 against the line 1.64/1.78/1.95) MISSES at all three frames; A2, A3
+  and A4 hold on seed 42. End condition met (A1 at no frame): no au.3 job, part B is closed.
+- Table and files: /home/smarton/fasth3/private/blur-textonly/mystic-author/job212/ (TABLE.txt, crops, look, pairs).
+
+Part D (arm l75: job 175's full-file recipe with the LightX2V adapter at 0.75), posted about 01:10 PST 12-06 as
+`ROWS mystic-fullfile-l75` (text: t1392/rows-note-l75.txt):
+- blx04 job 232, the one job: submitted 00:26:35 PST, ended 00:38:19 PST, status completed, exit 0. 3 of 3 clips count
+  (the rule's keys, 4 + 3 forwards, LCM, job 175's first-draw noise by hash, switches equal but for the strength).
+  Load 412.5 s (the new ..._x0.75 leaf was written); clips 11.78 s and 11.63 s steady, the first one 41.21 s.
+- CPU post: t1392/post1396d.sh (rc 0, no FAILED line) and t1392/table1396d.py ->
+  /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/l75/TABLE.txt; the 100% and 50% sign sheets of line b by
+  t1392/look1396d-sign.sh (the post's own sheets were at 67% and 33%).
+- By RULE-L75.txt (sha256 0409f8f36790..., unchanged): a HOLDS (kept_min 0.855/0.840/0.849; AI look: nothing
+  repainted), b HOLDS (AI look), c MISSES in both readings (head fur 1.14/1.26/1.39 against the 1.0 recipe's
+  1.50/1.42/1.66), d HOLDS, e HOLDS (no duck), f MISSES in both readings on the whole frame at frame 120 (-5.1 against
+  the limits -1.0 and -3.3; the 1.0 recipe -4.4). 0.75 is darker and softer than 1.0. Seen in the look: on seed 43 a grey
+  fur-like smear behind the ears at frames 121 and 242, absent at 1.0.
+- What follows by the rule (f misses in reading 1): no note to sulphur, no motion read, no further arm, 0.85 not run.
+  Part D is closed.
+
+Data: deleted /home/smarton/fasth3/data/t1392/premerged-au (62 G, after part B's note) and
+/home/smarton/fasth3/data/t1392/premerged-l75 (62 G, part D's lines do not hold). Left: dit_cache-au (63 G, arm AU's
+leaf), out (2 G, the clips' lossless frames), and the ..._x0.75 leaf (about 63 G) under
+/home/smarton/fasth3/data/t1386/dit_cache-v1nm025/minimax-h3/. Ledger entries #7488 (ends 12-20) and #7476 (ends 12-11)
+stay open: the folders hold the frames behind the posted rows and the tree and caches job 175's recipe runs from.
+
+Job 228, last 20 log lines (tail -20 of /home/smarton/fasth3/data/t1392/out/au/run.last.log, cut at 200 characters):
+      <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+    
+    -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+    ==================================== PASSES ====================================
+    - generated xml file: /home/smarton/fasth3/data/t1392/out/au/generated/test_reports/most_recent_tests.xml -
+    ============================= slowest 25 durations =============================
+    473.63s call     models/tt_dit/tests/models/minimax_h3/drive_t1392_au_job.py::test_t1392[blackhole-4x8]
+    8.46s setup    models/tt_dit/tests/models/minimax_h3/drive_t1392_au_job.py::test_t1392[blackhole-4x8]
+    0.15s teardown models/tt_dit/tests/models/minimax_h3/drive_t1392_au_job.py::test_t1392[blackhole-4x8]
+    =========================== short test summary info ============================
+    PASSED ../../../t1386/tree-f08d45a1ebf1/models/tt_dit/tests/models/minimax_h3/drive_t1392_au_job.py::test_t1392[blackhole-4x8]
+    ================== 1 passed, 2 warnings in 482.50s (0:08:02) ===================
+    sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+    2026-12-06 08:25:13.002 | info     |    BuildKernels | JIT cache stats: 1733/1733 hits (100.0%) [1733 cached, 12415 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:
+    2026-12-06 08:25:13.002 | info     |    BuildKernels | JIT telemetry: 39 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+    2026-12-06 08:25:13.256 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+    2026-12-06 08:25:13.256 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+    2026-12-06 08:25:15.314 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+    2026-12-06 08:25:15.314 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+    2026-12-06 08:25:15.315 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
