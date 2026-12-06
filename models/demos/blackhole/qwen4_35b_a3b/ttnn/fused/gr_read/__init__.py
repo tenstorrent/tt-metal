@@ -248,6 +248,7 @@ def gr_read(
     up_depth: int = 1,
     down_depth: int = 1,
     absorb=None,
+    rnew_memory=None,
 ):
     """One HC read.  Returns ``(block [1, 1, rows, 2048] bf16 TILE, coef [1, 1, 1, 128] bf16 ROW_MAJOR)``.
 
@@ -286,7 +287,9 @@ def gr_read(
             raise ValueError(
                 f"gr_read absorb: coef_prev must be ROW_MAJOR [1, 1, 1, 128], got {tuple(coef_prev.shape)}"
             )
-        rnew = fp.allocate((1, BRANCHES, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, residual.memory_config())
+        rnew = fp.allocate(
+            (1, BRANCHES, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, rnew_memory or residual.memory_config()
+        )
     abs_defines = [("HR_ABSORB", "1")] if absorb is not None else []
     if absorb is not None and packed:
         abs_defines.append(("HR_PACK_USERS", str(packed)))

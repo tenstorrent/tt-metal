@@ -33,6 +33,7 @@ ap.add_argument(
 )
 ap.add_argument("--secs", type=float, default=2.0)
 ap.add_argument("--no-perf", action="store_true")
+ap.add_argument("--parts", action="store_true", help="perf: also time gr_read alone and gr_write alone")
 ap.add_argument(
     "--save-pt",
     default=None,
@@ -118,6 +119,13 @@ for layer in [int(x) for x in args.layers.split(",")]:
                 return grr.gr_read(Rd, sm, layout=layout, absorb=(redd, coef))
 
             a, b = trace_time(dev, chain, **kw), trace_time(dev, absorbed, **kw)
+            if (
+                args.parts
+            ):  # where the saving goes: gr_read alone, gr_write alone (the absorbed read minus the read alone = the cost of the absorbed work)
+                rd = trace_time(dev, lambda: grr.gr_read(Rd, sm, layout=layout), **kw)
+                wr = trace_time(dev, lambda: gr_write(redd, Rd, coef, memory_config=DRAM), **kw)
+                r.update(read_alone_us=rd["median_us"], write_alone_us=wr["median_us"],
+                         absorb_extra_us=round(b["median_us"] - rd["median_us"], 2))  # fmt: skip
             r.update(write_plus_read_us=a["median_us"], write_plus_read_min=a["min_us"], absorbed_us=b["median_us"], absorbed_min=b["min_us"],
                      saved_us=round(a["median_us"] - b["median_us"], 2), programs_removed=1,
                      ratio_vs_5p3=round((a["median_us"] - b["median_us"]) / 5.3, 2))  # fmt: skip

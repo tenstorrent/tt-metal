@@ -29,6 +29,9 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
+# the residual R' written by the HC write / the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1): the absorbed read reads R twice (stats + workers) and writes R', all of it
+# DRAM-latency bound at the start of the kernel (F-HC: +6.0 us in DRAM, +0.7 us in L1 over the plain read)
+R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
 
 
@@ -420,11 +423,11 @@ class ConverterLayer:
             tail.pack = None
 
     def hc_write(self, which, reduced, R, coef):
-        return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return self.hc[which].write(reduced, R, coef, memory_config=R_MEM)
 
     def hc_read_absorbed(self, which, R, reduced, coef_prev):
         """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced)."""
-        return self.hc[which].read(R, absorb=(reduced, coef_prev))
+        return self.hc[which].read(R, absorb=(reduced, coef_prev), rnew_memory=R_MEM)
 
     def set_position(self, pos):
         if self.kind == "qsa" and self.owns_inputs:

@@ -45,7 +45,11 @@ ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 # (the write before the PLE step and the one before the head stay).  PACK removes none (pack_copy / the packing writer REPLACE an existing copy / writer):
 # a payload lever, its saving is the all-reduce time on the ring, which this single-chip session does not have.
 PROGRAMS_REMOVED = {"QWEN4_HC_ABSORB": 78, "QWEN4_AR_PACK": 0}
-FLOOR_US = 5.3
+FLOOR_US = 5.3  # the old per-program estimate, kept in the output as product_us
+# D-85 gate: expected saved_us = kernel us of the removed programs + GAP_US x programs_removed - kernel us added to the surviving programs; merge when the measured
+# saved_us >= 50 % of it.  ABSORB removes the HC writes: 511 us / 80 programs on the silicon census = 6.39 us of kernel each.
+KERNEL_US_REMOVED = {"QWEN4_HC_ABSORB": 6.39, "QWEN4_AR_PACK": 0.0}
+GAP_US = 1.5
 
 
 def run_one(mesh, root, chip, layers, steps, seed, traced):
@@ -138,6 +142,13 @@ def main():
         default=None,
         help="dir of a --save-pt run (the sim): the eager runs must equal the saved ones bit for bit",
     )
+    ap.add_argument(
+        "--added-us",
+        type=float,
+        default=0.0,
+        help="kernel us ADDED to the surviving programs per step (ABSORB measured +6.0 us per absorbed read with R in DRAM, "
+        "+0.7 with R in L1: prof_fused_read.py --absorb), subtracted in expected_us",
+    )
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     base_env = json.loads(a.base_env)
@@ -222,6 +233,7 @@ def main():
                 continue
             saved = statistics.median(us["0"]) - statistics.median(us["1"])
             removed = PROGRAMS_REMOVED.get(a.lever, 0)
+            expected = removed * (KERNEL_US_REMOVED.get(a.lever, 0.0) + GAP_US) - a.added_us
             emit(
                 ev="gain",
                 B=b,
@@ -230,7 +242,11 @@ def main():
                 saved_us=round(saved, 1),
                 programs_removed=removed,
                 product_us=round(removed * FLOOR_US, 1),
-                ratio=round(saved / (removed * FLOOR_US), 2) if removed else None,  # merge gate: >= 0.5, or explained
+                ratio=round(saved / (removed * FLOOR_US), 2) if removed else None,  # the old D-81 ratio
+                expected_us=round(expected, 1),
+                ratio_expected=round(saved / expected, 2)
+                if expected > 0
+                else None,  # D-85 merge gate: >= 0.5, or explained
             )
     finally:
         ttnn.close_mesh_device(mesh)
