@@ -37,6 +37,11 @@
 using namespace tt::tt_fabric::yukon;
 using tt::tt_fabric::YukonPacketHeader;
 
+// The router's credit addressing (txn_counter_addr) and transaction-id validation must match the worker's counter
+// bank layout in the device memory map.
+static_assert(kTxnCounterBytes == MEM_FABRIC_TXN_COUNTER_BYTES, "router credit stride must match the counter bank");
+static_assert(kMaxTransactionIds == MEM_FABRIC_MAX_TRANSACTION_IDS, "router txn id bound must match the counter bank");
+
 namespace {
 
 template <typename T>

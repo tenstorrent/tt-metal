@@ -84,6 +84,9 @@ constexpr uint32_t kTxnCounterBytes = 16;
 constexpr uint32_t txn_counter_addr(uint32_t txn_counter_base, uint32_t txn_id) {
     return txn_counter_base + txn_id * kTxnCounterBytes;
 }
+// Transaction ids per sender (size of its counter bank): MEM_FABRIC_MAX_TRANSACTION_IDS. The router rejects a counted
+// request whose id is out of range rather than decrement past the bank.
+constexpr uint32_t kMaxTransactionIds = 16;
 constexpr uint32_t kYukonWorkerConnectionValid = 0x59434F4E;  // "YCON"
 
 // Inbound slots (all senders' dedicated queues together) the DE router kernel is built for; the host builder sizes
@@ -103,7 +106,10 @@ struct NodeRouteTable {
 
 // The peers the router sends to: the mask without the local node's bit. The local copy is the worker's include_self
 // NoC write, never a router descriptor. Shared by the router (what it expands) and the worker (what it counts).
-constexpr uint32_t remote_node_mask(uint32_t peer_mask, uint8_t local_node) { return peer_mask & ~(1u << local_node); }
+// A local_node outside the mask's range strips nothing (and is not undefined behaviour); callers validate it.
+constexpr uint32_t remote_node_mask(uint32_t peer_mask, uint8_t local_node) {
+    return local_node < kMaxFabricNodes ? peer_mask & ~(1u << local_node) : peer_mask;
+}
 
 struct RouterConfig {
     NodeRouteTable routes;
@@ -125,6 +131,7 @@ enum class RouterStatus : uint32_t {
     BadOpcode = 4,
     ScatterTooManyChunks = 5,
     BadConfig = 6,  // RouterConfig exceeds the compiled router limits (e.g. inbound slots > MaxInboundSlots)
+    BadTxnId = 7,   // a request that consumes a transaction id carries one >= kMaxTransactionIds
 };
 
 struct ErrorStatusBlock {

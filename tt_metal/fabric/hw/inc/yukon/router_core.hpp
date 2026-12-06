@@ -146,10 +146,6 @@ private:
         const YukonPacketHeader& header() const { return *reinterpret_cast<const YukonPacketHeader*>(header_storage); }
     };
 
-    static bool consumes_txn_id(NocSendType type) {
-        return type == NOC_UNICAST_WRITE || type == NOC_FUSED_UNICAST_ATOMIC_INC || type == NOC_UNICAST_SCATTER_WRITE;
-    }
-
     static bool same_core(const YukonPacketHeader& a, const YukonPacketHeader& b) {
         return a.src_noc_x == b.src_noc_x && a.src_noc_y == b.src_noc_y;
     }
@@ -232,7 +228,7 @@ private:
         const YukonPacketHeader& h = e.header();
         e.expander.reset(&h, config_.routes, max_chunk_bytes_);
         e.worker = worker;
-        e.counted = consumes_txn_id(h.noc_send_type);
+        e.counted = consumes_transaction_id(h.noc_send_type);
         occupied_[index] = true;
         order_[num_staged_++] = index;
     }

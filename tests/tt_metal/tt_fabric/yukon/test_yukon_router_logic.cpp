@@ -179,6 +179,7 @@ TEST(RouterTypes, SlotPickDegenerateInputs) {
 TEST(RouterTypes, StatusBlockAndStatusEnum) {
     EXPECT_EQ(static_cast<uint32_t>(yukon::RouterStatus::Ok), 0u);
     EXPECT_EQ(static_cast<uint32_t>(yukon::RouterStatus::ScatterTooManyChunks), 5u);
+    EXPECT_EQ(static_cast<uint32_t>(yukon::RouterStatus::BadTxnId), 7u);
     EXPECT_EQ(sizeof(yukon::ErrorStatusBlock), 16u);
 }
 
@@ -650,6 +651,95 @@ TEST(Expander, UnsupportedOpcodeRejected) {
     EXPECT_EQ(r.err, yukon::RouterStatus::BadOpcode);
 }
 
+// Regression (final review I-4): a counted op's transaction id indexes the worker's counter bank, so an id past the
+// bank would make the router decrement unrelated worker L1. Header-only ops carry no transaction id.
+TEST(Expander, TransactionIdOutOfRangeRejected) {
+    const auto t = MakeFullTable();
+    for (const NocSendType type : {NOC_UNICAST_WRITE, NOC_FUSED_UNICAST_ATOMIC_INC, NOC_UNICAST_SCATTER_WRITE}) {
+        for (const uint8_t txn : {uint8_t(yukon::kMaxTransactionIds - 1), uint8_t(yukon::kMaxTransactionIds), uint8_t(0xFF)}) {
+            ZeroedHeader s;
+            MakeWrite(s.get(), 64, 0b10);
+            s.get().noc_send_type = type;
+            s.get().transaction_id = txn;
+            if (type == NOC_UNICAST_SCATTER_WRITE) {
+                auto& sc = s.get().command_fields.unicast_scatter_write;
+                sc.chunk_count = 2;
+                sc.noc_address[0] = EncodeNoc(5, 3, 0x100);
+                sc.noc_address[1] = EncodeNoc(6, 3, 0x200);
+                sc.chunk_size[0] = 32;
+            }
+            yukon::RequestExpander ex;
+            ex.reset(&s.get(), kRoutes);
+            auto r = Drain(ex, t);
+            if (txn < yukon::kMaxTransactionIds) {
+                EXPECT_EQ(r.err, yukon::RouterStatus::Ok) << int(type) << " txn " << int(txn);
+                EXPECT_FALSE(r.out.empty());
+            } else {
+                EXPECT_EQ(r.err, yukon::RouterStatus::BadTxnId) << int(type) << " txn " << int(txn);
+                EXPECT_TRUE(r.out.empty());
+            }
+        }
+    }
+    // Header-only ops ignore the field.
+    for (const NocSendType type : {NOC_UNICAST_ATOMIC_INC, NOC_UNICAST_INLINE_WRITE}) {
+        ZeroedHeader s;
+        FillCommon(s.get(), type, 0, 0b10);
+        s.get().transaction_id = 0xFF;
+        yukon::RequestExpander ex;
+        ex.reset(&s.get(), kRoutes);
+        EXPECT_EQ(Drain(ex, t).err, yukon::RouterStatus::Ok) << int(type);
+    }
+}
+
+// Final review M13: a payload op never emits a 0-byte DMA descriptor. A 0-byte write (or a scatter with an empty
+// chunk) is rejected; a 0-byte fused write+atomic sends only the atomic.
+TEST(Expander, ZeroByteWritesEmitNoEmptyDescriptor) {
+    const auto t = MakeFullTable();
+    {
+        ZeroedHeader s;
+        MakeWrite(s.get(), 0, 0b10);
+        yukon::RequestExpander ex;
+        ex.reset(&s.get(), kRoutes);
+        auto r = Drain(ex, t);
+        EXPECT_EQ(r.err, yukon::RouterStatus::BadOpcode);
+        EXPECT_TRUE(r.out.empty());
+    }
+    {
+        ZeroedHeader s;
+        FillCommon(s.get(), NOC_FUSED_UNICAST_ATOMIC_INC, 0, 0b110);
+        auto& f = s.get().command_fields.unicast_seminc_fused;
+        f.noc_address = EncodeNoc(kDstX, kDstY, kDstL1);
+        f.semaphore_noc_address = EncodeNoc(7, 4, 0x40);
+        f.val = 3;
+        yukon::RequestExpander ex;
+        ex.reset(&s.get(), kRoutes);
+        auto r = Drain(ex, t);
+        ASSERT_EQ(r.err, yukon::RouterStatus::Ok);
+        ASSERT_EQ(r.out.size(), 2u);  // one atomic per destination, no data descriptor
+        for (size_t i = 0; i < 2; i++) {
+            EXPECT_EQ(r.out[i].desc.end_data_in_desc, 1u);
+            EXPECT_EQ(uint32_t(r.out[i].desc.src_addr), 3u);
+            EXPECT_EQ(r.out[i].desc.dest_addr, Xlate(t, static_cast<uint8_t>(i + 1), 7, 4, 0x40, true));
+            EXPECT_TRUE(r.out[i].last);
+        }
+    }
+    // Scatter: an empty middle chunk, or chunks that leave the last one empty.
+    for (const uint16_t first : {uint16_t(0), uint16_t(100)}) {
+        ZeroedHeader s;
+        FillCommon(s.get(), NOC_UNICAST_SCATTER_WRITE, 100, 0b10);
+        auto& sc = s.get().command_fields.unicast_scatter_write;
+        sc.chunk_count = 2;
+        sc.noc_address[0] = EncodeNoc(5, 3, 0x100);
+        sc.noc_address[1] = EncodeNoc(6, 3, 0x200);
+        sc.chunk_size[0] = first;
+        yukon::RequestExpander ex;
+        ex.reset(&s.get(), kRoutes);
+        auto r = Drain(ex, t);
+        EXPECT_EQ(r.err, yukon::RouterStatus::BadOpcode) << first;
+        EXPECT_TRUE(r.out.empty());
+    }
+}
+
 TEST(Expander, InvalidDestModuleRejected) {
     auto t = MakeFullTable();
     t.valid_module_mask = 0b0001;  // module 1 not valid
@@ -1043,7 +1133,7 @@ struct FakeInbound {
 struct FakeCredits {
     std::vector<std::pair<uint8_t, uint8_t>> decrements;  // (worker, txn)
     void decrement(uint8_t worker, uint8_t txn) {
-        if (txn != 0xEE) {  // 0xEE: RouterFixture::kFillerTxn
+        if (txn != yukon::kMaxTransactionIds - 1) {  // RouterFixture::kFillerTxn
             decrements.emplace_back(worker, txn);
         }
     }
@@ -1092,7 +1182,7 @@ struct RouterFixture {
     // core give their channels the same coordinates.
     std::array<uint8_t, 4> src_x{kSrcX, kSrcX + 1, kSrcX + 2, kSrcX + 3};
     static constexpr uint8_t kFillerSrcX = kSrcX + 8;
-    static constexpr uint8_t kFillerTxn = 0xEE;
+    static constexpr uint8_t kFillerTxn = yukon::kMaxTransactionIds - 1;  // reserved for fillers in these tests
     static constexpr uint32_t kFillerTag = 0x100000;
     yukon::RouterCore<FakeBackend, FakeInbound, FakeCredits, FakeStatus, MaxInboundSlots> core;
 
@@ -1460,6 +1550,18 @@ TEST(RouterCore, SpuriousCompletionOnIdleQueueFailStops) {
     EXPECT_FALSE(f.steps(3));
     EXPECT_TRUE(f.credits.decrements.empty());
     EXPECT_TRUE(f.backend.log.empty());
+}
+
+TEST(RouterCore, BadTransactionIdFailStops) {
+    RouterFixture<> f;
+    f.write(1, 1u << 2, 0x100, yukon::kMaxTransactionIds);
+    EXPECT_FALSE(f.core.step());
+    EXPECT_EQ(f.status.fails, 1u);
+    EXPECT_EQ(f.status.status, yukon::RouterStatus::BadTxnId);
+    EXPECT_EQ(f.status.worker, 1u);
+    EXPECT_EQ(f.status.txn, yukon::kMaxTransactionIds);
+    EXPECT_TRUE(f.backend.log.empty());
+    EXPECT_TRUE(f.credits.decrements.empty());
 }
 
 // Errors on a queue report the queue's destination module (not the queue index) as dest.

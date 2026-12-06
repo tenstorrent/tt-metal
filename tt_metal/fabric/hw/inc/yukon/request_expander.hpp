@@ -31,13 +31,18 @@ struct DestCursor {
     uint8_t sub_op;
 };
 
+// Ops that consume a transaction id (and owe the worker one credit per destination, on its last descriptor).
+inline bool consumes_transaction_id(NocSendType type) {
+    return type == NOC_UNICAST_WRITE || type == NOC_FUSED_UNICAST_ATOMIC_INC || type == NOC_UNICAST_SCATTER_WRITE;
+}
+
 // Pending destinations are tracked per DMA queue as a uint8_t mask.
 static_assert(kNumDmaQueues <= 8, "pending_queues() is a uint8_t mask");
 
 class RequestExpander {
 public:
     // Snapshots nothing but the header pointer; the header must stay staged until every stream is exhausted.
-    // Validation errors (mask, route table, opcode, scatter shape) are reported by status() and by every
+    // Validation errors (mask, route table, opcode, payload shape, transaction id) are reported by status() and by every
     // peek_for()/next_for(); an invalid request has no pending destinations.
     void reset(
         const volatile YukonPacketHeader* header,
@@ -50,6 +55,13 @@ public:
         cursors_ = {};
         pending_nodes_ = 0;
         pending_queues_ = 0;
+        if (status_ == RouterStatus::Ok && header->noc_send_type == NOC_FUSED_UNICAST_ATOMIC_INC &&
+            write_chunk_count() == 0) {
+            // A 0-byte fused write+atomic has no data: every destination starts at its atomic.
+            for (auto& c : cursors_) {
+                c.sub_op = 1;
+            }
+        }
         if (status_ == RouterStatus::Ok) {
             pending_nodes_ = remote_mask();
             for (uint32_t m = pending_nodes_; m != 0; m &= m - 1) {
@@ -232,10 +244,8 @@ private:
         d.src_addr = value;
     }
 
-    uint32_t chunks_in(uint32_t bytes) const {
-        // A zero-byte segment still occupies one (empty) chunk so the destination gets a last_for_dest descriptor.
-        return bytes == 0 ? 1 : (bytes + max_chunk_bytes_ - 1) / max_chunk_bytes_;
-    }
+    // Validation rejects empty write and scatter segments, so only a 0-byte fused write has none (atomic only).
+    uint32_t chunks_in(uint32_t bytes) const { return (bytes + max_chunk_bytes_ - 1) / max_chunk_bytes_; }
 
     bool is_scatter() const { return header_->noc_send_type == NOC_UNICAST_SCATTER_WRITE; }
 
@@ -308,8 +318,22 @@ private:
         if (routes_->module_of_node[routes_->local_node] >= kMaxModules) {
             return RouterStatus::BadPeerMask;
         }
+        const RouterStatus op_status = validate_op();
+        if (op_status != RouterStatus::Ok) {
+            return op_status;
+        }
+        // The router returns a counted op's credit to the worker's counter bank[transaction_id].
+        if (consumes_transaction_id(header_->noc_send_type) && header_->transaction_id >= kMaxTransactionIds) {
+            return RouterStatus::BadTxnId;
+        }
+        return RouterStatus::Ok;
+    }
+
+    // Opcode and payload shape. A payload op never yields an empty DMA descriptor: a 0-byte write and a scatter with
+    // an empty chunk are rejected (BadOpcode); a 0-byte fused write+atomic is accepted and sends only the atomic.
+    RouterStatus validate_op() const {
         switch (header_->noc_send_type) {
-            case NOC_UNICAST_WRITE:
+            case NOC_UNICAST_WRITE: return header_->payload_size_bytes == 0 ? RouterStatus::BadOpcode : RouterStatus::Ok;
             case NOC_UNICAST_INLINE_WRITE:
             case NOC_UNICAST_ATOMIC_INC:
             case NOC_FUSED_UNICAST_ATOMIC_INC: return RouterStatus::Ok;
@@ -323,9 +347,14 @@ private:
                 }
                 uint32_t used = 0;
                 for (uint32_t j = 0; j + 1 < count; j++) {
-                    used += header_->command_fields.unicast_scatter_write.chunk_size[j];
+                    const uint32_t len = header_->command_fields.unicast_scatter_write.chunk_size[j];
+                    if (len == 0) {
+                        return RouterStatus::BadOpcode;
+                    }
+                    used += len;
                 }
-                return used > header_->payload_size_bytes ? RouterStatus::BadOpcode : RouterStatus::Ok;
+                // The last chunk takes the remainder and must not be empty.
+                return used >= header_->payload_size_bytes ? RouterStatus::BadOpcode : RouterStatus::Ok;
             }
             default: return RouterStatus::BadOpcode;
         }
