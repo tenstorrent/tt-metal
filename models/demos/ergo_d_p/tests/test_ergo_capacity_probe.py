@@ -36,6 +36,8 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfi
 
 DEPTHS = (419_840, 1_049_600)
 DOC_DEPTH = 1_049_600
+# Serving's position limit: a last chunk past it moves back.
+MAX_POSITIONS = 1 << 20
 MAX_USERS = 24
 CAPTURED_LAYERS = (2, 3)
 CONTINUATION_TOKENS = 32
@@ -218,7 +220,8 @@ def _document(mesh_device, runtime, kv, slot, depth):
     n_tok = len(ids)
     assert n_tok + 1 <= depth, f"prompt of {n_tok} tokens does not fit {depth}"
     rows = MESH_SHAPE[0]
-    starts = list(range(0, n_tok, CHUNK_SIZE))
+    last_start = MAX_POSITIONS - CHUNK_SIZE
+    starts = [min(start, last_start) for start in range(0, n_tok, CHUNK_SIZE)]
     captured = {}
     layers = runtime.model.layers
 
@@ -256,7 +259,7 @@ def _document(mesh_device, runtime, kv, slot, depth):
     logits.deallocate(True)
     continuation, step_ms = [top5[0]], []
     for position in range(n_tok, n_tok + CONTINUATION_TOKENS - 1):
-        start = position - position % CHUNK_START_ALIGN
+        start = min(position - position % CHUNK_START_ALIGN, last_start)
         t = time.perf_counter()
         logits = _chunk(runtime, (ids + continuation)[start : position + 1], start, position + 1, slot, kv, False)
         continuation.append(int(_logit_row(mesh_device, logits, start, position, vocab_size).argmax()))
