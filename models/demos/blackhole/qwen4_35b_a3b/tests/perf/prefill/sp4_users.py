@@ -60,17 +60,30 @@ def lane_margins(model, io, lanes, rows: dict | None = None) -> dict:
     return out
 
 
-def classify_rows(own_toks, ref_toks, ref_rows, own_marg, own_rows) -> list:
-    """Two-sided-free, rank-free label per step: the ORACLE's logit of OUR token against the oracle's top-1 (``ref_rows`` [steps, vocab], the oracle's full rows).
-    near_tie iff that gap <= ``sr.MARGIN_NEAR_TIE``, whatever the rank of our token.  Also logged: our own top-1/top-2 gap and OUR logit of the oracle's token.
-    """
+def row_index(tok: int, width: int, vocab: int, k: int) -> int:
+    """Index of the model's token ``tok`` in the concatenated logit row (``k`` shards of ``width // k`` columns).  The greedy tail returns ``d * vocab // k + local id``
+    for device d, but the LM-head shard is 62080 columns wide: on the 4-chip ring both are 62080 (identity); on a PAIR mesh the tail's d * 124160 offset puts device-1 ids
+    62080 above their row index (every pair token >= 124160 is such an id)."""
+    vk, ws = vocab // k, width // k
+    return (tok // vk) * ws + tok % vk
+
+
+def classify_rows(own_toks, ref_toks, ref_rows, own_marg, own_rows, vocab: int, k: int) -> list:
+    """Rank-free label per step: the ORACLE's logit of OUR token against the oracle's top-1 (``ref_rows`` [steps, vocab], the oracle's full rows).
+    near_tie iff that gap <= ``sr.MARGIN_NEAR_TIE``, whatever the rank of our token; 'unseen' = a token outside the row (never a pass).  Also logged: our own
+    top-1/top-2 gap and OUR logit of the oracle's token."""
     out = []
     for i, (ot, rt) in enumerate(zip(own_toks, ref_toks)):
         r, o = ref_rows[i].float(), own_rows[i].float()
-        gap = float(r.max() - r[ot])
+        w = int(r.numel())
+        io_, ir_ = row_index(ot, w, vocab, k), row_index(rt, w, vocab, k)
+        if max(io_, ir_) >= w:
+            out.append(dict(step=i, own=ot, ref=rt, cls="unseen", oracle_gap=None, own_gap12=own_marg[i]["gap"]))
+            continue
+        gap = float(r.max() - r[io_])
         out.append(dict(
-            step=i, own=ot, ref=rt, oracle_logit_own_tok=round(float(r[ot]), 4), oracle_top1=round(float(r.max()), 4), oracle_gap=round(gap, 4),
-            own_gap12=own_marg[i]["gap"], own_gap_ref_tok=round(float(o.max() - o[rt]), 4),
+            step=i, own=ot, ref=rt, oracle_logit_own_tok=round(float(r[io_]), 4), oracle_top1=round(float(r.max()), 4), oracle_gap=round(gap, 4),
+            own_gap12=own_marg[i]["gap"], own_gap_ref_tok=round(float(o.max() - o[ir_]), 4),
             cls="same" if ot == rt else ("near_tie" if gap <= sr.MARGIN_NEAR_TIE else "REAL"),
         ))  # fmt: skip
     return out
@@ -173,6 +186,9 @@ def run_equal(a, rec, model, io, driver, chips):
         cache.parent.mkdir(parents=True, exist_ok=True)
         torch.save(orc, cache)
         rec(ev="oracle", secs=round(orc["secs"], 1), first=first)
+    w = int(next(iter(orc["first_row"].values())).numel())
+    rec(ev="vocab_map", row_width=w, vocab=CFG.vocab_size, k=k, token_offset_fix=(w != CFG.vocab_size),
+        note="logit rows = k head shards of 62080 columns; " + ("identity token -> row index" if w == CFG.vocab_size else "*** pair mesh: the tail's vocab_starts (d * V/k) exceed the head shard width, device-1 token ids sit 62080 above their row index: mapped for the row lookup ***"))  # fmt: skip
     # SP4: U serial prefills into one decode state
     model.reset_state()
     io.sync()
@@ -200,13 +216,22 @@ def run_equal(a, rec, model, io, driver, chips):
         cls = sr.classify_flips(fmarg[l], orc["follow_m"][l], toks[l], orc["follow"][l])
         pcc = [round(ct.pcc(x, y), 6) for x, y in zip(ftaps[l], orc["follow_taps"][l])]
         new1 = classify_rows(
-            [res[l]], [orc["first"][l]], orc["first_row"][l].unsqueeze(0), [marg[l]], frow[l].unsqueeze(0)
+            [res[l]],
+            [orc["first"][l]],
+            orc["first_row"][l].unsqueeze(0),
+            [marg[l]],
+            frow[l].unsqueeze(0),
+            CFG.vocab_size,
+            k,
         )[0]
-        steps = classify_rows(toks[l], orc["follow"][l], orc["follow_rows"][l], fmarg[l], frows[l])
+        steps = classify_rows(toks[l], orc["follow"][l], orc["follow_rows"][l], fmarg[l], frows[l], CFG.vocab_size, k)
         cls_new = [x["cls"] for x in steps]
         # gate: no REAL by the rank-free oracle-logit rule (the old one-sided top-4 labels are kept in the record), contract ok, non-owner QSA slots untouched
         ok &= (
-            new1["cls"] != "REAL" and "REAL" not in cls_new and bool(summ["ok"]) and all(v == 0.0 for v in na.values())
+            new1["cls"] in ("same", "near_tie")
+            and all(c in ("same", "near_tie") for c in cls_new)
+            and bool(summ["ok"])
+            and all(v == 0.0 for v in na.values())
         )
         rec(ev="user", first_new=new1, first_class_new=new1["cls"], follow_steps=steps, follow_class_new=cls_new, lane=l, n=n, first=res[l], first_oracle=orc["first"][l], first_class=cls1, first_margin=marg[l], first_margin_oracle=orc["first_m"][l],
             follow=toks[l], follow_oracle=orc["follow"][l], follow_class=cls, tap_pcc=pcc,
