@@ -10,6 +10,7 @@ import sys
 
 R = "/home/smarton/fasth3/data/t1388/out/"
 HEAD = sys.argv[1] if len(sys.argv) > 1 else "1f9728c085661fbdeda58b33bd0533edae5f308c"
+LBL = sys.argv[2] if len(sys.argv) > 2 else "q7al"
 ROWS = [
     ("h3t-s45", "h3c-s45", "h3co-s45", True),
     ("svr-s45", "svr-s45", "svr-s45", True),
@@ -21,7 +22,7 @@ ROWS = [
 W = f"/home/smarton/fasth3/data/t1388/tree-{HEAD[:12]}"
 try:
     TREE = open(W + "/COMMIT").read().strip() == HEAD and any(
-        line.startswith("rootdir: " + W) for line in open(R + "q7al/run.last.log", errors="replace")
+        line.startswith("rootdir: " + W) for line in open(R + LBL + "/run.last.log", errors="replace")
     )
 except OSError:
     TREE = False
@@ -36,7 +37,7 @@ def rec(label, name):
 
 bad = missing = 0
 for new, lat, frm, required in ROWS:
-    n, a, b = rec("q7al", new), rec("q7a", lat), rec("q7a", frm)
+    n, a, b = rec(LBL, new), rec("q7a", lat), rec("q7a", frm)
     if n is None:
         print(f"{new}: no record{'' if required else ' (optional clip)'}")
         missing += required
