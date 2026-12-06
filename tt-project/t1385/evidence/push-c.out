@@ -1,0 +1,4 @@
+ttp push: started in the background (pid 515509), pushing /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1385 to origin/ltx-rt
+marker: /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1385-20261206-102220-494693.json
+log: /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1385-20261206-102220-494693.log
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1385-20261206-102220-494693.json

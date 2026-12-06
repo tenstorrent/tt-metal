@@ -1,14 +1,6 @@
-t1385 STATE, 01:45 PST 12-06 (run 5034)
-landed on ltx-rt (tip 4357e651603e): key 3170ed33b257, ErosMax 8+3 cell 2e9396fa9340, D1 3c7abf8888f2,
-  D2 Mystic 8+3 ef206bbfd4a5, N1 ace3f96ccd60, D3 first+last 3+1 4357e651603e.
-to land: head 4179135b06b9cabac839b0e9d3d9e554b7ff13e2 (the task's own branch, worktree clean on it) = three commits on
-  4357e651603e: K dc555e2584fb (the table reads the sampler), c 0e6792c7c708 (ErosMax first+last one pass of 4, Euler,
-  10 s 1344x768), e 4179135b06b9 (ErosMax start frame 4 + 3, LCM, 10 s 1344x768; ordered by the 01:23 PST update).
-  Done on this head: CPU tests 320 passed, slop clean, 71 added lines, checks10 rc 0, ponytail pass (run 5034's
-  ponytail.json, copy ponytail-4179135b06b9.json).
-running: chain1385c2 (run 5034) = the head test, blx04 job 246 (submitted 01:31 PST, 4th in line at 01:42 PST), tree
-  /home/smarton/fasth3/data/t1385/tree-4179135b06b9; land1385c (run 5034) = land-c.sh: waits for the chain, the six
-  required clips equal by hash, the gates, ttp push --detach, three landed: notes, three replies to sulphur's note
-  30225d0c51b1b8e0 (notes/sulphur-{k,c,e}.txt), o497 progress. Log land-c.out; ledger evidence/posted-c.txt.
-probe: tt-project/harness/bin/ttp detach --check tt-project/state/runs/5034/land1385c.rc
-next: NOTES.md (per exit code of land-c.sh), then the final hand-off (message for the user, cells, self_check).
+t1385 STATE, 02:45 PST 12-06 (run 5048): finished, everything landed on ltx-rt (tip 4179135b06b9)
+landed: key 3170ed33b257, ErosMax 8+3 cell 2e9396fa9340, D1 3c7abf8888f2, D2 Mystic 8+3 ef206bbfd4a5, N1 ace3f96ccd60,
+  D3 first+last 3+1 4357e651603e, K dc555e2584fb (the table reads the sampler), c 0e6792c7c708 (ErosMax first+last one
+  pass of 4, Euler, 10 s 1344x768), e 4179135b06b9 (ErosMax start frame 4 + 3, LCM, 10 s 1344x768).
+head test of the tip: blx04 job 246, 9 of 9 clips equal by hash (evidence/head-c2-SPOT.txt).
+running: nothing. next: nothing; follow-ups are in run 5048's result.json and in NOTES.md.

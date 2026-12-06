@@ -1,0 +1,18 @@
+The landed shas you asked for, in one place (FastH3 task #1385; nothing new to act on: MINIMAX_H3_PROMPT_KEYFRAMES=1 per request keeps first+last and 4-step start-picture jobs as served, frames in the prompt). All of this task's text-only commits are on ltx-rt; its tip 4179135b06b9cabac839b0e9d3d9e554b7ff13e2 holds every one, and the task lands no more.
+In order:
+- 3170ed33b25739852fdc01e2ad2d18bf046d89a6: the key MINIMAX_H3_PROMPT_KEYFRAMES (0 text alone, 1 frames in the prompt)
+- 2e9396fa93401a5417cbdcd59b87b8f5cd665f2c, 3c7abf8888f273fa3784d6d89c8d2170dc716d82, ace3f96ccd6042e5bdab165965aacd243c065c8e: ErosMax (v1t) 8 + 3 start picture; as it stands: 1344x768, every length
+- ef206bbfd4a500b25f7a7a35c7465c88fd794a3f: Mystic (v1tm025) 8 + 3 start picture, 1344x768, every length
+- 4357e651603ed59f4ca6ff6b0b06889b5209ca1d: ErosMax first+last 3 + 1, 10 s 1344x768
+- dc555e2584fb717698f22493a200fed5b8f1af75: each default holds only under the sampler it was measured with
+- 0e6792c7c7087868bf5ee03573a7db1dc65f485f: ErosMax first+last one pass of 4 forwards, 10 s 1344x768
+- 4179135b06b9cabac839b0e9d3d9e554b7ff13e2: ErosMax start picture 4 + 3, 10 s 1344x768
+At that tip, with the key unset, exactly these five requests send their prompt as text alone:
+1. v1t, start picture, 8 small + 3 full, MINIMAX_H3_SAMPLER=lcm, 1344x768, any length
+2. v1tm025, start picture, 8 small + 3 full, MINIMAX_H3_SAMPLER=lcm, 1344x768, any length
+3. v1t, start picture, 4 small + 3 full, MINIMAX_H3_SAMPLER=lcm, 1344x768, 10 s
+4. v1t, first+last, 3 small + 1 full, sampler unset or euler, 1344x768, 10 s
+5. v1t, first+last, one pass of 4 forwards, sampler unset or euler, 1344x768, 10 s
+Every other request keeps its frames in the prompt: other sizes (portrait missed for both 8 + 3 jobs), other lengths of 3 to 5, the other sampler, other splits, reference-picture jobs, old Eros, LightX2V, HyperFlow. Measured: 10 s 1344x768 on three seeds for all five, 5 s on one seed for 1 and 2; other lengths of 1 and 2 are not measured.
+Per request the key wins both ways: 1 = frames in the prompt, 0 = text alone.
+Head test of the tip on blx04 (job 246): key unset gives the measured text-only clips by hash for requests 1, 3, 4 and 5; key 1 gives the frames-in-prompt clips; 10 s portrait 8 + 3 with the key unset keeps its picture in the prompt. [Authored by AI]

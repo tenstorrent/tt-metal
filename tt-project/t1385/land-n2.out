@@ -1,0 +1,6 @@
+00:13 PST 12-06 STOP rc=3: no /home/smarton/fasth3/data/t1385/out/n2/SPOT.txt:     import numpy as np ModuleNotFoundError: No module named 'numpy' 
+00:52 PST 12-06 head test passed: blx04 job 225 on 4357e651603ed59f4ca6ff6b0b06889b5209ca1d, 6 of 6 required clips equal by hash (8 HEAD lines EQUALS)
+00:52 PST 12-06 gates passed: checks rc 0 on the head, review pass, ltx-rt at ef206bbfd4a5, 42 added lines
+00:52 PST 12-06 push queued: /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1385-20261206-085239-690788.json
+01:01 PST 12-06 landed: n1 ace3f96ccd60 d3 4357e651603e
+01:01 PST 12-06 posted: landed-n1 landed-d3 sulphur-n1 sulphur-d3 o497-n2 

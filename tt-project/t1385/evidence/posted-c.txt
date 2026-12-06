@@ -1,0 +1,7 @@
+landed-k
+landed-c
+landed-e
+sulphur-k
+sulphur-c
+sulphur-e
+o497-c
