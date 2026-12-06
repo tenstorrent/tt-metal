@@ -42,7 +42,10 @@ TOLERANCES = {
     # deeper layers 0.994-0.9985 and QSA pool rows 0.995 because the MoE router is run with M = chunk rows instead of 32 (bf16 logits: near-tied top-8 members flip
     # for ~2 % of the tokens, C3 measured 98.4 % identical sets) and the matmul tilings differ; the follow-up decode from the prefilled state is teacher-forced
     # identical (n = 256: 6/6 tokens, R tap 0.997-0.9999).  Tighten with real-text prompts (sharper routing) before the ring runs.
-    "gdn_state": Tol(0.99),
+    # n = 4096 real text, pair, layers 0-3: state PCC >= 0.9987 for every head, but the PER-HEAD amplitude differs by -3.5 .. +4 % in both signs (chunked bf16 prefill vs
+    # the fp32 token-by-token decode state; the aggregate gain is dominated by the one or two heads with the largest state norm: 0.983 on layer 0 device 1), so the
+    # state gain window is +-3 %; follow-ups from the prefilled state are token-identical.
+    "gdn_state": Tol(0.99, gain=(0.97, 1.03)),
     "gdn_conv_ring": Tol(0.995),
     "qsa_kv_rows": Tol(0.99),
     "qsa_index_keys": Tol(0.995),
@@ -186,6 +189,24 @@ def compare(prefill: dict, oracle: dict, tolerances: dict | None = None) -> dict
 
 def ok(report: dict) -> bool:
     return not report["missing"] and all(v["ok"] for v in report["items"].values())
+
+
+def gain_skew(report: dict, kind: str) -> dict:
+    """The <a,b>/<b,b> gain of every item of ``kind`` (per layer, per device) and its one-sidedness: gains that are ALL below (or all above) 1 would be a scale
+    error hiding inside the gain window; scatter of both signs is rounding noise.  ``worst`` = per layer the gain farthest from 1.
+    """
+    per: dict = {}
+    for k, v in report["items"].items():
+        if _item(k) == kind and "gain" in v:
+            per.setdefault(k.split("[")[1].split("]")[0], []).append(round(v["gain"], 4))
+    gains = [g for gs in per.values() for g in gs]
+    return dict(
+        n=len(gains),
+        below_1=sum(g < 1 for g in gains),
+        above_1=sum(g > 1 for g in gains),
+        mean=round(sum(gains) / len(gains), 4) if gains else None,
+        worst={li: max(gs, key=lambda g: abs(g - 1)) for li, gs in per.items()},
+    )
 
 
 def summary(report: dict) -> dict:
