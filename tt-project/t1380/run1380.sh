@@ -49,6 +49,8 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
 srv | full) STEM=v1t ;;
+ero) STEM=v1t ;;      # drive_t1380b.py: the other served shapes on the low-step ErosMax file
+mys) STEM=v1tm025 ;;  # drive_t1380b.py: served Mystic
 *) echo "T1380_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors
@@ -77,6 +79,7 @@ done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1380_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
 [ "$BUDGET" != check ] || { echo "T1380 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, file $H3_TRANSFORMER_FILE, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER|H3_VAE_TILE)' | sort | tr '\n' ' ')"; exit 0; }
 DRIVER=$D/drive_t1380.py
+case $LABEL in ero | mys) DRIVER=$D/drive_t1380b.py ;; esac
 if [ "${T1380_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1380_${LABEL}_collect.py
   cp $DRIVER $DRV; rc=0
