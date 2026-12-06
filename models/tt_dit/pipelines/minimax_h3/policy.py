@@ -226,10 +226,12 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 
 #: The frame jobs whose prompt is text alone when the env is unset: per transformer file (header digest), each
-#: `((width, height), seconds, anchors, low-res forwards, forwards, refine forwards)` a request asks for, low-res 0 for
-#: one pass and `seconds` None for every length. Every other frame job keeps its frames in the prompt. Each was judged
-#: against the frames-in-prompt request from the same noise at 10 s 1344x768 on three seeds (background kept,
-#: still-pixel flicker, fur detail, motion), the start-frame jobs at 5 s on one seed too; no other length is measured.
+#: `((width, height), seconds, anchors, low-res forwards, forwards, refine forwards, sampler)` a request asks for:
+#: low-res 0 for one pass, `seconds` None for every length, and the sampler `MINIMAX_H3_SAMPLER` names, Euler when it
+#: is unset. Every other frame job keeps its frames in the prompt. Each was judged against the frames-in-prompt
+#: request from the same noise at 10 s 1344x768 on three seeds (background kept, still-pixel flicker, fur detail,
+#: motion) under the listed sampler alone, the start-frame jobs (8 + 3 forwards, LCM) at 5 s on one seed too; no other
+#: length is measured.
 #: ErosMax's job with a start and a last frame (3 + 1 forwards, Euler) is level with its frames-in-prompt clip there
 #: (background kept, last frame within 0.2 dB) with 23% less flicker on the fur, and is listed at that length alone.
 #: Mystic 0.25's is listed for its flicker at 10 s, cut by over 60% on three seeds, though two lines miss there: the
@@ -237,9 +239,12 @@ PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 #: Neither start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only clip
 #: kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and flickered
 #: twice as much on one.
-PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int], ...]] = {
-    EROS_MAX_V1_TURBO: (((1344, 768), None, ("first",), 8, 8, 3), ((1344, 768), 10, ("first", "last"), 3, 3, 1)),
-    EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), None, ("first",), 8, 8, 3),),
+PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]] = {
+    EROS_MAX_V1_TURBO: (
+        ((1344, 768), None, ("first",), 8, 8, 3, "lcm"),
+        ((1344, 768), 10, ("first", "last"), 3, 3, 1, "euler"),
+    ),
+    EROS_MAX_V1_TURBO_MYSTIC_025: (((1344, 768), None, ("first",), 8, 8, 3, "lcm"),),
 }
 
 
@@ -252,15 +257,15 @@ def prompt_keyframes(
     num_latent_frames: int,
 ) -> bool:
     """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
-    unless `PROMPT_TEXT_ONLY` lists `size` (width, height), the clip's length, the job's anchors and `recipe` for
-    `weights`. `recipe` is the forwards the request asks for (low-res first pass, whole request, refine pass), so a
-    shape whose first pass cannot run follows its request."""
+    unless `PROMPT_TEXT_ONLY` lists `size` (width, height), the clip's length, the job's anchors, `recipe` and the
+    sampler the request names for `weights`. `recipe` is the forwards the request asks for (low-res first pass, whole
+    request, refine pass), so a shape whose first pass cannot run follows its request."""
     asked = env.get(PROMPT_KEYFRAMES_ENV)
     if asked is not None:
         if asked not in ("0", "1"):
             raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
-    job = (size, policy_anchors(keyframe_anchors), *recipe)
+    job = (size, policy_anchors(keyframe_anchors), *recipe, env.get(SAMPLER_ENV, "euler"))
     return not any(
         (listed_size, *listed) == job
         and (seconds is None or video_latent_num_frames(get_num_frames(seconds)) == num_latent_frames)
@@ -366,7 +371,7 @@ SAMPLER_ENV = "MINIMAX_H3_SAMPLER"
 #: Jobs that step with LCM (the 10Eros-Max card's sampler, ComfyUI's `sample_lcm`) when `MINIMAX_H3_SAMPLER` is
 #: unset: per weights, `(job kind, forwards)` with the attention it was judged under: `dense` on every step, or `sol`,
 #: the job's Sol-Attn schedule. Every other job steps with Euler, and so does every job with a low-res first stage or
-#: the step cache.
+#: the step cache. `prompt_keyframes` counts a frame job with the env unset as Euler: none is listed here.
 SAMPLER_LCM_DEFAULT: Mapping[str, Mapping[tuple[str, int], tuple[str, ...]]] = {}
 
 

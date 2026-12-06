@@ -49,6 +49,7 @@ from ....pipelines.minimax_h3.policy import (
     PROMPT_KEYFRAMES_ENV,
     REFINE_DENOISE_ENV,
     REFINE_STEPS_ENV,
+    SAMPLER_ENV,
     SolSchedule,
     get_num_frames,
     sol_schedule,
@@ -333,7 +334,7 @@ def _frame_request(
     number of stages before it. A request for the learned upscale runs in a process that loaded the upscaler, on
     the 4x8 mesh."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
-    for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV):
+    for name in (LOWRES_STEPS_ENV, LOWRES_SCALE_ENV, SAMPLER_ENV):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -430,48 +431,55 @@ def test_a_frame_request_with_an_unknown_prompt_form_is_refused_before_its_encod
     assert prompts == []
 
 
-def _asks(lowres, refine):
-    """The request keys of a low-res first pass of `lowres` forwards and a refine pass of `refine`."""
-    return {LOWRES_STEPS_ENV: str(lowres), LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: str(refine)}
+def _asks(lowres, refine, sampler="lcm"):
+    """The request keys of a low-res first pass of `lowres` forwards and a refine pass of `refine` under `sampler`
+    (None: the request names no sampler)."""
+    keys = {LOWRES_STEPS_ENV: str(lowres), LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: str(refine)}
+    return keys if sampler is None else keys | {SAMPLER_ENV: sampler}
 
 
 @pytest.mark.parametrize(
     ("job", "text_only"),
     [
-        # ErosMax v1t, a start frame, 8 + 3 forwards: at 1344x768 alone, at every length.
+        # ErosMax v1t, a start frame, 8 + 3 forwards with LCM: at 1344x768 alone, at every length.
         ({}, True),
         ({"seconds": 5}, True),
         ({"size": (768, 1344)}, False),
         ({"env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(8, 3)}, False),  # the off switch
+        ({"env": _asks(8, 3, "euler")}, False),
+        ({"env": _asks(8, 3, None)}, False),  # no sampler named: Euler
         ({"forwards": 4, "env": _asks(4, 3)}, False),
         ({"forwards": 6, "env": _asks(6, 3)}, False),
         ({"env": _asks(4, 3)}, False),  # 4 + 4 + 3: the first pass leaves forwards for full size
         ({"env": _asks(8, 2)}, False),
         ({"env": _asks(8, 0)}, False),
         ({"forwards": 4, "env": {}}, False),  # one pass
-        # A start and a last frame: 3 + 1 forwards at 10 s 1344x768 alone.
-        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1)}, True),
-        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1), "seconds": 5}, False),
-        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1), "seconds": 15}, False),
-        ({"last_frame": True, "forwards": 3, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(3, 1)}, False),
-        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1), "size": (768, 1344)}, False),
+        # A start and a last frame: 3 + 1 forwards with Euler at 10 s 1344x768 alone.
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler")}, True),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, None)}, True),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "lcm")}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler"), "seconds": 5}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler"), "seconds": 15}, False),
+        ({"last_frame": True, "forwards": 3, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(3, 1, "euler")}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler"), "size": (768, 1344)}, False),
         ({"last_frame": True}, False),
         ({"last_frame": True, "forwards": 4, "env": {}}, False),  # one pass
-        ({"forwards": 3, "env": _asks(3, 1)}, False),  # a start frame alone
+        ({"forwards": 3, "env": _asks(3, 1, "euler")}, False),  # a start frame alone
         # Mystic 0.25 on v1t, the same job.
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, True),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "seconds": 5}, True),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(8, 3)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "env": _asks(8, 3, "euler")}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "size": (768, 1344)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3)}, False),
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True}, False),
-        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 3, "env": _asks(3, 1)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True, "forwards": 3, "env": _asks(3, 1, None)}, False),
         ({"weights": EROS_MAX_BETA7_FIX1}, False),
         ({"weights": None}, False),
     ],
 )
 def test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default(monkeypatch, job, text_only):
-    """`PROMPT_TEXT_ONLY`, read from an ErosMax v1t start-frame request of 8 + 3 forwards at 10 s 1344x768."""
+    """`PROMPT_TEXT_ONLY`, read from an ErosMax v1t start-frame request of 8 + 3 LCM forwards at 10 s 1344x768."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
     prompts = _prompt_encodes(monkeypatch)
     job = {"weights": EROS_MAX_V1_TURBO, "forwards": 8, "env": _asks(8, 3)} | job
@@ -621,7 +629,8 @@ def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monk
 
 def test_a_listed_request_whose_first_pass_cannot_run_still_sends_its_prompt_as_text_alone(monkeypatch):
     prompts = _prompt_encodes(monkeypatch)
-    asked = RECIPE | {LOWRES_STEPS_ENV: "8", LOWRES_SCALE_ENV: "3/4"}  # 3/4 of 1344x768 is not on the patch grid
+    # 3/4 of 1344x768 is not on the patch grid
+    asked = RECIPE | {LOWRES_STEPS_ENV: "8", LOWRES_SCALE_ENV: "3/4", SAMPLER_ENV: "lcm"}
     _encoded, stages, _draws = _frame_request(monkeypatch, asked, weights=EROS_MAX_V1_TURBO, forwards=8)
 
     assert len(stages) == 1 and prompts == [("t2va", [])]  # one pass, as the request's kind sends its prompt
