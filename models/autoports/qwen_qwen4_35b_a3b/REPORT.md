@@ -534,8 +534,10 @@ fixed 03:35Z so run_cost.py can attribute items).
   rpb4_traced, 12-06 05:39Z). A release would be per-B: rpb 4 and AR lanes (6,8);(6,9) for B <= 8, rpb 3 for B 16/32,
   two weight caches (the rpb 4 one with only the B 1/8 variants), and the generator choosing the cache and builder
   rpb by max_batch_size. Est 3-4 agent-hours plus ~1.5 h of board (caches, ties at B 1/8, served check).
-  Not flipped for this release (coordinator decision). Traced B1/B8 rpb 3 vs rpb 4: rpb4_traced2 (queued 12-06
-  05:40Z); its numbers go in doc/MK_DESIGN.md.
+  Not flipped for this release (coordinator decision). Gain, in-program layer program only (mv_align, ALIGN=1,
+  rpb 4 vs rpb 3): L2 GDN B=1 113.4 vs 120.5 us, B=8 183.4 vs 199.1; L3 QSA B=1 152.0 vs 161.0, B=8 217.1 vs 238.0
+  (-6..-9 %). Traced not measured: the rpb 4 cache build needed a scratch layout-probe patch (B 1 / 8 variants
+  only), and the board went to the decode hang loop.
 - Matvec fix 1b, more compute cores for the B=1 matvec chain (doc/MK_DESIGN.md "Fix 1b design"). Not done: the
   build condition was that rpb 4 land by ~01:00Z on 12-06. The rpb 4 fault's root cause was found at 02:26Z
   (CB_OUT NC-block overrun, fix fa830f81800 opt-in QMK_MV_OUT_ALIGN). Its gates and the traced rpb 4 stack
