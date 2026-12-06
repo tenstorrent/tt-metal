@@ -1036,7 +1036,7 @@ tray) and `cause` by IP block. A missing chip is `UNKNOWN` until the
 ### Board
 | Check | Rule | On fail |
 |---|---|---|
-| `board_rev` | All chips' `board_info.board_id` share one known prefix → `RevA/B` (`00000471…`) or `RevC` (`00000473…`). Sets the per-rev expected values for `gddr_speed` and `pcie_gen` below. | **FAIL** if mixed-rev across chips, or any chip has an unrecognised prefix. Downstream rev-dependent checks SKIP. |
+| `board_rev` | All chips' `board_info.board_id` share one known prefix → `RevA/B` (`00000471…`), `RevC` (`00000473…`) or `RevC-474` (`00000474…`). Sets the per-rev expected values for `gddr_speed` and `pcie_gen` below. | **FAIL** if mixed-rev across chips, or any chip has an unrecognised prefix. Downstream rev-dependent checks SKIP. |
 
 Per-rev hardware expectations (the Confluence revision table):
 
@@ -1044,6 +1044,11 @@ Per-rev hardware expectations (the Confluence revision table):
 |---|---|---|---|
 | RevA/B | `00000471…` | `14G` | Gen4 |
 | RevC   | `00000473…` | `16G` | Gen5 |
+| RevC-474 | `00000474…` | `16G` | Gen5 |
+
+RevC-474 is not in that table: it is revision digit 4 of the UBB board id, which
+`tools/scaleout/node/node.cpp` takes as Rev C (any digit >= 3), and such a galaxy runs
+16G GDDR and Gen5. A galaxy that mixes 0x473 and 0x474 boards is still indeterminate.
 
 The detected rev is also recorded at the top of the JSON report as `detected_board_rev`.
 

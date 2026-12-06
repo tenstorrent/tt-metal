@@ -5,7 +5,8 @@
 
 """The Galaxy chip checks without hardware: a chip is named by BDF/tray/ASIC, the
 chip recount after a reset names the missing ones, the thermal and telemetry
-checks ignore garbage readings, and the AER diff counts the errors over a run."""
+checks ignore garbage readings, the AER diff counts the errors over a run, and the
+board revision is read from the board ids."""
 
 from __future__ import annotations
 
@@ -20,10 +21,16 @@ sys.path.insert(0, str(SUITE_DIR))
 
 from diag import resets  # noqa: E402
 from diag.aer import AerWindow, aer_check, aer_new, read_aer_totals  # noqa: E402
-from diag.galaxy import TRAY_TO_UBB_NIBBLE, expected_bdf, format_bdf  # noqa: E402
+from diag.galaxy import (  # noqa: E402
+    BOARD_ID_PREFIX_REVC,
+    BOARD_ID_PREFIX_REVC_474,
+    TRAY_TO_UBB_NIBBLE,
+    expected_bdf,
+    format_bdf,
+)
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.naming import chip  # noqa: E402
-from diag.snapshot_checks import _thermal_and_telemetry  # noqa: E402
+from diag.snapshot_checks import _thermal_and_telemetry, validate_snapshot  # noqa: E402
 
 
 def all_bdfs():
@@ -151,6 +158,29 @@ class TestThermalAndTelemetry(unittest.TestCase):
             [(f["bdf"], f["tray"], f["asic"], f["why"]) for f in c.data["flagged"]],
             [("0000:01:00.0", 1, 1, w) for w in ("temperature", "power", "current", "vcore")],
         )
+
+
+class TestBoardRev(unittest.TestCase):
+    """board_rev reads one revision from the 32 board ids and gates gddr_speed and pcie_gen."""
+
+    def snapshot(self, prefixes) -> dict:
+        devs = []
+        for bdf, prefix in zip(all_bdfs(), prefixes):
+            board = {"bus_id": bdf, "board_id": prefix + "31831011", "dram_speed": "16G", "pcie_speed": 5}
+            devs.append({"board_info": board, "smbus_telem": {}})
+        snap = Phase(name="snapshot")
+        rev = validate_snapshot({"device_info": devs}, snap)
+        return {"rev": rev} | {c.name: c.status for c in snap.checks}
+
+    def test_a_galaxy_of_0x474_boards_is_revc_474(self):
+        got = self.snapshot([BOARD_ID_PREFIX_REVC_474] * 32)
+        self.assertEqual(
+            (got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), ("RevC-474", PASS, PASS, PASS)
+        )
+
+    def test_mixed_0x473_and_0x474_boards_fail(self):
+        got = self.snapshot([BOARD_ID_PREFIX_REVC] * 8 + [BOARD_ID_PREFIX_REVC_474] * 24)
+        self.assertEqual((got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), (None, FAIL, SKIP, SKIP))
 
 
 class TestAer(unittest.TestCase):
