@@ -1,0 +1,54 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "FIX.52",
+   "answer": "done",
+   "evidence": "tests/packed/test_served_isolation.py Count wraps PendingIds.start and start_setup (both count as started); asserts unchanged"
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change, no kernel or padding"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "no op added or touched"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suites run; only the gate's model-level units"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder / sweep changed or run"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder run"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.52",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T05:50:20",
+  "head": "131d59381a7",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.52.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.52.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py"
+  ]
+ }
+}

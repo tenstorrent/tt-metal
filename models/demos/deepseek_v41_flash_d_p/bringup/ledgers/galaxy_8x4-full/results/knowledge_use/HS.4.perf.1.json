@@ -1,0 +1,99 @@
+{
+ "used": [
+  {
+   "id": "DS41-511",
+   "how": "kept the chain GIL-free: chunk_setup builds every table and submits the existing C++ chain thread in the same call; no Python step was added on the worker",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-512",
+   "how": "the setup call starts the chain at the top of begin_chunk / begin_packed, before the per-segment setup, as HS.3 found it must",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-507",
+   "how": "the target: the device-idle prologue before layer 0; the stamp test measures it from the entry piece by piece",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged by sync / back-to-back walls and device-clock stamps (L0, end), not by rt device ms",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-500",
+   "how": "10 seeded-random off/on rounds a cell (the HS.3 probe's order) instead of a fixed order",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-513",
+   "how": "the probe's and the CPU test's reads of tails / history wait for the chain first (p.wait() / model.wait_engram())",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-514",
+   "how": "on is taken only where the chain runs: glued chunks running their own layout and single chunks through begin_chunk; a PendingIds without its map refuses the Python start path (src_ready)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-486",
+   "how": "kept column 0's SP reads as they are (one issue, one event); measured a one-call Tensor.cpu_shards issue: not cheaper (0.278 vs 0.256 ms), not taken",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "where a serving chunk's host time before layer 0 goes, piece by piece (DS41-507 gives only the prologue total): now DS41-516 and tests/perf/test_hs4_setup_stamps.py",
+  "that the single chunk's C++ chain (~4.5 ms hash) gates layer 1's engram wait, so moving the chain's start earlier shows ~1:1 in the single wall (DS41-516)",
+  "that a resident runner process which ran a mesh-only test and reloaded tt/ids_read.py in place can fail the model's first chunk (DS41-517)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: host-only change (C++ setup of the existing tables); no kernel or fork touched"
+  }
+ ],
+ "cited_only": [
+  "DS41-516",
+  "DS41-517"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HS.4",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T03:43:27",
+  "head": "1d4481b3151",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.4_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HS.4.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/HS.4.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs4_op_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs4_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs4_setup_stamps.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_hs4_setup_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/csrc/engram_host.cpp",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ids_read.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

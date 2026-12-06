@@ -1605,3 +1605,92 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
 - Per-chunk values (rule 20): none touched (test helper only).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.51 --spec
   models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+
+## HS.4 perf (attempt 1): the chunk setup before layer 0 in one C++ call (HOST_SETUP_CPP)
+
+- perf_guide read (section 3: host work; a cut on a host-bound span shows only where that span is the wall).
+  Bytes: meant to stay identical (the same ids, map, tails, history and engram rows; only who computes them).
+- Stamps first (tests/perf/test_hs4_setup_stamps.py, one load, 5 rounds, 131072, steady / resumed): host ms from the
+  entry to layer 0's call, the device idle until then (device-clock L0 = host L0 + 0.04):
+  - single 2.15-2.18: embed 0.52-0.57, PendingIds issue 0.47-0.51, take_engram_tail 0.21-0.22,
+    _begin_engram_chain 0.16-0.18 (allocate_tp 0.11-0.13), _chain_plan 0.14 (incl. PendingIds.start 0.08).
+  - 4x2k 2.75-3.02: begin_packed 1.34-1.56 (PackedChunk / GluedCall 0.60, of it gather_hide.Hide 0.30 and
+    derive.begin 0.12-0.16; _begin_engram_glued 0.23; _window_policy 0.07-0.22; _chain_plan 0.18; note_tail 0.12),
+    pending_ids_from_input 0.63-0.71 (issue 0.43-0.48, _nat_from_rows 0.10-0.11), embed 0.40, glued_dev_ids 0.12.
+  - 8x1k 3.31-3.73: begin_packed 1.84-2.27 (PackedChunk / GluedCall 0.78, Hide 0.38; _window_policy 0.13-0.49;
+    _begin_engram_glued 0.31-0.33; _chain_plan 0.23; note_tail 0.20), pending_ids_from_input 0.68, embed 0.42.
+  - Most of the span is ttnn calls (the ids issue, the embedding, the gather plan's buffers, allocations). Pure Python
+    bookkeeping (tails, map, chain plan, window policy, per-segment fields) is ~0.4 / 0.8 / 1.3 ms.
+- Op probe (tests/perf/test_hs4_op_probe.py, mesh only, 60 rounds): the C++ setup (map + tails + history notes +
+  chain start) saves 0.10 (single), 0.12 (4x2k) and 0.20 ms (8x1k). On top of that, the map's Python build drops
+  (_nat_from_rows 0.10-0.14 ms, server_rows ~0.05). The ids issue as one Tensor.cpu_shards call is no cheaper than the
+  8 from_device calls: 0.278 vs 0.256 ms. That cost is ttnn's read enqueue, so not taken.
+- Expected saving per chunk (written after the code and the op probe, before the full-model probe): device 0. Layer 0
+  launches earlier by ~0.15 (single), ~0.25 (4x2k) and ~0.35 ms (8x1k). The sync wall moves by that much at most
+  (HS.3: L0 0.11-0.65 earlier gave a median sync gain of +0.27). b2b ~0: the prologue already hides there. Likely below
+  the 0.5 ms no_gain line.
+- Loads: "needs the full model (layers 0-20 under DECODER_SKIP=decode) because the owner's binding probe for HS.4 is
+  the full-model 10-round wall with device-clock stamps". Model loads:
+  - the stamps;
+  - the smoke after the op probe's process (that one failed on its first chunk, DS41-517);
+  - one fresh process for the smoke and the probe.
+  Device opens: 3 (the op probe's process, the resident's restart, the fresh one).
+- Change (HOST_SETUP_CPP on / off, call-time, default on, with IDS_READ_ASYNC=on):
+  - tt/csrc/engram_host.cpp `chunk_setup`: one call makes the map, the tails before the chunk for every
+    (layer, item), the history notes, the chain's tails and first-layer job tables, then submits the chain.
+    Tail modes: fresh; window (take_engram_tail); history (note_tail); carried (the slot's tail).
+  - tt/engram_host_cpp.setup_chain, tt/ids_read.PendingIds.start_setup (a PendingIds made with src None; `src_ready`
+    guards the Python start path), tt/model._setup_plan (the same plan dict as _chain_plan; the slots take the tails
+    the chain writes).
+  - Callers: adapter._run (single: window or history), adapter._host_ids_packed / packed_device.
+    pending_ids_from_input(cpp=) and begin_packed (glued chunks running their own layout).
+- (3) of the brief, the single path's embedding from the device ids, is already the serving path: POS_DYNAMIC=on
+  hands reorder_ids' ServerIds to embed (NC.9; the stamps show reorder_ids x1, no upload). Nothing to change.
+- Not ported: the window policy and the per-segment fields read the window rings (Python state). GluedCall /
+  gather_hide.Hide and the ids issue are ttnn calls. One Tensor.cpu_shards call for the issue: 0.278 vs 0.256 ms, so
+  not taken.
+- Quick accuracy (CPU): tests/test_hs4_setup_cpp.py, 14 cases bit-equal to the Python path (single window / history
+  at fresh, continued, padded and resumed starts; glued 1-8 segments; a bad window id refused). Device smoke (fresh
+  process): 0/21 layers differ in 6 cells, stress 0 bad, 0 builds.
+- Probe: pays (results/probes/HS.4.json, results/HS.4_report.md). 16 cells x 10 rounds, 22.5 min:
+  - bytes identical everywhere, 0 builds, stress 0 bad;
+  - layer 0 earlier in all 16 cells by 0.10-0.65 ms (median 0.37);
+  - single served entry: sync -1.9..-2.9 ms in all four cells (end stamp earlier by the same: the chain gates
+    layer 1's engram wait);
+  - packed: median +0.27, within noise;
+  - 16-cell sync median +0.45 ms.
+  The expectation (0.15-0.35 ms earlier L0, wall within noise) held for packed. Single beat it.
+- Stopped after the probe, as the brief says: no gate --check, no measure.
+- Per-chunk values (rule 20) this change touches, and how each reaches the device:
+  - start, valid rows, segment offsets / rows, prev_token_ids: host values already read from the engine's header
+    and window. They now go to one C++ call instead of Python.
+  - the map, tails and history: host data the chain reads, as before.
+  No new device data, no op attribute: 0 builds.
+- Isolation reach (F339): the serving isolation tests run the default (on). The packed tiers' glued chunks take
+  begin_packed's C++ branch. test_served_isolation's single calls pass prev_token_ids (window mode). The history mode
+  (no window) runs where the engine sends none; the CPU test covers it bit for bit.
+- Core map: unchanged (no device op). MoE untouched. tt-d-gen contract unchanged.
+- Gotchas:
+  - pre-commit's prefer-expect-error refuses pytest.raises even in a --noconftest CPU test: use try / except there.
+  - clang-format: `git-clang-format --diff HEAD -- <file> | git apply`.
+- Re-run:
+  - probe: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task HS.4 --cmd "<the
+    gate's walls env> HS3_N=10 HS3_STRESS=6 scripts/run_safe_pytest.sh --run-all --no-precompile
+    models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs4_probe.py"` (HS3_CELLS / HS3_KINDS narrow it);
+  - stamps: tests/perf/test_hs4_setup_stamps.py (HS4S_CELLS, HS4S_SIDES=off,on);
+  - op probe: tests/perf/test_hs4_op_probe.py;
+  - CPU: `python_env/bin/python -m pytest --noconftest -q models/demos/deepseek_v41_flash_d_p/tests/test_hs4_setup_cpp.py`.
+
+## FIX.52 (overseer fix): served isolation counts HS.4's chain entry
+- What: tests/packed/test_served_isolation.py `Count` now also wraps `PendingIds.start_setup` (HS.4, HOST_SETUP_CPP=on:
+  setup + chain in one C++ call) and counts it as a chain start, next to `PendingIds.start`. Wrapped only when the class
+  has it (getattr), restored on exit. All isolation checks and the assertion "started == calls on the on side" are unchanged.
+- Why: HS.4's served isolation failed only on the counter: 'IDS_READ_ASYNC=on: 0 chains started in 27 calls'
+  (logs/HS.4.shared/HS.4_test_served_isolation.log); the model started each chain through start_setup, which the
+  counter did not hook. No double count is possible: start asserts src_ready and start_setup asserts not src_ready, and
+  both assert `_chain is None` (tt/ids_read.py).
+- No model change (HS.4's tt/ edits in the tree belong to HS.4).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.52 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`
+- Result (gate FIX.52 --check, HS.4 on in the tree): PASS. Determinism max |diff| 0.0. IT.3 served isolation: on side
+  PendingIds 27 / chains 27 in 27 calls (was 0 chains before the fix); off 0 / 0; fb 16 / 16; every output, served,
+  ack and canary diff 0; builds 0.

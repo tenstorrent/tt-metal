@@ -1,0 +1,329 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-06T05:49:55",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-06T05:49:55",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-06T05:49:55",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-06T05:49:55",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-06T05:49:55",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-06T05:49:55",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-06T05:49:55",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-06T05:49:55",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-06T05:49:55",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-06T05:49:55",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-06T05:49:55",
+   "value": 93.1
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-06T05:49:55",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-06T05:50:03",
+   "value": 2
+  },
+  "model_loads": {
+   "by": "run0",
+   "ns": 1796536101472784761,
+   "pid": 2908450,
+   "t": "2026-12-06T05:48:21",
+   "total": 1,
+   "value": 1
+  },
+  "model_loads_tagentic_cc": {
+   "by": "IT.3.0",
+   "ns": 1796535594469681149,
+   "pid": 2876924,
+   "t": "2026-12-06T05:39:54",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-06T05:48:21",
+   "value": 0
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-06T05:39:54",
+   "value": 0
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-06T05:49:57",
+   "value": 168.72
+  },
+  "resident_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-06T05:44:50",
+   "value": 132.29
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-06T05:49:57",
+   "value": 1
+  },
+  "resident_model_loaded_tagentic_cc": {
+   "t": "2026-12-06T05:44:50",
+   "value": 1
+  },
+  "resident_model_s": {
+   "t": "2026-12-06T05:49:57",
+   "value": 167.68
+  },
+  "resident_model_s_tagentic_cc": {
+   "t": "2026-12-06T05:44:50",
+   "value": 131.83
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-06T05:49:57",
+   "value": 168.91
+  },
+  "resident_request_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-06T05:44:50",
+   "value": 132.48
+  },
+  "served_iso_compile_s_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 94.6
+  },
+  "served_iso_fb_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_b2b_output_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_b2b_served_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_chains_started_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 16
+  },
+  "served_iso_fb_fallback_chunks_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_host_resolves_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 9
+  },
+  "served_iso_fb_one_lane_calls_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 9
+  },
+  "served_iso_fb_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0.0
+  },
+  "served_iso_fb_output_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_pending_get_calls_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 18
+  },
+  "served_iso_fb_pending_ids_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 16
+  },
+  "served_iso_fb_program_builds_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_segments_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 12
+  },
+  "served_iso_fb_served_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_fb_serving_calls_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 16
+  },
+  "served_iso_fb_state_readouts_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 15
+  },
+  "served_iso_layers_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": "0-20"
+  },
+  "served_iso_off_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_b2b_output_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_b2b_served_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_chains_started_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_fallback_chunks_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0.0
+  },
+  "served_iso_off_output_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_pending_ids_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_program_builds_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_segments_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 26
+  },
+  "served_iso_off_served_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_off_serving_calls_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 27
+  },
+  "served_iso_on_ack_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_b2b_output_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_b2b_served_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_bystander_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_chains_started_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 27
+  },
+  "served_iso_on_fallback_chunks_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_output_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0.0
+  },
+  "served_iso_on_output_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_pending_ids_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 27
+  },
+  "served_iso_on_program_builds_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_segments_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 26
+  },
+  "served_iso_on_served_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_on_serving_calls_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 27
+  },
+  "served_iso_program_builds_after_warmup_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  },
+  "served_iso_s_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 426.1
+  },
+  "served_iso_serving_calls_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 70
+  },
+  "served_iso_sides_alone_mismatches_tagentic_cc": {
+   "t": "2026-12-06T05:44:49",
+   "value": 0
+  }
+ },
+ "task": "FIX.52"
+}

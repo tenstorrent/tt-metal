@@ -138,8 +138,10 @@ FB = "fb"
 
 
 class Count:
-    """While installed: tt/ids_read.PendingIds made and chains started (HS.3's path taken); IT.3: PendingIds.get calls
-    and ids_read.resolve calls handed a PendingIds (begin_packed's / embed's host-ids fallbacks)."""
+    """While installed: tt/ids_read.PendingIds made and chains started (HS.3's path taken; a chain starts through
+    PendingIds.start or, HS.4 HOST_SETUP_CPP=on, PendingIds.start_setup (setup + chain in one C++ call): FIX.52 counts
+    either); IT.3: PendingIds.get calls and ids_read.resolve calls handed a PendingIds (begin_packed's / embed's
+    host-ids fallbacks)."""
 
     def __enter__(self):
         from models.demos.deepseek_v41_flash_d_p.tt import ids_read
@@ -147,6 +149,7 @@ class Count:
         self.made = self.started = self.got = self.resolved = 0
         me, cls = self, ids_read.PendingIds
         init, start, get, resolve = cls.__init__, cls.start, cls.get, ids_read.resolve
+        setup = getattr(cls, "start_setup", None)  # (HS.4's entry; absent in a tree without HS.4)
 
         def _init(self, *a, **k):
             me.made += 1
@@ -155,6 +158,10 @@ class Count:
         def _start(self, *a, **k):
             me.started += 1
             return start(self, *a, **k)
+
+        def _setup(self, *a, **k):
+            me.started += 1
+            return setup(self, *a, **k)
 
         def _get(self, *a, **k):
             me.got += 1
@@ -165,13 +172,17 @@ class Count:
             return resolve(tokens)
 
         cls.__init__, cls.start, cls.get = _init, _start, _get
+        if setup is not None:
+            cls.start_setup = _setup
         ids_read.resolve = _resolve  # (model.embed imports it at call time)
-        self.undo = (ids_read, cls, init, start, get, resolve)
+        self.undo = (ids_read, cls, init, start, get, resolve, setup)
         return self
 
     def __exit__(self, *exc):
-        mod, cls, init, start, get, resolve = self.undo
+        mod, cls, init, start, get, resolve, setup = self.undo
         cls.__init__, cls.start, cls.get = init, start, get
+        if setup is not None:
+            cls.start_setup = setup
         mod.resolve = resolve
         return False
 
