@@ -16,7 +16,7 @@ from .common import emit_result, emit_running, log, print_phase_summary, run, wr
 from .galaxy import EXPECTED_CHIP_COUNT
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
-from .snapshot_checks import validate_snapshot
+from .snapshot_checks import pcie_enum_check, validate_snapshot
 
 # The tt-smi flags a tier's reset plan may name.
 RESET_FLAGS = ("-r", "-glx_reset")
@@ -29,13 +29,20 @@ RESET_FLAGS = ("-r", "-glx_reset")
 CPLD_OLD_BANNER_RE = re.compile(r"CPLD FW v1\.16 or higher is required to use tt-smi -r", re.IGNORECASE)
 
 
-def count_pcie_chips() -> int:
-    """Tenstorrent chips enumerated on PCIe, or -1 if they could not be counted."""
+def pcie_bdfs() -> list[str] | None:
+    """BDFs of the Tenstorrent chips enumerated on PCIe, or None if they could not be listed."""
     try:
-        lspci = subprocess.run(["bash", "-c", "lspci -d 1e52: | wc -l"], capture_output=True, text=True, check=True)
-        return int(lspci.stdout.strip())
+        lspci = subprocess.run(["lspci", "-D", "-d", "1e52:"], capture_output=True, text=True, check=True)
+        return [line.split()[0] for line in lspci.stdout.splitlines() if line.strip()]
     except Exception:
-        return -1
+        return None
+
+
+def recount_check(name: str, bdfs: list[str] | None) -> Check:
+    """The chip recount after a reset, from the PCIe listing: how many of the 32 are back, each missing one by BDF, tray and ASIC."""
+    if bdfs is None:
+        return Check(name=name, status=FAIL, details="chips could not be listed (lspci failed)", ip="pcie")
+    return pcie_enum_check([{"board_info": {"bus_id": b}} for b in bdfs], name)
 
 
 def reset_loop(
@@ -84,7 +91,8 @@ def reset_loop(
                 log(f"  log:  {log_path}")
 
         # Quick post-reset enum check
-        post_count = EXPECTED_CHIP_COUNT if dry_run else count_pcie_chips()
+        bdfs = None if dry_run else pcie_bdfs()
+        post_count = EXPECTED_CHIP_COUNT if dry_run else -1 if bdfs is None else len(bdfs)
         status = PASS if (dry_run or (cp.returncode == 0 and post_count == EXPECTED_CHIP_COUNT)) else FAIL
         emit_result(check_name, status, suffix=f"({dt:.1f}s, post_pcie={post_count})")
 
@@ -120,7 +128,8 @@ def reset_loop(
             t0 = time.time()
             rcp = run([tt_smi, "-glx_reset"], dry_run=False, capture_output=True, text=True)
             rdt = time.time() - t0
-            rpost = count_pcie_chips()
+            rbdfs = pcie_bdfs()
+            rpost = -1 if rbdfs is None else len(rbdfs)
             recovered = rcp.returncode == 0 and rpost == EXPECTED_CHIP_COUNT
             rstatus = PASS if recovered else FAIL
             emit_result("cpld_auto_recover", rstatus, suffix=f"({rdt:.1f}s, post_pcie={rpost})")
@@ -146,7 +155,7 @@ def reset_loop(
             # If recovery worked, refresh post_count so the enumeration-break
             # bailout below doesn't trip on the pre-recovery state.
             if recovered:
-                post_count = rpost
+                post_count, bdfs = rpost, rbdfs
                 # Downgrade the original -r FAIL to WARN now that we know it's
                 # CPLD-attributable and the unit is back up. Hard FAIL is reserved
                 # for -r failures we *can't* explain or recover from.
@@ -155,6 +164,8 @@ def reset_loop(
                         c.status = WARN
                         c.details += " (downgraded to WARN: CPLD-attributable, auto-recovered)"
                         break
+        if not dry_run:
+            phase.add(recount_check(f"recount_{i+1}", bdfs))
         # Post-reset snapshot: validate the unit's state after this iteration
         # (including any auto-recovery). Skipped on dry-run / offline.
         _post_reset_snapshot(f"r{i+1}_{flag.lstrip('-')}")
@@ -232,8 +243,9 @@ def fold_post_reset_snapshots(report: dict, post_reset_phases: list[tuple[str, P
         report["phases"]["snapshot"]["status"] = PASS
 
 
-def run_post_test_reset(tt_smi_path: str | None, plan: Sequence[str], phase: Phase, dry_run: bool) -> None:
-    """Reset the unit between the tests and the triage phase.
+def run_post_test_reset(tt_smi_path: str | None, plan: Sequence[str], phase: Phase, dry_run: bool) -> bool:
+    """Reset the unit between the tests and the triage phase. True when the reset left the unit healthy; only
+    the checks it adds are judged, not ones *phase* already held.
 
     Deliberately bare: reset_loop() is called without snapshot_out /
     post_reset_phases, so it takes no revalidation snapshot and stays out of
@@ -241,6 +253,7 @@ def run_post_test_reset(tt_smi_path: str | None, plan: Sequence[str], phase: Pha
     post[-1], the one snapshot normalize_health_report() judges, and displace
     the snapshot taken before the tests.
     """
+    held = len(phase.checks)
     try:
         tt_smi = resolve_tt_smi(tt_smi_path)
         reset_loop(tt_smi, plan, phase, dry_run)
@@ -253,7 +266,7 @@ def run_post_test_reset(tt_smi_path: str | None, plan: Sequence[str], phase: Pha
     # snapshot — but nothing runs after this one, so a reset that broke
     # enumeration here would leave no trace on the verdict. Restate the
     # outcome under a name that counts.
-    broke = [c.name for c in phase.checks if c.status == FAIL]
+    broke = [c.name for c in phase.checks[held:] if c.status == FAIL]
     phase.add(
         Check(
             name="post_test_reset_ok",
@@ -266,3 +279,4 @@ def run_post_test_reset(tt_smi_path: str | None, plan: Sequence[str], phase: Pha
             ip="other",
         )
     )
+    return not broke
