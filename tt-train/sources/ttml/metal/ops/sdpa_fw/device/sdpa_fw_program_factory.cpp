@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <numeric>
 #include <optional>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -248,6 +249,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         value.physical_volume());
 
     const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
+    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in the key/value seq len dim
     const uint32_t NC = qB * qNH;
     const uint32_t total_rows_to_process =
         NC * St;  // total rows to process = batch_size * num_heads * num_tiles_in_seq_len
@@ -339,8 +341,13 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
 
     // Multi-tile K/V chunking factor. Compute kernel processes Sk_chunk_t K and V tiles per
     // inner-loop iteration; reader pre-stages chunk-sized K/V blocks in L1.
-    const uint32_t Sk_chunk_t = pick_sk_chunk_t(St);
-    TT_FATAL(Sk_chunk_t > 0U && (St % Sk_chunk_t == 0U), "Sk_chunk_t={} must be > 0 and divide St={}", Sk_chunk_t, St);
+    const uint32_t Sk_chunk_t = pick_sk_chunk_t(std::gcd(St, Kt));
+    TT_FATAL(
+        Sk_chunk_t > 0U && (St % Sk_chunk_t == 0U) && (Kt % Sk_chunk_t == 0U),
+        "Sk_chunk_t={} must be > 0 and divide St={} and Kt={}",
+        Sk_chunk_t,
+        St,
+        Kt);
 
     const auto data_format = input_data_format;
     const auto precise_data_format = tt::DataFormat::Float32;
@@ -526,6 +533,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         qNH,              // number of heads in query
         heads_per_group,  // number of heads per group
         Sk_chunk_t,       // multi-tile K/V chunking factor
+        Kt,               // num tile in key/value seq len dim
     };
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(key_buffer).append_to(reader_compile_args);
@@ -578,6 +586,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
             Sk_chunk_t,          // multi-tile K/V chunking factor
             pv_block_size,       // PV matmul_block ct_dim (cap = dst_size, no scratch)
             scaler_bf16,         // BF16 (RNE) scale for the WH fused scale+exp path
+            Kt,                  // num tile in key/value seq len dim
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -605,6 +614,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
             Sk_chunk_t,                 // multi-tile K/V chunking factor
             pv_block_size,              // PV matmul_block ct_dim (cap = dst_size, no scratch)
             scaler_bf16,                // BF16 (RNE) scale for the WH fused scale+exp path
+            Kt,                         // num tile in key/value seq len dim
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -631,6 +641,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
                 Sk_chunk_t,                 // multi-tile K/V chunking factor
                 pv_block_size,              // PV matmul_block ct_dim (cap = dst_size, no scratch)
                 scaler_bf16,                // BF16 (RNE) scale for the WH fused scale+exp path
+                Kt,                         // num tile in key/value seq len dim
             };
 
             desc.kernels.push_back(make_compute_kernel_descriptor(
