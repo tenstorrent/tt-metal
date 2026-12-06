@@ -91,7 +91,7 @@ class ModelOptions:
     mtp_pair_users: int | None = None  # live users served by the slice's QSA pair: lanes mode default B / 2 (balanced), plain default B (pair 0 takes all)
     # ---- WP4: the converter chips of a multi-device mesh, in device order (None = one slice); the MTP round needs the QSA pair of every device
     mesh_chips: tuple | None = None
-    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
+    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``; QWEN4_HC_GATE_ROWS=1 needs ``moe``: ``ple`` raises)
     v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "moe"))
     # ---- WP6: drafts per round (env QWEN4_MTP_K = 1 | 2 | 3; 1 = the V2 round, bit-identical; >= 2 = ``mtp_vk.MtpVkModel``: k + 1 rows per user, B <= 16 | 10 | 8)
     mtp_k: int = field(default_factory=lambda: int(os.environ.get("QWEN4_MTP_K", "1")))

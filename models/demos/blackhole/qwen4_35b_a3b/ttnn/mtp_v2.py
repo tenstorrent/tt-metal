@@ -110,6 +110,27 @@ def effective_dead_rows(mode: str, B: int) -> str:
     return mode if 2 * B < ROWS else "off"
 
 
+def check_gate_rows(mode: str, B: int, warn: bool = True) -> None:
+    """F-HC step 1 rule (D-130): ``QWEN4_HC_GATE_ROWS=1`` (row-limited HC read gate, ``model_build.gate_rows_on``) is validated with the default dead-row mode ``moe`` only.  With ``ple`` the
+    dead rows are meant to be "live-like" (their own router input, spread over the chips) and the limited gate leaves them junk, which changes the expert load: ValueError.  ``off`` (dead rows
+    zero) and B = 16 (``ple`` is then effectively ``off``: no dead rows) are not refused; ``off`` with dead rows (B < 16) logs a one-line warning (``warn``): perf only (D-130 follow-up).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import gate_rows_on
+
+    if not gate_rows_on():
+        return
+    eff = effective_dead_rows(mode, B)
+    if eff == "ple":
+        raise ValueError(
+            "QWEN4_HC_GATE_ROWS=1 is not supported with v2_dead_rows='ple' (the row-limited HC gate leaves the dead rows junk, 'ple' needs them live-like): "
+            "use v2_dead_rows='moe' (default, QWEN4_V2_DEAD_ROWS=moe) or unset QWEN4_HC_GATE_ROWS"
+        )
+    if eff == "off" and warn and 2 * B < ROWS:
+        logger.warning(
+            "QWEN4_HC_GATE_ROWS=1 with v2_dead_rows='off': the dead rows route junk through the MoE and may raise the busiest-chip expert count (perf only); use v2_dead_rows='moe'"
+        )
+
+
 def dead_fill_matrices(B: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``(fill, down_fill)`` 0/1 [32, 32]: ``fill @ x`` = x on rows < 2B, row 0 on the dead rows 2B..31; ``down_fill @ x`` = ``RowShift.down`` (rows 0..B-1 -> B..2B-1) plus row 0 on the dead rows."""
     if not 1 <= B < ROWS // 2:
@@ -134,6 +155,7 @@ class V2Ctx:
     def __init__(self, mesh, B: int, h: int, shared: dict, pairs=None, dead_rows: str = "off"):
         self.mesh, self.B, self.h = mesh, B, h
         self.dead_rows = effective_dead_rows(dead_rows, B)
+        check_gate_rows(dead_rows, B, warn=False)  # backstop: ``MtpV2Model`` already checks before it builds the layers
         self.pairs = None if pairs is None else [int(p) for p in pairs]
         self.pd = None
         if self.pairs is not None:
@@ -358,6 +380,11 @@ class MtpV2Model(Qwen4Model):
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         phase("v2_init_start")
+        o0 = kw.get("options")
+        if o0 is not None and o0.mtp_lanes:
+            check_gate_rows(
+                o0.v2_dead_rows, o0.live
+            )  # before the layers are built (the gate flag is read at layer build)
         super().__init__(*a, **kw)
         phase("v2_base_model_built")
         o = self.opts

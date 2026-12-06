@@ -234,6 +234,17 @@ def prepare(device, host_w: dict[str, torch.Tensor], wdtype: str = "bf16") -> di
     return dict(weights=weights, gamma=gamma, wdtype=wdtype, wtile=fp.TILE_BYTES[dtype], wfmt=dtype)
 
 
+def gate_params(live_rows: int | None) -> tuple[int, int]:
+    """``(gate_r, gate_it)`` named compile-time args of the gate's SFPU ops (``QWEN4_HC_GATE_ROWS``): they visit only rows ``0 .. 2 * gate_it - 1`` of every tile.
+
+    ``live_rows`` = the live rows, a PREFIX of the 32-row tile (plain decode B; the MTP V2 round 2 B, k = 2 / 3: (k + 1) B).  One iteration is 4 rows of one column parity, so
+    the unit is 4 rows = 2 iterations: ``gate_it = 2 * ceil(live_rows / 4)``; up to 16 rows the faces 0 and 1 only (``VectorMode::R``, ``gate_r`` = 1), above that, or unknown
+    (None), the whole tile (``gate_r`` = 0, 8 iterations: exactly the code of the full-tile gate)."""
+    if live_rows is None or not 0 < int(live_rows) <= 16:
+        return 0, 8
+    return 1, 2 * -(-int(live_rows) // 4)
+
+
 def gr_read(
     residual,
     state: dict,
@@ -250,6 +261,7 @@ def gr_read(
     absorb=None,
     rnew_memory=None,
     inplace: bool = False,
+    gate_rows: int | None = None,
 ):
     """One HC read.  Returns ``(block [1, 1, rows, 2048] bf16 TILE, coef [1, 1, 1, 128] bf16 ROW_MAJOR)``.
 
@@ -257,7 +269,12 @@ def gr_read(
     and coefficient vector): ``residual`` is then the PREVIOUS residual and this program first computes ``R' = R + bf16(reduced * coef_b)`` (the
     ``gr_write`` arithmetic, so the result is bit-identical to ``gr_write`` followed by this read on ``R'``) on the cores that need it (stats cores
     for their tiles, workers for their column; no data is exchanged for it), reads ``R'`` and also writes it: returns
-    ``(block, coef, R')``.  One program instead of two (the HC write is a launch floor)."""
+    ``(block, coef, R')``.  One program instead of two (the HC write is a launch floor).
+
+    ``gate_rows`` = the number of live rows (a prefix of the tile, see ``gate_params``): the gate's sigmoid / silu / product / branch-sum run on those rows only; the live rows of
+    ``block`` / ``coef`` / ``R'`` are bit-identical, the dead rows hold finite junk (the matmul pre-activation: never stale, no sigmoid).
+    In the MTP V2 round use it with ``v2_dead_rows="moe"`` (the default; ``"ple"`` + ``QWEN4_HC_GATE_ROWS=1`` raises a ValueError, ``mtp_v2.check_gate_rows``).
+    """
 
     mesh = residual.device()
     layout = layout or Layout(mesh)
@@ -311,6 +328,7 @@ def gr_read(
             abs_defines.append(("HR_FAULT_RNEW_EARLY", "1"))
         if int(os.environ.get("QWEN4_HR_FAULT_STATS_DELAY", "0")):
             abs_defines.append(("HR_FAULT_STATS_DELAY", os.environ["QWEN4_HR_FAULT_STATS_DELAY"]))
+    gate_r, gate_it = gate_params(gate_rows)
     weights, gamma, wfmt, wtile = state["weights"], state["gamma"], state["wfmt"], state["wtile"]
     noc = layout.noc
     if gate_pipe is None:  # bf16: the up stream is on the critical path, so the gate follows the weight chunks
@@ -417,7 +435,7 @@ def gr_read(
         cb_wu=CB["wu"], cb_q=CB["q"], cb_part=CB["part"], cb_lr=CB["lr"], cb_zero=CB["zero"], cb_out=CB["out"],
         hidden_tiles=HIDDEN_TILES, branches=BRANCHES,
         down_tiles=DOWN_TILES, up_tiles=UP_TILES, lr_tiles=RANK_TILES, npart=NPART, k_tiles=RANK_TILES,
-        sigmoid_mode=sigmoid_mode, r_page=R_PAGE, lr_page=LR_PAGE, part_page=PART_PAGE, gate_pipe=int(gate_pipe), up_chunks=BRANCHES if gate_pipe else 1, up_depth=up_depth, down_depth=down_depth, up_delay_cycles=int(up_delay_us * AICLK_MHZ),
+        sigmoid_mode=sigmoid_mode, gate_r=gate_r, gate_it=gate_it, r_page=R_PAGE, lr_page=LR_PAGE, part_page=PART_PAGE, gate_pipe=int(gate_pipe), up_chunks=BRANCHES if gate_pipe else 1, up_depth=up_depth, down_depth=down_depth, up_delay_cycles=int(up_delay_us * AICLK_MHZ),
     )  # fmt: skip
     if absorb is not None:
         worker_named.update(
@@ -475,7 +493,7 @@ def gr_read(
     # ---- reducers (items 0..7: lr multicast; item 8: the injection / coefficient vector): one kernel set, runtime item / inject
     red_named = dict(
         cb_part=CB["part"], cb_zero=CB["zero"], cb_lr=CB["dlr"], cb_inj=CB["dinj"], cb_vec=CB["dvec"],
-        cb_lr_land=CB["lr"], cb_lrg=CB["lrg"], lr_tiles=RANK_TILES, part_page=PART_PAGE, part_chunk=part_chunk, lr_page=LR_PAGE, workers=WORKERS, devices=WORKERS,
+        cb_lr_land=CB["lr"], cb_lrg=CB["lrg"], gate_r=gate_r, gate_it=gate_it, lr_tiles=RANK_TILES, part_page=PART_PAGE, part_chunk=part_chunk, lr_page=LR_PAGE, workers=WORKERS, devices=WORKERS,
     )  # fmt: skip
     cores = [ttnn.CoreCoord(*c) for c in layout.reducers]
     kernels = [stats_dm, stats_compute, worker_dm, worker_compute, worker_weights]

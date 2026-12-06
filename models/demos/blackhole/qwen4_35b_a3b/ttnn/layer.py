@@ -134,6 +134,7 @@ class Hc:
         }
         self.state = grr.prepare(mesh, host_w, wdtype)
         self.layout, self.mesh = layout, mesh
+        self.gate_rows = None  # live rows (a prefix of the tile) of the gate's SFPU ops, None = the whole tile (QWEN4_HC_GATE_ROWS, ``ConverterLayer.set_hc_live_rows``)
 
     def read(self, residual, block_memory=None, absorb=None, rnew_memory=None, inplace=False):
         """-> (block [1,1,32,2048] bf16 TILE, coef [1,1,1,128] bf16 RM); with ``absorb=(reduced, coef_prev)`` also the new residual (3-tuple)."""
@@ -145,6 +146,7 @@ class Hc:
             absorb=absorb,
             rnew_memory=rnew_memory,
             inplace=inplace,
+            gate_rows=self.gate_rows,
         )
 
     def write(self, block_output, residual, coef, memory_config=None):
