@@ -1,0 +1,200 @@
+[
+  {
+    "test_name": "test_op[1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "test_file": "eval.golden_tests.g6_move.test_golden",
+    "shape": "1x1x2048x256",
+    "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op[1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": null,
+    "device_num_cores": null,
+    "device_num_programs": null,
+    "device_l1_peak_bytes": 8704.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_op_loose[L0-above_half-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "test_file": "eval.golden_tests.g6_move.test_golden",
+    "shape": "L0-above_half-1x1x2048x256",
+    "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L0-above_half-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": 805.2625119275006,
+    "device_num_cores": 64.0,
+    "device_num_programs": 1.0,
+    "device_l1_peak_bytes": 17408.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_op_loose[L1-none-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "test_file": "eval.golden_tests.g6_move.test_golden",
+    "shape": "L1-none-1x1x2048x256",
+    "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L1-none-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": null,
+    "device_num_cores": null,
+    "device_num_programs": null,
+    "device_l1_peak_bytes": 8704.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_op_loose[L2-above_full-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "test_file": "eval.golden_tests.g6_move.test_golden",
+    "shape": "L2-above_full-1x1x2048x256",
+    "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L2-above_full-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": 734.1445715916772,
+    "device_num_cores": 64.0,
+    "device_num_programs": 1.0,
+    "device_l1_peak_bytes": 21760.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_op_loose[L3-lowest-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "test_file": "eval.golden_tests.g6_move.test_golden",
+    "shape": "L3-lowest-1x1x2048x256",
+    "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L3-lowest-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": 733.4037597131789,
+    "device_num_cores": 64.0,
+    "device_num_programs": 1.0,
+    "device_l1_peak_bytes": 17408.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_op_loose[L4-repeat_d-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "test_file": "eval.golden_tests.g6_move.test_golden",
+    "shape": "L4-repeat_d-1x1x2048x256",
+    "nodeid": "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L4-repeat_d-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": 1554.2233210891409,
+    "device_num_cores": 64.0,
+    "device_num_programs": 2.0,
+    "device_l1_peak_bytes": 21760.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_stored_bytes",
+    "test_file": "eval.golden_tests.g6_move.test_regression",
+    "shape": null,
+    "nodeid": "eval/golden_tests/g6_move/test_regression.py::test_stored_bytes",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": 828.8888888888888,
+    "device_num_cores": 64.0,
+    "device_num_programs": 1.0,
+    "device_l1_peak_bytes": 17408.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_repeat",
+    "test_file": "eval.golden_tests.g6_move.test_regression",
+    "shape": null,
+    "nodeid": "eval/golden_tests/g6_move/test_regression.py::test_repeat",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": 1655.5555555555554,
+    "device_num_cores": 64.0,
+    "device_num_programs": 2.0,
+    "device_l1_peak_bytes": 17408.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  },
+  {
+    "test_name": "test_input_released",
+    "test_file": "eval.golden_tests.g6_move.test_regression",
+    "shape": null,
+    "nodeid": "eval/golden_tests/g6_move/test_regression.py::test_input_released",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
+    "pcc": null,
+    "rms": null,
+    "max_abs_diff": null,
+    "median_abs_diff": null,
+    "ulp_p99": null,
+    "device_kernel_ns": null,
+    "device_num_cores": null,
+    "device_num_programs": null,
+    "device_l1_peak_bytes": 8704.0,
+    "observed_axes": {
+      "dtype": "BFLOAT8_B",
+      "layout": "TILE"
+    }
+  }
+]
