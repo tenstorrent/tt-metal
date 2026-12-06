@@ -17,3 +17,12 @@ Read STATE.md first. This file holds what a resumed run needs beyond it.
 - Head-test verdict: t1409/judge-hdt.py (read only; exit 0 pass, 1 fail, 3 a record missing).
 - Wait probe that works from the project root: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check
   /home/smarton/fasth3/tt-metal/tt-project/state/runs/5082/hdt1409.rc` (absolute paths; `harness/bin/ttp` alone broke run 5082's wait).
+- New test on the base commit (run 5086, 12-06 08:37 PST): tree = `git archive 71afe9c2c8b1` of models, tests,
+  tt_py_test_utils_common, conftest.py, pytest.ini, ttnn/ttnn/comparison.py in a temp folder, the test file taken from
+  3a5a9adc668d, run as h3-host-tests.sh does (`FASTH3_TREE_COMPARISON`, `PYTHONPATH=harness/checks:harness/checks/subproc`,
+  `python -m pytest -q -p no:cacheprovider --noconftest -p fasth3_ltx_unit_fixtures
+  models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default`):
+  `1 failed, 57 passed`, the failing row `[job52-True]` with `AssertionError: assert ['fl2va'] == ['t2va']`
+  (log state/runs/5086/out/clip-3.log). On 3a5a9adc668d the same test passes (ttp checks, 5 reruns). Goes in self_check.
+- Run 5086 handed off waiting 08:42 PST on hdt1409 (sulphur's hold on blx04, set 07:20 PST, expires 13:20 PST at most;
+  the chain retries its submit every 60 s, up to 1000 tries).
