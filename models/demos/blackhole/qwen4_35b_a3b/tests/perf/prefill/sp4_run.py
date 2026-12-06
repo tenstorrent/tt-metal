@@ -104,7 +104,7 @@ def lane_margin(model, io, lane: int) -> dict:
         v = torch.cat([io.read(lg, d).float().reshape(-1, int(lg.shape[-1]))[lane] for d in range(io.k)])
     finally:
         ttnn.deallocate(lg)
-    t = v.topk(2)
+    t = v.topk(4)
     return dict(
         v=[round(float(x), 4) for x in t.values],
         ids=[int(i) for i in t.indices],
@@ -113,15 +113,20 @@ def lane_margin(model, io, lane: int) -> dict:
 
 
 def classify_flips(own, ref, own_toks, ref_toks) -> list:
-    """Per compared token: 'same', 'near_tie' (the reference's top-2 gap or this run's gap is <= MARGIN_NEAR_TIE and the flipped token is among the
-    reference's top-2) or 'REAL' (neither)."""
+    """Per compared token: 'same', 'near_tie' or 'REAL'.  The two runs disagree about the ORDER of tokens whose logits differ by <= MARGIN_NEAR_TIE (two bf16
+    ulps): the flipped token is within that of the reference's top-1 in the reference's own top-4, or the reference's token is within that of this run's top-1
+    in this run's top-4.  Anything else is REAL."""
+
+    def near(m, tok):  # logit gap between m's top-1 and ``tok`` (None if tok is not in m's top-4)
+        return m["v"][0] - m["v"][m["ids"].index(tok)] if tok in m["ids"] else None
+
     out = []
     for o, r, ot, rt in zip(own, ref, own_toks, ref_toks):
         if ot == rt:
             out.append("same")
-        else:
-            small = min(r["gap"], o["gap"]) <= MARGIN_NEAR_TIE
-            out.append("near_tie" if small and ot in r["ids"] else "REAL")
+            continue
+        gaps = [g for g in (near(r, ot), near(o, rt)) if g is not None]
+        out.append("near_tie" if gaps and min(gaps) <= MARGIN_NEAR_TIE else "REAL")
     return out
 
 
@@ -148,6 +153,11 @@ def cont_report(mode, first_p, m0, toks, taps, cm, oracle, ofm) -> dict:
             n_same=sum(c == "same" for c in cls),
             flips=[(i, c) for i, c in enumerate(cls) if c != "same"],
             real_flips=cls.count("REAL"),
+            flip_detail=[
+                dict(step=i, cls=c, own=toks[i], ref=ot[i], own_m=cm[i], ref_m=om[i])
+                for i, c in enumerate(cls)
+                if c != "same"
+            ],
         )
     return out
 
@@ -199,6 +209,11 @@ def main():
     ap.add_argument("--no-oracle", action="store_true", help="SP4 only (no comparison): timing / smoke")
     ap.add_argument(
         "--save-snap", default=None, help="torch.save the SP4 snapshot of the last n here (offline per-head analysis)"
+    )
+    ap.add_argument(
+        "--save-gdn",
+        default=None,
+        help="DIR: per n save the GDN state / conv ring of layers 0-2 (prefill, noise-chunk prefill, oracle) + the layer-0 mixer input rows",
     )
     ap.add_argument("--text", action="store_true", help="real-text prompt (doc paragraphs) instead of random token ids")
     ap.add_argument(
@@ -387,6 +402,10 @@ def main():
         # ------------------------------------------------------------------------------------------------ SP4 prefill
         if a.profile:
             _install_profile(ops, rec)
+        mix_tap: list = []
+        if a.save_gdn:
+            Path(a.save_gdn).mkdir(parents=True, exist_ok=True)
+            ops.layers[0].mixer = _tap_mixer(ops.layers[0].mixer, mix_tap, io)
         for n in ns:
             last = n == nmax
             prompt = prompt_full[:n]
@@ -397,6 +416,7 @@ def main():
                 io.sync()
                 t0 = time.time()
                 tap_p: dict = {}
+                mix_tap.clear()
                 if a.tap_resid:
                     for li, layer in zip(model.layer_ids, ops.layers):
                         layer.hc_write = _tap_wrap_pf(layer.hc_write, tap_p, li)
@@ -434,6 +454,15 @@ def main():
             sn = snap(n)
             if a.save_snap and last:
                 torch.save(sn, a.save_snap)
+            if a.save_gdn:
+                _save_gdn(a.save_gdn, f"state_n{n}_prefill_c{a.chunk}", sn)
+                if oracle is not None:
+                    _save_gdn(a.save_gdn, f"state_n{n}_oracle", oracle["snaps"][n])
+                if last:
+                    torch.save(
+                        {"tokens": prompt_full[:n], "mixer_in_L0": torch.cat(mix_tap)[:n], "lane": lane, "n": n},
+                        f"{a.save_gdn}/mixer_in_L0_n{n}.pt",
+                    )
             fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, lane // 16)
             if (
                 fl is not None
@@ -531,6 +560,8 @@ def main():
                 r3 = drv2.prefill_forward(prompt.tolist(), "r1", user=lane)
                 io.sync()
                 sn2 = snap(n)
+                if a.save_gdn:
+                    _save_gdn(a.save_gdn, f"state_n{n}_prefill_c{a.noise_chunk}", sn2)
                 drv2.release("r1")
                 skew = lambda rp: {
                     kd: ct.gain_skew(rp, kd) for kd in ("gdn_state", "qsa_kv_rows", "qsa_index_keys")
@@ -559,6 +590,27 @@ def main():
             ttnn.close_mesh_device(mesh)
         finally:
             ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+def _tap_mixer(orig, store, io):
+    """Layer-0 mixer input (the all-gathered normed HC read, bf16 [n_real, 2048]) of every chunk."""
+
+    def mixer(x_full, ctx, carry):
+        store.append(io.read(x_full, 0).bfloat16().reshape(-1, 2048)[: ctx.n_real].clone())
+        return orig(x_full, ctx, carry)
+
+    return mixer
+
+
+def _save_gdn(d, tag, sn, layers=(0, 1, 2)):
+    import re
+
+    keep = {}
+    for kk, v in sn.items():
+        m = re.match(r"(gdn_state|gdn_conv_ring)\[(\d+)\]@", kk)
+        if m and int(m.group(2)) in layers:
+            keep[kk] = v
+    torch.save(keep, f"{d}/{tag}.pt")
 
 
 def _row(t, r):
