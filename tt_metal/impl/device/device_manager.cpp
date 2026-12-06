@@ -25,7 +25,7 @@
 #include "impl/streaming_profiler/sync/link_sync.hpp"
 #include "impl/streaming_profiler/sync/tile_sync.hpp"
 
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include <experimental/fabric/fabric.hpp>
 

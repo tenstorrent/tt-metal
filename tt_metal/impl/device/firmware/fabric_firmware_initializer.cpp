@@ -26,7 +26,7 @@
 #include "program/slow_dispatch.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/fabric_context.hpp"

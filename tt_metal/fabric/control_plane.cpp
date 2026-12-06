@@ -27,7 +27,7 @@
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric_flat_address_routing_table_generator.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tools/scaleout/factory_system_descriptor/utils.hpp"
