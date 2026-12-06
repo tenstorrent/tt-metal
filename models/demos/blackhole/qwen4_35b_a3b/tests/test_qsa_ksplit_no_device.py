@@ -445,3 +445,59 @@ def test_flag_off_is_unchanged(monkeypatch):
         assert QsaShard.chain_users(0, users, live_total, live_users, qsa_flag.live_lanes_on()) == users
     monkeypatch.setenv(qsa_flag.ENV_LIVE, "1")  # LIVE_LANES alone shrinks the pool but does not turn the K-split on
     assert qsa_flag.live_lanes_on() and not qsa_flag.ksplit_on() and "ksplit" not in qsa_flag.chain_options()
+
+
+# ---- audit 2 (D-99): F2-1 tripwire / zero-norm pcc, F2-2 dummy-row guards ---------------------------------------------------------------------------------------
+
+
+def test_pcc_zero_norm_fails():
+    """F2-5: an all-zero (or constant) vector correlates 1.0 only with an EQUAL vector; vs a real one it is 0.0 (it used to be 1.0: R5 passed an all-zero K-split output)."""
+    from models.demos.blackhole.qwen4_35b_a3b.tests.perf.qsa import qsa_data as qd
+
+    z, x = torch.zeros(64), torch.randn(64)
+    assert qd.pcc(z, x) == 0.0 and qd.pcc(x, z) == 0.0 and qd.pcc(z, z) == 1.0
+    assert qd.pcc(torch.full((8,), 3.0), x[:8]) == 0.0 and qd.pcc(x, x) > 0.999999
+
+
+def test_ks_tripwire_sides():
+    """F2-1: the K-split merge tripwire sees the upper side (D column -> 1), the lower side (every numerator exactly 0 = the margin underflow) and NaN."""
+    att = torch.zeros(1, 8, 16, ksp.V_DIM)
+    att[..., : ksp.HD] = 1e-9  # legit: tiny numerators (e^-X scaled), D ~ 0
+    assert ksp.tripwire(att)["ok"]
+    bad = att.clone()
+    bad[..., ksp.HD :] = 0.5  # upper side: the splits self-normalize
+    assert not ksp.tripwire(bad)["ok"] and ksp.tripwire(bad)["dmax"] == 0.5
+    low = torch.zeros_like(att)  # lower side: N = D = 0 on every row
+    assert not ksp.tripwire(low)["ok"] and ksp.tripwire(low)["nmax"] == 0.0
+    nan = att.clone()
+    nan[0, 0, 0, 0] = float("nan")
+    assert not ksp.tripwire(nan)["ok"] and not ksp.tripwire(nan)["finite"]
+    one_empty = att.clone()
+    one_empty[0, :, 3, :] = 0.0  # a single exactly-zero row (an empty split) is legal
+    assert ksp.tripwire(one_empty)["ok"]
+
+
+def test_dummy_row_writers_are_guarded():
+    """F2-2: ``StepInputs.host(pos >= ctx - 1)`` and ``load_history(hist > ctx - 1)`` raise (they were the two writers of row ctx - 1 without a guard)."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import QsaChipStock, StepInputs
+
+    s = _real_shape(4)
+    cos = sin = torch.zeros(s.ctx, s.rope)
+    si = StepInputs(s, 0, cos, sin, 4)
+    for pos in (s.ctx - 1, s.ctx, -1):
+        try:
+            si.host(pos)
+        except ValueError as e:
+            assert "ctx - 1" in str(e) or "row" in str(e)
+            continue
+        raise AssertionError(f"host({pos}) accepted")
+    si.host(s.ctx - 2)  # the last valid position
+    fake = SimpleNamespace(s=s)
+    for hist in (s.ctx, s.ctx + 5):
+        try:
+            QsaChipStock.load_history(fake, torch.zeros(4, 1, hist, 2), torch.zeros(4, 1, hist, 2), None)
+        except ValueError:
+            continue
+        raise AssertionError(f"load_history({hist}) accepted")

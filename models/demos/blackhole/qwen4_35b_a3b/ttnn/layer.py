@@ -30,7 +30,9 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -730,7 +732,16 @@ class QsaShard:
         )  # QWEN4_QSA_MARGIN_PROBE=1 (plain chain, never in a trace): the K-split merge precondition on real data (every N-th call: the probe reads the pool back)
         if probing:
             self.chain.tap = (*self.chain.tap, "sparse")
+        every = ksp.tripwire_every() if self.chain.ks else 0
+        wire = (
+            bool(every) and self._probe_calls % every == 0
+        )  # K-split merge tripwire (audit 2 F2-1): eager only, one readback of the sdpa output
+        if wire:
+            self.chain.tap = (*self.chain.tap, "att")
         out = self.chain.run()
+        if wire:
+            self.chain.tap = tuple(t for t in self.chain.tap if t != "att")
+            self.chain.ks_tripwire()
         if probing:
             self.margins.append(self.chain.probe_margin())
             self.chain.tap = tuple(t for t in self.chain.tap if t != "sparse")

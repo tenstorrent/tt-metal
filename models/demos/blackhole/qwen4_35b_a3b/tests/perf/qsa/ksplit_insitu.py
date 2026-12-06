@@ -67,6 +67,17 @@ def lanes_per_chip(kind: str, live: int) -> int:
     )  # MTP (lanes mode, balanced): B / 2 users per pair x 2 rows = B; plain slice (``mtp_pair_users`` default B: pair 0 takes ALL live users, the census B=4 is 4 users on the chip)
 
 
+def check_dummy_rows(m, where):
+    """Audit 2 F2-2: the all-zero dummy row (user 0, ctx - 1) of every QSA layer's pool (trunk + the MTP layer) is still zero (one small readback per layer)."""
+    layers = [*m.layers, *([m.draft.layer] if getattr(m, "draft", None) is not None else [])]
+    n = 0
+    for layer in layers:
+        if getattr(layer, "kind", None) == "qsa":
+            layer.mix.chain.check_dummy_row(where)
+            n += 1
+    return n
+
+
 def run_mtp(mesh, a, live, mtp):
     ns = SimpleNamespace(
         context=a.context, live=live, pair_users=0, layer_ids=None, layers=a.layers, root=a.root, chip=a.chip,
@@ -80,8 +91,10 @@ def run_mtp(mesh, a, live, mtp):
         m.round = lambda x, d, pos: rnd0(x, d, pos + a.pos0)
         m.commit = lambda pos, acc: com0(pos + a.pos0, acc)
     prompts = mtp.batch_prompts(ns, "random")
+    check_dummy_rows(m, "at start")
     res = m.generate_mtp(prompts, a.steps)  # eager prefill; first round of each variant = eager + capture
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    check_dummy_rows(m, "at end")
     toks = [list(map(int, t)) for t in res.tokens]
     finite = bool(torch.isfinite(ttnn.to_torch(m.R_head).float()).all())
     m.close()
@@ -96,6 +109,7 @@ def run_plain(mesh, a, live):
     toks = torch.randint(0, CFG.vocab_size, (32, 40), generator=torch.Generator().manual_seed(a.seed))
     toks[live:] = 0
     m.reset_state()
+    check_dummy_rows(m, "at start")
     outs, pos = [], 0
     P0 = a.pos0  # deep context: positions shifted by pos0 (pool zeros, timing only)
     while pos < a.steps:
@@ -113,6 +127,7 @@ def run_plain(mesh, a, live):
             outs.append((r.tokens.clone(), ttnn.to_torch(m._cand).float().reshape(32, -1).clone()))
             pos += 1
     finite = all(bool(torch.isfinite(c).all()) for _, c in outs)
+    check_dummy_rows(m, "at end")
     m.close()
     return dict(us=rep["median_us"], commit_us=None, tokens=[t[:live].tolist() for t, _ in outs], finite=finite)
 
@@ -215,7 +230,7 @@ def main():
                 all(r["finite"] for rs in res.values() for r in rs) and len({sha(r["tokens"]) for r in off}) == 1
             )  # flag OFF is deterministic
             ok &= good
-            emit(ev="verdict", config=name, ok=good, sha_off=sha(off[0]["tokens"]), off_repeat_equal=len({sha(r["tokens"]) for r in off}) == 1,
+            emit(ev="verdict", config=name, ok=good, timing_only=1, sha_off=sha(off[0]["tokens"]), off_repeat_equal=len({sha(r["tokens"]) for r in off}) == 1,
                  token_agreement_on_vs_off=agree(off[0]["tokens"], on[0]["tokens"]), finite=all(r["finite"] for rs in res.values() for r in rs))  # fmt: skip
             if a.removed_kernel_us_per_layer is not None:  # D-85 rule
                 est_layer = ksp.expected_saved_us(

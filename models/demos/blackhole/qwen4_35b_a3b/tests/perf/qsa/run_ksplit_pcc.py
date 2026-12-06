@@ -44,7 +44,9 @@ def build(dev, ws, shape, ksplit, k_env):
         dev, ws, shape, 0, wdtype="bf8", sdpa_chunk=96, mask_out=False, kv_mode="row", ksplit=bool(ksplit), **FAST
     )
     os.environ.pop(ksp.ENV_K, None)
-    chain.tap = ("sparse", "flat")
+    chain.tap = (
+        ("sparse", "flat", "att") if chain.ks else ("sparse", "flat")
+    )  # att: the K-split merge tripwire (audit 2 F2-1)
     return chain
 
 
@@ -60,9 +62,13 @@ def run_steps(dev, chain, case, orc, ws, shape, a, probe):
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(kv, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT), chain.kv
         )
+    chain.check_dummy_row(
+        "after load_history"
+    )  # audit 2 F2-2: one readback of the all-zero dummy row at the start and the end of the run
     inputs = StepInputs(shape, 0, cos, sin)
     g = torch.Generator().manual_seed(100)
     outs, flats, margins = [], [], []
+    chain.wires = []
     for t in range(a.steps):
         pos = a.hist + t
         x32 = torch.randn(TILE, ws.dims.hidden_size, generator=g).bfloat16()
@@ -72,8 +78,11 @@ def run_steps(dev, chain, case, orc, ws, shape, a, probe):
         out = ttnn.to_torch(chain.run())
         outs.append(out[0, 0].float())
         flats.append(chain.dbg["flat"][0, 0].float())
+        if chain.ks:
+            chain.wires.append(chain.ks_tripwire())  # raises when the merge margin is visibly violated
         if probe:
             margins.append(chain.probe_margin()[0])
+    chain.check_dummy_row("after the last step")
     return outs, flats, margins
 
 
@@ -111,6 +120,7 @@ def main():
         "--compare-dir", default=None, help="silicon run: bit-compare the per-step outputs with the saved sim outputs"
     )
     a = ap.parse_args()
+    a.probe = a.probe or a.probe_only  # --probe-only is the R0 run: it always probes
     torch.set_num_threads(4)
     w, cfg = qd.load_weights(a.layer)
     geom = cfg.per_chip(4).qsa
@@ -162,6 +172,9 @@ def main():
                     and qd.pcc(flats[t][:U], o[t][1].float()) > 0.9995
                     and float(dead.abs().max()) == 0.0
                     and bool(torch.isfinite(outs[t]).all())
+                    and float(live.abs().max())
+                    > 0.0  # audit 2 F2-5: an all-zero chain output never passes (qd.pcc is zero-norm safe now, this is the explicit gate)
+                    and float(flats[t][:U].abs().max()) > 0.0
                     and kv_pcc > 0.9999
                     and (chain.ks is None or bool((pool[:, pos, ksp.HD : ksp.K_COL] == 1).all()))
                     and (
@@ -171,9 +184,13 @@ def main():
                 ok &= bool(okk)
                 summary(rung="R5", chain=name, users=U, k=kk, hist=a.hist, step=t, pos=pos, ok=int(okk),
                         pcc_out=round(qd.pcc(live, o[t][0].float()), 6), pcc_attn=round(qd.pcc(flats[t][:U], o[t][1].float()), 6),
-                        pcc_kv_row=round(kv_pcc, 6), dead_absmax=float(dead.abs().max()), nan=int(torch.isnan(outs[t]).any()))  # fmt: skip
+                        pcc_kv_row=round(kv_pcc, 6), dead_absmax=float(dead.abs().max()), nan=int(torch.isnan(outs[t]).any()),
+                        out_absmax=round(float(live.abs().max()), 4), wire_dmax=chain.wires[t]["dmax"] if chain.ks else "na",
+                        wire_nmax=chain.wires[t]["nmax"] if chain.ks else "na")  # fmt: skip
             if margins:
-                rep = ksp.margin_report(torch.stack(margins))
+                rep = ksp.margin_report(
+                    torch.stack(margins), sink=chain.sink_x
+                )  # against the X of this run (QWEN4_QSA_KSPLIT_X), not the default line
                 summary(
                     rung="R0",
                     layer=a.layer,
@@ -185,6 +202,12 @@ def main():
                         k: (int(v) if isinstance(v, bool) else round(v, 3) if isinstance(v, float) else v)
                         for k, v in rep.items()
                     },
+                    x_minus_max=round(
+                        rep["sink"] - rep["max"], 2
+                    ),  # headroom of the upper line: must stay >= 10 (ksplit.MARGIN)
+                    x_minus_min=round(
+                        rep["sink"] - rep["min"], 2
+                    ),  # lower line: must stay <= 75 (ksplit.EXP_UNDERFLOW)
                 )
             summary(rung="R5", chain=name, users=U, k=kk, hist=a.hist, built_and_ran_s=round(time.time() - t0, 1))
             chain.close()
@@ -192,7 +215,13 @@ def main():
             for t in range(a.steps):
                 p_o = qd.pcc(res["ks"][0][t][:U], res["k1"][0][t][:U])
                 p_a = qd.pcc(res["ks"][1][t][:U], res["k1"][1][t][:U])
-                okk = p_o > 0.9998 and p_a > 0.9998
+                okk = (
+                    p_o > 0.9998
+                    and p_a > 0.9998
+                    and float(res["ks"][0][t][:U].abs().max())
+                    > 0.0  # audit 2 F2-5: the K-split output must be non-zero
+                    and float(res["ks"][1][t][:U].abs().max()) > 0.0
+                )
                 ok &= bool(okk)
                 summary(
                     rung="R5",

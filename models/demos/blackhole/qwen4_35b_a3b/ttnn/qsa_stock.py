@@ -198,6 +198,12 @@ class StepInputs:
 
     def host(self, pos: int) -> dict[str, tuple[torch.Tensor, object, object]]:
         """name -> (torch tensor, ttnn dtype, layout). ``pos`` = position of the token being decoded (context length pos+1)."""
+        if (
+            not 0 <= pos < self.s.ctx - 1
+        ):  # audit 2 F2-2: row ctx - 1 of user 0 is the all-zero dummy / dead-lane row, never written
+            raise ValueError(
+                f"position must be in 0..{self.s.ctx - 2} (row ctx - 1 is the all-zero dead-lane row): {pos}"
+            )
         if self.rpu != 1:  # MTP: every user's row 0 at pos, row 1 at pos + 1
             return self.host_lanes([pos + k % self.rpu for k in range(self.live * self.rpu)])
         s, r0, u, live = self.s, self.row0, self.s.users, self.live
@@ -622,6 +628,8 @@ class QsaChipStock:
         """keys/values [U,1,S,D] post-RoPE bf16, raw_blocks [U,S//ratio,Dk] compressed index keys (post norm/RoPE) of the complete blocks."""
         s = self.s
         hist = keys.shape[2]
+        if hist > s.ctx - 1:  # audit 2 F2-2: rows [0, hist) must stay below the all-zero dummy row ctx - 1 of user 0
+            raise ValueError(f"history {hist} > ctx - 1 = {s.ctx - 1}: it would overwrite the all-zero dummy row")
         kv = torch.zeros(1, s.users, s.ctx, self.kv_cols, dtype=torch.bfloat16)
         if self.ks:
             kv[..., s.head_dim : ksp.K_COL] = 1.0
@@ -635,6 +643,29 @@ class QsaChipStock:
         idx = torch.zeros(s.users, 1, s.block_rows, s.idx_dim, dtype=torch.bfloat16)
         idx[:, 0, : raw_blocks.shape[1]] = raw_blocks
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(idx, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.idx)
+
+    def check_dummy_row(self, where: str = ""):
+        """Audit 2 F2-2: ONE small readback of pool row (user 0, ctx - 1) = the all-zero dummy key / dead-lane row (V 0, ones 0, K 0); raises when it is not zero.
+        Outside a trace; call it at the start and the end of a run (a stray writer corrupts every later step silently until ``reset()``).
+        """
+        s = self.s
+        row = ttnn.to_torch(ttnn.slice(self.kv, (0, 0, s.ctx - 1, 0), (1, 1, s.ctx, self.kv_cols)))
+        bad = float(row.float().abs().max())
+        if bad != 0.0:
+            raise AssertionError(
+                f"dummy row (user 0, row {s.ctx - 1}) is not all zero{' ' + where if where else ''}: absmax {bad}"
+            )
+
+    def ks_tripwire(self):
+        """K-split merge tripwire (audit 2 F2-1; outside a trace, after ``run()`` with ``"att"`` in ``tap``): reads the sparse_sdpa output back once and raises when the
+        margin precondition is visibly violated (``ksplit.tripwire``); returns its dict (finite, dmax, nmax)."""
+        att = self.dbg.pop("att")
+        r = ksp.tripwire(att[0] if isinstance(att, list) else att)
+        if not r["ok"]:
+            raise RuntimeError(
+                f"K-split merge tripwire: {r} (X = {self.sink_x}): rebuild with K = 1 or raise QWEN4_QSA_KSPLIT_X"
+            )
+        return r
 
     # ------------------------------------------------------------------ the chain
     row_order: tuple | None = None  # MTP index passes, None = rows 0 .. rpu - 1 in order; (1, 0) = the WRONG order, only for the ordering mutation sanity (run_mtp_pcc --mutate 1)

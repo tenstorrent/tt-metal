@@ -42,6 +42,9 @@ MARGIN = 10.0  # required X - l_max
 MAX_ROWS = 2 * TILE
 VALID_K = (2, 4, 8, 16, 32)
 ENV, ENV_K, ENV_X = "QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_K", "QWEN4_QSA_KSPLIT_X"  # default OFF
+ENV_TRIPWIRE = (
+    "QWEN4_QSA_KSPLIT_TRIPWIRE"  # N: eager K-split merge tripwire every N-th QsaShard.mixer call (default 0 = off)
+)
 EXP_UNDERFLOW = (
     75.0  # X - row max logit above this: exp(l - X) underflows (fp32 min normal ~ e^-87), the row's D = 0 -> 0 / 0
 )
@@ -297,6 +300,22 @@ def d_column_ok(att: torch.Tensor, limit: float = 1e-2) -> bool:
     """Debug guard on the sparse_sdpa output [H, rows, V_DIM] of a K-split chain: with the sink dominating, the denominator columns are ~ sum exp(l - X) << 1;
     a violated margin makes a partial self-normalized (its D column -> 1)."""
     return bool((att[..., HD:].float().abs().amax() < limit).item())
+
+
+def tripwire(att: torch.Tensor, limit: float = 1e-2) -> dict:
+    """Runtime tripwire of the K-split merge on the sparse_sdpa output ``att`` [.., rows, V_DIM] (host copy, every virtual row of the chain): ``finite``, ``dmax`` = absmax of the
+    denominator (ones) columns (UPPER side violated: a split self-normalizes, D -> 1; must stay < ``limit``) and ``nmax`` = absmax of the numerator columns (LOWER side
+    violated: exp(l - X) underflows, N = D = 0 on EVERY row, the merged output is exactly 0; must be > 0 somewhere: single rows may be exactly 0, the empty splits are). ``ok`` = all three.
+    """
+    a = att.float()
+    fin = bool(torch.isfinite(a).all())
+    dmax, nmax = float(a[..., HD:].abs().amax()), float(a[..., :HD].abs().amax())
+    return dict(ok=bool(fin and dmax < limit and nmax > 0.0), finite=fin, dmax=dmax, nmax=nmax)
+
+
+def tripwire_every() -> int:
+    """``QWEN4_QSA_KSPLIT_TRIPWIRE=N`` (default 0 = off): ``QsaShard.mixer`` runs the tripwire on every N-th eager K-split call (never in a trace)."""
+    return int(os.environ.get(ENV_TRIPWIRE, "0"))
 
 
 def strip_ones(x: torch.Tensor) -> torch.Tensor:
