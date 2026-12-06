@@ -296,6 +296,7 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         ]
         slab_heads = [head_shards(getattr(bounded, f"{name}_sliding"), c) for c in range(cols)]
         for layer in range(num_layers):
+            logger.info(f"[ergo-pf] resume@{resume_at} {mode} comparing {name} L{layer}")
             full_batch = runtime.kv_cache.layer_view(FULL, layer)[2]
             sliding, ordinal, n_type = bounded.layer_map[layer]
             batch = RESUMED * n_type + ordinal
