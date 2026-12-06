@@ -20,7 +20,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"

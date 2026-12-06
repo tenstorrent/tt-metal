@@ -26,7 +26,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "get_platform_architecture.hpp"
 #include "llrt/hal_types.hpp"
