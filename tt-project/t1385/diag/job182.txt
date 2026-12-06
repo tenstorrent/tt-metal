@@ -1,0 +1,23 @@
+first error line:
+131:[05:20:54] [stdout] FAILED
+last 20 lines:
+[05:20:56] [stdout] 2026-12-06 05:20:56.128 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+[05:20:57] [stdout] 2026-12-06 05:20:57.909 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+[05:20:57] [stdout] 2026-12-06 05:20:57.910 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+[05:20:57] [stdout] 2026-12-06 05:20:57.911 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
+[05:20:58] [stdout] T1385_PYTEST_FAIL x2 rc=1
+
+======================================================================
+FINISHED:    2026-12-06T05:20:58.323314
+STATUS:      failed
+EXIT CODE:   6
+WAIT TIME:   249.4s
+RUNTIME:     83.2s
+DEVICE IDLE: 5.0s
+======================================================================
+[05:20:58] [broker] [health-gate/post-job] the failed job ended in a clean software exit (exit 6) and no device event: reading the eth heartbeat instead of forcing a fabric pass
+[05:20:58] [broker] [health-gate/post-job] host-pci: OK — 32/32 functions bound to tt-kmd with every BAR assigned and no link below its expected width or speed
+[05:20:59] [broker] [health-gate/post-job] heartbeat: HEALTHY — all 32 chips' ARC heartbeat advancing
+[05:20:59] [broker] [health-gate/post-job] snapshot: OK — all 32 chips enumerated with live ARC telemetry
+[05:21:00] [broker] [health-gate/post-job] eth-heartbeat: OK — all active-eth cores advancing (1s)
+[05:21:00] [broker] [health-gate/post-job] device healthy; no reset needed

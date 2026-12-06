@@ -43,3 +43,19 @@ Head tests on blx04 (chains detached from run 4993; files `{w2,w3,x2,x3}.{log,re
 ErosMax 10 s 1344x768 8+3: unset or zero s43 59241e14/1f62b68aeae61fb1; one s43 8bcb13ab/3c55131015720f8d.
 ErosMax text arm s42: e4u 93342498/9752fa7027b812fd; st31u 532f0538/d7f1e3afc05b332f; st4u c0bed629/1119efda2649a6c3.
 Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
+
+## State at 21:45 PST 12-05 (run 5006)
+
+- The first head-test jobs (blx04 180 w2, 181 w3, 182 x2, 184 x3) ended failed, exit 6, in 83-108 s with no clip: a
+  driver bug (the weights check and the matmul-settings check did not know the labels w2, w3, x2, x3). Fixed, tp-commit
+  b61b7f39d464. First error lines and log tails: `tt-project/t1385/diag/job{180,181,182,184}.txt`.
+- Relaunched from run 5006 with the same chain names and plans (5th argument 3 = up to two more jobs each; the task's
+  cap is 14): detach names `chain1385{w2,w3,x2,x3}r`, rc files in `tt-project/state/runs/5006/`. Jobs: 190 (x2),
+  191 (w2), 192 (w3); x3 follows when one ends. Probe: `tt-project/t1385/wait-wider.sh <epoch>` (reads run 5006).
+- `ttp checks --target origin/ltx-rt --detach` runs on C from run 5006 (`tt-project/state/runs/5006/checks.rc`,
+  `checks.out`). The ponytail review of C: `tt-project/t1385/ponytail-cbfd1b181c06.json` (copy it to the landing run's
+  `$TTP_RUN_DIR/ponytail.json` only if the landing head is C; C' needs its own review).
+- Motion rows at 21:35 PST: Mystic posted and holds (`/home/smarton/fasth3/private/blur-textonly/mystic/note-motion.txt`);
+  ErosMax ero4, st31, st4 still being scored (`.../shapes.dd.done` not there yet).
+- The note to sulphur for 2e9396fa9340 is 3ec73887bb21cca3 (given in the 21:36 PST note).
+- Next steps: as in the list above, from step 1.
