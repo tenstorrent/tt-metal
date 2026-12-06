@@ -8,6 +8,11 @@
 ``--mode gsm8k``: the 96 0-shot GSM8K questions of ``tests/perf/mtp/gsm8k_batches.py`` in batches of 32 lanes (dataset order, or ``--sorted`` by prompt length), hybrid
   hand-off of ``ttnn/prefill/lockstep.py`` (``--p auto`` = min prompt length of the batch, ``0`` = pure prefill-by-decode = the baseline harness, N), greedy to position
   ``--steps`` (345 = the baseline dumps).  Writes ``b6/integ/gsm_pf/<label>_b<i>.pt`` for ``gsm8k_compare.py``.
+
+PAIR-MESH WARNING (k = 2): the greedy tail's ``vocab_starts`` are d * V/k (124160) but the LM-head shards are 62080 columns wide, so every device-1 token id the pair
+model returns (all ids >= 124160) is 62080 ABOVE its column in the logit rows (``lane_margins`` / the oracle rows).  Never read pair greedy tokens against those rows
+without ``row_index`` (``classify_rows`` does it); the old top-4 labels (``follow_class``) compare ids to row indices and call such flips REAL.  The 4-chip ring is exact.
+Contract profile: 4 layers (pair) = ``ct.TOLERANCES`` (quality gate), all 40 layers = ``ct.TOLERANCES_RING40`` (non-regression tripwire).
 """
 
 import argparse
@@ -186,6 +191,12 @@ def run_equal(a, rec, model, io, driver, chips):
         cache.parent.mkdir(parents=True, exist_ok=True)
         torch.save(orc, cache)
         rec(ev="oracle", secs=round(orc["secs"], 1), first=first)
+    profile = ct.TOLERANCES_RING40 if len(model.layer_ids) == CFG.num_hidden_layers else ct.TOLERANCES
+    rec(
+        ev="contract_profile",
+        name="ring40 (tripwire)" if profile is ct.TOLERANCES_RING40 else "pair4 (gate)",
+        layers=len(model.layer_ids),
+    )
     w = int(next(iter(orc["first_row"].values())).numel())
     rec(ev="vocab_map", row_width=w, vocab=CFG.vocab_size, k=k, token_offset_fix=(w != CFG.vocab_size),
         note="logit rows = k head shards of 62080 columns; " + ("identity token -> row index" if w == CFG.vocab_size else "*** pair mesh: the tail's vocab_starts (d * V/k) exceed the head shard width, device-1 token ids sit 62080 above their row index: mapped for the row lookup ***"))  # fmt: skip
@@ -210,7 +221,7 @@ def run_equal(a, rec, model, io, driver, chips):
     for l in lanes:
         fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, l // 16)
         na = ct.nonowner_max_abs(model, l, io.read, k, owners=lambda d, fl=fl: fl[d] > 0.5) if fl is not None else {}
-        rep = ct.compare(snaps[l], orc["snaps"][l])
+        rep = ct.compare(snaps[l], orc["snaps"][l], profile)
         summ = ct.summary(rep)
         cls1 = sr.classify_flips([marg[l]], [orc["first_m"][l]], [res[l]], [orc["first"][l]])[0]
         cls = sr.classify_flips(fmarg[l], orc["follow_m"][l], toks[l], orc["follow"][l])
