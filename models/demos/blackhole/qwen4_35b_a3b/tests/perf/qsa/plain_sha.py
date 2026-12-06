@@ -8,6 +8,7 @@ lines must be identical (flag off = unchanged tokens / trace).  It imports nothi
 """
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -57,6 +58,8 @@ try:
             tk.append(r.tokens[: a.live].tolist())
             cand.append(ttnn.to_torch(m._cand).float().reshape(32, -1)[: a.live].contiguous())
         m.close()
+        del m  # the eager model's persistent L1 stays allocated while the name is bound: the traced model's build then clashed with it at ~13 layers (D-107 clash)
+        gc.collect()
         out["traced" if traced else "eager"] = dict(
             tokens=hashlib.sha1(json.dumps(tk).encode()).hexdigest()[:16],
             cand=hashlib.sha1(torch.stack(cand).numpy().tobytes()).hexdigest()[:16],

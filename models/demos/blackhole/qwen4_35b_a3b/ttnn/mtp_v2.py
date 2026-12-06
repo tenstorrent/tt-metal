@@ -39,6 +39,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 
 logger = logging.getLogger(__name__)
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -358,12 +359,14 @@ class MtpV2Model(Qwen4Model):
 
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
+        phase("v2_init_start")
         o0 = kw.get("options")
         if o0 is not None and o0.mtp_lanes:
             check_gate_rows(
                 o0.v2_dead_rows, o0.live
             )  # before the layers are built (the gate flag is read at layer build)
         super().__init__(*a, **kw)
+        phase("v2_base_model_built")
         o = self.opts
         if not o.mtp_lanes:
             raise ValueError("MtpV2Model needs ModelOptions(mtp_lanes=True)")
@@ -392,12 +395,15 @@ class MtpV2Model(Qwen4Model):
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
+        phase("v2_enabled")
         self.committer = None  # F-GDN: ONE program commits every GDN layer's ring roles and state (QWEN4_GDN_COMMIT=1; unrun on a device)
         if gdn_commit.enabled():
             self.committer = gdn_commit.GdnCommit(
                 [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
             )
+            phase("gdn_commit_constructed", layers=self.committer.layers)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
+        phase("v2_draft_built")
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
             self.draft.block_hook = self.v2.fill_dead
@@ -506,6 +512,8 @@ class MtpV2Model(Qwen4Model):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``."""
         t0 = time.perf_counter()
+        if getattr(self, "stats", {}).get("steps", 3) < 3:  # (host tests build the model with __new__)
+            phase("round_start", n=self.stats["steps"])
         if (
             self._pending
         ):  # audit 3 (Q8): exactly one commit per round, enforced here because a replayed trace never runs Python
@@ -555,6 +563,8 @@ class MtpV2Model(Qwen4Model):
         self._ph("read_wait", tp)
         self.stats["steps"] += 1
         self._pending = True
+        if self.stats["steps"] <= 3:
+            phase("round_done", n=self.stats["steps"] - 1, wall_ms=round((time.perf_counter() - t0) * 1e3, 1))
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
     def _read_rows_checked(self, pending=None):
@@ -593,12 +603,17 @@ class MtpV2Model(Qwen4Model):
         if not self._pending:
             raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
         self._pending = False
+        steps = getattr(self, "stats", {}).get("steps", 0)  # (host tests build the model with __new__)
+        if steps <= 3:
+            phase("commit_start", n=steps - 1, committer=self.committer is not None)
         if self.committer is None:
             self.v2.set_accept(np.asarray(acc))
         else:
             if self.v2.mutate_ring:
                 raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
             self.committer.set_accept(acc)
+            if steps <= 3:
+                phase("commit_accept_uploaded", n=steps - 1)
         if self.ple_lane is not None:
             if self._write0_pos is None or not np.array_equal(
                 self._write0_pos, np.asarray(pos)
@@ -609,17 +624,20 @@ class MtpV2Model(Qwen4Model):
         tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
             if self._cm is None:
+                phase("commit_eager_start")
                 self._commit_body()  # eager (compile), a real commit
                 self.driver.sync()
+                phase("commit_eager_done")
                 self._cm, _ = self.driver.capture(self._commit_body)  # records only
+                phase("commit_captured")
             else:
                 self.driver.replay(self._cm, blocking=False)
                 self._ph("commit_launch", tp)
         else:
             self._commit_body()
 
-    def round_us(self, reps: int = 20, windows: int = 5):
-        """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured."""
+    def round_us(self, reps: int = 20, windows: int = 5, with_min: bool = False):
+        """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured.  Median over the windows; ``with_min`` appends the two minima."""
 
         def timed(fn):
             wins = []
@@ -630,11 +648,13 @@ class MtpV2Model(Qwen4Model):
                     fn()
                 self.driver.sync()
                 wins.append((time.perf_counter() - t0) / reps * 1e6)
-            return sorted(wins)[len(wins) // 2]
+            wins.sort()
+            return wins[len(wins) // 2], wins[0]
 
         handles = [self._traces[st.key(StepCtx(0, 0, 0))][0] for st in self.stages]
-        rnd = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
-        return rnd, timed(lambda: self.driver.replay(self._cm, blocking=False))
+        rnd, rnd_min = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
+        com, com_min = timed(lambda: self.driver.replay(self._cm, blocking=False))
+        return (rnd, com, rnd_min, com_min) if with_min else (rnd, com)
 
     def close(self):
         if self._cm is not None:

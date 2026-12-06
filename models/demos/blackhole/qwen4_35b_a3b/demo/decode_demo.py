@@ -199,9 +199,9 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
         med = statistics.median(steady)
         out.update(round_wall_median_ms=round(med * 1e3, 3), tok_s_user_wall=round(tpr / med, 2))
     if opts.use_trace and model._cm is not None:
-        rnd, com = model.round_us()
+        rnd, com, rnd_min, com_min = model.round_us(with_min=True)
         ms_tot = (rnd + com) / 1e3
-        out.update(round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(ms_tot, 3),
+        out.update(round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(ms_tot, 3), total_ms_min=round((rnd_min + com_min) / 1e3, 3),
                    tok_s_user_replay_only_at_loop_acceptance=round(tpr / ms_tot * 1e3, 2))  # fmt: skip
         for tag, alpha in (("A1", a.alpha), ("A2", a.alpha_loop)):
             out[f"tok_s_user_{tag}_alpha{alpha}" + ("" if ms is not None else f"_ar{a.ar_ms}")] = round((1 + alpha) / (ms_tot + (0 if ms is not None else a.ar_ms)) * 1e3, 2)  # fmt: skip
@@ -209,6 +209,8 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
     if a.json:
         with open(a.json, "a") as f:
             f.write(json.dumps(out) + "\n")
+    if a.tokens_out:
+        json.dump(res.tokens, open(a.tokens_out, "w"))
     model.close()
 
 
@@ -301,7 +303,18 @@ def main():
         help="--mtp: analytic all-reduce + gather per step added to the slice figure (ring-lite 0.57..0.95)",
     )
     ap.add_argument("--json", default=None, help="append the summary as one json line to this file")
+    ap.add_argument(
+        "--tokens-out",
+        default=None,
+        help="write the generated ids (json, one list per user) to this file: the flags-on vs flags-off equality check",
+    )
     a = ap.parse_args()
+    import faulthandler
+    import signal
+
+    faulthandler.register(
+        signal.SIGTERM, all_threads=True, chain=True
+    )  # a window's `timeout` (SIGTERM) leaves the stacks of a hang in the log
     if a.torch_threads:
         torch.set_num_threads(a.torch_threads)
     pipelined = not a.sync and os.environ.get("QWEN4_PIPELINED", "1") == "1"
@@ -394,6 +407,8 @@ def main():
         if a.json:
             with open(a.json, "a") as f:
                 f.write(json.dumps(summary) + "\n")
+        if a.tokens_out:
+            json.dump(res.tokens, open(a.tokens_out, "w"))
         model.close()
     finally:
         if a.ring:

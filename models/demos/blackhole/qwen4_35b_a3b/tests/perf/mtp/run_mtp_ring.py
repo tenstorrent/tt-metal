@@ -41,6 +41,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog, MtpV2Model  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase  # noqa: E402
 
 CHIPS = tuple(
     int(c) for c in os.environ.get("RING_CHIPS", "0,1,2,3").split(",")
@@ -51,9 +52,12 @@ emit = H.emit
 # ------------------------------------------------------------------------------------------------ mesh + model
 def open_ring(a):
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    return ttnn.open_mesh_device(
+    phase("mesh_open_start")
+    mesh = ttnn.open_mesh_device(
         ttnn.MeshShape(1, len(CHIPS)), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small
     )
+    phase("mesh_open_done")
+    return mesh
 
 
 def close_ring(mesh):
@@ -77,6 +81,7 @@ def make_builder(mesh, a, use_trace=None):
         ms = msl.MeshSlices(mesh, CHIPS)
         ms.install()
         t0 = time.time()
+        phase("construct_start", lanes=lanes, layers=len(ids), live=a.live)
         try:
             cls = MtpV2Model if lanes else M.Qwen4Model
             m = cls(
@@ -86,6 +91,7 @@ def make_builder(mesh, a, use_trace=None):
             )  # fmt: skip
         finally:
             ms.uninstall()
+        phase("construct_done")
         emit(ev="built", lanes=lanes, layers=len(ids), live=a.live, secs=round(time.time() - t0, 1), uploads=ms.stats,
              check_chips=getattr(m, "check_chips", None), dead_rows=m.v2.dead_rows if lanes else None,
              ple_warm=getattr(m.parts, "ple_warm_info", None))  # fmt: skip
@@ -637,7 +643,15 @@ def main():
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--windows", type=int, default=5)
+    ap.add_argument(
+        "--k",
+        type=int,
+        default=1,
+        help="MTP k: the ring harness here runs k = 1 (k = 2 | 3 on the ring: ssinghal/qwen4-model-wp6q); run_mtp_v2.run_g1 reads a.k",
+    )
     a = ap.parse_args()
+    if a.k != 1:
+        raise SystemExit("--k > 1 on the ring needs the WP6 ring side (branch ssinghal/qwen4-model-wp6q)")
     a.chip, a.pair_users = 0, 0
     torch.set_num_threads(1)
     mesh = open_ring(a)

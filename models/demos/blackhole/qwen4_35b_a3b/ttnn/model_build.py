@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -170,9 +171,11 @@ class FileParts:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleHostLookup, PleTable
 
                 table = PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise)
+                phase("ple_warm_start")
                 self.ple_warm_info = (
                     table.warm() if o.ple_warm else None
                 )  # WP7a: {"before", "after", "secs"} of the page-cache residency
+                phase("ple_warm_done", **(self.ple_warm_info or {}))
                 self.ple_host = PleHostLookup(table, lanes=o.users)
         self._resolved = False
 
@@ -373,7 +376,12 @@ class ConverterLayer:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
             pu = b.opts.mtp_pair_users
             if b.opts.mtp_lanes:
-                lanes = dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                kk = b.opts.mtp_k
+                lanes = (
+                    dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                    if kk == 1
+                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pu or b.opts.live // 2)
+                )  # WP6: k + 1 rows per user (qsa_stock supports rows_per_user 1 | 2 only: the QSA layers of k >= 2 wait for b2-qsa)
             elif L.QSA_CANONICAL_ROWS:
                 # 1x4 mesh (WP4): one program on every chip = the same live lanes on both pairs.  Pair 0 serves the B real users (rows 0..B-1); pair 1's lanes
                 # (rows 16..16+B-1 of a B <= 16 batch) are DEAD ROWS of the plain batch (finite junk in, junk out, never read: every op is row-wise)
@@ -444,6 +452,21 @@ class ConverterLayer:
 
     def mixer_v2(self, block, ctx):
         return self.mix.mixer_v2(block) if self.kind == "gdn" else self.mix.mixer_lanes(block)
+
+    # ---- WP6 (MTP k >= 2): k + 1 rows per user (``mtp_vk.VkCtx``) ----------------------------------------------------------------------------
+    def enable_vk(self, vk):
+        if self.kind == "gdn":
+            self.mix.enable_vk(vk)
+        else:
+            raise NotImplementedError(
+                "MTP k >= 2 needs the QSA lanes chain with rows_per_user = k + 1 (qsa_stock.py supports 1 | 2): b2-qsa"
+            )
+
+    def mixer_vk(self, block, ctx):
+        return self.mix.mixer_vk(block)
+
+    def commit_vk(self):
+        self.mix.commit_vk()
 
     def commit_v2(self):
         if self.kind == "gdn":

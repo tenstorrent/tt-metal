@@ -25,6 +25,7 @@ PR #67897 (eae99625a20: numpy lane hash, mmap gather, persistent payload), every
 
 from __future__ import annotations
 
+import logging
 import mmap
 import os
 import time
@@ -37,6 +38,8 @@ from numpy.lib.stride_tricks import as_strided
 
 from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
 from models.demos.blackhole.qwen4_35b_a3b.tt.ple import HostPLEEmbedding
+
+logger = logging.getLogger(__name__)
 
 
 def ngram_token_ids_decode_step(
@@ -228,9 +231,17 @@ class PleTable:
         t0 = time.perf_counter()
         pages, resident = self._page_scan(advise=True)
         before = resident / max(pages, 1)
+        last = t0
         while resident < pages and time.perf_counter() - t0 < timeout_s:
             time.sleep(poll_s)
             pages, resident = self._page_scan()
+            if (
+                time.perf_counter() - last >= 10
+            ):  # a cold table (evicted by other jobs) makes this loop run for minutes: say so
+                last = time.perf_counter()
+                logger.warning(
+                    "PLE table warm: %.1f %% resident after %.0f s", 100 * resident / max(pages, 1), last - t0
+                )
         return {
             "before": round(before, 4),
             "after": round(resident / max(pages, 1), 4),

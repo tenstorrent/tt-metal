@@ -93,6 +93,8 @@ class ModelOptions:
     mesh_chips: tuple | None = None
     # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``; QWEN4_HC_GATE_ROWS=1 needs ``moe``: ``ple`` raises)
     v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "moe"))
+    # ---- WP6: drafts per round (env QWEN4_MTP_K = 1 | 2 | 3; 1 = the V2 round, bit-identical; >= 2 = ``mtp_vk.MtpVkModel``: k + 1 rows per user, B <= 16 | 10 | 8)
+    mtp_k: int = field(default_factory=lambda: int(os.environ.get("QWEN4_MTP_K", "1")))
     # ---- F-HC: the HC write of sub-block n is absorbed into the HC read of sub-block n + 1 (one program instead of two; bit-identical; default OFF,
     # env QWEN4_HC_ABSORB=1). The write stays a program at the stage / PLE / head boundaries. Needs a layer with ``hc_read_absorbed``.
     hc_absorb: bool = field(default_factory=lambda: os.environ.get("QWEN4_HC_ABSORB", "0") == "1")
@@ -101,6 +103,8 @@ class ModelOptions:
     ar_pack: bool = field(default_factory=lambda: os.environ.get("QWEN4_AR_PACK", "0") == "1")
 
     def __post_init__(self):
+        if self.mtp_k not in (1, 2, 3):
+            raise ValueError(f"mtp_k (QWEN4_MTP_K) must be 1, 2 or 3, got {self.mtp_k!r}")
         if not 1 <= self.live <= self.users:
             raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
 
