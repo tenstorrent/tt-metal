@@ -105,7 +105,7 @@ Tensor slice_merged_dims_to_index(
  * @param is_dim_last_idx Flag indicating if the gather dimension is the last dimension
  * @param is_rank_le_4d Flag indicating if the tensor rank is less than or equal to 4
  * @param padding_index_tensor Optional flag to indicate if this is an index tensor requiring padding (default: false)
- * @param index_tensor_padded_shape Optional shape of the padded index tensor used for slicing (default: empty)
+ * @param index_tensor_transformed_lshape Logical shape of the transformed 4D index tensor for slicing (default: empty)
  * @param index_tensor_lshape Optional untransformed index tensor shape, used for rank > 4 inputs (default: empty)
  *
  * @return Tensor The transformed tensor ready for gather operation
@@ -120,7 +120,7 @@ Tensor pre_gather_transform_tensor(
     const bool is_dim_last_idx,
     const bool is_rank_le_4d,
     const bool padding_index_tensor = false,
-    const ttnn::Shape& index_tensor_padded_shape = {},
+    const ttnn::Shape& index_tensor_transformed_lshape = {},
     const ttnn::Shape& index_tensor_lshape = {}) {
     if (input_tensor.logical_shape() == ttnn::Shape{1}) {
         // Early exit for scalar tensors, return the same tensor
@@ -150,9 +150,9 @@ Tensor pre_gather_transform_tensor(
     const ttsl::SmallVector<uint32_t> step = {1, 1, 1, 1};
     const ttsl::SmallVector<uint32_t> start_index = {0, 0, 0, 0};
     const ttsl::SmallVector<uint32_t> end_index = {
-        index_tensor_padded_shape[0],
-        index_tensor_padded_shape[1],
-        index_tensor_padded_shape[2],
+        index_tensor_transformed_lshape[0],
+        index_tensor_transformed_lshape[1],
+        index_tensor_transformed_lshape[2],
         transformed_tensor.logical_shape()[-1]};
 
     const Tensor sliced_tensor =
@@ -390,7 +390,7 @@ Tensor gather_dispatch(
         input_tensor_is_dim_last_idx,
         input_tensor_is_rank_le_4d,
         false,
-        padded_index_tensor.padded_shape(),
+        padded_index_tensor.logical_shape(),
         original_index_tensor_lshape);
 
     std::optional<Tensor> optional_output_tensor_value = std::nullopt;
