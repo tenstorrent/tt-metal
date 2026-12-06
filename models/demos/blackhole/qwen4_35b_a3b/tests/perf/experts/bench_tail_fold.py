@@ -17,7 +17,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--mode", required=True, choices=["synthetic", "block"])
+ap.add_argument("--mode", required=True, choices=["synthetic", "block", "pieces"])
 ap.add_argument("--live", type=int, required=True)
 ap.add_argument("--trim", type=float, default=1.0091)
 ap.add_argument("--fidelity", default="LoFi")
@@ -135,6 +135,45 @@ try:
                 out_stock = stock_tail(t_tiled, t_idx, t_sc, sh)
                 ttnn.synchronize_device(mesh)
                 compare(f"{name}{'_nanpoison' if poison_dead else ''}", rows(out_stock), f, shared_host)
+    elif (
+        a.mode == "pieces"
+    ):  # trace timing of each piece alone on the same persistent buffers (moe_compute once, outside the traces)
+        se = es.StockExperts(
+            mesh,
+            geo,
+            math_fidelity=getattr(ttnn.MathFidelity, a.fidelity),
+            fp32_dest_acc_en=True,
+            tail="lean",
+            route="pinned",
+            sharded_out=True,
+            ohsd=8,
+            fill=False,
+            mask_scores=True,
+        )
+        se.mask_scores, se.score_trim = False, 1.0
+        idx, sc = es.route_active(g, geo, 20)
+        se.set_inputs(torch.randn(geo.tokens, geo.hidden).to(torch.bfloat16), idx, sc)
+        combine = se._moe_compute(se._idx_l1, se._scores_l1)
+        flat = ttnn.reshape(combine, (geo.top_k * geo.tokens, geo.hidden))
+        tiled = ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True)
+        ttnn.synchronize_device(mesh)
+        res = {}
+        for label, fn in (
+            ("tilize_only", lambda: ttnn.deallocate(ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True))),
+            ("stock_tail_only", lambda: stock_tail(tiled, se._idx_l1, se._scores_l1, sh)),
+            ("fold_tail_only", lambda: fold_tail(flat, se._idx_l1, se._scores_l1, sh)),
+            (
+                "tilize_then_stock_tail",
+                lambda: stock_tail(
+                    ttnn.tilize(flat, memory_config=se.tile_mem, use_multicore=True), se._idx_l1, se._scores_l1, sh
+                ),
+            ),
+        ):
+            fn()  # eager warm-up: program cache must hold every program before trace capture
+            ttnn.synchronize_device(mesh)
+            _first, med, mn, mx = es.time_trace(mesh, fn, reps=10, windows=12)
+            res[label] = dict(median_us=round(med, 2), min_us=round(mn, 2), max_us=round(mx, 2))
+        rec(ev="pieces", live=B, **res)
     else:
         se = es.StockExperts(
             mesh,

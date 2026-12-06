@@ -26,6 +26,10 @@ ap.add_argument("--defs", default="")  # extra kernel defines, comma list NAME[=
 ap.add_argument("--xrows", type=int, default=32)  # compute_only experiments: in0 tile height
 ap.add_argument("--fp32acc", action="store_true", default=True)
 ap.add_argument("--actives", default="8,20,41,64")
+ap.add_argument(
+    "--cases", type=int, default=0, help="gu_pcc: only the first N routing cases (0 = all; the simulator is slow)"
+)
+ap.add_argument("--calls", type=int, default=2, help="gu_pcc: calls per routing case")
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--windows", type=int, default=12)
 ap.add_argument("--out", required=True)
@@ -111,11 +115,11 @@ try:
 
     if a.mode == "gu_pcc":
         q0, q1 = es.quantize_like_device(w0[0], ttnn.bfloat4_b), es.quantize_like_device(w1[0], ttnn.bfloat4_b)
-        for name, idx, scores in es.routing_cases(geo):
+        for name, idx, scores in es.routing_cases(geo)[: a.cases or None]:
             x = torch.randn(32, geo.hidden).to(torch.bfloat16)
             ids, S = set_inputs(x, idx, scores)
             A = int(ids[0, 0])
-            for rpt in range(2):
+            for rpt in range(a.calls):
                 run()
                 ttnn.synchronize_device(mesh)
                 got = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE, 32, geo.inter)
