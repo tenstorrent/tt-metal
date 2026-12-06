@@ -1,0 +1,8 @@
+{
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved4]": {
+    "out_scheme": {
+      "declared": "interleaved",
+      "captured": "width_sharded"
+    }
+  }
+}

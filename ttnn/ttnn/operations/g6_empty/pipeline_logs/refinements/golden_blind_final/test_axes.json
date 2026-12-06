@@ -1,0 +1,97 @@
+{
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x1x1280_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x32x20480_l1ws-dtype=BFLOAT16-layout=TILE-out_scheme=width_sharded]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x8x1x1280_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x8x1280_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x8x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x8x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x16x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x16x1x1280_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x16x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op[empty_1x1x16x1280_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved0]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x32x20480_l1ws-dtype=BFLOAT16-layout=TILE-out_scheme=width_sharded0]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved1]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved2]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved3]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved4]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x1x5120_dram-dtype=BFLOAT16-layout=TILE-out_scheme=interleaved5]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty/test_golden.py::test_op_loose[empty_1x1x32x20480_l1ws-dtype=BFLOAT16-layout=TILE-out_scheme=width_sharded1]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "out_scheme": "width_sharded"
+  }
+}

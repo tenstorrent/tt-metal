@@ -1,0 +1,16 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16"
+    ],
+    "layout": [
+      "TILE"
+    ],
+    "out_scheme": [
+      "interleaved",
+      "width_sharded"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}
