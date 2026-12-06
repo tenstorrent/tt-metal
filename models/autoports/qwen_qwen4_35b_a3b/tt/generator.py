@@ -45,6 +45,9 @@ MULTI_KERNEL = os.path.join(MF, "kernels", "gen", "page_copy.cpp")
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp: table page + NBUF x UNIT_MAX)
 QSA_LAYERS = tuple(range(3, 40, 4))
 PF_BUCKETS = os.environ.get("QWEN4_PREFILL_BUCKETS", "1") == "1"  # 0: exact chunk lengths (bisect only; compiles per S)
+# QWEN4_BT_SYNC=1 (default off; hang lead): before any block-table write, wait until every enqueued replay / copy has
+# finished (ttnn.synchronize_device), so the host -> device write into bt cannot land while a replay still reads it
+BT_SYNC = os.environ.get("QWEN4_BT_SYNC", "0") == "1"
 
 
 def _pf_opts():
@@ -651,6 +654,8 @@ class Qwen4Generator:
         st = self.state
         for s, pt_row in rows.items():
             st.bt[s] = GC.device_bt(torch.as_tensor(pt_row).reshape(1, -1), st.max_blocks, rows=1)[0]
+        if BT_SYNC:
+            ttnn.synchronize_device(self.mesh)
         st.set_block_table(st.bt)
 
     def prefill(self, tokens, starts, ends, page_table, slots, mamba_state, sampling, intermediate):
