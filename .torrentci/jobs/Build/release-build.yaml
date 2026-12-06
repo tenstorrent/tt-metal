@@ -38,11 +38,8 @@ jobs:
       # Keep git in cached sources (no .git) from finding tt-metal's repo.
       - name: GIT_CEILING_DIRECTORIES
         value: /workspace/.cpmcache
-    # CPM source cache: configure takes 25 s warm, 162 s cold.
-    cache:
-      key: 'cpm-v1-${ref_name}-${commit_sha}'
-      restore-keys: ['cpm-v1-${ref_name}-', cpm-v1-]
-      save-paths: [.cpmcache]
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
     artifacts:
       publish:
         # The build tree GitHub's ttm_any tarball carries, for the test jobs.
@@ -145,9 +142,3 @@ jobs:
               LD_LIBRARY_PATH="$PWD/build/lib" auditwheel repair -w wheelhouse wheelhouse-raw/*.whl
             - ls -1sh wheelhouse/*.whl
             - tar -cf wheelhouse.tar -C wheelhouse .
-      - id: cpm-cache-save
-        kind: shell
-        shell:
-          run:
-            # An unchanged restored tree is already stored; don't re-upload it.
-            - if [ -f /tmp/cpm-unchanged ]; then rm -rf .cpmcache; fi
