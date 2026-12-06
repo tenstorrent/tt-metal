@@ -227,6 +227,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef LLK_TRISC_ISOLATE_SFPU
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -242,6 +243,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     if constexpr (unpack_to_dest)
     {
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         _llk_math_eltwise_sfpu_init_();
         const auto num_blocks = dest_section_count(TILE_CNT, NUM_TILES_IN_BLOCK);
         for (std::uint32_t block = 0; block < num_blocks; ++block)
