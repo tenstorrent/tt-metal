@@ -3,8 +3,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""noc_a2a.py: N2, the on-chip network-on-chip all-to-all check,
-right after G3b (chunk_load.py rw_after).
+"""noc_a2a.py: N2, the on-chip network-on-chip all-to-all check.
 
 Every pass moves one uint32 ROW_MAJOR tensor over the whole compute grid of every chip and reads it back after each leg:
   host>DRAM   host write to interleaved DRAM (page r in bank r % banks)
@@ -19,7 +18,7 @@ Every pass moves one uint32 ROW_MAJOR tensor over the whole compute grid of ever
               each receiver INC times (one per sender direction). Every receiver waits for both counts and records them;
               each must be exactly INC (a lost or doubled increment, or a wait that timed out, is a semaphore FAIL).
               Even passes run on NOC0 (data movement RISC 0), odd passes on NOC1 (RISC 1, multicast corners swapped).
-The shard copies (to_memory_config) read on NOC0 and write on NOC1; chunk_load.py logs the NOC of every leg (NOCS).
+The shard copies (to_memory_config) read on NOC0 and write on NOC1 (NOCS names the NOC of every leg).
 Each readback is compared bit for bit with the host's own copy (L1mc with the DRAM>L1h readback it multicasts). A word
 is charged to the first leg where it went wrong, with that leg's source and destination (logical core x,y in the grid,
 ROW_MAJOR shard order, or DRAM bank). The value of word (row, col) is a hash of row, col and pass, and odd passes invert
