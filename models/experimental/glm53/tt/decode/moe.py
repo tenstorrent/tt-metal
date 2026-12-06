@@ -314,7 +314,7 @@ class GLM53MoE:
         host = _relayout_experts(ctx, ep, pieces)
         ttnn.deallocate(ep)
         if path is not None:
-            ttnn.dump_tensor(path, host)
+            ttnn.dump_tensor(path, host, mode=ttnn.DumpTensorMode.LOCAL)  # this host's cache
         return ttnn.to_device(host, ctx.device, memory_config=DRAM)
 
     def _route_scores(self, x: ttnn.Tensor, decode: bool):

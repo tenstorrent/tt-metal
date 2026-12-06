@@ -593,6 +593,9 @@ class WeightLoader:
             memory_config=DRAM,
             cache_file_name=stem,
             mesh_mapper=mapper,
+            # each host keeps its own cache of the stages it runs; the default DISTRIBUTED_GATHER gathers the tensor
+            # over every rank of a multi-host job, writes it on rank 0's host, and barriers every rank
+            cache_dump_mode=ttnn.DumpTensorMode.LOCAL,
         )
 
 

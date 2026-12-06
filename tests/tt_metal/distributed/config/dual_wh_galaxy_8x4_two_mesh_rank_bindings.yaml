@@ -1,0 +1,10 @@
+# Two Wormhole Galaxies, one per host, as two 8x4 meshes of one fabric (see the mesh graph descriptor below): rank 0
+# owns the first host's Galaxy as mesh 0, rank 1 the second's as mesh 1. Which host is which comes from the MPI
+# rankfile (models/experimental/glm53/demo/run_multihost_decode.sh writes one).
+rank_bindings:
+  - rank: 0
+    mesh_id: 0
+  - rank: 1
+    mesh_id: 1
+
+mesh_graph_desc_path: "tests/tt_metal/tt_fabric/custom_mesh_descriptors/dual_wh_galaxy_8x4_two_mesh.textproto"

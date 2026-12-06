@@ -20,6 +20,12 @@ With fewer than all 78 layers the text is not meaningful; the test measures the 
 Run::
 
     pytest -s models/experimental/glm53/tests/decode/test_full_model_decode_demo.py
+
+Multi-host: run under ``tt-run`` (``demo/run_multihost_decode.sh`` launches it on two Galaxies), one rank a host. Each
+rank opens its own mesh and fills its stage slots (``GLM53_TP=8``: its mesh's columns) in pipeline order: rank 0 takes
+the first stages, the next rank the stages after, and so on (``GLM53_STAGES_PER_RANK``, e.g. ``4,1``, sets the counts).
+So the full 78 layers at 16 a stage are rank 0's four columns (layers 0-63) and one column of rank 1 (64-77, with the
+LM head). Only the rank driving the last stage reads and logs tokens and timings.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ PER_STAGE = int(os.environ.get("GLM53_LAYERS_PER_STAGE", 6 if TP == 4 else 12))
 MAX_NEW = int(os.environ.get("GLM53_MAX_NEW_TOKENS", 128))
 MAX_SEQ = int(os.environ.get("GLM53_MAX_SEQ", 4096))
 AHEAD = int(os.environ.get("GLM53_AHEAD", 32))
+STAGES_PER_RANK = os.environ.get("GLM53_STAGES_PER_RANK")
 PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious ten year old."
 
 
@@ -58,7 +65,9 @@ def test_full_model_decode_demo(request) -> None:
     stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
     cfg = Glm53Config.from_json(SNAPSHOT)
     n_stages = -(-N_LAYERS // PER_STAGE)
-    assert n_stages <= len(stages), f"{N_LAYERS} layers at {PER_STAGE} per stage need {n_stages} stages"
+    stage_ranks, rank = assign_stages(n_stages, len(stages))
+    mine = [s for s, r in enumerate(stage_ranks) if r == rank]
+    is_last = n_stages - 1 in mine
     headers = shard_headers(SNAPSHOT)
     model_src = ModelSource(SNAPSHOT)
     tok = load_tokenizer(SNAPSHOT)
@@ -66,12 +75,12 @@ def test_full_model_decode_demo(request) -> None:
 
     t0 = time.perf_counter()
     pipe = []
-    for s in range(n_stages):
+    for k, s in enumerate(mine):
         layer_ids = list(range(s * PER_STAGE, min(N_LAYERS, (s + 1) * PER_STAGE)))
         ts = time.perf_counter()
         pipe.append(
             GLM53DecodeStage(
-                TPContext(stages[s]),
+                TPContext(stages[k]),
                 cfg,
                 layer_ids,
                 lambda i: LayerSource(i, SNAPSHOT, headers),
@@ -82,26 +91,29 @@ def test_full_model_decode_demo(request) -> None:
                 last=s == n_stages - 1,
             )
         )
-        used = ttnn.get_memory_view(stages[s], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
+        used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
         logger.info(
-            f"stage {s}: layers {layer_ids} built in {time.perf_counter() - ts:.0f} s, DRAM {used:.2f} GB / chip"
+            f"rank {rank} stage {s}: layers {layer_ids} built in {time.perf_counter() - ts:.0f} s, DRAM {used:.2f} GB / chip"
         )
     logger.info(f"model built in {time.perf_counter() - t0:.0f} s")
 
     t0 = time.perf_counter()
-    dec = GLM53TracedDecoder(pipe, MAX_SEQ)
+    dec = GLM53TracedDecoder(pipe, MAX_SEQ, stage_ranks if len(set(stage_ranks)) > 1 else None)
     logger.info(f"warm-up + trace capture: {time.perf_counter() - t0:.1f} s")
     try:
         t0 = time.perf_counter()
         first = dec.prefill(ids)
         dt = time.perf_counter() - t0
-        logger.info(f"prompt: {len(ids)} tokens replayed in {dt:.2f} s ({len(ids) / dt:.1f} tok/s, host-fed)")
+        if is_last:
+            logger.info(f"prompt: {len(ids)} tokens replayed in {dt:.2f} s ({len(ids) / dt:.1f} tok/s, host-fed)")
 
         results = {}
         for ahead in (AHEAD, 1):
             t0 = time.perf_counter()
             gen = dec.generate(MAX_NEW, ahead=ahead)
             dt = time.perf_counter() - t0
+            if not is_last:  # this rank only posted its stages' steps
+                continue
             results[ahead] = (MAX_NEW / dt, dt / MAX_NEW * 1e3)
             logger.info(
                 f"generate {MAX_NEW} tokens, {ahead} step(s) ahead: {MAX_NEW / dt:.2f} tok/s "
@@ -110,9 +122,32 @@ def test_full_model_decode_demo(request) -> None:
             assert len(gen) == MAX_NEW
             if ahead == AHEAD:
                 logger.info(f"GENERATED ({N_LAYERS} of {cfg.num_hidden_layers} layers): {tok.decode([first] + gen)!r}")
-        logger.info(
-            f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}: {results[AHEAD][0]:.2f} tok/s "
-            f"({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
-        )
+        if is_last:
+            hosts = f", {len(set(stage_ranks))} ranks (stage ranks {stage_ranks})" if len(set(stage_ranks)) > 1 else ""
+            logger.info(
+                f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}{hosts}: {results[AHEAD][0]:.2f} "
+                f"tok/s ({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
+            )
     finally:
         dec.release()
+        if len(set(stage_ranks)) > 1:
+            ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
+
+
+def assign_stages(n_stages: int, slots: int) -> tuple[list[int], int]:
+    """``(rank of every pipeline stage, this rank)``: each rank of the job takes ``slots`` stages (its mesh's row or
+    column submeshes), in pipeline order, or ``GLM53_STAGES_PER_RANK`` of them."""
+    world = int(ttnn.distributed_context_get_size()) if ttnn.distributed_context_is_initialized() else 1
+    rank = int(ttnn.distributed_context_get_rank()) if world > 1 else 0
+    if STAGES_PER_RANK:
+        counts = [int(c) for c in STAGES_PER_RANK.split(",")]
+        assert len(counts) == world, f"GLM53_STAGES_PER_RANK={STAGES_PER_RANK}: one count per rank ({world})"
+    else:
+        counts, left = [], n_stages
+        for _ in range(world):
+            counts.append(min(slots, left))
+            left -= counts[-1]
+    assert sum(counts) == n_stages, f"{n_stages} stages ({N_LAYERS} layers at {PER_STAGE}) on ranks taking {counts}"
+    assert max(counts) <= slots, f"stages per rank {counts}: a rank has {slots} stage slots"
+    assert all(counts), f"stages per rank {counts}: every rank of the job needs a stage"
+    return [r for r, c in enumerate(counts) for _ in range(c)], rank

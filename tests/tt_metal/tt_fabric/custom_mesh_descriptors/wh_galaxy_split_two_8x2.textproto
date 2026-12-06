@@ -1,0 +1,27 @@
+# One Wormhole Galaxy split into two 8x2 meshes, one rank (process) each, joined by the Galaxy's own links between
+# its column halves. No pinnings: tt-run's new mode (-m) discovers which chips form each mesh. A one-host stand-in for
+# two Galaxies on two hosts (dual_wh_galaxy_8x4_two_mesh.textproto), used by
+# models/experimental/glm53/demo/run_multihost_decode.sh --split.
+
+mesh_descriptors {
+  name: "Half_8x2"
+  arch: WORMHOLE_B0
+  device_topology { dims: [ 8, 2 ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 4 policy: RELAXED }
+}
+
+graph_descriptors {
+  name: "G0"
+  type: "FABRIC"
+  instances { mesh { mesh_descriptor: "Half_8x2" mesh_id: 0 } }
+  instances { mesh { mesh_descriptor: "Half_8x2" mesh_id: 1 } }
+
+  connections {
+    nodes { mesh { mesh_descriptor: "Half_8x2" mesh_id: 0 } }
+    nodes { mesh { mesh_descriptor: "Half_8x2" mesh_id: 1 } }
+    channels { count: 4 policy: RELAXED }
+  }
+}
+
+top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }

@@ -25,6 +25,13 @@ Trace forms (each stage keeps one per role):
   last    ``loop``: the next packet goes to the host and back to stage 0 (the last prompt token, and generation).
 Every form runs once eagerly first (compiling its programs) at the scratch positions ``max_seq - 2`` and
 ``max_seq - 1``, whose cache rows no real step ever selects; then each is captured.
+
+Across hosts (``stage_ranks``): the pipeline continues on another host's Galaxy, as deepseek_v41_flash's disaggregated
+servers do -- the hosts are the ranks of one ``tt-run`` job, each its own mesh of one fabric (a two-mesh mesh graph
+descriptor), so a stage on one host reaches a stage on the other over the inter-host links. Where DeepSeek pushes the
+KV cache with fabric writes to addresses swapped over TCP, the per-step stream here (the hidden row and packet forward,
+the next packet back to stage 0) stays a D2D socket: the boundary link is a rank-scoped ``MeshSocket`` whose two ends
+the two ranks build, and the traces send and receive on it exactly as on a local link.
 """
 
 from __future__ import annotations
@@ -62,14 +69,36 @@ def packet(token: int, pos: int) -> torch.Tensor:
     return p
 
 
-def socket_pair(sender_mesh, receiver_mesh):
-    """Rank-to-rank D2D socket pair between two ``1 x tp`` stages (L1 FIFOs: sends out of DRAM deliver zeros)."""
-    connections = [
+def _socket_connections(mesh_shape) -> list:
+    """Chip ``c`` of the sending stage to chip ``c`` of the receiving one (stages of the same shape)."""
+    return [
         ttnn.SocketConnection(ttnn.MeshCoreCoord(c, D2D_CORES[0]), ttnn.MeshCoreCoord(c, D2D_CORES[1]))
-        for c in ttnn.MeshCoordinateRange(sender_mesh.shape)
+        for c in ttnn.MeshCoordinateRange(mesh_shape)
     ]
-    config = ttnn.SocketConfig(connections, ttnn.SocketMemoryConfig(ttnn.BufferType.L1, D2D_L1_BYTES))
+
+
+def socket_pair(sender_mesh, receiver_mesh):
+    """D2D socket pair between two stages of this process (L1 FIFOs: sends out of DRAM deliver zeros)."""
+    config = ttnn.SocketConfig(
+        _socket_connections(sender_mesh.shape), ttnn.SocketMemoryConfig(ttnn.BufferType.L1, D2D_L1_BYTES)
+    )
     return ttnn.create_socket_pair(sender_mesh, receiver_mesh, config)
+
+
+def rank_socket(mesh, sender_rank: int, receiver_rank: int):
+    """This process's end of a D2D socket to (or from) a stage another rank drives -- in a multi-host run, a stage on
+    another host's Galaxy (a separate mesh of the same fabric, reached over the inter-host links).
+
+    Rank-scoped: the two ranks each build their own end, in the same order on both (the constructor swaps endpoint
+    descriptors with the peer rank and then barriers with it), and chip ``c`` of the sender stage talks to chip ``c``
+    of the receiver stage (submesh-local coordinates, so the two stages must have the same shape)."""
+    config = ttnn.SocketConfig(
+        _socket_connections(mesh.shape),
+        ttnn.SocketMemoryConfig(ttnn.BufferType.L1, D2D_L1_BYTES),
+        sender_rank=sender_rank,
+        receiver_rank=receiver_rank,
+    )
+    return ttnn.MeshSocket(mesh, config)
 
 
 def _l1_zeros(ctx: TPContext, shape, dtype) -> ttnn.Tensor:
@@ -315,19 +344,51 @@ class _StageTrace:
 
 class GLM53TracedDecoder:
     """``prefill(ids) -> next token`` (one traced step per prompt token) and ``generate(n) -> tokens`` (the token
-    loop on device, traces posted ahead) over ``stages`` (:class:`GLM53DecodeStage`, in pipeline order)."""
+    loop on device, traces posted ahead) over ``stages`` (:class:`GLM53DecodeStage`, in pipeline order).
 
-    def __init__(self, stages: list[GLM53DecodeStage], max_seq: int):
-        assert stages[0].first and stages[-1].last
-        self.stages = [_StageTrace(s) for s in stages]
+    Multi-host: with ``stage_ranks`` (the rank of every stage of the whole pipeline, in order), ``stages`` are only the
+    ones this rank drives, and every rank of the ``tt-run`` job builds its decoder with the same ``stage_ranks`` and
+    makes the same calls (``prefill`` with the same ids, ``generate`` with the same ``n``). A link between stages of
+    different ranks is a rank-scoped :func:`rank_socket` over the fabric; the rest stay :func:`socket_pair`. The
+    ranks need no host-side handshake per step: the stage traces wait on their in-trace receives. The rank driving
+    stage 0 writes the prompt packets; only the rank driving the last stage reads tokens (the others' ``prefill``
+    returns ``None`` and ``generate`` ``[]``, once their steps are posted)."""
+
+    def __init__(self, stages: list[GLM53DecodeStage], max_seq: int, stage_ranks: Optional[list[int]] = None):
+        if stage_ranks is None:
+            stage_ranks, rank = [0] * len(stages), 0
+        else:
+            rank = int(ttnn.distributed_context_get_rank())
+        self.rank, self.stage_ranks = rank, list(stage_ranks)
+        mine = [i for i, r in enumerate(self.stage_ranks) if r == rank]
+        assert len(mine) == len(stages), f"rank {rank} drives stages {mine}, but was given {len(stages)}"
+        assert all(b == a + 1 for a, b in zip(mine, mine[1:])), f"rank {rank}'s stages {mine} are not consecutive"
+        n = len(self.stage_ranks)
+        for i, st in zip(mine, stages):
+            assert st.first == (i == 0) and st.last == (i == n - 1), f"stage {i}: first / last flags"
+        self.n_stages = n
+        self.stages = {i: _StageTrace(s) for i, s in zip(mine, stages)}  # global stage index -> trace
         self.max_seq = max_seq
         self.max_pos = max_seq - 2  # max_seq - 2 / - 1 are the warm-up's scratch rows
-        # every socket and persistent buffer exists before the first trace on any stage
-        for a, b in zip(self.stages, self.stages[1:]):
-            a.send, b.recv = socket_pair(a.stage.ctx.device, b.stage.ctx.device)
-        first, last = self.stages[0], self.stages[-1]
-        if len(self.stages) > 1:
-            last.loop_send, first.loop_recv = socket_pair(last.stage.ctx.device, first.stage.ctx.device)
+        # every socket and persistent buffer exists before the first trace on any stage; the links are visited in the
+        # same order on every rank, which builds its rank-scoped ends in that order
+        links = [(i, i + 1, "send", "recv") for i in range(n - 1)]
+        if n > 1:
+            links.append((n - 1, 0, "loop_send", "loop_recv"))
+        if len(set(self.stage_ranks)) > 1:
+            # a rank-scoped socket's handshake waits only seconds for its peer: start once every rank has built its
+            # stages (their weight loads differ by minutes)
+            ttnn.distributed_context_barrier()
+        for a, b, tx, rx in links:
+            ra, rb = self.stage_ranks[a], self.stage_ranks[b]
+            if ra == rank and rb == rank:
+                s, r = socket_pair(self.stages[a].stage.ctx.device, self.stages[b].stage.ctx.device)
+                setattr(self.stages[a], tx, s)
+                setattr(self.stages[b], rx, r)
+            elif ra == rank:
+                setattr(self.stages[a], tx, rank_socket(self.stages[a].stage.ctx.device, ra, rb))
+            elif rb == rank:
+                setattr(self.stages[b], rx, rank_socket(self.stages[b].stage.ctx.device, ra, rb))
         self.pos = 0
         # A ``loop`` step on the last stage sends the next packet back to stage 0, and that send only completes once
         # stage 0 receives it: after prefill / generate one such packet is outstanding (generate continues from it).
@@ -336,48 +397,63 @@ class GLM53TracedDecoder:
         self._warm_up_and_capture()
 
     @property
-    def first(self) -> _StageTrace:
-        return self.stages[0]
+    def first(self) -> Optional[_StageTrace]:
+        """Stage 0's trace, if this rank drives it."""
+        return self.stages.get(0)
 
     @property
-    def last(self) -> _StageTrace:
-        return self.stages[-1]
+    def last(self) -> Optional[_StageTrace]:
+        """The last stage's trace, if this rank drives it."""
+        return self.stages.get(self.n_stages - 1)
 
     def _run(self, first_form: str, last_form: str, eager: bool) -> None:
-        for i, st in enumerate(self.stages):
-            form = (i == 0 and first_form == "loop", i == len(self.stages) - 1 and last_form == "loop")
+        for i, st in self.stages.items():
+            form = (i == 0 and first_form == "loop", i == self.n_stages - 1 and last_form == "loop")
             st.graph(form) if eager else st.replay(form)
+
+    def _write(self, p: torch.Tensor) -> None:
+        if self.first is not None:
+            self.first.write_packet(p)
+
+    def _read(self) -> Optional[torch.Tensor]:
+        return self.last.read_packet() if self.last is not None else None
 
     def _warm_up_and_capture(self) -> None:
         """Compile every form eagerly at the scratch rows (host -> loop at max_seq - 2, then loop -> host at
         max_seq - 1, which consumes the looped packet), then capture each."""
-        self.first.write_packet(packet(0, self.max_seq - 2))
+        self._write(packet(0, self.max_seq - 2))
         self._run("host", "loop", eager=True)
-        self.last.read_packet()
+        self._read()
         self._run("loop", "host", eager=True)
-        self.last.read_packet()
-        for st in self.stages:
+        self._read()
+        for st in self.stages.values():
             for f in st.forms():
                 st.capture(f)
 
-    def prefill(self, ids: list[int]) -> int:
-        """Feeds the prompt one token per step (positions ``pos ..``) -> the first generated token. The last prompt
-        step also hands that token to stage 0 for ``generate``."""
+    def prefill(self, ids: list[int]) -> Optional[int]:
+        """Feeds the prompt one token per step (positions ``pos ..``) -> the first generated token (``None`` on a rank
+        without the last stage). The last prompt step also hands that token to stage 0 for ``generate``."""
         assert self.pos + len(ids) <= self.max_pos
         nxt = None
         for j, tok in enumerate(ids):
-            self.first.write_packet(packet(tok, self.pos))
+            self._write(packet(tok, self.pos))
             self._run("host", "loop" if j == len(ids) - 1 else "host", eager=False)
-            nxt = self.last.read_packet()
+            nxt = self._read()
             self.pos += 1
         self.loop_pending = True
-        return int(nxt[0])
+        return None if nxt is None else int(nxt[0])
 
     def generate(self, n: int, ahead: int = 32, on_token: Optional[Callable[[int, int], None]] = None) -> list[int]:
         """``n`` more tokens, the loop closed on device. Keeps up to ``ahead`` steps of traces posted beyond the
-        token being read (``ahead`` < MAX_AHEAD: a posted step's output must fit the D2H FIFO)."""
+        token being read (``ahead`` < MAX_AHEAD: a posted step's output must fit the D2H FIFO). A rank without the
+        last stage reads nothing: it posts all ``n`` steps (each parks on its receive) and returns ``[]``."""
         assert 0 < ahead <= MAX_AHEAD and self.pos + n <= self.max_pos
         assert self.loop_pending, "generate continues from prefill's (or the previous generate's) looped packet"
+        if self.last is None:
+            for _ in range(n):
+                self._run("loop", "loop", eager=False)
+            self.pos += n
+            return []
         out: list[int] = []
         posted = 0
         while len(out) < n:
@@ -393,13 +469,15 @@ class GLM53TracedDecoder:
         return out
 
     def drain(self) -> None:
-        """Receives the outstanding looped packet on stage 0 (eagerly), so the last stage's send completes."""
-        if self.loop_pending and self.first.loop_recv is not None:
+        """Receives the outstanding looped packet on stage 0 (eagerly), so the last stage's send completes; then
+        waits for this rank's stages to finish (on the other ranks, until stage 0's rank has drained)."""
+        if self.loop_pending and self.first is not None and self.first.loop_recv is not None:
             ttnn.experimental.recv_direct_async(self.first.pkt, self.first.loop_recv)
-            ttnn.synchronize_device(self.first.stage.ctx.device)
-            self.loop_pending = False
+        self.loop_pending = False
+        for st in self.stages.values():
+            ttnn.synchronize_device(st.stage.ctx.device)
 
     def release(self) -> None:
         self.drain()
-        for st in self.stages:
+        for st in self.stages.values():
             st.release()
