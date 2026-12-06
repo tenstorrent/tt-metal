@@ -1,7 +1,28 @@
 # Task 1369: head-dip hold in the full-size forwards only (arm A), device rows
 
-State 2026-12-05 15:19 PST.
+State 2026-12-05 17:00 PST: CLOSED with a closing answer. Arm A does not remove the head dip; nothing landed.
 
+## Result
+- Answer for order o497 (a proposal to the user): /home/smarton/fasth3/private/head-dip-rate/hold-A/ANSWER-o497.txt
+- 5-seed rows (blx04 jobs 069 Euler, 070 LCM; tree 9c0abb1b68b5; seeds 42 43 49 44 50; same noise 5 of 5):
+  hold-A/rows-lcm.txt, rows-euler.txt. R1 fails on both blocks (LCM: A 0 13 0 10 1 | served 0 13 0 13 1; Euler: A 18 6
+  14 0 0 | served 18 7 14 0 0); R7 holds (largest rise +0.002). Arm A is closed by the rule.
+- Arm H's two-pass clips of task 1356 by R7: hold-A/rows-H-R7.txt (`harness/bin/fasth3-cpu python_env/bin/python -I
+  tt-project/t1369/r7h.py /home/smarton/fasth3/private/head-dip-rate/input/clips-2p`): fails (f239 0.854 against 0.688).
+- Arms B and C sized, not built: RULE-HOLD-ADD-1369.txt A7 (B about 40 lines + tests, C 60-100 lines).
+- Pairs at 1280 px: /home/smarton/fasth3/private/head-dip-rate/pairs-A/1280/ (pairs1280.sh; 10 of A, 2 of H). The
+  1920 px pairs, head windows, difference clips and opening sheets are one folder up.
+- Coordinator update of 16:34 PST: no 10-seed job for A, nothing of A to ltx-rt, the local branch stays as it is
+  (head 9c0abb1b68b5, not pushed).
+- The dynamic_degree scoring (score1369e / score1369l) was stopped at 16:55 PST with `ttp detach --stop`; no score was
+  read (RULE-HOLD asks VBench only at the 10-seed stage): RULE-HOLD-ADD-1369.txt A8. No vb-<block>-dynamic_degree.txt exists.
+
+## If the work is picked up again
+- Nothing runs. The user decides between: a CPU-only run of the card's ComfyUI small pass on the seeds that duck (copies
+  under /home/smarton/fasth3/data/t1094/dl-comfy and /home/smarton/fasth3/data/t1030/card), arm B, or leaving the dip.
+- The 10-seed driver is still here (`both1369.sh ten`); it is for an arm that holds R1 and R7 on 5 seeds. None does.
+
+## Earlier state (15:19 PST), kept for the record
 ## Done
 - Branch `ttp/t1369-continue-head-dip-hold-that-keeps-motion`, head 9c0abb1b68b5 = ltx-rt 5a0f0eada81f + c483a076c3e5
   (the `full` value of MINIMAX_H3_FIRST_LATENT_HOLD, cherry-pick of 08197d982817) + 9c0abb1b68b5 (the four clean-ups).
