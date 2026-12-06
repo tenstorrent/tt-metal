@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# GLM-5.3 pipeline-parallel decode over two Wormhole Galaxies, one per host: the two hosts are the ranks of ONE tt-run
+# job, each its own 8x4 mesh of a two-mesh fabric (as deepseek_v41_flash's run_d_p_servers.sh joins its prefill and
+# decode Galaxies). The control plane of a two-mesh fabric all-gathers over every rank when it starts, so both come up
+# together, and one exiting ends the job. Every rank runs test_full_model_decode_demo.py; rank 0 (this host) drives
+# the first stages, rank 1 the rest, and the stage links across the hosts are rank-scoped D2D sockets.
+#
+# Run on the first host from the repo root, venv active. The second host has the same checkout, built, at the same
+# path (tt-run starts its rank there), the GLM-5.3 checkpoint, and an expert cache of ITS layers
+# (tools/fill_expert_cache.py --layers ...); it takes passwordless ssh at PEER_IP. The MPI interface is the one each
+# host routes to the other through; MPI_IFACE overrides it.
+#
+#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh            # 78 layers, TP8, 16 a stage
+#   GLM53_DECODE_LAYERS=64 PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh
+#
+# --split: no second host; this Galaxy split into two 8x2 meshes, one per rank (wh_galaxy_split_two_8x2 descriptor,
+# rank bindings discovered by tt-run's new mode), so the same
+# cross-rank sockets run on one host -- a check of the multi-host path that needs one machine:
+#
+#   models/experimental/glm53/demo/run_multihost_decode.sh --split               # 64 layers: 2 stages a rank
+#
+# --link-check: instead of the model, demo/multihost_link_check.py passes rows over the boundary sockets both ways and
+# checks them byte for byte (run it first on a new pair of hosts, and after re-cabling or a reset):
+#
+#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --link-check
+#
+# The demo's settings pass through the environment (GLM53_TP, GLM53_DECODE_LAYERS, GLM53_LAYERS_PER_STAGE,
+# GLM53_STAGES_PER_RANK, GLM53_MAX_NEW_TOKENS, ...): tt-run forwards only TT_* variables to a remote rank (and an
+# -x in --mpi-args reaches only rank 0's app context), so every GLM53_* / GLM_* one set here goes on the ranks'
+# command line (env K=V ...). Logs are tagged [1,0] / [1,1] by rank.
+set -euo pipefail
+
+SCRIPT=models/experimental/glm53/demo/run_multihost_decode.sh
+TEST=models/experimental/glm53/tests/decode/test_full_model_decode_demo.py
+CFG=tests/tt_metal/distributed/config
+
+if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
+  [ -f "$SCRIPT" ] || { echo "run from the repo root" >&2; exit 2; }
+  export TT_METAL_HOME=$PWD
+  export GLM53_TP=${GLM53_TP:-8}
+  split=0
+  for arg in "$@"; do
+    case "$arg" in
+      --split) split=1 ;;
+      --link-check) export GLM53_MULTIHOST_RUN=link ;;
+      *) echo "unknown argument $arg" >&2; exit 2 ;;
+    esac
+  done
+  rank_cmd() {  # the ranks' command: every GLM53_* / GLM_* variable set here, then this script
+    local v cmd=(env)
+    for v in $(compgen -e | grep -E '^GLM(53)?_'); do cmd+=("$v=${!v}"); done
+    printf '%q ' "${cmd[@]}" bash "$PWD/$SCRIPT"
+  }
+  if [ $split = 1 ]; then
+    export GLM53_MESH_SHAPE=8x2 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-64}
+    export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
+    echo "one host, the Galaxy as two 8x2 meshes: ${GLM53_DECODE_LAYERS} layers, ${GLM53_LAYERS_PER_STAGE} a stage"
+    exec tt-run -m tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_galaxy_split_two_8x2.textproto \
+      --hosts "$(hostname)" --mpi-args "--bind-to none --tag-output" $(rank_cmd)
+  fi
+  export GLM53_MESH_SHAPE=8x4 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-78}
+  export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
+  [ -n "${PEER_IP:-}" ] || { echo "set PEER_IP to the second host's IP (or pass --split)" >&2; exit 2; }
+  route=$(ip -o route get "$PEER_IP") || { echo "no route to PEER_IP=$PEER_IP" >&2; exit 2; }
+  iface=$(sed -n 's/.* dev \([^ ]*\).*/\1/p' <<<"$route")
+  src=$(sed -n 's/.* src \([^ ]*\).*/\1/p' <<<"$route")
+  remote=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$PEER_IP" bash -s -- "$src" <<'REMOTE'
+hostname
+ip -o route get "$1" | sed -n 's/.* dev \([^ ]*\).*/\1/p'
+REMOTE
+  ) || { echo "ssh to PEER_IP=$PEER_IP failed (the launch needs passwordless ssh there)" >&2; exit 2; }
+  HOST0=$(hostname)
+  HOST1=$(sed -n 1p <<<"$remote")
+  peer_iface=$(sed -n 2p <<<"$remote")
+  if [ -z "${MPI_IFACE:-}" ]; then
+    [ -n "$iface" ] && [ -n "$peer_iface" ] || { echo "no interface between the hosts; set MPI_IFACE" >&2; exit 2; }
+    if [ "$peer_iface" = "$iface" ]; then
+      MPI_IFACE=$iface
+    else  # each host rejects the other's interface name: name the subnet they share instead
+      MPI_IFACE=$(python3 -c "import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)" \
+        "$(ip -o -4 addr show dev "$iface" | awk '{print $4}' | head -1)")
+    fi
+  fi
+  echo "rank 0: $HOST0, rank 1: $HOST1 ($PEER_IP), MPI interface: $MPI_IFACE;" \
+    "${GLM53_DECODE_LAYERS} layers, ${GLM53_LAYERS_PER_STAGE} a stage"
+  rankfile=$(mktemp /tmp/glm53_multihost.XXXXXX.rankfile)
+  printf 'rank 0=%s slot=0\nrank 1=%s slot=0\n' "$HOST0" "$HOST1" > "$rankfile"
+  exec tt-run --rank-binding $CFG/dual_wh_galaxy_8x4_two_mesh_rank_bindings.yaml \
+    --mpi-args "--host $HOST0,$HOST1 --map-by rankfile:file=$rankfile \
+      --mca btl self,tcp --mca btl_tcp_if_include $MPI_IFACE \
+      --bind-to none --tag-output" \
+    $(rank_cmd)
+fi
+
+cd "$TT_METAL_HOME"
+export PYTHONPATH=$TT_METAL_HOME LD_LIBRARY_PATH=$TT_METAL_HOME/build/lib VIRTUAL_ENV=$TT_METAL_HOME/python_env
+echo "rank $OMPI_COMM_WORLD_RANK on $(hostname): $(env | grep -E '^GLM(53)?_' | sort | tr '\n' ' ')"
+if [ "${GLM53_MULTIHOST_RUN:-}" = link ]; then
+  exec "$TT_METAL_HOME/python_env/bin/python" models/experimental/glm53/demo/multihost_link_check.py
+fi
+exec "$TT_METAL_HOME/python_env/bin/python" -m pytest -s -p no:cacheprovider "$TEST"

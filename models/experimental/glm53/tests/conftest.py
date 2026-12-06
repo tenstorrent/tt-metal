@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Galaxy fixtures for the pipeline-parallel tests: the 8 x 4 mesh opened once per session with a 2D fabric (the
 traced decode's stage-to-stage sockets need it) and a trace region, and its 1 x 4 row submeshes (one pipeline
-stage each)."""
+stage each).
+
+Under ``tt-run`` every rank opens its own mesh (its host's Galaxy, or its part of one): ``GLM53_MESH_SHAPE`` (e.g.
+``8x2``) sets its shape when it is not the whole 8 x 4."""
 
 from __future__ import annotations
 
@@ -12,7 +15,7 @@ import pytest
 
 import ttnn
 
-MESH_SHAPE = (8, 4)
+MESH_SHAPE = tuple(int(v) for v in os.environ.get("GLM53_MESH_SHAPE", "8x4").lower().split("x"))
 TRACE_REGION = int(os.environ.get("GLM_PP_TRACE_REGION", 128 << 20))  # bytes per chip, for the traced decode
 
 

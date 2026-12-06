@@ -66,5 +66,5 @@ def dump_atomic(tensor, path: str, scratch: Optional[str] = None) -> None:
     import ttnn
 
     tmp = os.path.join(scratch, os.path.basename(path)) if scratch else f"{path}.tmp{os.getpid()}"
-    ttnn.dump_tensor(tmp, tensor)
+    ttnn.dump_tensor(tmp, tensor, mode=ttnn.DumpTensorMode.LOCAL)  # this host's cache, no other rank involved
     os.replace(tmp, path)
