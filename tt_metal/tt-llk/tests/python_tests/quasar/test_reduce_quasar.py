@@ -60,7 +60,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    MX_SUPPORTED_TILE_SIZES,
+    SUPPORTED_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -584,30 +588,34 @@ def test_reduce_quasar_mxfp4_2x_gapool(
 )
 @parametrize(
     formats=[InputOutputFormat(DataFormat.MxFp4, DataFormat.Float16_b)],
+    tile_dimensions=MX_SUPPORTED_TILE_SIZES,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     pool_type=[ReducePool.Sum, ReducePool.Average],
     math_fidelity=lambda formats: get_valid_math_fidelities(formats),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
 )
 def test_reduce_quasar_mxfp4_col_2x_after_whole(
-    formats, dest_acc, pool_type, math_fidelity, dest_sync
+    formats, tile_dimensions, dest_acc, pool_type, math_fidelity, dest_sync
 ):
     """reduce_init's MxFp4_2x_B column SUM/AVG right after a whole-format pass has written both SrcB banks.
 
     The 2x scaler unpack writes one half of each SrcB datum and GAPOOL reads both, so the other half must not keep
-    the first pass's data.
+    the first pass's data. Here that data is the whole-format MxFp4 scaler. Its stale half never has exponent 0xFF
+    (an MxFp4 value has one mantissa bit), so it multiplies the cleared SrcA half to zero and a missing clear can still
+    match the golden on hardware. ttsim's src read check is what fails this test without the clear.
     """
-    input_dimensions = reduce_input_dimensions()
-    tile_shape = construct_tile_shape((32, 32))
+    input_dimensions = [tile_dimensions[0] * 2, tile_dimensions[1] * 2]
+    tile_shape = construct_tile_shape(tile_dimensions)
 
     src_A, tile_cnt, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
+        tile_dimensions=tile_dimensions,
     )
     assert tile_cnt >= 2, "the first pass must write both SrcB banks"
-    scale = 1 if pool_type == ReducePool.Sum else 1 / 32
+    scale = 1 if pool_type == ReducePool.Sum else 1 / tile_dimensions[0]
     src_B = torch.full((tile_shape.total_tile_size(),), scale)
 
     golden_tensor = get_golden_generator(ReduceGapoolGolden)(
@@ -617,6 +625,7 @@ def test_reduce_quasar_mxfp4_col_2x_after_whole(
         ReduceDimension.Column,
         math_fidelity,
         tile_cnt,
+        tile_shape=tile_shape,
         input_format=formats.input_format,
     )
 
@@ -636,7 +645,9 @@ def test_reduce_quasar_mxfp4_col_2x_after_whole(
                 REDUCE_MXFP4_2X_AFTER_WHOLE(),
             ],
             "runtimes": [
-                generate_input_dim(input_dimensions, input_dimensions),
+                generate_input_dim(
+                    input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
+                ),
                 TILE_COUNT(tile_cnt),
                 NUM_TILES_IN_BLOCK(),
                 REDUCE_TO_ONE(False),
@@ -657,7 +668,7 @@ def test_reduce_quasar_mxfp4_col_2x_after_whole(
                 tile_count_res=tile_cnt,
                 num_faces=tile_shape.total_num_faces(),
                 face_r_dim=tile_shape.face_r_dim,
-                tile_dimensions=(32, 32),
+                tile_dimensions=tile_dimensions,
                 use_dense_tile_dimensions=True,
             ),
             "unpack_to_dest": False,
@@ -667,5 +678,9 @@ def test_reduce_quasar_mxfp4_col_2x_after_whole(
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
-        golden_tensor, res_tensor, formats.output_format, print_errors=False
+        golden_tensor,
+        res_tensor,
+        formats.output_format,
+        tile_shape=tile_shape,
+        print_errors=False,
     ), "Assert against golden failed"
