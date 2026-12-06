@@ -27,7 +27,28 @@ is preserved.
 | Phase 2c         | 4096 single-pass | SFPU-fused unscramble            |
 | Phase 2c-2       | 4096, 8192 one-pass | ~1.8× over two-pass           |
 | Phase 2e-r4      | 4096, 8192       | +1.3× via radix-4                |
-| Phase 2f (now)   | rfft on r4       | targeting 25-30 ms @ 4096² 2-D   |
+| Phase 2f-A       | r4 widened       | 1.25× canary on N=2048           |
+| **Phase 2f-D**   | **rfft-r4 BH**   | **1.47× over complex SPL @ N=4096** |
+
+### Phase 2f-D (landed Dec 6, Sun night) — first-try correct
+
+Fused rfft + radix-4 kernel on Blackhole only. CB budget (42) overflows
+WH's 32-slot limit — see notes/18 for the unblock argument. On BH:
+
+| N_logical | path                        | us/call | ns/pt_logical | vs complex SPL |
+|-----------|-----------------------------|---------|---------------|----------------|
+| **4096**  | **rfft-r4 BH (new)**        | **469** | **7.16**      | **1.47×**      |
+| 4096      | complex SPL (baseline)      | 689     | 10.52         | 1.00×          |
+| 8192      | r2 rfft (unchanged path)    | 1184    | 9.03          | 1.76×          |
+| 8192      | complex SPL (baseline)      | 2085    | 15.91         | 1.00×          |
+
+Correctness: `rel_err = 1.81e-07` @ N=4096, `1.75e-07` @ N=8192.
+
+Scope: BH only, `N_logical=4096` only. Widen to 8192 on BH is next.
+
+**End-to-end 4096² 2-D projection:** old = 2 × complex SPL rows ≈ 61 ms.
+New row-pass uses rfft-r4, col-pass stays complex SPL: ≈ 61 × (469+689) /
+(2×689) ≈ **~51 ms**, down 17%. Needs a real 2-D remeasure to confirm.
 | **BH port**      | all              | **1.4× free on Blackhole**       |
 
 End-to-end 2-D FFT @ 4096² on Blackhole: **61 ms at 1e-7 rel err**.
