@@ -21,6 +21,10 @@ void bind_move(nb::module_& mod) {
 
             If no memory layout is specified, output memory will be the same as the input tensor memory config.
 
+            The input tensor is deallocated before the output is placed, so it is gone even if the move raises. This
+            happens when an interleaved input overlaps a sharded output and can't be staged in L1, or when no L1 is
+            free below the input for the copy's circular buffers.
+
             +----------+----------------------------+----------------------------+---------------------------------+----------+
             | Argument | Description                | Data type                  | Valid range                     | Required |
             +==========+============================+============================+=================================+==========+
