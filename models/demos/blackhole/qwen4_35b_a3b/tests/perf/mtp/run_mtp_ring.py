@@ -643,7 +643,15 @@ def main():
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--windows", type=int, default=5)
+    ap.add_argument(
+        "--k",
+        type=int,
+        default=1,
+        help="MTP k: the ring harness here runs k = 1 (k = 2 | 3 on the ring: ssinghal/qwen4-model-wp6q); run_mtp_v2.run_g1 reads a.k",
+    )
     a = ap.parse_args()
+    if a.k != 1:
+        raise SystemExit("--k > 1 on the ring needs the WP6 ring side (branch ssinghal/qwen4-model-wp6q)")
     a.chip, a.pair_users = 0, 0
     torch.set_num_threads(1)
     mesh = open_ring(a)
