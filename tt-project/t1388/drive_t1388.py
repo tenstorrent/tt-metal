@@ -102,12 +102,20 @@ ARMS = {
     "a31t": (3, {**OLD_EROS_2P, "MINIMAX_H3_LOWRES_STEPS": "3", "MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 4, 2, None),
     "f24": (4, OLD_EROS_LOW, 4, 1, None),
     "f24t": (4, {**OLD_EROS_LOW, "MINIMAX_H3_PROMPT_KEYFRAMES": "0"}, 4, 1, None),
+    # the coordinator's cut arm of 23:00 PST 12-05: old Eros one pass at 3 full-size forwards (no switch: the request
+    # asks 3 forwards). svr: served, rendered again in the cut's own job for its seconds. h3t: the tree's own plan
+    # for 3 forwards (nodes 0 10 21 32). h3a, h3b: 3 forwards on other nodes of the file's grid (MAIN).
+    "svr": (4, {}, 4, 1, None),
+    "h3t": (3, {}, 3, 1, None),
+    "h3a": (3, {}, 3, 1, None),
+    "h3b": (3, {}, 3, 1, None),
 }
 TWO = {"2p4": ("v1t", "v1tb"), "a31": ("q7a",), "b41": ("q7a",), "a31t": ("q7a",)}  # two-pass arms and the labels that load the upscaler
 LOW = {"f24": ("q7a",), "f24t": ("q7a",)}  # arms with a low-res first stage and no refine pass (the upscaler is loaded)
 OLD_EROS_ENV = ("a31", "b41", "tx", "a31t", "f24", "f24t")  # the old-Eros arms that set request switches
 # main-pass nodes of the file's 32-interval grid for the re-grid arms (served: 0, 8, 16, 24, 32)
-MAIN = {"g31": [0, 12, 24, 31, 32], "g30": [0, 12, 24, 30, 32], "g16": [0, 8, 16, 31, 32], "g24": [0, 8, 24, 31, 32]}
+MAIN = {"g31": [0, 12, 24, 31, 32], "g30": [0, 12, 24, 30, 32], "g16": [0, 8, 16, 31, 32], "g24": [0, 8, 24, 31, 32],
+        "h3a": [0, 12, 24, 32], "h3b": [0, 14, 28, 32]}  # fmt: skip
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))

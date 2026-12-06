@@ -91,6 +91,7 @@ wait20() { # the note the task owes when a job of a chain has waited over 20 min
 scores() { # VBench (five dimensions, raw exports) for served and every arm, started once per arm set and seed set;
     # vb1388.sh puts the dynamic_degree rows in lists of at most 3 clips (coordinator, 12-05 22:15 PST)
     local a k
+    [ -z "${POST_NO_SCORES:-}" ] || return 0 # the cut arms: VBench is not among the six conditions and not started here
     k=$(echo "$ARMS" | tr ' ' '_')-$(echo "$SEEDS" | tr ' ' '_')
     if [ -e "$G/vb/list-$k.txt" ] || [ -e "$G/log/score-$k.pid" ]; then return 0; fi
     for a in sv $ARMS; do have "$a" raw || return 0; done
