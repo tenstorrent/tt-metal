@@ -1,4 +1,4 @@
-t1385 STATE, 22:50 PST 12-05 (run 5006)
+t1385 STATE, 22:43 PST 12-05 (run 5006)
 landed: D1 3c7abf8888f2 + D2 ef206bbfd4a5 on ltx-rt at 22:31 PST; notes posted.
 running: portrait pair 2, blx04 jobs 213 (v2 ErosMax) and 214 (v3 Mystic), chains chain1385v2 / chain1385v3.
 probe: tt-project/t1385/wait-pair2.sh

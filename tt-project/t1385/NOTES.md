@@ -100,7 +100,7 @@ Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
   RULE-WIDER-2026-12-05.txt. At 22:30 PST the three TABLE.txt files under
   `/home/smarton/fasth3/private/blur-textonly/{ero4,st31,st4}/` had 1 to 3 of 6 dynamic_degree scores each.
 
-## State at 22:50 PST 12-05 (run 5006): D1 + D2 landed; the readable portrait pair is in line
+## State at 22:43 PST 12-05 (run 5006): D1 + D2 landed; the readable portrait pair is in line
 
 - Landed 22:31 PST 12-05 with the tested shas: D1 3c7abf8888f2 (ErosMax 8+3 start picture text-only at every length
   and size), D2 ef206bbfd4a5 (Mystic v1tm025 8+3 start picture text-only at 1344x768); ltx-rt tip ef206bbfd4a5.
