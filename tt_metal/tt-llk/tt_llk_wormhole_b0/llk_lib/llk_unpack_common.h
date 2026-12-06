@@ -358,7 +358,8 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
 }
 
 /**
- * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srca_impl_, kept for experimental/2_0 callers.
+ * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srca_impl_, kept for the metal
+ *        llk_unpack_reconfig_data_format_srca and kernels that still pass face_r_dim/num_faces.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void _llk_unpack_reconfig_data_format_srca_impl_(
@@ -373,7 +374,8 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
 }
 
 /**
- * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srcb_impl_, kept for experimental/2_0 callers.
+ * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srcb_impl_, kept for the metal
+ *        llk_unpack_reconfig_data_format_srcb and kernels that still pass face_r_dim/num_faces.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void _llk_unpack_reconfig_data_format_srcb_impl_(
