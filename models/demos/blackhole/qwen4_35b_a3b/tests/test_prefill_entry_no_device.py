@@ -223,3 +223,55 @@ def test_ttft_sweep_records():
         0.9,
         0.5,
     ) and "feed_eager_s" not in out[1]
+
+
+class WinModel(FakeModel):
+    """can_pipeline from n >= 6; ``decode_pipelined`` remembers how the state was built (feed steps vs the SP4 driver) and is 10 % slower after SP4."""
+
+    def __init__(self):
+        super().__init__()
+        self.origin, self.windows = None, []
+
+    def step(self, cur, pos):
+        self.origin = "feed"
+        return super().step(cur, pos)
+
+    def can_pipeline(self, pos, steps):
+        return pos >= 6
+
+    def decode_pipelined(self, tokens, pos0, steps):
+        assert tokens.shape == (USERS,) and int(tokens[0]) == 1000 and pos0 >= 6
+        self.windows.append((self.origin, pos0, steps))
+        w = 0.0132 if self.origin == "sp4" else 0.012
+        return [
+            SimpleNamespace(wall_s=100.0 if i < 2 else w) for i in range(steps)
+        ]  # the first two steps (ramp) are dropped
+
+
+class WinDriver(FakeDriver):
+    def prefill_forward(self, tokens, rid, *, user):
+        self.model.origin = "sp4"
+        return super().prefill_forward(tokens, rid, user=user)
+
+
+def test_ttft_sweep_window_is_abba_with_an_equal_decode_window_after_each_state():
+    m, recs = WinModel(), []
+    out = entry.ttft_sweep(m, WinDriver(m), None, [4, 8], window=8, rec=lambda **k: recs.append(k))
+    assert recs == out and [r["n"] for r in out] == [4, 8]
+    assert m.windows == [
+        ("feed", 8, 8),
+        ("sp4", 8, 8),
+        ("sp4", 8, 8),
+        ("feed", 8, 8),
+    ]  # n = 4 cannot pipeline: no window ran; n = 8: A B B A at the same position
+    a, b = out
+    assert (
+        a["win_feed_ms"] == [None, None] and a["win_sp4_ms"] == [None, None] and "win_delta_pct" not in a
+    )  # n = 4: reported as not measured, never as 0
+    assert b["win_feed_ms"] == [12.0, 12.0] and b["win_sp4_ms"] == [13.2, 13.2] and b["win_delta_pct"] == 10.0
+    assert all(k in b for k in ("feed_s", "feed_s2", "sp4_s", "sp4_s2", "window")) and "feed_cold_s" in a
+    m2, plain = WinModel(), []
+    entry.ttft_sweep(m2, WinDriver(m2), None, [8], rec=lambda **k: plain.append(k))
+    assert (
+        m2.windows == [] and "win_feed_ms" not in plain[0] and "feed_s2" not in plain[0]
+    )  # window = 0: the old sweep, unchanged

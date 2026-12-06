@@ -51,7 +51,7 @@ def ttft_sweep(a, model, driver, io):
             with open(a.json, "a") as f:
                 f.write(json.dumps(k) + "\n")
 
-    entry.ttft_sweep(model, driver, io, [int(x) for x in a.ttft_sweep.split(",")], rec=rec)
+    entry.ttft_sweep(model, driver, io, [int(x) for x in a.ttft_sweep.split(",")], window=a.ttft_window, rec=rec)
 
 
 def load_prompts(a):
@@ -280,6 +280,12 @@ def main():
         "--ttft-sweep",
         default=None,
         help="n1,n2,..: measure SP4 vs the decode feed per prompt length instead of generating (needs --prefill sp4 --ring)",
+    )
+    ap.add_argument(
+        "--ttft-window",
+        type=int,
+        default=0,
+        help="--ttft-sweep (plain): ABBA (feed, sp4, sp4, feed) with an equal pipelined decode window of this many steps after each state, per n: the steady decode cost after the SP4 hand-off vs the decode feed",
     )
     ap.add_argument(
         "--prefill-chunk", type=int, default=4096, help="--prefill sp4: tokens per prefill chunk (multiple of 128)"

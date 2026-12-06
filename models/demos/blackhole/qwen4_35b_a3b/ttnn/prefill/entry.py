@@ -208,12 +208,32 @@ def _feed_plain(model, prompts, io) -> float:
     return time.perf_counter() - t0
 
 
+def _decode_window(model, io, n: int, steps: int) -> float | None:
+    """Median ms per step of ``steps`` pipelined decode steps (the product loop, ``decode_pipelined``: device-fed tokens) from position ``n`` on whatever state is loaded, fixed input tokens;
+    the first two steps (launch / ramp) are dropped.  None when not every trace variant of the window is captured yet.
+    """
+    import torch
+
+    if not model.can_pipeline(n, steps):
+        return None
+    cur = torch.zeros(model.opts.users, dtype=torch.int64)
+    cur[: model.opts.live] = torch.arange(model.opts.live) + 1000
+    r = model.decode_pipelined(cur, n, steps)
+    _sync(io)
+    w = sorted(x.wall_s for x in r[2:])
+    return round(w[len(w) // 2] * 1e3, 3)
+
+
 def ttft_sweep(
-    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, rec=print
+    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, rec=print
 ) -> list[dict]:
     """Per prompt length n (B = the model's live users, equal-length random token ids): seconds of SP4 (``prefill_batch``, serial users) vs the decode feed (plain: n traced steps;
     V2: ``feed_prompts`` traced forced rounds = H5b, and the eager feed for n <= ``v2_eager_max``).  The FIRST feed is cold (trace capture, one per process) and is reported
-    separately (``feed_cold_s``).  One record per n through ``rec``; returns them."""
+    separately (``feed_cold_s``).  One record per n through ``rec``; returns them.
+    ``window`` > 0 (plain only): per n the order is feed, SP4, SP4, feed (ABBA: ``feed_s`` / ``feed_s2``, ``sp4_s`` / ``sp4_s2``) and after EACH state an equal decode window of ``window`` pipelined
+    steps from position n with the same fixed tokens (``win_feed_ms`` / ``win_sp4_ms``: [first, second], None where the variants are not all captured yet): the steady decode cost after the SP4
+    hand-off vs after the decode feed at identical positions, in one process (``win_delta_pct`` = SP4 vs feed, mean of the two).
+    """
     v2 = hasattr(model, "feed_prompts") if v2 is None else v2
     B, rng = model.B if v2 else model.opts.live, random.Random(seed)
     out, cold = [], None
@@ -231,6 +251,27 @@ def ttft_sweep(
             if cold is None:
                 cold = _feed_plain(model, prompts, io)
                 r["feed_cold_s"] = round(cold, 3)
+            if window:
+                fw, sw, fs, ss = [], [], [], []
+                for kind in ("feed", "sp4", "sp4", "feed"):  # ABBA
+                    if kind == "feed":
+                        fs.append(round(_feed_plain(model, prompts, io), 3))
+                    else:
+                        ss.append(
+                            round(
+                                prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", strict=True).prefill_s,
+                                3,
+                            )
+                        )
+                    (fw if kind == "feed" else sw).append(_decode_window(model, io, n, window))
+                r.update(
+                    feed_s=fs[0], feed_s2=fs[1], sp4_s=ss[0], sp4_s2=ss[1], window=window, win_feed_ms=fw, win_sp4_ms=sw
+                )
+                if None not in fw + sw:
+                    r["win_delta_pct"] = round(100 * (sum(sw) / len(sw) / (sum(fw) / len(fw)) - 1), 2)
+                rec(**r)
+                out.append(r)
+                continue
             r["feed_s"] = round(_feed_plain(model, prompts, io), 3)
         r["sp4_s"] = round(prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", strict=True).prefill_s, 3)
         rec(**r)
