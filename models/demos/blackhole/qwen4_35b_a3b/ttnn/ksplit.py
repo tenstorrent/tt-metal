@@ -1,0 +1,247 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""b2-qsa F-QSA (a): host side of the ``sparse_sdpa`` K-split (pure python / torch, NO ttnn import: file-loadable in CPU tests).
+
+Why: stock ``sparse_sdpa`` is core-bound per query TOKEN at small user counts (U live lanes per chip: 94.7 us at U=2 vs 8.2 us bound), so every lane
+becomes ``k`` VIRTUAL query tokens that each attend to a ``1/k`` slice of the lane's selection (b2-tinytile T1 / ``bench_sdpa_split.py``).  Exact merge:
+
+* the op is called with ``attention_sink`` = a logit ``X`` far above every real logit: out = N / (D + exp(X - m)) with m = max(l_max, X) = X, i.e. the
+  UNNORMALIZED numerator times exp(-X) (the "+1" of the sink dominates the denominator);
+* the KV pool row carries a constant-1 value column block: row = ``[V(256) | ones(32) | K(256)]`` (544 wide, ``v_dim`` 288), so output columns
+  256..287 return D (times exp(-X)) the same way;
+* ``out(lane) = sum_s N_s / sum_s D_s`` (all partials share the exp(-X) factor, it cancels).  Folded into ``post_attention`` (one group-sum matmul per
+  32-row tile + reciprocal + column broadcast, see ``group_matrices`` / ``merge_matmul_ref``).
+
+Validity: needs ``X - l_max >= ~10`` (``D_s = sum exp(l - X)`` must stay << 1); ``logit_margin_ok`` is the host check, ``SINK_X`` the default.
+The row of lane l, split s is the VIRTUAL row ``l * k + s`` of the sparse query / selection / attention (rows = lanes * k <= 64).  Selection of a virtual
+row: the lane's top-k block ids ``[s * 512/k, (s + 1) * 512/k)`` (a row-major VIEW of the ids as ``[lanes_total * k, 512 / k]``) expanded x4, the body
+columns of the K=1 row ``[s * 2048/k, (s + 1) * 2048/k)`` and, for the LAST split only, the 64 tail columns (the 3 tail tokens + sentinels); the other
+splits get 64 sentinel columns (SENT / keep 0), so every virtual row is ``2048/k + 64`` wide.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import torch
+
+TILE = 32
+HD = 256  # value / key width of one kv head
+ONES = 32  # constant-1 value columns (one tile column block)
+V_DIM = HD + ONES  # sparse_sdpa v_dim = attention row width (288)
+K_COL = V_DIM  # first key column of the pool row
+KV_WIDTH = V_DIM + HD  # 544 = 17 x 64 B-aligned (DRAM alignment 64 B): [V | ones | K]
+ROW_BYTES = KV_WIDTH * 2  # 1088
+K_BYTES = K_COL * 2  # byte offset of K in a pool / query row (576)
+BODY = 2048  # token budget columns of the K=1 selection row
+TAIL = 64  # tail + sentinel columns (selection width 2112)
+TOPK = BODY // 4  # 512 blocks
+SENT = 0xFFFFFFFF
+SINK_X = 40.0  # sink logit (the op multiplies the sink value by scale: the tensor holds X / scale)
+MARGIN = 10.0  # required X - l_max
+MAX_ROWS = 2 * TILE
+VALID_K = (2, 4, 8, 16, 32)
+ENV, ENV_K = "QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_K"  # default OFF
+
+
+@dataclass(frozen=True)
+class KSplit:
+    """``k`` virtual query tokens for each of ``lanes`` live lanes of the chip (``k`` = 1 is the plain chain: no ones column, no sink)."""
+
+    k: int
+    lanes: int
+
+    def __post_init__(self):
+        if self.k != 1 and self.k not in VALID_K:
+            raise ValueError(f"K-split k must be 1 or one of {VALID_K}, got {self.k}")
+        if not 1 <= self.lanes <= TILE:
+            raise ValueError(f"1..{TILE} live lanes, got {self.lanes}")
+        if self.rows > MAX_ROWS:
+            raise ValueError(f"{self.lanes} lanes x k={self.k} = {self.rows} virtual rows > {MAX_ROWS}")
+
+    @property
+    def rows(self) -> int:  # virtual query tokens (S of the sparse query [1, 32, S, 544])
+        return self.lanes * self.k
+
+    @property
+    def ids_per_row(self) -> int:  # top-k block ids of one virtual row
+        return TOPK // self.k
+
+    @property
+    def body_cols(self) -> int:
+        return BODY // self.k
+
+    @property
+    def cols(self) -> int:  # selection width of a virtual row (TOPK of sparse_sdpa)
+        return self.body_cols + TAIL
+
+    @property
+    def chunk(
+        self,
+    ) -> (
+        int
+    ):  # sparse_sdpa k_chunk_size: a multiple of 32 dividing the selection width (96 measured best, 64 for 320 / 1088 ..)
+        return 96 if self.cols % 96 == 0 else 64
+
+    @property
+    def row_tiles(self) -> int:
+        return -(-self.rows // TILE)
+
+    def row(self, lane: int, s: int) -> int:
+        return lane * self.k + s
+
+    def lane_of(self, row: int) -> int:
+        return row // self.k
+
+
+def enabled() -> bool:
+    return os.environ.get(ENV, "0") == "1"
+
+
+def pick_k(lanes: int, default: int | None = None) -> int:
+    """K for ``lanes`` live lanes per chip: ``QWEN4_QSA_KSPLIT_K`` if set, else ``default`` (e.g. ``BConfig.sdpa_split_k``), else the measured table
+    (b2-tinytile: U = 2 / 4 / 8 -> 16 / 8 / 8, absent = 1).  1 = no split.  Larger than 64 / lanes is clipped to the largest valid k that fits.
+    """
+    k = int(os.environ.get(ENV_K, 0)) or (default if default is not None else {2: 16, 4: 8, 8: 8}.get(lanes, 1))
+    while k > 1 and lanes * k > MAX_ROWS:
+        k //= 2
+    return k
+
+
+# --------------------------------------------------------------------------------------------------------------------------------------------
+# selection tables
+# --------------------------------------------------------------------------------------------------------------------------------------------
+def split_tables(keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit) -> tuple[torch.Tensor, torch.Tensor]:
+    """The K=1 selection tables ``keep`` / ``fill`` [TILE, BODY + TAIL] (row ``row0 + l`` = lane l) -> [rows, cols] tables of the virtual rows."""
+    if keep.shape[-1] != BODY + TAIL or fill.shape != keep.shape:
+        raise ValueError(f"tables must be [*, {BODY + TAIL}], got {tuple(keep.shape)} / {tuple(fill.shape)}")
+    bc, k = ks.body_cols, ks.k
+    kv = torch.zeros(ks.rows, ks.cols, dtype=keep.dtype)
+    fv = torch.full((ks.rows, ks.cols), SENT, dtype=fill.dtype)
+    for lane in range(ks.lanes):
+        for s in range(k):
+            v = ks.row(lane, s)
+            kv[v, :bc] = keep[row0 + lane, s * bc : (s + 1) * bc]
+            fv[v, :bc] = fill[row0 + lane, s * bc : (s + 1) * bc]
+            if s == k - 1:
+                kv[v, bc:] = keep[row0 + lane, BODY:]
+                fv[v, bc:] = fill[row0 + lane, BODY:]
+    return kv, fv
+
+
+def split_offsets(ctx: int, user_of: list[int], ks: KSplit) -> torch.Tensor:
+    """[rows, body_cols] int64 token offsets: virtual row of lane l = KV region start of its user + (column % 4)."""
+    if len(user_of) != ks.lanes:
+        raise ValueError(f"one user per lane: {len(user_of)} vs {ks.lanes}")
+    offs = torch.zeros(ks.rows, ks.body_cols, dtype=torch.int64)
+    for lane, user in enumerate(user_of):
+        offs[lane * ks.k : (lane + 1) * ks.k] = user * ctx + torch.arange(4).repeat(ks.body_cols // 4)
+    return offs
+
+
+def selection_ref(ids: torch.Tensor, offsets: torch.Tensor, keep: torch.Tensor, fill: torch.Tensor) -> torch.Tensor:
+    """``QsaChipStock.select_row`` (stock op chain) / selection_row kernel math: ids [R, n] block ids -> [R, 4n + TAIL] uint32-valued int64 token rows."""
+    exp = (ids.to(torch.int64) << 2).repeat_interleave(4, dim=1) + offsets
+    tmpl = torch.cat([exp, torch.full((ids.shape[0], TAIL), SENT, dtype=torch.int64)], dim=1)
+    return (tmpl & keep.to(torch.int64)) | fill.to(torch.int64)
+
+
+def selection_split_ref(
+    ids: torch.Tensor, row0: int, ctx: int, user_of: list[int], keep: torch.Tensor, fill: torch.Tensor, ks: KSplit
+) -> torch.Tensor:
+    """K-split selection: ``ids`` [TILE, TOPK] (topk of every tile row) -> [rows, cols].  The ids are VIEWED as [TILE * k, TOPK / k] (row-major, free)."""
+    view = ids.reshape(ids.shape[0] * ks.k, ks.ids_per_row)[row0 * ks.k : (row0 + ks.lanes) * ks.k]
+    kv, fv = split_tables(keep, fill, row0, ks)
+    return selection_ref(view, split_offsets(ctx, user_of, ks), kv, fv)
+
+
+# --------------------------------------------------------------------------------------------------------------------------------------------
+# attention reference (what the stock op returns with the sink) and the merge
+# --------------------------------------------------------------------------------------------------------------------------------------------
+def sdpa_ref(
+    q: torch.Tensor, kv: torch.Tensor, sel: torch.Tensor, v_dim: int, scale: float, sink_logit: float | None = None
+) -> torch.Tensor:
+    """sparse_sdpa semantics in float64 (max-shifted domain, invalid index = SENT skipped).  q [H, R, W], kv [T, W] (W = v_dim + key width, the
+    logit is q . kv over ALL W columns, V = kv[:, :v_dim]), sel [R, TOPK] token indices.  ``sink_logit`` X: out = N / (D + exp(X - m)), m = max(l_max, X)
+    (X absent: plain softmax).  Returns [H, R, v_dim]."""
+    h, r, _ = q.shape
+    out = torch.zeros(h, r, v_dim, dtype=torch.float64)
+    q, kv = q.double(), kv.double()
+    for row in range(r):
+        idx = sel[row]
+        valid = idx != SENT
+        rows = kv[idx[valid].to(torch.int64)]  # [n, W]
+        if rows.shape[0] == 0 and sink_logit is None:
+            raise ValueError("empty selection without a sink")
+        logit = (q[:, row] @ rows.T) * scale  # [H, n]
+        m = logit.max(dim=1).values if rows.shape[0] else torch.full((h,), -torch.inf, dtype=torch.float64)
+        if sink_logit is not None:
+            m = torch.maximum(m, torch.full_like(m, sink_logit))
+        p = torch.exp(logit - m[:, None])
+        den = p.sum(dim=1) + (torch.exp(sink_logit - m) if sink_logit is not None else 0.0)
+        out[:, row] = (p @ rows[:, :v_dim]) / den[:, None]
+    return out
+
+
+def merge_ref(att: torch.Tensor, ks: KSplit) -> torch.Tensor:
+    """att [H, rows, V_DIM] (N | D columns) -> [H, lanes, HD] = sum_s N_s / sum_s D_s."""
+    a = att.double().reshape(att.shape[0], ks.lanes, ks.k, V_DIM)
+    num, den = a[..., :HD].sum(2), a[..., HD : HD + 1].sum(2)
+    return num / den
+
+
+def logit_margin_ok(max_logit: float, sink_x: float = SINK_X) -> bool:
+    return sink_x - max_logit >= MARGIN
+
+
+# --------------------------------------------------------------------------------------------------------------------------------------------
+# post_attention merge as tile math (what the compute kernel does)
+# --------------------------------------------------------------------------------------------------------------------------------------------
+def group_matrices(row0: int, ks: KSplit) -> list[torch.Tensor]:
+    """One [TILE, TILE] 0/1 matrix per 32-row tile t of the attention: ``G_t[row0 + l, v - 32 t] = 1`` for every virtual row v = l * k + s of lane l inside the
+    tile (groups never straddle tiles: k | 32).  ``sum_t G_t @ X_t`` puts the per-lane sum of the k split rows on OUTPUT tile row ``row0 + l`` (the lane's
+    tile row of the gate / out-proj); every other output row is exactly 0."""
+    if row0 + ks.lanes > TILE:
+        raise ValueError(f"lanes row0 {row0} + {ks.lanes} exceed {TILE}")
+    mats = [torch.zeros(TILE, TILE) for _ in range(ks.row_tiles)]
+    for lane in range(ks.lanes):
+        for s in range(ks.k):
+            v = ks.row(lane, s)
+            mats[v // TILE][row0 + lane, v % TILE] = 1.0
+    return mats
+
+
+def dead_tile(row0: int, ks: KSplit) -> torch.Tensor:
+    """[TILE, TILE] tile: 1 on the output rows that are NOT live lanes (their denominator sum is 0; adding 1 keeps reciprocal finite: 0 * 1 = 0)."""
+    t = torch.ones(TILE, TILE)
+    t[row0 : row0 + ks.lanes] = 0.0
+    return t
+
+
+def merge_matmul_ref(att_rows: torch.Tensor, row0: int, ks: KSplit) -> torch.Tensor:
+    """One head: att_rows [rows, V_DIM] bf16-valued -> [TILE, HD] = (sum_t G_t @ N_t) * 1 / (sum_t G_t @ D_t + dead), the compute kernel's order.  Float32 math."""
+    out_n = torch.zeros(TILE, HD)
+    out_d = torch.zeros(TILE, ONES)
+    for t, g in enumerate(group_matrices(row0, ks)):
+        tile = torch.zeros(TILE, V_DIM)
+        part = att_rows[t * TILE : (t + 1) * TILE].float()
+        tile[: part.shape[0]] = part
+        out_n += g @ tile[:, :HD]
+        out_d += g @ tile[:, HD:]
+    den = out_d + dead_tile(row0, ks)[:, :ONES]
+    return out_n * (1.0 / den[:, :1])
+
+
+# --------------------------------------------------------------------------------------------------------------------------------------------
+# pool / query row layouts (bytes the writer kernels produce)
+# --------------------------------------------------------------------------------------------------------------------------------------------
+def kv_row(v: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Pool row [V(256) | ones(32) | K(256)] of one token (bf16)."""
+    return torch.cat([v.bfloat16(), torch.ones(ONES, dtype=torch.bfloat16), k.bfloat16()])
+
+
+def query_rows(qn: torch.Tensor, ks: KSplit) -> torch.Tensor:
+    """Sparse query of ONE head: qn [lanes, HD] (normalized + roped) -> [rows, KV_WIDTH]: zeros over V | ones, the lane's q replicated on its k rows."""
+    out = torch.zeros(ks.rows, KV_WIDTH, dtype=torch.bfloat16)
+    out[:, K_COL:] = qn.bfloat16().repeat_interleave(ks.k, dim=0)
+    return out
