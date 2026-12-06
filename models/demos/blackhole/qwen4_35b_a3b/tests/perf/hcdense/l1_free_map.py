@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 import torch  # noqa: E402
 
 import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.hcdense import cb_ends  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 
@@ -62,6 +63,8 @@ def emit(**r):
         fo.flush()
 
 
+if a.cb_ends:
+    cb_ends.install()
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), l1_small_size=4096)
 rc = 0
 try:
@@ -115,8 +118,13 @@ try:
             emit(ev="step", pos=pos, lowest=low())
         if launches:
             emit(ev="gdn_launch", launches=len(launches), min_lowest=min(launches), margin=min(launches) - a.cb_end)
+        if a.cb_ends:
+            top = cb_ends.report(a.cb_top)
+            emit(ev="cb_ends", max_fused_end=top[0]["end"] if top else None, top=top)
     m.close()
 except Exception as e:  # noqa: BLE001
+    if a.cb_ends:
+        emit(ev="cb_ends_partial", top=cb_ends.report(a.cb_top))
     mm = re.search(r"L1 buffer allocated at (\d+) and static circular buffer region ends at (\d+)", str(e))
     emit(
         ev="EXC",
