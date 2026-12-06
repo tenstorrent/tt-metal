@@ -1558,6 +1558,29 @@ class TOPK_XL(TemplateParameter):
 
 
 @dataclass
+class TOPK_XL_QUASAR(TemplateParameter):
+    """Quasar-only knobs for ``quasar/topk_xl_quasar_test.cpp``.
+
+    ``topk_xl_move_segment``  K = 2048 Separate flow: move the sorted Dest tiles 0-3 to 4-7
+                              (``MoveSegmentResult``) and split and pack from tile 4.
+    ``topk_xl_presorted``     The stimulus arrives already sorted in sort-position order, so the
+                              harness skips the local sort and drives stamp / merge / rebuild / split
+                              without it.
+    """
+
+    topk_xl_move_segment: bool = False
+    topk_xl_presorted: bool = False
+
+    def convert_to_cpp(self) -> str:
+        lines = []
+        if self.topk_xl_move_segment:
+            lines.append("#define TOPK_XL_MOVE_SEGMENT 1")
+        if self.topk_xl_presorted:
+            lines.append("#define TOPK_XL_PRESORTED 1")
+        return "\n".join(lines)
+
+
+@dataclass
 class TOP32_RM(TemplateParameter):
     """Compile-time knobs for ``top32_rm_test.cpp`` (the DeepSeek top32_rm family).
 

@@ -13,8 +13,10 @@
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
+#ifdef ARCH_BLACKHOLE
 // Self-guards its own MATH and PACK sections, so one include serves all three threads.
 #include "sfpu/experimental/ckernel_sfpu_topk_xl_split.h"
+#endif
 #include "api/compute/tile_move_copy.h"
 #ifdef TRISC_UNPACK
 #ifdef ARCH_BLACKHOLE
@@ -25,6 +27,9 @@
 #ifdef ARCH_BLACKHOLE
 #include "experimental/llk_math_topk_xl_copy_api.h"
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
+#endif
+#ifdef ARCH_QUASAR
+#include "llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
 #ifdef TRISC_PACK
@@ -193,6 +198,7 @@ ALWI void topk_xl_init() {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused>()));
 }
 
+#ifdef ARCH_BLACKHOLE  // the topk_xl copy LLKs exist on Blackhole only
 /**
  * Initialize unpack/math state for topk_xl_copy_tile.
  */
@@ -309,6 +315,7 @@ ALWI void topk_xl_copy_tile_math(
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
 }
+#endif  // ARCH_BLACKHOLE
 
 ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
 
@@ -335,6 +342,7 @@ ALWI void topk_xl_add_lsb_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices<K, core_id, row_major>(idst)));
 }
 
+#ifdef ARCH_BLACKHOLE
 // clang-format off
 /**
  * Initialize supplied-index packing after copying the score and index operands.
@@ -384,6 +392,7 @@ ALWI void topk_xl_pack_supplied_indices(
     static_assert(is_fp32_dest_acc_en, "supplied-index packing requires FP32 DEST accumulation");
     MATH((llk_math_topk_xl_pack_supplied_indices<K, is_fp32_dest_acc_en, Dst>(scores, indices, output, score_half)));
 }
+#endif  // ARCH_BLACKHOLE
 
 /**
  * Reprogram only the MOP Expander after topk_xl_copy_tile_init, instead of a
@@ -445,7 +454,14 @@ ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id)
  * init before removing values. The default path relies on pack hw_configure having set ADDR_MOD_7 to zero
  * advance.
  */
-ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init())); }
+ALWI void topk_xl_remove_msb_values_init() {
+#ifdef ARCH_QUASAR
+    // Quasar has no pack-thread SFPU.
+    MATH((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init()));
+#else
+    PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init()));
+#endif
+}
 
 /**
  * Removes MSB values from the topk_xl data, leaving only the indices.
@@ -470,7 +486,11 @@ ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_t
  */
 template <std::uint32_t K>
 ALWI void topk_xl_remove_msb_values(std::uint32_t idst) {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K>(idst)));
+#else
     PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K, DST_SYNC_MODE>(idst)));
+#endif
 }
 
 /**
@@ -603,6 +623,7 @@ ALWI void topk_large_indices_mark_neginf_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(idst)));
 }
 
+#ifdef ARCH_BLACKHOLE  // Quasar has no pack-thread SFPU to split a row onto
 // Thread-agnostic prefetch eligibility query; callable from code compiled for all three threads.
 template <std::uint32_t K>
 ALWI bool topk_xl_split_can_prefetch(std::uint32_t num_chunks) {
@@ -671,6 +692,7 @@ template <bool fp32_dest_acc>
 ALWI void topk_xl_split_release_dest_bank0() {
     PACK((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
 }
+#endif  // ARCH_BLACKHOLE
 
 // END TOPK_LARGE_INDICES ADDITION: row-major UINT32 index split compute API.
 
