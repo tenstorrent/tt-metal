@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared pieces of the Ergo prefill tests: input locations, trace streams, SP sharding and readback.
+"""Shared pieces of the Ergo prefill tests: input locations, trace streams, SP sharding, readback and the chunk trace.
 
 Traces follow the ``ergo-reference-trace-v1`` format: ``index.json`` maps each stream (``decoder_output_layer_3``,
 ``k_cache_layer_3``, ``logits``, ...) to a safetensors file with token positions as rows. The 218-token trace
@@ -19,7 +19,9 @@ from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
+from models.demos.ergo_d_p.tt.model import ErgoModel, allocate_chunk_metadata
 from models.demos.ergo_d_p.tt.rope import build_indexed_rope
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import allocate_kv_cache
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
@@ -33,8 +35,14 @@ TTFT_DOC = Path(os.environ.get("ERGO_TTFT_DOC", "/mnt/weka/model-cache/scratch/e
 
 PCC_GATE = 0.99
 MESH_SHAPE = (4, 8)
-DEVICE_PARAMS = {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}
+# The runner's fabric mode: 1d_ring on torus galaxies, 1d on a galaxy without wraparound links.
+RING_FABRIC = os.environ.get("PREFILL_FABRIC_MODE", "1d_ring") == "1d_ring"
+DEVICE_PARAMS = {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING if RING_FABRIC else ttnn.FabricConfig.FABRIC_1D}
+TOPOLOGY = ttnn.Topology.Ring if RING_FABRIC else ttnn.Topology.Linear
 CHUNK_SIZE = PREFILL_CHUNK_TOKENS
+# GLM-5.3 prefill's trace region size.
+TRACE_REGION_SIZE = 512 * 1024 * 1024
+TRACE_DEVICE_PARAMS = {**DEVICE_PARAMS, "trace_region_size": TRACE_REGION_SIZE}
 
 
 def trace_streams(trace_dir: Path, names: list[str]) -> dict[str, torch.Tensor]:
@@ -73,16 +81,17 @@ def position_pccs(name: str, reference: torch.Tensor, output: torch.Tensor) -> t
 
 
 class Prefill:
-    """Mesh-wide prefill state: CCL manager, indexed RoPE and a KV cache with ``cache_layers`` layers."""
+    """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache."""
 
-    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE):
+    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE, num_users=1):
         self.mesh_device = mesh_device
+        self.config = config
         self.rows, self.cols = tuple(mesh_device.shape)
         self.chunk_size = chunk_size
         self.n_chunks = -(-n_tokens // chunk_size)
         # The sliding ring SDPA's two-halo gather buffer must stay shorter than the cache.
         self.max_seq_len = (self.n_chunks + 2) * chunk_size
-        self.ccl = CCLManager(mesh_device, num_links=get_default_num_links(mesh_device), topology=ttnn.Topology.Ring)
+        self.ccl = CCLManager(mesh_device, num_links=get_default_num_links(mesh_device), topology=TOPOLOGY)
         self.rope = build_indexed_rope(
             mesh_device,
             head_dim=config.head_dim,
@@ -91,12 +100,32 @@ class Prefill:
             chunk_size=chunk_size,
         )
         self.kv = allocate_kv_cache(
-            mesh_device, num_layers=cache_layers, max_seq_len=self.max_seq_len, head_dim=config.head_dim
+            mesh_device,
+            num_layers=cache_layers,
+            max_seq_len=self.max_seq_len,
+            num_users=num_users,
+            head_dim=config.head_dim,
+        )
+        self.metadata = allocate_chunk_metadata(mesh_device)
+        self.slot_start = (0, 0)
+        self.tokens = ttnn.to_device(
+            self._host_tokens(torch.zeros(0, dtype=torch.int32), 0), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
 
     def chunks(self, n_tokens):
         """``(start, end)`` of each chunk's real tokens."""
         return [(a, min(a + self.chunk_size, n_tokens)) for a in range(0, n_tokens, self.chunk_size)]
+
+    def write_metadata(self, start: int, end: int, slot: int = 0) -> None:
+        """Point the chunk metadata at real tokens ``[start, end)`` of KV slot ``slot``."""
+        self.slot_start = (slot, start)
+        write_chunk_metadata(
+            self.metadata,
+            (slot, start, end),
+            hf_config=self.config,
+            mesh_device=self.mesh_device,
+            chunk_size_global=self.chunk_size,
+        )
 
     def shard_rows(self, x: torch.Tensor, start: int) -> ttnn.Tensor:
         """Rows ``[start, start + chunk)`` of ``x`` [T, H] (zero-padded) split over the SP rows, on every column."""
@@ -112,18 +141,22 @@ class Prefill:
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=(self.rows, self.cols), dims=(0, None)),
         )
 
-    def shard_tokens(self, ids: torch.Tensor, start: int) -> ttnn.Tensor:
+    def _host_tokens(self, ids: torch.Tensor, start: int) -> ttnn.Tensor:
+        """Host uint32 ids ``[start, start + chunk)`` of ``ids`` (zero-padded), split over the SP rows."""
         chunk = torch.zeros(self.chunk_size, dtype=torch.int32)
         part = ids[start : start + self.chunk_size]
         chunk[: part.shape[0]] = part.to(torch.int32)
         return ttnn.from_torch(
             chunk.reshape(self.rows, 1, self.chunk_size // self.rows),
-            device=self.mesh_device,
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=(self.rows, self.cols), dims=(0, None)),
         )
+
+    def shard_tokens(self, ids: torch.Tensor, start: int) -> ttnn.Tensor:
+        """One chunk of token ids copied into the persistent token buffer a captured trace reads."""
+        ttnn.copy_host_to_device_tensor(self._host_tokens(ids, start), self.tokens)
+        return self.tokens
 
     def gather_rows(self, t: ttnn.Tensor, tp_sharded: bool = False) -> torch.Tensor:
         """One chunk back to host [chunk, H]: rows from each SP row, columns concatenated if TP-sharded."""
@@ -136,3 +169,26 @@ class Prefill:
             for r in range(self.rows)
         ]
         return torch.cat(rows)
+
+
+def capture_chunk_trace(model: ErgoModel, prefill: Prefill) -> tuple[ttnn.MeshTraceId, ttnn.Tensor]:
+    """Capture embed + forward of one chunk from ``prefill``'s token and metadata buffers; returns (trace, output)."""
+    mesh_device = prefill.mesh_device
+    programs = mesh_device.num_program_cache_entries()
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    out = model.prefill_forward(
+        model.embed(prefill.tokens), prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start
+    )
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(
+        f"[ergo-pf] captured {len(model.layers)}-layer chunk trace: {trace_region_mb(mesh_device):.1f} of "
+        f"{TRACE_REGION_SIZE / 2**20:.0f} MB, {mesh_device.num_program_cache_entries() - programs} programs compiled"
+    )
+    return trace_id, out
+
+
+def trace_region_mb(mesh_device) -> float:
+    """MB of one chip's trace region in use."""
+    region = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
+    return region.total_bytes_allocated_per_bank * region.num_banks / 2**20

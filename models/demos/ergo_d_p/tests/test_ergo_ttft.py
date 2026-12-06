@@ -39,9 +39,12 @@ def test_ttft(mesh_device, device_params, isl):
         start_time = time.perf_counter()
         chunks = prefill.chunks(isl)
         for i, (start, end) in enumerate(chunks):
+            prefill.write_metadata(start, end)
             x = model.embed(prefill.shard_tokens(ids, start))
             last_chunk = i == len(chunks) - 1
-            out = model.prefill_forward(x, prefill.rope, prefill.kv, 0, start, end, skip_lm_head=not last_chunk)
+            out = model.prefill_forward(
+                x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start, skip_lm_head=not last_chunk
+            )
             if not last_chunk:
                 out.deallocate(True)
         logits = out

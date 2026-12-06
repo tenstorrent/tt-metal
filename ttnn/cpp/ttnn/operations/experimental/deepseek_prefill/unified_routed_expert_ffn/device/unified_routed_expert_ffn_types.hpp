@@ -57,7 +57,16 @@ enum class RoutedExpertActivation : uint8_t {
     SituGlu = 2,
     // clamped SiLU-GLU: silu(min(gate,L)) * clamp(up,±L)  (DeepSeek V4)
     ClampedSiluGlu = 3,
+    // ReLU-GLU: relu(gate) * up; gate == up weights gives ReLU^2  (Amazon Ergo)
+    ReluGlu = 4,
+    // Ungated ReLU^2: relu(up)^2, no gate projection  (Amazon Ergo)
+    ReluSquared = 5,
 };
+
+// An ungated activation reads no gate weights: its gate_projs list is empty.
+inline constexpr bool is_gated(RoutedExpertActivation activation) {
+    return activation != RoutedExpertActivation::ReluSquared;
+}
 
 // Attributes (the constants known at host time).
 struct UnifiedRoutedExpertFfnParams {
@@ -74,10 +83,13 @@ struct UnifiedRoutedExpertFfnParams {
     uint32_t experts_per_chip = 1;
 
     // When true, x is a ROW_MAJOR bf16 buffer: the reader streams row-major
-    // sticks and the compute kernel tilizes them (bf16 -> bf8_b) before the
+    // sticks and the compute kernel tilizes them (to intermediate_dtype) before the
     // gate/up matmul, fusing the standalone to_layout. False => x is already
     // TILE bf8_b (the reader reads tile pages directly).
     bool x_is_row_major = false;
+
+    // Tilized row-major x and activated hidden tiles' dtype.
+    tt::tt_metal::DataType intermediate_dtype = tt::tt_metal::DataType::BFLOAT8_B;
 
     // Per-expert FFN activation variant. Baked into the compute kernel as a
     // compile-time define, so each variant caches as a distinct program — hence
@@ -92,6 +104,12 @@ struct UnifiedRoutedExpertFfnParams {
     bool fuse_bias = false;
 
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config;
+
+    // fp32 DEST accumulation (compute_kernel_config's fp32_dest_acc_en); halves the DST tiles a subblock gets.
+    bool fp32_dest_acc_en = false;
+
+    // Matmul fidelity (compute_kernel_config's math_fidelity; LoFi without one).
+    tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
 
     // Active-token band this op owns. An expert whose count falls outside it is dropped
     // like a zero count, which is how a hybrid dispatch splits the experts between this op
@@ -125,8 +143,11 @@ struct UnifiedRoutedExpertFfnParams {
         "m_tiles",
         "experts_per_chip",
         "x_is_row_major",
+        "intermediate_dtype",
         "activation",
         "fuse_bias",
+        "fp32_dest_acc_en",
+        "math_fidelity",
         "min_active_tokens",
         "max_active_tokens",
         "l1_end",
@@ -138,8 +159,11 @@ struct UnifiedRoutedExpertFfnParams {
             m_tiles,
             experts_per_chip,
             x_is_row_major,
+            intermediate_dtype,
             activation,
             fuse_bias,
+            fp32_dest_acc_en,
+            math_fidelity,
             min_active_tokens,
             max_active_tokens,
             l1_end,
@@ -158,7 +182,8 @@ struct UnifiedRoutedExpertFfnParams {
 //
 // gate_projs/up_projs/down_projs are per-local-expert weight lists (one entry
 // per expert, all identical shape): (K=emb, N=hidden), (K=emb, N=hidden), and
-// (K=hidden, N=emb). Each expert has its own DRAM buffer; the program factory
+// (K=hidden, N=emb). gate_projs is empty for an ungated activation (is_gated).
+// Each expert has its own DRAM buffer; the program factory
 // passes every buffer's base address as a runtime-arg array and the kernels
 // build a fresh accessor per expert from one shared layout descriptor.
 //

@@ -29,16 +29,17 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t l1_end,
     const std::optional<ttnn::Tensor>& x_row_index,
     bool output_row_major,
-    uint32_t zero_output_row) {
+    uint32_t zero_output_row,
+    tt::tt_metal::DataType intermediate_dtype) {
     // Single fused device op across ALL local experts. This builds ONE program
     // whose reader/compute/writer kernels iterate over every local expert.
+    // Device validation checks gate_projs per activation.
     TT_FATAL(
-        gate_projs.size() == up_projs.size() && gate_projs.size() == down_projs.size(),
-        "gate/up/down projection lists must have the same length (got {}, {}, {})",
-        gate_projs.size(),
+        up_projs.size() == down_projs.size(),
+        "up/down projection lists must have the same length (got {}, {})",
         up_projs.size(),
         down_projs.size());
-    const uint32_t experts_per_chip = static_cast<uint32_t>(gate_projs.size());
+    const uint32_t experts_per_chip = static_cast<uint32_t>(up_projs.size());
     TT_FATAL(experts_per_chip > 0, "Need at least one expert per chip");
 
     // Optional per-expert biases (gpt-oss): all three lists together or none,
@@ -124,7 +125,8 @@ ttnn::Tensor unified_routed_expert_moe(
         max_active_tokens,
         l1_end,
         x_row_index,
-        zero_output_row);
+        zero_output_row,
+        intermediate_dtype);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn

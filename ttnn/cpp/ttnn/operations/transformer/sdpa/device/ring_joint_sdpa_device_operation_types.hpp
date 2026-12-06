@@ -40,7 +40,7 @@ struct RingJointSDPAParams {
     uint32_t kv_cache_layer_idx = 0;
     std::optional<uint32_t> sliding_window_size = std::nullopt;
     // Circular (bounded) sliding KV cache: the local K/V shard is a circular buffer of whole
-    // Q-sized slabs (chunk group g lives in local slab g % n_slabs; the writer wraps host-side).
+    // Q-sized slabs (chunk group g lives in local slab g % n_slabs; the writer wraps per row).
     // The slab count is DERIVED on-device from the cache/Q geometry (N_local_kv / N_local_q) —
     // callers only opt in. false = unbounded cache (byte-identical to the pre-existing behavior).
     // Requires chunked sliding + kv_actual_isl.

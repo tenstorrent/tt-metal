@@ -65,10 +65,11 @@ def _attention_state(checkpoint, layer_idx):
 
 
 def _run_chunks(prefill, n, x_host, fn, tp_sharded=False):
-    """Apply ``fn(device_chunk, start, end)`` chunk by chunk and gather the outputs [n, ...]."""
+    """Apply ``fn(device_chunk)`` chunk by chunk, the chunk metadata written first, and gather the outputs."""
     outs = []
     for start, end in prefill.chunks(n):
-        y = fn(prefill.shard_rows(x_host, start), start, end)
+        prefill.write_metadata(start, end)
+        y = fn(prefill.shard_rows(x_host, start))
         outs.append(prefill.gather_rows(y, tp_sharded=tp_sharded))
         y.deallocate(True)
     return torch.cat(outs)[:n]
@@ -88,7 +89,7 @@ def test_embedding(mesh_device, device_params):
 def test_final_norm_lm_head(mesh_device, device_params):
     config, _, n, prefill, model = _setup(mesh_device, TRACE_DIR, with_head=True)
     ref = trace_streams(TRACE_DIR, ["decoder_output_layer_63", "logits"])
-    logits = _run_chunks(prefill, n, ref["decoder_output_layer_63"], lambda x, s, e: model.head(x), tp_sharded=True)
+    logits = _run_chunks(prefill, n, ref["decoder_output_layer_63"], model.head, tp_sharded=True)
     logits = logits[:, : config.vocab_size]
     top1 = (logits.argmax(-1) == ref["logits"].argmax(-1)).float().mean().item()
     value = pcc(f"final norm + lm head (top-1 {top1:.4f})", ref["logits"], logits)
@@ -109,7 +110,9 @@ def test_attention(mesh_device, device_params, layer_idx):
         prefill,
         n,
         x,
-        lambda xs, s, e: layer.attention(xs, prefill.rope, model.transformation_mat, prefill.kv, 0, 0, s),
+        lambda xs: layer.attention(
+            xs, prefill.rope, model.transformation_mat, prefill.kv, prefill.metadata, 0, prefill.slot_start
+        ),
     )
     k, v = read_layer_kv(mesh_device, prefill.kv, 0, 0, n, prefill.chunk_size)
     scores = [
@@ -134,7 +137,8 @@ def test_router(mesh_device, device_params):
     ref = trace_streams(TRACE_DIR, ["router_topk_ids_layer_1", "router_topk_weights_layer_1"])
     ids, weights = [], []
     for start, end in prefill.chunks(n):
-        w, i = moe.route(prefill.shard_rows(x, start), start, end - start)
+        prefill.write_metadata(start, end)
+        w, i = moe.route(prefill.shard_rows(x, start), prefill.metadata)
         weights.append(prefill.gather_rows(w))
         ids.append(prefill.gather_rows(i))
     ids, weights = torch.cat(ids)[:n].long(), torch.cat(weights)[:n]
@@ -155,9 +159,9 @@ def test_moe(mesh_device, device_params, layer_idx):
     expected = reference.moe(x, state, config)
     shared_expected = reference.shared_expert(x, state, config)
     del state
-    out = _run_chunks(prefill, n, x, lambda xs, s, e: moe(xs, s, e - s))
+    out = _run_chunks(prefill, n, x, lambda xs: moe(xs, prefill.metadata))
 
-    def shared(xs, s, e):
+    def shared(xs):
         y = moe.shared(xs)
         return ttnn.rms_norm(y, weight=moe.shared_norm, epsilon=config.rms_norm_eps)
 
@@ -174,7 +178,7 @@ def test_dense_mlp(mesh_device, device_params):
     x = _ffn_input(config, checkpoint, 0)
     state = checkpoint.tensors([f"layers.0.feed_forward.{p}.weight" for p in ("up", "down")])
     expected = reference.dense_mlp(x, {k.split(".", 2)[2]: v for k, v in state.items()})
-    out = _run_chunks(prefill, n, x, lambda xs, s, e: model.layers[0].ffn(xs))
+    out = _run_chunks(prefill, n, x, model.layers[0].ffn)
     assert pcc("dense mlp L0", expected, out) >= PCC_GATE
 
 

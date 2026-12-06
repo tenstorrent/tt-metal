@@ -135,6 +135,8 @@ void kernel_main() {
     // those slots carry the down-weight args this branch added, so the band moved instead.
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(28);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(29);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved;
     // see the reader and weight_runs.hpp. Must match the reader's values — both RISCs read the
     // same tensors.
@@ -270,8 +272,10 @@ void kernel_main() {
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
-        const uint32_t count_value =
-            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+        const uint32_t count_value = adaptive_chunk::clip_to_buffer(
+            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+            start_ptr[global_expert_id],
+            buffer_rows);
         // Same capacity clamp the reader and compute apply to the device-produced
         // count (see adaptive_chunk::clamp_count_tiles): arithmetic, so it bounds
         // the chunk loop in Release too, where ASSERT is a no-op.
@@ -337,6 +341,7 @@ void kernel_main() {
                             mcast_go_sem.wait_min(mc_seq);
                             in1_ready_sem.wait(in1_num_receivers);
                             in1_ready_sem.set(0);
+#ifndef UNGATED
                             CircularBuffer cb_in1_gate_buf(cb_in1_gate);
                             const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
                             const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
@@ -356,6 +361,7 @@ void kernel_main() {
                                  .noc_y_end = in1_mc_ny_end,
                                  .offset_bytes = gate_slot_offset},
                                 /*linked=*/true);
+#endif
                             noc_up.async_write_multicast(
                                 CoreLocalMem<uint32_t>(cb_in1_up_buf.get_write_ptr() + up_slot_offset),
                                 cb_in1_up_buf,

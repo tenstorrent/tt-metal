@@ -13,9 +13,12 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from models.demos.common.prefill.adapter import KvCaches, PrefillModelAdapter, PrefillRunParams
+
+if TYPE_CHECKING:
+    from models.demos.ergo_d_p.tt.kv_migration import WindowRings
 
 
 class ErgoModelConfig:
@@ -34,6 +37,7 @@ class ErgoModelConfig:
 @dataclass
 class ErgoKvCaches(KvCaches):
     caches: list
+    rings: WindowRings
 
     def __getitem__(self, idx):
         return self.caches[idx]
@@ -59,21 +63,25 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
         return Path(os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default))
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
+        """Global layers at full depth, local layers in two-chunk circular slabs, plus their decode-format rings."""
+        from models.demos.ergo_d_p.tt.kv_migration import allocate_window_rings
         from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 
-        return ErgoKvCaches(
-            [
-                allocate_kv_cache(
-                    mesh_device,
-                    num_layers=params.num_layers,
-                    max_seq_len=params.max_seq_len,
-                    sp_axis=params.sp_axis,
-                    num_users=params.num_users,
-                    head_dim=hf_config.head_dim,
-                    bank_aligned=True,
-                )
-            ]
+        first = params.first_layer_idx
+        kv = allocate_kv_cache(
+            mesh_device,
+            num_layers=params.num_layers,
+            max_seq_len=params.max_seq_len,
+            sp_axis=params.sp_axis,
+            num_users=params.num_users,
+            head_dim=hf_config.head_dim,
+            layer_types=hf_config.layer_types[first : first + params.num_layers],
+            bounded_sliding_kv_cache=True,
+            chunk_sizes=[params.chunk_size],
+            sliding_window=hf_config.sliding_window,
+            bank_aligned=True,
         )
+        return ErgoKvCaches([kv], allocate_window_rings(mesh_device, kv, hf_config.sliding_window))
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn

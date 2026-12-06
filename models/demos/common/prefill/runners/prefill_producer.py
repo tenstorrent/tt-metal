@@ -1148,6 +1148,7 @@ def _check_mtp_kv_slots(
 def _read_slot_kv_and_check_pcc_gpt_oss(
     table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None
 ):
+    """Every layer's K/V over [0, real_len) vs the trace; Ergo's local layers through their decode rings."""
     from pathlib import Path
 
     from safetensors import safe_open
@@ -1169,34 +1170,43 @@ def _read_slot_kv_and_check_pcc_gpt_oss(
     read_len = ((real_len + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK - 1) // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK) * (
         NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     )
+    positions = torch.arange(real_len)
+    # Ergo's window table appends local layers' rings.
+    has_rings = table.num_configs() == 4 * n_kv
+    if has_rings:
+        hf_config = ADAPTER.load_hf_config()
+        window = hf_config.sliding_window
+        # Row r: newest position ≡ r (mod window).
+        rows = torch.arange(min(window, real_len))
+        ring_positions = real_len - 1 - (real_len - 1 - rows) % window
     kv_dir = Path(trace_dir) / "kv_cache"
     mins = {"k": 1.0, "v": 1.0}
     checked = 0
     for layer in range(NUM_LAYERS):
-        loc0 = table.lookup(layer, 0, slot_id, 0)
+        ring = has_rings and hf_config.layer_types[layer] == "sliding_attention"
+        first_config, layer_len, layer_positions = (
+            (2 * n_kv, window, ring_positions) if ring else (0, read_len, positions)
+        )
+        loc0 = table.lookup(layer, 0, slot_id, first_config)
         try:
             _resolve_unique_id(table.get_device_group(loc0.device_group_index).fabric_node_ids, device_map)
         except KeyError:
             continue
         checked += 1
-        dev_k = torch.stack(
-            [
-                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
-                for h in range(n_kv)
-            ],
-            dim=0,
-        )[:, :real_len]
-        dev_v = torch.stack(
-            [
-                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
-                for h in range(n_kv)
-            ],
-            dim=0,
-        )[:, :real_len]
+        dev_k, dev_v = (
+            torch.stack(
+                [
+                    _read_kv_slice(table, device_map, config, layer, slot_id, layer_len, head_dim, _decode_bfp8_chunk)
+                    for config in range(first_config + kind * n_kv, first_config + (kind + 1) * n_kv)
+                ],
+                dim=0,
+            )[:, : len(layer_positions)]
+            for kind in (0, 1)
+        )
 
         with safe_open(str(kv_dir / f"layer_{layer}.safetensors"), framework="pt") as h:
-            g_k = h.get_tensor(f"key_cache_layer_{layer}").float()[0, :, :real_len, :][..., perm]
-            g_v = h.get_tensor(f"value_cache_layer_{layer}").float()[0, :, :real_len, :]
+            g_k = h.get_tensor(f"key_cache_layer_{layer}").float()[0][:, layer_positions][..., perm]
+            g_v = h.get_tensor(f"value_cache_layer_{layer}").float()[0][:, layer_positions]
 
         validate_kv_for_pcc(g_k, dev_k)
         validate_kv_for_pcc(g_v, dev_v)

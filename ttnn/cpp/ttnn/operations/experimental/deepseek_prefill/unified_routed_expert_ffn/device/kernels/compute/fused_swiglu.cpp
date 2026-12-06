@@ -79,11 +79,15 @@
 // in the op called. The program factory sets exactly one variant define; each variant
 // caches as a distinct program, so a stray second define would mean wrong numerics with no
 // host-side signal.
-#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU)) > 1
-#error "SWIGLU_OAI, SITU_GLU and CLAMPED_SILU_GLU are mutually exclusive activation variants"
+#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU) + defined(RELU_GLU)) > 1
+#error "SWIGLU_OAI, SITU_GLU, CLAMPED_SILU_GLU and RELU_GLU are mutually exclusive activation variants"
 #endif
-#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU)
+#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU) || defined(RELU_GLU)
 #define FUSED_BINARY_ACT 1
+#endif
+// UNGATED pairs with RELU_SQUARED, never a gated variant.
+#if defined(UNGATED) != defined(RELU_SQUARED) || (defined(UNGATED) && defined(FUSED_BINARY_ACT))
+#error "UNGATED and RELU_SQUARED go together, without a gated activation variant"
 #endif
 
 #ifdef SWIGLU_OAI
@@ -107,10 +111,20 @@
 #include "api/compute/clamped_silu_glu.h"
 #endif
 
+#ifdef RELU_GLU
+// Computes relu(gate) * up.
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/relu_glu_sfpu.h"
+#endif
+
+#ifdef RELU_SQUARED
+// Computes relu(up)^2.
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/relu_squared_sfpu.h"
+#endif
+
 // Plain SiLU (no variant define): evaluate silu(gate) * up as one binary SFPU op over the raw
 // bf16 accumulators, through the same fused path as the variants above, with the LUT sigmoid of
 // fast_silu_glu_sfpu.h in place of the exact silu_tile and a separate multiply phase.
-#if !defined(FUSED_BINARY_ACT)
+#if !defined(FUSED_BINARY_ACT) && !defined(UNGATED)
 #define FAST_SILU_GLU 1
 #define FUSED_BINARY_ACT 1
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/fast_silu_glu_sfpu.h"
@@ -501,7 +515,12 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // Constant CB block sizes (per_core_M_max-derived, from the host CB sizing).
     constexpr uint32_t X_BLOCK_TILES_MAX = in0_block_num_tiles;
     constexpr uint32_t EFF_OUT_MAX = out_block_num_tiles;
+#ifdef UNGATED
+    // No gate stream: up sets the formats.
+    pack_reconfig_data_format(partials_up_cb_id);
+#else
     pack_reconfig_data_format(partials_gu_cb_id);
+#endif
 #ifdef PACKER_L1_ACC
     PACK((llk_pack_reconfig_l1_acc(0)));
 #endif
@@ -520,7 +539,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // per-K-block pop+repush needed. Only slots [0, EFF_OUT) are ever written;
     // the rest of the block is stale and is dropped downstream (the down matmul
     // MAC-skips rows >= per_core_M and the writer never emits them).
+#ifndef UNGATED
     partials_gu_cb.reserve_back(EFF_OUT_MAX);
+#endif
     partials_up_cb.reserve_back(EFF_OUT_MAX);
 
     // Row-major x, tilized ONCE per M-row: gate/up K-block b is tilized by one core
@@ -565,9 +586,15 @@ FORCE_INLINE void matmul_phase_fused_gu(
             x_tilized_cb.reserve_back(x_pad);
             x_tilized_cb.push_back(x_pad);
         }
+#ifdef UNGATED
+        reconfig_data_format_srca(up_cb_id);
+        matmul_block_init(x_cb_id, up_cb_id, 0, out_subblock_w, out_subblock_h, in0_block_w);
+        pack_reconfig_data_format(x_tilized_cb_id, partials_up_cb_id);
+#else
         reconfig_data_format_srca(gate_cb_id);
         matmul_block_init(x_cb_id, gate_cb_id, 0, out_subblock_w, out_subblock_h, in0_block_w);
         pack_reconfig_data_format(x_tilized_cb_id, partials_gu_cb_id);
+#endif
 #ifdef PACKER_L1_ACC
         PACK((llk_pack_reconfig_l1_acc(mm_block == 0 ? 0 : 1)));
 #endif
@@ -594,7 +621,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
             }
         }
         x_cb.wait_front(X_BLOCK_TILES_MAX);
+#ifndef UNGATED
         gate_cb.wait_front(in1_block_num_tiles);
+#endif
         up_cb.wait_front(in1_block_num_tiles);
 
         int in0_index_subblock_offset = 0;
@@ -608,6 +637,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
                 // the surviving subblocks keep their absolute partials slots, and the
                 // pushed EFF_OUT stays full width for the activated mcast.
                 if (sb_n < n_subblocks) {
+#ifndef UNGATED
                     // --- Gate matmul: x * gate -> partials_gu ---
                     tile_regs_acquire();
                     {
@@ -634,6 +664,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
                         pack_tile<true>(i, partials_gu_cb_id, partials_slot_idx + i);
                     }
                     tile_regs_release();
+#endif
 
                     // --- Up matmul: x * up -> partials_up (same x, different in1) ---
                     tile_regs_acquire();
@@ -681,11 +712,15 @@ FORCE_INLINE void matmul_phase_fused_gu(
         drain_packer_before_reaccumulate();
 
         x_cb.pop_front(X_BLOCK_TILES_MAX);
+#ifndef UNGATED
         gate_cb.pop_front(in1_block_num_tiles);
+#endif
         up_cb.pop_front(in1_block_num_tiles);
     }
     // Make the accumulated partials visible to the second-pass copy loops.
+#ifndef UNGATED
     partials_gu_cb.push_back(EFF_OUT_MAX);
+#endif
     partials_up_cb.push_back(EFF_OUT_MAX);
 
     // After K-loop: partials_gu holds gate-matmul accumulator,
@@ -695,7 +730,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
     PACK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
-#ifdef FUSED_BINARY_ACT
+#if defined(FUSED_BINARY_ACT) || defined(UNGATED)
     // Leave both partials pushed (bf16) so binary_activation_phase() can read raw gate and
     // up together. Activating off the bf8 gate_intermed would lose precision first.
     (void)gate_intermed_cb_id;
@@ -776,6 +811,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
 // clamped_silu_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() clamped_silu_glu_tile_init()
 #define BINARY_ACT_TILE(fp32, g, u, o) clamped_silu_glu_tile(g, u, o)
+#elif defined(RELU_GLU)
+#define BINARY_ACT_INIT() relu_glu_tile_init()
+#define BINARY_ACT_TILE(fp32, g, u, o) relu_glu_tile(g, u, o)
 #elif defined(FAST_SILU_GLU)
 #define BINARY_ACT_INIT() fast_silu_glu_tile_init()
 #define BINARY_ACT_TILE(fp32, g, u, o) fast_silu_glu_tile(g, u, o)
@@ -892,6 +930,51 @@ FORCE_INLINE void binary_activation_phase(
     }
     gate_partials_cb.pop_front(EFF_OUT_MAX);
     up_partials_cb.pop_front(EFF_OUT_MAX);
+}
+#endif
+
+#ifdef UNGATED
+// Ungated phase 3: relu(up)^2 on the up accumulator -> activated_cb.
+template <uint32_t out_block_num_tiles>
+FORCE_INLINE void unary_activation_phase(
+    uint32_t prev_srcA_cb_id, uint32_t partials_cb_id, uint32_t activated_cb_id, uint32_t eff_out_tiles) {
+    constexpr uint32_t EFF_OUT_MAX = out_block_num_tiles;
+    constexpr uint32_t kDstCapacity = DST_ACCUM_MODE ? 4u : 8u;
+
+    CircularBuffer partials_cb(partials_cb_id);
+    CircularBuffer activated_cb(activated_cb_id);
+
+    partials_cb.wait_front(EFF_OUT_MAX);
+    pack_reconfig_data_format(activated_cb_id);
+    reconfig_data_format_srca(prev_srcA_cb_id, partials_cb_id);
+    copy_init(partials_cb_id);
+
+    for (uint32_t base = 0; base < eff_out_tiles; base += kDstCapacity) {
+        const uint32_t remaining = eff_out_tiles - base;
+        const uint32_t c = remaining < kDstCapacity ? remaining : kDstCapacity;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < c; ++j) {
+            copy_tile(partials_cb_id, base + j, j);
+        }
+        for (uint32_t j = 0; j < c; ++j) {
+            relu_squared_tile(j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        activated_cb.reserve_back(c);
+        for (uint32_t j = 0; j < c; ++j) {
+            pack_tile(j, activated_cb_id);
+        }
+        activated_cb.push_back(c);
+        tile_regs_release();
+    }
+    // Pad to the constant block (pointer-only).
+    const uint32_t pad = EFF_OUT_MAX - eff_out_tiles;
+    if (pad > 0) {
+        activated_cb.reserve_back(pad);
+        activated_cb.push_back(pad);
+    }
+    partials_cb.pop_front(EFF_OUT_MAX);
 }
 #endif
 
@@ -1038,6 +1121,8 @@ void kernel_main() {
     constexpr uint32_t d_K_down_tiles = get_compile_time_arg_val(35);
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(36);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(37);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
 
     // CBs
     constexpr uint32_t cb_in0_x = get_named_compile_time_arg_val("cb_in0_x");
@@ -1054,6 +1139,7 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t cb_counts_scratch = get_named_compile_time_arg_val("cb_counts_scratch");
     constexpr uint32_t cb_idx_scratch = get_named_compile_time_arg_val("cb_idx_scratch");
+    constexpr uint32_t cb_start_scratch = get_named_compile_time_arg_val("cb_start_scratch");
     // This expert's region size in tile-rows; caps the device-provided count.
     constexpr uint32_t m_tiles_full = get_named_compile_time_arg_val("m_tiles_full");
     // Row-major bf16 x staging (x_is_row_major only); tilize input CB. Unused
@@ -1075,7 +1161,15 @@ void kernel_main() {
     // config of MATH/PACK/UNPACK and needs those units idle. Nothing below it depends on the count
     // handshake, and the SFPU init that follows must not run before it (SiTU-GLU's tanh_init loads
     // the vConstFloatPrgm registers the activation reads back on every tile).
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0_x, cb_in1_gate, cb_partials_gu);
+#ifdef UNGATED
+    // No gate CBs: up sets the formats.
+    constexpr uint32_t cb_in1_first = cb_in1_up;
+    constexpr uint32_t cb_partials_first = cb_partials_up;
+#else
+    constexpr uint32_t cb_in1_first = cb_in1_gate;
+    constexpr uint32_t cb_partials_first = cb_partials_gu;
+#endif
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0_x, cb_in1_first, cb_partials_first);
 
     CircularBuffer counts_scratch_cb(cb_counts_scratch);
     CircularBuffer idx_scratch_cb(cb_idx_scratch);
@@ -1097,6 +1191,8 @@ void kernel_main() {
     // SiLU-GLU, tanh for SiTU-GLU) instead of silu's. The recip table sets
     // vConstFloatPrgm0 = 2.0f, which nothing between here and the tile calls reprograms.
     BINARY_ACT_INIT();
+#elif defined(UNGATED)
+    relu_squared_tile_init();
 #else
     silu_tile_init();
 #endif
@@ -1120,8 +1216,12 @@ void kernel_main() {
             const uint32_t global_expert_id = idx_ptr[local_expert_id];
             // Hybrid dispatch: experts outside this op's band belong to the other
             // routed-expert op and are dropped here exactly like a zero count.
-            count_value =
-                adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+            const volatile tt_l1_ptr uint32_t* start_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(
+                get_local_cb_interface(cb_start_scratch).fifo_rd_ptr << 4);
+            count_value = adaptive_chunk::clip_to_buffer(
+                adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+                start_ptr[global_expert_id],
+                buffer_rows);
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_value);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_value);
         }));
@@ -1159,10 +1259,10 @@ void kernel_main() {
             // matmul_block_init only re-programs addressing, not SrcA/SrcB formats. On
             // chunk >= 1 the unpacker is left on multiply_phase's operands, so reset it
             // to the gate/up inputs here (in1 -> SrcA, in0 -> SrcB).
-            reconfig_data_format(cb_in1_gate, cb_in0_x);
+            reconfig_data_format(cb_in1_first, cb_in0_x);
             matmul_block_init(
                 cb_in0_x,
-                cb_in1_gate,
+                cb_in1_first,
                 /*transpose=*/0,
                 gu_out_subblock_w,
                 gu_out_subblock_h,
@@ -1211,6 +1311,9 @@ void kernel_main() {
                 cb_in1_up, cb_partials_gu, cb_partials_up, cb_activated, re_eff_out_gu, cb_gate_bias, cb_up_bias);
             (void)cb_gate_intermed;
             (void)cb_up_intermed;
+#elif defined(UNGATED)
+            // Phase 3: unary activation on the up accumulator.
+            unary_activation_phase<gu_out_block_num_tiles>(cb_in1_up, cb_partials_up, cb_activated, re_eff_out_gu);
 #else
             // Phase 3: elementwise multiply (cb_gate_intermed is silu(partials_gu)
             // in bf8; cb_partials_up is the up matmul accumulator in bf16). The
