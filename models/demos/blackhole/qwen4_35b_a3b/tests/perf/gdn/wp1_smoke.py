@@ -14,6 +14,7 @@ finite (zero padding), NaN only in the UNSELECTED state slot.  One variant per p
 """
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -39,6 +40,23 @@ ap.add_argument("--label", required=True)
 ap.add_argument("--rows", type=int, default=4)
 ap.add_argument("--steps", type=int, default=1)
 ap.add_argument("--seed", type=int, default=5)
+ap.add_argument(
+    "--stage-dram",
+    default="",
+    choices=["", "b", "ab"],
+    help="A3-5 plan: the staged rows B (b) or A and B (ab) in DRAM interleaved tensors instead of L1 (the kernel writes whole tile pages and never reads them back), so the "
+    "40-layer model keeps today's four persistent L1 ring tensors",
+)
+ap.add_argument(
+    "--digests",
+    default=None,
+    help="sha256 of S1, S2, outA, outB, stage rows per step: written if the file does not exist (a sim run), else compared (the silicon first run vs the sim)",
+)
+ap.add_argument(
+    "--vs-naive",
+    action="store_true",
+    help="also run the stock gdn_step twice (token A, snapshot copy, token B) on the same device S0 / ring / projections and compare S1, S2, outA, outB, stage rows BIT for BIT with gdn_step2",
+)
 ap.add_argument(
     "--sel-offset", type=int, default=1, help="sel[lane] = (lane + offset) % 2: lane 0 reads slot 1 by default"
 )
@@ -101,6 +119,10 @@ poisoned[1 - sel_host, lanes] = float("nan")  # the UNSELECTED slot: the kernel 
 proj_a = up(torch.zeros(1, 1, ROWS, H.PROJECTION_WIDTH), ttnn.bfloat16, L1)
 proj_b = up(torch.zeros(1, 1, ROWS, H.PROJECTION_WIDTH), ttnn.bfloat16, L1)
 ring_dev = g2.alloc_ring2(mesh, ROWS, L1)  # R0, R1, R2, SA, SB: distinct, zero-filled
+for _i, _flag in ((3, "a" in args.stage_dram), (4, "b" in args.stage_dram)):
+    if _flag:
+        ttnn.deallocate(ring_dev[_i])
+        ring_dev[_i] = up(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), ttnn.bfloat16, DRAM)
 for slot, rows_host in zip(ring_dev[:3], model.ring):
     ttnn.copy_host_to_device_tensor(host_tile(rows_host.reshape(1, 1, ROWS, -1)), slot)
 taps_dev = [up(taps[i].reshape(1, 1, 1, -1), ttnn.bfloat16, L1) for i in range(4)]
@@ -128,11 +150,14 @@ dram_proj = ttnn.from_torch(torch.zeros(1, 1, ROWS, H.PROJECTION_WIDTH), dtype=t
 tile_sel = ttnn.from_torch(torch.zeros(1, 1, 32, 32, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=mesh,
                            memory_config=DRAM, mesh_mapper=rep)  # fmt: skip
 common = (ring_dev[:3], ring_dev[3], ring_dev[4], taps_dev, constants, norm_dev, state)
+KW = (
+    {"l1_budget": g2.MODEL_L1_BUDGET} if g2.FOOTPRINT == "model" else {}
+)  # run2 with footprint=model refuses a missing L1 budget (a ValueError would mask the negatives)
 for name, call in (
-    ("c3_dram_projection", lambda: g2.run2(dram_proj, proj_b, *common, sel, out_a, out_b)),
-    ("c2_tile_sel", lambda: g2.run2(proj_a, proj_b, *common, tile_sel, out_a, out_b)),
+    ("c3_dram_projection", lambda: g2.run2(dram_proj, proj_b, *common, sel, out_a, out_b, **KW)),
+    ("c2_tile_sel", lambda: g2.run2(proj_a, proj_b, *common, tile_sel, out_a, out_b, **KW)),
     ("c5_stage_aliases_ring", lambda: g2.run2(proj_a, proj_b, ring_dev[:3], ring_dev[2], ring_dev[4], taps_dev, constants, norm_dev,
-                                              state, sel, out_a, out_b)),
+                                              state, sel, out_a, out_b, **KW)),
 ):  # fmt: skip
     try:
         call()
@@ -142,6 +167,35 @@ for name, call in (
         rec(ev="negative", name=name, raised=True, msg=str(e)[:120])
 ttnn.deallocate(dram_proj)
 ttnn.deallocate(tile_sel)
+
+
+def naive_compare(s0_dev, s1_dev, s2_dev, pa, pb, ring, o_a, o_b):
+    """Two stock ``gdn_step`` calls on the same inputs (ring R0..R2 older, A then B, state in place, S1 snapshotted by a copy) against gdn_step2's results, bitwise."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
+
+    st = gdn_p3.alloc_state(mesh, ROWS, s0_dev)
+    snap = gdn_p3.alloc_state(mesh, ROWS)
+    z = lambda: up(torch.zeros(1, 1, ROWS, D.QKV_WIDTH), ttnn.bfloat16, L1)  # noqa: E731
+    sa, sb = z(), z()
+    oa = fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
+    ob = fp.allocate((1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
+    r0, r1, r2 = ring[:3]
+    gs.run(pa, [r0, r1, r2], sa, taps_dev, constants, norm_dev, st, oa)
+    ttnn.copy(st, snap)
+    gs.run(pb, [r1, r2, sa], sb, taps_dev, constants, norm_dev, st, ob)
+    ttnn.synchronize_device(mesh)
+    n1, n2 = gdn_p3.read_state(snap), gdn_p3.read_state(st)
+    same = lambda a, b: bool(torch.equal(a, b))  # noqa: E731
+    out = dict(
+        naive_s1_bits=same(n1, s1_dev), naive_s2_bits=same(n2, s2_dev),
+        naive_out_a_bits=same(down(oa), down(o_a)), naive_out_b_bits=same(down(ob), down(o_b)),
+        naive_stage_a_bits=same(down(sa), down(ring[3])), naive_stage_b_bits=same(down(sb), down(ring[4])),
+        naive_s1_maxabs=float((n1 - s1_dev).abs().max()), naive_s2_maxabs=float((n2 - s2_dev).abs().max()),
+    )  # fmt: skip
+    for t_ in (st, snap, sa, sb, oa, ob):
+        ttnn.deallocate(t_)
+    return out
+
 
 inputs = {
     "proj_a": proj_a,
@@ -155,6 +209,8 @@ inputs = {
 xa = H.step_inputs(args.seed, args.steps, users=ROWS)
 xb = H.step_inputs(args.seed + 100, args.steps, users=ROWS)
 passed = True
+DIGESTS = json.load(open(args.digests)) if args.digests and os.path.exists(args.digests) else {}
+DIGESTS_NEW = not DIGESTS
 for t in range(args.steps):
     row_a, row_b = H.shard_rows(weights, 0, xa[t]), H.shard_rows(weights, 0, xb[t])
     ttnn.copy_host_to_device_tensor(host_tile(row_a.reshape(1, 1, ROWS, -1)), proj_a)
@@ -166,9 +222,14 @@ for t in range(args.steps):
         row_a, row_b
     )  # the host protocol model = the kernel's contract (and the oracle chain)
     rec(ev="launch", step=t, sel=sel_before.tolist())
+    if args.vs_naive:
+        s0_dev = g2.read_state2(state, ROWS)[
+            sel_before, lanes
+        ]  # the device bits of S0 (the selected slot; the other one is poison)
     g2.run2(
-        proj_a, proj_b, ring_dev[:3], ring_dev[3], ring_dev[4], taps_dev, constants, norm_dev, state, sel, out_a, out_b
-    )
+        proj_a, proj_b, ring_dev[:3], ring_dev[3], ring_dev[4], taps_dev, constants, norm_dev, state, sel, out_a, out_b,
+        **KW,
+    )  # fmt: skip
     ttnn.synchronize_device(mesh)
     both = g2.read_state2(state, ROWS)
     s1_dev, s2_dev = (
@@ -190,10 +251,22 @@ for t in range(args.steps):
         ),
         sel_unchanged=bool(torch.equal(ttnn.to_torch(sel).reshape(-1)[:ROWS].long(), sel_before)),
     )  # fmt: skip
+    dig = {
+        n: hashlib.sha256(x.contiguous().numpy().tobytes()).hexdigest()
+        for n, x in dict(s1=s1_dev, s2=s2_dev, out_a=down(out_a), out_b=down(out_b), sa=down(ring_dev[3]), sb=down(ring_dev[4])).items()
+    }  # fmt: skip
+    if args.digests:
+        if str(t) in DIGESTS:
+            res["sim_digests_equal"] = DIGESTS[str(t)] == dig
+        else:
+            DIGESTS[str(t)] = dig
+    if args.vs_naive:
+        res.update(naive_compare(s0_dev, s1_dev, s2_dev, proj_a, proj_b, ring_dev, out_a, out_b))
     res["per_slot_gate"] = bool(min(res["s1_pcc"], res["s2_pcc"]) >= GATE)
     res["passed"] = bool(
         res["per_slot_gate"] and res["s1_finite"] and res["s2_finite"] and res["s1_ne_s2"] and res["stage_a_exact"]
         and res["stage_b_exact"] and res["ring_unchanged"] and res["sel_unchanged"] and min(res["out_a_pcc"], res["out_b_pcc"]) >= 0.9999
+        and res.get("sim_digests_equal", True)
     )  # fmt: skip
     rec(**res)
     if not res["passed"]:
@@ -216,6 +289,8 @@ for t in range(args.steps):
         if not (sel_ok and ring_ok):
             passed = False
             break
+if args.digests and DIGESTS_NEW:
+    json.dump(DIGESTS, open(args.digests, "w"))
 rec(ev="done", rows=ROWS, steps=args.steps, passed=passed)
 ttnn.close_mesh_device(mesh)
 sys.exit(0 if passed else 3)

@@ -26,20 +26,24 @@ B6 = Path("/home/ttuser/ssinghal/qwen4_program/b6/integ")
 
 
 def tf32(x, mode):
-    """Operand of an FPU op: ``trunc`` (drop the 13 low mantissa bits, toward zero), ``rne`` (round to nearest even), ``none`` (exact fp32)."""
+    """Operand of an FPU op: ``trunc`` (drop the 13 low mantissa bits, toward zero), ``trunc9`` (14 bits, a probe), ``rne`` (round to nearest even), ``none`` (exact fp32)."""
     if mode == "none":
         return x
     xi = x.float().contiguous().view(torch.int32)
     if mode == "rne":
         xi = xi + 0x0FFF + ((xi >> 13) & 1)
+    if mode == "trunc9":  # probe: one mantissa bit fewer than TF32
+        return (xi & ~0x3FFF).view(torch.float32)
     return (xi & ~0x1FFF).view(torch.float32)
 
 
-def emulate(q, k, v, g, beta, modes, snaps, eps=1e-6, g_offset=0.0, chunk=CHUNK):
+def emulate(q, k, v, g, beta, modes, snaps, eps=1e-6, g_offset=0.0, chunk=CHUNK, dl_eps=0.0, dst_trunc=False):
     """q, k [H, T, 128] (bf16 values), v [H, T, 128], g / beta [H, T] fp32 -> {n: state [H, 128, 128]} at the chunk boundaries ``snaps``.
     ``modes``: operand precision per op group (none | trunc | rne | split3 for the decay matmul): norm (D of the in-kernel L2 norm), prep (all other prep
     FPU ops), scan_in (nkd, v_beta, T_inv, k_dec_t, v_new operands of the scan matmuls), sdecay (S and dl in the (dl*I) @ S matmul), sread (S in
     nkd @ S), kdect (the transpose copy of k_dec).  ``g_offset``: added to g before the op (the proposed stock-op compensation).
+    ``dst_trunc``: truncate dl*S to TF32 again before the second matmul accumulates onto it (the DST read-back probe).
+    ``dl_eps``: extra relative shrink of the carried state per chunk step (a calibration probe for what the TF32 model does not explain).
     """
     H, T, _ = q.shape
     CHUNK = chunk
@@ -93,7 +97,9 @@ def emulate(q, k, v, g, beta, modes, snaps, eps=1e-6, g_offset=0.0, chunk=CHUNK)
             )
         else:
             decayed = tf32(dl[:, c], m["sdecay"]).unsqueeze(-1) * tf32(S, m["sdecay"])
-        S = decayed + tf32(kdec_t[:, c], sc) @ tf32(vnew, sc)
+        if dst_trunc:
+            decayed = tf32(decayed, "trunc")
+        S = decayed * (1.0 - dl_eps) + tf32(kdec_t[:, c], sc) @ tf32(vnew, sc)
         if (c + 1) * CHUNK in snaps:
             out[(c + 1) * CHUNK] = S.clone()
     return out

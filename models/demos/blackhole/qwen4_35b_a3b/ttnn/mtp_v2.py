@@ -33,6 +33,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
@@ -316,6 +317,8 @@ class MtpV2Model(Qwen4Model):
     """``Qwen4Model`` whose step is the V2 round (needs ``opts.mtp_lanes``, ``B = opts.live <= 16`` real users).  Plain stepping is NOT available (use a plain model of the
     same options minus ``mtp_lanes`` for the reference: G1')."""
 
+    _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
+
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         super().__init__(*a, **kw)
@@ -344,6 +347,11 @@ class MtpV2Model(Qwen4Model):
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
+        self.committer = None  # F-GDN: ONE program commits every GDN layer's ring roles and state (QWEN4_GDN_COMMIT=1; unrun on a device)
+        if gdn_commit.enabled():
+            self.committer = gdn_commit.GdnCommit(
+                [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
+            )
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
@@ -364,6 +372,7 @@ class MtpV2Model(Qwen4Model):
 
     def reset_state(self):
         super().reset_state()
+        self._pending = False
         self.draft.reset()
         if self.ple_lane is not None:
             self.ple_lane.reset()
@@ -445,6 +454,12 @@ class MtpV2Model(Qwen4Model):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``."""
         t0 = time.perf_counter()
+        if (
+            self._pending
+        ):  # audit 3 (Q8): exactly one commit per round, enforced here because a replayed trace never runs Python
+            raise RuntimeError(
+                "MtpV2Model.round: the previous round was not committed (one commit per round, in order)"
+            )
         n, users, B = x.numel(), self.opts.users, self.B
         if n != B:
             raise ValueError(f"V2 rounds need all {B} users, got {n}")
@@ -467,6 +482,7 @@ class MtpV2Model(Qwen4Model):
             y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
             dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
         self.stats["steps"] += 1
+        self._pending = True
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
     def _read_rows_checked(self):
@@ -487,14 +503,26 @@ class MtpV2Model(Qwen4Model):
 
     # ---- commit ---------------------------------------------------------------------------------------------------------------------------
     def _commit_body(self):
-        for layer in self.layers:
-            layer.commit_v2()
+        if self.committer is not None:
+            self.committer.run()
+        else:
+            for layer in self.layers:
+                layer.commit_v2()
         if self.ple_lane is not None:
             self.ple_lane.commit()
 
     def commit(self, pos, acc):
-        """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on."""
-        self.v2.set_accept(np.asarray(acc))
+        """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on.
+        Exactly once per round (audit 3, Q8): a second commit would roll the ring roles / flip ``sel`` again."""
+        if not self._pending:
+            raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
+        self._pending = False
+        if self.committer is None:
+            self.v2.set_accept(np.asarray(acc))
+        else:
+            if self.v2.mutate_ring:
+                raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
+            self.committer.set_accept(acc)
         if self.ple_lane is not None:
             self.ple_lane.set_writes(pos, acc)
         if self.opts.use_trace and self.driver is not None:
