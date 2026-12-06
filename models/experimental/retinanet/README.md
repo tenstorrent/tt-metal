@@ -38,9 +38,15 @@ The annotated result is written to `result.jpg` in `--output`, which defaults to
 ```sh
 pytest models/experimental/retinanet/tests/perf/test_perf.py
 ```
-- Blackhole P100, full grid: 29.1 FPS (34.3 ms of device kernel time per image). The backbone and
-  heads take about 12 ms of that and the device box decoding about 22 ms, most of it in the
-  gathers of the selected anchors.
+
+| Card (full grid) | FPS | Device kernel time per image | Backbone and heads | Box decoding |
+|---|---|---|---|---|
+| Blackhole P100 | 29.1 | 34.3 ms | about 12 ms | about 22 ms, most of it in the gathers of the selected anchors |
+| Wormhole N150 | 0.36 | 2773 ms | 21 ms | 2751 ms, of which 2709 ms is top-k |
+
+- Wormhole's `ttnn.topk` has no multi-core path for the 1000 candidates of a level, so each top-k
+  runs on one core. The decoder narrows the large levels to the 1000 anchors with the highest
+  class logit before the final top-k, which gives the same candidates.
 
 ## Testing
 

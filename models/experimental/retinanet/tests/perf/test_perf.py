@@ -3,13 +3,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from models.common.utility_functions import is_blackhole
 from models.perf.device_perf_utils import check_device_perf, prep_device_perf_report, run_device_perf
+
+# Wormhole's figure is almost all the decoder's single-core top-k; Blackhole's top-k is multi-core.
+EXPECTED_PERF = 29.1 if is_blackhole() else 0.36
 
 
 @pytest.mark.parametrize(
     "batch_size, model_name, expected_perf",
     [
-        (1, "ttnn_retinanet", 29.1),
+        (1, "ttnn_retinanet", EXPECTED_PERF),
     ],
 )
 @pytest.mark.models_device_performance_bare_metal
