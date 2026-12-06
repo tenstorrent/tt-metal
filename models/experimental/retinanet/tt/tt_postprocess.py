@@ -78,6 +78,13 @@ class TTDetectionDecoder:
         anchors_per_level = retinanet_anchors(self.image_size)
         self.anchors_per_level = [len(anchors) for anchors in anchors_per_level]
         self.topk = [min(topk_candidates, count * NUM_CLASSES) for count in self.anchors_per_level]
+        # Wormhole has no multi-core top-k for large k, and its single-core one is slow on wide
+        # rows, so a level with more anchors than k first keeps the k anchors with the highest
+        # class logit: every pair of the top k has a logit no smaller than the k-th, so its anchor's
+        # highest logit is too, and at most k anchors reach it.
+        self.anchor_prefilter = [
+            ttnn.device.is_wormhole_b0(device) and count > k for count, k in zip(self.anchors_per_level, self.topk)
+        ]
         # A level wider than TOPK_MAX_WIDTH is split into rows: a top-k per row, then a top-k over
         # the rows' candidates. Each row's first index is added back to give the flat index.
         self.topk_rows = [topk_rows(count * NUM_CLASSES, k) for count, k in zip(self.anchors_per_level, self.topk)]
@@ -134,6 +141,8 @@ class TTDetectionDecoder:
 
     def _select(self, level, logits, count):
         """The top-k logits of the level and their flat (anchor, class) indices as int32."""
+        if self.anchor_prefilter[level]:
+            return self._select_by_anchor(level, logits, count)
         k = self.topk[level]
         rows = self.topk_rows[level]
         logits = ttnn.reshape(logits, (1, 1, rows, count * NUM_CLASSES // rows))
@@ -146,6 +155,29 @@ class TTDetectionDecoder:
         indices = ttnn.reshape(indices, (1, 1, 1, rows * k))
         values, picked = ttnn.topk(values, k, dim=-1, largest=True, sorted=True)
         indices = ttnn.gather(indices, -1, ttnn.typecast(picked, ttnn.uint32))
+        return values, ttnn.typecast(indices, ttnn.int32)
+
+    def _select_by_anchor(self, level, logits, count):
+        """``_select`` over the classes of the k anchors with the highest class logit."""
+        k = self.topk[level]
+        best = ttnn.reshape(ttnn.max(logits, dim=-1), (1, 1, 1, count))
+        _, anchors = ttnn.topk(best, k, dim=-1, largest=True, sorted=True)
+        anchors = ttnn.typecast(anchors, ttnn.uint32)
+        # One class per row and one anchor per column, so the gather runs along the last dimension.
+        by_class = ttnn.reshape(ttnn.permute(logits, (0, 2, 1)), (1, 1, NUM_CLASSES, count))
+        candidates = ttnn.gather(by_class, -1, ttnn.repeat(anchors, (1, 1, NUM_CLASSES, 1)))
+        values, picked = ttnn.topk(
+            ttnn.reshape(candidates, (1, 1, 1, NUM_CLASSES * k)), k, dim=-1, largest=True, sorted=True
+        )
+        # A candidate's position is class * k + its anchor's rank.
+        picked = ttnn.typecast(picked, ttnn.int32)
+        labels = ttnn.div(picked, k, rounding_mode="floor")
+        ranks = ttnn.subtract(picked, ttnn.multiply(labels, k))
+        # The flat indices stay below 2^24, so float32 holds them exactly.
+        anchor_index = ttnn.gather(
+            ttnn.typecast(ttnn.typecast(anchors, ttnn.int32), ttnn.float32), -1, ttnn.typecast(ranks, ttnn.uint32)
+        )
+        indices = ttnn.add(ttnn.multiply(anchor_index, NUM_CLASSES), ttnn.typecast(labels, ttnn.float32))
         return values, ttnn.typecast(indices, ttnn.int32)
 
     def _decode_level(self, level, logits, deltas, count):
