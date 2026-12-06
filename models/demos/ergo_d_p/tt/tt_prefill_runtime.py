@@ -12,10 +12,11 @@ router bias and dispatch buffers are built for it.
 With the bounded cache the local layers hold two chunks in circular slabs. After every chunk the local layers'
 decode-format rings are rebuilt from the slabs before their completions are published, so a migration always copies
 rings that match the positions applied (``kv_migration``). The KV manager may load a slot's state at P (store read,
-decode pull, slot copy) without telling prefill, and then only the rings hold P's window. So a chunk that starts at
-P > 0 keeps the slabs only when the rings still equal an export of them at the end of the slot's last chunk: its own
-continuation, or a last chunk the engine moved back below that end to fit the cache. Otherwise it rebuilds the slabs
-from the rings.
+decode pull, slot copy) without telling prefill, so a chunk that starts at P > 0 rebuilds its slabs from the rings,
+which hold P's window whether the slot's own last chunk or a load wrote them. The exception is a last chunk the engine
+moved back below the slot's end to fit the cache: those rings hold the window at that end, so the slabs stay when the
+rings still equal an export of them (nothing loaded since). Loads land on the chunk grid, so such a chunk off the grid
+whose rings were loaded fails loudly instead of rebuilding from another position's window.
 """
 
 from typing import Optional
@@ -76,11 +77,11 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         }
 
     def compile(self, kv_caches: Optional[ErgoKvCaches] = None) -> None:
-        """The base warm-up, then the window import a KV-manager load triggers."""
+        """The base warm-up, then the ring check a chunk moved back below its slot's end runs."""
         super().compile(kv_caches)
         kv = self._resolve_kv(kv_caches)
         if kv.bounded_sliding:
-            import_window_rings(
+            rings_hold_slabs(
                 self.mesh_device,
                 kv,
                 kv_caches.rings,
@@ -89,7 +90,6 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
                 end=self.ring_end[0],
                 chunk_size=self.max_chunk_size,
             )
-            ttnn.synchronize_device(self.mesh_device)
 
     def _embed_tokens(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
         return self.model.embed(tokens)
@@ -119,12 +119,17 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         assert 0 <= slot_id < kv.num_users, f"slot_id {slot_id} out of range [0, {kv.num_users})"
         if kv.bounded_sliding and actual_start > 0:
             rings, ccl, end = kv_caches.rings, self.model.ccl, self.ring_end.get(slot_id)
-            own = end is not None and actual_start <= end
-            if own and rings_hold_slabs(self.mesh_device, kv, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size):
+            moved_back = end is not None and actual_start < end
+            if moved_back and rings_hold_slabs(
+                self.mesh_device, kv, rings, ccl, slot=slot_id, end=end, chunk_size=chunk_size
+            ):
                 assert (
                     end - kv.sliding_capacity + self.hf_config.sliding_window - 1 <= actual_start
                 ), f"slot {slot_id} resumes at {actual_start} but its slabs end at {end} ({kv.sliding_capacity} tokens)"
             else:
+                assert (
+                    not moved_back or actual_start % chunk_size == 0
+                ), f"slot {slot_id} resumes at {actual_start}, below its end {end}, on rings loaded elsewhere"
                 import_window_rings(
                     self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size
                 )

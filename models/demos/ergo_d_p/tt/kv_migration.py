@@ -12,11 +12,12 @@ SP) on SP row c. The sum is exact (one nonzero term per element) and bfp8 -> bf1
 since a bfp8 tile shares exponents only within 16-element face rows. The ring tensor uses the cache's 32-row ND shard,
 so every 32 ring rows are one 4,352-byte chunk in one DRAM bank: the chunk the migration table points at.
 
-The KV manager can also load a slot's rings (store read, decode pull, slot copy) without telling prefill. A chunk that
-resumes at P therefore first checks, on device, whether the rings still equal an export of the slabs at the end of the
-slot's last chunk; if not, they were loaded with P's window and the import runs the export backwards: the rings are
-all-gathered over SP and each chip gathers its slab rows from them (``ring_slab_rows`` inverted), every slab row outside
-the window zeroed, so the slot's slabs hold exactly P's window and nothing of a previous occupant.
+The KV manager can also load a slot's rings (store read, decode pull, slot copy) without telling prefill, so a chunk
+that resumes at P rebuilds the slabs from the rings, which hold P's window whether an export or a load wrote them. The
+import runs the export backwards: the rings are all-gathered over SP and each chip gathers its slab rows from them
+(``ring_slab_rows`` inverted), every slab row outside the window zeroed, so the slot's slabs hold exactly P's window and
+nothing of a previous occupant. A chunk the engine moved back below its slot's end to fit the cache keeps its slabs
+instead, when an on-device compare shows the rings still equal an export of them at that end.
 
 The table pairs config i with decode's config i: ``k_h0..k_h7`` and ``v_h0..v_h7`` hold the global layers at full
 depth, one strided row per (slot, layer) whose period is one chunk group; ``k_window_h0..7`` and ``v_window_h0..7``
