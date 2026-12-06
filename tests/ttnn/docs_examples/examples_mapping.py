@@ -400,6 +400,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.tilize_with_val_padding": data_movement.test_tilize_with_val_padding,
     "ttnn.sharded_to_interleaved": data_movement.test_sharded_to_interleaved,
     "ttnn.fill_rm": data_movement.test_fill_rm,
+    "ttnn.fold": data_movement.test_fold,
     "ttnn.fill_ones_rm": data_movement.test_fill_ones_rm,
     "ttnn.moe_routing_remap": data_movement.test_moe_routing_remap,
     "ttnn.untilize": data_movement.test_untilize,
