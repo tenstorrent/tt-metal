@@ -11,11 +11,8 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import (
     device_protocol,
     host_protocol,
@@ -170,6 +167,7 @@ def test_sp_affine_rectangular_live_slots(mesh_device, axis, dtype):
                     actual,
                     name=f"affine live slots {dtype} rank={first_rank} split={split_chunk}",
                     nrmse_threshold=0.01,
+                    pcc_threshold=0.999,
                 )
             for tensor in (summaries, head_tt, tail_tt, actual_start, result):
                 ttnn.deallocate(tensor)
