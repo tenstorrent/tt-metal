@@ -37,6 +37,25 @@ ap.add_argument(
     "--kernel_dir", default="", help="mutant kernels (a copy of the kernel dir with one edit): the failure must be seen"
 )
 ap.add_argument(
+    "--dirty_dest",
+    type=float,
+    default=0.0,
+    help="audit 2 finding 5 on the sim: before every gate|up / down call run a program that leaves both DEST halves holding this junk value (committed, never released); a kernel that relies on a zero DEST at acquire fails",
+)
+ap.add_argument(
+    "--poison_kb",
+    type=int,
+    default=0,
+    help="simulator: before every gate|up / down call fill this many KB of user L1 of the op cores with random bit patterns (silicon L1 is not zeroed)",
+)
+ap.add_argument("--poison_mode", default="random", choices=["random", "nan", "inf", "mixed"])
+ap.add_argument(
+    "--exclude_col",
+    type=int,
+    default=-1,
+    help="simulator: keep this worker column unused (11 = emulate the 11-wide harvested chip on the 12-wide sim)",
+)
+ap.add_argument(
     "--time",
     type=int,
     default=0,
@@ -59,6 +78,11 @@ if a.kernel_dir:
     import pathlib
 
     cmm.KERNEL_DIR = pathlib.Path(a.kernel_dir)
+if a.exclude_col >= 0:
+    _orig_placement = xs.row_placement
+    xs.row_placement = lambda m, per_bank, exclude=(): _orig_placement(
+        m, per_bank, list(exclude) + [(a.exclude_col, y) for y in range(10)]
+    )
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=96 << 20)
 rep = ttnn.ReplicateTensorToMesh(mesh)
 rec(ev="open", actives=a.actives, readers=a.readers)
@@ -81,6 +105,86 @@ try:
         )
 
     x_t = up(torch.zeros(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    x_probe = x_t
+    poison = None
+    if a.poison_kb:  # same construction as bench_stream.py --poison_kb
+        pages = a.poison_kb * 1024 // 2048
+        pbits = torch.randint(
+            -32768, 32768, (pages, 1024), dtype=torch.int16, generator=torch.Generator().manual_seed(99)
+        )
+        if a.poison_mode == "nan":
+            pbits[:] = 0x7FC1
+        elif a.poison_mode == "inf":
+            pbits[:] = 0x7F80
+        elif a.poison_mode == "mixed":
+            pbits[::3] = 0x7FC1
+            pbits[1::3] = -128
+        poison_src = up(pbits.view(torch.bfloat16), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        pcores = gu.cores.merge(dn.cores) if a.stage == "both" else gu.cores
+        poison_rt = ttnn.RuntimeArgs()
+        for asg in list(gu.assignments) + (list(dn.assignments) if a.stage == "both" else []):
+            poison_rt[asg[0].x][asg[0].y] = [poison_src.buffer_address()]
+        poison_prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(cmm.KERNEL_DIR / "l1_poison.cpp"),
+                    core_ranges=pcores,
+                    compile_time_args=[0, pages, 2048] + ttnn.TensorAccessorArgs(poison_src).get_compile_time_args(),
+                    runtime_args=poison_rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                    ),
+                )
+            ],
+            semaphores=[],
+            cbs=[
+                ttnn.CBDescriptor(
+                    total_size=pages * 2048,
+                    core_ranges=pcores,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=2048)
+                    ],
+                )
+            ],
+        )
+
+        def do_poison():
+            ttnn.generic_op([poison_src, act_t], poison_prog)
+            ttnn.synchronize_device(mesh)
+
+        poison = do_poison
+        rec(ev="poison", kb=a.poison_kb, mode=a.poison_mode)
+    dirty = None
+    if a.dirty_dest:
+        import struct
+
+        junk_bits = struct.unpack("<I", struct.pack("<f", a.dirty_dest))[0]
+        dcores = gu.cores.merge(dn.cores) if a.stage == "both" else gu.cores
+        dirty_cb = ttnn.CBDescriptor(
+            total_size=2048,
+            core_ranges=dcores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=2048)],
+        )
+        dirty_prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(cmm.KERNEL_DIR / "dest_dirty.cpp"),
+                    core_ranges=dcores,
+                    compile_time_args=[0, junk_bits],
+                    runtime_args=[],
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
+                    ),
+                )
+            ],
+            semaphores=[],
+            cbs=[dirty_cb],
+        )
+
+        def dirty():
+            ttnn.generic_op([x_probe, act_t], dirty_prog)
+            ttnn.synchronize_device(mesh)
+
     ids_t = up(torch.zeros(1, 128, dtype=torch.int32), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT)
     sc_t = up(torch.zeros(geo.local_experts, 32), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
     rec(ev="ready", gu_cores=len(gu.assignments), dn_cores=len(dn.assignments), dn_cols=dn.cols)
@@ -122,6 +226,10 @@ try:
             )
         bad = {j for j in range(A) if int(ids[0, 1 + j]) >= geo.local_experts}
         for rpt in range(a.calls):
+            if poison:
+                poison()
+            if dirty:
+                dirty()
             gu(x_t, ids_t, sc_t, w_gu, ident, act_t)
             ttnn.synchronize_device(mesh)
             act_pages = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE * (I // 32), R * 32)
@@ -151,6 +259,10 @@ try:
             )
             bits = [act_pages[: A * (I // 32)].to(torch.bfloat16).view(torch.int16).clone()]
             if a.stage == "both":
+                if poison:
+                    poison()
+                if dirty:
+                    dirty()
                 dn(act_t, ids_t, w_dn, out_t)
                 ttnn.synchronize_device(mesh)
                 out_pages = ttnn.to_torch(out_t).float().reshape(H // 32, R * 32)
