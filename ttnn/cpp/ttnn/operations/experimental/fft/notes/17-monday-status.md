@@ -76,11 +76,19 @@ Customer's bar: "within a small factor of L40S cuFFT" — L40S cuFFT @ 4096² is
 | Milestone | Scope                                                   | Target perf @ 4096² 2-D | Accuracy | ETA     |
 |-----------|---------------------------------------------------------|-------------------------|----------|---------|
 | Today     | SPL landed, BH active                                   | 61 ms                   | 1e-7     | ✅      |
-| M1        | Finish rfft-r4 (one-pass 4096 row)                      | ~25-30 ms               | 1e-7     | mid-Jan |
+| M1        | Finish rfft-r4 (Phase 2f-B+) on BH                      | ~25-30 ms               | 1e-7     | mid-Jan |
 | M2        | Hermitian symmetry on 2-D 2nd pass                      | ~15-20 ms               | 1e-7     | end-Jan |
 | M3        | Fused 2-D op (drop one permute)                         | ~10-12 ms               | 1e-7     | end-Feb |
 | M4        | SFPU vector mode + radix-8                              | ~5-7 ms                 | 1e-7     | Apr     |
 | M5 (par.) | Mixed-radix for K3 (5760² via Rader r3 + r5)            | fp32                    | 1e-7     | Apr     |
+
+### Big unlock for M1: Phase 2f-B is UNBLOCKED on Blackhole
+
+The rfft-r4 refactor was blocked on Wormhole by a CB budget overflow (needed 42 CBs,
+WH has 32). **Blackhole has 64 CBs, so the blocker vanishes.** The original plan
+required 6-8 weeks of kernel refactor acrobatics (notes/14 appendix options a-e);
+on BH, the "naive stitch" approach fits natively. **New scope for M1: ~2-3 days
+focused work on BH** instead of ~6 weeks. See `notes/18-phase2f-bh-unblocked.md`.
 
 Markidis fused-matmul kernel = separate research line (SC paper arc), not
 critical path for the customer.
@@ -115,8 +123,9 @@ Each milestone is a concrete piece of work with a measurable deliverable.
 - `notes/06-rfft-design.md` — rfft spec and algorithm
 - `notes/07-rfft-phase2c-sfpu-unscramble.md` — the N=4096 single-pass design
 - `notes/09-radix4-plan.md`, `notes/12-phase2e-r4-landed.md` — radix-4 story
-- `notes/14-rfft-r4-plan.md` — current in-progress refactor
+- `notes/14-rfft-r4-plan.md` — Phase 2f original plan (WH CB-budget blocker)
 - `notes/15-markidis-beat-cpu-plan.md` — Markidis investigation
 - `notes/16-evalkov-response.md` — draft reply to customer
+- `notes/18-phase2f-bh-unblocked.md` — **BH removes the Phase 2f-B blocker** ← key doc
 - `device/kernels/compute/spl_rfft_compute.cpp` — the SPL kernel itself
 - `tests/ttnn/unit_tests/operations/experimental/fft/test_rfft2d_prototype.py` — perf + correctness
