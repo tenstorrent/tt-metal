@@ -224,6 +224,14 @@ def _decode_window(model, io, n: int, steps: int) -> float | None:
     return round(w[len(w) // 2] * 1e3, 3)
 
 
+def _replay_us(model, pos: int) -> float | None:
+    """Device-only us per full step (``replay_only_us``: back-to-back trace replays, no host feeds) at ``pos``: separates a device-side cost of the loaded state from the host / pipeline side."""
+    try:
+        return model.replay_only_us(pos)["median_us"]
+    except (KeyError, AttributeError):
+        return None
+
+
 def ttft_sweep(
     model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, window: int = 0, rec=print
 ) -> list[dict]:
@@ -232,7 +240,8 @@ def ttft_sweep(
     separately (``feed_cold_s``).  One record per n through ``rec``; returns them.
     ``window`` > 0 (plain only): per n the order is feed, SP4, SP4, feed (ABBA: ``feed_s`` / ``feed_s2``, ``sp4_s`` / ``sp4_s2``) and after EACH state an equal decode window of ``window`` pipelined
     steps from position n with the same fixed tokens (``win_feed_ms`` / ``win_sp4_ms``: [first, second], None where the variants are not all captured yet): the steady decode cost after the SP4
-    hand-off vs after the decode feed at identical positions, in one process (``win_delta_pct`` = SP4 vs feed, mean of the two).
+    hand-off vs after the decode feed at identical positions, in one process (``win_delta_pct`` = SP4 vs feed, mean of the two); ``rep_feed_us`` / ``rep_sp4_us``: the device-only replay figure at the
+    window's last position right after each window (None where unavailable).
     """
     v2 = hasattr(model, "feed_prompts") if v2 is None else v2
     B, rng = model.B if v2 else model.opts.live, random.Random(seed)
@@ -252,7 +261,7 @@ def ttft_sweep(
                 cold = _feed_plain(model, prompts, io)
                 r["feed_cold_s"] = round(cold, 3)
             if window:
-                fw, sw, fs, ss = [], [], [], []
+                fw, sw, fs, ss, fr, sr = [], [], [], [], [], []
                 for kind in ("feed", "sp4", "sp4", "feed"):  # ABBA
                     if kind == "feed":
                         fs.append(round(_feed_plain(model, prompts, io), 3))
@@ -264,9 +273,11 @@ def ttft_sweep(
                             )
                         )
                     (fw if kind == "feed" else sw).append(_decode_window(model, io, n, window))
+                    (fr if kind == "feed" else sr).append(_replay_us(model, n + window - 1) if fw + sw and None not in fw + sw else None)  # fmt: skip
                 r.update(
-                    feed_s=fs[0], feed_s2=fs[1], sp4_s=ss[0], sp4_s2=ss[1], window=window, win_feed_ms=fw, win_sp4_ms=sw
-                )
+                    feed_s=fs[0], feed_s2=fs[1], sp4_s=ss[0], sp4_s2=ss[1], window=window, win_feed_ms=fw, win_sp4_ms=sw,
+                    rep_feed_us=fr, rep_sp4_us=sr,
+                )  # fmt: skip
                 if None not in fw + sw:
                     r["win_delta_pct"] = round(100 * (sum(sw) / len(sw) / (sum(fw) / len(fw)) - 1), 2)
                 rec(**r)

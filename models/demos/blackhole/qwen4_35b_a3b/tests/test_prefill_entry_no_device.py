@@ -239,6 +239,9 @@ class WinModel(FakeModel):
     def can_pipeline(self, pos, steps):
         return pos >= 6
 
+    def replay_only_us(self, pos):
+        return dict(median_us=14000.0 if self.origin == "feed" else 14100.0)
+
     def decode_pipelined(self, tokens, pos0, steps):
         assert tokens.shape == (USERS,) and int(tokens[0]) == 1000 and pos0 >= 6
         self.windows.append((self.origin, pos0, steps))
@@ -270,6 +273,11 @@ def test_ttft_sweep_window_is_abba_with_an_equal_decode_window_after_each_state(
     )  # n = 4: reported as not measured, never as 0
     assert b["win_feed_ms"] == [12.0, 12.0] and b["win_sp4_ms"] == [13.2, 13.2] and b["win_delta_pct"] == 10.0
     assert all(k in b for k in ("feed_s", "feed_s2", "sp4_s", "sp4_s2", "window")) and "feed_cold_s" in a
+    assert (
+        b["rep_feed_us"] == [14000.0, 14000.0]
+        and b["rep_sp4_us"] == [14100.0, 14100.0]
+        and a["rep_feed_us"] == [None, None]
+    )  # device-only replay after each window
     m2, plain = WinModel(), []
     entry.ttft_sweep(m2, WinDriver(m2), None, [8], rec=lambda **k: plain.append(k))
     assert (
