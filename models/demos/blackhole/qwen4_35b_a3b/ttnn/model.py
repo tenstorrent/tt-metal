@@ -83,6 +83,7 @@ class ModelOptions:
     ple_advise: bool = (
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
+    ple_warm: bool = False  # WP7a: make the whole PLE table page-cache resident before decode (``PleTable.warm``: a cold page is a serial ~0.04-0.4 ms disk read in an mmap gather)
     # ---- B5-RINGLITE: devices of the ring the candidate gather spans (4 = the TP4 design; 2 = the pair run, ttnn/mesh_slices.py) --------
     ring_devices: int = 4
     # ---- WP2b: MTP k=1 with per-user advance: the QSA layers take lane = (user, row) (b2-qsa WP3, 8 users x 2 rows per pair, balanced B / 2 users per pair)
@@ -116,6 +117,7 @@ class ModelOptions:
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
         kw.setdefault("early_positions", env("QWEN4_EARLY_POSITIONS", "1") == "1")
         kw.setdefault("ple_mode", env("QWEN4_PLE_MODE", "mmap"))
+        kw.setdefault("ple_warm", env("QWEN4_PLE_WARM", "1") == "1")
         return cls(**kw)
 
 

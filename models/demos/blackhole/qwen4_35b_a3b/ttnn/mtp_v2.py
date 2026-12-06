@@ -25,6 +25,8 @@ Prefill = forced-accept rounds over the prompt pairs (x = p[t], d = p[t+1], the 
 
 from __future__ import annotations
 
+import logging
+import os
 import time
 from dataclasses import dataclass
 
@@ -37,6 +39,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, St
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
 
+logger = logging.getLogger(__name__)
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 SLOTS, STREAMS, HIDDEN, DIL = 9, 4, 2048, 3
 
@@ -203,23 +206,32 @@ class PleLaneRing:
         self.call, self._tmp, self.slot_offset = 0, [], 0  # slot_offset != 0 = mutation sanity (a wrong per-lane slot)
 
     def _onehot(self, slots) -> torch.Tensor:
-        m = torch.zeros(SLOTS, 1, ROWS, 1)
-        for lane, s in enumerate(slots):
-            if s is not None:
-                m[s % SLOTS, 0, lane, 0] = 1
-        return m
+        """[9, 1, 32, 1] one-hot of ``slots[lane] % 9`` per lane (None = no slot: an all-zero column)."""
+        s = np.array([-1 if x is None else int(x) % SLOTS for x in slots], dtype=np.int64)
+        m = np.zeros((SLOTS, 1, ROWS, 1), dtype=np.float32)
+        lanes = np.flatnonzero(s >= 0)
+        m[s[lanes], 0, lanes, 0] = 1
+        return torch.from_numpy(m)
 
     def reset(self):
         _upload(torch.zeros(SLOTS, STREAMS, ROWS, HIDDEN), self.ring)
 
     def set_taps(self, pos):
+        pos = np.asarray(pos, dtype=np.int64)
         for c in range(2):
             for j in range(3):
-                _upload(self._onehot([int(p) + c + DIL * j + self.slot_offset for p in pos]), self.tap_masks[c][j])
+                _upload(self._onehot(pos + (c + DIL * j + self.slot_offset)), self.tap_masks[c][j])
+
+    def set_write0(self, pos):
+        """The commit's write mask of row 0 depends on the positions only: fed with the taps, before the stages, so it is off the critical path between the verdict and the commit."""
+        _upload(self._onehot(np.asarray(pos, dtype=np.int64)), self.write_masks[0])
+
+    def set_write1(self, pos, acc):
+        _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
 
     def set_writes(self, pos, acc):
-        _upload(self._onehot([int(p) for p in pos]), self.write_masks[0])
-        _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
+        self.set_write0(pos)
+        self.set_write1(pos, acc)
 
     # ---- PleDevice hooks
     def tap(self, j: int):
@@ -341,6 +353,9 @@ class MtpV2Model(Qwen4Model):
         self.check_chips = bool(
             getattr(self.parts, "multi", False)
         )  # every round: the verdict / draft rows must be identical on all devices
+        self.async_read = (
+            os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
+        )  # WP7a: one async D2H of both rows instead of two blocking reads (=0: the old reads)
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
@@ -357,6 +372,7 @@ class MtpV2Model(Qwen4Model):
         self._cm = None  # the commit trace
         self._override = None  # prefill rounds (eager): (lane u tokens, lane B + u tokens | None) for the MTP token row
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
+        self._write0_pos = None  # positions of the round whose PLE write mask of row 0 is already on the device (``round`` feeds it, ``commit`` consumes it)
         self.phase_s = None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
 
     def set_expert_log(self, log) -> None:
@@ -470,12 +486,25 @@ class MtpV2Model(Qwen4Model):
             ctx_after = self._feed_ple_round(x, d)
             tp = self._ph("ple_rows", tp)
             self.ple_lane.set_taps(pos)
+            self.ple_lane.set_write0(pos)
+            self._write0_pos = pos.copy()
             tp = self._ph("ple_taps", tp)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
         tp = self._ph("stages_launch", tp)
+        pending = None
+        if (
+            self.check_chips and self.async_read
+        ):  # the D2H of both rows queues behind the stage launches: one wake-up instead of two blocking reads
+            try:
+                pending = self.parts.read_all_async((self.token_row, self.draft.draft_row))
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - an API problem must not cost the round: fall back to the blocking reads for good
+                self.async_read = False
+                logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
         if self.check_chips:
-            y, dd = self._read_rows_checked()
+            y, dd = self._read_rows_checked(pending)
         else:
             y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
             dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
@@ -483,12 +512,15 @@ class MtpV2Model(Qwen4Model):
         self.stats["steps"] += 1
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
-    def _read_rows_checked(self):
+    def _read_rows_checked(self, pending=None):
         """The verdict (``token_row``) and draft (``draft_row``) rows of every device: they come from the gathered head, so all devices must hold the same ids, else
-        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly."""
+        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly.  ``pending`` = ``parts.read_all_async`` of both rows.
+        """
         out = []
-        for name, row in (("verdict", self.token_row), ("draft", self.draft.draft_row)):
-            a = self.parts.read_tokens_all(row)  # [devices, users]
+        rows = (("verdict", self.token_row), ("draft", self.draft.draft_row))
+        got = self.parts.read_all_finish(pending) if pending is not None else None
+        for i, (name, row) in enumerate(rows):
+            a = got[i] if got is not None else self.parts.read_tokens_all(row)  # [devices, users]
             bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
             if bad:
                 raise ChipMismatch(
@@ -511,7 +543,12 @@ class MtpV2Model(Qwen4Model):
         tp = time.perf_counter()
         self.v2.set_accept(np.asarray(acc))
         if self.ple_lane is not None:
-            self.ple_lane.set_writes(pos, acc)
+            if self._write0_pos is None or not np.array_equal(
+                self._write0_pos, np.asarray(pos)
+            ):  # the round of these positions did not feed it
+                self.ple_lane.set_write0(pos)
+            self.ple_lane.set_write1(pos, acc)
+            self._write0_pos = None
         tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
             if self._cm is None:

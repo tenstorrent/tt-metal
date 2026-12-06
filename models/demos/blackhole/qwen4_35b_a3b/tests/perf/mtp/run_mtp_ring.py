@@ -70,7 +70,7 @@ def make_builder(mesh, a, use_trace=None):
         gdn_p3.configure()
         ids = [int(i) for i in a.layer_ids.split(",") if i != ""] if a.layer_ids is not None else list(range(a.layers))
         opts = M.ModelOptions(
-            context=a.context, live=a.live, split_trace=True, ple_mode="mmap", mtp_lanes=lanes, ring_devices=len(CHIPS),
+            context=a.context, live=a.live, split_trace=True, ple_mode=a.ple_mode, ple_warm=a.ple_warm, mtp_lanes=lanes, ring_devices=len(CHIPS),
             mesh_chips=CHIPS, warm_calls=1, use_trace=(a.trace if use_trace is None else use_trace) if lanes else False,
             **(dict(v2_dead_rows=a.dead_rows) if lanes and a.dead_rows else {}),
         )  # fmt: skip
@@ -87,7 +87,8 @@ def make_builder(mesh, a, use_trace=None):
         finally:
             ms.uninstall()
         emit(ev="built", lanes=lanes, layers=len(ids), live=a.live, secs=round(time.time() - t0, 1), uploads=ms.stats,
-             check_chips=getattr(m, "check_chips", None), dead_rows=m.v2.dead_rows if lanes else None)  # fmt: skip
+             check_chips=getattr(m, "check_chips", None), dead_rows=m.v2.dead_rows if lanes else None,
+             ple_warm=getattr(m.parts, "ple_warm_info", None))  # fmt: skip
         if lanes and a.mutate == "pairpos":
             m.feed_pairs = [0] * len(CHIPS)  # mutation sanity: every device gets pair 0's lane positions
         return m
@@ -341,6 +342,10 @@ def run_loop(mesh, a):
         prompts = H.batch_prompts(a, batch)
         stamps, walls = [], []
         m.phase_s = {}
+        table = getattr(getattr(m.parts, "ple_host", None), "table", None)
+        resident = (
+            round(table.resident_fraction(), 4) if table is not None else None
+        )  # PLE table pages in the page cache before this batch
         res = m.generate_mtp(
             prompts, a.new_tokens, on_round=lambda r, ro: (stamps.append(time.perf_counter()), walls.append(ro.wall_s))
         )
@@ -358,6 +363,15 @@ def run_loop(mesh, a):
             k: round(statistics.median(v[8:]) * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
         }  # steady rounds, host ms (read_wait = the device round)
         row["phase_ms"] = ph
+        row["phase_p90_ms"] = {
+            k: round(sorted(v[8:])[int(0.9 * len(v[8:]))] * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
+        }
+        row["ple_resident"] = resident
+        if steady:
+            row["wall_per_round_ms_p90_max"] = [
+                round(sorted(steady)[int(0.9 * len(steady))] * 1e3, 3),
+                round(max(steady) * 1e3, 3),
+            ]
         out.append(row)
         emit(**row)
     m.phase_s = None
@@ -533,6 +547,49 @@ def run_hostbench(mesh, a):
         ev="hb_masks10_replicated_copy_plus_sync_us",
         us=med(lambda: ([ttnn.copy_host_to_device_tensor(hh, dd) for hh, dd in zip(mhost, mdev)], sync()), 50),
     )
+    # WP7a: the 8 tables the chain reads every round (``host_feed.LaneTables``) instead of 21: host build and the copy
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed as HF
+
+    used = [nm for nm in names if nm in HF.SUPPORTED and nm not in ("neg_mask", "row_mask")]
+    fast = HF.LaneTables(si, used)
+
+    def lanes_fast():
+        lp = lane_positions(rng.integers(100, 3000, size=B), B, h)
+        return {p: fast(lp[16 * p : 16 * p + n]) for p in set(pairs)}
+
+    emit(ev="hb_host_lanes_fast_x2pairs_us", us=med(lanes_fast, 30), tensors=len(used))
+    fp = lanes_fast()
+    fhosts = {nm: pd.hosts([fp[p][nm][0] for p in pairs], fp[pairs[0]][nm][1], fp[pairs[0]][nm][2]) for nm in used}
+    fshards = {nm: pd.shards(fhosts[nm]) for nm in used}
+    emit(
+        ev="hb_copy8_enqueue_us",
+        us=med(lambda: [ttnn.copy_host_to_device_tensor(fshards[nm], dev[nm]) for nm in used], 30),
+    )
+    sync()
+    emit(
+        ev="hb_copy8_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(fshards[nm], dev[nm]) for nm in used], sync()), 30),
+    )
+    # the verdict / draft rows: two blocking mesh reads vs one async read of both (``FileParts.read_all_async`` / ``read_all_finish``)
+    rows = [
+        ttnn.from_torch(torch.arange(32.0).reshape(1, 1, 1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        for _ in range(2)
+    ]  # fmt: skip
+    nd = int(mesh.get_num_devices())
+
+    def read_blocking():
+        return [ttnn.to_torch(r, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(nd, -1) for r in rows]
+
+    def read_async():
+        hosts_ = [ttnn.from_device(r, blocking=False) for r in rows]
+        ev = ttnn.record_event(mesh, 0)
+        ttnn.event_synchronize(ev)
+        return [torch.stack([ttnn.to_torch(s) for s in ttnn.get_device_tensors(hh)]).reshape(nd, -1) for hh in hosts_]
+
+    assert all(torch.equal(x, y) for x, y in zip(read_blocking(), read_async()))
+    emit(ev="hb_read2_blocking_us", us=med(read_blocking, 50))
+    emit(ev="hb_read2_async_us", us=med(read_async, 50))
     emit(ev="hb_done")
 
 
@@ -543,6 +600,18 @@ def main():
         "mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench"]
     )
     ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument(
+        "--ple-mode",
+        choices=["pread", "mmap"],
+        default="pread",
+        help="host PLE row gather (WP7a: pread + advise is 2-3x faster than mmap first touches on a resident table and bounded when cold)",
+    )
+    ap.add_argument(
+        "--no-ple-warm",
+        dest="ple_warm",
+        action="store_false",
+        help="skip the page-cache warm-up of the PLE table (default: warm it before decode)",
+    )
     ap.add_argument("--layer-ids", default=None)
     ap.add_argument("--live", type=int, default=4)
     ap.add_argument("--context", type=int, default=8192)

@@ -30,7 +30,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, host_feed, moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -646,8 +646,22 @@ class QsaShard:
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
-        by_pair = {p: si.host_lanes(lane_pos[self.lanes * p : self.lanes * p + n]) for p in set(pairs)}
+        build = self._lane_tables(si, cos)
+        by_pair = {p: build(lane_pos[self.lanes * p : self.lanes * p + n]) for p in set(pairs)}
         self._feed_devices([by_pair[p] for p in pairs], pd)
+        self._tables_created = True
+
+    _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
+    _fast_tables = None  # (id of the cos table, LaneTables | None)
+
+    def _lane_tables(self, si, cos):
+        """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference."""
+        if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
+            return si.host_lanes
+        if self._fast_tables is None or self._fast_tables[0] != id(cos):
+            names = host_feed.used_inputs(self.chain)
+            self._fast_tables = (id(cos), None if names is None else host_feed.LaneTables(si, names))
+        return self._fast_tables[1] or si.host_lanes
 
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
