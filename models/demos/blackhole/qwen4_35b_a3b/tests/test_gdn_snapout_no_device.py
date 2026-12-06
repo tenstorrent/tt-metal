@@ -453,3 +453,99 @@ def test_outline_helpers_and_plumbing():
     assert (
         'defines.append(("GDN_OUTLINE", os.environ["QWEN4_GDN_OUTLINE"]))' in src
     )  # default off: no define, the kernel keeps the inline code
+
+
+def test_taps_packed_flag(monkeypatch, expect_error):
+    monkeypatch.delenv(gs.TAPS_PACKED_ENV, raising=False)
+    assert gs.taps_packed_enabled() is False  # default off
+    monkeypatch.setenv(gs.TAPS_PACKED_ENV, "1")
+    monkeypatch.delenv("QWEN4_GDN_TAPS_ROW", raising=False)
+    monkeypatch.delenv("QWEN4_GDN_CONV_AHEAD", raising=False)
+    with expect_error(ValueError, "TAPS_ROW"):
+        gs.taps_packed_enabled()
+    monkeypatch.setenv("QWEN4_GDN_TAPS_ROW", "1")
+    with expect_error(ValueError, "CONV_AHEAD"):
+        gs.taps_packed_enabled()
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "3")
+    assert gs.taps_packed_enabled() is True
+    monkeypatch.setenv("QWEN4_GDN_TAPS_ROW", "2")  # the NaN-fill check mode is not packed
+    with expect_error(ValueError, "TAPS_ROW"):
+        gs.taps_packed_enabled()
+
+
+def test_tap_image_layout_and_padding():
+    import torch
+
+    # the geometry the kernels and the host agree on
+    assert (
+        gs.TAP_IMAGE_BYTES == gs.TAP_IMAGE_PAGES * gs.TAP_PIECE_BYTES == 5184 and gs.TAP_IMAGE_BYTES % 64 == 0
+    )  # DRAM page alignment
+    assert (
+        gs.TAP_PIECE_BYTES % 16 == 0 and gs.TAP_FACE_OFFSET == 512
+    )  # unpacker addresses are 16 B words; face 1 is 512 B (16 x 16 bf16) after face 0
+    pieces = 4 * gs.CONV_TILES
+    taps = torch.arange(4 * gs.QKV_WIDTH, dtype=torch.float32).reshape(4, gs.QKV_WIDTH).to(torch.bfloat16)
+    img = gs.tap_image(taps)
+    assert tuple(img.shape) == (gs.HEADS, gs.TAP_IMAGE_BYTES // 2)
+    raw = img.view(torch.int16)
+    cover = torch.zeros(gs.TAP_IMAGE_BYTES, dtype=torch.int32)  # how many pieces claim each byte: 1 or 0, never 2
+    for p in range(pieces):
+        for off in (p * gs.TAP_PIECE_BYTES, p * gs.TAP_PIECE_BYTES + gs.TAP_FACE_OFFSET):
+            cover[off : off + 32] += 1
+    assert (
+        int(cover.max()) == 1 and int((cover > 0).sum()) == pieces * 64
+    )  # no collision for all 12 tiles x 4 taps (x 2 halves)
+    assert int(cover.nonzero().max()) + 1 <= 5056 < gs.TAP_IMAGE_BYTES  # the last piece ends at byte 5,056
+    for head in range(gs.HEADS):
+        pages = gs.tap_pages_of(head)
+        assert len(pages) == gs.CONV_TILES and all(0 <= pg < gs.QKV_WIDTH // 32 for pg in pages)
+        for t, page in enumerate(pages):
+            for i in range(4):
+                p = (
+                    4 * t + i
+                )  # what mul_tiles_bcast_rows(cb_s, cb_t, 3t + tap, 4t + tap) / (cb_p, cb_t, t, 4t + 3) addresses
+                lo, hi = p * gs.TAP_PIECE_BYTES // 2, (p * gs.TAP_PIECE_BYTES + gs.TAP_FACE_OFFSET) // 2
+                want = taps[i, 32 * page : 32 * page + 32].view(torch.int16)
+                assert torch.equal(raw[head, lo : lo + 16], want[:16]) and torch.equal(
+                    raw[head, hi : hi + 16], want[16:]
+                )
+    # q / k tile pages are shared by the two value heads of a GQA pair, v pages are not
+    per = gs.HEAD_DIM // 32
+    assert (
+        gs.tap_pages_of(0)[: 2 * per] == gs.tap_pages_of(1)[: 2 * per]
+        and gs.tap_pages_of(0)[2 * per :] != gs.tap_pages_of(1)[2 * per :]
+    )
+    assert len({pg for h in range(gs.HEADS) for pg in gs.tap_pages_of(h)[2 * per :]}) == gs.HEADS * per
+
+
+def test_taps_packed_l1_and_kernel_pieces():
+    assert gs.l1_bytes(gs.DEPTH_IN, 0, True) == gs.l1_bytes(gs.DEPTH_IN) - (
+        98304 - 5184
+    )  # cb_t 48 x 2 KiB -> 54 x 96 B: 93,120 B per core
+    assert gs.l1_bytes(gs.DEPTH_IN, 0, False) == gs.l1_bytes(gs.DEPTH_IN)
+    assert (
+        f"{gs.CB_TAPS}" == re.search(r"cb_t = (\d+)", COMPUTE).group(1) == re.search(r"cb_t = (\d+)", READER).group(1)
+    )
+    assert (
+        f"constexpr uint32_t tap_piece_bytes = {gs.TAP_PIECE_BYTES}, tap_image_pages = {gs.TAP_IMAGE_PAGES}" in READER
+    )
+    assert f"GDN_TAPS_PACKED ? {gs.TAP_IMAGE_PAGES} : 4 * 12" in COMPUTE
+    # reader: the per-group tap reads are compiled out, ONE image read (page = head, group 0's transaction id), the image is pushed once with group 0
+    assert "!skip_taps && !GDN_TAPS_PACKED" in READER and READER.count("tap_image_bytes,") == 1
+    assert "{.page_id = head}" in READER and "if (t == 0) {" in READER and "push_back(tap_image_pages)" in READER
+    assert "GDN_TAPS_ROW == 1 && GDN_CONV_AHEAD" in READER
+    # compute indexes the image exactly like the 4-page-per-tile layout (piece 4t + i) and pops the whole image once
+    assert "cb_pop(cb_t, tap_pages)" in COMPUTE and "4 * (t0 + u) + tap" in COMPUTE and "4 * (t0 + u) + 3" in COMPUTE
+
+
+def test_taps_packed_keeps_the_original_taps():
+    # the packed tensor is gdn_step-only: run() builds a NEW list for the reader and never touches the caller's taps, and nothing outside gdn_step (the prefill, the model layers) uses it
+    src = (Path(gs.__file__).parent / "__init__.py").read_text()
+    assert "taps = [packed_taps, *taps[1:]]" in src and "taps.append" not in src and "taps[0] =" not in src
+    root = Path(gs.__file__).parents[2]  # ttnn/
+    users = [
+        p.name for p in root.rglob("*.py") if "fused/gdn_step" not in p.as_posix() and "pack_taps" in p.read_text()
+    ]
+    assert users == [], users
+    for name in ("gdn_prefill.py", "layer.py"):
+        assert "gdn_conv_taps" in (root / name).read_text()  # still read from the original weights

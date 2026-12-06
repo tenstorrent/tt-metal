@@ -16,6 +16,7 @@
   RW / RX [pre, gdn_step A, (copy,) gdn_step B with in/out row bases, post]  L-B alone / on top of L-A (no shift.up / shift.down / add); --only R0,RN,RW,RN2,RW2 -> rowbase_saved_us_RN_RW
                                    (D-85 expected 9.0 us per layer at B = 4), --only R0,RR,RX,RR2,RX2 -> the increment over L-A
   RO1 / RO2 (+ b) = RN / RN2 built with QWEN4_GDN_OUTLINE=1 / 2 (TRISC binary shrink, bit-identical; --only R0,RN,RO2,RN2,RO2b -> outline_saved_us_L2_*; analytic ~0.17 us per KB)
+  RT / RT2 (+ RTR / RTR2 on top of L-A) = RN / RN2 (RR / RR2) built with QWEN4_GDN_TAPS_PACKED=1 (E1: the 4 taps of the item's 12 conv tiles as one packed image read; --only R0,RN,RT,RN2,RT2 -> taps_saved_us_*)
   RD / RD2 = RN / RN2 built with QWEN4_GDN_DEPTH_IN_ITEMS=1 (state-in CBs sized by the busiest core's items: host-only, no kernel change, expected 0 us);
                                    alternating A/B: --only R0,RN,RD,RN2,RD2 -> depth_saved_us_* (informational; the gain is L1 headroom: 131,072 B per core at B <= 8)
   RE<n> / RE<n>b = RN / RN2 built with QWEN4_GDN_EARLY_SIG=n (L-C, sigmoid(z) of n z tiles at kernel start; both gdn_step calls of the chain):
@@ -340,6 +341,12 @@ UNITS = {
         for lvl in (1, 2)
         for w in ("", "b")
     },  # TRISC binary shrink: RN with QWEN4_GDN_OUTLINE=lvl (RO<lvl>b = the second window of the alternating A/B)
+    "RT": with_env(
+        "QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.naive(), s.post())
+    ),  # E1: RN with the packed tap image (one read per item)
+    "RT2": with_env("QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.naive(), s.post())),
+    "RTR": with_env("QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.redirect(), s.post())),  # E1 on top of L-A
+    "RTR2": with_env("QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.redirect(), s.post())),
     "RRD": with_depth_items(lambda s: (s.pre(), s.redirect(), s.post())),  # RR (L-A) with the depth = items state CBs
     "RRD2": with_depth_items(lambda s: (s.pre(), s.redirect(), s.post())),
     **{
@@ -477,6 +484,15 @@ try:
             if {a, b} <= set(res):
                 summary[f"earlysig_saved_us_n{n}_{a}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
                 summary[f"earlysig_saved_min_us_n{n}_{a}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for a, b in (
+        ("RN", "RT"),
+        ("RN2", "RT2"),
+        ("RR", "RTR"),
+        ("RR2", "RTR2"),
+    ):  # E1 windows: saved_us per layer = default - packed taps (RN -> RT alone, RR -> RTR on top of L-A); D-85 analytic 4.5, gate >= 2.3
+        if {a, b} <= set(res):
+            summary[f"taps_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+            summary[f"taps_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
     for lvl in (
         1,
         2,

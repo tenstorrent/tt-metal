@@ -74,6 +74,15 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #endif
 // 1: read only row 0 of each tap tile (the conv broadcasts row 0 of its tap operand): two 32 B reads per tile instead
 // of 2 KB.  2: the same, and the tap CB is first filled with NaNs (a check that no other row is consumed).
+// GDN_TAPS_PACKED (E1): the four taps of the item's 12 conv tiles arrive as ONE image read per item (a gdn_step-only
+// DRAM tensor, one page per value head) instead of 96 row reads.  cb_t is then 54 pages of 96 B (the tile index of
+// mul_tiles_bcast_rows is only an address stride): piece p = 4t + i (tile t, tap i) has its columns 0-15 at 96 p and
+// its columns 16-31 at 96 p + 512 (the unpacker reads row 0 of face 0 at the tile address and of face 1 at +512), see
+// tests/test_gdn_snapout_no_device.py for the no-collision check.
+#ifndef GDN_TAPS_PACKED
+#define GDN_TAPS_PACKED 0
+#endif
+constexpr uint32_t tap_piece_bytes = 96, tap_image_pages = 54, tap_image_bytes = tap_image_pages * tap_piece_bytes;
 #ifndef GDN_TAPS_ROW
 #define GDN_TAPS_ROW 0
 #endif
@@ -169,6 +178,9 @@ constexpr NocOptions conv_opts = GDN_CONV_AHEAD ? NocOptions::TXN_ID : NocOption
 #endif
 static_assert(
     !GDN_EARLY_SIG || GDN_CONV_AHEAD, "GDN_EARLY_SIG needs GDN_CONV_AHEAD (the z reads take the next transaction id)");
+static_assert(
+    !GDN_TAPS_PACKED || (GDN_TAPS_ROW == 1 && GDN_CONV_AHEAD),
+    "GDN_TAPS_PACKED needs TAPS_ROW=1 and CONV_AHEAD (the image read takes group 0's transaction id)");
 constexpr NocOptions z_opts = GDN_EARLY_SIG ? NocOptions::TXN_ID : NocOptions::DEFAULT;
 constexpr uint32_t z_trid = GDN_CONV_AHEAD + 1;
 
@@ -230,7 +242,7 @@ void read_conv_group(
             {.offset_bytes = (3 * tile + 2) * bf16_tile_bytes},
             {.trid = trid});
     }
-    if constexpr (!skip_taps) {
+    if constexpr (!skip_taps && !GDN_TAPS_PACKED) {
         if constexpr (GDN_TAPS_ROW) {
             // row 0 of face 0 (columns 0-15) and of face 1 (columns 16-31)
             const auto issue_row = [&](const auto& tap, uint32_t index) {
@@ -444,7 +456,7 @@ void kernel_main() {
             // group. The L1 bases are taken once: the per-tile pushes below move the CBs' write pointers.
             CircularBuffer(cb_p).reserve_back(qkv_tiles);
             CircularBuffer(cb_s).reserve_back(3 * qkv_tiles);
-            CircularBuffer(cb_t).reserve_back(4 * qkv_tiles);
+            CircularBuffer(cb_t).reserve_back(GDN_TAPS_PACKED ? tap_image_pages : 4 * qkv_tiles);
             const ConvInputs conv_l1 = {
                 .projected = CircularBuffer(cb_p).get_write_ptr(),
                 .slots = CircularBuffer(cb_s).get_write_ptr(),
@@ -454,6 +466,16 @@ void kernel_main() {
             }
             if constexpr (GDN_TAPS_ROW == 2) {
                 fill_words(conv_l1.taps, 4 * qkv_tiles * bf16_tile_bytes / 4, 0x7FC07FC0u);  // bf16 NaN pairs
+            }
+            if constexpr (GDN_TAPS_PACKED && !skip_taps) {
+                // the head's whole tap image in one read, with group 0's transaction id: group 0's barrier covers it
+                noc.async_read<conv_opts>(
+                    tap0,
+                    CoreLocalMem<uint32_t>(conv_l1.taps),
+                    tap_image_bytes,
+                    {.page_id = head},
+                    {.offset_bytes = 0},
+                    {.trid = 1});
             }
             if constexpr (GDN_CONV_AHEAD) {
                 for (uint32_t g = 0; g < GDN_CONV_AHEAD; ++g) {
@@ -529,7 +551,13 @@ void kernel_main() {
                 }
                 CircularBuffer(cb_p).push_back(1);
                 CircularBuffer(cb_s).push_back(3);
-                CircularBuffer(cb_t).push_back(4);
+                if constexpr (GDN_TAPS_PACKED) {
+                    if (t == 0) {
+                        CircularBuffer(cb_t).push_back(tap_image_pages);  // the image landed with group 0
+                    }
+                } else {
+                    CircularBuffer(cb_t).push_back(4);
+                }
             }
             if constexpr (GDN_CONV_AHEAD) {
                 noc_async_read_set_trid(0, noc_index);  // the tag is sticky: later reads are untagged again

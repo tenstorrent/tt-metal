@@ -105,6 +105,12 @@ ALWI void fake_push(uint32_t cb, uint32_t n) {
 #ifndef GDN_CONV_BATCH
 #define GDN_CONV_BATCH 0
 #endif
+// GDN_TAPS_PACKED (E1): cb_t holds the whole tap image (54 pages of 96 B, pushed once by the reader); the conv indexes
+// it exactly as before (piece 4t + i), the pages are popped at the end of the item
+#ifndef GDN_TAPS_PACKED
+#define GDN_TAPS_PACKED 0
+#endif
+constexpr uint32_t tap_pages = GDN_TAPS_PACKED ? 54 : 4 * 12;
 #ifndef GDN_CONV_ABL  // perf ablation of the batched conv only (garbage results): 1 skip the tap multiplies, 2 skip
                       // silu
 #define GDN_CONV_ABL 0
@@ -920,7 +926,7 @@ void kernel_main() {
             }
             cb_pop(cb_p, qkv_tiles);
             cb_pop(cb_s, 3 * qkv_tiles);
-            cb_pop(cb_t, 4 * qkv_tiles);
+            cb_pop(cb_t, tap_pages);
             GDN_STAMP(3);
             if constexpr (!GDN_L2_EARLY) {
                 l2();
