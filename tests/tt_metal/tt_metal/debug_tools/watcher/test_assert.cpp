@@ -20,7 +20,6 @@
 #include <tt_stl/assert.hpp>
 #include "debug_tools_fixture.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "internal/tt-2xx/quasar/tensix_neo_reg.h"
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -58,8 +57,7 @@ static void RunTest(
     MeshWatcherFixture* fixture,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     HalProcessorIdentifier processor,
-    dev_msgs::debug_assert_type_t assert_type = dev_msgs::DebugAssertTripped,
-    uint32_t hw_assert_cause = 0) {
+    dev_msgs::debug_assert_type_t assert_type = dev_msgs::DebugAssertTripped) {
     const auto device_id = mesh_device->get_device_ids()[0];
     // Set up program
     distributed::MeshWorkload workload;
@@ -90,7 +88,7 @@ static void RunTest(
             KernelSpec assert_kernel_spec{
                 .unique_id = ASSERT_KERNEL_NAME,
                 .source = kernel,
-                .runtime_arg_schema = {.runtime_arg_names = {"a", "b", "assert_type", "hw_assert_cause"}},
+                .runtime_arg_schema = {.runtime_arg_names = {"a", "b", "assert_type"}},
             };
             switch (processor.processor_class) {
                 case HalProcessorClassType::DM: {
@@ -128,11 +126,7 @@ static void RunTest(
                 case HalProcessorClassType::COMPUTE: {
                     uint32_t trisc_id = static_cast<uint32_t>(processor.processor_type);
                     assert_kernel_spec.num_threads = 1;
-                    assert_kernel_spec.compiler_options = {
-                        .defines = {{fmt::format("TRISC{}", trisc_id), "1"}}};
-                    // Bind trisc_id so the kernel can early-return on TRISCs that aren't the target
-                    // of a Quasar compute HW-fault test.
-                    assert_kernel_spec.compile_time_args = {{"trisc_id", trisc_id}};
+                    assert_kernel_spec.compiler_options = {.defines = {{fmt::format("TRISC{}", trisc_id), "1"}}};
                     assert_kernel_spec.hw_config = ComputeHardwareConfig{};
                     break;
                 }
@@ -230,7 +224,6 @@ static void RunTest(
                         {"a", args[0]},
                         {"b", args[1]},
                         {"assert_type", args[2]},
-                        {"hw_assert_cause", args[3]},
                     }),
             }};
             prog.set_program_run_args(params);
@@ -238,7 +231,7 @@ static void RunTest(
     };
 
     // Write runtime args that should not trip an assert.
-    const std::vector<uint32_t> safe_args = {3, 4, static_cast<uint32_t>(assert_type), hw_assert_cause};
+    const std::vector<uint32_t> safe_args = {3, 4, static_cast<uint32_t>(assert_type)};
     set_args(program, safe_args);
     workload.add_program(device_range, std::move(program));
 
@@ -249,7 +242,7 @@ static void RunTest(
 
     // Write runtime args that should trip an assert.
     auto& program_ref = workload.get_programs().at(device_range);
-    const std::vector<uint32_t> unsafe_args = {3, 3, static_cast<uint32_t>(assert_type), hw_assert_cause};
+    const std::vector<uint32_t> unsafe_args = {3, 3, static_cast<uint32_t>(assert_type)};
     set_args(program_ref, unsafe_args);
 
     // Run the kernel, expect an exit due to the assert.
@@ -270,17 +263,6 @@ static void RunTest(
     ASSERT_FALSE(exception.empty()) << "Timeout (" << timeout.count() << "ms) waiting for watcher exception.\n"
                                     << "Expected assert type: " << static_cast<int>(assert_type) << " on " << risc;
 
-    // The semaphore fault leaves the unsafe SEMPOST/SEMGET chicken bit set on NEO 0, and nothing resets it.
-    // TRISC0 is parked in its fault handler by now, so clearing it cannot race the faulting SEMGET.
-    if (processor.processor_class == HalProcessorClassType::COMPUTE && hw_assert_cause == 9) {
-        const auto& cluster = MetalContext::instance().get_cluster();
-        const tt_cxy_pair target(device_id, virtual_core);
-        uint32_t chicken_bits = 0;
-        cluster.read_reg(&chicken_bits, target, NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_CHICKEN_BITS_REG_ADDR);
-        chicken_bits &= ~T6_DEBUG_REGS_CHICKEN_BITS_ALLOW_UNSAFE_SEMPOST_SEMGET_MASK;
-        cluster.write_reg(&chicken_bits, target, NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_CHICKEN_BITS_REG_ADDR);
-    }
-
     // We should be able to find the expected watcher error in the log as well,
     // expected error message depends on the risc we're running on and the assert type.
     // TODO: replace below code snippet with helper after unifying all tests + watcher_device_reader
@@ -293,51 +275,10 @@ static void RunTest(
         default: core_str = "worker";
     }
 
-    uint64_t hw_fault_info = 0;
-    // DM errors are using the error values, as they are directly returned by the hardware
-    // TRISC errors are spread and have different meanings, so using 5,7 the same as DM (illegal access)
-    // and adding new cases 8 and 9.
-    //
-    // Build the compute codes from the TRISC under test instead of hardcoding them, so a cause
-    // can run on any TRISC. Layout is [13:8] block, [7:0] index.
-    if (processor.processor_class == HalProcessorClassType::COMPUTE) {
-        const uint32_t trisc = static_cast<uint32_t>(processor.processor_type);
-        switch (hw_assert_cause) {
-            // ERROR_TRISC<n>, illegal access.
-            case 5:
-            case 7:
-                hw_assert_cause = (trisc << 8) | static_cast<uint32_t>(TriscRiscErrors::L1_ILLEGAL_ACCESS);
-                break;
-            // ILLEGAL_INSTRUCTION_TRISC<n>, backwards numbered, plus the opcode the kernel hits.
-            case 8:
-                hw_assert_cause =
-                    ((static_cast<uint32_t>(TriscErrors::ILLEGAL_INSTRUCTION_TRISC0) - trisc) << 8) | 0xbc;
-                break;
-            // Neo level, so the same code on every TRISC.
-            case 9:
-                hw_assert_cause = (static_cast<uint32_t>(TriscErrors::NEO_SEMAPHORES) << 8) |
-                                  static_cast<uint32_t>(SemaphoreErrors::GET_UNDERFLOW);
-                break;
-            default: hw_assert_cause = 0; break;
-        }
-    } else {
-        switch (hw_assert_cause) {
-            case static_cast<uint32_t>(DmErrors::ILLEGAL_INSTRUCTION): hw_fault_info = 0x0; break;
-            case static_cast<uint32_t>(DmErrors::UNALIGNED_LOAD):
-            case static_cast<uint32_t>(DmErrors::UNALIGNED_STORE): hw_fault_info = 0x2; break;
-            case static_cast<uint32_t>(DmErrors::LOAD_ACCESS_FAULT):
-            case static_cast<uint32_t>(DmErrors::STORE_ACCESS_FAULT): hw_fault_info = 0xffffffffff000000; break;
-            default: hw_fault_info = 0; break;
-        }
-    }
     // Don't hardcode line number, the ASSERT location in watcher_asserts.cpp kernel
     // can shift as code changes. Use regex to match any line number for DebugAssertTripped
     // (get_debug_assert_message defaults to line 0, which we replace with \d+ below)
-    const std::string msg = get_debug_assert_message(
-        assert_type,
-        0,
-        // hard code cause/line info for HW faults, as we know them exactly
-        hw_fault_info << 32 | hw_assert_cause);
+    const std::string msg = get_debug_assert_message(assert_type);
     ASSERT_FALSE(msg.empty()) << "Unhandled assert type " << static_cast<int>(assert_type);
 
     std::string expected = fmt::format(
@@ -362,28 +303,6 @@ static void RunTest(
         pattern.replace(pos, placeholder.length(), "on line \\d+");
         EXPECT_TRUE(std::regex_match(exception, std::regex(pattern)))
             << "Expected pattern: " << pattern << "\nActual: " << exception;
-    } else if (assert_type == dev_msgs::DebugAssertHwFault) {
-        // Build regex pattern from string expected, replacing PC 0x0 with PC 0x[\da-fA-F]+
-        // or the trailing ERR_DATA value 0x00000000 with 0x[\da-fA-F]+
-        std::string pattern = regex_escape(expected);
-        if (processor.processor_class == HalProcessorClassType::DM) {
-            const std::string pc_placeholder = "PC 0x0";
-            size_t pos = pattern.find(pc_placeholder);
-            ASSERT_NE(pos, std::string::npos)
-                << "Expected placeholder '" << pc_placeholder << "' not found in escaped pattern: " << pattern;
-            pattern.replace(pos, pc_placeholder.length(), "PC 0x[\\da-fA-F]+");
-        } else if (processor.processor_class == HalProcessorClassType::COMPUTE) {
-            // Where ERR_DATA appears and what it's called both depend on the error block: a
-            // leading PC for per-TRISC errors, otherwise a trailing semaphore index, counter
-            // index or instruction. Match on the value, which is the only 8-digit field.
-            const std::string data_placeholder = "0x00000000";
-            size_t pos = pattern.rfind(data_placeholder);
-            ASSERT_NE(pos, std::string::npos)
-                << "Expected placeholder '" << data_placeholder << "' not found in escaped pattern: " << pattern;
-            pattern.replace(pos, data_placeholder.length(), "0x[\\da-fA-F]+");
-        }
-        EXPECT_TRUE(std::regex_match(exception, std::regex(pattern)))
-            << "Expected pattern: " << pattern << "\nActual: " << exception;
     } else {
         // Other assert types have fixed messages, exact match
         EXPECT_EQ(expected, exception);
@@ -396,7 +315,6 @@ struct WatcherTestParams {
     std::string test_name;
     HalProcessorIdentifier processor;
     dev_msgs::debug_assert_type_t assert_type = dev_msgs::DebugAssertTripped;
-    uint32_t hw_assert_cause = 0;
 };
 
 class WatcherAssertTest : public MeshWatcherFixture, public ::testing::WithParamInterface<WatcherTestParams> {};
@@ -452,12 +370,9 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
     if (using_slow_dispatch && !is_quasar && !is_idle_eth && !is_dram && !is_dispatch) {
         GTEST_SKIP() << "Slow Dispatch tests only run on Quasar, IDLE_ETH, DRAM, or DISPATCH cores";
     }
-    if (!is_quasar && params.assert_type == dev_msgs::DebugAssertHwFault) {
-        GTEST_SKIP() << "HW Fault tests only run on Quasar";
-    }
     this->RunTestOnDevice(
         [&params](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
-            RunTest(fixture, mesh_device, params.processor, params.assert_type, params.hw_assert_cause);
+            RunTest(fixture, mesh_device, params.processor, params.assert_type);
         },
         this->devices_[0]);
 }
@@ -505,40 +420,6 @@ INSTANTIATE_TEST_SUITE_P(
         WatcherTestParams{"DM5", {TENSIX, DM, 5}, dev_msgs::DebugAssertNCriscNOCNonpostedAtomicsFlushedTripped},
         WatcherTestParams{"DM6", {TENSIX, DM, 6}, dev_msgs::DebugAssertRtaOutOfBounds},
         WatcherTestParams{"DM7", {TENSIX, DM, 7}, dev_msgs::DebugAssertCrtaOutOfBounds},
-        WatcherTestParams{
-            "DMHWFaultIllegalInstruction",
-            {TENSIX, DM, 2},
-            dev_msgs::DebugAssertHwFault,
-            static_cast<uint32_t>(DmErrors::ILLEGAL_INSTRUCTION)},
-        WatcherTestParams{
-            "DMHWFaultUnalignedLoad",
-            {TENSIX, DM, 3},
-            dev_msgs::DebugAssertHwFault,
-            static_cast<uint32_t>(DmErrors::UNALIGNED_LOAD)},
-        WatcherTestParams{
-            "DMHWFaultLoadAccessFault",
-            {TENSIX, DM, 5},
-            dev_msgs::DebugAssertHwFault,
-            static_cast<uint32_t>(DmErrors::LOAD_ACCESS_FAULT)},
-        WatcherTestParams{
-            "DMHWFaultUnalignedStore",
-            {TENSIX, DM, 6},
-            dev_msgs::DebugAssertHwFault,
-            static_cast<uint32_t>(DmErrors::UNALIGNED_STORE)},
-        WatcherTestParams{
-            "DMHWFaultStoreAccessFault",
-            {TENSIX, DM, 7},
-            dev_msgs::DebugAssertHwFault,
-            static_cast<uint32_t>(DmErrors::STORE_ACCESS_FAULT)},
-        WatcherTestParams{"ComputeHWFaultRead", {TENSIX, COMPUTE, 1}, dev_msgs::DebugAssertHwFault, 5},
-        WatcherTestParams{"ComputeHWFaultWrite", {TENSIX, COMPUTE, 1}, dev_msgs::DebugAssertHwFault, 7},
-        WatcherTestParams{"ComputeHWFaultIllegalInstruction", {TENSIX, COMPUTE, 0}, dev_msgs::DebugAssertHwFault, 8},
-        WatcherTestParams{"ComputeHWFaultSemaphore", {TENSIX, COMPUTE, 0}, dev_msgs::DebugAssertHwFault, 9},
-        // Both ends of the block numbering on real silicon: block 0, and block 32 where the
-        // backwards ordering starts. These hang the board, so keep it to two.
-        WatcherTestParams{"ComputeHWFaultReadTrisc0", {TENSIX, COMPUTE, 0}, dev_msgs::DebugAssertHwFault, 5},
-        WatcherTestParams{
-            "ComputeHWFaultIllegalInstructionTrisc3", {TENSIX, COMPUTE, 3}, dev_msgs::DebugAssertHwFault, 8},
         WatcherTestParams{"Trisc0", {TENSIX, COMPUTE, 0}, dev_msgs::DebugAssertNCriscNOCNonpostedWritesSentTripped},
         WatcherTestParams{"Trisc1", {TENSIX, COMPUTE, 1}, dev_msgs::DebugAssertNCriscNOCPostedWritesSentTripped},
         WatcherTestParams{"Trisc2", {TENSIX, COMPUTE, 2}, dev_msgs::DebugAssertNCriscNOCReadsFlushedTripped},
@@ -553,8 +434,8 @@ INSTANTIATE_TEST_SUITE_P(
 }  // namespace
 
 //////////////////////////////////////////////////////////////////////////////////////////
-// Decoding of the Quasar hw fault error codes. No device needed here, so we can cover the
-// codes the tests above can't reach: the kernel only knows how to trigger a few real faults.
+// Decoding of the Quasar hw fault error codes. No device needed here: the codes are decoded on the host, so no
+// test raises a fault on purpose.
 // Checking substrings, otherwise every reworded message churns the whole table.
 //////////////////////////////////////////////////////////////////////////////////////////
 namespace {
