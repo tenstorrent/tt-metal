@@ -19,6 +19,13 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_PHASE_ELIDE)
+#include "matmul_harness_forms.h"
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = ckernel::matmul_phase_fidelity<MATH_FIDELITY, MATMUL_IN0_FORMAT, MATMUL_IN1_FORMAT>();
+#else
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = MATH_FIDELITY;
+#endif
+
 // reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir), chosen by the test's python key from the operand formats
 #ifdef MATMUL_REUSE_DIR
 constexpr std::uint32_t matmul_reuse_dir_k = MATMUL_REUSE_DIR;
@@ -30,11 +37,59 @@ constexpr std::uint32_t matmul_reuse_dir_k = 0;
 #define MATMUL_KEY_IN0 DataFormat::Invalid
 #define MATMUL_KEY_IN1 DataFormat::Invalid
 #endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+#include "matmul_harness_forms.h"
+#if defined(MATMUL_TRUE_MAIN)
+// a cell that runs main's code (an exact main row, or init before every call): the table key is 0 whatever the block
+constexpr std::uint32_t matmul_kt_key = 0;
+#elif defined(MATMUL_BLOCK)
+// the forms table key: main's form (0) for the blocks llk_matmul_forms.h keeps on it
+constexpr std::uint32_t matmul_kt_key = ckernel::matmul_form_k<
+    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf ? 0 : 1, MATMUL_BLOCK_ACC, MATMUL_KT_PER_SECTION, MATMUL_BLOCK_KT, MATMUL_KEY_IN0, MATMUL_KEY_IN1, MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_CT, MATMUL_BLOCK_RT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB, MATMUL_BLOCK_R0, MATMUL_BLOCK_C1>();
+#else
+constexpr std::uint32_t matmul_kt_key = MATMUL_KT_PER_SECTION;
+#endif
+// main's form writes the address mods exactly as main does (the bias register too); the other forms skip that write
+constexpr bool matmul_bias_write = matmul_kt_key == 0;
+#else
+constexpr bool matmul_bias_write = false;
+#endif
+
 // main's form: the table key is 0 (an exact main row, or init before every call); the cell then keeps main's pack init and unpack row mask
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_true_main_key = matmul_kt_key == 0;
+#else
+constexpr bool matmul_true_main_key = false;
+#endif
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_PACK_KEYS)
+// the cells that unpack per row, matmul_block's rule (matmul.h llk_matmul_unhoist_cell)
+constexpr bool matmul_unhoist_k = ckernel::matmul_unhoist_cell(
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf,
+    is_fp32_dest_acc_en,
+    MATMUL_KEY_IN1,
+    MATMUL_KEY_IN0,
+    MATMUL_OUT_FORMAT,
+    MATMUL_PK_RT,
+    MATMUL_PK_CT,
+    MATMUL_PK_KT);
+#else
+constexpr bool matmul_unhoist_k = false;
+#endif
 #line 74
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORCE_FORM_CHAR)
+constexpr bool matmul_hoist_rows = MATMUL_FORCE_FORM_CHAR == 'h' || MATMUL_FORCE_FORM_CHAR == 'R';
+#elif defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_hoist_rows =
+    unpack_AB_matmul_hoist_rows<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() && !matmul_unhoist_k;
+#elif defined(ARCH_BLACKHOLE)
+constexpr bool matmul_hoist_rows = unpack_AB_matmul_hoist_rows<MATH_FIDELITY, dest_sync>();
+#endif
 #include "llk_unpack_common.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -136,6 +191,34 @@ constexpr bool matmul_row_end_fold_k = true;
 constexpr bool matmul_row_end_fold_k = false;
 #endif
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+// production's section end class (matmul.h matmul_fe_main_section_end), for the keyed and the row MOP cells alike
+#ifdef MATMUL_L1_FUNC
+constexpr bool matmul_dd_l1_acc = true;
+#else
+constexpr bool matmul_dd_l1_acc = false;
+#endif
+constexpr bool matmul_dd_main_end = ckernel::matmul_main_section_end_class(
+    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, THROTTLE_LEVEL, matmul_dd_l1_acc);
+#else
+constexpr bool matmul_dd_main_end = false;
+#endif
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en, next_op_sets_base, matmul_dd_main_end
+#define MATMUL_RM_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, false, matmul_dd_main_end
+#else
+#define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en
+#define MATMUL_RM_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_MATH_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, matmul_tile_mop, matmul_reuse_dir_k, matmul_row_end_fold_k
+#define MATMUL_MATH_INIT_ARGS                                                                                                                     \
+    MATMUL_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, matmul_tile_mop, matmul_in1_order, !(dest_sync == DstSync::SyncHalf && is_fp32_dest_acc_en), \
+        (dest_sync == DstSync::SyncFull && !matmul_bias_write) || matmul_half_end_fold_k, matmul_reuse_dir_k, matmul_row_end_fold_k, 0, 0, matmul_bias_write
+#else
+#define MATMUL_MATH_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL
+#define MATMUL_MATH_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL
+#endif
 #line 146
 
 #ifdef LLK_TRISC_MATH
@@ -164,9 +247,26 @@ inline void negate_on_sfpu_invariants(const int iterations)
     }
 }
 #endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORCE_FORM_CHAR)
+constexpr bool matmul_tile_mop = !(MATMUL_FORCE_FORM_CHAR == 'r' || MATMUL_FORCE_FORM_CHAR == 'R');
+#elif defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_tile_mop = !matmul_math_row_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>();
+#else
+constexpr bool matmul_tile_mop = false;
+#endif
 #ifndef MATMUL_KEY_IN0
 #define MATMUL_KEY_IN0 DataFormat::Invalid
 #define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && !defined(MATMUL_FORCE_FORM_CHAR)
+#ifdef MATMUL_PACK_KEYS
+constexpr bool matmul_half_end_fold_k = matmul_tile_mop && matmul_half_end_fold_block<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT, MATMUL_KEY_IN0, MATMUL_KEY_IN1, MATMUL_PK_RT, MATMUL_PK_CT, MATMUL_PK_KT>();
+#else
+constexpr bool matmul_half_end_fold_k = matmul_tile_mop && matmul_half_end_fold<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT, MATMUL_KEY_IN0, MATMUL_KEY_IN1>();
+#endif
+#line 164
+#else
+constexpr bool matmul_half_end_fold_k = false;
 #endif
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_IN1_ALT)
 constexpr int matmul_in1_order = 1;
@@ -209,10 +309,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-#ifdef ARCH_BLACKHOLE
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, false, matmul_in1_order>(
+#ifdef MATMUL_SFPU_AFTER
+        _llk_math_eltwise_unary_sfpu_init_once_();
+#endif
+#if MATMUL_MAIN_ROW_MOP
+        mm_main_rm::_llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, true>(
 #else
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(
+        _llk_math_matmul_init_<MATMUL_MATH_INIT_ARGS>(
 #endif
             in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         PROFILER_SYNC();
@@ -232,21 +335,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (matmul_row_mop)
+#if MATMUL_MAIN_ROW_MOP
+                    // main's row MOP (#65115): the block's KT_DIM K steps in one call
+                    mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, true>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+#else
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        // Row MOP: the block's KT_DIM K steps, one call each
-                        for (std::uint32_t k = 0; k < KT_DIM; k++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
+                        _llk_math_matmul_<MATMUL_MATH_ARGS>(DST_INDEX, CT_DIM, RT_DIM);
                     }
-                    else
-                    {
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
-                    }
+#endif
                 }
             }
         }
@@ -260,22 +357,34 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     LLK_ASSERT(
                         (NUM_TILES_IN_BLOCK <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                         "Matmul block exceeds destination capacity");
-                    if constexpr (matmul_row_mop)
+#if MATMUL_MAIN_ROW_MOP
+                    // main's row MOP (#65115): the block's KT_DIM K steps in one call
+                    mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, true>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+#else
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        // Row MOP: the block's KT_DIM K steps, one call each
-                        for (std::uint32_t k = 0; k < KT_DIM; k++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
+                        _llk_math_matmul_<MATMUL_MATH_ARGS>(DST_INDEX, CT_DIM, RT_DIM);
                     }
-                    else
+#endif
+#ifdef MATMUL_SFPU_AFTER
+                    for (std::uint32_t sfpu_tile = 0; sfpu_tile < NUM_TILES_IN_BLOCK; sfpu_tile++)
                     {
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
+                        _llk_math_eltwise_unary_sfpu_params_(negate_on_sfpu_invariants, DST_INDEX + sfpu_tile, VectorMode::RC, 8);
                     }
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+                    // main's form ends its section as main does: the fused post and the skipped base write are for the cells the table gives another form
+                    [[maybe_unused]] constexpr bool matmul_main_math_form =
+                        ckernel::matmul_default_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() == '.';
+#else
+                    [[maybe_unused]] constexpr bool matmul_main_math_form = false;
+#endif
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+#if MATMUL_MAIN_ROW_MOP
+                    _llk_math_dest_section_done_<MATMUL_RM_DEST_DONE_ARGS>();
+#else
+                    _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
+#endif
                 }
             }
         }
@@ -321,6 +430,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef MATMUL_PACK_FORM
 #define MATMUL_PACK_FORM 0
 #endif
+#if defined(ARCH_BLACKHOLE)
+#include "matmul_harness_forms.h"
+#ifdef MATMUL_PACK_KEYS
+// the pack form of the block: the LLK decision, which the python mirror (the MATMUL_PACK_FORM define) must equal
+constexpr int matmul_pack_form_key = ckernel::matmul_pack_form_k(
+    MATMUL_PK_FID, MATMUL_PK_HALF, MATMUL_PK_THROTTLE, MATMUL_PK_KT, MATMUL_PK_RT, MATMUL_PK_CT, MATMUL_PK_IN_A, MATMUL_PK_IN_B, MATMUL_PK_OUT, MATMUL_PK_R0, MATMUL_PK_C1, MATMUL_PK_DENSE,
+    MATMUL_PK_L1ACC);
+static_assert(matmul_pack_form_key == MATMUL_PACK_FORM, "the python matmul_pack_form differs from matmul_pack_form_k");
+#else
+constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
+#endif
+#else
+constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
+#endif
+// the python mirror's form of the block (MATMUL_PACK_FORM), checked against the LLK above; the pack itself is production's (below)
+constexpr int matmul_pack_form_v = matmul_pack_form_key;
 #line 279
 
 // arm of the shim's pack_block: 0 the form tables (production), 'T', 'B' or 'W' one form

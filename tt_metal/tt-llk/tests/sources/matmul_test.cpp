@@ -21,10 +21,50 @@ std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_PHASE_ELIDE)
+#include "matmul_harness_forms.h"
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = ckernel::matmul_phase_fidelity<MATH_FIDELITY, MATMUL_IN0_FORMAT, MATMUL_IN1_FORMAT>();
+#else
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = MATH_FIDELITY;
+#endif
+
+// main's form: the table key is 0 (an exact main row, or init before every call); the cell then keeps main's pack init and unpack row mask
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_true_main_key = matmul_kt_key == 0;
+#else
+constexpr bool matmul_true_main_key = false;
+#endif
 
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_PACK_KEYS)
+// the cells that unpack per row, matmul_block's rule (matmul.h llk_matmul_unhoist_cell)
+constexpr bool matmul_unhoist_k = ckernel::matmul_unhoist_cell(
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf,
+    is_fp32_dest_acc_en,
+    MATMUL_KEY_IN1,
+    MATMUL_KEY_IN0,
+    MATMUL_OUT_FORMAT,
+    MATMUL_PK_RT,
+    MATMUL_PK_CT,
+    MATMUL_PK_KT);
+#elif defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_BLOCK)
+// a main-form cell carries its block in the form keys
+constexpr bool matmul_unhoist_k = ckernel::matmul_unhoist_cell(
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf,
+    is_fp32_dest_acc_en,
+    MATMUL_KEY_IN1,
+    MATMUL_KEY_IN0,
+    MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_RT,
+    MATMUL_BLOCK_CT,
+    MATMUL_BLOCK_KT);
+#else
+constexpr bool matmul_unhoist_k = false;
+#endif
 #include "llk_unpack_common.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -134,6 +174,39 @@ void run_kernel(RUNTIME_PARAMETERS params)
 [[maybe_unused]] static auto* const matmul_init_switch_probe_thr = &_llk_math_matmul_init_switch_<MATH_FIDELITY, 1>;
 #endif
 // a run-time direction call runs the tile MOP whatever direction it resolves to (matmul_block: llk_dir 3)
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_bias_write = matmul_kt_key == 0;
+#else
+constexpr bool matmul_bias_write = false;
+#endif
+
+#ifdef MATMUL_ROW_END_FOLD
+constexpr bool matmul_row_end_fold_k = true;
+#else
+constexpr bool matmul_row_end_fold_k = false;
+#endif
+#ifndef MATMUL_KEY_IN0
+#define MATMUL_KEY_IN0 DataFormat::Invalid
+#define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, next_op_sets_base, false
+#else
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
+#ifdef MATMUL_PACK_KEYS
+#define MATMUL_INIT_KEYS MATMUL_PK_CT, MATMUL_PK_RT, matmul_bias_write
+#else
+#define MATMUL_INIT_KEYS 0, 0, matmul_bias_write
+#endif
+#define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, matmul_tile_mop, 0, false, matmul_half_end_fold_k, matmul_reuse_dir_k, matmul_row_end_fold_k, MATMUL_INIT_KEYS
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ROW_MOP)
+#define MATMUL_MATH_TEMPLATE_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, true
+#define MATMUL_MATH_INIT_TEMPLATE_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, true, false, 0, false, false, 0, false, MATMUL_INIT_KEYS
+#else
+#define MATMUL_MATH_TEMPLATE_ARGS MATMUL_MATH_DEFAULT_ARGS
+#define MATMUL_MATH_INIT_TEMPLATE_ARGS MATMUL_MATH_DEFAULT_INIT_ARGS
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -193,7 +266,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(/* dest_index */ 0, CT_DIM, RT_DIM);
                 }
-                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+// main's form ends its section as main does: the fused post and the skipped base write are for the cells the table gives another form
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+                [[maybe_unused]] constexpr bool matmul_main_math_form =
+                    ckernel::matmul_default_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() == '.';
+#else
+                [[maybe_unused]] constexpr bool matmul_main_math_form = false;
+#endif
+                [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+                    _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }
         PROFILER_SYNC();
