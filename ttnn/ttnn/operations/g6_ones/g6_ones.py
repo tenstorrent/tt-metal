@@ -122,9 +122,19 @@ def validate(shape, *, dtype, layout, device, memory_config=None):
 _CALL_CACHE = {}
 
 
+# Call signatures that validate() already accepted (element types included, so a bool or float entry never reuses an
+# int signature): a repeat call skips validate().
+_VALIDATED = set()
+
+
 def g6_ones(shape, *, dtype, layout, device, memory_config=None):
     """Return a new DRAM-interleaved tensor of `shape`/`dtype`/`layout` filled with 1."""
-    validate(shape, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    vkey = (type(shape), tuple(shape) if isinstance(shape, (list, tuple)) else None,
+            tuple(type(d) for d in shape) if isinstance(shape, (list, tuple)) else None, dtype, layout, id(device),
+            id(memory_config) if memory_config is not None else None)
+    if vkey not in _VALIDATED:
+        validate(shape, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+        _VALIDATED.add(vkey)
 
     grid = device.compute_with_storage_grid_size()
     call_key = (id(device), tuple(shape), dtype, layout, grid.x, grid.y)
