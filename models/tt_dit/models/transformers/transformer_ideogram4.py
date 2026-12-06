@@ -15,6 +15,7 @@ from ...layers.normalization import DistributedRMSNorm, LayerNorm, RMSNorm
 from ...parallel.config import DiTParallelConfig
 from ...parallel.manager import CCLManager
 from ...reference.ideogram4.constants import QWEN3_VL_ACTIVATION_LAYERS
+from ...utils.matmul import _resolve_fused_mmrs_config, get_agmm_config, get_matmul_config, get_matmul_core_grid
 from ...utils.mochi import get_rot_transformation_mat
 from ...utils.padding import pad_weight_tensor
 from ...utils.substate import pop_substate
@@ -81,6 +82,15 @@ _RING_SDPA_CHUNKS = {
 # 5440 478.4 / 506.3. Rows 1537..1663 were not measured.
 _FF2_FUSED_RS_MIN_ROWS = 1600
 
+# The dynamic-length path (see Ideogram4Transformer) runs one program set per length class: below and from
+# _FF2_FUSED_RS_MIN_ROWS rows per device. Each class runs the matmul blockings chosen for its point here, in
+# rows per device: 1024x1024 and 4096x4096 text-to-image on the 4x8 mesh.
+_DYNAMIC_CLASS_ROWS = {"short": 768, "long": 8448}
+
+
+def _length_class(rows: int) -> str:
+    return "long" if rows >= _FF2_FUSED_RS_MIN_ROWS else "short"
+
 
 # RoPE is applied with ttnn.experimental.rotary_embedding_llama (the INTERLEAVED
 # adjacent-pair convention, rotate via the 32x32 transformation matrix). The reference
@@ -144,7 +154,9 @@ class Ideogram4TransformerBlock(Module):
         ccl_manager: CCLManager | None = None,
         parallel_config: DiTParallelConfig | None = None,
         padding_config=None,
+        row_capacity: int | None = None,
     ) -> None:
+        """`row_capacity` (rows per device) enables the dynamic-length path up to it; see Ideogram4Transformer."""
         super().__init__()
 
         assert hidden_size % num_heads == 0
@@ -361,16 +373,68 @@ class Ideogram4TransformerBlock(Module):
         # prepare_modulation.
         self._modulation: tuple[ttnn.Tensor, ...] | None = None
 
-    def _get_ring_sdpa_program_config(self, local_seq_len):
+        self.row_capacity = row_capacity
+        self._class_programs: dict[str, dict[str, dict]] | None = None
+        if row_capacity is not None:
+            if not (self.fused_agmm and self.sp_factor > 1):
+                msg = "the dynamic-length path needs ring attention (sp_factor > 1) and a Ring with tp_factor > 1"
+                raise ValueError(msg)
+            self._class_programs = {name: self._frozen_programs(rows) for name, rows in _DYNAMIC_CLASS_ROWS.items()}
+
+    def _frozen_programs(self, rows: int) -> dict[str, dict]:
+        """The dynamic-length path's kwargs of each matmul for one length class: the blockings the shape-keyed
+        tables give at ``rows`` per device, frozen, so that no program depends on the row count."""
+        full_grid = self.mesh_device.compute_with_storage_grid_size()
+        num_links = self.ccl_manager.num_links
+
+        def all_gather_matmul(linear: ColParallelLinear) -> dict:
+            k, n = linear.in_features, linear.out_features // self.tp_factor
+            _, config, workers = get_agmm_config(
+                rows,
+                k,
+                n,
+                full_grid=full_grid,
+                cluster_size=self.tp_factor,
+                num_links=num_links,
+                fuse_swiglu=linear.fuse_swiglu,
+                force_transpose=False,
+            )
+            return {
+                "matmul_config": config,
+                "num_workers_per_link": workers,
+                "transpose_core_grid": rows > n,
+                "persistent_buffer_rows": self.row_capacity,
+            }
+
+        k, n = self.intermediate_size // self.tp_factor, self.hidden_size
+        if rows >= _FF2_FUSED_RS_MIN_ROWS:
+            mmrs_config = _resolve_fused_mmrs_config(rows, k, n, full_grid, log=True)
+            if mmrs_config is None:
+                msg = f"no fused matmul + reduce-scatter blocking for ff2 at {rows} rows per device"
+                raise ValueError(msg)
+            ff2 = {"mmrs_config": mmrs_config, "use_persistent_buffer": False}
+        else:
+            ff2 = {
+                "matmul_config": get_matmul_config(rows, k, n, get_matmul_core_grid(self.mesh_device)),
+                "use_persistent_buffer": False,
+                "reduce_scatter_topology": ttnn.Topology.Linear,
+            }
+        return {
+            "qkv": all_gather_matmul(self.qkv),
+            "o": all_gather_matmul(self.o),
+            "ff1": all_gather_matmul(self.ff1),
+            "ff2": ff2,
+        }
+
+    def _get_ring_sdpa_program_config(self, local_seq_len, *, dynamic: bool = False):
         """Ring-SDPA program config: the measured chunk sizes for this (heads, rows) per device,
-        else q_chunk=128, k_chunk=256.
+        else q_chunk=128, k_chunk=256. The dynamic-length path runs the latter at every length.
 
         q_chunk=256 does not fit L1 next to ring SDPA's joint/CCL buffers at head_dim 256
         ("CBs grow to 1712656 B > 1572864 B max L1"), nor does k_chunk=512 with q_chunk >= 96.
         """
-        qc, kc = _RING_SDPA_CHUNKS.get(
-            (self.n_local_heads, local_seq_len), (self.sdpa_q_chunk_size, self.sdpa_k_chunk_size)
-        )
+        default = (self.sdpa_q_chunk_size, self.sdpa_k_chunk_size)
+        qc, kc = default if dynamic else _RING_SDPA_CHUNKS.get((self.n_local_heads, local_seq_len), default)
         pc = self._ring_sdpa_pc_cache.get((qc, kc))
         if pc is None:
             pc = ttnn.SDPAProgramConfig(
@@ -487,25 +551,28 @@ class Ideogram4TransformerBlock(Module):
             return t
         return self.ccl_manager.all_gather_persistent_buffer(t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
-    def _col_parallel(self, linear: ColParallelLinear, x: ttnn.Tensor):
+    def _col_parallel(self, linear: ColParallelLinear, x: ttnn.Tensor, frozen: dict | None = None):
         """A ColParallel matmul on a TP-fractured input: gathered inside the matmul on a Ring,
-        by a separate all-gather first otherwise."""
+        by a separate all-gather first otherwise. ``frozen``: the dynamic-length path's kwargs."""
         if self.fused_agmm:
             return linear(
                 x,
                 compute_kernel_config=self.matmul_compute_kernel_config,
                 parallel_config=self.parallel_config,
                 force_transpose=False,
+                **(frozen or {}),
             )
         return linear(self._all_gather_hidden(x), compute_kernel_config=self.matmul_compute_kernel_config)
 
-    def _block_norm(self, norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    def _block_norm(
+        self, norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None, row_capacity: int | None = None
+    ) -> ttnn.Tensor:
         """Apply a block RMSNorm. DistributedRMSNorm requires 4-D input, so unsqueeze
         [B, L, D/tp] -> [1, B, L, D/tp] around it and squeeze back. When dynamic_weight is
         given (an adaLN (1 + scale) factor), it is folded into the norm's affine in-op,
         replacing a separate elementwise scale multiply."""
         x = ttnn.unsqueeze(x, 0)
-        x = norm(x, dynamic_weight=dynamic_weight)
+        x = norm(x, dynamic_weight=dynamic_weight, row_capacity=row_capacity)
         return ttnn.squeeze(x, 0)
 
     def prepare_modulation(self, adaln_input: ttnn.Tensor) -> None:
@@ -539,6 +606,7 @@ class Ideogram4TransformerBlock(Module):
         step_index: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None = None,
         spatial_sequence_length: int | ttnn.Tensor | None = None,
+        traced: bool = False,
     ) -> ttnn.Tensor:
         """Single-stream block forward.
 
@@ -555,6 +623,8 @@ class Ideogram4TransformerBlock(Module):
                 all-gathers K/V instead of using ring attention.
             spatial_sequence_length: logical (unpadded) full sequence length. Required
                 when sp_factor > 1; defaults to x.shape[1] otherwise.
+            traced: run the per-length programs, as a captured trace needs, rather than the
+                dynamic-length ones (see Ideogram4Transformer).
 
         Returns [B, L/sp, hidden/tp] — fractured on TP (hidden), sharded on SP.
         """
@@ -581,27 +651,42 @@ class Ideogram4TransformerBlock(Module):
             ttnn.embedding(step_index, table, layout=ttnn.TILE_LAYOUT) for table in self._modulation
         )
 
+        # The dynamic-length path's frozen matmul kwargs of this length's class; empty on the per-length path.
+        programs = {}
+        if not traced and self._class_programs is not None:
+            programs = self._class_programs[_length_class(local_seq_len)]
+        row_capacity = self.row_capacity if programs else None
+
         # ----------------- attention sub-block -----------------
         # norm1(x): DistributedRMSNorm on fractured hidden (cross-device RMS stats), with the
         # adaLN (1 + scale_msa) folded into its affine -> fractured out (no separate scale op).
-        attn_in = self._block_norm(self.attention_norm1, x, dynamic_weight=one_plus_scale_msa)
+        attn_in = self._block_norm(self.attention_norm1, x, one_plus_scale_msa, row_capacity)
         attn_out = self._attention(
-            attn_in, cos=cos, sin=sin, attn_mask=attn_mask, spatial_sequence_length=spatial_sequence_length
+            attn_in,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            spatial_sequence_length=spatial_sequence_length,
+            programs=programs,
         )  # fractured on hidden
         # x = x + gate_msa * norm2(attn_out); all fractured on hidden.
-        x = ttnn.addcmul(x, gate_msa, self._block_norm(self.attention_norm2, attn_out), value=1.0)
+        x = ttnn.addcmul(x, gate_msa, self._block_norm(self.attention_norm2, attn_out, None, row_capacity), value=1.0)
 
         # ----------------- feed-forward sub-block -----------------
         # norm(x) * (1 + scale_mlp): (1 + scale_mlp) folded into the ffn_norm1 affine.
-        ff_in = self._block_norm(self.ffn_norm1, x, dynamic_weight=one_plus_scale_mlp)
-        ff_hidden = self._col_parallel(self.ff1, ff_in)  # fractured on inner
+        ff_in = self._block_norm(self.ffn_norm1, x, one_plus_scale_mlp, row_capacity)
+        ff_hidden = self._col_parallel(self.ff1, ff_in, programs.get("ff1"))  # fractured on inner
         if self.fused_agmm and ff_hidden.shape[-2] >= _FF2_FUSED_RS_MIN_ROWS:
-            ff_out = self.ff2.forward_fused_addcmul(ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config)
+            ff_out = self.ff2.forward_fused_addcmul(
+                ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config, **programs.get("ff2", {})
+            )
         elif self.fused_agmm:
-            ff_out = self.ff2(ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config)
+            ff_out = self.ff2(
+                ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config, **programs.get("ff2", {})
+            )
         else:
             ff_out = self._col_parallel(self.ff2, ff_hidden)
-        x = ttnn.addcmul(x, gate_mlp, self._block_norm(self.ffn_norm2, ff_out), value=1.0)
+        x = ttnn.addcmul(x, gate_mlp, self._block_norm(self.ffn_norm2, ff_out, None, row_capacity), value=1.0)
 
         return x
 
@@ -613,14 +698,17 @@ class Ideogram4TransformerBlock(Module):
         sin: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None,
         spatial_sequence_length: int | ttnn.Tensor,
+        programs: dict[str, dict],
     ) -> ttnn.Tensor:
+        dynamic = bool(programs)
+        row_capacity = self.row_capacity if dynamic else None
         # qkv is ColParallel with chunks=3: fractured-hidden input (gathered by _col_parallel) -> three tensors each
         # fractured on heads, [B, L/sp, n_local_heads*head_dim] = [q_local | k_local | v_local]
         # split on-device by the fused matmul. Unsqueeze to the [1, B, L/sp, F] layout the
         # fused QK-norm consumes. norm_q/k then norm each head over head_dim AND apply
         # interleaved RoPE in one op, emitting head-split [B, n_local_heads, L/sp, head_dim];
         # v is only head-split (no norm/RoPE).
-        q_f, k_f, v_f = self._col_parallel(self.qkv, x)
+        q_f, k_f, v_f = self._col_parallel(self.qkv, x, programs.get("qkv"))
         q_f = ttnn.unsqueeze(q_f, 0)
         k_f = ttnn.unsqueeze(k_f, 0)
         v_f = ttnn.unsqueeze(v_f, 0)
@@ -633,6 +721,7 @@ class Ideogram4TransformerBlock(Module):
             rope_sin=sin,
             trans_mat=self.rope_trans_mat,
             per_head_norm=True,
+            row_capacity=row_capacity,
         )
         k = self.norm_k(
             k_f,
@@ -641,15 +730,18 @@ class Ideogram4TransformerBlock(Module):
             rope_sin=sin,
             trans_mat=self.rope_trans_mat,
             per_head_norm=True,
+            row_capacity=row_capacity,
         )
         v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-            v_f, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
+            v_f, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False, runtime_rows=dynamic
         )
 
         if self.sp_factor > 1 and attn_mask is None:
             # Sequence parallel, unmasked (full attention): ring SDPA all-gathers K/V
             # across the SP axis. Empty "joint" => plain self-attention over the full seq.
+            # The dynamic-length path gathers K/V into one capacity-sized pair at every length.
             empty = self.dummy_joint
+            kv_capacity = row_capacity * self.sp_factor if dynamic else None
             out, _prompt, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
                 q,
                 k,
@@ -657,11 +749,15 @@ class Ideogram4TransformerBlock(Module):
                 empty,
                 empty,
                 empty,
-                persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis),
-                persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis),
+                persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                    k.shape, 2, self.sp_axis, capacity=kv_capacity
+                ),
+                persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                    v.shape, 2, self.sp_axis, capacity=kv_capacity
+                ),
                 joint_strategy="rear",
                 logical_n=spatial_sequence_length,
-                program_config=self._get_ring_sdpa_program_config(q.shape[2]),
+                program_config=self._get_ring_sdpa_program_config(q.shape[2], dynamic=dynamic),
                 compute_kernel_config=self.sdpa_compute_kernel_config,
                 dim=2,
                 multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.sp_axis),
@@ -672,6 +768,7 @@ class Ideogram4TransformerBlock(Module):
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
                 use_column_major_ccl=True,
+                dynamic_local_n=dynamic,
             )  # [B, n_local_heads, L/sp, head_dim]
         else:
             if self.sp_factor > 1:
@@ -696,11 +793,12 @@ class Ideogram4TransformerBlock(Module):
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )  # [B, n_local_heads, L/sp, head_dim]
 
-        out = ttnn.transformer.concatenate_heads(out)  # [B, L/sp, n_local_heads * head_dim] (fractured on heads)
+        # [B, L/sp, n_local_heads * head_dim] (fractured on heads)
+        out = ttnn.transformer.concatenate_heads(out, runtime_rows=dynamic)
         # o is ColParallel: all-gather the concatenated-heads activation to the full
         # (padded) inner dim, then matmul -> output FRACTURED on hidden, matching the
         # fractured residual. No RowParallel reduce-scatter + separate all-gather.
-        out = self._col_parallel(self.o, out)  # fractured on hidden
+        out = self._col_parallel(self.o, out, programs.get("o"))  # fractured on hidden
         return out
 
 
@@ -745,9 +843,12 @@ class _FinalLayer(Module):
         scale = self.adaln_modulation(ttnn.silu(c), compute_kernel_config=self.hifi4_config) + 1.0
         self._scale = _refill(self._scale, _modulation_table(scale))
 
-    def forward(self, x: ttnn.Tensor, step_index: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(
+        self, x: ttnn.Tensor, step_index: ttnn.Tensor, *, row_capacity: int | None = None, matmul_config=None
+    ) -> ttnn.Tensor:
         scale = ttnn.embedding(step_index, self._scale, layout=ttnn.TILE_LAYOUT)
-        return self.linear(self.norm_final(x) * scale, compute_kernel_config=self.hifi4_config)
+        x = self.norm_final(x, row_capacity=row_capacity) * scale
+        return self.linear(x, compute_kernel_config=self.hifi4_config, matmul_config=matmul_config)
 
 
 class Ideogram4Transformer(Module):
@@ -770,12 +871,18 @@ class Ideogram4Transformer(Module):
     schedule; a forward reads its step's AdaLN vectors from those tables by ``step_index``. Neither
     depends on the step's latent, so no step recomputes them.
 
-    Parallelism is delegated to the blocks (Wan-style TP-fractured residual): the
-    wrapper embeddings build h replicated on hidden, the model fractures it on the TP
-    axis (a local mesh_partition slice) before the block loop, the block stack runs on
-    the fractured stream, and the model all-gathers back to replicated hidden for the
-    (replicated) final layer. SP shards the sequence (sequence-parallel wrapper handling
-    is threaded through forward via pre-sharded inputs + spatial_sequence_length).
+    Parallelism is delegated to the blocks (Wan-style TP-fractured residual): input_proj is
+    column-parallel and the conditioning comes fractured on hidden, so h is built fractured on
+    the TP axis, the block stack runs on the fractured stream, and the model all-gathers back to
+    replicated hidden for the (replicated) final layer. SP shards the sequence (sequence-parallel
+    wrapper handling is threaded through forward via pre-sharded inputs + spatial_sequence_length).
+
+    Dynamic-length path: built with ``max_sequence_length`` (the longest padded sequence), a forward
+    with ``traced=False`` runs programs that take the sequence length at run time: the row count is a
+    runtime argument of every op, the norms are sized for the capacity, K/V and the all-gather matmuls
+    gather into capacity-sized buffers, and the matmul blockings are frozen per length class. One
+    program set per class then serves every length up to the capacity. ``traced=True`` runs the
+    per-length programs a captured trace needs.
     """
 
     def __init__(
@@ -793,6 +900,7 @@ class Ideogram4Transformer(Module):
         ccl_manager: CCLManager | None = None,
         parallel_config: DiTParallelConfig | None = None,
         padding_config=None,
+        max_sequence_length: int | None = None,
     ) -> None:
         super().__init__()
         self.emb_dim = emb_dim
@@ -808,14 +916,22 @@ class Ideogram4Transformer(Module):
         # gather back to replicated for the (replicated) final layer.
         self.tp_factor = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         self.tp_axis = parallel_config.tensor_parallel.mesh_axis if parallel_config is not None else 0
+        sp_factor = parallel_config.sequence_parallel.factor if parallel_config is not None else 1
+        self.row_capacity = None
+        if max_sequence_length is not None:
+            assert max_sequence_length % (32 * sp_factor) == 0, "max_sequence_length must be whole tiles per device"
+            self.row_capacity = max_sequence_length // sp_factor
 
-        # --- input / conditioning embeddings (replicated) ---
-        self.input_proj = Linear(in_channels, emb_dim, bias=True, mesh_device=mesh_device)
+        # --- input / conditioning embeddings (fractured on hidden like the residual, except the text
+        # features, which embed_text fractures after its projection) ---
+        self.input_proj = ColParallelLinear(
+            in_channels, emb_dim, bias=True, mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager
+        )
         self.llm_cond_norm = RMSNorm(embedding_dim=llm_features_dim, norm_eps=1e-6, bias=False, mesh_device=mesh_device)
         self.llm_cond_proj = Linear(llm_features_dim, emb_dim, bias=True, mesh_device=mesh_device)
         self.t_embedding = _EmbedScalarMLP(emb_dim, mesh_device=mesh_device)
         self.adaln_proj = Linear(emb_dim, adaln_dim, bias=True, mesh_device=mesh_device)
-        self.embed_image_indicator = Embedding(2, emb_dim, device=mesh_device)
+        self.embed_image_indicator = Embedding(2, emb_dim, device=mesh_device, mesh_axis=self.tp_axis)
 
         self.layers = ModuleList(
             Ideogram4TransformerBlock(
@@ -828,11 +944,24 @@ class Ideogram4Transformer(Module):
                 ccl_manager=ccl_manager,
                 parallel_config=parallel_config,
                 padding_config=padding_config,
+                row_capacity=self.row_capacity,
             )
             for _ in range(num_layers)
         )
 
         self.final_layer = _FinalLayer(emb_dim, in_channels, adaln_dim, mesh_device=mesh_device)
+
+        # The dynamic-length path's frozen blockings of the two replicated-weight matmuls, per length class.
+        self._class_programs: dict[str, dict] | None = None
+        if self.row_capacity is not None:
+            grid = get_matmul_core_grid(mesh_device)
+            self._class_programs = {
+                name: {
+                    "input_proj": get_matmul_config(rows, in_channels, emb_dim // self.tp_factor, grid),
+                    "final_layer": get_matmul_config(rows, emb_dim, in_channels, grid),
+                }
+                for name, rows in _DYNAMIC_CLASS_ROWS.items()
+            }
 
         # Once-per-forward patchify / conditioning projections: keep HiFi4 for
         # safety (cheap; the block matmuls run HiFi2 — see the block class).
@@ -885,10 +1014,38 @@ class Ideogram4Transformer(Module):
         """The text conditioning of each token, ``llm_cond_proj(llm_cond_norm(llm * mask)) * mask``.
 
         llm_features: [B, n, llm_features_dim] Qwen3-VL features; llm_token_mask: [B, n, 1] bf16 (0/1).
-        Returns [B, n, emb_dim], zero where the mask is zero.
+        Returns [B, n, emb_dim / tp], fractured on hidden, zero where the mask is zero.
         """
         llm = self.llm_cond_norm(llm_features * llm_token_mask)
-        return self.llm_cond_proj(llm, compute_kernel_config=self.hifi4_config) * llm_token_mask
+        text = self.llm_cond_proj(llm, compute_kernel_config=self.hifi4_config) * llm_token_mask
+        if self.tp_factor > 1:
+            text = ttnn.mesh_partition(text, dim=-1, cluster_axis=self.tp_axis)
+        return text
+
+    def dynamic_warmup_rows(self, shortest: int) -> list[int]:
+        """Rows per device, from ``shortest`` to the capacity, at which one dynamic-length forward each compiles
+        every program of that path: the first row count of each range over which no program changes.
+
+        Besides the length class, the row count reaches three program keys: an all-gather matmul's, when its
+        cores start to walk more than one M block; a matmul's, when its output turns taller than wide (M > N);
+        and the fused ff2's, whose L1 window needs two M blocks per core."""
+        tile = ttnn.TILE_SIZE
+        starts = {_FF2_FUSED_RS_MIN_ROWS}
+        widths = [self.emb_dim // self.tp_factor, self.in_channels]
+        for programs in self.layers[0]._class_programs.values():
+            for name in ("qkv", "o", "ff1"):
+                config = programs[name]["matmul_config"]
+                grid = config.compute_with_storage_grid_size
+                m_cores = grid.x if programs[name]["transpose_core_grid"] else grid.y
+                starts.add((m_cores * config.M_block_size + 1) * tile)
+            ff2 = programs["ff2"]
+            if "mmrs_config" in ff2:
+                config = ff2["mmrs_config"]
+                starts.add((config.compute_with_storage_grid_size.y * config.M_block_size + 1) * tile)
+            else:
+                widths.append(self.layers[0].hidden_size)
+        starts.update(width + tile for width in widths)
+        return [shortest, *sorted(r for r in starts if shortest < r <= self.row_capacity)]
 
     def forward(
         self,
@@ -901,28 +1058,35 @@ class Ideogram4Transformer(Module):
         output_image_mask: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None = None,
         spatial_sequence_length: int | ttnn.Tensor | None = None,
+        traced: bool = False,
     ) -> ttnn.Tensor:
         """Velocity prediction.
 
         Host-precomputed device inputs (sharded on sequence for SP, replicated otherwise):
             x: [B, L/sp, in_channels] noise tokens.
-            cond_embed: [B, L/sp, emb_dim] ``embed_text`` plus ``embed_image_indicator`` of each token.
+            cond_embed: [B, L/sp, emb_dim / tp] ``embed_text`` plus ``embed_image_indicator`` of each token,
+                fractured on hidden.
             step_index: [1, 1] uint32, the row of the ``prepare_modulation`` tables to apply.
             cos, sin: [B, 1, L/sp, head_dim] MRoPE tables.
             output_image_mask: [B, L/sp, 1] bf16 (0/1).
             attn_mask: segment mask (see Ideogram4TransformerBlock.forward).
             spatial_sequence_length: logical full sequence length (required for SP).
+            traced: run the per-length programs a captured trace needs rather than the dynamic-length ones.
 
         Returns [B, L/sp, in_channels] velocity (only OUTPUT_IMAGE positions are meaningful).
         """
-        x = self.input_proj(x * output_image_mask, compute_kernel_config=self.hifi4_config) * output_image_mask
-        h = x + cond_embed
+        programs = {}
+        if not traced and self._class_programs is not None:
+            programs = self._class_programs[_length_class(x.shape[1])]
 
-        # Fracture the replicated-hidden residual on the TP axis (local slice, the
-        # inverse of all-gather — no cross-device movement) so the block stack runs on
-        # [B, L/sp, hidden/tp].
-        if self.tp_factor > 1:
-            h = ttnn.mesh_partition(h, dim=-1, cluster_axis=self.tp_axis)
+        # Fractured on hidden like cond_embed, so the block stack runs on [B, L/sp, hidden/tp].
+        x = (
+            self.input_proj(
+                x * output_image_mask, compute_kernel_config=self.hifi4_config, matmul_config=programs.get("input_proj")
+            )
+            * output_image_mask
+        )
+        h = x + cond_embed
 
         for layer in self.layers:
             h = layer(
@@ -932,11 +1096,21 @@ class Ideogram4Transformer(Module):
                 step_index=step_index,
                 attn_mask=attn_mask,
                 spatial_sequence_length=spatial_sequence_length,
+                traced=traced,
             )
 
         # Gather the fractured residual back to replicated hidden for the final layer
         # (norm_final / adaln / proj_out all run replicated).
-        if self.tp_factor > 1:
+        if self.tp_factor > 1 and programs:
+            h = self.ccl_manager.all_gather(
+                h, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True, hyperparam_rows=self.row_capacity
+            )
+        elif self.tp_factor > 1:
             h = self.ccl_manager.all_gather_persistent_buffer(h, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
-        return self.final_layer(h, step_index)
+        return self.final_layer(
+            h,
+            step_index,
+            row_capacity=self.row_capacity if programs else None,
+            matmul_config=programs.get("final_layer"),
+        )

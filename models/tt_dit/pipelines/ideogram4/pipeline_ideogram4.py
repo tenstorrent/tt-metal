@@ -354,7 +354,9 @@ class _SizeState:
     grid_w: int
     num_img: int
     padded_len: int
-    z: ttnn.Tensor  # [1, num_img, in_ch] replicated latent, updated in place by every step
+    # The latent, updated in place by every step. Without an unconditional net it is the net's input as is,
+    # [1, L, in_ch] SP-sharded with zero rows past num_img; with one, [1, num_img, in_ch] replicated.
+    z: ttnn.Tensor
     cos: ttnn.Tensor  # [1, 1, L, head_dim] SP-sharded, prompt-independent
     sin: ttnn.Tensor
     img_mask: ttnn.Tensor  # [1, L, 1] SP-sharded
@@ -381,7 +383,16 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     sequentially, and CFG is blended on-device (cfg_blend) rather than across submeshes.
     """
 
+    # A sequence length every request pads to instead of its own, set while a warm-up request runs.
+    _force_pad_to: int | None = None
+
+    # Image tokens of the largest size an eager request may ask for, 4096x4096.
+    _MAX_IMAGE_TOKENS = (4096 // 16) ** 2
+
     def __init__(self, *, device: ttnn.MeshDevice, config: Ideogram4PipelineConfig, run_warmup: bool = True) -> None:
+        # The program-cache entries each section of the last request added; zero for a warmed request.
+        self.last_program_cache_misses: dict[str, int] = {}
+        self._section_entries: dict[str, int] = {}
         if run_warmup and config.resolutions:
             # Before loading the weights, so a server with too small a trace region fails fast.
             _check_trace_region(device, device.shape, config.resolutions)
@@ -477,6 +488,9 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         _gc.collect()
 
         # --- conditional + unconditional denoisers (TP=4, both resident) ---
+        # On a Ring an eager step runs the transformers' dynamic-length programs, sized for the longest sequence.
+        self._max_seq_len = self._max_sequence_length() if config.topology == ttnn.Topology.Ring else None
+
         def _build_dit(sub):
             sd = self._load_dit_state_dict(weights_dir, sub)
             m = Ideogram4Transformer(
@@ -492,6 +506,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 ccl_manager=self.dit_ccl,
                 parallel_config=dit_pc,
                 padding_config=padding_config,
+                max_sequence_length=self._max_seq_len,
             )
             m.load_torch_state_dict(sd)
             del sd
@@ -663,10 +678,18 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         """bf16 device tensor sharded on the SP axis along ``seq_dim``."""
         return bf16_tensor(t, device=self.mesh_device, mesh_axis=self.sp_axis, shard_dim=seq_dim)
 
+    def _embed_dev(self, t: torch.Tensor) -> ttnn.Tensor:
+        """bf16 [1, L, emb_dim] device tensor in the transformers' cond_embed layout: sharded on the SP axis
+        along the sequence and fractured on the TP axis along hidden."""
+        return tensor.from_torch(t, device=self.mesh_device, mesh_axes=[None, self.sp_axis, self.tp_axis])
+
     def _idx_dev(self, t: torch.Tensor, seq_dim: int) -> ttnn.Tensor:
-        """uint32 device tensor (embedding index) sharded on the SP axis."""
+        """uint32 device tensor (embedding index) sharded on the SP axis. Row-major, the layout whose
+        gathers can take their length at run time."""
         mesh_axes = [self.sp_axis if d == seq_dim else None for d in range(t.ndim)]
-        return tensor.from_torch(t, device=self.mesh_device, dtype=ttnn.uint32, mesh_axes=mesh_axes)
+        return tensor.from_torch(
+            t, device=self.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_axes=mesh_axes
+        )
 
     def _logical_n(self, n: int, *, on_host: bool) -> ttnn.Tensor:
         """Ring-SDPA ``logical_n`` as a [1,1,1,1] uint32 ROW_MAJOR replicated tensor. The kernels read
@@ -722,7 +745,15 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     # ------------------------------------------------------------------------------------------
 
     def _padded_len(self, num_img: int) -> int:
-        return get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
+        padded = get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
+        if self._force_pad_to is None:
+            return padded
+        if padded > self._force_pad_to:
+            raise ValueError(f"forced sequence length {self._force_pad_to} is shorter than the request's {padded}")
+        return self._force_pad_to
+
+    def _max_sequence_length(self) -> int:
+        return get_padded_vision_seq_len(self._MAX_IMAGE_TOKENS + MAX_TEXT_TOKENS, self.sp_factor)
 
     def _position_ids(self, grid_h: int, grid_w: int, L: int) -> torch.Tensor:
         num_img = grid_h * grid_w
@@ -777,40 +808,68 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             num_img=num_img,
             padded_len=L,
             z=tensor.from_torch(
-                torch.zeros(1, num_img, cfg.in_channels), device=self.mesh_device, mesh_axes=[None, None, None]
+                torch.zeros(1, num_img if self.uncond is not None else L, cfg.in_channels),
+                device=self.mesh_device,
+                mesh_axes=self._latent_mesh_axes(),
             ),
             cos=self._seq_dev(cos4, 2),
             sin=self._seq_dev(sin4, 2),
             img_mask=self._seq_dev(is_img.float().unsqueeze(-1), 1),
             idx=idx,
             text_index=self._idx_dev(text_index, 1),
-            cond_embed=self._seq_dev(torch.zeros(1, L, cfg.emb_dim), 1),
+            cond_embed=self._embed_dev(torch.zeros(1, L, cfg.emb_dim)),
             **uncond,
             uncond_logical_n=self._logical_n(num_img, on_host=False),
         )
 
+    def _latent_mesh_axes(self) -> list[int | None]:
+        return [None, self.sp_axis if self.uncond is None else None, None]
+
+    def _write_latent(self, st: _SizeState, z: torch.Tensor) -> None:
+        """Copy the latent [1, num_img, in_channels] from the host into ``st.z``."""
+        if self.uncond is None:
+            z = torch.nn.functional.pad(z, (0, 0, 0, st.padded_len - st.num_img))
+        host = tensor.from_torch(
+            z.to(torch.bfloat16),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_axes=self._latent_mesh_axes(),
+            on_host=True,
+        )
+        ttnn.copy_host_to_device_tensor(host, st.z)
+
+    def _read_latent(self, st: _SizeState) -> torch.Tensor:
+        """``st.z``'s image rows on the host, [1, num_img, in_channels]."""
+        return tensor.to_torch(st.z, mesh_axes=self._latent_mesh_axes())[:, : st.num_img]
+
+    def _decode_input(self, st: _SizeState) -> ttnn.Tensor:
+        """The latent the decoder takes, [1, num_img, in_channels] replicated."""
+        if self.uncond is not None:
+            return st.z
+        return tensor.from_torch(self._read_latent(st), device=self.mesh_device, mesh_axes=[None, None, None])
+
     def _text_table(self, llm_features: ttnn.Tensor, n_text: int) -> ttnn.Tensor:
         """Project the MAX_TEXT_TOKENS text slots and append a zero row -> the row-major
-        [MAX_TEXT_TOKENS + 1, emb_dim] table ``_write_prompt`` gathers from. Same shape for any
+        [MAX_TEXT_TOKENS + 1, emb_dim / tp] table ``_write_prompt`` gathers from. Same shape for any
         prompt and any size."""
         llm_mask = torch.zeros(1, MAX_TEXT_TOKENS, 1)
         llm_mask[:, :n_text] = 1
         text = self.cond.embed_text(llm_features, bf16_tensor(llm_mask, device=self.mesh_device))
         table = ttnn.pad(text, [(0, 0), (0, 1), (0, 0)], value=0.0)
-        return ttnn.reshape(
-            ttnn.to_layout(table, ttnn.ROW_MAJOR_LAYOUT), (MAX_TEXT_TOKENS + 1, self.model_config.emb_dim)
-        )
+        return ttnn.reshape(ttnn.to_layout(table, ttnn.ROW_MAJOR_LAYOUT), (MAX_TEXT_TOKENS + 1, text.shape[-1]))
 
-    def _write_prompt(self, st: _SizeState, llm_features: ttnn.Tensor, n_text: int) -> None:
+    def _write_prompt(self, st: _SizeState, llm_features: ttnn.Tensor, n_text: int, *, traced: bool) -> None:
         """Write one prompt's conditioning into the buffers the step trace reads, in place.
 
         The text is projected once here, on the MAX_TEXT_TOKENS text slots, rather than by every
         step on every row of the sequence. Its rows are then gathered into sequence order through
-        ``st.text_index``, which points every row off the text at an appended zero row.
+        ``st.text_index``, which points every row off the text at an appended zero row. Unless
+        ``traced``, the gathers take the row count at run time, so their programs serve every length.
         """
         table = self._text_table(llm_features, n_text)
-        rows = ttnn.embedding(st.text_index, table, layout=ttnn.TILE_LAYOUT)
-        ttnn.add(rows, self.cond.embed_image_indicator(st.idx), output_tensor=st.cond_embed)
+        rows = ttnn.embedding(st.text_index, table, layout=ttnn.TILE_LAYOUT, runtime_rows=not traced)
+        ttnn.add(rows, self.cond.embed_image_indicator(st.idx, runtime_rows=not traced), output_tensor=st.cond_embed)
         ttnn.copy_host_to_device_tensor(self._logical_n(st.num_img + n_text, on_host=True), self._cond_logical_n)
 
     def _prepare_modulation(self, sampler: Ideogram4Sampler) -> None:
@@ -828,10 +887,33 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             self.uncond.prepare_modulation(t_sin)
         self._modulation_times = times
 
-    def _step_fn(self, st: _SizeState):
+    def _step_fn(self, st: _SizeState, *, traced: bool):
         """The whole denoising step of one size, captured as one trace: build each net's input from z
         on device, both transformer forwards, the gather of their image rows, the CFG blend, and the
-        Euler update, written back into z in place."""
+        Euler update, written back into z in place. Without an unconditional net z is the net's input and
+        the step changes no tensor's shape. ``traced`` selects the transformers' per-length programs,
+        which a trace needs, over their dynamic-length ones."""
+
+        def cond_velocity(x, step_index):
+            return self.cond(
+                x=x,
+                cond_embed=st.cond_embed,
+                step_index=step_index,
+                cos=st.cos,
+                sin=st.sin,
+                output_image_mask=st.img_mask,
+                spatial_sequence_length=self._cond_logical_n,
+                traced=traced,
+            )
+
+        if self.uncond is None:
+
+            def single_net_step_fn(z_dev, step_index, gw, smt):
+                # Euler update z <- z + v * (s - t); the image mask keeps the rows past the image at zero.
+                ttnn.add(z_dev, cond_velocity(z_dev, step_index) * smt * st.img_mask, output_tensor=z_dev)
+                return z_dev
+
+            return single_net_step_fn
 
         def sp_input(z_dev, length):
             # The model masks every non-image row of x to 0, so padding z with zeros and SP-sharding it
@@ -846,28 +928,18 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             return ttnn.slice(v, [0, 0, 0], [1, st.num_img, self.model_config.in_channels])
 
         def step_fn(z_dev, step_index, gw, smt):
-            v_cond = self.cond(
-                x=sp_input(z_dev, st.padded_len),
-                cond_embed=st.cond_embed,
+            v_cond = cond_velocity(sp_input(z_dev, st.padded_len), step_index)
+            v_uncond = self.uncond(
+                x=sp_input(z_dev, st.uncond_len),
+                cond_embed=st.uncond_embed,
                 step_index=step_index,
-                cos=st.cos,
-                sin=st.sin,
-                output_image_mask=st.img_mask,
-                spatial_sequence_length=self._cond_logical_n,
+                cos=st.uncond_cos,
+                sin=st.uncond_sin,
+                output_image_mask=st.uncond_img_mask,
+                spatial_sequence_length=st.uncond_logical_n,
+                traced=traced,
             )
-            if self.uncond is None:
-                v = image_rows(v_cond)
-            else:
-                v_uncond = self.uncond(
-                    x=sp_input(z_dev, st.uncond_len),
-                    cond_embed=st.uncond_embed,
-                    step_index=step_index,
-                    cos=st.uncond_cos,
-                    sin=st.uncond_sin,
-                    output_image_mask=st.uncond_img_mask,
-                    spatial_sequence_length=st.uncond_logical_n,
-                )
-                v = cfg_blend(image_rows(v_cond), image_rows(v_uncond), gw)
+            v = cfg_blend(image_rows(v_cond), image_rows(v_uncond), gw)
             # Euler update z <- z + v * (s - t), as Ideogram4Sampler.step, with the step size a device
             # tensor so one trace serves every step and preset. Not a fused addcmul: its single rounding
             # changes z by an ulp, which the guidance-7 blend amplifies into a different image.
@@ -893,6 +965,15 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         ):
             if t is not None:
                 ttnn.deallocate(t)
+
+    def _start_section(self, on_event: PipelineEventCallback, name: str) -> None:
+        self._section_entries[name] = self.mesh_device.num_program_cache_entries()
+        on_event(SectionStart(name))
+
+    def _end_section(self, on_event: PipelineEventCallback, name: str) -> None:
+        on_event(SectionEnd(name))
+        added = self.mesh_device.num_program_cache_entries() - self._section_entries.pop(name)
+        self.last_program_cache_misses[name] = added
 
     def _check_size(self, width: int, height: int) -> None:
         # The latent grid is (height, width) // (patch*ae); a non-divisible size would silently
@@ -952,18 +1033,20 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             _dq_log.info(f"Ideogram4 warmup: eager run at {size[0]}x{size[1]}")
             st = self._build_size_state(*size)
             self._sizes[size] = st
-            self._write_prompt(st, llm_features, n_text)
+            self._write_prompt(st, llm_features, n_text, traced=True)
             self._prepare_modulation(Ideogram4Sampler.from_preset("V4_TURBO_12", height=size[1], width=size[0]))
-            self._step_fn(st)(
+            self._step_fn(st, traced=True)(
                 *(a if a is st.z else a.to(self.mesh_device) for a in self._step_inputs(st.z, 0, 3.0, 0.0))
             )
-            self.decode_stage.decode(st.z, grid_h=st.grid_h, grid_w=st.grid_w)
+            self.decode_stage.decode(self._decode_input(st), grid_h=st.grid_h, grid_w=st.grid_w)
             ttnn.synchronize_device(self.mesh_device)
         ttnn.deallocate(llm_features)
 
         for size, st in self._sizes.items():
             _dq_log.info(f"Ideogram4 warmup: capturing the step trace at {size[0]}x{size[1]}")
-            st.tracer = Tracer(self._step_fn(st), device=self.mesh_device, prep_run=False, clone_prep_inputs=False)
+            st.tracer = Tracer(
+                self._step_fn(st, traced=True), device=self.mesh_device, prep_run=False, clone_prep_inputs=False
+            )
             st.tracer(*self._step_inputs(st.z, 0, 3.0, 0.0), tracer_execute_on_capture=False)
             self.num_trace_captures += 1
         ttnn.synchronize_device(self.mesh_device)
@@ -1012,11 +1095,21 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 f"Call warmup(sizes=[...]) with every size to serve before the first request."
             )
         temporary = st is None
+        self.last_program_cache_misses = {}
+        # A warmed size runs its per-length programs, eagerly too: compiling or allocating while its
+        # traces are live could corrupt them. Any other size runs the dynamic-length ones if served.
+        static = traced or not temporary or self._max_seq_len is None
+        if not static:
+            seq_len = self._padded_len((height // (self.patch * self.ae)) * (width // (self.patch * self.ae)))
+            if seq_len > self._max_seq_len:
+                raise ValueError(f"the sequence of {seq_len} tokens is longer than the {self._max_seq_len} served")
         # An eager request at an unwarmed size caches CCL buffer pairs keyed on its sequence length;
-        # free the ones it adds. Warmed sizes keep theirs, which their traces replay.
+        # free the ones it adds. Warmed sizes keep theirs, which their traces replay. The dynamic-length
+        # step of a single net adds only pairs sized for every length, which later requests reuse.
         ccl_scope = ExitStack()
         if temporary:
-            ccl_scope.enter_context(self.dit_ccl.transient_ping_pong_buffers())
+            if self.uncond is not None or self._max_seq_len is None:
+                ccl_scope.enter_context(self.dit_ccl.transient_ping_pong_buffers())
             ccl_scope.enter_context(self.ccl.transient_ping_pong_buffers())
         with ccl_scope:
             if temporary:
@@ -1049,21 +1142,21 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 )
 
             on_event(SectionStart("total"))
-            on_event(SectionStart("encoder"))
+            self._start_section(on_event, "encoder")
             llm_features, n_text = self._encode(prompt)
-            self._write_prompt(st, llm_features, n_text)
+            self._write_prompt(st, llm_features, n_text, traced=static)
             ttnn.deallocate(llm_features)
             ttnn.synchronize_device(dev)
-            on_event(SectionEnd("encoder"))
+            self._end_section(on_event, "encoder")
 
             # The latent stays resident in st.z for the whole loop: written once here, then updated in
-            # place by every step (step_fn ends with copy(z_next -> z)), and read once for decode.
-            ttnn.copy_host_to_device_tensor(self._host_repl(z), st.z)
+            # place by every step, and read once for decode.
+            self._write_latent(st, z)
             self._prepare_modulation(sampler)
-            step_fn = None if traced else self._step_fn(st)
+            step_fn = None if traced else self._step_fn(st, traced=static)
             self.step_trace = []
             _verbose = getattr(self, "_verbose_steps", False)
-            on_event(SectionStart("denoising"))
+            self._start_section(on_event, "denoising")
             for n, i in enumerate(reversed(range(sampler.num_steps))):
                 on_event(SectionStart(f"denoising_step_{n}"))
                 t_val, s_val = sampler.times_for_step(i)
@@ -1074,7 +1167,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 else:
                     step_fn(*(a if a is st.z else a.to(dev) for a in args))
 
-                z_std = float(tensor.to_torch(st.z, mesh_axes=[None, None, None]).float().std()) if _verbose else 0.0
+                z_std = float(self._read_latent(st).float().std()) if _verbose else 0.0
                 self.step_trace.append((t_val, s_val, gw, 0.0, z_std, 0.0))
                 if _verbose:
                     _dq_log.info(
@@ -1083,13 +1176,16 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 on_event(DenoiseStep(step=n, total=sampler.num_steps, sigma=t_val))
                 on_event(SectionEnd(f"denoising_step_{n}"))
             ttnn.synchronize_device(dev)
-            on_event(SectionEnd("denoising"))
+            self._end_section(on_event, "denoising")
 
-            on_event(SectionStart("vae"))
-            decoded = self.decode_stage.decode(st.z, grid_h=st.grid_h, grid_w=st.grid_w)
+            self._start_section(on_event, "vae")
+            z_decode = self._decode_input(st)
+            if z_decode is not st.z:
+                ccl_scope.callback(ttnn.deallocate, z_decode)
+            decoded = self.decode_stage.decode(z_decode, grid_h=st.grid_h, grid_w=st.grid_w)
         # [-1,1] float [B,3,H,W] -> list[PIL.Image] (VaeImageProcessor denorm+clamp), matching
         # the Flux1/QwenImage pipelines' return contract.
         images = self._image_processor.postprocess(decoded.float(), output_type="pil")
-        on_event(SectionEnd("vae"))
+        self._end_section(on_event, "vae")
         on_event(SectionEnd("total"))
         return images
