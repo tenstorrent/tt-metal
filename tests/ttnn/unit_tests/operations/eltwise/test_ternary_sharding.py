@@ -2454,6 +2454,27 @@ def test_lerp_tts_row_bcast_with_height_sharding(device, end_sharded, out_sharde
     assert output_tensor.shape == output_shape
 
 
+@pytest.mark.parametrize("row_is_input", [False, True])
+def test_lerp_tts_row_bcast_width_sharded_output_with_padded_operand(device, row_is_input):
+    full = torch.tensor([[2, 4], [6, 8]], dtype=torch.bfloat16)
+    full = full.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)
+    row = torch.tensor([[10, 12]], dtype=torch.bfloat16).repeat_interleave(32, dim=1)
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tt_full = ttnn.from_torch(full, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
+    tt_full = ttnn.tilize_with_val_padding(tt_full, [64, 128], 0.0, memory_config=dram)
+    tt_row = ttnn.from_torch(row, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
+
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    shard = ttnn.ShardSpec(grid, [64, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard)
+
+    start, end = (tt_row, tt_full) if row_is_input else (tt_full, tt_row)
+    torch_start, torch_end = (row, full) if row_is_input else (full, row)
+    result = ttnn.lerp(start, end, 0.5, memory_config=memory_config)
+    torch.testing.assert_close(ttnn.to_torch(result), torch.lerp(torch_start, torch_end, 0.5), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("input_sharded, end_sharded, out_sharded", LERP_SHARDED)
 @pytest.mark.parametrize("shard_orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
 def test_lerp_tts_col_bcast_with_height_sharding(device, input_sharded, end_sharded, out_sharded, shard_orientation):
