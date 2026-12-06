@@ -320,3 +320,15 @@ def test_a3_5_first_call_probe_names_the_clash():
     with pytest.raises(RuntimeError, match=msg):  # allow-pytest.raises: run with --noconftest
         g.first_call_probe(clash)
     assert g.first_call_probe(lambda: 7) == 7
+
+
+def test_a3_5_plan_stage_b_in_dram_keeps_the_model_budget():
+    """The A3-5 resolution: staged row B in DRAM = today's four L1 ring tensors, so the 1-row bar applies and the model footprint fits; both staged rows in DRAM add
+    one tensor of headroom; both in L1 is the 24 KB overshoot."""
+    foot = g.l1_bytes(3, footprint="model")
+    assert g.model_l1_budget("b") == g.MODEL_L1_BUDGET and g.model_l1_budget("") == g.MODEL_L1_BUDGET_STEP2
+    assert g.model_l1_budget("ab") == g.MODEL_L1_BUDGET + g.extra_ring_bytes_per_core()
+    assert g.check_l1(3, budget=g.model_l1_budget("b"), footprint="model") == foot  # fits
+    assert g.check_l1(3, budget=g.model_l1_budget("ab"), footprint="model") == foot
+    with pytest.raises(RuntimeError, match="exceed the L1 budget"):  # allow-pytest.raises: run with --noconftest
+        g.check_l1(3, budget=g.model_l1_budget(""), footprint="model")

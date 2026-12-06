@@ -67,6 +67,11 @@ KERNEL_ROOT = "models/demos/blackhole/qwen4_35b_a3b/ttnn/fused"
 
 
 def kernel_source(file: str) -> str:
+    override = os.environ.get(
+        "QWEN4_GDN2_KERNEL_DIR"
+    )  # the sim ladder's deliberately-broken kernel copies (tests/perf/gdn/sim_mutants.sh); never set in the model
+    if override:
+        return os.path.join(override, file)
     relative = f"{KERNEL_ROOT}/{NAME}/kernels/{file}"
     if not (fp.REPO_ROOT / relative).is_file():
         raise FileNotFoundError(f"fused kernel source {relative} is absent under {fp.REPO_ROOT}")
@@ -332,6 +337,17 @@ def extra_ring_bytes_per_core(layers=30, banks=110, tensors=1):
 # (smoke rungs 2-3: the footprint must not exceed the 1-row kernel's) and says nothing about the model.  The authoritative check is the first EAGER
 # ``run2`` with every persistent tensor of the real model resident (``first_call_probe``).
 MODEL_L1_BUDGET_STEP2 = MODEL_L1_BUDGET - extra_ring_bytes_per_core()
+
+
+def model_l1_budget(stage_dram="b", layers=30, banks=110):
+    """Persistent-L1 budget of the 40-layer model for a ring placement (the A3-5 plan): R0..R2 are always L1 (the kernel reads their 32 B sub-rows), the staged rows
+    A / B (the w1 / w2 roles) are L1 unless named in ``stage_dram`` ("", "b", "ab").  The kernel writes whole tile pages to them and never reads them back, so DRAM
+    interleaved works (ttsim: bit-identical to two naive steps, rows 4 / 32).  Today's V2 model keeps four L1 ring tensors (a, b, c, w1) and w2 in DRAM = ``"b"``:
+    the unchanged ``MODEL_L1_BUDGET`` (the model footprint then fits with ~11 KB to spare); ``""`` is the five-tensor case (``MODEL_L1_BUDGET_STEP2``, 24 KB over);
+    ``"ab"`` frees one more tensor (+35.7 KB per core)."""
+    l1_tensors = 3 + (0 if "a" in stage_dram else 1) + (0 if "b" in stage_dram else 1)
+    delta = extra_ring_bytes_per_core(layers, banks, abs(l1_tensors - 4))
+    return MODEL_L1_BUDGET - delta if l1_tensors > 4 else MODEL_L1_BUDGET + delta
 
 
 def first_call_probe(run, what="gdn_step2 first call"):
