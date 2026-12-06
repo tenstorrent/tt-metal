@@ -121,6 +121,42 @@ CB_STATE, CB_SMM = 7, 28  # one allocation: copy-only view (exact fp32 unpack) a
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
 FP32_COPY_CBS = (5, 7, 18, 19, 22) + ((CB_STATE_B,) if SPLIT_TILES else ())
 
+DEPTH_IN_ITEMS_ENV = "QWEN4_GDN_DEPTH_IN_ITEMS"
+
+
+def depth_in_items_enabled() -> bool:
+    """Opt-in (default off: it changes the default CB allocation).  ``QWEN4_GDN_DEPTH_IN_ITEMS=1`` sizes the state-in CBs (CB_STATE / CB_SMM and the NoC-1 part) for the busiest
+    core's item count instead of the fixed ``DEPTH_IN``: one item per core at B <= 8 (frees 128 KB per core), two at B = 16, three at B = 32 (nothing freed).  Host only: the
+    kernels take the page counts from the CB descriptors; the writer still prefetches every item (needs depth >= items, asserted in ``run``).
+    """
+    return os.environ.get(DEPTH_IN_ITEMS_ENV, "0") == "1"
+
+
+def state_depth(max_items: int) -> int:
+    return max_items if depth_in_items_enabled() else DEPTH_IN
+
+
+def state_allocs(depth_in: int):
+    """The four fp32 state allocations ``[(ids, tiles)]`` (several ids over one allocation = alias views): state in (copy view + matmul view), its NoC-1 part, new state, its NoC-1 part."""
+    allocs = [((CB_STATE, CB_SMM), (STATE_TILES - SPLIT_TILES) * depth_in)]
+    if SPLIT_TILES:
+        allocs.append(((CB_STATE_B, CB_SMM_B), SPLIT_TILES * depth_in))
+    allocs.append(((CB_SNEW, CB_OUTS), (STATE_TILES - OUT_SPLIT) * DEPTH_OUT))
+    if OUT_SPLIT:
+        allocs.append(((CB_SNEW_B, CB_OUTS_B), OUT_SPLIT * DEPTH_OUT))
+    return allocs
+
+
+def l1_bytes(depth_in: int) -> int:
+    """Static CB bytes of one core (any item count): the CB region ends at ``CB_REGION_START + l1_bytes`` (base a320f0de5e3, p3, DEPTH_OUT 2: 753,664 B, ends at 866,240)."""
+    tile = {BF16: 2048, FP32: 4096}
+    return sum(tile[d] * p for _, d, p in CBS) + sum(t * tile[FP32] for _, t in state_allocs(depth_in))
+
+
+CB_REGION_START = (
+    112576  # where the static CB region begins in the 40-layer model (= gdn_step2.MODEL_L1_BUDGET's constant)
+)
+
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
     """Per device ``[1, 2 * HEADS, 32, 32]`` fp32: tiles 0..HEADS-1 = dt_bias[h], HEADS..2*HEADS-1 = neg_exp_A[h], each
@@ -338,6 +374,7 @@ def run(
         else head_major_work(rows, mesh)
     )
     cores = fp.core_set(work)
+    depth_in = state_depth(max(w.count for w in work))
 
     def pairs(w):
         return [value for item in items[w.start : w.start + w.count] for value in item]
@@ -380,7 +417,7 @@ def run(
     if STATE_IN_WRITER:
         # the writer blocks on the CB space while it prefetches: every item must fit, or it would wait on a state write
         assert (
-            max(w.count for w in work) <= DEPTH_IN
+            max(w.count for w in work) <= depth_in
         ), f"QWEN4_GDN_STATE_IN_WRITER needs DEPTH_IN >= {max(w.count for w in work)}"
         head_defines.append(("GDN_STATE_IN_WRITER", "1"))
     if int(
@@ -416,48 +453,16 @@ def run(
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
-    # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM)
-    split_tiles = SPLIT_TILES
-    cbs.append(
-        ttnn.CBDescriptor(
-            total_size=(STATE_TILES - split_tiles) * DEPTH_IN * fp.TILE_BYTES[FP32],
-            core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_STATE, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                ttnn.CBFormatDescriptor(buffer_index=CB_SMM, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-            ],
-        )
-    )
-    if split_tiles:
+    # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM); the new state is read back by the compute
+    # (CB_SNEW) and drained by the writer (CB_OUTS): one allocation each, and the same for the tiles of the NoC-1 splits
+    for ids, tiles in state_allocs(depth_in):
         cbs.append(
             ttnn.CBDescriptor(
-                total_size=split_tiles * DEPTH_IN * fp.TILE_BYTES[FP32],
+                total_size=tiles * fp.TILE_BYTES[FP32],
                 core_ranges=cores,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=CB_STATE_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                    ttnn.CBFormatDescriptor(buffer_index=CB_SMM_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                ],
-            )
-        )
-    # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
-    cbs.append(
-        ttnn.CBDescriptor(
-            total_size=(STATE_TILES - OUT_SPLIT) * DEPTH_OUT * fp.TILE_BYTES[FP32],
-            core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_SNEW, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                ttnn.CBFormatDescriptor(buffer_index=CB_OUTS, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-            ],
-        )
-    )
-    if OUT_SPLIT:  # the same for the tiles the reader RISC writes
-        cbs.append(
-            ttnn.CBDescriptor(
-                total_size=OUT_SPLIT * DEPTH_OUT * fp.TILE_BYTES[FP32],
-                core_ranges=cores,
-                format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=CB_SNEW_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                    ttnn.CBFormatDescriptor(buffer_index=CB_OUTS_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                    ttnn.CBFormatDescriptor(buffer_index=i, data_format=FP32, page_size=fp.TILE_BYTES[FP32])
+                    for i in ids
                 ],
             )
         )

@@ -299,3 +299,57 @@ def test_mixer_rows2_flag_off_unchanged(monkeypatch, mixer):
     g, calls = mixer
     g.mixer_rows2(object(), 0)
     assert calls == [("run", "proj", "state", None), ("copy", "state", "snap"), ("run", "proj2", "state", None)]
+
+
+# ---- QWEN4_GDN_DEPTH_IN_ITEMS: the state-in CBs sized by the busiest core's item count (host only) ----
+class FakeMesh:
+    def __init__(self, x=11, y=10):
+        self.grid = ttnn.CoreCoord(x, y)
+
+    def compute_with_storage_grid_size(self):
+        return self.grid
+
+
+def test_depth_in_items_default_off(monkeypatch):
+    monkeypatch.delenv(gs.DEPTH_IN_ITEMS_ENV, raising=False)
+    assert not gs.depth_in_items_enabled()
+    assert gs.state_depth(1) == gs.DEPTH_IN
+    monkeypatch.setenv(gs.DEPTH_IN_ITEMS_ENV, "1")
+    assert gs.depth_in_items_enabled()
+    assert gs.state_depth(1) == 1 and gs.state_depth(3) == 3
+    monkeypatch.setenv(gs.DEPTH_IN_ITEMS_ENV, "0")
+    assert gs.state_depth(1) == gs.DEPTH_IN
+
+
+def test_state_allocs_default_is_the_stock_four():
+    tile = fp.TILE_BYTES[gs.FP32]
+    expect = [((gs.CB_STATE, gs.CB_SMM), (gs.STATE_TILES - gs.SPLIT_TILES) * gs.DEPTH_IN)]
+    if gs.SPLIT_TILES:
+        expect.append(((gs.CB_STATE_B, gs.CB_SMM_B), gs.SPLIT_TILES * gs.DEPTH_IN))
+    expect.append(((gs.CB_SNEW, gs.CB_OUTS), (gs.STATE_TILES - gs.OUT_SPLIT) * gs.DEPTH_OUT))
+    if gs.OUT_SPLIT:
+        expect.append(((gs.CB_SNEW_B, gs.CB_OUTS_B), gs.OUT_SPLIT * gs.DEPTH_OUT))
+    assert gs.state_allocs(gs.DEPTH_IN) == expect
+    plain = sum({gs.BF16: 2048, gs.FP32: 4096}[d] * p for _, d, p in gs.CBS)
+    assert gs.l1_bytes(gs.DEPTH_IN) == plain + sum(t for _, t in expect) * tile
+
+
+def test_depth_changes_only_the_state_in_cbs():
+    # 16 state tiles x 4 KiB per item and depth step; the new-state CBs and every other CB are untouched
+    assert gs.l1_bytes(3) - gs.l1_bytes(1) == 2 * gs.STATE_TILES * 4096
+    assert gs.l1_bytes(2) - gs.l1_bytes(1) == gs.STATE_TILES * 4096
+    out_ids = {gs.CB_SNEW, gs.CB_OUTS, gs.CB_SNEW_B, gs.CB_OUTS_B}
+    assert [a for a in gs.state_allocs(1) if out_ids & set(a[0])] == [
+        a for a in gs.state_allocs(3) if out_ids & set(a[0])
+    ]
+
+
+@pytest.mark.parametrize("rows, items", [(1, 1), (4, 1), (8, 1), (16, 2), (32, 3)])
+def test_busiest_core_items_and_freed_bytes(monkeypatch, rows, items):
+    monkeypatch.setenv(gs.DEPTH_IN_ITEMS_ENV, "1")
+    work = gs.head_major_work(rows, FakeMesh())
+    busiest = max(w.count for w in work)
+    assert busiest == items and sum(w.count for w in work) == rows * gs.HEADS
+    assert gs.state_depth(busiest) == items <= gs.DEPTH_IN
+    # what the 40-layer model gets back per core (3 = the stock depth)
+    assert gs.l1_bytes(gs.DEPTH_IN) - gs.l1_bytes(items) == (gs.DEPTH_IN - items) * gs.STATE_TILES * 4096

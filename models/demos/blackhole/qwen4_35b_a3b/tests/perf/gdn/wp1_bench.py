@@ -15,6 +15,8 @@
                                    alternating A/B: --only R0,RN,RR,RN2,RR2 -> snapout_saved_us_* (D-85 expected 12.8 us per layer at B = 4)
   RW / RX [pre, gdn_step A, (copy,) gdn_step B with in/out row bases, post]  L-B alone / on top of L-A (no shift.up / shift.down / add); --only R0,RN,RW,RN2,RW2 -> rowbase_saved_us_RN_RW
                                    (D-85 expected 9.0 us per layer at B = 4), --only R0,RR,RX,RR2,RX2 -> the increment over L-A
+  RD / RD2 = RN / RN2 built with QWEN4_GDN_DEPTH_IN_ITEMS=1 (state-in CBs sized by the busiest core's items: host-only, no kernel change, expected 0 us);
+                                   alternating A/B: --only R0,RN,RD,RN2,RD2 -> depth_saved_us_* (informational; the gain is L1 headroom: 131,072 B per core at B <= 8)
   RS [pre, up, gdn_step2, down, add, commit_step, post]                    both outcomes (sel ^= accept + ring fix-up always run)
   RSn [RS without commit_step]
   up / down = the 0/1 row-shift matmuls (x rows 0..B-1 | d rows B..2B-1 -> two B-lane projections, outputs merged back), common to both paths;
@@ -256,6 +258,23 @@ class Shard:
         ttnn.deallocate(partial)
 
 
+def with_depth_items(unit):
+    """The unit with ``QWEN4_GDN_DEPTH_IN_ITEMS=1`` for the time its programs are built (the flag is read at every ``gdn_step.run``)."""
+
+    def run(s):
+        old = os.environ.get(gs.DEPTH_IN_ITEMS_ENV)
+        os.environ[gs.DEPTH_IN_ITEMS_ENV] = "1"
+        try:
+            return unit(s)
+        finally:
+            if old is None:
+                os.environ.pop(gs.DEPTH_IN_ITEMS_ENV, None)
+            else:
+                os.environ[gs.DEPTH_IN_ITEMS_ENV] = old
+
+    return run
+
+
 UNITS = {
     "S": lambda s: (s.sep(),),
     "B": lambda s: (s.sep(), s.call()),
@@ -271,6 +290,8 @@ UNITS = {
         s.post(),
     ),  # a second RN / RR window for the alternating A/B: --only R0,RN,RR,RN2,RR2
     "RR2": lambda s: (s.pre(), s.redirect(), s.post()),
+    "RD": with_depth_items(lambda s: (s.pre(), s.naive(), s.post())),  # RN with the depth = items state CBs
+    "RD2": with_depth_items(lambda s: (s.pre(), s.naive(), s.post())),
     "RW": lambda s: (s.pre(), s.rowbase(False), s.post()),  # L-B alone (state copy kept)
     "RX": lambda s: (s.pre(), s.rowbase(True), s.post()),  # L-A + L-B
     "RW2": lambda s: (s.pre(), s.rowbase(False), s.post()),
@@ -362,6 +383,13 @@ try:
         if {a, b} <= set(res):
             summary[f"rowbase_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
             summary[f"rowbase_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for a, b in (
+        ("RN", "RD"),
+        ("RN2", "RD2"),
+    ):  # depth = items A/B windows: delta per layer = default - depth_in_items (expected 0)
+        if {a, b} <= set(res):
+            summary[f"depth_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+            summary[f"depth_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
     if {"R0", "RS"} <= set(res):
         summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
     if "RB" in res:

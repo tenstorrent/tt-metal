@@ -41,6 +41,10 @@ ap.add_argument("--steps", type=int, default=1)
 ap.add_argument("--seed", type=int, default=5)
 ap.add_argument("--digests", default=None)
 ap.add_argument("--mutant", default="", choices=["", "read_state", "write_snap"])
+ap.add_argument(
+    "--fence", default="none", choices=["none", "fit", "clash", "new_end"]
+)  # QWEN4_GDN_DEPTH_IN_ITEMS footprint check, see place_fence
+ap.add_argument("--expect", default="run", choices=["run", "clash"])
 args = ap.parse_args()
 ROWS = args.rows
 
@@ -152,6 +156,7 @@ stock, redir = Seq(False), Seq(True)
 rec(
     ev="open", label=args.label, args=vars(args), preset=os.environ.get("QWEN4_GDN_PRESET"), p3=gdn_p3.enabled(),
     split=gs.SPLIT_TILES, out_split=gs.OUT_SPLIT, depth_in=gs.DEPTH_IN, depth_out=gs.DEPTH_OUT,
+    depth_in_items=gs.depth_in_items_enabled(),
     kernel_dir=os.environ.get("QWEN4_GDN_KERNEL_DIR"), mutant=args.mutant,
 )  # fmt: skip
 rec(
@@ -160,6 +165,50 @@ rec(
     snap_mc=str(redir.snap.memory_config()),
     same_mc=redir.state.memory_config() == redir.snap.memory_config(),
 )
+
+
+def place_fence():
+    """``--fence``: an L1 buffer on core (0, 0) whose lowest address is the expected end of the static CB region, so the runtime's own "static CBs clash with L1 buffers" check
+    measures the footprint: ``fit`` = the first 64 B granule at or above the end the CURRENT flags give (the launch must pass), ``clash`` = one 64 B granule below it (the launch must
+    throw, and the log line "static circular buffer region ends at N" must read the expected end), ``new_end`` = the end of the depth = busiest-core-items allocation whatever the
+    flag (without QWEN4_GDN_DEPTH_IN_ITEMS=1 the stock allocation must clash with it)."""
+    busy = max(w.count for w in gs.head_major_work(ROWS, mesh))
+    end = gs.CB_REGION_START + gs.l1_bytes(gs.state_depth(busy))
+    target = {"fit": end, "clash": end - 64, "new_end": gs.CB_REGION_START + gs.l1_bytes(busy)}[args.fence]
+
+    def shard(nbytes):
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+        spec = ttnn.ShardSpec(cores, [1, nbytes // 2], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+        return fp.allocate((1, 1, 1, nbytes // 2), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+
+    probe = shard(64)
+    top = probe.buffer_address()
+    fence = shard(top - target)
+    got = fence.buffer_address()
+    rec(
+        ev="fence", mode=args.fence, busiest_items=busy, expected_end=end, target=target, probe_addr=top, fence_addr=got
+    )
+    assert target <= got < target + 64, f"fence landed at {got}, wanted {target}"
+    return fence, end, got
+
+
+if args.fence != "none":
+    fence_keep, expected_end, fence_addr = place_fence()  # noqa: F841  (kept alive)
+if args.expect == "clash":
+    assert args.fence != "none"
+    try:
+        stock.call1(False)
+        ttnn.synchronize_device(mesh)
+        rec(ev="no_clash", passed=False)
+        print("FENCE FAIL (no clash)", flush=True)
+        ok = False
+    except Exception as e:  # noqa: BLE001
+        rec(ev="clash", err=str(e)[:300], expected_end=expected_end, fence_addr=fence_addr, passed=True)
+        print("FENCE CLASH", flush=True)
+        ok = True
+    ttnn.close_mesh_device(mesh)
+    sys.exit(0 if ok else 3)
 
 xa = H.step_inputs(args.seed, args.steps, users=ROWS)
 xb = H.step_inputs(args.seed + 100, args.steps, users=ROWS)
