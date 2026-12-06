@@ -1,0 +1,54 @@
+{
+ "used": [
+  {
+   "id": "DS41-513",
+   "how": "the to_torch readout is taken right after the call + sync, before served()'s wait_engram, so the engram_tail branch's own wait is what makes it correct",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-314",
+   "how": "the fb side reuses Side('on'): only the env and snap['IDS_READ_ASYNC'] switched, no settings refresh",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-245",
+   "how": "kept the ENGRAM_TABLE=resident assertion (the gate sets it); the fb side runs in the same load",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "which served input reaches HS.3's host-ids fallbacks (a one-lane ChunkDescriptor via prefill_packed); added as DS41-514"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; no padding or inflated work added"
+  }
+ ],
+ "cited_only": [
+  "DS41-514"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IT.3",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T00:38:06",
+  "head": "6150faf70cf",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IT.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IT.3.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py"
+  ]
+ }
+}

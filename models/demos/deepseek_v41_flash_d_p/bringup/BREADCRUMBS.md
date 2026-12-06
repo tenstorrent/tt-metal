@@ -1522,3 +1522,27 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
   alone references on vs off identical; builds after warm-up 0 in 54 calls. No HS.3 mismatch.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IT.2 --spec
   models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+
+## IT.3 (fix 1): served isolation through HS.3's fallback branches
+
+- Load check: no new load; the IT.2 load (layers 0-20, resident table) is the one where HS.3's branches run.
+- `tests/packed/test_served_isolation.py`: a third side `FB` ("fb", IDS_READ_ASYNC=on, the same alone / synced / b2b
+  worlds and checks, requests G / H / I in slots 0-2 / 6-8) over `FB_CALLS`: three `packed1` calls (prefill_packed
+  with a one-lane `ChunkDescriptor.single`: not glued, as_run_desc runs it as itself), one glued 2-segment chunk and
+  one single. The one-lane chunk reaches begin_packed's `tokens.get()` (non-glued) and, since glued_dev_ids is None
+  for a non-glued header, model.embed's `resolve(tokens)` with a PendingIds (the "no device ids" branch; prefill_chunk
+  under POS_DYNAMIC=on always hands the reorder's ids). Each segment's `DS41DeviceState.to_torch(1, cap)` (the
+  engram_tail branch, before any explicit wait_engram) is digested into its served records. Count also counts
+  PendingIds.get and resolve-with-PendingIds; asserts resolves == one-lane calls, get >= 2 x, readouts == wanted,
+  builds 0 per side.
+- Not reachable (DS41-514): begin_packed with a PendingIds and no engram layers: the runtime makes PendingIds only
+  when model._engram_pool exists (adapter._ids_async), which needs model.engram non-empty (model.py:1032).
+- Gate: PASS IT.3 (750 s with determinism, determinism_max_abs_diff 0). Test wall 419 s (compile 92 s); fb side
+  alone 6 calls 15 s, synced 5 calls 14 s, b2b 5 calls 0.6 s: 12 segments, outputs / served / acks / canary 0, max
+  |diff| 0, PendingIds 16 / chains 16 in 16 calls, one-lane calls 9, PendingIds.get 18, host resolves 9, to_torch
+  readouts 15 / 15, builds 0; on / off sides as IT.2. No HS.3 mismatch.
+- Cosmetic: the fb side's per-world progress lines print "[on]" and its summary "IDS_READ_ASYNC=fb" (metrics are
+  served_iso_fb_*); left as is to keep the recorded pass valid.
+- Per-chunk values: none changed (test only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IT.3 --spec
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.

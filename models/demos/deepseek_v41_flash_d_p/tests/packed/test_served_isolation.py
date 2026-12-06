@@ -35,6 +35,24 @@ Worlds (the same seven calls, the requests' chunks in the same order):
     call 5  single  F[0,800)                                                    (padded, cap 768)
     call 6  single  E[1920,3072) global_write_start 2048                        (resumed: the window replayed)
 
+IT.3 (overseer 2026-12-06, HS.3 gate F339 misses): a third side, "fb" (IDS_READ_ASYNC=on, the same three worlds and
+checks, its own requests G / H / I), through HS.3's fallback branches with the shipped load: a NON-GLUED packed chunk
+(``prefill_packed`` with a one-lane tt/packed.ChunkDescriptor.single, which as_run_desc runs as itself: model.begin_packed
+takes the ids with PendingIds.get) whose embedding has no device ids (glued_dev_ids is None for a non-glued header:
+model.embed resolves the PendingIds on the host, ids_read.resolve), and a state readout (DS41DeviceState.to_torch of the
+first engram layer, its engram_tail branch: wait_engram, then the tail) right after each segment's call, before any
+explicit wait_engram, compared like the served records:
+
+    call 0  packed1 G[0,2048)                     (one-lane header, fresh)
+    call 1  packed  H[0,1024) | I[0,512)          (glued: the chain path between them)
+    call 2  packed1 G[2048,3072)                  (one-lane header, continued: the slot's id history)
+    call 3  single  H[1024,2048)                  (prev = H's ids 1021..1023)
+    call 4  packed1 I[512,1536)                   (one-lane header after a glued chunk of the slot)
+
+A glued chunk with no engram layers is NOT reachable through the served entries: the runtime makes a PendingIds only
+when the model has engram layers (adapter._ids_async: model._engram_pool, which model.__init__ makes only when
+model.engram is non-empty), so begin_packed's ``not self.engram`` case with a PendingIds has no served caller.
+
 Slots: the mixed requests take slots 0-5 (the engine's warm-up, runtime.compile, filled them with junk); b2b and the
 second side reuse them; the alone references take 6-11 (the second side's reused); a canary slot nothing uses (12) is
 byte-identical (whole slabs) from before the first side to after each side's b2b. Path checks: on: the runtime took
@@ -95,6 +113,9 @@ REQS = {  # name: (text offset, mixed slot, alone slot)
     "D": (21000, 3, 9),
     "E": (25000, 4, 10),
     "F": (30000, 5, 11),
+    "G": (35000, 0, 6),  # IT.3 (the "fb" side: slots reused, as each side reuses them)
+    "H": (40000, 1, 7),
+    "I": (45000, 2, 8),
 }
 CALLS = [  # ("packed", [(name, start, end, write_start)]) | ("single", (name, start, end, write_start))
     ("packed", [("A", 0, 2048, None), ("B", 0, 512, None), ("C", 0, 256, None)]),
@@ -105,17 +126,27 @@ CALLS = [  # ("packed", [(name, start, end, write_start)]) | ("single", (name, s
     ("single", ("F", 0, 800, None)),
     ("single", ("E", 1920, 3072, 2048)),
 ]
+# IT.3: HS.3's fallback branches under IDS_READ_ASYNC=on ("packed1": prefill_packed with a one-lane, non-glued header)
+FB_CALLS = [
+    ("packed1", ("G", 0, 2048, None)),
+    ("packed", [("H", 0, 1024, None), ("I", 0, 512, None)]),
+    ("packed1", ("G", 2048, 3072, None)),
+    ("single", ("H", 1024, 2048, None)),
+    ("packed1", ("I", 512, 1536, None)),
+]
+FB = "fb"
 
 
 class Count:
-    """While installed: tt/ids_read.PendingIds made and chains started (HS.3's path taken)."""
+    """While installed: tt/ids_read.PendingIds made and chains started (HS.3's path taken); IT.3: PendingIds.get calls
+    and ids_read.resolve calls handed a PendingIds (begin_packed's / embed's host-ids fallbacks)."""
 
     def __enter__(self):
         from models.demos.deepseek_v41_flash_d_p.tt import ids_read
 
-        self.made = self.started = 0
+        self.made = self.started = self.got = self.resolved = 0
         me, cls = self, ids_read.PendingIds
-        init, start = cls.__init__, cls.start
+        init, start, get, resolve = cls.__init__, cls.start, cls.get, ids_read.resolve
 
         def _init(self, *a, **k):
             me.made += 1
@@ -125,13 +156,23 @@ class Count:
             me.started += 1
             return start(self, *a, **k)
 
-        cls.__init__, cls.start = _init, _start
-        self.undo = (cls, init, start)
+        def _get(self, *a, **k):
+            me.got += 1
+            return get(self, *a, **k)
+
+        def _resolve(tokens):
+            me.resolved += int(isinstance(tokens, cls))
+            return resolve(tokens)
+
+        cls.__init__, cls.start, cls.get = _init, _start, _get
+        ids_read.resolve = _resolve  # (model.embed imports it at call time)
+        self.undo = (ids_read, cls, init, start, get, resolve)
         return self
 
     def __exit__(self, *exc):
-        cls, init, start = self.undo
-        cls.__init__, cls.start = init, start
+        mod, cls, init, start, get, resolve = self.undo
+        cls.__init__, cls.start, cls.get = init, start, get
+        mod.resolve = resolve
         return False
 
 
@@ -144,6 +185,7 @@ class Served:
         self.b, self.text, self.hc = bench, text, HC
         self.builds = 0
         self.calls = 0
+        self.readouts = 0  # IT.3: DS41DeviceState.to_torch readouts that returned an engram_tail
         self.notes = []
         self.sp = int(tuple(bench.mesh.shape)[0])
 
@@ -159,7 +201,7 @@ class Served:
         """The engine's device input and the call (made before any clock / series): (segments, call, input)."""
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
         from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
-        from models.demos.deepseek_v41_flash_d_p.tt.packed import GluedChunk, Segment
+        from models.demos.deepseek_v41_flash_d_p.tt.packed import ChunkDescriptor, GluedChunk, Segment
 
         rt, kv = self.b.runtime, self.b.kv
         slot_of = (lambda n: REQS[n][2]) if alone else (lambda n: REQS[n][1])
@@ -182,6 +224,16 @@ class Served:
                 )
 
             return [seg], call, inp, None
+        if kind == "packed1":  # IT.3: a one-lane header (not glued: as_run_desc runs it as itself, PackedChunk.trivial)
+            n, s, e, ws = item
+            desc = ChunkDescriptor.single(CHUNK, slot_of(n), int(s), int(e), None if ws is None else int(ws))
+            assert not getattr(desc, "glued", False) and desc.lanes == 1
+            inp = rt.make_packed_input(desc, [self.ids(n, s, e)])
+
+            def call():
+                rt.prefill_packed(inp, kv, desc)
+
+            return list(desc.segments), call, inp, desc
         segs = [Segment(slot_of(n), int(s), int(e), None if ws is None else int(ws)) for n, s, e, ws in item]
         desc = GluedChunk(CHUNK, tuple(segs))
         inp = rt.make_packed_input(desc, [self.ids(n, s, e) for n, s, e, _ in item])
@@ -196,7 +248,7 @@ class Served:
         from models.demos.deepseek_v41_flash_d_p.tt.attention import prefill_end
         from models.demos.deepseek_v41_flash_d_p.tt.packed_device import as_run_desc
 
-        if kind == "single":
+        if kind in ("single", "packed1"):  # (a one-lane header: lane 0 is today's chunk rows)
             s = segs[0]
             return [(0, max(0, int(prefill_end(s.end)) - int(s.start)))]
         rd = as_run_desc(desc, self.b.mesh)
@@ -285,16 +337,31 @@ class Served:
 
         self.b.model.wait_engram()
         out = self.b.served(seg)
-        if kind == "packed":
+        if kind in ("packed", "packed1"):
             st = self.b.runtime.state(self.b.kv, int(seg.slot))
             cap = int(prefill_end(int(seg.end)))
             if st.history is not None and cap > 0:
                 out[(-1, "id_history")] = _ic.digest(st.history[:cap].clone())
         return out
 
+    def readout(self, seg) -> dict:
+        """IT.3: the state readout of the segment's slot, DS41DeviceState.to_torch of the first engram layer at cap
+        (its engram_tail branch waits for the engram chain itself: called before any explicit wait_engram), digested
+        like the served records."""
+        from models.demos.deepseek_v41_flash_d_p.tt.attention import prefill_end
+
+        layer = min(int(i) for i in self.b.model.engram)
+        cap = int(prefill_end(int(seg.end)))
+        if cap <= 0:
+            return {}
+        got = self.b.runtime.state(self.b.kv, int(seg.slot)).to_torch(layer, cap)
+        assert "engram_tail" in got, (layer, sorted(got))
+        self.readouts += 1
+        return {(layer, f"to_torch:{n}"): _ic.digest(t.clone()) for n, t in sorted(got.items())}
+
 
 def _items(kind, item):
-    return [item] if kind == "single" else list(item)
+    return list(item) if kind == "packed" else [item]
 
 
 class Side:
@@ -323,15 +390,21 @@ class Side:
         return False
 
 
-def _worlds(bench, srv, side: str, canary0: dict) -> dict:
+def _worlds(bench, srv, side: str, canary0: dict, calls=CALLS, label=None, readout=False) -> dict:
     """The three worlds (module docstring) with IDS_READ_ASYNC=``side``: alone references, the synced mixed world and
     the back-to-back world, each mixed segment against its request alone (this side's references), the canary after
-    the series. -> {"ref", "sync", "b2b", "calls", "made", "started", "fallback"}."""
+    the series. IT.3: ``calls`` (FB_CALLS for the "fb" side), ``label`` (the side's name in tags; default ``side``),
+    ``readout``: each segment's state readout (Served.readout) right after its call, in its served records.
+    -> {"ref", "sync", "b2b", "calls", "made", "started", "got", "resolved", "fallback", "trivial"}."""
     from models.demos.deepseek_v41_flash_d_p.tt import packed_device as PD
+
+    CALLS = calls  # noqa: N806 (the side's calls)
+    tag0 = side if label is None else label
 
     v_sync, v_b2b = _ic.Verdict(), _ic.Verdict()
     calls0 = srv.calls
-    fb0 = int(PD.STATS["fallback"])
+    fb0, tr0 = int(PD.STATS["fallback"]), int(PD.STATS["trivial"])
+    builds0, reads0 = srv.builds, srv.readouts
     count = Count().__enter__()
     try:
         assert bench.runtime._ids_async() == (side == "on"), f"IDS_READ_ASYNC={side}: the runtime's _ids_async"
@@ -341,17 +414,23 @@ def _worlds(bench, srv, side: str, canary0: dict) -> dict:
         last = {}  # name -> start of its last chunk
         for kind, item in CALLS:
             for x in _items(kind, item):
-                one = x if kind == "single" else [x]
+                one = [x] if kind == "packed" else x
                 segs, call, inp, desc = srv.prepare(kind, one, alone=True)
                 held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
                 rec = srv.records(kind, segs, desc, held, n0)[0]
+                got = srv.readout(segs[0]) if readout else {}
                 rec.served = srv.served(kind, segs[0])
+                rec.served.update(got)
                 ref[(x[0], int(x[1]))] = rec
                 last[x[0]] = int(x[1])
                 ttnn.deallocate(inp)
         print(f"SERVED-ISO [{side}] alone world: {srv.calls - calls0} calls in {time.time() - t0:.1f} s", flush=True)
-        _ic.live_check(ref, ("A", 0), ("B", 0))
-        _ic.live_check(ref, ("E", 0), ("F", 0))
+        if calls is not FB_CALLS:
+            _ic.live_check(ref, ("A", 0), ("B", 0))
+            _ic.live_check(ref, ("E", 0), ("F", 0))
+        else:  # (IT.3's side: a one-lane chunk against a glued one, a single against a one-lane one)
+            _ic.live_check(ref, ("G", 0), ("H", 0))
+            _ic.live_check(ref, ("H", 1024), ("I", 512))
 
         # ---------------------------------------------------------------- synced mixed world
         t0 = time.time()
@@ -359,10 +438,12 @@ def _worlds(bench, srv, side: str, canary0: dict) -> dict:
             segs, call, inp, desc = srv.prepare(kind, item, alone=False)
             held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
             recs = srv.records(kind, segs, desc, held, n0)
-            for x, seg, rec in zip(_items(kind, item), segs, recs):
+            got = [srv.readout(seg) if readout else {} for seg in segs]  # (before served's wait_engram)
+            for x, seg, rec, g in zip(_items(kind, item), segs, recs, got):
                 rec.served = srv.served(kind, seg)
+                rec.served.update(g)
                 want = ref[(x[0], int(x[1]))]
-                tag = f"[{side}] synced call {ci} {kind} {x} slot {seg.slot}"
+                tag = f"[{tag0}] synced call {ci} {kind} {x} slot {seg.slot}"
                 v_sync.compare(tag, rec, want, REQS[x[0]][2], seg.slot)
                 bad = {i: rec.smp[i] for i in rec.out if rec.out.get(i) != want.out.get(i)}
                 if bad or set(rec.out) != set(want.out):
@@ -391,17 +472,19 @@ def _worlds(bench, srv, side: str, canary0: dict) -> dict:
                 want = ref[(x[0], int(x[1]))]
                 rec.acks = want.acks  # (no ack sink in this world: the synced world checks the acks)
                 if last[x[0]] == int(x[1]):  # (the slot's records after the series: its last chunk's)
+                    got = srv.readout(seg) if readout else {}
                     rec.served = srv.served(kind, seg)
+                    rec.served.update(got)
                 else:
                     rec.served = want.served
-                tag = f"[{side}] b2b call {ci} {kind} {x} slot {seg.slot}"
+                tag = f"[{tag0}] b2b call {ci} {kind} {x} slot {seg.slot}"
                 v_b2b.compare(tag, rec, want, REQS[x[0]][2], seg.slot)
                 bad = {i: rec.smp[i] for i in rec.out if rec.out.get(i) != want.out.get(i)}
                 if bad or set(rec.out) != set(want.out):
                     v_b2b.out_diff_of(bad, want)
             ttnn.deallocate(inp)
         print(f"SERVED-ISO [{side}] b2b world: {len(CALLS)} calls back to back in {b2b_s:.1f} s", flush=True)
-        v_b2b.bystander(f"[{side}] canary slot {CANARY}", canary0, bench.slab_digest(CANARY))
+        v_b2b.bystander(f"[{tag0}] canary slot {CANARY}", canary0, bench.slab_digest(CANARY))
     finally:
         count.__exit__(None, None, None)
     return {
@@ -411,7 +494,16 @@ def _worlds(bench, srv, side: str, canary0: dict) -> dict:
         "calls": srv.calls - calls0,
         "made": count.made,
         "started": count.started,
+        "got": count.got,
+        "resolved": count.resolved,
         "fallback": int(PD.STATS["fallback"]) - fb0,
+        "trivial": int(PD.STATS["trivial"]) - tr0,
+        # (one-lane calls of the three worlds: each alone, synced, back to back)
+        "packed1": 3 * sum(kind == "packed1" for kind, _ in CALLS),
+        "builds": srv.builds - builds0,
+        "readouts": srv.readouts - reads0,
+        # (readouts wanted: every alone and synced segment, b2b each request's last chunk)
+        "readouts_want": (2 * sum(len(_items(k, it)) for k, it in CALLS) + len(last)) if readout else 0,
     }
 
 
@@ -444,6 +536,9 @@ def test_served_isolation(mesh_device, monkeypatch):
         for side in SIDES:  # (on first: the shipped default runtime.compile warmed; then the blocking fallbacks)
             with Side(side, monkeypatch):
                 res[side] = _worlds(bench, srv, side, canary0)
+        # IT.3: HS.3's fallback branches with IDS_READ_ASYNC=on (module docstring: one-lane headers, the state readout)
+        with Side("on", monkeypatch):
+            res[FB] = _worlds(bench, srv, "on", canary0, calls=FB_CALLS, label=FB, readout=True)
         a, b = res[SIDES[0]]["ref"], res[SIDES[1]]["ref"]
         assert set(a) == set(b)
         for key in sorted(a):
@@ -456,7 +551,7 @@ def test_served_isolation(mesh_device, monkeypatch):
         bench.close()
     wall = time.time() - t_start
     notes = list(cross.notes)
-    for side in SIDES:
+    for side in SIDES + (FB,):
         r = res[side]
         v_sync, v_b2b = r["sync"], r["b2b"]
         out_mm, served_mm = v_sync.out_mm + v_b2b.out_mm, v_sync.served_mm + v_b2b.served_mm
@@ -473,12 +568,24 @@ def test_served_isolation(mesh_device, monkeypatch):
         metrics.record(f"served_iso_{side}_pending_ids", int(r["made"]))
         metrics.record(f"served_iso_{side}_chains_started", int(r["started"]))
         metrics.record(f"served_iso_{side}_segments", int(v_sync.segments + v_b2b.segments))
+        metrics.record(f"served_iso_{side}_program_builds", int(r["builds"]))
+        if side == FB:
+            metrics.record(f"served_iso_{side}_one_lane_calls", int(r["packed1"]))
+            metrics.record(f"served_iso_{side}_pending_get_calls", int(r["got"]))
+            metrics.record(f"served_iso_{side}_host_resolves", int(r["resolved"]))
+            metrics.record(f"served_iso_{side}_state_readouts", int(r["readouts"]))
         print(
             f"SERVED-ISO [IDS_READ_ASYNC={side}]: synced {v_sync.segments} segments: outputs {v_sync.out_mm} (max "
             f"|diff| {v_sync.out_diff}), served {v_sync.served_mm}, acks {v_sync.ack_mm}; b2b {v_b2b.segments} "
             f"segments: outputs {v_b2b.out_mm} (max |diff| {v_b2b.out_diff}), served {v_b2b.served_mm}, canary "
             f"{v_b2b.bystander_mm}; PendingIds {r['made']} / chains {r['started']} in {r['calls']} serving calls; "
-            f"fallback {r['fallback']}",
+            f"fallback {r['fallback']}; builds {r['builds']}"
+            + (
+                f"; one-lane calls {r['packed1']}, PendingIds.get {r['got']}, host resolves {r['resolved']}, "
+                f"to_torch readouts {r['readouts']} / {r['readouts_want']}"
+                if side == FB
+                else ""
+            ),
             flush=True,
         )
         notes += v_sync.notes + v_b2b.notes
@@ -497,10 +604,10 @@ def test_served_isolation(mesh_device, monkeypatch):
     )
     for n in (notes + srv.notes)[:40]:
         print("  " + n)
-    for side in SIDES:
+    for side in SIDES + (FB,):
         r = res[side]
         v_sync, v_b2b = r["sync"], r["b2b"]
-        want = r["calls"] if side == "on" else 0
+        want = r["calls"] if side in ("on", FB) else 0
         assert r["made"] == want, f"IDS_READ_ASYNC={side}: {r['made']} PendingIds in {r['calls']} serving calls"
         assert r["started"] == want, f"IDS_READ_ASYNC={side}: {r['started']} chains started in {r['calls']} calls"
         assert (
@@ -510,5 +617,13 @@ def test_served_isolation(mesh_device, monkeypatch):
         assert v_b2b.bystander_mm == 0, f"IDS_READ_ASYNC={side}: the canary slot changed"
         assert max(v_sync.out_diff, v_b2b.out_diff) == 0, (side, v_sync.out_diff, v_b2b.out_diff)
         assert r["fallback"] == 0, f"IDS_READ_ASYNC={side}: {r['fallback']} packed chunks did not run the one call"
+        assert r["builds"] == 0, f"IDS_READ_ASYNC={side}: {r['builds']} programs built after runtime.compile"
+    # IT.3: the fallback branches were taken (begin_packed's get on a non-glued chunk, embed's host resolve, the readout)
+    r = res[FB]
+    assert (
+        r["resolved"] == r["packed1"]
+    ), f"{r['resolved']} host resolves of a PendingIds in {r['packed1']} one-lane calls"
+    assert r["got"] >= 2 * r["packed1"], f"{r['got']} PendingIds.get calls in {r['packed1']} one-lane calls"
+    assert r["readouts"] == r["readouts_want"], f"{r['readouts']} state readouts, {r['readouts_want']} wanted"
     assert cross.out_mm + cross.served_mm + cross.ack_mm == 0, "the alone references differ between the two sides"
     assert srv.builds == 0, f"{srv.builds} programs built after runtime.compile"
