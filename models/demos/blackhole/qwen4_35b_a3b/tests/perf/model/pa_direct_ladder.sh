@@ -28,6 +28,8 @@ case ${1:-smoke} in
   slice) B=${2:-4}
     run sl_off 0 "$B" 1500 --layers 40 --steps 6 --modes traced || exit $?
     run sl_f7 7 "$B" 1500 --layers 40 --steps 6 --modes traced || exit $?
-    "$PY" $H cmp "$OUT/sl_off.pt" "$OUT/sl_f7.pt";;
+    "$PY" $H cmp "$OUT/sl_off.pt" "$OUT/sl_f7.pt"
+    # D-81 record: 3 programs x 30 GDN layers = 90 removed per step; est 135-261 us (B-independent, b4 chain 225.2 -> 220.7 us/layer)
+    "$PY" $H gain "$OUT/sl_off.pt" "$OUT/sl_f7.pt" --programs-removed 90 --B "$B" --est-us 135 | tee "$OUT/sl_gain_b$B.json";;
   *) echo "usage: $0 smoke|ident|slice [B]"; exit 1;;
 esac

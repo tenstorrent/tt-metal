@@ -210,6 +210,9 @@ class GdnCommit:
         if acc.shape != (self.rows,):
             raise ValueError(f"accept flags must be [{self.rows}], got {acc.shape}")
         self._host[: self.rows] = (acc != 0).astype(np.int32)
+        self._upload()
+
+    def _upload(self):
         host = ttnn.from_torch(
             torch.from_numpy(self._host.copy()).reshape(1, 1, 1, -1), dtype=UINT32, layout=ttnn.ROW_MAJOR_LAYOUT
         )

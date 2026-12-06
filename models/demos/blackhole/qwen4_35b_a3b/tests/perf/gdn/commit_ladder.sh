@@ -30,6 +30,9 @@ case ${1:-s1} in
       v2 commit_g1_b$B 1 g1 1800 --live "$B" --layers 40 --ref "$REF";;
   g3) B=${2:-4}
       v2 commit_g3_off_b$B 0 g3 1800 --live "$B" --layers 40 || exit $?
-      v2 commit_g3_on_b$B 1 g3 1800 --live "$B" --layers 40;;
+      v2 commit_g3_on_b$B 1 g3 1800 --live "$B" --layers 40 || exit $?
+      # D-81 record: 30 layers x 4 where = 120 programs -> 1 per round (119 removed); est saved 1300 / 1600 / 2300 us at B = 4 / 8 / 16
+      case $B in 4) E=1300;; 8) E=1600;; 16) E=2300;; *) E=0;; esac
+      "$PY" $T/gdn/gain_record.py "$OUT/commit_g3_off_b$B.log" "$OUT/commit_g3_on_b$B.log" --key commit_us --programs-removed 119 --B "$B" --est-us $E | tee "$OUT/commit_gain_b$B.json";;
   *) echo "usage: $0 s1|s2|s30|g1|g3 [B]"; exit 1;;
 esac

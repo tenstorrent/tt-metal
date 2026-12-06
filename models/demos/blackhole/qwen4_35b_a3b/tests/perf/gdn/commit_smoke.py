@@ -13,6 +13,7 @@ where chain (3 ring + 1 state ``where`` per layer) in a trace on the same tensor
 """
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -39,11 +40,24 @@ ap.add_argument("--layers", type=int, default=2)
 ap.add_argument("--time", action="store_true", help="after the checks: trace timing against the stock where chain")
 ap.add_argument("--secs", type=float, default=3.0)
 ap.add_argument("--replays", type=int, default=20)
+ap.add_argument(
+    "--digests",
+    default=None,
+    help="sha256 of every output buffer per (rows, pattern, layer): written if the file does not exist (a sim run), else compared (the silicon first run vs the sim)",
+)
+ap.add_argument(
+    "--cap-cores",
+    type=int,
+    default=0,
+    help="sim only: cap the work grid (the real chip is harvested: 110 cores on chip 2, the sim has 120)",
+)
 args = ap.parse_args()
 OUT = f"/home/ttuser/ssinghal/qwen4_program/b2/b2-gdn/logs/{args.label}.jsonl"
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 fo = open(OUT, "a")
 stop = False
+DIGESTS = json.load(open(args.digests)) if args.digests and os.path.exists(args.digests) else {}
+DIGESTS_NEW = not DIGESTS
 
 
 def on_term(*_):
@@ -64,6 +78,9 @@ def rec(**k):
 gdn_p3.configure()
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit as gc  # noqa: E402
 
+if args.cap_cores:
+    _split = gc.fp.split_work
+    gc.fp.split_work = lambda units, mesh: _split(units, mesh, cores=min(units, args.cap_cores))
 L1, DRAM = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=64 << 20)
 rep = ttnn.ReplicateTensorToMesh(mesh)
@@ -122,13 +139,31 @@ class Layer:
 def patterns(rows, rng):
     one = np.zeros(rows, dtype=np.int32)
     one[rows // 2] = 1
+    edge = np.zeros(rows, dtype=np.int32)
+    edge[[i for i in (0, 15, 16, rows - 1) if i < rows]] = 1  # the face boundary (lane 15 | 16) and both ends
     return {
         "all_accept": np.ones(rows, dtype=np.int32),
         "all_reject": np.zeros(rows, dtype=np.int32),
         "one_accept": one,
         "alpha75": (rng.random(rows) < 0.75).astype(np.int32),
         "word_2": np.full(rows, 2, dtype=np.int32),
+        "alt": (np.arange(rows) % 2).astype(np.int32),
+        "half": (np.arange(rows) < rows // 2).astype(np.int32),
+        "face_edge": edge,
+        "rand_b": (rng.random(rows) < 0.5).astype(np.int32),
     }
+
+
+def raw_patterns(rows, rng):
+    """Table words written as they are (audit Q8): the kernel tests ``word != 0`` per lane; lanes >= rows (words rows..31) are never read, so garbage there must not matter."""
+    vals = np.array([0, 1, 2, 7, 0x80000000, 0xFFFFFFFF], dtype=np.uint64)
+    mixed = vals[rng.integers(0, len(vals), size=32)].astype(np.uint32)
+    mixed[0], mixed[min(1, rows - 1)] = 0, 2  # both a zero and a 2 among the live lanes
+    pad_ff, pad_1 = np.zeros(32, dtype=np.uint32), np.zeros(32, dtype=np.uint32)
+    pad_ff[:rows] = (rng.random(rows) < 0.5).astype(np.uint32)
+    pad_1[:rows] = pad_ff[:rows]
+    pad_ff[rows:], pad_1[rows:] = 0xFFFFFFFF, 1
+    return {"raw_mixed_words": mixed, "raw_pad_ff": pad_ff, "raw_pad_1": pad_1}
 
 
 def checks(rows):
@@ -144,28 +179,47 @@ def checks(rows):
         max_state_units=gc.max_state_units(args.layers, rows, commit.cores),
     )
     ok_all = True
-    for name, flags in patterns(rows, rng).items():
+    cases = [(n, f, None) for n, f in patterns(rows, rng).items()]
+    cases += [(n, (w[:rows] != 0).astype(np.int32), w) for n, w in raw_patterns(rows, rng).items()]
+    for name, flags, raw in cases:
         if stop:
             break
         before = [ly.fill(gen) for ly in layers]
-        commit.set_accept(flags)
+        commit._host[:32] = 0  # a raw pattern leaves its padding words behind
+        if raw is None:
+            commit.set_accept(flags)
+        else:
+            commit._host[:32] = raw.view(np.int32)
+            commit._upload()
         t0 = time.perf_counter()
         commit.run()
         ttnn.synchronize_device(mesh)
         dt = time.perf_counter() - t0
         want = gc.reference_commit(before, flags)
         bad = []
+        dig = {}
         for i, ly in enumerate(layers):
             got = ly.read()
+            for n in ("a", "b", "c", "state"):
+                raw_bytes = (got[n].view(torch.int16) if n != "state" else got[n]).numpy().tobytes()
+                dig[f"{i}.{n}"] = hashlib.sha256(raw_bytes).hexdigest()
             for n in ("a", "b", "c", "state"):
                 if not torch.equal(got[n], want[i][n]):
                     bad.append(f"layer{i}.{n}")
             for n in ("w1", "w2", "snap"):  # only read by the program
                 if not torch.equal(got[n], before[i][n]):
                     bad.append(f"layer{i}.{n}_modified")
+        key = f"{rows}.{name}"
+        if args.digests:
+            if key in DIGESTS:
+                differ = [k for k in dig if dig[k] != DIGESTS[key].get(k)]
+                if differ:
+                    bad.append(f"differs_from_sim:{differ[:6]}")
+            else:
+                DIGESTS[key] = dig
         ok = not bad
         ok_all &= ok
-        rec(ev="check", rows=rows, pattern=name, flags=flags.tolist(), ok=ok, bad=bad[:12], first_run_s=round(dt, 4))
+        rec(ev="check", rows=rows, pattern=name, flags=flags.tolist(), words=None if raw is None else [hex(int(x)) for x in raw], ok=ok, bad=bad[:12], first_run_s=round(dt, 4))  # fmt: skip
     return ok_all, layers, commit
 
 
@@ -178,6 +232,10 @@ def stock_chain(layers, flags_dev):
         ttnn.where(m2, w1, c, output_tensor=b)
         ttnn.where(m2, ly.w2, w1, output_tensor=c)
         ttnn.where(m1s, ly.snap, ly.state, output_tensor=ly.state)
+
+
+TIMES = {}
+FLOOR_US = 5.3  # D-81: stock program floor
 
 
 def timed(fn, rows, tag):
@@ -194,12 +252,14 @@ def timed(fn, rows, tag):
         ttnn.synchronize_device(mesh)
         wins.append((time.perf_counter() - t0) / args.replays * 1e6)
     ttnn.release_trace(mesh, tid)
+    med = statistics.median(wins)
+    TIMES[(rows, tag)] = med
     rec(
         ev="time",
         rows=rows,
         what=tag,
         layers=args.layers,
-        median_us=round(statistics.median(wins), 1),
+        median_us=round(med, 1),
         min_us=round(min(wins), 1),
         windows=len(wins),
     )
@@ -222,6 +282,14 @@ try:
         m2 = tile_up(torch.from_numpy(acc.astype(np.float32)).reshape(1, 1, rows, 1).bfloat16(), DRAM)
         m1s = tile_up(torch.from_numpy(1 - acc.astype(np.float32)).reshape(1, rows, 1, 1).bfloat16(), DRAM)
         timed(lambda: stock_chain(layers, (m2, m1s)), rows, "stock_where_chain")
+        # D-81 record: the stock chain is 4 programs per layer (3 ring + 1 state where), the batched commit is 1
+        removed = 4 * args.layers - 1
+        saved = TIMES[(rows, "stock_where_chain")] - TIMES[(rows, "gdn_commit_alpha75")]
+        rec(ev="gain", rows=rows, layers=args.layers, replay_us_off=round(TIMES[(rows, "stock_where_chain")], 1),
+            replay_us_on=round(TIMES[(rows, "gdn_commit_alpha75")], 1), saved_us=round(saved, 1), programs_removed=removed,
+            product_us=round(removed * FLOOR_US, 1), ratio=round(saved / (removed * FLOOR_US), 2))  # fmt: skip
 finally:
+    if args.digests and DIGESTS_NEW:
+        json.dump(DIGESTS, open(args.digests, "w"))
     rec(ev="end")
     ttnn.close_mesh_device(mesh)

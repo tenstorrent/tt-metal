@@ -36,6 +36,11 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step2 as g2  # n
 ap = argparse.ArgumentParser()
 ap.add_argument("--label", required=True)
 ap.add_argument("--rows", type=int, default=32)
+ap.add_argument(
+    "--eager",
+    action="store_true",
+    help="no trace capture / replay (the simulator runs slow dispatch only): commit_step is called directly per accept",
+)
 args = ap.parse_args()
 if not g2.unrun_ok():
     sys.exit(
@@ -181,17 +186,22 @@ g2.commit_step(
 ttnn.synchronize_device(mesh)
 model_sel = sel_host.clone()
 model_ring = [ring_host[1], ring_host[2], sa_host]  # reject: [R1, R2, A]
-tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-g2.commit_step(sel, ring, sa, sb, acc_dev, ROWS)
-ttnn.end_trace_capture(mesh, tid, cq_id=0)
-ttnn.synchronize_device(mesh)
+if not args.eager:
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    g2.commit_step(sel, ring, sa, sb, acc_dev, ROWS)
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.synchronize_device(mesh)
 
 
 def replay(accept):
     global model_sel, model_ring
     host = ttnn.from_torch(accept.reshape(1, 1, 1, -1).int(), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     ttnn.copy_host_to_device_tensor(host, acc_dev)
-    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+    if args.eager:
+        g2.commit_step(sel, ring, sa, sb, acc_dev, ROWS)
+        ttnn.synchronize_device(mesh)
+    else:
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
     w = accept.bool().reshape(1, 1, ROWS, 1)
     r0, r1, r2 = model_ring
     model_ring = [torch.where(w, r2, r1), torch.where(w, sa_host, r2), torch.where(w, sb_host, sa_host)]
@@ -207,7 +217,8 @@ for tag, accept in (
     ("mixed", (torch.arange(ROWS) % 3 == 0).float()),
     ("mixed2", (torch.arange(ROWS) % 2).float()),
 ):
-    check(f"commit_step_traced_runtime_accept_{tag}", lambda a=accept: replay(a))
-ttnn.release_trace(mesh, tid)
+    check(f"commit_step_{'eager' if args.eager else 'traced'}_runtime_accept_{tag}", lambda a=accept: replay(a))
+if not args.eager:
+    ttnn.release_trace(mesh, tid)
 ttnn.close_mesh_device(mesh)
 rec(ev="done")

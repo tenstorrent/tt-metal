@@ -432,3 +432,51 @@ def test_driver_enforces_one_commit_per_round():
     m._pending = True
     with pytest.raises(RuntimeError, match="not committed"):  # allow-pytest.raises: run with --noconftest
         m.round(None, None, None)
+
+
+# ---- D-81 gain records (saved_us / programs_removed / product_us / ratio) ----------------------------------------------------------------------
+def _load(path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(Path(path).stem, path)
+    mod = importlib.util.module_from_spec(spec)
+    return spec, mod
+
+
+def test_p3_compare_gain_record(tmp_path, capsys, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    spec, mod = _load(Path(__file__).resolve().parent / "perf" / "model" / "p3_compare.py")
+    spec.loader.exec_module(mod)
+    for name, us in (("off", 12170.0), ("on", 11900.0)):
+        torch.save(dict(res=dict(traced=dict(replay_only=dict(median_us=us)))), tmp_path / f"{name}.pt")
+    mod.gain(
+        SimpleNamespace(a=str(tmp_path / "off.pt"), b=str(tmp_path / "on.pt"), programs_removed=90, B=4, est_us=135.0)
+    )
+    rec = json.loads(capsys.readouterr().out)
+    assert (
+        rec["saved_us"] == 270.0
+        and rec["programs_removed"] == 90
+        and rec["product_us"] == 477.0
+        and rec["ratio"] == 0.57
+        and rec["est_ratio"] == 2.0
+    )
+
+
+def test_gain_record_from_g3_logs(tmp_path, capsys, monkeypatch):
+    import json
+    import sys
+
+    off, on = tmp_path / "off.log", tmp_path / "on.log"
+    off.write_text('noise\n{"ev": "g3", "live": 4, "round_us": 9000.0, "commit_us": 1400.0}\n')
+    on.write_text('{"ev": "built"}\n{"ev": "g3", "live": 4, "round_us": 7800.0, "commit_us": 90.0}\n')
+    monkeypatch.setattr(
+        sys, "argv", ["gain_record", str(off), str(on), "--programs-removed", "119", "--B", "4", "--est-us", "1300"]
+    )
+    spec, mod = _load(Path(__file__).resolve().parent / "perf" / "gdn" / "gain_record.py")
+    spec.loader.exec_module(mod)
+    rec = json.loads(capsys.readouterr().out)
+    assert (
+        rec["saved_us"] == 1310.0 and rec["product_us"] == 630.7 and rec["ratio"] == 2.08 and rec["est_ratio"] == 1.01
+    )
