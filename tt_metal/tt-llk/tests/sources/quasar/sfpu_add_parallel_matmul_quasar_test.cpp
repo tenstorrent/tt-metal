@@ -236,8 +236,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        // FormatConfig has no unpack_T_* fields, so T is unpacked with S's format. Callers must keep
-        // stimuli_T_format == stimuli_S_format or T will be read with the wrong format.
+        // init() takes no format: the L1 formats come per tile from Op::unpack and Op::pack in TILE_LOOP.
+        // Callers must keep stimuli_T_format == stimuli_S_format (FormatConfig has no unpack_T_* fields).
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
         dispatch_sfpu_srcs_op<op::Add<>>(unpack_S_dst, pack_S_src, [&](auto op) { decltype(op)::init(); });
         PROFILER_SYNC();
@@ -257,7 +257,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         // As SfpuOp<op::Add<>, SfpuReg::SrcS, Unpack<S, T>, Pack<Res>>: unpack, pack and tile per tile.
                         for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
                         {
-                            Op::unpack(L1_ADDRESS(buffer_S[tile]), L1_ADDRESS(buffer_T[tile]), l1_in_format);
+                            Op::unpack(L1_ADDRESS(buffer_S[tile]), L1_ADDRESS(buffer_T[tile]), l1_in_format); // T is unpacked with S's format
                             Op::pack(L1_ADDRESS(buffer_Res[tile]), l1_out_format);
                             Op::run();
                         }
