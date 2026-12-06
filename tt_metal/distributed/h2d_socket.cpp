@@ -261,18 +261,24 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
         .size = total_data_buffer_size,
     };
     const bool recv_is_local = mesh_device->is_local(recv_core_.device_coord);
-    if (!per_core) {
+    if (!per_core || !per_core_per_device_) {
+        // Lockstep, or per-core with per_core_per_device off: every local device takes the buffer, so the receiver
+        // core has the same free L1 on all of them.
         data_buffer_ = MeshBuffer::create(data_mesh_buffer_specs, data_buffer_specs, mesh_device.get());
     } else if (recv_is_local) {
         data_buffer_ = create_per_core_socket_buffer(
             data_mesh_buffer_specs, data_buffer_specs, *mesh_device, recv_core_.device_coord);
     }
-    // A rank that does not drive the receiver device never uses the FIFO, and allocates no per-core one.
+    // A rank that does not drive the receiver device never uses the FIFO, and allocates no per_core_per_device one.
     if (!recv_is_local) {
         return;
     }
-    // A per-core FIFO sits on one core of one device, so address() is that core's address.
-    aligned_data_buf_start_ = tt::align(data_buffer_->address(), pcie_alignment);
+    // A per-core buffer made by MeshBuffer::create has no mesh-level address (address() is 0), so read a per-core
+    // FIFO's address on the receiver core. This also holds for the single-device buffer.
+    const DeviceAddr data_buf_base = per_core ? experimental::per_core_allocation::get_per_core_address(
+                                                    *data_buffer_, recv_core_.device_coord, recv_core_.core_coord)
+                                              : data_buffer_->address();
+    aligned_data_buf_start_ = tt::align(data_buf_base, pcie_alignment);
     write_ptr_ = 0;
 }
 
@@ -394,7 +400,8 @@ H2DSocketImpl::H2DSocketImpl(
     const MeshCoreCoord& recv_core,
     BufferType buffer_type,
     uint32_t fifo_size,
-    H2DMode h2d_mode) :
+    H2DMode h2d_mode,
+    bool per_core_per_device) :
     recv_core_(recv_core),
     buffer_type_(buffer_type),
     fifo_size_(fifo_size),
@@ -403,7 +410,8 @@ H2DSocketImpl::H2DSocketImpl(
     h2d_mode_(h2d_mode),
     mesh_device_(mesh_device.get()),
     transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()),
-    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)) {
+    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)),
+    per_core_per_device_(per_core_per_device) {
     const uint32_t pcie_alignment = pcie_alignment_;
     TT_FATAL(fifo_size_ % pcie_alignment == 0, "FIFO size must be PCIE-aligned.");
     TT_FATAL(buffer_type_ == BufferType::L1, "H2D sockets currently only support data buffers in SRAM.");
@@ -1134,8 +1142,10 @@ H2DSocket::H2DSocket(
     const MeshCoreCoord& recv_core,
     BufferType buffer_type,
     uint32_t fifo_size,
-    H2DMode h2d_mode) :
-    pimpl_(std::make_unique<H2DSocketImpl>(mesh_device, recv_core, buffer_type, fifo_size, h2d_mode)) {}
+    H2DMode h2d_mode,
+    bool per_core_per_device) :
+    pimpl_(std::make_unique<H2DSocketImpl>(
+        mesh_device, recv_core, buffer_type, fifo_size, h2d_mode, per_core_per_device)) {}
 
 H2DSocket::H2DSocket(
     MeshDevice& mesh_device,

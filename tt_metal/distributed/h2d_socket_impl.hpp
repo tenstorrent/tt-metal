@@ -48,7 +48,8 @@ public:
         const MeshCoreCoord& recv_core,
         BufferType buffer_type,
         uint32_t fifo_size,
-        H2DMode h2d_mode);
+        H2DMode h2d_mode,
+        bool per_core_per_device = true);
 
     // Owner, worker-core receiver in a caller's L1 buffer. Mirrors H2DSocket's MeshBuffer ctor.
     H2DSocketImpl(
@@ -197,6 +198,8 @@ private:
     HostTransferStats* transfer_stats_ = nullptr;
     // Resolved once at construction so I/O never reads the mesh view; see validate_host_socket_access.
     bool rank_owns_endpoint_ = true;
+    // See H2DSocket's constructor. False: a per-core FIFO takes L1 on the receiver core of every local device.
+    bool per_core_per_device_ = true;
     bool is_owner_ = true;
     std::string descriptor_path_;
     HDSocketConnectorState* connector_state_ = nullptr;
