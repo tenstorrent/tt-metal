@@ -15,6 +15,9 @@ A plan token is ex4-10-<arm>-s<seed>. Arms (request switches are set per clip an
 Piece 2 (the cell's default): label p2 runs the head in p2.head with the same load; there arm unset must encode
 text-only (the cell, 10 s 1344x768 8 + 3 start picture) and the neighbour arms, key unset, must keep the picture in
 the prompt and the landed head's hashes: fl (first + last frame, 8 + 3), s6 (6 small + 3 full), r2 (8 small + 2 full).
+The Mystic cell: label p3 runs the head in p3.head with the served Mystic file v1tm025 and, as serving sends it and
+task #1380's job 156 did, H3_SOL_DENSE_JOB=1 on every request; arm unset must encode text-only with the hashes of
+job 156's arm text, arm one must give its arm tree, and the neighbour arms keep the picture in the prompt.
 The driver changes no call of the pipeline: its prompt hook only records what the pipeline asked the encoder for.
 MINIMAX_H3_PROMPT_REUSE=0 on every request: each clip pays its own prompt encode.
 Equal noise: per clip the record holds the sha256 of each noise draw (the request's keyframe, video and audio rows at
@@ -55,12 +58,12 @@ JOB = os.environ.get("T1385_JOB", "")
 PLAN = [t for t in os.environ.get("T1385_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1385_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1385_LOAD_KEYS", "").split())
-MODEL = {"srv": "v1t", "p2": "v1t"}[LABEL]
+MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025"}[LABEL]
 PDD = False
 REFINE = 3
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
             "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": str(REFINE),
-            "MINIMAX_H3_PROMPT_REUSE": "0"}  # fmt: skip
+            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL == "p3" else {})}  # fmt: skip
 # arm: (forwards asked, request switches, forwards that run, noise draws, PDD node the refine forward starts from)
 ARMS = {
     "unset": (8, TWO_PASS, 8 + REFINE, 2, None),
@@ -235,10 +238,11 @@ def test_t1385(mesh_device):
             "grid_max_t": pipeline._pdd["contract"].get("grid_max_t"),
             "shifts": {k: float(v) for k, v in pipeline._pdd["shifts"].items()}}) if PDD else None,
     })  # fmt: skip
-    assert weights == policy.EROS_MAX_V1_TURBO, weights
+    assert weights == (policy.EROS_MAX_V1_TURBO_MYSTIC_025 if LABEL == "p3" else policy.EROS_MAX_V1_TURBO), weights
     applied = _applied(pipeline)
     want = {"srv": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
             "p2": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
+            "p3": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
             "full": {"ff1_fidelity": "HiFi4", "qkv_fidelity": "HiFi4", "sdpa_fidelity": "HiFi4"}}[LABEL]  # fmt: skip
     wrong = {k: applied.get(k) for k, v in want.items() if v.lower() not in str(applied.get(k)).lower()}
     _append("setup.jsonl", {"kind": "matmul check", "want": want, "applied": applied, "wrong": wrong})
@@ -456,8 +460,8 @@ def test_t1385(mesh_device):
         if len(req.get("noise_sha256", [])) != c["draws"]:
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         got = req.get("prompt", [])
-        # on the piece 2 head (label p2) the cell's own request, key unset, is text-only by default
-        text = c["arm"] == "zero" or (c["arm"] == "unset" and LABEL == "p2")
+        # on a default's head (labels p2 and p3) the cell's own request, key unset, is text-only by default
+        text = c["arm"] == "zero" or (c["arm"] == "unset" and LABEL in ("p2", "p3"))
         want = ("t2va", 0) if text else ("fl2va", len(c["files"]))
         if len(got) != 1 or (got[0]["ran"], got[0]["pictures_in_prompt"]) != want:
             warnings.append(f"the prompt encode is not the arm's: {got}")
