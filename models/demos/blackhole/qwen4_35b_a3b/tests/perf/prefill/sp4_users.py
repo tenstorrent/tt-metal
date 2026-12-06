@@ -480,14 +480,36 @@ def run_gsm8k(a, rec, model, io, driver):
         qidx = order[U * b : U * (b + 1)]
         prompts = [prompts_all[q] for q in qidx]
         plen = [len(x) for x in prompts]
-        p, policy = lockstep.choose_p(plen, None if a.p == "auto" else int(a.p), a.min_n)
-        rec(b=b, **policy)  # SP4 prefill only from QWEN4_PREFILL_MIN_N (default 128) tokens on, else prefill by decode
         t0 = time.time()
-        model.reset_state()
-        io.sync()
-        first, fell_back = None, False
         if (
-            0 < p < 128
+            a.entry
+        ):  # the PRODUCT path (ttnn/prefill/entry.py): policy, serial prefills, fallback; QWEN4_PREFILL_STRICT=1 makes a failure fatal
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
+
+            model.reset_state()
+            io.sync()
+            pf = entry.prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", requested=None if a.p == "auto" else int(a.p), floor_=a.min_n, rec=lambda **k: rec(b=b, **k), rid=f"q{b}_")  # fmt: skip
+            p, first, fell_back = pf.p, (pf.first if pf.p else None), pf.fell_back
+            if 0 < p < 128:
+                rec(
+                    ev="small_n",
+                    b=b,
+                    p=p,
+                    note="entry path: prefill below 128 tokens (summary parity with the inline path)",
+                )
+            if not p:
+                model.reset_state()
+                io.sync()
+        else:
+            p, policy = lockstep.choose_p(plen, None if a.p == "auto" else int(a.p), a.min_n)
+            rec(
+                b=b, **policy
+            )  # SP4 prefill only from QWEN4_PREFILL_MIN_N (default 128) tokens on, else prefill by decode
+            model.reset_state()
+            io.sync()
+            first, fell_back = None, False
+        if (
+            not a.entry and 0 < p < 128
         ):  # n_pad = 128 path: validated per op on chip, not yet as an SP4 integration (QSA tp < n_pad glue, HC at 32 rows, unified at T = 128)
             rec(
                 ev="small_n",
@@ -495,7 +517,7 @@ def run_gsm8k(a, rec, model, io, driver):
                 p=p,
                 note="prefill below 128 tokens; an exception falls back to p = 0 (prefill by decode) for the whole batch",
             )
-        if p:
+        if p and not a.entry:
             first = []
             try:
                 for u in range(U):
@@ -629,6 +651,11 @@ def main():
         type=int,
         default=None,
         help="gsm8k: SP4 prefill only if the common prefix >= this (default QWEN4_PREFILL_MIN_N, 128; 0 = always)",
+    )
+    ap.add_argument(
+        "--entry",
+        action="store_true",
+        help="gsm8k: prefill through ttnn/prefill/entry.prefill_batch (the product path) instead of the inline loop",
     )
     ap.add_argument("--batches", default=None, help="gsm8k: batch indices (default: all --nq of them)")
     ap.add_argument(

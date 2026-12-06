@@ -74,11 +74,12 @@ def prefill_batch(
     io=None,
     mode_: str | None = None,
     requested: int | None = None,
+    floor_: int | None = None,
     strict: bool | None = None,
     rec=None,
     rid: str = "b",
 ) -> Prefilled:
-    """Prefill ``prompts`` (one per lane, lane u = prompts[u]) into ``model``'s decode state; see the module doc.  ``requested``: plain only, a hand-off position <= min(len)."""
+    """Prefill ``prompts`` (one per lane, lane u = prompts[u]) into ``model``'s decode state; see the module doc.  ``requested``: plain only, a hand-off position <= min(len); ``floor_``: the n floor (default ``floor()``)."""
     rec = rec or (lambda **kw: None)
     v2 = hasattr(model, "feed_prompts")
     lens = [len(x) for x in prompts]
@@ -91,7 +92,7 @@ def prefill_batch(
         )
     if driver is None:
         raise ValueError(f"{PREFILL_ENV}=sp4 needs the SP4 driver (entry.attach)")
-    p, policy = lockstep.choose_p(lens, None if v2 else requested, floor())
+    p, policy = lockstep.choose_p(lens, None if v2 else requested, floor() if floor_ is None else floor_)
     rec(**policy)
     if not p:
         return _old_feed(model, prompts, v2, t0, policy)

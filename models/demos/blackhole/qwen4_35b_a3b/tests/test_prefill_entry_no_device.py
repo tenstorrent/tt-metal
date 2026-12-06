@@ -105,6 +105,9 @@ def test_default_is_the_old_feed_and_floor_env_wins(monkeypatch, expect_error):
     assert (pf.mode, pf.p, drv.calls) == ("decode", 0, []) and pf.policy["reason"].startswith("common prefix < min_n")
     monkeypatch.setenv(lockstep.MIN_N_ENV, "0")
     assert entry.prefill_batch(m, prompts, driver=drv).p == 5
+    assert (
+        entry.prefill_batch(m, prompts, driver=drv, floor_=128).p == 0
+    )  # the explicit floor beats the env (the harness's --min-n)
     with expect_error(ValueError):
         entry.prefill_batch(m, prompts, mode_="sp4")  # no driver
     with expect_error(ValueError):
