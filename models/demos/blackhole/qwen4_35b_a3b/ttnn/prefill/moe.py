@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
@@ -309,6 +310,11 @@ class PrefillMoe:
         )
         self.unified_weights = weights
         self.unified = {}  # max_tokens -> TtRoutedExpert (its output buffers are sized by max_tokens)
+        # SPMD mesh (SP4): TtRoutedExpert shards ALL 256 experts over the mesh itself (device d <- experts d * 64 .. d * 64 + 63, the chip's own ids): the integration sets
+        # ``unified_all`` (-> the 256 weight dicts in global order) and ``expert_cache`` ((dir, prefix) of the converted host tensors; a finished build leaves
+        # ``<prefix>.done`` and later runs load the cache without touching the checkpoint)
+        self.unified_all = None
+        self.expert_cache = None
         self.bound_override = None  # test knob (k1_moe.py --bound): a smaller max_dispatched_tokens_per_expert, valid only if it bounds every expert's count
         self.unified_max = 8192  # the one TtRoutedExpert the device glue takes its weight lists from (max_tokens is not used by the op there)
 
@@ -316,6 +322,14 @@ class PrefillMoe:
         from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 
         if max_tokens not in self.unified:
+            tw, extra, done = self.unified_weights, {}, None
+            if self.unified_all is not None and int(self.mesh.get_num_devices()) > 1:
+                cdir, prefix = self.expert_cache or (None, None)
+                done = Path(cdir) / f"{prefix}.done" if cdir else None
+                if cdir:
+                    Path(cdir).mkdir(parents=True, exist_ok=True)
+                    extra = dict(weight_cache_path=Path(cdir), cache_name_prefix=prefix)
+                tw = None if (done is not None and done.exists()) else self.unified_all()
             self.unified[max_tokens] = TtRoutedExpert(
                 mesh_device=self.mesh,
                 experts_per_chip=len(self.unified_weights),
@@ -323,7 +337,8 @@ class PrefillMoe:
                 emb_dim=H,
                 hidden_dim=I_ROUTED,
                 max_tokens=max_tokens,
-                torch_weights=self.unified_weights,
+                torch_weights=tw,
+                **extra,
                 torch_biases=None,
                 activations_dtype=self.opts.unified_act_dtype,
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
@@ -335,6 +350,8 @@ class PrefillMoe:
                 weights_dtype=ttnn.bfloat4_b,
                 activation=ttnn.RoutedExpertActivation.Silu,
             )
+            if done is not None:
+                done.touch()
         return self.unified[max_tokens]
 
     prof: dict | None = (
