@@ -1,4 +1,4 @@
-# task 1402 state (03:25 PST 12-06): done, the recipe is withdrawn
+# task 1402 state (03:23 PST 12-06): done, the recipe is withdrawn
 
 - Rule: /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/scene2/RULE-SCENE2.txt, written 01:52 PST before any clip.
 - Renders done: blx04 job 252 (served Mystic, 6 clips), blx04 job 253 (recipe and third arm, 12 clips), tree 4357e651603e.
