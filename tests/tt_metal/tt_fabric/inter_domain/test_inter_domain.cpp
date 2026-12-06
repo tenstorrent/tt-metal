@@ -256,6 +256,12 @@ void run(Mode mode) {
             .chip = port.node.chip_id,
             .plane = port.plane,
             .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+        // the router reads LOCAL_HANDSHAKE until its local handshakes finish: wait (bounded) for DRAIN
+        const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+        while (get_inter_domain_state(port) != InterDomainState::DRAIN &&
+               std::chrono::steady_clock::now() < drain_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
     }
     for (const auto& [asic, dev] : device_of) {
@@ -1203,7 +1209,7 @@ TEST(InterDomain, RelayingPlanes) {
         EXPECT_EQ(bad, 0u) << "probe from asic " << pr.from_asic << " chan " << pr.from_chan << " into " << to
                            << " via " << landing << ": " << bad << " bad words";
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        const auto after = packets_sent_by_asic(*mesh, {{pr.landing_asic, landing}});
+        auto after = packets_sent_by_asic(*mesh, {{pr.landing_asic, landing}});
         const auto delta = [&](uint32_t chan) -> std::optional<uint64_t> {
             const auto a = after.find({pr.landing_asic, chan});
             const auto b = before.find({pr.landing_asic, chan});
@@ -1212,6 +1218,12 @@ TEST(InterDomain, RelayingPlanes) {
             }
             return a->second - b->second;
         };
+        const auto counted_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (delta(pr.own_chan).value_or(0) + delta(pr.other_chan).value_or(0) < kRelayPackets &&
+               std::chrono::steady_clock::now() < counted_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            after = packets_sent_by_asic(*mesh, {{pr.landing_asic, landing}});
+        }
         const auto own = delta(pr.own_chan);
         const auto other = delta(pr.other_chan);
         ASSERT_TRUE(own && other) << landing << ": no telemetry on chan " << pr.own_chan << " or " << pr.other_chan;
