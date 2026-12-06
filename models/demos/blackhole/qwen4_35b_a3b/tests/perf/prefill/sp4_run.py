@@ -215,6 +215,11 @@ def main():
         default=None,
         help="DIR: per n save the GDN state / conv ring of layers 0-2 (prefill, noise-chunk prefill, oracle) + the layer-0 mixer input rows",
     )
+    ap.add_argument(
+        "--noise-cont",
+        action="store_true",
+        help="also run the teacher-forced --cont continuation from the --noise-chunk prefill state (flips / tap PCC vs the oracle: the noise-floor control of the continuation gate)",
+    )
     ap.add_argument("--text", action="store_true", help="real-text prompt (doc paragraphs) instead of random token ids")
     ap.add_argument(
         "--gsm8k", action="store_true", help="5-shot GSM8K prompt (~1K tokens, ends with 'Answer:'); --n is ignored"
@@ -560,6 +565,19 @@ def main():
                 r3 = drv2.prefill_forward(prompt.tolist(), "r1", user=lane)
                 io.sync()
                 sn2 = snap(n)
+                if a.noise_cont and last and oracle is not None and "cont_tokens" in oracle:
+                    m0, cm = lane_margin(model, io, lane), []
+                    toks_c, taps_c, _ = follow(
+                        model, r3.first_token, lane, a.cont, io, k, force=oracle["cont_tokens"], margins=cm
+                    )
+                    rec(
+                        ev="cont",
+                        n_req=n,
+                        chunk=a.noise_chunk,
+                        **cont_report(
+                            "forced", r3.first_token, m0, toks_c, taps_c, cm, oracle, oracle["first_margins"][n]
+                        ),
+                    )
                 if a.save_gdn:
                     _save_gdn(a.save_gdn, f"state_n{n}_prefill_c{a.noise_chunk}", sn2)
                 drv2.release("r1")
