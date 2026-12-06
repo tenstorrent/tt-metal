@@ -117,7 +117,7 @@ want LONG_B16 && fits LONG_B16 3000 && run_case LONG_B16 $LONG --cross-steps "$L
 # LOOP_B8: LONG_B8 again and again (rows restart at 4096 each run) until a hang (run_case exits 99 with the timeout
 # dump) or LOOP_END_BY (default 08:30Z 12-06). The hang is intermittent (hang_repro2 after step 45000; hang_repro3
 # clean past it): the clean steps total is the rate estimate. Each run fits before LOOP_END_BY at MS_PER_STEP (13.5)
-# plus LOOP_SETUP_S (360) or is shortened; no run below 10000 steps
+# plus LOOP_SETUP_S (360) or is shortened; no run below 10000 steps. LOOP_ARGS: extra case args (e.g. --cross-preload)
 if want LOOP_B8; then
   LOOP_END_BY=${LOOP_END_BY:-2026-12-06 08:30}
   tot=0; n=0
@@ -126,7 +126,7 @@ if want LOOP_B8; then
     steps=$(( left * 1000 / ${MS_PER_STEP:-14} )); [ $steps -gt "$LONG_STEPS" ] && steps=$LONG_STEPS
     [ $steps -lt 10000 ] && break
     n=$((n + 1))
-    run_case LOOP_B8_$n $LONG --cross-steps "$steps" --B 8 || { echo "[loop] run $n rc != 0: stopping"; break; }
+    run_case LOOP_B8_$n $LONG --cross-steps "$steps" --B 8 ${LOOP_ARGS:-} || { echo "[loop] run $n rc != 0: stopping"; break; }
     tot=$((tot + steps))
     echo "[loop] run $n clean: $steps steps; clean total $tot steps (B 8, 3 active rows) $(date -u +%H:%M:%SZ)"
   done
