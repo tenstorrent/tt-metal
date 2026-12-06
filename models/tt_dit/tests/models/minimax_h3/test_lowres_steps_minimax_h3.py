@@ -453,13 +453,20 @@ def _asks(lowres, refine):
         ({"last_frame": True}, False),
         ({"last_frame": True, "forwards": 3, "env": _asks(3, 1)}, False),
         ({"last_frame": True, "forwards": 4, "env": {}}, False),
-        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, False),
+        # Mystic 0.25 on v1t, a start frame, 8 + 3 forwards: at 1344x768 alone, at every length.
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, True),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "seconds": 5}, True),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(8, 3)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "size": (768, 1344)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "forwards": 4, "env": _asks(4, 3)}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025, "last_frame": True}, False),
         ({"weights": EROS_MAX_BETA7_FIX1}, False),
         ({"weights": None}, False),
     ],
 )
 def test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default(monkeypatch, job, text_only):
-    """`PROMPT_TEXT_ONLY`, read from an ErosMax v1t start-frame request of 8 + 3 forwards at 10 s 1344x768."""
+    """`PROMPT_TEXT_ONLY` and `PROMPT_TEXT_ONLY_AT`, read from an ErosMax v1t start-frame request of 8 + 3 forwards
+    at 10 s 1344x768."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
     prompts = _prompt_encodes(monkeypatch)
     job = {"weights": EROS_MAX_V1_TURBO, "forwards": 8, "env": _asks(8, 3)} | job

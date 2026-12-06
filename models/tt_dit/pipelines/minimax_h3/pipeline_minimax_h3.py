@@ -2779,6 +2779,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._lowres_weights(),
             keyframe_anchors,
             (int(os.environ.get(LOWRES_STEPS_ENV, 0)), forwards, refine_steps(os.environ)),
+            (width, height),
         )
         if text_only:
             self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
