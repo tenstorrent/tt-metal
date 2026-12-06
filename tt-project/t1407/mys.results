@@ -1,0 +1,4 @@
+mys.1 job=287 status=failed exit=7 rc=1 box=blx04: 30 clips kept under mys (mys-ex4-10-H2-s44: 24 s needed, 17 s left ) 05:37 PST
+job 287 kept part of its plan: one more job renders the rest if a job is left 05:37 PST
+mys.2 job=291 status=completed exit=0 rc=0 box=blx04: 37 clips kept under mys 06:08 PST
+chain done fail=0 jobs=2: 37 clips kept under mys 06:08 PST

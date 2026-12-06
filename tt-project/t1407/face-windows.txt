@@ -1,0 +1,16 @@
+# Task 1407: where the woman's head is in each alley clip (full-size x,y at frames 120, 150, 180), read by eye
+# from look/face-try-*.png. face1407.sh cuts a window around it for each of frames 120 150 152 154 180.
+# seed label token x120 y120 x150 y150 x180 y180
+6 A1 alley-10-A1-s6 795 448 811 439 833 446
+6 A2 alley-10-A2-s6 759 420 770 427 787 432
+6 A3 alley-10-A3-s6 791 422 812 430 828 437
+6 Fe alley-10-Fe-s6 752 438 762 443 777 453
+6 Fb alley-10-Fb-s6 757 433 768 435 786 441
+6 Fr2 alley-10-Fr2-s6 758 430 772 435 790 440
+6 Fd2 alley-10-Fd2-s6 756 428 769 433 787 438
+7 A1 alley-10-A1-s7 757 442 774 445 799 455
+7 A2 alley-10-A2-s7 762 428 779 435 791 442
+7 A3 alley-10-A3-s7 598 441 590 443 579 451
+8 A1 alley-10-A1-s8 756 445 770 451 787 463
+8 A2 alley-10-A2-s8 767 442 789 444 814 455
+8 A3 alley-10-A3-s8 744 458 758 468 777 486

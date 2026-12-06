@@ -1,0 +1,7 @@
+ID=t1407-mys
+TASK=t1407
+CONFIG=t1407-mys
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1407
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1407/run1407.sh mys 570 ex4-10-H4p-s42,ex4-10-H4t-s42,ex4-10-H3-s42,ex4-10-H4e-s42,ex4-10-H4x-s42,ex4-10-H14-s42,ex4-10-H1-s42,ex4-10-H2-s42,ex4-10-H4p-s43,ex4-10-H4t-s43,ex4-10-H3-s43,ex4-10-H4e-s43,ex4-10-H4x-s43,ex4-10-H14-s43,ex4-10-H1-s43,ex4-10-H2-s43,alley-10-A1-s6,alley-10-A2-s6,alley-10-A3-s6,alley-10-A1-s7,alley-10-A2-s7,alley-10-A3-s7,alley-10-A1-s8,alley-10-A2-s8,alley-10-A3-s8,ex4-10-H4p-s44,ex4-10-H4t-s44,ex4-10-H3-s44,ex4-10-H14-s44,ex4-10-H1-s44,ex4-10-H2-s44 ex4-10-H4e-s44,ex4-10-H4x-s44,alley-10-Fe-s6,alley-10-Fb-s6,alley-10-Fr2-s6,alley-10-Fd2-s6
