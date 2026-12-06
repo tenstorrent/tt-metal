@@ -73,6 +73,14 @@ _RING_SDPA_CHUNKS = {
     (5, 1152): (64, 128),
 }
 
+# Rows per device from which the RowParallel ff2 fuses its reduce-scatter into the matmul
+# (minimal_matmul_strided_reduce_scatter_async); below it, a plain matmul then a separate reduce-scatter.
+# Denoising ms/step on the 4x8 Blackhole Galaxy (one net, eager), fused / separate, by rows per device:
+# 736 110.8 / 90.2, 768 112.3 / 89.3, 832 108.8 / 87.9, 896 112.3 / 90.1, 960 112.1 / 88.1,
+# 1280 111.6 / 89.7, 1536 109.3 / 106.8, 1664 109.2 / 112.5, 2304 154.4 / 159.0, 2816 188.0 / 200.7,
+# 5440 478.4 / 506.3. Rows 1537..1663 were not measured.
+_FF2_FUSED_RS_MIN_ROWS = 1600
+
 
 # RoPE is applied with ttnn.experimental.rotary_embedding_llama (the INTERLEAVED
 # adjacent-pair convention, rotate via the 32x32 transformation matrix). The reference
@@ -240,7 +248,8 @@ class Ideogram4TransformerBlock(Module):
         # ff1 (ColParallel, swiglu) fuses w1 (gate) + w3 (value) and fractures its
         # inner output. On a Ring ff2 is RowParallel: it multiplies the local inner slice and
         # reduce-scatters the hidden-wide partial sums inside the matmul, which moves 4608 columns
-        # instead of gathering 12288. Elsewhere ff2 is ColParallel on the all-gathered input.
+        # instead of gathering 12288 (from _FF2_FUSED_RS_MIN_ROWS rows per device; a separate
+        # reduce-scatter below). Elsewhere ff2 is ColParallel on the all-gathered input.
         # Either way its output is fractured on hidden, matching the residual.
         self.ff1 = ColParallelLinear(
             hidden_size,
@@ -586,8 +595,10 @@ class Ideogram4TransformerBlock(Module):
         # norm(x) * (1 + scale_mlp): (1 + scale_mlp) folded into the ffn_norm1 affine.
         ff_in = self._block_norm(self.ffn_norm1, x, dynamic_weight=one_plus_scale_mlp)
         ff_hidden = self._col_parallel(self.ff1, ff_in)  # fractured on inner
-        if self.fused_agmm:
+        if self.fused_agmm and ff_hidden.shape[-2] >= _FF2_FUSED_RS_MIN_ROWS:
             ff_out = self.ff2.forward_fused_addcmul(ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config)
+        elif self.fused_agmm:
+            ff_out = self.ff2(ff_hidden, compute_kernel_config=self.matmul_compute_kernel_config)
         else:
             ff_out = self._col_parallel(self.ff2, ff_hidden)
         x = ttnn.addcmul(x, gate_mlp, self._block_norm(self.ffn_norm2, ff_out), value=1.0)
