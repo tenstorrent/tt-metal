@@ -485,7 +485,7 @@ class MtpV2Model(Qwen4Model):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``."""
         t0 = time.perf_counter()
-        if self.stats["steps"] < 3:
+        if getattr(self, "stats", {}).get("steps", 3) < 3:  # (host tests build the model with __new__)
             phase("round_start", n=self.stats["steps"])
         if (
             self._pending
@@ -576,8 +576,9 @@ class MtpV2Model(Qwen4Model):
         if not self._pending:
             raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
         self._pending = False
-        if self.stats["steps"] <= 3:
-            phase("commit_start", n=self.stats["steps"] - 1, committer=self.committer is not None)
+        steps = getattr(self, "stats", {}).get("steps", 0)  # (host tests build the model with __new__)
+        if steps <= 3:
+            phase("commit_start", n=steps - 1, committer=self.committer is not None)
         if self.committer is None:
             self.v2.set_accept(np.asarray(acc))
         else:
