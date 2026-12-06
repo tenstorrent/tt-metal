@@ -165,9 +165,7 @@ def key_chain(lat_pre, wk, gamma, iCg, iSg, P, eps):
     ucast = [v for p in phys for v in (p.x, p.y)]
     for j, (x, y) in enumerate(logical):
         rd[x][y] = [t.buffer_address() for t in ins] + [j]
-        wr[x][y] = [0, out.buffer_address(), j, x0, y0, x1, y1] + ucast
-        if x_mode:
-            wr[x][y] += [nphys.x, nphys.y]
+        wr[x][y] = [0, out.buffer_address(), j, x0, y0, x1, y1] + ucast + ([nphys.x, nphys.y] if x_mode else [])
         cp[x][y] = [j]
     reader = _kernel("kc_reader.cpp", cores, ct_rd, rd, ttnn.ReaderConfigDescriptor(), defines)
     writer = _kernel("kc_writer.cpp", cores, ct_wr, wr, ttnn.WriterConfigDescriptor(), defines)

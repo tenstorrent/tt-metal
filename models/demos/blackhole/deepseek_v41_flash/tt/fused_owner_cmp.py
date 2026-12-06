@@ -203,9 +203,11 @@ def owner_cmp(cs, prev_cs, gamma, Cg, Sg, Pf, U, n, eps):
     for j, (x, y) in enumerate(logical):
         # buffer addresses are runtime args: a captured trace keeps the addresses of its own allocations
         rd[x][y] = [t.buffer_address() for t in ins] + [j]
-        wr[x][y] = [pre.buffer_address(), out.buffer_address(), j, x0, y0, x1, y1] + ucast
-        if x_mode:
-            wr[x][y] += [nphys.x, nphys.y]
+        wr[x][y] = (
+            [pre.buffer_address(), out.buffer_address(), j, x0, y0, x1, y1]
+            + ucast
+            + ([nphys.x, nphys.y] if x_mode else [])
+        )
         cp[x][y] = [j]
     reader = _kernel("oc16_reader.cpp", cores, ct_rd, rd, ttnn.ReaderConfigDescriptor(), defines)
     writer = _kernel("oc16_writer.cpp", cores, ct_wr, wr, ttnn.WriterConfigDescriptor(), defines)
