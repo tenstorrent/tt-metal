@@ -87,3 +87,32 @@ def test_g6_zeros_vs_stock(shape, dtype, layout, device):
     ours = g6_zeros(list(shape), dtype=dtype, layout=layout, device=device)
     ttnn.synchronize_device(device)
     ttnn.deallocate(ours)
+
+
+# Refinement 7: host time per call (ours always launches one program; stock host-writes the small / RM forms).
+HOST_TIME_FORMS = MODEL_FORMS + [
+    pytest.param((1, 1, 32, 32), ttnn.int32, ttnn.TILE_LAYOUT, id="int32_tile"),
+    pytest.param((5, 96, 64), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, id="bf4b"),
+]
+
+
+@pytest.mark.parametrize("shape, dtype, layout", HOST_TIME_FORMS)
+def test_g6_zeros_host_time_vs_stock(shape, dtype, layout, device):
+    """Measurement only (no assertion): host us per call, steady state (program cache warm), for stock and ours."""
+    import time
+
+    from ttnn.operations.g6_zeros import g6_zeros
+
+    device.enable_program_cache()
+    reps = 200
+    result = {}
+    for name, fn in (("stock", ttnn.zeros), ("ours", g6_zeros)):
+        for _ in range(5):
+            ttnn.deallocate(fn(list(shape), dtype=dtype, layout=layout, device=device))
+        ttnn.synchronize_device(device)
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            ttnn.deallocate(fn(list(shape), dtype=dtype, layout=layout, device=device))
+        ttnn.synchronize_device(device)
+        result[name] = (time.perf_counter() - t0) / reps * 1e6
+    print(f"HOST_US {shape} {dtype} {layout}: stock {result['stock']:.1f} us, ours {result['ours']:.1f} us")

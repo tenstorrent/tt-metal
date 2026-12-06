@@ -199,14 +199,6 @@ def _native_topology_is_1d(dtype, layout, num_pages, aps, memory_config):
     return dtype != ttnn.bfloat8_b and num_pages * aps < NATIVE_PROGRAM_MIN_BYTES
 
 
-def _stamp_1d_topology(output):
-    """Native's host-upload topology: 1-D replicate over the tensor's mesh coordinates (host metadata only)."""
-    coords = list(output.tensor_topology().mesh_coords())
-    output.update_tensor_topology(
-        ttnn.TensorTopology(ttnn.MeshShape([len(coords)]), [ttnn.PlacementReplicate()], coords)
-    )
-
-
 def _is_sharded(memory_config):
     return memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
 
@@ -267,46 +259,103 @@ def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=N
     }
 
 
-def g6_zeros(shape, dtype=None, layout=None, device=None, memory_config=None):
-    """The ttnn.zeros signature (shape, dtype=None, layout=None, device=None, memory_config=None): native's signature and defaults
-    (bfloat16, ROW_MAJOR, host tensor when no device, DRAM interleaved when no memory_config)."""
+# Per-call fast path (Refinement 7: keep host time per call as low as the device program allows). A call whose
+# raw arguments were validated and planned before reuses that entry: no validate(), no plan derivation, no
+# ttnn.Shape / topology construction -- only allocate, stamp the cached topology, patch the address, dispatch.
+# Key: the raw arguments (element types included, so a bool dim never aliases a validated int dim) and the device.
+_CALL_CACHE = {}
+
+
+def _call_key(shape, dtype, layout, device, memory_config):
+    try:
+        dims = tuple(shape)
+        key = (dims, tuple(map(type, dims)), dtype, layout, id(device), memory_config)
+        hash(key)
+        return key
+    except TypeError:
+        return None  # unhashable argument: take the full path every time
+
+
+def _build_entry(shape, dtype, layout, device, memory_config):
+    """Full path: validate, derive the plan inputs, and return the call entry
+    [ttnn_shape, dtype, layout, mc, topology_1d_or_None, descriptor_or_None, writer_or_None, plan_key]."""
     dims = _as_dims(shape)
     dtype = DEFAULT_DTYPE if dtype is None else dtype
     layout = DEFAULT_LAYOUT if layout is None else layout
     validate(dims, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
     mc = _resolve_memory_config(memory_config)
+    key = (str(dtype), str(layout), str(mc)) + _plan_inputs(dims, dtype, layout, device, mc)
+    topology = None
+    if _native_topology_is_1d(dtype, layout, key[3], key[4], mc):
+        topology = _1d_topology(device)
+    return [ttnn.Shape(list(dims)), dtype, layout, mc, topology, None, None, key, dims]
 
+
+_TOPOLOGY_1D = {}
+
+
+def _1d_topology(device):
+    """Native's host-upload topology: 1-D replicate over the device's mesh coordinates (host metadata only)."""
+    topology = _TOPOLOGY_1D.get(id(device))
+    if topology is None:
+        topology = _TOPOLOGY_1D[id(device)] = _make_1d_topology(device)
+    return topology
+
+
+def _make_1d_topology(device):
+    probe = ttnn.allocate_tensor_on_device(ttnn.Shape([1]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device)
+    coords = list(probe.tensor_topology().mesh_coords())
+    ttnn.deallocate(probe)
+    return ttnn.TensorTopology(ttnn.MeshShape([len(coords)]), [ttnn.PlacementReplicate()], coords)
+
+
+def g6_zeros(shape, dtype=None, layout=None, device=None, memory_config=None):
+    """The ttnn.zeros signature (shape, dtype=None, layout=None, device=None, memory_config=None): native's signature and defaults
+    (bfloat16, ROW_MAJOR, host tensor when no device, DRAM interleaved when no memory_config)."""
     if device is None:
+        dims = _as_dims(shape)
+        dtype = DEFAULT_DTYPE if dtype is None else dtype
+        layout = DEFAULT_LAYOUT if layout is None else layout
+        validate(dims, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
         # No device: the host tensor native returns (nothing is written to a device).
         import torch  # host-only path: the one host-built result allowed (no device, nothing uploaded)
 
         return ttnn.from_torch(torch.zeros([int(d) for d in dims], dtype=torch.float32), dtype=dtype, layout=layout)
 
-    key = (str(dtype), str(layout), str(mc)) + _plan_inputs(dims, dtype, layout, device, mc)
-    num_pages = key[3]
-    output = ttnn.allocate_tensor_on_device(ttnn.Shape(list(dims)), dtype, layout, device, mc)
-    if _native_topology_is_1d(dtype, layout, num_pages, key[4], mc):
-        _stamp_1d_topology(output)
-    if output.buffer_num_pages() == 0:
-        return output  # zero volume: nothing to write, no program (as native)
+    call_key = _call_key(shape, dtype, layout, device, memory_config)
+    entry = _CALL_CACHE.get(call_key) if call_key is not None else None
+    if entry is None:
+        entry = _build_entry(shape, dtype, layout, device, memory_config)
+        if call_key is not None:
+            _CALL_CACHE[call_key] = entry
+    ttnn_shape, dtype, layout, mc, topology, desc, writer = entry[:7]
 
-    desc = _DESCRIPTOR_CACHE.get(key)
+    output = ttnn.allocate_tensor_on_device(ttnn_shape, dtype, layout, device, mc)
+    if topology is not None:
+        output.update_tensor_topology(topology)
+
     if desc is None:
-        aps = output.buffer_aligned_page_size()
-        assert num_pages == output.buffer_num_pages(), (num_pages, output.buffer_num_pages())
-        assert key[4] == aps, (key[4], aps)
-        if _is_sharded(mc):
-            plan = make_sharded_plan(_shard_geometry(dims, layout, mc), num_pages, aps, mc, device)
-        else:
-            plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
-        desc = create_program_descriptor(output, plan)
-        _DESCRIPTOR_CACHE[key] = desc
-    else:
-        # Only the buffer address changes between calls of one key (common RT arg 0).
+        num_pages = output.buffer_num_pages()
+        if num_pages == 0:
+            return output  # zero volume: nothing to write, no program (as native)
+        key, dims = entry[7], entry[8]
+        desc = _DESCRIPTOR_CACHE.get(key)
+        if desc is None:
+            aps = output.buffer_aligned_page_size()
+            assert num_pages == key[3], (key[3], num_pages)
+            assert aps == key[4], (key[4], aps)
+            if _is_sharded(mc):
+                plan = make_sharded_plan(_shard_geometry(dims, layout, mc), num_pages, aps, mc, device)
+            else:
+                plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
+            desc = create_program_descriptor(output, plan)
+            _DESCRIPTOR_CACHE[key] = desc
         writer = desc.kernels[0]
-        writer.common_runtime_args = [output.buffer_address()]
-        desc.kernels = [writer]
+        entry[5], entry[6] = desc, writer
 
+    # Only the buffer address changes between calls of one key (common RT arg 0).
+    writer.common_runtime_args = [output.buffer_address()]
+    desc.kernels = [writer]
     return ttnn.generic_op([output], desc)
 
 

@@ -123,3 +123,46 @@
 - Shim over ttnn's tests that call ttnn.zeros: a pytest plugin, `tests/.../g6_zeros/shim/g6_zeros_shim_plugin.py`, counts any call where g6_zeros raises and native answers. It ran over test_creation, test_full, test_cumprod, test_cumsum, test_argmax, test_sort, test_composite, test_ternary_composite, test_multi_scale_deformable_attn, test_binary_backward_device_op, test_slice, test_binary_composite (situ_glu / clamped_silu_glu) and test_prepare_conv_weights (owned storage): 112 calls, 0 refusals, all selected tests pass.
 - Issues encountered: the Tracy profiler tools are missing from this build, so `--profile` fails. The `test_g6_zeros_validation` cases for rank 0, rank 5, L1 and `device=None` are now legal calls and were replaced by bf4b + ROW_MAJOR and a non-device `device`.
 - Tests added: `test_g6_zeros_ttnn_calls.py` (25 forms vs native, plus 2 L1 dirty-destination cases); `test_g6_zeros_perf.py::test_g6_zeros_ttnn_forms_vs_stock`; the shim plugin.
+
+## Refinement 7 — No host write: every device output of g6_zeros is written by a device program
+- Date: 2026-12-06
+- What was done:
+  - Deleted `_host_write`, `_native_writes_from_host` and the module-level `torch` import. Every call with a device and non-zero volume runs exactly one program of this op. This covers ROW_MAJOR, the integer dtypes (uint8, uint16, uint32, int8, int32), bfloat4_b, small TILE tensors and every sharded placement. The only host-built result left is the host tensor returned when `device is None`; it uses a lazy `torch` import inside that branch.
+  - Interleaved (DRAM and L1): the existing R1 plan and kernel, with the form's page count and page size. That is a ROW_MAJOR row aligned to the buffer type's alignment, or one tile of the dtype. All bytes of a zero tensor are zero for every dtype, bf8b and bf4b included.
+  - Sharded (height, width and block, L1 and DRAM, ROW_MAJOR and COL_MAJOR orientation, TILE and ROW_MAJOR): new `G6ZerosShardedPlan` / `make_sharded_plan`.
+    - Each shard is one contiguous byte range of its bank, because every bank holds whole shards, partial edge shards included. So a shard is one run (first page id of the shard, pages per shard) of the **same** writer kernel, addressed through the sharded TensorAccessor.
+    - The kernel gained one CT arg, `is_sharded`, which only skips the interleaved-only ASSERTs.
+    - Shard s is written by writer core s % n. For L1 the writers are the shard grid's own cores in shard order, so each core zeroes its own shard with a local write. For DRAM shards the writers are worker cores in row-major order.
+  - Topology: an allocation carries the device's 2-D topology. Native's host upload carries a 1-D replicate topology, and native uses one for every form it writes from the host. The old gate is now `_native_topology_is_1d`, which only decides which topology metadata gets stamped (`update_tensor_topology`). The output equals native's in values, shape, padded shape, dtype, layout, memory config and topology.
+  - Zero volume: the tensor is allocated, gets the 1-D topology and is returned with no program, as native does.
+  - Host time per call: added a per-call fast path, `_CALL_CACHE`, keyed on the raw arguments (element types included) and the device. A repeat call skips validate() and plan derivation and only allocates, stamps the cached topology, patches the address and dispatches. This cut ours from ~58 to ~26 µs per call on every form.
+  - Reused: the R1 writer kernel (one CT arg added), make_plan, the descriptor cache, the program descriptor builder (`runs_per_core` attribute, shared `_core_range_set`). Added: the sharded plan, the shard-geometry derivation, the topology stamp and the call cache.
+- A/B against stock (BH p150, 110-core grid):
+  - Device kernel ns, same profiler session, stock → ours:
+    - p1 1,376,503 → 559,456
+    - p2 66,995 → 25,716
+    - p3 33,935 → 13,370
+    - p4 / FLUX 369 `(1,4,256,128)` 1,991 → 1,442
+    - Qwen 2237 / 2239 / 2240 RM: stock launches no program (host write); ours is 1,073 / 1,198 / 1,380 ns
+    - FLUX 370 `(1,24,0,128)`: no program on either side
+  - Programs per call: ours is 1 for every non-empty device form and 0 for zero volume. Stock is 1 only for interleaved TILE bf8b, or fp32/bf16 ≥ 128 KiB, and 0 otherwise.
+  - Host µs per call, steady state, `test_g6_zeros_perf.py::test_g6_zeros_host_time_vs_stock`, stock → ours:
+    - p1 1378 → 561
+    - p2 71 → 27
+    - p3 71 → 27
+    - p4 / FLUX 369 70 → 27
+    - Qwen 2240 `(16,3,2560)` 27.8 → 26.0
+    - FLUX 370 empty 11.3 → 7.7
+    - bf4b `(5,96,64)` 30.9 → 26.8
+  - **Slower than stock (host time)**:
+    - Qwen 2237 `(1,3,2560)` RM: 16.4 → 26.8
+    - Qwen 2239 `(8,3,2560)` RM: 21.8 → 26.2
+    - int32 `(1,1,32,32)` TILE: 16.2 → 26.9
+  - Why the three slower cases cannot tie: the floor of any device-program form in ttnn is one allocation plus one generic_op launch. Measured: alloc + dealloc 8.7 µs, generic_op on a cache hit 10.0 µs, address patch 1.2 µs, so ~21 µs. Stock's host write of a ≤ 15 KiB tensor costs 16 µs. Ours is within ~4–5 µs of that floor, which is Python fast-path overhead. A further cut needs a generic_op that binds the buffer address itself; the C++ `CommonBufferBinding` exists, but it is not exposed to Python.
+- Accuracy achieved: exact. Values are bit-identical to native, and so are shape, padded shape, dtype, layout, storage, memory config and topology, on all 36 ttnn-call forms (11 new sharded / integer / bf4b / L1 forms) and the 11 model forms. Dirty-destination checks are all +0.0 on 15 formerly host-written or sharded forms, partial edge shards included. Golden PCC=1.0, relative RMS=0.
+- Golden test progress: 19/19 passing.
+- Issues encountered: the native-gate predicate is still needed, but only for topology metadata (renamed `_native_topology_is_1d`). The ttnn decorators cost < 1 µs per call, so they were left in place.
+- Tests added:
+  - `test_g6_zeros_ttnn_calls.py`: program counts now expect 1 for every non-empty device form. Added 11 forms: width/block/height sharded in L1 and DRAM, COL_MAJOR ragged block, ROW_MAJOR height/width sharded, many shards per grid, uint8 RM L1, int8 TILE, bf4b L1. Added `test_g6_zeros_dirty_destination_every_placement` (15 forms).
+  - `test_g6_zeros_forms.py`: program counts are 1 for every non-empty form.
+  - `test_g6_zeros_perf.py::test_g6_zeros_host_time_vs_stock`.

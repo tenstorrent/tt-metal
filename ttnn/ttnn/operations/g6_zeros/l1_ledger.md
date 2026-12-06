@@ -9,6 +9,13 @@ buffer extent.
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_zero_source` | 1 page of `zero_source_bytes = burst_pages · aps` bytes | 1 page (the whole source of one burst; every burst reads the same bytes) | `{bank: streams → 1 per core, bank_row: streams → re-read per burst, burst: spans → burst_pages·aps bytes, mesh: streams → per device}` | output `dtype` label only; dataflow-only payload, never unpacked, never through DEST (audit 2 n/a: no compute, `fp32_dest_acc_en` irrelevant) | writer (local zero-fill) | writer (NoC write source) | whole writer kernel | Only buffer of the op — nothing to share with. Not removable: the alternative source, the 512 B hardware zero region `MEM_ZEROS_BASE` (`dev_mem_map.h:88`), would cap each write at 512 B (32× the transaction count of a 16 KiB burst); 16 KiB of L1 buys that factor. No double buffer: the content never changes, so no producer/consumer overlap exists to buy. |
 
+Refinement 7: the sharded path (height / width / block, L1 or DRAM) uses the same single `cb_zero_source`,
+sized `min(burst_pages, pages_per_shard) · aps` (≤ 16 KiB), on the writer cores only (the shard grid's own cores
+for L1; row-major worker cores for DRAM shards). It shares nothing because it is still the op's only buffer.
+Per-core footprint bound unchanged (≤ 16 384 B). Data movement: one write of every allocated shard byte
+(`num_shards · pages_per_shard · aps`, padding of a partial edge shard included); for L1 shards it is a local
+loopback write on the owning core, 0 DRAM crossings.
+
 ## Symbol table
 
 | Symbol | Meaning | Bound | Predicate establishing it |

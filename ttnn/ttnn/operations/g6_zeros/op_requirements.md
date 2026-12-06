@@ -128,7 +128,7 @@ only as an inert constant because the read-only golden conftest reads it. Shim o
 form is faster than stock (p1 580 vs 1403 us, 8192x3072 103 vs 264 us, L1 forms 46-49 vs 74-78 us); no form ties
 or loses. Host-written forms launch 0 programs on both sides (tie by construction).
 
-### [ ] Refinement 7 — No host write: every device output of g6_zeros is written by a device program
+### [x] Refinement 7 — No host write: every device output of g6_zeros is written by a device program
 
 **Type**: feature
 
@@ -140,3 +140,4 @@ or loses. Host-written forms launch 0 programs on both sides (tie by constructio
 - `grep -n "from_torch\|copy_host_to_device\|to_device\|torch.zeros" ttnn/ttnn/operations/g6_zeros/*.py` finds nothing except the host tensor returned when `device is None`.
 - The unit and golden tests that asserted zero programs for the host-written forms now assert exactly one program (or none for zero volume); the golden suite, the unit tests and `test_g6_zeros_ttnn_calls.py` (every call form of ttnn's own tests, sharded included) pass on a healthy chip.
 - The A/B against stock on the production scenarios (Qwen 2237, 2239, 2240, FLUX) is measured in device kernel duration per call, programs per call and host time per call; list every case that is slower than stock and fix it in this refinement (stock's host-written forms launch no program, so the device time of such a case cannot tie: compare its host time per call and keep it as low as the device program allows).
+**Outcome**: every device output is now written by one g6_zeros program: interleaved forms use the R1 writer, sharded forms write one run per shard through the same kernel, and zero volume launches no program. Device ns, stock → ours: p1 1,376,503 → 559,456; p2 66,995 → 25,716; p3 33,935 → 13,370; FLUX 369 1,991 → 1,442. Qwen RM is 1.07–1.38 µs on our side, where stock launches no program. Host µs per call after the new call cache: FLUX 369 70 → 27, Qwen 2240 27.8 → 26.0. Slower than stock in host time: Qwen 2237 16.4 → 26.8, Qwen 2239 21.8 → 26.2, int32 32×32 16.2 → 26.9. The floor for any program form is alloc + generic_op ≈ 21 µs. Next lever: a Python-exposed buffer binding in generic_op (the C++ `CommonBufferBinding` exists), which would drop the per-call address patch.
