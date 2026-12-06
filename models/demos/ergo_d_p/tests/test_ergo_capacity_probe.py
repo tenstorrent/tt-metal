@@ -104,9 +104,13 @@ def _runtime(mesh_device, adapter, params):
 
 
 def _free(kv) -> None:
-    for cache in kv.caches:
-        cache.k.deallocate(True)
-        cache.v.deallocate(True)
+    """Deallocate every KV tensor: each cache's K/V and sliding slabs, and the window rings."""
+    rings = getattr(kv, "rings", None)
+    held = [t for cache in kv.caches for t in (cache.k, cache.v, cache.k_sliding, cache.v_sliding)]
+    held += [rings.k, rings.v, rings.index, rings.mask] if rings is not None else []
+    for t in held:
+        if t is not None:
+            t.deallocate(True)
 
 
 def _chunk(runtime, window, start, end, slot, kv, skip_lm_head=True):
