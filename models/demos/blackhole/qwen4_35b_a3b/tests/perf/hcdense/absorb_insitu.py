@@ -44,11 +44,15 @@ ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 # Program-count budget (B6-FUSION D-81): programs removed per step by the lever and the stock floor per program.  ABSORB: 78 of the 80 HC writes
 # (the write before the PLE step and the one before the head stay).  PACK removes none (pack_copy / the packing writer REPLACE an existing copy / writer):
 # a payload lever, its saving is the all-reduce time on the ring, which this single-chip session does not have.
-PROGRAMS_REMOVED = {"QWEN4_HC_ABSORB": 78, "QWEN4_AR_PACK": 0}
+PROGRAMS_REMOVED = {
+    "QWEN4_HC_ABSORB": 78,
+    "QWEN4_AR_PACK": 0,
+    "QWEN4_HC_GATE_ROWS": 0,
+}  # GATE_ROWS removes no program: its saving is kernel time, ``--expected-us``
 FLOOR_US = 5.3  # the old per-program estimate, kept in the output as product_us
 # D-85 gate: expected saved_us = kernel us of the removed programs + GAP_US x programs_removed - kernel us added to the surviving programs; merge when the measured
 # saved_us >= 50 % of it.  ABSORB removes the HC writes: 511 us / 80 programs on the silicon census = 6.39 us of kernel each.
-KERNEL_US_REMOVED = {"QWEN4_HC_ABSORB": 6.39, "QWEN4_AR_PACK": 0.0}
+KERNEL_US_REMOVED = {"QWEN4_HC_ABSORB": 6.39, "QWEN4_AR_PACK": 0.0, "QWEN4_HC_GATE_ROWS": 0.0}
 GAP_US = 1.5
 
 
@@ -86,7 +90,7 @@ def l1_canary_replays(mesh, m, pos, nbytes=6144):
     return out
 
 
-def run_one(mesh, root, chip, layers, steps, seed, traced, canary=False):
+def run_one(mesh, root, chip, layers, steps, seed, traced, canary=False, spread=False):
     """Build the slice model under the current env, run ``steps`` steps; returns (outs [(tokens, cand)], live, replay-only dict|None)."""
     m = M.Qwen4Model(
         mesh,
@@ -96,7 +100,8 @@ def run_one(mesh, root, chip, layers, steps, seed, traced, canary=False):
         layer_ids=list(range(layers)),
         options=M.ModelOptions(split_trace=True, warm_calls=1, use_trace=traced),
     )
-    live, absorb = m.opts.live, (m.opts.hc_absorb, m.opts.pack_users())
+    hc0 = getattr(m.layers[0], "hc", {}).get("attn")
+    live, absorb = m.opts.live, (m.opts.hc_absorb, m.opts.pack_users(), getattr(hc0, "gate_rows", None))
     toks = torch.randint(0, CFG.vocab_size, (32, 40), generator=torch.Generator().manual_seed(seed))
     toks[live:] = 0  # B < 32: the dead lanes feed token 0
     m.reset_state()
@@ -122,10 +127,23 @@ def run_one(mesh, root, chip, layers, steps, seed, traced, canary=False):
         if canary:
             rep["canary"] = l1_canary_replays(mesh, m, pos)
     build_s = round(m.build_s, 1)
+    if (
+        spread and not traced
+    ):  # the router ids of the last step per layer: active experts per device range over all 32 rows vs the live rows (the dead rows route too)
+        try:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog
+
+            log = ExpertLog(m.parts, [(64 * d, 64 * d + 64) for d in range(4)], live)
+            for idx, layer in zip(m.layer_ids, m.layers):
+                log.record(idx, layer)
+            sm = log.summary()
+            spread = {k: v for k, v in sm.items() if k.startswith("mean_") or k == "live_rows"}
+        except Exception as e:  # noqa: BLE001  (no fused MoE front in this config)
+            spread = dict(err=str(e)[:120])
     m.close()
     del m
     gc.collect()
-    return outs, live, absorb, rep, build_s
+    return outs, live, absorb, rep, build_s, (spread or None)
 
 
 def same(x, y, live, n):
@@ -186,6 +204,16 @@ def main():
         "+0.7 with R in L1: prof_fused_read.py --absorb), subtracted in expected_us",
     )
     ap.add_argument(
+        "--expected-us",
+        default=None,
+        help="comma list aligned with --b: the D-85 expected_us of the lever per B (overrides the programs-removed formula; QWEN4_HC_GATE_ROWS: 80 reads x saved us = 232,200,128,0 at B=4,8,16,32)",
+    )
+    ap.add_argument(
+        "--expert-spread",
+        action="store_true",
+        help="record the active routed experts per device range (all rows vs live rows) of the last step per layer (the dead rows route too: does the flag change the expert union?)",
+    )
+    ap.add_argument(
         "--l1-canary",
         action="store_true",
         help="audit M2: after the last capture of every traced run allocate an L1 canary, replay, compare (run with TT_METAL_TRACE_ALLOC_TRACKING=1)",
@@ -205,7 +233,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=256 << 20)
     ok = True
     try:
-        for b in [int(x) for x in a.b.split(",")]:
+        for bi, b in enumerate([int(x) for x in a.b.split(",")]):
             res, us = {}, {"0": [], "1": []}
             plan = [("eager", "0"), ("eager", "1")]
             if not a.eager_only:
@@ -222,8 +250,8 @@ def main():
                 os.environ.update(env)
                 t0 = time.time()
                 try:
-                    outs, live, absorb, rep, build_s = run_one(
-                        mesh, a.root, a.slice, a.layers, a.steps, a.seed, mode == "traced", a.l1_canary
+                    outs, live, absorb, rep, build_s, spread = run_one(
+                        mesh, a.root, a.slice, a.layers, a.steps, a.seed, mode == "traced", a.l1_canary, a.expert_spread
                     )
                 finally:
                     for k, v in saved.items():
@@ -246,7 +274,7 @@ def main():
                     live=live,
                     lever=a.lever,
                     flag=flag,
-                    active=dict(absorb=absorb[0], pack_users=absorb[1]),
+                    active=dict(absorb=absorb[0], pack_users=absorb[1], gate_rows=absorb[2]),
                     mode=mode,
                     slice=a.slice,
                     layers=a.layers,
@@ -254,6 +282,7 @@ def main():
                     secs=round(time.time() - t0, 1),
                     build_s=build_s,
                     replay=rep,
+                    expert_spread=spread,
                     sha=sha(outs, a.steps),
                 )
             n = a.steps
@@ -275,6 +304,8 @@ def main():
             saved = statistics.median(us["0"]) - statistics.median(us["1"])
             removed = PROGRAMS_REMOVED.get(a.lever, 0)
             expected = removed * (KERNEL_US_REMOVED.get(a.lever, 0.0) + GAP_US) - a.added_us
+            if a.expected_us:
+                expected = float(a.expected_us.split(",")[bi])
             emit(
                 ev="gain",
                 B=b,

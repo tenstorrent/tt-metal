@@ -11,8 +11,11 @@
 //     (accumulated in dest tiles 0..3), sigmoid in place, nws_b copied to dest tiles 4..7, SFPU product, branch sum,
 //     one pack.
 // Named compile-time args: cb_x, cb_g (bf16 gamma row tiles), cb_r (fp32), cb_u, cb_nws, cb_wd, cb_wu, cb_q (partials),
-// cb_lr, cb_out; counts: branches, npart (9 down output tiles), k_tiles (8); sigmoid_mode (0 / 1 / 2).  Runtime args:
-// none.
+// cb_lr, cb_out; counts: branches, npart (9 down output tiles), k_tiles (8); sigmoid_mode (0 / 1 / 2); gate_r / gate_it
+// (QWEN4_HC_GATE_ROWS: the gate's SFPU ops (sigmoid, product, branch sum) visit only the live rows 0..2 * gate_it - 1:
+// gate_r = 1 -> VectorMode::R (faces 0 and 1 = rows 0..15), gate_it iterations per face; 0 / 8 = the whole tile).  The
+// dead rows keep the matmul pre-activation (finite, never stale: matmul_block writes every row of the dest tile).
+// Runtime args: none.
 
 #include <cstdint>
 
@@ -55,6 +58,9 @@ void kernel_main() {
     constexpr uint32_t sigmoid_mode =
         get_named_compile_time_arg_val("sigmoid_mode");  // 0 exact fp32, 1 fast approx, 2 exact bf16-precision
     constexpr bool gate_pipe = get_named_compile_time_arg_val("gate_pipe") != 0;
+    constexpr bool gate_r = get_named_compile_time_arg_val("gate_r") != 0;
+    constexpr int gate_it = get_named_compile_time_arg_val("gate_it");
+    constexpr VectorMode gate_vm = gate_r ? VectorMode::R : VectorMode::RC;
     constexpr bool fast_sigmoid = sigmoid_mode == 1;
     constexpr bool sigmoid_fp32 = sigmoid_mode == 0;
     constexpr uint32_t pass_tiles = 8;  // dest tiles per matmul pass (32-bit dest, full sync)
@@ -225,19 +231,19 @@ void kernel_main() {
                 matmul_block(c_lr, c_wu, kt, b * k_tiles + kt, b, 0, 1, 1, 1);
             }
             sigmoid_tile_init<fast_sigmoid>();
-            sigmoid_tile<VectorMode::RC, fast_sigmoid, sigmoid_fp32>(b);
+            sigmoid_tile<gate_vm, fast_sigmoid, sigmoid_fp32, gate_it>(b);
             reconfig_data_format_srca(c_wu, c_nws);
             copy_init(c_nws);
             copy_tile(c_nws, b, branches + b);
             mul_binary_tile_init();
-            mul_binary_tile<true>(b, branches + b, b);
+            mul_binary_tile<true, gate_it>(b, branches + b, b, gate_vm);
             if (b == 1) {
                 add_binary_tile_init();
-                add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 1, 0);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 1, 0, gate_vm);
             } else if (b == 3) {
                 add_binary_tile_init();
-                add_binary_tile<ckernel::DstRoundingMode::Default, true>(2, 3, 2);
-                add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 2, 0);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(2, 3, 2, gate_vm);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 2, 0, gate_vm);
             }
         }
         wu.pop_front(branches * k_tiles);
@@ -275,7 +281,7 @@ void kernel_main() {
             DeviceZoneScopedN("g_sig");
             sigmoid_tile_init<fast_sigmoid>();
             for (uint32_t b = 0; b < branches; ++b) {
-                sigmoid_tile<VectorMode::RC, fast_sigmoid, sigmoid_fp32>(b);
+                sigmoid_tile<gate_vm, fast_sigmoid, sigmoid_fp32, gate_it>(b);
             }
         }
         {
@@ -292,15 +298,15 @@ void kernel_main() {
             DeviceZoneScopedN("g_mul");
             mul_binary_tile_init();
             for (uint32_t b = 0; b < branches; ++b) {
-                mul_binary_tile<true>(b, branches + b, b);
+                mul_binary_tile<true, gate_it>(b, branches + b, b, gate_vm);
             }
         }
         {
             DeviceZoneScopedN("g_add");
             add_binary_tile_init();
-            add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 1, 0);
-            add_binary_tile<ckernel::DstRoundingMode::Default, true>(2, 3, 2);
-            add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 2, 0);
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 1, 0, gate_vm);
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(2, 3, 2, gate_vm);
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 2, 0, gate_vm);
         }
         tile_regs_commit();
         out.reserve_back(1);

@@ -33,6 +33,13 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 # above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
 # (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
 R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
+
+
+def gate_rows_on() -> bool:
+    """``QWEN4_HC_GATE_ROWS=1`` (default OFF): the HC read's gate (sigmoid / silu / product / branch sum) runs on the live rows only (``gr_read(..., gate_rows=n)``); read at layer build."""
+    return os.environ.get("QWEN4_HC_GATE_ROWS") == "1"
+
+
 RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
 
 
@@ -337,6 +344,7 @@ class ConverterLayer:
         unit = L.Unit(spec.index, b.weights_root)
         layout = b.shared.setdefault("gr_layout", L.grr.Layout(mesh))
         self.hc = {w: L.Hc(mesh, unit, w, layout, hc_wdtype()) for w in ("attn", "mlp")}
+        self.set_hc_live_rows(b.opts.live)
         if self.kind == "gdn":
             aux = ttnn.DRAM_MEMORY_CONFIG if os.environ.get("QWEN4_GDN_RING_DRAM") else ttnn.L1_MEMORY_CONFIG
             n_dram = int(
@@ -384,10 +392,17 @@ class ConverterLayer:
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
 
+    def set_hc_live_rows(self, n):
+        """The live rows (a prefix of the tile) of the HC reads' gate: ``QWEN4_HC_GATE_ROWS=1`` only (``gr_read(gate_rows=n)``; the dead rows then hold finite junk)."""
+        if gate_rows_on():
+            for h in self.hc.values():
+                h.gate_rows = n
+
     # ---- WP2 (MTP k=1): two rows per user ------------------------------------------------------------------------------------------------
     def enable_rows2(self, shift, shared):
         """``shared`` = ``BuildContext.shared`` of the model: the scratch gdn out and the pass-2 QSA inputs are shared across layers."""
         chip = self.mix.chip
+        self.set_hc_live_rows(2 * shift.live)  # rows B..2B-1 are the d rows
         if self.kind == "gdn":
             from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 
@@ -416,6 +431,7 @@ class ConverterLayer:
     def enable_v2(self, v2):
         """``v2`` = ``mtp_v2.V2Ctx`` (row shift, accept masks, lane permutations, shared scratch): GDN gets the role-keyed ring + commit, QSA the
         compact <-> (user, row) lane permutations around its lanes chain."""
+        self.set_hc_live_rows(getattr(v2, "live_rows", 2 * v2.B))  # k = 1: 2 B rows (k = 2 / 3: the round's (k + 1) B)
         if self.kind == "gdn":
             self.mix.enable_v2(v2)
         else:
