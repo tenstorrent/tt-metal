@@ -21,8 +21,14 @@ ap.add_argument("--mode", required=True, choices=["synthetic", "block"])
 ap.add_argument("--live", type=int, required=True)
 ap.add_argument("--trim", type=float, default=1.0091)
 ap.add_argument("--fidelity", default="LoFi")
-ap.add_argument("--actives", default="8,20")
+ap.add_argument("--actives", default="8,20", help="empty: skip the trace timing (the simulator has no trace)")
 ap.add_argument("--out", required=True)
+ap.add_argument("--save", default="", help="save every case's (stock, fold) output bits to this .pt (a simulator run)")
+ap.add_argument(
+    "--ref",
+    default="",
+    help="a .pt saved by --save (the simulator): every case is bit-compared with it (mismatch = finding)",
+)
 a = ap.parse_args()
 fo = open(a.out, "a")
 
@@ -32,6 +38,10 @@ def rec(**k):
     print(s, flush=True)
     fo.write(s + "\n")
     fo.flush()
+
+
+SAVED, REF = {}, (torch.load(a.ref) if a.ref else {})
+MISMATCH = []
 
 
 def bits(t):
@@ -65,6 +75,14 @@ try:
             finite=bool(torch.isfinite(f).all()),
             max_abs_live=float((s[:B] - f[:B]).abs().max()),
         )
+        SAVED[case] = dict(stock=bits(s).clone(), fold=bits(f).clone())
+        if case in REF:  # the simulator's bits for the same deterministic inputs
+            r["sim_fold_equal"] = bool(torch.equal(SAVED[case]["fold"], REF[case]["fold"]))
+            r["sim_stock_equal"] = bool(torch.equal(SAVED[case]["stock"], REF[case]["stock"]))
+            if not (r["sim_fold_equal"] and r["sim_stock_equal"]):
+                MISMATCH.append(case)
+        elif REF:
+            r["sim_ref"] = "missing"
         rec(**r)
         assert live_equal and dead_is_shared and r["finite"], f"anomaly in {case}"
 
@@ -148,7 +166,7 @@ try:
         def fold_block():
             return se.block_fused(fold_tail, sh)
 
-        for act in [int(v) for v in a.actives.split(",")]:
+        for act in [int(v) for v in a.actives.split(",") if v]:
             idx, sc = es.route_active(g, geo, act)
             se.set_inputs(torch.randn(geo.tokens, geo.hidden).to(torch.bfloat16), idx, sc)
             res = {}
@@ -163,5 +181,7 @@ try:
             )
             rec(ev="perf", active=act, live=B, **res)
 finally:
-    rec(ev="closing")
+    if a.save:
+        torch.save(SAVED, a.save)
+    rec(ev="closing", saved=a.save or None, cases=len(SAVED), sim_mismatch=MISMATCH)
     ttnn.close_mesh_device(mesh)

@@ -371,7 +371,12 @@ class StockExperts:
         self.tile_mem = ttnn.L1_MEMORY_CONFIG
         if sharded_out:
             shards = k * t // 32
-            grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(shards - 1, 0))])
+            width = 8  # <= 8 shard cores per row: T=32 keeps (0..7, 0); T=64 (16 shards) = 8 x 2 (a 16-wide row does not exist on the 12-wide grid)
+            rows, rem = divmod(shards, width)
+            ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(width - 1, rows - 1))] if rows else []
+            if rem:
+                ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, rows), ttnn.CoreCoord(rem - 1, rows)))
+            grid = ttnn.CoreRangeSet(ranges)
             self.out_mem = ttnn.MemoryConfig(
                 ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
                 ttnn.BufferType.L1,
