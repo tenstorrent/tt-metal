@@ -24,7 +24,7 @@ echo $$ > $PIDF
 # more for what the clock left, the two ErosMax jobs of the hash check (ltx-rt and the head), the 10-seed job of the
 # better arm and one more for its rest, one spare.
 CAP=8
-case ${2:-} in v1tb) SHA=2e9396fa93401a5417cbdcd59b87b8f5cd665f2c; TREE="ltx-rt" ;; *) SHA=8f7435b421881cebe048b541a5cf432f2ea2b7d3; TREE="the task's head" ;; esac
+case ${2:-} in v1tb) SHA=2e9396fa93401a5417cbdcd59b87b8f5cd665f2c; TREE="ltx-rt" ;; q7al) SHA=1f9728c085661fbdeda58b33bd0533edae5f308c; TREE="the landing head" ;; *) SHA=8f7435b421881cebe048b541a5cf432f2ea2b7d3; TREE="the task's head" ;; esac
 RUN=run1388.sh
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
