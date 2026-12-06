@@ -99,7 +99,7 @@ inline void _llk_unpack_AB_custom_mm_init_(
     if constexpr (clear_src)
     {
         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK);
-        TTI_UNPACR_NOP(SrcB, p_unpacr_nop::UNP_ZEROSRC);
+        TTI_UNPACR_NOP(p_srcs::SrcB, p_unpacr_nop::UNP_ZEROSRC);
     }
 
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
@@ -138,19 +138,19 @@ inline void _llk_unpack_AB_custom_mm_run_(
     {
         for (std::uint32_t ct = 0; ct < ct_dim; ct++)
         {
-            TTI_UNPACR_COMMON(SrcA, 0b00000000, 1); // in1 tile, set dvalid
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // in1 tile, set dvalid
             if (ct == 0)
             {
                 if (b_face_split)
                 {
                     // face 0 to SrcB row 0, face 1 to row 16 (the Z counters step a face in L1 and in SrcB)
-                    TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-                    TTI_UNPACR_COMMON(SrcB, 0b00010001, 1);            // set dvalid
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 1);    // set dvalid
                     TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0101); // ch0_z = ch1_z = 0
                 }
                 else
                 {
-                    TTI_UNPACR_COMMON(SrcB, 0b00000000, 1); // in0 tile (both faces), set dvalid
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000000, 1); // in0 tile (both faces), set dvalid
                 }
                 bump_base<THCON_SEC1_REG3_Base_address_ADDR32>(GPR_ADDR_B, GPR_STEP_B);
             }
