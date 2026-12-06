@@ -444,7 +444,8 @@ def run(args):
     ok = True
     try:
         t0 = time.time()
-        st = DeviceState(mesh, B=B, max_ctx=args.max_ctx, layers=layers, cache_dir=cache_dir)
+        st = DeviceState(mesh, B=B, max_ctx=args.max_ctx, layers=layers, cache_dir=cache_dir,
+                         num_blocks=args.num_blocks)  # fmt: skip
         # --fill: the QSA caches extended to --time-pos with random keys at the prefill's statistics (timing only: the
         # correctness checks then fail by construction); without it the cache past P is empty (all-tie top-k)
         st.load_prefilled(gdir, range(B), fill_to=args.time_pos if args.fill else None)
@@ -616,6 +617,9 @@ def main():
     p.add_argument("--cross-pos", default=None,
                    help="served repro: active rows' positions (comma list; other rows idle), page-table growth across "
                    "vLLM 1024-token blocks (fill: --time-pos >= the largest, with --fill)")  # fmt: skip
+    p.add_argument("--num-blocks", type=int, default=None,
+                   help="KV pool in 128-token device blocks (default B x max-ctx blocks; the served gpqa_cut8 pool: "
+                   "5392 = 8 x 674 vLLM blocks). Slots past the pool get no blocks (idle rows only)")  # fmt: skip
     p.add_argument("--cross-steps", type=int, default=600)
     p.add_argument("--cross-every", type=int, default=25, help="--cross-pos: sync + progress line every N steps")
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")

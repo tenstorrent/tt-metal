@@ -18,7 +18,13 @@ if [ -n "$START_BY" ] && [ "$(date +%s)" -gt "$(date -u -d "$START_BY" +%s)" ]; 
 fi
 M=models.autoports.qwen_qwen4_35b_a3b.tests
 BASE="python -m $M.test_decode_stack --layers 0-39 --steps 1 --tiny --head --trace --max-ctx 172032 --fill"
-CROSS="$BASE --time-pos 102124 --cross-pos 101764,102088,102124 --cross-steps 800"
+# the served gpqa_cut8 KV pool (674 vLLM blocks = 5392 device blocks): B x max-ctx blocks does not fit DRAM at B 8
+# (slots 0-3 get blocks at max-ctx 172032: the active rows)
+NB="--num-blocks 5392"
+CROSS="$BASE $NB --time-pos 102124 --cross-pos 101764,102088,102124 --cross-steps 800"
+CROSS131="$BASE $NB --time-pos 131000 --cross-pos 130900,130950,131000 --cross-steps 300"
+CASES=${CASES:-"STEP_AR CROSS_B8 CROSS_B3 FIXED LONG_B8"}
+want() { case " $CASES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 FIXED="$BASE --time-iters 200 --distinct"
 
 run_case() {  # name, command...: the case's output goes to the job log (devjob's hang watchdog sees it) and a file
@@ -52,12 +58,14 @@ run_case() {  # name, command...: the case's output goes to the job log (devjob'
 # fabric all-reduce program (test_mk_far, B 8 tiny) STEP_AR_N (default 9.5M) times back to back, progress + result /
 # GEN check every 0.5M; ~2-5 min
 STEP_AR_N=${STEP_AR_N:-9500000}
-run_case STEP_AR python -m $M.test_mk_far --bs 8 --tiny --soak "$STEP_AR_N" --soak-every 500000 --soak-per-trace 500 --trace-mb 64
-run_case CROSS_B8 $CROSS --B 8; c8=$?
-run_case CROSS_B3 $CROSS --B 3; c3=$?
-run_case HANG_B8_100000 $FIXED --B 8 --time-pos 100000
-run_case HANG_B8_131072 $FIXED --B 8 --time-pos 131072
-run_case HANG_B3_100000 $FIXED --B 3 --time-pos 100000
+c8=0; c3=0
+want STEP_AR && run_case STEP_AR python -m $M.test_mk_far --bs 8 --tiny --soak "$STEP_AR_N" --soak-every 500000 --soak-per-trace 500 --trace-mb 64
+want CROSS_B8 && { run_case CROSS_B8 $CROSS --B 8; c8=$?; }
+want CROSS131_B8 && run_case CROSS131_B8 $CROSS131 --B 8
+want CROSS_B3 && { run_case CROSS_B3 $CROSS --B 3; c3=$?; }
+if want FIXED; then  # every row active: B 3 only (B 8 x 100K+ positions exceeds the DRAM pool)
+  run_case HANG_B3_100000 $FIXED --B 3 --time-pos 100000
+fi
 # step count, not position: the served run made ~100-110K consecutive replays with no prefill between. One trace, B=8
 # with 3 active rows from 4096, LONG_STEPS (default 140000) replays without a reset (positions reach ~144K, page-table
 # reloads every 1024 steps as served). Only when both crossing cases passed, and only if it can end by LONG_END_BY
@@ -65,9 +73,11 @@ run_case HANG_B3_100000 $FIXED --B 3 --time-pos 100000
 LONG_STEPS=${LONG_STEPS:-140000}
 LONG_END_BY=${LONG_END_BY:-2026-12-06 09:00}
 LONG_EST_S=${LONG_EST_S:-2700}
-if [ $c8 = 0 ] && [ $c3 = 0 ]; then
+if ! want LONG_B8; then
+  :
+elif [ $c8 = 0 ] && [ $c3 = 0 ]; then
   if [ $(( $(date +%s) + LONG_EST_S )) -le "$(date -u -d "$LONG_END_BY" +%s)" ]; then
-    run_case LONG_B8 $BASE --time-pos 4300 --cross-pos 4096,4200,4300 --cross-steps "$LONG_STEPS" --cross-every 1000 --B 8
+    run_case LONG_B8 $BASE $NB --time-pos 4300 --cross-pos 4096,4200,4300 --cross-steps "$LONG_STEPS" --cross-every 1000 --B 8
   else
     echo "LONG_B8: skipped (would not end by $LONG_END_BY)"
   fi
