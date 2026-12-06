@@ -149,6 +149,24 @@ def cmp(a):
                 print(tag, mode, "replay_only_us", d["replay_only"])
 
 
+FLOOR_US = 5.3  # stock program floor (B6-FUSION program-count budget, D-81)
+
+
+def gain(a):
+    """D-81 record: replay-only us of the flag-off run ``a.a`` and the flag-on run ``a.b`` (both ``run --modes traced``), the programs removed per step and the
+    ratio ``saved_us / (programs_removed * 5.3 us)`` (merge gate: >= 0.5, or explained)."""
+    x, y = torch.load(a.a, weights_only=False), torch.load(a.b, weights_only=False)
+    off, on = x["res"]["traced"]["replay_only"], y["res"]["traced"]["replay_only"]
+    saved = off["median_us"] - on["median_us"]
+    product = a.programs_removed * FLOOR_US
+    print(json.dumps(dict(
+        ev="gain", B=a.B, replay_us_off=off["median_us"], replay_us_on=on["median_us"], saved_us=round(saved, 1),
+        programs_removed=a.programs_removed, product_us=round(product, 1),
+        ratio=round(saved / product, 2) if product else None, est_saved_us=a.est_us,
+        est_ratio=round(saved / a.est_us, 2) if a.est_us else None,
+    )))  # fmt: skip
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", default=None, help="log label (run_int.sh passes it)")
@@ -166,9 +184,15 @@ def main():
     c = sub.add_parser("cmp")
     c.add_argument("a")
     c.add_argument("b")
+    g = sub.add_parser("gain")
+    g.add_argument("a", help="flag-off traced run (.pt)")
+    g.add_argument("b", help="flag-on traced run (.pt)")
+    g.add_argument("--programs-removed", type=int, required=True)
+    g.add_argument("--B", type=int, default=4)
+    g.add_argument("--est-us", type=float, default=0.0, help="the estimate of the lever (the 50 % gate)")
     a = ap.parse_args()
     t0 = time.time()
-    run(a) if a.cmd == "run" else cmp(a)
+    {"run": run, "cmp": cmp, "gain": gain}[a.cmd](a)
     print(f"done in {time.time() - t0:.0f}s")
 
 

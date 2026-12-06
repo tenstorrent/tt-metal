@@ -564,10 +564,28 @@ class PleRowsAdapter:
         self.pre.close()
 
 
-def build_driver(model, io: MeshIO, chunk: int = 4096, *, lanes: int = 32, max_ctx: int = 8192, ple_threads: int = 8):
+PRODUCT_G_OFFSET = 2e-5  # the PREFILL product config (b6 window part 2): compensates the scan op's TF32 truncation, 8K state gain 0.9779 -> 0.9911
+
+
+def set_g_offset(model, g_offset: float) -> None:
+    """Set the GDN prefill ``g += c`` compensation on every GDN layer of a built model (the code default stays 0 = off: bit-identical regressions)."""
+    for layer in model.layers:
+        if layer.pf.gp is not None:
+            layer.pf.gp.g_offset = float(g_offset)
+    print(
+        f"*** SP4 PREFILL GDN g_offset = {g_offset:g} on {sum(l.pf.gp is not None for l in model.layers)} GDN layers ***",
+        flush=True,
+    )
+
+
+def build_driver(
+    model, io: MeshIO, chunk: int = 4096, *, lanes: int = 32, max_ctx: int = 8192, ple_threads: int = 8, g_offset=None
+):
     """The SP4 ``PrefillDriver`` of a decode ``Qwen4Model`` that was built inside a ``MeshSlices`` with ``sp4_layer_factory`` / ``sp4_parts_factory``
     (``io`` = its ``MeshIO``): ``driver.prefill_forward(tokens, request_id, user=lane)`` fills the lane's decode state and returns the first token.
     Returns (driver, ops, seams)."""
+    if g_offset is not None:
+        set_g_offset(model, g_offset)
     ops = Sp4Ops(model, io, getattr(model.parts, "ple_pf", None))
     seams = MeshSeams(io, model)
     backend = sp4.Sp4Backend([ops], devices=io.k, resolve_mesh=seams)
