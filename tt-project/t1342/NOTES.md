@@ -94,3 +94,18 @@ P = /home/smarton/fasth3/private/blur-cardref, REF = /home/smarton/fasth3/data/t
    hand-off, my stale .git/index.lock of 09:31 PST (removed 09:33 PST), ledger entry #7394, and the follow-up: the
    tree's learned upscaler raises instead of falling back to one pass under 9 latent frames (job 993).
 8. ttp obligation progress o496 every 2 h (last 13:05 PST by run 4926; fin1342 records one after stage A).
+
+## Run 4952 (16:53-17:25 PST 12-05): the reading, final
+- fin1342 rc 0; the CPU card clip is whole (pieces.log: 11 pieces, 32,678 s = 9.1 h on 4 threads, 07:46-16:51 PST).
+- Reading by RULE-CARDREF.txt: MODEL'S OWN. Head window, frames 8 / 16 / 21: cpu-card 1.63 / 1.99 / 2.02, dev-card-alloff
+  1.69 / 2.17 / 2.23 (the card is 0.06 / 0.18 / 0.21 under the twin, within 0.3); AI look at look-head-f8/f21-cpu-alloff.jpg
+  and crops-chest-f8-f16-f21.jpg: no single strands on either, the two look alike; Console shows tufts. Final latents PCC
+  0.9964 (p2-compare.txt). cpu-served-grid not run (coordinator 07:25 PST: only on 'ours').
+- Chest window: the fur fills it at every frame on every arm and on Console's three clips (look); no window moved.
+- RULE-CARDPULSE.txt written 16:55 PST (header says 17:00) before any pulse number was read, sha256 e055c8443f33...;
+  table-cardpulse.txt (cardpulse1342.py): the model's own on both windows (sign text card 1.54, twin 1.59, twin-rv 1.52;
+  leaves 1.75 / 1.94 / 1.86). ROWS note sent 17:08 PST.
+- Not started: the folded follow-up of task 1360 (decode-side filter test) - budget; it is a followups entry.
+- Leads handed on as follow-ups: the tree's start-frame conditioning (picture in the prompt too) reads 0.3-0.4 under the
+  card's text-only prompt on the head window and far lower on the chest window (one seed, 22 frames); the upscaler raise
+  under 9 latent frames (job 993).
