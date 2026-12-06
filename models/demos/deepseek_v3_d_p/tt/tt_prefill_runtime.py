@@ -1140,10 +1140,12 @@ class TtPrefillRuntime:
             self._forward_traced(kv_caches)
             ttnn.synchronize_device(self.mesh_device)
 
+        region_before = controller.trace_bytes()  # (the whole trace region in use, not one controller's captures)
         controller.begin_capture()
         out = self._forward_traced(kv_caches)
         controller.end_capture()
         ttnn.synchronize_device(self.mesh_device)
+        full_bytes = controller.trace_bytes() - region_before
         # Allocated inside the capture: the trace owns that address.
         get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
         # Non-last rank: the persistent output activation the replay refreshes each chunk.
@@ -1154,7 +1156,7 @@ class TtPrefillRuntime:
             f"[trace] captured {self.config.num_layers}-layer chunk forward = {controller.num_segments} segments, "
             f"{controller.trace_bytes() / (1024 * 1024):.2f} MB"
         )
-        if self._dispatch_capture_possible():
+        if self._dispatch_capture_possible(full_bytes):
 
             def capture(dispatching):
                 dispatching.begin_capture()
@@ -1238,18 +1240,20 @@ class TtPrefillRuntime:
                 f"[trace] {len(self._controllers_by_real_count) + 1} packed captures; trace region in use "
                 f"{controller.trace_bytes() / 2**20:.2f} MB"
             )
-        if self._dispatch_capture_possible():
+        if self._dispatch_capture_possible(full_bytes):
             partials = {}
 
             def capture(dispatching):
+                before = dispatching.trace_bytes()
                 dispatching.begin_capture()
                 self._outputs_into_persistent(self._forward_traced(kv_caches), capture=True)
                 dispatching.end_capture()
                 ttnn.synchronize_device(self.mesh_device)
                 get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
+                # The dispatching full capture bounds each dispatching partial.
+                dispatching_bytes = dispatching.trace_bytes() - before
                 for real in self._controllers_by_real_count:
-                    region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
-                    if region.total_bytes_free_per_bank * region.num_banks < full_bytes:
+                    if self._trace_room() < dispatching_bytes:
                         break  # (those counts replay the dispatching full capture)
                     partial = SubDeviceTraceController(self.mesh_device)
                     self.model.set_trace_controller(partial)
@@ -1457,21 +1461,29 @@ class TtPrefillRuntime:
         if planner is not None:
             planner.full_layers_dispatch = on and self._full_layers_planner() is not None
 
-    def _dispatch_capture_possible(self) -> bool:
-        """Whether a second capture, with full layers dispatching, fits beside the first and can share its outputs:
-        its copies into them would follow an MTP variant region, which must end a capture, so a rank with both
-        captures one forward."""
+    def _trace_room(self) -> int:
+        """The largest contiguous free run of the trace region (bytes per device): what one more capture can take."""
+        region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
+        return region.largest_contiguous_bytes_free_per_bank * region.num_banks
+
+    def _dispatch_capture_possible(self, full_bytes: int) -> bool:
+        """Whether a second capture, with full layers dispatching, fits beside the first (`full_bytes`: the gathering
+        full forward's capture). The dispatching capture also records each full layer's plan and dispatch (measured
+        about 5% more on GLM-5.3's 39-layer stages, not bounded), and a capture that does not fit is fatal, so it
+        needs a quarter more than the gathering one."""
         if self._full_layers_planner() is None:
             return False
-        if self.config.mtp_levels and (self._trace_output is not None or self._trace_indices_out is not None):
-            logger.warning("[trace] full layers gather at every length: an MTP rank with outputs captures one forward")
-            return False
-        region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
-        free, used = region.total_bytes_free_per_bank * region.num_banks, self._controller.trace_bytes()
-        if free < used:
+        # Its copies into the first capture's outputs must not follow the MTP predictor's variant region, which ends a
+        # capture: the predictor runs on the last rank, which has no outputs.
+        assert self.mtp_predictor is None or (
+            self._trace_output is None and self._trace_indices_out is None
+        ), "an MTP predictor rank with outputs cannot take the dispatching capture"
+        free = self._trace_room()
+        need = 1.25 * full_bytes
+        if free < need:
             logger.warning(
                 f"[trace] {free / 2**20:.1f} MB of the trace region left for the full-layer dispatch capture, less "
-                f"than the {used / 2**20:.1f} MB in use: full layers gather at every length (raise "
+                f"than the {need / 2**20:.1f} MB it may take: full layers gather at every length (raise "
                 "PREFILL_TRACE_REGION_SIZE)"
             )
             return False
