@@ -5,7 +5,7 @@
 #include "stripe_layout.hpp"
 
 #include <algorithm>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 
 namespace ttml::metal::ops::minimal_matmul_row_reduce_scatter_async {
