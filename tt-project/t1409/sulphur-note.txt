@@ -1,0 +1,26 @@
+Candidates for your own A/B on the Mystic (v1tm025) 4-step jobs at 10 s 1344x768; not a default change. From FastH3 task #1409. Files: P = /home/smarton/fasth3/private/mystic-h4x.
+
+PART 1, start-picture job. H4x = 4 small + 3 full Euler forwards, text-only prompt.
+Request keys: num_inference_steps 5 and, each with the prefix MINIMAX_H3_: LOWRES_STEPS=4, LOWRES_SCALE=2/3, LOWRES_UPSCALE=learned, REFINE_STEPS=3, SAMPLER=euler, PROMPT_KEYFRAMES=0, PROMPT_REUSE=0.
+Load key: MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors (364,309,088 bytes, sha256 e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9).
+Lowest ltx-rt commit: 3170ed33b257.
+Off switch: LOWRES_STEPS=0 with PROMPT_KEYFRAMES=1, as you serve now.
+Hedgehog, still scene, seeds 42-44, H4x / one pass of 4 as served (FastH3 task #1407's judge.txt): fur flicker 1.96 / 2.93, sign text 1.19 / 2.07, background kept_min 0.430 / 0.229, luma at frame 120 -1.33 / -8.40, near copies at most 0.4% in both. One miss: seed 44's mod-3 low phase 0.74 / 0.89.
+Orbit (camera move), seeds 42-44 (P/rows/orbit.txt). Three lines of my rule MISS:
+- O1 still-pixel luma at frame 120: -1.27 / 1.17. Still pixels are 14-20% of the frame here; plain mean -11.54 / -12.11 (H4x 0.57 brighter).
+- O3 fur flicker x1.047 (bar x1.03) beside x1.11 more motion: about 1.05 per unit of motion.
+- O4 background kept_min 0.236 / 0.279; seed 42 differs (0.237 / 0.356); no cell swims.
+Holds: motion x1.11, faces whole in both, near copies at most 0.41%, O8 VBench dynamic_degree 1, 1, 1 / 1, 1, 1. Fur detail at frame 8: 0.875 / 0.654 of the picture's.
+Seconds a clip: 10.57 / 9.52 (+1.05).
+Pairs (served left, H4x right): P/pairs/orbit-s42.mp4, -s43, -s44.
+One pass of 4 keeps PROMPT_KEYFRAMES=1: text alone misses there (FastH3 task #1405's rows). Never LCM with the picture in the prompt on Mystic.
+
+PART 2, text job. Fe = 4 small + 3 full Euler forwards.
+Keys: H4x's except PROMPT_KEYFRAMES, which has no effect on a text job; sent without H3_SOL_DENSE_JOB (the load has H3_SOL_ATTN=0); the same load key.
+Market scene, closer face, seeds 6, 7, 8, same noise (P/rows/faces-look.txt, P/crops/): one pass as served garbles the eyes on seed 6 (frame 180) and seed 8 (frames 116-124 and 180); Fe keeps them whole on all three; seed 7 is whole in both. A2 (Fe with SAMPLER=lcm) also keeps them.
+Near copies, % of frames, as served / Fe: market 0 / 0, 0 / 0, 0 / 0.83; alley seeds 7, 8: 0.41 / 0.41, 0 / 0.83. Mean frame difference: market 2.28 / 2.92, 2.65 / 3.32, 2.94 / 2.57; alley 9.09 / 9.13, 8.53 / 8.94.
+Seconds: as served 9.01-9.16, Fe 10.11-10.90 (about +1.0), A2 10.73-11.46 (about +1.9).
+The held frame needs the picture in the prompt, so that reason for one pass does not apply to text jobs.
+Limits: 3 seeds a scene, an AI look only (no person has looked), the prompt is ours.
+@SCORES@
+[Authored by AI]
