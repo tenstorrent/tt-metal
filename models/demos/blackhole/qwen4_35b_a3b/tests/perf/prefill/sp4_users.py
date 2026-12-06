@@ -262,10 +262,25 @@ def run_equal(a, rec, model, io, driver, chips):
 
 def run_gsm8k(a, rec, model, io, driver):
     sys.path.insert(0, str(Path(sr.__file__).resolve().parents[1] / "mtp"))
-    from gsm8k_batches import load_rows
+    from gsm8k_batches import fewshot_prefix, load_rows
 
     rows, tk = load_rows(192, a.nq)
-    prompts_all = [tk.encode(r[0]).ids for r in rows]
+    prefix = (
+        fewshot_prefix(a.fewshot) if a.fewshot else ""
+    )  # k-shot: every prompt starts with the same k solved TRAIN examples (long prompts: p >= 128)
+    prompts_all = [tk.encode(prefix + r[0]).ids for r in rows]
+    if prefix:
+        npre = len(tk.encode(prefix).ids)
+        assert all(
+            x[:npre] == prompts_all[0][:npre] for x in prompts_all
+        ), "the few-shot prefix must tokenize identically in every prompt"
+        rec(
+            ev="fewshot",
+            k=a.fewshot,
+            prefix_tokens=npre,
+            plen_min=min(map(len, prompts_all)),
+            plen_max=max(map(len, prompts_all)),
+        )
     order = sorted(range(len(rows)), key=lambda q: (len(prompts_all[q]), q)) if a.sorted else list(range(len(rows)))
     PF.mkdir(parents=True, exist_ok=True)
     for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
@@ -273,7 +288,8 @@ def run_gsm8k(a, rec, model, io, driver):
         qidx = order[U * b : U * (b + 1)]
         prompts = [prompts_all[q] for q in qidx]
         plen = [len(x) for x in prompts]
-        p = 0 if a.p == "0" else (min(plen) if a.p == "auto" else int(a.p))
+        p, policy = lockstep.choose_p(plen, None if a.p == "auto" else int(a.p), a.min_n)
+        rec(b=b, **policy)  # SP4 prefill only from QWEN4_PREFILL_MIN_N (default 128) tokens on, else prefill by decode
         t0 = time.time()
         model.reset_state()
         io.sync()
@@ -313,7 +329,10 @@ def run_gsm8k(a, rec, model, io, driver):
             r = model.step(torch.tensor(fed + [0] * (LANES - U), dtype=torch.int64))
             return [int(x) for x in r.tokens[:U]]
 
-        ids = lockstep.decode(prompts, p, a.steps, step, first)
+        total = a.steps or (
+            max(plen) + 271 if a.fewshot else 345
+        )  # 345 = the 0-shot baseline dumps; k-shot: 271 generated tokens after the longest prompt
+        ids = lockstep.decode(prompts, p, total, step, first)
         io.sync()
         for u in range(U) if p else ():
             driver.release(f"q{b}_{u}")
@@ -333,12 +352,13 @@ def run_gsm_div(a, rec, model, io):
     """
     import gsm8k_compare as gc
 
-    base = gc.load(a.base_label)
     owns = {lb: gc.load(lb) for lb in a.own_labels.split(",")}
-    for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
-        qs = [32 * b + u for u in range(32)]
-        ids = [base[q][0] for q in qs]
-        plen = [base[q][1] for q in qs]
+    for b, (qs, btok, plen) in enumerate(
+        gc.load_batches(a.base_label)
+    ):  # the base run's own lane composition (same-composition control)
+        if a.batches is not None and b not in [int(x) for x in a.batches.split(",")]:
+            continue
+        ids = [btok[u].tolist() for u in range(len(qs))]
         need = {}  # step -> [(lane, label, d, own token)]
         for u, q in enumerate(qs):
             for lb, own in owns.items():
@@ -403,6 +423,12 @@ def main():
         default="auto",
         help="gsm8k: hand-off position (auto = min prompt length of the batch | 0 = prefill by decode | N)",
     )
+    ap.add_argument(
+        "--min-n",
+        type=int,
+        default=None,
+        help="gsm8k: SP4 prefill only if the common prefix >= this (default QWEN4_PREFILL_MIN_N, 128; 0 = always)",
+    )
     ap.add_argument("--batches", default=None, help="gsm8k: batch indices (default: all --nq of them)")
     ap.add_argument(
         "--nq",
@@ -421,7 +447,13 @@ def main():
         action="store_true",
         help="gsm8k: batches of 32 by ascending prompt length (more of each prompt prefilled)",
     )
-    ap.add_argument("--steps", type=int, default=345, help="gsm8k: total positions per lane (the baseline dumps: 345)")
+    ap.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="gsm8k: total positions per lane (default 345 = the 0-shot baseline dumps; k-shot: longest prompt + 271)",
+    )
+    ap.add_argument("--fewshot", type=int, default=0, help="gsm8k: k-shot prefix (5 = the long-prompt gate)")
     a = ap.parse_args()
     jl = OUT / f"{a.label}.jsonl"
 

@@ -11,7 +11,27 @@ serial, ``driver.prefill_forward(prompt[:p], .., user=lane)``), then ALL lanes d
 
 from __future__ import annotations
 
+import os
 from typing import Callable, Sequence
+
+MIN_N_ENV = "QWEN4_PREFILL_MIN_N"
+DEFAULT_MIN_N = 128  # below this the SP4 prefill gains no TTFT over lockstep prefill-by-decode and perturbs the state (b6 GSM8K gate, D-84)
+
+
+def min_n(override: int | None = None) -> int:
+    """SP4 prefill is used only from this prompt length on: ``override``, else ``QWEN4_PREFILL_MIN_N``, else 128 (0 = always)."""
+    return int(override if override is not None else os.environ.get(MIN_N_ENV, DEFAULT_MIN_N))
+
+
+def choose_p(lens: Sequence[int], requested: int | None = None, floor: int | None = None) -> tuple[int, dict]:
+    """Hand-off position of a batch + its policy event.  ``p`` = the common prefix (``min(lens)``, or ``requested`` clipped to it); a common prefix shorter than
+    ``min_n`` goes through prefill-by-decode (``p = 0``, the exact baseline loop).  Mixed lengths: the policy applies to the common prefix, never per user.
+    """
+    lo, mn = min(lens), min_n(floor)
+    want = lo if requested is None else min(int(requested), lo)
+    p = want if want >= mn else 0
+    return p, dict(ev="prefill_policy", min_n=mn, plen_min=lo, plen_max=max(lens), p_wanted=want, p=p, mode="sp4" if p else "decode",
+                   reason="common prefix >= min_n" if p else ("p = 0 requested" if want == 0 else "common prefix < min_n: prefill by decode"))  # fmt: skip
 
 
 def decode(

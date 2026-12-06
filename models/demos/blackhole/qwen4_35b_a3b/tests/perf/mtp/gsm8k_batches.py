@@ -48,6 +48,19 @@ def load_rows(steps, batches):
     return rows, tk
 
 
+def fewshot_prefix(k: int, annotations: bool = True) -> str:
+    """lm-eval style k-shot prefix: the first k TRAIN examples in dataset order, ``Question: {q}\\nAnswer: {reference solution}`` each followed by a blank line (lm-eval keeps the
+    ``<<a*b=c>>`` calculator annotations, ``annotations=False`` strips them); the model ends its answer with ``#### N``.  Shared by every question of a k-shot run: the common
+    prefix that puts the hybrid hand-off position above 128."""
+    arrow = glob.glob(str(Path.home() / ".cache/huggingface/datasets/openai___gsm8k/main/0.0.0/*/gsm8k-train.arrow"))[0]
+    with open(arrow, "rb") as f:
+        table = pa.ipc.open_stream(f).read_all()
+    qs, ans = table.column("question").to_pylist()[:k], table.column("answer").to_pylist()[:k]
+    return "".join(
+        f"Question: {q}\nAnswer: {a if annotations else re.sub(r'<<[^>]*>>', '', a)}\n\n" for q, a in zip(qs, ans)
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=192)

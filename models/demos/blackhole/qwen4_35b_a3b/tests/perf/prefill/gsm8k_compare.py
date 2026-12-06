@@ -25,21 +25,26 @@ from gsm8k_score import PROG, extract, first_solution, to_float, wilson  # noqa:
 PF = PROG / "integ" / "gsm_pf"
 
 
-def load(label):
-    """-> {dataset index: (ids [S], plen)}"""
+def load_batches(label):
+    """-> [(qidx of the 32 lanes, tokens [32, S], plen [32])] in batch order (the lane composition of the run; ``baseline`` = dataset order)."""
     files = (
         sorted(glob.glob(str(PROG / "gsm8k" / "dev" / "gsm_loop?_28_40.pt")))
         if label == "baseline"
         else sorted(glob.glob(str(PF / f"{label}_b*.pt")))
     )
     assert files, f"no dump for {label}"
-    out = {}
+    out = []
     for b, f in enumerate(files):
         d = torch.load(f)
-        qidx = d["qidx"] if "qidx" in d else list(range(32 * b, 32 * b + 32))
-        for u, q in enumerate(qidx):
-            out[int(q)] = (d["tokens"][u].tolist(), int(d["plen"][u]))
+        out.append(
+            (list(d["qidx"]) if "qidx" in d else list(range(32 * b, 32 * b + 32)), d["tokens"], d["plen"].tolist())
+        )
     return out
+
+
+def load(label):
+    """-> {dataset index: (ids [S], plen)}"""
+    return {int(q): (tok[u].tolist(), int(pl[u])) for qidx, tok, pl in load_batches(label) for u, q in enumerate(qidx)}
 
 
 def mcnemar_p(b, c):
