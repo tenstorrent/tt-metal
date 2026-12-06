@@ -48,3 +48,21 @@ def test_p_bounds_and_first(expect_error):
         lockstep.decode(prompts, 2, 10, lambda t, f: f)
     with expect_error(ValueError):
         lockstep.decode(prompts, 0, 4, lambda t, f: f)
+
+
+def test_prefill_policy_min_n(monkeypatch):
+    monkeypatch.delenv(lockstep.MIN_N_ENV, raising=False)
+    assert lockstep.min_n() == 128
+    p, ev = lockstep.choose_p([34, 50, 67])  # GSM8K 0-shot: common prefix < 128 -> prefill by decode
+    assert (p, ev["mode"], ev["p_wanted"]) == (0, "decode", 34) and "min_n" in ev["reason"]
+    p, ev = lockstep.choose_p([900, 950, 1010])  # 5-shot: the shared few-shot prefix puts p >= 128
+    assert (p, ev["mode"], ev["min_n"]) == (900, "sp4", 128)
+    assert lockstep.choose_p([100, 900])[0] == 0  # mixed lengths: the policy applies to the COMMON prefix
+    assert lockstep.choose_p([128, 900])[0] == 128  # the boundary is inclusive
+    assert (
+        lockstep.choose_p([900, 950], requested=64)[0] == 0 and lockstep.choose_p([900, 950], requested=2000)[0] == 900
+    )
+    assert lockstep.choose_p([34, 50], requested=16, floor=0)[0] == 16  # floor 0 = always SP4 (controls / dose runs)
+    monkeypatch.setenv(lockstep.MIN_N_ENV, "32")
+    assert lockstep.choose_p([34, 50])[0] == 34 and lockstep.choose_p([34, 50], floor=128)[0] == 0
+    assert lockstep.choose_p([34, 50], requested=0)[1]["reason"] == "p = 0 requested"
