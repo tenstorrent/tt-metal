@@ -69,8 +69,11 @@ def lane_tokens(tok: int, lane: int) -> torch.Tensor:
     return t
 
 
-def follow(model, first: int, lane: int, steps: int, io, devices: int, tap: bool = False):
-    """Greedy continuation of ONE lane (the others feed 0): tokens + the lane's R tap after every step (+ the residual of every sub-block of the first step)."""
+def follow(model, first: int, lane: int, steps: int, io, devices: int, tap: bool = False, force=None):
+    """Continuation of ONE lane (the others feed 0): tokens + the lane's R tap after every step (+ the residual of every sub-block of the first step).
+    Greedy (each step feeds its own argmax) or, with ``force`` (the oracle's tokens), teacher-forced: step i + 1 feeds force[i], so a near-tied argmax
+    that flips once does not turn the rest of the comparison into two unrelated sequences (``toks`` stays the model's own argmax per step).
+    """
     toks, taps, resid, store = [], [], None, {}
     tok = first
     for i in range(steps):
@@ -82,8 +85,8 @@ def follow(model, first: int, lane: int, steps: int, io, devices: int, tap: bool
             resid = {kk: _row(io.read(v, 0), lane) for kk, v in store.items()}
             for layer in model.layers:
                 del layer.__dict__["hc_write"]
-        tok = int(r.tokens[lane])
-        toks.append(tok)
+        toks.append(int(r.tokens[lane]))
+        tok = int(force[i]) if force is not None else toks[-1]
         taps.append(io.read(model.R_head, 0).float().reshape(4, -1, 2048)[:, lane].clone())
     return toks, taps, resid
 
@@ -331,7 +334,9 @@ def main():
                 if last:
                     # teacher-forced: the oracle's first token feeds both continuations (a random prompt has near-tied logits: the argmax may differ
                     # and would make the two continuations incomparable although the states agree)
-                    toks, taps, resid_f = follow(model, oracle["first"], lane, a.follow, io, k, tap=a.tap_resid)
+                    toks, taps, resid_f = follow(
+                        model, oracle["first"], lane, a.follow, io, k, tap=a.tap_resid, force=oracle["follow"]
+                    )
                     if resid_f is not None and "resid_f" in oracle:
                         rec(
                             ev="follow_resid_pcc_gain",
