@@ -49,6 +49,12 @@ ap.add_argument(
     default=0,
     help="after the build: one more persistent L1 buffer of this many bytes per bank (a 1-page row-major tensor), to probe the exact spare: pass = it fits",
 )
+ap.add_argument(
+    "--cb-ends",
+    action="store_true",
+    help="also print the static CB region end of every generic_op program of the run (cb_ends.py), top --cb-top",
+)
+ap.add_argument("--cb-top", type=int, default=12)
 a = ap.parse_args()
 if a.b != 32:
     os.environ["QWEN4_B"] = str(a.b)
