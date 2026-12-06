@@ -1,34 +1,39 @@
 # t1380 STATE (read only this on a wake; never open NOTES.md, tables, logs or JSON whole; no Read tool on them)
-Updated 19:43 PST 12-05 (run 4981, handed off `waiting` after its 2nd compaction, as the 19:30 PST update orders).
+Updated 20:36 PST 12-05 (run 4992, handed off `waiting` after its 2nd compaction, as the 19:30 PST update orders).
 BT=/home/smarton/fasth3/private/blur-textonly  OUT=/home/smarton/fasth3/data/t1380/out  D=tt-project/t1380
-## Done
-- Job 127 (8 small + 3 full LCM, ErosMax v1t, seeds 42/43/44): measured in $BT/t10 (TABLE.txt, ANSWER.txt, pairs/, look/).
-  Rule line 1 (fur +0.3) MISSES (+0.12/+0.18/-0.02); lines 2-5 hold; kept_min text 0.845/0.823/0.830, tree 0.179/0.143/0.825;
-  s/clip tree 14.48/15.03, text 14.23/14.14; chest fur full-fidelity less served +0.25/+0.10/+0.59 (switches cost chest fur).
-- Motion of job 127: M2 rows in $BT/t10/motion2.json; AI look (stills only) in $BT/t10/LOOK-MOTION.txt: prompted action
-  in both arms 3 of 3 (M1b holds); text-only keeps the steady shot 3 of 3, tree's camera/scene changes on 42 and 43.
-  M2 means: whole f120/f239 tree 0.742/0.367 text 0.875/0.835; head tree 0.507/0.317 text 0.554/0.419.
-- Further shapes: driver $D/drive_t1380b.py, chain $D/chains1380b.sh, post step $D/post1380b.sh <st31|st4|ero4>,
-  table $D/shape1380.py <shape> (-> $BT/<shape>/TABLE.txt, about 45 lines; M3 verdict lines at its end).
-- Mystic pair MOVED to task 1386 (19:35 PST update). blx04 job 156 was already submitted (19:32 PST), folder $OUT/mys/:
-  let it finish, measure nothing of it; `LINE: mystic job` note sent. Cell mystic-pair = 'moved to task 1386'.
-- Notes sent: update acks, `LINE: mystic job` (with the stat of the two read-only files). sulphur-note.txt committed.
-## Running (take over, relaunch nothing blind)
-- `t1380dd` (run 4966): exabox job 259194, dynamic_degree of job 127's six clips -> $BT/t10/vb/srv-*.dd.log (0 bytes at 19:41).
-  Check: tt-project/harness/bin/ttp detach --check tt-project/state/runs/4966/t1380dd.rc
-- `t1380b` (run 4981, rc tt-project/state/runs/4981/t1380b.rc): mys chain (job 156, behind sulphur's 155), then ero chain
-  (18 clips: st31, st4, ero4; up to 3 jobs; CAP 7, 3 used), then post st31/st4/ero4, then dd scoring of the shapes.
-  Markers: $BT/{st31,st4,ero4}/post.done, $BT/shapes.post.done, $BT/shapes.dd.done; log $D/postb.log (tail -c only).
-## Next (order of the 19:35 PST update)
-1. `ROWS motion` note (<=900 chars) when the six dd scores are in: grep -m1 -o '"dynamic_degree": *[0-9.]*' each log;
-   M1(a) text mean not lower than tree's by more than 0.10; M1(b) holds; M2 means above; camera reading above.
-2. Rebuild $BT/t10/TABLE.txt (python_env/bin/python -I $D/table1380.py $BT/t10 > tmp, mv); fill ANSWER.txt VBENCH part;
-   ANSWER.sha256. First sulphur note (`ttp note --to sulphur`, job 127 rows; VBENCH_LINE in $D/sulphur-note.txt; key comes
-   from task 1385: check `ttp task FastH3 show 1385 | grep -m3 landed`). Then `ROWS pairs` note (once): $BT/t10/pairs/
-   tree-vs-text-s4x.mp4, text-vs-textfull-s4x.mp4, subfolders st31/ st4/ ero4/; lossless clips $OUT/srv, $OUT/ero.
-3. Per shape st31, st4, ero4 after post.done: head -60 $BT/<shape>/TABLE.txt; look by a subagent on $BT/<shape>/look/
-   (class KEPT/MOVED/REPAINTED per clip at frames 0/60/121/182/242, prompted action, camera) -> $BT/<shape>/LOOK.txt;
-   one `ROWS <shape>` note and one sulphur note per shape (holds/misses by M3; never bundle shapes).
-4. `ttp obligation progress o496/o497` every 2 h (sent 19:43 PST); progress note every 30 min; WAIT20 if a job waits 20 min.
-5. Hand-off: message from $D/message-draft.md (@@VBENCH@@, @@SPEND@@), cells, spend of 1315/1339/1342/1345/1380,
-   exabox jobs 259170, 259194 (+ tt-project/exabox/JOBS.md, grep t1380), no_push, tp-commit --check.
+Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:%M PST'`.
+## Done (all checked; figures in $BT/ANSWER.txt, sha256 f3369e22... in $BT/ANSWER.sha256)
+- Job 127 (t10: 8 small + 3 full LCM): fur line 1 MISSES (+0.12/+0.18/-0.02), lines 2-5 hold; M1(a) dynamic_degree tree 0/0/0,
+  text 0/0/0 (holds, at floor); M1(b) AI look 3 of 3; M2 whole f120/f239 tree 0.742/0.367, text 0.875/0.835. $BT/t10/TABLE.txt
+  has the dynamic column (table1380.py). Notes: `ROWS motion`, `ROWS pairs`.
+- Job 158 shapes (st31 = stream 3 small + 1 full Euler, st4 = stream as served 4 Euler, ero4 = start picture 4 small + 3 full
+  LCM): $BT/<shape>/TABLE.txt, LOOK.txt (AI look, stills only), pairs in $BT/t10/pairs/<shape>/. M3 HOLDS on all three; no
+  +0.3 fur gain on any; text-only keeps the background on ero4 (kept_min 0.816 against 0.348; tree REPAINTED 3 of 3) and changes
+  nothing on streams; seconds text/tree st31 6.63/6.92, st4 9.56/9.84 (8.0 s target: over by 1.6/1.8), ero4 11.57/11.87.
+  Notes: `ROWS st31`, `ROWS st4`, `ROWS ero4` (coordinator). ANSWER.txt: IN SHORT point 6 + section FURTHER SHAPES.
+- sulphur, replies to its note 225e7f3275c94fe1: f2c12cf589d78df9 (8+3 motion rows), 65cfedb9488dd979 (st31),
+  d54bfdd0f21216f7 (st4), eb19295978b4c5cf (ero4). Each shape reply promised its dynamic_degree row in one more reply; the
+  8+3 reply said TT Console's three clips are scored as a floor check. Mystic rows are task 1386's, not mine.
+- Request key (task 1385, landed): MINIMAX_H3_PROMPT_KEYFRAMES=0 in the worker's environment, ltx-rt commit
+  https://github.com/tenstorrent/tt-metal/commit/3170ed33b257 . My text-only clips used the driver's own request of that form.
+- `ttp obligation progress o496/o497` sent 20:29 PST (next by 22:29 PST). Mystic pair moved to task 1386; job 156 unmeasured.
+## Running (take over, relaunch nothing blind; never signal a scoring process)
+- `t1380b` (run 4981): dynamic_degree of the 18 shape clips ($BT/shapes-dd.txt) -> $BT/{st31,st4,ero4}/vb/*.dd.log; marker
+  $BT/shapes.dd.done. Check: tt-project/harness/bin/ttp detach --check tt-project/state/runs/4981/t1380b.rc
+- `t1380ddttc` (run 4992): TT Console's 3 clips -> $BT/t10/vb/ttc-s4*.dd.log; rc tt-project/state/runs/4992/t1380ddttc.rc
+## Next
+1. Scores: grep -m1 -o '"dynamic_degree": *[0-9.]*' $BT/{st31,st4,ero4}/vb/*.dd.log $BT/t10/vb/ttc-s4*.dd.log (a log with
+   no score: say so, rerun nothing blind). Then `python_env/bin/python -I $D/shape1380.py <shape>` for each shape and
+   `python_env/bin/python -I $D/table1380.py $BT/t10 > $BT/t10/TABLE.txt.tmp && mv` it over TABLE.txt.
+2. $BT/ANSWER.txt: replace the row `dynamic degree (VBench)  scoring at 20:30 PST ...` in FURTHER SHAPES (dated addition),
+   add TT Console's dd to MOTION; sha256sum -> ANSWER.sha256. M3 has no dd line: dd is reported beside it.
+3. One reply per shape to sulphur (`ttp note --reply 225e7f3275c94fe1`, ends `[Authored by AI]`): per-seed and mean dd, tree
+   against text-only, pass/fail against 'not lower by more than 0.10'; TT Console's floor check in the 8+3 one. One short
+   coordinator note with the dd rows per shape (<=900 chars each, never bundle shapes).
+4. $D/message-draft.md (75 lines; edit by sed/python, never open whole): intro says jobs 127 and 129 -> add job 158;
+   add motion (M1/M2) and the three shapes (rows above, head-drop rows, seconds, TT Console's row 2.39/2.45/2.31);
+   'What happens next' item 1 names MINIMAX_H3_PROMPT_PICTURE: replace by the key and commit above (it exists, sulphur
+   runs its A/B); fill @@VBENCH@@ (line 51) and @@SPEND@@ (line 75: tasks 1315/1339/1342/1345/1380).
+5. `ttp obligation receipt o496 "<evidence>"` and o497; hand-off `done`: message = the draft, cells (13 of the spec;
+   mystic-pair = moved to task 1386), no_push, exabox jobs (grep t1380 tt-project/exabox/JOBS.md | tail), followups
+   (more scenes before the key becomes default; matmul switches one at a time on chest fur), tp-commit --check.

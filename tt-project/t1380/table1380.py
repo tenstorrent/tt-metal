@@ -132,7 +132,7 @@ def detail_table(G, key, title, box, P):
     P("")
 
 
-VBD = ("subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness")
+VBD = ("subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness", "dynamic_degree")
 
 
 def vbline(path):
@@ -290,14 +290,15 @@ def build(R):
     P("")
 
     P("VBench (raw export; TT Console's clips as delivered): subject consistency, background consistency, imaging quality,")
-    P("  motion smoothness (tree request and text-only only); '-' = not scored")
-    P(f"  {'arm':26s} {'seed':5s} {'subject':>8s} {'backgr':>8s} {'imaging':>8s} {'motion':>8s}")
+    P("  motion smoothness (tree request and text-only only), dynamic degree (0 or 1 per clip: is the clip 'dynamic' by")
+    P("  VBench's flow threshold; rule M1(a) reads its three-seed mean); '-' = not scored")
+    P(f"  {'arm':26s} {'seed':5s} {'subject':>8s} {'backgr':>8s} {'imaging':>8s} {'motion':>8s} {'dynamic':>8s}")
     vb = {}
     for arm in ("console", "tree", "text", "full"):
         for s in SEEDS:
             n = hname(arm, s)
             d = {}
-            for kind in ("fast", "ms"):
+            for kind in ("fast", "ms", "dd"):
                 d.update(vbline(f"{R}/vb/{n}.{kind}.log"))
             vb[arm, s] = d
             P(f"  {LABEL[arm]:26s} {s:<5d} " + " ".join(f2(d.get(k), 4, 8) for k in VBD))
