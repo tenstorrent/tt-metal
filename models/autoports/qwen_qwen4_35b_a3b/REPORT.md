@@ -235,8 +235,21 @@ scorer and bound 0.0137 / 96.04 %, n 299):
 | decode the last 16384 (P0 16384) | 0.0158 | 91.97 % |
 | decode-built (all but 16 tokens, p16_decbuild) | 0.0146 | 94.31 % |
 Not prefill-specific (no trend with the decoded range), so the gap is the port's decode precision on this text or text
-variance; long2 and the pooled long + long2 row pass. A third 32K text (long3) is being added to decide the rule on
-~1900 positions (doc/PRECISION.md).
+variance; long2 and the pooled long + long2 row pass.
+Third 32K text, long3 (cabafe9c7ae: click modules, explain-and-refactor request, the port's own 1300-token greedy
+response frozen; gen_acc_long3 12-06 05:39Z), and the long rule pooled over all three texts per build (same scorer,
+short rows from p16_ab_exp1 / p16_gdnfp32, bound 0.0137 / 96.04 %, unchanged):
+| 32768-65536 bucket | prefill-built KL / top-1 | decode-built KL / top-1 | v1 (emulation) | |
+|---|---|---|---|---|
+| long (n 299) | 0.0158 / 93.98 % | 0.0146 / 94.31 % | - | FAIL (rule), both builds |
+| long2 (n 1299) | 0.0066 / 96.77 % | 0.0074 / 97.07 % | 0.0073 / 97.07 % | ok |
+| long3 (n 1299) | 0.0102 / 96.54 % | 0.0093 / 96.84 % | 0.0096 / 96.46 % | ok (also within the v1 rule) |
+| long + long2 + long3 pooled (n 2897) | 0.0091 / 96.38 % | 0.0090 / 96.69 % | - | ok, both builds |
+The pooled long rule passes in both builds at n 2897; "long" alone stays a FAIL under the rule (above). Decode-built
+runs also score the prompt's 256 sampled user-text positions against v1; three small buckets are DEFECT rows: long2
+4096-8192 (n 34: top-1 61.8 vs bound 77.9 %, KL 1.34 vs 1.31), long2 8192-16384 (n 68: KL 0.50 vs 0.29), long3
+2048-4096 (n 18: top-1 83.3 vs 98.5 %, KL 0.70 vs 0.33); the long2 ones were already in the long2_dec gate. Every
+other prompt bucket and both assistant rows pass.
 "long" alone stays a DEFECT (decode-built on the same text: 0.0146 / 94.31 %). Analysis: the 20 prefill-only top-1
 misses (vs decode-built) are all fp32 near-ties (top-1 / top-2 margin < 0.5) with no clustering by position or chunk
 boundary; the KL excess sits in ~10 positions. GDN state S after the prompt vs fp32, prefill-built / decode-built
