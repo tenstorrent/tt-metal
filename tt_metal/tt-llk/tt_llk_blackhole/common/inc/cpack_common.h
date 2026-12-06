@@ -910,6 +910,16 @@ inline void set_packer_config(
 // the template's first-phase name lookup (ADL cannot find it from a std::uint32_t argument).
 __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint32_t expected, const std::uint32_t nop_count = 10);
 
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en): the face count and block float
+// state of the last configured, reconfigured or initialized packer output, which _llk_pack_block_ needs to be 4 faces and not block float.
+#ifdef ENABLE_LLK_ASSERT
+inline bool llk_assert_pack_block_faces4 = true;
+inline bool llk_assert_pack_block_no_bfp = true;
+#else
+extern bool llk_assert_pack_block_faces4;
+extern bool llk_assert_pack_block_no_bfp;
+#endif
+
 template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
 __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t pack_src_format,
@@ -920,6 +930,8 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const bool partial_face)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
@@ -1188,11 +1200,15 @@ inline void select_packer_dest_registers()
 
 // Program packer destination addresses from GPRs
 // keep_output_addr: leave OUTPUT_ADDR holding the plain address, which fast tilize advances from.
-// w_invalidate: passed through by the packs; this function does not read it.
+// w_invalidate: false for llk_pack_block's own packs, which mark the state instead.
 template <bool keep_output_addr = true, bool w_invalidate = true>
 inline void program_packer_destination_t(std::uint32_t addr)
 {
     LLK_ASSERT(is_valid_L1_address(addr), "L1 address must be in valid L1 memory region");
+    if constexpr (w_invalidate)
+    {
+        LLK_PACK_W_INVALIDATE();
+    }
     // No packer-drain STALLWAIT is needed before reprogramming the destination: the pack thread issues its
     // instruction stream in order, so each tile's PACR has already started -- and latched L1_Dest_addr,
     // sampled at PACR start -- before the next call's WRCFG reprograms it, and the Last=1 PACR that ends each
