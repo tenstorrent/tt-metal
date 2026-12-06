@@ -32,6 +32,8 @@ template <PackMode pack_mode>
 inline constexpr bool llk_pack_rmw_tile = DST_SYNC_MODE == DstSync::SyncFull && pack_mode == PackMode::Default;
 
 // main's per-tile pack writes the destination with the WRCFG form under both syncs.
+// The byte-wise per-tile form (the tests run it through _llk_pack_'s rmw_dest) measured slower than this one on sort and conv1d and
+// faster on max pool with indices; production keeps this form until a condition separates them.
 template <bool is_fp32_dest_acc_en, PackMode pack_mode>
 inline constexpr bool llk_pack_rmw_per_tile = false;
 

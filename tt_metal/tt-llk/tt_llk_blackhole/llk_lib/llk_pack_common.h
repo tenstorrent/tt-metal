@@ -47,6 +47,8 @@ inline void _llk_packer_set_math_semaphore_()
     t6_semaphore_get<WaitRes>(semaphore::MATH_PACK); // Indicate that packer is done and header is written into L1
 }
 
+inline void llk_pack_pre_dst_write();
+
 // The early offset write is one RMWCIB of the offset's second byte: a WRCFG holds the config unit the other threads share for two
 // cycles, which delays a math re-init in the same window (a moe gate combine). Fast untilize moves the GPR offsets.
 static_assert((DEST_REGISTER_HALF_SIZE & 0xff) == 0 && (DEST_REGISTER_HALF_SIZE >> 8) <= 0xf, "the DEST half offset is in bits 8-11");
@@ -60,7 +62,7 @@ inline constexpr bool llk_pack_offset_rmw_modeled = true;
 #endif
 
 // One SyncHalf release with the half known at compile time: the ZEROACC and WRCFG words are fixed, so the RISC computes none.
-template <bool is_fp32_dest_acc_en, bool clear_dest, std::uint32_t half, bool offset_first, bool offset_nops, bool offset_by_gpr = true>
+template <bool is_fp32_dest_acc_en, bool clear_dest, std::uint32_t half, bool offset_first, bool offset_nops, bool pre = false, bool offset_by_gpr = true>
 inline void _llk_pack_dest_half_done_()
 {
     constexpr std::uint32_t next_half_gpr = half ? p_gpr_pack::DEST_OFFSET_LO : p_gpr_pack::DEST_OFFSET_HI;
@@ -71,6 +73,13 @@ inline void _llk_pack_dest_half_done_()
     else if constexpr (offset_first)
     {
         TTI_WRCFG(next_half_gpr, p_cfg::WRCFG_32b, DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+    }
+    if constexpr (offset_first)
+    {
+        if constexpr (pre)
+        {
+            llk_pack_pre_dst_write();
+        }
     }
     if constexpr (clear_dest)
     {
@@ -139,6 +148,7 @@ inline void _llk_pack_dest_section_done_()
                 0,
                 offset_first,
                 offset_nops,
+                !is_fp32_dest_acc_en && ckernel::packer::llk_pack_pre_dst_sync<Dst>(),
                 offset_by_gpr>();
         }
         else
@@ -149,6 +159,7 @@ inline void _llk_pack_dest_section_done_()
                 1,
                 offset_first,
                 offset_nops,
+                !is_fp32_dest_acc_en && ckernel::packer::llk_pack_pre_dst_sync<Dst>(),
                 offset_by_gpr>();
         }
         flip_packer_dest_offset_id();
@@ -168,6 +179,10 @@ inline void _llk_pack_dest_section_done_()
         else
         {
             TT_RMWCIB1(PACK_DEST_OFFSET_B1_MASK, (DEST_REGISTER_HALF_SIZE >> 8) * (1 - done_half), DEST_TARGET_REG_CFG_PACK_SEC0_Offset_ADDR32);
+        }
+        if constexpr (!is_fp32_dest_acc_en && ckernel::packer::llk_pack_pre_dst_sync<Dst>())
+        {
+            llk_pack_pre_dst_write();
         }
         if constexpr (clear_dest)
         {
@@ -295,6 +310,19 @@ inline void set_dst_write_addr(const std::uint32_t tile_index)
 {
     T6MutexLockGuard<mutex_ADC> guard(mutex::THREAD2_ADC);
     TT_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, tile_index);
+}
+
+// The predicted next destination and its tile 0, issued ahead of the release's drain wait so they run inside the packer drain.
+// The section's PACRs have all issued and each latched its address when it started, as for back-to-back per-tile packs.
+inline void llk_pack_pre_dst_write()
+{
+    const std::uint32_t next = ckernel::packer::pack_pre_next;
+    if (next != 0 && (next & ckernel::packer::LLK_PACK_PRE_WRITTEN) == 0)
+    {
+        ckernel::packer::program_packer_destination_t<false, true>(next);
+        set_dst_write_addr(0);
+        ckernel::packer::pack_pre_next = next | ckernel::packer::LLK_PACK_PRE_WRITTEN;
+    }
 }
 
 /**
