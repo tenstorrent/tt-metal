@@ -1,42 +1,42 @@
-# task 1388 notes (times PST) - checkpoint of run 5033, 01:40 12-06
+# task 1388 notes (times PST) - checkpoint of run 5053, 03:35 12-06
 
-Order in force: coordinator update of 01:06 12-06 (items 1-6) plus the 01:30 update (rows go to sulphur as a reply).
+Order in force: coordinator update of 03:16 12-06: h3c (3 Euler forwards, nodes 0 8 24 32) on 10 seeds against
+RULE-H3C10.txt; decision in advance: all lines but (iii) held -> offered to sulphur with the (iii) numbers; a miss on
+(i) (ii) (iv) (v) (vi) -> rows posted, no offer, hand off. Stop: $30 more from 03:20 (run spend was $15 then).
 
 ## Done
-- Code LANDED 12-05: 8f7435b42188 on origin/ltx-rt (refine pass for files with PDD heads; off unless asked).
-- Two-pass arms A B D F G and text-only C: closed (rows posted; nothing to sulphur beyond note 4a479f16b76345ae).
-- Cut arm job 227: h3t (nodes 0 10 21 32, 7.58 s) misses i ii iii; h3a misses i iii v; h3b misses i (visible jump).
-- Item 1: h3t went to sulphur as an OPTION, note 0f00342a64326405; `ROWS sulphur-note olderos-h3t` posted.
-  Sulphur answered (its note 0621b12c0013ccf3): no A/B for now, it decides on the 10-seed rows.
-- RULE-2P.txt: block "Addition of 01:20 PST 12-06" appended before any render (sha256 06f7fbbd...); "At most this one job."
+- Code LANDED 12-05: 8f7435b42188 on origin/ltx-rt. All earlier arms closed; h3t withdrawn (note 47f93e3d271df76e).
+- RULE-H3C10.txt (/home/smarton/fasth3/private/blur-olderos/): sha256 755488ea...41b2 at 03:18, db56b4b0...d519 after
+  the dated addition of 03:23 (h3c s42-44 of job 245 reused by hash; seconds from different jobs). Both posted.
+- Root commit e842bafc36f4: arm h3co in drive_t1388.py and measure1388.py, seam1388.py takes SEAM_A/SEAM_B,
+  post1388h3c.sh, vbh3c1388.sh. `tp-commit --check` clean.
 
-## Running (detached; rc files in tt-project/state/runs/5033/)
-- chain c1388ten -> blx04 job 245 (queued 01:24; 600 s preemptable; plan svr s45-51, h3t s45-51, h3c s42-44
-  (nodes 0 8 24 32), h3o s42-44 (h3t + H3_VAE_TILE_OVERLAP=32); optional h3tt s42-44). Marker tt-project/t1388/c1388ten.done.
-- post1388ten (rc post1388ten.rc): waits for the marker, keeps h3t's 3-seed tables as *-3seeds, links sv-s45..51 to
-  svr's files, runs post1388.sh passes (h3t on 42-51; h3c, h3o, h3tt on 42-44), SEAM-h3o.txt, bgstab h3o against h3t.
-  Ends with twopass/log/post-ten.done. THE WAKE WAITS ON THIS.
-- vbh3t (rc vbh3t.rc): dynamic_degree of h3t s42-44 (exabox job 259514). Scores: twopass/vb/q7a-ex4fl-10-h3t-s4x-raw.dd.log.
-- vbten1388 (rc vbten1388.rc): waits for post-ten.done, then dynamic_degree lists of sv/h3t s45-51 and h3c s42-44.
+## Running (detached; rc files in tt-project/state/runs/5053/)
+- chain c1388h3c -> blx04 job 263 (03:24; 600 s preemptable; MAXJOBS 1): h3c s45-51, optional h3co s45-51.
+- post1388h3c: waits for tt-project/t1388/c1388h3c.done, keeps the 3-seed h3c files as *-3seeds, runs the h3c pass on
+  42-51 and the h3co pass, SEAM-h3co.txt, bgstab h3co against h3c; ends with twopass/log/post-h3c.done.
+- vbh3c1388: waits for post-h3c.done, then dynamic_degree of h3c s45-51 (lists of 3; marker log/vb-h3cdd.done).
+- vbten1388 (runs/5033): dynamic_degree of sv/h3t s45-51, h3c s42-44.
 
-## Next (on the wake; capped reads only)
-1. `tail -2 tt-project/t1388/c1388ten.results`; `tail -30 tt-project/state/runs/5033/post1388ten.log | cut -c1-250`.
-   A failed job: its last 20 log lines and first error line before any cause.
-2. G=/home/smarton/fasth3/private/blur-olderos/twopass: `grep -n -E '^\(|six|misses|pose' $G/TABLE-h3t.txt | cut -c1-240 | head -60`;
-   per-seed rows from verdict-h3t.json (keys six, b, a1, a2, c1, c2, f, d, e1_as8, seconds, i).
-3. Look at the frame sheets (first/) of seeds over the pose line; write $G/look-h3t.json and look-h3c.json
-   ({"pose_seen": [seeds], "h": bool, "notes": [..]}); rerun the table:
-   `T1388_ARM=h3t T1388_SEEDS="42 .. 51" T1388_SEC_SEEDS="45 .. 51" T1388_SVR_SEEDS="45 .. 51" T1388_JOB="blx04 job 245" fasth3-cpu python -I tt-project/t1388/measure1388.py table`.
-4. Post `ROWS olderos-h3t-10seeds` (six conditions over 10 seeds, count over the pose line, fur flicker / fur detail,
-   Console's row (3 seeds), export named, clip time against 8.0 s with the gap, reconcile line; h3c's rows and why
-   x = 24; h3o's seam row; h3tt if rendered). Then the same rows to sulphur: `ttp note --reply 0621b12c0013ccf3`,
-   ending [Authored by AI]; then `ROWS sulphur-note olderos-h3t-10seeds`.
-5. End condition (item 5): h3t misses line i on 3+ of 10 seeds with a jump the look sees, or still-window flicker
-   over 1.10 of served on the 10-seed mean: say so, one withdrawing line to sulphur, end the arm.
-6. Motion: `grep -h '^VB ' $G/vb/q7a-ex4fl-10-h3t-s4[234]-raw.dd*.log | cut -c1-200` (served's are 0.0 on 42-44);
-   post `ROWS olderos-h3t-motion`; the 10-seed clips' scores when vbten1388.rc exists.
-7. Item 4, only if the rows confirm h3t or h3c: one commit on a branch from origin/ltx-rt adding (10, 1344, 768, 3)
-   to VAE_TILE_OVERLAP_32[EROS_MAX_BETA7_FIX1] in models/tt_dit/pipelines/minimax_h3/policy.py + its test
-   (test_policy_minimax_h3.py about lines 714-758) with the seam row; size check, `ttp checks --target origin/ltx-rt`,
-   ponytail, `ttp push`, `ttp note "landed: <sha> ..."`, note to sulphur. Worktree back on the task branch after.
-8. Final hand-off: rework MESSAGE.md (h3t option, 10-seed rows, h3c), result.json done (field notes: HANDOFF-DRAFT.md).
+## Next (on the wake; capped reads only). G=/home/smarton/fasth3/private/blur-olderos/twopass
+1. `tail -2 tt-project/t1388/c1388h3c.results`; `tail -30 tt-project/state/runs/5053/post1388h3c.log | cut -c1-250`.
+   A failed job: last 20 log lines and first error line before any cause.
+2. Hashes: records /home/smarton/fasth3/data/t1388/out/q7a/q7a-ex4fl-10-h3c-s4[5-9],s5[01].json noise and weights
+   equal svr's of the same seed; h3co's latent equals h3c's.
+3. `grep -n -E '^\(|six|misses|pose' $G/TABLE-h3c.txt | cut -c1-240 | head -60`; per-seed rows from verdict-h3c.json
+   (keys six, b, a1, a2, c1, c2, f, d, e1_as8, seconds, i, bgstab). The table's verdict lines are RULE-2P's; compute
+   RULE-H3C10's (i) count with a visible step against served's count, (iv) mean <= 1.03 and no seed over 1.05,
+   (iii) at most 3 of 10, (ii) each <= 1.03, (v) under 8.0, (vi) fur within 0.3 at 8, 24, 120.
+4. Look at the sheets ($G/first/) of every seed over the pose line in either arm plus two others; rewrite
+   $G/look-h3c.json; rerun: `T1388_ARM=h3c T1388_SEEDS="42 .. 51" T1388_SEC_SEEDS="45 .. 51" T1388_SVR_SEEDS="45 .. 51"
+   T1388_JOB="blx04 job 263" tt-project/harness/bin/fasth3-cpu python -I tt-project/t1388/measure1388.py table`.
+5. Post `ROWS olderos-h3c-10seeds`: six lines, as-served beside raw, Console's fur row 2.39 / 2.45 / 2.31, reconcile
+   line, gap line against 8.0 s, h3co's seam row and seconds.
+6. Motion: `grep -h '^VB ' $G/vb/q7a-ex4fl-10-<arm>-s<seed>-raw.dd*.log | cut -c1-200`; `ROWS olderos-h3t-motion`
+   (10 seeds) and `ROWS olderos-h3c-motion` (line: not lower than served's by more than 0.10).
+7. Offer case: `ttp note --reply 0621b12c0013ccf3` (per-seed rows, how to request; [Authored by AI]); the tree has no
+   per-request node key (check comfy_h3.pdd_plan): one small commit on a branch from origin/ltx-rt making 0 8 24 32
+   the grid of old Eros's 3-forward request on the q7a file only, CPU test failing on the base, size check,
+   `ttp checks --target origin/ltx-rt`, `ttp push`; overlap cell (10, 1344, 768, 3) in policy.py if the seam row holds.
+   Notes `landed: <sha> <link> <what>`, `ROWS sulphur-note olderos-h3c-10seeds`. Worktree back on the task branch.
+8. Final hand-off: scratch/MESSAGE-final.md reworked into `message`; cells per scratch/HANDOFF-DRAFT.md; receipts.
