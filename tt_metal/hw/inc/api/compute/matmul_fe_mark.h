@@ -9,12 +9,12 @@
 #ifdef ARCH_BLACKHOLE
 
 // Compile-time marks a kernel's source sets as it is parsed: completing set<N> makes used(tag<N>) callable, so
-// is_used<N>(0) reads true from that point on. tag 0: a plain matmul call runs the ttsync unpack; tag 3: the kernel
-// names a fast tilize init; tag 4: a plain matmul call polls; tag 5: a plain call of constant block keys runs the
-// ttsync unpack on its cell in a kernel the class rule keeps polling; tags 7 and 8: a plain matmul call whose ct and rt
-// are (8) or are not (7) constant expressions; tag 13: a call or init of a constant one-tile block (14 unread); tag 15:
-// a math init or call of constant kt 1 (16 unread); tag 17: an unpack call of a constant one-tile block of constant kt
-// 1, 18 any other unpack call.
+// is_used<N>(0) reads true from that point on. tag 0: a plain matmul call runs the ttsync unpack, read by the TRISC
+// wrapper after the kernel's include; tag 3: the kernel names a fast tilize init; tag 4: a plain matmul call polls; tag
+// 5: a plain call of constant block keys runs the ttsync unpack on its cell in a kernel the class rule keeps polling;
+// tags 7 and 8: a plain matmul call whose ct and rt are (8) or are not (7) constant expressions; tag 13: a call or init
+// of a constant one-tile block (14 unread); tag 15: a math init or call of constant kt 1 (16 unread); tag 17: an unpack
+// call of a constant one-tile block of constant kt 1, 18 any other unpack call.
 namespace ckernel::matmul_fe_mark {
 // Tags 1 and 2 are the self-test's below; 3 is set by the fast tilize inits (tilize.h)
 inline constexpr int tag_self_test_direct = 1;
