@@ -76,3 +76,9 @@ Times are PST (America/Los_Angeles). Run 4966 started 17:32 PST 2026-12-05.
 4. ttp obligation receipt o496 / o497 with the evidence; tp-commit --check; result.json status done with the full
    answer in `message`, the 15 cells, the exabox job record, followups (tree key for the text-only prompt and the
    step-4 shapes; matmul switches one at a time).
+5. The chat message is drafted: tt-project/t1380/message-draft.md (figures checked against TABLE.txt at 19:04 PST).
+   Replace @@VBENCH@@ with a **VBench** block (per arm the three-seed mean of subject, background, imaging, motion
+   smoothness, and the reading "not worse" or what is worse) and @@SPEND@@ with the task's spend; it goes verbatim
+   into result.json `message`. In sulphur-note.txt replace the line VBENCH_LINE with one VBench line.
+- 19:04 PST: run 4966 handed off waiting on t1380score (3 of 18 rows in; exabox job 259170 ends by about 19:13 PST,
+  then full-s43 and full-s44 on blx04, about 19:25 PST).
