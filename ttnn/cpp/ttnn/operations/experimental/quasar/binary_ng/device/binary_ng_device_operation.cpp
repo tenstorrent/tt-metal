@@ -23,7 +23,7 @@ using namespace tt::tt_metal;
 namespace ttnn::operations::experimental::quasar::binary_ng {
 
 namespace utils {
-bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
+bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode) {
     using enum BinaryOpType;
     using enum DataType;
     switch (val) {
