@@ -18,18 +18,16 @@ Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:
   https://github.com/tenstorrent/tt-metal/commit/3170ed33b257 . My text-only clips used the driver's own request of that form.
 - `ttp obligation progress o496/o497` sent 20:29 PST (next by 22:29 PST). Mystic pair moved to task 1386; job 156 unmeasured.
 ## Running (take over, relaunch nothing blind; never signal a scoring process)
-- `t1380b` (run 4981): dynamic_degree of the 18 shape clips ($BT/shapes-dd.txt) -> $BT/{st31,st4,ero4}/vb/*.dd.log. Its exabox
-  job 259280 (18 clips, bh-glx-110-a08u14) started 21:15:40 PST, 30 min limit; a dd job took about 23 min (259275, 259214);
-  one clip (st31 tree s42) is on a blx04 place since 21:08 PST (about 19 min a clip). At 21:33 PST: 0 of 18 scores.
-- TT Console's 3 clips: scored, dd 1/0/0 (mean 0.33) in $BT/t10/vb/ttc-s4*.dd.log. `ROWS motion console` waits for the last shape.
+- `t1380b` (run 4981): dynamic_degree of the 18 shape clips ($BT/shapes-dd.txt) -> $BT/{st31,st4,ero4}/vb/*.dd.log; exabox job
+  259280 (bh-glx-110-a08u14) started 21:15:40 PST, 30 min limit, a dd job takes about 23 min there; one clip is on a blx04
+  place since 21:08 PST (about 19 min a clip). 21:32 PST: 0 of 18 scores. TT Console's 3 clips are scored: dd 1/0/0.
 ## Per-shape motion rows (the 21:20 PST update; nothing else until the last shape is posted)
 - Probe: bash $D/probe1380.sh (0 = an unposted shape has 6 scores, or the list ended). Post: bash $D/motionpost1380.sh
   (= motionpost1380.py --all --post: sulphur reply to 225e7f3275c94fe1 first, then `ROWS motion <shape>` and
   `ROWS sulphur-note <shape>`; markers $BT/<shape>/{sulphur-note,motion-note,sulphur-note-row}.posted; refreshes TABLE.txt).
   Print only: python3 -I $D/motionpost1380.py <shape>. It does not send a shape whose line misses (exit 5): word that by hand.
-- List ended and a shape lacks scores: relaunch only as `ttp detach t1380c --idle-ok "waits on exabox Slurm jobs" --
-  tt-project/harness/bin/fasth3-score --list $BT/shapes-dd.txt` (scored clips are skipped); never by hand.
-- Posted so far: none (see the markers).
+- List ended and a shape lacks scores: only `ttp detach t1380c --idle-ok "waits on exabox Slurm jobs" --
+  tt-project/harness/bin/fasth3-score --list $BT/shapes-dd.txt` (scored clips are skipped). Posted so far: see the markers.
 ## Next (after the last shape is posted; details of each item: `git log -p -1 -- tt-project/t1380/STATE.md` shows the old text)
 1. `ROWS motion console` (dd 1/0/0: the score is not at its floor for every clip of this scene); `python_env/bin/python -I
    $D/table1380.py $BT/t10 > $BT/t10/TABLE.txt.tmp && mv` it over TABLE.txt (the shape tables are refreshed by the post).
