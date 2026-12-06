@@ -34,6 +34,11 @@ KERNEL_ROOT = "models/demos/blackhole/qwen4_35b_a3b/ttnn/fused"
 
 
 def kernel_source(file: str) -> str:
+    override = os.environ.get(
+        "QWEN4_GDN_KERNEL_DIR"
+    )  # the sim ladder's deliberately-broken kernel copies (tests/perf/gdn/snapout_mutants.sh); never set in the model
+    if override:
+        return os.path.join(override, file)
     relative = f"{KERNEL_ROOT}/{NAME}/kernels/{file}"
     if not (fp.REPO_ROOT / relative).is_file():
         raise FileNotFoundError(f"fused kernel source {relative} is absent under {fp.REPO_ROOT}")
@@ -230,13 +235,43 @@ def bank_placed_work(rows, mesh):
     return work
 
 
-def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=None):
+SNAPOUT_ENV = "QWEN4_GDN_SNAPOUT"
+
+
+def snapout_enabled() -> bool:
+    """b2-gdn L-A (default OFF): the V2 / V1 two-row mixers let call 1 write S1 straight into the snapshot tensor and call 2 read it from there and write S2 into the
+    state (``recurrent_out``), instead of an in-place call, a state -> snap ``ttnn.copy`` and a second in-place call."""
+    return os.environ.get(SNAPOUT_ENV, "0") == "1"
+
+
+def check_state_out(recurrent, recurrent_out) -> None:
+    """``recurrent_out`` must be a different buffer with the SAME layout as ``recurrent`` (one accessor description, two bases): the kernels build the write accessor
+    from the read accessor's compile-time args."""
+    if recurrent_out.buffer_address() == recurrent.buffer_address():
+        raise ValueError(
+            "gdn_step recurrent_out must be a different buffer than recurrent (omit it for the in-place update)"
+        )
+    same = (
+        tuple(recurrent_out.shape) == tuple(recurrent.shape)
+        and recurrent_out.dtype == recurrent.dtype
+        and recurrent_out.layout == recurrent.layout
+        and recurrent_out.memory_config() == recurrent.memory_config()
+    )
+    if not same or fp.accessor_args(recurrent_out) != fp.accessor_args(recurrent):
+        raise ValueError(
+            "gdn_step recurrent_out must have the shape, dtype, layout and memory config of recurrent: "
+            f"{tuple(recurrent_out.shape)} {recurrent_out.memory_config()} vs {tuple(recurrent.shape)} {recurrent.memory_config()}"
+        )
+
+
+def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=None, recurrent_out=None):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
     this token lands in, [1,1,rows,2048] bf16; ``taps`` 4 x [1,1,1,2048] bf16; ``constants`` from ``constant_tiles``;
     ``norm`` [1,1,1,128] bf16; ``recurrent`` [rows,8,128,128] fp32 (updated in place); ``out`` [1,1,rows,1024] bf16
     (any memory layout the TensorAccessor addresses).  ``rows`` (live lanes, default = the logical rows of ``projected``): pass it with a
-    full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT)."""
+    full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT).  ``recurrent_out`` (L-A): another state tensor
+    of the same layout that receives the NEW state; ``recurrent`` is then only read (not updated in place)."""
 
     if rows is None:
         rows = fp.rows_of(projected)
@@ -250,6 +285,8 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         )
     if len(older) != 3 or len(taps) != 4:
         raise ValueError("gdn_step takes three older ring slots and four taps")
+    if recurrent_out is not None:
+        check_state_out(recurrent, recurrent_out)
     mesh = projected.device()
     # head-major items, one head per core: the conv / l2 norm / k^T of a head are built once per core and shared by its lanes
     items = [(lane, head) for head in range(HEADS) for lane in range(rows)]
@@ -280,6 +317,12 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
     ]
     writer_cta = [rows, *fp.accessor_args(recurrent), *fp.accessor_args(out)]
     writer_addrs = [recurrent.buffer_address(), out.buffer_address()]
+    out_defines, reader_state_out, writer_state_out = [], [], []
+    if (
+        recurrent_out is not None
+    ):  # L-A: reader arg after write_flags, writer arg after the out address (kernels: GDN_STATE_OUT)
+        out_defines = [("GDN_STATE_OUT", "1")]
+        reader_state_out = writer_state_out = [recurrent_out.buffer_address()]
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
     head_defines = [("GDN_VALUE_HEADS", str(HEADS)), ("GDN_QK_HEADS", str(QK_HEADS))]
@@ -382,15 +425,15 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         READER,
         cores,
         reader_cta,
-        [(w.core, [*reader_addrs, w.count, write_flags(w), *pairs(w)]) for w in work],
-        defines=head_defines,
+        [(w.core, [*reader_addrs, w.count, write_flags(w), *reader_state_out, *pairs(w)]) for w in work],
+        defines=[*head_defines, *out_defines],
     )
     writer = fp.writer_kernel(
         WRITER,
         cores,
         writer_cta,
-        [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work],
-        defines=[*defines, *head_defines],
+        [(w.core, [*writer_addrs, *writer_state_out, w.count, *pairs(w)]) for w in work],
+        defines=[*defines, *head_defines, *out_defines],
     )
     compute = fp.compute_kernel(
         COMPUTE,
@@ -403,7 +446,16 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         unpack_to_dest_fp32=FP32_COPY_CBS,
         opt_level=os.environ.get("QWEN4_GDN_OPT") or None,  # bench knob (b2-gdn WP1): default = the JIT default (O3)
     )
-    io = [projected, *older, *taps, constants, norm, recurrent, newest]
+    io = [
+        projected,
+        *older,
+        *taps,
+        constants,
+        norm,
+        recurrent,
+        newest,
+        *([recurrent_out] if recurrent_out is not None else []),
+    ]
     fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs))
     return out
 

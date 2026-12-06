@@ -11,6 +11,8 @@
   vs the NAIVE two-row path of b5-model's WP2 (``GdnShard.mixer_rows2``), same neighbours, ``--rows`` = lanes = users B (the kernels' lane count):
   RN [pre, up, gdn_step A, snapshot copy, gdn_step B, down, add, post]       the accept path of a round
   RB [snap -> state copy]                                                  the reject path's extra (host-triggered rollback trace)
+  RR [pre, up, gdn_step A -> snap, gdn_step B snap -> state, down, add, post]   L-A (QWEN4_GDN_SNAPOUT): RN without the snapshot copy; RN2 / RR2 = second windows;
+                                   alternating A/B: --only R0,RN,RR,RN2,RR2 -> snapout_saved_us_* (D-85 expected 12.8 us per layer at B = 4)
   RS [pre, up, gdn_step2, down, add, commit_step, post]                    both outcomes (sel ^= accept + ring fix-up always run)
   RSn [RS without commit_step]
   up / down = the 0/1 row-shift matmuls (x rows 0..B-1 | d rows B..2B-1 -> two B-lane projections, outputs merged back), common to both paths;
@@ -177,6 +179,18 @@ class Shard:
         ttnn.deallocate(proj2)
         self.merge(self.out_n, self.out_n2)
 
+    def redirect(
+        self,
+    ):  # b2-gdn L-A (QWEN4_GDN_SNAPOUT): the naive path without the snapshot copy: S0 -> snap (= S1), snap -> state (= S2)
+        r = self.ring4
+        proj2 = self.mm(self.p_up, self.proj32)
+        gs.run(self.view(self.proj32), [r[1], r[2], r[3]], r[0], self.taps, self.constants, self.norm, self.state_n, self.out_n,
+               recurrent_out=self.snap)  # fmt: skip
+        gs.run(self.view(proj2), [r[2], r[3], r[0]], r[1], self.taps, self.constants, self.norm, self.snap, self.out_n2,
+               recurrent_out=self.state_n)  # fmt: skip
+        ttnn.deallocate(proj2)
+        self.merge(self.out_n, self.out_n2)
+
     def rollback(self):
         ttnn.copy(self.snap, self.state_n)
 
@@ -234,6 +248,13 @@ UNITS = {
     "R1": lambda s: (s.pre(), s.call(), s.post()),
     "R2": lambda s: (s.pre(), s.call(), s.commit(), s.post()),
     "RN": lambda s: (s.pre(), s.naive(), s.post()),
+    "RR": lambda s: (s.pre(), s.redirect(), s.post()),  # L-A: RN without the snapshot copy (state_out redirect)
+    "RN2": lambda s: (
+        s.pre(),
+        s.naive(),
+        s.post(),
+    ),  # a second RN / RR window for the alternating A/B: --only R0,RN,RR,RN2,RR2
+    "RR2": lambda s: (s.pre(), s.redirect(), s.post()),
     "RB": lambda s: (s.rollback(),),
     "K1": lambda s: (s.commit_sel_only(),),  # accept mask + sel ^= accept: once per round, shared by every layer
     "K2": lambda s: (s.commit_ring_only(),),  # the ring fix-up of ONE layer (batchable over layers)
@@ -305,6 +326,13 @@ try:
         summary["commit_us"] = res["K"]["median_us"]
     if {"R0", "RN"} <= set(res):
         summary["naive_layer_us"] = round(res["RN"]["median_us"] - res["R0"]["median_us"], 2)
+    for a, b in (
+        ("RN", "RR"),
+        ("RN2", "RR2"),
+    ):  # L-A A/B windows (alternating order given by --only): saved_us per layer = naive - redirect
+        if {a, b} <= set(res):
+            summary[f"snapout_saved_us_{a}_{b}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+            summary[f"snapout_saved_min_us_{a}_{b}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
     if {"R0", "RS"} <= set(res):
         summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
     if "RB" in res:

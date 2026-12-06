@@ -244,13 +244,17 @@ class GdnShard:
         ttnn.deallocate(y)
         return proj
 
-    def step(self, proj, phase: int, out=None):
+    def step(self, proj, phase: int, out=None, state_in=None, state_out=None):
         """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
-        output lands in ``self.out`` (or ``out``); consumes ``proj``."""
+        output lands in ``self.out`` (or ``out``); consumes ``proj``.  ``state_in`` / ``state_out`` (L-A, ``QWEN4_GDN_SNAPOUT``): read the state from
+        ``state_in`` (default ``self.state``) and write the new one to ``state_out`` (default: in place over ``state_in``).
+        """
         r = self.ring
-        self._run(proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], out)
+        self._run(
+            proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], out, state_in, state_out
+        )
 
-    def _run(self, proj, hist, write, out=None):
+    def _run(self, proj, hist, write, out=None, state_in=None, state_out=None):
         """``gdn_step``: reads the three conv history rows ``hist`` (oldest first), writes the current row to ``write``; consumes ``proj``."""
         # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
         # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
@@ -264,7 +268,11 @@ class GdnShard:
             rows_view, rows_kw = proj, dict(rows=self.rows)
         else:
             rows_view = ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
-        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state, self.out if out is None else out, **rows_kw)  # fmt: skip
+        if (
+            state_out is not None
+        ):  # L-A (QWEN4_GDN_SNAPOUT): the new state goes to another tensor; the default call is unchanged
+            rows_kw["recurrent_out"] = state_out
+        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state if state_in is None else state_in, self.out if out is None else out, **rows_kw)  # fmt: skip
         ttnn.deallocate(proj)
 
     def out_project(self, src=None, out_direct: bool | None = None):
@@ -314,9 +322,15 @@ class GdnShard:
         step's phase (``phase + 1`` after a reject) never reads the slot the d row wrote."""
         proj = self.project(block)
         proj2 = self.shift.up(proj)
-        self.step(proj, phase)
-        ttnn.copy(self.state, self.snap)
-        self.step(proj2, phase + 1, out=self.out2)
+        if (
+            gs.snapout_enabled()
+        ):  # L-A: S0 -> snap (= S1), then snap -> state (= S2); no snapshot copy (state S2, snap S1 as below)
+            self.step(proj, phase, state_out=self.snap)
+            self.step(proj2, phase + 1, out=self.out2, state_in=self.snap, state_out=self.state)
+        else:
+            self.step(proj, phase)
+            ttnn.copy(self.state, self.snap)
+            self.step(proj2, phase + 1, out=self.out2)
         lo = self.shift.down(self.out2)
         both = ttnn.add(self.out, lo, memory_config=self.out_mc)
         ttnn.deallocate(lo)
@@ -351,9 +365,15 @@ class GdnShard:
         a, b, c, w1 = self.ring
         proj = self.project(block)
         proj2 = self.shift.up(proj)
-        self._run(proj, [a, b, c], w1)
-        ttnn.copy(self.state, self.snap)
-        self._run(proj2, [b, c, w1], self.w2, out=self.out2)
+        if (
+            gs.snapout_enabled()
+        ):  # L-A: S0 -> snap (= S1), then snap -> state (= S2); no snapshot copy; afterwards state = S2, snap = S1 exactly as below
+            self._run(proj, [a, b, c], w1, state_out=self.snap)
+            self._run(proj2, [b, c, w1], self.w2, out=self.out2, state_in=self.snap, state_out=self.state)
+        else:
+            self._run(proj, [a, b, c], w1)
+            ttnn.copy(self.state, self.snap)
+            self._run(proj2, [b, c, w1], self.w2, out=self.out2)
         lo = self.shift.down(self.out2)
         both = ttnn.add(self.out, lo, memory_config=self.out_mc)
         ttnn.deallocate(lo)

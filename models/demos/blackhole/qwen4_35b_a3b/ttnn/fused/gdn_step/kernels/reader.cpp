@@ -48,6 +48,12 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #ifndef GDN_STATE_WRITE_IN_READER
 #define GDN_STATE_WRITE_IN_READER 0
 #endif
+// 1: the new state goes to a SECOND state tensor with the same layout (runtime arg after write_flags): this kernel's
+// state READS keep the first, its state WRITES (OUT_SPLIT tail, WRITE_IN_READER) use the second; 0: in place (see
+// writer.cpp)
+#ifndef GDN_STATE_OUT
+#define GDN_STATE_OUT 0
+#endif
 // the last GDN_STATE_SPLIT_TILES tiles of every item's state: read here (NoC 1) into cb_stateb (see writer.cpp)
 #ifndef GDN_STATE_SPLIT_TILES
 #define GDN_STATE_SPLIT_TILES 0
@@ -255,6 +261,9 @@ void kernel_main() {
     // bit 0: this core writes its head's v tiles into the newest ring slot, bit 1: also the q/k tiles (one core per
     // tile)
     const uint32_t write_flags = get_arg_val<uint32_t>(arg++);
+#if GDN_STATE_OUT
+    const uint32_t state_out_addr = get_arg_val<uint32_t>(arg++);
+#endif
 
     constexpr auto projected_args = TensorAccessorArgs<1>();
     constexpr auto slot0_args = TensorAccessorArgs<projected_args.next_compile_time_args_offset()>();
@@ -280,6 +289,11 @@ void kernel_main() {
     const auto dtna = TensorAccessor(dtna_args, dtna_addr);
     const auto norm = TensorAccessor(norm_args, norm_addr);
     const auto state = TensorAccessor(state_args, state_addr);
+#if GDN_STATE_OUT
+    const auto state_w = TensorAccessor(state_args, state_out_addr);  // same layout, other base: the writes only
+#else
+    const auto& state_w = state;
+#endif
     const auto newest = TensorAccessor(newest_args, newest_addr);
 
     const Noc noc;
@@ -550,7 +564,7 @@ void kernel_main() {
             for (uint32_t c = 0; c < (skip_state_write ? 0 : split_tiles * fp32_tile_bytes / state_chunk); ++c) {
                 noc.async_write(
                     outsb,
-                    state,
+                    state_w,
                     state_chunk,
                     {.offset_bytes = c * state_chunk},
                     {.page_id =
@@ -572,7 +586,7 @@ void kernel_main() {
                 for (uint32_t c = 0; c < head_state_tiles * fp32_tile_bytes / state_chunk; ++c) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state,
+                        state_w,
                         state_chunk,
                         {.offset_bytes = c * state_chunk},
                         {.page_id =
@@ -582,8 +596,8 @@ void kernel_main() {
                 for (uint32_t t = 0; t < head_state_tiles; ++t) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state,
-                        state.get_aligned_page_size(),
+                        state_w,
+                        state_w.get_aligned_page_size(),
                         {.offset_bytes = t * fp32_tile_bytes},
                         {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
                 }
