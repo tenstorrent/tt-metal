@@ -21,12 +21,14 @@ pair d // 2), the per-lane QSA step inputs are per-device host feeds (``mesh_sli
 round asserts they are IDENTICAL on all devices (``ChipMismatch``).
 
 Prefill = forced-accept rounds over the prompt pairs (x = p[t], d = p[t+1], the MTP token row overridden by the true tokens so the draft KV is filled), one forced-reject round for an odd tail.
+``generate_mtp(prefill="forced_traced")`` (B7 H5b): the forced pair rounds REPLAY a stage-B trace variant ``Bf`` whose draft reads the HOST-FED persistent ``forced_row`` instead of the
+resolved token row (same ops, no mid-stage read, no new sync); only the last pair of an even prompt (its d-row draft needs the model's own verdict) stays eager.
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -356,6 +358,11 @@ class MtpV2Model(Qwen4Model):
             self.parts.ple.lane_hook = self.ple_lane
         self._cm = None  # the commit trace
         self._override = None  # prefill rounds (eager): (lane u tokens, lane B + u tokens | None) for the MTP token row
+        self.forced_row = (
+            self.parts.alloc_token_row()
+        )  # H5b: host-fed draft input row of the traced forced prompt rounds (persistent, allocated before any capture)
+        self._forced = False  # the current round runs the 'Bf' stage-B variant
+        self._bypass = False  # the current round runs EAGER even if a trace of its stage exists (an eager override round must not replay)
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
 
     def set_expert_log(self, log) -> None:
@@ -415,7 +422,8 @@ class MtpV2Model(Qwen4Model):
                 if lane1 is not None:
                     row[self.B : 2 * self.B] = lane1
                 p.upload_token_row(row, self.token_row)
-            yield from self.draft.body(R, self.token_row, ctx, rows2=True, v2=True)
+            draft_in = self.forced_row if st.name == "Bf" else self.token_row
+            yield from self.draft.body(R, draft_in, ctx, rows2=True, v2=True)
             return
         p.copy_into(R, self.R_buf)
 
@@ -441,9 +449,27 @@ class MtpV2Model(Qwen4Model):
             self.parts.upload_ple_rows(st.view(torch.bfloat16), buf)
         return ctx_after
 
-    def round(self, x: torch.Tensor, d: torch.Tensor, pos):
+    def _run_stage(self, st, ctx):
+        if st.head and self._forced:
+            if st.name != "B":
+                raise NotImplementedError("traced forced rounds need the split A | P | B traces")
+            st = replace(st, name="Bf")  # own trace variant (key ('Bf', ..)): the draft reads ``forced_row``
+        if self._bypass:  # an eager override round: a captured trace of this stage would ignore the override
+            self._drive(self._stage_body(st, ctx))
+            self.stats["eager"] += 1
+            return st.key(ctx), False
+        return super()._run_stage(st, ctx)
+
+    def _feed_forced(self, lane0: torch.Tensor, lane1: torch.Tensor):
+        """Host-fed draft input row of a forced round: lanes 0..B-1 = x_{t+1} of every user, lanes B..2B-1 = x_{t+2} (in place, before the replay)."""
+        row = torch.zeros(self.opts.users, dtype=torch.int64)
+        row[: self.B], row[self.B : 2 * self.B] = lane0, lane1
+        self.parts.upload_token_row(row, self.forced_row)
+
+    def round(self, x: torch.Tensor, d: torch.Tensor, pos, forced=None, eager: bool = False):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
-        ``(RoundOut, ctx_after)``."""
+        ``(RoundOut, ctx_after)``.  ``forced = (lane0, lane1)``: traced forced prompt round (the ``Bf`` variant, the draft reads these host tokens); ``eager``: run the
+        stages eagerly even when traces exist (the override rounds of ``generate_mtp(prefill="forced_traced")``)."""
         t0 = time.perf_counter()
         n, users, B = x.numel(), self.opts.users, self.B
         if n != B:
@@ -460,7 +486,13 @@ class MtpV2Model(Qwen4Model):
             ctx_after = self._feed_ple_round(x, d)
             self.ple_lane.set_taps(pos)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
-        flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+        if forced is not None:
+            self._feed_forced(*forced)
+        self._forced, self._bypass = forced is not None, eager
+        try:
+            flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+        finally:
+            self._forced = self._bypass = False
         if self.check_chips:
             y, dd = self._read_rows_checked()
         else:
@@ -535,7 +567,9 @@ class MtpV2Model(Qwen4Model):
         super().close()
 
     # ---- prefill + rounds -----------------------------------------------------------------------------------------------------------------
-    def generate_mtp(self, prompts, new_tokens: int, *, draft_hook=None, on_round=None) -> V2Result:
+    def generate_mtp(
+        self, prompts, new_tokens: int, *, draft_hook=None, on_round=None, prefill: str = "eager"
+    ) -> V2Result:
         """Greedy decode of B equal-length prompts with per-user advance.  ``draft_hook(round, emitted, d) -> d`` replaces the drafts (tests: an independent random
         accept / reject per user and round).  The emitted ids equal the plain greedy ids of the same build (the gate G1').
         """
@@ -545,16 +579,31 @@ class MtpV2Model(Qwen4Model):
         P = len(prompts[0])
         if P + new_tokens + 2 > self.opts.context:
             raise ValueError("context too small")
+        if prefill not in ("eager", "forced_traced"):
+            raise ValueError(f"prefill must be 'eager' | 'forced_traced', got {prefill!r}")
         tp = time.perf_counter()
-        traced, self.opts.use_trace = self.opts.use_trace, False  # prefill is eager (the token-row override)
+        traced = self.opts.use_trace
+        fast = prefill == "forced_traced" and bool(
+            traced
+        )  # H5b: the forced pair rounds replay the 'Bf' variant (the legacy eager prefill is unchanged)
+        if not fast:
+            self.opts.use_trace = False  # prefill is eager (the token-row override)
         self.reset_state()
         pr = torch.as_tensor(prompts, dtype=torch.int64)
         pos = np.zeros(B, dtype=np.int64)
         t = 0
         ones, zeros = np.ones(B, dtype=bool), np.zeros(B, dtype=bool)
         while t + 1 < P:  # forced-accept rounds over the pairs (t, t + 1)
-            self._override = (pr[:, t + 1], pr[:, t + 2] if t + 2 < P else None)
-            ro, ctx_after = self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos)
+            nxt2 = pr[:, t + 2] if t + 2 < P else None
+            if fast and nxt2 is not None:  # traced forced round: no mid-stage read, the draft's tokens are host-fed
+                ro, ctx_after = self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, forced=(pr[:, t + 1], nxt2))
+            else:  # eager override round (the d row's draft needs the model's own verdict when there is no t + 2)
+                self._override = (pr[:, t + 1], nxt2)
+                ro, ctx_after = (
+                    self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos, eager=True)
+                    if fast
+                    else self.round(pr[:, t].clone(), pr[:, t + 1].clone(), pos)
+                )
             self.commit(pos, ones)
             if host is not None:
                 host.contexts[:B] = ctx_after[:, 2]
