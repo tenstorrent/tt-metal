@@ -1486,3 +1486,29 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   - The key-proportional work scales with keys per score core. The indexer is replicated on every chip (each chip
     scores all ctx/4 keys of every user), so a sequence split over the 4 chips (each chip a quarter of the keys, a
     cross-chip top-k merge per radix round) would cut it by ~3/4. Not built (REPORT, What was not done).
+- Reading a hang dump (tt-triage callstacks) on the QSA cores. Core index = row of the QSA core list; owner of user
+  u = core u (u < B); a core's frames say its phase. QSA has no cross-chip wait: each chip runs it alone.
+
+  | RISC: frame (qsa_dm.hpp / qsa_compute.hpp) | phase | waits on |
+  |---|---|---|
+  | NC qsa_ncrisc: sem_wait_ge(xw_sem) (core 0) / sem_wait_ge(SEM_X) | input | the qkv matvec's x (upstream stage), then core 0's fan-out |
+  | NC nc_pro1: ocb_wait_front(CB_KC16 / CB_QI) | prologue 1 (owner) | TRISC op_pix |
+  | BR qsa_brisc: sem_wait_ge(SEM_NC) (1st) | before barrier 1 | own NCRISC's prologue (nc_pro1 / zero fills) |
+  | BR global_barrier: sem_wait_ge(SEM_BAR) (core 0) / sem_wait_ge(SEM_REL) | barrier 1 or 2 | a core that has not arrived: find the one not in global_barrier |
+  | NC qsa_ncrisc: sem_wait_ge(SEM_BR) | barrier 1 / 2 / loop end | own BRISC passing the barrier |
+  | BR br_score: ocb_reserve_back(CB_KC / CB_QIS) | score reads | TRISC op_score consuming |
+  | TR op_score: cb_wait_front(CB_KC / CB_QIS); reserve CB_SR / CB_SC | score | BRISC reads / NCRISC extraction popping CB_SC |
+  | NC nc_score: ocb_wait_front(CB_SC) | extraction (round-1 histogram) | TRISC op_score |
+  | NC nc_score: wait_msg(u, r) (mailbox word 3 == r + 1) | top-k round r + 1 / tie quota (r = 3) | owner u's br_coordinate broadcast |
+  | BR br_coordinate: sem_wait_ge(SEM_OWN, cnt) | owner top-k (h1 / h2 / h3 / tie / sel) | contributors' reports (nc_score sem_inc SEM_OWN; reducers red_push) |
+  | BR qsa_brisc: sem_wait_ge(SEM_NC) (2nd) | before barrier 2 | own NCRISC: nc_score end / nc_pro2 / init_stacks |
+  | BR qsa_brisc: while (rdy[0] == 0) | W4 (B=1) Q ready | the q core's SCR_QRDY write |
+  | BR br_attend: ocb_reserve_back(CB_KVRM / CB_MASK); br_read_q CB_QA | gathers | TRISC op_attend consuming |
+  | TR op_attend: cb_wait_front(CB_QA / CB_KVRM / CB_MASK); reserve CB_MX / CB_L / CB_O | attention | BRISC gathers / NCRISC nc_attend popping |
+  | NC nc_attend: ocb_wait_front(CB_MX / CB_L / CB_O) | partials out | TRISC op_attend |
+  | NC nc_combine: sem_wait_ge(SEM_PART, P) | owner combine | attention cores' partials (nc_attend sem_inc SEM_PART on the owner) |
+  | TR op_combine: cb_wait_front(CB_MB / CB_W01 / CB_MST / CB_LST / CB_OST / CB_G); NC nc_combine ocb_wait_front(CB_OUT) | combine | NCRISC / TRISC of the owner |
+  | TR qsa_trisc_loop: cb_wait_front(CB_CMD) | idle | BRISC push_cmd (OP_PIX / PREST / SCORE / ATT / COMB / END) |
+
+  All QSA RISCs past the stage (BRISC after push_cmd(OP_END), NCRISC after the owner signal osrc / o_sem) with the
+  program not finished: the hang is downstream of QSA.

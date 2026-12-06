@@ -610,8 +610,12 @@ def phase_report(ts, B, us=None):
     scale = us / end if end > 0 else 0  # us per tick (calibrated: the step spans start .. last combine)
     out = []
     tr = a[:, 48 : 48 + len(TR_MARKS)]
+    # BRISC marks 8-12 (own:*) are written only by owner cores (row = QSA core index < B), before that core's mark 7;
+    # other rows hold whatever the scratch word held (not zeroed: a garbage word can land in the window)
+    own = br[:B, 8:13].clone()
+    own[(own - br[:B, 7:8]) > 0] = int(t0) - 1
     for name, col in (
-        [(f"br:{n}", br[:, i]) for i, n in enumerate(BR_MARKS)]
+        [(f"br:{n}", br[:, i] if i < 8 or i > 12 else own[:, i - 8]) for i, n in enumerate(BR_MARKS)]
         + [(f"nc:{n}", nc[:, i]) for i, n in enumerate(NC_MARKS)]
         + [(f"tr:{n}", tr[:, i]) for i, n in enumerate(TR_MARKS)]
     ):
