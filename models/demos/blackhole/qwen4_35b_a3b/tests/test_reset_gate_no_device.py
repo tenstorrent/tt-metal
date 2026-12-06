@@ -199,6 +199,28 @@ def test_where_in_the_verdict_for_the_sp4_route(gate, monkeypatch):
     assert all(len(r["sp4_first"]) == 2 for r in recs[:-1])
 
 
+def test_classes_split_live_and_dead_lanes_over_all_steps():
+    a = ([1, 2], [[5, 6, 7, 8], [5, 6, 7, 8], [5, 6, 7, 8]])
+    b = (
+        [1, 3],
+        [[5, 6, 7, 9], [5, 6, 7, 8], [5, 9, 7, 9]],
+    )  # lane 3 (dead at live=2) differs at steps 0 and 2, lane 1 (live) at step 2
+    c = rg.classes(a, b, 2)
+    assert c["dead"] == dict(steps=[0, 2], lanes=[3], of_steps=3, first_token_lanes=[])
+    assert c["live"] == dict(steps=[2], lanes=[1], of_steps=3, first_token_lanes=[1])
+    assert (
+        rg.classes(a, a, 2)["live"]["steps"] == [] and rg.classes((None, a[1]), (None, a[1]), 2)["dead"]["lanes"] == []
+    )
+
+
+def test_verdict_has_classes_for_every_pair_and_route(gate, monkeypatch):
+    v, _ = run(GModel())
+    assert sorted(v["feed_classes"]) == ["0-1", "0-2", "0-3", "1-2", "1-3", "2-3"] and sorted(
+        v["sp4_classes"]
+    ) == sorted(v["feed_classes"])
+    assert all(not c["live"]["steps"] and not c["dead"]["steps"] for c in v["feed_classes"].values())
+
+
 def test_digest_tells_minus_zero_from_zero_and_the_raw_bits():
     z, nz = rg.digest(torch.tensor([0.0, 0.0], dtype=torch.bfloat16))
     m, nm = rg.digest(torch.tensor([-0.0, 0.0], dtype=torch.bfloat16))

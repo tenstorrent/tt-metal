@@ -97,6 +97,20 @@ def where(a, b) -> str:
     return f"window length {len(wa)} vs {len(wb)}"
 
 
+def classes(a, b, live: int) -> dict:
+    """Token differences of two records ``(first tokens | None, [per-step lane tokens])`` per lane class: live lanes (< ``live``) and dead lanes (>= ``live``): the steps and lanes that differ over ALL steps
+    (not only the first), and the live lanes whose first token differs."""
+    (fa, wa), (fb, wb) = a, b
+    out = {}
+    for name, sel in (("live", lambda lane: lane < live), ("dead", lambda lane: lane >= live)):
+        diff = [[lane for lane, (p, q) in enumerate(zip(x, y)) if sel(lane) and p != q] for x, y in zip(wa, wb)]
+        out[name] = dict(
+            steps=[k for k, d in enumerate(diff) if d], lanes=sorted({lane for d in diff for lane in d}), of_steps=len(wa),
+            first_token_lanes=[lane for lane, (p, q) in enumerate(zip(fa or [], fb or [])) if sel(lane) and p != q],
+        )  # fmt: skip
+    return out
+
+
 def _mode(mode: str) -> None:
     os.environ[reset_fast.ENV] = "host" if mode == "host" else "device"
     if mode == "device_copy":
@@ -186,6 +200,13 @@ def run(model, driver, io, n, *, seed=0, steps=16, repeats=3, modes=MODES, rec=p
     ref = {"feed": (ftoks, host_ks[0]), "sp4": (toks, host_ks[0])}
     for name, (tk, k0) in ref.items():  # where each mode's tokens first differ from host#1
         v[f"{name}_where"] = {f"{m}#{k}": where(tk[k0], tk[k]) for k, m in enumerate(modes) if k != k0}
+    for name, tk in (
+        ("feed", ftoks),
+        ("sp4", toks),
+    ):  # every pair of runs, per lane class (live < B, dead >= B), over ALL steps
+        v[f"{name}_classes"] = {
+            f"{i}-{j}": classes(tk[i], tk[j], B) for i in range(len(modes)) for j in range(i + 1, len(modes))
+        }
     if v["host_repeat_equal"] is False:
         notes.append("CONTROL: host#1 and host#2 decode-feed window tokens differ: the token check cannot be judged")
     if v["sp4_host_repeat_equal"] is False:
