@@ -29,8 +29,8 @@ B = os.environ.get("B1383", f"{P}/latent-b")
 TAB = B if "B1383" in os.environ else P        # a smoke run keeps its tables apart
 DEV = "/home/smarton/fasth3/data/t1340/device-own-119.yuv"
 FRAMES = l7.FRAMES
-BOX = (0, 384, 256, 576)            # x0, x1, y0, y1: where the leaves tiles alone equal the full decode
-HEAD = (256, 384, 320, 480)         # x0, x1, y0, y1, full-frame: the moving hedgehog inside BOX
+BOX = (0, 352, 256, 512)            # x0, x1, y0, y1: where the leaves tiles alone equal the full decode (valid_box)
+HEAD = (256, 352, 320, 480)         # x0, x1, y0, y1, full-frame: the moving hedgehog inside BOX (was x..384: outside valid_box)
 LAG = 4                             # frames per latent frame
 PREV, NEXT = (4, 8, 12), (6, 10, 14)
 

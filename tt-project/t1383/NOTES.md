@@ -73,3 +73,27 @@ Run 4972: about $5.3 at the hand-off (18:30 PST). Stop at $12 of task spend.
 - Nothing was started, stopped or changed in this run. The next step above stands as written; same probe:
   `ttp detach --check tt-project/state/runs/4972/lat1383.rc tt-project/state/runs/4972/latb1383.rc`.
 - Spend: $4.85 recorded before this run, about $0.9 in it.
+
+## Run 4985 (12-05 19:15-19:40 PST)
+
+- lat1383 ended rc 0: TABLE-LATENT.txt and TABLE-LATENT-EXTRA.txt are written (private folder).
+  Verdict by the rule's LATENT SPACE line (R < 1.3, plain <= 0.633, F <= 0.825, lap >= 0.9 own): lz25 MISS
+  (R 1.79, plain 1.055, F 1.320, lap 1.021), lz50 MISS (R 1.70, plain 2.089, F 2.616, lap 1.059).
+  L at the starts rises 1.19 -> 1.89 -> 3.56; N_next 0.96 -> 1.18 -> 1.47; hair 1.00 / 1.04, edge 0.99 / 0.92.
+- latb1383 failed rc 1: `AssertionError: (0, 352, 256, 512)` at leaves1383.py:172: my BOX and HEAD reached past
+  the leaves tiles' valid box. Fixed: BOX (0,352,256,512), HEAD (256,352,320,480). Checked on the reference
+  only (device decode): head frame change 11.26 grey levels (old box 11.83), leaves 0.63: still a moving region.
+- latc1383 (run-c.sh: decode of lz50's leaves tiles, then the leaves/head read) started 19:33 PST, pid 1064079,
+  log and rc in state/runs/4985/latc1383.{log,rc}. Expected end 20:10 PST, conservative 20:25 PST.
+- ANSWER-LATENT.txt is written for the text window (misses). Milestone note posted. The ROWS note is NOT posted yet.
+
+### Next step (the wake; keep it short, task spend ends at $12, about $8.9 used at this hand-off)
+1. `cat state/runs/4985/latc1383.rc; tail -c 1200 state/runs/4985/latc1383.log`. Not 0: quote the last 20 lines
+   and the first error line, say the leaves/head add-on did not run, and finish from the text rows.
+2. `cat /home/smarton/fasth3/private/erosmax-pulse-filter/TABLE-LATENT-B.txt` (capped), Read the three
+   latent-b/crop-head-2x-f*.png and one crop-leaves-2x-f*.png: ghosting on the head or not, as "an AI look".
+3. Append a "LEAVES AND HEAD" section to ANSWER-LATENT.txt (say the head box was narrowed to x 256..352 for the
+   tiles' valid box, before any arm number of that region) and add its files to FILES.
+4. One `ttp note "ROWS ..."` (<= 900 chars): own / lz25 / lz50 text rows, leaves row, head ghost share, both MISS.
+5. tp-commit NOTES.md; `ttp obligation receipt o497 "<evidence>"`; result.json `done` with `message`, `cells`
+   (lz25, lz50, answer), `no_push`, `tried`, spend from `ttp task FastH3 show 1383 --json`.
