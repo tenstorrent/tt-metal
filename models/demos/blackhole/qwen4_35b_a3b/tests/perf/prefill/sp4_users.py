@@ -30,6 +30,7 @@ import sp4_run as sr  # noqa: E402  (REPO on sys.path, SIGTERM handler, helpers)
 import torch  # noqa: E402
 
 import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd  # noqa: E402
@@ -161,7 +162,9 @@ def run_equal(a, rec, model, io, driver, chips):
     prompts = [
         sr.prompt_tokens(n, a.seed + i, True) for i in range(len(lanes))
     ]  # distinct real-text prompts (paragraph rotation), all n tokens
-    p3 = int(model.layers[0].mix.state.shape[0]) == 8 if model.layers[0].kind == "gdn" else True
+    p3 = (
+        gdn_p3.enabled()
+    )  # the layer's own layout predicate (a shape test is ambiguous when the live lanes B = 8: [8, rows, ..] vs [rows = 8, 8, ..])
 
     def snap(lane):
         return ct.snapshot(model, lane, n, io.read, devices=k, qusers=16, p3=p3)
