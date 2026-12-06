@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Design deviation: every chunk is filled with explicit DFB credits (reserve_back / push_back), including full
+// chunks that the design reads with an implicit-credit async_read<TXN_ID>. Mixing the two paths in one STRIDED DFB
+// deadlocks: implicit credits are a collective across the producer threads (a rendezvous on every thread's tail
+// TRID) that a thread taking the explicit path for a short chunk never joins. Explicit credits throughout avoid the
+// mix; see the Task 11 report.
+
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/kernel_thread_globals.h"

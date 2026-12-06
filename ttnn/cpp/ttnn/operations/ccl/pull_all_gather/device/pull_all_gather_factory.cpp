@@ -131,6 +131,57 @@ std::vector<uint32_t> forwarding_route_args(
     return route_args;
 }
 
+// ==== UNREACHABLE TODAY: ttnn-mesh AllToAll (Yukon) node setup ====
+// create_at() refuses Topology::AllToAll with a TT_FATAL before calling this: the only Yukon DE router builder is the
+// single-chip TT-sim mock (see the TT_FATAL there). Kept compiled so the mesh path is ready for a per-device DE
+// builder; the mocked-module gather that does run is pull_all_gather::make_yukon_mock_gather_program.
+// Builds this device's router into the program, fills `node`'s Yukon fields and returns the module count.
+uint32_t configure_yukon_mesh_node(
+    const PullAllGatherParams& args,
+    const ttnn::MeshCoordinate& sender_device_coord,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    uint32_t device_idx,
+    tt::tt_metal::experimental::ProgramSpec& program_spec,
+    tt::tt_metal::experimental::ProgramRunArgs& run_args,
+    pull_all_gather::GatherNode& node) {
+    // Nothing forwards: the DE's Yukon router expands one peer-mask header into one DMA per peer. The router is
+    // part of this program: build it (writes the DEs' L1 state) and run it beside the worker. The only Yukon DE
+    // today is the TT-sim mock, where each module is one tensix column of a chip; this device's participant is
+    // module device_idx, and its worker the module's first worker core (the DE takes the module's first core).
+    // The mask names peers by fabric node id, which the router's node-route table maps to DMA queues.
+    const uint32_t yukon_modules = args.num_devices;
+    const auto router =
+        pull_all_gather::build_gather_router(mesh_device->get_device(sender_device_coord), kYukonMockAxis, yukon_modules);
+    pull_all_gather::add_gather_router(program_spec, run_args, router);
+    const auto& module = router.modules.at(device_idx);
+    node.worker = module.workers.at(0).logical;
+    node.router_noc = module.noc;
+    node.router_teardown_addr = router.teardown_addr;
+
+    // Every peer, named by fabric node id -- the mask means the same set of devices whichever device sends it,
+    // which is why it names nodes rather than the DE's queue indices. Our own bit stays clear: our replica is
+    // include_self.
+    const auto my_node = mesh_device->get_fabric_node_id(sender_device_coord);
+    uint32_t peer_mask = 0;
+    for (const auto& coord : ttnn::MeshCoordinateRange(mesh_device->shape())) {
+        const auto peer = mesh_device->get_fabric_node_id(coord);
+        if (peer == my_node) {
+            continue;
+        }
+        TT_FATAL(
+            static_cast<uint32_t>(peer.chip_id) < 32,
+            "Peer mask holds 32 nodes; node {} does not fit",
+            peer.chip_id);
+        peer_mask |= (1u << static_cast<uint32_t>(peer.chip_id));
+    }
+    TT_FATAL(
+        static_cast<uint32_t>(std::popcount(peer_mask)) == args.peer_count(),
+        "Mask must name every peer exactly once");
+    node.route_args = pull_all_gather::peer_route_args(peer_mask, static_cast<uint32_t>(my_node.chip_id));
+    return yukon_modules;
+}
+// ==== end UNREACHABLE TODAY ====
+
 }  // namespace
 
 PullAllGatherFactory::cached_mesh_workload_t PullAllGatherFactory::create_mesh_workload(
@@ -208,45 +259,14 @@ PullAllGatherFactory::cached_program_t PullAllGatherFactory::create_at(
         // per mesh device, it would start N router/mock-DMA pairs on this chip with only one sender to tear them
         // down (the program would never complete), and its "peers" would be same-chip modules, not other devices.
         // Refuse until a real per-device DE builder exists; the mocked-module gather is
-        // pull_all_gather::make_yukon_mock_gather_program. The code below stays compiled for that builder.
+        // pull_all_gather::make_yukon_mock_gather_program. configure_yukon_mesh_node() stays compiled for that builder.
         TT_FATAL(
             false,
             "pull_all_gather over a ttnn mesh with Topology::AllToAll needs a per-device Yukon DE router builder, "
             "which does not exist yet (only the single-chip TT-sim mock; use make_yukon_mock_gather_program)");
-        // Nothing forwards: the DE's Yukon router expands one peer-mask header into one DMA per peer. The router is
-        // part of this program: build it (writes the DEs' L1 state) and run it beside the worker. The only Yukon DE
-        // today is the TT-sim mock, where each module is one tensix column of a chip; this device's participant is
-        // module device_idx, and its worker the module's first worker core (the DE takes the module's first core).
-        // The mask names peers by fabric node id, which the router's node-route table maps to DMA queues.
-        yukon_modules = args.num_devices;
-        const auto router =
-            pag::build_gather_router(mesh_device->get_device(sender_device_coord), kYukonMockAxis, yukon_modules);
-        pag::add_gather_router(program_spec, run_args, router);
-        const auto& module = router.modules.at(device_idx);
-        node.worker = module.workers.at(0).logical;
-        node.router_noc = module.noc;
-        node.router_teardown_addr = router.teardown_addr;
-
-        // Every peer, named by fabric node id -- the mask means the same set of devices whichever device sends it,
-        // which is why it names nodes rather than the DE's queue indices. Our own bit stays clear: our replica is
-        // include_self.
-        const auto my_node = mesh_device->get_fabric_node_id(sender_device_coord);
-        uint32_t peer_mask = 0;
-        for (const auto& coord : ttnn::MeshCoordinateRange(mesh_device->shape())) {
-            const auto peer = mesh_device->get_fabric_node_id(coord);
-            if (peer == my_node) {
-                continue;
-            }
-            TT_FATAL(
-                static_cast<uint32_t>(peer.chip_id) < 32,
-                "Peer mask holds 32 nodes; node {} does not fit",
-                peer.chip_id);
-            peer_mask |= (1u << static_cast<uint32_t>(peer.chip_id));
-        }
-        TT_FATAL(
-            static_cast<uint32_t>(std::popcount(peer_mask)) == args.peer_count(),
-            "Mask must name every peer exactly once");
-        node.route_args = pag::peer_route_args(peer_mask, static_cast<uint32_t>(my_node.chip_id));
+        // Not reached until then; kept compiled for that builder.
+        yukon_modules = configure_yukon_mesh_node(
+            args, sender_device_coord, mesh_device, device_idx, program_spec, run_args, node);
     } else {
         node.route_args = forwarding_route_args(args, sender_device_coord, input_tensor, config.topology);
     }
