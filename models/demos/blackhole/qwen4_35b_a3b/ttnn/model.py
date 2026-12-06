@@ -83,6 +83,7 @@ class ModelOptions:
     ple_advise: bool = (
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
+    ple_warm: bool = False  # WP7a: make the whole PLE table page-cache resident before decode (``PleTable.warm``: a cold page is a serial ~0.04-0.4 ms disk read in an mmap gather)
     # ---- B5-RINGLITE: devices of the ring the candidate gather spans (4 = the TP4 design; 2 = the pair run, ttnn/mesh_slices.py) --------
     ring_devices: int = 4
     # ---- WP2b: MTP k=1 with per-user advance: the QSA layers take lane = (user, row) (b2-qsa WP3, 8 users x 2 rows per pair, balanced B / 2 users per pair)
@@ -90,8 +91,8 @@ class ModelOptions:
     mtp_pair_users: int | None = None  # live users served by the slice's QSA pair: lanes mode default B / 2 (balanced), plain default B (pair 0 takes all)
     # ---- WP4: the converter chips of a multi-device mesh, in device order (None = one slice); the MTP round needs the QSA pair of every device
     mesh_chips: tuple | None = None
-    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default OFF; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
-    v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "off"))
+    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
+    v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "moe"))
     # ---- F-HC: the HC write of sub-block n is absorbed into the HC read of sub-block n + 1 (one program instead of two; bit-identical; default OFF,
     # env QWEN4_HC_ABSORB=1). The write stays a program at the stage / PLE / head boundaries. Needs a layer with ``hc_read_absorbed``.
     hc_absorb: bool = field(default_factory=lambda: os.environ.get("QWEN4_HC_ABSORB", "0") == "1")
@@ -128,6 +129,7 @@ class ModelOptions:
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
         kw.setdefault("early_positions", env("QWEN4_EARLY_POSITIONS", "1") == "1")
         kw.setdefault("ple_mode", env("QWEN4_PLE_MODE", "mmap"))
+        kw.setdefault("ple_warm", env("QWEN4_PLE_WARM", "1") == "1")
         return cls(**kw)
 
 

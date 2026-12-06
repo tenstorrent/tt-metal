@@ -16,6 +16,18 @@
 #ifndef GDN_STATE_IN_WRITER
 #define GDN_STATE_IN_WRITER 0
 #endif
+// 1: the new state goes to a SECOND state tensor with the same layout (runtime arg after the out address), the old one
+// is only read (b2-gdn L-A: the S1 snapshot is written by the first call, no ttnn.copy); 0: in place over the state
+// that was read
+#ifndef GDN_STATE_OUT
+#define GDN_STATE_OUT 0
+#endif
+// 1 (b2-gdn L-B): runtime arg out_row_base (after the state_out arg, if any): lane L's gated output goes to tile row L
+// + out_row_base of the out tensor (the d rows of a two-row round land in rows B..2B-1 of the SAME out tensor, no
+// shift.down / add programs); always the per-row path (also at rows == 1).  0: row L.
+#ifndef GDN_ROW_BASES
+#define GDN_ROW_BASES 0
+#endif
 // bytes per state transaction: 0 = one page (tile) per transaction (any layout), else the item's 16 tiles in chunks of
 // that size (the state tensor must keep each item's tiles contiguous, e.g. DRAM height-sharded by item)
 #ifndef GDN_STATE_WRITE_IN_READER
@@ -71,8 +83,19 @@ void kernel_main() {
     uint32_t arg = 0;
     const uint32_t state_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
+#if GDN_STATE_OUT
+    const uint32_t state_out_addr = get_arg_val<uint32_t>(arg++);
+#endif
+#if GDN_ROW_BASES
+    const uint32_t out_row_base = get_arg_val<uint32_t>(arg++);
+#endif
     const uint32_t items = get_arg_val<uint32_t>(arg++);
     const auto state = TensorAccessor(state_args, state_addr);
+#if GDN_STATE_OUT
+    const auto state_w = TensorAccessor(state_args, state_out_addr);  // same layout, other base: the writes only
+#else
+    const auto& state_w = state;
+#endif
     const auto out = TensorAccessor(out_args, out_addr);
     const Noc noc;
     GDN_STAMP(1);
@@ -150,7 +173,7 @@ void kernel_main() {
                      ++c) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state,
+                        state_w,
                         state_chunk,
                         {.offset_bytes = c * state_chunk},
                         {.page_id =
@@ -160,8 +183,8 @@ void kernel_main() {
                 for (uint32_t t = 0; t < (skip_state_write ? 0 : state_write_tiles); ++t) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state,
-                        state.get_aligned_page_size(),
+                        state_w,
+                        state_w.get_aligned_page_size(),
                         {.offset_bytes = t * fp32_tile_bytes},
                         {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
                 }
@@ -180,7 +203,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < head_tiles; ++c) {
             const uint32_t page = head * head_tiles + c;
             const uint32_t tile_offset = c * bf16_tile_bytes;
-            if constexpr (rows == 1) {
+            if constexpr (rows == 1 && !GDN_ROW_BASES) {
                 noc.async_write(
                     CircularBuffer(cb_outg),
                     out,
@@ -189,19 +212,27 @@ void kernel_main() {
                     {.page_id = page});
             } else {
                 // the lane's tile row: its left 16 columns at row_offset, the right 16 one face further
-                const uint32_t row_offset = ((lane >> 4) * 2) * face_bytes + (lane & 15) * half_row_bytes;
+#if GDN_ROW_BASES
+                const uint32_t out_lane = lane + out_row_base;
+#else
+                const uint32_t out_lane = lane;
+#endif
+                const uint32_t row_offset =
+                    ((lane >> 4) * 2) * face_bytes + (lane & 15) * half_row_bytes;  // in the core's gated tile
+                const uint32_t dst_row_offset =
+                    ((out_lane >> 4) * 2) * face_bytes + (out_lane & 15) * half_row_bytes;  // in the out page
                 noc.async_write(
                     CircularBuffer(cb_outg),
                     out,
                     half_row_bytes,
                     {.offset_bytes = tile_offset + row_offset},
-                    {.page_id = page, .offset_bytes = row_offset});
+                    {.page_id = page, .offset_bytes = dst_row_offset});
                 noc.async_write(
                     CircularBuffer(cb_outg),
                     out,
                     half_row_bytes,
                     {.offset_bytes = tile_offset + row_offset + face_bytes},
-                    {.page_id = page, .offset_bytes = row_offset + face_bytes});
+                    {.page_id = page, .offset_bytes = dst_row_offset + face_bytes});
             }
         }
     }

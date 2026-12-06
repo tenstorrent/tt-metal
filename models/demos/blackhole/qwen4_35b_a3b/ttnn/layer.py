@@ -22,6 +22,7 @@ the manifest and the tensorbin files itself.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,9 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
@@ -176,8 +179,13 @@ class GdnShard:
         in_chip: int | None = None,
         out_chip: int | None = None,
         rows: int = ROWS,
+        direct: int = 0,
+        out_direct_buf=None,
     ):
-        """``in_chip`` / ``out_chip``: take the in-/out-projection files of ANOTHER chip (mutation sanity: swapped slices)."""
+        """``in_chip`` / ``out_chip``: take the in-/out-projection files of ANOTHER chip (mutation sanity: swapped slices).
+        ``direct`` = ``gdn_direct`` bitmask for ``mixer`` only (HC: the block arrives in the in-projection's activation shard, PROJ, OUT); ``out_direct_buf`` =
+        the ONE zero-initialised out-projection-shard buffer the GDN layers of a model share (allocated here if None).
+        """
         if not 1 <= rows <= ROWS:
             raise ValueError(f"GdnShard rows (live users) must be 1..{ROWS}, got {rows}")
         self.mesh, self.chip, self.rows = mesh, chip, rows
@@ -205,6 +213,13 @@ class GdnShard:
                 torch.zeros(1, 1, ROWS, D.VALUE_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                 memory_config=self.out_mc,
             )  # fmt: skip
+        self.direct = direct
+        if (
+            direct & gdn_direct.OUT
+        ):  # shared by every layer (scratch: written by gdn_step, consumed by the out-projection at once); dead rows stay zero
+            self.out_d = out_direct_buf
+            if self.out_d is None:
+                self.out_d = up(torch.zeros(1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, self.w_out.act_mc)
 
     def reset(self, init_state: torch.Tensor | None = None):
         rows = self.rows
@@ -227,45 +242,84 @@ class GdnShard:
             else download(self.state, (self.rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM))
         )
 
-    def project(self, block, block_is_act: bool = False):
-        """in-projection: ``block`` [1,1,32,2048] bf16 TILE -> the fused row [1,1,32,3136] (q|k|v|z|a|b) bf16, L1."""
+    def project(self, block, block_is_act: bool = False, proj_direct: bool | None = None):
+        """in-projection: ``block`` [1,1,32,2048] bf16 TILE -> the fused row [1,1,32,3136] (q|k|v|z|a|b) bf16, L1.  A block that is already in the
+        activation shard (``Hc.read(block_memory=act_mc)``, QWEN4_GDN_DIRECT HC) is used as is."""
+        block_is_act = block_is_act or block.memory_config() == self.w_in.act_mc
         xs = block if block_is_act else self.w_in.shard(block)
         y = self.w_in(xs)
         if not block_is_act:
             ttnn.deallocate(xs)
-        if self.proj_direct:
+        if self.proj_direct if proj_direct is None else proj_direct:
             return y
         proj = ttnn.to_memory_config(y, L1)
         ttnn.deallocate(y)
         return proj
 
-    def step(self, proj, phase: int, out=None):
+    def step(self, proj, phase: int, out=None, state_in=None, state_out=None, **kw):
         """``gdn_step`` on the carried ring / state (``phase`` = decode position mod 4 selects the ring rotation); the gated
-        output lands in ``self.out`` (or ``out``); consumes ``proj``."""
+        output lands in ``self.out`` (or ``out``); consumes ``proj``.  ``state_in`` / ``state_out`` (L-A, ``QWEN4_GDN_SNAPOUT``): read the state from
+        ``state_in`` (default ``self.state``) and write the new one to ``state_out`` (default: in place over ``state_in``).  ``kw``: ``_run``'s L-B arguments.
+        """
         r = self.ring
-        self._run(proj, [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]], r[phase % 4], out)
+        self._run(
+            proj,
+            [r[(phase + 1) % 4], r[(phase + 2) % 4], r[(phase + 3) % 4]],
+            r[phase % 4],
+            out,
+            state_in,
+            state_out,
+            **kw,
+        )
 
-    def _run(self, proj, hist, write, out=None):
-        """``gdn_step``: reads the three conv history rows ``hist`` (oldest first), writes the current row to ``write``; consumes ``proj``."""
+    def _run(
+        self,
+        proj,
+        hist,
+        write,
+        out=None,
+        state_in=None,
+        state_out=None,
+        in_row_base=None,
+        out_row_base=None,
+        keep=False,
+    ):
+        """``gdn_step``: reads the three conv history rows ``hist`` (oldest first), writes the current row to ``write``; consumes ``proj`` (``keep``: a second
+        call reads it too).  ``in_row_base`` / ``out_row_base`` (L-B, ``QWEN4_GDN_ROWBASE``): lane L reads projection row L + in_row_base and writes out row L + out_row_base.
+        """
         # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
         # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
         w = proj.shape[-1]
-        rows_view = (
-            proj
-            if self.rows == ROWS
-            else ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
-        )
-        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state, self.out if out is None else out)  # fmt: skip
-        ttnn.deallocate(proj)
+        rows_kw = {}
+        if self.rows == ROWS:
+            rows_view = proj
+        elif (
+            proj.memory_config().is_sharded()
+        ):  # a sharded projection (QWEN4_GDN_DIRECT PROJ): no reshape view, the lane count goes in explicitly
+            rows_view, rows_kw = proj, dict(rows=self.rows)
+        else:
+            rows_view = ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
+        if (
+            state_out is not None
+        ):  # L-A (QWEN4_GDN_SNAPOUT): the new state goes to another tensor; the default call is unchanged
+            rows_kw["recurrent_out"] = state_out
+        if in_row_base is not None:  # L-B (QWEN4_GDN_ROWBASE)
+            rows_kw["in_row_base"] = in_row_base
+        if out_row_base is not None:
+            rows_kw["out_row_base"] = out_row_base
+        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state if state_in is None else state_in, self.out if out is None else out, **rows_kw)  # fmt: skip
+        if not keep:
+            ttnn.deallocate(proj)
 
-    def out_project(self, src=None, pack=None):
+    def out_project(self, src=None, out_direct: bool | None = None, pack=None):
         """out-projection of ``self.out`` (or ``src``) -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved.
         ``pack`` = B live users (``QWEN4_AR_PACK``): the trailing copy is ``ar_pack.pack_copy`` and the result the packed payload [1,1,32,64 B].
         """
+        out_direct = self.out_direct if out_direct is None else out_direct
         gated = self.out if src is None else src
-        gated = gated if self.out_direct else ttnn.to_memory_config(gated, self.w_out.act_mc)
+        gated = gated if out_direct else ttnn.to_memory_config(gated, self.w_out.act_mc)
         o = self.w_out(gated)
-        if not self.out_direct:
+        if not out_direct:
             ttnn.deallocate(gated)
         partial = ar_pack.pack_copy(o, pack, L1) if pack else ttnn.to_memory_config(o, L1)
         ttnn.deallocate(o)
@@ -273,7 +327,12 @@ class GdnShard:
 
     def mixer(self, block, phase: int, block_is_act: bool = False, pack=None):
         """``block`` -> the shard's PARTIAL [1,1,32,2048] bf16 (L1): project -> gdn_step -> out_project (``pack``: see there)."""
-        self.step(self.project(block, block_is_act), phase)
+        d = self.direct  # gdn_direct bitmask; 0 = the old chain exactly
+        proj = self.project(block, block_is_act, proj_direct=bool(d & gdn_direct.PROJ) or self.proj_direct)
+        if d & gdn_direct.OUT:
+            self.step(proj, phase, out=self.out_d)
+            return self.out_project(self.out_d, out_direct=True, pack=pack)
+        self.step(proj, phase)
         return self.out_project(pack=pack)
 
     @property
@@ -300,10 +359,18 @@ class GdnShard:
         After the call the state is S2 (the d row accepted); ``restore_rows2`` puts S1 back (rejected). The ring needs no rollback: the next
         step's phase (``phase + 1`` after a reject) never reads the slot the d row wrote."""
         proj = self.project(block)
+        if gs.rowbase_enabled():
+            return self._rowbase_pair(proj, lambda p, n, **kw: self.step(p, phase + n - 1, **kw))
         proj2 = self.shift.up(proj)
-        self.step(proj, phase)
-        ttnn.copy(self.state, self.snap)
-        self.step(proj2, phase + 1, out=self.out2)
+        if (
+            gs.snapout_enabled()
+        ):  # L-A: S0 -> snap (= S1), then snap -> state (= S2); no snapshot copy (state S2, snap S1 as below)
+            self.step(proj, phase, state_out=self.snap)
+            self.step(proj2, phase + 1, out=self.out2, state_in=self.snap, state_out=self.state)
+        else:
+            self.step(proj, phase)
+            ttnn.copy(self.state, self.snap)
+            self.step(proj2, phase + 1, out=self.out2)
         lo = self.shift.down(self.out2)
         both = ttnn.add(self.out, lo, memory_config=self.out_mc)
         ttnn.deallocate(lo)
@@ -313,6 +380,21 @@ class GdnShard:
         else:
             ttnn.deallocate(both)
         return res
+
+    def _rowbase_pair(self, proj, run):
+        """L-B (``QWEN4_GDN_ROWBASE``): the x-row call, the S1 snapshot (a copy, or written by call 1 under L-A), then the d-row call on the SAME projection with
+        ``in_row_base = out_row_base = B``: the kernel reads the d rows as lanes 0..B-1 and writes its gated rows to rows B..2B-1 of ``self.out`` (dead rows were zeroed at
+        allocation and stay zero), so ``shift.up`` / ``shift.down`` / ``add`` are not run.  ``run(proj, n, **kw)`` makes call ``n`` (1 or 2); consumes ``proj``.
+        """
+        b = self.rows
+        if gs.snapout_enabled():
+            run(proj, 1, state_out=self.snap, keep=True)
+            run(proj, 2, state_in=self.snap, state_out=self.state, in_row_base=b, out_row_base=b)
+        else:
+            run(proj, 1, keep=True)
+            ttnn.copy(self.state, self.snap)
+            run(proj, 2, in_row_base=b, out_row_base=b)
+        return self.out_project()
 
     def restore_rows2(self):
         ttnn.copy(self.snap, self.state)
@@ -337,10 +419,19 @@ class GdnShard:
         un-committed (``commit`` after the accept flags are known)."""
         a, b, c, w1 = self.ring
         proj = self.project(block)
+        if gs.rowbase_enabled():
+            hist, write = ([a, b, c], [b, c, w1]), (w1, self.w2)
+            return self._rowbase_pair(proj, lambda p, n, **kw: self._run(p, hist[n - 1], write[n - 1], **kw))
         proj2 = self.shift.up(proj)
-        self._run(proj, [a, b, c], w1)
-        ttnn.copy(self.state, self.snap)
-        self._run(proj2, [b, c, w1], self.w2, out=self.out2)
+        if (
+            gs.snapout_enabled()
+        ):  # L-A: S0 -> snap (= S1), then snap -> state (= S2); no snapshot copy; afterwards state = S2, snap = S1 exactly as below
+            self._run(proj, [a, b, c], w1, state_out=self.snap)
+            self._run(proj2, [b, c, w1], self.w2, out=self.out2, state_in=self.snap, state_out=self.state)
+        else:
+            self._run(proj, [a, b, c], w1)
+            ttnn.copy(self.state, self.snap)
+            self._run(proj2, [b, c, w1], self.w2, out=self.out2)
         lo = self.shift.down(self.out2)
         both = ttnn.add(self.out, lo, memory_config=self.out_mc)
         ttnn.deallocate(lo)
@@ -513,6 +604,9 @@ class QsaShard:
     (balanced), per-lane positions via ``set_lane_pos`` (or ``set_pos(n, ...)`` = every user at n, n + 1). Rollback = the caller simply does not advance a
     user's position. Chain cost (layer 3, 8K, FAST set): 268.5 us at 8 users x 2 lanes (16 lanes/pair), 243.9 at 4 x 2, 241.1 at 2 x 2; the plain chain 262.6 at
     16 lanes, 240.5 at 8, 237.7 at 4: lanes, not users, set the sdpa time (dead lanes are free), so balance the users over the two pairs.
+    MTP k = 2 / 3 (D-69, ``QWEN4_QSA_ROWS34=1``, ``rows_per_user`` 3 / 4): same layout with k + 1 adjacent rows per user, ``lane_row`` = ``block * pair + rpu * u + r`` (``block`` =
+    ``users * rpu``), ``set_lane_pos`` takes k + 1 positions per live user (n .. n + k), ``users`` per pair = 16 // rpu (5 / 4) so a pair's lanes are <= 16 and B <= ``max_users``
+    (10 / 8); the index pass is one index_tail4 program per row (+13.4 us per layer per extra row), everything else is per lane and unchanged.
     """
 
     @staticmethod
@@ -528,6 +622,31 @@ class QsaShard:
                 )
 
     @staticmethod
+    def chain_users(pair: int, users: int, live_total: int | None, live_users: int | None, ksplit: bool) -> int:
+        """Pool users of the chain.  F-QSA (a): the K-split chain has NO dead lanes (K is picked by the live lane count and every virtual row belongs to a live lane), so
+        with the flag on its pool / lanes are the live ones of this pair (B / 2 per chip = the BConfig.qsa_lanes_per_pair the K table is keyed by); a pair without live
+        users, and the flag off, keep the full ``users``."""
+        if not ksplit:
+            return users
+        n_live = (
+            live_users
+            if live_users is not None
+            else (users if live_total is None else QsaShard.live_lanes(pair, users, live_total))
+        )
+        return n_live if 0 < n_live < users else users
+
+    @staticmethod
+    def lane_row(users: int, rpu: int, pair: int, user: int, row: int, canonical: bool = False) -> int:
+        """Tile row of (``user`` of ``pair``, ``row``) in the lanes layout: ``block * pair + rpu * user + row`` with ``block = users * rpu`` (``users`` = the constructor's users per
+        pair); ``canonical`` (1x4 mesh, row0 = 0 chain on every device) drops the pair term."""
+        return rpu * user + row + (0 if canonical else users * rpu * pair)
+
+    @staticmethod
+    def max_users(rpu: int) -> int:
+        """Most real users B of a lanes round (two pairs of <= 16 lanes, rows 16 p ..): B <= 2 * (16 // rpu) = 16 / 10 / 8 at rows_per_user 2 / 3 / 4 (MTP k = 1 / 2 / 3)."""
+        return 2 * (ROWS // 2 // rpu)
+
+    @staticmethod
     def live_lanes(pair: int, users: int, live_total: int) -> int:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
@@ -539,8 +658,18 @@ class QsaShard:
         (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first)."""
         fc = chip if files_chip is None else files_chip
         self.rpu = rows_per_user
-        lanes = self.lanes = users * rows_per_user  # tile rows of one pair
-        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, lanes * (chip // 2)
+        self.block = (
+            users * rows_per_user
+        )  # tile rows of one pair's block of the full tile (16): the row0 / lane-position offsets of pair p
+        users = self.chain_users(chip // 2, users, live_total, live_users, qsa_flag.live_lanes_on())
+        lanes = self.lanes = users * rows_per_user  # chain lanes (tile rows of this pair's chain)
+        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, self.block * (chip // 2)
+        if (
+            rows_per_user > 2 and self.row0 + lanes > ROWS
+        ):  # D-69 (QWEN4_QSA_ROWS34): the pair's lanes must fit the 32-row tile (users x rpu <= 16 per pair)
+            raise ValueError(
+                f"pair {self.pair}: lanes {self.row0}..{self.row0 + lanes - 1} outside the {ROWS}-row tile"
+            )
         self.global_row0 = (
             self.row0
         )  # first tile row of this pair's lanes in the full tile (row0 is 0 after the canonical-rows permutation)
@@ -573,6 +702,7 @@ class QsaShard:
         if QSA_CANONICAL_ROWS:
             self.check_equal_live(users, live_total, live_users)
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
+        self.margins = []
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
             rows_per_user=rows_per_user, **qsa_flag.chain_options(),
@@ -586,6 +716,15 @@ class QsaShard:
 
     def load_history(self, keys, values, blocks):
         self.chain.load_history(keys, values, blocks)
+
+    margin_probe = os.environ.get("QWEN4_QSA_MARGIN_PROBE") == "1"
+
+    def margin_summary(self) -> dict:
+        """``ksplit.margin_report`` over every probed step of this layer (see ``QsaChipStock.probe_margin``)."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+
+        rows = torch.cat([m.flatten() for step in self.margins for m in step])
+        return ksp.margin_report(rows, self.chain.sink_x)
 
     # ---- WP2 (MTP k=1, naive): QSA lanes == users in the existing kernels, so the d rows are a SECOND pass of the same chain ------------------
     def enable_rows2(self, shift, inp2: dict):
@@ -652,17 +791,38 @@ class QsaShard:
         lane_pos = [int(x) for x in lane_pos]
         if pd is None:
             lp = lane_pos[self.global_row0 : self.global_row0 + n]
-            self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host_lanes(lp))
+            si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
+            self.chain.set_inputs(
+                self._lane_tables(si, cos)(lp)
+            )  # WP7a: after the first feed only the tables the chain reads
+            self._tables_created = True
             return
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
-        by_pair = {p: si.host_lanes(lane_pos[self.lanes * p : self.lanes * p + n]) for p in set(pairs)}
+        build = self._lane_tables(si, cos)
+        by_pair = {p: build(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
         self._feed_devices([by_pair[p] for p in pairs], pd)
+        self._tables_created = True
+
+    _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
+    _fast_tables = None  # (id of the cos table, LaneTables | None)
+
+    def _lane_tables(self, si, cos):
+        """WP7a: ``LaneTables`` (vectorised, 8 of the 21 tables, bit-exact) once every tensor exists, else the reference ``StepInputs.host_lanes``.  ``QWEN4_FEED_FULL=1`` forces the reference."""
+        if not self._tables_created or os.environ.get("QWEN4_FEED_FULL") == "1":
+            return si.host_lanes
+        if self._fast_tables is None or self._fast_tables[0] != id(cos):
+            names = host_feed.used_inputs(self.chain)
+            self._fast_tables = (id(cos), None if names is None else host_feed.LaneTables(si, names))
+        return self._fast_tables[1] or si.host_lanes
 
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
         inp = self.chain.inp
+        hosts = [
+            self.chain.ksplit_host(h) for h in hosts
+        ]  # K-split chain: selection tables of the virtual rows (identity otherwise)
         for name in hosts[0]:
             items = [h[name] for h in hosts]
             dt, lay = items[0][1], items[0][2]
@@ -670,6 +830,44 @@ class QsaShard:
                 pd.feed(pd.hosts([t for t, _, _ in items], dt, lay), inp[name])
             else:
                 inp[name] = pd.upload([t for t, _, _ in items], dt, lay, DRAM)
+
+    # ---- WP6 (MTP k >= 2): draft pass i = another invocation of the lanes chain on its OWN step-input dict (positions + i), the same KV / index / ring tensors ----
+    # (signatures = b5-model's side branch ssinghal/qwen4-model-wp6q).  QWEN4_QSA_DRAFT_SCRATCH unset / 0: the naive pass (the known clobber: row j of pass i overwrites
+    # the KV row, ring slot and compressed index block of row j + i of pass 1).  =1 (D-69 fix S): the pass reads the true history + its OWN scratch entries and writes a per-user
+    # scratch KV row and no index state (``StepInputs.host_lanes_draft``, ``QsaChipStock.draft``).
+    def enable_passes(self, n: int):
+        """``n`` extra passes (draft passes 2 .. n + 1 of the MTP layer): ``n`` fresh step-input dicts, never aliased to the trunk's (``share_qsa_inputs``)."""
+        if qsa_flag.draft_scratch_on() and (self.rpu < 2 or not self.chain.idx_tail or n * self.rpu > qs.SCRATCH_ROWS):
+            raise ValueError(
+                f"scratch draft passes need rows_per_user >= 2, the idx_tail chain and passes x rows_per_user <= {qs.SCRATCH_ROWS}: {n} x {self.rpu}"
+            )
+        self.pass_inp = [{} for _ in range(n)]
+
+    @contextlib.contextmanager
+    def _pass(self, i: int):
+        saved = self.chain.inp, self.chain.draft
+        self.chain.inp, self.chain.draft = self.pass_inp[i - 1], i if qsa_flag.draft_scratch_on() else 0
+        try:
+            yield
+        finally:
+            self.chain.inp, self.chain.draft = saved
+
+    def set_lane_pos_pass(self, i: int, lane_pos, cos, sin):
+        """Pass ``i`` (1-based extra pass): ``lane_pos`` = the PASS-1 lane positions of ``set_lane_pos``, the lanes run at position + ``i``; written into the pass dict (every tensor of it)."""
+        n = self.live * self.rpu
+        lp = [int(x) for x in lane_pos[self.global_row0 : self.global_row0 + n]]
+        if self.perm_in is not None:
+            raise NotImplementedError(
+                "draft passes on the canonical-rows (1x4 mesh) chain: per-device feeds are not wired yet"
+            )
+        si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
+        host = si.host_lanes_draft(lp, i) if qsa_flag.draft_scratch_on() else si.host_lanes([x + i for x in lp])
+        with self._pass(i):
+            self.chain.set_inputs(host)
+
+    def mixer_lanes_pass(self, i: int, block):
+        with self._pass(i):
+            return self.mixer_lanes(block)
 
     def mixer(self, block, permute: bool = True, pack=None):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM.
@@ -687,11 +885,29 @@ class QsaShard:
                 compute_kernel_config=self._perm_ckc,
             )
         self.chain.hidden = block
+        self._probe_calls = getattr(self, "_probe_calls", -1) + 1
+        probing = (
+            self.margin_probe and self._probe_calls % int(os.environ.get("QWEN4_QSA_MARGIN_EVERY", "1")) == 0
+        )  # QWEN4_QSA_MARGIN_PROBE=1 (plain chain, never in a trace): the K-split merge precondition on real data (every N-th call: the probe reads the pool back)
+        if probing:
+            self.chain.tap = (*self.chain.tap, "sparse")
+        every = ksp.tripwire_every() if self.chain.ks else 0
+        wire = (
+            bool(every) and self._probe_calls % every == 0
+        )  # K-split merge tripwire (audit 2 F2-1): eager only, one readback of the sdpa output
+        if wire:
+            self.chain.tap = (*self.chain.tap, "att")
         self.chain.out.pack = pack  # qsa_stock.Dense.__call__: the to-DRAM copy becomes ar_pack.pack_copy
         try:
             out = self.chain.run()
         finally:
             self.chain.out.pack = None
+        if wire:
+            self.chain.tap = tuple(t for t in self.chain.tap if t != "att")
+            self.chain.ks_tripwire()
+        if probing:
+            self.margins.append(self.chain.probe_margin())
+            self.chain.tap = tuple(t for t in self.chain.tap if t != "sparse")
         if permute:
             out = ttnn.matmul(
                 self.perm_out,

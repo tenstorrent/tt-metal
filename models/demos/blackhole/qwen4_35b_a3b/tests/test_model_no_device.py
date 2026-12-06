@@ -775,6 +775,9 @@ def test_best_options_default_and_env_overrides(monkeypatch):
     o = M.ModelOptions.best()
     assert (o.device_feed, o.early_positions, o.ple_mode) == (True, True, "mmap")
     assert not M.ModelOptions().device_feed  # the class defaults stay off
+    assert (
+        o.ple_warm and not M.ModelOptions().ple_warm
+    )  # WP7a: best() warms the PLE table (QWEN4_PLE_WARM=0 opts out), the class default is off
     monkeypatch.setenv("QWEN4_DEVICE_FEED", "0")
     monkeypatch.setenv("QWEN4_PLE_MODE", "pread")
     o = M.ModelOptions.best(context=64)

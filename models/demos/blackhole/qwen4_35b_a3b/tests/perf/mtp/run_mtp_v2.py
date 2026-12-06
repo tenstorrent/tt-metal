@@ -180,7 +180,12 @@ def run_g1(mesh, a, builder=None):
                         plain=ref[u][max(0, k - 2) : k + 3],
                     )
                     break
-    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()))
+    shards = [getattr(layer, "mix", None) for layer in m.layers if layer.kind == "qsa"] + [m.draft.layer]
+    fast = [
+        bool(getattr(s, "_fast_tables", None) and s._fast_tables[1] is not None) for s in shards
+    ]  # WP7a: the vectorised partial feed ran (QWEN4_FEED_FULL=1: none)
+    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()),
+         feed_full=os.environ.get("QWEN4_FEED_FULL") == "1", qsa_shards_on_fast_feed=f"{sum(fast)}/{len(fast)}")  # fmt: skip
     m.close()
 
 
@@ -211,12 +216,29 @@ def run_g3(mesh, a):
         emit(ev="r_stats", chip=a.chip, finite=bool(torch.isfinite(R).all()), nan=int(torch.isnan(R).sum()), inf=int(torch.isinf(R).sum()),
              absmax=float(rows.abs().max()), rms_per_row=[round(float(x), 2) for x in rows.pow(2).mean(dim=(0, 2)).sqrt()],
              dead_rows_absmax=float(R[:, 2 * B :].abs().max()))  # fmt: skip
+
+    def set_flags(
+        acc,
+    ):  # the commit's flags are DATA (a host upload outside the trace); the per-layer where chain does not care what they are
+        if m.committer is not None:
+            m.committer.set_accept(acc)
+        else:
+            m.v2.set_accept(acc)
+
+    typical = np.arange(B) % 4 != 3  # alpha 0.75: one lane in four rejected
+    set_flags(typical)
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    set_flags(
+        np.zeros(B, dtype=bool)
+    )  # the worst case of the batched program (every lane rejected: the full state copy)
+    _, com_reject = m.round_us(reps=a.reps, windows=a.windows)
+    emit(ev="g3_all_reject", live=B, layers=a.layers, commit_us=round(com_reject, 1))
+    set_flags(typical)
     res = m.generate_mtp(
         prompts, a.new_tokens, draft_hook=hook
     )  # second pass: every variant replays (steady-state host-driven rounds: uploads + replay + token read + commit)
     wall = res.rounds_s / max(1, len(res.rounds))
-    emit(ev="g3", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
+    emit(ev="g3", accept="alpha75", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
          total_ms=round((rnd + com) / 1e3, 3), wall_per_round_ms=round(wall * 1e3, 3))  # fmt: skip
     m.close()
 
