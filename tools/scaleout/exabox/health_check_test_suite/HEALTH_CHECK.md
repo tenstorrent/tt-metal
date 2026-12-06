@@ -85,7 +85,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   Host paths (`--input-snapshot`, `--qsfp-descriptor`, `--triage-dir`) supplied
   before the separator are mounted read-only for you. The galaxy load's
   overrides go after the separator too, e.g.
-  `run_diag_docker.sh weekly -- --trays 1,2`.
+  `run_diag_docker.sh weekly -- --stage-config FILE`.
 - The exit code is the suite's own: `1` on FAIL, `0` on PASS/WARN.
 
 ## Tiers
@@ -93,9 +93,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 | Tier | Resets | Tests | Triage | ETH status | QSFP tests | sys-triage | Duration | Use when |
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
-| `daily` | `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + pcie_read + pcie_write + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `smoke`: `busbar` (the `qb`, `mix`, `step`, `heavy` and `code` steps, ~1 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests; ETH status after each reset | host_side + device_side | — | yes, if installed | — | ~12 min + galaxy load (~10 min at `smoke`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
-| `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + noc_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `plain` (~19 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~65 min + galaxy load (~30 min at `plain`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
-| `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~56 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~65 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its bug report |
+| `daily` | `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + pcie_read + pcie_write + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `smoke`: `busbar` (the `burst`, `chunk1m`, `ccl` and `pcie_bw` steps, under 1 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests; ETH status after each reset | host_side + device_side | — | yes, if installed | — | ~12 min + galaxy load (~10 min at `smoke`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
+| `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + noc_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `plain` (~7 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~65 min + galaxy load (~17 min at `plain`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
+| `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `plain` | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~17 min at `plain`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its bug report |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
@@ -165,11 +165,12 @@ the count is taken up to each reset and again from the counters as the reset
 left them. The DIDT runner resets the galaxy before each of its attempts, so to
 this count it is one reset: the errors while it runs are left out.
 
-- `busbar` (`diag/busbar.py`): the steps `qb`, `mix`, `step`, `heavy` and
-  `code`, in that order, each one program from `galaxy/` and its own check
-  (`busbar_qb`, ...). A step fails on a non-zero exit, a `<NAME> FAIL` line in
-  its output, or no exit within its planned length plus 300 s. A failed step
-  does not stop the next ones.
+- `busbar` (`diag/busbar.py`): the steps `burst`, `chunk1m`, `ccl` and
+  `pcie_bw`, in that order, each a quiet and then one of metal's loads, with its
+  own check (`busbar_burst`, ...). A step fails on a non-zero exit, a wrong
+  output, a hang, a tray trip or a lost chip. A failed step does not stop the
+  next ones (a lost chip does). A caller's own load programs run as `part`
+  steps of its stage config (see [Stage config and hook events](#stage-config-and-hook-events)).
 - `links` (`diag/links.py`): a 2-chip all-gather on every linked chip pair UMD
   finds (10 s per pair, in rounds: `links_pair`). The probes of a round run
   side by side, a round within its 10 s plus a 30 s op timeout and 60 s of
@@ -202,9 +203,12 @@ Each tier runs the load at its own length, `load_mode` in `tiers.py`:
 
 | Tier | Length | Bus-bar steps, planned | What changes |
 |---|---|---|---|
-| `daily` | `smoke` | about 1 min | every length cut to 2 s (code readback 1 s): checks that the programs run |
-| `weekly` | `plain` | about 19 min | chunks of 1, 2, 3, 4 min; heavy 90 s |
-| `full` | `full` | about 56 min | last chunk 25 min, longer G3b/N1/N2/register-file checks, full L1 march, heavy 750 s, code readback 60 s |
+| `daily` | `smoke` | under 1 min | quiets 1 s, loads 5 s: checks that the loads run |
+| `weekly` | `plain` | about 7 min | DIDT burst 30 s, max-util 60 s, CCL mix 120 s, PCIe bandwidth |
+| `full` | `plain` | about 7 min | as `weekly` |
+
+Longer loads are the caller's: a stage config's `busbar_steps` replaces the
+tier's steps.
 
 Mesh open, compile and the links test come on top, at every length: about
 10 min more by estimate, not yet measured. The links test keeps its 10 s per
@@ -214,17 +218,17 @@ timeout for that: 120 min for `daily`, 240 for `weekly`, 300 for `full` (30 for
 the other tiers).
 
 `--skip-tests` skips the load with the other tests. `--trays` (see
-[Flags](#flags)) loads only some trays; on a tier without the load it is an
+[Flags](#flags)) passes `--trays V` to each `part` step of the stage config's
+`busbar_steps`; with no `part` step, or on a tier without the load, it is an
 error. Each step prints its plan line to stderr as it starts and
 writes its log to `logs/galaxy/busbar/<step>/busbar_<step>.log`, the pair
 tests theirs under `logs/galaxy/links/`. The steps `weekly` runs, for example:
 
 ```
-qb        180 s  2 x (60 s clock-checked quiet + 30 s lofi_all burst)
-mix       705 s  chunks of 1,2,3,4 min, 10 s quiet + numeric after each; G3, G3b 10 s, N1 12 s, N2 5 s, register files 3 s after chunk 1
-step      100 s  10 s quiet + 90 s lofi_all burst, numeric after it
-heavy     100 s  90 s of 16k_hifi2,16k_bf8_lofi (last 10 s also 16k_hifi4,...), each output checked
-code       30 s  code readback, 5 s budget, plain scope
+burst      90 s  60 s clock-checked quiet + 30 s didt matmul burst
+chunk1m    70 s  10 s quiet + 60 s didt max-util
+ccl       130 s  10 s quiet + 120 s all-gather matmul
+pcie_bw          10 s quiet + the PCIe bandwidth test at its own length
 ```
 
 The eth deployment tests are registered as `TensixDeploymentEthernet<NN><Name>`
@@ -368,9 +372,9 @@ pytest invocations themselves are `TESTS` / `BENCHES` / `PYTESTS` in `diag/devic
 ## Bus-bar stage
 
 After the tests, `daily`, `weekly` and `full` run `diag/busbar.py`, the steps of `BUSBAR_STEPS[load_mode]` in
-`tiers.py`, then the five parts of `tiers.parts_plan(load_mode)` (named `part_<name>`; `tiers.default_steps`). The steps alone take smoke ~0.5 min, plain ~22 min, full ~46 min; the parts add ~1.2, ~19.4 and ~56.8 min (totals ~1.7, ~41, ~102 min; same loads, different lengths). Metal's didt max-util and
+`tiers.py` (smoke under 1 min, plain ~7 min), or a stage config's `busbar_steps`: metal's didt max-util and
 didt matmul (the `diag.xchip` plugin names a chip whose output differs from the rest), the all-gather matmul, PCIe
-bandwidth, and the power virus through `--hook` (else a SKIP). The bricks are read once at idle (under 12.1 V is a
+bandwidth, a caller's `part` programs, and `hook:<name>` loads through `--hook` (else a SKIP). The bricks are read once at idle (under 12.1 V is a
 WARN); a thread polls the tray HSCs every 2 s under the shared I2C lock (a trip not set before the stage is a FAIL).
 Before each step AICLK must fall to 800 MHz within 5 min; after it the chips are recounted (a loss FAILs and ends the
 stage), PCIe links, wrong output and the SEL re-read; a reboot or new SEL power line is a FAIL. A load past its length
@@ -396,25 +400,19 @@ After the bus-bar stage, `daily`, `weekly` and `full` run `diag/links.py` (a por
 `--stage-config FILE` takes a caller's knobs as one JSON object, each key optional; an unknown key or bad value stops
 the run before any stage (`tiers.stage_config`):
 
-- `busbar_steps`: a list of `{"name", "quiet_s", "load", "load_s", "env"}` that replaces the tier's bus-bar steps;
-  `load` is a key of `busbar.LOADS` or `hook:<name>` (`[a-z0-9_]+`), a load the `--hook` runs; `env` is merged over
-  that load's own environment. The load `part` runs the step's `argv` (a program in `galaxy/` and its args; `{out}` is
-  the step's own directory under the logs) under ttnn's python, in its own process group. The per-chip lines of its
-  readbacks (`chunk_sched.py report` of its `rows.jsonl`, `numeric_report.py` of a `ub0_repro.py` result) are appended
-  to its log, and the step FAILs on a non-zero exit, a hang, or any `<WORD> FAIL` line in the log. A failed part is a
-  link fault (`busbar_link_fault`, F12) when its `rows.jsonl` chunk-end verify names CCL parts (`h3`, `h3-ref`) alone,
-  every chunk's bad parts joined per chip, or a CCL or hang error is in the part's own last 40 log lines (before the
-  readbacks); a chip that fails a chip-local part is not one, and a part that fails otherwise keeps `busbar_<name>`.
-- `busbar_parts`: `smoke`, `plain` or `full` (the tier's own mode when `--trays` sets its knob from the command line), instead of `busbar_steps`: the tier's steps become the five parts of
-  `tiers.parts_plan` for that mode (`qb`, `mix`, `step`, `heavy`, `code`); or an object of that `mode` and
-  `tiers.PART_KNOBS` (lengths, ops, trays, order with the hook steps' bare names and their `hook_s` seconds). Each part step writes
-  `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.
-- `smoke`: `true` (also set by a `busbar_parts` mode of `smoke`) shortens a run to seconds without dropping a code
-  path: the tier's pre-test resets become its first one and the retest is not run (the end reset stays), each bus-bar
-  step's wait for idle clocks is capped at `tiers.SMOKE_S` (a chip still over the idle clock is logged, not a WARN),
-  and the links stage's pair test and sweep run their first round only. The load programs calibrate each part once
-  (`--calib-reps 1`, default 3) only when the parts plan's mode is `smoke`; `smoke: true` with another mode keeps 3.
-- `galaxy_dir`: a directory whose programs the part steps run in place of `galaxy/`, for a caller that keeps its own.
+- `busbar_steps`: a list of `{"name", "quiet_s", "load", "load_s", "env", "argv"}` that replaces the tier's bus-bar
+  steps; `load` is a key of `busbar.LOADS` or `hook:<name>` (`[a-z0-9_]+`), a load the `--hook` runs; `env` is merged
+  over that load's own environment. The load `part` runs the step's `argv` (a program in `galaxy_dir` and its args;
+  `{out}` is the step's own directory under the logs) under ttnn's python, in its own process group. The step FAILs on
+  a non-zero exit, a hang, or any `<WORD> FAIL` line in its log. A failed part is a link fault (`busbar_link_fault`,
+  F12) when a CCL or hang error is in its last 40 log lines; a part that fails otherwise keeps `busbar_<name>`. Each
+  part step writes `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.
+- `smoke`: `true` shortens a run to seconds without dropping a code path: the tier's pre-test resets become its first
+  one and the retest is not run (the end reset stays), each bus-bar step's wait for idle clocks is capped at
+  `tiers.SMOKE_S` (a chip still over the idle clock is logged, not a WARN), and the links stage's pair test and sweep
+  run their first round only.
+- `galaxy_dir`: a directory whose programs the `part` steps run in place of `galaxy/`, for a caller that keeps its
+  own (a caller's load programs live there, not in this suite).
 - `pair_s`, `sweep_s`: the links stage's seconds per pair test (default 10) and its sweep's cap (default 300, 0 turns
   the sweep off).
 - `cable_layouts`: a list of the QSFP-DD cable layouts a box may have, each `{"name", "cables": {"<port>": [[tray, tray],
@@ -439,7 +437,7 @@ the run before any stage (`tiers.stage_config`):
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
 `diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,
-links, end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for a step whose load is the hook's (`power_virus` or `hook:<name>`; status: its seconds; env `HC_HOOK_LOAD`
+links, end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for a step whose load is the hook's (`hook:<name>`; status: its seconds; env `HC_HOOK_LOAD`
 the name, plus the step's `env`; exit 0 passes, else it fails; no `--hook`: a SKIP; the recount and power checks
 still follow it), `after` each step
 (status pass, fail, skip or stopped) and after a `tt-smi -glx_reset` that leaves chips missing.
@@ -1000,7 +998,7 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | Flag | Default | Purpose |
 |---|---|---|
 | `--tier {flash,daily,weekly,full,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
-| `--trays LIST` | every tray | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): load only these trays (mix, heavy). |
+| `--trays LIST` | every tray | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): trays 1-4, comma-separated, passed as `--trays LIST` to each `part` step of the stage config's `busbar_steps`; an error with no `part` step. |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
 | `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself and the end open (`end_fabric`) still run, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
 | `--skip-tests` | off | Skip the tests (the gtests, the pytests and the galaxy load) and the retest |
@@ -1072,7 +1070,7 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 ### Galaxy load (daily, weekly, full)
 | Check | Rule | On fail |
 |---|---|---|
-| `busbar_<step>` (`qb`, `mix`, `step`, `heavy`, `code`) | The step's program exits 0, prints no `<NAME> FAIL` line, and exits within its planned length plus 300 s | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
+| `busbar_<step>` (`burst`, `chunk1m`, `ccl`, `pcie_bw`, or a stage config's steps) | The step's load exits 0 with right output and no hang, tray trip or lost chip; a `part` step also prints no `<WORD> FAIL` line | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
 | `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **SKIP** when UMD finds no linked pair (no link was tested). |
 | `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
 | `end_fabric` | In the end stage, after the end reset (none under `--skip-reset`, or `--skip-triage` without `--stage-order`): one whole-box fabric open, CCLs, walls and close ([The end open](#the-end-open)) | **FAIL** on a non-zero exit, a FAIL line or a hang |
@@ -1342,13 +1340,10 @@ hand.
 
 ## Galaxy device programs
 
-`galaxy/` holds the single-galaxy device programs the [galaxy load](#the-galaxy-load) runs,
-which an outside harness can drive too: the load stages
-(`chunk_load.py`, `ub0_repro.py`), the numeric checks (G3 `numeric_check.py`, G3b
-`dram_dbi.py`, `numeric_pinpoint.py`, `l1_march.py`, `rf_walk.py`, `noc_a2a.py`), the link tests
-(`link_pattern.py`, `fabric_repro.py`), the quiet-clock check (`quiet_clock.py`) and the firmware
-code readback (`code_readback.py` via `exalens_probe.py`). Run each as a script from `galaxy/`,
-or import it by its flat name with `galaxy/` on `sys.path`; every import stays inside `galaxy/`,
-the standard library and the device stack (`ttnn`, `torch`, `tt_umd`, `ttexalens`). A script prints
-its result lines on stdout. `tests/test_galaxy_programs.py` checks
-the imports without a device.
+`galaxy/` holds the single-galaxy device programs the suite itself runs: the links stage's
+pair all-gather (`fabric_repro.py`, with its data pattern `link_pattern.py` and stop flag
+`stop_signal.py`), the end open's per-core NOC walk (`noc_walk.py` over `noc_a2a.py`) and the
+firmware reads (`fw_reads.py`). Each runs as a script from `galaxy/` or imports by its flat name
+with `galaxy/` on `sys.path`; every import stays inside `galaxy/`, the standard library and the
+device stack. A caller's own load programs live in its `galaxy_dir` (stage config) and run as
+`part` steps of the galaxy load.
