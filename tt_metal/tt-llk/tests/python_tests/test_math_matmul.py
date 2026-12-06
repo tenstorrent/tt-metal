@@ -57,6 +57,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_IN1_ALT,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -420,6 +421,15 @@ def run_math_matmul(
                 MATMUL_ROW_MOP(mop_per_row),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+                *MATMUL_IN1_ALT.for_tiles(
+                    formats,
+                    matmul_config.dest_acc,
+                    math_fidelity,
+                    matmul_config.tile_dimensions.in0_tile_r_dim,
+                    matmul_config.tile_dimensions.in0_tile_c_dim,
+                    matmul_config.tile_dimensions.in1_tile_r_dim,
+                    matmul_config.tile_dimensions.in1_tile_c_dim,
+                ),
             ],
             runtimes=[
                 TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
