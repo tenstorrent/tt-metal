@@ -1,0 +1,460 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""R16 matmul: rank-16 slab-update matrix multiplication for Wormhole, launched through ttnn.generic_op.
+
+C[M, N] = A[M, K] @ B[K, N], tile layout, bfloat16 or bfloat8_b operands, bfloat16 result. Each core owns a 2R x 2C tile region of C and
+keeps its A strip (2R x Kt tiles) and B strip (Kt x 2C tiles) in L1. Cores of a region row share an
+A strip and cores of a region column share a B strip; each strip is multicast once by one sender.
+A core computes its region as Dst blocks of 2G x 2C tiles, with G * C <= 4 filling Dst.
+Blocks of 4 x 4 tiles (G = C = 2) keep all four operand slabs of a k step in the Src register
+banks and unpack each once; other block shapes re-read the B slabs for every row pair.
+"""
+
+from dataclasses import dataclass, replace
+
+import ttnn
+
+KERNEL_DIR = "models/experimental/r16_matmul/kernels"
+
+TILE_DIM = 32
+TILE_BYTES_BF16 = 2 * TILE_DIM * TILE_DIM
+# A bfloat8_b tile: one exponent per 16-datum row, then one byte per datum.
+TILE_BYTES = {ttnn.bfloat16: TILE_BYTES_BF16, ttnn.bfloat8_b: TILE_DIM * TILE_DIM // 16 + TILE_DIM * TILE_DIM}
+ROW_PAIR_TILES = 2
+COMBO_COL_TILES = 2
+TILES_PER_COMBO = ROW_PAIR_TILES * COMBO_COL_TILES
+P_DIM_CHOICES = (4, 2, 1)
+
+CB_A = 0
+CB_B = 1
+CB_OUT = 16
+
+SEM_A = 0
+SEM_B = 1
+
+# L1 left for circular buffers once kernels, stacks and firmware are placed.
+L1_CB_BUDGET_BYTES = 1200 * 1024
+# The unpacker addresses the A strip with an 8-bit faces-per-tile-row field: 4 * Kt <= 255.
+MAX_KT = 63
+MVMUL_PER_COMBO = 32
+FIDELITY_PHASES = {
+    ttnn.MathFidelity.LoFi: 1,
+    ttnn.MathFidelity.HiFi2: 2,
+    ttnn.MathFidelity.HiFi3: 3,
+    ttnn.MathFidelity.HiFi4: 4,
+}
+# From math completing a row pair to its 8 tiles being packed, measured: with a tail of at least
+# this length the pack of the first row pair no longer delays the pack of the second.
+ROW_PAIR_PACK_CYCLES = 340
+# Dst holds 16 bfloat16 tiles or 8 float32 tiles; a (row pair, column pair) combo is 4 tiles.
+DST_COMBOS_BF16 = 4
+DST_COMBOS_FP32 = 2
+# Operand chunk size in tiles. Compute starts once the first chunks have landed, so chunks are
+# small when the sender owns the strip. A sender that has to read the strip opens one multicast
+# transaction per chunk and each pays a fixed route reservation, so those chunks are larger.
+OWNED_CHUNK_TILES = 4
+READ_CHUNK_TILES = 16
+
+
+@dataclass(frozen=True)
+class R16Plan:
+    mt: int
+    nt: int
+    kt: int
+    r_dim: int  # row pairs per core
+    p_dim: int  # column pairs per core
+    regions_y: int  # regions along M
+    regions_x: int  # regions along N
+    a_chunk_kt: int
+    b_chunk_kt: int
+    fp32_dest_acc_en: bool = False
+
+    @property
+    def num_cores(self):
+        return self.regions_y * self.regions_x
+
+    @property
+    def block(self):
+        """(G, C): row pairs and column pairs per Dst block."""
+        return _block_shape(self.r_dim, self.p_dim, self.fp32_dest_acc_en)
+
+    @property
+    def g_dim(self):
+        return self.block[0]
+
+    @property
+    def c_dim(self):
+        return self.block[1]
+
+    @property
+    def row_blocks(self):
+        return self.r_dim // self.g_dim
+
+    @property
+    def col_blocks(self):
+        return self.p_dim // self.c_dim
+
+    @property
+    def reuse(self):
+        return self.block == (2, 2)
+
+    @property
+    def src_rows_per_mvmul(self):
+        return 2.0 if self.reuse else 2.0 * (1 + self.c_dim) / self.c_dim
+
+    @property
+    def region_rows(self):
+        return ROW_PAIR_TILES * self.r_dim
+
+    @property
+    def region_cols(self):
+        return COMBO_COL_TILES * self.p_dim
+
+    @property
+    def l1_bytes(self):
+        out_tiles = TILES_PER_COMBO * self.g_dim * self.c_dim
+        return ((self.region_rows + self.region_cols) * self.kt + out_tiles) * TILE_BYTES_BF16
+
+
+def _block_shape(r_dim, p_dim, fp32_dest_acc_en=False):
+    """Dst block shape (G, C) for a region of r_dim row pairs x p_dim column pairs.
+
+    2 x 2 is preferred: it is the only shape whose slabs all fit the Src banks at once; it needs
+    the 16-tile bfloat16 Dst. Otherwise the widest block that fits Dst, then as many row pairs
+    as still fit.
+    """
+    dst_combos = DST_COMBOS_FP32 if fp32_dest_acc_en else DST_COMBOS_BF16
+    if dst_combos == 4 and r_dim % 2 == 0 and p_dim % 2 == 0:
+        return 2, 2
+    c_dim = max(c for c in range(1, dst_combos + 1) if p_dim % c == 0)
+    return max(g for g in range(1, dst_combos // c_dim + 1) if r_dim % g == 0), c_dim
+
+
+def _tail_steps(plan, math_fidelity, a_dtype, b_dtype):
+    """K steps at the end of a reuse block that are done row pair by row pair.
+
+    The first row pair's 8 tiles are then packed while the second is finished. The tail is as long
+    as that pack takes. It needs half as many slab loads again as normal steps, so it is not used
+    where loading slabs is already the limit: LoFi with a bfloat16 operand.
+    """
+    phases = FIDELITY_PHASES[math_fidelity]
+    if not plan.reuse or (phases == 1 and ttnn.bfloat16 in (a_dtype, b_dtype)):
+        return 0
+    row_pair_cycles = 2 * MVMUL_PER_COMBO * phases
+    steps = -(-ROW_PAIR_PACK_CYCLES // row_pair_cycles)
+    return min(steps, 2 * plan.kt - 1)
+
+
+def _chunk_kt(kt, tiles_per_kt, max_tiles):
+    """Largest chunk length in k tiles that divides kt and stays within max_tiles."""
+    return max(d for d in range(1, max(1, max_tiles // tiles_per_kt) + 1) if kt % d == 0)
+
+
+def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False):
+    for name, dim, multiple in (("M", m, ROW_PAIR_TILES), ("N", n, COMBO_COL_TILES), ("K", k, 1)):
+        if dim % (TILE_DIM * multiple):
+            raise ValueError(f"{name}={dim} must be a multiple of {TILE_DIM * multiple}")
+    mt, nt, kt = m // TILE_DIM, n // TILE_DIM, k // TILE_DIM
+    if kt > MAX_KT:
+        raise ValueError(f"K={k} exceeds {MAX_KT * TILE_DIM}")
+    row_pairs = mt // ROW_PAIR_TILES
+
+    plans = []
+    for p_dim in P_DIM_CHOICES:
+        if nt % (COMBO_COL_TILES * p_dim):
+            continue
+        regions_x = nt // (COMBO_COL_TILES * p_dim)
+        # Fewest row pairs per core that still fits the core budget: most cores, least L1 per core.
+        for r_dim in range(1, row_pairs + 1):
+            if row_pairs % r_dim == 0 and (row_pairs // r_dim) * regions_x <= max_cores:
+                plan = R16Plan(
+                    mt,
+                    nt,
+                    kt,
+                    r_dim,
+                    p_dim,
+                    row_pairs // r_dim,
+                    regions_x,
+                    _chunk_kt(kt, ROW_PAIR_TILES * _block_shape(r_dim, p_dim, fp32_dest_acc_en)[0], READ_CHUNK_TILES),
+                    _chunk_kt(kt, COMBO_COL_TILES * _block_shape(r_dim, p_dim, fp32_dest_acc_en)[1], READ_CHUNK_TILES),
+                    fp32_dest_acc_en,
+                )
+                if plan.l1_bytes <= L1_CB_BUDGET_BYTES:
+                    plans.append(plan)
+                break
+    if not plans:
+        raise ValueError(f"{m}x{n}x{k} does not fit {max_cores} cores and {L1_CB_BUDGET_BYTES} B of L1 per core")
+    # Most cores first. Then full-width region rows, which make every strip group one rectangle.
+    # Then the fewest unpacked Src rows per MVMUL.
+    return max(plans, key=lambda p: (p.num_cores, p.regions_x == grid_x, -p.src_rows_per_mvmul))
+
+
+def _core_layout(plan, grid_x):
+    """Region (y, x) of C runs on core index y * regions_x + x, laid out row-major on the grid."""
+    return [(i % grid_x, i // grid_x) for i in range(plan.num_cores)]
+
+
+def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False):
+    """L1 memory configs that put every operand strip on its multicast sender, or None.
+
+    With these configs no operand tile is read before it is multicast. They exist when the
+    regions fill whole grid rows: A strips then sit on grid column 0 and B strips on grid row 0.
+    """
+    grid = device.compute_with_storage_grid_size()
+    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
+    if plan.regions_x != grid.x and plan.regions_y != 1:
+        return None
+    a_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, plan.regions_y - 1))])
+    b_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan.regions_x - 1, 0))])
+    a_shard = [plan.region_rows * TILE_DIM, k]
+    b_shard = [k, plan.region_cols * TILE_DIM]
+    row_major = ttnn.ShardOrientation.ROW_MAJOR
+    return (
+        ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(a_grid, a_shard, row_major)
+        ),
+        ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(b_grid, b_shard, row_major)
+        ),
+    )
+
+
+def output_memory_config(device, m, n, k, max_cores=None, fp32_dest_acc_en=False):
+    """L1 memory config that makes every core's region of C its own shard, or None.
+
+    With it compute packs results straight into the output tensor and nothing is written out.
+    """
+    grid = device.compute_with_storage_grid_size()
+    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
+    if plan.regions_x != grid.x and plan.regions_y != 1:
+        return None
+    c_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan.regions_x - 1, plan.regions_y - 1))]
+    )
+    c_shard = [plan.region_rows * TILE_DIM, plan.region_cols * TILE_DIM]
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(c_grid, c_shard, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+def _strip_owners(tensor, expected_config, owners):
+    """Owner core of each strip when the tensor is sharded exactly as input_memory_configs asks."""
+    return owners if expected_config is not None and tensor.memory_config() == expected_config else None
+
+
+def _cb(index, num_tiles, cores, dtype=ttnn.bfloat16):
+    fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=TILE_BYTES[dtype])
+    return ttnn.CBDescriptor(total_size=num_tiles * TILE_BYTES[dtype], core_ranges=cores, format_descriptors=[fmt])
+
+
+def _rectangles(cores):
+    """Split a set of (x, y) cores into rectangles ((x0, y0), (x1, y1)): maximal row runs, merged downwards."""
+    left = set(cores)
+    rects = []
+    for x0, y0 in sorted(left, key=lambda c: (c[1], c[0])):
+        if (x0, y0) not in left:
+            continue
+        x1 = x0
+        while (x1 + 1, y0) in left:
+            x1 += 1
+        y1 = y0
+        while all((x, y1 + 1) in left for x in range(x0, x1 + 1)):
+            y1 += 1
+        left -= {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)}
+        rects.append(((x0, y0), (x1, y1)))
+    return rects
+
+
+def _strip_args(device, groups, noc, owners):
+    """Per-core multicast arguments [is_sender, source_is_local, num_dests, x_start, y_start, x_end, y_end].
+
+    Each group shares one operand strip. Every rectangle of a group gets its own sender, which
+    multicasts the strip to the rest of the rectangle.
+
+    owners[i], when given, is the core whose L1 already holds strip i; it sends without reading.
+    Otherwise the sender reads the strip from the tensor first. A packet's last hops run along a
+    column on NoC 0 and along a row on NoC 1, so readers on the same column (row) share one
+    link's worth of inbound data; readers are spread to balance that.
+    """
+    axis = 1 if noc == ttnn.NOC.NOC_1 else 0
+    load = {}
+    args = {}
+    for i, group in enumerate(groups):
+        rects = _rectangles(group)
+        for lo, hi in rects:
+            rect = [(x, y) for y in range(lo[1], hi[1] + 1) for x in range(lo[0], hi[0] + 1)]
+            local = owners is not None and len(rects) == 1
+            if local:
+                sender = owners[i]
+            else:
+                sender = min(rect, key=lambda core: load.get(core[axis], 0))
+                load[sender[axis]] = load.get(sender[axis], 0) + 1
+            p_lo = device.worker_core_from_logical_core(ttnn.CoreCoord(*lo))
+            p_hi = device.worker_core_from_logical_core(ttnn.CoreCoord(*hi))
+            # NoC 1 routes in the opposite direction, so its rectangle is given end-first.
+            bounds = [p_hi.x, p_hi.y, p_lo.x, p_lo.y] if noc == ttnn.NOC.NOC_1 else [p_lo.x, p_lo.y, p_hi.x, p_hi.y]
+            for core in rect:
+                args[core] = [int(core == sender), int(local), len(rect) - 1, *bounds]
+    return args
+
+
+def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores=None):
+    """Build the ProgramDescriptor.
+
+    preload makes compute wait for all operand tiles first; it is for timing the kernel alone.
+    """
+    grid = device.compute_with_storage_grid_size()
+    coords = _core_layout(plan, grid.x)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in coords])
+
+    # Cores of one region row share an A strip; cores of one region column share a B strip.
+    a_groups = [coords[u * plan.regions_x : (u + 1) * plan.regions_x] for u in range(plan.regions_y)]
+    b_groups = [coords[v :: plan.regions_x] for v in range(plan.regions_x)]
+    m, n, k = plan.mt * TILE_DIM, plan.nt * TILE_DIM, plan.kt * TILE_DIM
+    fp32 = plan.fp32_dest_acc_en
+    sharded = input_memory_configs(device, m, n, k, max_cores, fp32) or (None, None)
+    a_owners = _strip_owners(a, sharded[0], [(0, u) for u in range(plan.regions_y)])
+    b_owners = _strip_owners(b, sharded[1], [(v, 0) for v in range(plan.regions_x)])
+    out_config = output_memory_config(device, m, n, k, max_cores, fp32)
+    out_in_place = out_config is not None and c.memory_config() == out_config
+    out_defines = [("R16_OUT_IN_PLACE", "1")] if out_in_place else []
+    if a_owners:
+        plan = replace(plan, a_chunk_kt=_chunk_kt(plan.kt, ROW_PAIR_TILES * plan.g_dim, OWNED_CHUNK_TILES))
+    if b_owners:
+        plan = replace(plan, b_chunk_kt=_chunk_kt(plan.kt, COMBO_COL_TILES * plan.c_dim, OWNED_CHUNK_TILES))
+    a_mcast = _strip_args(device, a_groups, ttnn.NOC.NOC_0, a_owners)
+    b_mcast = _strip_args(device, b_groups, ttnn.NOC.NOC_1, b_owners)
+
+    a_rt = ttnn.RuntimeArgs()
+    b_rt = ttnn.RuntimeArgs()
+    compute_rt = ttnn.RuntimeArgs()
+    for i, (x, y) in enumerate(coords):
+        row0 = (i // plan.regions_x) * plan.region_rows
+        col0 = (i % plan.regions_x) * plan.region_cols
+        a_rt[x][y] = [a.buffer_address(), row0, *a_mcast[(x, y)]]
+        b_rt[x][y] = [b.buffer_address(), col0, *b_mcast[(x, y)], c.buffer_address(), row0]
+        # A core that owns a strip computes from the tensor in place: [A strip address, B strip address].
+        owns_a = a_mcast[(x, y)][:2] == [1, 1]
+        owns_b = b_mcast[(x, y)][:2] == [1, 1]
+        compute_rt[x][y] = [a.buffer_address() if owns_a else 0, b.buffer_address() if owns_b else 0]
+
+    a_ct = [CB_A, SEM_A, plan.kt, plan.row_blocks, plan.g_dim, plan.a_chunk_kt]
+    a_ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    b_ct = [
+        CB_B,
+        CB_OUT,
+        SEM_B,
+        plan.kt,
+        plan.row_blocks,
+        plan.col_blocks,
+        plan.g_dim,
+        plan.c_dim,
+        plan.b_chunk_kt,
+        plan.nt,
+    ]
+    b_ct.extend(ttnn.TensorAccessorArgs(b).get_compile_time_args())
+    b_ct.extend(ttnn.TensorAccessorArgs(c).get_compile_time_args())
+
+    kernels = [
+        # A strip on NCRISC over NoC 0; B strip and the output on BRISC over NoC 1, so the two
+        # operand streams of a core never share a link.
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/r16_reader_a.cpp",
+            core_ranges=cores,
+            compile_time_args=a_ct,
+            runtime_args=a_rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/r16_reader_b_writer.cpp",
+            core_ranges=cores,
+            compile_time_args=b_ct,
+            defines=out_defines,
+            runtime_args=b_rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/r16_compute.cpp",
+            core_ranges=cores,
+            compile_time_args=[
+                CB_A,
+                CB_B,
+                CB_OUT,
+                plan.kt,
+                plan.row_blocks,
+                plan.col_blocks,
+                plan.g_dim,
+                plan.c_dim,
+                plan.a_chunk_kt,
+                plan.b_chunk_kt,
+                int(a.dtype == ttnn.bfloat8_b),
+                int(b.dtype == ttnn.bfloat8_b),
+                _tail_steps(plan, math_fidelity, a.dtype, b.dtype),
+            ],
+            defines=out_defines + ([("R16_PRELOAD", "1")] if preload else []),
+            runtime_args=compute_rt,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=math_fidelity,
+                math_approx_mode=False,
+                fp32_dest_acc_en=fp32,
+                # A Dst block spreads its combos over the whole of Dst.
+                dst_full_sync_en=True,
+            ),
+        ),
+    ]
+    cbs = [
+        _cb(CB_A, plan.region_rows * plan.kt, cores, a.dtype),
+        _cb(CB_B, plan.region_cols * plan.kt, cores, b.dtype),
+        ttnn.cb_descriptor_from_sharded_tensor(CB_OUT, c)
+        if out_in_place
+        else _cb(CB_OUT, TILES_PER_COMBO * plan.g_dim * plan.c_dim, cores),
+    ]
+    semaphores = [ttnn.SemaphoreDescriptor(id=sem, core_ranges=cores, initial_value=0) for sem in (SEM_A, SEM_B)]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+
+
+def r16_matmul(
+    a,
+    b,
+    *,
+    math_fidelity=ttnn.MathFidelity.HiFi4,
+    fp32_dest_acc_en=False,
+    memory_config=None,
+    max_cores=None,
+    preload=False,
+):
+    """C = A @ B for 2D-shaped tile tensors [..., M, K] and [..., K, N] with unit leading dims.
+
+    A and B are each bfloat16 or bfloat8_b; C is bfloat16. bfloat8_b operands halve the bytes moved
+    and unpacked, which is what limits LoFi.
+
+    Inputs and output may live anywhere. They move least when the inputs are created with
+    input_memory_configs() and memory_config is output_memory_config().
+
+    fp32_dest_acc_en accumulates in float32 instead of bfloat16: far less rounding over long K,
+    but Dst then holds half as many tiles, so blocks are smaller and B slabs are unpacked again
+    for every row pair.
+    """
+    for name, tensor in (("a", a), ("b", b)):
+        if tensor.dtype not in TILE_BYTES or tensor.layout != ttnn.TILE_LAYOUT:
+            raise ValueError(f"{name} must be bfloat16 or bfloat8_b in TILE layout")
+    m, k = a.shape[-2], a.shape[-1]
+    k_b, n = b.shape[-2], b.shape[-1]
+    if k != k_b:
+        raise ValueError(f"inner dims differ: {k} vs {k_b}")
+
+    device = a.device()
+    grid = device.compute_with_storage_grid_size()
+    max_cores = min(max_cores or grid.x * grid.y, grid.x * grid.y)
+    plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en)
+
+    out_shape = list(a.shape)[:-2] + [m, n]
+    c = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(out_shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config or ttnn.DRAM_MEMORY_CONFIG
+    )
+    program = build_program(a, b, c, plan, math_fidelity, device, preload, max_cores)
+    return ttnn.generic_op([a, b, c], program)

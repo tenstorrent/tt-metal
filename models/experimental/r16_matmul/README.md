@@ -1,0 +1,291 @@
+# R16 matmul
+
+`C[M, N] = A[M, K] @ B[K, N]`, tile layout, Wormhole B0. Launched with `ttnn.generic_op`.
+A and B are each bfloat16 or bfloat8_b; C is bfloat16.
+
+```python
+from models.experimental.r16_matmul.r16_matmul import input_memory_configs, output_memory_config, r16_matmul
+
+a_cfg, b_cfg = input_memory_configs(device, M, N, K)   # L1, strips on their senders
+a = ttnn.from_torch(ta, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=a_cfg)
+b = ttnn.from_torch(tb, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=b_cfg)
+c = r16_matmul(a, b, math_fidelity=ttnn.MathFidelity.HiFi2, memory_config=output_memory_config(device, M, N, K))
+```
+
+- Any memory config works. The sharded configs above move the least data.
+- bfloat8_b operands halve the bytes moved and unpacked. LoFi needs them to run near the FPU rate.
+- `fp32_dest_acc_en=True` accumulates in float32. Pass it to the three config helpers too.
+
+## Algorithm
+
+### Compute: rank-16 slab update
+
+`MVMUL` does `Dst[8x16] += SrcB[8x16] @ SrcA[16x16]`. SrcA and SrcB hold 4 faces (16x16) each.
+
+| | Stock `matmul_block` | R16 |
+|---|---|---|
+| SrcB holds | one A tile: 2 row halves x 2 k halves | A slab: 4 A faces of one k half (2 row tiles) |
+| SrcA holds | one B tile: 2 k halves x 2 column halves | B slab: 4 B faces of the same k half (2 column tiles) |
+| Useful face products per Src pair | 8 of 16 | 16 of 16 |
+| MVMUL per Src pair, per phase | 16 | 32 |
+| Src rows unpacked per MVMUL | 4 to 8 | 2 (reuse), 2.5 to 4 (stream) |
+| Push per k step | several, per tile | 2 instructions per combo and phase (reuse), 1 MOP per row pair (stream) |
+
+- A core's region is cut into Dst blocks of `2G x 2C` tiles.
+- `G * C <= 4` for a bfloat16 Dst (16 tiles), `<= 2` for a float32 Dst (8 tiles).
+- Dst accumulates all of K. Each block is packed once. No spill, no reload.
+- Bank handoff uses the hardware flip bits. No semaphores between unpack and math.
+- Flip bits ride on the last MVMUL of a combo. No extra FPU cycles.
+- Unpack, bfloat16: ADC counters step through the strip in tensor order. No re-layout.
+- Unpack, bfloat8_b: one frame per tile, because exponents and mantissas are indexed apart.
+  - Frame = strip base + tile offset in the unpacker's offset register.
+  - The slab program writes the offset from a GPR (`WRCFG`) and steps it (`ADDDMAREG`).
+  - Still one replay per slab; the kernel pushes 3 instructions per slab either way.
+
+Two schedules:
+
+| | Reuse | Stream |
+|---|---|---|
+| Block | 4x4 tiles (`G = C = 2`) | any other `G`, `C` |
+| Loaded at once | 2 A slabs and 2 B slabs: both banks of both Src registers | 1 A slab, B slabs pass through |
+| Unpacks per k step | each slab once: 4 | `G * (1 + C)` |
+| Src rows per MVMUL | 2 | `2 * (1 + C) / C` |
+| Combo order | (a0 b0) (a0 b1) (a1 b1) (a1 b0) | row pair by row pair |
+
+- Reuse: A slabs are a two-bank FIFO on SrcB.
+- Reuse: b0 stays in its SrcA bank for the first and the last combo.
+- The unpacker skips b0's bank: the FPU releases it, the unpacker re-validates it unwritten.
+- First halves of a k step (a0, b0) load during the previous step.
+- Tail: the last k steps of a block run row pair by row pair.
+  - a0's two combos finish first; their 8 tiles are packed while a1's two combos finish.
+  - Dst returns to a row pair's first combo with the carriage-return register.
+  - A row pair alone loads 3 slabs per 2 combos, so the tail is short: as long as that pack.
+  - Off for LoFi with a bfloat16 operand, where slab loads are the limit.
+
+### Data movement
+
+- A core owns `2R x 2P` tiles of C. It needs an A strip and a B strip.
+- Cores of a region row share an A strip. Cores of a region column share a B strip.
+- Each strip has one sender. It multicasts the strip once: A on NoC 0, B on NoC 1.
+- Strips go out row block by row block (A) and column block by column block (B).
+- Receivers hold whole strips, so nothing back-pressures.
+- Compute starts on the first chunk. Movement and compute overlap.
+- Sharded inputs: the sender owns the strip, sends from it and computes from it in place.
+- Sharded output: results are packed into the output tensor. Nothing is written.
+- Other inputs: the sender reads each chunk first, then multicasts it.
+- The chunk count follows the data through the same NoC command buffer.
+
+## Roofline
+
+Per core, useful FLOPs, 1 GHz. `python models/experimental/r16_matmul/roofline.py --m 1024 --n 1024 --k 1024`
+
+| Limit | Rule |
+|---|---|
+| FPU | 4.096 / phases TFLOP/s (1 MVMUL per cycle, 2048 MAC each) |
+| Unpack | 64 B/cycle from L1, shared by both unpackers; needs `rows_per_MVMUL * 32 B / phases` per cycle |
+| NoC | larger strip stream at the multicast rate (25 B/cycle linked, 16 unlinked) |
+
+64 cores, FPU roof: 262 / 131 / 87.4 / 65.5 TFLOP/s for LoFi / HiFi2 / HiFi3 / HiFi4.
+
+## Results
+
+WH n150, 64 cores, device kernel duration from the profiler, median of 5 warm runs.
+
+### Against `ttnn.matmul`, best configuration on each side
+
+`perf/compare_stock.py`: one harness, DEVICE KERNEL DURATION, same dtype, fidelity and Dst format.
+`ttnn.matmul` is swept over its 2D multicast program config (in0_block_w, subblock, packer_l1_acc).
+All numbers are TFLOP/s. bfloat16 Dst:
+
+| Shape (MxNxK) | Fidelity | FPU roof | Stock default, DRAM | Stock best, DRAM | Stock best, L1 | R16, DRAM | R16, L1 |
+|---|---|---|---|---|---|---|---|
+| 1024x1024x1024 | HiFi4 | 65.5 | 28.8 | 30.9 | 50.1 | 38.8 | 62.5 |
+| 1024x1024x1024 | HiFi3 | 87.4 | 30.5 | 31.6 | 58.2 | 40.4 | 82.0 |
+| 1024x1024x1024 | HiFi2 | 131.1 | 31.5 | 32.4 | 66.5 | 40.7 | 117.8 |
+| 1024x1024x1024 | LoFi | 262.1 | 32.3 | 32.8 | 70.0 | 41.8 | 152.5 |
+| 2048x2048x512 | HiFi4 | 65.5 | 20.7 | 26.4 | 53.3 | 41.2 | 62.7 |
+| 2048x2048x512 | HiFi2 | 131.1 | 23.6 | 26.9 | 70.5 | 43.7 | 119.2 |
+| 2048x2048x512 | LoFi | 262.1 | 24.8 | 27.5 | 71.0 | 44.9 | 161.2 |
+| 512x2048x1024 | HiFi4 | 65.5 | 27.9 | 28.8 | 41.1 | 25.8 | 61.4 |
+| 512x2048x1024 | HiFi2 | 131.1 | 27.9 | 28.6 | 42.0 | 26.2 | 99.8 |
+
+| R16 / best stock | HiFi4 | HiFi3 | HiFi2 | LoFi |
+|---|---|---|---|---|
+| L1, 1024x1024x1024 | 1.25x | 1.41x | 1.77x | 2.18x |
+| L1, 2048x2048x512 | 1.18x | - | 1.69x | 2.27x |
+| L1, 512x2048x1024 | 1.49x | - | 2.38x | - |
+| DRAM, 1024x1024x1024 | 1.26x | 1.28x | 1.26x | 1.27x |
+| DRAM, 2048x2048x512 | 1.56x | - | 1.63x | 1.63x |
+| DRAM, 512x2048x1024 | 0.90x | - | 0.91x | - |
+
+bfloat8_b operands (`--bfp8 ab`), bfloat16 result, L1:
+
+| Shape (MxNxK) | Fidelity | FPU roof | Stock best | R16 | R16 / stock | R16 % of roof |
+|---|---|---|---|---|---|---|
+| 1024x1024x1024 | LoFi | 262.1 | 98.8 | 222.1 | 2.25x | 85% |
+| 1024x1024x1024 | HiFi2 | 131.1 | 87.4 | 120.4 | 1.38x | 92% |
+| 2048x2048x512 | LoFi | 262.1 | 110.0 | 221.3 | 2.01x | 84% |
+| 2048x2048x512 | HiFi2 | 131.1 | 93.7 | 120.8 | 1.29x | 92% |
+| 512x2048x1024 | LoFi | 262.1 | 68.4 | 159.7 | 2.34x | 61% |
+| 512x2048x1024 | HiFi2 | 131.1 | 67.4 | 117.2 | 1.74x | 89% |
+
+- DRAM, bfloat8_b: 1.42x, 1.65x to 1.73x, and 1.00x for the three shapes.
+- Only B as bfloat8_b, LoFi: 176 (1024x1024x1024) and 193 (2048x2048x512) TFLOP/s.
+- LoFi results equal `ttnn.matmul` bit for bit on the same DRAM or L1 tensors.
+
+float32 Dst (`--fp32`), L1:
+
+| Shape (MxNxK) | Fidelity | Stock best | R16 | R16 / stock |
+|---|---|---|---|---|
+| 1024x1024x1024 | HiFi3 | 51.6 | 80.7 | 1.56x |
+| 1024x1024x1024 | HiFi2 | 55.0 | 104.4 | 1.90x |
+| 2048x2048x512 | HiFi3 | 51.9 | 79.8 | 1.54x |
+| 2048x2048x512 | HiFi2 | 53.7 | 110.6 | 2.06x |
+| 512x2048x1024 | HiFi3 | 38.5 | 80.6 | 2.10x |
+
+- L1 for stock: in0 block-sharded, in1 interleaved, output block-sharded.
+- L1 for R16: in0 height-sharded, in1 width-sharded, output block-sharded.
+- Stock is far faster on L1 than on DRAM. Compare against its L1 numbers.
+- DRAM: both ops are DRAM-bound; speed does not change with fidelity.
+- R16 is slower than stock on DRAM for 512x2048x1024 (2x8 regions).
+- Run-to-run spread is under 3% on both sides (min and max are in the tool output).
+- Not swept for stock: other grids, 1D multicast, sharded in1, in1 in DRAM with in0 in L1.
+
+### Accuracy
+
+rms error against float32 torch, 2048x2048x512, 14 seeds:
+
+| Config | rms error | Wrong elements (off by > 12) |
+|---|---|---|
+| HiFi4, bfloat16 Dst | 0.329 | 0 of 59M |
+| HiFi2, float32 Dst | 0.099 | 0 of 59M |
+| HiFi3, float32 Dst | 0.038 | 0 of 59M |
+| HiFi4, float32 Dst | 0.038 | 10 of 59M |
+
+- Error comes mostly from rounding in a bfloat16 Dst, not from fidelity.
+- HiFi3 with a float32 Dst is 8.6x more accurate than HiFi4 with a bfloat16 Dst, and faster.
+- PCC at 1024x1024x1024: bfloat16 Dst 0.99983; float32 Dst 0.99999.
+- Stock HiFi4 with `packer_l1_acc=True` and a bfloat16 Dst: 0.99997.
+- HiFi4 with a float32 Dst is not safe on this hardware. See Hardware findings.
+
+### Kernel alone (operands preloaded, `--preload`)
+
+| Dst block | HiFi4 | HiFi3 | HiFi2 | LoFi |
+|---|---|---|---|---|
+| 4x4 tiles (reuse), 1 core | 99.5% | 99.3% | 99.0% | 78.0% |
+| 4x4 tiles (reuse), 64 cores at once, median | 99.5% | - | 99.0% | 77.7% |
+| 2x8 tiles (stream, C=4), 1 core | - | - | 98.8% | 71.4% |
+| 4x4 tiles (reuse), A and B bfloat8_b, 1 core | - | - | 99.2% | 98.4% |
+| 4x4 tiles (reuse), only B bfloat8_b, 1 core | - | - | 99.1% | 98.3% |
+| 4x4 tiles (reuse), only A bfloat8_b, 1 core | - | - | 99.0% | 88.7% |
+| 2x8 tiles (stream, C=4), A and B bfloat8_b, 1 core | - | - | - | 98.0% |
+| 2x4 tiles (stream, C=2), float32 Dst, 1 core | - | 98.4% | 97.5% | - |
+
+FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVMUL count exactly.
+
+### Where the rest goes
+
+1024x1024x1024, LoFi, bfloat8_b, sharded: 9.7K cycles, 8.2K of them MVMUL.
+
+| Part | Cycles | Cause |
+|---|---|---|
+| First kernel start to sender kernel start | 390 | firmware starts BRISC and NCRISC kernels last |
+| Sender kernel start to first MVMUL | 610 | route reservation 110, first chunk 174, count, relay, unpack |
+| Spread of the go signal over cores | up to 165 | the last core to start ends last |
+| Math, beyond the MVMUL count | 90 | operand waits, slower tail steps |
+| Pack after the last MVMUL | 254 | second row pair, 8 tiles at the packer rate |
+
+- Cycle counts per core are taken from that core's own go signal.
+- The math thread's init is no longer on this path: 869 cycles before, 50 now.
+- The go signal reaches grid column 0 about 100 cycles after column 1; A owners sit in column 0.
+- LoFi, bfloat16, reuse: unpack-bound. 64 B per MVMUL needed, 64 B/cycle available, less set-up time.
+- LoFi, bfloat16, 64 cores: also NoC-bound. A core needs 64 B/cycle, two NoCs bring 50.
+- 512x2048x1024: NoC-bound. The B strip is 4x the A strip and uses one NoC.
+  - bfloat8_b lifts it for HiFi2; LoFi stays at 83% of its NoC target (193 TFLOP/s).
+
+## Hardware findings
+
+- `UNPACR` sees a `WRCFG` only from two instructions behind it. One gave the old value.
+  - The ISA doc says one instruction suffices; the LLK also uses two.
+- The unpacker offset shares its config word with format fields: write the upper half as 0.
+- A kernel that moves the unpacker offsets must zero them at its end.
+  - Left set, `ttnn.matmul` on those cores returns wrong data until a reset or a clean run.
+- An instruction names address-mode slots 0-3 only; slots 4-7 need the bias bit or `ADDR_MOD_SET_Base`.
+- Dst carriage return: `SETRWC` with C_TO_CR marks the current row, `INCRWC` with CR_D returns to it.
+- 31 `TT_MVMUL` built at run time cost 870 cycles on a TRISC; as `TTI_` constants about 50.
+- A lower output CB index starts TRISC kernels 80 cycles earlier and BRISC 56 later.
+- `UNPACR_NOP` with SET_DVALID on a bank the FPU still holds: deadlock.
+- SET_DVALID acts about 2 rows before the previous UNPACR ends.
+- It needs `STALLWAIT(STALL_UNPACK, UNPACKx | SRCx_CLR)` first.
+- `noc_semaphore_set_multicast` uses another command buffer than data writes.
+- A count sent that way can land before the data it follows.
+- A count sent from a RISC stack variable never arrived (hang). The NoC source must be in L1.
+- Linked multicast moves 25 B/cycle; unlinked 16 (path reserved per packet).
+- Both unpackers together read 64 B/cycle from L1.
+- Dst32b rows 512.. use the same storage as rows 256.. (`Adj32`).
+- 32 separate `cb_push_back` calls cost about 500 cycles on BRISC.
+- FPU float32 accumulation: rare element off by -32, -64 or -128.
+  - Documented erratum: tt-isa-documentation, WormholeB0 `MatrixUnitArithmetic.md`.
+  - An accumulator value of exactly -1 unit normalizes as -16 times the common exponent.
+  - Seen with HiFi4: about 1 in 10M elements at 2048x2048x512. Deterministic for given data.
+  - `ttnn.matmul` with `fp32_dest_acc_en` shows it at the same rate.
+  - Not seen with HiFi2 or HiFi3 (59M elements each), but the erratum is not tied to a phase.
+  - Not possible with a bfloat16 Dst.
+  - `perf/fp32_glitch_repro.py` shows one case on both ops.
+
+## Tools
+
+| Tool | Use |
+|---|---|
+| `perf/bench.py` | Device-cycle benchmark vs FPU roof. Needs `TT_METAL_DEVICE_PROFILER=1`. |
+| `perf/compare_stock.py` | R16 vs `ttnn.matmul`, best config each, one harness. Sweeps stock configs. |
+| `perf/bench.py --preload` | Kernel speed alone: compute waits for all operands. |
+| `perf/bench.py --breakdown` | Start, end and length of every RISC zone over cores. Finds the limiter. |
+| `--fp32` on both | float32 Dst on both ops. |
+| `--bfp8 a`, `b` or `ab` on both | Operands as bfloat8_b on both ops. |
+| `roofline.py --dtype bfloat8_b` | Targets for bfloat8_b operands. |
+| `perf/fp32_glitch_repro.py` | One wrong float32 accumulation, on `ttnn.matmul` and R16. |
+| `TT_METAL_PROFILE_PERF_COUNTERS=1` with bench | Hardware FPU counter per core; checks the MVMUL count. |
+| `roofline.py` | Per-core limits and chip target for a shape. |
+| `tests/test_r16_matmul.py` | Per-tile PCC vs torch, stock parity, cache reuse, determinism, early reads, dtypes. |
+| Device profiler zones `R16-UNPACK`, `R16-MATH` | In the compute kernel; bench reads them. |
+| `python -m tracy -r -m pytest ...` | Host and device timeline, ops report. |
+| `TT_METAL_DEVICE_PROFILER_NOC_EVENTS=1` + tt-npe | NoC link load and congestion. |
+| `TT_METAL_WATCHER`, `tools/tt-triage.py` | Hang location: waypoints, call stacks. |
+| tt-isa-documentation (WormholeB0) | Instruction models, unpacker and NoC rates. |
+
+```bash
+pytest models/experimental/r16_matmul/tests/test_r16_matmul.py
+TT_METAL_DEVICE_PROFILER=1 python models/experimental/r16_matmul/perf/bench.py \
+    --case 1024x1024x1024:HiFi2 --mem sharded --breakdown
+```
+
+Testing rule: strip memory keeps the last run's operands. A read that comes too early returns
+them, and the result is still right when two runs use the same data. Check with new data per
+run; `test_no_operand_read_before_arrival` does.
+
+## Limits
+
+- bfloat16 or bfloat8_b operands; bfloat16 output.
+- M and N multiples of 64, K a multiple of 32, K <= 2016.
+- Per-core L1 holds both strips: `(2R + 2P) * K/32` tiles, plus shards on sender cores.
+- No-read, no-write path needs regions that fill whole grid rows.
+- LoFi is unpack-bound and NoC-bound with bfloat16 operands; use bfloat8_b.
+- bfloat8_b: a strip is at most 963 tiles (16-bit frame offset). The L1 budget keeps it lower.
+- bfloat16 Dst: less accurate than stock with `packer_l1_acc=True` for long K.
+- float32 Dst: HiFi4 hits the FPU erratum. HiFi2 and HiFi3 showed none, without a guarantee.
+- float32 Dst: blocks are 2x4 tiles, stream schedule (3 Src rows per MVMUL).
+- No bias, activation, batch, transpose or other dtypes; `ttnn.matmul` has them.
+- di/dt at full MVMUL rate on more than 48 cores: short runs pass; sustained load not tested.
+
+## Next steps
+
+- Start-up: put A owners where the go signal arrives first. Needs a sender inside its rectangle.
+- Pack: finish one combo of the second row pair early (about 100 more cycles).
+- bfloat4_b operands and bfloat8_b output.
+- Narrow regions: send part of the B strip on NoC 0.
+- DRAM inputs: read on one NoC while multicasting on the other. Not measured.
+- Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
+- Smaller first chunk: about 160 cycles off start-up.
+- Larger K: stream K in chunks, accumulate with the packer in L1.
+- Sustained-load test on 64 cores.
