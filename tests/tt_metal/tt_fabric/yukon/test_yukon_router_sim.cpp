@@ -23,12 +23,19 @@
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/tt_metal.hpp>
 #include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/experimental/tensor/mesh_tensor.hpp>
+#include <tt-metalium/experimental/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/experimental/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/experimental/tensor/topology/tensor_topology.hpp>
+#include <tt-metalium/global_semaphore.hpp>
+#include <tt-metalium/mesh_buffer.hpp>
 
 #include "tt_metal/tt_metal/common/device_fixture.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/fabric/yukon/yukon_router_builder.hpp"
 #include "fabric/fabric_edm_packet_header.hpp"
 #include "tests/tt_metal/tt_fabric/yukon/kernels/yukon_test_stress_common.hpp"
+#include "ttnn/cpp/ttnn/operations/ccl/pull_all_gather/device/pull_all_gather_program.hpp"
 
 namespace {
 
@@ -708,6 +715,143 @@ TEST_P(YukonRouterSim, OrderingStress) {
             EXPECT_EQ(read_words(run.dev(), receiver, sem_base + src * kSemStride, 4)[0], want)
                 << "module " << m << " semaphore of source " << src;
         }
+    }
+}
+
+// Height-sharded L1 tile tensor of `rows` x `cols` bfloat16, shards of `shard_rows` rows over `cores`.
+TensorSpec sharded_tile_spec(uint32_t rows, uint32_t cols, uint32_t shard_rows, const CoreRangeSet& cores) {
+    return TensorSpec(
+        Shape{1, 1, rows, cols},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig(BufferType::L1, NdShardSpec{Shape{1, 1, shard_rows, cols}, cores})));
+}
+
+Buffer& device_buffer(const MeshTensor& tensor) {
+    return *tensor.mesh_buffer().get_device_buffer(distributed::MeshCoordinate(0, 0));
+}
+
+// pull_all_gather -- the ttnn op's own program builder and kernels -- over the Yukon router on 3 mocked modules of one
+// chip. Module m owns block m: a (1,1,128,64) bfloat16 input, height sharded 64 rows per shard over the module's first
+// worker cores. Every module's (1,1,384,64) output replica (128-row shards, one per worker core, the same L1 address in
+// every module so one multicast address names the same bytes everywhere) must equal the host concatenation of the
+// three inputs. Chunks: min(4352 B payload cap, rest of input shard, rest of output shard) = 4352, 3840, 4352, 3840:
+// two router-sized chunks that are not tile multiples, and two short ones that end an input shard.
+TEST_P(YukonRouterSim, PullAllGather3Modules) {
+    namespace pag = ttnn::operations::ccl::pull_all_gather;
+    constexpr uint32_t kModules = 3;
+    constexpr uint32_t kRows = 128;
+    constexpr uint32_t kCols = 64;
+    constexpr uint32_t kInShardRows = 64;
+    constexpr uint32_t kOutShardRows = 128;
+    constexpr uint32_t kTensorCores = 3;  // the module's first worker cores; worker 0 also runs the op's kernels
+    distributed::MeshDevice& mesh = *devices_[0];
+    IDevice* dev = mesh.get_devices()[0];
+
+    // The factory's AllToAll step: the Yukon router (and mock DMA) of every module.
+    const YukonRouterBuildResult router = pag::build_gather_router(dev, GetParam(), kModules);
+    ASSERT_EQ(router.modules.size(), kModules);
+
+    auto module_cores = [&](uint32_t m) {
+        std::set<CoreRange> ranges;
+        for (uint32_t c = 0; c < kTensorCores; c++) {
+            const CoreCoord core = router.modules[m].workers.at(c).logical;
+            ranges.insert(CoreRange(core, core));
+        }
+        return CoreRangeSet(ranges);
+    };
+
+    std::vector<MeshTensor> inputs;
+    std::vector<MeshTensor> outputs;
+    std::vector<std::vector<uint32_t>> input_words;
+    for (uint32_t m = 0; m < kModules; m++) {
+        inputs.push_back(MeshTensor::allocate_on_device(
+            mesh, sharded_tile_spec(kRows, kCols, kInShardRows, module_cores(m)), TensorTopology{}));
+        Buffer& in = device_buffer(inputs.back());
+        std::vector<uint32_t> words(in.size() / sizeof(uint32_t));
+        for (uint32_t i = 0; i < words.size(); i++) {
+            words[i] = (0x5Au << 24) | (m << 20) | i;
+        }
+        detail::WriteToBuffer(in, words);
+        input_words.push_back(std::move(words));
+
+        const TensorSpec out_spec = sharded_tile_spec(kRows * kModules, kCols, kOutShardRows, module_cores(m));
+        if (m == 0) {
+            outputs.push_back(MeshTensor::allocate_on_device(mesh, out_spec, TensorTopology{}));
+        } else {
+            // A view of the same L1 range on module m's cores; module 0's allocation reserves it in every L1 bank.
+            const Buffer& first = device_buffer(outputs.front());
+            distributed::DeviceLocalBufferConfig local{
+                .page_size = out_spec.compute_page_size_bytes(),
+                .buffer_type = BufferType::L1,
+                .sharding_args = out_spec.compute_buffer_sharding_args(),
+            };
+            auto view = distributed::MeshBuffer::create(
+                distributed::ReplicatedBufferConfig{.size = out_spec.compute_packed_buffer_size_bytes()},
+                local,
+                &mesh,
+                first.address());
+            outputs.push_back(MeshTensor::from_buffer(std::move(*view), out_spec, TensorTopology{}));
+        }
+        Buffer& out = device_buffer(outputs.back());
+        ASSERT_EQ(out.address(), device_buffer(outputs.front()).address());
+        detail::WriteToBuffer(out, std::vector<uint32_t>(out.size() / sizeof(uint32_t), 0));
+    }
+
+    std::set<CoreRange> sem_cores;
+    for (uint32_t m = 0; m < kModules; m++) {
+        const CoreCoord core = router.modules[m].workers[0].logical;
+        sem_cores.insert(CoreRange(core, core));
+    }
+    const GlobalSemaphore barrier = CreateGlobalSemaphore(&mesh, CoreRangeSet(sem_cores), 0, BufferType::L1);
+    ASSERT_EQ(barrier.address() % 16, 0u) << "NoC atomics only hit word 0 of a 16 B block";
+
+    const pag::GatherConfig config{
+        .topology = tt::tt_fabric::Topology::AllToAll,
+        .geometry = pag::make_chunk_geometry(inputs[0].tensor_spec(), outputs[0].tensor_spec(), kMaxChunkBytes),
+        .num_producers = 4,
+        .dfb_depth = 8,
+    };
+    EXPECT_EQ(config.geometry.txns_per_device, 4u);
+    EXPECT_EQ(config.geometry.bytes_per_dma_txn, kMaxChunkBytes);
+
+    std::vector<const MeshTensor*> in_ptrs;
+    std::vector<const MeshTensor*> out_ptrs;
+    for (uint32_t m = 0; m < kModules; m++) {
+        in_ptrs.push_back(&inputs[m]);
+        out_ptrs.push_back(&outputs[m]);
+    }
+    Program program = pag::make_yukon_mock_gather_program(
+        mesh, router, config, in_ptrs, out_ptrs, static_cast<uint32_t>(barrier.address()));
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh.shape()), std::move(program));
+    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(), workload, /*blocking=*/true);
+
+    for (uint32_t m = 0; m < kModules; m++) {
+        EXPECT_EQ(read_yukon_router_status(dev, router, m), RouterStatus::Ok) << "module " << m;
+        EXPECT_EQ(read_yukon_mock_fault(dev, router, m), 0u) << "module " << m;
+    }
+    const uint32_t block_words = config.geometry.block_bytes / sizeof(uint32_t);
+    for (uint32_t m = 0; m < kModules; m++) {
+        std::vector<uint32_t> got;
+        detail::ReadFromBuffer(device_buffer(outputs[m]), got);
+        ASSERT_EQ(got.size(), kModules * block_words);
+        for (uint32_t d = 0; d < kModules; d++) {
+            uint32_t bad = 0;
+            uint32_t first_bad = 0;
+            for (uint32_t i = 0; i < block_words; i++) {
+                if (got[d * block_words + i] != input_words[d][i] && bad++ == 0) {
+                    first_bad = i;
+                }
+            }
+            EXPECT_EQ(bad, 0u) << "module " << m << " replica, block " << d << ": first bad word " << first_bad
+                               << " got 0x" << std::hex << got[d * block_words + first_bad] << " want 0x"
+                               << input_words[d][first_bad];
+        }
+        EXPECT_EQ(
+            read_words(dev, router.modules[m].workers[0].logical, static_cast<uint32_t>(barrier.address()), 4)[0], 0u)
+            << "module " << m << " barrier must count every peer plus itself, then return to 0";
     }
 }
 

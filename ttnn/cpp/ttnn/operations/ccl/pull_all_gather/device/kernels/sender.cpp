@@ -19,6 +19,9 @@ constexpr uint32_t out_shard_tiles = get_arg(args::out_shard_tiles);
 constexpr uint32_t tiles_per_device = get_arg(args::tiles_per_device);
 constexpr uint32_t block_bytes = get_arg(args::block_bytes);
 
+// The fabric topology the host built this program for (PullAllGather program builder).
+constexpr auto topology = static_cast<tt::tt_fabric::Topology>(PULL_ALL_GATHER_TOPOLOGY);
+
 // The block is a whole number of output shards, which is what makes the chunk
 // walk identical on every device.
 static_assert(block_bytes % out_shard_bytes == 0);
@@ -49,9 +52,11 @@ FabricMcastRouteArgs<topology> build_mcast_route(std::size_t& arg_idx, bool incl
     FabricMcastRouteArgs<topology> route{};
 
     if constexpr (!tt::tt_fabric::is_forwarding_topology(topology)) {
-        // One word, and it is the whole route: which fabric nodes to deliver
-        // to. No hop counts, no directions, no anchors -- every peer is one hop.
+        // The whole route: which fabric nodes to deliver to, and our own node
+        // id, which the worker API strips. No hop counts, no directions, no
+        // anchors -- every peer is one hop.
         route.routes[0].peer_mask = get_arg_val<uint32_t>(arg_idx++);
+        route.routes[0].self_node = static_cast<uint8_t>(get_arg_val<uint32_t>(arg_idx++));
         route.num_routes = 1;
         route.include_self = include_self;
         return route;
@@ -86,7 +91,8 @@ FabricMcastRouteArgs<topology> build_mcast_route(std::size_t& arg_idx, bool incl
 }
 
 void kernel_main() {
-    //   device_idx, num_peers | num_routes | kMaxRoutes * 7 route words | sem addr, x, y
+    //   device_idx, num_peers | route block | sem addr, x, y | AllToAll: router x, y, teardown addr
+    // Route block: num_routes + kMaxRoutes * 7 route words, or (AllToAll) peer mask + own node id.
     std::size_t runtime_arg_index = 0;
     const uint32_t device_idx = get_arg_val<uint32_t>(runtime_arg_index++);
     const uint32_t num_peers = get_arg_val<uint32_t>(runtime_arg_index++);
@@ -106,10 +112,10 @@ void kernel_main() {
     // One request set per distinct packet state: the payload multicast and the
     // header-only completion atomic. A set holds one slot per route, since each
     // route needs its own packet header.
-    using RequestSet = FabricPullRequestSet<PACKET_HEADER_TYPE, fabric_max_routes<topology>>;
+    using RequestSet = tt::tt_fabric::FabricPullRequestSet<FabricPacketHeader<topology>, fabric_max_routes<topology>>;
     Scratchpad<volatile RequestSet> requests(scratch::fabric_requests);
-    auto* data_request = requests.local_mem() + 0;
-    auto* barrier_request = requests.local_mem() + 1;
+    auto* data_request = requests.local_mem().get_unsafe_ptr() + 0;
+    auto* barrier_request = requests.local_mem().get_unsafe_ptr() + 1;
 
     FabricDataflowBuffer payload(dfb::payload);  // counters come from reserved L1
     const auto output_tensor = TensorAccessor(tensor::output_tensor);
@@ -127,7 +133,7 @@ void kernel_main() {
     // because the output is fully replicated with an identical layout on every
     // device, so a page id names the same (core, offset) locally and on every
     // peer.
-    fabric.set_async_write_multicast_state(data_request, route);
+    fabric.set_async_write_multicast_state<topology>(data_request, route);
 
     // Row-dim gather: this device owns one contiguous page range of the output,
     // in local tile order, so output_page(t) = base_page + t.
@@ -148,8 +154,14 @@ void kernel_main() {
         // A shard's pages are one contiguous address run, so page + offset is a
         // single address covering the whole chunk. The accessor resolves the
         // destination core, which changes every shard.
-        const uint64_t output_noc_address =
-            tt::tt_fabric::addrgen_detail::get_noc_address(output_tensor, output_page, offset_bytes);
+        uint64_t output_noc_address;
+        if constexpr (topology == tt::tt_fabric::Topology::AllToAll) {
+            // Quasar addresses need no EDM-side NoC translation (one NoC).
+            output_noc_address = output_tensor.get_noc_addr(output_page, offset_bytes);
+        } else {
+            output_noc_address =
+                tt::tt_fabric::addrgen_detail::get_noc_address(output_tensor, output_page, offset_bytes);
+        }
 
         // One call, every route. Internally: wait_for_txn_id ->
         // wait_for_next_issue -> get_read_ptr -> prepare_transaction(M) ->
@@ -169,7 +181,7 @@ void kernel_main() {
     // while the payload went to the output tensor's shard cores. Waiting on the
     // semaphore is only meaningful because Flush makes the *receiving* side
     // drain its preceding NoC writes before the increment lands.
-    fabric.set_atomic_inc_multicast_state(barrier_request, route);
+    fabric.set_atomic_inc_multicast_state<topology>(barrier_request, route);
     fabric.atomic_inc_multicast_with_state(
         barrier_request,
         safe_get_noc_addr(barrier_sem_noc_x, barrier_sem_noc_y, barrier_sem_address, noc.get_noc_id()),
@@ -196,4 +208,18 @@ void kernel_main() {
         static_cast<uint32_t>(-static_cast<int32_t>(barrier_arrivals)));
 
     noc.async_write_barrier();
+
+    if constexpr (topology == tt::tt_fabric::Topology::AllToAll) {
+        // This program runs our router too. Every request is published;
+        // finish() waits for the router's credit on every source read. Then
+        // raise its teardown: it and its DMA engine exit once drained. Peers'
+        // requests to us go through their own routers.
+        const uint32_t router_noc_x = get_arg_val<uint32_t>(runtime_arg_index++);
+        const uint32_t router_noc_y = get_arg_val<uint32_t>(runtime_arg_index++);
+        const uint32_t router_teardown_addr = get_arg_val<uint32_t>(runtime_arg_index++);
+        payload.finish();
+        noc_async_atomic_barrier();  // our publish atomics have reached the router
+        noc_semaphore_inc(get_noc_addr(router_noc_x, router_noc_y, router_teardown_addr), 1);
+        noc_async_atomic_barrier();
+    }
 }

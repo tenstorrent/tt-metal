@@ -287,7 +287,13 @@ set_target_properties(
 )
 
 # Yukon router on the Quasar TT-sim (skips without TT_METAL_SIMULATOR).
-add_executable(test_yukon_router_sim ${CMAKE_CURRENT_SOURCE_DIR}/yukon/test_yukon_router_sim.cpp)
+# PullAllGather3Modules drives the pull all-gather's own program builder (tt-metalium only, shared with the ttnn
+# factory), so its source is compiled in here rather than linking ttnn.
+add_executable(
+    test_yukon_router_sim
+    ${CMAKE_CURRENT_SOURCE_DIR}/yukon/test_yukon_router_sim.cpp
+    ${PROJECT_SOURCE_DIR}/ttnn/cpp/ttnn/operations/ccl/pull_all_gather/device/pull_all_gather_program.cpp
+)
 target_link_libraries(
     test_yukon_router_sim
     PRIVATE
