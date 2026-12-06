@@ -1,5 +1,5 @@
 # t1380 STATE (read only this on a wake; never open NOTES.md, tables, logs or JSON whole; no Read tool on them)
-Updated 23:40 PST 12-05 (run 5021: the 23:00 PST update; everything is prepared, only two scores and their notes are out).
+Updated 23:45 PST 12-05 (run 5025: a wake with no new update; nothing changed: st4's clip 36 min into scoring, ero4's second in line; same wait handed back).
 BT=/home/smarton/fasth3/private/blur-textonly  OUT=/home/smarton/fasth3/data/t1380/out  D=tt-project/t1380
 Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:%M PST'`.
 ## Done (all checked; figures in $BT/ANSWER.txt, its sha256 in $BT/ANSWER.sha256)
