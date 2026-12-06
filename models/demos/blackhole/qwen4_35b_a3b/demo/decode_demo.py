@@ -79,6 +79,21 @@ def reset_gate(a, model, driver, io):
     raise SystemExit(0 if v["pass"] else 11)
 
 
+def sp4_det(a, model, driver, io):
+    """``--sp4-det N1,N2``: SP4 run-to-run determinism (ttnn/prefill/sp4_det.py); rc 11 when the SP4 batch is not deterministic or not stable across the decode traces."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_det as sd
+
+    def rec(**k):
+        print(json.dumps(k), flush=True)
+        if a.json:
+            with open(a.json, "a") as f:
+                f.write(json.dumps(k) + "\n")
+
+    v = sd.run(model, driver, io, [int(x) for x in a.sp4_det.split(",")], order=a.sp4_det_order, rec=rec)
+    model.close()
+    raise SystemExit(0 if v["sp4_deterministic"] and v["stable_across_decode"] else 11)
+
+
 def load_prompts(a):
     if a.prompts_file:
         prompts = json.load(open(a.prompts_file))
@@ -241,6 +256,8 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None, sp4=False):
             return
         if a.reset_gate:
             reset_gate(a, model, driver, io)
+        if a.sp4_det:
+            sp4_det(a, model, driver, io)
         pf = entry.prefill_batch(
             model,
             prompts,
@@ -331,6 +348,18 @@ def main():
         default=0,
         metavar="N",
         help="chip gate R for QWEN4_RESET=device (prompt length N, plain model, --prefill sp4 --ring): host vs device vs device-copy reset on the same buffers: timings, state digests, buffer addresses, tokens; rc 11 on a failed verdict",
+    )
+    ap.add_argument(
+        "--sp4-det",
+        default=None,
+        metavar="N1,N2",
+        help="SP4 run-to-run determinism per prompt length (plain model, --prefill sp4 --ring): 2 x (reset + SP4) before any trace capture and again after the captures + a decode window, first tokens + a digest of every state tensor; rc 11 when not deterministic / not stable",
+    )
+    ap.add_argument(
+        "--sp4-det-order",
+        choices=("feed_first", "sp4_first"),
+        default="feed_first",
+        help="--sp4-det: feed_first = decode feed (trace captures) before the first SP4 batch (the gate / sweep order: SP4's lazy persistent tensors are allocated after the captures); sp4_first = the product order",
     )
     ap.add_argument(
         "--ttft-diag",
@@ -433,8 +462,8 @@ def main():
     )  # auto = SP4 iff min(len) >= 12 x B (entry.floor); the batch decides inside prefill_batch
     if sp4 and not a.ring:
         raise SystemExit("--prefill sp4|auto needs --ring (the 1x4 mesh)")
-    if (a.ttft_sweep or a.reset_gate) and entry.mode(a.prefill) != "sp4":
-        raise SystemExit("--ttft-sweep / --reset-gate need --prefill sp4")
+    if (a.ttft_sweep or a.reset_gate or a.sp4_det) and entry.mode(a.prefill) != "sp4":
+        raise SystemExit("--ttft-sweep / --reset-gate / --sp4-det need --prefill sp4")
 
     prompts = load_prompts(a)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
@@ -502,6 +531,8 @@ def main():
                 return
             if a.reset_gate:
                 reset_gate(a, model, driver, io)
+            if a.sp4_det:
+                sp4_det(a, model, driver, io)
             pf = entry.prefill_batch(
                 model,
                 prompts,
