@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mtp"))
 from gsm8k_batches import load_rows  # noqa: E402
 from gsm8k_score import PROG, extract, first_solution, to_float, wilson  # noqa: E402
 
-PF = PROG.parent / "integ" / "gsm_pf"
+PF = PROG / "integ" / "gsm_pf"
 
 
 def load(label):
