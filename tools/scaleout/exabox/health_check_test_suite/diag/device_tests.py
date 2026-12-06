@@ -155,6 +155,9 @@ DIDT_RUNNERS = {
     "didt_runner_daily": {"config": "daily", "timeout_s": 45 * 60},
     "didt_runner_weekly": {"config": "weekly", "timeout_s": 120 * 60},
 }
+DIDT_CONFIG_DIR = "tests/didt/runner_configs"
+# A Galaxy resets with tt-smi -glx_reset, never tt-smi -r, so a runner fallback's hang reset becomes this there.
+DIDT_GLX_HANG_RESET = "tt-smi -glx_reset"
 # After the timeout the runner gets SIGTERM, which kills its own workloads; SIGKILL follows if it is still up.
 DIDT_RUNNER_TERM_GRACE_S = 120
 RUNNER_RUN_DIR_RE = re.compile(r"^run dir (\S+)")
@@ -415,6 +418,22 @@ def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str], list[str
     return passed, failed, failures, not_run
 
 
+def didt_config_arg(config: str, tt_metal: Path, copy_path: Path) -> str:
+    """The runner's --config for a tier: its name, or for a Galaxy config (its reset is a tt-smi -glx_reset*) whose
+    fallbacks reset a hang, a copy at *copy_path* with each hang_reset command set to DIDT_GLX_HANG_RESET."""
+    path = tt_metal / DIDT_CONFIG_DIR / f"{config}.json"
+    if not path.is_file():
+        return config  # the runner then names the missing tier
+    doc = json.loads(path.read_text())
+    hang_resets = [fb["hang_reset"] for fb in doc["fallbacks"].values() if "hang_reset" in fb]
+    if not hang_resets or not any(w.startswith("-glx_reset") for w in shlex.split(doc["reset"]["cmd"])):
+        return config
+    for r in hang_resets:
+        r["cmd"] = DIDT_GLX_HANG_RESET
+    copy_path.write_text(json.dumps(doc, indent=2))
+    return str(copy_path)
+
+
 def run_didt_runner(
     name: str, spec: dict, tt_metal: Path, env: dict, phase: Phase, dry_run: bool, logs_dir: Path
 ) -> None:
@@ -424,12 +443,13 @@ def run_didt_runner(
     the unit, and never a PASS."""
     out_dir = logs_dir.parent / name
     # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
-    # interpreter and the run's own logs dir (no user-controlled input), and is executed as an argv list (no shell). A
-    # config not in DIDT_CONFIGS raises (KeyError) before anything runs. The runner needs only the standard library, so
-    # it runs on this interpreter; it puts the checkout's python_env, when there is one, first on PATH for the pytest
-    # processes it starts.
+    # interpreter, the run's own logs dir and the config copy didt_config_arg writes there (no user-controlled input),
+    # and is executed as an argv list (no shell). A config not in DIDT_CONFIGS raises (KeyError) before anything runs.
+    # The runner needs only the standard library, so it runs on this interpreter; it puts the checkout's python_env,
+    # when there is one, first on PATH for the pytest processes it starts.
     config = DIDT_CONFIGS[spec["config"]]
-    cmd = [sys.executable, DIDT_RUNNER, "--config", config, "--out", str(out_dir)]
+    config_arg = didt_config_arg(config, tt_metal, logs_dir / f"{name}_config.json")
+    cmd = [sys.executable, DIDT_RUNNER, "--config", config_arg, "--out", str(out_dir)]
     test_env = env.copy()
     test_env.setdefault("PYTHONPATH", str(tt_metal))
     log_path = logs_dir / f"{name}.log"

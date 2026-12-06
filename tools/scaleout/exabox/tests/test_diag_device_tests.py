@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import sys
 import json
 import tempfile
@@ -333,12 +334,17 @@ sys.exit(0 if mode in ("pass", "empty") else 1)
 
 
 class TestDidtRunnerGrading(unittest.TestCase):
-    def run_fake(self, mode, name="didt_runner_daily", spec=None):
+    def run_fake(self, mode, name="didt_runner_daily", spec=None, config=None):
+        """*config*, when given, replaces the shipped daily.json in the fake tree."""
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             runner = tt_metal / DIDT_RUNNER
             runner.parent.mkdir(parents=True)
             runner.write_text(FAKE_RUNNER)
+            configs = tt_metal / "tests/didt/runner_configs"
+            shutil.copytree(REPO_ROOT / "tests/didt/runner_configs", configs)
+            if config is not None:
+                (configs / "daily.json").write_text(json.dumps(config))
             args_file = tt_metal / "args.json"
             phase = Phase(name="tests")
             specs = {name: spec or DIDT_RUNNERS[name]}
@@ -353,16 +359,40 @@ class TestDidtRunnerGrading(unittest.TestCase):
             ):
                 run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "out" / "logs")
             args = json.loads(args_file.read_text()) if args_file.is_file() else None
+            if args and args[1].endswith(".json"):  # the config copy goes with the temp tree: keep its text
+                args[1] = (args[1], json.loads(Path(args[1]).read_text()))
             return {c.name: c for c in phase.checks}[name], args, tt_metal
 
     def test_pass(self):
         check, args, tt_metal = self.run_fake("pass")
         self.assertEqual(check.status, PASS, check.details)
-        self.assertEqual(args, ["--config", "daily", "--out", str(tt_metal / "out" / "didt_runner_daily")])
+        logs = tt_metal / "out" / "logs"
+        self.assertEqual(args[0::2], ["--config", "--out"])
+        self.assertEqual(
+            (args[1][0], args[3]), (str(logs / "didt_runner_daily_config.json"), str(logs.parent / "didt_runner_daily"))
+        )
         self.assertIn("passed=2 failed=0", check.details)
         self.assertTrue(check.data["status_json"].endswith("LOG_2026_11_27_10_00_host_abc/status.json"))
         self.assertEqual((check.data["rc"], check.data["testcases"]["passed"]), (0, 2))
         self.assertTrue(check.data["log_file"].endswith("logs/didt_runner_daily.log"))
+
+    def test_on_a_galaxy_a_hang_resets_with_glx_reset_never_tt_smi_r(self):
+        # The shipped daily config's pin_core rerun resets a hang with tt-smi -r (right on other systems); the health
+        # check runs on a Galaxy, so the runner gets a copy whose hang_reset is tt-smi -glx_reset, all else as shipped.
+        shipped = json.loads((REPO_ROOT / "tests/didt/runner_configs/daily.json").read_text())
+        _, args, _ = self.run_fake("pass")
+        self.assertIsInstance(args[1], tuple, f"the runner got the shipped config: {args}")
+        doc = args[1][1]
+        self.assertEqual(doc["fallbacks"]["pin_core"]["hang_reset"], {"cmd": "tt-smi -glx_reset", "timeout": 600})
+        self.assertNotIn("tt-smi -r", json.dumps(doc))
+        doc["fallbacks"]["pin_core"]["hang_reset"] = shipped["fallbacks"]["pin_core"]["hang_reset"]
+        self.assertEqual(doc, shipped)
+
+    def test_a_config_that_is_not_for_a_galaxy_keeps_its_hang_reset(self):
+        config = json.loads((REPO_ROOT / "tests/didt/runner_configs/daily.json").read_text())
+        config["reset"]["cmd"] = "tt-smi -r"
+        _, args, _ = self.run_fake("pass", config=config)
+        self.assertEqual(args[:2], ["--config", "daily"])
 
     def test_weekly_runs_the_weekly_config(self):
         check, args, _ = self.run_fake("pass", name="didt_runner_weekly")

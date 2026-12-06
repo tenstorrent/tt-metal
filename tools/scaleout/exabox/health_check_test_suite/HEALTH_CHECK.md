@@ -273,8 +273,10 @@ the galaxy load: each runs [`tests/didt/didt_runner.py`](../../../../tests/didt/
 from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
 determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
-throttled rerun after a hang). The runner resets the galaxy before each of its attempts, which is why it runs after
-the gtests and pytests, and why `--skip-reset` skips it (SKIP). Its output is
+throttled rerun after a hang). A chip-alone rerun after a hang resets with `tt-smi -glx_reset`: the shipped daily
+config says `tt-smi -r` (right on other systems), so the runner gets a copy of it in the logs dir with that one
+command changed; the runner recounts the chips after every reset. The runner resets the galaxy before each of its
+attempts, which is why it runs after the gtests and pytests, and why `--skip-reset` skips it (SKIP). Its output is
 `<output dir>/didt_runner_<tier>/LOG_*/status.json`, naming each failing chip by BDF, tray and ASIC, and its hung or
 non-deterministic cores; the check's `details` and `data.status_json` point there. The check passes only when the
 runner exits 0, its `status.json` exists, at least one screen passed and none failed or hung; a run that wrote no
