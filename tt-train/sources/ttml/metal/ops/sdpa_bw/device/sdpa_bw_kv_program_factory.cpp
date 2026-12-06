@@ -425,6 +425,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
         // by in-DST transpose_dest and packed directly to c_13/c_12, which stay Default —
         // they feed matmul Src registers, where Float32 unpack is not supported.
         mode[tt::CBIndex::c_10] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kAttentionWeightsCbIndex
+        // The forward lse (in every column): apply_softmax_statistics_on_dst copies it at full FP32.
+        mode[kIntermediatesCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // dP and u (u in every column), read only by compute_grad_scores_and_transposes (load_dp_minus_u_fp32).
+        mode[tt::CBIndex::c_11] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // grad attention weights (dP)
+        mode[tt::CBIndex::c_14] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // u_scalar_row
         return mode;
     };
 
