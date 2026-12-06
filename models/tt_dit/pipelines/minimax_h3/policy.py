@@ -225,37 +225,29 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 #: `prompt_keyframes` picks per job.
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 
-#: The start-frame jobs whose prompt is text alone when the env is unset: per transformer file (header digest), each
-#: `(seconds, width, height, low-res forwards, refine forwards)` of the card's two-pass recipe, judged against the
-#: frames-in-prompt request from the same noise on three seeds (background kept, still-pixel flicker, fur detail,
-#: motion). Every other frame job keeps its frames in the prompt.
-PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[int, int, int, int, int], ...]] = {
-    EROS_MAX_V1_TURBO: ((10, 1344, 768, 8, 3),),
+#: The frame jobs whose prompt is text alone when the env is unset, at every length and size: per transformer file
+#: (header digest), each `(anchors, low-res forwards, forwards, refine forwards)` a request asks for, low-res 0 for one
+#: pass. Each was judged against the frames-in-prompt request from the same noise: at 10 s 1344x768 on three seeds
+#: (background kept, still-pixel flicker, fur detail, motion), and at 5 s 1344x768 and 10 s 768x1344 on one seed
+#: (background kept, flicker). Every other frame job keeps its frames in the prompt.
+PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[str, ...], int, int, int], ...]] = {
+    EROS_MAX_V1_TURBO: ((("first",), 8, 8, 3),),
 }
 
 
 def prompt_keyframes(
-    env: Mapping[str, str],
-    weights: str | None,
-    keyframe_anchors: Sequence[str],
-    num_latent_frames: int,
-    width: int,
-    height: int,
-    two_pass: tuple[int, int] | None,
+    env: Mapping[str, str], weights: str | None, keyframe_anchors: Sequence[str], recipe: tuple[int, int, int]
 ) -> bool:
     """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
-    unless `PROMPT_TEXT_ONLY` lists the start-frame job for `weights`. `two_pass` is the forwards of a job's low-res
-    first pass and of its refine pass when the first pass runs every forward of the request, None for any other job."""
+    unless `PROMPT_TEXT_ONLY` lists the job's anchors and `recipe` for `weights`. `recipe` is the forwards the request
+    asks for (low-res first pass, whole request, refine pass), so a shape whose first pass cannot run follows its
+    request."""
     asked = env.get(PROMPT_KEYFRAMES_ENV)
     if asked is not None:
         if asked not in ("0", "1"):
             raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
-    if policy_anchors(keyframe_anchors) != ("first",) or two_pass is None:
-        return True
-    job = (num_latent_frames, width, height, *two_pass)
-    cells = PROMPT_TEXT_ONLY.get(weights, ())
-    return not any((video_latent_num_frames(get_num_frames(s)), w, h, f, r) == job for s, w, h, f, r in cells)
+    return (policy_anchors(keyframe_anchors), *recipe) not in PROMPT_TEXT_ONLY.get(weights, ())
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:

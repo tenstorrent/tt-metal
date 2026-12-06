@@ -44,6 +44,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
+    EROS_MAX_V1_TURBO_MYSTIC_025,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
     REFINE_DENOISE_ENV,
@@ -429,28 +430,40 @@ def test_a_frame_request_with_an_unknown_prompt_form_is_refused_before_its_encod
     assert prompts == []
 
 
+def _asks(lowres, refine):
+    """The request keys of a low-res first pass of `lowres` forwards and a refine pass of `refine`."""
+    return {LOWRES_STEPS_ENV: str(lowres), LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: str(refine)}
+
+
 @pytest.mark.parametrize(
-    ("change", "text_only"),
+    ("job", "text_only"),
     [
+        # ErosMax v1t, a start frame, 8 + 3 forwards: at every length and size.
         ({}, True),
-        ({"env": {PROMPT_KEYFRAMES_ENV: "1"}}, False),  # the off switch
+        ({"seconds": 5}, True),
+        ({"size": (768, 1344)}, True),
+        ({"env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(8, 3)}, False),  # the off switch
+        ({"forwards": 4, "env": _asks(4, 3)}, False),
+        ({"forwards": 6, "env": _asks(6, 3)}, False),
+        ({"env": _asks(4, 3)}, False),  # 4 + 4 + 3: the first pass leaves forwards for full size
+        ({"env": _asks(8, 2)}, False),
+        ({"env": _asks(8, 0)}, False),
+        ({"forwards": 4, "env": {}}, False),  # one pass
+        # A start and a last frame, and every other file.
         ({"last_frame": True}, False),
+        ({"last_frame": True, "forwards": 3, "env": _asks(3, 1)}, False),
+        ({"last_frame": True, "forwards": 4, "env": {}}, False),
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, False),
+        ({"weights": EROS_MAX_BETA7_FIX1}, False),
         ({"weights": None}, False),
-        ({"seconds": 5}, False),
-        ({"size": (768, 1344)}, False),
-        ({"forwards": 6, "env": {LOWRES_STEPS_ENV: "6"}}, False),
-        ({"env": {LOWRES_STEPS_ENV: "4"}}, False),  # 4 + 4 + 3: the first pass leaves forwards for full size
-        ({"env": {REFINE_STEPS_ENV: "2"}}, False),
-        ({"env": {REFINE_STEPS_ENV: "0"}}, False),  # one pass
     ],
 )
-def test_only_the_listed_start_frame_job_sends_its_prompt_as_text_alone_by_default(monkeypatch, change, text_only):
-    """`PROMPT_TEXT_ONLY`: ErosMax v1t, a start frame, 10 s 1344x768, the two-pass recipe at 8 + 3 forwards."""
+def test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default(monkeypatch, job, text_only):
+    """`PROMPT_TEXT_ONLY`, read from an ErosMax v1t start-frame request of 8 + 3 forwards at 10 s 1344x768."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
     prompts = _prompt_encodes(monkeypatch)
-    job = {"weights": EROS_MAX_V1_TURBO, "forwards": 8} | change
-    env = {LOWRES_STEPS_ENV: "8", LOWRES_SCALE_ENV: "2/3", REFINE_STEPS_ENV: "3"} | job.pop("env", {})
-    _frame_request(monkeypatch, env, **job)
+    job = {"weights": EROS_MAX_V1_TURBO, "forwards": 8, "env": _asks(8, 3)} | job
+    _frame_request(monkeypatch, job.pop("env"), **job)
 
     assert [flavor for flavor, _frames in prompts] == ["t2va" if text_only else "fl2va"]
 
@@ -592,6 +605,16 @@ def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monk
     assert kwargs["forwards"] == 4 and not kwargs["after_lowres"] and not kwargs["keep_prompt"]
     (line,) = (line for line in lines if "low-res" in line or "upscale" in line or "refine" in line)
     assert f"37 latent frames at {size[0] // 16}x{size[1] // 16}: {reason}" in line
+
+
+def test_a_listed_request_at_a_shape_its_first_pass_cannot_run_still_sends_its_prompt_as_text_alone(monkeypatch):
+    prompts = _prompt_encodes(monkeypatch)
+    asked = RECIPE | {LOWRES_STEPS_ENV: "8"}
+    _encoded, stages, _draws = _frame_request(
+        monkeypatch, asked, size=(1024, 768), weights=EROS_MAX_V1_TURBO, forwards=8
+    )
+
+    assert len(stages) == 1 and prompts == [("t2va", [])]  # one pass, as the request's kind sends its prompt
 
 
 @pytest.mark.parametrize(("weights", "forwards"), [(None, [4, 3]), (EROS_MAX_V1_TURBO, [4])])
