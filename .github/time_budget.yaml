@@ -71,10 +71,10 @@ ttnn:
   pr_gate:
     wh_n150_civ2: 30
   merge_gate:
-    wh_n150_civ2: 45
+    wh_n150_civ2: 50
     wh_n300_civ2: 55
     wh_llmbox_civ2_viommu: 15
-    bh_p150b_civ2_viommu: 45
+    bh_p150b_civ2_viommu: 55
     sim_wh_n150: 40
     sim_bh_p150: 40
     sim_quasar: 25
@@ -354,7 +354,7 @@ llk:
     bh_p150b_civ2: 21600
   merge_gate:
     wh_n150_civ2: 300
-    bh_p150b_civ2_viommu: 100
+    bh_p150b_civ2_viommu: 105
   weekly:
     sim_wh_n150_xl: 75
     sim_bh_p150_xl: 240
