@@ -3,19 +3,20 @@
 
 """Ergo prefill on the shipped window-only cache, resumed mid-chunk, graded against a full-depth recompute.
 
-Multi-turn prefix reuse keeps whole 64-token KV blocks, so a follow-up turn's first chunk starts inside a chunk.
-A full-depth cache's slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 of the adapter's window-only cache
+Multi-turn prefix reuse keeps whole 64-token KV blocks, so a follow-up turn's first chunk starts inside a chunk. A
+full-depth cache's slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 of the adapter's window-only cache
 (local layers in two-chunk circular slabs) resumes it at ``P``. Its state at ``P`` is either its own (it prefilled ``[0,
-P)``) or loaded: slot 0 of the window-only cache prefills ``[0, P)`` while slot 1 serves another session past ``P``,
-then slot 0's global KV and rings are copied into slot 1 as a KV-manager load does, so the resume must rebuild the local
-slabs from the rings and see none of the other session's KV. A third start is the engine's clamp: slot 1 prefills ``[0,
-P + 576)`` and resumes at the chunk boundary ``P`` below its own end, as a last chunk moved back to fit the cache does,
-so the slabs (not the rings, which end at ``P + 576``) must serve it. Every chunk goes through the runtime's
-``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them. Every layer's output, the global
-layers' K/V over all ``N`` positions and the local layers' exported rings (the newest ``window`` positions, decode's
-format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly, and the teacher-forced argmax
-on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and the other session reads the
-document further on; the cache slots run interleaved so only the not-yet-compared rows stay on host.
+P)``) or loaded: slot 0 of the window-only cache prefills ``[0, P)`` while slot 1 serves another session up to ``P`` (or
+past it, at a chunk boundary ``P``), then slot 0's global KV and rings are copied into slot 1 as a KV-manager load does,
+so the resume must rebuild the local slabs from the rings and see none of the other session's KV. A third start is the
+engine's clamp: slot 1 prefills ``[0, P + 576)`` and resumes at the chunk boundary ``P`` below its own end, as a last
+chunk moved back to fit the cache does, so the slabs (not the rings, which end at ``P + 576``) must serve it. Every
+chunk goes through the runtime's ``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them.
+Every layer's output, the global layers' K/V over all ``N`` positions and the local layers' exported rings (the newest
+``window`` positions, decode's format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly,
+and the teacher-forced argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and
+the other session reads the document further on; the cache slots run interleaved so only the not-yet-compared rows stay
+on host.
 """
 
 import json
@@ -43,7 +44,10 @@ from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
 # Resumes 26, 113 and 1026 KV blocks in: inside chunk 0, chunk 1 and chunk 12, on SP rows 1, 1 and 3.
-CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664)] + [("clamped", 10240)]
+CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664)] + [
+    ("loaded_below", 10240),
+    ("clamped", 10240),
+]
 CLAMP_OVERHANG = 576
 CONTINUATION = 6000
 FULL, RESUMED = 0, 1
@@ -83,13 +87,14 @@ def _pcc(stats: torch.Tensor) -> float:
 @pytest.mark.parametrize("mode, resume_at", CASES, ids=[f"{mode}-{p}" for mode, p in CASES])
 @pytest.mark.timeout(3600)
 def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
-    loaded = mode == "loaded"
+    loaded = mode in ("loaded", "loaded_below")
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     rows, cols = tuple(mesh_device.shape)
     n = resume_at + CONTINUATION
     document = json.loads(TTFT_DOC.read_text())["ids"]
-    ids, other = document[:n], document[n : n + resume_at + 2 * CHUNK_SIZE]
-    assert len(other) == resume_at + 2 * CHUNK_SIZE, f"document has only {len(document)} tokens"
+    other_end = resume_at + 2 * CHUNK_SIZE if mode == "loaded_below" else resume_at
+    ids, other = document[:n], document[n : n + other_end]
+    assert len(other) == other_end, f"document has only {len(document)} tokens"
     max_seq_len = (-(-n // CHUNK_SIZE) + 2) * CHUNK_SIZE
     padded = ids + [0] * (max_seq_len - n)
     runtime = ErgoPrefillRuntime(
