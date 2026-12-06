@@ -36,6 +36,12 @@ SEM_B = 1
 # Relay mode only: count of the second half of the B strip, and the source word of a sender's count.
 SEM_B_ALT = 2
 SEM_B_STAGING = 3
+# Normal mode, on a core that sends a strip it does not own: chunks of it that the core's other
+# mover kernel has read from the tensor so far.
+SEM_A_READ = 4
+SEM_B_READ = 5
+# Output to DRAM: rounds of writing that have reached this core. See the writer kernel.
+SEM_WRITE_TURN = 6
 
 # L1 left for circular buffers once kernels, stacks and firmware are placed.
 L1_CB_BUDGET_BYTES = 1200 * 1024
@@ -58,7 +64,17 @@ DST_COMBOS_FP32 = 2
 # small when the sender owns the strip. A sender that has to read the strip opens one multicast
 # transaction per chunk and each pays a fixed route reservation, so those chunks are larger.
 OWNED_CHUNK_TILES = 4
-READ_CHUNK_TILES = 16
+# Output to DRAM: cores of a grid column that write at the same time. One tile goes to one bank,
+# which takes in about half of what a link carries: two writers fill the column's links.
+DRAM_WRITERS_PER_COLUMN = 2
+# Share of the tiles read from DRAM that NoC 1 carries at its best: its replies all pass through
+# the two DRAM columns. Measured: about 70 of 200 B/cycle.
+DRAM_NOC1_READ_SHARE = 0.35
+# Tiles per chunk of a strip that is read from its tensor. Smaller chunks reach compute sooner but
+# cost a sender more route set-ups. With 3 or 4 fidelity phases compute is the limit, and only
+# reaching it sooner counts.
+READ_CHUNK_TILES = 8
+READ_CHUNK_TILES_SLOW_MATH = 4
 
 
 @dataclass(frozen=True)
@@ -315,19 +331,20 @@ def _rectangles(cores):
     return rects
 
 
-def _strip_args(device, groups, noc, owners):
+def _strip_args(device, groups, noc, owners, strip_tiles, load, avoid=()):
     """Per-core multicast arguments [is_sender, source_is_local, num_dests, x_start, y_start, x_end, y_end].
 
     Each group shares one operand strip. Every rectangle of a group gets its own sender, which
-    multicasts the strip to the rest of the rectangle.
+    multicasts the strip to the rest of the rectangle over noc.
 
     owners[i], when given, is the core whose L1 already holds strip i; it sends without reading.
-    Otherwise the sender reads the strip from the tensor first. A packet's last hops run along a
-    column on NoC 0 and along a row on NoC 1, so readers on the same column (row) share one
-    link's worth of inbound data; readers are spread to balance that.
+    Otherwise the sender's core reads the strip from the tensor, on both NoCs. The last hops of a
+    reply run down the reader's column on NoC 0 and along its row on NoC 1, so readers of one
+    column or row share links. load counts the tiles read per column ("x", x) and per row
+    ("y", y), and a reader goes where the two are lowest.
+
+    avoid: cores a reader should not be on if the rectangle has another.
     """
-    axis = 1 if noc == ttnn.NOC.NOC_1 else 0
-    load = {}
     args = {}
     for i, group in enumerate(groups):
         rects = _rectangles(group)
@@ -337,8 +354,9 @@ def _strip_args(device, groups, noc, owners):
             if local:
                 sender = owners[i]
             else:
-                sender = min(rect, key=lambda core: load.get(core[axis], 0))
-                load[sender[axis]] = load.get(sender[axis], 0) + 1
+                sender = min(rect, key=lambda c: (c in avoid, load.get(("x", c[0]), 0) + load.get(("y", c[1]), 0)))
+                for axis in (("x", sender[0]), ("y", sender[1])):
+                    load[axis] = load.get(axis, 0) + strip_tiles
             p_lo = device.worker_core_from_logical_core(ttnn.CoreCoord(*lo))
             p_hi = device.worker_core_from_logical_core(ttnn.CoreCoord(*hi))
             # NoC 1 routes in the opposite direction, so its rectangle is given end-first.
@@ -346,6 +364,43 @@ def _strip_args(device, groups, noc, owners):
             for core in rect:
                 args[core] = [int(core == sender), int(local), len(rect) - 1, *bounds]
     return args
+
+
+def _write_turns(device, coords, to_dram, plan):
+    """Per-core writer arguments [first, turn, next_x, next_y]. See the writer kernel.
+
+    first: where in its bank order the core starts a block; spread evenly over the writers.
+    turn: 0 no turns; 1 a core that starts a round in its grid column; 2 any other core of it.
+    next: the core that writes after this one.
+    """
+    if not to_dram:
+        return {core: [i, 0, 0, 0] for i, core in enumerate(coords)}
+    turns = {}
+    block_tiles = TILES_PER_COMBO * plan.g_dim * plan.c_dim
+    columns = sorted({x for x, _ in coords})
+    for i, x in enumerate(columns):
+        column = sorted(core for core in coords if core[0] == x)
+        starts = min(DRAM_WRITERS_PER_COLUMN, len(column))
+        run = -(-len(column) // starts)
+        for j, core in enumerate(column):
+            after = device.worker_core_from_logical_core(ttnn.CoreCoord(*column[(j + 1) % len(column)]))
+            turn = 0 if len(column) == starts else 1 if j % run == 0 else 2
+            first = (i * starts + j // run) * block_tiles // (len(columns) * starts)
+            turns[core] = [first, turn, after.x, after.y]
+    return turns
+
+
+def _read_split(plan, a_from_tensor, b_from_tensor, in_dram):
+    """(a, b): of every 8 tiles of an unsharded A (B) strip, the number read on NoC 0; the rest go on NoC 1.
+
+    B is multicast on NoC 1, so all of it is read on NoC 0: its sender then issues nothing but
+    the multicast and keeps one transaction open for the whole strip.
+    A is multicast on NoC 0 and is read on NoC 1 as far as that NoC carries.
+    """
+    a_tiles = plan.mt * plan.kt
+    read_tiles = a_tiles * a_from_tensor + plan.nt * plan.kt * b_from_tensor
+    noc1_tiles = min(a_tiles, (DRAM_NOC1_READ_SHARE if in_dram else 0.5) * read_tiles)
+    return round(8 * (1 - noc1_tiles / a_tiles)), 8
 
 
 def _relay_args(device, plan):
@@ -405,24 +460,55 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
     out_config = output_memory_config(device, m, n, k, max_cores, fp32)
     out_in_place = out_config is not None and c.memory_config() == out_config
     out_defines = [("R16_OUT_IN_PLACE", "1")] if out_in_place else []
-    if a_owners:
-        plan = replace(plan, a_chunk_kt=_chunk_kt(plan.kt, ROW_PAIR_TILES * plan.g_dim, OWNED_CHUNK_TILES))
-    if b_owners:
-        plan = replace(plan, b_chunk_kt=_chunk_kt(plan.kt, COMBO_COL_TILES * plan.c_dim, OWNED_CHUNK_TILES))
+    slow_math = FIDELITY_PHASES[math_fidelity] >= 3
+    if a_owners or slow_math:
+        chunk_tiles = OWNED_CHUNK_TILES if a_owners else READ_CHUNK_TILES_SLOW_MATH
+        plan = replace(plan, a_chunk_kt=_chunk_kt(plan.kt, ROW_PAIR_TILES * plan.g_dim, chunk_tiles))
+    if b_owners or slow_math:
+        chunk_tiles = OWNED_CHUNK_TILES if b_owners else READ_CHUNK_TILES_SLOW_MATH
+        plan = replace(plan, b_chunk_kt=_chunk_kt(plan.kt, COMBO_COL_TILES * plan.c_dim, chunk_tiles))
     if relay:
         plan = replace(plan, a_chunk_kt=1, b_chunk_kt=1)
         a_mcast, b_mcast = _relay_args(device, plan)
     else:
-        a_mcast = _strip_args(device, a_groups, ttnn.NOC.NOC_0, a_owners)
-        b_mcast = _strip_args(device, b_groups, ttnn.NOC.NOC_1, b_owners)
+        # Readers of the two strips are kept apart: a sender's own kernel and the core's other
+        # mover kernel both read its strip, and a kernel that sends a strip of its own reads the
+        # other one only between its packets. Strips with a fixed owner are placed first.
+        load = {}
+        a_tiles, b_tiles = plan.region_rows * plan.kt, plan.region_cols * plan.kt
+        senders = lambda mcast: {core for core, strip in mcast.items() if strip[0]}
+        if b_owners and not a_owners:
+            b_mcast = _strip_args(device, b_groups, ttnn.NOC.NOC_1, b_owners, b_tiles, load)
+            a_mcast = _strip_args(device, a_groups, ttnn.NOC.NOC_0, a_owners, a_tiles, load, senders(b_mcast))
+        else:
+            a_mcast = _strip_args(device, a_groups, ttnn.NOC.NOC_0, a_owners, a_tiles, load)
+            b_mcast = _strip_args(device, b_groups, ttnn.NOC.NOC_1, b_owners, b_tiles, load, senders(a_mcast))
 
+    # Whether some sender has to read its strip from the tensor; the kernels compile no reading otherwise.
+    from_tensor = [
+        int(not relay and any(strip[:2] == [1, 0] for strip in mcast.values())) for mcast in (a_mcast, b_mcast)
+    ]
+    in_dram = ttnn.BufferType.DRAM in (a.memory_config().buffer_type, b.memory_config().buffer_type)
+    split = _read_split(plan, *from_tensor, in_dram)
     a_rt, b_rt = {}, {}
+    write_turns = _write_turns(device, coords, c.memory_config().buffer_type == ttnn.BufferType.DRAM, plan)
     compute_rt = ttnn.RuntimeArgs()
     for i, (x, y) in enumerate(coords):
         row0 = (i // plan.regions_x) * plan.region_rows
         col0 = (i % plan.regions_x) * plan.region_cols
-        a_rt[(x, y)] = [a.buffer_address(), row0, *a_mcast[(x, y)]]
-        b_rt[(x, y)] = [b.buffer_address(), col0, *b_mcast[(x, y)], c.buffer_address(), row0]
+        # A sender that does not own its strip reads it together with the core's other mover
+        # kernel: A's kernel on NoC 0, B's on NoC 1. A kernel that sends a strip it owns has one
+        # transaction open for the whole strip and cannot read: the other kernel then reads all.
+        a_strip, b_strip = a_mcast[(x, y)], b_mcast[(x, y)]
+        a_eighths = 8 if b_strip[:2] == [1, 1] else split[0]
+        b_eighths = 0 if a_strip[:2] == [1, 1] else split[1]
+        b_kernel_reads_a = not relay and a_strip[:2] == [1, 0] and a_eighths < 8
+        a_kernel_reads_b = not relay and b_strip[:2] == [1, 0] and b_eighths > 0
+        a_rt[(x, y)] = [a.buffer_address(), row0, *a_strip]
+        a_rt[(x, y)] += [a_eighths, b.buffer_address(), col0, int(a_kernel_reads_b), b_eighths]
+        b_rt[(x, y)] = [b.buffer_address(), col0, *b_strip]
+        b_rt[(x, y)] += [b_eighths, a.buffer_address(), row0, int(b_kernel_reads_a), a_eighths]
+        b_rt[(x, y)] += [c.buffer_address(), row0, *write_turns[(x, y)]]
         # A core that owns a strip computes from the tensor in place: [A strip address, B strip address].
         # In relay mode the first core of a chain owns A, and every core, senders too, gets B in its CB.
         owns_a = a_mcast[(x, y)][1] == 1 if relay else a_mcast[(x, y)][:2] == [1, 1]
@@ -430,7 +516,10 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
         compute_rt[x][y] = [a.buffer_address() if owns_a else 0, b.buffer_address() if owns_b else 0]
 
     a_ct = [CB_A, SEM_A, plan.kt, plan.row_blocks, plan.g_dim, plan.a_chunk_kt, int(relay)]
+    a_ct.extend([CB_B, SEM_A_READ, SEM_B_READ, plan.col_blocks, plan.c_dim, plan.b_chunk_kt, plan.nt])
+    a_ct.extend(from_tensor)
     a_ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    a_ct.extend(ttnn.TensorAccessorArgs(b).get_compile_time_args())
 
     def b_ct(relay_half):
         args = [
@@ -447,7 +536,14 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
             relay_half,
             SEM_B_ALT,
             SEM_B_STAGING,
+            CB_A,
+            SEM_A_READ,
+            SEM_B_READ,
+            plan.a_chunk_kt,
+            *from_tensor,
+            SEM_WRITE_TURN,
         ]
+        args.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
         args.extend(ttnn.TensorAccessorArgs(b).get_compile_time_args())
         args.extend(ttnn.TensorAccessorArgs(c).get_compile_time_args())
         return args
@@ -529,7 +625,8 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
         if out_in_place
         else _cb(CB_OUT, TILES_PER_COMBO * plan.g_dim * plan.c_dim, cores),
     ]
-    semaphore_ids = (SEM_A, SEM_B, SEM_B_ALT, SEM_B_STAGING) if relay else (SEM_A, SEM_B)
+    semaphore_ids = (SEM_A, SEM_B, SEM_B_ALT, SEM_B_STAGING) if relay else (SEM_A, SEM_B, SEM_A_READ, SEM_B_READ)
+    semaphore_ids += (SEM_WRITE_TURN,)
     semaphores = [ttnn.SemaphoreDescriptor(id=sem, core_ranges=cores, initial_value=0) for sem in semaphore_ids]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
 

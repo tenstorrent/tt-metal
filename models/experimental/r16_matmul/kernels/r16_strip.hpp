@@ -40,6 +40,128 @@ struct R16StripShape {
     uint32_t semaphore_id;
 };
 
+// The A strip, [row tile 0..2R-1][k tile], and its chunks: chunk_kt k tiles of one row block
+// (2 * g_dim row tiles), one piece per row tile.
+struct R16AStrip {
+    uint32_t kt_dim;
+    uint32_t row_blocks;
+    uint32_t g_dim;
+    uint32_t chunk_kt;
+
+    constexpr uint32_t rows_per_block() const { return 2 * g_dim; }
+    constexpr uint32_t chunks_per_block() const { return kt_dim / chunk_kt; }
+    constexpr R16StripShape shape(uint32_t cb, uint32_t semaphore_id) const {
+        return {cb, row_blocks * chunks_per_block(), rows_per_block(), chunk_kt, semaphore_id};
+    }
+    constexpr uint32_t piece_offset(uint32_t chunk, uint32_t piece) const {
+        const uint32_t row = rows_per_block() * (chunk / chunks_per_block()) + piece;
+        return row * kt_dim + (chunk % chunks_per_block()) * chunk_kt;
+    }
+    // A is M x K, so its tile rows are kt_dim pages long, like the strip's.
+    // first_tile: first row tile of the region.
+    constexpr uint32_t page_of(uint32_t first_tile, uint32_t chunk, uint32_t piece, uint32_t t) const {
+        return first_tile * kt_dim + piece_offset(chunk, piece) + t;
+    }
+};
+
+// The B strip, [k tile][column tile 0..2C-1], and its chunks: chunk_kt k tiles of one column
+// block, one piece per k tile. The strip goes out column block by column block, the order compute
+// consumes it in: the first Dst blocks then wait only for the columns they use.
+struct R16BStrip {
+    uint32_t kt_dim;
+    uint32_t col_blocks;
+    uint32_t c_dim;
+    uint32_t chunk_kt;
+    uint32_t n_cols;  // column tiles of the whole B tensor
+
+    constexpr uint32_t strip_cols() const { return 2 * col_blocks * c_dim; }
+    constexpr uint32_t block_cols() const { return 2 * c_dim; }
+    constexpr uint32_t chunks_per_block() const { return kt_dim / chunk_kt; }
+    constexpr R16StripShape shape(uint32_t cb, uint32_t semaphore_id) const {
+        return {cb, col_blocks * chunks_per_block(), chunk_kt, block_cols(), semaphore_id};
+    }
+    constexpr uint32_t k_tile(uint32_t chunk, uint32_t piece) const {
+        return (chunk % chunks_per_block()) * chunk_kt + piece;
+    }
+    constexpr uint32_t first_col(uint32_t chunk) const { return (chunk / chunks_per_block()) * block_cols(); }
+    constexpr uint32_t piece_offset(uint32_t chunk, uint32_t piece) const {
+        return k_tile(chunk, piece) * strip_cols() + first_col(chunk);
+    }
+    // first_tile: first column tile of the region.
+    constexpr uint32_t page_of(uint32_t first_tile, uint32_t chunk, uint32_t piece, uint32_t t) const {
+        return k_tile(chunk, piece) * n_cols + first_tile + first_col(chunk) + t;
+    }
+};
+
+// Runtime arguments of a mover kernel after R16StripArgs: who reads a strip that its sender does
+// not own. Both mover kernels of the sender's core can read it, each on its own NoC.
+//
+// From DRAM, neither NoC alone carries what the two carry together. On NoC 0 a reply leaves the
+// DRAM tile along its row, where the A multicast runs too. On NoC 1 it first runs up the DRAM
+// tile's column, and all readers share the two DRAM columns. The host sets the split.
+struct R16ReadArgs {
+    // Of every 8 tiles of the kernel's own strip, the number read on NoC 0; the rest on NoC 1.
+    uint32_t noc0_eighths;
+    // The core's other strip, which this kernel reads its share of when reads_other is set.
+    uint32_t other_tensor_addr;
+    uint32_t other_first_tile;
+    uint32_t reads_other;
+    uint32_t other_noc0_eighths;
+
+    static constexpr uint32_t COUNT = 5;
+
+    explicit R16ReadArgs(uint32_t first_arg) :
+        noc0_eighths(get_arg_val<uint32_t>(first_arg)),
+        other_tensor_addr(get_arg_val<uint32_t>(first_arg + 1)),
+        other_first_tile(get_arg_val<uint32_t>(first_arg + 2)),
+        reads_other(get_arg_val<uint32_t>(first_arg + 3)),
+        other_noc0_eighths(get_arg_val<uint32_t>(first_arg + 4)) {}
+};
+
+// Starts this kernel's reads of one chunk of a strip from its tensor into this core's CB.
+//
+// Two chunks of a strip are kept on their way. A chunk's requests are then out before the chunk
+// ahead of it is multicast, whose open transaction would hold them back. Their reads carry
+// transaction ids first_trid and first_trid + 1 by chunk parity: each chunk can be waited for
+// alone, and so can each strip of a kernel that reads two.
+//
+// Not inlined: the NCRISC kernel is copied to its instruction memory at every launch, which
+// delays the start of all kernels of the core by about a cycle per 7 bytes.
+//
+// strip: R16AStrip or R16BStrip, a compile-time value so that its layout arithmetic folds.
+template <auto strip, typename Tensor>
+__attribute__((noinline)) void r16_read_chunk(
+    const Tensor& tensor,
+    const R16StripShape& shape,
+    uint32_t strip_addr,
+    uint32_t first_tile,
+    uint32_t noc0_eighths,
+    uint32_t first_trid,
+    uint32_t chunk) {
+    if (chunk >= shape.num_chunks) {
+        return;
+    }
+    const uint32_t tile_bytes = get_tile_size(shape.cb);
+    noc_async_read_set_trid(first_trid + (chunk & 1));
+    uint32_t index = chunk * shape.pieces * shape.tiles_per_piece;
+    for (uint32_t p = 0; p < shape.pieces; ++p) {
+        const uint32_t l1_addr = strip_addr + strip.piece_offset(chunk, p) * tile_bytes;
+        for (uint32_t t = 0; t < shape.tiles_per_piece; ++t, ++index) {
+            if (((index & 7) < noc0_eighths) == (noc_index == 0)) {
+                noc_async_read(
+                    tensor.get_noc_addr(strip.page_of(first_tile, chunk, p, t)), l1_addr + t * tile_bytes, tile_bytes);
+            }
+        }
+    }
+}
+
+// This kernel's reads of a chunk have all arrived. A request still in the command buffer is not
+// counted as outstanding yet, hence the first check.
+inline bool r16_chunk_landed(uint32_t first_trid, uint32_t chunk) {
+    return noc_cmd_buf_ready(noc_index, read_cmd_buf) &&
+           ncrisc_noc_read_with_transaction_id_flushed(noc_index, first_trid + (chunk & 1));
+}
+
 // Delivers this core's strip, in the order the compute kernel consumes it.
 //
 // A receiving core's CB holds the whole strip in tensor order, so chunks land at fixed addresses
@@ -54,23 +176,27 @@ struct R16StripShape {
 // buffer and can land while the chunk's last packet is still arriving.
 //
 // A sender that owns the strip (source_is_local) sends straight from the tensor and computes
-// from it in place: all its pages count as arrived from the start. Otherwise it first reads each
-// chunk from the tensor into its own CB.
+// from it in place: all its pages count as arrived from the start. Otherwise each chunk is first
+// read from the tensor into the sender's CB, see r16_move_and_read.
 //
 // A multicast reserves its whole route before any data leaves, which costs about as long as
 // sending one full packet. Packets and counts are therefore linked into one transaction, so the
-// route is reserved once: per strip when the sender owns the data, per chunk when it has to read
-// each chunk first (an open transaction blocks the reads, which use another virtual channel).
+// route is reserved once: per strip when the sender issues no reads on this NoC, per chunk when
+// it does (an open transaction blocks the reads, which use another virtual channel).
 //
 // piece_offset(chunk, piece) -> tile offset of the piece within the strip
-// page_of(chunk, piece, tile) -> tensor page of that tile
-template <typename AccessorArgs, typename PieceOffset, typename PageOf>
+// chunk_ready(chunk)         -> sender that does not own the strip: returns once the chunk is in
+//                               this core's CB
+// idle()                     -> receiver: called while it waits for a chunk
+// one_transaction            -> sender that does not own the strip: it issues no reads on this NoC
+template <typename PieceOffset, typename ChunkReady, typename Idle>
 inline void r16_move_strip(
-    const AccessorArgs& accessor_args,
     const R16StripArgs& args,
     const R16StripShape& shape,
     PieceOffset piece_offset,
-    PageOf page_of) {
+    ChunkReady chunk_ready,
+    Idle idle,
+    bool one_transaction = false) {
     const uint32_t tile_bytes = get_tile_size(shape.cb);
     const uint32_t piece_bytes = shape.tiles_per_piece * tile_bytes;
     const uint32_t tiles_per_chunk = shape.pieces * shape.tiles_per_piece;
@@ -81,7 +207,9 @@ inline void r16_move_strip(
 
     if (!args.is_sender) {
         for (uint32_t chunk = 0; chunk < shape.num_chunks; ++chunk) {
-            noc_semaphore_wait_min(sem, chunk + 1);
+            while (*sem < chunk + 1) {
+                idle();
+            }
             cb_push_back(shape.cb, tiles_per_chunk);
         }
         return;
@@ -121,26 +249,149 @@ inline void r16_move_strip(
             }
         }
     } else {
-        const auto tensor = TensorAccessor(accessor_args, args.tensor_addr);
         for (uint32_t chunk = 0; chunk < shape.num_chunks; ++chunk) {
-            for (uint32_t p = 0; p < shape.pieces; ++p) {
-                const uint32_t l1_addr = strip_addr + piece_offset(chunk, p) * tile_bytes;
-                for (uint32_t t = 0; t < shape.tiles_per_piece; ++t) {
-                    noc_async_read(tensor.get_noc_addr(page_of(chunk, p, t)), l1_addr + t * tile_bytes, tile_bytes);
-                }
-            }
-            noc_async_read_barrier();
+            chunk_ready(chunk);
             if (args.num_dests) {
                 for (uint32_t p = 0; p < shape.pieces; ++p) {
                     const uint32_t l1_addr = strip_addr + piece_offset(chunk, p) * tile_bytes;
                     noc_async_write_multicast(l1_addr, mcast_addr(l1_addr), piece_bytes, args.num_dests, true);
                 }
-                send_count(chunk, false);
+                send_count(chunk, one_transaction && chunk + 1 < shape.num_chunks);
             }
             cb_push_back(shape.cb, tiles_per_chunk);
         }
     }
     noc_async_write_barrier();
+}
+
+// The own strip of a mover kernel in normal mode. idle() runs while the kernel waits for a chunk.
+// read_semaphore_id: on a sender, the chunks of the strip that the core's other kernel has read.
+// idle_reads: idle() issues reads. They would never leave while a transaction of this kernel is
+// open, so a sender then closes its transaction after every chunk.
+template <bool from_tensor, auto strip, typename TensorArgs, typename Idle>
+inline void r16_move_own_strip(
+    const R16StripArgs& args,
+    uint32_t noc0_eighths,
+    const TensorArgs& tensor_args,
+    const R16StripShape& shape,
+    uint32_t read_semaphore_id,
+    uint32_t trid,
+    Idle idle,
+    bool idle_reads) {
+    auto piece_offset = [](uint32_t chunk, uint32_t piece) { return strip.piece_offset(chunk, piece); };
+    if constexpr (from_tensor) {
+        if (args.is_sender && !args.source_is_local) {
+            const auto tensor = TensorAccessor(tensor_args, args.tensor_addr);
+            const uint32_t strip_addr = get_write_ptr(shape.cb);
+            const bool reads_here = noc_index == 0 ? noc0_eighths > 0 : noc0_eighths < 8;
+            const bool other_kernel_reads = noc_index == 0 ? noc0_eighths < 8 : noc0_eighths > 0;
+            volatile tt_l1_ptr uint32_t* other_kernel_chunks =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(read_semaphore_id));
+            auto read = [&](uint32_t chunk) {
+                r16_read_chunk<strip>(tensor, shape, strip_addr, args.first_tile, noc0_eighths, trid, chunk);
+            };
+            read(0);
+            read(1);
+            r16_move_strip(
+                args,
+                shape,
+                piece_offset,
+                [&](uint32_t chunk) {
+                    // Chunk - 1 has just been multicast and its transaction is closed.
+                    if (chunk > 0) {
+                        read(chunk + 1);
+                    }
+                    while (!r16_chunk_landed(trid, chunk) || (other_kernel_reads && *other_kernel_chunks <= chunk)) {
+                        idle();
+                    }
+                },
+                idle,
+                !reads_here && !idle_reads);
+            return;
+        }
+    }
+    r16_move_strip(args, shape, piece_offset, [](uint32_t) {}, idle);
+}
+
+// A mover kernel in normal mode: moves its own strip and, when the core's other mover kernel
+// sends a strip it does not own, reads this kernel's share of that one (see R16ReadArgs).
+//
+// own, other: R16AStrip and R16BStrip, or the reverse.
+// own_from_tensor, other_from_tensor: some sender of that strip in the program does not own it.
+// Nothing is compiled for a strip that all its senders own.
+//
+// own_shape.semaphore_id: where chunk counts of the own strip arrive.
+// other_shape.semaphore_id: the chunks of the other strip that this kernel has read.
+// reads_arg: index of the first R16ReadArgs runtime argument.
+template <
+    bool own_from_tensor,
+    bool other_from_tensor,
+    auto own,
+    auto other,
+    typename OwnTensorArgs,
+    typename OtherTensorArgs>
+inline void r16_move_and_read(
+    const R16StripArgs& args,
+    uint32_t reads_arg,
+    const OwnTensorArgs& own_tensor_args,
+    const R16StripShape& own_shape,
+    uint32_t own_read_semaphore_id,
+    const OtherTensorArgs& other_tensor_args,
+    const R16StripShape& other_shape) {
+    constexpr uint32_t own_trid = 1;
+    constexpr uint32_t other_trid = 3;
+    if constexpr (!own_from_tensor && !other_from_tensor) {
+        r16_move_own_strip<false, own>(
+            args, 0, own_tensor_args, own_shape, own_read_semaphore_id, own_trid, [] {}, false);
+        return;
+    }
+    const R16ReadArgs reads(reads_arg);
+    if constexpr (other_from_tensor) {
+        const auto tensor = TensorAccessor(other_tensor_args, reads.other_tensor_addr);
+        // This kernel never pushes to the other strip's CB: its write pointer is the strip origin.
+        const uint32_t strip_addr = get_write_ptr(other_shape.cb);
+        volatile tt_l1_ptr uint32_t* chunks_read =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(other_shape.semaphore_id));
+        const uint32_t num_chunks = reads.reads_other ? other_shape.num_chunks : 0;
+        auto read = [&](uint32_t chunk) {
+            if (chunk < num_chunks) {
+                r16_read_chunk<other>(
+                    tensor,
+                    other_shape,
+                    strip_addr,
+                    reads.other_first_tile,
+                    reads.other_noc0_eighths,
+                    other_trid,
+                    chunk);
+            }
+        };
+        uint32_t chunk = 0;
+        read(0);
+        read(1);
+        auto read_other = [&] {
+            if (chunk < num_chunks && r16_chunk_landed(other_trid, chunk)) {
+                read(chunk + 2);
+                noc_semaphore_set(chunks_read, ++chunk);
+            }
+        };
+        r16_move_own_strip<own_from_tensor, own>(
+            args,
+            reads.noc0_eighths,
+            own_tensor_args,
+            own_shape,
+            own_read_semaphore_id,
+            own_trid,
+            read_other,
+            num_chunks != 0);
+        while (chunk < num_chunks) {
+            read_other();
+        }
+    } else {
+        r16_move_own_strip<own_from_tensor, own>(
+            args, reads.noc0_eighths, own_tensor_args, own_shape, own_read_semaphore_id, own_trid, [] {}, false);
+    }
+    // The transaction id stays in the command buffer; later programs expect none.
+    noc_async_read_set_trid(0);
 }
 
 // Relay mode, for regions much wider than tall: the B strip is several times the A strip and one

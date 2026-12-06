@@ -7,7 +7,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 
 - State the evidence: measured, from the ISA doc, or estimate.
 - A dropped idea needs its number or its reason. "Did not help" is not enough.
-- Last update: 2026-12-05. Relay mode (O16) is newer than commit `77144ed3b6a`.
+- Last update: 2026-12-06.
 
 ## 1. Bugs in this code (all fixed)
 
@@ -25,6 +25,9 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | B10 | Math thread init took 869 cycles | 31 `TT_MVMUL` built at run time in a loop | `TTI_` constants through a template pack: about 50 cycles | - |
 | B11 | Shard grid core (0,8) invalid | `max_cores` above the 8x8 grid | Clamp to the grid | - |
 | B12 | "Number of runtime args cannot be modified" at launch | One `RuntimeArgs` given to two kernels on different core sets | Each kernel gets args for its own cores only | relay tests |
+| B13 | Hang on DRAM, 192x384x224 HiFi2 (LoFi passed) | A core sent A in one transaction for the whole strip and read B on the same NoC: its read requests never left | One transaction only when the kernel issues no reads at all | `test_region_shapes`, `test_no_unsharded_operand_read_before_arrival` |
+| B14 | Sharded LoFi 152 to 123 TFLOP/s after a refactor | Strip layout passed as a function argument: divisions at run time for every 1-tile piece of A | Layout is a compile-time template value | benchmark only |
+| B15 | Sharded LoFi 152 to 145; all kernels started 600 cycles late | Reading code made the NCRISC kernel 6.5 KB (H45) | No reading code compiled when all strips are owned; one copy of the read function | benchmark only |
 
 - B3 was hidden by warm runs: strip memory still held the same operands.
 - B6 leaves the device wrong without a hang. Recovery: board reset, or one clean R16 run.
@@ -73,6 +76,18 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | H36 | Shards go to cores in the order of the list given to `CoreRangeSet` | `core_coord.cpp`; relay results correct |
 | H37 | One RISC can serve a kernel on NoC 0 on some cores and NoC 1 on others: separate kernel descriptors | relay mode |
 | H38 | Requests of one NIU on one channel leave in issue order, across command buffers | ISA NoC `Ordering.md`; relay chain relies on it |
+| H39 | DRAM reads on NoC 1: replies go up the 2 DRAM columns first; 8 readers get 90 B/cycle in total | measured; ISA `DRAMTile/README.md` table (78 to 82 GB/s) |
+| H40 | DRAM reads on NoC 0, 64 cores: about 130 B/cycle in total, whatever else changes; replies share row links with the A multicast | measured (B alone: 132) |
+| H41 | DRAM writes: NoC 1 140 B/cycle, NoC 0 54 B/cycle (64 writers) | measured; ISA doc: 134 to 155 and 52 to 57 |
+| H42 | Reads on both NoCs at once: 170 to 190 B/cycle sustained (247 for a short while); DRAM gives 264 | measured; the split between the NoCs changes it by under 3% |
+| H43 | Reads can carry a transaction id; `NIU_MST_REQS_OUTSTANDING_ID` tells when one strip's reads are done | `dataflow_api.h`; used |
+| H44 | Generic lambda with a constexpr struct member used in a nested lambda: compiler crash (`tsubst_expr`) | build log; copy the member to a local |
+| H45 | The NCRISC kernel is copied from L1 to its instruction memory at every launch; all kernels of the core start about 1 cycle later per 7.4 B of it | measured: 1.8 KB 440, 4.4 KB 890, 7.5 KB 1170 cycles; `ncrisc.cc` `l1_to_ncrisc_iram_copy` |
+| H46 | Kernels build with `-std=c++17 -ftt-nttp`: a struct can be a template value | build log; used for strip layouts |
+| H47 | `-Os` and `-Oz` made the NCRISC mover kernel larger (5.2 KB vs 4.4 KB at `-O2`) | measured |
+| H48 | A DRAM bank takes one 2 KB tile in about 93 cycles; a core writing tile after tile reaches 16 B/cycle | measured: one writer per column, 129 cycles per tile |
+| H49 | Unicast requests have 4 static virtual channels (2 class bits x buddy bit) | ISA NoC `README.md`; used for DRAM writes |
+| H50 | A sender spends about 300 cycles per multicast transaction on route set-up | measured: 1.35K per 32 KB chunk vs 1.0K of data |
 
 - Not verified: stock PCC differs between a sharded BFP8 tensor and its DRAM copy.
 - H32 is a residual risk for the chunk count: it follows the data on the same channel, which
@@ -103,6 +118,11 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | O15 | Math init as constants (B10) | 869 to 50 cycles; no change in the 64-core total |
 | O16 | Relay mode for 2x8 regions: B in two half shards on two NoCs, A passed along rows by unicast | 512x2048x1024: BFP8 LoFi 159 to 185; BF16 LoFi 101 to 111; BF16 HiFi2 100 to 103 |
 | O17 | Relay B sender: own bookkeeping while the data packet is on its way | BFP8 LoFi 179 to 185 |
+| O18 | Unsharded strips read by both mover kernels of the sender's core, on both NoCs; next chunks read during the multicast | DRAM 1024^3 LoFi 41.8 to 49; 512x2048x1024 HiFi2 26.3 to 39 |
+| O19 | B read on NoC 0 only (by the A kernel): its sender keeps one multicast transaction for the strip. A on NoC 1 up to 35% of all tiles | 512x2048x1024 HiFi2 39 to 44; 1024^3 unchanged |
+| O20 | Read chunks of 8 tiles (was 16); 4 with 3 or 4 fidelity phases | DRAM 1024^3: HiFi2 47.1 to 50.4, HiFi4 38.4 to 41.7 |
+| O21 | DRAM output: two cores per grid column write at a time, in turns; one unicast channel per bank | 2048x2048x512 LoFi 88.9K to 81.1K cycles; 1024^3 LoFi 44.4K to 42.4K |
+| O22 | L1 interleaved output: every core starts its tiles at another place in the bank order | 1024^3 HiFi4 on L1: 43.3 to 44.5 |
 
 ## 4. Tried or analysed, and dropped
 
@@ -126,6 +146,15 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | N16 | Relay: B senders start only after their own first A chunk arrived | slower: BFP8 LoFi 179.5 vs 185.4 | measured; removed |
 | N17 | Relay: chain with stateful writes and inline count instead of full calls | no change: 185.4 vs 185.0; hop time is link share, not RISC time (H34) | measured; kept, no staging word needed |
 | N18 | Relay for cases that were not delivery-bound | slower: BFP8 HiFi2 -6%, BF16 HiFi4 -5% (chain start lag) | measured; relay is opt-in |
+| N21 | DRAM output tiles sent bank by bank, all cores at once | no change: write still 15K cycles; the loss is blocked links, not idle banks | measured; the order is kept for O21 |
+| N22 | All DRAM reads on NoC 0 | partial: 1024^3 LoFi 52.9K to 48.8K cycles; capped near 130 B/cycle (H40) | measured; replaced by O18, O19 |
+| N23 | Tuning the NoC split per strip in eighths | flat: within 3% for all splits tried on 1024^3 | measured; rule of O19 kept |
+| N24 | Keeping two chunks on their way instead of one | no gain by itself; kept: it lets the multicast go first | measured |
+| N25 | `-Os` or `-Oz` for the NCRISC mover kernel | larger kernel, 2% to 5% slower (H47) | measured |
+| N26 | DRAM output: one writer per grid column | no gain: 16 B/cycle per writer, 128 in total (H48) | measured |
+| N27 | DRAM output: 4 unicast channels with all 64 cores writing at once | much worse: 1024^3 LoFi 44.4K to 56.9K cycles | measured |
+| N28 | DRAM output: 3, 4 or 8 writers per column | 2 is best; more is slower | measured |
+| N20 | MOP expander for the reuse and tail math, or for unpack | no gain expected: the FPU is already fed 98.4% to 99.5% of cycles; both expanders emit 1 instruction per cycle; a MOP adds a 1-cycle exit penalty; stream (MOP) is not ahead of reuse (pushes): 98.8% vs 99.0% HiFi2 | ISA `MOPExpander.md`, `REPLAY.md`; kernel-alone numbers; not built |
 | N19 | Relay: fan-out at the chain owner, or two chains per row | owner would send 2x: over its RISC and link budget at LoFi | estimate; not built |
 
 ## 5. Open ideas
@@ -135,7 +164,11 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | P1 | Relay: uneven B halves (5 + 3 tiles) to balance the two NoCs | BF16: 400 to about 330 cycles per k tile | estimate; ttnn shards must be equal |
 | P9 | Relay: shorter chain lag (now 1.9K to 2.6K cycles at the last core) | up to the +36% ceiling for BFP8 LoFi (H33); now +16% | open; see N16, N19 |
 | P10 | Relay for tall regions (A the large strip) | mirror of O16 | not built |
-| P2 | DRAM inputs: read on one NoC while multicasting on the other | unknown; 512x2048x1024 BF16 is 0.90x stock on DRAM | not profiled |
+| P11 | Early pack for stream blocks (2x8 tiles: 571 cycles of pack after the last MVMUL) | about 280 cycles per block; 1.5% to 3% on 512x2048x1024 | estimate |
+| P12 | Find the cause of the operand waits at HiFi2 BF16 (about 400 of 18.2K cycles) | up to 2% | not investigated |
+| P2 | DRAM inputs, tall regions: A multicast on NoC 1 so that A is the strip read on NoC 0 | 2048x512x1024 gained only 10% | not built; the writer would have to move to the other kernel |
+| P13 | DRAM output: one write turn per bank, passed over all cores | write 14K to about 10K cycles for 2 MB | estimate; now 140 to 200 of 264 B/cycle |
+| P14 | DRAM inputs: smaller NCRISC kernel (now 4.4 KB against 1.8 KB sharded) | about 450 cycles of start-up | measured cost (H45); no idea yet |
 | P3 | A owners on the column that gets the go signal first | about 1% | estimate; needs a sender inside its rectangle |
 | P4 | Finish one combo of the second row pair early | about 100 cycles per block | estimate |
 | P5 | Pack overlap for float32 Dst blocks | not estimated | - |

@@ -72,7 +72,12 @@ Two schedules:
 - Compute starts on the first chunk. Movement and compute overlap.
 - Sharded inputs: the sender owns the strip, sends from it and computes from it in place.
 - Sharded output: results are packed into the output tensor. Nothing is written.
-- Other inputs: the sender reads each chunk first, then multicasts it.
+- Other inputs (DRAM, or interleaved in L1): the sender's core reads the strip, chunk by chunk.
+  - Both data-movement kernels of that core read it, each on its own NoC.
+  - B is read on NoC 0 only. Its sender then multicasts on NoC 1 in one transaction.
+  - A is read on NoC 1 as far as that NoC carries (35% of all tiles from DRAM), the rest on NoC 0.
+  - Two chunks are kept on their way. A chunk is multicast once both shares have landed.
+- Output to DRAM: cores of a grid column write in turns, two at a time, one unicast channel per bank.
 - The chunk count follows the data through the same NoC command buffer.
 
 Relay mode, for regions 2 tiles tall and 8 wide (`input_memory_configs(..., relay=True)`):
@@ -108,24 +113,24 @@ All numbers are TFLOP/s. bfloat16 Dst:
 
 | Shape (MxNxK) | Fidelity | FPU roof | Stock default, DRAM | Stock best, DRAM | Stock best, L1 | R16, DRAM | R16, L1 |
 |---|---|---|---|---|---|---|---|
-| 1024x1024x1024 | HiFi4 | 65.5 | 28.8 | 30.9 | 50.1 | 38.8 | 62.5 |
-| 1024x1024x1024 | HiFi3 | 87.4 | 30.5 | 31.6 | 58.2 | 40.4 | 82.0 |
-| 1024x1024x1024 | HiFi2 | 131.1 | 31.5 | 32.4 | 66.5 | 40.7 | 117.8 |
-| 1024x1024x1024 | LoFi | 262.1 | 32.3 | 32.8 | 70.0 | 41.8 | 152.5 |
-| 2048x2048x512 | HiFi4 | 65.5 | 20.7 | 26.4 | 53.3 | 41.2 | 62.7 |
-| 2048x2048x512 | HiFi2 | 131.1 | 23.6 | 26.9 | 70.5 | 43.7 | 119.2 |
-| 2048x2048x512 | LoFi | 262.1 | 24.8 | 27.5 | 71.0 | 44.9 | 161.2 |
-| 512x2048x1024 | HiFi4 | 65.5 | 27.9 | 28.8 | 41.1 | 25.8 | 61.4 |
-| 512x2048x1024 | HiFi2 | 131.1 | 27.9 | 28.6 | 42.0 | 26.1 | 102.9 (relay) |
+| 1024x1024x1024 | HiFi4 | 65.5 | 28.8 | 30.9 | 50.1 | 42.4 | 62.5 |
+| 1024x1024x1024 | HiFi3 | 87.4 | 30.5 | 31.6 | 58.2 | 46.5 | 82.0 |
+| 1024x1024x1024 | HiFi2 | 131.1 | 31.5 | 32.4 | 66.5 | 50.7 | 117.8 |
+| 1024x1024x1024 | LoFi | 262.1 | 32.3 | 32.8 | 70.0 | 50.8 | 152.5 |
+| 2048x2048x512 | HiFi4 | 65.5 | 20.7 | 26.4 | 53.3 | 49.9 | 62.7 |
+| 2048x2048x512 | HiFi2 | 131.1 | 23.6 | 26.9 | 70.5 | 56.1 | 119.2 |
+| 2048x2048x512 | LoFi | 262.1 | 24.8 | 27.5 | 71.0 | 54.7 | 161.2 |
+| 512x2048x1024 | HiFi4 | 65.5 | 27.9 | 28.8 | 41.1 | 40.8 | 61.4 |
+| 512x2048x1024 | HiFi2 | 131.1 | 27.9 | 28.6 | 42.0 | 45.6 | 102.9 (relay) |
 
 | R16 / best stock | HiFi4 | HiFi3 | HiFi2 | LoFi |
 |---|---|---|---|---|
 | L1, 1024x1024x1024 | 1.25x | 1.41x | 1.77x | 2.18x |
 | L1, 2048x2048x512 | 1.18x | - | 1.69x | 2.27x |
 | L1, 512x2048x1024 | 1.49x | - | 2.45x | - |
-| DRAM, 1024x1024x1024 | 1.26x | 1.28x | 1.26x | 1.27x |
-| DRAM, 2048x2048x512 | 1.56x | - | 1.63x | 1.63x |
-| DRAM, 512x2048x1024 | 0.90x | - | 0.91x | - |
+| DRAM, 1024x1024x1024 | 1.38x | 1.47x | 1.58x | 1.55x |
+| DRAM, 2048x2048x512 | 1.89x | - | 2.08x | 1.99x |
+| DRAM, 512x2048x1024 | 1.43x | - | 1.58x | - |
 
 bfloat8_b operands (`--bfp8 ab`), bfloat16 result, L1:
 
@@ -138,7 +143,7 @@ bfloat8_b operands (`--bfp8 ab`), bfloat16 result, L1:
 | 512x2048x1024 | LoFi | 262.1 | 68.7 | 185.5 (relay) | 2.70x | 71% |
 | 512x2048x1024 | HiFi2 | 131.1 | 67.4 | 117.2 | 1.74x | 89% |
 
-- DRAM, bfloat8_b: 1.42x, 1.65x to 1.73x, and 1.00x for the three shapes.
+- DRAM, bfloat8_b: 1.60x, 1.97x to 2.06x, and 1.38x for the three shapes.
 
 Relay mode against the normal placement, 512x2048x1024, L1:
 
@@ -167,8 +172,8 @@ float32 Dst (`--fp32`), L1:
 - L1 for stock: in0 block-sharded, in1 interleaved, output block-sharded.
 - L1 for R16: in0 height-sharded, in1 width-sharded, output block-sharded.
 - Stock is far faster on L1 than on DRAM. Compare against its L1 numbers.
-- DRAM: both ops are DRAM-bound; speed does not change with fidelity.
-- R16 is slower than stock on DRAM for 512x2048x1024 (2x8 regions).
+- DRAM: both ops are bound by reading and writing DRAM; fidelity matters little.
+- Interleaved L1 operands and output, R16: 61 (LoFi), 58 (HiFi2), 44 (HiFi4) for 1024x1024x1024.
 - Run-to-run spread is under 3% on both sides (min and max are in the tool output).
 - Not swept for stock: other grids, 1D multicast, sharded in1, in1 in DRAM with in0 in L1.
 
@@ -242,6 +247,12 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 - A path-reserve broadcast refused 2 or more hops away hangs the NoC (ISA doc).
 - So two multicast streams must not meet at a core on one NoC. Unicast may: other channel class.
 - Shards are placed in the order of the core list given to `CoreRangeSet`.
+- DRAM replies: along the DRAM tile's row, then down the reader's column, on NoC 0.
+  - On NoC 1: up the DRAM tile's column first. All readers share the two DRAM columns.
+- Reads from DRAM, 64 cores: about 130 B/cycle on NoC 0, 70 on NoC 1, 190 on both; DRAM gives 264.
+- Writes to DRAM: 140 to 200 B/cycle on NoC 1, 54 on NoC 0.
+- The NCRISC kernel is copied to its instruction memory at every launch.
+  - All kernels of the core start about 1 cycle later per 7 bytes of it.
 - `UNPACR_NOP` with SET_DVALID on a bank the FPU still holds: deadlock.
 - SET_DVALID acts about 2 rows before the previous UNPACR ends.
 - It needs `STALLWAIT(STALL_UNPACK, UNPACKx | SRCx_CLR)` first.
@@ -315,7 +326,9 @@ run; `test_no_operand_read_before_arrival` does.
 - bfloat4_b operands and bfloat8_b output.
 - Relay mode: uneven B halves (5 + 3 tiles) would balance the NoCs; shards must be equal.
 - Relay mode for tall regions (A the large strip).
-- DRAM inputs: read on one NoC while multicasting on the other. Not measured.
+- DRAM output: one write turn per bank instead of per column. Now 140 to 200 of 264 B/cycle.
+- DRAM inputs, tall regions: A multicast on NoC 1, so that A is the strip read on NoC 0.
+- DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
 - Smaller first chunk: about 160 cycles off start-up.
 - Larger K: stream K in chunks, accumulate with the packer in L1.

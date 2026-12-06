@@ -112,19 +112,12 @@ def test_fp32_accumulation(device, m, n, k, max_cores, placement, fidelity):
         assert (out - ref).pow(2).mean() < 0.5 * (bf16_out - ref).pow(2).mean()
 
 
-@pytest.mark.parametrize("m, n, k", [(1024, 1024, 1024), (512, 2048, 1024), (2048, 2048, 512)])
-@pytest.mark.parametrize("fp32", [False, True], ids=["bf16_dst", "fp32_dst"])
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
-@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=lambda f: f.name)
-def test_no_operand_read_before_arrival(device, m, n, k, fp32, dtype, fidelity):
-    """A core must not unpack strip data that is still on its way.
+def _ones_after_twos(device, m, n, k, fidelity, a_config, b_config, out_config, dtype=ttnn.bfloat16, fp32=False):
+    """Output of all-1 operands, run right after all-2 operands with the same placement.
 
     Strip memory keeps the previous run's operands, so an early read goes unnoticed whenever two
-    runs use the same data. Here the previous run leaves 2s and the checked run sends 1s: every
-    k half read early adds 16 to an output element.
+    runs use the same data. Here every k half read early adds 16 to an output element.
     """
-    a_config, b_config = input_memory_configs(device, m, n, k, None, fp32)
-    out_config = output_memory_config(device, m, n, k, None, fp32)
 
     def run(value):
         ta, tb = (
@@ -142,7 +135,46 @@ def test_no_operand_read_before_arrival(device, m, n, k, fp32, dtype, fidelity):
         ).float()
 
     run(2.0)
-    out = run(1.0)
+    return run(1.0)
+
+
+@pytest.mark.parametrize("m, n, k", [(1024, 1024, 1024), (512, 2048, 1024), (2048, 2048, 512)])
+@pytest.mark.parametrize("fp32", [False, True], ids=["bf16_dst", "fp32_dst"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=lambda f: f.name)
+def test_no_operand_read_before_arrival(device, m, n, k, fp32, dtype, fidelity):
+    """A core must not unpack strip data that is still on its way."""
+    a_config, b_config = input_memory_configs(device, m, n, k, None, fp32)
+    out_config = output_memory_config(device, m, n, k, None, fp32)
+    out = _ones_after_twos(device, m, n, k, fidelity, a_config, b_config, out_config, dtype, fp32)
+    assert torch.equal(out, torch.full_like(out, float(k)))
+
+
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        (1024, 1024, 1024),
+        (512, 2048, 1024),
+        (2048, 512, 1024),
+        (192, 384, 224),  # region groups split into rectangles: some cores send both strips
+    ],
+)
+@pytest.mark.parametrize("placement", ["dram", "l1", "a_sharded", "b_sharded"])
+@pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4], ids=lambda f: f.name)
+def test_no_unsharded_operand_read_before_arrival(device, m, n, k, placement, fidelity):
+    """The same for strips that are read from an unsharded tensor.
+
+    Both mover kernels of a sender's core read such a strip, each its share. A chunk must not be
+    sent, or counted on the sender itself, before both shares have landed.
+    """
+    unsharded = ttnn.L1_MEMORY_CONFIG if placement == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    a_config = b_config = unsharded
+    if placement in ("a_sharded", "b_sharded"):
+        sharded = input_memory_configs(device, m, n, k)
+        if sharded is None:
+            pytest.skip("regions do not fill whole grid rows for this shape")
+        a_config, b_config = (sharded[0], unsharded) if placement == "a_sharded" else (unsharded, sharded[1])
+    out = _ones_after_twos(device, m, n, k, fidelity, a_config, b_config, unsharded)
     assert torch.equal(out, torch.full_like(out, float(k)))
 
 

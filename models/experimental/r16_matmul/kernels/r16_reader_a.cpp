@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// R16 matmul A-strip mover. Strip order: [row tile 0..2R-1][k tile].
-// A chunk covers chunk_kt k tiles of one row block (2 * g_dim row tiles): one piece per row tile.
+// R16 matmul A-strip mover. Strip layout and chunks: R16AStrip.
+// It also reads its share of a B strip that the core's B mover sends without owning it.
 
 #include <cstdint>
 
@@ -14,34 +14,41 @@ void kernel_main() {
     constexpr uint32_t cb_a = get_compile_time_arg_val(0);
     constexpr uint32_t semaphore_id = get_compile_time_arg_val(1);
     constexpr uint32_t kt_dim = get_compile_time_arg_val(2);
-    constexpr uint32_t row_blocks = get_compile_time_arg_val(3);
-    constexpr uint32_t g_dim = get_compile_time_arg_val(4);
-    constexpr uint32_t chunk_kt = get_compile_time_arg_val(5);
+    static constexpr R16AStrip a_strip{
+        .kt_dim = kt_dim,
+        .row_blocks = get_compile_time_arg_val(3),
+        .g_dim = get_compile_time_arg_val(4),
+        .chunk_kt = get_compile_time_arg_val(5),
+    };
     // Relay mode: the strip is passed core to core along the row. See r16_strip.hpp.
     constexpr bool relay = get_compile_time_arg_val(6) != 0;
-    constexpr auto a_args = TensorAccessorArgs<7>();
-
-    constexpr uint32_t rows_per_block = 2 * g_dim;
-    constexpr uint32_t chunks_per_block = kt_dim / chunk_kt;
-    constexpr R16StripShape shape{
-        .cb = cb_a,
-        .num_chunks = row_blocks * chunks_per_block,
-        .pieces = rows_per_block,
-        .tiles_per_piece = chunk_kt,
-        .semaphore_id = semaphore_id,
+    constexpr uint32_t cb_b = get_compile_time_arg_val(7);
+    constexpr uint32_t a_read_semaphore_id = get_compile_time_arg_val(8);
+    constexpr uint32_t b_read_semaphore_id = get_compile_time_arg_val(9);
+    static constexpr R16BStrip b_strip{
+        .kt_dim = kt_dim,
+        .col_blocks = get_compile_time_arg_val(10),
+        .c_dim = get_compile_time_arg_val(11),
+        .chunk_kt = get_compile_time_arg_val(12),
+        .n_cols = get_compile_time_arg_val(13),
     };
+    constexpr bool a_from_tensor = get_compile_time_arg_val(14) != 0;
+    constexpr bool b_from_tensor = get_compile_time_arg_val(15) != 0;
+    constexpr auto a_args = TensorAccessorArgs<16>();
+    constexpr auto b_args = TensorAccessorArgs<decltype(a_args)::next_compile_time_args_offset()>();
+    constexpr R16StripShape shape = a_strip.shape(cb_a, semaphore_id);
 
     const R16StripArgs args(0);
-    auto piece_offset = [](uint32_t chunk, uint32_t piece) {
-        const uint32_t row = rows_per_block * (chunk / chunks_per_block) + piece;
-        return row * kt_dim + (chunk % chunks_per_block) * chunk_kt;
-    };
     if constexpr (relay) {
-        r16_chain_strip(args, shape, piece_offset);
+        r16_chain_strip(args, shape, [](uint32_t chunk, uint32_t piece) { return a_strip.piece_offset(chunk, piece); });
     } else {
-        // A is M x K, so its tile rows are kt_dim pages long, like the strip's.
-        r16_move_strip(a_args, args, shape, piece_offset, [&](uint32_t chunk, uint32_t piece, uint32_t t) {
-            return args.first_tile * kt_dim + piece_offset(chunk, piece) + t;
-        });
+        r16_move_and_read<a_from_tensor, b_from_tensor, a_strip, b_strip>(
+            args,
+            R16StripArgs::COUNT,
+            a_args,
+            shape,
+            a_read_semaphore_id,
+            b_args,
+            b_strip.shape(cb_b, b_read_semaphore_id));
     }
 }
