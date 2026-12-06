@@ -53,7 +53,10 @@ for n in "${rows[@]}"; do
     log=$G/vb/$n.dd.log
     scored "$log" && continue
     scored "$G/vb/$n.dd.r2.log" && continue
-    if [ -e "$log" ] && ! flock -n "$log" true; then log=$G/vb/$n.dd.r2.log; fi # held by another list's driver
+    if [ -e "$log" ] && ! flock -n "$log" true; then # held by another list's driver
+        log=$G/vb/$n.dd.r2.log
+        if [ -e "$log" ] && ! flock -n "$log" true; then continue; fi # the second one too: a list of ours has the clip
+    fi
     echo "$G/clips/$n.mp4 $n dynamic_degree $log" >> "$G/vb/list-$TAG-dd$k.txt"
     i=$((i + 1))
     if [ $i = 3 ]; then k=$((k + 1)); i=0; fi
