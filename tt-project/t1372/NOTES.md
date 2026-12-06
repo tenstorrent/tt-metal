@@ -132,3 +132,20 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
 - VBench: score1372.sh launched 19:01 PST (ttp detach t1372score, run 4975): 15 fast rows + 9 motion_smoothness rows,
   logs /home/smarton/fasth3/private/bg-kept/t1372/mystic/vb/*.log. Console rows: task 1380's logs were empty at 19:00.
 - Answer drafts: /home/smarton/fasth3/data/t1372/tmp/msgB.txt (part B), msgA.txt (part A, this run).
+- 19:06 PST update (text-only prompt, task 1380's data): acked 19:07 PST. No text-only arm here; the answer says every
+  arm carries the picture in the prompt and names the text-only request as Mystic's next lever ahead of new weights.
+- 19:14 PST update (order o497 restated: fix all model issues, pass without the user's word): acked; no change of arms.
+- Scoring: exabox Slurm job 259179, node bh-glx-110-a08u14, 21 min limit, queued 19:01 PST by fasth3-score (24 rows).
+  Done marker: $TTP_RUN_DIR/t1372score.rc and mystic/vb/score.done. At 19:14 PST: no rc, 0 VB lines.
+- Sound (exported AAC track only; the pre-export sound was not saved, so RULE-MYSTIC line 6 as written is not read):
+  /home/smarton/fasth3/private/bg-kept/t1372/mystic/sound.txt (script /home/smarton/fasth3/data/t1372/tmp/snd1372.sh).
+  Loudness, three-seed mean LUFS: served -13.5, lx4x2 -13.0, lx4x2m -14.9, lx4 -15.2, hf8 -20.7. No clip at full
+  scale (peaks -0.3 to -7.6 dB), flat factor 0 everywhere. Nobody listened.
+- Final answer: /home/smarton/fasth3/data/t1372/tmp/assemble.sh <vb text> <spend> <total> builds final.md from msgA.txt
+  + msgB.txt lines 3-46 + msgTail.txt (placeholders @@VB@@, @@SPEND@@, @@TOTAL@@).
+
+## On wake (if handed off waiting on the scoring)
+1. `grep -h 'VB {' /home/smarton/fasth3/private/bg-kept/t1372/mystic/vb/*.log`: three-seed means per arm
+   (subject_consistency, background_consistency, imaging_quality; motion_smoothness for served, lx4x2, lx4x2m).
+2. Write the VBench sentence (each arm beside served; say which is worse) to tmp/vb.txt, run assemble.sh.
+3. `ttp obligation receipt o497`, result.json done with final.md as `message`.
