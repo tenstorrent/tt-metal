@@ -24,6 +24,9 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload, moe_block_split_rows
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -59,6 +62,7 @@ class Model:
     score: str  # "Sigmoid" | "SqrtSoftplus"
     route_scale: float
     latent: int | None = None
+    cfg: type | None = None  # (the model's config class: its MoE block's row split, moe_impl.moe_block_split_rows)
 
     def dims(self):
         if self.act == "situ":
@@ -90,8 +94,19 @@ class Model:
 
 
 MODELS = {
-    "glm53": Model(E=256, K=8, H=6144, I=2048, Is=2048, act="silu", score="Sigmoid", route_scale=2.5),
-    "k3": Model(E=896, K=16, H=7168, I=3072, Is=6144, act="situ", score="Sigmoid", route_scale=1.0, latent=3584),
+    "glm53": Model(E=256, K=8, H=6144, I=2048, Is=2048, act="silu", score="Sigmoid", route_scale=2.5, cfg=GLM53Config),
+    "k3": Model(
+        E=896,
+        K=16,
+        H=7168,
+        I=3072,
+        Is=6144,
+        act="situ",
+        score="Sigmoid",
+        route_scale=1.0,
+        latent=3584,
+        cfg=KimiK3Config,
+    ),
 }
 
 
@@ -118,7 +133,8 @@ CASES = [Case("glm53", 640), Case("glm53", 384)]
 
 
 def _payload(model):
-    return (2 * model.routed_width + 32 + 63) // 64 * 64  # (moe_impl.moe_block_fabric_payload)
+    # (the payload the model opens with: one combine row, or the split row of a model that splits its rows)
+    return moe_block_fabric_payload(model.routed_width, moe_block_split_rows(model.cfg))
 
 
 def _device_params(model):
