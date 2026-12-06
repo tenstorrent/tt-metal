@@ -789,6 +789,18 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             uncond_logical_n=self._logical_n(num_img, on_host=False),
         )
 
+    def _text_table(self, llm_features: ttnn.Tensor, n_text: int) -> ttnn.Tensor:
+        """Project the MAX_TEXT_TOKENS text slots and append a zero row -> the row-major
+        [MAX_TEXT_TOKENS + 1, emb_dim] table ``_write_prompt`` gathers from. Same shape for any
+        prompt and any size."""
+        llm_mask = torch.zeros(1, MAX_TEXT_TOKENS, 1)
+        llm_mask[:, :n_text] = 1
+        text = self.cond.embed_text(llm_features, bf16_tensor(llm_mask, device=self.mesh_device))
+        table = ttnn.pad(text, [(0, 0), (0, 1), (0, 0)], value=0.0)
+        return ttnn.reshape(
+            ttnn.to_layout(table, ttnn.ROW_MAJOR_LAYOUT), (MAX_TEXT_TOKENS + 1, self.model_config.emb_dim)
+        )
+
     def _write_prompt(self, st: _SizeState, llm_features: ttnn.Tensor, n_text: int) -> None:
         """Write one prompt's conditioning into the buffers the step trace reads, in place.
 
@@ -796,12 +808,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         step on every row of the sequence. Its rows are then gathered into sequence order through
         ``st.text_index``, which points every row off the text at an appended zero row.
         """
-        cfg = self.model_config
-        llm_mask = torch.zeros(1, MAX_TEXT_TOKENS, 1)
-        llm_mask[:, :n_text] = 1
-        text = self.cond.embed_text(llm_features, bf16_tensor(llm_mask, device=self.mesh_device))
-        table = ttnn.pad(text, [(0, 0), (0, 1), (0, 0)], value=0.0)
-        table = ttnn.reshape(ttnn.to_layout(table, ttnn.ROW_MAJOR_LAYOUT), (MAX_TEXT_TOKENS + 1, cfg.emb_dim))
+        table = self._text_table(llm_features, n_text)
         rows = ttnn.embedding(st.text_index, table, layout=ttnn.TILE_LAYOUT)
         ttnn.add(rows, self.cond.embed_image_indicator(st.idx), output_tensor=st.cond_embed)
         ttnn.copy_host_to_device_tensor(self._logical_n(st.num_img + n_text, on_host=True), self._cond_logical_n)
