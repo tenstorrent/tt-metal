@@ -30,7 +30,7 @@ constexpr uint32_t onetile = 1U;
 // (it waits on PACK and THCON and rewrites the config), and most of a step's packs go to fp32 CBs in a row.
 // pack_to tracks the CB the packer was last set to and uses the (old, new) form, which skips equal formats;
 // every pack site in the kernel goes through it. The kernel seeds it with the ocb of compute_kernel_hw_startup
-// and keeps it right after a helper that sets the packer itself (ttnn's apply_causal_mask_lightweight).
+// and keeps it right after a helper that sets the packer itself (apply_causal_mask_l1_acc).
 inline uint32_t packer_cb = 0;
 inline void pack_to(uint32_t cb) {
     pack_reconfig_data_format(packer_cb, cb);
@@ -66,10 +66,10 @@ void sdpa_fw_recip_tile_first_column(uint32_t idst) {
 //   row_reduce_tiles_inplace           -> matmul_reduce
 //   recip_tiles_inplace                -> recip_block_inplace
 //   matmul_qk_by_v, the QK^T loop      -> matmul_blocks
-// The causal mask stamp already comes from there (sdpa_mask_lightweight.hpp). Including the rest needs
-// template flags for the training-only differences (accurate exp, fp32 stats, out-of-order packing for
-// stacked heads, the sdpa_fw first-column reciprocal) and that header's REDUCE_OP / EXP_APPROX_MODE
-// defines; tracked in https://github.com/tenstorrent/tt-metal/issues/63774.
+// The causal mask stamp (sdpa_causal_mask_stamp.hpp) is a copy of its apply_causal_mask_lightweight.
+// Including them needs template flags for the training-only differences (accurate exp, fp32 stats,
+// out-of-order packing for stacked heads, the sdpa_fw first-column reciprocal) and that header's
+// REDUCE_OP / EXP_APPROX_MODE defines; tracked in https://github.com/tenstorrent/tt-metal/issues/63774.
 
 // TODO: replace FPU reduce_tile(MAX) + sub_tiles_bcast_cols with SFPU equivalents once LLK
 // provides SFPU row-reduce-max and sub_bcast_col. This will allow the full softmax (max, sub,

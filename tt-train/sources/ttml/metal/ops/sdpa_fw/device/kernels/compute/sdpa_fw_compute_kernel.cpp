@@ -24,9 +24,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
+#include "sdpa_causal_mask_stamp.hpp"
 #include "sdpa_compute_utils.hpp"
 #include "tt-train/sources/ttml/metal/ops/sdpa_fw/device/kernels/sdpa_fw_work_list.hpp"
-#include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa_mask_lightweight.hpp"
 
 // Work item: one Q chunk of a head stack (see sdpa_fw_work_list.hpp), rows = Sq_chunk_t * heads_per_item
 // tile-rows. The item walks K/V in steps of Sk_chunk_t tiles; per step it does QK^T, online softmax and
@@ -270,7 +270,7 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
             cb_pop_front(cb_attention_weights, score_tiles);
             cb_reserve_back(cb_attention_weights, score_tiles);
             for (uint32_t h = 0; h < heads_per_item; ++h) {
-                apply_causal_mask_lightweight<sm_block_size>(
+                ttml::sdpa_fw::apply_causal_mask_l1_acc<sm_block_size>(
                     cb_attn_mask,
                     /* neginf_idx */ 1U,
                     /* diag_idx */ 0U,
@@ -279,8 +279,6 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
                     /* k_start_tile */ k_step * Sk_chunk_t,
                     /* num_rows */ Sq_chunk_t,
                     /* num_cols */ Sk_chunk_t,
-                    /* straddle_col */ 0U,
-                    /* straddle_jump */ 0U,
                     /* row_base */ h * Sq_chunk_t);
             }
             packer_cb = cb_attention_weights;  // the helper set the packer itself
@@ -296,7 +294,7 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_reserve_back(cb_attention_weights, score_tiles);
         // Only mask stamps run in this loop, so the SFPU init and the L1-accumulate toggle (a packer stall
-        // each) bracket it, as apply_causal_mask_lightweight does.
+        // each) bracket it, as apply_causal_mask_l1_acc does.
         copy_init(cb_attn_mask);
         binop_with_scalar_tile_init();
         pack_reconfig_l1_acc(1);
