@@ -36,7 +36,11 @@ R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRA
 
 
 def gate_rows_on() -> bool:
-    """``QWEN4_HC_GATE_ROWS=1`` (default OFF): the HC read's gate (sigmoid / silu / product / branch sum) runs on the live rows only (``gr_read(..., gate_rows=n)``); read at layer build."""
+    """``QWEN4_HC_GATE_ROWS=1`` (default OFF): the HC read's gate (sigmoid / silu / product / branch sum) runs on the live rows only (``gr_read(..., gate_rows=n)``); read at layer build.
+
+    Use it with ``v2_dead_rows="moe"`` (``ModelOptions`` / ``QWEN4_V2_DEAD_ROWS``, the default; sim-validated, the MoE input of the dead rows is live row 0 whatever the HC read gives them).
+    ``v2_dead_rows="ple"`` raises a ValueError (``mtp_v2.check_gate_rows``): its dead rows must be live-like and the limited gate leaves them junk.  Plain decode: the 28 dead lanes go through the
+    MoE with a junk block (expert load measured unchanged in the sim; the silicon A/B is net of it)."""
     return os.environ.get("QWEN4_HC_GATE_ROWS") == "1"
 
 

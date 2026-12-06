@@ -273,6 +273,7 @@ def gr_read(
 
     ``gate_rows`` = the number of live rows (a prefix of the tile, see ``gate_params``): the gate's sigmoid / silu / product / branch-sum run on those rows only; the live rows of
     ``block`` / ``coef`` / ``R'`` are bit-identical, the dead rows hold finite junk (the matmul pre-activation: never stale, no sigmoid).
+    In the MTP V2 round use it with ``v2_dead_rows="moe"`` (the default; ``"ple"`` + ``QWEN4_HC_GATE_ROWS=1`` raises a ValueError, ``mtp_v2.check_gate_rows``).
     """
 
     mesh = residual.device()

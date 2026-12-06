@@ -95,3 +95,53 @@ def test_flag_wiring(monkeypatch):
     assert (
         grr.gate_params(8) == (1, 4) and grr.gate_params(3 * 4) == (1, 6) and grr.gate_params(4 * 4) == (1, 8)
     )  # k = 2 / 3 at B = 4: 12 / 16 rows
+
+
+@pytest.mark.parametrize(
+    "mode, B, flag, raises",
+    [
+        ("ple", 4, "1", True),  # the refused combination
+        ("ple", 8, "1", True),
+        ("ple", 4, None, False),  # flag off: ple unchanged
+        ("ple", 4, "0", False),
+        ("moe", 4, "1", False),  # the validated combination (default dead-row mode)
+        ("off", 4, "1", False),
+        ("ple", 16, "1", False),  # B = 16: no dead rows, ple is effectively off
+    ],
+)
+def test_gate_rows_refuses_ple_dead_rows(monkeypatch, expect_error, mode, B, flag, raises):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
+
+    monkeypatch.delenv("QWEN4_HC_GATE_ROWS", raising=False)
+    if flag is not None:
+        monkeypatch.setenv("QWEN4_HC_GATE_ROWS", flag)
+    if raises:
+        with expect_error(ValueError, "QWEN4_HC_GATE_ROWS=1.*'moe'"):
+            mtp_v2.check_gate_rows(mode, B)
+    else:
+        mtp_v2.check_gate_rows(mode, B)
+
+
+def test_mtp_v2_model_refuses_before_building_layers(monkeypatch, expect_error):
+    """The ValueError comes before ``Qwen4Model.__init__`` (no layer / device work happens for a refused configuration); V2Ctx repeats it as a backstop."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as mdl
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
+
+    built = []
+    monkeypatch.setattr(mdl.Qwen4Model, "__init__", lambda self, *a, **kw: built.append(1))
+    monkeypatch.setenv("QWEN4_HC_GATE_ROWS", "1")
+    opts = mdl.ModelOptions(mtp_lanes=True, live=4, v2_dead_rows="ple")
+    with expect_error(ValueError, "v2_dead_rows='ple'"):
+        mtp_v2.MtpV2Model(None, None, options=opts)
+    assert built == []
+    with expect_error(ValueError, "v2_dead_rows='ple'"):
+        mtp_v2.V2Ctx(None, 4, 2, {}, dead_rows="ple")  # backstop fires before any device work
+    # moe passes the check (and reaches the layer build)
+    opts = mdl.ModelOptions(mtp_lanes=True, live=4, v2_dead_rows="moe")
+    try:
+        mtp_v2.MtpV2Model(None, None, options=opts)
+    except (
+        Exception
+    ) as e:  # the fake Qwen4Model leaves the model half-built: any later error is fine, a gate-rows refusal is not
+        assert "v2_dead_rows='ple'" not in str(e)
+    assert built == [1]
