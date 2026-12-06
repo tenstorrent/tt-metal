@@ -4,9 +4,10 @@
 import pytest
 from helpers.constraints import get_valid_math_fidelities
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    EltwiseBinaryGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Op,
+    get_golden,
 )
 from helpers.llk_params import (
     BroadcastType,
@@ -32,7 +33,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
@@ -284,18 +289,36 @@ def test_eltwise_binary(
         tile_shape.total_tile_size() * num_tiles_per_accumulation
     )
 
-    generate_golden = get_golden_generator(EltwiseBinaryGolden)
-    golden_tensor = generate_golden(
-        mathop,
-        src_A,
-        src_B,
-        formats.output_format,
-        math_fidelity,
-        input_format=formats.input_format,
-        acc_to_dest=acc_to_dest,
-        tile_shape=tile_shape,
-        num_tiles_per_accumulation=num_tiles_per_accumulation,
-    )
+    # Only where it will be read. See should_compute_direct_golden.
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
+    if not is_perf and should_compute_direct_golden():
+        generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
+        # Packed once and shared. The golden reads these images and the
+        # StimuliConfig writes the same bytes to L1 verbatim, so the device sees
+        # exactly what the golden saw and nothing is packed twice.
+        stimuli_A, stimuli_B = generate_golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = generate_golden.run(
+            [stimuli_A, stimuli_B],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            num_tiles_per_output=num_tiles_per_accumulation,
+            # No dense_layout: L1 images state their own layout.
+        )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -337,9 +360,9 @@ def test_eltwise_binary(
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,

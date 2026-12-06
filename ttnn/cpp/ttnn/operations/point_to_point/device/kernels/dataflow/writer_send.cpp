@@ -49,9 +49,8 @@ void kernel_main() {
     auto* packet_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_addr);
     fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)packet_header_ptr, dst_num_hops);
 
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address, payload_size_bytes);
+    // Each page of the intermediate buffer is one packet.
+    const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address);
 
     // working memory to hold coalesced packet
     cb_reserve_back(packet_cb_id, 1);
