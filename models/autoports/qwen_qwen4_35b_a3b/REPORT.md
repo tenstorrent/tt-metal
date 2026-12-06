@@ -282,14 +282,24 @@ short rows from p16_ab_exp1 / p16_gdnfp32, bound 0.0137 / 96.04 %, unchanged):
 | long3 (n 1299) | 0.0102 / 96.54 % | 0.0093 / 96.84 % | 0.0096 / 96.46 % | ok (also within the v1 rule) |
 | long + long2 + long3 pooled (n 2897) | 0.0091 / 96.38 % | 0.0090 / 96.69 % | - | ok, both builds |
 The pooled long rule passes in both builds at n 2897; "long" alone stays a FAIL under the rule (above). Decode-built
-runs also score the prompt's 256 sampled user-text positions against v1; three small buckets are DEFECT rows (95 %
-intervals at their n: Wilson for top-1, bootstrap for KL; analysis in Known limits):
-| row | top-1 [95 %] | bound | KL [95 %] | bound |
-|---|---|---|---|---|
-| long2 4096-8192 (n 34) | 61.8 % [45.0, 76.1] | 77.9 % | 1.34 [0.71, 2.07] | 1.31 |
-| long2 8192-16384 (n 68) | 86.8 % [76.7, 92.9] (ok) | 85.3 % | 0.50 [0.15, 1.04] | 0.29 |
-| long3 2048-4096 (n 18) | 83.3 % [60.8, 94.2] | 98.5 % | 0.70 [0.19, 1.41] | 0.33 |
-The long2 ones were already in the long2_dec gate. Every other prompt bucket and both assistant rows pass.
+runs also score the prompt's 256 sampled user-text positions against v1; three small buckets were DEFECT rows there.
+Served-path rescore (pf_prompt, 2026-12-06 10:09Z, snapshot 390792ba553 = final code + tools/pf_prompt_score.py, B 1):
+each prompt prefilled as served (1024-token chunks resuming from the GDN state window) with an extra chunk end right
+after every sampled position < 16384 (long2) / < 4096 (long3), so the prefill's last-token logits are that position's.
+95 % intervals at n: Wilson for top-1, bootstrap for KL; bound = the v1 rule (unchanged):
+| row | served top-1 [95 %] | bound | served KL [95 %] | bound | served | decode-built |
+|---|---|---|---|---|---|---|
+| long2 2048-4096 (n 18) | 77.8 % [54.8, 91.0] | 76.3 % | 1.56 [0.93, 2.21] | 1.42 | DEFECT (KL) | 1.04 / 77.8 %: ok |
+| long2 4096-8192 (n 34) | 64.7 % [47.9, 78.5] | 77.9 % | 1.27 [0.68, 1.98] | 1.31 | DEFECT (top-1) | 1.34 / 61.8 %: DEFECT |
+| long2 8192-16384 (n 68) | 88.2 % [78.5, 93.9] | 85.3 % | 0.16 [0.08, 0.25] | 0.29 | ok | 0.50 / 86.8 %: DEFECT |
+| long3 2048-4096 (n 18) | 94.4 % [74.2, 99.0] | 98.5 % | 0.333 [0.13, 0.59] | 0.331 | DEFECT (both) | 0.70 / 83.3 %: DEFECT |
+Served path: long2 8192-16384 passes (no longer a DEFECT row); long2 4096-8192 and long3 2048-4096 stay DEFECT;
+long2 2048-4096, ok decode-built, is a new served DEFECT row (KL 1.56 vs 1.42). Every interval contains its bound (long2
+4096-8192's top-1 just: upper 78.5 vs 77.9 %). Paired served - v1 at the same positions: KL
++0.42 [-0.01, 0.89], +0.22 [-0.04, 0.57], -0.07 [-0.25, 0.06], +0.07 [-0.05, 0.18] (none beyond noise); top-1
+discordant (served-only / v1-only correct) 2 / 2, 0 / 5, 3 / 2, 0 / 1. long3 2048-4096 misses by 1 token of 18
+(v1 18 / 18) and KL 0.002. Analysis of the decode-built rows: Known limits. Every other prompt bucket and both
+assistant rows pass.
 "long" alone stays a DEFECT (decode-built on the same text: 0.0146 / 94.31 %). Analysis: the 20 prefill-only top-1
 misses (vs decode-built) are all fp32 near-ties (top-1 / top-2 margin < 0.5) with no clustering by position or chunk
 boundary; the KL excess sits in ~10 positions. GDN state S after the prompt vs fp32, prefill-built / decode-built
@@ -625,13 +635,11 @@ fixed 03:35Z so run_cost.py can attribute items).
     kind of marks and measured 0.17 ms/step traced, so the traced gain may be several times smaller.
 
 ## Known limits
-- Prompt-bucket DEFECT rows (outcome 4: long2 4096-8192, long2 8192-16384, long3 2048-4096; they stay DEFECT, bound
-  unchanged). Decode-built only: no run holds served-path (prefill) logits at these positions. Prefill-built runs
-  record the last prompt token (32767) and the response only, so this cannot be scored from data on hand, and it is
-  untested whether the rows also fail on the served path. Served prompts never emit logits at inner prompt positions;
-  only the state prefill builds reaches the output, and that is scored by the response rows, which pass (pooled long
-  rule, both builds). A served-path score needs one prefill pass per text with chunk ends at the 120 sampled
-  positions (est ~1 agent-h + ~15 min board; not run, no board time). What the CPU rescoring shows (decode-built vs
+- Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
+  DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
+  outlier-driven: every served interval contains its bound, and no paired served - v1 difference is
+  beyond noise. Served prompts emit logits only at the prompt's last token; the response rows, which carry the state
+  prefill builds, pass (pooled long rule, both builds). What the CPU rescoring shows (decode-built vs
   v1 at the same positions, CPU only):
   - The rows are small-n and outlier-driven. The worst 3 positions carry 42 / 67 / 79 % of each row's KL. long2
     8-16K is one position: 9516, device 14.7 vs v1 0.30; without it the row is 0.289 vs bound 0.290. Paired device -
