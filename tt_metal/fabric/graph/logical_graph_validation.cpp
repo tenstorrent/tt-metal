@@ -75,6 +75,23 @@ void find_relay_problems(const LogicalGraph& g, const Where& where, std::vector<
     }
 }
 
+// A live perimeter router's scatter partner: the plane of the router on its side that relays straight into it.
+std::map<RouterIndex, uint32_t> scatter_partner_planes(const LogicalGraph& g) {
+    const auto by_side_plane = routers_by_side_plane(g);
+    std::map<RouterIndex, uint32_t> partner_plane;
+    for (const auto& router : g.routers) {
+        const auto& p = router.port;
+        if (!p.relay_plane) {
+            continue;
+        }
+        const auto it = by_side_plane.find({p.node, p.direction, *p.relay_plane});
+        if (it != by_side_plane.end() && !g.routers[it->second].port.relay_plane) {
+            partner_plane.emplace(it->second, p.plane);
+        }
+    }
+    return partner_plane;
+}
+
 }  // namespace
 
 std::vector<std::string> find_problems(
@@ -97,6 +114,8 @@ std::vector<std::string> find_problems(
         }
     }
     find_relay_problems(g, where, problems);
+    // a live perimeter router's VC2 receiver also lands on its scatter partner's plane
+    const auto partner_plane = scatter_partner_planes(g);
 
     std::map<std::pair<RouterIndex, uint32_t>, std::pair<uint32_t, uint32_t>> counts;  // -> (senders, receivers)
     for (ChannelIndex c = 0; c < g.channels.size(); ++c) {
@@ -173,7 +192,10 @@ std::vector<std::string> find_problems(
         if (from.router == to.router) {
             problems.push_back(what + ": U-turn into its own router");
         }
-        if (up.node != down.node || up.plane != down.plane) {
+        // a live perimeter router's VC2 receiver also lands on its scatter partner's plane
+        const auto partner = partner_plane.find(from.router);
+        const bool scatters = from.vc == 2 && partner != partner_plane.end() && down.plane == partner->second;
+        if (up.node != down.node || (up.plane != down.plane && !scatters)) {
             problems.push_back(what + ": noc edge leaves its chip or routing plane");
         }
         if (from.vc != to.vc) {
