@@ -40,6 +40,7 @@ struct FabricEriscDatamoverOptions {
     eth_chan_directions direction = eth_chan_directions::EAST;  // only used by 2D to get the correct router direction
     tt::ARCH arch = tt::ARCH::Invalid;                          // selects the per-arch buffer slot tables
     bool vc2_forwards = false;                                  // VC2's senders forward, none is a worker
+    bool inter_domain = false;                                  // VC1 rides the domain torus
 };
 
 namespace builder_config {
@@ -102,8 +103,9 @@ static constexpr std::size_t num_downstream_edms_2d_vc1_wide =
 static constexpr std::size_t num_downstream_edms_1d = num_downstream_edms_vc0;
 static constexpr std::size_t num_downstream_edms_2d = num_downstream_edms_2d_vc0 + num_downstream_edms_2d_vc1;
 static constexpr std::size_t max_downstream_edms_without_vc2_forwarding = 8;
-// VC0, VC1 and a forwarding VC2, three each
-static constexpr std::size_t max_downstream_edms = 9;
+// VC0 and VC1 four each (3 mesh + Z: an inter-domain Z perimeter router is a boundary router), and a forwarding VC2's
+// four domain directions
+static constexpr std::size_t max_downstream_edms = 12;
 
 // 2D mesh directions (N, E, S, W)
 static constexpr uint32_t num_mesh_directions_2d = 4;
@@ -144,11 +146,11 @@ constexpr uint32_t bubble_flow_control_injection_min_free_slots(uint32_t far_rec
     return std::max(arch_floor, beyond_cap);
 }
 
-// Only VC0 uses bubble flow control. VC1's intermesh dependency graph has no bubble proof for
-// arbitrary cross-mesh patterns, so its senders remain unguarded. Injection flags and protected-slot
-// validation must share this predicate. First-level ACK is independent; VC1 ACK paths do not fit in
-// the ACTIVE_ETH kernel config window (see ENABLE_FIRST_LEVEL_ACK_VC1 in erisc_datamover_builder.cpp).
-constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc) { return vc == 0; }
+// VC0, plus VC1 where it rides a domain torus. Injection flags and the protected-slot check share this.
+// Other fabrics leave VC1 unguarded (#68432).
+constexpr bool bubble_flow_control_enabled_on_vc(uint32_t vc, bool inter_domain) {
+    return vc == 0 || (inter_domain && vc == 1);
+}
 
 uint32_t get_sender_channel_count(bool is_2D_routing);
 

@@ -35,14 +35,8 @@ jobs:
         value: /workspace/.cpmcache
       - name: CTCACHE_BIN
         value: /opt/venv/bin/clang-tidy-cache
-    # Same key family and dependency hash as asan-build, so either job's CPM tree is reused.
-    cache:
-      key: 'cpm-v1-${ref_name}-${commit_sha}'
-      restore-keys:
-        - 'cpm-v1-${ref_name}-'
-        - cpm-v1-
-      save-paths:
-        - .cpmcache
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
     steps:
       - id: cpm-cache
         kind: shell
@@ -62,7 +56,6 @@ jobs:
               echo "CPM cache: hit, $(du -sh .cpmcache | cut -f1)"; touch /tmp/cpm-unchanged;
               else echo "CPM cache: dependencies changed, dropping it"; rm -rf .cpmcache; fi
             - mkdir -p .cpmcache && cp /tmp/cpm-deps.sha256 .cpmcache/.deps.sha256
-          shell: bash
       - id: ctcache
         kind: shell
         shell:
@@ -72,6 +65,7 @@ jobs:
       - id: configure
         kind: shell
         shell:
+          # Bash is the default step shell, so a failing stage in the pipelines below fails the step.
           run:
             - mkdir -p .build/clang-tidy/fixes
             - >-
@@ -84,8 +78,8 @@ jobs:
             - if [ -f /tmp/cpm-unchanged ]; then exit 0; fi
             - find .cpmcache -name .git -prune -exec rm -rf {} +
             - >-
-              find .cpmcache -type l -exec sh -c 'for l; do
-              t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done' _ {} +
+              find .cpmcache -type l -print0 | while IFS= read -r -d '' l; do
+              t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done
             - find .cpmcache -type l -delete
             - >-
               find .cpmcache -type f -size +0 -printf '%S %p\n' | awk '$1 < 1 {sub(/^[^ ]+ /, ""); print}'
@@ -111,9 +105,3 @@ jobs:
             - if [ "$violations" -gt 0 ]; then echo "clang-tidy found $violations violation(s)"; exit 1; fi
             - if [ "$build_exit" -ne 0 ]; then echo "clang-tidy build failed (exit $build_exit) with no violations"; exit 1; fi
             - echo "clang-tidy found no violations"
-      - id: cpm-cache-save
-        kind: shell
-        shell:
-          run:
-            # An unchanged restored tree is already stored; don't re-upload it.
-            - if [ -f /tmp/cpm-unchanged ]; then rm -rf .cpmcache; fi
