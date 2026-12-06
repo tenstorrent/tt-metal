@@ -61,8 +61,10 @@ void number_live_planes_first(std::vector<PerimeterPort>& perimeter);
 std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relay_planes(
     const std::vector<PerimeterPort>& perimeter);
 
-// A port for each perimeter link, live or relaying (Z excluded).
-std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter);
+// A port for each perimeter link, live or relaying (Z excluded). With domain_ports, a down link on a plane its chip
+// doesn't route on is left out.
+std::vector<Port> ports_from_perimeter(
+    const std::vector<PerimeterPort>& perimeter, const std::vector<Port>& domain_ports = {});
 
 // A port the control plane does not know, and its eth channel.
 struct ChannelPort {

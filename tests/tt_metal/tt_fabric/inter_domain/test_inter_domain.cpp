@@ -104,7 +104,7 @@ std::string to_text(const Side& s) {
         o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " " << p.md.domain_id
           << " " << p.md.vc2_receiver_channel_addr << " " << p.md.vc2_receiver_channel_slots << " "
           << p.md.max_packet_size_bytes << " " << p.md.layout_fingerprint << " " << p.mesh << " " << p.chip << " "
-          << p.plane << " " << p.action << "\n";
+          << p.plane << " " << p.action << " " << p.md.owns_plane << "\n";
     }
     for (const auto& [asic, r] : s.rx) {
         o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
@@ -123,7 +123,7 @@ void from_text(const fs::path& path, Side& s) {
             PortInfo p;
             in >> p.asic >> p.chan >> p.peer_asic >> p.peer_chan >> p.md.domain_id >> p.md.vc2_receiver_channel_addr >>
                 p.md.vc2_receiver_channel_slots >> p.md.max_packet_size_bytes >> p.md.layout_fingerprint >> p.mesh >>
-                p.chip >> p.plane >> p.action;
+                p.chip >> p.plane >> p.action >> p.md.owns_plane;
             s.ports.push_back(p);
         } else if (kind == "rx") {
             uint64_t asic = 0;
@@ -710,7 +710,9 @@ struct RoutedPort {
     uint32_t peer_chan = 0;
     uint32_t plane = 0;
     bool live = true;
+    bool owned = true;  // its plane has a domain router (else an aux router: more links than planes)
     InterDomainMetadata md;
+    int32_t split_owner = -1;  // an aux port: the chan of the same-side port owning a plane that splits onto it
 };
 
 // One stream sent by itself into a domain, to see which plane its landing chip forwards it on (scenarios 2 and 3)
@@ -720,7 +722,7 @@ struct Probe {
     uint64_t to_asic = 0;
     uint64_t landing_asic = 0;
     uint32_t own_chan = 0;    // the landing chip's router toward to_asic on the plane it lands on (even chips stay)
-    uint32_t other_chan = 0;  // ... on the plane odd chips move to: the scatter partner's
+    uint32_t other_chan = 0;  // ... on the plane odd chips move to: the scatter partner's, or the split aux link's
     bool scatter = true;      // scenario 2 (else 3)
     bool odd = false;
 };
@@ -805,12 +807,19 @@ TEST(InterDomain, RelayingPlanes) {
         GTEST_SKIP() << "needs a peer process: see run_inter_domain_sanity.sh";
     }
     const bool planes_down = !MetalContext::instance().rtoptions().get_fabric_inter_domain_down_planes().empty();
-    if (!planes_down) {
-        GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES";
+    const bool fewer_planes = env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_1").has_value() ||
+                              env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_2").has_value();
+    if (!planes_down && !fewer_planes) {
+        GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES or TT_INTER_DOMAIN_ROUTING_PLANES_<domain>";
     }
     const fs::path dir(dir_env);
 
-    SetFabricConfig(FabricConfig::FABRIC_2D);
+    // scenario 3: this domain routes on fewer planes than it has links
+    const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(*domain)).c_str());
+    SetFabricConfig(
+        FabricConfig::FABRIC_2D,
+        FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt);
     auto mesh =
         distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
     const auto& mesh_graph = MetalContext::instance().get_control_plane().get_mesh_graph();
@@ -877,7 +886,9 @@ TEST(InterDomain, RelayingPlanes) {
             .peer_chan = port.peer_chan,
             .plane = port.plane,
             .live = port.link_trained,
-            .md = get_inter_domain_metadata(port, *domain)});
+            .owned = port.owns_plane,
+            .md = get_inter_domain_metadata(port, *domain),
+            .split_owner = port.split_owner_chan ? static_cast<int32_t>(*port.split_owner_chan) : -1});
         EXPECT_EQ(get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
             << port.node << " chan " << int(port.eth_chan);
         relaying += !port.link_trained;
@@ -900,9 +911,9 @@ TEST(InterDomain, RelayingPlanes) {
         std::ostringstream o;
         for (const auto& p : mine_routed) {
             o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " " << p.plane << " "
-              << p.live << " " << p.md.domain_id << " " << p.md.vc2_receiver_channel_addr << " "
+              << p.live << " " << p.owned << " " << p.md.domain_id << " " << p.md.vc2_receiver_channel_addr << " "
               << p.md.vc2_receiver_channel_slots << " " << p.md.max_packet_size_bytes << " " << p.md.layout_fingerprint
-              << "\n";
+              << " " << p.md.owns_plane << " " << p.split_owner << "\n";
         }
         for (const auto& [asic, r] : rx) {
             o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
@@ -919,9 +930,9 @@ TEST(InterDomain, RelayingPlanes) {
             while (in >> kind) {
                 if (kind == "port") {
                     RoutedPort q;
-                    in >> q.asic >> q.chan >> q.peer_asic >> q.peer_chan >> q.plane >> q.live >> q.md.domain_id >>
-                        q.md.vc2_receiver_channel_addr >> q.md.vc2_receiver_channel_slots >>
-                        q.md.max_packet_size_bytes >> q.md.layout_fingerprint;
+                    in >> q.asic >> q.chan >> q.peer_asic >> q.peer_chan >> q.plane >> q.live >> q.owned >>
+                        q.md.domain_id >> q.md.vc2_receiver_channel_addr >> q.md.vc2_receiver_channel_slots >>
+                        q.md.max_packet_size_bytes >> q.md.layout_fingerprint >> q.md.owns_plane >> q.split_owner;
                     all.push_back(q);
                 } else {
                     uint64_t asic = 0;
@@ -1000,8 +1011,9 @@ TEST(InterDomain, RelayingPlanes) {
 
     // The last round sends probes, one at a time: a stream into the peer's chip other than the one it lands on. Only
     // it is in flight, so the landing chip's routers toward its destination show the plane it took: even chips stay
-    // on the plane they land on, odd ones move to the scatter partner's plane (scenario 2). Each domain plans the
-    // probes into itself (it knows its routing); the peer sends them.
+    // on the plane they land on, odd ones move to the scatter partner's plane (scenario 2, by chip; by address, both)
+    // or, split off by the peer, arrive on its aux link's plane (scenario 3). Each domain plans the probes into
+    // itself (it knows its routing); the peer sends them.
     auto find_port = [](const std::vector<RoutedPort>& v, uint64_t asic, uint32_t chan) -> const RoutedPort* {
         const auto it =
             std::find_if(v.begin(), v.end(), [&](const RoutedPort& p) { return p.asic == asic && p.chan == chan; });
@@ -1066,9 +1078,22 @@ TEST(InterDomain, RelayingPlanes) {
             std::sort(down.begin(), down.end());
             for (size_t k = 0; k < std::min(live.size(), down.size()); ++k) {
                 const auto* from = find_port(peer_routed, live[k]->peer_asic, live[k]->peer_chan);
-                if (from != nullptr && from->live) {
+                if (live[k]->owned && from != nullptr && from->live) {
                     plan(*from, live[k]->asic, live[k]->plane, down[k], true);
                 }
+            }
+        }
+        // scenario 3: the peer's port owning a plane splits onto its aux link where that link's end here owns one
+        for (const auto& x : peer_routed) {
+            if (!x.live || x.owned || x.split_owner < 0) {
+                continue;
+            }
+            const auto* lx = find_port(mine_routed, x.peer_asic, x.peer_chan);
+            const auto* o = find_port(peer_routed, x.asic, static_cast<uint32_t>(x.split_owner));
+            const auto* lo = o != nullptr ? find_port(mine_routed, o->peer_asic, o->peer_chan) : nullptr;
+            if (lx != nullptr && lx->owned && o != nullptr && o->live && lo != nullptr && lo->owned &&
+                lo->asic == lx->asic) {
+                plan(*o, lx->asic, lo->plane, lx->plane, false);
             }
         }
     }
@@ -1324,8 +1349,18 @@ TEST(InterDomain, RelayingPlanes) {
             };
             const std::tuple<uint64_t, uint32_t, uint32_t> port_channel{exit_asic, port.eth_chan, ~0u};
             add(port_channel, exit_asic, port.peer_asic, slot_base[i], std::nullopt, 0, through_port);
+            // into the peer's other chips only through a far end that owns a plane (an aux router lands nothing in
+            // its domain), and in the far-only round only from a port owning one (so what crosses the peer on an aux
+            // link's plane was split off)
+            bool far_end_owned = false;
+            for (const auto& q : peer_routed) {
+                far_end_owned |= q.asic == port.peer_asic && q.chan == port.peer_chan && q.owned;
+            }
             for (const auto& [far, _] : peer_rx) {
-                // into another chip of the peer domain (in the mesh it lands in: the peer domain may have several)
+                if (!far_end_owned || (far_only && !mine_routed[i].owned)) {
+                    break;
+                }
+                // (in the mesh it lands in: the peer domain may have several)
                 if (far != port.peer_asic && peer_rx.at(far).mesh == peer_rx.at(port.peer_asic).mesh) {
                     add(port_channel, exit_asic, far, slot_base[i] + 2, std::nullopt, 0, through_port);
                     break;  // one is enough
@@ -1417,6 +1452,31 @@ TEST(InterDomain, RelayingPlanes) {
                 EXPECT_EQ(bad[slot], 0u) << "round " << round << " asic " << asic << " slot " << slot << ": "
                                          << bad[slot] << " bad words";
                 ++checked;
+            }
+        }
+        // scenario 4 (#65599): a link on no plane here (an aux link, more links than planes) lands only what is for
+        // its own chip. Where the peer splits nothing (it owns a plane on every link), a stream crosses the link of the
+        // port it left by: then some cross this domain's aux links, and their bytes were checked above. (A peer that
+        // splits onto a link whose end here is aux is outside the design: Galaxy has at most one more link than planes
+        // on one side of a pair.)
+        const bool peer_splits =
+            std::any_of(peer_routed.begin(), peer_routed.end(), [](const RoutedPort& q) { return q.live && !q.owned; });
+        if (!peer_splits && node_of.size() > 1) {
+            size_t through_aux = 0;
+            for (const auto& [to, slot] : peer_streams) {
+                const auto& q = peer_slotted.at(slot / 3);  // the peer port the stream left by
+                for (const auto& p : mine_routed) {
+                    if (p.asic == q.peer_asic && p.chan == q.peer_chan && p.live && !p.owned) {
+                        EXPECT_EQ(to, p.asic)
+                            << "slot " << slot << " crosses aux chan " << p.chan << " for another chip";
+                        ++through_aux;
+                    }
+                }
+            }
+            const bool has_aux = std::any_of(
+                mine_routed.begin(), mine_routed.end(), [](const RoutedPort& p) { return p.live && !p.owned; });
+            if (has_aux && !far_only) {
+                EXPECT_GT(through_aux, 0u) << "this domain has aux links but nothing crossed one";
             }
         }
         if (!far_only) {
