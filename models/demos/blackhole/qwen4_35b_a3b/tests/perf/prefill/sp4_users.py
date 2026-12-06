@@ -39,21 +39,40 @@ def lane_vec(per_lane: dict) -> torch.Tensor:
     return t
 
 
-def lane_margins(model, io, lanes) -> dict:
-    """``sr.lane_margin`` of several lanes from ONE head pass over the whole R_head tile."""
+def lane_margins(model, io, lanes, rows: dict | None = None) -> dict:
+    """``sr.lane_margin`` of several lanes from ONE head pass over the whole R_head tile.  ``rows`` (if given) receives each lane's full logit row [vocab] fp32."""
     lg = model.parts.head_logits(model.R_head)
     try:
-        rows = [io.read(lg, d).float().reshape(-1, int(lg.shape[-1])) for d in range(io.k)]
+        shards = [io.read(lg, d).float().reshape(-1, int(lg.shape[-1])) for d in range(io.k)]
     finally:
         ttnn.deallocate(lg)
     out = {}
     for lane in lanes:
-        t = torch.cat([r[lane] for r in rows]).topk(4)
+        full = torch.cat([r[lane] for r in shards])
+        if rows is not None:
+            rows[lane] = full.clone()
+        t = full.topk(4)
         out[lane] = dict(
             v=[round(float(x), 4) for x in t.values],
             ids=[int(i) for i in t.indices],
             gap=round(float(t.values[0] - t.values[1]), 4),
         )
+    return out
+
+
+def classify_rows(own_toks, ref_toks, ref_rows, own_marg, own_rows) -> list:
+    """Two-sided-free, rank-free label per step: the ORACLE's logit of OUR token against the oracle's top-1 (``ref_rows`` [steps, vocab], the oracle's full rows).
+    near_tie iff that gap <= ``sr.MARGIN_NEAR_TIE``, whatever the rank of our token.  Also logged: our own top-1/top-2 gap and OUR logit of the oracle's token.
+    """
+    out = []
+    for i, (ot, rt) in enumerate(zip(own_toks, ref_toks)):
+        r, o = ref_rows[i].float(), own_rows[i].float()
+        gap = float(r.max() - r[ot])
+        out.append(dict(
+            step=i, own=ot, ref=rt, oracle_logit_own_tok=round(float(r[ot]), 4), oracle_top1=round(float(r.max()), 4), oracle_gap=round(gap, 4),
+            own_gap12=own_marg[i]["gap"], own_gap_ref_tok=round(float(o.max() - o[rt]), 4),
+            cls="same" if ot == rt else ("near_tie" if gap <= sr.MARGIN_NEAR_TIE else "REAL"),
+        ))  # fmt: skip
     return out
 
 
@@ -64,19 +83,26 @@ def lane_taps(model, io, lanes) -> dict:
 
 
 def decode_steps(model, io, first: dict, steps: int, force: dict | None = None):
-    """``steps`` decode steps of all lanes in ``first`` together (greedy, or teacher-forced with ``force[lane]`` tokens).  -> tokens, margins, taps per lane."""
+    """``steps`` decode steps of all lanes in ``first`` together (greedy, or teacher-forced with ``force[lane]`` tokens).  -> tokens, margins, taps, full logit rows [steps, vocab] bf16 per lane."""
     lanes = list(first)
-    toks, marg, taps = {l: [] for l in lanes}, {l: [] for l in lanes}, {l: [] for l in lanes}
+    toks, marg, taps, rws = (
+        {l: [] for l in lanes},
+        {l: [] for l in lanes},
+        {l: [] for l in lanes},
+        {l: [] for l in lanes},
+    )
     fed = dict(first)
     for s in range(steps):
         r = model.step(lane_vec(fed))
-        m, tp = lane_margins(model, io, lanes), lane_taps(model, io, lanes)
+        rows = {}
+        m, tp = lane_margins(model, io, lanes, rows), lane_taps(model, io, lanes)
         for l in lanes:
             toks[l].append(int(r.tokens[l]))
             marg[l].append(m[l])
             taps[l].append(tp[l][0])
+            rws[l].append(rows[l].bfloat16())  # the head logits are bf16: lossless
         fed = {l: (force[l][s] if force is not None else toks[l][-1]) for l in lanes}
-    return toks, marg, taps
+    return toks, marg, taps, {l: torch.stack(v) for l, v in rws.items()}
 
 
 def build(a):
@@ -123,10 +149,10 @@ def run_equal(a, rec, model, io, driver, chips):
         Path(a.cache)
         / f"users_{a.chips.replace(',', '')}_L{a.layer_ids.replace(',', '-')}_n{n}_s{a.seed}_lanes{a.lanes.replace(',', '-')}_F{F}.pt"
     )
-    if cache.exists() and not a.no_cache:
-        orc = torch.load(cache, weights_only=False)
+    orc = torch.load(cache, weights_only=False) if cache.exists() and not a.no_cache else None
+    if orc is not None and "follow_rows" in orc:
         rec(ev="oracle_cached", path=str(cache))
-    else:  # prefill by decode: all U lanes in one eager pass
+    else:  # (a cache without the full oracle logit rows is rebuilt)  # prefill by decode: all U lanes in one eager pass
         t0 = time.time()
         model.reset_state()
         io.sync()
@@ -134,13 +160,15 @@ def run_equal(a, rec, model, io, driver, chips):
             r = model.step(lane_vec({l: prompts[i][t] for i, l in enumerate(lanes)}))
         io.sync()
         first = {l: int(r.tokens[l]) for l in lanes}
+        frows = {}
         orc = dict(
             first=first,
-            first_m=lane_margins(model, io, lanes),
+            first_m=lane_margins(model, io, lanes, frows),
+            first_row={l: frows[l].bfloat16() for l in lanes},
             tap0=lane_taps(model, io, lanes),
             snaps={l: snap(l) for l in lanes},
         )
-        orc["follow"], orc["follow_m"], orc["follow_taps"] = decode_steps(model, io, first, F)
+        orc["follow"], orc["follow_m"], orc["follow_taps"], orc["follow_rows"] = decode_steps(model, io, first, F)
         orc["secs"] = time.time() - t0
         cache.parent.mkdir(parents=True, exist_ok=True)
         torch.save(orc, cache)
@@ -148,18 +176,20 @@ def run_equal(a, rec, model, io, driver, chips):
     # SP4: U serial prefills into one decode state
     model.reset_state()
     io.sync()
-    res, marg, taps, tp = {}, {}, {}, {}
+    res, marg, taps, tp, frow = {}, {}, {}, {}, {}
     for i, l in enumerate(lanes):
         t0 = time.time()
         r = driver.prefill_forward(prompts[i].tolist(), f"u{l}", user=l)
         io.sync()
-        res[l], marg[l], taps[l] = r.first_token, lane_margins(model, io, [l])[l], lane_taps(model, io, [l])[l]
+        rw = {}
+        res[l], marg[l], taps[l] = r.first_token, lane_margins(model, io, [l], rw)[l], lane_taps(model, io, [l])[l]
+        frow[l] = rw[l]
         rec(ev="prefill", lane=l, n=n, first=r.first_token, wall_s=round(time.time() - t0, 3), pos=int(model.pos))
     snaps = {l: snap(l) for l in lanes}
     for l in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
         for d in range(k):
             snaps[l][f"r_head_tap@{d}"] = taps[l][d]
-    toks, fmarg, ftaps = decode_steps(model, io, orc["first"], F, force={l: orc["follow"][l] for l in lanes})
+    toks, fmarg, ftaps, frows = decode_steps(model, io, orc["first"], F, force={l: orc["follow"][l] for l in lanes})
     ok = True
     for l in lanes:
         fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, l // 16)
@@ -169,8 +199,16 @@ def run_equal(a, rec, model, io, driver, chips):
         cls1 = sr.classify_flips([marg[l]], [orc["first_m"][l]], [res[l]], [orc["first"][l]])[0]
         cls = sr.classify_flips(fmarg[l], orc["follow_m"][l], toks[l], orc["follow"][l])
         pcc = [round(ct.pcc(x, y), 6) for x, y in zip(ftaps[l], orc["follow_taps"][l])]
-        ok &= cls1 != "REAL" and "REAL" not in cls and all(v == 0.0 for v in na.values())
-        rec(ev="user", lane=l, n=n, first=res[l], first_oracle=orc["first"][l], first_class=cls1, first_margin=marg[l], first_margin_oracle=orc["first_m"][l],
+        new1 = classify_rows(
+            [res[l]], [orc["first"][l]], orc["first_row"][l].unsqueeze(0), [marg[l]], frow[l].unsqueeze(0)
+        )[0]
+        steps = classify_rows(toks[l], orc["follow"][l], orc["follow_rows"][l], fmarg[l], frows[l])
+        cls_new = [x["cls"] for x in steps]
+        # gate: no REAL by the rank-free oracle-logit rule (the old one-sided top-4 labels are kept in the record), contract ok, non-owner QSA slots untouched
+        ok &= (
+            new1["cls"] != "REAL" and "REAL" not in cls_new and bool(summ["ok"]) and all(v == 0.0 for v in na.values())
+        )
+        rec(ev="user", first_new=new1, first_class_new=new1["cls"], follow_steps=steps, follow_class_new=cls_new, lane=l, n=n, first=res[l], first_oracle=orc["first"][l], first_class=cls1, first_margin=marg[l], first_margin_oracle=orc["first_m"][l],
             follow=toks[l], follow_oracle=orc["follow"][l], follow_class=cls, tap_pcc=pcc,
             tap0_pcc=round(ct.pcc(taps[l][0], orc["tap0"][l][0]), 6), contract_ok=summ["ok"], kinds=summ["kinds"],
             gdn_skew=ct.gain_skew(rep, "gdn_state"), nonowner_ok=all(v == 0.0 for v in na.values()))  # fmt: skip
