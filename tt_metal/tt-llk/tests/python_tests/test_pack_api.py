@@ -151,3 +151,24 @@ def test_pack_api_production(cell, api_arm):
             api_arm, [128, 64], c["dest_sync"], api_opts=c["opts"]
         ),
     )
+
+
+# A 72 tile Float32 output through the shim's W arm: pack_block<N, acc, kt, 'W'> is llk_pack_block, so the production llk_pack_w_take.
+# A 32 bit tile page is 256 words and the channel-1 W offset reaches 64 of them, so the block that crosses tile 64 must program
+# the output base again; test_pack's pack_block=6 is the library level form of this (it rebases in the test, not in llk_pack_w_take).
+# Without the limit the later tiles land outside the W reach and the golden fails.
+@pytest.mark.nightly
+@skip_for_wormhole
+@parametrize(dest_sync=[DestSync.Half, DestSync.Full], block_tiles=[2, 4])
+def test_pack_api_w_far(dest_sync, block_tiles):
+    dims = [96, 768]  # 72 tiles
+    run_pack(
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        DestAccumulation.Yes,
+        dims,
+        PackerReluType.NoRelu,
+        dest_sync,
+        0,
+        block_tiles=block_tiles,
+        make_config=pack_api_config("W", dims, dest_sync),
+    )
