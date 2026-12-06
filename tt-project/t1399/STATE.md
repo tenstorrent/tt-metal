@@ -19,3 +19,7 @@
 - 01:28 PST: reply to sulphur's note 98c26b059f3a0765 sent as dc8d9b969541a63c (sulphur-note.txt, sulphur-note.sent);
   notes ROWS sulphur-note mystic-fullfile-asserved and ROWS mystic-fullfile-asserved posted.
 - Done: nothing left but the hand-off. No device job, no render, nothing written under /home/smarton/sulphur or /home/sulphur.
+- 01:34 PST: first pass added (batch.sh pairs -> asserved/pairs.jsonl, 9 rows; section FIRST PASS in LOOK.txt and TABLE.txt):
+  recipe against text-only as served 15.1 / 18.3 / 15.2 dB, PCC 0.52 / 0.78 / 0.60 (a miss as a twin check, reported; the arms
+  are different weights); each arm as served against its raw export 35.7-40.4 dB, PCC 0.999.
+  TABLE.txt sha256 now fca186603dbc84e9900f60f5692d0033c921a94a3fed9065b0ebd21aa323366c (was 41738764bf9e before this section).

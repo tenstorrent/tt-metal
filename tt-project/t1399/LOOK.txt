@@ -43,3 +43,15 @@ SECONDS a clip (on record, blx04, the pipeline call; nothing timed here)
   served text-only (8 small + 3 full): 14.94 s and 14.24 s, timed mean 14.59 s, job 156 of task 1380.
   Steady forwards on record: small 0.69 s, full 1.88 s, so the recipe runs 4 small forwards fewer, about 2.8 s a clip.
   Different jobs with a loaded host: a pair to read, not a serving figure.
+
+FIRST PASS (PSNR / PCC on luma, all 243 frames; tt-project/t1361/pairs1361.py stats; rows in asserved/pairs.jsonl)
+  seed                                         42              43              44
+  recipe against text-only, both as served     15.1 dB 0.517   18.3 dB 0.775   15.2 dB 0.605
+  recipe as served against its raw export      40.4 dB 0.999   35.7 dB 0.999   37.8 dB 0.999
+  text-only as served against its raw export   35.7 dB 0.999   35.7 dB 0.999   35.8 dB 0.999
+  - The first row is a miss as a twin check and is reported as one: the two arms are different pictures after the first
+    frames (different weights, 4 against 8 small forwards). The look says where: text-only repaints the background on
+    seeds 42 and 44 (the two low rows), both keep the scene on seed 43 (the highest row). It is not a verdict on either arm.
+  - The export rows fit the lift serving held: +2 / +4 / +3 on the recipe and +4 on every text-only clip (a lift of 4 levels
+    alone is 36.1 dB, of 2 levels 42.1 dB); the rest is the filter and the encode. PCC 0.999: the export moves the level, not
+    the picture.

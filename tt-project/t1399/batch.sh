@@ -52,6 +52,14 @@ measure)
         tool bgkept   "T1399=1"            bgkept.py   "$c"
     done
     log "measure pass ended: $(ls "$A"/pf-head "$A"/pf-whole "$A"/first "$A"/bgkept 2>/dev/null | grep -c '\.txt$') of 60 outputs" ;;
+pairs)  # first pass (PSNR / PCC, luma): the arms against each other as served, and each arm as served against its raw export
+    for s in 42 43 44; do
+        r="$A/clips/lxf-ex4s-10-f4-2p-tree-s$s-asserved.mp4"; t="$A/clips/mys-ex4s-10-f8r3l-text-s$s-asserved.mp4"
+        grep -q "recipe-vs-text-asserved-s$s" "$A/pairs.jsonl" 2>/dev/null || "$PY" -I "$T/t1361/pairs1361.py" stats "$A" "recipe-vs-text-asserved-s$s" "$t" "$r"
+        grep -q "recipe-asserved-vs-raw-s$s" "$A/pairs.jsonl" 2>/dev/null || "$PY" -I "$T/t1361/pairs1361.py" stats "$A" "recipe-asserved-vs-raw-s$s" "$FF_RAW/lxf-ex4s-10-f4-2p-tree-s$s-raw.mp4" "$r"
+        grep -q "text-asserved-vs-raw-s$s" "$A/pairs.jsonl" 2>/dev/null || "$PY" -I "$T/t1361/pairs1361.py" stats "$A" "text-asserved-vs-raw-s$s" "$TX_RAW/mys-ex4s-10-f8r3l-text-s$s-raw.mp4" "$t"
+    done
+    ;;
 look)   # 2x head crops at 8 / 24 / 120 and one frame-120 full-frame pair per seed, both arms as served
     mkdir -p "$A/crops" "$A/look"
     for s in 42 43 44; do
