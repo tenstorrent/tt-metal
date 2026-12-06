@@ -119,7 +119,8 @@ MODEL = {"v1tf": "v1t", "v1ts": "v1t", "v1tc": "v1t", "v1td": "v1t", "v1te": "v1
 FILES = {"v1t": "EROS_MAX_V1_TURBO", "v1tm025": "EROS_MAX_V1_TURBO_MYSTIC_025"}
 ADAPTER = os.environ.get("T1392_ADAPTER", "")
 ADAPTERS = {"hf": (12.0, 3.0, 8), "lx": (6.0, 3.0, 4), "au": (12.0, 3.0, 12)}  # video shift, audio shift, the forwards the adapter was made for
-KIND = {"v1nm025hf": "hf", "v1nm025lx": "lx", "au": "au"}.get(MODEL, "")
+KIND = {"v1nm025hf": "hf", "v1nm025lx": "lx", "v1nm025l75": "lx", "au": "au"}.get(MODEL, "")
+LX_STRENGTH = {"v1nm025l75": 0.75}.get(MODEL, 1.0)  # task 1393 part D: blx04 job 175's recipe with the LightX2V adapter at 0.75
 # task 1392 part B, arm AU (the Mystic author's setup as a reference): bf16 base H3 + LightX2V v1.3 at 0.75 (the tree's
 # Turbo pipeline) + Mystic V5 at 1.0 (mystic1392.py, added to the weights the Turbo pipeline read), shifts 12 / 3, 12 forwards
 # in one pass; its 4-forward clips (AU4) run on LightX2V's own grid, video shift 6
@@ -133,6 +134,7 @@ SERVED_DENSE = {
     # task 1372: the full-file Mystic arms are sent dense, as the served Mystic start-picture request is
     "v1nm025hf": {("image", 8): None},
     "v1nm025lx": {("image", 4): None},
+    "v1nm025l75": {("image", 4): None},
     "au": {("image", 12): None, ("image", 4): None},
 }
 ARMS = {"eu": "euler", "2p": "lcm", "2e": "euler",  # task 1271: 2e = the two-pass keys under the Euler step
@@ -380,9 +382,27 @@ def test_t1392(mesh_device):
             MiniMaxH3TurboPipeline._read_transformer_state = read_with_mystic
             MiniMaxH3TurboPipeline._dit_weight_mode = lambda self: mode0(self) + "_mysticV5_" + my.MYSTIC_SHA256[:12] + "_x1.0"
             MYSTIC_STATE.update(file=my.MYSTIC, sha256=my.MYSTIC_SHA256, strength=1.0, keys_expected=my.MYSTIC_KEYS)
+        if KIND == "lx" and os.environ.get("T1392_PREMERGED"):  # task 1393 part D: the adapter merged at LX_STRENGTH on CPU before the job
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("mystic1392", os.environ["T1392_MYSTIC_MODULE"])
+            my = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(my)
+
+            def read_premerged(self):  # premerge1392.py with T1393_MYSTIC=0: the tree's own read and adapter merge, nothing else
+                t0 = time.perf_counter()
+                state, index = my.load_premerged(os.environ["T1392_PREMERGED"], {
+                    "adapter_digest": self._lora_digest, "adapter_strength": self.lora_strength, "mystic_sha256": None,
+                    "base": str(Path(os.environ["MINIMAX_H3_MODEL_PATH"]) / "transformer"), "commit": os.environ["T1392_COMMIT"]})  # fmt: skip
+                got = index["merged"]
+                self.merged_targets, self.merged_dense, self.merged_sets = got["targets"], got["dense"], got["sets"]
+                logger.info(f"T1392 pre-merged state loaded: adapter {got['targets']} targets at {self.lora_strength}, {len(state)} tensors, load_s {time.perf_counter() - t0:.1f}")
+                return state
+
+            MiniMaxH3TurboPipeline._read_transformer_state = read_premerged
         if KIND:
             pipeline = MiniMaxH3TurboPipeline.create_pipeline(
-                **common, lora_path=ADAPTER, lora_strength=AU_STRENGTH if KIND == "au" else 1.0, video_shift=ADAPTERS[KIND][0], audio_shift=ADAPTERS[KIND][1])  # fmt: skip
+                **common, lora_path=ADAPTER, lora_strength=AU_STRENGTH if KIND == "au" else LX_STRENGTH, video_shift=ADAPTERS[KIND][0], audio_shift=ADAPTERS[KIND][1])  # fmt: skip
         else:
             pipeline = MiniMaxH3Pipeline.create_pipeline(**common)
         trace_audio = pipeline.trace_audio
@@ -420,7 +440,8 @@ def test_t1392(mesh_device):
     })  # fmt: skip
     if KIND:  # the folder's weights with the adapter merged: the tree names them by the adapter's digest
         # arm AU runs the adapter at 0.75: the tree names low-res defaults only for an adapter at 1.0, so it has no weights name
-        assert (weights is None if KIND == "au" else weights) and pipeline.transformer_file is None, (weights, pipeline.transformer_file)
+        assert (weights is None if KIND == "au" or LX_STRENGTH != 1.0 else weights) and pipeline.transformer_file is None, (weights, pipeline.transformer_file)
+        assert KIND != "lx" or (pipeline.lora_strength == LX_STRENGTH and pipeline._dit_weight_mode().endswith(f"_x{LX_STRENGTH!r}")), pipeline._dit_weight_mode()
         assert (getattr(pipeline, "hyperflow", None) is not None) == (KIND == "hf"), LABEL
         if KIND == "au":  # a cache read merges nothing: then the leaf is the one an earlier job of this label wrote
             assert pipeline.lora_strength == AU_STRENGTH and "_mysticV5_" in pipeline._dit_weight_mode(), pipeline._dit_weight_mode()

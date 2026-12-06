@@ -1,0 +1,7 @@
+ID=t1392-l75
+TASK=t1392
+CONFIG=t1392-v1nm025l75
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1392
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1392/run1392.sh v1nm025l75 570 ex4s-10-f4-2p-s43,ex4s-10-f4-2p-s42,ex4s-10-f4-2p-s44

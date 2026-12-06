@@ -52,12 +52,17 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache-au
 A=/home/smarton/models/lightx2v-h3-turbo; DRIVER=$D/drive_t1392.py; CASES=$R6/cases.json; OWN=
-export T1392_ADAPTER=
+export T1392_ADAPTER=; PRE=$R/premerged-au
 case $LABEL in
   au) OWN=1  # arm AU: bf16 base H3 + LightX2V v1.3 at 0.75 (the tree's adapter merge) + Mystic V5 at 1.0 (the driver's hook)
     export T1392_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors T1392_MYSTIC_MODULE=$D/mystic1392.py
     SRCFILE=$MINIMAX_H3_MODEL_PATH/model_index.json
     LEAFNAME=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x0.75_mysticV5_4168917daeb6_x1.0 ;;
+  v1nm025l75) OWN=1; PRE=$R/premerged-l75  # task 1393 part D: blx04 job 175's full-file recipe (ErosMax with Mystic 0.25 in it) with LightX2V v1.3 at 0.75
+    export MINIMAX_H3_MODEL_PATH=/home/smarton/fasth3/data/t1372/h3-layout/v1nm025 TT_DIT_CACHE_DIR=$R6/dit_cache-v1nm025
+    export T1392_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors T1392_MYSTIC_MODULE=$D/mystic1392.py
+    SRCFILE=$MINIMAX_H3_MODEL_PATH/SOURCE.json
+    LEAFNAME=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x0.75 ;;
   *) echo "T1392_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 [ -e "$T1392_MYSTIC_MODULE" ] || { echo "T1392_INPUT missing $T1392_MYSTIC_MODULE"; exit 3; }
@@ -73,8 +78,8 @@ NEED=$LEAF; [ -z "$OWN" ] || NEED=  # an adapter label writes its own leaf on a 
 # 600 s merging them with the device held); the driver's hook refuses a folder built from other inputs
 unset T1392_PREMERGED
 if [ -n "$OWN" ] && [ ! -e $LEAF ]; then
-  [ -e $R/premerged-au/index.json ] || { echo "T1392_INPUT missing $R/premerged-au/index.json (premerge1393.sh makes it)"; exit 3; }
-  export T1392_PREMERGED=$R/premerged-au
+  [ -e $PRE/index.json ] || { echo "T1392_INPUT missing $PRE/index.json (premerge1393.sh makes it)"; exit 3; }
+  export T1392_PREMERGED=$PRE
 fi
 O=$R/out/$LABEL
 export T1392_ROOT=$O T1392_LABEL=$LABEL T1392_CASES=$CASES T1392_FRAMES=$R6/frames T1392_FRAME=$R6/frames/ex4-first.png \

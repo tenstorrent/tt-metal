@@ -25,10 +25,13 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 HERE = Path(__file__).resolve().parent
-BASE = Path("/home/smarton/models/minimax-h3")
+BASE = Path(os.environ.get("T1393_BASE", "/home/smarton/models/minimax-h3"))
 ADAPTER = Path("/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
 STRENGTH, MYSTIC_STRENGTH = 0.75, 1.0
-EXPECT = {"targets": 312, "dense": 0, "sets": 0, "mystic_keys": 302, "tensors": 638}  # blx04 job 212's log
+# Part D of task #1393 (arm l75): T1393_BASE names the full-file folder (ErosMax with Mystic at 0.25 in it, v1nm025) and
+# T1393_MYSTIC=0 leaves the Mystic deltas out, so only the adapter is merged, at 0.75.
+MYSTIC_ON = os.environ.get("T1393_MYSTIC", "1") == "1"
+EXPECT = {"targets": 312, "dense": 0, "sets": 0, "mystic_keys": 302 if MYSTIC_ON else 0, "tensors": 638}  # blx04 job 212's log
 
 
 def sha256_file(path):
@@ -53,8 +56,8 @@ def main(out):
     def say(text):
         print(f"T1393 premerge {time.perf_counter() - t0:7.1f} s  {text}", flush=True)
 
-    mystic_sha = sha256_file(my.MYSTIC)
-    assert mystic_sha == my.MYSTIC_SHA256, mystic_sha
+    mystic_sha = sha256_file(my.MYSTIC) if MYSTIC_ON else None
+    assert mystic_sha == my.MYSTIC_SHA256 or not MYSTIC_ON, mystic_sha
     with safe_open(str(ADAPTER), "pt") as f:
         metadata = f.metadata()
     p = object.__new__(turbo.MiniMaxH3TurboPipeline)  # only what the two read functions use; no device, no model
@@ -67,10 +70,10 @@ def main(out):
     state = turbo.MiniMaxH3TurboPipeline._read_transformer_state(p)
     say(f"adapter merged: {p.merged_targets} targets, {p.merged_dense} dense adds, {p.merged_sets} sets")
     generator, merged = torch.Generator().manual_seed(1), 0
-    for key, delta in my.mystic_deltas(my.MYSTIC, MYSTIC_STRENGTH):
+    for key, delta in my.mystic_deltas(my.MYSTIC, MYSTIC_STRENGTH) if MYSTIC_ON else ():
         p._add_delta(state, key, delta, generator)
         merged += 1
-    say(f"Mystic V5 merged: {merged} keys; {len(state)} tensors")
+    say(f"Mystic V5 merged: {merged} keys; {len(state)} tensors (base {BASE})")
     got = {"targets": p.merged_targets, "dense": p.merged_dense, "sets": p.merged_sets, "mystic_keys": merged, "tensors": len(state)}  # fmt: skip
     assert got == EXPECT, (got, EXPECT)
 
@@ -92,8 +95,8 @@ def main(out):
     index = {
         "built_from": {
             "base": str(BASE / "transformer"), "adapter": str(ADAPTER), "adapter_digest": p._lora_digest,
-            "adapter_strength": STRENGTH, "mystic": my.MYSTIC, "mystic_sha256": mystic_sha,
-            "mystic_strength": MYSTIC_STRENGTH, "commit": os.environ["T1392_COMMIT"]},  # fmt: skip
+            "adapter_strength": STRENGTH, "mystic": my.MYSTIC if MYSTIC_ON else None, "mystic_sha256": mystic_sha,
+            "mystic_strength": MYSTIC_STRENGTH if MYSTIC_ON else None, "commit": os.environ["T1392_COMMIT"]},  # fmt: skip
         "merged": got, "tensors": len(state), "shards": shards, "build_s": round(time.perf_counter() - t0, 1),
         "torch": torch.__version__, "threads": torch.get_num_threads()}  # fmt: skip
     tmp = out / ".index.json.tmp"
