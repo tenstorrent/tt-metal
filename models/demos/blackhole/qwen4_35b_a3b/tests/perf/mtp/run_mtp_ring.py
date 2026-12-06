@@ -72,6 +72,7 @@ def make_builder(mesh, a, use_trace=None):
         opts = M.ModelOptions(
             context=a.context, live=a.live, split_trace=True, ple_mode="mmap", mtp_lanes=lanes, ring_devices=len(CHIPS),
             mesh_chips=CHIPS, warm_calls=1, use_trace=(a.trace if use_trace is None else use_trace) if lanes else False,
+            **(dict(v2_dead_rows=a.dead_rows) if lanes and a.dead_rows else {}),
         )  # fmt: skip
         ms = msl.MeshSlices(mesh, CHIPS)
         ms.install()
@@ -86,7 +87,7 @@ def make_builder(mesh, a, use_trace=None):
         finally:
             ms.uninstall()
         emit(ev="built", lanes=lanes, layers=len(ids), live=a.live, secs=round(time.time() - t0, 1), uploads=ms.stats,
-             check_chips=getattr(m, "check_chips", None))  # fmt: skip
+             check_chips=getattr(m, "check_chips", None), dead_rows=m.v2.dead_rows if lanes else None)  # fmt: skip
         if lanes and a.mutate == "pairpos":
             m.feed_pairs = [0] * len(CHIPS)  # mutation sanity: every device gets pair 0's lane positions
         return m
@@ -347,7 +348,7 @@ def run_loop(mesh, a):
         tpr = float(1 + acc.mean())
         steady = [b - x for x, b in zip(stamps, stamps[1:])][4:]
         med = statistics.median(steady) if steady else float("nan")
-        row = dict(ev="loop", batch=batch, live=B, layers=a.layers, prompt_len=len(prompts[0]), new_tokens=a.new_tokens, rounds=len(res.rounds),
+        row = dict(ev="loop", dead_rows=m.v2.dead_rows, batch=batch, live=B, layers=a.layers, prompt_len=len(prompts[0]), new_tokens=a.new_tokens, rounds=len(res.rounds),
                    loop_acceptance=round(float(acc.mean()), 4), alpha_per_user=[round(float(x), 3) for x in alpha_u],
                    tokens_per_round_per_user=round(tpr, 3), wall_per_round_ms_median=round(med * 1e3, 3),
                    round_wall_ms_median=round(statistics.median(walls[4:]) * 1e3, 3) if len(walls) > 4 else None,
@@ -356,7 +357,7 @@ def run_loop(mesh, a):
         emit(**row)
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
     tot = (rnd + com) / 1e3
-    emit(ev="loop_replay_only", live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
+    emit(ev="loop_replay_only", dead_rows=m.v2.dead_rows, live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
          tok_s_user_at_batch_acceptance={r["batch"]: round(r["tokens_per_round_per_user"] / tot * 1e3, 2) for r in out})  # fmt: skip
     m.close()
 
@@ -386,7 +387,15 @@ def run_experts(mesh, a):
         m.set_expert_log(None)
         s = log.summary()
         per_layer = {k: v for k, v in s.items() if not k.startswith("per_layer")}
-        emit(ev="experts", batch=batch, live=B, model_layers=a.layers, decode_rounds=n["rounds"], **per_layer)
+        emit(
+            ev="experts",
+            dead_rows=m.v2.dead_rows,
+            batch=batch,
+            live=B,
+            model_layers=a.layers,
+            decode_rounds=n["rounds"],
+            **per_layer,
+        )
         json.dump(s, open(Path(a.out).with_suffix(f".{batch}.json"), "w"))
     m.close()
 
@@ -412,6 +421,12 @@ def main():
     ap.add_argument("--qsa-offset", type=int, default=1)
     ap.add_argument("--trace", action="store_true", help="g1: traced rounds")
     ap.add_argument("--trace-mb", type=int, default=1024)
+    ap.add_argument(
+        "--dead-rows",
+        choices=["off", "ple", "moe"],
+        default=None,
+        help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else off)",
+    )
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--windows", type=int, default=5)

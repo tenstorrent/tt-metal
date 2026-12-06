@@ -164,7 +164,7 @@ def run_g1(mesh, a, builder=None):
                 row_naive = dict(equal_pair0_plain=[res.tokens[u] == naive[u][: a.new_tokens] for u in range(B)])
             else:
                 row_naive = {}
-            row = dict(ev="g1", batch=batch, drafts=name, mutate=a.mutate, equal=bool(all(same)), per_user_equal=same, rounds=n, **row_naive,
+            row = dict(ev="g1", dead_rows=m.v2.dead_rows, batch=batch, drafts=name, mutate=a.mutate, equal=bool(all(same)), per_user_equal=same, rounds=n, **row_naive,
                        tokens_per_round_per_user=round(float(1 + acc.mean()), 3), acc_per_user=[round(float(x), 3) for x in acc.mean(0)],
                        **spreads(res.rounds, B), secs=round(time.time() - t0, 1))  # fmt: skip
             res_all[f"{batch}/{name}"] = row
@@ -180,7 +180,7 @@ def run_g1(mesh, a, builder=None):
                         plain=ref[u][max(0, k - 2) : k + 3],
                     )
                     break
-    emit(ev="g1_done", mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()))
+    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()))
     m.close()
 
 
