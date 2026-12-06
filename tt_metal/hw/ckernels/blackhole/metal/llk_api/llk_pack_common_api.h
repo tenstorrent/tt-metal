@@ -108,6 +108,7 @@ inline void llk_pack_hw_configure_of_output(const std::uint32_t output_id) {
         num_faces,
         partial_face,
         0 /*relu_config*/);
+    llk_pack_hw_configure_live<is_fp32_dest_acc_en>(face_r_dim, tile_c_dim, num_faces);
 }
 
 // Out of line, so kernels whose outputs are all present keep mm2's inlining and register choices.
@@ -137,6 +138,7 @@ __attribute__((always_inline)) inline void llk_pack_hw_configure(std::uint32_t p
     }
     llk_pack_hw_configure_of_output<is_fp32_dest_acc_en>(output_id);
 }
+
 /**
  * Compute the L1 write address for a packer output tile.
  *

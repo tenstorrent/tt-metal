@@ -396,7 +396,33 @@ inline void pack_init_apply(
         !mutex_ADC || pack_mode == PackMode::Default,
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
+    static_assert(!live || pack_mode == PackMode::Default, "only the default program is kept live");
 
+    // live bit 0 (llk_pack_init_live): the address modes, strides and X counter are hw_configure's; the state store stays.
+    // Bit 2: the CBs differ in width, so the strides are written where pack_strides_width differs, unless the caller skips them.
+    if constexpr (live != 0)
+    {
+        if ((live & 4) != 0 && !skip_packer_strides && datum_size_in_bytes(pack_src_format) != pack_strides_width)
+        {
+            set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
+        }
+        else
+        {
+            llk_pack_state_set_half(0);
+        }
+        _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        return;
+    }
+    // The flag store first: behind the config writes it waits for them.
+    if constexpr (pack_mode == PackMode::Default)
+    {
+        LLK_PACK_OTHER_PROGRAM_CLEAR();
+    }
+    else
+    {
+        LLK_PACK_OTHER_PROGRAM_SET();
+        llk_pack_live_forget();
+    }
     if constexpr (!skip_addrmod_config)
     {
         _llk_pack_configure_addrmod_<pack_mode>();
@@ -406,7 +432,6 @@ inline void pack_init_apply(
     {
         set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
     }
-
     // Program the packer X (datum) counter. Per the "inits own SETADCXX" contract, every init sets its
     // own value; on Blackhole x_start/x_end must stay within a single row (0..FACE_C_DIM-1).
     {
