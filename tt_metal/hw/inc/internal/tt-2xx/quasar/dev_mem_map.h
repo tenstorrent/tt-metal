@@ -181,10 +181,13 @@
 #endif
 
 // Pull-Fabric transaction counters. One uint32 per in-flight transaction, which
-// the DE decrements over NoC as each source read completes. Indexed by RISC id
-// so two sender DMs on a core do not share a bank.
+// the DE decrements over NoC as each source read completes. NoC atomics only target
+// word 0 of a 16 B block, so each counter owns its own 16 B (counter t lives at
+// MEM_FABRIC_TXN_COUNTERS_BASE(risc) + t * MEM_FABRIC_TXN_COUNTER_BYTES). Indexed by
+// RISC id so two sender DMs on a core do not share a bank.
 #define MEM_FABRIC_MAX_TRANSACTION_IDS 16
-#define MEM_FABRIC_TXN_COUNTERS_STRIDE (MEM_FABRIC_MAX_TRANSACTION_IDS * 4)
+#define MEM_FABRIC_TXN_COUNTER_BYTES 16
+#define MEM_FABRIC_TXN_COUNTERS_STRIDE (MEM_FABRIC_MAX_TRANSACTION_IDS * MEM_FABRIC_TXN_COUNTER_BYTES)
 #define MEM_FABRIC_TXN_COUNTERS_REGION (MEM_PACKET_HEADER_POOL_BASE + MEM_PACKET_HEADER_POOL_SIZE)
 #define MEM_FABRIC_TXN_COUNTERS_SIZE (MEM_FABRIC_TXN_COUNTERS_STRIDE * MaxDMProcessorsPerCoreType)
 #define MEM_FABRIC_TXN_COUNTERS_BASE(risc_id) \
@@ -203,6 +206,11 @@
 #define MEM_YUKON_WORKER_CONN_REGION (MEM_FABRIC_TXN_COUNTERS_REGION + MEM_FABRIC_TXN_COUNTERS_SIZE)
 #define MEM_YUKON_WORKER_CONN_SIZE (MEM_YUKON_WORKER_CONN_STRIDE * MaxDMProcessorsPerCoreType)
 #define MEM_YUKON_WORKER_CONN_BASE(risc_id) (MEM_YUKON_WORKER_CONN_REGION + (risc_id) * MEM_YUKON_WORKER_CONN_STRIDE)
+// The free-slot counter is at offset 16 of each record (an atomic target) and every record must be 16 B aligned.
+#if (MEM_FABRIC_TXN_COUNTER_BYTES % 16 != 0) || (MEM_FABRIC_TXN_COUNTERS_STRIDE % 16 != 0) || \
+    (MEM_YUKON_WORKER_CONN_REGION % 16 != 0) || (MEM_YUKON_WORKER_CONN_STRIDE % 16 != 0)
+#error "Atomic counters (txn counters, worker connection records) must be 16-byte aligned"
+#endif
 
 // Read-only reserved memory boundary for watcher checks
 #define MEM_MAP_READ_ONLY_END (MEM_TENSIX_FABRIC_CONNECTIONS_BASE + MEM_TENSIX_FABRIC_OFFSET_OF_ALIGNED_INFO)

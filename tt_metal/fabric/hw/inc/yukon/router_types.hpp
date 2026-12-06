@@ -78,6 +78,12 @@ static_assert(sizeof(YukonWorkerConnectionL1) == 32, "must match MEM_YUKON_WORKE
 static_assert(offsetof(YukonWorkerConnectionL1, free_slots) % 16 == 0, "TT-sim atomics need 16 B aligned targets");
 // Router-side publish counters, one per sender, each on its own 16 B NoC word (TT-sim atomics need word 0).
 constexpr uint32_t kPublishCounterStride = 16;
+static_assert(kPublishCounterStride % 16 == 0, "TT-sim/hardware atomics only target word 0 of a 16 B block");
+// Worker-side transaction counters (credit targets): one per 16 B, the same value as MEM_FABRIC_TXN_COUNTER_BYTES.
+constexpr uint32_t kTxnCounterBytes = 16;
+constexpr uint32_t txn_counter_addr(uint32_t txn_counter_base, uint32_t txn_id) {
+    return txn_counter_base + txn_id * kTxnCounterBytes;
+}
 constexpr uint32_t kYukonWorkerConnectionValid = 0x59434F4E;  // "YCON"
 
 // Inbound slots (all senders' dedicated queues together) the DE router kernel is built for; the host builder sizes

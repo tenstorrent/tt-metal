@@ -16,6 +16,7 @@
 #include "tt_metal/fabric/hw/inc/fabric_pull.hpp"
 
 constexpr uint32_t num_bytes = get_arg(args::num_bytes);
+constexpr uint32_t num_writes = get_arg(args::num_writes);
 constexpr auto kTopology = tt::tt_fabric::Topology::AllToAll;
 
 void kernel_main() {
@@ -43,7 +44,11 @@ void kernel_main() {
         FabricDataflowBuffer payload(dfb::payload);
         Fabric fabric;
         fabric.set_async_write_multicast_state<kTopology>(request, route);
-        fabric.async_write_multicast_with_state(request, payload, get_noc_addr(dst_x, dst_y, dst_l1), num_bytes);
+        // One write per DFB entry; each takes the next transaction id, so ids 0..num_writes-1 all get credited.
+        for (uint32_t e = 0; e < num_writes; e++) {
+            fabric.async_write_multicast_with_state(
+                request, payload, get_noc_addr(dst_x, dst_y, dst_l1 + e * num_bytes), num_bytes);
+        }
         payload.finish();  // returns once the router has credited every peer's source read
     }
 

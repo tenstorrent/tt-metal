@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -56,9 +57,10 @@ void write_words(IDevice* dev, const CoreCoord& core, uint32_t addr, const std::
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(words.data()), words.size() * sizeof(uint32_t))));
 }
 
-TEST_P(YukonRouterSim, UnicastWrite) {
-    const MockModuleAxis axis = GetParam();
-    auto mesh_device = devices_[0];
+// One worker sends num_writes back-to-back writes (distinct transaction ids 0..num_writes-1) to a peer node.
+void run_unicast_writes(
+    const std::vector<std::shared_ptr<distributed::MeshDevice>>& devices, MockModuleAxis axis, uint32_t num_writes) {
+    auto mesh_device = devices[0];
     IDevice* dev = mesh_device->get_devices()[0];
 
     constexpr uint32_t kModules = 2;
@@ -68,9 +70,12 @@ TEST_P(YukonRouterSim, UnicastWrite) {
     const YukonWorkerConnection& src = build.modules[0].workers[0];
     const YukonWorkerConnection& dst = build.modules[1].workers[0];
     const uint32_t dst_addr = build.worker_user_base + 2 * kBytes;
-    std::vector<uint32_t> pattern(kBytes / sizeof(uint32_t));
-    for (uint32_t i = 0; i < pattern.size(); i++) {
-        pattern[i] = 0xA5000000u | i;  // yukon_test_producer.cpp fills the DFB entry with the same pattern
+    const uint32_t words_per_write = kBytes / sizeof(uint32_t);
+    std::vector<uint32_t> pattern(words_per_write * num_writes);
+    for (uint32_t e = 0; e < num_writes; e++) {
+        for (uint32_t i = 0; i < words_per_write; i++) {
+            pattern[e * words_per_write + i] = 0xA5000000u | (e << 16) | i;  // same pattern as yukon_test_producer.cpp
+        }
     }
     write_words(dev, dst.logical, dst_addr, std::vector<uint32_t>(pattern.size(), 0));
 
@@ -86,7 +91,7 @@ TEST_P(YukonRouterSim, UnicastWrite) {
         .hw_config = m2::DataMovementGen2Config{},
     };
     producer.dfb_bindings = {m2::ProducerOf(kPayloadDfb, "payload")};
-    producer.compile_time_args = {{"num_bytes", kBytes}};
+    producer.compile_time_args = {{"num_bytes", kBytes}, {"num_writes", num_writes}};
     m2::KernelSpec sender{
         .unique_id = m2::KernelSpecName{"yukon_test_sender"},
         .source = std::filesystem::path(kSenderKernel),
@@ -95,7 +100,7 @@ TEST_P(YukonRouterSim, UnicastWrite) {
     };
     sender.dfb_bindings = {m2::ConsumerOf(kPayloadDfb, "payload")};
     sender.scratchpad_bindings = {{.scratchpad_spec_name = kRequests, .accessor_name = "fabric_requests"}};
-    sender.compile_time_args = {{"num_bytes", kBytes}};
+    sender.compile_time_args = {{"num_bytes", kBytes}, {"num_writes", num_writes}};
     for (const auto& [k, v] : defines) {
         sender.compiler_options.defines[k] = v;
     }
@@ -150,8 +155,13 @@ TEST_P(YukonRouterSim, UnicastWrite) {
         EXPECT_EQ(read_yukon_router_status(dev, build, m), RouterStatus::Ok) << "module " << m;
         EXPECT_EQ(read_yukon_mock_fault(dev, build, m), 0u) << "module " << m;
     }
-    EXPECT_EQ(read_words(dev, dst.logical, dst_addr, kBytes), pattern);
+    EXPECT_EQ(read_words(dev, dst.logical, dst_addr, kBytes * num_writes), pattern);
 }
+
+TEST_P(YukonRouterSim, UnicastWrite) { run_unicast_writes(devices_, GetParam(), 1); }
+
+// Credits return per transaction id by NoC atomic; ids that are not multiples of 4 only work with the 16 B counter stride.
+TEST_P(YukonRouterSim, MultiTxnCredits) { run_unicast_writes(devices_, GetParam(), 6); }
 
 INSTANTIATE_TEST_SUITE_P(
     Axes,

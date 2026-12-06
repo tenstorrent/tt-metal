@@ -36,8 +36,6 @@ constexpr const char* kSoftDmaKernel = "tt_metal/fabric/impl/kernels/yukon/yukon
 
 // First worker L1 offset (from the unreserved base) the caller may use on cores that run no program buffers.
 constexpr uint32_t kWorkerUserOffset = 4096;
-// Matches MEM_FABRIC_TXN_COUNTERS_STRIDE (16 ids x 4 B) in the Quasar dev_mem_map.
-constexpr uint32_t kTxnCountersStride = 16 * 4;
 
 uint32_t align_up(uint32_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
@@ -150,6 +148,10 @@ YukonRouterBuildResult build_yukon_router(
     const uint32_t dms_per_core =
         tensix_l1_size(tt::tt_metal::HalL1MemAddrType::YUKON_WORKER_CONNECTIONS) / sizeof(YukonWorkerConnectionL1);
     TT_FATAL(conn_region != 0 && txn_region != 0 && dms_per_core > 0, "Yukon: arch has no worker connection region");
+    // Per-RISC counter bank size, derived from the HAL (MEM_FABRIC_TXN_COUNTERS_STRIDE): ids x 16 B each.
+    const uint32_t txn_counters_stride =
+        tensix_l1_size(tt::tt_metal::HalL1MemAddrType::FABRIC_TXN_COUNTERS) / dms_per_core;
+    TT_FATAL(txn_counters_stride % kTxnCounterBytes == 0, "Yukon: txn counter bank is not a multiple of 16 B");
     const uint32_t num_worker_cores = per_module - 1;
     const uint32_t num_workers = num_worker_cores * dms_per_core;
     TT_FATAL(num_workers <= 0xFF, "Yukon mock: {} senders exceed the router's worker id range", num_workers);
@@ -241,7 +243,7 @@ YukonRouterBuildResult build_yukon_router(
                 records[w] = WorkerRecord{
                     .noc_x = static_cast<uint8_t>(conn.noc.x),
                     .noc_y = static_cast<uint8_t>(conn.noc.y),
-                    .txn_counter_base = txn_region + risc * kTxnCountersStride,
+                    .txn_counter_base = txn_region + risc * txn_counters_stride,
                     .first_slot = static_cast<uint16_t>(w * slots),
                     .num_slots = static_cast<uint8_t>(slots),
                     .free_slots_addr = static_cast<uint32_t>(

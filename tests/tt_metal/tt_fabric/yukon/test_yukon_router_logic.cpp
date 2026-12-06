@@ -138,6 +138,18 @@ TEST(RouterTypes, DescriptorIs24Bytes) {
     EXPECT_EQ(src, 0x1122'3344'5566'7788ull);
 }
 
+// Credits are NoC atomics, which only reach word 0 of a 16 B block: every txn counter and publish counter owns 16 B.
+TEST(RouterTypes, CreditCounterAddressesAre16ByteStrided) {
+    EXPECT_EQ(yukon::kTxnCounterBytes, 16u);
+    EXPECT_EQ(yukon::kPublishCounterStride % 16, 0u);
+    constexpr uint32_t kBase = 0x1000;
+    for (uint32_t txn = 0; txn < 16; txn++) {
+        EXPECT_EQ(yukon::txn_counter_addr(kBase, txn), kBase + txn * 16) << "txn " << txn;
+        EXPECT_EQ(yukon::txn_counter_addr(kBase, txn) % 16, 0u) << "txn " << txn;
+    }
+    EXPECT_EQ(offsetof(yukon::YukonWorkerConnectionL1, free_slots) % 16, 0u);
+}
+
 TEST(RouterTypes, Constants) {
     EXPECT_EQ(yukon::kNumDmaQueues, 8u);
     EXPECT_EQ(yukon::kDmaQueueDepth, 8u);

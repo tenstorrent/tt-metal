@@ -24,6 +24,10 @@ class FabricDataflowBuffer {
 public:
     using TransactionId = uint32_t;
 
+    // Counter t sits at word t * kCounterWords: NoC atomics only reach word 0 of a 16 B block.
+    static constexpr uint32_t kCounterWords = MEM_FABRIC_TXN_COUNTER_BYTES / sizeof(uint32_t);
+    static_assert(MEM_FABRIC_TXN_COUNTER_BYTES % 16 == 0, "each counter owns a 16 B atomic block");
+
     // The counter bank is reserved L1, not an allocation: a fixed region the DE
     // decrements over NoC, indexed by this RISC's hart id so two sender DMs on
     // a core do not share one. Nothing to declare and nothing to bind.

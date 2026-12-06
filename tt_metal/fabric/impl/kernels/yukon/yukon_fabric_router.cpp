@@ -84,7 +84,7 @@ struct DeCredits {
     const WorkerRecord* workers;
     void decrement(uint8_t worker, uint8_t txn_id) {
         const WorkerRecord& w = workers[worker];
-        noc_semaphore_inc(get_noc_addr(w.noc_x, w.noc_y, w.txn_counter_base + txn_id * 4u), static_cast<uint32_t>(-1));
+        noc_semaphore_inc(get_noc_addr(w.noc_x, w.noc_y, txn_counter_addr(w.txn_counter_base, txn_id)), static_cast<uint32_t>(-1));
     }
 };
 

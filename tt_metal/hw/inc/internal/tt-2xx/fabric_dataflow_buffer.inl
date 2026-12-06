@@ -24,7 +24,7 @@ inline FabricDataflowBuffer::FabricDataflowBuffer(DFBAccessor payload_accessor) 
     // value here means a prior op did not drain -- clobbering it would destroy
     // the evidence and let that op's late decrement underflow ours.
     for (uint32_t transaction_id = 0; transaction_id < max_transaction_ids_; ++transaction_id) {
-        ASSERT(transaction_counters_[transaction_id] == 0);
+        ASSERT(transaction_counters_[transaction_id * kCounterWords] == 0);
     }
 }
 
@@ -37,7 +37,7 @@ inline uint32_t FabricDataflowBuffer::load_counter(
     ASSERT(transaction_id < max_transaction_ids_);
     // volatile through the uncached alias: the DE's decrement is visible
     // without a fence.
-    return transaction_counters_[transaction_id];
+    return transaction_counters_[transaction_id * kCounterWords];
 }
 
 inline void FabricDataflowBuffer::wait_for_transaction_id() {
@@ -83,7 +83,7 @@ FabricDataflowBuffer::prepare_transaction(
         next_issue_transaction_id_;
     ASSERT(load_counter(transaction_id) == 0);
 
-    transaction_counters_[transaction_id] =
+    transaction_counters_[transaction_id * kCounterWords] =
         source_read_completion_count;
     compiler_fence();
 
