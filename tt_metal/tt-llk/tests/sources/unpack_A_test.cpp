@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
-    const std::uint32_t num_faces           = params.num_faces;
     const int num_faces_r_dim_A             = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A             = params.num_faces_c_dim_A;
     const std::uint32_t TEST_FACE_R_DIM     = params.TEST_FACE_R_DIM;
@@ -52,10 +51,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, TEST_FACE_R_DIM, TEST_FACE_R_DIM, num_faces, num_faces);
-        _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();
         const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
+        _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();
         _llk_unpack_A_init_<BROADCAST_TYPE, ACC_TO_DEST, REUSE_DEST_TYPE, unpack_to_dest>(
             UNPACK_TRANSPOSE_FACES, UNPACK_TRANSPOSE_WITHIN_FACE, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
         PROFILER_SYNC();
