@@ -30,7 +30,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -167,8 +167,13 @@ class GdnShard:
         in_chip: int | None = None,
         out_chip: int | None = None,
         rows: int = ROWS,
+        direct: int = 0,
+        out_direct_buf=None,
     ):
-        """``in_chip`` / ``out_chip``: take the in-/out-projection files of ANOTHER chip (mutation sanity: swapped slices)."""
+        """``in_chip`` / ``out_chip``: take the in-/out-projection files of ANOTHER chip (mutation sanity: swapped slices).
+        ``direct`` = ``gdn_direct`` bitmask for ``mixer`` only (HC: the block arrives in the in-projection's activation shard, PROJ, OUT); ``out_direct_buf`` =
+        the ONE zero-initialised out-projection-shard buffer the GDN layers of a model share (allocated here if None).
+        """
         if not 1 <= rows <= ROWS:
             raise ValueError(f"GdnShard rows (live users) must be 1..{ROWS}, got {rows}")
         self.mesh, self.chip, self.rows = mesh, chip, rows
@@ -196,6 +201,13 @@ class GdnShard:
                 torch.zeros(1, 1, ROWS, D.VALUE_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                 memory_config=self.out_mc,
             )  # fmt: skip
+        self.direct = direct
+        if (
+            direct & gdn_direct.OUT
+        ):  # shared by every layer (scratch: written by gdn_step, consumed by the out-projection at once); dead rows stay zero
+            self.out_d = out_direct_buf
+            if self.out_d is None:
+                self.out_d = up(torch.zeros(1, 1, ROWS, D.VALUE_WIDTH), ttnn.bfloat16, self.w_out.act_mc)
 
     def reset(self, init_state: torch.Tensor | None = None):
         rows = self.rows
@@ -218,13 +230,15 @@ class GdnShard:
             else download(self.state, (self.rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM))
         )
 
-    def project(self, block, block_is_act: bool = False):
-        """in-projection: ``block`` [1,1,32,2048] bf16 TILE -> the fused row [1,1,32,3136] (q|k|v|z|a|b) bf16, L1."""
+    def project(self, block, block_is_act: bool = False, proj_direct: bool | None = None):
+        """in-projection: ``block`` [1,1,32,2048] bf16 TILE -> the fused row [1,1,32,3136] (q|k|v|z|a|b) bf16, L1.  A block that is already in the
+        activation shard (``Hc.read(block_memory=act_mc)``, QWEN4_GDN_DIRECT HC) is used as is."""
+        block_is_act = block_is_act or block.memory_config() == self.w_in.act_mc
         xs = block if block_is_act else self.w_in.shard(block)
         y = self.w_in(xs)
         if not block_is_act:
             ttnn.deallocate(xs)
-        if self.proj_direct:
+        if self.proj_direct if proj_direct is None else proj_direct:
             return y
         proj = ttnn.to_memory_config(y, L1)
         ttnn.deallocate(y)
@@ -241,20 +255,25 @@ class GdnShard:
         # B < 32 live users: the kernel derives its lane count from the projection's LOGICAL rows. ttnn.reshape with an explicit
         # padded shape (32 rows kept) is a zero-copy view of the same tiles (reshape.cpp: volume-mismatch TILE view branch)
         w = proj.shape[-1]
-        rows_view = (
-            proj
-            if self.rows == ROWS
-            else ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
-        )
-        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state, self.out if out is None else out)  # fmt: skip
+        rows_kw = {}
+        if self.rows == ROWS:
+            rows_view = proj
+        elif (
+            proj.memory_config().is_sharded()
+        ):  # a sharded projection (QWEN4_GDN_DIRECT PROJ): no reshape view, the lane count goes in explicitly
+            rows_view, rows_kw = proj, dict(rows=self.rows)
+        else:
+            rows_view = ttnn.reshape(proj, ttnn.Shape([1, 1, self.rows, w]), ttnn.Shape([1, 1, ROWS, w]))
+        gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state, self.out if out is None else out, **rows_kw)  # fmt: skip
         ttnn.deallocate(proj)
 
-    def out_project(self, src=None):
+    def out_project(self, src=None, out_direct: bool | None = None):
         """out-projection of ``self.out`` (or ``src``) -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved."""
+        out_direct = self.out_direct if out_direct is None else out_direct
         gated = self.out if src is None else src
-        gated = gated if self.out_direct else ttnn.to_memory_config(gated, self.w_out.act_mc)
+        gated = gated if out_direct else ttnn.to_memory_config(gated, self.w_out.act_mc)
         o = self.w_out(gated)
-        if not self.out_direct:
+        if not out_direct:
             ttnn.deallocate(gated)
         partial = ttnn.to_memory_config(o, L1)
         ttnn.deallocate(o)
@@ -262,7 +281,12 @@ class GdnShard:
 
     def mixer(self, block, phase: int, block_is_act: bool = False):
         """``block`` -> the shard's PARTIAL [1,1,32,2048] bf16 (L1): project -> gdn_step -> out_project."""
-        self.step(self.project(block, block_is_act), phase)
+        d = self.direct  # gdn_direct bitmask; 0 = the old chain exactly
+        proj = self.project(block, block_is_act, proj_direct=bool(d & gdn_direct.PROJ) or self.proj_direct)
+        if d & gdn_direct.OUT:
+            self.step(proj, phase, out=self.out_d)
+            return self.out_project(self.out_d, out_direct=True)
+        self.step(proj, phase)
         return self.out_project()
 
     @property

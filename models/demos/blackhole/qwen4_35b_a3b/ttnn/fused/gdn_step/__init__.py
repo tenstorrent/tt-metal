@@ -230,14 +230,16 @@ def bank_placed_work(rows, mesh):
     return work
 
 
-def run(projected, older, newest, taps, constants, norm, recurrent, out):
+def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=None):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
     this token lands in, [1,1,rows,2048] bf16; ``taps`` 4 x [1,1,1,2048] bf16; ``constants`` from ``constant_tiles``;
     ``norm`` [1,1,1,128] bf16; ``recurrent`` [rows,8,128,128] fp32 (updated in place); ``out`` [1,1,rows,1024] bf16
-    (any memory layout the TensorAccessor addresses)."""
+    (any memory layout the TensorAccessor addresses).  ``rows`` (live lanes, default = the logical rows of ``projected``): pass it with a
+    full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT)."""
 
-    rows = fp.rows_of(projected)
+    if rows is None:
+        rows = fp.rows_of(projected)
     if fp.tile_width_of(projected) != PROJECTION_WIDTH:
         raise ValueError(f"gdn_step projection width must be {PROJECTION_WIDTH}, got {projected.shape[-1]}")
     head_major = tuple(recurrent.shape) == (HEADS, rows, HEAD_DIM, HEAD_DIM)

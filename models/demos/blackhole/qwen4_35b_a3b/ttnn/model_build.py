@@ -23,7 +23,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
@@ -304,6 +304,8 @@ def share_experts_workspace(build, se) -> None:
 class ConverterLayer:
     """``DeviceLayer`` (see ``ttnn/model.py``) from b4-layer0's pieces for chip slice ``build.chip``."""
 
+    direct = 0  # QWEN4_GDN_DIRECT bitmask of a GDN layer (set in __init__), 0 for QSA layers
+
     def __init__(self, spec, L):
         b, cfg = spec.build, spec.build.cfg
         mesh, chip = b.mesh, b.chip
@@ -319,7 +321,18 @@ class ConverterLayer:
             )  # only the first N GDN layers keep their aux in DRAM (L1 headroom for the ring's CCL)
             if n_dram and sum(cfg.layer_types[i] == "linear_attention" for i in range(spec.index)) < n_dram:
                 aux = ttnn.DRAM_MEMORY_CONFIG
-            self.mix = L.GdnShard(mesh, unit, chip, aux=aux, rows=b.opts.live)
+            self.direct = (
+                gdn_direct.flags()
+            )  # QWEN4_GDN_DIRECT (default 0): drop the layout-glue programs around gdn_step, see gdn_direct.py
+            key = (
+                "gdn_out_direct",
+                b.opts.live,
+            )  # ONE out-projection-shard buffer for every GDN layer (L1: 4 KB per shard core, not 30x)
+            self.mix = L.GdnShard(
+                mesh, unit, chip, aux=aux, rows=b.opts.live, direct=self.direct, out_direct_buf=b.shared.get(key)
+            )
+            if self.direct & gdn_direct.OUT:
+                b.shared.setdefault(key, self.mix.out_d)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
             pu = b.opts.mtp_pair_users
@@ -397,6 +410,10 @@ class ConverterLayer:
             self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
 
     def hc_read(self, which, R):
+        if (
+            self.kind == "gdn" and which == "attn" and self.direct & gdn_direct.HC
+        ):  # block straight into the in-projection's activation shard
+            return self.hc[which].read(R, block_memory=self.mix.act_mc)
         return self.hc[which].read(R)
 
     def mixer(self, block, ctx):
