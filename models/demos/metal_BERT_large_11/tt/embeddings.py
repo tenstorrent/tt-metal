@@ -157,6 +157,13 @@ class TtEmbeddings:
             "position_ids": position_ids_tt_tensor,
         }
 
+    def layer_norm_output_dtype(self, layer_norm_input):
+        """The QKV matmul's input dtype, or None when the layernorm already produces it: an explicit dtype equal to
+        the input's still changes the program hash, and the layernorm would stop sharing its program with the
+        encoder's."""
+        dtype = self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"]
+        return None if layer_norm_input.dtype == dtype else dtype
+
     def __call__(
         self,
         input_ids: ttnn.Tensor,
@@ -231,7 +238,7 @@ class TtEmbeddings:
                 weight=self.layerNorm_gamma,
                 bias=self.layerNorm_beta,
                 memory_config=self.model_config["OP1_FUSED_QKV_MM_INPUT_MEMCFG"],
-                dtype=self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"],
+                dtype=self.layer_norm_output_dtype(position_embeddings_tt_tensor),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
             )
         else:
@@ -242,7 +249,7 @@ class TtEmbeddings:
                 weight=self.layerNorm_gamma,
                 bias=self.layerNorm_beta,
                 memory_config=self.model_config["OP1_FUSED_QKV_MM_INPUT_MEMCFG"],
-                dtype=self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"],
+                dtype=self.layer_norm_output_dtype(inputs_embeds),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
             )
         return embeddings_tt_tensor_layerNorm
