@@ -35,7 +35,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 SLOTS, STREAMS, HIDDEN, DIL = 9, 4, 2048, 3
@@ -82,6 +82,38 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
     return lp
 
 
+# ---- WP5: dead rows that route like a live row -------------------------------------------------------------------------------------------------
+# The rows 2B..31 of the carrier are dead (their outputs are never read).  After the PLE injection they are EXACTLY zero (``keep_x`` + ``down`` only carry the live rows), so from layer 1
+# on every dead row has the same all-zero router input, whose top-k is a fixed set of ~7 experts in the id range 0..63: chip 0 works on ~6 more experts per layer than the others at
+# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default off):
+#   ple: the PLE ``down`` matrix also copies row 0 of the second call into the dead rows (free: a constant, no op added); the dead rows then carry user 0's d row from layer 1 on, but their
+#        attention output stays 0, so they drift away from it: the router sees "a live-like row" (one more expert set, spread over the chips, not all in 0..63).
+#   moe: a 0/1 [32, 32] matmul (live rows identity, dead rows = row 0) on the MoE input of every layer incl. the MTP layer (41 small matmuls): the dead rows' router input IS live row 0's, so
+#        their top-k is row 0's and NO extra expert is activated (the kernel works on the union of the rows' experts; <= 32 rows per expert).
+# Live rows are untouched either way (identity rows of an exact 0/1 matmul; dead rows never feed a live row: the QSA lane permutations and RowShift read only live rows, GDN / MoE are
+# row-wise); the matmuls would carry a NaN / Inf of a dead row into the live rows (0 * Inf), the dead rows are finite copies of live rows.
+DEAD_ROW_MODES = ("off", "ple", "moe")
+
+
+def effective_dead_rows(mode: str, B: int) -> str:
+    """``mode`` validated; "off" when there are no dead rows (2 B == 32: B = 16)."""
+    if mode not in DEAD_ROW_MODES:
+        raise ValueError(f"v2_dead_rows must be one of {DEAD_ROW_MODES}, got {mode!r}")
+    return mode if 2 * B < ROWS else "off"
+
+
+def dead_fill_matrices(B: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(fill, down_fill)`` 0/1 [32, 32]: ``fill @ x`` = x on rows < 2B, row 0 on the dead rows 2B..31; ``down_fill @ x`` = ``RowShift.down`` (rows 0..B-1 -> B..2B-1) plus row 0 on the dead rows."""
+    if not 1 <= B < ROWS // 2:
+        raise ValueError(f"dead rows need B < 16, got {B}")
+    fill = torch.zeros(ROWS, ROWS)
+    fill[: 2 * B, : 2 * B] = torch.eye(2 * B)
+    fill[2 * B :, 0] = 1
+    down_fill = shift_matrices(B)[1].clone()
+    down_fill[2 * B :, 0] = 1
+    return fill, down_fill
+
+
 class ChipMismatch(RuntimeError):
     """The devices of the ring disagree on a value that must be identical (the gathered head's verdict / draft rows): the accept decision would diverge."""
 
@@ -91,8 +123,9 @@ class V2Ctx:
     scratch GDN output.  ``pairs`` (1x4 mesh, canonical rows): the QSA pair of every device; the lane permutations are then per-device composites.
     """
 
-    def __init__(self, mesh, B: int, h: int, shared: dict, pairs=None):
+    def __init__(self, mesh, B: int, h: int, shared: dict, pairs=None, dead_rows: str = "off"):
         self.mesh, self.B, self.h = mesh, B, h
+        self.dead_rows = effective_dead_rows(dead_rows, B)
         self.pairs = None if pairs is None else [int(p) for p in pairs]
         self.pd = None
         if self.pairs is not None:
@@ -100,6 +133,11 @@ class V2Ctx:
 
             self.pd = PerDevice(mesh)
         self.shift = RowShift(mesh, B)
+        self.p_fill = self.p_dn_fill = None
+        if self.dead_rows != "off":
+            fill, down_fill = dead_fill_matrices(B)
+            self.p_fill = _dev(mesh, fill.reshape(1, 1, ROWS, ROWS))
+            self.p_dn_fill = _dev(mesh, down_fill.reshape(1, 1, ROWS, ROWS))
         out2 = shared.get("gdn_out2")
         if out2 is None:
             out2 = shared["gdn_out2"] = ttnn.from_torch(
@@ -136,6 +174,14 @@ class V2Ctx:
                 P = lane_perm_matrix(self.B, self.h, pair).reshape(1, 1, ROWS, ROWS)
                 self._perms[key] = (_dev(self.mesh, P), _dev(self.mesh, P.transpose(-1, -2)), self.ckc)
         return self._perms[key]
+
+    def fill_dead(self, block):
+        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it)."""
+        return self.shift._mm(self.p_fill, block)
+
+    def down(self, x):
+        """``RowShift.down`` of the PLE second call (``ple`` mode: also fills the dead rows with row 0)."""
+        return self.shift._mm(self.p_dn_fill, x) if self.dead_rows == "ple" else self.shift.down(x)
 
     def set_accept(self, acc: np.ndarray):
         a = torch.as_tensor(acc, dtype=torch.float32)
@@ -194,7 +240,7 @@ class PleLaneRing:
             ttnn.where(self.write_masks[c], self.stash_buf[c], self.ring, output_tensor=self.ring)
 
 
-def ple_two_v2(ple, hook: PleLaneRing, rows1, rows2, h, shift: RowShift):
+def ple_two_v2(ple, hook: PleLaneRing, rows1, rows2, h, shift: RowShift, down=None):
     """``mtp_rows.ple_two`` on the lane ring: both calls read the pre-round ring (the taps are >= 2 positions back), nothing is written until ``commit``."""
     hook.call = 0
     h1, _ = ple.step(rows1, h)
@@ -202,7 +248,7 @@ def ple_two_v2(ple, hook: PleLaneRing, rows1, rows2, h, shift: RowShift):
     hs = shift.up(h)
     h2s, _ = ple.step(rows2, hs)
     ttnn.deallocate(hs)
-    lo = shift.down(h2s)
+    lo = (down or shift.down)(h2s)
     ttnn.deallocate(h2s)
     top = shift.keep_x(h1)
     ttnn.deallocate(h1)
@@ -252,6 +298,9 @@ class ExpertLog:
                 round(float(np.mean([m[d] for m in mean])), 3) for d in range(len(self.ranges))
             ]
             out[f"per_layer_{tag}"] = {int(k): [round(x, 2) for x in m] for (k, _), m in zip(sorted(per.items()), mean)}
+            out[f"mean_busiest_chip_{tag}"] = round(
+                float(np.mean([max(m) for m in mean])), 3
+            )  # the busiest chip of every layer bounds the step
         return out
 
 
@@ -292,11 +341,13 @@ class MtpV2Model(Qwen4Model):
         self.check_chips = bool(
             getattr(self.parts, "multi", False)
         )  # every round: the verdict / draft rows must be identical on all devices
-        self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs)
+        self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         self.draft.layer.enable_v2(self.v2)
+        if self.v2.dead_rows == "moe":
+            self.draft.block_hook = self.v2.fill_dead
         self.expert_log = None  # ``ExpertLog`` (eager rounds only)
         self.ple_rows2 = self.ple_lane = None
         if self.uses_ple:
@@ -319,7 +370,7 @@ class MtpV2Model(Qwen4Model):
 
     # ---- the round body ---------------------------------------------------------------------------------------------------------------
     def _ple(self, R):
-        return ple_two_v2(self.parts.ple, self.ple_lane, self.ple_rows, self.ple_rows2, R, self.v2.shift)
+        return ple_two_v2(self.parts.ple, self.ple_lane, self.ple_rows, self.ple_rows2, R, self.v2.shift, self.v2.down)
 
     def _stage_body(self, st, ctx):
         p = self.parts
@@ -336,7 +387,12 @@ class MtpV2Model(Qwen4Model):
             reduced = yield Seam("allreduce", i, "attn", partial)
             R = layer.hc_write("attn", reduced, R, coef)
             block, coef = layer.hc_read("mlp", R)
-            partial = layer.moe(block, lc)
+            if self.v2.dead_rows == "moe":
+                moe_in = self.v2.fill_dead(block)
+                partial = layer.moe(moe_in, lc)
+                ttnn.deallocate(moe_in)
+            else:
+                partial = layer.moe(block, lc)
             if self.expert_log is not None:
                 self.expert_log.record(i, layer)
             reduced = yield Seam("allreduce", i, "mlp", partial)

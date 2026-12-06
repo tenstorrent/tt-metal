@@ -17,6 +17,7 @@ Carried between chunks (``Carry``): the fp32 state and the 3-row raw halo.  ``ha
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 
@@ -59,8 +60,11 @@ def _scan_constants(mesh):
 class GdnPrefill:
     """One GDN head shard of one layer (``unit`` = converter files of the layer, ``chip`` = the shard) as a prefill core on one chip."""
 
-    def __init__(self, mesh, unit, chip: int):
+    def __init__(self, mesh, unit, chip: int, g_offset: float | None = None):
         self.mesh = mesh
+        # compensation of the scan op's TF32 truncation of the carried state (RESULT.md "prefill state gain"): g += g_offset per token before the
+        # op; default QWEN4_GDN_PREFILL_G_OFFSET (0 = off, the op unchanged).  UNMEASURED on a device.
+        self.g_offset = float(os.environ.get("QWEN4_GDN_PREFILL_G_OFFSET", "0")) if g_offset is None else g_offset
         up = lambda t, dtype, layout=ttnn.TILE_LAYOUT: ttnn.from_torch(  # noqa: E731
             t.contiguous(), dtype=dtype, layout=layout, device=mesh, memory_config=DRAM
         )
@@ -114,6 +118,8 @@ class GdnPrefill:
         )  # fmt: skip
         ttnn.deallocate(a)
         ttnn.deallocate(b)
+        if self.g_offset:
+            g = ttnn.add(g, self.g_offset)
         if t_valid != tp:
             valid = torch.zeros(1, tp, 1)
             valid[:, :t_valid] = 1.0

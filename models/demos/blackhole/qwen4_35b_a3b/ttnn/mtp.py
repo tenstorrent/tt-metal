@@ -66,6 +66,7 @@ class MtpDraft:
         self.draft_row = parts.alloc_token_row()  # fp32 [1,1,1,32]: the draft id of every lane (resolve output)
         self.cand = None
         self.moe_hook = None  # WP4 diagnostics: ``f(layer_index, layer)`` after the MTP layer's MoE (eager only; ``mtp_v2.ExpertLog``)
+        self.block_hook = None  # WP5: ``f(block) -> block`` on the MoE input (V2 dead rows copy a live row: ``V2Ctx.fill_dead``); the hook's tensor is freed after the MoE
 
     # ---- the input fusion --------------------------------------------------------------------------------------------------
     def fuse(self, R, ids):
@@ -110,7 +111,10 @@ class MtpDraft:
         reduced = yield _seam("allreduce", MTP_LAYER_INDEX, "attn", partial)
         R = layer.hc_write("attn", reduced, R, coef)
         block, coef = layer.hc_read("mlp", R)
-        partial = layer.moe(block, lc)
+        moe_in = block if self.block_hook is None else self.block_hook(block)
+        partial = layer.moe(moe_in, lc)
+        if moe_in is not block:
+            ttnn.deallocate(moe_in)
         if self.moe_hook is not None:
             self.moe_hook(MTP_LAYER_INDEX, layer)
         reduced = yield _seam("allreduce", MTP_LAYER_INDEX, "mlp", partial)
