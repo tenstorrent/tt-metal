@@ -22,6 +22,7 @@
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "metal/ops/scatter_to_dense/scatter_to_dense.hpp"
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
 #include "nb_export_enum.hpp"
@@ -792,6 +793,19 @@ void py_module(nb::module_& m) {
             nb::arg("compute_dgamma") = true,
             nb::arg("gate") = nb::none(),
             "Backward of rmsnorm_fw -> [dL/dinput, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+        py_metal.def(
+            "scatter_to_dense",
+            &ttml::metal::scatter_to_dense,
+            nb::arg("ids"),
+            nb::arg("k"),
+            nb::arg("local_V"),
+            nb::arg("values") = nb::none(),
+            nb::arg("cluster_axis") = nb::none(),
+            nb::arg("first_v") = 0U,
+            "Dense [N, 1, S, local_V] TILE bf16 rows from k global ids per row (ROW_MAJOR UINT32, N leading, N * S * k "
+            "elements) and their values ([N, 1, S, k] TILE bf16; 1.0 when None). Each device keeps the ids in its "
+            "vocabulary window [first_v + r * local_V, first_v + (r + 1) * local_V), r its coordinate on cluster_axis "
+            "(0 without one), at column id - window start; every other element is zero.");
     }
 }
 
