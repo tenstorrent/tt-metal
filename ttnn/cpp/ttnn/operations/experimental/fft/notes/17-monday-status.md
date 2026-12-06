@@ -8,9 +8,20 @@
 
 ## TL;DR (one sentence)
 
-The ttnn.experimental.fft composed 2-D path on Blackhole now runs 4096² in **61 ms,
-a 16× speedup over the 988 ms the cryo-EM customer measured 3 weeks ago**, with
-accuracy preserved at 1e-7, and a concrete roadmap to ~5-10 ms.
+The ttnn.experimental.fft composed 2-D path on Blackhole runs 4096² real-input
+in **72 ms (kernels only), a 13.7× speedup over the 988 ms the cryo-EM customer
+measured 3 weeks ago**, with accuracy preserved at 1e-7, and a concrete roadmap
+to ~5-10 ms.
+
+## Per-frame 4096² 2-D breakdown (BH, measured Dec 6)
+
+| pass                       | time     | % of total |
+|----------------------------|----------|------------|
+| row (rfft-r4 BH, 2f-D)     | 28.07 ms | 39%        |
+| col (complex SPL)          | 43.99 ms | 61%        |
+| **total (kernels only)**   | **72.06 ms** | **100%** |
+
+→ Col pass is now the bottleneck. M2 (Hermitian symmetry) cuts it ~40% → total ~55 ms.
 
 ---
 
