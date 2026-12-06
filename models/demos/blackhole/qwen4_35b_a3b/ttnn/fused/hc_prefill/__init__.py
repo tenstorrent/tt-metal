@@ -80,7 +80,7 @@ class HCPrefillFused:
     ``norm_cores``: cores per branch of the norm program (<= 27 on the 11 x 10 grid)."""
 
     def __init__(
-        self, stock, host_w, *, cols_gate: int = 8, cols_write: int = 8, norm_cores: int = 27, sigmoid_mode: int = 2
+        self, stock, host_w, *, cols_gate: int = 2, cols_write: int = 8, norm_cores: int = 27, sigmoid_mode: int = 2
     ):
         if not stock.inject or stock.n != 288:
             raise ValueError("HCPrefillFused takes the injecting HC form (n = 288)")
