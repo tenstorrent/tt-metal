@@ -191,7 +191,7 @@ ProgramDescriptor BernoulliDeviceOperation::BernoulliProgramFactory::create_desc
     compute_desc.compile_time_args = compute_compile_time_args;
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = true,  // must always be true, otherwise generated floats are in [0.4, 0.5]
+        .fp32_dest_acc_en = true,  // the Float32 intermediate needs FP32 draws; a 16-bit Dest stores 16-bit ones
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode,
     };
