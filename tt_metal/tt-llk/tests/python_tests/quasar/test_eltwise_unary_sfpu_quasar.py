@@ -2401,13 +2401,14 @@ def test_eltwise_unary_sfpu_quasar(
     )
 
 
-# Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group.
+# Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
+# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Sigmoid],
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
