@@ -117,6 +117,14 @@ def v2_absorb_on() -> bool:
     return os.environ.get("QWEN4_V2_ABSORB", "0") == "1"
 
 
+def feed_levels() -> frozenset:
+    """``QWEN4_V2_FEED_THREAD`` (default off, D-184): ``c1`` = the GDN commit's address check runs in the verdict wait instead of between the verdict and the commit launch (same check, every round)."""
+    v = os.environ.get("QWEN4_V2_FEED_THREAD", "0")
+    if v not in ("0", "c1"):
+        raise ValueError(f"QWEN4_V2_FEED_THREAD must be 0 or c1, got {v!r}")
+    return frozenset() if v == "0" else frozenset({"c1"})
+
+
 def effective_dead_rows(mode: str, B: int) -> str:
     """``mode`` validated; "off" when there are no dead rows (2 B == 32: B = 16)."""
     if mode not in DEAD_ROW_MODES:
@@ -389,6 +397,7 @@ class MtpV2Model(Qwen4Model):
     phase_s = (
         None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
     )
+    _addr_checked = False  # this round's ``GdnCommit.check_addresses`` already ran in the verdict wait (``QWEN4_V2_FEED_THREAD=c1``): ``commit`` skips it
     _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
 
     def __init__(self, *a, draft_factory=None, **kw):
@@ -585,6 +594,12 @@ class MtpV2Model(Qwen4Model):
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
         tp = self._ph("stages_launch", tp)
+        self._addr_checked = False
+        if (
+            self.committer is not None and "c1" in feed_levels()
+        ):  # the host idles until the verdict: the ~210 address reads of the GDN commit run now (counted in read_wait)
+            self.committer.check_addresses()
+            self._addr_checked = True
         y, dd = self._read_verdict_rows()
         self._ph("read_wait", tp)
         self.stats["steps"] += 1
@@ -683,7 +698,11 @@ class MtpV2Model(Qwen4Model):
         else:
             if self.v2.mutate_ring:
                 raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
-            self.committer.set_accept(acc)
+            if self._addr_checked:  # checked in this round's verdict wait (c1)
+                self.committer.set_accept(acc, check=False)
+            else:
+                self.committer.set_accept(acc)
+            self._addr_checked = False
             if steps <= 3:
                 phase("commit_accept_uploaded", n=steps - 1)
         if self.ple_lane is not None:
