@@ -1464,3 +1464,25 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   - Not chosen: more score cores at B=16 (43 is every core the layer has free; 64 would cut the pass and the
     reads by 1/3 but needs the GR / router placement to give up cores); a fused score + threshold pass (the
     threshold needs every user's histogram first: it is the round trip it would remove, ~5 µs).
+- Context growth, compressed-key reads (qsa_ctx, snapshot dc0dc33bfea, devlog 20261205T225102_qsa_ctx; traced
+  40 layers + head, distinct tokens, release defaults, one run each, µs/step; QMK_ABL_QSA=1 = QSA_DBG_NOKC: every
+  compressed-key DRAM read skipped, sync kept, output invalid):
+
+  | B, ctx | off | NOKC | change |
+  |---|---|---|---|
+  | B=16 4K | 16998 | 16927 | -71 |
+  | B=16 32K | 19528 | 19422 | -106 |
+  | B=32 4K | 29768 | 29725 | -43 |
+  | B=32 32K | 35689 | 35836 | +147 |
+
+  - The reads bound at <= ~0.1 ms/step at B=16 and B=32 32K, under the 0.3 ms bar: the two-batch KC read pipeline
+    (two batches of <= 4 tile rows in flight per read barrier in br_score) is not built.
+  - Context growth 4K -> 32K costs 2.53 ms/step at B=16 and 5.92 at B=32 (traced), and the reads are not it. Probe
+    build (B=16, layer core list, latest core; probe-build estimate): score issued 85 -> 167 µs and top-k done 131 ->
+    283; with NOKC score issued is still 158 at 32K. So the score phase is bound by the issue loop and the TRISC
+    consuming the tiles, and the top-k by the key passes (h1 at 191, h2 at 244 at 32K), both in proportion to keys per
+    core. The gathers (~120 µs) do not grow with context. NOKC's own 32K probe totals (528-543 µs vs 446) are larger
+    because its garbage scores change the candidate counts; not used.
+  - The key-proportional work scales with keys per score core. The indexer is replicated on every chip (each chip
+    scores all ctx/4 keys of every user), so a sequence split over the 4 chips (each chip a quarter of the keys, a
+    cross-chip top-k merge per radix round) would cut it by ~3/4. Not built (REPORT, What was not done).
