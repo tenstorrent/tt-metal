@@ -29,8 +29,8 @@ Two modes (``GEMMA4_PREFILL_MM_PLAN_KB``):
 * ``free``: in0_block_w is planned too (the largest that fits): faster, but the fp32 K sum is grouped differently
   (outputs within one bf16 ulp, PCC 1.0000000 per op); every caller takes it.
 
-``GEMMA4_PREFILL_MM_PLAN`` = 1 / 0 overrides the default (on for Blackhole, for the measured models' weights,
-``PREFILL_MM_PLAN_DEFAULT_HIDDEN``). Calls below
+``GEMMA4_PREFILL_MM_PLAN`` = 1 / 0 overrides the default (on for Blackhole: in the keep mode that is the
+``DramShardedLinear`` calls of the dense models, bitwise their own configs). Calls below
 ``GEMMA4_PREFILL_MM_PLAN_MIN_ROWS`` rows (default 1024: the short-prompt buckets keep the configs their TTFT was
 measured with) and rows that are not a tile multiple keep the caller's path.
 """
@@ -52,10 +52,6 @@ _T_SLAB_NS = 15000.0
 _OUT_BYTES_PER_NS = 320.0
 _MAX_KB = 17
 _MAX_SLABS = 4
-# hidden sizes where the plan is on by default: the 12B (3840). The 26B's (2816) dense projections are interleaved
-# DecodeLinear weights, which plan only in the free mode (GEMMA4_PREFILL_MM_PLAN_KB=free), so 2816 is no default; the
-# 31B (5376) and the rest keep their own configs unless GEMMA4_PREFILL_MM_PLAN=1
-PREFILL_MM_PLAN_DEFAULT_HIDDEN = (3840,)
 PREFILL_MM_PLAN_MIN_ROWS = int(os.environ.get("GEMMA4_PREFILL_MM_PLAN_MIN_ROWS", "1024"))
 
 
@@ -67,13 +63,14 @@ def prefill_mm_plan_keep_kb() -> bool:
     return mode == "keep"
 
 
-def prefill_mm_plan_enabled(k=None, n=None) -> bool:
-    """``GEMMA4_PREFILL_MM_PLAN`` when set, else on for Blackhole for a weight of one of the measured models' hidden
-    sizes (``PREFILL_MM_PLAN_DEFAULT_HIDDEN``: ``k`` or ``n``)."""
+def prefill_mm_plan_enabled() -> bool:
+    """``GEMMA4_PREFILL_MM_PLAN`` when set, else on for Blackhole. Which calls plan follows the mode
+    (``prefill_mm_plan_keep_kb``): keep plans the callers that know their own K block (``DramShardedLinear``), free
+    plans every caller (the interleaved ``DecodeLinear`` weights of the MoE build too)."""
     env = os.environ.get(PREFILL_MM_PLAN_ENV, "").strip().lower()
     if env:
         return env in ("1", "true", "yes", "on")
-    return is_blackhole() and (k in PREFILL_MM_PLAN_DEFAULT_HIDDEN or n in PREFILL_MM_PLAN_DEFAULT_HIDDEN)
+    return is_blackhole()
 
 
 def cb_bytes(per_core_M, per_core_N, in0_block_w, weight_tile_bytes, fp32_acc):

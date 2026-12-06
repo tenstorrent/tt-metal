@@ -241,6 +241,58 @@ def test_point_to_point_with_device_delay(mesh_device, shape_coords_layout, dtyp
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize(
+    "dtype, layout",
+    [
+        (ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+        (ttnn.float32, ttnn.TILE_LAYOUT),
+        (ttnn.float32, ttnn.ROW_MAJOR_LAYOUT),
+        (ttnn.uint32, ttnn.TILE_LAYOUT),
+        (ttnn.bfloat8_b, ttnn.TILE_LAYOUT),
+        (ttnn.bfloat4_b, ttnn.TILE_LAYOUT),
+    ],
+)
+@pytest.mark.parametrize("shape", [(1, 1, 32, 32), (1, 1, 64, 160), (1, 1, 32, 7168)])
+def test_point_to_point_intermediate_page_is_packet(mesh_device, dtype, layout, shape):
+    coords = ((0, 0), (0, 1))
+    devices = prod(list(mesh_device.shape))
+    multi_device_shape = tuple(s * (devices if i == 0 else 1) for i, s in enumerate(shape))
+
+    lcoord0, lcoord1 = (_linear_coord(c, list(mesh_device.shape)) for c in coords)
+    coord0, coord1 = (ttnn.MeshCoordinate(c) for c in coords)
+    idx_start0, idx_end0 = lcoord0 * shape[0], (lcoord0 + 1) * shape[0]
+    idx_start1, idx_end1 = lcoord1 * shape[0], (lcoord1 + 1) * shape[0]
+
+    input_tensor_torch = torch.zeros(multi_device_shape, dtype=torch.float32)
+    input_tensor_torch[idx_start0:idx_end0] = torch.rand(shape, dtype=torch.float32) * 8 - 4
+    input_tensor = ttnn.from_torch(
+        input_tensor_torch,
+        dtype=dtype,
+        layout=layout,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+    )
+
+    # One intermediate page is one fabric packet, whatever the input layout or dtype.
+    spec = ttnn._ttnn.operations.point_to_point.p2p_compute_intermediate_tensor_spec(
+        input_tensor, coord0, coord1, ttnn.Topology.Linear
+    )
+    assert spec.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert spec.compute_page_size_bytes() == spec.shape[-1] * 1  # uint8 elements: row bytes == packet bytes
+    logger.info(f"intermediate spec: shape={spec.shape} page_size={spec.compute_page_size_bytes()}")
+
+    sent_tensor = ttnn.point_to_point(input_tensor, coord0, coord1, topology=ttnn.Topology.Linear)
+
+    # Reference is the device tensor read back, so block-float quantization cancels out.
+    expected = ttnn.to_torch(input_tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    sent_tensor_torch = ttnn.to_torch(sent_tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    assert_equal(expected[idx_start0:idx_end0], sent_tensor_torch[idx_start1:idx_end1])
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 def test_point_to_point_optional_intermediate(mesh_device):
     shape, coords = ((1, 1, 1, 16), ((0, 0), (0, 1)))
 
@@ -269,13 +321,41 @@ def test_point_to_point_optional_intermediate(mesh_device):
         input_tensor, coord0, coord1, ttnn.Topology.Linear
     )
 
-    torch_intermediate = torch.zeros(tuple(spec.shape), dtype=torch.bfloat16)
+    torch_intermediate = torch.zeros(tuple(spec.shape), dtype=torch.uint8)
     tt_intermediate = ttnn.from_torch(torch_intermediate, spec=spec, device=mesh_device)
     sent_tensor = ttnn.point_to_point(
         input_tensor, coord0, coord1, topology=ttnn.Topology.Linear, intermediate_tensor=tt_intermediate
     )
     sent_tensor_torch = ttnn.to_torch(sent_tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
     assert_equal(input_tensor_torch[idx_start0:idx_end0, :, :, :], sent_tensor_torch[idx_start1:idx_end1, :, :, :])
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+def test_point_to_point_rejects_intermediate_with_input_layout(mesh_device, expect_error):
+    shape, coords = ((1, 1, 32, 32), ((0, 0), (0, 1)))
+    devices = prod(list(mesh_device.shape))
+    multi_device_shape = tuple(s * (devices if i == 0 else 1) for i, s in enumerate(shape))
+    coord0, coord1 = (ttnn.MeshCoordinate(c) for c in coords)
+
+    input_tensor = ttnn.from_torch(
+        torch.zeros(multi_device_shape, dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+    )
+    # An intermediate that keeps the input's dtype and TILE layout does not have one packet per page.
+    stale_intermediate = ttnn.from_torch(
+        torch.zeros((2, 2048), dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "Intermediate tensor spec"):
+        ttnn.point_to_point(
+            input_tensor, coord0, coord1, topology=ttnn.Topology.Linear, intermediate_tensor=stale_intermediate
+        )
 
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
@@ -327,3 +407,14 @@ def test_point_to_point_cache_hit_with_output_tensor(mesh_device):
 
     assert_equal(in1_torch[idx_start0:idx_end0, :, :, :], out1_torch[idx_start1:idx_end1, :, :, :])
     assert_equal(in2_torch[idx_start0:idx_end0, :, :, :], out2_torch[idx_start1:idx_end1, :, :, :])
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("row_bytes", [16, 32, 48, 64, 96, 128])
+@pytest.mark.parametrize("rows", [3, 8, 16])
+def test_point_to_point_small_row_major_rows(mesh_device, dtype, row_bytes, rows):
+    # Row sizes below and around the 64 B DRAM alignment.
+    width = row_bytes // torch.tensor([], dtype=dtype).element_size()
+    test_point_to_point(mesh_device, ((1, 1, rows, width), ((0, 0), (0, 1)), ttnn.ROW_MAJOR_LAYOUT), dtype)

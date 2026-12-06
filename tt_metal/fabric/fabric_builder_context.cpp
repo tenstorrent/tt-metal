@@ -247,6 +247,7 @@ std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_con
         .direction = direction,
         .arch = fabric_context_.get_hal().get_arch(),
         .vc2_forwards = intermesh_vc_config_.vc2_forwards,
+        .inter_domain = intermesh_vc_config_.inter_domain,
     };
 
     // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
@@ -427,6 +428,7 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
         TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no UDM or mux");
         config.vc2_forwards = true;
+        config.inter_domain = true;
     }
 
     if (fabric_context_.get_rtoptions().get_enable_fabric_host_rdma()) {
