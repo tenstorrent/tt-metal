@@ -24,7 +24,9 @@
  * Uses llk_math_custom_mm.h as the low-level implementation.
  *************************************************************************/
 
-template <bool transpose = false, CustomMmDestLayout layout = CustomMmDestLayout::Default>
+// clear_src matches the compute API's signature (Blackhole hands a cleared SrcB bank from unpack to math). The
+// Wormhole unpack init zeroes SrcB with UNP_ZEROSRC, which sets no dvalid, so math has no bank to give back.
+template <bool transpose = false, CustomMmDestLayout layout = CustomMmDestLayout::Default, bool clear_src = true>
 inline void llk_math_custom_mm_init(
     const std::uint32_t operand0, const std::uint32_t operand1, const std::uint32_t ct_dim = 1) {
     SAN_HOOK(unsupported());

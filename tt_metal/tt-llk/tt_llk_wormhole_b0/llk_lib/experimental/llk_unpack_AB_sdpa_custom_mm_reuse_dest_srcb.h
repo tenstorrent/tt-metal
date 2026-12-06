@@ -77,7 +77,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_(
     {
         for (std::uint32_t nt = 0; nt < nt_dim; nt++)
         {
-            TTI_UNPACR_COMMON(SrcA, 0b00000000, 1); // V tile, set dvalid
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // V tile, set dvalid
             bump_base<THCON_SEC0_REG3_Base_address_ADDR32>(GPR_ADDR_A, nt + 1 == nt_dim ? GPR_INNER_A : GPR_BLOCK_A);
         }
     }
