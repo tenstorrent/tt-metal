@@ -127,3 +127,16 @@ only as an inert constant because the read-only golden conftest reads it. Shim o
 0 refusals, all tests pass. Host-inclusive wall-clock A/B (no device profiler in this build): every device-filled
 form is faster than stock (p1 580 vs 1403 us, 8192x3072 103 vs 264 us, L1 forms 46-49 vs 74-78 us); no form ties
 or loses. Host-written forms launch 0 programs on both sides (tie by construction).
+
+### [ ] Refinement 7 — No host write: every device output of g6_zeros is written by a device program
+
+**Type**: feature
+
+**Goal**: `g6_zeros` must never create the values of a device tensor on the host and upload them. For every call with a device the output is written by a device program of this op, for every form that Refinement 4 and 5 sent to native's host path: ROW_MAJOR, the integer dtypes (uint8, uint16, uint32, int8, int32), bfloat4_b, small TILE tensors, and sharded placements (height, width and block sharded, in L1 and in DRAM). The user's rule: a host write is a fallback to the way ttnn does it, and the op library exists to be faster than that; the only host-side result allowed is the host tensor that a call without a device returns (nothing is written to a device there).
+
+**Task**: delete `_host_write`, `_native_writes_from_host` and the `torch` import for every call with a device. All bytes of a zero tensor are zero for every dtype (bfloat8_b and bfloat4_b included), so the existing bank-affine writer needs only the page count and page size of the form (ROW_MAJOR page = one row aligned to the buffer type's alignment; TILE page = one tile of the dtype). Interleaved DRAM and L1: reuse the existing plan with the new page sizes. Sharded output: write a second plan and kernel (or extend the kernel) in which each core that owns shard pages writes zeros into its own shard through the output's TensorAccessor (page id to NoC address), one program per call; zero-volume shapes allocate and launch nothing (there is nothing to write). The output must equal native's in values, shape, padded shape, dtype, layout, memory config and tensor topology. Keep one program per call, and keep the Refinement 2 speed on the forms the device filled before.
+
+**Done when**:
+- `grep -n "from_torch\|copy_host_to_device\|to_device\|torch.zeros" ttnn/ttnn/operations/g6_zeros/*.py` finds nothing except the host tensor returned when `device is None`.
+- The unit and golden tests that asserted zero programs for the host-written forms now assert exactly one program (or none for zero volume); the golden suite, the unit tests and `test_g6_zeros_ttnn_calls.py` (every call form of ttnn's own tests, sharded included) pass on a healthy chip.
+- The A/B against stock on the production scenarios (Qwen 2237, 2239, 2240, FLUX) is measured in device kernel duration per call, programs per call and host time per call; list every case that is slower than stock and fix it in this refinement (stock's host-written forms launch no program, so the device time of such a case cannot tie: compare its host time per call and keep it as low as the device program allows).
