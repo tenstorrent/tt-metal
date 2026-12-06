@@ -142,7 +142,7 @@ def test_set_lane_pos_geometry(on, users, rpu, pair):
     block = users * rpu
     fake = SimpleNamespace(
         live=live, rpu=rpu, global_row0=block * pair, row0=block * pair, block=block, shape=s, perm_in=None,
-        chain=SimpleNamespace(set_inputs=lambda h: got.append(h)),
+        chain=SimpleNamespace(set_inputs=lambda h: got.append(h)), _lane_tables=lambda si, cos: si.host_lanes,
     )  # fmt: skip
     QsaShard.set_lane_pos(fake, full, cos, sin)
     P = got[0]["it_pos"][0].reshape(32).tolist()

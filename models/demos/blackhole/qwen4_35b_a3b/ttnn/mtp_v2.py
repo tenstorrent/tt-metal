@@ -25,6 +25,8 @@ Prefill = forced-accept rounds over the prompt pairs (x = p[t], d = p[t+1], the 
 
 from __future__ import annotations
 
+import logging
+import os
 import time
 from dataclasses import dataclass
 
@@ -33,10 +35,12 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
 
+logger = logging.getLogger(__name__)
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 SLOTS, STREAMS, HIDDEN, DIL = 9, 4, 2048, 3
 
@@ -85,7 +89,7 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 # ---- WP5: dead rows that route like a live row -------------------------------------------------------------------------------------------------
 # The rows 2B..31 of the carrier are dead (their outputs are never read).  After the PLE injection they are EXACTLY zero (``keep_x`` + ``down`` only carry the live rows), so from layer 1
 # on every dead row has the same all-zero router input, whose top-k is a fixed set of ~7 experts in the id range 0..63: chip 0 works on ~6 more experts per layer than the others at
-# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default off):
+# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default moe (D-75; ``off`` = opt-out)):
 #   ple: the PLE ``down`` matrix also copies row 0 of the second call into the dead rows (free: a constant, no op added); the dead rows then carry user 0's d row from layer 1 on, but their
 #        attention output stays 0, so they drift away from it: the router sees "a live-like row" (one more expert set, spread over the chips, not all in 0..63).
 #   moe: a 0/1 [32, 32] matmul (live rows identity, dead rows = row 0) on the MoE input of every layer incl. the MTP layer (41 small matmuls): the dead rows' router input IS live row 0's, so
@@ -203,23 +207,32 @@ class PleLaneRing:
         self.call, self._tmp, self.slot_offset = 0, [], 0  # slot_offset != 0 = mutation sanity (a wrong per-lane slot)
 
     def _onehot(self, slots) -> torch.Tensor:
-        m = torch.zeros(SLOTS, 1, ROWS, 1)
-        for lane, s in enumerate(slots):
-            if s is not None:
-                m[s % SLOTS, 0, lane, 0] = 1
-        return m
+        """[9, 1, 32, 1] one-hot of ``slots[lane] % 9`` per lane (None = no slot: an all-zero column)."""
+        s = np.array([-1 if x is None else int(x) % SLOTS for x in slots], dtype=np.int64)
+        m = np.zeros((SLOTS, 1, ROWS, 1), dtype=np.float32)
+        lanes = np.flatnonzero(s >= 0)
+        m[s[lanes], 0, lanes, 0] = 1
+        return torch.from_numpy(m)
 
     def reset(self):
         _upload(torch.zeros(SLOTS, STREAMS, ROWS, HIDDEN), self.ring)
 
     def set_taps(self, pos):
+        pos = np.asarray(pos, dtype=np.int64)
         for c in range(2):
             for j in range(3):
-                _upload(self._onehot([int(p) + c + DIL * j + self.slot_offset for p in pos]), self.tap_masks[c][j])
+                _upload(self._onehot(pos + (c + DIL * j + self.slot_offset)), self.tap_masks[c][j])
+
+    def set_write0(self, pos):
+        """The commit's write mask of row 0 depends on the positions only: fed with the taps, before the stages, so it is off the critical path between the verdict and the commit."""
+        _upload(self._onehot(np.asarray(pos, dtype=np.int64)), self.write_masks[0])
+
+    def set_write1(self, pos, acc):
+        _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
 
     def set_writes(self, pos, acc):
-        _upload(self._onehot([int(p) for p in pos]), self.write_masks[0])
-        _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
+        self.set_write0(pos)
+        self.set_write1(pos, acc)
 
     # ---- PleDevice hooks
     def tap(self, j: int):
@@ -316,6 +329,11 @@ class MtpV2Model(Qwen4Model):
     """``Qwen4Model`` whose step is the V2 round (needs ``opts.mtp_lanes``, ``B = opts.live <= 16`` real users).  Plain stepping is NOT available (use a plain model of the
     same options minus ``mtp_lanes`` for the reference: G1')."""
 
+    phase_s = (
+        None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
+    )
+    _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
+
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         super().__init__(*a, **kw)
@@ -341,9 +359,17 @@ class MtpV2Model(Qwen4Model):
         self.check_chips = bool(
             getattr(self.parts, "multi", False)
         )  # every round: the verdict / draft rows must be identical on all devices
+        self.async_read = (
+            os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
+        )  # WP7a: one async D2H of both rows instead of two blocking reads (=0: the old reads)
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
+        self.committer = None  # F-GDN: ONE program commits every GDN layer's ring roles and state (QWEN4_GDN_COMMIT=1; unrun on a device)
+        if gdn_commit.enabled():
+            self.committer = gdn_commit.GdnCommit(
+                [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
+            )
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
@@ -357,6 +383,7 @@ class MtpV2Model(Qwen4Model):
         self._cm = None  # the commit trace
         self._override = None  # prefill rounds (eager): (lane u tokens, lane B + u tokens | None) for the MTP token row
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
+        self._write0_pos = None  # positions of the round whose PLE write mask of row 0 is already on the device (``round`` feeds it, ``commit`` consumes it)
 
     def set_expert_log(self, log) -> None:
         self.expert_log = log
@@ -364,6 +391,7 @@ class MtpV2Model(Qwen4Model):
 
     def reset_state(self):
         super().reset_state()
+        self._pending = False
         self.draft.reset()
         if self.ple_lane is not None:
             self.ple_lane.reset()
@@ -441,40 +469,76 @@ class MtpV2Model(Qwen4Model):
             self.parts.upload_ple_rows(st.view(torch.bfloat16), buf)
         return ctx_after
 
+    def _ph(self, name: str, t0: float) -> float:
+        t1 = time.perf_counter()
+        if self.phase_s is not None:
+            self.phase_s.setdefault(name, []).append(t1 - t0)
+        return t1
+
     def round(self, x: torch.Tensor, d: torch.Tensor, pos):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``."""
         t0 = time.perf_counter()
+        if (
+            self._pending
+        ):  # audit 3 (Q8): exactly one commit per round, enforced here because a replayed trace never runs Python
+            raise RuntimeError(
+                "MtpV2Model.round: the previous round was not committed (one commit per round, in order)"
+            )
         n, users, B = x.numel(), self.opts.users, self.B
         if n != B:
             raise ValueError(f"V2 rounds need all {B} users, got {n}")
         pos = np.asarray(pos, dtype=np.int64)
         if int(pos.max()) + 2 > self.opts.context:
             raise ValueError(f"position {int(pos.max())} + 2 exceeds the context {self.opts.context}")
+        tp = time.perf_counter()
         ids = torch.zeros(users, dtype=torch.int64)
         ids[:n], ids[B : B + n] = x, d
         self.parts.upload_ids(ids, self.ids4)
+        tp = self._ph("ids", tp)
         self._feed_positions(pos)
+        tp = self._ph("lane_pos", tp)
         ctx_after = None
         if self.uses_ple:
             ctx_after = self._feed_ple_round(x, d)
+            tp = self._ph("ple_rows", tp)
             self.ple_lane.set_taps(pos)
+            self.ple_lane.set_write0(pos)
+            self._write0_pos = pos.copy()
+            tp = self._ph("ple_taps", tp)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+        tp = self._ph("stages_launch", tp)
+        pending = None
+        if (
+            self.check_chips and self.async_read
+        ):  # the D2H of both rows queues behind the stage launches: one wake-up instead of two blocking reads
+            try:
+                pending = self.parts.read_all_async((self.token_row, self.draft.draft_row))
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - an API problem must not cost the round: fall back to the blocking reads for good
+                self.async_read = False
+                logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
         if self.check_chips:
-            y, dd = self._read_rows_checked()
+            y, dd = self._read_rows_checked(pending)
         else:
             y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
             dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        self._ph("read_wait", tp)
         self.stats["steps"] += 1
+        self._pending = True
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
-    def _read_rows_checked(self):
+    def _read_rows_checked(self, pending=None):
         """The verdict (``token_row``) and draft (``draft_row``) rows of every device: they come from the gathered head, so all devices must hold the same ids, else
-        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly."""
+        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly.  ``pending`` = ``parts.read_all_async`` of both rows.
+        """
         out = []
-        for name, row in (("verdict", self.token_row), ("draft", self.draft.draft_row)):
-            a = self.parts.read_tokens_all(row)  # [devices, users]
+        rows = (("verdict", self.token_row), ("draft", self.draft.draft_row))
+        got = self.parts.read_all_finish(pending) if pending is not None else None
+        for i, (name, row) in enumerate(rows):
+            a = got[i] if got is not None else self.parts.read_tokens_all(row)  # [devices, users]
             bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
             if bad:
                 raise ChipMismatch(
@@ -487,16 +551,35 @@ class MtpV2Model(Qwen4Model):
 
     # ---- commit ---------------------------------------------------------------------------------------------------------------------------
     def _commit_body(self):
-        for layer in self.layers:
-            layer.commit_v2()
+        if self.committer is not None:
+            self.committer.run()
+        else:
+            for layer in self.layers:
+                layer.commit_v2()
         if self.ple_lane is not None:
             self.ple_lane.commit()
 
     def commit(self, pos, acc):
-        """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on."""
-        self.v2.set_accept(np.asarray(acc))
+        """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on.
+        Exactly once per round (audit 3, Q8): a second commit would roll the ring roles / flip ``sel`` again."""
+        tp = time.perf_counter()
+        if not self._pending:
+            raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
+        self._pending = False
+        if self.committer is None:
+            self.v2.set_accept(np.asarray(acc))
+        else:
+            if self.v2.mutate_ring:
+                raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
+            self.committer.set_accept(acc)
         if self.ple_lane is not None:
-            self.ple_lane.set_writes(pos, acc)
+            if self._write0_pos is None or not np.array_equal(
+                self._write0_pos, np.asarray(pos)
+            ):  # the round of these positions did not feed it
+                self.ple_lane.set_write0(pos)
+            self.ple_lane.set_write1(pos, acc)
+            self._write0_pos = None
+        tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
             if self._cm is None:
                 self._commit_body()  # eager (compile), a real commit
@@ -504,6 +587,7 @@ class MtpV2Model(Qwen4Model):
                 self._cm, _ = self.driver.capture(self._commit_body)  # records only
             else:
                 self.driver.replay(self._cm, blocking=False)
+                self._ph("commit_launch", tp)
         else:
             self._commit_body()
 

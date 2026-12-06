@@ -67,6 +67,11 @@ KERNEL_ROOT = "models/demos/blackhole/qwen4_35b_a3b/ttnn/fused"
 
 
 def kernel_source(file: str) -> str:
+    override = os.environ.get(
+        "QWEN4_GDN2_KERNEL_DIR"
+    )  # the sim ladder's deliberately-broken kernel copies (tests/perf/gdn/sim_mutants.sh); never set in the model
+    if override:
+        return os.path.join(override, file)
     relative = f"{KERNEL_ROOT}/{NAME}/kernels/{file}"
     if not (fp.REPO_ROOT / relative).is_file():
         raise FileNotFoundError(f"fused kernel source {relative} is absent under {fp.REPO_ROOT}")
@@ -99,11 +104,15 @@ FOOTPRINT = os.environ.get("QWEN4_GDN2_FOOTPRINT", "full")
 # A compiler flag, no CB protocol change.  Watcher runs need QWEN4_GDN2_OPT=Os.  In situ at 32 lanes: Os 279 us, O1 247, O2 223 (RESULT.md).
 COMPUTE_OPT = os.environ.get("QWEN4_GDN2_OPT", "O2") or None
 # footprint="model" and a multi-layer ring_commit never ran on a device (audit 2): refuse unless explicitly opted in for the audited smoke ladder
-UNRUN_OK = os.environ.get("QWEN4_GDN2_UNRUN_OK", "0") == "1"
+UNRUN_OK = None  # None = read QWEN4_GDN2_UNRUN_OK at CALL time (audit 3, A3-8); a test or an audited harness may force True / False
+
+
+def unrun_ok() -> bool:
+    return os.environ.get("QWEN4_GDN2_UNRUN_OK", "0") == "1" if UNRUN_OK is None else bool(UNRUN_OK)
 
 
 def require_unrun_ok(what):
-    if not UNRUN_OK:
+    if not unrun_ok():
         raise RuntimeError(
             f"gdn_step2: {what} has NEVER run on a device (audits/gdn_step2_audit_2.md, section 7 ladder). Set QWEN4_GDN2_UNRUN_OK=1 only for the "
             "audited first smoke: one chip, one job, TT_METAL_OPERATION_TIMEOUT_SECONDS=30, nothing else on the box."
@@ -191,8 +200,20 @@ def read_state2(state, rows: int) -> torch.Tensor:
     return host.permute(1, 2, 0, 3, 4).contiguous()
 
 
-def alloc_sel(mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, values: torch.Tensor | None = None):
-    """``sel``: uint32 row-major ``[1, 1, 1, 32]``, one word per lane (0 = S0 lives in slot 0)."""
+def check_flag_words(values, what="sel / accept", allow_nonbinary=False):
+    """Host-side contract (audit 3, A3-2): every word of a ``sel`` / ``accept`` upload is 0 or 1, checked where the tensor is built so the device never has
+    to normalise (``ttnn.ne`` on uint32 row-major has not run).  ``allow_nonbinary`` is for the plumbing smoke's normalisation probe only.
+    """
+    v = torch.as_tensor(values).reshape(-1)
+    if not allow_nonbinary and not bool(((v == 0) | (v == 1)).all()):
+        raise ValueError(f"{what} words must all be 0 or 1, got {sorted(set(v.tolist()))[:8]}")
+    return v
+
+
+def alloc_sel(mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, values: torch.Tensor | None = None, allow_nonbinary=False):
+    """``sel``: uint32 row-major ``[1, 1, 1, 32]``, one word per lane (0 = S0 lives in slot 0).  ``values`` must be 0 / 1 (``check_flag_words``)."""
+    if values is not None:
+        check_flag_words(values, "alloc_sel values", allow_nonbinary)
     host = torch.zeros(1, 1, 1, SEL_WORDS, dtype=torch.int32) if values is None else values.reshape(1, 1, 1, -1).int()
     return ttnn.from_torch(
         host, dtype=UINT32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=memory_config,
@@ -297,6 +318,50 @@ def _cb_descriptors(cores, items, footprint=None, depth_in=None):
 
 # the 40-layer model's L1: its persistent buffers start at 882,688 B and the CB region at 112,576 B (b2-gdn/RESULT.md, P3 in the model)
 MODEL_L1_BUDGET = 882688 - 112576
+RING_PAGES = (
+    QKV_WIDTH // 32
+)  # tile pages of one layer's [1, 1, rows, 2048] ring slice (rows <= 32): ``ring_page_base = RING_PAGES * layer``
+BF16_TILE_BYTES = 2048
+
+
+def extra_ring_bytes_per_core(layers=30, banks=110, tensors=1):
+    """Persistent L1 per core of ``tensors`` more stacked ring tensors (``[layers, 1, rows, 2048]`` bf16, interleaved over ``banks`` L1 banks).  gdn_step2
+    keeps FIVE stacked tensors (R0..R2, SA, SB) where the 1-row model keeps four (a, b, c, w1): one more = 30 x 64 x 2 KB / 110 = 35.7 KB per core.
+    """
+    return -(-tensors * layers * RING_PAGES * BF16_TILE_BYTES // banks)
+
+
+# Audit 3, A3-5: ``MODEL_L1_BUDGET`` is the 1-row kernel's number.  With step2's fifth persistent ring tensor in the 40-layer model the persistent L1
+# starts ~35.7 KB lower, so the budget is ``MODEL_L1_BUDGET_STEP2`` and the model footprint (758,784 B at 2-3 items) EXCEEDS it by ~24 KB: ``check_l1``
+# with it fails loudly, which is the point (levers: WP1_DESIGN.md section 8).  ``MODEL_L1_BUDGET`` itself is the right bar only for a standalone run
+# (smoke rungs 2-3: the footprint must not exceed the 1-row kernel's) and says nothing about the model.  The authoritative check is the first EAGER
+# ``run2`` with every persistent tensor of the real model resident (``first_call_probe``).
+MODEL_L1_BUDGET_STEP2 = MODEL_L1_BUDGET - extra_ring_bytes_per_core()
+
+
+def model_l1_budget(stage_dram="b", layers=30, banks=110):
+    """Persistent-L1 budget of the 40-layer model for a ring placement (the A3-5 plan): R0..R2 are always L1 (the kernel reads their 32 B sub-rows), the staged rows
+    A / B (the w1 / w2 roles) are L1 unless named in ``stage_dram`` ("", "b", "ab").  The kernel writes whole tile pages to them and never reads them back, so DRAM
+    interleaved works (ttsim: bit-identical to two naive steps, rows 4 / 32).  Today's V2 model keeps four L1 ring tensors (a, b, c, w1) and w2 in DRAM = ``"b"``:
+    the unchanged ``MODEL_L1_BUDGET`` (the model footprint then fits with ~11 KB to spare); ``""`` is the five-tensor case (``MODEL_L1_BUDGET_STEP2``, 24 KB over);
+    ``"ab"`` frees one more tensor (+35.7 KB per core)."""
+    l1_tensors = 3 + (0 if "a" in stage_dram else 1) + (0 if "b" in stage_dram else 1)
+    delta = extra_ring_bytes_per_core(layers, banks, abs(l1_tensors - 4))
+    return MODEL_L1_BUDGET - delta if l1_tensors > 4 else MODEL_L1_BUDGET + delta
+
+
+def first_call_probe(run, what="gdn_step2 first call"):
+    """Run ``run()`` (the first, eager launch with the model's persistent tensors resident) and turn the runtime's "static CB region clashes with L1
+    buffers" into an actionable message: that error is raised at program creation, the only exact measure of the in-model L1 headroom.
+    """
+    try:
+        return run()
+    except RuntimeError as e:
+        if "clash" in str(e) or "L1" in str(e):
+            raise RuntimeError(
+                f"{what}: the static CBs do not fit next to the resident persistent L1 buffers: {e}"
+            ) from e
+        raise
 
 
 def l1_bytes(items=3, footprint=None, depth_in=None):
@@ -315,6 +380,29 @@ def check_l1(items, budget=MODEL_L1_BUDGET, footprint=None, depth_in=None):
             f"{budget} B by {need - budget} B: use QWEN4_GDN2_FOOTPRINT=model (see WP1_DESIGN.md section 8)"
         )
     return need
+
+
+def check_ring_pages(ring, stage_a, stage_b, ring_page_base, rows):
+    """Audit 3, A3-1: the reader addresses ``ring_page_base + qkv_page`` of R0..R2, SA and SB through the NoC with no bounds check, so a wrong layer index, a
+    tile-vs-page unit slip or a stage tensor of another depth would read / write the next allocation silently.  Checked here: one identical
+    ``[layers, 1, rows, 2048]`` shape for the five tensors, ``ring_page_base`` a multiple of ``RING_PAGES`` (= 64 x layer) and the whole layer inside the
+    tensors.  ``ring_page_base != 0`` (stacked layers) has never run on a device: ``QWEN4_GDN2_UNRUN_OK=1``."""
+    shape = tuple(ring[0].shape)
+    for name, t in (("ring[1]", ring[1]), ("ring[2]", ring[2]), ("stage_a", stage_a), ("stage_b", stage_b)):
+        if tuple(t.shape) != shape:
+            raise ValueError(f"gdn_step2: {name} shape {tuple(t.shape)} != ring[0] shape {shape}")
+    if len(shape) != 4 or shape[1] != 1 or shape[2] != rows or shape[3] != QKV_WIDTH:
+        raise ValueError(f"gdn_step2: ring tensors must be [layers, 1, {rows}, {QKV_WIDTH}], got {shape}")
+    if ring_page_base % RING_PAGES or ring_page_base < 0:
+        raise ValueError(
+            f"gdn_step2: ring_page_base {ring_page_base} must be a non-negative multiple of {RING_PAGES} (tile pages, 64 x layer)"
+        )
+    if ring_page_base + RING_PAGES > shape[0] * RING_PAGES:
+        raise ValueError(
+            f"gdn_step2: ring_page_base {ring_page_base} + {RING_PAGES} pages lies outside the {shape[0]}-layer ring ({shape[0] * RING_PAGES} pages)"
+        )
+    if ring_page_base:
+        require_unrun_ok(f"run2 with ring_page_base={ring_page_base} (stacked layers)")
 
 
 def alloc_ring2(mesh, rows: int, memory_config=ttnn.L1_MEMORY_CONFIG, layers: int = 1):
@@ -353,17 +441,31 @@ def accept_mask(accept, rows):
     return ttnn.slice(col, [0, 0, 0, 0], [1, 1, rows, 1]) if rows != col.shape[2] else col
 
 
-def commit_step(sel, ring, stage_a, stage_b, accept, rows):
+ACCEPT_NORM = os.environ.get(
+    "QWEN4_GDN2_ACCEPT_NORM", "off"
+)  # "off" (the host contract is 0 / 1) | "ne" (UNRUN safety net)
+
+
+def commit_step(sel, ring, stage_a, stage_b, accept, rows, normalise=None):
     """After the verify, ONCE per step (``sel`` is XORed on every call), after the LAST layer, inside the trace: ``sel ^= accept`` and the ring
-    fix-up from the same ``accept``.  ``accept`` is normalised first (``!= 0`` -> 1; UNRUN: ``ttnn.ne`` on uint32 row-major has not executed on a
-    device, the next plumbing smoke checks it with a word of 2), so the sel flip (low bit) and the ring mask (non-zero) cannot disagree.
+    fix-up from the same ``accept``.  ``accept`` is 0 / 1 BY CONTRACT, checked on the host where it is built (``alloc_sel`` /
+    ``check_flag_words``), so both consumers read the same word.  ``normalise=True`` (or ``QWEN4_GDN2_ACCEPT_NORM=ne``) adds ``accept = ttnn.ne(accept, 0)``
+    first as a safety net; that op is UNRUN on a device for uint32 row-major (audit 3, A3-2: refused without ``QWEN4_GDN2_UNRUN_OK=1`` until the plumbing
+    smoke has passed it with words {0, 1, 2, 7, 0x80000000, 0xFFFFFFFF}).
+
+    The driver, not this function, enforces exactly one call per step: a Python counter here would only see the capture, never a replay
+    (``ttnn/mtp_v2.py`` ``MtpV2Model._pending``).  The same contract holds for ``run2`` (see its docstring): it is NOT idempotent.
     """
-    accept = ttnn.ne(accept, 0)
+    normalise = ACCEPT_NORM == "ne" if normalise is None else normalise
+    if normalise:
+        require_unrun_ok("ttnn.ne on uint32 row-major (accept normalisation)")
+        accept = ttnn.ne(accept, 0)
     mask = accept_mask(accept, rows)
     commit_sel(sel, accept)
     ring_commit(ring, stage_a, stage_b, mask)
     ttnn.deallocate(mask)
-    ttnn.deallocate(accept)
+    if normalise:
+        ttnn.deallocate(accept)
 
 
 def describe(rows, mesh, **tensors):
@@ -372,8 +474,10 @@ def describe(rows, mesh, **tensors):
     table = [
         (w.core.x, w.core.y, w.start // rows, [(w.start + i) % rows for i in range(w.count)]) for w in work
     ]  # (x, y, head, lanes): the items are head-major
+    grid = mesh.compute_with_storage_grid_size()
     return dict(
-        rows=rows, cores=len(work), max_items=max(w.count for w in work), work=table,
+        rows=rows, cores=len(work), max_items=max(w.count for w in work), work=table, grid=(grid.x, grid.y),
+        cores_with_max_items=sum(w.count == max(x.count for x in work) for w in work),
         addresses={k: t.buffer_address() for k, t in tensors.items()},
         l1_bytes={fo: l1_bytes(max(w.count for w in work), fo) for fo in ("full", "model") if not (fo == "model" and (SPLIT_TILES or OUT_SPLIT))},
     )  # fmt: skip
@@ -399,8 +503,16 @@ def run2(
     canonical older rows [1,1,rows,2048] bf16 (oldest first; R1, R2 are row B's older two); ``stage_*`` the same shape (written: the q/k/v
     columns of the two projections); ``taps`` 4 x [1,1,1,2048]; ``constants`` from ``constant_tiles``; ``norm`` [1,1,1,128];
     ``state`` ``[HEADS, 2 * rows, 128, 128]`` fp32 (``alloc_state2``); ``sel`` ``alloc_sel`` uint32 row-major DRAM; ``out_*`` [1,1,rows,1024]
-    bf16.  ``l1_budget`` (bytes, e.g. ``MODEL_L1_BUDGET``) makes an over-budget CB footprint a RuntimeError before the launch.
+    bf16.  ``l1_budget`` (bytes) makes an over-budget CB footprint a RuntimeError before the launch: ``MODEL_L1_BUDGET`` is the bar of a STANDALONE run
+    (the footprint must not exceed the 1-row kernel's); inside the 40-layer model use ``MODEL_L1_BUDGET_STEP2`` (the fifth persistent ring tensor; it fails
+    by ~24 KB today, on purpose) and confirm with the first eager launch under ``first_call_probe`` (audit 3, A3-5).
     Returns (out_a, out_b).  ``footprint="model"`` is UNRUN on a device: it needs ``QWEN4_GDN2_UNRUN_OK=1`` and an ``l1_budget``.
+
+    NOT IDEMPOTENT (audit 3, A3-4): S0 is read from slot ``sel[lane]``, S1 is written IN PLACE over that slot and S2 to the other one, so a second ``run2`` on the
+    same layer without a ``commit_step`` in between reads S1 as S0 (the state advances twice, silently), and a reject commit does not undo it (reject keeps ``sel``:
+    the committed state is S1, row A applied, by design).  Exactly ONE ``run2`` per layer per ``commit_step``.  An eager warm-up before a trace capture, a timing
+    loop that replays only the stage trace and a re-run after a failed check each CONSUME the state: the harness re-initialises state, ``sel`` and ring before
+    every compared step (``write_state2`` + ``reset_sel`` + ring refill).  ``ring_page_base`` and the five ring tensors are checked by ``check_ring_pages``.
     """
 
     if FOOTPRINT == "model":
@@ -414,6 +526,7 @@ def run2(
         raise ValueError(f"gdn_step2 needs two [1, 1, {rows}, {PROJECTION_WIDTH}] projections")
     if len(ring) != 3 or len(taps) != 4:
         raise ValueError("gdn_step2 takes the three canonical ring rows and four taps")
+    check_ring_pages(ring, stage_a, stage_b, ring_page_base, rows)
     if (
         tuple(state.shape) != (HEADS, 2 * rows, HEAD_DIM, HEAD_DIM)
         or state.dtype != FP32

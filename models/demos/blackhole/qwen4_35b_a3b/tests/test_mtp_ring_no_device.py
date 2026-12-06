@@ -124,6 +124,28 @@ def _model(rows_verdict, rows_draft):
     return m
 
 
+def _async_model(rows_verdict, rows_draft):
+    """The same model with ``parts.read_all_finish`` (WP7a: one async read of both rows) instead of ``read_tokens_all`` per row; the blocking reader must stay unused."""
+    m = _model(rows_verdict, rows_draft)
+    tab = {"verdict": torch.as_tensor(rows_verdict), "draft": torch.as_tensor(rows_draft)}
+
+    def boom(row):
+        raise AssertionError("the blocking read must not run when the async read is pending")
+
+    m.parts = SimpleNamespace(read_tokens_all=boom, read_all_finish=lambda pending: [tab["verdict"], tab["draft"]])
+    return m
+
+
+def test_async_read_same_result_and_same_checks():
+    v = torch.arange(32).repeat(4, 1)
+    y, d = _async_model(v, v + 1)._read_rows_checked(pending=object())
+    assert torch.equal(y, v[0]) and torch.equal(d, v[0] + 1)
+    bad = v.clone()
+    bad[1, 4] += 1
+    with pytest.raises(ChipMismatch, match="draft row differs on device"):  # allow-pytest.raises: run with --noconftest
+        _async_model(v, bad)._read_rows_checked(pending=object())
+
+
 def test_identical_rows_pass():
     v = torch.arange(32).repeat(4, 1)
     y, d = _model(v, v + 1)._read_rows_checked()
@@ -197,9 +219,9 @@ def test_dead_row_mode_validation_and_default(monkeypatch):
     with pytest.raises(ValueError, match="v2_dead_rows"):  # allow-pytest.raises: run with --noconftest
         effective_dead_rows("tok", 4)
     monkeypatch.delenv("QWEN4_V2_DEAD_ROWS", raising=False)
-    assert ModelOptions().v2_dead_rows == "off"  # default OFF
-    monkeypatch.setenv("QWEN4_V2_DEAD_ROWS", "moe")
-    assert ModelOptions().v2_dead_rows == "moe"
+    assert ModelOptions().v2_dead_rows == "moe"  # default moe (D-75), no-op at B = 16
+    monkeypatch.setenv("QWEN4_V2_DEAD_ROWS", "off")
+    assert ModelOptions().v2_dead_rows == "off"  # opt-out
     assert ModelOptions(v2_dead_rows="ple").v2_dead_rows == "ple"
 
 
@@ -273,3 +295,32 @@ def test_expert_log_busiest_chip():
     log.record(3, _layer(ids.reshape(1, 1, 32, 8)))
     s = log.summary()
     assert s["mean_busiest_chip_live_rows"] == 4.0 and s["mean_busiest_chip_all_rows"] == 12.0
+
+
+# ---- WP7a: the PLE write mask of row 0 is fed with the taps (positions only), the one of row 1 after the verdict ---------------------------------------
+def _ring_recording():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2 as V
+
+    ring = V.PleLaneRing.__new__(V.PleLaneRing)
+    ring.write_masks = ["w0", "w1"]
+    ring.uploads = []
+    return V, ring
+
+
+def test_write_masks_split_matches_the_old_pair(monkeypatch):
+    V, ring = _ring_recording()
+    monkeypatch.setattr(V, "_upload", lambda t, buf: ring.uploads.append((buf, t.clone())))
+    pos, acc = np.array([5, 9, 100, 2047]), np.array([True, False, True, False])
+    ring.set_writes(pos, acc)
+    (b0, m0), (b1, m1) = ring.uploads
+    assert (b0, b1) == ("w0", "w1")
+    ref0 = torch.zeros(9, 1, 32, 1)
+    ref1 = torch.zeros(9, 1, 32, 1)
+    for lane, (p, a) in enumerate(zip(pos, acc)):
+        ref0[int(p) % 9, 0, lane, 0] = 1
+        if a:
+            ref1[(int(p) + 1) % 9, 0, lane, 0] = 1
+    assert torch.equal(m0, ref0) and torch.equal(m1, ref1)
+    ring.uploads.clear()
+    ring.set_write0(pos)  # the round feeds only row 0's mask early
+    assert [b for b, _ in ring.uploads] == ["w0"] and torch.equal(ring.uploads[0][1], ref0)

@@ -220,6 +220,12 @@ def main():
         action="store_true",
         help="also run the teacher-forced --cont continuation from the --noise-chunk prefill state (flips / tap PCC vs the oracle: the noise-floor control of the continuation gate)",
     )
+    ap.add_argument(
+        "--g-offset",
+        type=float,
+        default=None,
+        help="GDN prefill g += c (the product config is sp4_dev.PRODUCT_G_OFFSET = 2e-5); default None = QWEN4_GDN_PREFILL_G_OFFSET / off",
+    )
     ap.add_argument("--text", action="store_true", help="real-text prompt (doc paragraphs) instead of random token ids")
     ap.add_argument(
         "--gsm8k", action="store_true", help="5-shot GSM8K prompt (~1K tokens, ends with 'Answer:'); --n is ignored"
@@ -301,7 +307,7 @@ def main():
         io = sp4_dev.MeshIO(mesh, chips, ms.topology, topo)
         holder["io"] = io
         rec(ev="built", secs=round(time.time() - t0, 1), uploads=ms.stats)
-        driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANE_USERS)
+        driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANE_USERS, g_offset=a.g_offset)
         ns = [int(x) for x in str(a.n).split(",")]
         gsm = gsm8k_prompt(a.seed) if a.gsm8k else None
         if gsm is not None:
