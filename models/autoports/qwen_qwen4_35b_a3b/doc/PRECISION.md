@@ -164,6 +164,9 @@ Every short-text bucket passes. Defects:
   worst positions are hard for v1 too (9516: device 15.2 / v1 9.3, 9637: 7.0 / 7.8), but at 8432 (4.4 / 0.20), 11685
   (4.8 / 2.5) and 8312 (0.37 / 0.07) the device misses top-1 where v1 hits. Decode-built: no long prefill involved
   (16-token prefill), so it is not the prefill defect; the generator agent's per-layer diff takes a 12K position.
+  Dense rescore (2026-12-06, CPU, ref/accuracy_tt/p8k16k_decbuild ref816 / dev816 / v1816, n 8192 scored in
+  8192-16384): device 0.527 / 84.03 % vs v1 0.471 / 85.30 %, bound 0.589 / 83.80 %: ok at full n (the n 68 row stays
+  as recorded). Paired device - v1 KL +0.055 +- 0.026, top-1 402 vs 506 discordant (device measurably below v1).
 - Long defect root cause (generator agent, 2026-12-05): the per-layer diff of the two 32K states (after 32768 tokens)
   against the fp32 reference (layers 0-2 on CPU): GDN S rel error decode-built 0.007 / 0.023 / 0.021 vs prefill-built
   0.032 / 0.117 / 0.195 at L00 / L01 / L02, growing smoothly with position (no steps at chunk boundaries). The error

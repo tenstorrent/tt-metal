@@ -246,10 +246,14 @@ short rows from p16_ab_exp1 / p16_gdnfp32, bound 0.0137 / 96.04 %, unchanged):
 | long3 (n 1299) | 0.0102 / 96.54 % | 0.0093 / 96.84 % | 0.0096 / 96.46 % | ok (also within the v1 rule) |
 | long + long2 + long3 pooled (n 2897) | 0.0091 / 96.38 % | 0.0090 / 96.69 % | - | ok, both builds |
 The pooled long rule passes in both builds at n 2897; "long" alone stays a FAIL under the rule (above). Decode-built
-runs also score the prompt's 256 sampled user-text positions against v1; three small buckets are DEFECT rows: long2
-4096-8192 (n 34: top-1 61.8 vs bound 77.9 %, KL 1.34 vs 1.31), long2 8192-16384 (n 68: KL 0.50 vs 0.29), long3
-2048-4096 (n 18: top-1 83.3 vs 98.5 %, KL 0.70 vs 0.33); the long2 ones were already in the long2_dec gate. Every
-other prompt bucket and both assistant rows pass.
+runs also score the prompt's 256 sampled user-text positions against v1; three small buckets are DEFECT rows (95 %
+intervals at their n: Wilson for top-1, bootstrap for KL; analysis in Known limits):
+| row | top-1 [95 %] | bound | KL [95 %] | bound |
+|---|---|---|---|---|
+| long2 4096-8192 (n 34) | 61.8 % [45.0, 76.1] | 77.9 % | 1.34 [0.71, 2.07] | 1.31 |
+| long2 8192-16384 (n 68) | 86.8 % [76.7, 92.9] (ok) | 85.3 % | 0.50 [0.15, 1.04] | 0.29 |
+| long3 2048-4096 (n 18) | 83.3 % [60.8, 94.2] | 98.5 % | 0.70 [0.19, 1.41] | 0.33 |
+The long2 ones were already in the long2_dec gate. Every other prompt bucket and both assistant rows pass.
 "long" alone stays a DEFECT (decode-built on the same text: 0.0146 / 94.31 %). Analysis: the 20 prefill-only top-1
 misses (vs decode-built) are all fp32 near-ties (top-1 / top-2 margin < 0.5) with no clustering by position or chunk
 boundary; the KL excess sits in ~10 positions. GDN state S after the prompt vs fp32, prefill-built / decode-built
@@ -538,6 +542,37 @@ fixed 03:35Z so run_cost.py can attribute items).
     kind of marks and measured 0.17 ms/step traced, so the traced gain may be several times smaller.
 
 ## Known limits
+- Prompt-bucket DEFECT rows (outcome 4: long2 4096-8192, long2 8192-16384, long3 2048-4096; they stay DEFECT, bound
+  unchanged). Decode-built only: no run holds served-path (prefill) logits at these positions. Prefill-built runs
+  record the last prompt token (32767) and the response only, so this cannot be scored from data on hand, and it is
+  untested whether the rows also fail on the served path. Served prompts never emit logits at inner prompt positions;
+  only the state prefill builds reaches the output, and that is scored by the response rows, which pass (pooled long
+  rule, both builds). A served-path score needs one prefill pass per text with chunk ends at the 120 sampled
+  positions (est ~1 agent-h + ~15 min board; not run, no board time). What the CPU rescoring shows (decode-built vs
+  v1 at the same positions, CPU only):
+  - The rows are small-n and outlier-driven. The worst 3 positions carry 42 / 67 / 79 % of each row's KL. long2
+    8-16K is one position: 9516, device 14.7 vs v1 0.30; without it the row is 0.289 vs bound 0.290. Paired device -
+    v1 KL: +0.30 [-0.07, 0.70], +0.27 [-0.00, 0.74], +0.43 [0.01, 1.03]. Top-1 discordant (device-only / v1-only
+    correct): 1 / 7, 3 / 3, 0 / 3. Only long3 2-4K's KL is beyond noise, and only barely.
+  - The same bucket at large n passes. "long" 8192-16384 (n 68 sampled: DEFECT in doc/PRECISION.md) scored densely,
+    decode-built (p8k16k_decbuild, n 8192): device 0.527 / 84.03 % vs v1 0.471 / 85.30 %, bound 0.589 / 83.80 %: ok.
+    The device is still measurably worse than v1 there: paired KL +0.055 +- 0.026, top-1 -1.3 pt (402 vs 506
+    discordant).
+  - No shared cause found:
+    - Every long text samples the same position grid (linspace 2048-32766). "Bad" positions (top-1 miss or
+      KL > 0.5) overlap across texts at chance rates: long2 & long3 16 observed vs 15 expected; long & long2 10 vs 9.
+      Two exceptions: position 9516 is the worst in both long and long2 8-16K (long 15.2 / v1 9.3), and 2770 / 3854
+      are bad in all three texts.
+    - All the rows' positions are user text: pasted Python source (long2 4-8K is pydantic's module-path dict, a
+      table-like run of quoted strings; long3 2-4K is click's stream helpers). The worst positions are fp32 near-ties
+      or fp32 end-of-text predictions inside the pasted code. Over both texts' 512 prompt positions, the ref top-1
+      margin is < 0.2 on 52 of the 88 device misses, and v1 also misses 58 of them.
+    - "long"'s failing span is a different region: the response (>= 32768, assistant text, prefill-built and
+      decode-built alike).
+    - No chunk-edge pattern. The pooled long2 + long3 prompt positions by position mod 1024 score [0, 64) 0.63,
+      [64, 960) 0.56, [960, 1024) 0.35 KL. Decode-built runs have no prefill chunks anyway. In the dense "long" scan
+      the paired excess is larger at [960, 1024): +0.18 +- 0.10 vs +0.05 +- 0.03 mid-chunk, ~2 sigma, and one of
+      three regions tested.
 - **Open defect: traced decode hangs after long uninterrupted runs (cause unknown, under investigation).** Served B=8 (gpqa_cut8_172k, 2026-12-05): EngineCore stopped after 102,185 consecutive decode steps with no prefill (3 rows at ~102.1-102.4K), no error, force-killed; 3 of 8 gpqa cut-answer reruns lost. Offline B=8 (hang_repro2 LONG_B8, test_decode_stack traced, 3 rows from 4096, no reset): hung after ~45,000 steps (positions ~49.1-49.3K). Not position-specific: crossing 102400 and 131072 at B=8 passes. Ruled out on paper: block-table widths, QSA plan limits, cache size vs block ids, host per-step counters, fabric all-reduce counter wrap (82 per step, 2^23 crossed cleanly elsewhere). B=16 servers survived 48,654 (gpqa198) and 30,590 (pfx_val) uninterrupted steps. Intermittent, not tied to a step count: the same offline config (hang_repro3 LONG_B8) then ran 167,000 steps clean (positions 4.1K -> 171.3K, 489 page-table reloads, the all-reduce GEN crossing 2^23 at step ~102.3K cleanly, 12.35 ms/step). Rate so far at B=8 with 3 active rows: 1 offline hang in ~212K uninterrupted steps (45K + 167K) and 1 served in ~102K, i.e. roughly 1 per ~100-200K steps. hang_repro4 (LOOP_B8, LONG_B8 repeated) ran 2 x 167,000 clean steps, then hung in run 3 after step 34,000 (05:14Z, host in synchronize_device's completion-queue wait): 2 offline hangs in ~547K uninterrupted B=8 steps (after 45K and after 34K), plus 1 served at ~102K: ~1 per 150-250K steps. Every 1000-step progress window holds ~3 page-table reloads, so the logs cannot place a hang at a reload; a no-reload loop (--cross-preload) is the discriminator. QSA keeps no cross-step counter (program semaphores reset every launch, per-step structures bounded by the plan). Hang dumps: live tt-triage cannot work here (Inspector's getPrograms reply is 31.2M words with the megakernel sources, the RPC server refuses > 8M); hang_repro now dumps via Metal's operation timeout, which serializes Inspector and runs triage (tools/triage_big.py) while the hung process lives. On the LOOP_B8_3 hang this path fired and serialized Inspector, but triage's reader streamed the 247 MB reply from a closed file (fixed fa0b775a502, checked offline on the saved files), so no callstacks yet. Any long single- or few-user decode (eval tails, long answers) at B=8 can hang the server; the device must then be reset.
 - One decode bucket per server (= max_num_seqs): a B=32 server serves light load at the B=32 step cost (one user 43.5 tok/s vs 84 on a B=8 server). For latency-sensitive single-user serving, launch with max_num_seqs 8 or 16.
 - Served speed vs max_model_len, A/B inconclusive about the swe100-gate slowdown. On HEAD 0685554192a (headchk_ab, 2026-12-05 19:23-19:41Z) max_model_len 172032 and 65536 serve alike: B=1 73.5 / 73.4 tok/s, B=16 64.8 / 64.8 per user, 389 / 395 total, TTFT 6.6 / 6.4 s. The 65536 leg started at load average 13.9 (the 172032 leg at 0.7), so the pair does not test an idle host. The swe100 gate on 69ab8274e74 at 172032 was slower (59.1; 52.6 per user, 180 total, TTFT 17.9 s); between the two runs three defaults flipped (fused GDN prefill, ids-first top-k, QSA ExpApprox) and the host load at that gate was not recorded, so its cause is not isolated. The current release numbers (section 3) are the HEAD rows.
