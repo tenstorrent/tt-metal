@@ -653,11 +653,34 @@ inline void _llk_unpack_A_block_(
 
     if (should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
     {
+        // Four-face tiles lie back to back in L1 and DEST: one slot handshake per block, the MOP once per tile with its Z counters walking on.
+        if (!is_fp32_dest_acc_en || num_faces != 4)
+        {
+            for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+            {
+                _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false, math_risc_ack>(
+                    address + tile * tile_stride_16B, unpack_src_format, unpack_dst_format);
+            }
+            return;
+        }
+        LLK_ASSERT(tile_stride_16B == face_r_dim * 16, "The unpack to dest block needs four-face 32-bit tiles back to back in L1");
+
+        TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111); // Clear z/w start counters
+        volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
+        wait_for_next_context(2);
+        cfg[(unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        semaphore_post(semaphore::UNPACK_SYNC);
+        set_dst_write_addr(unp_cfg_context);
+        wait_for_dest_available();
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+#pragma GCC unroll 0
         for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
         {
-            _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false, math_risc_ack>(
-                address + tile * tile_stride_16B, unpack_src_format, unpack_dst_format);
+            ckernel::ckernel_template::run();
         }
+        unpack_to_dest_tile_done(unp_cfg_context);
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+        switch_config_context(unp_cfg_context);
         return;
     }
 

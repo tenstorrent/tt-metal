@@ -375,6 +375,44 @@ inline void _llk_math_eltwise_unary_datacopy_block_(
     static_assert(
         !unpack_to_dest || (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE), "_llk_unpack_A_block_ pairs with the plain A2D copy only");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE && unpack_to_dest && is_fp32_dest_acc_en)
+    {
+        if (is_32bit_input(src_format, dst_format) && num_faces == 4)
+        {
+            // One DEST slot post for the block: the unpacker writes the tiles back to back from the first slot's address.
+            math_unpack_to_dest_math_ready();
+            math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(start_dst_index);
+            math::math_unpack_to_dest_tile_ready();
+
+            const std::uint32_t dst_format_masked = masked_data_format(dst_format);
+            const int clear_fp32                  = static_cast<int>(
+                dst_format_masked == (std::uint32_t)DataFormat::Float32 || dst_format_masked == (std::uint32_t)DataFormat::Int32 ||
+                dst_format_masked == (std::uint32_t)DataFormat::UInt32);
+            const std::uint32_t tiles_per_bank = clear_fp32 ? 4 : 8;
+            // A block that fills its half takes one clear instead of one per face: the clears sit between the unpack drain and the post
+#if !defined(TT_METAL_TTSIM) // ttsim takes the zero flags clear on 32-bit 16-row clears only (tensix_zeroacc)
+            if constexpr (Dst == DstSync::SyncHalf)
+            {
+                if (num_tiles == tiles_per_bank && (start_dst_index & (tiles_per_bank - 1)) == 0)
+                {
+                    TT_ZEROACC(p_zeroacc::CLR_HALF, clear_fp32, 1 /*clear zero flags*/, ADDR_MOD_3, dest_offset_id % 2);
+                    return;
+                }
+            }
+#endif
+#pragma GCC unroll 0
+            for (std::uint32_t tile = 0; tile < num_tiles; tile++)
+            {
+                const std::uint32_t local_tile = (start_dst_index + tile) & (tiles_per_bank - 1);
+#pragma GCC unroll 0
+                for (std::uint32_t i = 0; i < num_faces; i++)
+                {
+                    TT_ZEROACC(p_zeroacc::CLR_16, clear_fp32, 1 /*clear zero flags*/, ADDR_MOD_3, get_dest_index_in_faces(local_tile, i));
+                }
+            }
+            return;
+        }
+    }
     for (std::uint32_t tile = 0; tile < num_tiles; tile++)
     {
         _llk_math_eltwise_unary_datacopy_<type, Dst, is_fp32_dest_acc_en, src_b_bcast_type, unpack_to_dest>(

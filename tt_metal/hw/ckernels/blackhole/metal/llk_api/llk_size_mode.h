@@ -89,5 +89,7 @@ constexpr bool llk_gdn_kernel(const T (&formats)[n], const MathFidelity fidelity
 // A kernel with a 32-bit DEST and an Int32 or UInt32 CB. unpack_src_format lists every CB, and the control CBs of the
 // unary work queue are UInt32, so a Float32 kernel on that path reads true: it keeps main's unpack, losing only the early poll.
 #define LLK_U2D_INT_KERNEL (DST_ACCUM_MODE && ::ckernel::llk_int32_cbs(unpack_src_format))
-// main's unpack-to-DEST handshake (the math RISC takes its own MATH_DONE post back), for every kernel
-#define LLK_U2D_MAIN_HANDSHAKE true
+// Unpack to dest takes main's per-tile handshake (the math RISC takes its own post back) at 16-bit DEST, in a size-mode
+// or DHT_GRANULARITY kernel and in a kernel with an integer CB (Int32, UInt32, UInt16, UInt8, Int8). Any other 32-bit
+// DEST kernel takes the handshake where the unpack thread takes the math post.
+#define LLK_U2D_MAIN_HANDSHAKE (LLK_DATACOPY_SIZE_MODE || !DST_ACCUM_MODE || ::ckernel::llk_int_cbs(unpack_src_format))
