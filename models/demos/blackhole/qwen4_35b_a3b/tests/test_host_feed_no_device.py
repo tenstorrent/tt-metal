@@ -92,7 +92,9 @@ def test_lane_tables_validation_matches_reference():
 
 
 def chain(**kw):
-    base = dict(fused=True, idx_tail=True, idx_fast=True, kv_mode="row", seg_mask=True, mask_out=False)
+    base = dict(
+        fused=True, idx_tail=True, idx_fast=True, kv_mode="row", seg_mask=True, mask_out=False, ksplit_host=lambda h: h
+    )  # ksplit_host: the identity of a chain without K-split
     return SimpleNamespace(**{**base, **kw})
 
 
@@ -185,6 +187,7 @@ def test_qsa_shard_first_feed_creates_all_tables_then_only_the_used_ones():
     users, live, rpu = 8, 4, 2
     shard = L.QsaShard.__new__(L.QsaShard)
     shard.live, shard.rpu, shard.row0, shard.lanes, shard.perm_in = live, rpu, 0, users * rpu, "perm"
+    shard.block = users * rpu  # pair stride of the full tile (D-69: ``QsaShard.block``)
     shard.shape = shape(users, CTX)
     shard.chain = chain(inp={})
     pd, pairs = FakePerDevice(), [0, 0, 1, 1]
@@ -232,6 +235,7 @@ def test_qsa_shard_single_chip_feed_matches_reference(full, monkeypatch):
         None,
         16,
     )
+    shard.block = users * rpu  # pair stride of the full tile (D-69: ``QsaShard.block``)
     shard.shape = shape(users, CTX)
     shard.chain = FakeChain(**vars(chain(inp={}, fed=[])))
     si = qs.StepInputs(shard.shape, 16, cos, sin, live, rpu)

@@ -154,7 +154,9 @@ class Oracle:
 
 
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Pearson correlation; a zero-variance vector (e.g. an all-zero chain output) compares 1.0 only to an EQUAL vector, else 0.0 (audit 2 F2-5: it used to return 1.0)."""
     a, b = a.double().flatten(), b.double().flatten()
+    a0, b0 = a, b
     a, b = a - a.mean(), b - b.mean()
     den = a.norm() * b.norm()
-    return float((a @ b) / den) if den > 0 else 1.0
+    return float((a @ b) / den) if den > 0 else (1.0 if torch.equal(a0, b0) else 0.0)

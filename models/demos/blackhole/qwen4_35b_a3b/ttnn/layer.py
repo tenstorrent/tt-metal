@@ -22,6 +22,7 @@ the manifest and the tensorbin files itself.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,9 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed, moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
@@ -657,6 +660,9 @@ class QsaShard:
     (balanced), per-lane positions via ``set_lane_pos`` (or ``set_pos(n, ...)`` = every user at n, n + 1). Rollback = the caller simply does not advance a
     user's position. Chain cost (layer 3, 8K, FAST set): 268.5 us at 8 users x 2 lanes (16 lanes/pair), 243.9 at 4 x 2, 241.1 at 2 x 2; the plain chain 262.6 at
     16 lanes, 240.5 at 8, 237.7 at 4: lanes, not users, set the sdpa time (dead lanes are free), so balance the users over the two pairs.
+    MTP k = 2 / 3 (D-69, ``QWEN4_QSA_ROWS34=1``, ``rows_per_user`` 3 / 4): same layout with k + 1 adjacent rows per user, ``lane_row`` = ``block * pair + rpu * u + r`` (``block`` =
+    ``users * rpu``), ``set_lane_pos`` takes k + 1 positions per live user (n .. n + k), ``users`` per pair = 16 // rpu (5 / 4) so a pair's lanes are <= 16 and B <= ``max_users``
+    (10 / 8); the index pass is one index_tail4 program per row (+13.4 us per layer per extra row), everything else is per lane and unchanged.
     """
 
     @staticmethod
@@ -672,6 +678,31 @@ class QsaShard:
                 )
 
     @staticmethod
+    def chain_users(pair: int, users: int, live_total: int | None, live_users: int | None, ksplit: bool) -> int:
+        """Pool users of the chain.  F-QSA (a): the K-split chain has NO dead lanes (K is picked by the live lane count and every virtual row belongs to a live lane), so
+        with the flag on its pool / lanes are the live ones of this pair (B / 2 per chip = the BConfig.qsa_lanes_per_pair the K table is keyed by); a pair without live
+        users, and the flag off, keep the full ``users``."""
+        if not ksplit:
+            return users
+        n_live = (
+            live_users
+            if live_users is not None
+            else (users if live_total is None else QsaShard.live_lanes(pair, users, live_total))
+        )
+        return n_live if 0 < n_live < users else users
+
+    @staticmethod
+    def lane_row(users: int, rpu: int, pair: int, user: int, row: int, canonical: bool = False) -> int:
+        """Tile row of (``user`` of ``pair``, ``row``) in the lanes layout: ``block * pair + rpu * user + row`` with ``block = users * rpu`` (``users`` = the constructor's users per
+        pair); ``canonical`` (1x4 mesh, row0 = 0 chain on every device) drops the pair term."""
+        return rpu * user + row + (0 if canonical else users * rpu * pair)
+
+    @staticmethod
+    def max_users(rpu: int) -> int:
+        """Most real users B of a lanes round (two pairs of <= 16 lanes, rows 16 p ..): B <= 2 * (16 // rpu) = 16 / 10 / 8 at rows_per_user 2 / 3 / 4 (MTP k = 1 / 2 / 3)."""
+        return 2 * (ROWS // 2 // rpu)
+
+    @staticmethod
     def live_lanes(pair: int, users: int, live_total: int) -> int:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
@@ -683,8 +714,18 @@ class QsaShard:
         (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first)."""
         fc = chip if files_chip is None else files_chip
         self.rpu = rows_per_user
-        lanes = self.lanes = users * rows_per_user  # tile rows of one pair
-        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, lanes * (chip // 2)
+        self.block = (
+            users * rows_per_user
+        )  # tile rows of one pair's block of the full tile (16): the row0 / lane-position offsets of pair p
+        users = self.chain_users(chip // 2, users, live_total, live_users, qsa_flag.live_lanes_on())
+        lanes = self.lanes = users * rows_per_user  # chain lanes (tile rows of this pair's chain)
+        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, self.block * (chip // 2)
+        if (
+            rows_per_user > 2 and self.row0 + lanes > ROWS
+        ):  # D-69 (QWEN4_QSA_ROWS34): the pair's lanes must fit the 32-row tile (users x rpu <= 16 per pair)
+            raise ValueError(
+                f"pair {self.pair}: lanes {self.row0}..{self.row0 + lanes - 1} outside the {ROWS}-row tile"
+            )
         self.global_row0 = (
             self.row0
         )  # first tile row of this pair's lanes in the full tile (row0 is 0 after the canonical-rows permutation)
@@ -717,6 +758,7 @@ class QsaShard:
         if QSA_CANONICAL_ROWS:
             self.check_equal_live(users, live_total, live_users)
         self.shape = qs.QsaShape.from_dims(ws.dims, users=users, ctx=ctx, pad_to=pad)
+        self.margins = []
         self.chain = qs.QsaChipStock(
             mesh, ws, self.shape, self.row0, wdtype="bf8", sdpa_chunk=chunk, fused=True, mask_out=False, kv_mode=kv_mode,
             rows_per_user=rows_per_user, **qsa_flag.chain_options(),
@@ -730,6 +772,15 @@ class QsaShard:
 
     def load_history(self, keys, values, blocks):
         self.chain.load_history(keys, values, blocks)
+
+    margin_probe = os.environ.get("QWEN4_QSA_MARGIN_PROBE") == "1"
+
+    def margin_summary(self) -> dict:
+        """``ksplit.margin_report`` over every probed step of this layer (see ``QsaChipStock.probe_margin``)."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
+
+        rows = torch.cat([m.flatten() for step in self.margins for m in step])
+        return ksp.margin_report(rows, self.chain.sink_x)
 
     # ---- WP2 (MTP k=1, naive): QSA lanes == users in the existing kernels, so the d rows are a SECOND pass of the same chain ------------------
     def enable_rows2(self, shift, inp2: dict):
@@ -806,7 +857,7 @@ class QsaShard:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
         build = self._lane_tables(si, cos)
-        by_pair = {p: build(lane_pos[self.lanes * p : self.lanes * p + n]) for p in set(pairs)}
+        by_pair = {p: build(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
         self._feed_devices([by_pair[p] for p in pairs], pd)
         self._tables_created = True
 
@@ -825,6 +876,9 @@ class QsaShard:
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
         inp = self.chain.inp
+        hosts = [
+            self.chain.ksplit_host(h) for h in hosts
+        ]  # K-split chain: selection tables of the virtual rows (identity otherwise)
         for name in hosts[0]:
             items = [h[name] for h in hosts]
             dt, lay = items[0][1], items[0][2]
@@ -832,6 +886,44 @@ class QsaShard:
                 pd.feed(pd.hosts([t for t, _, _ in items], dt, lay), inp[name])
             else:
                 inp[name] = pd.upload([t for t, _, _ in items], dt, lay, DRAM)
+
+    # ---- WP6 (MTP k >= 2): draft pass i = another invocation of the lanes chain on its OWN step-input dict (positions + i), the same KV / index / ring tensors ----
+    # (signatures = b5-model's side branch ssinghal/qwen4-model-wp6q).  QWEN4_QSA_DRAFT_SCRATCH unset / 0: the naive pass (the known clobber: row j of pass i overwrites
+    # the KV row, ring slot and compressed index block of row j + i of pass 1).  =1 (D-69 fix S): the pass reads the true history + its OWN scratch entries and writes a per-user
+    # scratch KV row and no index state (``StepInputs.host_lanes_draft``, ``QsaChipStock.draft``).
+    def enable_passes(self, n: int):
+        """``n`` extra passes (draft passes 2 .. n + 1 of the MTP layer): ``n`` fresh step-input dicts, never aliased to the trunk's (``share_qsa_inputs``)."""
+        if qsa_flag.draft_scratch_on() and (self.rpu < 2 or not self.chain.idx_tail or n * self.rpu > qs.SCRATCH_ROWS):
+            raise ValueError(
+                f"scratch draft passes need rows_per_user >= 2, the idx_tail chain and passes x rows_per_user <= {qs.SCRATCH_ROWS}: {n} x {self.rpu}"
+            )
+        self.pass_inp = [{} for _ in range(n)]
+
+    @contextlib.contextmanager
+    def _pass(self, i: int):
+        saved = self.chain.inp, self.chain.draft
+        self.chain.inp, self.chain.draft = self.pass_inp[i - 1], i if qsa_flag.draft_scratch_on() else 0
+        try:
+            yield
+        finally:
+            self.chain.inp, self.chain.draft = saved
+
+    def set_lane_pos_pass(self, i: int, lane_pos, cos, sin):
+        """Pass ``i`` (1-based extra pass): ``lane_pos`` = the PASS-1 lane positions of ``set_lane_pos``, the lanes run at position + ``i``; written into the pass dict (every tensor of it)."""
+        n = self.live * self.rpu
+        lp = [int(x) for x in lane_pos[self.global_row0 : self.global_row0 + n]]
+        if self.perm_in is not None:
+            raise NotImplementedError(
+                "draft passes on the canonical-rows (1x4 mesh) chain: per-device feeds are not wired yet"
+            )
+        si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
+        host = si.host_lanes_draft(lp, i) if qsa_flag.draft_scratch_on() else si.host_lanes([x + i for x in lp])
+        with self._pass(i):
+            self.chain.set_inputs(host)
+
+    def mixer_lanes_pass(self, i: int, block):
+        with self._pass(i):
+            return self.mixer_lanes(block)
 
     def mixer(self, block, permute: bool = True):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM.
@@ -846,7 +938,25 @@ class QsaShard:
                 compute_kernel_config=self._perm_ckc,
             )
         self.chain.hidden = block
+        self._probe_calls = getattr(self, "_probe_calls", -1) + 1
+        probing = (
+            self.margin_probe and self._probe_calls % int(os.environ.get("QWEN4_QSA_MARGIN_EVERY", "1")) == 0
+        )  # QWEN4_QSA_MARGIN_PROBE=1 (plain chain, never in a trace): the K-split merge precondition on real data (every N-th call: the probe reads the pool back)
+        if probing:
+            self.chain.tap = (*self.chain.tap, "sparse")
+        every = ksp.tripwire_every() if self.chain.ks else 0
+        wire = (
+            bool(every) and self._probe_calls % every == 0
+        )  # K-split merge tripwire (audit 2 F2-1): eager only, one readback of the sdpa output
+        if wire:
+            self.chain.tap = (*self.chain.tap, "att")
         out = self.chain.run()
+        if wire:
+            self.chain.tap = tuple(t for t in self.chain.tap if t != "att")
+            self.chain.ks_tripwire()
+        if probing:
+            self.margins.append(self.chain.probe_margin())
+            self.chain.tap = tuple(t for t in self.chain.tap if t != "sparse")
         if permute:
             out = ttnn.matmul(
                 self.perm_out,
