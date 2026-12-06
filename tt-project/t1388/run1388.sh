@@ -17,6 +17,8 @@
 #          v1t   ErosMax, /home/sulphur/models/v1/v1t.safetensors, with serving's load switches for h3-10eros-max:
 #                H3_SOL_ATTN=0 and BASE_MATMUL_ENV, plus the upscaler's file; arm 2p4 (4 small + 3 full, LCM) on the head
 #          v1tb  the same on ltx-rt 2e9396fa9340: the clip the head's must equal by hash
+#          q7am  the q7al test again on the landed head 71afe9c2c8b1 (ltx-rt c66a4ba22f62, the token refiner's
+#                rows, plus the two commits as rebased by ttp push)
 #          q7al  q7a on the landing head 1f9728c08566 (ltx-rt f0920c13c067 plus old Eros's 3-forward grid 0 8 24 32
 #                and its 32 px decode cell): the plain 3-forward request (arm h3t) must equal job 263's h3c latent
 #                and h3co frames by hash, served's 4-forward request (svr) job 245's
@@ -28,8 +30,8 @@
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
 HEAD_SHA=8f7435b421881cebe048b541a5cf432f2ea2b7d3; BASE_SHA=2e9396fa93401a5417cbdcd59b87b8f5cd665f2c
-LAND_SHA=1f9728c085661fbdeda58b33bd0533edae5f308c
-case $LABEL in v1tb) SHA=$BASE_SHA ;; q7al) SHA=$LAND_SHA ;; *) SHA=$HEAD_SHA ;; esac
+LAND_SHA=1f9728c085661fbdeda58b33bd0533edae5f308c; LANDED_SHA=71afe9c2c8b117ff101fdb7cd53a928335fcd8b8
+case $LABEL in v1tb) SHA=$BASE_SHA ;; q7al) SHA=$LAND_SHA ;; q7am) SHA=$LANDED_SHA ;; *) SHA=$HEAD_SHA ;; esac
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1388; D=$P/t1388
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
@@ -65,7 +67,7 @@ v1t | v1tb) STEM=v1t; export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.saf
   export T1388_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_LOWRES_UPSCALER" ;;
 v1tm) STEM=v1t; export H3_TRANSFORMER_FILE=/home/sulphur/models/v1/v1t.safetensors
   export T1388_LOAD_KEYS="H3_SOL_ATTN" ;;
-q7a | q7al) STEM=q7a; export H3_TRANSFORMER_FILE=$R/q7a.safetensors
+q7a | q7al | q7am) STEM=q7a; export H3_TRANSFORMER_FILE=$R/q7a.safetensors
   export MINIMAX_H3_LOWRES_STEPS=0
   export MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors
   export T1388_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_LOWRES_UPSCALER" ;;

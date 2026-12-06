@@ -9,6 +9,7 @@ Labels (run1332.sh sets the load switches):
   v1tm  the same file with the tree's own matmul defaults (none of serving's four settings)
   q7a   old Eros (PDD heads) as served: MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0, the tree's pruned-file defaults
   q7ah  old Eros with the pruned-file speed defaults off (the four matmul settings at their high-fidelity values)
+  q7am  the q7al test on the landed head 71afe9c2c8b1 (ltx-rt c66a4ba22f62 plus the two commits as rebased)
   q7al  q7a on the landing head, where the plain 3-forward request (arm h3t) steps nodes 0 8 24 32 and decodes at
         32 px tile overlap by the tree's own tables
 A plan token is ex4fl-10-<arm>-s<seed>. Arms (request switches are set per clip and removed after it):
@@ -62,7 +63,7 @@ JOB = os.environ.get("T1388_JOB", "")
 PLAN = [t for t in os.environ.get("T1388_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1388_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1388_LOAD_KEYS", "").split())
-MODEL = {"v1t": "v1t", "v1tb": "v1t", "v1tm": "v1t", "q7a": "q7a", "q7ah": "q7a", "q7al": "q7a"}[LABEL]
+MODEL = {"v1t": "v1t", "v1tb": "v1t", "v1tm": "v1t", "q7a": "q7a", "q7ah": "q7a", "q7al": "q7a", "q7am": "q7a"}[LABEL]
 PDD = MODEL == "q7a"
 REFINE = 3
 OLD_EROS_2P = {"MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": "1",
