@@ -281,6 +281,25 @@ class LayerPF:
             _, expert_w = load_layer_weights(ck, spec.index, chip)
             self.moe = PrefillMoe(mesh, cfg, bw, expert_w, chip, PrefillMoeOpts(mode="unified"))
 
+            def all_experts(
+                ck=ck, layer=spec.index
+            ):  # the 256 experts in global order: the mesh mapper of TtRoutedExpert shards them (device d <- chip d's 64)
+                _, (w0, w1, w2) = load_layer_weights(ck, layer, 0, ep_chips=1)
+                return [
+                    {
+                        "gate_proj": w0[0, e].t().contiguous(),
+                        "up_proj": w1[0, e].t().contiguous(),
+                        "down_proj": w2[0, e].t().contiguous(),
+                    }
+                    for e in range(w0.shape[1])
+                ]
+
+            self.moe.unified_all = all_experts
+            self.moe.expert_cache = (
+                os.environ.get("QWEN4_PF_EXPERT_CACHE"),
+                f"qwen4_pf_L{spec.index}_k{len(self.chips)}",
+            )
+
     # ---- LayerOps
     def new_carry(self):
         return self.gp.new_carry() if self.gp is not None else None
