@@ -59,15 +59,18 @@ class GModel:
         return int(sum(float(t.data.float().sum()) * (i + 1) for i, (_, t) in enumerate(rg.state_tensors(self))) * 8)
 
     def decode_pipelined(self, tokens, pos0, steps):
-        return [SimpleNamespace(tokens=torch.tensor([self.checksum() + i, pos0])) for i in range(steps)]
+        cs = self.checksum()
+        for _, t in rg.state_tensors(self):
+            t.data.add_(0.5)  # decode advances every state tensor
+        return [SimpleNamespace(tokens=torch.tensor([cs + i, pos0])) for i in range(steps)]
 
 
 @pytest.fixture
 def gate(monkeypatch):
     def feed(model, prompts, io):
+        model.reset_state()  # the decode feed resets in the current mode first
         for _, t in rg.state_tensors(model):
-            t.data.fill_(1.5)  # dirty state in every tensor
-        return 0.0
+            t.data.add_(1.5)  # the feed accumulates on top of the reset state: a leftover shows in the tokens
 
     def prefill(model, prompts, *, driver, io, mode_, strict):
         model.reset_state()
@@ -131,10 +134,69 @@ def test_a_moved_buffer_fails_the_address_check_only(gate):
     assert not v["pass"] and not v["addr_same"] and v["digests_equal"] and v["all_zero"] and v["tokens_equal"]
 
 
+def test_nondeterministic_sp4_route_is_report_only_the_feed_route_decides(gate, monkeypatch):
+    n = iter(range(100))
+    real = entry.prefill_batch
+
+    def noisy(model, prompts, **k):
+        pf = real(model, prompts, **k)
+        pf.first = [next(n), 9]  # SP4 route differs run to run
+        return pf
+
+    monkeypatch.setattr(entry, "prefill_batch", noisy)
+    v, _ = run(GModel())
+    assert (
+        v["pass"]
+        and v["tokens_equal"]
+        and v["host_repeat_equal"]
+        and v["sp4_host_repeat_equal"] is False
+        and v["sp4_tokens_equal"] is False
+    )
+    assert any("SP4 route" in x for x in v["notes"])
+
+
+def test_nondeterministic_feed_route_control_fails_the_verdict(gate, monkeypatch):
+    n = iter(range(100))
+    monkeypatch.setattr(
+        GModel, "decode_pipelined", lambda self, tokens, pos0, steps: [SimpleNamespace(tokens=torch.tensor([next(n)]))]
+    )
+    v, _ = run(GModel())
+    assert not v["pass"] and v["host_repeat_equal"] is False and any("CONTROL" in x for x in v["notes"])
+
+
 def test_zero_dirty_state_is_not_accepted(gate, monkeypatch):
     monkeypatch.setattr(entry, "_feed_plain", lambda m, p, io: 0.0)  # nothing dirties the state
+    monkeypatch.setattr(
+        GModel, "decode_pipelined", lambda self, t, p, st: [SimpleNamespace(tokens=torch.tensor([1, p]))]
+    )
     v, _ = run(GModel())
     assert not v["dirty_ok"] and not v["pass"]
+
+
+def test_where_names_the_first_difference():
+    a = ([1, 2], [[5, 6], [7, 8]])
+    assert rg.where(a, a) == "equal"
+    assert rg.where(a, ([1, 3], a[1])) == "first token, lanes [1]"
+    assert rg.where(a, (a[0], [[5, 6], [7, 9]])) == "window step 1, lanes [1]"
+
+
+def test_where_in_the_verdict_for_the_sp4_route(gate, monkeypatch):
+    n = iter(range(100))
+    real = entry.prefill_batch
+
+    def noisy(model, prompts, **k):
+        pf = real(model, prompts, **k)
+        pf.first = [next(n), 9]
+        return pf
+
+    monkeypatch.setattr(entry, "prefill_batch", noisy)
+    v, recs = run(GModel())
+    assert v["sp4_where"]["host#3"] == "first token, lanes [0]" and v["feed_where"] == {
+        "device#1": "equal",
+        "device_copy#2": "equal",
+        "host#3": "equal",
+    }
+    assert all(len(r["sp4_first"]) == 2 for r in recs[:-1])
 
 
 def test_digest_tells_minus_zero_from_zero_and_the_raw_bits():

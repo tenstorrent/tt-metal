@@ -8,7 +8,9 @@
   2. ``repeats`` timed ``reset_state`` + device sync (``reset_s``; the first one is right after the dirty state);
   3. after the first reset of the FIRST host and the FIRST device mode: a digest of EVERY state tensor on EVERY device (blake2b of the raw bits + count of non-zero bit patterns, so -0.0 counts)
      and the buffer address of every state tensor (captured traces hold them) before and after the whole mode;
-  4. tokens: ``prefill_batch`` (SP4; it resets in the current mode first) + ``steps`` pipelined decode steps from fixed tokens: the tokens after the new reset must equal the tokens after the old.
+  4. tokens, two routes, same ``steps`` pipelined decode steps from fixed tokens: (a) after the decode feed of step 1 (its reset ran in this mode, traced replays only: the DETERMINISTIC route, the verdict);
+     (b) after ``prefill_batch`` (SP4; it resets in the current mode first), REPORT ONLY: the first chip run (a25fb640a2f, B=4) found host#1 vs host#2 differing on this route (SP4 + decode not run-to-run deterministic).
+     The tokens after the new reset must equal the tokens after the old.
 Pass = host and device digests equal AND all-zero, addresses unchanged in every mode, tokens equal host vs device (host#1 vs host#2 is the determinism control: if it differs, the token check
 cannot be judged and the verdict says so).  Fallbacks of ``reset_fast.zero_`` (fill refused -> zeros_like + copy) are counted, not a failure.  Plain ``Qwen4Model`` only.
 """
@@ -82,6 +84,19 @@ def dirty_probe(model) -> dict:
     return out
 
 
+def where(a, b) -> str:
+    """Where two token records ``(first tokens | None, [per-step lane tokens])`` first differ: 'equal' | 'first token, lanes [..]' | 'window step k, lanes [..]'."""
+    if a == b:
+        return "equal"
+    (fa, wa), (fb, wb) = a, b
+    if fa != fb:
+        return f"first token, lanes {[i for i, (x, y) in enumerate(zip(fa, fb)) if x != y]}"
+    for k, (x, y) in enumerate(zip(wa, wb)):
+        if x != y:
+            return f"window step {k}, lanes {[i for i, (p, q) in enumerate(zip(x, y)) if p != q]}"
+    return f"window length {len(wa)} vs {len(wb)}"
+
+
 def _mode(mode: str) -> None:
     os.environ[reset_fast.ENV] = "host" if mode == "host" else "device"
     if mode == "device_copy":
@@ -99,7 +114,7 @@ def run(model, driver, io, n, *, seed=0, steps=16, repeats=3, modes=MODES, rec=p
     fixed = torch.zeros(model.opts.users, dtype=torch.int64)
     fixed[:B] = torch.arange(B) + 1000
     saved = {k: os.environ.get(k) for k in (reset_fast.ENV, reset_fast.METHOD_ENV)}
-    snaps, toks, rows, notes = {}, {}, [], []
+    snaps, toks, ftoks, rows, notes = {}, {}, {}, [], []
 
     def window():
         if not model.can_pipeline(n, steps):
@@ -114,8 +129,11 @@ def run(model, driver, io, n, *, seed=0, steps=16, repeats=3, modes=MODES, rec=p
         for k, mode in enumerate(modes):
             _mode(mode)
             fb0 = dict(reset_fast.STATS)
-            entry._feed_plain(model, prompts, io)
-            window()  # dirty state
+            entry._feed_plain(model, prompts, io)  # resets in this mode, then n traced teacher-forced steps (no SP4)
+            ftoks[k] = (
+                None,
+                window(),
+            )  # the DETERMINISTIC token route (traced replays only); it also leaves the state dirty
             probe = dirty_probe(model)
             addr0, reset_s = addresses(model), []
             for i in range(repeats):
@@ -132,7 +150,7 @@ def run(model, driver, io, n, *, seed=0, steps=16, repeats=3, modes=MODES, rec=p
             row = dict(
                 ev="reset_gate_mode", B=B, n=n, mode=mode, k=k, reset_s=reset_s,
                 reset_median_s=statistics.median(reset_s), dirty_nonzero=probe,
-                addr_same=addresses(model) == addr0,
+                addr_same=addresses(model) == addr0, sp4_first=toks[k][0],
                 fallbacks={x: reset_fast.STATS[x] - fb0[x] for x in fb0},
             )  # fmt: skip
             rec(**row)
@@ -155,17 +173,23 @@ def run(model, driver, io, n, *, seed=0, steps=16, repeats=3, modes=MODES, rec=p
         all_zero=all(not x for x in nonzero.values()) and bool(snaps), nonzero_tensors={m: x[:10] for m, x in nonzero.items()},
         dirty_ok=all(all(c > 0 for c in r["dirty_nonzero"].values()) for r in rows),
         addr_same=all(r["addr_same"] for r in rows), tensors=len(hs or {}),
-        tokens_equal=toks[host_ks[0]] == toks[first["device"]] if "device" in first else None,
-        tokens_equal_copy=toks[host_ks[0]] == toks[first["device_copy"]] if "device_copy" in first else None,
-        host_repeat_equal=toks[host_ks[0]] == toks[host_ks[-1]] if len(host_ks) > 1 else None,
+        tokens_equal=ftoks[host_ks[0]] == ftoks[first["device"]] if "device" in first else None,
+        tokens_equal_copy=ftoks[host_ks[0]] == ftoks[first["device_copy"]] if "device_copy" in first else None,
+        host_repeat_equal=ftoks[host_ks[0]] == ftoks[host_ks[-1]] if len(host_ks) > 1 else None,
+        sp4_tokens_equal=toks[host_ks[0]] == toks[first["device"]] if "device" in first else None,
+        sp4_tokens_equal_copy=toks[host_ks[0]] == toks[first["device_copy"]] if "device_copy" in first else None,
+        sp4_host_repeat_equal=toks[host_ks[0]] == toks[host_ks[-1]] if len(host_ks) > 1 else None,
         reset_median_s=med, fallbacks=dict(reset_fast.STATS), notes=notes,
     )  # fmt: skip
     if med.get("device"):
         v["speedup"] = round(med["host"] / med["device"], 1)
+    ref = {"feed": (ftoks, host_ks[0]), "sp4": (toks, host_ks[0])}
+    for name, (tk, k0) in ref.items():  # where each mode's tokens first differ from host#1
+        v[f"{name}_where"] = {f"{m}#{k}": where(tk[k0], tk[k]) for k, m in enumerate(modes) if k != k0}
     if v["host_repeat_equal"] is False:
-        notes.append(
-            "CONTROL: host#1 and host#2 tokens differ (SP4 + decode not deterministic here): the token check cannot be judged"
-        )
+        notes.append("CONTROL: host#1 and host#2 decode-feed window tokens differ: the token check cannot be judged")
+    if v["sp4_host_repeat_equal"] is False:
+        notes.append("SP4 route: host#1 and host#2 tokens differ (report only: the verdict uses the decode-feed route)")
     v["pass"] = bool(
         v["digests_equal"] and v["all_zero"] and v["dirty_ok"] and v["addr_same"] and v["tokens_equal"]
         and v["tokens_equal_copy"] is not False and v["host_repeat_equal"] is not False
