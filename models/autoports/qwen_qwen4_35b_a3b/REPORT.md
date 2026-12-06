@@ -1,4 +1,4 @@
-STATUS: current item: release done (final HEAD 3021c6a2eea code; final_release ALL PASS at B 16/32/1/8 @172032, gpqa10 10/10; o1_final refreshed) -> REPORT final pass | started at: 2026-12-06T09:39Z | next item: none (budget ends 11:46Z); open DEFECT: decode hang ~1 per 227K B=8 steps (4 in ~908K; 2 dumps both GR S7 NOC0 leader multicast stuck in the NIU; unicast discriminator 547K clean, P 0.09 if unrelated, release fix not built); prompt-bucket accuracy rows: served path (pf_prompt, 5beede89fe1) 3 small rows DEFECT (long2 2-4K KL, long2 4-8K top-1, long3 2-4K both; n 18-34, every 95% interval contains its bound), long2 8-16K passes | decode DRAM util @ b1 ctx32768: 0.30 (o1_final, 1.972 ms floor / 6.476 ms at ctx 32000, random-key fill)
+STATUS: current item: none, budget reached (wrap-up 11:47Z 12-06) | started at: 2026-12-06T11:47Z | next item: none. Branch `bringup` = the release: code 3021c6a2eea (final_release ALL PASS served_check at B 16/32/1/8, max_model_len 172032; gpqa10 10/10), later commits REPORT/docs + one measurement tool (tools/pf_prompt_score.py) only; unfinished work on branch `bringup-wip` (28da071663f). Open DEFECTs: decode hang ~1 per 227K B=8 steps (GR S7 NOC0 multicast, fix not built); 3 small served prompt-bucket accuracy rows (n 18-34) and 'long' alone | decode DRAM util @ b1 ctx32768: 0.30 (o1_final, 6.476 ms vs 1.972 ms floor)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
@@ -309,6 +309,19 @@ the layer's own GDN prefill adds <= 0.0094 (fp32 projections or an fp32 chunk co
 comes with the layer's input stream from upstream prefill stages (doc/PRECISION.md).
 
 ## 5. Evals vs the card
+
+**Which version each score belongs to.** The release is code 3021c6a2eea. Only gpqa10 ran on it; the long evals ran on
+earlier versions, and the defaults changed since (fused GDN prefill and QSA prefill exp approx flipped after swe100;
+AR slice-idx and RESTORE_FAST flipped; QSA_UNROLL / EARLYATT / GR XDIRECT / XCHG_MC removed; MIDRD reverted). Those
+changes passed their ties / served checks, but the long-eval scores were not re-run on the release.
+
+| eval | score (95 % CI) | version (snapshot) | commits from it to the release |
+|---|---|---|---|
+| gpqa10, B=16 served | 10/10 (72-100) | 57c0ef03b33 = release code 3021c6a2eea | 0 code commits |
+| gpqa198, B=16 served | 172/198 = 86.9 % (81.5-90.9), card 86.9 | 6642691d607 | 195 |
+| swe100, B=16 served | raw 83/100 (74-89), audited 46/100 (37-56); card has no SWE-bench Verified | 69ab8274e74 | 145 |
+| earlier gpqa10 / swe-short rows below | see each row | see each row | - |
+
 - gpqa10, B=1 served (gpqa10_b1_park556; snapshot 38ad2d1d47f: park_l1 fix 556291403ab, prefill buckets on, interim
   re-capture on; max-model-len 65536, concurrency 10, launcher sampling temp 1.0 / top_p 0.95 / top_k 20, reasoning
   high): 8/10 = 80% (CI95 49-94; easy undergrad 3/3, hard undergrad 3/3, hard graduate 2/4). 10/10 finish stop, 0
@@ -507,6 +520,8 @@ fixed 03:35Z so run_cost.py can attribute items).
   and not done on its behalf by another agent. The job stays queued.
 
 ## What was not done
+- Unfinished scripts (rpb 4 at B <= 8, decode-hang fix gate) are on branch `bringup-wip` (28da071663f), not in the release.
+- Long evals (gpqa198, swe100) not re-run on the release code; their scores belong to earlier versions (section 5).
 - Decode batch buckets {1, max} (design doc/SERVING.md section 11: one DecodeStack per bucket over one DeviceState, park / restore switch with PLE ring conversion, hysteresis; estimate 0.5-1 day of code + 1-2 h of board). Measured cost of not having them: one active user on a B=32 server runs the 32-row trace, 43.5 tok/s (22 ms step) vs 84 tok/s (10.2 ms) on a B=8 server (b32_served / gpqa_cut8 gate, 2026-12-05). Not built in this budget (coordinator: a rewrite of every decode-stack use puts the release path at risk in the last hours).
 - GR glue hops off the B=1 chain (direct per-core x/n feeds, norm exchange by multicast; est 8 h): dropped on its
   traced bound. Ablation QMK_GR_ABL (112b39b1aeb: hop payload skipped, sync kept; 40 layers traced, 4K, us/step):
