@@ -7,18 +7,22 @@
 ``save`` stores it in ``header.json`` under ``"train_state"``, next to the caller's header and never inside it, and
 ``load`` restores it into the objects passed. The scheduler and the dataloader go through their own
 ``get_state_dict`` / ``set_state_dict`` (the ttml schedulers and ``TTMLDataloader``, or anything with those two
-methods) and must be JSON. The RNG block holds one entry per world rank, since every generator is per process: the
+methods) and must be JSON. The RNG block holds one entry per rank, since every generator is per process: the
 ttml generator, the mt19937 in ``AutoContext`` that seeds every ttml random op (dropout, rand, randn) and AdamW's
 stochastic rounding, as the text ``get_generator_state`` emits; python's and numpy's global generators as hex of
 their state words; ``ttml.init``'s own numpy generator, which draws the initial weights of every layer built
 (a model grown after a resume, LoRA adapters added later); and torch's CPU generator when torch is imported.
 
-Restoring on a world with another number of hosts: a rank takes its own entry when the checkpoint has one,
-otherwise it keeps its current generators and warns.
+Per-rank state is keyed by the rank's position in the group that saved it (0 to n - 1, as ``ranks=`` lists the
+group, or every rank of the current context), not by its MPI world rank: a load restores to each rank the state of
+the saving rank at its position, so a resume does not depend on which world ranks the training processes run at (a
+split launch, a world that also holds rollout ranks). A rank the checkpoint holds no generators for (a group larger
+than the saving one) keeps its current generators and warns; a group of another size than the saving one is warned
+that each rank's state comes from a rank that ran another layout.
 
-The dataloader state is stored once (``"dataloader"``) when every rank's is the same, and per world rank
+The dataloader state is stored once (``"dataloader"``) when every rank's is the same, and per rank
 (``"dataloader_ranks"``) when the ranks' differ, as data-parallel loaders that keep a seed or a shard of their own do.
-A rank then restores its own; one the checkpoint holds none for (a world with more ranks than the save, or a rank
+A rank then restores its own; one the checkpoint holds none for (a group with more ranks than the save, or a rank
 that saved without a dataloader) is missing it, which a strict load refuses: a loader that starts over while the
 others resume would repeat data without a word. The reverse, a rank that passes no dataloader while another rank
 passes one and the checkpoint holds state for it, is allowed, since ``load`` restores what it is passed, but warns: the
@@ -47,6 +51,7 @@ import ttml
 
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, VersionError
 from ._index import HEADER_NAME, check_json, read_checked_header
+from ._ranks import context_rank_and_size, group_members
 
 TRAIN_STATE_KEY = "train_state"
 RNG_FORMAT = 1
@@ -70,17 +75,26 @@ def this_world_rank() -> int:
     return 0
 
 
+def this_position(ranks=None) -> int:
+    """This process's position in the group ``ranks`` lists, as ``save`` and ``load`` number it: its index in
+    ``ranks`` (ranks of its current context), or its rank in the current context when ``ranks`` is ``None``; 0 without
+    a distributed context. A ``ranks`` without this process is a ``ValueError``."""
+    rank, size = context_rank_and_size()
+    return group_members(ranks, rank, size).index(rank)
+
+
 def _mt19937_text_tokens() -> int:
     """How many tokens this build's ttml generator text has: 625 with libstdc++, 624 with libc++."""
     return len(ttml.autograd.AutoContext.get_instance().get_generator_state().split())
 
 
-def capture_rng(world_rank: int | None = None) -> dict:
-    """The state of every generator this process draws from, as JSON, under ``world_rank``'s entry (by default this
-    process's world rank): ttml, python, numpy, ttml.init and torch when it is imported. A multi-rank save merges every
-    rank's entry into one block."""
-    rank = this_world_rank() if world_rank is None else int(world_rank)
-    return {"format": RNG_FORMAT, "ranks": {str(rank): capture_process_rng()}}
+def capture_rng(position: int | None = None, *, ranks=None) -> dict:
+    """The state of every generator this process draws from, as JSON, under the entry of ``position``: ttml, python,
+    numpy, ttml.init and torch when it is imported. A multi-rank save merges every rank's entry into one block, keyed
+    by the ranks' positions in the saving group. By default ``position`` is this process's position in the group
+    ``ranks`` lists, as ``save(ranks=...)`` numbers it (every rank of the current context when ``ranks`` is None)."""
+    position = this_position(ranks) if position is None else int(position)
+    return {"format": RNG_FORMAT, "ranks": {str(position): capture_process_rng()}}
 
 
 def capture_process_rng() -> dict:
@@ -138,20 +152,29 @@ def _check_rng_format(state: dict) -> None:
         raise CheckpointError(f"RNG state format {state['format']!r} is not a version number") from None
     if version > RNG_FORMAT:
         raise VersionError(f"RNG state format {version} is newer than this reader ({RNG_FORMAT})")
+    bad = sorted(str(k) for k in state["ranks"] if not _is_position(k))
+    if bad:
+        raise CheckpointError(f"the RNG block's entries are keyed by position, a decimal number, not {bad}")
 
 
-def restore_rng(state: dict, world_rank: int | None = None) -> list[str]:
-    """Restore the generators ``capture_rng`` recorded for ``world_rank`` (by default this process's world rank);
-    returns the names restored (``rng.ttml``, ``rng.python``, ``rng.numpy``, ``rng.ttml_init``, ``rng.torch``). A rank
-    without an entry keeps its generators, with a warning; torch's is restored only when torch is imported."""
-    world_rank = this_world_rank() if world_rank is None else int(world_rank)
+def _is_position(key) -> bool:
+    """Whether ``key`` is a position as save writes it: the decimal digits of a non-negative int."""
+    return isinstance(key, str) and key.isascii() and key.isdigit()
+
+
+def restore_rng(state: dict, position: int | None = None, *, ranks=None) -> list[str]:
+    """Restore the generators ``capture_rng`` recorded for ``position`` (by default this process's position in the
+    group ``ranks`` lists, as ``capture_rng`` takes it); returns the names restored (``rng.ttml``, ``rng.python``,
+    ``rng.numpy``, ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators, with a warning;
+    torch's is restored only when torch is imported."""
+    position = this_position(ranks) if position is None else int(position)
     _check_rng_format(state)
-    ranks = state["ranks"]
-    own = ranks.get(str(int(world_rank)))
+    entries = state["ranks"]
+    own = entries.get(str(position))
     if own is None:
         warnings.warn(
-            f"the checkpoint has no RNG state for world rank {world_rank} (it has ranks {sorted(ranks)}); keeping "
-            "the current generators",
+            f"the checkpoint has no RNG state for position {position} (it has positions {sorted(entries, key=int)}); "
+            "keeping the current generators",
             stacklevel=2,
         )
         return []
@@ -272,19 +295,19 @@ def restore_process_rng(state: dict) -> list[str]:
     return restored
 
 
-DATALOADER_RANKS = "dataloader_ranks"  # the per-rank dataloader states: {world rank: state}
+DATALOADER_RANKS = "dataloader_ranks"  # the per-rank dataloader states: {rank: state}
 
 
-def dataloader_state(state: dict, world_rank: int) -> tuple[bool, Any]:
-    """``(found, dataloader state)`` for this world rank: the one copy every rank shares, or its own when the states
-    were stored per rank."""
+def dataloader_state(state: dict, rank: int) -> tuple[bool, Any]:
+    """``(found, dataloader state)`` for the rank at position ``rank``: the one copy every rank shares, or its own when
+    the states were stored per rank."""
     if "dataloader" in state:
         return True, state["dataloader"]
     own = state.get(DATALOADER_RANKS, {})
-    return str(int(world_rank)) in own, own.get(str(int(world_rank)))
+    return str(int(rank)) in own, own.get(str(int(rank)))
 
 
-def capture_train_state(*, scheduler=None, dataloader=None, rng: bool = True, world_rank: int = 0) -> dict:
+def capture_train_state(*, scheduler=None, dataloader=None, rng: bool = True, rank: int = 0) -> dict:
     """The ``train_state`` block ``save`` stores: whichever of the scheduler, the dataloader and the generators
     are asked for."""
     state: dict[str, Any] = {}
@@ -293,18 +316,16 @@ def capture_train_state(*, scheduler=None, dataloader=None, rng: bool = True, wo
     if dataloader is not None:
         state["dataloader"] = check_json("dataloader state", dataloader.get_state_dict())
     if rng:
-        state["rng"] = capture_rng(world_rank)
+        state["rng"] = capture_rng(rank)
     return state
 
 
-def missing_train_state(
-    state: dict, *, scheduler=None, dataloader=None, rng: bool = False, world_rank: int = 0
-) -> list[str]:
+def missing_train_state(state: dict, *, scheduler=None, dataloader=None, rng: bool = False, rank: int = 0) -> list[str]:
     """``train_state/<component>`` for every component asked for that the checkpoint does not hold (a dataloader
-    stored per rank: none for this world rank)."""
+    stored per rank: none for this rank)."""
     held = {
         "scheduler": "scheduler" in state,
-        "dataloader": dataloader_state(state, world_rank)[0],
+        "dataloader": dataloader_state(state, rank)[0],
         "rng": "rng" in state,
     }
     wanted = (("scheduler", scheduler is not None), ("dataloader", dataloader is not None), ("rng", rng))
@@ -332,6 +353,11 @@ def passed_components(*, scheduler=None, dataloader=None) -> int:
     return sum(bit for name, bit in _PASSED_BITS if components[name] is not None)
 
 
+def any_dataloader(passed: list[int]) -> bool:
+    """Whether any rank passes a dataloader, from every rank's ``passed_components``."""
+    return any(bits & dict(_PASSED_BITS)["dataloader"] for bits in passed)
+
+
 def check_schedulers_agree(passed: list[int]) -> None:
     """A strict load's refusal of ranks that disagree on passing a scheduler, from every rank's
     ``passed_components``, so every rank raises alike. The checkpoint stores one scheduler state, which every rank
@@ -347,14 +373,12 @@ def check_schedulers_agree(passed: list[int]) -> None:
         )
 
 
-def warn_unread_train_state(
-    state: dict, passed: list[int], *, scheduler=None, dataloader=None, rank: int = 0, world_rank: int = 0
-) -> None:
+def warn_unread_train_state(state: dict, passed: list[int], *, scheduler=None, dataloader=None, rank: int = 0) -> None:
     """Warn when another rank restores a scheduler or dataloader that this rank passes none of, while the checkpoint
     holds state for this rank: that state goes unread, more likely forgotten on this rank than left out on purpose.
     ``passed`` holds every rank's ``passed_components``. A load where no rank passes one (an evaluation) stays quiet."""
     components = {"scheduler": scheduler, "dataloader": dataloader}
-    held = {"scheduler": "scheduler" in state, "dataloader": dataloader_state(state, world_rank)[0]}
+    held = {"scheduler": "scheduler" in state, "dataloader": dataloader_state(state, rank)[0]}
     for name, bit in _PASSED_BITS:
         others = [r for r, bits in enumerate(passed) if bits & bit]
         if components[name] is None and others and held[name]:
@@ -365,17 +389,41 @@ def warn_unread_train_state(
             )
 
 
-def check_train_state(state: dict, *, scheduler=None, dataloader=None, rng: bool = False, world_rank: int = 0) -> None:
+def warn_other_group_size(state: dict, saved: int, size: int, *, rng: bool, dataloader: bool) -> None:
+    """Warn, once per load (rank 0 calls it), when a group of another size than the saving one restores per-rank
+    state: the generators (with ``rng``) and a dataloader stored per rank (when some rank passes a ``dataloader``) go
+    by position, so each rank restores the state of the saving rank at its position, which ran another layout, and the
+    state stored for positions past the group's size is not restored. A load that restores neither stays quiet."""
+    if saved == size:
+        return
+    stored = {"generators": state.get("rng", {}).get("ranks", {}) if rng else {}}
+    stored["dataloader state"] = state.get(DATALOADER_RANKS, {}) if dataloader else {}
+    per_rank = [name for name, entries in stored.items() if entries]
+    if not per_rank:
+        return
+    unread = sorted({int(k) for entries in stored.values() for k in entries if _is_position(k) and int(k) >= size})
+    message = (
+        f"the checkpoint was saved by {saved} rank(s) and is loaded by {size}: each rank restores the "
+        f"{' and '.join(per_rank)} of the saving rank at its position, which ran another layout"
+    )
+    if unread:
+        message += f"; the state stored for position(s) {unread} is not restored"
+    if "generators" in per_rank:
+        message += "; pass rng=False to keep the current generators instead"
+    warnings.warn(message, stacklevel=2)
+
+
+def check_train_state(state: dict, *, scheduler=None, dataloader=None, rng: bool = False, rank: int = 0) -> None:
     """What can be checked before ``load`` touches anything: that a scheduler or dataloader passed can take a state
     (a ``set_state_dict``), the RNG block's format, and that this rank's entry decodes. The scheduler and dataloader
     states themselves can only be judged by their own ``set_state_dict``, after the tensors are placed."""
-    held = {"scheduler": "scheduler" in state, "dataloader": dataloader_state(state, world_rank)[0]}
+    held = {"scheduler": "scheduler" in state, "dataloader": dataloader_state(state, rank)[0]}
     for name, component in (("scheduler", scheduler), ("dataloader", dataloader)):
         if component is not None and held[name] and not callable(getattr(component, "set_state_dict", None)):
             raise TypeError(f"the {name} passed ({type(component).__name__}) has no set_state_dict to restore it with")
     if rng and "rng" in state:
         _check_rng_format(state["rng"])
-        own = state["rng"]["ranks"].get(str(int(world_rank)))
+        own = state["rng"]["ranks"].get(str(int(rank)))
         if own is not None:
             _decode_process_rng(own)
 
@@ -392,9 +440,7 @@ def _apply(name: str, set_state_dict, value) -> None:
         ) from err
 
 
-def restore_train_state(
-    state: dict, *, scheduler=None, dataloader=None, rng: bool = False, world_rank: int = 0
-) -> list[str]:
+def restore_train_state(state: dict, *, scheduler=None, dataloader=None, rng: bool = False, rank: int = 0) -> list[str]:
     """Restore the components asked for that ``state`` holds; returns their names in the order applied. The scheduler
     goes first: its ``set_state_dict`` leaves it unchanged when it refuses, so a refused scheduler state stops the
     restore before the dataloader moves or a generator is set."""
@@ -402,12 +448,12 @@ def restore_train_state(
     if scheduler is not None and "scheduler" in state:
         _apply("scheduler", scheduler.set_state_dict, state["scheduler"])
         restored.append("scheduler")
-    found, loader_state = dataloader_state(state, world_rank)
+    found, loader_state = dataloader_state(state, rank)
     if dataloader is not None and found:
         _apply("dataloader", dataloader.set_state_dict, loader_state)
         restored.append("dataloader")
     if rng and "rng" in state:
-        restored.extend(restore_rng(state["rng"], world_rank))
+        restored.extend(restore_rng(state["rng"], rank))
     return restored
 
 
