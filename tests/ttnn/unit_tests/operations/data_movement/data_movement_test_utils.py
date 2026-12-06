@@ -143,6 +143,18 @@ def int8_with_min_value(shape, seed=0):
     return values
 
 
+def bfloat16_with_special_bits(shape, seed=0):
+    """Whole-range BFLOAT16 values with NaNs of other sign and payload bits next to the canonical NaN and -0.0.
+
+    The last two elements are also a NaN and -0.0, so the last tile, which is partial for unaligned shapes, holds them.
+    """
+    values = full_range_input(shape, ttnn.bfloat16, seed=seed)
+    flat = values.view(-1)
+    flat[5:7] = torch.tensor([0xFFC1, 0x7F81], dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    flat[-2:] = torch.tensor([math.nan, -0.0], dtype=torch.bfloat16)
+    return values
+
+
 def height_sharded_l1_config(shape, num_cores):
     """L1 height-sharded config that splits the rows of the 4D ``shape`` evenly over ``num_cores`` cores in one row."""
     rows = shape[0] * shape[1] * shape[2]

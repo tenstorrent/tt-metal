@@ -175,7 +175,9 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
 
-    tt::DataFormat cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    const tt::ARCH arch = input_tensor.device()->arch();
+    tt::DataFormat cb_data_format =
+        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), arch);
     uint32_t w_block_size = constants::TILE_WIDTH;
     uint32_t input_cb_page_size = w_block_size * input_tensor.element_size();
 
