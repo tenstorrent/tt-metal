@@ -8,6 +8,19 @@ import ttnn
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.base_functionality.test_narrow import assert_quality
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_conversion_params,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
 
 
 @pytest.mark.parametrize(
@@ -461,3 +474,146 @@ def test_interleaved_to_sharded_partial_keeps_logical_width(device, shape, grid,
         assert list(output.shape) == [1, 1, rows, shape[-1]]
         expected = torch_input[:, :, slice_index * rows : (slice_index + 1) * rows, :]
         assert_equal(expected, ttnn.to_torch(output))
+
+
+# _I2S_PARTIAL_SHAPE has 2 * 3 * 64 = 384 rows of width 128, copied in 3 slices of 128 rows that cross the batch and
+# channel boundaries. Shard shape and core grid size (x, y) of each shard layout, for one 128 x 128 slice.
+_I2S_PARTIAL_SHAPE = (2, 3, 64, 128)
+_I2S_PARTIAL_NUM_SLICES = 3
+_I2S_PARTIAL_SHARDS = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: ((32, 128), {"ROW_MAJOR": (2, 2), "COL_MAJOR": (2, 2)}),
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: ((128, 64), {"ROW_MAJOR": (2, 1), "COL_MAJOR": (1, 2)}),
+    # Shards of 64 x 32 on a non-square grid: 4 across the width in a ROW_MAJOR grid row, 4 down a COL_MAJOR column.
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: ((64, 32), {"ROW_MAJOR": (4, 2), "COL_MAJOR": (2, 4)}),
+}
+_SHARD_ORIENTATIONS = [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR]
+
+
+def _i2s_partial_slices(
+    input_tensor, memory_layout, buffer_type, output_dtype=None, orientation=ttnn.ShardOrientation.ROW_MAJOR
+):
+    """Copies every slice of ``input_tensor`` with ttnn.interleaved_to_sharded_partial, checks each against its rows of
+    the input, and returns the slices."""
+    shard_shape, grids = _I2S_PARTIAL_SHARDS[memory_layout]
+    grid_x, grid_y = grids[orientation.name]
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    memory_config = ttnn.MemoryConfig(memory_layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, orientation))
+    rows = ttnn.to_torch(input_tensor).reshape(-1, input_tensor.shape[-1])
+    slice_height = rows.shape[0] // _I2S_PARTIAL_NUM_SLICES
+    slices = []
+    for slice_index in range(_I2S_PARTIAL_NUM_SLICES):
+        output = ttnn.interleaved_to_sharded_partial(
+            input_tensor,
+            ttnn.CoreCoord(grid_x, grid_y),
+            shard_shape,
+            _I2S_PARTIAL_NUM_SLICES,
+            slice_index,
+            memory_layout,
+            orientation,
+            output_dtype=output_dtype,
+        )
+
+        assert output.dtype == (input_tensor.dtype if output_dtype is None else output_dtype)
+        assert output.layout == ttnn.TILE_LAYOUT
+        assert output.memory_config() == memory_config
+        expected = rows[slice_index * slice_height : (slice_index + 1) * slice_height]
+        assert_exact(expected.reshape(1, 1, slice_height, -1), ttnn.to_torch(output))
+        slices.append(output)
+    return slices
+
+
+@pytest.mark.parametrize(
+    "memory_layout, output_buffer_type", docstring_sharded_params(ttnn.interleaved_to_sharded_partial, "Output")
+)
+@pytest.mark.parametrize(
+    "buffer_type", docstring_interleaved_buffer_type_params(ttnn.interleaved_to_sharded_partial, label="Input")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.interleaved_to_sharded_partial))
+@pytest.mark.parametrize("orientation", _SHARD_ORIENTATIONS, ids=lambda o: o.name)
+def test_interleaved_to_sharded_partial_docstring_supported_inputs(
+    orientation, dtype, layout, buffer_type, memory_layout, output_buffer_type, device
+):
+    """Copies every slice of an input of each dtype, layout and interleaved buffer type the
+    ttnn.interleaved_to_sharded_partial docstring lists into each sharded output it lists, then writes the slices back
+    into a tensor of the input's shape with ttnn.sharded_to_interleaved_partial, in both shard orientations."""
+    check_readable(dtype, layout, buffer_type, memory_layout, output_buffer_type)
+    memory_config = interleaved_memory_config(buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(_I2S_PARTIAL_SHAPE, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    output_tensor = ttnn.from_torch(
+        full_range_input(_I2S_PARTIAL_SHAPE, dtype, seed=1),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+    )
+    slices = _i2s_partial_slices(input_tensor, memory_layout, output_buffer_type, orientation=orientation)
+    for slice_index, sharded_slice in enumerate(slices):
+        ttnn.sharded_to_interleaved_partial(sharded_slice, output_tensor, _I2S_PARTIAL_NUM_SLICES, slice_index)
+
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output_tensor))
+
+
+@pytest.mark.parametrize(
+    "buffer_type", docstring_interleaved_buffer_type_params(ttnn.interleaved_to_sharded_partial, label="Input")
+)
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    docstring_dtype_conversion_params(ttnn.interleaved_to_sharded_partial, "input", "output"),
+)
+def test_interleaved_to_sharded_partial_docstring_output_dtype(input_dtype, output_dtype, buffer_type, device):
+    """Copies every slice of a TILE input into each output dtype the ttnn.interleaved_to_sharded_partial docstring
+    lists for an input of another dtype. The input values are exact in both dtypes and hold no NaN or -0.0, as the
+    docstring requires, so every slice keeps them."""
+    check_readable(input_dtype, output_dtype, buffer_type)
+    input_tensor = ttnn.from_torch(
+        convertible_input(_I2S_PARTIAL_SHAPE, input_dtype, output_dtype),
+        dtype=input_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=interleaved_memory_config(buffer_type),
+    )
+    _i2s_partial_slices(input_tensor, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, output_dtype)
+
+
+@pytest.mark.parametrize(
+    "memory_layout, output_buffer_type", docstring_sharded_params(ttnn.interleaved_to_sharded_partial, "Output")
+)
+@pytest.mark.parametrize("orientation", _SHARD_ORIENTATIONS, ids=lambda o: o.name)
+def test_interleaved_to_sharded_partial_docstring_any_width(orientation, memory_layout, output_buffer_type, device):
+    """The ttnn.interleaved_to_sharded_partial docstring's width rule: ``W`` can be any width and the output keeps it.
+    Every slice of a 100-wide input, in shards of the padded width 128, keeps the input's rows in each shard layout
+    and orientation it lists."""
+    check_readable(memory_layout, output_buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input((*_I2S_PARTIAL_SHAPE[:-1], 100), ttnn.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    for sharded_slice in _i2s_partial_slices(input_tensor, memory_layout, output_buffer_type, orientation=orientation):
+        assert sharded_slice.shape[-1] == 100
+
+
+def test_interleaved_to_sharded_partial_rejects_slices_of_partial_tile_rows(device, expect_error):
+    """96 rows in 2 slices give slices of 48 rows, against the ttnn.interleaved_to_sharded_partial docstring rule that
+    a slice has a multiple of 32 rows. The op raises instead of starting slice 1 in the middle of a tile row."""
+    input_tensor = ttnn.from_torch(
+        torch.ones(1, 1, 96, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "multiple of 32 rows"):
+        ttnn.interleaved_to_sharded_partial(
+            input_tensor,
+            ttnn.CoreCoord(2, 1),
+            [32, 64],
+            2,
+            0,
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )

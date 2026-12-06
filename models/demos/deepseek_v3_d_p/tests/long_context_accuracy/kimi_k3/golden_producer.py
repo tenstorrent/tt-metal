@@ -73,7 +73,7 @@ from models.demos.common.prefill.long_context_accuracy.fp64_golden import (
     trace_token_source,
     write_manifest,
 )
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import golden_floor
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
 from models.demos.deepseek_v3_d_p.reference.kda.layer import KDAReferenceState, kda_forward_reference
 
@@ -128,12 +128,12 @@ def _products(output: torch.Tensor, state: dict[str, torch.Tensor]) -> dict:
 
 
 def _token_floor(run_dir: Path, segments: int) -> float:
-    """``golden_floor`` of the stored output rows' norms, taken in FP64."""
+    """``nrmse_floor`` of the stored output rows' norms, taken in FP64."""
     norms = [
         torch.load(segment_path(run_dir, index), weights_only=True, mmap=True)["output"].double().norm(dim=-1)
         for index in range(segments)
     ]
-    return golden_floor(torch.cat(norms))
+    return nrmse_floor(torch.cat(norms))
 
 
 def run_golden(
