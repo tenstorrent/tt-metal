@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <variant>
 
 #include <nanobind/nanobind.h>
@@ -15,6 +16,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
+#include <tt_stl/reflection.hpp>
 
 #include "ttnn-nanobind/decorators.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
@@ -29,6 +31,45 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 
 namespace ttnn::operations::conv::conv2d {
+
+namespace {
+
+std::optional<uint32_t> num_cores_channels(const std::optional<sliding_window::ParallelConfig>& parallel_config) {
+    if (!parallel_config.has_value()) {
+        return std::nullopt;
+    }
+    return get_num_cores_channels_from_parallel_config(*parallel_config);
+}
+
+// What the weight and bias preparation read. Of the parallel configs that is the input shard scheme and the
+// channel core counts; of the input size, only whether the conv is 1D.
+auto prepared_layout_fields(const Conv2dWeightsBiasPrepConfig& config) {
+    std::optional<TensorMemoryLayout> input_shard_scheme;
+    if (config.input_parallel_config.has_value()) {
+        input_shard_scheme = config.input_parallel_config->shard_scheme;
+    }
+    return std::make_tuple(
+        config.input_channels_alignment,
+        config.weights_bias_dtype,
+        config.weight_block_h_ntiles,
+        config.weight_block_w_ntiles,
+        input_shard_scheme,
+        num_cores_channels(config.input_parallel_config),
+        num_cores_channels(config.output_parallel_config),
+        config.groups,
+        config.act_block_h_ntiles,
+        config.input_height == 1,
+        config.has_bias,
+        config.enable_kernel_stride_folding,
+        config.full_inner_dim,
+        config.enable_activation_reuse,
+        config.coalesce_1d_depthwise_kw_reads,
+        config.stride,
+        config.interleaved_mm_conv,
+        config.out_channels);
+}
+
+}  // namespace
 
 void bind_conv2d(nb::module_& mod) {
     const auto* doc = R"doc(
@@ -186,6 +227,52 @@ void bind_conv2d(nb::module_& mod) {
         nb::arg("input_memory_config"),
         nb::arg("input_layout"),
         nb::arg("weights_format"),
+        nb::arg("in_channels"),
+        nb::arg("out_channels"),
+        nb::arg("batch_size"),
+        nb::arg("input_height"),
+        nb::arg("input_width"),
+        nb::arg("kernel_size"),
+        nb::arg("stride"),
+        nb::arg("padding"),
+        nb::arg("dilation"),
+        nb::arg("has_bias"),
+        nb::arg("groups"),
+        nb::arg("device"),
+        nb::arg("input_dtype"),
+        nb::arg("output_dtype") = nb::none(),
+        nb::arg("conv_config") = nb::none(),
+        nb::arg("compute_config") = nb::none(),
+        nb::arg("slice_config") = nb::none());
+
+    nb::class_<Conv2dWeightsBiasPrepConfig>(
+        mod,
+        "Conv2dWeightsBiasPrepConfig",
+        R"doc(
+        The layout :func:`ttnn.prepare_conv_weights` and :func:`ttnn.prepare_conv_bias` give the prepared tensors.
+        Two configs compare equal when they produce the same prepared weight and bias.
+        )doc")
+        .def(
+            "__eq__",
+            [](const Conv2dWeightsBiasPrepConfig& self, const Conv2dWeightsBiasPrepConfig& other) {
+                return prepared_layout_fields(self) == prepared_layout_fields(other);
+            },
+            nb::is_operator())
+        .def(
+            "__hash__",
+            [](const Conv2dWeightsBiasPrepConfig& self) -> ttsl::hash::hash_t {
+                return std::apply(
+                    [](const auto&... fields) { return ttsl::hash::hash_objects_with_default_seed(fields...); },
+                    prepared_layout_fields(self));
+            })
+        .def("__repr__", [](const Conv2dWeightsBiasPrepConfig& self) { return fmt::format("{}", self); });
+
+    mod.def(
+        "get_conv_weights_prep_config",
+        get_conv_weights_prep_config,
+        nb::kw_only(),
+        nb::arg("input_memory_config"),
+        nb::arg("input_layout"),
         nb::arg("in_channels"),
         nb::arg("out_channels"),
         nb::arg("batch_size"),

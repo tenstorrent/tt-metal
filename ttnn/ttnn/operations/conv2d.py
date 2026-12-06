@@ -136,6 +136,22 @@ def prepare_conv_weights(*args, **kwargs):
     return ttnn._ttnn.operations.conv.prepare_conv_weights(*args, **kwargs)
 
 
+Conv2dWeightsBiasPrepConfig = ttnn._ttnn.operations.conv.Conv2dWeightsBiasPrepConfig
+
+
+def get_conv_weights_prep_config(*args, **kwargs):
+    """
+    Returns the layout :func:`prepare_conv_weights` gives the weights for these arguments, without preparing them.
+    Takes the arguments of :func:`prepare_conv_weights` except ``weight_tensor`` and ``weights_format``;
+    ``conv_config.weights_dtype`` must be set.
+    A weight prepared under equal configs gives the same tensor, so the config can key a cache of prepared weights.
+
+    :return: The preparation config; hashable, compares equal when the prepared weights and bias match.
+    :rtype: ttnn.Conv2dWeightsBiasPrepConfig
+    """
+    return ttnn._ttnn.operations.conv.get_conv_weights_prep_config(*args, **kwargs)
+
+
 # TODO: remove this function after #21040 is fixed
 def prepare_conv_bias(*args, **kwargs):
     """
