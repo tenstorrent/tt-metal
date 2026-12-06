@@ -14,12 +14,14 @@ chunk moved back to fit the cache does, so the slabs (not the rings, which end a
 chunk goes through the runtime's ``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them.
 Every layer's output, the global layers' K/V over all ``N`` positions and the local layers' exported rings (the newest
 ``window`` positions, decode's format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly,
-and the teacher-forced argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document and
-the other session reads the document's tail; the cache slots run interleaved so only the not-yet-compared rows stay
-on host.
+and the teacher-forced argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document
+(of ERGO_DOC_1M for the 1M cases) and the other session reads the document's tail; the cache slots run interleaved
+and layer outputs are compared from the chunk before the resume, so only the not-yet-compared rows stay on host. The
+1M clamp case resumes where serving moves a last chunk back to end at the 2**20 position limit.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -38,15 +40,17 @@ from models.demos.ergo_d_p.tests.common import (
     TOPOLOGY,
     TTFT_DOC,
 )
+from models.demos.ergo_d_p.tests.test_ergo_capacity_probe import DOC, MAX_POSITIONS
 from models.demos.ergo_d_p.tt.config import ErgoConfig
 from models.demos.ergo_d_p.tt.kv_migration import SP_AXIS, ring_slab_rows
 from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
-# Resumes 26, 113 and 1026 KV blocks in: inside chunk 0, chunk 1 and chunk 12, on SP rows 1, 1 and 3.
-CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664)] + [
+# Resumes 26, 113, 1026 and 15617 KV blocks in: inside chunks 0, 1, 12 and 195.
+CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664, 999488)] + [
     ("loaded_below", 10240),
     ("clamped", 10240),
+    ("clamped", MAX_POSITIONS - CHUNK_SIZE),
 ]
 CLAMP_OVERHANG = 576
 CONTINUATION = 6000
@@ -68,6 +72,19 @@ def _host_rows(mesh_device, t: ttnn.Tensor, tp_sharded: bool = False) -> torch.T
     )
 
 
+def _slot_rows(mesh_device, cache: ttnn.Tensor, batch: int, lo: int = 0, hi: int = None) -> torch.Tensor:
+    """``[cols, rows * (hi - lo), head_dim]`` of one packed cache slot: local rows ``[lo, hi)`` of each chip."""
+    rows, cols = tuple(mesh_device.shape)
+    shape = list(cache.shape)
+    hi = shape[2] if hi is None else hi
+    piece = ttnn.slice(
+        cache, [batch, 0, lo, 0], [batch + 1, shape[1], hi, shape[3]], memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    shards = [ttnn.to_torch(shard)[0, 0].float() for shard in ttnn.get_device_tensors(piece)]
+    piece.deallocate(True)
+    return torch.stack([torch.cat([shards[r * cols + c] for r in range(rows)]) for c in range(cols)])
+
+
 def _accumulate(stats: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> None:
     """Add ``x`` vs ``y`` to running ``[n, sx, sy, sxx, syy, sxy, max_abs_err]`` sums."""
     x, y = x.double().flatten(), y.double().flatten()
@@ -85,13 +102,17 @@ def _pcc(stats: torch.Tensor) -> float:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mode, resume_at", CASES, ids=[f"{mode}-{p}" for mode, p in CASES])
-@pytest.mark.timeout(3600)
+@pytest.mark.timeout(7200)
 def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
     loaded = mode in ("loaded", "loaded_below")
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     rows, cols = tuple(mesh_device.shape)
-    n = resume_at + CONTINUATION
     document = json.loads(TTFT_DOC.read_text())["ids"]
+    if len(document) < resume_at + CONTINUATION:
+        assert DOC, "ERGO_DOC_1M names the 1M prompt"
+        document = json.loads(Path(DOC).read_text())["ids"]
+    n = min(resume_at + CONTINUATION, len(document))
+    compared_from = max(resume_at // CHUNK_SIZE - 1, 0) * CHUNK_SIZE
     other_end = resume_at + 2 * CHUNK_SIZE if mode == "loaded_below" else resume_at
     ids, other = document[:n], document[-other_end:]
     assert len(other) == other_end, f"document has only {len(document)} tokens"
@@ -136,10 +157,13 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
     def capture(layer):
         def run(*args):
             out = layer(*args)
-            captured.append(_host_rows(mesh_device, out))
+            if capture.on:
+                captured.append(_host_rows(mesh_device, out))
             return out
 
         return run
+
+    capture.on = False
 
     runtime.model.layers = [capture(layer) for layer in runtime.model.layers]
 
@@ -147,7 +171,12 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         return [(a, min(a + CHUNK_SIZE, end)) for a in range(begin, end, CHUNK_SIZE)]
 
     prefix_slot = DONOR if loaded else RESUMED
-    prefix_end = resume_at + CLAMP_OVERHANG if mode == "clamped" else resume_at
+    if mode != "clamped":
+        prefix_end = resume_at
+    elif resume_at % CHUNK_SIZE:
+        prefix_end = -(-resume_at // CHUNK_SIZE) * CHUNK_SIZE
+    else:
+        prefix_end = resume_at + CLAMP_OVERHANG
     plans = {
         FULL: [(FULL, a, b, b) for a, b in chunks(0, n)],
         RESUMED: [(prefix_slot, a, b, min(b, resume_at)) for a, b in chunks(0, prefix_end)]
@@ -160,11 +189,12 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
     def step(slot, slot_id, start, end, recorded):
         window = padded[start : start + CHUNK_SIZE]
         inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, rows))
+        capture.on = recorded > compared_from
         logits = runtime.prefill_chunk(
             inp, caches[slot], slot_id=slot_id, actual_start=start, actual_end=end, skip_lm_head=end <= resume_at
         )
         positions = torch.tensor(rotated_chunk_positions(start, rows, CHUNK_SIZE // rows)).flatten()
-        real = positions < recorded
+        real = (positions < recorded) & (positions >= compared_from)
         for layer, out in enumerate(captured):
             held_pos, held = pending[slot][layer]
             out = out[real]
@@ -246,7 +276,12 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
     keep = full_positions < n
     ring_rows = ring_slab_rows(n, rows, CHUNK_SIZE, bounded.sliding_capacity, rings.window)
     ring_positions = n - 1 - torch.remainder(n - 1 - torch.arange(rings.window), rings.window)
+    seq_local = max_seq_len // rows
     ring_full_rows = torch.argsort(full_positions)[ring_positions]
+    ring_chip, ring_row = ring_full_rows // seq_local, ring_full_rows % seq_local
+    lo = ring_row.min().item() // ttnn.TILE_SIZE * ttnn.TILE_SIZE
+    hi = -(-(ring_row.max().item() + 1) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    ring_window_rows = ring_chip * (hi - lo) + ring_row - lo
     ring_local = rings.window // rows
     ring_mismatch = []
 
@@ -255,30 +290,33 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         return [ttnn.to_torch(shards[r * cols + c])[:, 0].float() for r in range(rows)]
 
     for name in ("k", "v"):
-        for c in range(cols):
-            full_head = torch.cat(head_shards(getattr(runtime.kv_cache, name), c), dim=1)
-            global_heads = head_shards(getattr(bounded, name), c)
-            ring_head = torch.cat([shard[RESUMED] for shard in head_shards(getattr(rings, name), c)])
-            slab_heads = head_shards(getattr(bounded, f"{name}_sliding"), c)
-            for layer in range(num_layers):
-                full = full_head[runtime.kv_cache.layer_view(FULL, layer)[2]]
-                sliding, ordinal, n_type = bounded.layer_map[layer]
-                batch = RESUMED * n_type + ordinal
-                if not sliding:
-                    resumed = torch.cat([shard[batch] for shard in global_heads])
-                    _accumulate(kv_stats[name][layer], full[keep], resumed[keep])
-                    continue
-                ring = ring_head.reshape(rows, n_type, ring_local, -1)[:, ordinal].reshape(rings.window, -1)
+        full_cache = getattr(runtime.kv_cache, name)
+        ring_heads = [
+            torch.cat([shard[RESUMED] for shard in head_shards(getattr(rings, name), c)]) for c in range(cols)
+        ]
+        slab_heads = [head_shards(getattr(bounded, f"{name}_sliding"), c) for c in range(cols)]
+        for layer in range(num_layers):
+            full_batch = runtime.kv_cache.layer_view(FULL, layer)[2]
+            sliding, ordinal, n_type = bounded.layer_map[layer]
+            batch = RESUMED * n_type + ordinal
+            if not sliding:
+                full = _slot_rows(mesh_device, full_cache, full_batch)
+                resumed = _slot_rows(mesh_device, getattr(bounded, name), batch)
+                _accumulate(kv_stats[name][layer], full[:, keep], resumed[:, keep])
+                continue
+            full = _slot_rows(mesh_device, full_cache, full_batch, lo, hi)
+            for c in range(cols):
+                ring = ring_heads[c].reshape(rows, n_type, ring_local, -1)[:, ordinal].reshape(rings.window, -1)
                 expected = torch.stack(
                     [
-                        slab_heads[r][batch][ring_rows[r, i]]
+                        slab_heads[c][r][batch][ring_rows[r, i]]
                         for i, r in enumerate((ring_rows >= 0).int().argmax(0).tolist())
                     ]
                 )
                 if not torch.equal(ring, expected):
                     ring_mismatch.append((name, c, layer))
-                _accumulate(kv_stats[name][layer], full[ring_full_rows], ring)
-            del full_head, global_heads, ring_head, slab_heads
+                _accumulate(kv_stats[name][layer], full[c, ring_window_rows], ring)
+        del ring_heads, slab_heads
     assert not ring_mismatch, f"rings differ from their slab rows (K/V, head, layer): {ring_mismatch}"
 
     failed = []
@@ -287,7 +325,7 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         errors = [hidden_stats[layer, 6].item(), kv_stats["k"][layer, 6].item(), kv_stats["v"][layer, 6].item()]
         logger.info(
             f"[ergo-pf] resume@{resume_at} {mode} L{layer} window-only vs full-depth recompute over {n} "
-            f"positions: output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
+            f"positions (outputs from {compared_from}): output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
             f"max_abs_err={errors[0]:.4g}/{errors[1]:.4g}/{errors[2]:.4g}"
         )
         if max(errors) > 0:
