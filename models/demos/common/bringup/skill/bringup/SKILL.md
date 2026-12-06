@@ -521,6 +521,12 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   tt/ and the model's fork folder and fails on a changed function no isolation unit ran, or on no isolation unit; a
   native change needs the task's `isolation_reach: [<module>:<function>]`. Waivers: spec `tests.isolation_waivers`,
   owner only (DeepSeek-V4.1 FIX.50: the gather engine leaked keys for 4 days behind isolation tests that never ran it).
+- MAXIMIZE MEASUREMENT REUSE (owner, 2026-12-06, binding): if a measurement has already been done and was not
+  polluted by a code change, reuse it instead of scheduling its carbon copy. A perf pick's 'off' side is today's
+  committed code: its ladder is already measured (the previous pick's 'on' side or the last ladder): measure only the
+  new side. A ladder after a pick runs only the cells no run on the same code has measured. Before queueing any
+  measurement, list what already ran on the same code and run only the delta (DeepSeek-V4.1, 12-06: IQ.1's A/B
+  re-measured the whole 'off' ladder; PL.9 was queued in full although half its cells were measured an hour before).
 - Perf pick order (owner, 2026-12-05, binding): (1) a quick accuracy probe that nothing is broken (minutes); (2) a small
   perf probe (op, then the fewest layers); (3) only if it pays: full accuracy and the full perf ladder. "There is no point
   in measuring accuracy of something that is a perf regression." The overseer NEVER accepts on a probe: only a measured

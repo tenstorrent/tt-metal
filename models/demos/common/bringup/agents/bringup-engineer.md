@@ -281,6 +281,8 @@ You start with no memory of earlier steps. Everything you need is in the brief a
   behaviour selectable for comparison. Read `models/demos/common/bringup/knowledge/perf_guide.md` first (how to tell
   host-bound from device-bound, what fusion buys and when it only moves time, formats vs bandwidth, noise).
   Probe first (owner rule below): the probe record decides whether anything long runs.
+  Reuse (owner, 2026-12-06): never re-measure what was already measured on the same code (the 'off' side is today's
+  committed code, already measured): measure only the delta.
   Order (owner, 2026-12-05): a quick accuracy probe that nothing broke (minutes), then the small perf probe, then -- only
   when it pays -- full accuracy and the full perf ladder. There is no point in measuring accuracy of a perf regression.
   A probe that finds the change's own fixable cost (e.g. Python holding the GIL against the main thread, an extra copy,
