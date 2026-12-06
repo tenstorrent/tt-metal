@@ -3,8 +3,9 @@
 """Greedy decode demo of ``Qwen4Model`` (B=32, one token per step for every user).
 
     chips.sh run <task> -- python demo/decode_demo.py --layers 4 --new-tokens 40            # 1 chip, identity all-reduce (timing only)
-    chips.sh run <task> -- python demo/decode_demo.py --ring --new-tokens 128               # 1x4 mesh, ttnn CCL hooks (NOT TESTED: needs the ring)
-    chips.sh run <task> -- python demo/decode_demo.py --mtp --live 4 --new-tokens 64 --trace-mb 1024   # MTP k=1 verify rounds (B <= 16, 2 rows per user)
+    chips.sh run <task> -- python demo/decode_demo.py --ring --new-tokens 128               # 1x4 mesh (all four chips), ttnn CCL hooks, per-device slice weights
+    chips.sh run <task> -- python demo/decode_demo.py --mtp --live 4 --new-tokens 64 --trace-mb 1024   # MTP k=1 per-user advance (V2, B <= 16), one chip's slice
+    chips.sh run <task> -- python demo/decode_demo.py --mtp --ring --live 4 --new-tokens 64 --trace-mb 1024   # the same on the real 1x4 ring (WP4: real acceptance)
 
 Prompts are fed token by token through decode steps ("prefill by decode"; a real prefill is a later tier), so every lane is at the same
 position. ``--prompts-file`` is a json list of token-id lists (the Qwen4 tokenizer needs ``xgrammar``; text prompts only when it loads).
@@ -129,6 +130,88 @@ def run_mtp(a, mesh, prompts):
     model.close()
 
 
+RING_CHIPS = (0, 1, 2, 3)
+
+
+def open_ring(a):
+    """The real 1x4 ring: FABRIC_1D_RING, l1_small (CCL semaphores), every layer / part (/ MTP draft) built with the slice weights of device d = converter chip d."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
+
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, len(RING_CHIPS)), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small or 4096
+    )
+    ms = msl.MeshSlices(mesh, RING_CHIPS)
+    hooks = M.RingHooks(cluster_axis=1, topology=ttnn.Topology.Ring, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return mesh, ms, hooks
+
+
+def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None):
+    """``--mtp``: greedy decode with the MTP k=1 rounds of PER-USER advance (ttnn/mtp_v2.py, WP2b / WP4), B <= 16 users.  One chip's slice (``ms`` None, identity
+    all-reduce: the loop's own acceptance is meaningless there, the replay-only figure is the number) or the real 1x4 ring (``ms`` + ``RingHooks``: the loop acceptance is
+    REAL, every round asserts the devices agree on the verdict / draft rows)."""
+    import statistics
+    import time
+
+    import numpy as np
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
+
+    opts = M.ModelOptions(
+        **({} if a.live is None else dict(live=a.live)),
+        context=a.context,
+        split_trace=not a.fused_trace,
+        use_trace=not a.no_trace,
+        share_qsa_inputs=not a.no_share_qsa_inputs,
+        ple_mode=os.environ.get("QWEN4_PLE_MODE", "mmap"),
+        mtp_lanes=True,
+        **(dict(ring_devices=len(RING_CHIPS), mesh_chips=RING_CHIPS) if ms is not None else {}),
+    )  # device_feed / early_positions off: the round feeds its ids (x | d) from the host
+    B = opts.live
+    if B > 16:
+        raise SystemExit(f"--mtp needs B <= 16 (2 rows per user in the 32-row tile), got {B}")
+    prompts = [p[: a.prompt_len] for p in prompts[:B]]
+    if len({len(p) for p in prompts}) != 1:
+        raise SystemExit("--mtp needs prompts of one length (use --prompt-len)")
+    kw = dict(chip=a.chip, layer_ids=list(range(a.layers)), options=opts, log=lambda s: print("  " + s, flush=True))
+    if ms is not None:
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
+
+        kw.update(chip=RING_CHIPS[0], hooks=hooks, **msl.ring_factories(ms, draft=True))
+        ms.install()
+    else:
+        kw["hooks"] = M.SliceGatherHooks(a.chip)
+    try:
+        model = MtpV2Model(mesh, CFG, a.root, **kw)
+    finally:
+        if ms is not None:
+            ms.uninstall()
+    print(f"built {a.layers} layers + MTP in {model.build_s:.1f}s; B={B} users x 2 rows, {a.new_tokens} new tokens, trace={opts.use_trace}, ring={ms is not None}", flush=True)  # fmt: skip
+    stamps = []
+    res = model.generate_mtp(prompts, a.new_tokens, on_round=lambda r, ro: stamps.append(time.perf_counter()))
+    acc = np.array([r["acc"] for r in res.rounds])
+    tpr = float(1 + acc.mean())
+    out = dict(ring=ms is not None, layers=a.layers, live=B, rows=2 * B, trace=opts.use_trace, rounds=len(res.rounds),
+               tokens_per_round_per_user=round(tpr, 3), loop_acceptance=round(float(acc.mean()), 4),
+               alpha_per_user=[round(float(x), 3) for x in acc.mean(0)], prefill_s=round(res.prefill_s, 2), rounds_s=round(res.rounds_s, 2))  # fmt: skip
+    steady = [b - x for x, b in zip(stamps, stamps[1:])][4:]
+    if opts.use_trace and steady:
+        med = statistics.median(steady)
+        out.update(round_wall_median_ms=round(med * 1e3, 3), tok_s_user_wall=round(tpr / med, 2))
+    if opts.use_trace and model._cm is not None:
+        rnd, com = model.round_us()
+        ms_tot = (rnd + com) / 1e3
+        out.update(round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(ms_tot, 3),
+                   tok_s_user_replay_only_at_loop_acceptance=round(tpr / ms_tot * 1e3, 2))  # fmt: skip
+        for tag, alpha in (("A1", a.alpha), ("A2", a.alpha_loop)):
+            out[f"tok_s_user_{tag}_alpha{alpha}" + ("" if ms is not None else f"_ar{a.ar_ms}")] = round((1 + alpha) / (ms_tot + (0 if ms is not None else a.ar_ms)) * 1e3, 2)  # fmt: skip
+    print(json.dumps(out))
+    if a.json:
+        with open(a.json, "a") as f:
+            f.write(json.dumps(out) + "\n")
+    model.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument(
@@ -171,7 +254,9 @@ def main():
         default=0,
         help="l1_small_size of the 1x1 mesh (the b5-ringlite ring runs use 4096: same L1 heap)",
     )
-    ap.add_argument("--ring", action="store_true", help="1x4 mesh + ttnn CCL hooks (written, NOT TESTED)")
+    ap.add_argument(
+        "--ring", action="store_true", help="1x4 mesh (chips 0-3) + ttnn CCL hooks, per-device slice weights"
+    )
     ap.add_argument(
         "--live",
         type=int,
@@ -190,7 +275,12 @@ def main():
         help="torch.set_num_threads (0 = leave): intra-op threads of the small host tensors thrash on a loaded box",
     )
     ap.add_argument(
-        "--mtp", action="store_true", help="MTP k=1 verify rounds (B <= 16, 2 rows per user; slice mode, see run_mtp)"
+        "--mtp",
+        action="store_true",
+        help="MTP k=1 verify rounds with per-user advance (V2; B <= 16, 2 rows per user; slice mode or --ring)",
+    )
+    ap.add_argument(
+        "--mtp-v1", action="store_true", help="--mtp: the WP2 uniform-advance rounds (slice mode only, see run_mtp)"
     )
     ap.add_argument(
         "--alpha",
@@ -223,16 +313,20 @@ def main():
     gdn_p3.configure()  # before the layer module imports gdn_step (same as the default layer factory)
     print("layer impl:", _mb.layer_impl().__file__, flush=True)
     layer_ids = list(range(a.layers))
+    ms = None
     if a.ring:
-        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-        mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=a.trace_mb << 20)
-        hooks = M.RingHooks()
+        mesh, ms, hooks = open_ring(a)
     else:
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small)
         hooks = None  # identity (the chip's own partial stands in for the reduced one), SliceGatherHooks when the token is fed on the device
     try:
         if a.mtp:
-            run_mtp(a, mesh, prompts)
+            if a.mtp_v1:
+                if a.ring:
+                    raise SystemExit("--mtp-v1 is slice mode only")
+                run_mtp(a, mesh, prompts)
+            else:
+                run_mtp_v2(a, mesh, prompts, ms, hooks)
             return
         opts = M.ModelOptions.best(
             **({} if a.live is None else dict(live=a.live)),
@@ -240,21 +334,33 @@ def main():
             split_trace=not a.fused_trace,
             use_trace=not a.no_trace,
             share_qsa_inputs=not a.no_share_qsa_inputs,
+            **(dict(ring_devices=len(RING_CHIPS), mesh_chips=RING_CHIPS) if a.ring else {}),
         )
         prompts = prompts[: opts.live]  # B live users
         if hooks is None:
             hooks = M.SliceGatherHooks(a.chip) if opts.device_feed else M.Hooks()
         pipelined = pipelined and opts.device_feed and opts.use_trace and not a.fused_trace
-        model = M.Qwen4Model(
-            mesh,
-            CFG,
-            a.root,
-            chip=a.chip,
-            layer_ids=layer_ids,
-            options=opts,
-            hooks=hooks,
-            log=lambda s: print("  " + s, flush=True),
-        )
+        ring_kw = {}
+        if a.ring:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
+
+            ring_kw = dict(msl.ring_factories(ms))
+            ms.install()
+        try:
+            model = M.Qwen4Model(
+                mesh,
+                CFG,
+                a.root,
+                chip=RING_CHIPS[0] if a.ring else a.chip,
+                layer_ids=layer_ids,
+                options=opts,
+                hooks=hooks,
+                log=lambda s: print("  " + s, flush=True),
+                **ring_kw,
+            )
+        finally:
+            if ms is not None:
+                ms.uninstall()
         print(f"built {a.layers} layers in {model.build_s:.1f}s; {len(prompts)} prompts (lengths {sorted(set(map(len, prompts)))}), "
               f"{a.new_tokens} new tokens each, {model.variant_count()} trace variants", flush=True)  # fmt: skip
         res = model.generate(prompts, a.new_tokens, pipelined=pipelined)
@@ -290,6 +396,10 @@ def main():
                 f.write(json.dumps(summary) + "\n")
         model.close()
     finally:
+        if a.ring:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
+
+            msl.MeshSlices.reset_programs()
         ttnn.close_mesh_device(mesh)
         if a.ring:
             ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

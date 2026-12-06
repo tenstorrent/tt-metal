@@ -231,6 +231,18 @@ class FileParts:
         packed = self._t0(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
         return packed[:, 1].long() + chip * self.cfg.per_chip(4).vocab_per_chip
 
+    def read_all(self, t) -> torch.Tensor:
+        """``[devices, *t.shape]``: the copy of EVERY device in one read (the MTP round asserts the devices agree).  Slice mode: ``[1, *t.shape]``."""
+        if not self.multi:
+            return ttnn.to_torch(t).unsqueeze(0)
+        n = int(self.mesh.get_num_devices())
+        return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(n, *t.shape)
+
+    def read_tokens_all(self, token_row) -> torch.Tensor:
+        """int64 ``[devices, users]``: the token row of every device."""
+        a = self.read_all(token_row)
+        return a.float().reshape(a.shape[0], -1)[:, : self.users].long()
+
     # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
     def read_tokens_async(self, token_row):
         host = ttnn.from_device(token_row, blocking=False)
@@ -311,11 +323,14 @@ class ConverterLayer:
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
             pu = b.opts.mtp_pair_users
-            lanes = (
-                dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
-                if b.opts.mtp_lanes
-                else dict(users=b.opts.users // 2, live_total=pu or b.opts.live)
-            )
+            if b.opts.mtp_lanes:
+                lanes = dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+            elif L.QSA_CANONICAL_ROWS:
+                # 1x4 mesh (WP4): one program on every chip = the same live lanes on both pairs.  Pair 0 serves the B real users (rows 0..B-1); pair 1's lanes
+                # (rows 16..16+B-1 of a B <= 16 batch) are DEAD ROWS of the plain batch (finite junk in, junk out, never read: every op is row-wise)
+                lanes = dict(users=b.opts.users // 2, live_users=min(b.opts.users // 2, pu or b.opts.live))
+            else:
+                lanes = dict(users=b.opts.users // 2, live_total=pu or b.opts.live)
             self.mix = L.QsaShard(
                 mesh, qsa_weights_from_files(cfg, unit, chip), unit, chip, ctx=b.opts.context + 128, **lanes
             )
@@ -368,7 +383,7 @@ class ConverterLayer:
         if self.kind == "gdn":
             self.mix.enable_v2(v2)
         else:
-            self.mix.enable_lanes(*v2.lane_perms(self.mix.pair))
+            self.mix.enable_lanes(*v2.lane_perms(self.mix.pair, canonical=self.mix.perm_in is not None))
 
     def mixer_v2(self, block, ctx):
         return self.mix.mixer_v2(block) if self.kind == "gdn" else self.mix.mixer_lanes(block)
@@ -377,9 +392,9 @@ class ConverterLayer:
         if self.kind == "gdn":
             self.mix.commit()
 
-    def set_lane_pos(self, lane_pos):
+    def set_lane_pos(self, lane_pos, pd=None, pairs=None):
         if self.kind == "qsa" and self.owns_inputs:
-            self.mix.set_lane_pos(lane_pos, self.cos, self.sin)
+            self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
 
     def hc_read(self, which, R):
         return self.hc[which].read(R)

@@ -145,3 +145,22 @@ def test_other_mappers_and_host_calls_pass_through(fake):
 def test_chip_count_must_match_the_mesh():
     with pytest.raises(ValueError):  # allow-pytest.raises: run with --noconftest
         ms_mod.MeshSlices(FakeMesh(), (0, 1, 2), topology="T")
+
+
+# ---- WP4: PerDevice (different bytes per device for data built after the layers) ---------------------------------------------------------------
+def test_per_device_upload_and_feed_keep_device_order(fake, monkeypatch):
+    fed = []
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", lambda host, dev: fed.append((host, dev)), raising=False)
+    pd = ms_mod.PerDevice(FakeMesh())
+    pd._topology = "TOPO"
+    a, b = torch.zeros(2, 2), torch.ones(2, 2)
+    dev = pd.upload([a, b], ttnn.bfloat16, "tile", "DRAM")
+    assert all(h.data is x for h, x in zip(fake.uploads[0].shards, (a, b))) and dev.topology == "TOPO"
+    # an equal torch object (devices of one pair) is converted once
+    before = fake.host_conversions
+    hosts = pd.hosts([a, a], ttnn.bfloat16, "tile")
+    assert fake.host_conversions == before + 1 and hosts[0] is hosts[1]
+    pd.feed(pd.hosts([a, b], ttnn.bfloat16, "tile"), dev)
+    assert fed[0][1] is dev and all(h.data is x for h, x in zip(fed[0][0].shards, (a, b)))
+    with pytest.raises(ValueError):  # allow-pytest.raises: run with --noconftest
+        pd.hosts([a], ttnn.bfloat16, "tile")  # one tensor per device

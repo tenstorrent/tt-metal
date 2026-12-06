@@ -68,16 +68,31 @@ def build(mesh, a, lanes: bool, **opt_kw):
     return m
 
 
+GSM = Path("/home/ttuser/ssinghal/qwen4_program/b6/gsm8k")
+
+
+def gsm_group(variant: str, g: int, B: int):
+    """WP4: the GSM8K QUESTIONS as prompts.  The 96 examples of the b6 batches ordered by question length; group ``g`` = the ``B`` users ``[g B, (g + 1) B)`` of that order (a narrow
+    length window), every prompt cut to the group's longest question (the shorter ones carry the first tokens of their reference solution as a forced prefix, <= ~10 tokens).
+    Returns [B, L] token lists."""
+    toks = torch.cat([torch.load(GSM / f"tokens_{variant}{i}.pt") for i in range(3)])
+    plen = torch.cat([torch.as_tensor(torch.load(GSM / f"meta_{variant}{i}.pt")) for i in range(3)])
+    order = torch.argsort(plen, stable=True)[g * B : (g + 1) * B]
+    return toks[order, : int(plen[order].max())].tolist()
+
+
 def batch_prompts(a, batch):
     if batch == "random":
         g = torch.Generator().manual_seed(a.seed)
         return torch.randint(0, CFG.vocab_size, (a.live, a.prompt_len), generator=g).tolist()
+    if batch.startswith("gsm"):  # gsm0 / gsm1 / gsm2: group index of the clean variant (gsm8kclean)
+        return gsm_group("gsm8kclean", int(batch[3:]), a.live)
     f = ACC / ("tokens.pt" if batch == "main" else f"tokens_{batch}.pt")
     return torch.load(f)[: a.live, : a.prompt_len].tolist()
 
 
-def run_plain(mesh, a):
-    m = build(mesh, a, lanes=False, use_trace=False)
+def run_plain(mesh, a, builder=None):
+    m = builder(False) if builder else build(mesh, a, lanes=False, use_trace=False)
     out = {}
     for batch in a.batches.split(","):
         t0 = time.time()
@@ -104,10 +119,10 @@ def spreads(rounds, B):
     return dict(max_spread=max(sp), rounds_divergent=sum(s > 0 for s in sp), gdn_phase_mixed=div(lambda p: p % 4), ple_phase_mixed=div(lambda p: p % 9), qsa_block_mixed=div(lambda p: p // 4))  # fmt: skip
 
 
-def run_g1(mesh, a):
+def run_g1(mesh, a, builder=None):
     B = a.live
     ref_all = json.load(open(a.ref))
-    m = build(mesh, a, lanes=True, use_trace=a.trace)
+    m = builder(True) if builder else build(mesh, a, lanes=True, use_trace=a.trace)
     if a.mutate == "ple":
         m.ple_lane.slot_offset = 1
     elif a.mutate == "qsa":
@@ -118,6 +133,12 @@ def run_g1(mesh, a):
     for batch in a.batches.split(","):
         prompts = batch_prompts(a, batch)
         ref = ref_all["tokens"][batch]
+        naive = None
+        if ref_all.get(
+            "pair_dup"
+        ):  # ring: rows u (pair 0) and 16 + u (pair 1) carry prompt u; V2 user u sits on pair u // (B / 2)
+            h = B // 2
+            naive, ref = ref[:B], [ref[16 * (u // h) + u] for u in range(B)]
         for name, p_ok in (("forced", a.p_correct), ("forced_lo", 0.25), ("forced_hi", 0.9), ("own", None)):
             rng = np.random.default_rng(a.seed + len(name))
 
@@ -137,7 +158,13 @@ def run_g1(mesh, a):
             ]  # (the reference is longer: users that run ahead consult it)
             n = len(res.rounds)
             acc = np.array([r["acc"] for r in res.rounds])
-            row = dict(ev="g1", batch=batch, drafts=name, mutate=a.mutate, equal=bool(all(same)), per_user_equal=same, rounds=n,
+            if (
+                naive is not None
+            ):  # informational: against the pair-0-only plain run (every user's attention on devices 0, 1)
+                row_naive = dict(equal_pair0_plain=[res.tokens[u] == naive[u][: a.new_tokens] for u in range(B)])
+            else:
+                row_naive = {}
+            row = dict(ev="g1", batch=batch, drafts=name, mutate=a.mutate, equal=bool(all(same)), per_user_equal=same, rounds=n, **row_naive,
                        tokens_per_round_per_user=round(float(1 + acc.mean()), 3), acc_per_user=[round(float(x), 3) for x in acc.mean(0)],
                        **spreads(res.rounds, B), secs=round(time.time() - t0, 1))  # fmt: skip
             res_all[f"{batch}/{name}"] = row

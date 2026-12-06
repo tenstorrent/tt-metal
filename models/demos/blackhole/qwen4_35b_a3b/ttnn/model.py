@@ -88,6 +88,8 @@ class ModelOptions:
     # ---- WP2b: MTP k=1 with per-user advance: the QSA layers take lane = (user, row) (b2-qsa WP3, 8 users x 2 rows per pair, balanced B / 2 users per pair)
     mtp_lanes: bool = False
     mtp_pair_users: int | None = None  # live users served by the slice's QSA pair: lanes mode default B / 2 (balanced), plain default B (pair 0 takes all)
+    # ---- WP4: the converter chips of a multi-device mesh, in device order (None = one slice); the MTP round needs the QSA pair of every device
+    mesh_chips: tuple | None = None
 
     def __post_init__(self):
         if not 1 <= self.live <= self.users:
