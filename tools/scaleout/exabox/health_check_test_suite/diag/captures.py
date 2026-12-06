@@ -308,7 +308,6 @@ POWER_S = 2  # power poll period
 AER_S = 60  # corrected AER rate poll period
 RESET_MASK_S = 40  # VR power-good falls this near a reset are the reset's
 COLLAPSE_W, HOLD_W = 50, 600  # one tray at or under COLLAPSE_W while every other holds HOLD_W: its 12 V collapsed
-VCORE_HIGH_MV = 30  # a chip's mean core voltage this far over the box median of chip means: said
 PCI = Path("/sys/bus/pci/devices")
 ALL_BDFS = [expected_bdf(t, a) for t in HSC_BUS for a in range(1, 9)]
 
@@ -320,9 +319,6 @@ def add_args(ap: argparse.ArgumentParser) -> None:
     )
     g.add_argument(
         "--i2c-lock", help="lock file for in-band BMC I2C (default $HSC_I2C_LOCK, else /tmp/tray-bmc-<uid>.lock)"
-    )
-    g.add_argument(
-        "--vcore-s", type=float, default=0.1, help="core voltage sample period in the heavy step (0.1 s least)"
     )
     g.add_argument("--ipmitool", help="the ipmitool command as is (default ipmitool, or sudo -n ipmitool)")
 
@@ -818,92 +814,10 @@ def poll(d: Path, watch: int, args, step: str) -> None:
         f.close()
 
 
-def vcore(d: Path, watch: int, args) -> None:
-    """Until the heavy step's end: each chip's core voltage (hwmon in0_input, mV) every --vcore-s (0.1 s at least) and
-    its AICLK (tt_aiclk) every 10th sample to vcore.tsv. Read-only sysfs, no device open; a hung chip is not read again.
-    """
-    paths = {
-        b: [next(g, None) for g in ((PCI / b).glob("hwmon/hwmon*/in0_input"), (PCI / b).glob("tenstorrent/*/tt_aiclk"))]
-        for b in chips()
-    }
-    stop, n = d / "vcore.stop", 0
-    with open(d / "vcore.tsv", "w") as f:
-        while not stop.exists() and _alive(watch, group=True):
-            for b, (mv, clk) in list(paths.items()):
-                if n % 10 == 0 and hung(b):
-                    del paths[b]
-                    continue
-                with suppress(OSError, ValueError, AttributeError):
-                    aiclk = clk.read_text().strip() if clk and n % 10 == 0 else ""
-                    f.write(f"{time.time():.1f}\t{b}\t{int(mv.read_text())}\t{aiclk}\n")
-            n += 1
-            f.flush()
-            time.sleep(max(args.vcore_s, 0.1))
-
-
-def vcore_lines(d: Path) -> list[str]:
-    """The heavy step's core voltage: chips with a NUMERIC FAIL or WARN one line each, the others one summary line; one
-    line per tray (mean [min-max] mV @ median AICLK MHz), one box line, and VCORE HIGH for a chip VCORE_HIGH_MV over the
-    box median. Report only. A row a second (duplicate) writer tore is skipped and counted in a WARN line."""
-    mv: dict[str, list[int]] = {}
-    clk: dict[str, list[int]] = {}
-    torn = 0
-    for r in (ln.split("\t") for ln in _lines(d / "vcore.tsv")):
-        if len(r) != 4 or not r[2].isdigit():
-            torn += 1
-            continue
-        mv.setdefault(r[1], []).append(int(r[2]))
-        if r[3].isdigit() and 0 < int(r[3]) < 5000:
-            clk.setdefault(r[1], []).append(int(r[3]))
-    warn = (
-        [f"VCORE WARN: {torn} vcore.tsv row(s) skipped, torn by a duplicate writer (two vcore samplers on one file)"]
-        if torn
-        else []
-    )
-    if not mv:
-        return ["NUMERIC VCORE: no samples (numeric verify: heavy chunk)", *warn]
-    bdf = r"\b([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b"
-    hits = {
-        b
-        for ln in _lines(d.parent / "findings.txt")
-        if re.match(r"NUMERIC (FAIL|WARN) ", ln)
-        for b in re.findall(bdf, ln)
-    }
-    out = [
-        f"NUMERIC VCORE {b[5:]} (tray {_tray(b)}): min {min(v)} mV, mean {statistics.mean(v):.0f} mV over {len(v)} samples, numeric hit (numeric verify: heavy chunk)"
-        for b, v in sorted(mv.items())
-        if b[5:] in hits
-    ]
-    if clean := {b: v for b, v in mv.items() if b[5:] not in hits}:
-        x = [y for v in clean.values() for y in v]
-        out.append(
-            f"NUMERIC VCORE {len(clean)} chips with no numeric hit: min {min(x)} mV, mean {statistics.mean(x):.0f} mV (numeric verify: heavy chunk)"
-        )
-    means = {b: round(statistics.mean(v)) for b, v in mv.items()}
-    ck = {b: round(statistics.median(clk[b])) for b in mv if b in clk}
-    for t in sorted({_tray(b) for b in mv}, key=str):
-        cells = ", ".join(
-            f"{b[5:]} {means[b]} [{min(mv[b])}-{max(mv[b])}] @{ck.get(b, '-')}" for b in sorted(mv) if _tray(b) == t
-        )
-        out.append(f"VCORE tray {t} under load (heavy chunk; mean [min-max] mV @ AICLK MHz): {cells}")
-    med = statistics.median(means.values())
-    mck = f"{statistics.median(ck.values()):.0f} MHz" if ck else "not read"
-    out.append(
-        f"VCORE box under load: {len(means)} chips, median of chip means {med:.0f} mV (range {min(means.values())}-{max(means.values())}), median AICLK {mck}"
-    )
-    out += [
-        f"VCORE HIGH {b[5:]} (tray {_tray(b)}): mean {m} mV under load, {m - med:.0f} mV over the box median {med:.0f} mV (flag at +{VCORE_HIGH_MV} mV), AICLK {ck.get(b, 'not read')}; report only"
-        for b, m in sorted(means.items(), key=lambda x: (-x[1], x[0]))
-        if len(means) >= 3 and m - med >= VCORE_HIGH_MV
-    ]
-    return out + warn
-
-
 def _poll_start(st: dict, d: Path, args, mode: str = "poll", step: str = "") -> None:
     (d / f"{mode}.stop").unlink(missing_ok=True)
     argv = [sys.executable, "-m", "diag.captures", mode, str(d), *([step] if mode == "poll" else [])]
     argv += ["--watch-pgid", str(os.getpgrp())]
-    argv += ["--vcore-s", str(args.vcore_s)] if mode == "vcore" else []
     argv += [x for k, v in (("--ipmitool", args.ipmitool), ("--i2c-lock", args.i2c_lock)) if v for x in (k, v)]
     with open(d / f"{mode}.err", "a") as err:
         p = subprocess.Popen(
@@ -1037,10 +951,6 @@ def _stage_start(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> l
 
 
 def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:
-    if "vcore_pid" in st:  # before any capture: the sampler never reads a hung chip
-        _poll_stop(st, d, "vcore")
-        for ln in vcore_lines(d):
-            log(ln)
     if (s := st.get("stage")) and bmc.cmd:
         t0 = (s.get("part") or [step, s["t0"]])[1]
         got, set_now = [], []
@@ -1115,9 +1025,7 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
     out = _run_start(bmc, st, args) if first else []
     if event == "before" and "stage" in st:
         st["stage"]["part"] = [step, time.time()]
-    if event == "before" and step in ("heavy", "part_heavy"):  # the heavy step's core voltage, read through it only
-        _poll_start(st, d, args, "vcore")
-    elif fn := dict(zip(EVENTS, (_stage_start, None, _after, _stage_end, _reset))).get(event):
+    if fn := dict(zip(EVENTS, (_stage_start, None, _after, _stage_end, _reset))).get(event):
         out += fn(bmc, st, d, step, status, args)
     (d / "state.json").write_text(json.dumps(st))
     return out
@@ -1125,15 +1033,13 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m diag.captures", description=__doc__.split("\n\n")[0])
-    ap.add_argument("event", choices=[*EVENTS, "poll", "vcore"])
-    ap.add_argument("args", nargs="*", help="STEP STATUS OUTDIR for an event; DIR STEP for poll; DIR for vcore")
+    ap.add_argument("event", choices=[*EVENTS, "poll"])
+    ap.add_argument("args", nargs="*", help="STEP STATUS OUTDIR for an event; DIR STEP for poll")
     ap.add_argument("--watch-pgid", type=int, default=0, help=argparse.SUPPRESS)
     add_args(ap)
     a = ap.parse_args(argv)
     if a.event == "poll" and len(a.args) == 2:
         poll(Path(a.args[0]), a.watch_pgid, a, a.args[1])
-    elif a.event == "vcore" and len(a.args) == 1:
-        vcore(Path(a.args[0]), a.watch_pgid, a)
     elif len(a.args) == 3:
         for ln in run_event(a.event, *a.args, a):
             print(ln, flush=True)
