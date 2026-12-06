@@ -48,6 +48,14 @@ Realistic (use by default): every option below.
   subvector rotation, exact) instead of BRISC word copies; the compute's bottom-half mix reuses the top half's code
   (kernel-config room). Bit-identical to `fast`. Realistic.
 - `feed_ports_beyond=False` (opt-in `True`, deepseek_v41_flash_d_p PM.1): needs `feed_output`. The 2 `feed_num_links` port cores sit in the device grid's first column past `max_grid` (bottom up, the same logical cores on every chip) instead of inside it, so the units split over the whole `max_grid`; `feed_semaphores` must cover those cores. No column past `max_grid`: the ports stay inside. Bit-identical. Realistic (moves cores, no arithmetic).
+- `tail_v2=False` (opt-in `True`, deepseek_v41_flash_d_p MP.2): needs `fast`, `v2`, `norm_weight`. A shorter tail
+  with the same bits: each column's y collapse in the mix's DEST window (the packer's bf16 rounding of X' on the SFPU);
+  the units in reverse grid order; with one rooted row a root, the partials land in the root's L1 (a flag word a
+  block, armed by the root) and are summed in block order as they land; the rstd goes out as the units' tile; the
+  root's hc transpose after the rstd. Realistic.
+- `roots_beyond=False` (opt-in `True`, MP.2): needs `tail_v2`. The rows' roots (no matmul) on free cores of the device
+  grid's column past `max_grid` and spare cores of `max_grid`, one row a core; must be off inside a sub-device region.
+  Bit-identical. Realistic (moves cores).
 - `fast=False` (opt-in `True`, deepseek_v41_flash_d_p P.83): needs `collapse_pre`. The same outputs from a pipelined program: columns streamed in (a NoC transaction id each, 2 in flight a core; the compute starts on the first), X' out a column at a time, each W block read from DRAM once and shared through L1 when every core has one unit, the coefficient / pre-block tiles built on the SFPU, the sum-of-squares tile folded before its transpose, the feed's port reads 12 packets deep. X', y and feed_output bit-identical; stats column n (n + 2) (sum x'^2) summed in another fp32 order (rel <= 1e-5), so the hc within ~2e-7. Realistic.
 Precision only: per-step checks or a measured end-to-end gap (rule 7): none (fp32 DEST is required, not an option).
 
@@ -80,7 +88,15 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7): none (fp3
 
 - `feed_ports_beyond` (PM.1, 8x4 Galaxy, fast + v2, feed 2 links, device profiler, slowest chip, median of 6; op probe MHCP_PORTS=both): [160, 5120] 136.6 -> 136.2 us (one unit a core either way), [256, 5120] (the packed 8192 chunk: 216 units) 239.0 -> 209.3 us; every output bit-identical (tests/unit/test_mhc_post_ports_beyond.py, 4 cases).
 
+- `tail_v2` (MP.2, 8x4 Galaxy, fast + v2, device profiler, slowest chip, median of 6; op probe
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp2_mhc_post_tail_probe.py): [256, 5120] 156.1 -> 137.1 us
+  without the feed, 209.6 -> 198.2 with it (2 links, ports beyond); [160, 5120] 101.7 -> 94.2 / 137.0 -> 126.0; every
+  output bit-identical (models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_tail.py, 10 cases x 3 repeats).
+
 ## Limits
+- `tail_v2`: the L1 partial landing only when every root has one row (the CB holds one row's partials) and NB <= 64;
+  else the partials go through the DRAM scratch as before (the group sum and the rstd tile still apply). With the
+  landing, `stats_scratch` is not written. `roots_beyond`: the cores past the cap must be free of other programs.
 - `feed_ports_beyond`: the device grid needs a column past `max_grid` with >= 2 `feed_num_links` rows (else the ports stay inside); the port cores must be free of other programs (a sub-device holding that column: call it off).
 - `v2`: with `fast` only. Its parts apply where they can: the landing when the feed is on and (packets of the busiest
   port + one flag page) x P tiles fit min(1 MB, the workers' own CB bytes) (else the y_output staging as without v2);

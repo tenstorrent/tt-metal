@@ -497,6 +497,17 @@ TABLE = {
         "cap's last column (PB.8), the units over the other cores. Where the grid has no column past the cap (no cap, "
         "or inside a gather-hide region) beyond = grid. Bit-identical (data moves). Read per call",
     ),
+    "MHC_POST_TAIL": Setting(
+        "v2",
+        ("v2", "v1"),
+        "MP.2 (OWNER 2026-12-05, 'try it'): the residual passes' mhc_post tail (fork option tail_v2; tt/mhc.py "
+        "collapse_kwargs, read per call, so one load serves both values). v2 = each column's y collapse in the mix's "
+        "DEST window (the packer's bf16 rounding of X' done on the SFPU), the units over the cores in reverse grid order "
+        "(the last blocks on the cores whose reads land last, DS41-509), each partial in its root's L1 and summed in "
+        "block order as it lands, the rstd sent as the units' tile, the root's hc transposes after the rstd; the roots "
+        "on free cores past the matmul cap (fork option roots_beyond, no matmul) outside a gather-hide region. v1 = PM.1's "
+        "program. Bit-identical (every sum keeps its order)",
+    ),
     "TP_SUM_BLOCKS": Setting(
         "cols",
         ("cols", "rows"),

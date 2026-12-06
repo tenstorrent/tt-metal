@@ -89,6 +89,20 @@ struct MhcPostStatsParams {
     // inside max_grid, so the units split over the whole max_grid. Where the device has no such column (max_grid
     // absent or as wide as the grid) the ports stay inside the grid (the off placement). Bit-identical: data moves.
     bool feed_beyond = false;
+    // Fork option tail_v2 (deepseek_v41_flash_d_p MP.2, MHC_POST_TAIL=v2; false = off: every program, arg and hash as
+    // before; needs fast, v2 and norm): the call's tail after the units' data. (1) Each column's y collapse runs in the
+    // mix's DEST window (the bf16 rounding of X' on the SFPU, the packer's ties-away rounding, bit for bit) instead of
+    // a second window re-reading the packed X' tiles; (2) the units split over the cores in reverse grid order, so the
+    // last blocks sit on the cores whose reads land last; (3) with one rooted row a root, each partial lands in its
+    // root's L1 (a flag word a block, armed by the root at start) and the root sums them in block order as they land,
+    // in groups of up to 7 a DEST window; (4) the root writes each row's rstd as the units' rstd tile (SFPU lane
+    // broadcasts) and sends its first 1 KB (no per-unit word layout); its hc transposes run after the rstd went out.
+    // Bit-identical to off: every sum keeps its order.
+    bool tail_v2 = false;
+    // Fork option roots_beyond (MP.2; needs tail_v2): the rows' roots (partials' sum, rstd, Sinkhorn; no matmul) may
+    // sit on free cores of the device grid's column past max_grid (and on spare cores of max_grid), one row a core,
+    // as many rows as there are such cores; the other rows keep their root on a unit core. Bit-identical.
+    bool roots_beyond = false;
 };
 
 // The collapse option's call arguments (P.34): the next step's pre, its coefficient scalars, the caller's buffers.
@@ -116,6 +130,9 @@ struct MhcPostCollapseArgs {
     bool v2 = false;
     // PM.1: MhcPostStatsParams::feed_beyond
     bool feed_beyond = false;
+    // MP.2: MhcPostStatsParams::tail_v2 / roots_beyond
+    bool tail_v2 = false;
+    bool roots_beyond = false;
 };
 
 struct MhcPostStatsInputs {

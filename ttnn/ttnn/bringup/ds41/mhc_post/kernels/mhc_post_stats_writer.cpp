@@ -23,6 +23,9 @@
 //   the others go to y (the ports' staging). After a unit's writes have landed, one increment on the port of each
 //   (target, link) pair of the unit's feed word (a target other than me: port side(me, t) L + l;
 //   mhc_post_feed_reader.cpp).
+// MHC_POST_PLAND (MP.2, tail_v2): a unit's partial goes into its root's L1 (cb_part page b, the same address on every
+//   core) instead of the scratch, then one increment of the root's flag word b (cb_pflag); before the first such write
+//   the core waits until every one of its units' roots has armed it (cleared its flags: SEM_ARM, one a unit).
 
 #include <cstdint>
 
@@ -226,6 +229,12 @@ void kernel_main() {
     const uint32_t n_rooted = get_arg_val<uint32_t>(7);
     const uint32_t root_arg0 = 8 + n_rooted;  // root core (x << 16 | y) of each unit's row
     const uint32_t sem_addr = get_semaphore(sem_id);
+#ifdef MHC_POST_PLAND
+    const uint32_t part_base = get_write_ptr(MHC_POST_CB_PART);    // (never pushed on this RISC: the CB's base)
+    const uint32_t pflag_base = get_write_ptr(MHC_POST_CB_PFLAG);  // (likewise; the roots' flag words)
+    volatile tt_l1_ptr uint32_t* arm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MHC_POST_SEM_ARM));
+    bool armed = false;
+#endif
 #ifdef MHC_POST_COLLAPSE
     constexpr uint32_t cx0 = st_args.next_compile_time_args_offset();
     constexpr uint32_t cb_pb = get_compile_time_arg_val(cx0);
@@ -442,6 +451,24 @@ void kernel_main() {
             mix[rc_index(l, ss_col)] = tot[slot_index(0, l)];
         }
         cb_pop_front(cb_soa_out, 1);
+#ifdef MHC_POST_PLAND
+        {
+            MaybeDeviceZoneScope("wr_partial");
+            const uint32_t xy = get_arg_val<uint32_t>(root_arg0 + (u - start));
+            if (!armed) {
+                noc_semaphore_wait_min(arm, count);
+                armed = true;
+            }
+            noc_async_write(get_read_ptr(cb_mfin), get_noc_addr(xy >> 16, xy & 0xFFFFu, part_base + U.b * page), page);
+            noc_async_write_barrier();  // landed before its flag
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFFu, pflag_base + 4 * U.b), 1);
+        }
+        cb_pop_front(cb_mfin, 1);
+    }
+    if (armed) {
+        noc_semaphore_set(arm, 0);
+    }
+#else
         {
             MaybeDeviceZoneScope("wr_partial");
             noc_async_write_page(U.r * nb + U.b, s_acc, get_read_ptr(cb_mfin));
@@ -451,6 +478,7 @@ void kernel_main() {
         const uint32_t xy = get_arg_val<uint32_t>(root_arg0 + (u - start));
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFFu, sem_addr), 1);
     }
+#endif
 
 #ifdef MHC_POST_COLLAPSE
     ptr_t stage = nullptr;

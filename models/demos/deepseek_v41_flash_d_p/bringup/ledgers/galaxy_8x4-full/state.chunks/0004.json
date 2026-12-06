@@ -776,6 +776,95 @@
   "status": "REJECTED",
   "waiting": null
  },
+ "MP.2": {
+  "ab_pending": null,
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "e71f7573a61c63b77c68008ef68abd3258c68167",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "77a3f087af79e63534528975964c59be73589bf6",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "dd809ae2-0dd7-42aa-a274-0d612576275e"
+  },
+  "attempt": 1,
+  "attempts": 0,
+  "duration_s": 5.2,
+  "history": [
+   {
+    "reused": [
+     "MP.2#test_determinism",
+     "MP.2#test_chunk8192_reference",
+     "MP.2#test_packed_fast_tier",
+     "MP.2#test_packed_deep_sweep",
+     "MP.2#test_no_rebuild",
+     "MP.2#test_packed_walls",
+     "MP.2#test_packed_walls.6.0",
+     "MP.2#test_packed_walls.7.0",
+     "MP.2#test_packed_walls.8.0",
+     "MP.2#test_skip_positions"
+    ],
+    "s": 5.2,
+    "status": "PASS",
+    "t": "2026-12-06T10:48:43"
+   }
+  ],
+  "last_run": "2026-12-06T10:48:39",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/MP.2.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "MP.2#test_determinism",
+    "MP.2#test_chunk8192_reference",
+    "MP.2#test_packed_fast_tier",
+    "MP.2#test_packed_deep_sweep",
+    "MP.2#test_no_rebuild",
+    "MP.2#test_packed_walls",
+    "MP.2#test_packed_walls.6.0",
+    "MP.2#test_packed_walls.7.0",
+    "MP.2#test_packed_walls.8.0",
+    "MP.2#test_skip_positions"
+   ],
+   "units": {
+    "MP.2#test_chunk8192_reference": "79fdc4ad03f09dfd",
+    "MP.2#test_determinism": "29852255940124bb",
+    "MP.2#test_no_rebuild": "ee884ad2fb2f88db",
+    "MP.2#test_packed_deep_sweep": "4d881dd9b0650fb2",
+    "MP.2#test_packed_fast_tier": "653fabc265d77980",
+    "MP.2#test_packed_walls": "5990e93aa34ef5d6",
+    "MP.2#test_packed_walls.6.0": "12dd53e1baa60850",
+    "MP.2#test_packed_walls.7.0": "e4ab10647f511e38",
+    "MP.2#test_packed_walls.8.0": "5fe3c24fbae7ed18",
+    "MP.2#test_skip_positions": "cd862c7dbc7ebf9e"
+   }
+  },
+  "started": "2026-12-06T10:48:34",
+  "status": "PASS",
+  "units": {
+   "MP.2#test_chunk8192_reference": "PASS",
+   "MP.2#test_determinism": "PASS",
+   "MP.2#test_no_rebuild": "PASS",
+   "MP.2#test_packed_deep_sweep": "PASS",
+   "MP.2#test_packed_fast_tier": "PASS",
+   "MP.2#test_packed_walls": "PASS",
+   "MP.2#test_packed_walls.6.0": "PASS",
+   "MP.2#test_packed_walls.7.0": "PASS",
+   "MP.2#test_packed_walls.8.0": "PASS",
+   "MP.2#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
  "PL.7": {
   "attempts": 0,
   "duration_s": 1374.1,

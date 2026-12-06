@@ -32,7 +32,7 @@ from . import ccl, host_alloc
 from . import mm_configs as mm
 from .ccl import dealloc
 from .common import DRAM, TP_AXIS, compute_config, fpu_weight, tp_sum
-from .cores import from_torch, nonmm_grid
+from .cores import from_torch, in_region, nonmm_grid
 from .layout import HC, streams_cols_to_chip_major
 from .settings import settings
 
@@ -131,7 +131,16 @@ class TtHcMixes:
             # PB.8: the fork's v2 on the fast program (feed landing in the ports' L1, multicast W share, SFPU hc
             # transposes) on every chunk (MHC_POST_V2 / MHC_POST_V2_SINGLE, True their only values since CU.1)
             v2=True,
+            **self.tail_kwargs(),
         )
+
+    def tail_kwargs(self) -> dict:
+        """MHC_POST_TAIL (MP.2, read per call): the fork's tail_v2 (needs the norm, NORM_IN_MHC) and roots_beyond (the
+        roots on free cores past the matmul cap; off inside a gather-hide region, where the op stays on the compute
+        sub-device); {} = v1 (PM.1's program)."""
+        if self.norm is None or settings.get("MHC_POST_TAIL") != "v2":
+            return {}
+        return dict(tail_v2=True, roots_beyond=not in_region())
 
     def feed_kwargs(self) -> dict:
         """FFN_FEED=on (P.36): mhc_post's feed_output / feed_semaphores / feed_num_links / feed_cluster_axis (needs the

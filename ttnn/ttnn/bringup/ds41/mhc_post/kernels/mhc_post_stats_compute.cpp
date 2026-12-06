@@ -33,6 +33,13 @@
 //   values to the row's units). Then the rooted rows' hc (as without the norm), then the norm phase, per unit: DEST 0 =
 //   its row's rstd tile (cb_nr), DEST 1 = its weight tile (cb_ng), DEST 2..7 = up to 6 y columns -> (y rstd) w fp32 on
 //   the SFPU -> cb_yn (bf16: one rounding).
+// MHC_POST_TAIL2 (MP.2, tail_v2): (1) a column's y in the mix's own DEST window: after both halves the pre-block tile
+//   over DEST 0 and ymix_rnd = ymix of the fp32 X'_k rounded on the SFPU as the packer rounds them (nearest, ties away)
+//   -> DEST 1 -> cb_y: the same bits as the bf16 X' re-read from cb_xs; (2) the root's partials summed in block order
+//   in groups of up to 7 a DEST window as they land (the reader pushes them one at a time); (3) the row's rstd written
+//   as the units' rstd tile (vector blk = the rstd of rows 4 blk + g in all 8 lanes of subvector g: SFPU lane
+//   broadcasts) and packed before the hc's transpose, which runs in a second window on a copy of the summed row
+//   (cb_rowc).
 
 #include <cstdint>
 
@@ -88,6 +95,9 @@ constexpr uint32_t cb_nr = get_compile_time_arg_val(25);
 constexpr uint32_t cb_ng = get_compile_time_arg_val(26);
 constexpr uint32_t cb_yn = get_compile_time_arg_val(27);
 constexpr uint32_t cb_nrs = get_compile_time_arg_val(28);
+#endif
+#ifdef MHC_POST_TAIL2
+constexpr uint32_t cb_rowc = MHC_POST_CB_ROWC;  // MP.2 (a define: no CT-arg offset moves)
 #endif
 #ifdef MHC_POST_FAST
 constexpr uint32_t cb_raw = get_compile_time_arg_val(29);  // P.83: the unit's raw post / comb / pre row tiles (writer)
@@ -398,6 +408,24 @@ void slot_total() {
     dst_reg[0] = s;
 }
 
+#ifdef MHC_POST_TAIL2
+// MP.2: DEST 0 slot-wise <- DEST 0 + DEST 1 + .. + DEST G (lane-wise fp32 adds in that order: the block order of the
+// partials, as add_tiles<0, 1> one tile at a time)
+template <int G>
+void sum_into0() {
+#pragma GCC unroll 1
+    for (int v = 0; v < T; ++v) {
+        vFloat s = dst_reg[0];
+#pragma GCC unroll 7
+        for (int g = 1; g <= G; ++g) {
+            s = s + dst_reg[T * g];
+        }
+        dst_reg[0] = s;
+        dst_reg++;
+    }
+}
+#endif
+
 #ifdef MHC_POST_NORM
 // DEST tile 0 <- tile 0 squared (lane-wise)
 void sq_first() {
@@ -469,6 +497,79 @@ void norm_apply() {
 #endif
 
 }  // namespace stats_sfpu
+#endif
+
+#if defined(MHC_POST_TAIL2) && defined(TRISC_MATH)
+namespace tail2_sfpu {
+using namespace sfpi;
+constexpr int N = static_cast<int>(n_streams);
+constexpr int CF = static_cast<int>(cf);
+constexpr int T = 32;
+
+// fp32 -> the packer's bf16 (round to nearest, ties away from zero: the magnitude + half an ulp, low half cleared)
+sfpi_inline vFloat rnd_bf16(vFloat x, vInt half, vInt mask) {
+    vInt b = as<vInt>(x);
+    b = (b + half) & mask;
+    return as<vFloat>(b);
+}
+
+// DEST 0 = the pre-block tile, DEST CF + k = the fp32 X'_k -> DEST 1 = sum_k pre_k bf16(X'_k): HcK::ymix's order and
+// arithmetic on the values the packer writes to cb_xs (exact in the fp32 DEST when unpacked)
+template <int V>
+sfpi_inline void ymix_vector(vInt half, vInt mask) {
+    constexpr int b0 = 4 * (V >> 4) + ((V >> 1) & 3);  // HcK::pb_slot(i, V) = 8 i + b0
+    vFloat acc = rnd_bf16(dst_reg[T * CF + V], half, mask) * dst_reg[b0];
+#pragma GCC unroll 4
+    for (int i = 1; i < N; ++i) {
+        acc = rnd_bf16(dst_reg[T * (CF + i) + V], half, mask) * dst_reg[8 * i + b0] + acc;
+    }
+    dst_reg[T + V] = acc;
+}
+template <int... Vs>
+sfpi_inline void ymix_vectors(std::integer_sequence<int, Vs...>, vInt half, vInt mask) {
+    (ymix_vector<Vs>(half, mask), ...);
+}
+void ymix_rnd() {
+    static_assert(CF >= 2, "tail_v2: y in DEST 1 must sit below the outputs (DEST CF..)");
+    const vInt half = 0x8000;
+    const vInt mask = -65536;  // 0xFFFF0000
+    ymix_vectors(std::make_integer_sequence<int, T>{}, half, mask);
+}
+
+#ifdef MHC_POST_NORM
+// DEST 1 vectors 0..7 <- the units' rstd tile: vector blk, subvector g = the rstd of token row 4 blk + g (row-major
+// column COL = n (n + 2) + 1, where norm_rstd wrote it: DEST 1 vector 16 (blk >> 2) + 2 (blk & 3) + (COL & 1) +
+// 8 ((COL >> 4) & 1), lane (COL & 15) >> 1 of the subvector) in all 8 lanes
+constexpr int RSTD_COL = N * (N + 2) + 1;
+template <int BLK>
+sfpi_inline void rstd_blk(vInt m) {
+    constexpr int src = T + 16 * (BLK >> 2) + 2 * (BLK & 3) + (RSTD_COL & 1) + 8 * ((RSTD_COL >> 4) & 1);
+    vInt x = as<vInt>(vFloat(dst_reg[src])) & m;
+    x = x | vInt(subvec_shflror1(x));
+    vInt y = vInt(subvec_shflror1(x));
+    x = x | vInt(subvec_shflror1(y));
+    y = vInt(subvec_shflror1(x));
+    y = vInt(subvec_shflror1(y));
+    y = vInt(subvec_shflror1(y));
+    x = x | vInt(subvec_shflror1(y));
+    dst_reg[T + BLK] = as<vFloat>(x);
+}
+void rstd_tile() {
+    static_assert((RSTD_COL & 1) == 1 && RSTD_COL >= 17, "norm_rstd writes the odd columns 17..31");
+    vInt m = 0;
+    v_if((vConstTileId & 0xE) == 2 * ((RSTD_COL & 15) >> 1)) { m = -1; }  // that lane of each subvector
+    v_endif;
+    rstd_blk<0>(m);
+    rstd_blk<1>(m);
+    rstd_blk<2>(m);
+    rstd_blk<3>(m);
+    rstd_blk<4>(m);
+    rstd_blk<5>(m);
+    rstd_blk<6>(m);
+    rstd_blk<7>(m);
+}
+#endif
+}  // namespace tail2_sfpu
 #endif
 
 using namespace ckernel;
@@ -650,6 +751,13 @@ void kernel_main() {
 #else
                 STATS_SFPU(stats_sfpu::mix_half<1>);
 #endif
+#ifdef MHC_POST_TAIL2
+                // MP.2: this column's y in the same window (DEST 0..CF-1 are free after both halves): the pre-block
+                // tile over DEST 0 (fp32 as cb_cf: srcA's format stands), y of the fp32 X' rounded as the packer does
+                copy_init(cb_pb);
+                copy_from(cb_pb, 0, 0);
+                STATS_SFPU(tail2_sfpu::ymix_rnd);
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_to(cb_out);
@@ -663,11 +771,15 @@ void kernel_main() {
                     pack_tile<true>(cf + k, cb_xs, k);
                 }
                 cb_push_back(cb_xs, n);
+#ifdef MHC_POST_TAIL2
+                pack_tile<true>(1, cb_y, c);  // (bf16 as cb_out / cb_xs: the packer's format stands)
+#endif
                 pack_to(cb_ssc);
                 pack_tile<true>(cf + n, cb_ssc, c);
                 tile_regs_release();
                 cb_pop_front(cb_in, n + 1);
                 cb_pop_front(cb_f, 1);
+#ifndef MHC_POST_TAIL2
 
                 // this column's y = sum_k pre_k X'_k of the bf16 X' just packed (mhc_pre's ymix)
                 cb_wait_front(cb_xs, (c + 1) * n);
@@ -686,6 +798,7 @@ void kernel_main() {
                 pack_reconfig_data_format(cb_y);
                 pack_tile<true>(1, cb_y, c);
                 tile_regs_release();
+#endif  // !MHC_POST_TAIL2
             }
         }
         if (U.valid < bw) {  // the reader's alignment pages; cb_xs filled to the unit's B columns
@@ -912,6 +1025,33 @@ void kernel_main() {
 #endif
     for (uint32_t i = 0; i < n_rooted; ++i) {
         cb_reserve_back(cb_fin, 1);
+#ifdef MHC_POST_TAIL2
+        // MP.2: the partials in block order as they land (the reader pushes them one at a time): a group of up to 8
+        // tiles (DEST 0..7) first, then up to 7 at a time into DEST 1..7, each group added into DEST 0 in order
+        MaybeDeviceZoneScope("c_root");
+        tile_regs_acquire();
+        copy_init(cb_part);
+        for (uint32_t b = 0; b < nb;) {
+            const uint32_t d0 = b == 0 ? 0 : 1;
+            const uint32_t g = nb - b < 8 - d0 ? nb - b : 8 - d0;
+            cb_wait_front(cb_part, b + g);
+            for (uint32_t t = 0; t < g; ++t) {
+                copy_from(cb_part, b + t, d0 + t);
+            }
+            switch (d0 + g - 1) {
+                case 0: break;
+                case 1: STATS_SFPU(stats_sfpu::sum_into0<1>); break;
+                case 2: STATS_SFPU(stats_sfpu::sum_into0<2>); break;
+                case 3: STATS_SFPU(stats_sfpu::sum_into0<3>); break;
+                case 4: STATS_SFPU(stats_sfpu::sum_into0<4>); break;
+                case 5: STATS_SFPU(stats_sfpu::sum_into0<5>); break;
+                case 6: STATS_SFPU(stats_sfpu::sum_into0<6>); break;
+                default: STATS_SFPU(stats_sfpu::sum_into0<7>); break;
+            }
+            b += g;
+        }
+        cb_pop_front(cb_part, nb);
+#else
         cb_wait_front(cb_part, nb);
         MaybeDeviceZoneScope("c_root");
         tile_regs_acquire();
@@ -922,13 +1062,19 @@ void kernel_main() {
             STATS_SFPU((stats_sfpu::add_tiles<0, 1>));
         }
         cb_pop_front(cb_part, nb);
+#endif
 #ifdef MHC_POST_NORM
         // the row's rstd from the sum just made (DEST 1, column n (n + 2) + 1) -> cb_nrs: the writer sends it before
         // any transpose (the hc's coefficient-major copy comes after)
         cb_reserve_back(cb_nrs, 1);
         STATS_SFPU(norm_rstd);
+#ifdef MHC_POST_TAIL2
+        STATS_SFPU(tail2_sfpu::rstd_tile);  // MP.2: DEST 1 vectors 0..7 = the units' rstd tile
 #endif
-#ifdef MHC_POST_HCT
+#endif
+#ifdef MHC_POST_TAIL2
+        cb_reserve_back(cb_rowc, 1);  // MP.2: the row for the hc's transpose, in the next window
+#elif defined(MHC_POST_HCT)
         // PB.8: the hc's coefficient-major copy of the row (its n (n + 2) + 1 columns) -> DEST 2 -> cb_hsoa (this
         // kernel's own: hc_row below), after the rstd (it goes out first)
         cb_reserve_back(cb_hsoa, 1);
@@ -940,7 +1086,9 @@ void kernel_main() {
 #ifdef MHC_POST_NORM
         pack_tile(1, cb_nrs);
 #endif
-#ifdef MHC_POST_HCT
+#ifdef MHC_POST_TAIL2
+        pack_tile(0, cb_rowc);
+#elif defined(MHC_POST_HCT)
         pack_tile(2, cb_hsoa);
 #endif
         tile_regs_release();
@@ -948,7 +1096,23 @@ void kernel_main() {
 #ifdef MHC_POST_NORM
         cb_push_back(cb_nrs, 1);
 #endif
-#ifdef MHC_POST_HCT
+#ifdef MHC_POST_TAIL2
+        cb_push_back(cb_rowc, 1);
+        {  // MP.2: the hc's coefficient-major copy of the row (its n (n + 2) + 1 columns) after the rstd went out
+            cb_wait_front(cb_rowc, 1);
+            cb_reserve_back(cb_hsoa, 1);
+            tile_regs_acquire();
+            copy_init(cb_rowc);
+            copy_from(cb_rowc, 0, 0);
+            STATS_SFPU((stats_sfpu::rows_to_soa<0, 2, n_streams*(n_streams + 2) + 1>));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(2, cb_hsoa);
+            tile_regs_release();
+            cb_push_back(cb_hsoa, 1);
+            cb_pop_front(cb_rowc, 1);
+        }
+#elif defined(MHC_POST_HCT)
         cb_push_back(cb_hsoa, 1);
 #endif
 #if defined(MHC_POST_NORM)

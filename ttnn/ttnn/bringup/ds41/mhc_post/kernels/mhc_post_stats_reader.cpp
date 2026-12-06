@@ -13,6 +13,11 @@
 // each of the row's NB units (j = the unit's index there), then one semaphore increment each. Every core with units
 // then waits for one increment a unit, lays each unit's 32 values out as its rstd tile (slot blk, lane l = rstd of
 // token row 4 blk + (l >> 3)) and pushes them.
+// MHC_POST_TAIL2 (MP.2): a root sends the first 1 KB of the compute's rstd tile (already the units' layout) straight
+// from cb_nrs, and a unit core pushes its rstd tiles as they land (no word layout). MHC_POST_PLAND: a root clears its
+// partial flags (cb_pflag, one word a block) at start and then arms each of its row's NB unit owners (SEM_ARM, one
+// increment a unit); the units write their partial into the root's cb_part page b and then increment flag b; the root
+// pushes the partials one at a time in block order as their flags are set (the compute sums them as they come).
 
 #include <cstdint>
 
@@ -78,6 +83,22 @@ void kernel_main() {
     const uint32_t gstage = get_write_ptr(cb_gstage);
 #endif
 
+#ifdef MHC_POST_PLAND
+    // MP.2: clear my rows' flags, then arm the owner of each of their units (the units write a flag only once armed)
+    volatile tt_l1_ptr uint32_t* pflag =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(MHC_POST_CB_PFLAG));
+    if (n_rooted) {
+        for (uint32_t b = 0; b < n_rooted * nb; ++b) {
+            pflag[b] = 0;
+        }
+        asm volatile("fence" ::: "memory");
+        const uint32_t arm_addr = get_semaphore(MHC_POST_SEM_ARM);
+        for (uint32_t k = 0; k < n_rooted * nb; ++k) {
+            const uint32_t a = get_arg_val<uint32_t>(owners_arg0 + k);
+            noc_semaphore_inc(get_noc_addr((a >> 16) & 0xFFu, a & 0xFFFFu, arm_addr), 1);
+        }
+    }
+#endif
     uint32_t cur_b = 0xFFFFFFFFu;
 #ifdef MHC_POST_FAST
     // P.83: per unit, the W block's reads (transaction id W_TRID; MHC_POST_WSHARE: only my share, forwarded to the
@@ -301,6 +322,17 @@ void kernel_main() {
     }
 #endif  // MHC_POST_FAST
 
+#ifdef MHC_POST_PLAND
+    if (n_rooted) {  // MP.2: one row (pland); its partials pushed in block order as their flags are set
+        MaybeDeviceZoneScope("rd_rootwait");
+        cb_reserve_back(cb_part, nb);  // (cb_part's base: the units wrote page b there)
+        for (uint32_t b = 0; b < nb; ++b) {
+            noc_semaphore_wait_min(pflag + b, 1);
+            cb_push_back(cb_part, 1);
+        }
+        noc_async_atomic_barrier();  // (the arms have left)
+    }
+#else
     if (n_rooted) {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_id));
         {
@@ -320,11 +352,29 @@ void kernel_main() {
         }
         noc_semaphore_set(sem, 0);
     }
+#endif
 #ifdef MHC_POST_NORM
     if (n_rooted) {  // the roots: each rooted row's 32 rstd values (column n (n + 2) + 1 of the compute's rstd tile) ->
                      // 128 bytes at 2 KB into page j of cb_nr on the owner of each of the row's NB units, then one
                      // increment each (this kernel is idle here; the writer transposes the row for the hc meanwhile)
         MaybeDeviceZoneScope("rd_nrs_send");
+#ifdef MHC_POST_TAIL2
+        // MP.2: the compute's rstd tile is the units' layout already: its first 1 KB (vectors 0..7) to page j, offset 0
+        for (uint32_t i = 0; i < n_rooted; ++i) {
+            cb_wait_front(cb_nrs, 1);
+            const uint32_t src = get_read_ptr(cb_nrs);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint32_t a = get_arg_val<uint32_t>(owners_arg0 + i * nb + b);
+                noc_async_write(src, get_noc_addr((a >> 16) & 0xFFu, a & 0xFFFFu, nr_base + (a >> 24) * page), 1024);
+            }
+            noc_async_write_barrier();  // landed (and cb_nrs's page is free)
+            cb_pop_front(cb_nrs, 1);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint32_t a = get_arg_val<uint32_t>(owners_arg0 + i * nb + b);
+                noc_semaphore_inc(get_noc_addr((a >> 16) & 0xFFu, a & 0xFFFFu, sem_norm_addr), 1);
+            }
+        }
+#else
         uint32_t* stage = reinterpret_cast<uint32_t*>(get_write_ptr(cb_nstage));  // private page (never pushed)
         for (uint32_t i = 0; i < n_rooted; ++i) {
             cb_wait_front(cb_nrs, 1);
@@ -349,6 +399,7 @@ void kernel_main() {
                 noc_semaphore_inc(get_noc_addr((a >> 16) & 0xFFu, a & 0xFFFFu, sem_norm_addr), 1);
             }
         }
+#endif
         noc_async_atomic_barrier();
     }
     if (count) {
@@ -358,6 +409,10 @@ void kernel_main() {
             MaybeDeviceZoneScope("rd_nrwait");
             noc_semaphore_wait_min(sem, count);
         }
+#ifdef MHC_POST_TAIL2
+        cb_push_back(cb_nr, count);  // MP.2: the roots wrote the tiles in their layout
+        noc_semaphore_set(sem, 0);
+#else
         MaybeDeviceZoneScope("rd_nrlay");
         // each unit's 32 rstd values (2 KB into its page) -> its rstd tile: slot blk, lane l = rstd of token row
         // 4 blk + (l >> 3) (the rows of DEST vector v, blk = 4 (v >> 4) + ((v >> 1) & 3)); slots 0..7: the first 1 KB
@@ -381,6 +436,7 @@ void kernel_main() {
         asm volatile("" ::: "memory");
         cb_push_back(cb_nr, count);
         noc_semaphore_set(sem, 0);
+#endif
     }
 #endif
 }

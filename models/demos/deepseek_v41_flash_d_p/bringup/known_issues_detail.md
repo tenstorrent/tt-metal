@@ -1875,7 +1875,9 @@ width) but needs 32 full tile matmuls with diagonal gate tiles (srcB) for the su
 (about 2k cycles), and the halved pack/unpack bytes save almost nothing. No dense matmul form exists: the gate
 depends on (token, head) and relu(q.k) on (head, token, key), so the token is a batch index of both operands.
 
-## mhc_post at the packed 8192 chunk: the DRAM read order over the grid rows (MP.1)
+## mhc_post at [256, 5120] is bound by the DRAM read order over the grid rows, not its fp32 stats
+
+(MP.1; the tail after the units: MP.2, DS41-518.)
 
 Probe: op level on the 8x4 (FABRIC_2D_TORUS_XY), device profiler, slowest chip, median of 4 calls.
 

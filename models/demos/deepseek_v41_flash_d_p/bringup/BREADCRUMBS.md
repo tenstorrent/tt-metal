@@ -1694,3 +1694,72 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
 - Result (gate FIX.52 --check, HS.4 on in the tree): PASS. Determinism max |diff| 0.0. IT.3 served isolation: on side
   PendingIds 27 / chains 27 in 27 calls (was 0 chains before the fix); off 0 / 0; fb 16 / 16; every output, served,
   ack and canary diff 0; builds 0.
+
+## MP.2 (perf.1, 2026-12-06): mhc_post's tail (MHC_POST_TAIL v2 / v1)
+
+### Before measuring
+- perf_guide read. Bytes: meant to stay identical (every sum keeps its order; y from the SFPU's own copy of the
+  packer's rounding). The stats order does not change.
+- Expected saving, written before any device run, from MP.1's zone table (ffn [256, 5120]: last partial 131.3 us,
+  y written 155.0 us; attn the same tail, then the feed's sends):
+  - root tail: partials summed in block order as they land (L1 landing, groups of up to 7) instead of 1.8 us of DRAM
+    reads + 7.4 us of summing after the last one; no 2.1 us per-unit rstd word layout (the root's SFPU writes the
+    tile); the hc transpose after the rstd (~1 us); ffn roots on the free cores past the cap (no Sinkhorn before a
+    root core's own norm, ~3 us). Expected -10..-15 us a call on ffn, -8..-12 on attn (its roots stay on unit cores:
+    6 free cores past the cap for 8 rows).
+  - mix: the y collapse in the mix's window (-4 tile unpacks and one DEST window a column, +8 SFPU integer ops a
+    vector): -0.2..-0.4 us a column, x 12 columns on the late cores: -2..-5 us a call.
+  - Total -12..-20 us a call x 40 calls = -0.5..-0.8 ms device a chunk; host 0 (two bools in the hash, the same
+    launches and args). Kill criterion (brief): under ~10 us a call at op level -> no_gain.
+- Full load: not needed for the op probe (op shapes [256, 5120] / [160, 5120], own open for the profiler). The
+  model-level probe uses layers 0-2 (BATCH_LAYERS executed) because every layer runs both calls.
+
+### Change (fork option tail_v2 + roots_beyond; setting MHC_POST_TAIL, read per call)
+- Mix: a column's y in the mix's DEST window (pre-block tile over DEST 0 after both halves, `tail2_sfpu::ymix_rnd` =
+  HcK::ymix on the fp32 X' rounded as the packer rounds: magnitude bits + 0x8000, low half cleared = nearest, ties
+  away, test_mhc_post_bf16_streams' `_rna_bf16`). The second window (5 unpacks a column) is gone.
+- Units in reverse grid order (`std::reverse(avail)`): the late NoC rows hold the last blocks and the remainder's
+  one-unit cores.
+- Partials: with max_rooted == 1, unit writer -> root's cb_part page b + barrier + inc of the root's flag word b
+  (cb_pflag, CB 27). The root's reader clears its flags at start and then arms each unit owner (SEM_ARM = 7, one inc
+  a unit; a writer waits for `count` arms before its first partial; CB memory is not cleared at launch). The root
+  pushes partials one at a time in block order; the compute sums groups (DEST 0..7, then 1..7; `sum_into0<G>`, the
+  same left-to-right fp32 order). max_rooted > 1 (the 2x2's [1280, 5120]): the DRAM scratch path as before.
+- rstd: `tail2_sfpu::rstd_tile` (DEST 1 vectors 0..7 = the units' layout, lane broadcasts of column n (n + 2) + 1),
+  sent as the first 1 KB of cb_nrs to page j offset 0; the units push cb_nr with no layout. The hc's rows_to_soa in a
+  second window on cb_rowc (CB 28), after cb_nrs is pushed.
+- Roots (roots_beyond, tt/mhc.tail_kwargs: `not in_region()`): spare cores of the cap plus the free cores of column 11,
+  one row a core, as many rows as fit (ffn: all 8 at 8192; attn: 6 free cores for 8 rows -> unit-core roots).
+- hooks.batch_call_settings / batch_call_apply list MHC_POST_TAIL (a held model takes the run's value).
+
+### Core map (rule 18)
+- Units (matmul: c_mm on every unit core): <= 110 = max_grid (11 x 10), unchanged count; reversed order only.
+- Roots past the cap (ffn, roots_beyond): 8 cores (11, y) running the partials' sum, rstd, Sinkhorn: no matmul.
+- Feed ports (attn): 4 cores (11, 6..9), unchanged.
+
+### Per-chunk values (rule 20)
+None touched. tail_v2 / roots_beyond are op attributes fixed per call kind (hashed once); the flag / arm handshake is
+in-program (L1 words and a program semaphore); no host table, no runtime arg changes per chunk.
+
+### Gotchas
+- The resident passes `--cmd` env values literally: `HS3_CELLS='a|b'` keeps the quotes (KeyError "'4x2k").
+- My first op probe lost its zone tables (setdefault before the "first call" test); fixed in the probe file.
+- Running scripts/run_safe_pytest.sh directly made the resident yield; `resident start` brings it back (one open).
+
+### Re-run
+- Bytes (resident mesh, 0 loads): `resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh --run-all
+  --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_tail.py"`.
+- Op probe (own open, profiler): `MP2_CALLS=6 MP2_T=256,160 scripts/run_safe_pytest.sh --run-all
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp2_mhc_post_tail_probe.py`.
+- Model probe (held model, the gate's walls env): `<walls env> HS3_CELLS=4x2k|131072,8x1k|1024000,single|131072
+  HS3_KINDS=steady HS3_N=6 HS3_STRESS=1 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp2_model_probe.py`.
+- Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MP.2 --spec $BRINGUP_SPEC --check`.
+
+### Checks (change on)
+- Bit identity on the resident mesh: tests/test_mhc_post_tail.py 2 passed (10 cases x 3 repeats + the refusal).
+- `measure --task MP.2 --part test`: no_rebuild, the 4 wall cells, skip_positions rc 0.
+- `gate MP.2 --check`: PASS (determinism_max_abs_diff 0, chunk8192 reference, packed fast tier, deep sweep, strict
+  no-rebuild, every wall rung, skip positions; F339 isolation reach: 3 changed functions, all reached). A first check
+  failed only F339: the new fork unit test file's helpers counted as model code (core/isolation.py roots include the
+  whole fork folder); the bit-identity test now lives in the model's tests/ only, no fork test file added.

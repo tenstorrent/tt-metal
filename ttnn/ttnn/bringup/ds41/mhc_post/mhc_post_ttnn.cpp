@@ -265,7 +265,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> mhc_post_with_collapse(
     int64_t feed_cluster_axis,
     bool fast,
     bool v2,
-    bool feed_ports_beyond) {
+    bool feed_ports_beyond,
+    bool tail_v2,
+    bool roots_beyond) {
     // the stats_weight checks first (the same refusals), then the collapse's own
     const auto cfg = compute_kernel_config.value_or(default_compute_kernel_config());
     check_supported(input_tensor, residual, cfg);
@@ -373,6 +375,12 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> mhc_post_with_collapse(
     } else if (feed_semaphores.has_value()) {
         throw ValueErrorCpp("mhc_post: feed_semaphores need feed_output");
     }
+    if (tail_v2 && !(fast && v2 && norm_weight.has_value())) {  // MP.2
+        throw ValueErrorCpp("mhc_post: tail_v2 needs fast, v2 and norm_weight");
+    }
+    if (roots_beyond && !tail_v2) {
+        throw ValueErrorCpp("mhc_post: roots_beyond needs tail_v2");
+    }
     MhcPostCollapseArgs ca{
         .collapse_pre = collapse_pre,
         .scale = {hc_scale[0], hc_scale[1], hc_scale[2]},
@@ -391,7 +399,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> mhc_post_with_collapse(
         .feed_axis = static_cast<uint32_t>(feed_cluster_axis),
         .fast = fast,
         .v2 = v2,
-        .feed_beyond = feed_ports_beyond};
+        .feed_beyond = feed_ports_beyond,
+        .tail_v2 = tail_v2,
+        .roots_beyond = roots_beyond};
     auto out = ttnn::prim::bringup::ds41::mhc_post_stats(
         input_tensor,
         residual,
@@ -441,7 +451,9 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>, std::tuple<Tensor, Tensor, Tens
     int64_t feed_cluster_axis,
     bool fast,
     bool v2,
-    bool feed_ports_beyond) {
+    bool feed_ports_beyond,
+    bool tail_v2,
+    bool roots_beyond) {
     if (collapse_pre.has_value()) {  // P.34
         if (!stats_weight.has_value() || !hc_scale.has_value() || !hc_base.has_value()) {
             throw ValueErrorCpp("mhc_post: collapse_pre needs stats_weight, hc_scale and hc_base");
@@ -477,13 +489,16 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>, std::tuple<Tensor, Tensor, Tens
             feed_cluster_axis,
             fast,
             v2,
-            feed_ports_beyond);
+            feed_ports_beyond,
+            tail_v2,
+            roots_beyond);
     }
     if (hc_output.has_value() || y_output.has_value() || hc_scale.has_value() || hc_base.has_value() ||
-        norm_weight.has_value() || feed_output.has_value() || fast || v2 || feed_ports_beyond) {
+        norm_weight.has_value() || feed_output.has_value() || fast || v2 || feed_ports_beyond || tail_v2 ||
+        roots_beyond) {
         throw ValueErrorCpp(
             "mhc_post: hc_scale / hc_base / hc_output / y_output / norm_weight / feed_output / fast / v2 / "
-            "feed_ports_beyond need "
+            "feed_ports_beyond / tail_v2 / roots_beyond need "
             "collapse_pre");
     }
     if (stats_weight.has_value()) {

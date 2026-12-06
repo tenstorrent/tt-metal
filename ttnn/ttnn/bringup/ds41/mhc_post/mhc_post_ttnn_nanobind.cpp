@@ -120,6 +120,14 @@ void bind_mhc_post_ttnn(nb::module_& mod) {
                 max_grid (bottom up) instead of inside it, so the units split over the whole max_grid; the
                 feed_semaphores must then cover those cores. No column beyond (no max_grid, or as wide as the grid):
                 the ports stay inside the grid. Bit-identical.
+            tail_v2 (bool, optional; default False = off; deepseek_v41_flash_d_p MP.2, MHC_POST_TAIL): needs fast, v2
+                and norm_weight. A shorter tail: each column's y collapse in the mix's DEST window (the packer's bf16
+                rounding of X' done on the SFPU); the units over the cores in reverse grid order; with one rooted row
+                a root, the partials land in the root's L1 and are summed in block order as they land; the rstd sent
+                as the units' tile; the root's hc transposes after the rstd. Bit-identical.
+            roots_beyond (bool, optional; default False = off; MP.2): needs tail_v2. The rows' roots (no matmul) may
+                sit on free cores of the device grid's column past max_grid and on spare cores of max_grid, one row a
+                core. Off inside a sub-device region (the op must stay on its cores). Bit-identical.
 
         Returns:
             ttnn.Tensor: X' (..., T, n*C), the residual's dtype, TILE, DRAM interleaved; with stats_weight the tuple
@@ -157,7 +165,9 @@ void bind_mhc_post_ttnn(nb::module_& mod) {
         nb::arg("feed_cluster_axis") = 1,
         nb::arg("fast") = false,
         nb::arg("v2") = false,
-        nb::arg("feed_ports_beyond") = false);
+        nb::arg("feed_ports_beyond") = false,
+        nb::arg("tail_v2") = false,
+        nb::arg("roots_beyond") = false);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::mhc_post_ttnn::detail

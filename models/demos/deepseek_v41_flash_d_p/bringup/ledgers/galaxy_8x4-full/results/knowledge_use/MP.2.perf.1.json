@@ -1,0 +1,107 @@
+{
+ "used": [
+  {
+   "id": "DS41-509",
+   "how": "MP.1's zone table (root chain 1.8 us DRAM partial reads + 7.4 us sum + 2.1 us rstd layout, late NoC rows y 2-4) chose the targets; units reversed so the late rows hold the last blocks.",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-355",
+   "how": "Expected (and measured) a smaller attn gain: the call still ends with the feed's sends after the last y write.",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-505",
+   "how": "Model probe judged by sync walls and device-clock end stamps, not rt device ms.",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-222",
+   "how": "The per-unit rstd word layout (RISC scalar copies, 2.1 us) moved to SFPU lane broadcasts on the root (rstd_tile).",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-292",
+   "how": "The pre-block copy in the mix window follows fp32 cb_cf copies (same format), so copy_init alone is enough; no format switch added.",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-189",
+   "how": "ymix_rnd and the rstd broadcasts are templated per vector (constant DEST indices).",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-382",
+   "how": "roots_beyond is passed only outside a gather-hide region (tt/mhc.tail_kwargs: not in_region()), like PM.1's ports.",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-509",
+   "evidence": "Its Fix said none; MP.2 cut the tail it lists (tail_v2: [256, 5120] ffn -18.9 us, attn -11.4). Its detail heading did not match the bullet (knowledge.check); both updated (bullet Fix -> DS41-518).",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "The packer's fp32 -> bf16 rounding (nearest, ties away) as an SFPU recipe (magnitude bits + 0x8000, low half cleared) that reproduces it bit for bit, so a y / collapse can be computed in the producing DEST window.",
+  "A safe pattern for per-block landing flags in another core's L1 (CB memory is not cleared at launch: the owner clears and then arms the writers through a program semaphore).",
+  "F339's isolation reach counts every Python function under the fork folder as model code, test helpers in the fork's tests/ included (core/isolation.py roots): a new fork unit test fails the gate (7 'not reached' in MP.2's first check). MP.2 kept the bit-identity test in the model's tests/ instead; the fork's random-input case is left to the optests role."
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "No padding or duplicated work: the change moves partials into L1, sums them as they land and fuses the y pass; the unit plan (B, units) is unchanged."
+  }
+ ],
+ "cited_only": [
+  "DS41-518"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MP.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T10:17:35",
+  "head": "af169e809a9",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MP.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MP.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/MP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp2_mhc_post_tail_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp2_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_mhc_post_tail.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/mhc.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/mhc_post/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/mhc_post/README.md",
+   "ttnn/ttnn/bringup/ds41/mhc_post/device/mhc_post_stats_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/device/mhc_post_stats_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/device/mhc_post_stats_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/kernels/mhc_post_stats_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/kernels/mhc_post_stats_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/kernels/mhc_post_stats_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/mhc_post_ttnn.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/mhc_post_ttnn.hpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/mhc_post_ttnn_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/mhc_post/tests/unit/test_mhc_post_tail.py"
+  ]
+ }
+}

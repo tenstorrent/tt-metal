@@ -75,6 +75,9 @@ constexpr uint8_t CB_YN = 25;      // the unit's normalized y tiles             
 constexpr uint8_t CB_NRS = 15;     // a root row's rstd (slot n (n + 2) + 1)            compute -> writer
 // feed (P.36) only, on the port cores:
 constexpr uint8_t CB_FEED = 26;  // packet slots (up to P y tiles a slot)             port reader -> port sender
+// tail_v2 (MP.2) only:
+constexpr uint8_t CB_PFLAG = 27;  // a root's landed-partial flags (one word a block)   reader private (remote writes)
+constexpr uint8_t CB_ROWC = 28;   // a root's summed row for its hc transpose          compute -> compute
 constexpr uint32_t FEED_SLOTS = 8;
 constexpr uint32_t FEED_SLOTS_FAST = 16;  // P.83 (fast): the port reader keeps FEED_SLOTS_FAST - 4 packets in flight
 constexpr uint32_t SEM_ROOT = 0;
@@ -83,6 +86,7 @@ constexpr uint32_t SEM_FEED = 2;  // a port's count of finished units (one incre
 constexpr uint32_t SEM_FEED_TEARDOWN = 3, SEM_FEED_BUFIDX = 4;  // a port's fabric connection's worker semaphores
 constexpr uint32_t SEM_W = 5;     // P.83 (fast, W shared): counts the W tiles the block's other cores forwarded here
 constexpr uint32_t SEM_LAND = 6;  // PB.8 (v2, feed landing): a port's landing address (its reader writes it at start)
+constexpr uint32_t SEM_ARM = 7;   // MP.2 (tail_v2 landing): a unit core's count of its units' roots that cleared flags
 // PB.8 (v2): the feed landing's L1 never exceeds this (and never the workers' own CB total: the ports then fit where
 // the workers' CBs fit)
 constexpr uint32_t LAND_BUDGET = 1024 * 1024;
@@ -443,6 +447,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     TT_FATAL(!v2 || fast, "mhc_post stats: v2 needs fast");
     const bool norm = params.norm;
     TT_FATAL(!norm || collapse, "mhc_post stats: norm needs collapse");
+    const bool tail_v2 = params.tail_v2;  // MP.2
+    TT_FATAL(!tail_v2 || (v2 && norm), "mhc_post stats: tail_v2 needs v2 and norm");
+    TT_FATAL(!params.roots_beyond || tail_v2, "mhc_post stats: roots_beyond needs tail_v2");
     TT_FATAL(!norm || n * (n + 2) + 1 < TILE_HW, "mhc_post stats: norm needs column n (n + 2) + 1 of the partial row");
     if (norm) {
         TT_FATAL(in.norm_weight->buffer()->page_size() == page, "mhc_post stats: norm_weight must be fp32 tiles");
@@ -516,7 +523,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
             rr.emplace_back(c, c);
         }
         all_cores = CoreRangeSet(rr);
-    } else if (v2 && feed) {  // PB.8: the ports moved; the units split row-major over the other cores
+    } else if ((v2 && feed) || tail_v2) {  // PB.8: the ports moved; the units split row-major over the other cores
         std::vector<CoreCoord> avail;
         for (uint32_t yy = 0; yy < grid.y; ++yy) {
             for (uint32_t xx = 0; xx < grid.x; ++xx) {
@@ -524,6 +531,12 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
                     avail.push_back(CoreCoord{xx, yy});
                 }
             }
+        }
+        if (tail_v2) {
+            // MP.2: reverse grid order. A root sums its row's partials in block order as they land; the cores whose
+            // column reads land last (the low grid rows on the Galaxy, DS41-509) then hold the last blocks, and the
+            // cores with one unit fewer (the remainder) sit there too. Placement only: the same values.
+            std::reverse(avail.begin(), avail.end());
         }
         const uint32_t nc = std::min<uint32_t>(avail.size(), p.units), q = p.units / nc, rem = p.units % nc;
         std::vector<CoreRange> rr;
@@ -581,8 +594,20 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
                 }
             }
         }
-        if (spare.size() >= RT) {
-            for (uint32_t r = 0; r < RT; ++r) {
+        if (params.roots_beyond) {
+            // MP.2: also the free cores of the device grid's column past the cap (no matmul runs on a root)
+            const CoreCoord full = device->compute_with_storage_grid_size();
+            for (uint32_t yy = 0; full.x > grid.x && yy < full.y; ++yy) {
+                const CoreCoord c{grid.x, yy};
+                if (!is_port(c)) {
+                    spare.push_back(c);
+                }
+            }
+        }
+        // tail_v2 (MP.2): as many rows as there are spare cores (one row a core; the rest keep their unit-core root)
+        const uint32_t n_spare_roots = spare.size() >= RT ? RT : (tail_v2 ? static_cast<uint32_t>(spare.size()) : 0u);
+        if (n_spare_roots > 0) {
+            for (uint32_t r = 0; r < n_spare_roots; ++r) {
                 cores.push_back(spare[r]);
                 starts.push_back(p.units);  // no units (after every unit core: owner() never picks it)
                 counts.push_back(0);
@@ -627,6 +652,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     }
     // PB.8 (v2, norm): a root's hc transposes on its SFPU (the writer no longer copies the row's words)
     const bool hct = v2 && params.norm;
+    // MP.2 (tail_v2): the partials land in their root's L1 (cb_part, block b at page b) with a flag word a block, when
+    // every root has one row (the CB holds one row's NB partials); else the DRAM scratch as before
+    const bool pland = tail_v2 && max_rooted == 1;
 
     // P.36 (feed): the group along feed_axis, the feed table, and each unit's (target, link) pairs: chip-independent
     // (the writer skips its own block's pair and finds the port from the table)
@@ -707,6 +735,13 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         desc.cbs.push_back(make_cb(CB_NSTAGE, page, 1, all_cores));
         desc.cbs.push_back(make_cb(CB_GSTAGE, page, 1, all_cores));
         desc.cbs.push_back(make_cb(CB_NRS, page, 2, all_cores));
+    }
+    if (tail_v2) {  // MP.2: the root's row copy for its hc transpose (after the rstd went out); the landing's flags
+        desc.cbs.push_back(make_cb(CB_ROWC, page, 1, all_cores));
+        if (pland) {
+            TT_FATAL(NB * 4 <= 256, "mhc_post stats: {} partial flags exceed the flag page", NB);
+            desc.cbs.push_back(make_cb(CB_PFLAG, 256, 1, all_cores));
+        }
     }
 
     if (land_slots) {  // PB.8: the landing only where the workers' own CBs would fit as much (same L1 limits)
@@ -849,6 +884,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     if (fast) {  // P.83: the raw post / comb / pre rows, copied exactly into the DEST
         cc.unpack_to_dest_mode[CB_RAW] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
+    if (tail_v2) {  // MP.2: the root's row copy, exact
+        cc.unpack_to_dest_mode[CB_ROWC] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    }
     if (norm) {  // (cb_y stays Default: its bf16 tiles reach the fp32 DEST exactly through srcA)
         for (uint8_t cb : {CB_NR, CB_NG}) {
             cc.unpack_to_dest_mode[cb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
@@ -942,6 +980,24 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
             "mhc_post stats: post / comb beyond one tile row");
         desc.kernels[WRITER_KERNEL].defines.emplace_back("MHC_POST_POST_COL", std::to_string(params.post_col));
         desc.kernels[WRITER_KERNEL].defines.emplace_back("MHC_POST_COMB_COL", std::to_string(params.comb_col));
+    }
+    if (tail_v2) {  // MP.2: every stats kernel (the CB / semaphore ids as defines: no CT-arg offsets move)
+        for (auto& k : desc.kernels) {
+            if (k.kernel_source.find("mhc_post_stats_") != std::string::npos) {
+                k.defines.emplace_back("MHC_POST_TAIL2", "1");
+                k.defines.emplace_back("MHC_POST_CB_ROWC", std::to_string(CB_ROWC));
+                if (pland) {
+                    k.defines.emplace_back("MHC_POST_PLAND", "1");
+                    k.defines.emplace_back("MHC_POST_CB_PART", std::to_string(CB_PART));
+                    k.defines.emplace_back("MHC_POST_CB_PFLAG", std::to_string(CB_PFLAG));
+                    k.defines.emplace_back("MHC_POST_SEM_ARM", std::to_string(SEM_ARM));
+                }
+            }
+        }
+        if (pland) {
+            desc.semaphores.push_back(SemaphoreDescriptor{
+                .id = SEM_ARM, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+        }
     }
     desc.semaphores.push_back(SemaphoreDescriptor{
         .id = SEM_ROOT, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
