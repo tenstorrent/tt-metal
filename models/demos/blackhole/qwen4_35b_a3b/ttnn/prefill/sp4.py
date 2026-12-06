@@ -377,3 +377,6 @@ class Sp4Backend:
 
     def abort(self, binding: Binding) -> None:
         self.states = []
+        for v in self.views:
+            if hasattr(v, "abort_request"):
+                v.abort_request(binding)

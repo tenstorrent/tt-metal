@@ -296,7 +296,9 @@ class TraceDriver:
 
     def replay(self, handle, blocking: bool = False):
         import ttnn
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard
 
+        persist_guard.replay()  # an SP4 request in flight (its carries are persistent) must not meet a replay
         ttnn.execute_trace(self.mesh, handle, cq_id=0, blocking=blocking)
 
     def sync(self):

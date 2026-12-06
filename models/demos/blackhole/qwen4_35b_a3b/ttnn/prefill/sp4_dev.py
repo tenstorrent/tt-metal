@@ -35,6 +35,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import GdnPrefill
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import hc as hcm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import head as headm
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple as plem
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import ple_rows as plr
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4
@@ -45,6 +46,8 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 HID = 2048
 HC_ENV, MOE_ENV = "QWEN4_PREFILL_HC", "QWEN4_PREFILL_MOE"
+EAGER_ENV = "QWEN4_SP4_EAGER_CONSTS"  # 1 (default): every ``MeshIO._const`` row is created at attach, before any trace capture; 0 = the old lazy order (A/B only: it is the aliasing bug)
+KEEP_PREP_ENV = "QWEN4_SP4_KEEP_PREP"  # 1 = keep the QSA per-(p0, n) cos/sin/mask tables across requests (the old behaviour: new tables after a capture are persistent allocations); default: freed per request
 HC_IMPLS: dict[str, Callable] = {
     "stock": hcm.HCPrefill
 }  # name -> class(mesh, host_w, wdtype=..., inject=...) with read / write
@@ -67,6 +70,7 @@ class MeshIO:
         self.mesh, self.chips, self.k = mesh, tuple(chips), int(mesh.get_num_devices())
         self.topology, self.ccl = topology, ccl_topology
         self._const: dict = {}
+        self.captured: Callable[[], bool] = lambda: False  # set by attach: has a decode trace been captured yet?
 
     def shards(self, per_dev: Sequence[torch.Tensor], dtype, layout, mc=DRAM):
         """One tensor per device (different data per device) -> a mesh tensor."""
@@ -83,6 +87,8 @@ class MeshIO:
         """[1,1,1,width] bf16 TILE per device filled with ``values[d]`` (a per-device 0/1 select multiplier, row-broadcast over the tokens)."""
         key = (key if key is not None else tuple(values), width)
         if key not in self._const:
+            if self.captured():
+                persist_guard.late("MeshIO._const", key)
             self._const[key] = self.shards(
                 [torch.full((1, 1, 1, width), float(v)) for v in values], ttnn.bfloat16, ttnn.TILE_LAYOUT
             )
@@ -315,6 +321,34 @@ class LayerPF:
             io.scalar_row([1.0 - f for f in flags], ("keep", key), width),
         )
 
+    def flags_for(self, pair: int):
+        """(wm, rs): the QSA owner flags of the users of ``pair``: ``wm`` = the pool write mask (None = every device writes), ``rs`` = the non-owner zeroing before the reduce-scatter (None = none)."""
+        wm = qsa_own_flags(os.environ.get(QSA_MASK_ENV, "auto"), self.chips, pair)
+        rs = (
+            wm
+            if wm is not None
+            else qsa_own_flags("1", self.chips, pair)
+            if len({c // 2 for c in self.chips}) > 1
+            else None
+        )
+        return wm, rs
+
+    def _pair_rows(self, pair: int):
+        """The persistent owner-flag rows ``mixer`` uses for a user of ``pair``: (the pool write mask {width: (own, keep)} or None, the non-owner multiplier row [1,1,1,HID] or None)."""
+        wm, rs = self.flags_for(pair)
+        mask = None
+        if wm is not None:
+            mask = {w: self._flag_rows(wm, w) for w in (self.qp.chain.kv_cols, self.qp.s.idx_dim)}
+        return mask, (self._flag_rows(rs, HID)[0] if rs is not None else None)
+
+    def warm_consts(self, pairs=(0, 1)) -> int:
+        """Create every flag row ``mixer`` can ask for NOW (``MeshIO._const`` is persistent): called at attach, before any decode trace is captured.  A persistent tensor allocated AFTER a capture can alias a trace
+        intermediate and be overwritten by every replay (sp4-det cell d1: the pair-1 owner flag changed, every pair-1 user got a wrong QSA state).  -> the number of ``_const`` rows (own + keep) now held.
+        """
+        for pair in pairs:
+            self._pair_rows(pair)
+        return len(self.io_getter()._const)
+
     def mixer(self, x_full, ctx, carry):
         n_pad = int(x_full.shape[2])
         if self.kind == "gdn":
@@ -327,19 +361,11 @@ class LayerPF:
             x = ttnn.pad(x_full, [(0, 0), (0, 0), (0, tp - n_pad), (0, 0)], 0.0, memory_config=DRAM)
         elif tp < n_pad:
             x = ttnn.slice(x_full, (0, 0, 0, 0), (1, 1, tp, HID), memory_config=DRAM)
-        pair = ctx.binding.dp_pair
-        wm = qsa_own_flags(os.environ.get(QSA_MASK_ENV, "auto"), self.chips, pair)
-        rs = (
-            wm
-            if wm is not None
-            else qsa_own_flags("1", self.chips, pair)
-            if len({c // 2 for c in self.chips}) > 1
-            else None
-        )
+        mask_rows, rs_row = self._pair_rows(ctx.binding.dp_pair)
         if (
-            wm is not None
+            mask_rows is not None
         ):  # the pool of the lane lives on ONE pair: the other pair's chips must leave slot lane % 16 of their pool alone
-            qp.write_mask = {w: self._flag_rows(wm, w) for w in (qp.chain.kv_cols, qp.s.idx_dim)}
+            qp.write_mask = mask_rows
         try:
             out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t)  # [1,1,tp,2048], the chip's head half
         finally:
@@ -348,8 +374,8 @@ class LayerPF:
             out = ttnn.slice(out, (0, 0, 0, 0), (1, 1, n_pad, HID), memory_config=DRAM)
         elif tp < n_pad:
             out = ttnn.pad(out, [(0, 0), (0, 0), (0, n_pad - tp), (0, 0)], 0.0, memory_config=DRAM)
-        if rs is not None:  # non-owner partials must not reach the reduce-scatter
-            out = ttnn.multiply(out, self._flag_rows(rs, HID)[0], memory_config=DRAM)
+        if rs_row is not None:  # non-owner partials must not reach the reduce-scatter
+            out = ttnn.multiply(out, rs_row, memory_config=DRAM)
         return out
 
     def shared(self, block):
@@ -450,10 +476,36 @@ class Sp4Ops:
         self._eos = int(model.parts.ple_host.table.eos) if model.parts.ple_host is not None else 0
         self._tail = np.full(2, self._eos, dtype=np.int64)
         self.t_stage = 0.0
+        captures = lambda: int(getattr(model, "stats", {}).get("captures", 0))  # noqa: E731
+        io.captured = lambda: captures() > 0
+        self.steady = persist_guard.Steady(
+            lambda: (persist_guard.dram_bytes(io.mesh), captures()) if captures() else None
+        )
+
+    def warm_consts(self) -> int:
+        """Create every persistent constant row the mixers will ask for (``LayerPF.warm_consts``), BEFORE any trace is captured (``EAGER_ENV`` = 0: skip, the old lazy order).  -> the number of ``_const`` rows held."""
+        if os.environ.get(EAGER_ENV, "1") == "0":
+            return 0
+        for L in self.layers:
+            if L.qp is not None:
+                L.warm_consts()
+        return len(self.io._const)
+
+    def free_request(self):
+        """Per-request tensors that outlive the request's chunks: the QSA position tables (``KEEP_PREP_ENV`` = 1 keeps them)."""
+        if os.environ.get(KEEP_PREP_ENV, "0") != "1":
+            for L in self.layers:
+                if L.qp is not None:
+                    L.qp.free_prepared()
 
     def begin_request(self, binding):
         """A fresh request starts with the empty n-gram history (a 1-token prompt must not see the previous request's last tokens)."""
         self._tail = np.full(2, self._eos, dtype=np.int64)
+        persist_guard.request_begin()
+
+    def abort_request(self, binding):
+        persist_guard.request_end()
+        self.free_request()
 
     # ---- inputs
     def stage(self, plan: sp4.ShardPlan, ci):
@@ -502,6 +554,11 @@ class Sp4Ops:
     def finish_request(self, binding, n_tokens: int):
         """The decode position counter (shared by the 32 lanes: one prefilled prompt at a time) continues at n."""
         self.model.pos, self.model._pos_fed = int(n_tokens), None
+        persist_guard.request_end()
+        self.free_request()
+        self.steady.mark(
+            "Sp4Ops.finish_request"
+        )  # the same point of every request: this request's carries / head tensors alive, the previous ones freed
 
     def finish_head(self, gathered, row, binding):
         m, p = self.model, self.model.parts
@@ -595,6 +652,7 @@ def build_driver(
         set_g_offset(model, g_offset)
     ops = Sp4Ops(model, io, getattr(model.parts, "ple_pf", None))
     seams = MeshSeams(io, model)
+    ops.warm_consts()
     backend = sp4.Sp4Backend([ops], devices=io.k, resolve_mesh=seams)
     host = model.parts.ple_host
     ple = PleRowsAdapter(host.table, ple_threads) if ops.ple is not None else None

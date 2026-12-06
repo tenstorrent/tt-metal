@@ -1,0 +1,252 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Persistent SP4 constants vs the decode traces, CPU only: the QSA owner-flag rows (``MeshIO._const``) exist after attach (``warm_consts``) and the mixer creates none; a persistent allocation made after the
+first trace capture is loud (``persist_guard``); the per-request QSA tables are freed at the end of every request."""
+
+import logging
+import os
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.pop("TT_VISIBLE_DEVICES", None)
+
+import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard, sp4, sp4_dev  # noqa: E402
+
+STRICT = persist_guard.STRICT_ENV
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.delenv(STRICT, raising=False)
+    monkeypatch.delenv(sp4_dev.QSA_MASK_ENV, raising=False)
+    monkeypatch.delenv(sp4_dev.EAGER_ENV, raising=False)
+    monkeypatch.delenv(sp4_dev.KEEP_PREP_ENV, raising=False)
+    persist_guard.LATE.clear()
+    persist_guard.ACTIVE[0] = 0
+    yield
+    persist_guard.LATE.clear()
+    persist_guard.ACTIVE[0] = 0
+
+
+def fake_io(captured=lambda: False):
+    """The real ``MeshIO._const`` / ``scalar_row`` logic, the device upload replaced by a marker."""
+    io = object.__new__(sp4_dev.MeshIO)
+    io._const, io.captured = {}, captured
+    io.shards = lambda vals, dtype, layout: ("row", tuple(float(v[0, 0, 0, 0]) for v in vals), int(vals[0].shape[3]))
+    return io
+
+
+def fake_layer(io, chips=(0, 1, 2, 3)):
+    L = object.__new__(sp4_dev.LayerPF)
+    L.kind, L.chips, L.io_getter = "qsa", tuple(chips), lambda: io
+    L.qp = SimpleNamespace(chain=SimpleNamespace(kv_cols=512), s=SimpleNamespace(idx_dim=128), write_mask=None)
+    return L
+
+
+def test_late_logs_an_error_and_raises_only_under_strict(monkeypatch, caplog, expect_error):
+    with caplog.at_level(logging.ERROR, logger="qwen4.persist_guard"):
+        persist_guard.late("MeshIO._const", ("own", (0.0, 1.0)))
+    assert persist_guard.LATE == [("MeshIO._const", ("own", (0.0, 1.0)))]
+    assert len([r for r in caplog.records if "AFTER a decode trace" in r.getMessage()]) == 1
+    assert "('own', (0.0, 1.0))" in caplog.text and "test_late_logs" in caplog.text  # the key and the stack
+    monkeypatch.setenv(STRICT, "1")
+    with expect_error(RuntimeError, "AFTER a decode trace"):
+        persist_guard.late("MeshIO._const", "k")
+
+
+def test_a_new_const_after_a_capture_is_late_but_an_existing_one_is_not(monkeypatch, expect_error):
+    cap = [False]
+    io = fake_io(lambda: cap[0])
+    io.scalar_row([1.0, 0.0], ("own", (1.0, 0.0)), 8)  # before any capture: fine
+    cap[0] = True
+    io.scalar_row([1.0, 0.0], ("own", (1.0, 0.0)), 8)  # cached
+    assert persist_guard.LATE == []
+    io.scalar_row([1.0, 0.0], ("own", (1.0, 0.0)), 16)  # a new width after the capture
+    assert [k for _, k in persist_guard.LATE] == [(("own", (1.0, 0.0)), 16)]
+    monkeypatch.setenv(STRICT, "1")
+    with expect_error(RuntimeError, "AFTER a decode trace"):
+        io.scalar_row([0.0, 1.0], ("own", (0.0, 1.0)), 8)
+
+
+def test_warm_consts_creates_every_row_the_mixer_asks_for(monkeypatch):
+    io = fake_io()
+    L = fake_layer(io)
+    assert L.warm_consts() == 12  # 2 pairs x (own, keep) x widths kv_cols 512, idx_dim 128, HID 2048
+    assert {(k[1]) for k in io._const} == {512, 128, sp4_dev.HID}
+    held = dict(io._const)
+    cap = [True]
+    io.captured = lambda: cap[0]  # from now on every creation is late
+    for pair in (0, 1):  # what the mixer asks for: the same helper, same tensors
+        mask, rs = L._pair_rows(pair)
+        assert set(mask) == {512, 128} and rs[2] == sp4_dev.HID
+    assert persist_guard.LATE == [] and io._const == held
+    # the owner flags are per pair: pair 1 owns chips 2,3
+    assert io._const[(("own", (0.0, 0.0, 1.0, 1.0)), 2048)][1] == (0.0, 0.0, 1.0, 1.0)
+    assert io._const[(("keep", (0.0, 0.0, 1.0, 1.0)), 2048)][1] == (1.0, 1.0, 0.0, 0.0)
+
+
+def test_the_real_mixer_creates_no_const_after_warm_and_uses_the_pair_rows(monkeypatch):
+    io = fake_io()
+    L = fake_layer(io)
+    seen = {}
+    L.qp._pad_rows = lambda t: t
+
+    def forward(x, qslot, pos0, t):
+        seen["mask"] = L.qp.write_mask
+        return "out"
+
+    L.qp.forward = forward
+    monkeypatch.setattr(ttnn, "multiply", lambda out, row, memory_config=None: seen.update(row=row) or "mul")
+    L.warm_consts()
+    held = dict(io._const)
+    io.captured = lambda: True  # a capture happened: the mixer must not create anything
+    ctx = SimpleNamespace(n_real=32, pos0=0, binding=SimpleNamespace(dp_pair=1, qslot=3))
+    assert L.mixer(SimpleNamespace(shape=(1, 1, 32, sp4_dev.HID)), ctx, None) == "mul"
+    assert persist_guard.LATE == [] and io._const == held
+    own = (0.0, 0.0, 1.0, 1.0)
+    assert seen["mask"][512] == (io._const[(("own", own), 512)], io._const[(("keep", own), 512)])
+    assert seen["row"] is io._const[(("own", own), sp4_dev.HID)] and L.qp.write_mask is None
+
+
+def test_warm_consts_other_flag_configurations(monkeypatch):
+    io = fake_io()
+    assert fake_layer(io, chips=(0, 1)).warm_consts() == 0  # one pair: every chip owns, no flags at all
+    monkeypatch.setenv(
+        sp4_dev.QSA_MASK_ENV, "0"
+    )  # no write mask, but the non-owner zeroing before the reduce-scatter stays
+    io = fake_io()
+    assert fake_layer(io).warm_consts() == 4  # 2 pairs x (own, keep) at HID
+    assert {k[1] for k in io._const} == {sp4_dev.HID}
+
+
+def test_a_lazy_key_after_a_simulated_capture_is_caught(monkeypatch, expect_error):
+    """The mutation: a warm that forgets a row (here the HID row of pair 1) leaves the creation to the mixer, after the capture."""
+    io = fake_io()
+    L = fake_layer(io)
+    real = L._flag_rows
+    monkeypatch.setattr(
+        L, "_flag_rows", lambda flags, w: (None, None) if (w == sp4_dev.HID and flags[2] == 1.0) else real(flags, w)
+    )
+    L.warm_consts()
+    monkeypatch.undo()  # the mixer runs the real helper
+    monkeypatch.delenv(STRICT, raising=False)
+    io.captured = lambda: True
+    L._pair_rows(0)
+    assert persist_guard.LATE == []
+    L._pair_rows(1)
+    assert [w for _, (_, w) in persist_guard.LATE] == [sp4_dev.HID, sp4_dev.HID]  # own + keep of pair 1 at HID
+    monkeypatch.setenv(STRICT, "1")
+    io2 = fake_io(lambda: True)
+    with expect_error(RuntimeError, "AFTER a decode trace"):
+        fake_layer(io2).warm_consts()  # nothing warm and already captured: the first creation raises
+
+
+def ops_with(io, layers):
+    o = object.__new__(sp4_dev.Sp4Ops)
+    o.io, o.layers, o.model = io, layers, SimpleNamespace(pos=0, _pos_fed=1)
+    o.steady, o._eos = persist_guard.Steady(lambda: None), 0
+    return o
+
+
+def test_sp4ops_warm_consts_is_env_gated_and_covers_every_qsa_layer(monkeypatch):
+    io = fake_io()
+    gdn = SimpleNamespace(qp=None)
+    ops = ops_with(io, [gdn, fake_layer(io), gdn, fake_layer(io)])
+    assert ops.warm_consts() == 12  # the rows are shared by the layers
+    monkeypatch.setenv(sp4_dev.EAGER_ENV, "0")  # the old lazy order (A/B only)
+    io2 = fake_io()
+    assert ops_with(io2, [fake_layer(io2)]).warm_consts() == 0 and io2._const == {}
+
+
+def test_request_end_and_abort_free_the_per_request_tables_unless_kept(monkeypatch):
+    freed = []
+    qp = lambda i: SimpleNamespace(free_prepared=lambda: freed.append(i))  # noqa: E731
+    layers = [SimpleNamespace(qp=None), SimpleNamespace(qp=qp(1)), SimpleNamespace(qp=qp(2))]
+    ops = ops_with(fake_io(), layers)
+    ops.finish_request(None, 17)
+    assert freed == [1, 2] and ops.model.pos == 17 and ops.model._pos_fed is None
+    ops.abort_request(None)
+    assert freed == [1, 2, 1, 2]
+    monkeypatch.setenv(sp4_dev.KEEP_PREP_ENV, "1")
+    ops.finish_request(None, 3)
+    assert freed == [1, 2, 1, 2]
+
+
+def test_backend_abort_reaches_the_views_that_have_a_hook():
+    hits = []
+    with_hook = SimpleNamespace(abort_request=lambda b: hits.append(b), layers=[], layer_ids=[])
+    be = sp4.Sp4Backend([with_hook], devices=4, resolve_mesh=object())
+    be.states = ["x"]
+    be.abort("binding")
+    assert hits == ["binding"] and be.states == []
+    sp4.Sp4Backend([SimpleNamespace(layers=[], layer_ids=[])], devices=4, resolve_mesh=object()).abort(
+        "b"
+    )  # no hook: fine
+
+
+def test_free_prepared_frees_the_expander_matrices_too(monkeypatch):
+    freed = []
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
+    qp = object.__new__(qsa_prefill.QsaPrefill)
+    qp._prep, qp._expm = {(0, 64): {"tp": 64}}, {512: "E512", 1024: "E1024"}
+    qp.free_prepared()
+    assert freed == ["E512", "E1024"] and qp._prep == {} and qp._expm == {}
+
+
+def test_steady_flags_growth_between_requests_only_without_a_capture_in_between(monkeypatch, expect_error):
+    seq = iter([None, (100, 1), (100, 1), (164, 1), (200, 2), (200, 2), (230, 2)])
+    st = persist_guard.Steady(lambda: next(seq))
+    for _ in range(3):
+        st.mark("r")  # before any capture / baseline / equal
+    assert persist_guard.LATE == []
+    st.mark("r")  # +64 B per bank, no capture in between
+    assert len(persist_guard.LATE) == 1 and "+64 B" in persist_guard.LATE[0][1]
+    st.mark("r")  # a capture happened in between: growth is the new trace's own, re-baseline
+    st.mark("r")
+    assert len(persist_guard.LATE) == 1
+    monkeypatch.setenv(STRICT, "1")
+    seq2 = iter([(10, 1), (20, 1), (30, 1), (40, 1)])
+    st2 = persist_guard.Steady(lambda: next(seq2))
+    st2.mark("r")
+    st2.mark("r")  # STRICT alone: the byte net only logs
+    assert len(persist_guard.LATE) == 2
+    monkeypatch.setenv(persist_guard.BYTES_RAISE_ENV, "1")
+    with expect_error(RuntimeError, "DRAM growth"):
+        st2.mark("r")
+
+
+def test_finish_request_marks_the_steady_check_after_freeing():
+    marks = []
+    ops = ops_with(fake_io(), [])
+    ops.steady = SimpleNamespace(mark=lambda what: marks.append(what))
+    ops.finish_request(None, 5)
+    assert marks == ["Sp4Ops.finish_request"]
+
+
+def test_a_decode_replay_while_an_sp4_request_is_in_flight_is_loud(monkeypatch, expect_error):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as model_mod
+
+    ran = []
+    monkeypatch.setattr(ttnn, "execute_trace", lambda mesh, handle, cq_id=0, blocking=False: ran.append(handle))
+    drv = model_mod.TraceDriver("mesh")
+    ops = ops_with(fake_io(), [])
+    drv.replay("t0")  # no request: fine
+    assert persist_guard.LATE == []
+    ops.begin_request(None)
+    ops.begin_request(None)  # a request that never ended (error path) does not stack
+    drv.replay("t1")
+    assert len(persist_guard.LATE) == 1 and "in flight" in persist_guard.LATE[0][0]
+    ops.finish_request(None, 4)
+    drv.replay("t2")  # the request ended
+    assert len(persist_guard.LATE) == 1 and ran == ["t0", "t1", "t2"]
+    ops.begin_request(None)
+    ops.abort_request(None)  # abort ends it too
+    drv.replay("t3")
+    assert len(persist_guard.LATE) == 1
+    ops.begin_request(None)
+    monkeypatch.setenv(STRICT, "1")
+    with expect_error(RuntimeError, "in flight"):
+        drv.replay("t4")

@@ -82,6 +82,7 @@ def test_everything_deterministic(det):
     m, io, _ = det
     v, recs = run(m, io, "feed_first")
     assert v["sp4_deterministic"] and v["stable_across_decode"] and not v["consts_changed_by_feed_and_window"]
+    assert v["persist_late"] == []
     assert (
         [r["ev"] for r in recs].count("sp4_det_round") == 8
         and recs[0]["consts_new"] == {"('own', 0)": ((1, 2), 777)}

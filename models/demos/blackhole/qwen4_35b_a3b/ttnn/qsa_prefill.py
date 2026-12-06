@@ -316,11 +316,15 @@ class QsaPrefill:
         return min(_ceil(p0 + t, self.sdpa_chunk), self.s.ctx)
 
     def free_prepared(self):
+        """Free the lazily created per-(p0, t) tables and the per-key expander matrices (both are persistent device tensors created at the first use of a new chunk shape)."""
         for p in self._prep.values():
             for v in p.values():
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
         self._prep.clear()
+        for v in self._expm.values():
+            ttnn.deallocate(v)
+        self._expm.clear()
 
     def _mm(self, x, w, k, n):
         """[1,1,M,K] TILE x weight [K,N] -> [1,1,M,N] bf16 TILE DRAM."""

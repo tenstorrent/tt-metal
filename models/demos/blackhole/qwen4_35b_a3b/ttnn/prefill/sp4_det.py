@@ -18,7 +18,7 @@ CONTENT is digested after phase A, after the feed + window and after phase B: ``
 import hashlib
 import random
 
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry, reset_gate
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry, persist_guard, reset_gate
 
 SHOW = 6
 LANE_AXIS = {
@@ -121,6 +121,7 @@ def run(model, driver, io, ns, *, seed=0, steps=16, reps=2, order="feed_first", 
         stable_across_decode=all(c["AB"] == "equal" for c in cells.values()),
         consts={k: dict(shape=s, addr=a) for k, (s, a, _) in c_b.items()},
         consts_changed_by_feed_and_window=changed(c_a, c_w), consts_changed_by_phase_b=changed(c_w, c_b),
+        persist_late=[f"{w}: {k}" for w, k in persist_guard.LATE],  # persistent allocations after a trace capture seen by the tripwire (must be empty)
     )  # fmt: skip
     rec(**v)
     return v
