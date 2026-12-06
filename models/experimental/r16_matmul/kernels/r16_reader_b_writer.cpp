@@ -94,11 +94,11 @@ void kernel_main() {
     const uint32_t c_row0 = get_arg_val<uint32_t>(c_arg + 1);
     constexpr uint32_t block_tiles = grid.tiles_per_block();
     const uint32_t first = get_arg_val<uint32_t>(c_arg + 2) % block_tiles;
-    // Output to DRAM: the cores of a grid column write in turns, one block each, round and round;
-    // a column has two turns going. A tile goes to one bank, which takes in about half of what a
-    // link carries, so tiles queue up in the links. With every core writing at once those queues
-    // hold up the tiles of other banks that share a link.
-    // turn: 0 no turns, 1 a core that starts a round, 2 any other core of the column.
+    // Output to DRAM: the cores of a grid column write in turns, one block each, round and round.
+    // A tile goes to one bank, which takes in about half of what a link carries, so tiles queue
+    // up in the links. With every core writing at once those queues hold up the tiles of other
+    // banks that share a link.
+    // turn: 0 no turns, 1 the core that starts a round, 2 any other core of the column.
     const uint32_t turn = get_arg_val<uint32_t>(c_arg + 3);
     volatile tt_l1_ptr uint32_t* turns =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(write_turn_semaphore_id));

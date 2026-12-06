@@ -64,9 +64,6 @@ DST_COMBOS_FP32 = 2
 # small when the sender owns the strip. A sender that has to read the strip opens one multicast
 # transaction per chunk and each pays a fixed route reservation, so those chunks are larger.
 OWNED_CHUNK_TILES = 4
-# Output to DRAM: cores of a grid column that write at the same time. One tile goes to one bank,
-# which takes in about half of what a link carries: two writers fill the column's links.
-DRAM_WRITERS_PER_COLUMN = 2
 # Share of the tiles read from DRAM that NoC 1 carries at its best: its replies all pass through
 # the two DRAM columns. Measured: about 70 of 200 B/cycle.
 DRAM_NOC1_READ_SHARE = 0.35
@@ -374,24 +371,26 @@ def _strip_args(device, groups, noc, owners, strip_tiles, load, avoid=()):
 def _write_turns(device, coords, to_dram, plan):
     """Per-core writer arguments [first, turn, next_x, next_y]. See the writer kernel.
 
-    first: where in its bank order the core starts a block; spread evenly over the writers.
-    turn: 0 no turns; 1 a core that starts a round in its grid column; 2 any other core of it.
+    first: where in its bank order the core starts a block; spread evenly over the grid columns.
+    turn: 0 no turns; 1 the core that starts a round in its grid column; 2 any other core of it.
     next: the core that writes after this one.
+
+    Turns only for full Dst blocks to DRAM: passing a turn costs about as much as writing two
+    tiles, which a block of 4 or 8 tiles does not win back.
+    One writer per column, not two: with two, regions of several blocks stall each other and the
+    run time varies by up to 1.7x.
     """
-    if not to_dram:
+    block_tiles = TILES_PER_COMBO * plan.g_dim * plan.c_dim
+    if not to_dram or block_tiles < TILES_PER_COMBO * DST_COMBOS_BF16:
         return {core: [i, 0, 0, 0] for i, core in enumerate(coords)}
     turns = {}
-    block_tiles = TILES_PER_COMBO * plan.g_dim * plan.c_dim
     columns = sorted({x for x, _ in coords})
     for i, x in enumerate(columns):
         column = sorted(core for core in coords if core[0] == x)
-        starts = min(DRAM_WRITERS_PER_COLUMN, len(column))
-        run = -(-len(column) // starts)
         for j, core in enumerate(column):
             after = device.worker_core_from_logical_core(ttnn.CoreCoord(*column[(j + 1) % len(column)]))
-            turn = 0 if len(column) == starts else 1 if j % run == 0 else 2
-            first = (i * starts + j // run) * block_tiles // (len(columns) * starts)
-            turns[core] = [first, turn, after.x, after.y]
+            turn = 0 if len(column) == 1 else 1 if j == 0 else 2
+            turns[core] = [i * block_tiles // len(columns), turn, after.x, after.y]
     return turns
 
 

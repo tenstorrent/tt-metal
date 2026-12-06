@@ -82,7 +82,8 @@ Two schedules:
   - B is read on NoC 0 only. Its sender then multicasts on NoC 1 in one transaction.
   - A is read on NoC 1 as far as that NoC carries (35% of all tiles from DRAM), the rest on NoC 0.
   - Two chunks are kept on their way. A chunk is multicast once both shares have landed.
-- Output to DRAM: cores of a grid column write in turns, two at a time, one unicast channel per bank.
+- Output to DRAM, 16-tile blocks: cores of a grid column write in turns, one unicast channel per bank.
+  - Blocks of 4 or 8 tiles are written by all cores at once: a turn costs more than it saves.
 - The chunk count follows the data through the same NoC command buffer.
 
 Relay mode, for regions 2 tiles tall and 8 wide (`input_memory_configs(..., relay=True)`):
@@ -340,6 +341,7 @@ run; `test_no_operand_read_before_arrival` does.
 - Relay mode for tall regions (A the large strip).
 - Output writes start only when the writer's kernel has moved its whole strip.
   - Wide regions with several column blocks would gain from writing earlier.
+- DRAM output in turns for small blocks too, where regions have many: 4096x512x256 HiFi4 lost 9%.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
 - Smaller first chunk: about 160 cycles off start-up.

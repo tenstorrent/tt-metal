@@ -29,6 +29,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | B14 | Sharded LoFi 152 to 123 TFLOP/s after a refactor | Strip layout passed as a function argument: divisions at run time for every 1-tile piece of A | Layout is a compile-time template value | benchmark only |
 | B15 | Sharded LoFi 152 to 145; all kernels started 600 cycles late | Reading code made the NCRISC kernel 6.5 KB (H45) | No reading code compiled when all strips are owned; one copy of the read function | benchmark only |
 | B16 | All output tiles wrong for regions of 3 or 6 row pairs that are not 2x2 blocks: 6 of the 100 shapes of the test grid (M of 384, 768 or 1536 with some N, e.g. 1536x512, 768x768, 384x2048); no error raised; present since the first commit | The planner chose Dst blocks of 3 combos; compute steps Dst by 1024 / combos rows, which needs 1, 2 or 4 | Planner restricted; `static_assert` in the compute kernel | `test_shape_grid` (fails on the old planner), `test_region_shapes` (192x64x64, 1536x512x96) |
+| B17 | DRAM output, regions of several 16-tile blocks: run time 52K to 90K cycles for the same program (1536x1536x256 on 6x8 regions) | Two write turns per grid column stall each other when a core's next block is not packed yet | One turn per column: 46K, steady | benchmark only; 4 invocations each |
 
 - B3 was hidden by warm runs: strip memory still held the same operands.
 - B6 leaves the device wrong without a hang. Recovery: board reset, or one clean R16 run.
@@ -101,6 +102,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | H60 | Both NoCs at once on 16 cores: NoC 0 drops from 180 to 148, NoC 1 stays at 65: 213 B/cycle in all | measured, probe |
 | H61 | Tiles on their way per reader: 4 gives 154, 8 gives 175, 16 gives 180, 32 gives 163, 64 gives 141 B/cycle (16 readers, NoC 0) | measured, probe |
 | H62 | One reader on one bank, waiting for each 16 tiles before asking for more: 17.5 B/cycle; the bank idles between windows | measured, probe |
+| H63 | A write turn pays for 16-tile blocks (+4% to +17%) and costs for 4- and 8-tile blocks (0 to -9%) | measured, 14 shapes, 3 invocations each |
 
 - Not verified: stock PCC differs between a sharded BFP8 tensor and its DRAM copy.
 - H32 is a residual risk for the chunk count: it follows the data on the same channel, which
@@ -137,6 +139,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | O21 | DRAM output: two cores per grid column write at a time, in turns; one unicast channel per bank | 2048x2048x512 LoFi 88.9K to 81.1K cycles; 1024^3 LoFi 44.4K to 42.4K |
 | O22 | L1 interleaved output: every core starts its tiles at another place in the bank order | 1024^3 HiFi4 on L1: 43.3 to 44.5 |
 | O23 | Stream blocks of one row pair (G = 1) instead of 2 or 4 | DRAM 2048x512x1024: HiFi2 34.3 to 46.6, LoFi 34.3 to 46.1, HiFi4 34.1 to 37.3; 2048x512x512 LoFi 27.1 to 35.1; L1 interleaved +19% to +33%; sharded LoFi and HiFi2 +2% to +3%, HiFi4 equal |
+| O24 | DRAM write turns: one per column (was two), and only for 16-tile blocks | steady run time (B17); 512x512x1024 27.2 to 29.2; 512x1024x1024 33.5 to 39.2 |
 
 ## 4. Tried or analysed, and dropped
 
@@ -176,6 +179,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | N34 | Stream blocks of 2 row pairs | between the two at LoFi and HiFi2, worst at HiFi4 on DRAM (32.4) | measured |
 | N35 | Wide regions: blocks of one column pair instead of four | DRAM much worse: 512x2048x1024 HiFi2 45.4 to 33.6; sharded within 1%; sharded BFP8 LoFi +3% (160.6 to 166.0) | measured; a block needs its whole share of B from its first k step |
 | N36 | DRAM reads of several tiles per request, strip memory in bank order | no gain possible: the rate does not depend on the request size (H56) | probe; not built |
+| N37 | Two or four writers per column for small blocks | no better than no turns | measured (H63) |
 | N20 | MOP expander for the reuse and tail math, or for unpack | no gain expected: the FPU is already fed 98.4% to 99.5% of cycles; both expanders emit 1 instruction per cycle; a MOP adds a 1-cycle exit penalty; stream (MOP) is not ahead of reuse (pushes): 98.8% vs 99.0% HiFi2 | ISA `MOPExpander.md`, `REPLAY.md`; kernel-alone numbers; not built |
 | N19 | Relay: fan-out at the chain owner, or two chains per row | owner would send 2x: over its RISC and link budget at LoFi | estimate; not built |
 
@@ -191,6 +195,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | P16 | Writer that starts a block's output before its kernel has moved the whole strip (H55) | wide regions with several column blocks; not estimated | not built; needs a non-blocking writer |
 | P17 | Wide regions, sharded BFP8 LoFi: blocks of one column pair | +3% (N35), but -26% on DRAM: the choice would depend on placement | measured both; not built |
 | P18 | Relay mode with unsharded output: the last row's writer runs on NoC 0 | DRAM takes writes there at a third of the rate | read from the code; not measured |
+| P19 | DRAM write turns for small blocks when a region has many of them | 4096x512x256 HiFi4: 46K with turns vs 52K without; other small-block shapes lose 7% to 11% with turns | measured; no rule found that separates them |
 | P14 | DRAM inputs: smaller NCRISC kernel (now 4.4 KB against 1.8 KB sharded) | about 450 cycles of start-up | measured cost (H45); no idea yet |
 | P15 | Close the gap to the pure read rate: R16 reads at 150 to 180 B/cycle, the probe at 213 on the same cores (H60) | up to 15% of the input time, about 5% to 8% of the total on DRAM | measured gap; cause not split between multicast traffic and chunk order |
 | P3 | A owners on the column that gets the go signal first | about 1% | estimate; needs a sender inside its rectangle |
