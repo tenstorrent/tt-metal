@@ -523,6 +523,7 @@ void kernel_main() {
                                 single_tile_size_bytes,
                                 {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = l1_read_addr_ex},
                                 {});
+                            reduce_sender_sem.set(VALID + 1);
 
                             if (has_mid_receivers) {
                                 noc.async_write_multicast(
@@ -582,6 +583,7 @@ void kernel_main() {
                             }
                             noc.async_write_barrier();
                             noc.async_read_barrier();
+                            reduce_sender_sem.set(VALID);
                             dfb_ex_global_current.push_back(1);
                             dfb_ex_current.pop_front(1);
                         }
