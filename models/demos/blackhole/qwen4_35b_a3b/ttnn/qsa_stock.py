@@ -78,6 +78,8 @@ class Dense:
             use_multicore_pipeline=True,
         )
 
+    pack = None  # B live users: the trailing to-DRAM copy is ``ar_pack.pack_copy`` (F-HC PACK, set around one call by ``layer.QsaShard.mixer``)
+
     def __call__(self, x):
         """x [1,1,32,K] TILE (any memory) -> [1,1,32,N] bf16 TILE interleaved DRAM (3 programs: to-shard, linear, to-DRAM)."""
         xs = ttnn.to_memory_config(x, self.act_mc)
@@ -90,7 +92,12 @@ class Dense:
             compute_kernel_config=self.ckc,
         )
         ttnn.deallocate(xs)
-        out = ttnn.to_memory_config(y, DRAM)
+        if self.pack:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
+
+            out = ar_pack.pack_copy(y, self.pack, DRAM)
+        else:
+            out = ttnn.to_memory_config(y, DRAM)
         ttnn.deallocate(y)
         return out
 
