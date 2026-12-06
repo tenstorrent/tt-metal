@@ -3080,23 +3080,45 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _refine_schedulers(self) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler] | None:
         """The video and audio schedules of the refine pass `MINIMAX_H3_REFINE_STEPS` asks for, None without one.
         The audio grid is the video one with the video shift taken out and the audio shift put in, as ComfyUI's
-        MiniMaxH3SigmaShift pairs them. Raises for what the pass has no form for: PDD heads, step endpoints, and a
-        step cache `MINIMAX_H3_STEP_CACHE` forces, which its forwards would run under."""
+        MiniMaxH3SigmaShift pairs them. A file with PDD heads steps through its own nodes (`_pdd_refine_nodes`),
+        the only sigmas its heads have. Raises for what the pass has no form for: step endpoints, and a step
+        cache `MINIMAX_H3_STEP_CACHE` forces, which its forwards would run under."""
         steps = refine_steps(os.environ)
         if steps == 0:
             return None
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
         sigmas = refine_sigmas(steps, refine_denoise(os.environ))
-        scheduler.set_timesteps(sigmas=sigmas)
-        audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
-        if self._pdd is not None or self._step_endpoints(scheduler, audio_scheduler) is not None:
-            raise ValueError(f"{REFINE_STEPS_ENV}: no refine pass for a file with PDD heads or step endpoints")
+        if self._pdd is not None:
+            nodes = self._pdd_refine_nodes()
+            for modality, sched in (("video", scheduler), ("audio", audio_scheduler)):
+                node_sigmas, _ = comfy_h3.pdd_plan(self._pdd["contract"], nodes, self._pdd["shifts"][modality])
+                sched.set_timesteps(sigmas=node_sigmas.to(torch.float32))
+        else:
+            scheduler.set_timesteps(sigmas=sigmas)
+            audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
+        if self._step_endpoints(scheduler, audio_scheduler) is not None:
+            raise ValueError(f"{REFINE_STEPS_ENV}: no refine pass for a file with step endpoints")
         if _step_cache_threshold() != 0.0:
             raise ValueError(
                 f"{REFINE_STEPS_ENV}: the refine pass runs without the step cache: unset {_STEP_CACHE_ENV}"
             )
         return scheduler, audio_scheduler
+
+    def _pdd_refine_nodes(self) -> list[int]:
+        """The fine-grid nodes the refine pass of a file with PDD heads steps through: the node nearest each video
+        sigma of the pass's grid, down to the clean end. Raises when two of its forwards would start on one node."""
+        contract = self._pdd["contract"]
+        grid = int(contract["pdd_steps"])
+        node_sigmas, _ = comfy_h3.pdd_plan(contract, list(range(grid)), self._pdd["shifts"]["video"])
+        sigmas = refine_sigmas(refine_steps(os.environ), refine_denoise(os.environ))[:-1]
+        nodes = (node_sigmas[None, :] - sigmas[:, None]).abs().argmin(dim=1).tolist()
+        if len(set(nodes)) != len(nodes):
+            raise ValueError(
+                f"{REFINE_STEPS_ENV}: two refine forwards start on one node of the file's {grid}-interval PDD grid"
+                f" ({nodes}): ask for fewer"
+            )
+        return [*nodes, grid]
 
     def _denoise_and_decode(
         self,
@@ -4167,6 +4189,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
         ):
             rows[first:] = schedule.scale_noise(rows[first:], schedule.timesteps[0], noise)
+        if self._pdd is not None:
+            nodes = self._pdd_refine_nodes()
+            self._pdd_active = ({"video": nodes, "audio": nodes}, self._pdd_active[1])
         self._log(f"refine pass: {scheduler.num_inference_steps} forwards from sigma {scheduler.sigmas[0]:.3f}")
         video_rows, _ = self._denoise(
             transformer,

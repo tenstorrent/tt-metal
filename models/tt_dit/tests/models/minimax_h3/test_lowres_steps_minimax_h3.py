@@ -46,6 +46,7 @@ from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
+    REFINE_DENOISE_ENV,
     REFINE_STEPS_ENV,
     SolSchedule,
     get_num_frames,
@@ -659,17 +660,46 @@ def test_three_refine_forwards_run_the_cards_second_pass_grid_on_both_modalities
     assert torch.allclose(audio.sigmas, torch.tensor([0.521, 0.288, 0.117, 0.0]), rtol=0, atol=5e-4)
 
 
-def test_a_refine_pass_is_refused_for_pdd_heads_and_for_step_endpoints(monkeypatch, expect_error):
+def test_a_refine_pass_is_refused_for_step_endpoints(monkeypatch, expect_error):
     monkeypatch.setenv(REFINE_STEPS_ENV, "3")
-    pdd = _refine_pipeline()
-    pdd._pdd = {}
     two_time = _refine_pipeline(cls=MiniMaxH3TurboPipeline)
     two_time.hyperflow = SimpleNamespace(endpoints=lambda sigmas: 1.0 - sigmas[1:])
-    for pipeline in (pdd, two_time):
-        with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS: no refine pass for a file with PDD heads or step"):
-            pipeline._refine_schedulers()
+    with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS: no refine pass for a file with step endpoints"):
+        two_time._refine_schedulers()
     two_time.hyperflow = None  # a Turbo adapter is single-time
     assert two_time._refine_schedulers() is not None
+
+
+def test_the_refine_pass_of_a_file_with_pdd_heads_steps_through_its_own_nodes(monkeypatch, expect_error):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "1")
+    calls = []
+    pipeline = _refine_pipeline(calls)
+    # Old Eros's file: a 32-interval grid whose nodes 26 to 31 sit at video sigma 0.734, 0.689, 0.631, 0.553, 0.444
+    # and 0.279.
+    contract = {"pdd_steps": 32, "pdd_step_indices": [0, 8, 16, 24, 32]}
+    pipeline._pdd = {"contract": contract, "shifts": {"video": 12.0, "audio": 3.0}}
+    # One forward at the default 0.3 would start at 0.719: the nearest node is 26.
+    video, audio = pipeline._refine_schedulers()
+    assert torch.allclose(video.sigmas, torch.tensor([0.734, 0.0]), rtol=0, atol=5e-4)
+    monkeypatch.setenv(REFINE_DENOISE_ENV, "0.1")  # 0.347: node 31, and the audio shift's sigma of that node
+    video, audio = refine = pipeline._refine_schedulers()
+    assert torch.allclose(video.sigmas, torch.tensor([0.2788, 0.0]), rtol=0, atol=5e-5)
+    assert torch.allclose(audio.sigmas, torch.tensor([0.0881, 0.0]), rtol=0, atol=5e-5)
+    # Its forward runs under the head fused for that node's interval, with the weights of the job's own plan.
+    pipeline._pdd_active = ({"video": [32], "audio": [32]}, "weights")  # as a first pass of every forward leaves it
+    rows = torch.ones((FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
+    audio_rows = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
+    pipeline._denoise_refine("transformer", _layout(), "prompt", rows, audio_rows, *refine, 42, FRAMES, noise)
+    assert calls[0][3:6] == (video, audio, ({"video": [31, 32], "audio": [31, 32]}, "weights"))
+    # Three forwards at 0.3 (0.813, 0.618, 0.347) take nodes 23, 28 and 31; two at 0.1 (0.347, 0.183) both 31.
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    monkeypatch.setenv(REFINE_DENOISE_ENV, "0.3")
+    assert pipeline._pdd_refine_nodes() == [23, 28, 31, 32]
+    monkeypatch.setenv(REFINE_STEPS_ENV, "2")
+    monkeypatch.setenv(REFINE_DENOISE_ENV, "0.1")
+    with expect_error(ValueError, "MINIMAX_H3_REFINE_STEPS: two refine forwards start on one node"):
+        pipeline._refine_schedulers()
 
 
 def test_a_refine_pass_under_a_forced_step_cache_is_refused_before_any_device_work(monkeypatch, expect_error):
