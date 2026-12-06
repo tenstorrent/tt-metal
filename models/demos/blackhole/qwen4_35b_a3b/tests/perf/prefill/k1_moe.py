@@ -52,6 +52,11 @@ ap.add_argument(
     action="store_true",
     help="NaN-fill the DRAM the device glue's [M,H] tensors reuse (never-written rows must not matter)",
 )
+ap.add_argument(
+    "--bound",
+    action="store_true",
+    help="--perf --device: also time the device path with max_dispatched_tokens_per_expert = busiest count (tile aligned, the host path's bound) instead of T",
+)
 ap.add_argument("--random", action="store_true", help="random weights (no checkpoint)")
 ap.add_argument("--out", default=None)
 ap.add_argument("--reps", type=int, default=4)
@@ -301,5 +306,42 @@ try:
                 replay_equals_eager=replay_equal,
                 eager_repeat_equal=bool(torch.equal(ref, rd2)),
             )
+            if (
+                a.bound
+            ):  # the static bound T (256 m-tiles at 8192) vs the busiest expert's count rounded to a tile (71 m-tiles) the host path passes: same routing, same output expected
+                cap = (
+                    max(32, -(-int(counts.max()) // 32) * 32)
+                    if a.pcc
+                    else max(
+                        32,
+                        -(
+                            -int(
+                                torch.bincount(
+                                    (idx_dev - geo.local_lo)[(idx_dev >= geo.local_lo) & (idx_dev < geo.local_lo + 64)],
+                                    minlength=64,
+                                ).max()
+                            )
+                            // 32
+                        )
+                        * 32,
+                    )
+                )
+                moe.bound_override = cap
+                outb = rd(moe.routed(x, r))[: a.T]
+                (first_ms, med, mn, mx), tid, outs = es.time_trace(
+                    mesh, lambda: moe.routed(x, r), reps=a.reps, windows=a.windows, keep_trace=True
+                )
+                ttnn.release_trace(mesh, tid)
+                moe.bound_override = None
+                rec(
+                    ev="perf",
+                    part="device_full_trace_bound_busiest",
+                    bound=cap,
+                    m_tiles=cap // 32,
+                    median_us=round(med, 1),
+                    min_us=round(mn, 1),
+                    us_per_token=round(med / a.T, 3),
+                    equal_to_bound_T=bool(torch.equal(outb, ref)),
+                )
 finally:
     ttnn.close_mesh_device(mesh)

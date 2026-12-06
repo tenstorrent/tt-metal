@@ -303,6 +303,7 @@ class PrefillMoe:
         )
         self.unified_weights = weights
         self.unified = {}  # max_tokens -> TtRoutedExpert (its output buffers are sized by max_tokens)
+        self.bound_override = None  # test knob (k1_moe.py --bound): a smaller max_dispatched_tokens_per_expert, valid only if it bounds every expert's count
         self.unified_max = 8192  # the one TtRoutedExpert the device glue takes its weight lists from (max_tokens is not used by the op there)
 
     def _unified_expert(self, max_tokens: int):
@@ -497,7 +498,8 @@ class PrefillMoe:
             ex.gate_projs,
             ex.up_projs,
             ex.down_projs,
-            max_dispatched_tokens_per_expert=t,  # an expert sees each token at most once: the static bound (counts are read on device)
+            max_dispatched_tokens_per_expert=self.bound_override
+            or t,  # an expert sees each token at most once: the static bound (counts are read on device)
             activation=ttnn.RoutedExpertActivation.Silu,
             output_row_major=True,
         )  # [M, H] RM bf16; only the experts' real rows are written

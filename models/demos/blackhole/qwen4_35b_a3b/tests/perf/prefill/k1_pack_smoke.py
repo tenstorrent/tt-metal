@@ -41,6 +41,11 @@ ap.add_argument(
 )
 ap.add_argument("--poison", action="store_true")
 ap.add_argument("--trace", action="store_true")
+ap.add_argument(
+    "--time",
+    action="store_true",
+    help="DEVICE time of the pack program: trace of 20 launches, replayed in windows (us per launch)",
+)
 ap.add_argument("--out", default=None)
 a = ap.parse_args()
 if os.environ.get("K1_PACK_AUDITED") != "1":
@@ -135,6 +140,42 @@ try:
         else:
             ttnn.deallocate(ids_t)
             ttnn.deallocate(vals_t)
+
+    if (
+        a.time and not rc
+    ):  # device time per launch: 20 launches in one trace (inputs of the first case), 8 windows of 5 replays
+        case, ids_t, vals_t, gold = first_inputs
+        for _ in range(2):  # miss, hit (cached already by the eager loop; kept for safety)
+            for t_ in pk.op(hidden, ids_t, vals_t, idx_t):
+                ttnn.deallocate(t_)
+        ttnn.synchronize_device(mesh)
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        touts = [pk.op(hidden, ids_t, vals_t, idx_t) for _ in range(20)]
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        ttnn.synchronize_device(mesh)
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        wins = []
+        for _ in range(8):
+            t0 = time.perf_counter()
+            for _ in range(5):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            wins.append((time.perf_counter() - t0) / (5 * 20) * 1e6)
+        wins.sort()
+        res = check_pack(**readback(touts[-1]), gold=gold, x_host=x_host)
+        ttnn.release_trace(mesh, tid)
+        rec(
+            ev="pack_device_time",
+            routing=case,
+            launches_per_trace=20,
+            median_us=round(wins[len(wins) // 2], 1),
+            min_us=round(wins[0], 1),
+            max_us=round(wins[-1], 1),
+            us_per_token=round(wins[len(wins) // 2] / T, 4),
+            last_launch_bit_exact=res["ok"],
+        )
+        if not res["ok"]:
+            rc = 3
 
     if a.trace and not rc:
         case, ids_t, vals_t, gold = first_inputs
