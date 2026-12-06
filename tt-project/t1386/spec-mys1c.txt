@@ -1,0 +1,7 @@
+ID=t1386-mys1c
+TASK=t1386
+CONFIG=t1386-mystic-s44-swap
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1386
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1386/run1386c.sh mys1c 570 ex4s-10-f8r3l-text-s44,ex4s-10-f8r3l-text-s44-h,ex4s-10-f4r3l-text-s44,ex4s-10-f8r3l-text-s44-e ex4s-10-f8r3l-text-s42-h,ex4s-10-f4r3l-text-s42,ex4s-10-f8r3l-text-s42-e,ex4s-10-f8r3l-text-s42

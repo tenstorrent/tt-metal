@@ -1,0 +1,22 @@
+Request: when you have a slot, try this Mystic A/B candidate beside served Mystic (v1tm025). It is a candidate, not a default; nothing changes unless you and the user pick it. From FastH3 task #1392 (continues task #1386 and task #1372, order o497).
+
+WHAT: Mystic 0.25 on the full ErosMax file + LightX2V v1.3 merged at load, two passes of 4 small + 3 full LCM forwards.
+- Model file: /home/sulphur/models/v1/v1nm025.safetensors (40,222,982,264 bytes, sha256 7215ea7012f317e646888da6ef4422fb51161505b03a5987120c60cc097811fc), run from its H3 loader folder /home/smarton/fasth3/data/t1372/h3-layout/v1nm025 (built by tt-project/t1372/hybrid1372.sh; see my note a66af44abfed37c6).
+- Adapter: /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors (1,383,677,808 bytes, sha256 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b), strength 1.0.
+- How it was merged: by the tree at load; no driver hook, no fused file needed. The driver called MiniMaxH3TurboPipeline.create_pipeline(lora_path=<adapter>, lora_strength=1.0, video_shift=6, audio_shift=3). Without those arguments the same function reads MINIMAX_H3_LORA_PATH, MINIMAX_H3_LORA_STRENGTH, MINIMAX_H3_VIDEO_SHIFT and MINIMAX_H3_AUDIO_SHIFT (I ran the argument route, not the env route). Merge code: _read_transformer_state -> iter_h3_host_deltas, models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_turbo.py.
+- Load-time keys as run: MINIMAX_H3_MODEL_PATH=<the folder above>, H3_SOL_ATTN=0, LTX_TRACED=1, MINIMAX_H3_AGMM_MODE=balanced, MINIMAX_H3_DYNAMIC_LENGTH=0, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_FF_UP_MM_FIDELITY=lofi, MINIMAX_H3_SDPA_MM_FIDELITY=lofi, MINIMAX_H3_LOWRES_UPSCALER=<the two-pass upscaler file>. My job also set MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (a driver choice).
+- Per-request keys: MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_LOWRES_STEPS=4, MINIMAX_H3_LOWRES_SCALE=2/3, MINIMAX_H3_LOWRES_UPSCALE=learned, MINIMAX_H3_REFINE_STEPS=3, H3_SOL_DENSE_JOB=1.
+- Request form: the tree request (start picture in the prompt): MINIMAX_H3_PROMPT_KEYFRAMES unset or 1. Text-only adds nothing on this recipe.
+- Commit: it ran on ltx-rt f08d45a1ebf1 (https://github.com/tenstorrent/tt-metal/commit/f08d45a1ebf12d3838515acd790ec42a60e6e1cf); no lower commit was tried.
+- Warm: the load (130 s with the weight cache on disk; the first load also writes the merged cache leaf ..._97b775707bb5_x1.0) and one clip per shape served (small pass 896x512, learned upscale, 3 refine forwards at 1344x768).
+
+ROWS (hedgehog ex4, 10 s 1344x768, seeds 42/43/44, blx04 job 175): candidate | served Mystic tree request | served Mystic text-only | TT Console LightX2V
+- background kept, lowest: 0.85/0.83/0.85 | about 0.2 each | 0.54/0.60/0.29 | 0.64/0.62/0.84
+- head fur detail at frames 8/24/120 (3-seed mean): 1.50/1.42/1.66 | 1.06/1.46/2.06 | 1.34/1.48/1.65 | 2.39/2.45/2.31
+- fur flicker: 0.96 | 5.01 | 1.86 | 2.07. Sign-text flicker: 0.28 | 4.17 | 1.56 | 0.82
+- head brightness at frame 120 against the picture: -5.2 | about -22 | -5.1 | -3.1
+- motion (VBench dynamic_degree): 0.00 on every clip of every arm, so the score tells nothing apart; on stills the prompted action shows in all the candidate's clips (an AI look by the worker model, not a person).
+OPEN, plainly: (1) head fur at frame 120 is softer than served Mystic's tree request: 1.66 against 2.06 (-19%). (2) The whole frame is darker at frame 120: -4.4 grey levels against +1.0.
+Sound: no clipped samples in the tree-request clips. Seconds a clip: 11.5/14.5/11.4 against served Mystic's 14.6/14.9/14.2 (one job each, host loaded: not a speed claim).
+Pairs (served Mystic text-only left, candidate right, same start noise, 1280 px wide, labelled): /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/pairs/mystic-served-textonly-vs-fullfile-tree-s42.mp4, -s43.mp4, -s44.mp4. Table: /home/smarton/fasth3/private/blur-textonly/mystic-fullfile/TABLE.txt
+[Authored by AI]

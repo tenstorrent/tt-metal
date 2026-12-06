@@ -19,3 +19,11 @@ Order of work: the coordinator's updates of 19:36, 20:02, 20:15 and 20:24 PST 12
 - Posted: ROWS mystic-author-plan (20:31 PST). Step 1b = blx04 job 175 (state: lxtext.1 job 175; driver copy in the job tree carries the prompt-reuse line: 1; clip records on disk: 0).
 - Handed off waiting on the scoring (dd1386.rc); on_pass_cmd = motion1386.sh --post. The light wake only checks /home/smarton/fasth3/private/blur-textonly/mystic/motion-note.posted and sulphur-note.posted (else runs the script once) and hands off done.
 - Step 1b's read by the rule's dated addition, the note ROWS mystic-fullfile-textonly, its dynamic_degree list and step 1c are in the continue follow-up of that hand-off (the 30 dollar stop). Do not file it twice.
+
+## Run 5004 of task 1392 (2026-12-05 about 23:10 PST): motion rows and step 1c done
+
+ROWS mystic-fullfile-motion posted 22:43 PST (rows-note-motion-1b.txt). Step 1c: blx04 job 197 (unit mys1c), measures by
+post1386c.sh, table by table1386c.py -> /home/smarton/fasth3/private/blur-textonly/mystic/swap44/job197/TABLE.txt;
+ROWS mystic-s44-swap posted (rows-note-1c.txt): no arm holds; the swap on seed 44 follows the hold of the start picture
+(H: kept lowest 0.83 against 0.29), not the first small steps (S4 0.37, SE 0.41), and H is no fix (fur -10% / -8% at
+frames 8 / 120; seed 42 control 0.23 against 0.54). No further arm. The rest of task 1392 is in t1392/NOTES.md.

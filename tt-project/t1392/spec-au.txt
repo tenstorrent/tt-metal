@@ -1,0 +1,7 @@
+ID=t1392-au
+TASK=t1392
+CONFIG=t1392-mystic-author
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1392
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1392/run1392.sh au 570 ex4s-10-f12-eu-s42-x,ex4s-10-f12-eu-s43-x,ex4s-10-f12-eu-s44-x ex4s-10-f4-eu-s42-x,ex4s-10-f4-eu-s43-x,ex4s-10-f4-eu-s44-x
