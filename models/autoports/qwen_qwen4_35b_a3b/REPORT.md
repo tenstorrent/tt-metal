@@ -83,6 +83,29 @@ layer. Throughput is +15% (4096) and +10% (32000) over B=16 for 2x the rows;
 per layer 750 / 899 us. Per-part gaps at B=32 are not measured yet: --gaps with QMK_NO_POOL=1 (each layer program its
 own L1 scratch) runs out of L1 at B=32 (GR W_down shard, 147456 B per bank); requeued after swe100 with the pool on.
 
+Final refresh (o1_final, 2026-12-06 09:39-10:07Z, snapshot 57c0ef03b33 = final HEAD 3021c6a2eea's code, decode code
+unchanged since 68eba3120f7; tools/o1_refresh.sh: traced 40 layers + head, --fill random keys, --distinct for B > 1,
+--time-pos 4096 / 32000, IDDEAL on, MIN_CORES 64 at 8 <= B <= 16, release defaults; QMK_GR_MCAST_UNICAST off; one run
+each, every cell PASS (worst pcc 0.964-0.966); QSA cores 23 / 59 / 43 / 32 at B 1 / 8 / 16 / 32). This is the release
+outcome-1 table. Floor: real-union floor (tools/roofline.py, unions 8 / 44.95 / 70.30 / 102.42, at 32768 for 32000):
+
+| B  | ctx   | ms/step | tok/s | real-union floor (ms) | util | previous (ms) | source of previous          | change |
+|----|-------|---------|-------|-----------------------|------|---------------|-----------------------------|--------|
+| 1  | 4096  | 6.034   | 166   | 1.963                 | 0.33 | 6.131         | t77 (15a9953573e)           | -1.6%  |
+| 1  | 32000 | 6.476   | 154   | 1.972                 | 0.30 | 6.567         | t77 (15a9953573e), ctx 32768 | -1.4%  |
+| 8  | 4096  | 12.362  | 647   | 4.886                 | 0.40 | 12.465        | refresh (291bc4f0a52)       | -0.8%  |
+| 8  | 32000 | 13.701  | 584   | 4.958                 | 0.36 | 13.812        | refresh (291bc4f0a52)       | -0.8%  |
+| 16 | 4096  | 17.001  | 941   | 7.125                 | 0.42 | 17.224        | refresh (291bc4f0a52)       | -1.3%  |
+| 16 | 32000 | 19.523  | 820   | 7.268                 | 0.37 | 19.744        | refresh (291bc4f0a52)       | -1.1%  |
+| 32 | 4096  | 29.753  | 1076  | 10.390                | 0.35 | 30.019        | b32_retime (e46aa28c46c)    | -0.9%  |
+| 32 | 32000 | 35.692  | 897   | 10.677                | 0.30 | 35.944        | b32_retime (e46aa28c46c)    | -0.7%  |
+
+No cell moved more than 3% (all -0.7..-1.6%, within the 1.1-1.5% run-to-run noise), so the changes since the previous
+rows (AR slice-idx b741c9d2fcd, GR XDIRECT / XCHG_MC removal a476167a4c8, QSA_UNROLL / EARLYATT removal 0e072380419,
+MIDRD revert c94351b6623) show no regression and no measurable gain; no bisect needed. The B=1 previous rows are t77's
+(one token per row is the same thing at B=1; the cache fill and tool are the same); B=1 4096 also matches grx_abl's
+6.035 ms base. Logs: o1_final/out/d{B}_{ctx}.log (summary.txt prints an empty HEAD: the snapshot has no .git).
+
 IDDEAL (MoE expert-id dealing, 08b0a65801c) is the cost of batch invariance at B > 1. It deals each expert's partial
 to the reader group `id % 3` (a fixed summation order per row) instead of by union position. That makes groups
 unbalanced, and a group can be empty. The cost is 0.45-0.77 ms/step (2-5%; 9-17 us per layer program in the single-layer
