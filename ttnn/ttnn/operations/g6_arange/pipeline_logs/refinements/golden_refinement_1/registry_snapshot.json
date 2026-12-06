@@ -1,0 +1,14 @@
+{
+  "supported": {
+    "dtype": [
+      "FLOAT32",
+      "UINT32"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}

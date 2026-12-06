@@ -1,0 +1,170 @@
+{
+  "summary": {
+    "total": 22,
+    "supported_pass": 12,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 10
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_0_64_1-dtype=FLOAT32-layout=TILE]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE0]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR0]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE1]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR1]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_5_133_2-dtype=FLOAT32-layout=TILE]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_m7_121_4-dtype=FLOAT32-layout=TILE]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_repeat_bit_identical",
+        "test_name": "test_repeat_bit_identical",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_face_position",
+        "test_name": "test_face_position",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_new_storage",
+        "test_name": "test_new_storage",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_cache_order_phase0",
+        "test_name": "test_cache_order_phase0",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_cache_order_uint32",
+        "test_name": "test_cache_order_uint32",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_trace_capture_replay",
+        "test_name": "test_trace_capture_replay",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[empty_result]",
+        "test_name": "test_refused_calls[empty_result]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[step_zero]",
+        "test_name": "test_refused_calls[step_zero]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[bool_start]",
+        "test_name": "test_refused_calls[bool_start]",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[uint32_negative]",
+        "test_name": "test_refused_calls[uint32_negative]",
+        "status": "failed"
+      }
+    ]
+  }
+}

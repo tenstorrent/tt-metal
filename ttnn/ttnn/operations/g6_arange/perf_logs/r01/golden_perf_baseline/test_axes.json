@@ -1,0 +1,50 @@
+{
+  "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_0_64_1-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE0]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR0]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE1]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR1]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_5_133_2-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_m7_121_4-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  }
+}
