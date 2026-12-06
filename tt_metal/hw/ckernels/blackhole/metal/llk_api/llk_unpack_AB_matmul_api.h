@@ -41,7 +41,10 @@ inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t kt_dim,
     const ckernel::TensorShape in0_tensor_shape,
     const ckernel::TensorShape in1_tensor_shape) {
-    _llk_unpack_AB_matmul_init_<0, 0, 0, stream_narrow, stream_z, reuse_dir>(
+    static_assert(
+        auto_ttsync == 0 || auto_ttsync == 3 || llk_unpack_AB_matmul_kernel_ttsync(),
+        "only a kernel the firmware restores may turn Auto TTSync on");
+    _llk_unpack_AB_matmul_init_<0, 0, auto_ttsync, stream_narrow, stream_z, reuse_dir>(
         transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
 }
 
@@ -69,11 +72,14 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim,
     const std::uint32_t held_a = matmul_held_a_init) {
+    static_assert(
+        auto_ttsync == 0 || auto_ttsync == 3 || llk_unpack_AB_matmul_kernel_ttsync(),
+        "the ttsync matmul unpack runs only where every matmul init turns it on");
     WAYPOINT("UPMW");
     _llk_unpack_AB_matmul_<
         0,
         0,
-        0,
+        auto_ttsync,
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
         false,
         // an unkeyed caller (kt_per_section 0) masks the low byte of the context 1 zmask as main does; the keyed forms
