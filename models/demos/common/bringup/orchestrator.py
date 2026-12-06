@@ -717,6 +717,10 @@ class Orchestrator:
             if not self.perf_pick(task) or self.led.status(tid) in ("PASS", "REJECTED"):
                 continue
             rec = self.ab_record(task)
+            if rec and rec.get("decision") == "accept" and self.led.status(tid) == "FAIL":
+                # F343 (DeepSeek-V4.1 HS.4): an accepted pick whose accept gate failed waits for a fix; blocking queued
+                # fixes on it deadlocked (the fix its gate needs was never placed)
+                continue
             if rec and rec.get("decision") in ("accept", "reject"):
                 out.append(tid)
         return out

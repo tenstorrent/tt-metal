@@ -296,6 +296,20 @@ def test_an_accepted_change_that_fails_the_gate_waits_again(mk):
     assert "accepted, but the gate fails" in o.led.state()["P.1"]["waiting"]
 
 
+def test_a_fix_is_placed_while_an_accepted_pick_waits_on_its_failed_gate(mk):
+    """F343 (DeepSeek-V4.1 HS.4): an accepted pick whose accept gate failed waits for a fix; F235's 'apply decided
+    picks first' must not block that fix (deadlock: the fix was queued and never placed)."""
+    from models.demos.common.bringup import overseer as OV
+
+    o = mk([pick(gate={"cmd": record_cmd(device_ms_experts=12.0), "metrics": {"device_ms_experts": "< 10"}})], CHANGE)
+    assert o.run() == HUMAN
+    decide(o, "P.1", "accept")
+    assert o.run() == HUMAN and o.led.status("P.1") == "FAIL"
+    assert o.decided_picks() == []
+    OV.queue_fix(o.spec.ledger_dir, "Fix the test's counter.", ["P.1"], tasks={t: o.led.task(t) for t in o.led.tasks()})
+    assert o.place_fixes(), mk.lines
+
+
 def test_a_new_brief_voids_the_report_and_decide_needs_one(mk, sandbox):
     o = mk([pick()], {**CHANGE, "P.1.perf.2.md": {}})
     assert o.run() == HUMAN

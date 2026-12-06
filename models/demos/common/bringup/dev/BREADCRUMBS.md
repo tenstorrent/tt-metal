@@ -3419,3 +3419,9 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - No framework change. Selftest: test_isolation_reach.py::test_an_isolation_unit_run_by_gate_unit_counts_at_continue
   (a gate fails F339, an isolation unit is added and run with `--unit`, its delta record holds its hits, --continue
   keeps it and passes on both units' hits). Stamps: selftests only (NO_MEASURE); no key changes.
+
+## F343: an accepted pick whose accept gate failed no longer blocks queued fixes (2026-12-06, DeepSeek-V4.1 HS.4)
+- F235 applies decided picks before placing a queued fix. HS.4 was accepted, its accept gate failed on a test-only
+  issue, and the fix job its gate needed (FIX.52) was never placed: `resume --only FIX.52` said "nothing left to run".
+  `decided_picks` now skips an accepted pick whose status is FAIL (it waits for a fix, not for its application).
+  Selftest: `test_perf_ab.py::test_a_fix_is_placed_while_an_accepted_pick_waits_on_its_failed_gate`.
