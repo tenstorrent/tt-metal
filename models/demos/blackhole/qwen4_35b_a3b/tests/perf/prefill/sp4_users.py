@@ -1,0 +1,300 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Multi-user SP4 prefill -> B=32 lockstep decode (b6-prefill, serial users first).  Chips via ``chips.sh run`` (pair 0,1 --fabric 1d, or the ring).
+
+``--mode equal``: U users of the SAME length n in lanes ``--lanes`` (e.g. 0,1,16,17 = both QSA pairs on the ring).  Oracle = prefill-by-decode of all U prompts in ONE
+  eager pass (the other lanes feed 0; cached); SP4 = U serial ``prefill_forward(.., user=lane)`` into one decode state, then ``--follow`` teacher-forced decode steps of all
+  lanes together.  Per user: contract (every lane's GDN / QSA / PLE / MTP-tap item vs the oracle), first token (+ top-4 margins, near-tie class), follow-ups, tap PCC.
+``--mode gsm8k``: the 96 0-shot GSM8K questions of ``tests/perf/mtp/gsm8k_batches.py`` in batches of 32 lanes (dataset order, or ``--sorted`` by prompt length), hybrid
+  hand-off of ``ttnn/prefill/lockstep.py`` (``--p auto`` = min prompt length of the batch, ``0`` = pure prefill-by-decode = the baseline harness, N), greedy to position
+  ``--steps`` (345 = the baseline dumps).  Writes ``b6/integ/gsm_pf/<label>_b<i>.pt`` for ``gsm8k_compare.py``.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import sp4_run as sr  # noqa: E402  (REPO on sys.path, SIGTERM handler, helpers)
+import torch  # noqa: E402
+
+import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import contract as ct  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import lockstep, sp4_dev  # noqa: E402
+
+CFG, LANES, OUT = sr.CFG, sr.LANE_USERS, sr.OUT
+PF = OUT / "gsm_pf"
+
+
+def lane_vec(per_lane: dict) -> torch.Tensor:
+    t = torch.zeros(LANES, dtype=torch.int64)
+    for lane, tok in per_lane.items():
+        t[lane] = int(tok)
+    return t
+
+
+def lane_margins(model, io, lanes) -> dict:
+    """``sr.lane_margin`` of several lanes from ONE head pass over the whole R_head tile."""
+    lg = model.parts.head_logits(model.R_head)
+    try:
+        rows = [io.read(lg, d).float().reshape(-1, int(lg.shape[-1])) for d in range(io.k)]
+    finally:
+        ttnn.deallocate(lg)
+    out = {}
+    for lane in lanes:
+        t = torch.cat([r[lane] for r in rows]).topk(4)
+        out[lane] = dict(
+            v=[round(float(x), 4) for x in t.values],
+            ids=[int(i) for i in t.indices],
+            gap=round(float(t.values[0] - t.values[1]), 4),
+        )
+    return out
+
+
+def lane_taps(model, io, lanes) -> dict:
+    """{lane: {device: R_head row [4, 2048] fp32}} of the current R_head tile."""
+    full = {d: io.read(model.R_head, d).float().reshape(4, -1, 2048) for d in range(io.k)}
+    return {lane: {d: full[d][:, lane].clone() for d in full} for lane in lanes}
+
+
+def decode_steps(model, io, first: dict, steps: int, force: dict | None = None):
+    """``steps`` decode steps of all lanes in ``first`` together (greedy, or teacher-forced with ``force[lane]`` tokens).  -> tokens, margins, taps per lane."""
+    lanes = list(first)
+    toks, marg, taps = {l: [] for l in lanes}, {l: [] for l in lanes}, {l: [] for l in lanes}
+    fed = dict(first)
+    for s in range(steps):
+        r = model.step(lane_vec(fed))
+        m, tp = lane_margins(model, io, lanes), lane_taps(model, io, lanes)
+        for l in lanes:
+            toks[l].append(int(r.tokens[l]))
+            marg[l].append(m[l])
+            taps[l].append(tp[l][0])
+        fed = {l: (force[l][s] if force is not None else toks[l][-1]) for l in lanes}
+    return toks, marg, taps
+
+
+def build(a):
+    chips = [int(c) for c in a.chips.split(",")]
+    k = len(chips)
+    layer_ids = list(range(CFG.num_hidden_layers)) if a.layer_ids == "all" else [int(x) for x in a.layer_ids.split(",")]
+    ring = a.fabric == "ring"
+    topo = ttnn.Topology.Ring if ring else ttnn.Topology.Linear
+    if k > 1:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, k), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small)
+    ms = msl.MeshSlices(mesh, chips)
+    ms.install()
+    holder: dict = {}
+    try:
+        model = M.Qwen4Model(
+            mesh, CFG, a.root, chip=chips[0], layer_ids=layer_ids,
+            layer_factory=msl.layer_factory(ms, sp4_dev.sp4_layer_factory(mbd.default_layer_factory, chips, holder)),
+            parts_factory=msl.parts_factory(ms, sp4_dev.sp4_parts_factory(mbd.default_parts_factory)),
+            hooks=M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG),
+            options=M.ModelOptions(split_trace=True, use_trace=False, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap"),
+            log=lambda s: print("  " + s, flush=True),
+        )  # fmt: skip
+    finally:
+        ms.uninstall()
+    io = sp4_dev.MeshIO(mesh, chips, ms.topology, topo)
+    holder["io"] = io
+    driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANES, g_offset=a.g_offset)
+    return mesh, chips, model, io, driver
+
+
+def run_equal(a, rec, model, io, driver, chips):
+    lanes = [int(x) for x in a.lanes.split(",")]
+    n, k, F = a.n, len(chips), a.follow
+    prompts = [
+        sr.prompt_tokens(n, a.seed + i, True) for i in range(len(lanes))
+    ]  # distinct real-text prompts (paragraph rotation), all n tokens
+    p3 = int(model.layers[0].mix.state.shape[0]) == 8 if model.layers[0].kind == "gdn" else True
+
+    def snap(lane):
+        return ct.snapshot(model, lane, n, io.read, devices=k, qusers=16, p3=p3)
+
+    cache = (
+        Path(a.cache)
+        / f"users_{a.chips.replace(',', '')}_L{a.layer_ids.replace(',', '-')}_n{n}_s{a.seed}_lanes{a.lanes.replace(',', '-')}_F{F}.pt"
+    )
+    if cache.exists() and not a.no_cache:
+        orc = torch.load(cache, weights_only=False)
+        rec(ev="oracle_cached", path=str(cache))
+    else:  # prefill by decode: all U lanes in one eager pass
+        t0 = time.time()
+        model.reset_state()
+        io.sync()
+        for t in range(n):
+            r = model.step(lane_vec({l: prompts[i][t] for i, l in enumerate(lanes)}))
+        io.sync()
+        first = {l: int(r.tokens[l]) for l in lanes}
+        orc = dict(
+            first=first,
+            first_m=lane_margins(model, io, lanes),
+            tap0=lane_taps(model, io, lanes),
+            snaps={l: snap(l) for l in lanes},
+        )
+        orc["follow"], orc["follow_m"], orc["follow_taps"] = decode_steps(model, io, first, F)
+        orc["secs"] = time.time() - t0
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(orc, cache)
+        rec(ev="oracle", secs=round(orc["secs"], 1), first=first)
+    # SP4: U serial prefills into one decode state
+    model.reset_state()
+    io.sync()
+    res, marg, taps, tp = {}, {}, {}, {}
+    for i, l in enumerate(lanes):
+        t0 = time.time()
+        r = driver.prefill_forward(prompts[i].tolist(), f"u{l}", user=l)
+        io.sync()
+        res[l], marg[l], taps[l] = r.first_token, lane_margins(model, io, [l])[l], lane_taps(model, io, [l])[l]
+        rec(ev="prefill", lane=l, n=n, first=r.first_token, wall_s=round(time.time() - t0, 3), pos=int(model.pos))
+    snaps = {l: snap(l) for l in lanes}
+    for l in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
+        for d in range(k):
+            snaps[l][f"r_head_tap@{d}"] = taps[l][d]
+    toks, fmarg, ftaps = decode_steps(model, io, orc["first"], F, force={l: orc["follow"][l] for l in lanes})
+    ok = True
+    for l in lanes:
+        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, l // 16)
+        na = ct.nonowner_max_abs(model, l, io.read, k, owners=lambda d, fl=fl: fl[d] > 0.5) if fl is not None else {}
+        rep = ct.compare(snaps[l], orc["snaps"][l])
+        summ = ct.summary(rep)
+        cls1 = sr.classify_flips([marg[l]], [orc["first_m"][l]], [res[l]], [orc["first"][l]])[0]
+        cls = sr.classify_flips(fmarg[l], orc["follow_m"][l], toks[l], orc["follow"][l])
+        pcc = [round(ct.pcc(x, y), 6) for x, y in zip(ftaps[l], orc["follow_taps"][l])]
+        ok &= cls1 != "REAL" and "REAL" not in cls and all(v == 0.0 for v in na.values())
+        rec(ev="user", lane=l, n=n, first=res[l], first_oracle=orc["first"][l], first_class=cls1, first_margin=marg[l], first_margin_oracle=orc["first_m"][l],
+            follow=toks[l], follow_oracle=orc["follow"][l], follow_class=cls, tap_pcc=pcc,
+            tap0_pcc=round(ct.pcc(taps[l][0], orc["tap0"][l][0]), 6), contract_ok=summ["ok"], kinds=summ["kinds"],
+            gdn_skew=ct.gain_skew(rep, "gdn_state"), nonowner_ok=all(v == 0.0 for v in na.values()))  # fmt: skip
+    for l in lanes:
+        driver.release(f"u{l}")
+    return ok
+
+
+def run_gsm8k(a, rec, model, io, driver):
+    sys.path.insert(0, str(Path(sr.__file__).resolve().parents[1] / "mtp"))
+    from gsm8k_batches import load_rows
+
+    rows, tk = load_rows(192, 3)
+    prompts_all = [tk.encode(r[0]).ids for r in rows]
+    order = sorted(range(len(rows)), key=lambda q: (len(prompts_all[q]), q)) if a.sorted else list(range(len(rows)))
+    PF.mkdir(parents=True, exist_ok=True)
+    for b in [int(x) for x in a.batches.split(",")]:
+        U = a.users
+        qidx = order[U * b : U * (b + 1)]
+        prompts = [prompts_all[q] for q in qidx]
+        plen = [len(x) for x in prompts]
+        p = 0 if a.p == "0" else (min(plen) if a.p == "auto" else int(a.p))
+        t0 = time.time()
+        model.reset_state()
+        io.sync()
+        first = None
+        if p:
+            first = []
+            for u in range(U):
+                r = driver.prefill_forward(prompts[u][:p], f"q{b}_{u}", user=u)
+                first.append(r.first_token)
+            io.sync()
+        t1 = time.time()
+
+        def step(t, fed):
+            r = model.step(torch.tensor(fed + [0] * (LANES - U), dtype=torch.int64))
+            return [int(x) for x in r.tokens[:U]]
+
+        ids = lockstep.decode(prompts, p, a.steps, step, first)
+        io.sync()
+        for u in range(U) if p else ():
+            driver.release(f"q{b}_{u}")
+        torch.save(
+            dict(tokens=torch.tensor(ids), plen=torch.tensor(plen), qidx=qidx, p=p, first=first),
+            PF / f"{a.label}_b{b}.pt",
+        )
+        rec(ev="batch", b=b, p=p, plen_min=min(plen), plen_max=max(plen), prefilled_frac=round(p * U / sum(plen), 3),
+            prefill_s=round(t1 - t0, 1), decode_s=round(time.time() - t1, 1), first=first)  # fmt: skip
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["equal", "gsm8k"], required=True)
+    ap.add_argument("--chips", default="0,1,2,3")
+    ap.add_argument("--fabric", default="ring", choices=["1d", "ring"])
+    ap.add_argument("--layer-ids", default="all")
+    ap.add_argument("--chunk", type=int, default=4096)
+    ap.add_argument("--root", default=sr.ROOT)
+    ap.add_argument("--label", default="users")
+    ap.add_argument("--cache", default=str(OUT / "oracle"))
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument(
+        "--g-offset", type=float, default=None, help="GDN prefill g += c (product: sp4_dev.PRODUCT_G_OFFSET = 2e-5)"
+    )
+    ap.add_argument("--qsa-mask", default=None)
+    ap.add_argument("--l1-small", type=int, default=4096)
+    ap.add_argument("--trace-mb", type=int, default=256)
+    ap.add_argument("--lanes", default="0,1,16,17", help="equal: the decode lanes of the users")
+    ap.add_argument("--n", type=int, default=1024, help="equal: prompt length of every user")
+    ap.add_argument("--follow", type=int, default=16, help="equal: teacher-forced decode steps after the first token")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--p",
+        default="auto",
+        help="gsm8k: hand-off position (auto = min prompt length of the batch | 0 = prefill by decode | N)",
+    )
+    ap.add_argument("--batches", default="0,1,2")
+    ap.add_argument(
+        "--users",
+        type=int,
+        default=32,
+        help="gsm8k: lanes per batch (16 on a single QSA pair: lanes >= 16 would alias the pair's pool slots)",
+    )
+    ap.add_argument(
+        "--sorted",
+        action="store_true",
+        help="gsm8k: batches of 32 by ascending prompt length (more of each prompt prefilled)",
+    )
+    ap.add_argument("--steps", type=int, default=345, help="gsm8k: total positions per lane (the baseline dumps: 345)")
+    a = ap.parse_args()
+    jl = OUT / f"{a.label}.jsonl"
+
+    def rec(**kw):
+        kw.setdefault("label", a.label)
+        line = json.dumps(kw, default=str)
+        print(line, flush=True)
+        with open(jl, "a") as f:
+            f.write(line + "\n")
+
+    if a.qsa_mask is not None:
+        os.environ[sp4_dev.QSA_MASK_ENV] = a.qsa_mask
+    rec(
+        ev="args",
+        **vars(a),
+        visible=os.environ.get("TT_VISIBLE_DEVICES"),
+        env={k: v for k, v in os.environ.items() if k.startswith("QWEN4_")},
+    )
+    ok, t0 = False, time.time()
+    mesh, chips, model, io, driver = build(a)
+    try:
+        rec(ev="built", secs=round(time.time() - t0, 1))
+        ok = run_equal(a, rec, model, io, driver, chips) if a.mode == "equal" else run_gsm8k(a, rec, model, io, driver)
+    except BaseException as e:  # noqa: BLE001
+        rec(ev="error", err=repr(e)[:600], tb=traceback.format_exc()[-1800:])
+        raise
+    finally:
+        rec(ev="verdict", ok=ok)
+        try:
+            msl.MeshSlices.reset_programs()
+            ttnn.close_mesh_device(mesh)
+        finally:
+            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()
