@@ -13,6 +13,9 @@ PAIR-MESH WARNING (k = 2): the greedy tail's ``vocab_starts`` are d * V/k (12416
 model returns (all ids >= 124160) is 62080 ABOVE its column in the logit rows (``lane_margins`` / the oracle rows).  Never read pair greedy tokens against those rows
 without ``row_index`` (``classify_rows`` does it); the old top-4 labels (``follow_class``) compare ids to row indices and call such flips REAL.  The 4-chip ring is exact.
 Contract profile: 4 layers (pair) = ``ct.TOLERANCES`` (quality gate), all 40 layers = ``ct.TOLERANCES_RING40`` (non-regression tripwire).
+``--traced`` (gsm8k): decode steps replay captured traces (``ModelOptions.use_trace``; each of the 17 A|P|B variants is run eagerly once, then captured, so the first batch pays the
+  captures); the SP4 prefill stays eager.  ``--resume``: batches whose ``<label>_b<i>.pt`` already exists are skipped (dumps are written atomically).
+``--tap-router`` (equal, eager only): logging-only router tap (``router_tap.py``) -> ``OUT/router_tap/<label>.pt``; re-runs the oracle (nothing is read from or written to the oracle cache).
 """
 
 import argparse
@@ -141,7 +144,7 @@ def build(a):
             layer_factory=msl.layer_factory(ms, sp4_dev.sp4_layer_factory(mbd.default_layer_factory, chips, holder)),
             parts_factory=msl.parts_factory(ms, sp4_dev.sp4_parts_factory(mbd.default_parts_factory)),
             hooks=M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG),
-            options=M.ModelOptions(split_trace=True, use_trace=False, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap"),
+            options=M.ModelOptions(split_trace=True, use_trace=a.traced, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap"),
             log=lambda s: print("  " + s, flush=True),
         )  # fmt: skip
     finally:
@@ -167,16 +170,27 @@ def run_equal(a, rec, model, io, driver, chips):
         Path(a.cache)
         / f"users_{a.chips.replace(',', '')}_L{a.layer_ids.replace(',', '-')}_n{n}_s{a.seed}_lanes{a.lanes.replace(',', '-')}_F{F}.pt"
     )
-    orc = torch.load(cache, weights_only=False) if cache.exists() and not a.no_cache else None
+    tap = None
+    if a.tap_router:  # decode-side rows exist only if the oracle runs now: never use (or overwrite) the cache
+        import router_tap as rt
+
+        assert not a.traced, "the router tap reads tensors mid-step: eager only"
+        tap = rt.RouterTap(model, io, n, lanes)
+        tap.install()
+    orc = torch.load(cache, weights_only=False) if cache.exists() and not a.no_cache and tap is None else None
     if orc is not None and "follow_rows" in orc:
         rec(ev="oracle_cached", path=str(cache))
     else:  # (a cache without the full oracle logit rows is rebuilt)  # prefill by decode: all U lanes in one eager pass
         t0 = time.time()
         model.reset_state()
         io.sync()
+        if tap is not None:
+            tap.phase = "dec"
         for t in range(n):
             r = model.step(lane_vec({l: prompts[i][t] for i, l in enumerate(lanes)}))
         io.sync()
+        if tap is not None:
+            tap.phase = None
         first = {l: int(r.tokens[l]) for l in lanes}
         frows = {}
         orc = dict(
@@ -188,8 +202,13 @@ def run_equal(a, rec, model, io, driver, chips):
         )
         orc["follow"], orc["follow_m"], orc["follow_taps"], orc["follow_rows"] = decode_steps(model, io, first, F)
         orc["secs"] = time.time() - t0
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(orc, cache)
+        if tap is None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(orc, cache)
+        else:  # the eager oracle is bit-deterministic: its tokens must equal the cached one (if any)
+            old = torch.load(cache, weights_only=False) if cache.exists() else None
+            rec(ev="tap_oracle_check", cached=old is not None, same_first=None if old is None else old["first"] == first,
+                same_follow=None if old is None else old.get("follow") == orc["follow"])  # fmt: skip
         rec(ev="oracle", secs=round(orc["secs"], 1), first=first)
     profile = ct.TOLERANCES_RING40 if len(model.layer_ids) == CFG.num_hidden_layers else ct.TOLERANCES
     rec(
@@ -204,6 +223,8 @@ def run_equal(a, rec, model, io, driver, chips):
     model.reset_state()
     io.sync()
     res, marg, taps, tp, frow = {}, {}, {}, {}, {}
+    if tap is not None:
+        tap.phase = "sp4"
     for i, l in enumerate(lanes):
         t0 = time.time()
         r = driver.prefill_forward(prompts[i].tolist(), f"u{l}", user=l)
@@ -212,6 +233,16 @@ def run_equal(a, rec, model, io, driver, chips):
         res[l], marg[l], taps[l] = r.first_token, lane_margins(model, io, [l], rw)[l], lane_taps(model, io, [l])[l]
         frow[l] = rw[l]
         rec(ev="prefill", lane=l, n=n, first=r.first_token, wall_s=round(time.time() - t0, 3), pos=int(model.pos))
+    if tap is not None:
+        tap.phase = None
+        tap.save(OUT / "router_tap" / f"{a.label}.pt")
+        tap.remove()
+        rec(
+            ev="router_tap_saved",
+            path=str(OUT / "router_tap" / f"{a.label}.pt"),
+            dec_layers=len(tap.dec),
+            sp4_entries=len(tap.sp4),
+        )
     snaps = {l: snap(l) for l in lanes}
     for l in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
         for d in range(k):
@@ -297,6 +328,10 @@ def run_gsm8k(a, rec, model, io, driver):
     order = sorted(range(len(rows)), key=lambda q: (len(prompts_all[q]), q)) if a.sorted else list(range(len(rows)))
     PF.mkdir(parents=True, exist_ok=True)
     for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
+        dump = PF / f"{a.label}_b{b}.pt"
+        if a.resume and dump.exists():
+            rec(ev="resume_skip", b=b, path=str(dump))
+            continue
         U = a.users
         qidx = order[U * b : U * (b + 1)]
         prompts = [prompts_all[q] for q in qidx]
@@ -349,12 +384,15 @@ def run_gsm8k(a, rec, model, io, driver):
         io.sync()
         for u in range(U) if p else ():
             driver.release(f"q{b}_{u}")
-        torch.save(
-            dict(tokens=torch.tensor(ids), plen=torch.tensor(plen), qidx=qidx, p=p, first=first),
-            PF / f"{a.label}_b{b}.pt",
-        )
+        tmp = dump.with_suffix(
+            ".pt.tmp"
+        )  # atomic: a SIGTERM mid-save must not leave a half file that --resume would skip
+        torch.save(dict(tokens=torch.tensor(ids), plen=torch.tensor(plen), qidx=qidx, p=p, first=first), tmp)
+        os.replace(tmp, dump)
+        dec_s = time.time() - t1
         rec(ev="batch", b=b, p=p, plen_min=min(plen), plen_max=max(plen), prefilled_frac=round(p * U / sum(plen), 3),
-            prefill_s=round(t1 - t0, 1), decode_s=round(time.time() - t1, 1), first=first, fell_back=fell_back)  # fmt: skip
+            prefill_s=round(t1 - t0, 1), decode_s=round(dec_s, 1), first=first, fell_back=fell_back,
+            traced=a.traced, decode_steps=total - p, ms_per_step=round(1000 * dec_s / max(1, total - p), 1), trace_stats=dict(model.stats))  # fmt: skip
     return True
 
 
@@ -473,6 +511,17 @@ def main():
         help="gsm8k: total positions per lane (default 345 = the 0-shot baseline dumps; k-shot: longest prompt + 271)",
     )
     ap.add_argument("--fewshot", type=int, default=0, help="gsm8k: k-shot prefix (5 = the long-prompt gate)")
+    ap.add_argument(
+        "--traced",
+        action="store_true",
+        help="gsm8k decode with captured traces (default eager, the harness of the long gate); ring decode traced == eager bit-identical (D-20, D-39)",
+    )
+    ap.add_argument("--resume", action="store_true", help="gsm8k: skip batches whose <label>_b<i>.pt dump exists")
+    ap.add_argument(
+        "--tap-router",
+        action="store_true",
+        help="equal: router tap (router_tap.py: logging only, eager): MoE input + router logits / top-8 of the last 3 rows, decode oracle vs SP4, per layer -> OUT/router_tap/<label>.pt",
+    )
     a = ap.parse_args()
     jl = OUT / f"{a.label}.jsonl"
 
