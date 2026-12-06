@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 from models.experimental.r16_matmul.r16_matmul import (
+    _core_ranges,
     _first_col_blocks,
     input_memory_configs,
     make_plan,
@@ -353,6 +354,19 @@ def test_regions_start_with_other_col_blocks(device, m, n, k, placement, fidelit
     """C to DRAM with N a multiple of the bank count: region columns start with different column blocks."""
     out, ref = _run(device, m, n, k, fidelity, placement)
     assert _worst_tile_pcc(out, ref) > PCC_BAR[fidelity]
+
+
+@pytest.mark.parametrize(
+    "num_cores, ranges",
+    [
+        (64, 1),
+        (60, 2),  # seven full rows of the grid and half a row
+        (3, 1),
+    ],
+)
+def test_core_ranges(num_cores, ranges):
+    cores = [(i % 8, i // 8) for i in range(num_cores)]
+    assert len(_core_ranges(cores).ranges()) == ranges
 
 
 def test_relay_placement_only_for_narrow_regions(device):

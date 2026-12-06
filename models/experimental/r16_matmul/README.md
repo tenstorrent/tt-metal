@@ -256,24 +256,41 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 
 ### Sustained load (`perf/soak.py`)
 
-All other figures are single runs at the full 1000 MHz AI clock. Back to back on 64 cores:
+All other figures are single runs at the full 1000 MHz AI clock. Back to back on 64 cores,
+TFLOP/s, against `ttnn.matmul` in its best single-run configuration (`--stock`):
 
-| Case | Single run | Sustained | AI clock, mean | Power, max |
+| Case | Stock | R16 | R16 / stock | Single-run ratio |
 |---|---|---|---|---|
-| 1024x1024x1024 HiFi4, sharded | 62.5 | 47.7 | 813 MHz | 108 W |
-| 1024x1024x1024 HiFi2, sharded | 118 | 60.7 | 951 MHz | 107 W |
-| 1024x1024x1024 LoFi, sharded | 153 | 63.9 | 1000 MHz | 87 W |
-| 2048x2048x512 LoFi, sharded | 162 | 122.3 | 956 MHz | 102 W |
-| 1024x1024x1024 HiFi2, DRAM | 50.9 | 47.4 | 971 MHz | 103 W |
-| 1024x1024x1024 HiFi4, DRAM | 42 | 35.9 | 881 MHz | 106 W |
+| 1024x1024x1024 LoFi, L1 | 67.8 | 129.8 | 1.91x | 2.18x |
+| 1024x1024x1024 HiFi2, L1 | 59.0 | 91.6 | 1.55x | 1.78x |
+| 1024x1024x1024 HiFi4, L1 | 39.0 | 47.9 | 1.23x | 1.24x |
+| 2048x2048x512 LoFi, L1 | 66.3 | 147.4 | 2.22x | 2.27x |
+| 2048x2048x512 HiFi2, L1 | 60.2 | 100.3 | 1.67x | 1.69x |
+| 2048x2048x512 HiFi4, L1 | 40.1 | 49.8 | 1.24x | 1.18x |
+| 512x2048x1024 HiFi2, L1 | 40.3 | 81.3 | 2.02x | 2.48x |
+| 2048x512x1024 HiFi2, L1 | 58.8 | 78.4 | 1.33x | 1.46x |
+| 1024x3072x256 HiFi2, L1 | 46.4 | 97.4 | 2.10x | 2.15x |
+| 3072x3072x256 HiFi2, L1 | 47.9 | 97.7 | 2.04x | 1.96x |
+| 2048x4096x256 HiFi2, L1 | 51.6 | 99.4 | 1.93x | 1.85x |
+| 1024x1024x1024 HiFi2, DRAM | 30.9 | 47.8 | 1.55x | 1.56x |
+| 1024x1024x1024 HiFi4, DRAM | 27.7 | 35.9 | 1.30x | 1.35x |
+| 2048x2048x512 HiFi2, DRAM | 26.4 | 53.0 | 2.01x | 2.12x |
+| 2048x2048x512 HiFi4, DRAM | 24.9 | 41.8 | 1.68x | 1.91x |
+| 3072x3072x256 HiFi2, DRAM | 16.0 | 31.6 | 1.98x | 1.96x |
 
-- TFLOP/s. Sustained: a trace of 100 runs replayed for 30 to 600 s, gaps between runs included.
-- Power limit: the board holds about 100 W by lowering the AI clock. HiFi4 loses 19% of it.
-- Launch rate: a 64-core run repeats at most every 34 us, so shorter runs gain nothing.
-  - Launched from the host instead: 380 us per run, 5.6 TFLOP/s.
-- 10 minutes of HiFi4 at the limit: 10.07M runs, 100,746 outputs checked, no mismatch.
+- Sustained: a trace of 100 runs replayed for 20 s, gaps between runs included. L1: sharded.
+- Launch rate: a run on 64 cores can repeat every 6 us; `ttnn.matmul` needs 10 to 14 us.
+  - The cores of a program are one core range per rectangle. A range of its own for every
+    core costs 33 us a launch, and then R16 only matches stock on runs shorter than that.
+- Power limit: the board holds about 100 W by lowering the AI clock, for both ops.
+  - It is what keeps sustained HiFi2 and HiFi4 below the single runs.
+  - 1024x1024x1024 L1: HiFi2 91.6 against 118, clock 837 MHz; HiFi4 47.9 against 62.5, 809 MHz.
+- Launched from the host instead of a trace: 380 us per run, 5.6 TFLOP/s.
+- Long runs, 1024x1024x1024 L1, no output mismatch in any:
+  - HiFi4, 10 minutes: 10.07M runs, 100,746 outputs checked.
+  - LoFi, 5 minutes at 129.3 TFLOP/s: 10.02M runs. HiFi2, 5 minutes at 89.8: 8.05M runs.
   - A checked output equals the first output of the same operands bit for bit.
-  - Temperature settles at 61 to 62 C (limit 75 C); at most 134 A.
+  - Temperature settles at 57 to 62 C (limit 75 C); at most 135 A.
 
 ### Where the rest goes
 
@@ -358,6 +375,7 @@ All other figures are single runs at the full 1000 MHz AI clock. Back to back on
 | `perf/fp32_glitch_repro.py` | One wrong float32 accumulation, on `ttnn.matmul` and R16. |
 | `perf/dram_read_probe.py` | DRAM read rate by reader placement, NoC, request size and window. |
 | `perf/soak.py` | Runs back to back for a set time; checks outputs; reports sustained rate, clock, power, temperature. |
+| `perf/soak.py --stock` | The same for `ttnn.matmul` with a given program config. |
 | `TT_METAL_PROFILE_PERF_COUNTERS=1` with bench | Hardware FPU counter per core; checks the MVMUL count. |
 | `roofline.py` | Per-core limits and chip target for a shape. |
 | `tests/test_r16_matmul.py` | Per-tile PCC vs torch, stock parity, cache reuse, determinism, early reads, dtypes. |

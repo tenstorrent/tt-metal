@@ -422,6 +422,17 @@ def _rectangles(cores):
     return rects
 
 
+def _core_ranges(cores):
+    """The cores as a CoreRangeSet of the rectangles that _rectangles finds.
+
+    A launch takes about half a microsecond for every range of a program, whatever the range
+    holds: 64 ranges of one core 33 us, one range of 64 cores 6 us.
+    """
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end)) for start, end in _rectangles(cores)]
+    )
+
+
 def _strip_args(device, groups, noc, owners, strip_tiles, load, avoid=()):
     """Per-core multicast arguments [is_sender, source_is_local, num_dests, x_start, y_start, x_end, y_end].
 
@@ -562,7 +573,7 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False):
     """
     grid = device.compute_with_storage_grid_size()
     coords = _core_layout(plan, grid.x, grid.y)
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in coords])
+    cores = _core_ranges(coords)
 
     a_groups, b_groups = _strip_groups(plan, coords)
     m, n, k = plan.mt * TILE_DIM, plan.nt * TILE_DIM, plan.kt * TILE_DIM
@@ -680,9 +691,7 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False):
             on_args[x][y] = runtime_args[(x, y)]
         return ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/{source}",
-            core_ranges=ttnn.CoreRangeSet(
-                [ttnn.CoreRange(ttnn.CoreCoord(*core), ttnn.CoreCoord(*core)) for core in on]
-            ),
+            core_ranges=_core_ranges(on),
             compile_time_args=compile_time_args,
             defines=list(defines),
             runtime_args=on_args,
