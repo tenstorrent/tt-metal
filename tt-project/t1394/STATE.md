@@ -1,6 +1,6 @@
 # Task 1394 (order o497): what changed HyperFlow / LightX2V start-picture clips on 12-05 — state
 
-Status 2026-12-05 23:46 PST: read and CPU check finished, no device job, hand-off written from run 5023.
+Status 2026-12-06 00:10 PST: both parts read (the original question and the coordinator's decode-joins part of 23:44 PST 12-05); CPU only, no device job, no code change; hand-off written from run 5023.
 
 Answer
 - Both effects are serving's export filters (sulphur's ltx-server, ltx_server/h3.py at release eae0a99e491), not model code:
@@ -31,3 +31,22 @@ Coverage (head ef206bbfd4a5 and server eae0a99e491)
 
 Files: run folder tt-project/state/runs/5023 (reenc.sh, reenc/first.txt, reenc/perframe.txt, reenc/psnr.txt,
 reenc/psnr2.txt, reenc/lowres_diff.txt, reenc/tone_diff.txt).
+
+Decode joins (coordinator's part B, 23:44 PST 12-05) — done 00:10 PST 12-06
+- Rule written first: `tt-project/state/runs/5023/RULE-DECODE-JOINS-2026-12-05-2349PST.md` (never rewritten).
+- Join frames from code (origin/ltx-rt): `vae_minimax_h3.py:94-105` (17 frames a chunk = 5 latent frames, overlap 2 latent
+  frames = 5 frames), `:1736-1738`, `:1797`; `temporal_minimax_h3.py:24-43`, `:100-111`, `:142-161`;
+  `pipeline_minimax_h3.py:3669`, `:3696-3698`. Chunk k = frames 17k..17k+16, faded on 17k..17k+4. The authors' VAE has the
+  same numbers.
+- Measure script and rows: `tt-project/state/runs/5023/joins/joins.py`, `ROWS-decode-joins.txt` (the table, verdict and
+  candidates), `A-lossless.txt`, `A2-lossless-c4.txt`, `B2-mp4-aligned.txt` (served mp4s, aligned by one frame),
+  `C-ttc-export.txt`, `D-erosmax.txt`. `B-mp4.txt` is the first pass without the one-frame alignment: do not quote it.
+- Verdict: the model's own. Lossless, same noise, HyperFlow ex4 seed 44 (sign / leaves): authors' code on CPU 1.54 / 1.69,
+  tt-metal main 1.58 / 1.66, ltx-rt speed defaults off 1.62 / 1.65, as served 1.80 / 1.82. ErosMax 8+3 lossless 1344x768,
+  3 seeds: 1.49 / 1.64. Against TT Console's mp4 (seed 44 only) our mp4s read 21-43% higher; encoders differ; not settled.
+- Records: task 1299 (988af3f8762d), 1360, 1377, 1383, 1391, 1342, 1340, 1320; follow-up 11897 ran as task 1330 (overlap 3
+  and 4 measured worse; same latent on CPU 0.938 against device 0.944). The pulse of those tasks is this same thing.
+- No new CPU decode was run: the two decodes asked for are one code path (the authors' own temporal tiling), and a decode in
+  one piece is not a route the model has. Sulphur's "5 to 9 times" line was not found in ltx_server/h3.py as read.
+- Order 3429 ("fix everything") changed nothing in this read; fixes go out as follow-up tasks in the hand-off.
+
