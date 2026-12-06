@@ -161,19 +161,32 @@ TEST(RouterTypes, Constants) {
 }
 
 TEST(RouterTypes, SlotPick) {
-    EXPECT_EQ(yukon::pick_slots_per_worker(64 * 1024, 12, 64), 32u);
-    EXPECT_EQ(yukon::pick_slots_per_worker(4096, 12, 64), 2u);
-    EXPECT_EQ(yukon::pick_slots_per_worker(1000, 12, 64), 0u);
-    // Exact fit and one-byte-short boundary for 1 slot: 12 * 1 * 64 * 2 = 1536.
-    EXPECT_EQ(yukon::pick_slots_per_worker(1536, 12, 64), 1u);
-    EXPECT_EQ(yukon::pick_slots_per_worker(1535, 12, 64), 0u);
+    // Per slot: 64 B inbound + 64 B staging = 128 B.
+    EXPECT_EQ(yukon::pick_slots_per_worker(64 * 1024, 12, 64, 64), 32u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(4096, 12, 64, 64), 2u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(1000, 12, 64, 64), 0u);
+    // Exact fit and one-byte-short boundary for 1 slot: 12 * 1 * (64 + 64) = 1536.
+    EXPECT_EQ(yukon::pick_slots_per_worker(1536, 12, 64, 64), 1u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(1535, 12, 64, 64), 0u);
+    // The staging entry is counted at its own size, not as a second header: 12 * 2 * (64 + 128) = 4608 > 4096.
+    EXPECT_EQ(yukon::pick_slots_per_worker(4096, 12, 64, 128), 1u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(4608, 12, 64, 128), 2u);
+}
+
+// The builder sizes slots with the real staging entry; the TT-sim sender counts keep their slot counts.
+TEST(RouterTypes, SlotPickWithRouterStagingEntry) {
+    constexpr uint32_t kBudget = 24 * 1024;
+    const uint32_t staging = sizeof(yukon::RouterStagedEntry);
+    EXPECT_GT(staging, yukon::kInboundSlotBytes);
+    EXPECT_EQ(yukon::pick_slots_per_worker(kBudget, 24, yukon::kInboundSlotBytes, staging), 4u);  // Column modules
+    EXPECT_EQ(yukon::pick_slots_per_worker(kBudget, 56, yukon::kInboundSlotBytes, staging), 2u);  // Row modules
 }
 
 TEST(RouterTypes, SlotPickDegenerateInputs) {
-    EXPECT_EQ(yukon::pick_slots_per_worker(64 * 1024, 0, 64), 0u);
-    EXPECT_EQ(yukon::pick_slots_per_worker(64 * 1024, 12, 0), 0u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(64 * 1024, 0, 64, 64), 0u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(64 * 1024, 12, 0, 0), 0u);
     // Must not overflow 32-bit math.
-    EXPECT_EQ(yukon::pick_slots_per_worker(0xFFFF'FFFFu, 0xFFFF'FFFFu, 0xFFFF'FFFFu), 0u);
+    EXPECT_EQ(yukon::pick_slots_per_worker(0xFFFF'FFFFu, 0xFFFF'FFFFu, 0xFFFF'FFFFu, 0xFFFF'FFFFu), 0u);
 }
 
 TEST(RouterTypes, StatusBlockAndStatusEnum) {

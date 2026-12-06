@@ -92,6 +92,10 @@ constexpr uint32_t kYukonWorkerConnectionValid = 0x59434F4E;  // "YCON"
 // Inbound slots (all senders' dedicated queues together) the DE router kernel is built for; the host builder sizes
 // per-sender queues to fit.
 constexpr uint32_t kDeRouterMaxInboundSlots = 128;
+// One inbound slot holds one 64 B YukonPacketHeader.
+constexpr uint32_t kInboundSlotBytes = 64;
+// Most senders one DE router serves: a TT-sim module has at most 7 worker cores, each with up to 8 sender DMs.
+constexpr uint32_t kMaxRouterWorkers = kMaxModules * 8;
 
 // Peer masks name fabric nodes (bit i = node i). This maps each node to the DMA queue that reaches it (descriptor
 // `target`) and to the address-table module used for BAR translation, and names the node this router runs on.
@@ -144,17 +148,20 @@ struct ErrorStatusBlock {
     uint32_t detail;
 };
 
-// Largest slots-per-worker in {32,16,8,4,2,1} such that inbound + staging header storage
-// (num_workers * slots * header_bytes * 2) fits in l1_bytes_available. Returns 0 if none fits or if
-// num_workers or header_bytes is 0 (no valid sizing exists).
-constexpr uint32_t pick_slots_per_worker(uint32_t l1_bytes_available, uint32_t num_workers, uint32_t header_bytes) {
-    if (num_workers == 0 || header_bytes == 0) {
+// Largest slots-per-worker in {32,16,8,4,2,1} such that the per-slot router storage -- one inbound slot
+// (inbound_slot_bytes) plus one staging entry (staging_entry_bytes) -- for every worker fits in l1_bytes_available:
+// num_workers * slots * (inbound_slot_bytes + staging_entry_bytes) <= l1_bytes_available. Returns 0 if none fits or if
+// num_workers is 0 or a slot costs 0 bytes (no valid sizing exists).
+constexpr uint32_t pick_slots_per_worker(
+    uint32_t l1_bytes_available, uint32_t num_workers, uint32_t inbound_slot_bytes, uint32_t staging_entry_bytes) {
+    const uint64_t slot_bytes = static_cast<uint64_t>(inbound_slot_bytes) + staging_entry_bytes;
+    if (num_workers == 0 || slot_bytes == 0) {
         return 0;
     }
     constexpr std::array<uint32_t, 6> kCandidates = {32, 16, 8, 4, 2, 1};
     for (uint32_t slots : kCandidates) {
         // 64-bit math so large inputs cannot wrap.
-        const uint64_t needed = static_cast<uint64_t>(num_workers) * slots * header_bytes * 2;
+        const uint64_t needed = static_cast<uint64_t>(num_workers) * slots * slot_bytes;
         if (needed <= l1_bytes_available) {
             return slots;
         }

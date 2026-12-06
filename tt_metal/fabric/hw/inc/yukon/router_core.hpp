@@ -66,6 +66,19 @@ constexpr uint8_t kNoQueue = 0xFF;
 // Default compile-time bound on num_workers * slots_per_worker (one staging entry per inbound slot).
 constexpr uint32_t kDefaultMaxInboundSlots = 64;
 
+static_assert(sizeof(YukonPacketHeader) == kInboundSlotBytes, "one inbound slot holds exactly one header");
+
+// One staged request (one per inbound slot). At namespace scope so the host builder can size router storage by it.
+struct RouterStagedEntry {
+    // Raw storage for the copied header (it has no usable constructor); the expander points into it.
+    alignas(16) unsigned char header_storage[sizeof(YukonPacketHeader)];
+    RequestExpander expander;  // per-destination cursors and pending destinations
+    uint8_t worker;
+    bool counted;  // op consumes a transaction id (owes a credit per destination)
+
+    const YukonPacketHeader& header() const { return *reinterpret_cast<const YukonPacketHeader*>(header_storage); }
+};
+
 template <class Backend, class Inbound, class Credits, class Status, uint32_t MaxInboundSlots = kDefaultMaxInboundSlots>
 class RouterCore {
     static_assert(MaxInboundSlots > 0 && MaxInboundSlots <= 0xFFFF, "staging indices are uint16_t");
@@ -136,15 +149,7 @@ public:
     }
 
 private:
-    struct StagedEntry {
-        // Raw storage for the copied header (it has no usable constructor); the expander points into it.
-        alignas(16) unsigned char header_storage[sizeof(YukonPacketHeader)];
-        RequestExpander expander;  // per-destination cursors and pending destinations
-        uint8_t worker;
-        bool counted;  // op consumes a transaction id (owes a credit per destination)
-
-        const YukonPacketHeader& header() const { return *reinterpret_cast<const YukonPacketHeader*>(header_storage); }
-    };
+    using StagedEntry = RouterStagedEntry;
 
     static bool same_core(const YukonPacketHeader& a, const YukonPacketHeader& b) {
         return a.src_noc_x == b.src_noc_x && a.src_noc_y == b.src_noc_y;

@@ -16,6 +16,7 @@
 
 #include "context/metal_context.hpp"
 #include "tt_metal/fabric/hw/inc/yukon/descriptor_pool.hpp"
+#include "tt_metal/fabric/hw/inc/yukon/router_core.hpp"
 
 namespace tt::tt_fabric::yukon {
 
@@ -25,8 +26,9 @@ using tt::tt_metal::CoreCoord;
 namespace exp = tt::tt_metal::experimental;
 
 constexpr uint32_t kAlign = 64;
-constexpr uint32_t kHeaderSlotBytes = 64;
 constexpr uint32_t kMaxSlotsPerWorker = 8;
+// Router storage budget for inbound slots plus their staging entries (see the sizing note in the header).
+constexpr uint32_t kInboundBudget = 24 * 1024;
 constexpr uint32_t kRouterVarargs = 10;
 // RouterCore object (staging, tracker, pool bookkeeping); the kernel checks sizeof(Core) against it.
 constexpr uint32_t kRouterCoreStorageBytes = 64 * 1024;
@@ -89,7 +91,7 @@ DeLayout make_de_layout(uint32_t base, uint32_t num_workers, uint32_t slots_per_
     l.shared = take(sizeof(SoftDmaShared));
     l.pool = take(sizeof(DescriptorPoolStorage));
     l.bounce = take(kMaxChunkBytes);
-    l.inbound = take(kHeaderSlotBytes * num_workers * slots_per_worker);
+    l.inbound = take(kInboundSlotBytes * num_workers * slots_per_worker);
     l.core = take(kRouterCoreStorageBytes);
     l.end = p;
     return l;
@@ -154,14 +156,18 @@ YukonRouterBuildResult build_yukon_router(
     TT_FATAL(txn_counters_stride % kTxnCounterBytes == 0, "Yukon: txn counter bank is not a multiple of 16 B");
     const uint32_t num_worker_cores = per_module - 1;
     const uint32_t num_workers = num_worker_cores * dms_per_core;
-    TT_FATAL(num_workers <= 0xFF, "Yukon mock: {} senders exceed the router's worker id range", num_workers);
+    TT_FATAL(
+        num_workers <= kMaxRouterWorkers,
+        "Yukon mock: {} senders exceed the router's limit of {}",
+        num_workers,
+        kMaxRouterWorkers);
 
     const uint32_t base = unreserved_base();
-    // Size slots first from a fixed budget, then lay out with that count.
-    constexpr uint32_t kInboundBudget = 16 * 1024;
+    // Size slots first from a fixed budget, then lay out with that count. Each slot costs its inbound header slot
+    // plus its staging entry in the RouterCore.
     const uint32_t slots = std::min(
         {kMaxSlotsPerWorker,
-         pick_slots_per_worker(kInboundBudget, num_workers, kHeaderSlotBytes),
+         pick_slots_per_worker(kInboundBudget, num_workers, kInboundSlotBytes, sizeof(RouterStagedEntry)),
          kDeRouterMaxInboundSlots / num_workers});
     TT_FATAL(slots > 0, "Yukon mock: no inbound slots fit");
     const DeLayout l = make_de_layout(base, num_workers, slots);
@@ -235,10 +241,10 @@ YukonRouterBuildResult build_yukon_router(
                     .valid = kYukonWorkerConnectionValid,
                     .router_noc_x = static_cast<uint16_t>(de.noc.x),
                     .router_noc_y = static_cast<uint16_t>(de.noc.y),
-                    .slot_base = l.inbound + w * slots * kHeaderSlotBytes,
+                    .slot_base = l.inbound + w * slots * kInboundSlotBytes,
                     .num_slots = slots,
                     .free_slots = 0,
-                    .slot_size = kHeaderSlotBytes,
+                    .slot_size = kInboundSlotBytes,
                     .publish_counter = static_cast<uint32_t>(l.published + w * kPublishCounterStride),
                     .reserved = 0,
                 };

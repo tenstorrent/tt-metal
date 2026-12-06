@@ -9,9 +9,9 @@
 // Every CPU access to memory that another agent writes (worker NoC writes, the mock engine, the host) goes through
 // the uncached L1 alias, so no data-cache maintenance is needed.
 //
-// Inbound protocol (owner decision R14): every sender DM w has a dedicated queue of slots_per_worker 64 B slots at
-// inbound_base + (w * slots_per_worker + s) * 64, which it fills in order (YukonWorkerSender). After its header write
-// has landed it NoC-atomic-increments published[w] (router L1). The router returns a slot by NoC-atomic-incrementing
+// Inbound protocol (owner decision R14): every sender DM w has a dedicated queue of slots_per_worker 64 B slots
+// (kInboundSlotBytes) at inbound_base + (w * slots_per_worker + s) * 64, which it fills in order (YukonWorkerSender).
+// After its header write has landed it NoC-atomic-increments published[w] (router L1). The router returns a slot by NoC-atomic-incrementing
 // the sender's free-slot counter (WorkerRecord::free_slots_addr) and returns credits to the sender's own transaction
 // counter bank (WorkerRecord::txn_counter_base = MEM_FABRIC_TXN_COUNTERS_BASE(sender risc id)).
 //
@@ -49,10 +49,6 @@ T* uncached(uint32_t l1_addr) {
     return reinterpret_cast<T*>(static_cast<uintptr_t>(l1_addr) + MEM_L1_UNCACHED_BASE);
 }
 
-constexpr uint32_t kSlotBytes = 64;
-// Most senders one router serves: a TT-sim module has at most 7 worker cores, each with up to 8 sender DMs.
-constexpr uint32_t kMaxRouterWorkers = kMaxModules * 8;
-
 // Quasar NoC address layout (NOC_XY_ADDR): [l1 : NOC_ADDR_LOCAL_BITS][x : 6][y : 6].
 void decode_noc_addr(uint64_t noc_addr, uint8_t& x, uint8_t& y, uint32_t& l1) {
     constexpr uint64_t kNodeMask = (uint64_t(1) << NOC_ADDR_NODE_ID_BITS) - 1;
@@ -75,7 +71,7 @@ struct DeInbound {
             return false;
         }
         const uint32_t slot = worker * config->slots_per_worker + consumed[worker] % config->slots_per_worker;
-        hdr = uncached<const volatile YukonPacketHeader>(config->inbound_base + slot * kSlotBytes);
+        hdr = uncached<const volatile YukonPacketHeader>(config->inbound_base + slot * kInboundSlotBytes);
         return true;
     }
     void release(uint8_t worker) {

@@ -13,6 +13,16 @@
 // teardown) and returns kernel specs, work units and run args for the caller to place in its ProgramSpec beside its
 // own worker kernels. Workers publish requests with the protocol described in yukon_fabric_router.cpp, using the
 // addresses in YukonWorkerConnection.
+//
+// Inbound slot sizing (deviation from the design's "largest of 32..1 slots per worker that fits router L1"):
+//   slots_per_worker = min(8,
+//                          largest of {32..1} with num_workers * slots * (64 B inbound slot + staging entry) within
+//                          a fixed 24 KiB budget,
+//                          kDeRouterMaxInboundSlots (128) / num_workers).
+// The staging entries live in the RouterCore object, whose capacity is the compile-time kDeRouterMaxInboundSlots and
+// whose L1 is a fixed 64 KiB region, so the slot count is bounded by that compile-time limit and the fixed budget
+// rather than by the DE's remaining L1. The cap of 8 keeps every sender's ring short. On TT-sim this gives 4 slots
+// per sender with Column modules (24 senders) and 2 with Row modules (56 senders).
 
 #pragma once
 

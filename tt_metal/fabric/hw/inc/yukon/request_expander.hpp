@@ -42,8 +42,8 @@ static_assert(kNumDmaQueues <= 8, "pending_queues() is a uint8_t mask");
 class RequestExpander {
 public:
     // Snapshots nothing but the header pointer; the header must stay staged until every stream is exhausted.
-    // Validation errors (mask, route table, opcode, payload shape, transaction id) are reported by status() and by every
-    // peek_for()/next_for(); an invalid request has no pending destinations.
+    // Validation errors (mask, route table, opcode, payload shape, transaction id) are reported by status() and by
+    // every peek_for()/next_for(); an invalid request has no pending destinations.
     void reset(
         const volatile YukonPacketHeader* header,
         const NodeRouteTable& routes,
