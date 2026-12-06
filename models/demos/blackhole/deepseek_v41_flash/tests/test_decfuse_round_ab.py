@@ -137,6 +137,14 @@ def test_decfuse_round_ab(mesh_device):
     master = spec.seedr if hasattr(spec, "seedr") else runner
     Xw = torch.cat([X, X[:, :1].repeat(1, 8)], dim=1)[:, :8]
     _log(f"DECFUSE setup done: runners {sorted(runners)} base {base.tolist()} flags {FLAGS}")
+    # ---- ON compile pass of every runner before ANY trace exists: fused programs compiled, and the persistent step-state outputs of
+    # DSV41_FUSE_STEP_STATE=2 allocated (a tensor allocated after a capture can sit on that trace's freed scratch memory)
+    t0 = time.time()
+    _set_flags(True)
+    for k, r in runners.items():
+        r.prepare(Xw[:, : r.n], base)
+    _set_flags(False)
+    _log(f"DECFUSE ON compile pass in {time.time() - t0:.0f} s")
     # ---- OFF: compile passes of every runner, then their traces (the shipped capture order)
     t0 = time.time()
     if getattr(master, "siblings", None):
