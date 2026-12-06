@@ -65,3 +65,11 @@ No device job, no ssh, no push, no PR, no change to the tree. `no_push` in every
 
 ## Spend
 Run 4972: about $5.3 at the hand-off (18:30 PST). Stop at $12 of task spend.
+
+## Run 4979 (19:14 PST 12-05): woken early by a task update, no new order; nothing to read yet
+- lat1383 still runs: lz25 decoded 18:54 PST (28 tiles, 2323 s, `/home/smarton/fasth3/data/t1377/lz25-text.yuv`);
+  lz50 at 12 of 28 tiles at 19:09 PST, 73 s a tile, so its end and the read (TABLE-LATENT.txt) about 19:33 PST.
+- latb1383 still waits on the CPU lock behind it; end about 20:15 PST (conservative 20:30 PST).
+- Nothing was started, stopped or changed in this run. The next step above stands as written; same probe:
+  `ttp detach --check tt-project/state/runs/4972/lat1383.rc tt-project/state/runs/4972/latb1383.rc`.
+- Spend: $4.85 recorded before this run, about $0.9 in it.
