@@ -5,18 +5,20 @@
 
 """Unit tests for how run_tests grades a gtest run, against a fake deployment
 binary that behaves like the eth tests: it skips its test case unless slow
-dispatch is on; and a DIDT runner run, against a fake tests/didt/didt_runner.py."""
+dispatch is on."""
 
 from __future__ import annotations
 
 import io
-import json
 import os
+import shutil
 import sys
+import json
 import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
@@ -26,26 +28,37 @@ REPO_ROOT = TESTS_DIR.parents[3]
 sys.path.insert(0, str(SUITE_DIR))
 
 from diag.device_tests import (  # noqa: E402
-    DEPLOYMENT_BIN_CANDIDATES,
     DIDT_CONFIGS,
     DIDT_RUNNER,
     DIDT_RUNNERS,
+    DEPLOYMENT_BIN_CANDIDATES,
+    MEM_BENCH_CANDIDATES,
+    MGD,
     PYTESTS,
     TESTS,
+    fault_parts,
+    name_faults,
     run_tests,
 )
-from diag.model import FAIL, PASS, SKIP, Phase  # noqa: E402
+from diag.galaxy import format_link_end  # noqa: E402
+from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Phase  # noqa: E402
+from diag.verdict import ROWS as VERDICT_ROWS, verdict_lines  # noqa: E402
+from diag_runner import overall_status  # noqa: E402
 
 # gtest's output for a test that calls GTEST_SKIP(), including the summary that
-# lists the skipped test a second time.
+# lists the skipped test a second time. With no mesh graph descriptor the suite
+# setup throws first, as metal's mesh discovery does on a Galaxy.
 FAKE_BINARY = """\
 #!/bin/sh
 test=MeshDispatchFixture.TensixDeploymentEthernet00LinkUp
+[ -z "$TT_MESH_GRAPH_DESC_PATH" ] && echo 'C++ exception with description "Resource busy" thrown in SetUpTestSuite().'
 echo "[ RUN      ] $test"
-if [ -n "$TT_METAL_SLOW_DISPATCH_MODE" ]; then
+if [ -n "$TT_METAL_SLOW_DISPATCH_MODE" ] && [ -n "$TT_MESH_GRAPH_DESC_PATH" ]; then
     echo "[       OK ] $test (10 ms)"
     echo "[  PASSED  ] 1 test."
 else
+    echo "test_eth_link_up.cpp:104: Skipped"
+    echo "fast dispatch to active ethernet has been removed"
     echo "[  SKIPPED ] $test (10 ms)"
     echo "[  PASSED  ] 0 tests."
     echo "[  SKIPPED ] 1 test, listed below:"
@@ -55,7 +68,7 @@ fi
 
 
 class TestGtestGrading(unittest.TestCase):
-    def run_fake(self, names):
+    def run_fake(self, names, **environ):
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             binary = tt_metal / DEPLOYMENT_BIN_CANDIDATES[0]
@@ -65,6 +78,8 @@ class TestGtestGrading(unittest.TestCase):
             phase = Phase(name="tests")
             with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 os.environ.pop("TT_METAL_SLOW_DISPATCH_MODE", None)
+                os.environ.pop("TT_MESH_GRAPH_DESC_PATH", None)
+                os.environ.update(environ)
                 run_tests(tt_metal, names, phase, dry_run=False, logs_dir=tt_metal / "logs")
         return {c.name: c for c in phase.checks}
 
@@ -76,20 +91,45 @@ class TestGtestGrading(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(check.status, PASS, check.details)
                 self.assertEqual(check.data["env_overrides"]["TT_METAL_SLOW_DISPATCH_MODE"], "1")
+                self.assertTrue(check.data["env_overrides"]["TT_MESH_GRAPH_DESC_PATH"].endswith(MGD))
                 self.assertEqual(check.data["testcases"]["passed"], 1)
 
     def test_all_skipped_is_fail(self):
         # eth_link_up as it was before it set slow dispatch: its test skips and
         # gtest exits 0, having tested nothing.
-        with mock.patch.dict(TESTS, {"eth_link_up": {"filter": "*TensixDeploymentEthernet*LinkUp"}}):
+        with mock.patch.dict(TESTS, {"eth_link_up": {"filter": "*TensixDeploymentEthernet*LinkUp", "ip": "eth"}}):
             check = self.run_fake(["eth_link_up"])["eth_link_up"]
-        self.assertEqual(check.status, FAIL)
+        self.assertEqual((check.status, check.parts), (FAIL, []))
+        self.assertTrue(check.details.startswith("not run: skipped: fast dispatch to active ethernet"), check.details)
         self.assertIn("passed=0 failed=0 skipped=1", check.details)
+
+    def test_a_target_where_nothing_ran_is_fail_not_warn(self):
+        import tempfile
+        from diag.device_tests import grade
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "x.log"
+            log.write_text("")
+            for rc in (0, 1, 4, 5):  # gtest: no test matched; pytest: rc 5 nothing collected, rc 4 conftest import
+                status, details = grade(rc, 0, 0, log, "d")
+                self.assertEqual(status, FAIL, rc)
+                self.assertTrue(details.startswith("not run: no test matched"), details)
+            self.assertEqual(grade(0, 3, 0, log, "d")[0], PASS)
+
+    def test_a_suite_setup_that_throws_is_not_run(self):
+        check = self.run_fake(["eth_link_up"], TT_MESH_GRAPH_DESC_PATH="")["eth_link_up"]
+        self.assertEqual(check.status, FAIL)
+        self.assertTrue(check.details.startswith("not run: suite setup failed: Resource busy"), check.details)
 
 
 # A pytest that fails one test and writes a result file with a summary, as the ACT screen does.
 FAKE_PYTEST = """\
 #!/bin/sh
+if [ -n "$NO_NUMPY" ]; then
+    echo "ImportError while loading conftest '/src/conftest.py'."
+    echo "E   ModuleNotFoundError: No module named 'numpy'"
+    exit 4
+fi
 [ -n "$WRITE_RESULT" ] && echo '{"summary": {"details": "hits: chip 26", "hits": [{"chip": 26}]}}' > "$DIAG_RESULT_JSON"
 echo "FAILED $1 - AssertionError"
 echo "==== 1 failed in 1.00s ===="
@@ -98,7 +138,7 @@ exit 1
 
 
 class TestPytestResult(unittest.TestCase):
-    def run_fake(self, write_result):
+    def run_fake(self, write_result, **environ):
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             pytest_bin = tt_metal / "python_env/bin/pytest"
@@ -110,6 +150,7 @@ class TestPytestResult(unittest.TestCase):
             with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 if write_result:
                     os.environ["WRITE_RESULT"] = "1"
+                os.environ.update(environ)
                 run_tests(tt_metal, ["gddr_act_c3"], phase, dry_run=False, logs_dir=logs, name_suffix="_after_reset")
             [check] = phase.checks
             return check, (logs / "gddr_act_c3_after_reset.json").exists()
@@ -130,6 +171,96 @@ class TestPytestResult(unittest.TestCase):
         self.assertNotIn("summary", check.data)
         self.assertEqual(check.status, FAIL)
 
+    def test_a_conftest_that_fails_to_import_is_not_run(self):
+        check, _ = self.run_fake(write_result=False, NO_NUMPY="1")
+        self.assertEqual(check.status, FAIL)
+        self.assertTrue(check.details.startswith("not run: ModuleNotFoundError: No module named 'numpy'"))
+        self.assertEqual(check.parts, [])
+
+
+# Fault lines as the deployment eth tests log them.
+ETH_LOG = """\
+2026-11-28 01:00:00.000 | info     | Test | sender device id: 3 (0000:46:00.0, ubb: 2, chip: 6), receiver device id: 7 (0000:c1:00.0, ubb: 4, chip: 1)
+2026-11-28 01:00:00.000 | info     | Test |   sender core: (x=0,y=4), receiver core: (x=0,y=5) (QSFP)
+2026-11-28 01:00:01.000 | critical | Test | Expected at least: 40 Gbps, got 12.5 Gbps
+2026-11-28 01:00:02.000 | info     | Test | sender device id: 3 (0000:46:00.0, ubb: 2, chip: 6), receiver device id: 4 (0000:47:00.0, ubb: 2, chip: 7)
+2026-11-28 01:00:02.000 | info     | Test |   sender core: (x=0,y=8), receiver core: (x=0,y=9) (TRACE)
+2026-11-28 01:00:03.000 | critical | Test | Failing links:
+2026-11-28 01:00:03.000 | critical | Test | \tSender device 4, receiver device 3, sender core (x=0,y=9), receiver core (x=0,y=8), processor 0
+2026-11-28 01:00:04.000 | critical | Test | missing links: chip[3 (0000:46:00.0), ubb: 2, chip: 6]: expected 14 links, got 13
+"""
+
+
+class TestFaultParts(unittest.TestCase):
+    def test_links_and_chips_are_named(self):
+        parts, links = fault_parts(ETH_LOG.splitlines())
+        self.assertEqual(len(links), 2)
+        self.assertEqual(links[0], f"{format_link_end('0000:46:00.0', 4)} <-> {format_link_end('0000:c1:00.0', 5)}")
+        self.assertTrue(links[0].startswith("0000:46:00.0 (UBB2/U6) ch4, "), links[0])
+        self.assertEqual(links[1], f"{format_link_end('0000:47:00.0', 9)} <-> {format_link_end('0000:46:00.0', 8)}")
+        self.assertEqual(parts[:2], ["0000:46:00.0 (UBB2/U6)", "0000:c1:00.0 (UBB3/U1)"])
+        self.assertIn("0000:47:00.0 (UBB2/U7)", parts)
+
+    def test_details_lead_with_the_links_and_hits_add_chips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "t.log"
+            log.write_text(ETH_LOG)
+            data = {}
+            details, parts = name_faults(log, "rc=1", data, hits=[{"bdf": "0000:41:00.0"}, "junk"])
+        self.assertTrue(details.startswith("link 0000:46:00.0"), details)
+        self.assertTrue(details.endswith(" rc=1"))
+        self.assertEqual(len(data["links"]), 2)
+        self.assertEqual(parts[-1], "0000:41:00.0 (UBB2/U1)")
+
+    def test_a_clean_log_names_nothing(self):
+        self.assertEqual(fault_parts(ETH_LOG.replace("critical", "info").splitlines()), ([], []))
+
+
+# mem_bench writing its JSON result; FAKE_ERROR set makes the one benchmark fail.
+FAKE_MEM_BENCH = """\
+#!/bin/sh
+for a in "$@"; do case "$a" in --benchmark_out=*) out="${a#--benchmark_out=}";; esac; done
+if [ -n "$FAKE_ERROR" ]; then
+    echo '{"benchmarks": [{"name": "b", "error_occurred": true, "error_message": "no device"}]}' > "$out"
+else
+    echo '{"benchmarks": [{"name": "b", "dev_bw": 24500000000}]}' > "$out"
+fi
+"""
+
+
+class TestMemBench(unittest.TestCase):
+    def run_fake(self, error=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            tt_metal = Path(tmp)
+            binary = tt_metal / MEM_BENCH_CANDIDATES[0]
+            binary.parent.mkdir(parents=True)
+            binary.write_text(FAKE_MEM_BENCH)
+            binary.chmod(0o755)
+            phase = Phase(name="tests")
+            with mock.patch.dict(os.environ, {"FAKE_ERROR": error}), redirect_stdout(io.StringIO()):
+                run_tests(tt_metal, ["pcie_read"], phase, dry_run=False, logs_dir=tt_metal / "logs")
+        return phase.checks[0]
+
+    def test_bandwidth_is_recorded(self):
+        check = self.run_fake()
+        self.assertEqual((check.name, check.status, check.ip), ("pcie_read", PASS, "pcie"))
+        self.assertEqual(check.data["gbps"], {"b": 24.5})
+        self.assertIn("24.5 GB/s", check.details)
+
+    def test_a_benchmark_error_fails(self):
+        check = self.run_fake(error="1")
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("no device", check.details)
+
+    def test_missing_binary_is_a_setup_error_not_a_pcie_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            phase = Phase(name="tests")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                run_tests(Path(tmp), ["pcie_write"], phase, dry_run=False, logs_dir=Path(tmp) / "logs")
+        check = phase.checks[0]
+        self.assertEqual((check.status, check.cause, check.repair), (SKIP, "", ""))
+        self.assertIn("mem_bench is not built", check.data["setup_error"])
+
 
 # A pytest that reports the variable a PYTESTS entry sets, then passes.
 FAKE_PYTEST_ENV = """\
@@ -148,7 +279,12 @@ class TestPytestEntries(unittest.TestCase):
             pytest_bin.write_text(FAKE_PYTEST_ENV)
             pytest_bin.chmod(0o755)
             logs_dir = tt_metal / "logs"
-            spec = {"target": "fake.py::test_fake", "args": [], "env": {"RETENTION_OUT_DIR": "{logs_dir}"}}
+            spec = {
+                "ip": "gddr",
+                "target": "fake.py::test_fake",
+                "args": [],
+                "env": {"RETENTION_OUT_DIR": "{logs_dir}"},
+            }
             phase = Phase(name="tests")
             with mock.patch.dict(PYTESTS, {"fake": spec}):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -180,24 +316,35 @@ if mode == "no_status":
 run_dir = out / "LOG_2026_11_27_10_00_host_abc"
 run_dir.mkdir(parents=True)
 print(f"run dir {run_dir}  (32 chips)", flush=True)
+not_collected = ("nd:minimal", "FAIL", "does not collect: tests/didt/test_minimal_matmul.py::test_minimal_matmul")
 steps = {
     "pass": [("nd:minimal", "PASS"), ("nd:ff1", "WARN")],
     "fail": [("nd:minimal", "PASS"), ("nd:ff1", "HANG")],
+    "numeric": [("nd:minimal", "FAIL", "PCC mismatch on 3 chips")],
+    "not_collected": [not_collected],
+    "some_not_collected": [not_collected, ("nd:ff1", "PASS")],
+    "not_collected_and_fail": [not_collected, ("nd:ff1", "FAIL", "PCC mismatch on 3 chips")],
+    "killed": [not_collected, ("maxutil:all-devices", "RUN")],
     "empty": [],
 }[mode]
-doc = {"steps": [{"key": k, "status": st, "reason": "r"} for k, st in steps]}
+doc = {"steps": [{"key": s[0], "status": s[1], "reason": s[2] if len(s) > 2 else "r"} for s in steps]}
 (run_dir / "status.json").write_text(json.dumps(doc))
-sys.exit(1 if mode == "fail" else 0)
+sys.exit(0 if mode in ("pass", "empty") else 1)
 """
 
 
 class TestDidtRunnerGrading(unittest.TestCase):
-    def run_fake(self, mode, name="didt_runner_daily", spec=None):
+    def run_fake(self, mode, name="didt_runner_daily", spec=None, config=None):
+        """*config*, when given, replaces the shipped daily.json in the fake tree."""
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             runner = tt_metal / DIDT_RUNNER
             runner.parent.mkdir(parents=True)
             runner.write_text(FAKE_RUNNER)
+            configs = tt_metal / "tests/didt/runner_configs"
+            shutil.copytree(REPO_ROOT / "tests/didt/runner_configs", configs)
+            if config is not None:
+                (configs / "daily.json").write_text(json.dumps(config))
             args_file = tt_metal / "args.json"
             phase = Phase(name="tests")
             specs = {name: spec or DIDT_RUNNERS[name]}
@@ -212,16 +359,40 @@ class TestDidtRunnerGrading(unittest.TestCase):
             ):
                 run_tests(tt_metal, [name], phase, dry_run=False, logs_dir=tt_metal / "out" / "logs")
             args = json.loads(args_file.read_text()) if args_file.is_file() else None
+            if args and args[1].endswith(".json"):  # the config copy goes with the temp tree: keep its text
+                args[1] = (args[1], json.loads(Path(args[1]).read_text()))
             return {c.name: c for c in phase.checks}[name], args, tt_metal
 
     def test_pass(self):
         check, args, tt_metal = self.run_fake("pass")
         self.assertEqual(check.status, PASS, check.details)
-        self.assertEqual(args, ["--config", "daily", "--out", str(tt_metal / "out" / "didt_runner_daily")])
+        logs = tt_metal / "out" / "logs"
+        self.assertEqual(args[0::2], ["--config", "--out"])
+        self.assertEqual(
+            (args[1][0], args[3]), (str(logs / "didt_runner_daily_config.json"), str(logs.parent / "didt_runner_daily"))
+        )
         self.assertIn("passed=2 failed=0", check.details)
         self.assertTrue(check.data["status_json"].endswith("LOG_2026_11_27_10_00_host_abc/status.json"))
         self.assertEqual((check.data["rc"], check.data["testcases"]["passed"]), (0, 2))
         self.assertTrue(check.data["log_file"].endswith("logs/didt_runner_daily.log"))
+
+    def test_on_a_galaxy_a_hang_resets_with_glx_reset_never_tt_smi_r(self):
+        # The shipped daily config's pin_core rerun resets a hang with tt-smi -r (right on other systems); the health
+        # check runs on a Galaxy, so the runner gets a copy whose hang_reset is tt-smi -glx_reset, all else as shipped.
+        shipped = json.loads((REPO_ROOT / "tests/didt/runner_configs/daily.json").read_text())
+        _, args, _ = self.run_fake("pass")
+        self.assertIsInstance(args[1], tuple, f"the runner got the shipped config: {args}")
+        doc = args[1][1]
+        self.assertEqual(doc["fallbacks"]["pin_core"]["hang_reset"], {"cmd": "tt-smi -glx_reset", "timeout": 600})
+        self.assertNotIn("tt-smi -r", json.dumps(doc))
+        doc["fallbacks"]["pin_core"]["hang_reset"] = shipped["fallbacks"]["pin_core"]["hang_reset"]
+        self.assertEqual(doc, shipped)
+
+    def test_a_config_that_is_not_for_a_galaxy_keeps_its_hang_reset(self):
+        config = json.loads((REPO_ROOT / "tests/didt/runner_configs/daily.json").read_text())
+        config["reset"]["cmd"] = "tt-smi -r"
+        _, args, _ = self.run_fake("pass", config=config)
+        self.assertEqual(args[:2], ["--config", "daily"])
 
     def test_weekly_runs_the_weekly_config(self):
         check, args, _ = self.run_fake("pass", name="didt_runner_weekly")
@@ -234,15 +405,62 @@ class TestDidtRunnerGrading(unittest.TestCase):
         self.assertIn("passed=1 failed=1", check.details)
         self.assertEqual(check.data["testcases"]["failures"], ["nd:ff1: HANG r"])
 
-    def test_no_status_json_is_fail(self):
+    def assert_setup_error(self, check):
+        """Not a fault of the unit: SKIP with a setup error, so the verdict names it, has no F19 and is never PASS."""
+        self.assertEqual(check.status, SKIP, check.details)
+        self.assertIn("not every DIDT runner step ran", check.data[SETUP_ERROR])
+        phase = Phase(name="tests")
+        phase.add(check)
+        phase.rollup()
+        report = {"phases": {"tests": asdict(phase)}}
+        self.assertEqual(overall_status(report), WARN)
+        lines = verdict_lines(report)
+        self.assertIn(f"Setup error: {check.name}: {check.data[SETUP_ERROR]}", " ".join(lines))
+        self.assertFalse([l for l in lines if VERDICT_ROWS["F19"].fault in l or "vdd_min" in l], lines)
+        self.assertEqual(lines[-2], "Final verdict: INCOMPLETE (not a fault): 1 stage(s) could not run (setup error)")
+
+    def test_no_status_json_is_a_setup_error(self):
         check, _, _ = self.run_fake("no_status")
-        self.assertEqual(check.status, FAIL)
+        self.assert_setup_error(check)
         self.assertIn("passed=0 failed=0 no status.json", check.details)
 
-    def test_nothing_ran_is_fail(self):
+    def test_nothing_ran_is_a_setup_error(self):
         check, _, _ = self.run_fake("empty")
-        self.assertEqual(check.status, FAIL)
+        self.assert_setup_error(check)
         self.assertIn("passed=0 failed=0", check.details)
+
+    def test_a_step_that_does_not_collect_is_a_setup_error_not_f19(self):
+        check, _, _ = self.run_fake("not_collected")
+        self.assert_setup_error(check)
+        self.assertIn("passed=0 failed=0 not run: nd:minimal: FAIL does not collect", check.details)
+        self.assertEqual(check.data["testcases"]["failures"], [])
+        self.assertEqual(check.data["rc"], 1)
+
+    def test_one_step_that_does_not_collect_keeps_the_run_from_passing(self):
+        check, _, _ = self.run_fake("some_not_collected")
+        self.assert_setup_error(check)
+        self.assertEqual((check.data["testcases"]["passed"], len(check.data["testcases"]["not_run"])), (1, 1))
+
+    def test_a_step_the_runner_never_finished_is_a_fail(self):
+        # A runner killed mid-step leaves that step in state RUN (tests/didt/runner/checks.py): it ran and never ended.
+        check, _, _ = self.run_fake("killed")
+        self.assertEqual(check.status, FAIL, check.details)
+        self.assertNotIn(SETUP_ERROR, check.data)
+        self.assertEqual(check.data["testcases"]["failures"], ["maxutil:all-devices: RUN r"])
+
+    def test_a_numeric_mismatch_stays_an_f19_fail(self):
+        for mode, key in (("numeric", "nd:minimal"), ("not_collected_and_fail", "nd:ff1")):
+            with self.subTest(mode):
+                check, _, _ = self.run_fake(mode)
+                self.assertEqual(check.status, FAIL, check.details)
+                self.assertNotIn(SETUP_ERROR, check.data)
+                self.assertEqual(check.data["testcases"]["failures"], [f"{key}: FAIL PCC mismatch on 3 chips"])
+                phase = Phase(name="tests")
+                phase.add(check)
+                phase.rollup()
+                lines = verdict_lines({"phases": {"tests": asdict(phase)}})
+                self.assertTrue([l for l in lines if VERDICT_ROWS["F19"].fault in l], lines)
+                self.assertTrue([l for l in lines if "vdd_min" in l], lines)
 
     def test_skip_reset_skips_the_runner(self):
         with tempfile.TemporaryDirectory() as tmp:

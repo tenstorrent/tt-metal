@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The Galaxy chip checks without hardware: a chip is named by BDF/tray/ASIC, the
+chip recount after a reset names the missing ones, the thermal and telemetry
+checks ignore garbage readings, and the AER diff counts the errors over a run."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
+sys.path.insert(0, str(SUITE_DIR))
+
+from diag import resets  # noqa: E402
+from diag.aer import AerWindow, aer_check, aer_new, read_aer_totals  # noqa: E402
+from diag.galaxy import TRAY_TO_UBB_NIBBLE, expected_bdf, format_bdf  # noqa: E402
+from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
+from diag.naming import chip  # noqa: E402
+from diag.snapshot_checks import _thermal_and_telemetry  # noqa: E402
+
+
+def all_bdfs():
+    return [expected_bdf(t, a) for t in sorted(TRAY_TO_UBB_NIBBLE) for a in range(1, 9)]
+
+
+def _dev(bdf, **telemetry):
+    return {"board_info": {"bus_id": bdf}, "telemetry": telemetry, "limits": {"thm_limit": "100"}}
+
+
+def _good(bdf):
+    return _dev(bdf, asic_temperature="45.0", power="120.0", current="90.0", voltage="0.75")
+
+
+def _checks(devs):
+    phase = Phase(name="snapshot")
+    _thermal_and_telemetry(devs, phase)
+    return {c.name: c for c in phase.checks}
+
+
+class TestNaming(unittest.TestCase):
+    def test_bdf_to_tray_and_asic(self):
+        self.assertEqual(chip("0000:02:00.0"), {"bdf": "0000:02:00.0", "tray": 1, "asic": 2})
+        self.assertEqual(chip("0000:c8:00.0"), {"bdf": "0000:c8:00.0", "tray": 3, "asic": 8})
+        self.assertEqual(chip("0000:41:00.0")["tray"], 2)
+        self.assertEqual(chip("0000:81:00.0")["tray"], 4)
+
+    def test_off_map_bdf_has_no_tray(self):
+        self.assertEqual(chip("0000:ff:00.0"), {"bdf": "0000:ff:00.0", "tray": None, "asic": None})
+
+
+class TestRecount(unittest.TestCase):
+    def test_all_back(self):
+        c = resets.recount_check("recount_1", all_bdfs())
+        self.assertEqual(c.status, PASS)
+        self.assertEqual((c.data["actual"], c.data["missing"]), (32, []))
+
+    def test_missing_chips_named(self):
+        bdfs = [b for b in all_bdfs() if b not in ("0000:c3:00.0", "0000:84:00.0")]
+        c = resets.recount_check("recount_1", bdfs)
+        self.assertEqual(c.status, FAIL)
+        self.assertEqual(c.data["actual"], 30)
+        self.assertEqual(
+            sorted(c.data["missing"], key=lambda m: m["bdf"]),
+            [{"bdf": "0000:84:00.0", "tray": 4, "asic": 4}, {"bdf": "0000:c3:00.0", "tray": 3, "asic": 3}],
+        )
+        self.assertIn("0000:c3:00.0 (UBB3/U3)", c.details)
+        self.assertIn("0000:84:00.0 (UBB4/U4)", c.details)
+
+    def test_lspci_failure_fails(self):
+        self.assertEqual(resets.recount_check("recount_1", None).status, FAIL)
+
+
+class TestThermalAndTelemetry(unittest.TestCase):
+    def test_healthy_unit_passes(self):
+        out = _checks([_good(b) for b in all_bdfs()])
+        self.assertEqual(out["asic_thermal_precheck"].status, PASS)
+        self.assertEqual(out["c8_telemetry"].status, PASS)
+        self.assertEqual(out["asic_thermal_precheck"].data["ignored"], [])
+
+    def test_garbage_readings_are_ignored_not_judged(self):
+        devs = [_good(b) for b in all_bdfs()]
+        devs[0] = _dev(
+            devs[0]["board_info"]["bus_id"], asic_temperature="65535", power="0", current="n/a", voltage="-1"
+        )
+        out = _checks(devs)
+        self.assertEqual(out["c8_telemetry"].status, PASS)
+        self.assertEqual(len(out["asic_thermal_precheck"].data["ignored"]), 4)
+        self.assertIn("4 implausible readings ignored", out["asic_thermal_precheck"].details)
+
+    def test_an_ignored_temperature_warns_naming_the_chip(self):
+        bdfs = all_bdfs()
+        for reading in ("151.0", "65535", "n/a"):  # a real 151 C chip reads like a torn one
+            devs = [_good(b) for b in bdfs]
+            devs[0] = _dev(bdfs[0], asic_temperature=reading, power="120.0", current="90.0", voltage="0.75")
+            c = _checks(devs)["asic_thermal_precheck"]
+            self.assertEqual(c.status, WARN, reading)
+            self.assertEqual(c.parts, [format_bdf(bdfs[0])])
+            self.assertEqual(c.data["blamed_chips"], [chip(bdfs[0])])
+            self.assertIn(f"{format_bdf(bdfs[0])} temperature reading outside 1-150", c.details)
+            self.assertTrue(c.console_visible)
+        # another ignored reading (power) is counted, not a WARN
+        devs = [_good(b) for b in bdfs]
+        devs[0] = _dev(bdfs[0], asic_temperature="45.0", power="0", current="90.0", voltage="0.75")
+        self.assertEqual(_checks(devs)["asic_thermal_precheck"].status, PASS)
+
+    def test_all_garbage_names_no_hottest_chip(self):
+        out = _checks([_dev(b, asic_temperature="65535") for b in all_bdfs()])
+        self.assertIsNone(out["asic_thermal_precheck"].data["hottest_chip"])
+        self.assertEqual(out["asic_thermal_precheck"].status, WARN)  # every chip named, none judged
+
+    def test_over_limit_fails_and_names_chip(self):
+        devs = [_good(b) for b in all_bdfs()]
+        devs[9] = _dev("0000:42:00.0", asic_temperature="101.0", power="120", current="90", voltage="0.75")
+        c = _checks(devs)["asic_thermal_precheck"]
+        self.assertEqual(c.status, FAIL)
+        self.assertIn("0000:42:00.0 (UBB2/U2)", c.details)
+        self.assertEqual(c.data["over"], ["0000:42:00.0"])
+        self.assertTrue(c.console_visible)
+
+    def test_within_20c_of_limit_warns(self):
+        devs = [_good(b) for b in all_bdfs()]
+        devs[0] = _dev(
+            devs[0]["board_info"]["bus_id"], asic_temperature="85.0", power="120", current="90", voltage="0.75"
+        )
+        self.assertEqual(_checks(devs)["asic_thermal_precheck"].status, WARN)
+
+    def test_warm_lists_every_warm_chip(self):
+        devs = [_good(b) for b in all_bdfs()]
+        for i in (0, 9):
+            devs[i] = _dev(
+                devs[i]["board_info"]["bus_id"], asic_temperature="85.0", power="120", current="90", voltage="0.75"
+            )
+        c = _checks(devs)["asic_thermal_precheck"]
+        self.assertEqual(c.data["warm"], [all_bdfs()[0], all_bdfs()[9]])
+        self.assertIn("0000:01:00.0 (UBB1/U1)", c.details)
+        self.assertIn("0000:42:00.0 (UBB2/U2)", c.details)
+
+    def test_c8_flags_each_reading_with_tray_and_asic(self):
+        devs = [_good(b) for b in all_bdfs()]
+        devs[0] = _dev("0000:01:00.0", asic_temperature="76", power="321", current="401", voltage="0.60")
+        c = _checks(devs)["c8_telemetry"]
+        self.assertEqual(c.status, WARN)
+        self.assertEqual(
+            [(f["bdf"], f["tray"], f["asic"], f["why"]) for f in c.data["flagged"]],
+            [("0000:01:00.0", 1, 1, w) for w in ("temperature", "power", "current", "vcore")],
+        )
+
+
+class TestAer(unittest.TestCase):
+    def _sysfs(self, root: Path, bdf: str, vendor="0x1e52", **counts):
+        d = root / bdf
+        d.mkdir()
+        (d / "vendor").write_text(vendor + "\n")
+        for kind, fname in (
+            ("corr", "aer_dev_correctable"),
+            ("nonfatal", "aer_dev_nonfatal"),
+            ("fatal", "aer_dev_fatal"),
+        ):
+            if kind in counts:
+                (d / fname).write_text(f"RxErr 0\nTOTAL_ERR_{kind.upper()} {counts[kind]}\n")
+
+    def test_read_aer_only_tenstorrent_chips(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            self._sysfs(root, "0000:02:00.0", corr=3, nonfatal=0, fatal=1)
+            self._sysfs(root, "0000:05:00.0", vendor="0x8086", corr=9)
+            self.assertEqual(read_aer_totals(root), {"0000:02:00.0": {"corr": 3, "nonfatal": 0, "fatal": 1}})
+
+    def test_unreadable_counter_is_left_out(self):
+        with tempfile.TemporaryDirectory() as t:
+            self._sysfs(Path(t), "0000:02:00.0", corr=3)
+            self.assertEqual(read_aer_totals(Path(t)), {"0000:02:00.0": {"corr": 3}})
+
+    def test_no_change_passes(self):
+        a = {"0000:02:00.0": {"corr": 5, "nonfatal": 0, "fatal": 0}}
+        self.assertEqual(aer_check(aer_new(a, a), 1.0).status, PASS)
+
+    def test_uncorrectable_fails_with_tray_and_asic(self):
+        before = {"0000:c2:00.0": {"corr": 0, "nonfatal": 0, "fatal": 0}}
+        after = {"0000:c2:00.0": {"corr": 0, "nonfatal": 1, "fatal": 0}}
+        c = aer_check(aer_new(before, after), 0.01)
+        self.assertEqual(c.status, FAIL)
+        self.assertEqual(c.data["flagged"], [{"bdf": "0000:c2:00.0", "tray": 3, "asic": 2, "nonfatal": 1}])
+
+    def test_correctable_needs_both_thresholds(self):
+        before = {"0000:02:00.0": {"corr": 0}}
+        self.assertEqual(
+            aer_check(aer_new(before, {"0000:02:00.0": {"corr": 1}}), 0.1).status, PASS
+        )  # under the minimum
+        self.assertEqual(
+            aer_check(aer_new(before, {"0000:02:00.0": {"corr": 5}}), 1.0).status, PASS
+        )  # under 6 per hour
+        self.assertEqual(aer_check(aer_new(before, {"0000:02:00.0": {"corr": 6}}), 1.0).status, WARN)
+        self.assertEqual(aer_check(aer_new(before, {"0000:02:00.0": {"corr": 2}}), 0.1).status, WARN)
+
+    def test_a_chip_that_reappears_has_its_errors_counted(self):
+        c = aer_check(aer_new({}, {"0000:02:00.0": {"nonfatal": 4, "corr": 0}}), 1.0)
+        self.assertEqual(c.status, FAIL)
+        self.assertEqual(c.data["flagged"], [{**chip("0000:02:00.0"), "nonfatal": 4}])
+
+    def _window(self, *nonfatal):
+        """An AerWindow over reads of one chip's full set of counters, nonfatal taking the given values in turn."""
+        reads = iter([{"0000:02:00.0": {"corr": 0, "nonfatal": n, "fatal": 0}} for n in nonfatal])
+        return AerWindow(lambda: next(reads))
+
+    def test_a_reset_restarts_the_counts_and_the_window_keeps_what_came_before(self):
+        w = self._window(5, 6, 0, 2)  # opens; marked before a reset; as the reset left it; the end
+        w.mark()
+        w.rebase()
+        self.assertEqual(w.new, {"0000:02:00.0": {"nonfatal": 1}})
+        c = w.check()
+        self.assertEqual(w.new, {"0000:02:00.0": {"nonfatal": 3}})
+        self.assertEqual(c.status, FAIL)
+
+    def test_errors_after_a_reset_count_even_when_they_reach_the_old_total(self):
+        for end, total in ((6, 7), (9, 10)):
+            with self.subTest(end=end):
+                w = self._window(5, 6, 0, end)
+                w.mark()
+                w.rebase()
+                self.assertEqual((w.check().status, w.new["0000:02:00.0"]["nonfatal"]), (FAIL, total))
+
+    def test_a_reset_that_keeps_the_counts_does_not_count_them_twice(self):
+        w = self._window(5, 6, 6, 8)
+        w.mark()
+        w.rebase()
+        w.check()
+        self.assertEqual(w.new, {"0000:02:00.0": {"nonfatal": 3}})
+
+    def test_no_counter_readable_is_skip_not_pass(self):
+        for read in ({}, {"0000:02:00.0": {}}):
+            with self.subTest(read=read):
+                c = AerWindow(lambda: read).check()
+                self.assertEqual(c.status, SKIP)
+                self.assertIn("no PCIe AER counter readable", c.details)
+
+    def test_counters_not_read_warn_and_are_named(self):
+        full = {"corr": 0, "nonfatal": 0, "fatal": 0}
+        reads = iter(
+            [
+                {"0000:02:00.0": full, "0000:03:00.0": {"corr": 0}},
+                {"0000:02:00.0": full, "0000:03:00.0": {"corr": 0}},
+            ]
+        )
+        c = AerWindow(lambda: next(reads)).check()
+        self.assertEqual(c.status, WARN)
+        self.assertIn("0000:03:00.0: nonfatal, fatal not read", c.details)
+        self.assertEqual(c.data["missing"], [{**chip("0000:03:00.0"), "counters": ["nonfatal", "fatal"]}])
+
+    def test_a_chip_gone_at_the_end_has_its_counters_not_read(self):
+        full = {"corr": 0, "nonfatal": 0, "fatal": 0}
+        reads = iter([{"0000:02:00.0": full, "0000:03:00.0": full}, {"0000:02:00.0": full}])
+        c = AerWindow(lambda: next(reads)).check()
+        self.assertEqual(c.status, WARN)
+        self.assertEqual([m["bdf"] for m in c.data["missing"]], ["0000:03:00.0"])
+
+    def test_uncorrectable_errors_still_fail_with_counters_missing(self):
+        self.assertEqual(aer_check({"0000:02:00.0": {"fatal": 1}}, 1.0, 2, {"0000:03:00.0": ["corr"]}).status, FAIL)
+
+
+if __name__ == "__main__":
+    unittest.main()

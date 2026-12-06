@@ -13,19 +13,27 @@
 #                   + two tt-triage check_eth_status reads 30 s apart
 #                   + sys-triage bundle, if the host has the package and BMC credentials.
 #                   No resets, no tests
-#   daily           snapshot validate + 2 resets (-r, -glx_reset) + GDDR fast-pattern stress
+#   daily           snapshot validate + 2 resets (-glx_reset) + GDDR fast-pattern stress
 #                   + eth link_up + eth bandwidth + DIDT runner daily config (minimal matmul)
+#                   + the galaxy load at smoke length (bus-bar steps, then the pair link test
+#                   with a sweep on a fault and a fabric open/close)
+#                   + tray HSC input-voltage and chip recount around the tests
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
-#   weekly          3 resets (1x -r then 2x -glx_reset) + full GDDR patterns + eth link_up
-#                   + eth bandwidth + DIDT runner weekly config (8 DIDT screens, VF sweep on ND chips)
-#                   + gddr_act_c3 GDDR ACT screen (pytest); if it and gddr_retention passed:
-#                     -glx_reset + snapshot + both again, then 3 more rounds of gddr_retention alone
+#   weekly          3 resets (-glx_reset) + full GDDR patterns + eth link_up
+#                   + eth bandwidth + fabric all-gather under matmul (pytest, galaxy mesh)
+#                   + DIDT runner weekly config (8 DIDT screens, VF sweep on ND chips)
+#                   + gddr_act_c3 GDDR ACT screen (pytest) + the galaxy load at plain length;
+#                   if gddr_act_c3 and gddr_retention passed: -glx_reset + snapshot + both again,
+#                   then 3 more rounds of gddr_retention alone
+#                   + tray HSC input-voltage and chip recount around the tests
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #   full            weekly with gddr_act_all in place of gddr_act_c3 (also rerun after -glx_reset)
+#                   and the galaxy load at full length
+#                   + AER errors over the run + ETH status read
 #                   + sys-triage bundle, if the host has the package and BMC credentials:
-#                   everything, for the logs on a DIIM ticket
+#                   everything, for the logs on a bug report
 #   pre_bmc_reboot  data collection before a BMC reboot, no resets: snapshot
 #                   + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
@@ -51,22 +59,31 @@ Tiers:
                   tt-triage check_eth_status reads 30 s apart + sys-triage. No resets,
                   no tests.
   daily           2 resets + GDDR fast-pattern stress + eth link_up + eth bandwidth
-                  + DIDT runner (minimal matmul) + post-test reset + triage + QSFP tests
+                  + DIDT runner (minimal matmul)
+                  + the galaxy load at smoke length (bus-bar steps, pair link test, sweep
+                  on a fault, fabric open/close) + HSC and chip recount around the tests
+                  + post-test reset + triage + QSFP tests
   weekly          3 resets + full GDDR pattern set + eth link_up + eth bandwidth
-                  + DIDT runner (weekly screens) + gddr_act_c3 (pytest)
+                  + fabric all-gather under matmul (pytest) + DIDT runner (weekly screens)
+                  + gddr_act_c3 (pytest) + the galaxy load at plain length
                   + if gddr_act_c3 and gddr_retention passed: both rerun after -glx_reset,
                     then gddr_retention 3 more times, each after -glx_reset
-                  + post-test reset + triage + QSFP tests
-  full            weekly with gddr_act_all in place of gddr_act_c3
-                  + sys-triage: everything, for the logs on a DIIM ticket
+                  + HSC and chip recount around the tests + post-test reset + triage + QSFP tests
+  full            weekly with gddr_act_all in place of gddr_act_c3 and the galaxy load at
+                  full length + AER errors over the run + ETH status + sys-triage:
+                  everything, for the logs on a bug report
   pre_bmc_reboot  Data collection before a BMC reboot: snapshot + triage + QSFP tests
                   + sys-triage. No resets, no tests.
   post_bmc_reboot The same as pre_bmc_reboot for now, run after the BMC reboot.
 
+Each tier's launcher timeout: daily 120 min, weekly and deploy 240, full 300; a
+tier's tests are killed at its timeout (run_health_check.py --timeout-minutes
+overrides).
+
 The old names still work and print a deprecation warning: light and medium run daily,
 deploy runs weekly, pre_reboot runs pre_bmc_reboot.
 
-The ETH status read (flash) runs tools/triage/triage.py from this checkout under
+The ETH status read (flash, full) runs tools/triage/triage.py from this checkout under
 python_env/bin/python (create_venv.sh installs the triage requirements there), else
 the python running this script. It checks PCIe in sysfs first and does not open the
 chips if one has dropped off; the raw reads land in <output dir>/logs/eth_status_read_*.
@@ -91,11 +108,17 @@ ELF it needs. It never gates the run.
 
 Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps
+  --skip-reset           Skip every reset, and so the retest; the links sweep still runs on a
+                         link fault, with no glx_reset first
+  --skip-tests           Skip the tests and the retest
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
   --tt-smi-path PATH     Override tt-smi binary location
   --tt-metal-path PATH   Override tt-metal repo root (for unit_tests_deployment binary)
   --output PATH          Write JSON report to PATH (default: ./diag_report.json)
   --triage-dir PATH      Triage scripts dir (default: \$HC_TRIAGE_DIR, else tools/scaleout/kmd_triage)
+  --trays LIST           Galaxy load (daily, weekly, full): load only these trays. Not given: every tray
+  --stage-config FILE    The galaxy load's knobs (heavy seconds and ops, trays, throttle) as
+                         a JSON object; HEALTH_CHECK.md "Stage config" lists them
   --skip-triage          Skip the post-test reset and the triage phase
   --triage-gating        Let triage FAILs gate the run (default: held at WARN)
   --skip-eth-status      Skip the ETH status read
@@ -144,5 +167,8 @@ export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-$TT_METAL_HOME/build/lib}"
 # tt-smi often lives at ~/.local/bin or /usr/local/bin but isn't on PATH
 # in non-login SSH sessions.
 export PATH="$PATH:$HOME/.local/bin:/usr/local/bin"
+# Slurm copies the submit host's soft process limit (often 512) into the job; opening a
+# 32-chip mesh needs more threads than that, so raise it to the hard limit.
+ulimit -S -u "$(ulimit -H -u)" 2>/dev/null || true
 
 exec python3 "$SCRIPT_DIR/diag_runner.py" --tier "$TIER" "$@"

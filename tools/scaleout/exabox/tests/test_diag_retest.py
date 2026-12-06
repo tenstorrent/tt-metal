@@ -20,9 +20,11 @@ TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(SUITE_DIR / "test_infrastructure"))
+sys.path.insert(0, str(TESTS_DIR))
 
 from diag import retest  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, Check, Phase  # noqa: E402
+from test_diag_tiers import run_weekly  # noqa: E402
 from tiers import TIERS  # noqa: E402
 from analyze_health_check_results import category_for  # noqa: E402
 from utils.report import has_actionable_failure, normalize_health_report  # noqa: E402
@@ -49,12 +51,13 @@ class TestRetest(unittest.TestCase):
         boots=None,
         reset_statuses=(),
         failing=(),
+        around_reset=lambda reset: reset(),
     ):
         """reset_statuses: per round, overriding reset_status. failing: (test, suffix) pairs whose rerun fails."""
         phase = Phase(name="retest")
         resets_done = []
 
-        def fake_reset(tt_smi, plan, ph, dry, logs_dir=None):
+        def fake_reset(tt_smi, plan, ph, dry, logs_dir=None, **kw):
             resets_done.append(logs_dir)
             k = len(resets_done)
             status = reset_statuses[k - 1] if k <= len(reset_statuses) else reset_status
@@ -92,6 +95,7 @@ class TestRetest(unittest.TestCase):
                 self.logs,
                 self.logs / "snap.json",
                 boots=boots,
+                around_reset=around_reset,
             )
         return phase, snaps, reset, tests
 
@@ -109,18 +113,32 @@ class TestRetest(unittest.TestCase):
         ok = next(c for c in phase.checks if c.name == "retest_reset_ok")
         self.assertEqual(ok.status, PASS)
 
-    def test_skipped_when_a_retest_test_failed(self):
+    def test_around_reset_wraps_every_round_reset(self):
+        resets_seen = []
+
+        def around(reset):
+            resets_seen.append(retest.reset_loop.call_count)
+            reset()
+            resets_seen.append(retest.reset_loop.call_count)
+
+        _, _, reset, _ = self._run(
+            first_run(gddr_act_c3=PASS, gddr_act_all=PASS), boots={"gddr_act_c3": 4}, around_reset=around
+        )
+        self.assertEqual(reset.call_count, 3)
+        self.assertEqual(resets_seen, [0, 1, 1, 2, 2, 3])
+
+    def test_only_the_tests_that_passed_rerun(self):
         phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS, gddr_act_all=FAIL))
+        reset.assert_called_once()
+        self.assertEqual(tests.call_args.args[1], ("gddr_act_c3",))
+
+    def test_skipped_when_no_retest_test_passed(self):
+        phase, snaps, reset, tests = self._run(first_run(gddr_act_all=FAIL))
         reset.assert_not_called()
         tests.assert_not_called()
         self.assertEqual(snaps, [])
         self.assertEqual([(c.name, c.status) for c in phase.checks], [("retest", SKIP)])
         self.assertIn("gddr_act_all", phase.checks[0].details)
-
-    def test_skipped_when_a_retest_test_did_not_run(self):
-        phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS))
-        reset.assert_not_called()
-        self.assertEqual(phase.checks[0].status, SKIP)
 
     def test_broken_reset_fails_the_verdict_and_skips_the_rerun(self):
         phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS, gddr_act_all=PASS), reset_status=FAIL)
@@ -130,6 +148,48 @@ class TestRetest(unittest.TestCase):
         self.assertEqual(ok.status, FAIL)
         report = {"phases": {"retest": {"checks": [{"name": c.name, "status": c.status} for c in phase.checks]}}}
         self.assertTrue(has_actionable_failure(report))
+
+    def test_a_refusing_reset_gate_skips_the_retest_reset(self):
+        from diag import resets
+
+        phase, calls = Phase(name="retest"), []
+        with mock.patch.object(retest, "resolve_tt_smi", return_value="tt-smi"), mock.patch.object(
+            resets, "run", side_effect=lambda cmd, *a, **kw: calls.append(cmd)
+        ), mock.patch.object(retest, "run_tests") as tests, redirect_stdout(io.StringIO()):
+            args = (
+                None,
+                Path("."),
+                ("gddr_act_c3",),
+                "-glx_reset",
+                first_run(gddr_act_c3=PASS),
+                phase,
+                False,
+                self.logs,
+                None,
+            )
+            snaps = retest.run_retest(*args, gate="sh -c 'echo busy; exit 3'", hook=None)
+        self.assertEqual(calls, [])  # tt-smi never ran
+        self.assertEqual(snaps, [])
+        tests.assert_not_called()
+        self.assertEqual(
+            [(c.name, c.status) for c in phase.checks], [("reset_1_glx_reset", SKIP), ("retest_reset_ok", SKIP)]
+        )
+        self.assertIn("reset gate: busy", phase.checks[-1].details)
+
+    def test_the_runner_passes_the_reset_gate_and_hook_to_the_retest(self):
+        import diag_runner
+
+        with mock.patch.object(diag_runner, "run_retest", return_value=[]) as run_retest:
+            run_weekly(
+                tt_smi_path="/usr/bin/true",
+                skip_triage=True,
+                skip_qsfp_tests=True,
+                skip_sys_triage=True,
+                stage_order="gddr_act_c3",  # the weekly retest's test, so the retest runs
+                reset_gate="G",
+                hook="H",
+            )
+        self.assertEqual((run_retest.call_args.kwargs["gate"], run_retest.call_args.kwargs["hook"]), ("G", "H"))
 
     def test_failed_snapshot_keeps_the_pre_test_snapshot_as_verdict(self):
         phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS, gddr_act_all=PASS), snapshot_error=True)
@@ -230,8 +290,9 @@ class TestTierRetest(unittest.TestCase):
                 self.assertIn(t, tier.tests, name)
 
     def test_act_tests_are_retested(self):
-        self.assertEqual(TIERS["weekly"].retest, ("gddr_act_c3", "gddr_retention"))
-        self.assertEqual(TIERS["full"].retest, ("gddr_act_all", "gddr_retention"))
+        eth = ("eth_link_up", "eth_bandwidth", "eth_data_integrity")
+        self.assertEqual(TIERS["weekly"].retest, ("gddr_full", "gddr_act_c3") + eth + ("gddr_retention",))
+        self.assertEqual(TIERS["full"].retest, ("gddr_full", "gddr_act_all") + eth + ("gddr_retention",))
         # gddr_act_all runs both of gddr_act_c3's passes.
         self.assertNotIn("gddr_act_c3", TIERS["full"].tests)
 
