@@ -105,6 +105,7 @@ rm_compute_w_chunk_bytes(uint32_t wt_base, uint32_t wt_in_chunk, uint32_t valid_
 // rm_rows_per_tile * page_bytes when reserving a full slab worth of row pages at once. The helper
 // loops because the clear template is one tile worth and may be smaller than the region.
 //
+// Async without barrier: callers reading into overlapping destination bytes must barrier first.
 // ClearTemplateSrc is the opaque return type of experimental::local_addr() — templated so callers
 // don't need to spell it out.
 template <typename DFB, typename ClearTemplateSrc>
