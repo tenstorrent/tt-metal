@@ -16,6 +16,9 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "api/compile_time_args.h"
 #include "hr_common.h"
+#ifdef HR_PACK_USERS
+#include "../../ar_pack/kernels/ar_pack.h"
+#endif
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
@@ -71,8 +74,13 @@ void kernel_main() {
         noc.async_read(cprev, cv, 256, {.page_id = 0}, {.offset_bytes = 0});
         for (uint32_t j = 0; j < part_tiles; ++j) {
             noc.async_read(residual, xr, tile_bytes, {.page_id = first + j}, {.offset_bytes = j * tile_bytes});
+#ifdef HR_PACK_USERS
+            // packed all-reduce payload (ar_pack): 2 runs of B * 32 B per tile, the dead rows zeroed
+            ar_pack::gather_tile<HR_PACK_USERS>(noc, reduced, red, j * tile_bytes, first % hidden_tiles + j);
+#else
             noc.async_read(
                 reduced, red, tile_bytes, {.page_id = first % hidden_tiles + j}, {.offset_bytes = j * tile_bytes});
+#endif
         }
         dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
             1.0f);

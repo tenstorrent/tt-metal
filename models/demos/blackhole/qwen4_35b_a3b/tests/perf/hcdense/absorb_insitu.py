@@ -1,0 +1,198 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""F-HC in-situ gate (ABSORB; ``--lever QWEN4_AR_PACK --live-only`` for PACK): ONE chip slice of the real 40-layer model, the lever off vs on, in ONE session.
+
+For every live-user count B (``QWEN4_B``; 32 = default) and every flag value the slice model is built eager (once) and traced
+(``--repeat`` times, flags interleaved so a drift of the box shows up between repeats), run for ``--steps`` steps on the same
+random tokens, and the per-step ``(tokens, candidate rows)`` are compared BIT for BIT (torch.equal): flag on == flag off, eager ==
+traced, for the live rows and for all 32 rows.  The traced runs also give the replay-only step time (the merge-gate number: the
+gain of the flag in situ).  One JSON line per run + one verdict per B; ``sha`` is the hash of the flag-off outputs so a later run on
+another commit can prove that plain tokens did not move.
+
+    chips.sh run b2-hcdense -- timeout -s TERM 1500 python absorb_insitu.py --b 4,8,32 --steps 12 --repeat 2 --out X.jsonl
+Lone smoke: ``--layers 4 --steps 6 --b 32 --repeat 1`` (a QSA layer and a GDN layer, 1 traced run per flag)."""
+
+import argparse
+import gc
+import hashlib
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[7]
+os.chdir(REPO)
+sys.path.insert(0, str(REPO))
+
+
+def _term(*_):
+    raise SystemExit(143)
+
+
+signal.signal(signal.SIGTERM, _term)
+
+import torch  # noqa: E402
+
+import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
+
+ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
+
+
+def run_one(mesh, root, chip, layers, steps, seed, traced):
+    """Build the slice model under the current env, run ``steps`` steps; returns (outs [(tokens, cand)], live, replay-only dict|None)."""
+    m = M.Qwen4Model(
+        mesh,
+        CFG,
+        root,
+        chip=chip,
+        layer_ids=list(range(layers)),
+        options=M.ModelOptions(split_trace=True, warm_calls=1, use_trace=traced),
+    )
+    live, absorb = m.opts.live, (m.opts.hc_absorb, m.opts.pack_users())
+    toks = torch.randint(0, CFG.vocab_size, (32, 40), generator=torch.Generator().manual_seed(seed))
+    toks[live:] = 0  # B < 32: the dead lanes feed token 0
+    m.reset_state()
+    outs, pos, rep = [], 0, None
+
+    def step():
+        nonlocal pos
+        r = m.step(toks[:, pos], pos)
+        outs.append((r.tokens.clone(), ttnn.to_torch(m._cand).float().reshape(32, -1).clone()))
+        pos += 1
+
+    while pos < steps:
+        step()
+    if traced:
+        while True:  # the variants of the last position are captured on their second visit
+            try:
+                rep = m.replay_only_us(pos - 1)
+                break
+            except KeyError:
+                if pos >= 40:
+                    raise
+                step()
+    build_s = round(m.build_s, 1)
+    m.close()
+    del m
+    gc.collect()
+    return outs, live, absorb, rep, build_s
+
+
+def same(x, y, live, n):
+    """Bit equality of the first n steps: (live rows, all rows)."""
+    eq_live = eq_all = True
+    for (tx, cx), (ty, cy) in zip(x[:n], y[:n]):
+        eq_all &= torch.equal(tx, ty) and torch.equal(cx, cy)
+        eq_live &= torch.equal(tx[:live], ty[:live]) and torch.equal(cx[:live], cy[:live])
+    return dict(live=bool(eq_live), all=bool(eq_all))
+
+
+def sha(outs, n):
+    h = hashlib.sha1()
+    for t, c in outs[:n]:
+        h.update(t.numpy().tobytes())
+        h.update(c.numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=ROOT)
+    ap.add_argument("--slice", type=int, default=0)
+    ap.add_argument("--layers", type=int, default=CFG.num_hidden_layers)
+    ap.add_argument("--steps", type=int, default=12)
+    ap.add_argument("--repeat", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--b", default="4,8,32", help="live-user counts (QWEN4_B); 32 = default")
+    ap.add_argument("--lever", default="QWEN4_HC_ABSORB", help="the env flag toggled (0 / 1)")
+    ap.add_argument(
+        "--base-env",
+        default="{}",
+        help='JSON env applied to BOTH configs, e.g. {"QWEN4_HC_ABSORB": "1"} for PACK on top of ABSORB',
+    )
+    ap.add_argument(
+        "--live-only",
+        action="store_true",
+        help="the verdict needs the live rows only (PACK: the dead rows are zero instead of junk)",
+    )
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    base_env = json.loads(a.base_env)
+    fo = open(a.out, "a") if a.out else None
+
+    def emit(**r):
+        s = json.dumps(r, default=str)
+        print(s, flush=True)
+        if fo:
+            fo.write(s + "\n")
+            fo.flush()
+
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=256 << 20)
+    ok = True
+    try:
+        for b in [int(x) for x in a.b.split(",")]:
+            res, us = {}, {"0": [], "1": []}
+            plan = [("eager", "0"), ("eager", "1")] + [("traced", f) for _ in range(a.repeat) for f in ("0", "1")]
+            for mode, flag in plan:
+                env = dict(base_env, **{a.lever: flag})
+                if b != 32:
+                    env["QWEN4_B"] = str(b)
+                saved = {
+                    k: os.environ.get(k) for k in {"QWEN4_HC_ABSORB", "QWEN4_AR_PACK", "QWEN4_B", a.lever, *base_env}
+                }
+                for k in saved:
+                    os.environ.pop(k, None)
+                os.environ.update(env)
+                t0 = time.time()
+                try:
+                    outs, live, absorb, rep, build_s = run_one(
+                        mesh, a.root, a.slice, a.layers, a.steps, a.seed, mode == "traced"
+                    )
+                finally:
+                    for k, v in saved.items():
+                        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                res.setdefault((mode, flag), outs)
+                if rep:
+                    us[flag].append(rep["median_us"])
+                emit(
+                    ev="run",
+                    B=b,
+                    live=live,
+                    lever=a.lever,
+                    flag=flag,
+                    active=dict(absorb=absorb[0], pack_users=absorb[1]),
+                    mode=mode,
+                    slice=a.slice,
+                    layers=a.layers,
+                    steps=a.steps,
+                    secs=round(time.time() - t0, 1),
+                    build_s=build_s,
+                    replay=rep,
+                    sha=sha(outs, a.steps),
+                )
+            n = a.steps
+            v = dict(
+                off_vs_on_eager=same(res[("eager", "0")], res[("eager", "1")], live, n),
+                off_vs_on_traced=same(res[("traced", "0")], res[("traced", "1")], live, n),
+                eager_vs_traced_off=same(res[("eager", "0")], res[("traced", "0")], live, n),
+                eager_vs_traced_on=same(res[("eager", "1")], res[("traced", "1")], live, n),
+                finite=all(bool(torch.isfinite(c).all()) for o in res.values() for _, c in o),
+            )
+            good = (
+                all(x["live"] and (x["all"] or a.live_only) for x in v.values() if isinstance(x, dict)) and v["finite"]
+            )
+            ok &= good
+            emit(ev="verdict", B=b, ok=good, sha_off=sha(res[("traced", "0")], n), **v)
+            emit(ev="gain", B=b, replay_us_off=us["0"], replay_us_on=us["1"])
+    finally:
+        ttnn.close_mesh_device(mesh)
+    emit(ev="done", ok=ok)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

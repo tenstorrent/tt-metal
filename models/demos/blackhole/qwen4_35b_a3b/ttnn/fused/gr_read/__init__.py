@@ -37,6 +37,7 @@ import torch
 
 import ttnn
 
+from .. import ar_pack
 from .. import hc_program as fp
 
 NAME = "gr_read"
@@ -261,11 +262,21 @@ def gr_read(
         raise ValueError(f"gr_read residual must be TILE [1, 4, rows, 2048], got {tuple(residual.shape)}")
     block = fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, block_memory or ttnn.DRAM_MEMORY_CONFIG)
     coef = fp.allocate((1, 1, 1, BRANCHES * fp.TILE), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
-    rnew = reduced = coef_prev = None
+    rnew = reduced = coef_prev = packed = None
     if absorb is not None:
         reduced, coef_prev = absorb
-        if tuple(int(v) for v in reduced.shape) != (1, 1, rows, HIDDEN) or reduced.layout != ttnn.TILE_LAYOUT:
-            raise ValueError(f"gr_read absorb: reduced must be TILE [1, 1, rows, 2048], got {tuple(reduced.shape)}")
+        packed = ar_pack.is_packed(
+            reduced
+        )  # the packed all-reduce payload (F-HC PACK): gathered per tile by the consumers
+        shape = (1, 1, fp.TILE, int(reduced.shape[-1])) if packed else (1, 1, rows, HIDDEN)
+        if (
+            tuple(int(v) for v in reduced.shape) != shape
+            or reduced.layout != ttnn.TILE_LAYOUT
+            or (packed and rows != fp.TILE)
+        ):
+            raise ValueError(
+                f"gr_read absorb: reduced must be TILE [1, 1, rows, 2048] or packed, got {tuple(reduced.shape)}"
+            )
         if (
             tuple(int(v) for v in coef_prev.shape) != (1, 1, 1, BRANCHES * fp.TILE)
             or coef_prev.layout != ttnn.ROW_MAJOR_LAYOUT
@@ -275,6 +286,8 @@ def gr_read(
             )
         rnew = fp.allocate((1, BRANCHES, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, residual.memory_config())
     abs_defines = [("HR_ABSORB", "1")] if absorb is not None else []
+    if absorb is not None and packed:
+        abs_defines.append(("HR_PACK_USERS", str(packed)))
     weights, gamma, wfmt, wtile = state["weights"], state["gamma"], state["wfmt"], state["wtile"]
     noc = layout.noc
     if gate_pipe is None:  # bf16: the up stream is on the critical path, so the gate follows the weight chunks

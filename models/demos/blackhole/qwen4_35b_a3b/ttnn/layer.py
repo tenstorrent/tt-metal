@@ -32,6 +32,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gr_read as grr
@@ -249,21 +250,23 @@ class GdnShard:
         gs.run(rows_view, hist, write, self.taps, self.constants, self.norm, self.state, self.out if out is None else out)  # fmt: skip
         ttnn.deallocate(proj)
 
-    def out_project(self, src=None):
-        """out-projection of ``self.out`` (or ``src``) -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved."""
+    def out_project(self, src=None, pack=None):
+        """out-projection of ``self.out`` (or ``src``) -> the shard's PARTIAL [1,1,32,2048] bf16, L1 interleaved.
+        ``pack`` = B live users (``QWEN4_AR_PACK``): the trailing copy is ``ar_pack.pack_copy`` and the result the packed payload [1,1,32,64 B].
+        """
         gated = self.out if src is None else src
         gated = gated if self.out_direct else ttnn.to_memory_config(gated, self.w_out.act_mc)
         o = self.w_out(gated)
         if not self.out_direct:
             ttnn.deallocate(gated)
-        partial = ttnn.to_memory_config(o, L1)
+        partial = ar_pack.pack_copy(o, pack, L1) if pack else ttnn.to_memory_config(o, L1)
         ttnn.deallocate(o)
         return partial
 
-    def mixer(self, block, phase: int, block_is_act: bool = False):
-        """``block`` -> the shard's PARTIAL [1,1,32,2048] bf16 (L1): project -> gdn_step -> out_project."""
+    def mixer(self, block, phase: int, block_is_act: bool = False, pack=None):
+        """``block`` -> the shard's PARTIAL [1,1,32,2048] bf16 (L1): project -> gdn_step -> out_project (``pack``: see there)."""
         self.step(self.project(block, block_is_act), phase)
-        return self.out_project()
+        return self.out_project(pack=pack)
 
     @property
     def act_mc(self):
@@ -660,10 +663,13 @@ class QsaShard:
             else:
                 inp[name] = pd.upload([t for t, _, _ in items], dt, lay, DRAM)
 
-    def mixer(self, block, permute: bool = True):
+    def mixer(self, block, permute: bool = True, pack=None):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM.
-        ``permute=False``: the block already sits on the canonical rows (``mixer_lanes``' composite permutation)."""
+        ``permute=False``: the block already sits on the canonical rows (``mixer_lanes``' composite permutation).
+        ``pack`` = B live users (``QWEN4_AR_PACK``): the out projection's trailing copy is the packed payload [1,1,32,64 B]; only without the
+        canonical-rows permutation (the permutation matmul follows the copy: packing there would ADD a program)."""
         permute = permute and self.perm_in is not None
+        pack = pack if not permute else None
         if permute:
             block = ttnn.matmul(
                 self.perm_in,
@@ -673,7 +679,11 @@ class QsaShard:
                 compute_kernel_config=self._perm_ckc,
             )
         self.chain.hidden = block
-        out = self.chain.run()
+        self.chain.out.pack = pack  # qsa_stock.Dense.__call__: the to-DRAM copy becomes ar_pack.pack_copy
+        try:
+            out = self.chain.run()
+        finally:
+            self.chain.out.pack = None
         if permute:
             out = ttnn.matmul(
                 self.perm_out,

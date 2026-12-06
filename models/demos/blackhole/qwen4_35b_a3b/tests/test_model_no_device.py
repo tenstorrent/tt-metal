@@ -315,6 +315,47 @@ def test_hc_absorb_defers_writes_into_the_next_read_and_is_off_by_default(monkey
     assert ("hc_read_absorbed", 5, "attn", ("reduced", 4, "mlp")) in log
 
 
+class FakePackLayer(FakeLayer):
+    supports_pack = True
+
+    def mixer(self, block, ctx, pack=None):
+        self.log.append(("mixer_pack", self.i, pack))
+        return ("partial", self.i, "attn")
+
+
+def test_ar_pack_hands_the_mixers_B_only_when_on_legal_and_supported(monkeypatch):
+    monkeypatch.delenv("QWEN4_AR_PACK", raising=False)
+    assert not M.ModelOptions().ar_pack and M.ModelOptions().pack_users() is None
+    monkeypatch.setenv("QWEN4_AR_PACK", "1")
+    assert M.ModelOptions(live=4).pack_users() == 4 and M.ModelOptions(live=16).pack_users() == 16
+    assert (
+        M.ModelOptions(live=32).pack_users() is None and M.ModelOptions(live=6).pack_users() is None
+    )  # no gain at 32, B | 16
+    assert M.ModelOptions(live=4, mtp_lanes=True).pack_users() is None
+
+    def run(opts, layer_cls):
+        log = []
+        model = M.Qwen4Model(
+            None, CFG, None,
+            layer_factory=lambda spec: layer_cls(spec.index, "gdn" if spec.kind == LINEAR else "qsa", log),
+            parts_factory=lambda build: FakeParts(log, True), hooks=RecordingHooks(log),
+            options=opts, driver=FakeDriver(log),
+        )  # fmt: skip
+        model.step(torch.arange(32), 0)
+        return log
+
+    log = run(M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=True), FakePackLayer)
+    assert [e[2] for e in log if e[0] == "mixer_pack"] == [
+        4
+    ] * 40  # every attn / mixer seam; the MoE seams stay unpacked
+    log = run(M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=False), FakePackLayer)
+    assert [e[2] for e in log if e[0] == "mixer_pack"] == [None] * 40
+    log = run(
+        M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=True), FakeLayer
+    )  # a layer without pack support: untouched
+    assert sum(e[0] == "mixer" for e in log) == 40
+
+
 def test_split_stage_ple_feed_overlaps_stage_a():
     model, log = make(split=True, trace=True)
     toks = torch.arange(32)

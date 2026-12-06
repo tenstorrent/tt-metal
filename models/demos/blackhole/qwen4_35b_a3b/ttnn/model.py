@@ -95,10 +95,19 @@ class ModelOptions:
     # ---- F-HC: the HC write of sub-block n is absorbed into the HC read of sub-block n + 1 (one program instead of two; bit-identical; default OFF,
     # env QWEN4_HC_ABSORB=1). The write stays a program at the stage / PLE / head boundaries. Needs a layer with ``hc_read_absorbed``.
     hc_absorb: bool = field(default_factory=lambda: os.environ.get("QWEN4_HC_ABSORB", "0") == "1")
+    # ---- F-HC PACK: the GDN / QSA (and, with the R1 packing writer, MoE) partials go to the all-reduce as the packed payload [1,1,32,64 B] (B live users
+    # in 2 / 4 / 8 / 16; ``ttnn/fused/ar_pack``); the HC write / absorbed read gather it. Default OFF, env QWEN4_AR_PACK=1. Plain decode only (not the MTP lanes).
+    ar_pack: bool = field(default_factory=lambda: os.environ.get("QWEN4_AR_PACK", "0") == "1")
 
     def __post_init__(self):
         if not 1 <= self.live <= self.users:
             raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
+
+    def pack_users(self) -> int | None:
+        """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
+
+        return self.live if self.ar_pack and ar_pack.supported(self.live) and not self.mtp_lanes else None
 
     @property
     def bconfig(self):
@@ -396,6 +405,10 @@ class Qwen4Model:
             R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
         ids = st.layers
         absorb = self.opts.hc_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
+        pack = self.opts.pack_users() if all(getattr(l, "supports_pack", False) for l in self.layers) else None
+        pk = (
+            {"pack": pack} if pack else {}
+        )  # the mixers hand the all-reduce the packed payload (the consumers detect it by its width)
         pend = None  # (layer, which, reduced, coef): a write deferred into the next read (``hc_absorb``); R is the residual BEFORE it
 
         def read(layer, which, R, pend):  # -> block, coef, R (the residual the read saw: R' when a write was absorbed)
@@ -414,7 +427,7 @@ class Qwen4Model:
             layer = self.layers[self.layer_ids.index(i)]
             lc = StepCtx(ctx.pos, ctx.gdn_phase, ctx.ple_phase, i)
             block, coef, R = read(layer, "attn", R, pend)
-            partial = layer.mixer(block, lc)
+            partial = layer.mixer(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "attn", partial)
             if absorb:
                 pend = (layer, "attn", reduced, coef)

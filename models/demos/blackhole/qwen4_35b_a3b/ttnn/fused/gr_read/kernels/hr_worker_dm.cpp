@@ -17,6 +17,9 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "api/compile_time_args.h"
 #include "hr_common.h"
+#ifdef HR_PACK_USERS
+#include "../../ar_pack/kernels/ar_pack.h"
+#endif
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
 void kernel_main() {
@@ -113,11 +116,21 @@ void kernel_main() {
                 gamma, gs, gamma_bytes, {.page_id = hidden_tiles * b + c}, {.offset_bytes = b * gamma_bytes}, trid3);
         }
 #ifdef HR_ABSORB
+#ifdef HR_PACK_USERS
+        // packed all-reduce payload (ar_pack): the column's B live rows are 2 runs of B * 32 B, the dead rows are
+        // zeroed (the zeroing is a NoC loopback read: the transaction-id barrier below does not cover it, the read
+        // barrier does)
+        ar_pack::gather_tile<HR_PACK_USERS>(noc, reduced, red, 0, c);
+#else
         noc.async_read<NocOptions::TXN_ID>(reduced, red, x_bytes, {.page_id = c}, {.offset_bytes = 0}, trid3);
+#endif
         noc.async_read<NocOptions::TXN_ID>(cprev, cv, 256, {.page_id = 0}, {.offset_bytes = 0}, trid3);
 #endif
         dataflow_kernel_lib::prepare_zero_tile<cb_zero>();
         noc.async_read_barrier<NocOptions::TXN_ID>(trid3);
+#ifdef HR_PACK_USERS
+        noc.async_read_barrier();  // the untagged gather reads and the dead-row zeroing
+#endif
         // gamma page b -> row 0 of tile b: columns 0..15 are words 0..15 of face 0, columns 16..31 words 256..271 of
         // face 1
         const CoreLocalMem<volatile uint16_t> src(gs.get_write_ptr());

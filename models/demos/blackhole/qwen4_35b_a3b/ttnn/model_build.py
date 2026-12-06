@@ -399,8 +399,12 @@ class ConverterLayer:
     def hc_read(self, which, R):
         return self.hc[which].read(R)
 
-    def mixer(self, block, ctx):
-        return self.mix.mixer(block, ctx.gdn_phase) if self.kind == "gdn" else self.mix.mixer(block)
+    supports_pack = True  # ``mixer(..., pack=B)`` returns the packed all-reduce payload, ``hc_write`` / ``hc_read_absorbed`` consume it (F-HC PACK)
+
+    def mixer(self, block, ctx, pack=None):
+        if self.kind == "gdn":
+            return self.mix.mixer(block, ctx.gdn_phase, pack=pack)
+        return self.mix.mixer(block, pack=pack)
 
     def moe(self, block, ctx):
         return self.moe_shard.partial(block)
