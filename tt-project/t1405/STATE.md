@@ -7,6 +7,7 @@ Part C (served Mystic, one pass of 4 Euler forwards, job 276): `ROWS mystic4 hed
   Hedgehog: H1-H6 hold by numbers; the AI look finds faults only text alone has on s42 and s44 = a miss for the landing.
   Orbit: MISSES (a) whole-frame luma at f120 (-3.017, 0 of 3 seeds) and (d) kept (0.265 against 0.285); (b), (c), (e), (g) hold.
   No cell commit, no note to sulphur: the coordinator decides.
-  Line (f): detached job vb1405c (rc file tt-project/state/runs/5065/vb1405c.rc); exabox jobs 259706 (picture, ended
-  05:44:58 PST) and 259709 (text, started 05:26:19 PST); it writes mystic4/ROWS-motion.txt; then post `ROWS mystic4-motion`.
+  Line (f): `ROWS mystic4-motion` posted 05:50 PST 12-06: dynamic_degree 1.0000 against 1.0000 (every clip 1.0), holds; part C stays a
+  MISS. Exabox jobs 259706 (05:22:01-05:44:58 PST) and 259709 (05:26:19-05:49:08 PST), both COMPLETED; nothing of ours runs there.
+- Hand-off: tt-project/state/runs/5065/result.json (status done). Nothing is left to run.
 Notes are built by notes1405m.py (part B Mystic) and notes1405c.py (part C) from the section files; texts under notes/.

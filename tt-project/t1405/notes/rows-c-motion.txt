@@ -1,0 +1,8 @@
+ROWS mystic4-motion: line (f) holds: VBench dynamic_degree on the orbit scene is 1.0000 with text alone against 1.0000 with the picture in the prompt (3-seed means; every clip of both arms scores 1.0). Part C's verdict does not change: MISS, by lines (a) and (d) of ROWS mystic4 orbit and by the look on the hedgehog; no cell commit, no note to sulphur, the coordinator decides.
+  Mystic v1tm025, one pass of 4 Euler forwards, blx04 job 276 on head f0920c13c067; raw export (x264 veryfast crf 17, mbtree=0)
+  arm                               s42      s43      s44     mean
+  picture in prompt (key 1)      1.0000   1.0000   1.0000   1.0000
+  text alone (key 0)             1.0000   1.0000   1.0000   1.0000
+  line (f): text alone's 3-seed mean not lower than the picture arm's by more than 0.10: 1.0000 against 1.0000 (+0.0000): holds
+  Scored through fasth3-score on the raw export of blx04 job 276's six orbit clips. Exabox Slurm jobs (CPU only, each a 30-minute batch that ended by itself): job 259706, node bh-glx-110-a08u14, 05:22:01 to 05:44:58 PST 12-06, COMPLETED rc=0, the 3 picture-arm clips; job 259709, node bh-glx-110-a02u14, 05:26:19 to 05:49:08 PST 12-06, COMPLETED rc=0, the 3 text-arm clips (tt-project/exabox/JOBS.md lines 320-321). Nothing of task 1405 runs on exabox now: both jobs ended and the scoring driver exited rc=0 at 05:49 PST (tt-project/state/runs/5065/vb1405c.rc).
+  Files: /home/smarton/fasth3/private/blur-textonly/mystic4/ROWS-motion.txt, /home/smarton/fasth3/private/blur-textonly/mystic4/vbench-motion.json, per-clip logs /home/smarton/fasth3/private/blur-textonly/mystic4/vb/c3-ex6-10-m4{one,zero}-s{42,43,44}.dd.log; rule .../mystic4/RULE-MYSTIC4.txt (sha256 76e8ae82...)
