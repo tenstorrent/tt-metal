@@ -272,7 +272,8 @@ class Device:
                 stage=global_config.counted_stage,
                 test_name=str(self.config.test_name),
                 variant_id=self.config.variant_id,
-                sentinel=id(global_config.sentinel),
+                # the object, not its id: a freed sentinel's address can be reused
+                sentinel=global_config.sentinel,
                 run_type=global_config.perf_run_type,
             )
         )
@@ -379,7 +380,7 @@ def test_counters_on_launch_plan(sandbox, monkeypatch, name, stage_count):
         for stage in range(1, stage_count + 1)
     ]
     assert len({b.variant_id for b in device.builds}) == stage_count
-    assert len({b.sentinel for b in device.builds}) == stage_count
+    assert len({id(b.sentinel) for b in device.builds}) == stage_count
     # each launch runs the variant its stage built
     built = {b.stage: (b.test_name, b.variant_id) for b in device.builds}
     assert all((x.test_name, x.variant_id) == built[x.stage] for x in device.launches)
