@@ -26,3 +26,10 @@ Read STATE.md first. This file holds what a resumed run needs beyond it.
   (log state/runs/5086/out/clip-3.log). On 3a5a9adc668d the same test passes (ttp checks, 5 reruns). Goes in self_check.
 - Run 5086 handed off waiting 08:42 PST on hdt1409 (sulphur's hold on blx04, set 07:20 PST, expires 13:20 PST at most;
   the chain retries its submit every 60 s, up to 1000 tries).
+- Run 5092 (12-06 09:30 PST): review task 1410 passed 3a5a9adc668d with two small notes; the commit was amended to
+  74d30a3909cd (flicker figures x1.05 window and x1.17 whole frame in comment and message; test row's trailing
+  comment removed). The base-commit failing result above still stands for the new head: the test row is the same
+  line without its comment. First head test (job 326) passed on 3a5a9adc668d: H4x and H4u crc32 b0de2b74, latent
+  65f2acbb26b678a5, t2va 0 pictures, 7 forwards; H14u crc32 5b046453, fl2va 1 picture, 4 forwards. Its records are
+  in out/hd-3a5a9adc668d. The new head's test is chain hdt2 (detached hdt1409b, job 329), rc
+  state/runs/5092/hdt1409b.rc; hd.commit names 74d30a3909cd.
