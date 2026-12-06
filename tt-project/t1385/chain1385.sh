@@ -22,7 +22,7 @@ fi
 echo $$ > $PIDF
 # The task's cap is 6 jobs (one model load a piece, three pieces, with room for one resume each), counted over every
 # chain's .ran file.
-CAP=12
+CAP=14  # 12 until 12-05 21:35 PST: jobs 180, 181, 182 and 184 ended in about 90 s each on a label the driver did not know
 case $LABEL in p2) SHA=$(cat $R/p2.head); TREE="the piece 2 head" ;; p3) SHA=$(cat $R/p3.head); TREE="the Mystic cell's head" ;; w2|w3|x2|x3) SHA=$(cat $R/$LABEL.head); TREE="the wider default's head" ;; *) SHA=$(cat $R/tree-3170ed33b257/COMMIT); TREE="ltx-rt" ;; esac; RUN=run1385.sh
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true

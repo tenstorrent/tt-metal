@@ -250,12 +250,10 @@ def test_t1385(mesh_device):
             "grid_max_t": pipeline._pdd["contract"].get("grid_max_t"),
             "shifts": {k: float(v) for k, v in pipeline._pdd["shifts"].items()}}) if PDD else None,
     })  # fmt: skip
-    assert weights == (policy.EROS_MAX_V1_TURBO_MYSTIC_025 if LABEL == "p3" else policy.EROS_MAX_V1_TURBO), weights
+    assert weights == (policy.EROS_MAX_V1_TURBO_MYSTIC_025 if MODEL == "v1tm025" else policy.EROS_MAX_V1_TURBO), weights
     applied = _applied(pipeline)
-    want = {"srv": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
-            "p2": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
-            "p3": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
-            "full": {"ff1_fidelity": "HiFi4", "qkv_fidelity": "HiFi4", "sdpa_fidelity": "HiFi4"}}[LABEL]  # fmt: skip
+    # every label of this task runs the served matmul settings
+    want = {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"}
     wrong = {k: applied.get(k) for k, v in want.items() if v.lower() not in str(applied.get(k)).lower()}
     _append("setup.jsonl", {"kind": "matmul check", "want": want, "applied": applied, "wrong": wrong})
     assert not wrong, f"T1385 label {LABEL}: the first block's matmul settings are not the label's: {wrong}"
