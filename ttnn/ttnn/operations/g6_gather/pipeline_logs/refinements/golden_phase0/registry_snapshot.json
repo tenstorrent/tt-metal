@@ -1,0 +1,18 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16"
+    ],
+    "layout": [
+      "TILE"
+    ],
+    "alignment": [
+      "tile_aligned"
+    ],
+    "dim": [
+      3
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}

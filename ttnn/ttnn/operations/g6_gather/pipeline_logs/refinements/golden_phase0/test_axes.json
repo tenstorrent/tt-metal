@@ -1,0 +1,62 @@
+{
+  "eval/golden_tests/g6_gather/test_golden.py::test_op[1x1x32x2048-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op[1x1x32x32768-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op[1x1x1024x256-alignment=tile_aligned-dim=3-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x1024x256-alignment=tile_aligned-dim=3-dtype=FLOAT32-layout=TILE0]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x32x2048-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE0]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x32x32768-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE0]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x32x2048-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE1]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x1024x256-alignment=tile_aligned-dim=3-dtype=FLOAT32-layout=TILE1]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x32x32768-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE1]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_gather/test_golden.py::test_op_loose[1x1x32x32768-alignment=tile_aligned-dim=3-dtype=BFLOAT16-layout=TILE2]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "dim": 3,
+    "alignment": "tile_aligned"
+  }
+}
