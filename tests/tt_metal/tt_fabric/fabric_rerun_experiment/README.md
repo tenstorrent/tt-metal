@@ -1,0 +1,268 @@
+# Fabric rerun experiment: can tt-metal main rerun a two-host fabric job without a reset?
+
+Plan and implementation design, tt-metal PR (the tt-blaze draft #7276 was closed in its favour). Nothing in this
+directory is implemented or has run; the pieces below are what the follow-up commits add, in the order listed. The companion canvas (`plan.html`, published at
+<https://claude.ai/artifact/RJPNFXSp26MjyJN61HyyGn>) is the same plan as a page.
+
+## 1. Background
+
+tt-metal issue [#56902](https://github.com/tenstorrent/tt-metal/issues/56902) asks for a distributed job that ends
+and restarts without `recover.sh`: no `tt-smi` reset, no cluster validation, no retrain between runs (requirements
+R5 and R6 of the teardown plan, tt-blaze [#6298](https://github.com/tenstorrent/tt-blaze/pull/6298)). The launcher
+half is merged (tt-metal [#65121](https://github.com/tenstorrent/tt-metal/pull/65121): `tt-run` and the
+`tt-run-rank` wrapper stop a job gracefully and name the failing rank). The rank half is in review (tt-metal
+[#64546](https://github.com/tenstorrent/tt-metal/pull/64546): polled waits, `teardown()`). Neither touches the
+device: on main today the device teardown (router termination, eth cores back to base firmware, RISC reset) runs
+on a clean exit only.
+
+What a clean close does on main, per rank, read from the code at `7f8f59947d1` (main 2026-12-03):
+
+1. `MeshDeviceImpl::close_impl`: an MPI barrier across all ranks, then the dispatch teardown (TERMINATE to the
+   command queues, `wait_for_dispatch_cores`).
+2. `FabricFirmwareInitializer::teardown`: the termination word to each tensix mux core and to each chip's
+   **master router only**; no wait for `EDMStatus::TERMINATED`.
+3. On the device, `fabric_router::teardown` (`router_init.hpp`): drain the receiver channels' NoC transaction
+   ids, reset the NoC counters, relay the termination word to the subordinate routers, write TERMINATED.
+   It does **not** wait for the Ethernet TXQ to go idle, drain the RXQ, restore the TXQ configuration it
+   changed (ACCEPT_AHEAD, packet mode, resend mode), or tell the peer router.
+4. `RiscFirmwareInitializer::teardown`: on Blackhole in 2-ERISC mode, clear the metal run flag, wait for base
+   firmware's heartbeat (bounded, a timeout is logged as "Skipping RISC reset"), reset ERISC1, leave ERISC0 in base
+   firmware; clear `routing_enabled`. Link training is never touched.
+5. UMD close; `MPI_Finalize` at exit.
+
+The only cross-rank synchronisation is the barrier in step 1. After it each host terminates its routers and
+returns its eth cores to base on its own clock, so host A can be resetting ERISC1 while host B's routers still
+send into A's link, with resend mode on. Every failure ending (Ctrl-C, a raise, a death, a timeout) skips 2 to 4
+entirely: the routers keep running until the next process's open reclaims the **local** chips
+(`terminate_active_ethernet_cores_on_all_chips`, `exit_erisc_kernel`, the POSTCODE poll, a RISC reset, zeroed
+sender bookkeeping in `configure_fabric_cores`). The full trace is in the "what is left" canvas
+(<https://claude.ai/artifact/PSPKGV1YrxG92jau8WoEag>, group A).
+
+Link retraining on main exists only in cluster validation (`tools/scaleout/validation/utils/ethernet_link_api.cpp`:
+`ETH_MSG_PORT_ACTION` down, a barrier across hosts, `ETH_MSG_PORT_REINIT_MACPCS`; the eth core must be in base
+firmware first, `return_links_to_base_firmware`). Nothing in the runtime path retrains; Piotr's drafts
+tt-metal #67080 / #67092 / #67098 move that code into the control plane at startup.
+
+## 2. The question
+
+For a fabric workload across two cabled Blackhole galaxies on tt-metal main, with no PR under test:
+
+- does a **clean close** really leave every router TERMINATED and every active eth core in base firmware, with
+  the links trained and the counters flat, and does the immediate rerun open at baseline speed with no reset;
+- which **stresses on a clean close** break that: full Ethernet buffers at the moment of the termination word,
+  a backpressured receiver, a worker left connected, a link down under the close, a long soak before it, 2-ERISC
+  vs single-ERISC, fast dispatch over fabric, 1D vs 2D;
+- how many cycles it holds (drift in open time, resends, retrains);
+- and, as expected-fail cells built but not run in the first pass, what each **failure ending** leaves behind.
+
+Everything is test code. No change under `tt_metal/` is part of this experiment.
+
+## 3. Hypotheses
+
+| # | hypothesis | expected on main | cells | decided by |
+|---|---|---|---|---|
+| H1 | link training is untouched by any ending; the links are up before the rerun | true | all | census: every link up, both hosts, cross-host included; Retrain Count delta 0 |
+| H2 | after a clean close every router reads TERMINATED and every active eth core is at base FW | true | S0 | census: router status word, eth firmware stage per erisc |
+| H3 | after a death the routers are left running and the next open reclaims them when both hosts rerun together | true | E1 E3 E4 E6 | rerun opens; no sync timeout, no "Try resetting the board", no CHIP_IN_USE wait |
+| H4 | startup skew on the rerun after a death exceeds the 10 s router-sync window at times | sometimes | E-cells, V2 | sync timeout at 10 s vs 60 s; the per-host "Initializing Fabric" timestamps |
+| H5 | a rank that raises hangs the job until the clock (P1); the survivor dies in close (P3); the rerun opens | true | E2 | the job ends only at `--job-timeout`; the wrapper's line; rerun verdict |
+| H6 | stale traffic from a dead peer dirties the next session's counters | unknown | E3 E5 | the rerun's first traffic; TXQ Resends / RXQ Drops deltas across the dead link |
+| H7 | nothing survives any ending on either host | true | all | host census on both hosts |
+| H8 | repeating the cycle does not degrade | unknown | stress | per-cycle open time, counters, verdict |
+| H9 | a clean close under traffic leaves Ethernet-side residue (TXQ not waited, RXQ not drained) that the next session's zeroed counters absorb or trip over | unknown | S1 S2 | counters at the rerun's handshake vs their init values; the rerun's first traffic |
+| H10 | a clean close cannot complete when a link is down under it: a sender stuck on the dead link's TXQ never reaches its round boundary and never sees the termination word | true, from the code | S11 | TERMINATED missing on that chip; the heartbeat-wait line; the rerun after a directed retrain |
+
+## 4. The matrix
+
+### Workloads (all through tt-run, dual-galaxy MGD, two hosts)
+
+| id | command | exercises | length |
+|---|---|---|---|
+| W1 | `tt-run --tcp-interface ens5f0np0 --mesh-graph-descriptor tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto --hosts A,B ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter=MultiHost.TestDualGalaxyFabric2DSanity` | control plane, fabric 2D on 64 chips, a traffic pass, clean close (the CI's own dual-galaxy row, `tests/scripts/multihost/run_dual_galaxy_tests.sh`) | 1 to 2 min |
+| W2 | same launch, `./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_stability_short_running.yaml` with `--num-packets` sized to 3 min | sustained cross-host traffic, so an ending or a stress lands with every link loaded | 3 min |
+| W3 | same launch, `pytest tests/tt_metal/tt_fabric/fabric_rerun_experiment/test_ttnn_open_op_close.py` (a copy of tt-blaze's `tools/teardown_probe/hw/test_hw_probe.py` probe) with `TEARDOWN_FABRIC=FABRIC_2D`, one 8x4 mesh per rank | the ttnn path with fault points (after open, after the op, in close) | 1 min |
+| W4 | same launch, the new `test_fabric_close_stress` gtest (section 6.3) with its case knob | the S1 to S4 stresses: kernels still running when the fixture's close runs | 1 to 2 min |
+
+### Endings
+
+Pass 1 runs E0 only. E1 to E6 are built into the driver as expected-fail cells (recorded as `xfail: not run`
+unless `--include-failures`), so the matrix is complete when main changes.
+
+| id | ending | injection | expected on main |
+|---|---|---|---|
+| E0 | clean | none | full teardown; the baseline |
+| E1 | Ctrl-C at tt-run | SIGINT to tt-run on the "traffic started" line | tt-run relays SIGTERM; a main rank has no handler and dies of it; routers left running; 130 |
+| E2 | rank 1 raises (W3) / asserts (W1) | `TEARDOWN_FAULT=raise@after_op` on rank 1 | P1: the job hangs until `--job-timeout`; P3: the survivor dies in close; routers left running |
+| E3 | rank 1 SIGKILL mid-traffic | SIGKILL the rank pid on host B on the traffic line | the wrapper reports 137 and stops the job; the survivor's barrier gets PROC_FAILED, throws out of the destructor; routers left on both hosts |
+| E4 | `--job-timeout` mid-traffic | `--job-timeout 60` on a 3 min W2 | SIGTERM to every rank, they die, 241 |
+| E5 | the daemon on host B dies | `kill -9` prted on host B on the traffic line | B's wrapper stops its rank; prterun ends the job; A's survivor dies in close |
+| E6 | every rank SIGKILLed at once | SIGKILL all rank pids on A and B within 100 ms | nothing on either host ran any teardown |
+
+### The clean case, stressed (pass 1)
+
+| id | case | stresses | how (test code) | expected on main | pass |
+|---|---|---|---|---|---|
+| S0 | plain clean close, W1/W2/W3 | the baseline | as is | every router TERMINATED, every eth core at base FW, rerun at baseline speed, counters flat | that, 10 cycles |
+| S1 | close with traffic in flight on every link | TXQ never waited, RXQ never drained, senders mid-write into a terminating router | W4: senders on every chip stream to a neighbour with no completion wait, slow dispatch; the test body returns with the kernels running | routers reach TERMINATED; the next session may see late credit traffic (counters not at init, or a hang in its first traffic) | TERMINATED on all; rerun opens, its traffic passes; no resend/drop delta |
+| S2 | cross-host links saturated at close | no cross-rank sync after the termination word; resend mode always on | W4 aimed at the remote mesh only; variant one direction | B blocks on credits that never come until B terminates; late frames into A; A's rerun may report the inter-host router at STARTED | as S1, plus both hosts' terminate and return-to-base timestamps |
+| S3 | receiver backpressured at close | buffers full, credits exhausted when the word arrives; the trid drain against a sink that stopped reading | W4 with a sink that consumes N pages then stops | the sender step is non-blocking so the round boundary is reached; TERMINATED written | TERMINATED on all within the heartbeat wait; no "Skipping RISC reset" |
+| S4 | worker left connected | a sender channel still connected at termination; the #42429 `close_finish` spin | W4: a kernel that opens its connection and exits without `close()`; variant: `close()` after the termination word | first harmless (zeroed at open); second may spin until the tensix reset ends it | close ends within the bound; TERMINATED; rerun opens |
+| S5 | open/close with no traffic, 50 cycles | drift | W3 with the op skipped, looped | flat | open time within 1.5x of cycle 1 at cycle 50; counters flat; nothing left |
+| S6 | 30 min soak, then close | accumulated resends and retrains meeting the teardown | W2 sized to 30 min | flat on a healthy pair; on a weak link Uncorr CW rising and a retrain under load | TERMINATED, base FW, rerun opens; the counters are the record |
+| S7 | single-ERISC vs 2-ERISC | the erisc syncs and the heartbeat wait exist only in 2-ERISC mode | S0 and S1 with `TT_METAL_DISABLE_MULTI_AERISC=1` | both pass idle; S1 single-ERISC resets a router mid-drain | as S1 per mode |
+| S8 | fast dispatch over fabric vs slow | the dispatch teardown's unbounded wait sits before the router termination | S0/S1 fast dispatch, with and without `TT_METAL_OPERATION_TIMEOUT_SECONDS=30` | pass; the wait length is the measurement | as S1; dispatch wait time |
+| S9 | 1D vs 2D, mux on | more routers, VC1/VC2, the mux termination word, the master's fan-out mask | W3 with `TEARDOWN_FABRIC` 1D and 2D | pass; 2D leaves more to drain | TERMINATED on every router and mux |
+| S10 | skew at close | the barrier removes skew before the termination word; the real skew is after it | timestamps on every cell; control: a 20 s sleep on rank 1 before close | seconds; a post-barrier skew cannot be injected without a code change | recorded |
+| S11 | a link down at close | a sender stuck in `eth_txq_is_busy` on a dead link never sees the termination word; the master never writes TERMINATED | mid-traffic, `ETH_MSG_PORT_ACTION` down on one link through the mailbox (as cluster validation does), then a clean close; a directed retrain before the rerun | the close does not complete on that chip: routers at READY, "Skipping RISC reset", the rerun's sync timeout on that router unless the reclaim works | whether the rerun opens after the retrain with no reset |
+
+Order: S0 (10 cycles), S5, S1 to S4 (one gtest with knobs), S7/S8/S9, S6, S11 last.
+
+### Variants
+
+V1 fabric 1D vs 2D; V2 `TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS` 10000 vs 60000 on the rerun (skew vs stale
+router); V3 `TT_METAL_OPERATION_TIMEOUT_SECONDS=30` vs unset on the faulted run; V4 rerun host A alone first
+(single-galaxy MGD) then both.
+
+## 5. The protocol, one cell
+
+```
+census C0 (both hosts) -> W under E/S (bounded, 900 s) -> census C1 -> W clean, no reset -> census C2 -> verdict
+```
+
+No reset is ever issued by the driver. One `recover.sh` at the start of the Slurm job gives a known baseline;
+from then on the cells run back to back. A rerun that fails ends the chain: the failure is recorded with its
+census, the operator decides whether to reset and resume (`--resume-from`), and that reset counts against R6.
+S11's directed retrain is the cluster-validation protocol (`run_cluster_validation --mode LINK_RETRAIN` on the
+one link) and is recorded as such.
+
+### The census (read-only, both hosts)
+
+| what | how | for |
+|---|---|---|
+| every link: port status, Link, RX Link Up, Retrain Count, CRC, Corr/Uncorr CW, ERR_STAT, TXQ Resends, RXQ Drops, heartbeat, eth FW version | `tools/triage/check_eth_status.py` (tt-exalens). Without Inspector data it reads on-host links only: the census runs it over every channel of every chip so the cross-host QSFP links are included | H1, H6, H9 |
+| every active eth core: the eth firmware stage per erisc (base FW, metal FW, a kernel, in reset) | same tool | H2, H3 |
+| every router: the status word at `edm_status_address` (STARTED 0xa0b0c0d0, REMOTE_HANDSHAKE_COMPLETE 0xa1b1c1d1, LOCAL_HANDSHAKE_COMPLETE 0xa2b2c2d2, READY_FOR_TRAFFIC, TERMINATED) and the termination word | tt-exalens `read_word_from_device` at the address the job logs at init ("Fabric Router Sync: master chan=…, sync address=0x…"); the enum is `EDMStatus` in `tt_metal/fabric/hw/inc/edm_fabric/` | H2, H3, H10 |
+| host side: pids holding `/dev/tenstorrent/*`, `/dev/shm/TT_UMD_LOCK.*`, Open MPI shm and session dirs, processes of the job tag | the device and host census in `fabric_census.py` (from tt-blaze's `device_census.py`), over ssh on both hosts | H7 |
+| from the logs: per-host time from launch to "Initializing Fabric", the sync outcome, "Try resetting the board", "Skipping RISC reset", "Waiting for lock", the wrapper's stop line, tt-run's job end line, each host's fabric-terminate and return-to-base timestamps | the driver parses tt-run's output | H4, H5, S10, the verdict |
+
+### Verdict per cell
+
+- **R5, no reset needed**: the rerun opened (control plane up, fabric synced, the workload passed), no reset between.
+- **R6, no retrain, no validation**: every link up before the rerun; Retrain Count, CRC, Uncorr CW deltas 0
+  across the cell; no link in "Retraining"; open time within 1.5x of the S0 baseline.
+- **device state after the ending**: routers TERMINATED and eth at base (clean) or routers running and eth in
+  kernel (death); recorded, not graded.
+- **nothing left**: the host census diff is empty on both hosts.
+
+## 6. Implementation plan
+
+Everything lives under `tests/tt_metal/tt_fabric/fabric_rerun_experiment/` in this repo: the plan, the census, the driver and its YAML, the
+sbatch, the ttnn probe and the close-stress gtest. The census and the driver start from tt-blaze's
+`tools/teardown_probe/hw/device_census.py` and `run_hw_array.py` (tt-blaze #6298), copied here so the experiment
+needs only tt-metal.
+
+### 6.1 Checkout and build (0.5 d)
+
+- `/data/rsong/tt-metal-main-exp`: origin/main, built with tests so `fabric_unit_tests`, `test_tt_fabric`,
+  `test_system_health`, `tt-run-rank` and `run_cluster_validation` exist (`./build_metal.sh --build-tests`,
+  `CC=clang-20 CXX=clang++-20`, the kernel cache on `/data`). tt-exalens in the venv for the census.
+- On NFS so both galaxies run the same binaries; `TT_METAL_HOME` points at it in the sbatch.
+
+### 6.2 `tests/tt_metal/tt_fabric/fabric_rerun_experiment/fabric_census.py` (1 d)
+
+- `snapshot(hosts, job_log=None) -> dict`: runs on each host over ssh: `tools/triage/check_eth_status.py` over all
+  chips and channels (JSON out), the router status and termination words for every active eth core when a job log
+  gave the sync address (else skipped and marked), the device census (fd holders, UMD locks, tt-smi snapshot) and
+  the host census (processes of the job tag, Open MPI shm and session dirs).
+- `diff(a, b) -> dict`: per link the counter deltas and state changes; per router the status transition; the
+  host-side additions and removals.
+- JSON schema: `{"t", "hosts": {host: {"links": {(dev, chan): {...}}, "routers": {(dev, chan): {"status",
+  "term"}}, "eth_stage": {(dev, erisc): str}, "fd_holders", "umd_locks", "procs"}}}`.
+- Read-only. Never opens a device through metal; tt-exalens reads L1 and the eth mailbox region without
+  touching training.
+
+### 6.3 `test_fabric_close_stress` gtest (1.5 d)
+
+- `tests/tt_metal/tt_fabric/fabric_rerun_experiment/test_fabric_close_stress.cpp`, built into `fabric_unit_tests` and run through tt-run on both
+  hosts like `MultiHost.*`; a mesh fixture on the dual-galaxy MGD, slow dispatch.
+- Knob `TT_FABRIC_CLOSE_STRESS_CASE`: `flood_all` (S1), `flood_remote` (S2, targets only the other mesh;
+  `flood_remote_oneway` for one direction), `sink_stops` (S3, a receiver that consumes
+  `TT_FABRIC_CLOSE_STRESS_SINK_PAGES` then spins), `connect_no_close` (S4a), `close_after_term` (S4b: the worker
+  waits for the router's termination word in L1, then calls `close()`).
+- Senders reuse `edm_fabric_writer.cpp` / `fabric_traffic_generator.cpp` / the linear-API senders with a
+  termination flag the test never sets; the sink is a small new kernel. The test body returns with the kernels
+  running; the fixture's `close` does the teardown. The test asserts nothing after close (the census does);
+  it asserts only that the kernels were launched and traffic was flowing (a counter read before return).
+- Test code only; no change under `tt_metal/`.
+
+### 6.4 `tests/tt_metal/tt_fabric/fabric_rerun_experiment/fabric_rerun_experiment.py` (1 d)
+
+- Built on tt-blaze's `run_hw_array.py`: a YAML (`fabric_rerun_2host.yaml`) lists the hosts, the workloads W1 to W4 with
+  their commands, the endings E0 to E6 with their injection (log-line regex, target rank or host, signal), the
+  stresses S0 to S11 (workload, knobs, repeat count), and the variants.
+- Injection as in the mapper runner: a regex on tt-run's output names the moment; the action is a signal to
+  tt-run, to a rank pid on a named host (over ssh, found by the job tag), to prted on a host, or the S11
+  mailbox port-down through a helper that calls `run_cluster_validation --mode LINK_RETRAIN`'s port-down path
+  on one link (same tool, `--skip-reinit` or the equivalent; to be confirmed when written).
+- Per cell: C0, the run (bounded), C1, the rerun (bounded), C2, verdict, one JSON record under
+  `results/fabric_rerun/<jobid>/<cell>.json` and the two tt-run logs.
+- `--include-failures` enables E1 to E6; by default they are recorded as `xfail: not run`.
+- `--resume-from <cell>`; never resets; stops the chain when a rerun fails.
+- `build_rerun_report.py` renders the results table and the per-cycle trend into `plan.html`'s Results section
+  (the same page, republished).
+
+### 6.5 `tests/tt_metal/tt_fabric/fabric_rerun_experiment/fabric_rerun_2host.sbatch` (0.5 d)
+
+- `#SBATCH -N 2 --exclusive -t 06:00:00`, partition `bh_sc36_2_120c_pod1` (or `bh_rev_c_sp4_A2A9`), the pair
+  passed in ring order; the leaked-MCA cleanup and the `/data` TMPDIR from `blaze_k26_teardown.sbatch`; the
+  health check; one `recover.sh` at the start (the baseline); then the driver.
+- Logs under `/data/rsong/jobs/fabric_rerun/<jobid>/`.
+
+### 6.6 Dry run on the mock (0.5 d)
+
+The matrix against the dual-galaxy mock on the sandbox through tt-run: mock skips the fabric teardown, so
+the device census is empty, but the injection, the parsing, the verdict logic and the expected-fail handling
+are exercised end to end.
+
+### 6.7 Hardware pass 1 (0.5 d) and stress (1 d)
+
+Pass 1: E0 under S0 to S11 once, S0 ten times (about 3 h). Stress: 3 rotations of S0 to S4 on W2, then V1 to
+V4 and the modes on the cells that failed or were marginal (about 5 h). Then the report (0.5 d).
+
+Total about 7 engineer-days and 1.5 galaxy-pair days.
+
+## 7. How it will be run
+
+```sh
+# build (once)
+cd /data/rsong/tt-metal-main-exp && CC=clang-20 CXX=clang++-20 ./build_metal.sh --build-tests
+
+# dry run on the sandbox, mock dual galaxy, no device
+E=tests/tt_metal/tt_fabric/fabric_rerun_experiment
+python3 $E/fabric_rerun_experiment.py $E/fabric_rerun_2host.yaml --mock --dry-run
+
+# the hardware job (only when told): two cabled galaxies in ring order
+sbatch -p bh_sc36_2_120c_pod1 --nodelist=bh-glx-120-c01u02,bh-glx-120-c01u08 $E/fabric_rerun_2host.sbatch   # pass 1
+RERUN_ROTATIONS=3 sbatch ... $E/fabric_rerun_2host.sbatch             # the stress rotations
+RERUN_INCLUDE_FAILURES=1 sbatch ... $E/fabric_rerun_2host.sbatch      # E1..E6, later, when main changes
+
+# the report
+python3 $E/build_rerun_report.py results/fabric_rerun/<jobid>/
+```
+
+Rules: one Slurm job at a time; no reset is issued after the baseline; a failed rerun stops the chain and the
+operator decides; nothing is submitted to hardware until the host pair and the go are confirmed.
+
+## 8. What the outcomes mean
+
+- Every rerun opens: main already meets R5 for a clean close on two hosts; the plan's A1 (confirm TERMINATED)
+  and A4 (reclaim a dirty fabric at open) become readback and speed, and the eth-side drain is about
+  correctness under traffic, measured by H9's counters.
+- A rerun fails with a router-sync timeout: V2 says whether it is skew (passes at 60 s) or a stale router (fails
+  at 60 s too; the stage table names it); the census says what state it was in. That is A4's input.
+- A link retrains or goes down: the ending that did it and the counters at C1 are the evidence for the link
+  items (B2, B4) and contradict H1; the most important finding this experiment can make.
+- Something is left on a host: a tt-run bug or the cross-host case of tt-metal #66310; the census names the pid.
+- S11 needs a reset after the retrain: the clean close cannot be trusted under a dead link until the router's
+  teardown checks the termination word inside its send loops (a fabric change, out of scope here, recorded for
+  the plan).
