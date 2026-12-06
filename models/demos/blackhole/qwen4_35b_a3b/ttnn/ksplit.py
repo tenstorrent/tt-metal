@@ -240,6 +240,12 @@ def kv_row(v: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return torch.cat([v.bfloat16(), torch.ones(ONES, dtype=torch.bfloat16), k.bfloat16()])
 
 
+def kv_rows(v: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """History rows: v, k [..., HD] -> [..., KV_WIDTH] = [V | ones | K] (bf16), the pool layout of the K-split chain."""
+    ones = torch.ones(*v.shape[:-1], ONES, dtype=torch.bfloat16)
+    return torch.cat([v.bfloat16(), ones, k.bfloat16()], dim=-1)
+
+
 def query_rows(qn: torch.Tensor, ks: KSplit) -> torch.Tensor:
     """Sparse query of ONE head: qn [lanes, HD] (normalized + roped) -> [rows, KV_WIDTH]: zeros over V | ones, the lane's q replicated on its k rows."""
     out = torch.zeros(ks.rows, KV_WIDTH, dtype=torch.bfloat16)

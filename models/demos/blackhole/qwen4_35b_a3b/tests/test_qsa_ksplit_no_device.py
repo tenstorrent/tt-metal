@@ -225,3 +225,54 @@ def test_flag_off_keeps_chain_options(monkeypatch):
     assert qf.chain_options()["ksplit"] is True
     monkeypatch.setenv(qf.ENV_KSPLIT, "0")
     assert qf.chain_options() == off
+
+
+# ---- integration with the real StepInputs tables (ttnn is imported for QsaShape / StepInputs; no device) -----------------------------------------
+def _real_shape(users, ctx=8320):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import QsaShape
+
+    return QsaShape(
+        hidden=2048, q_heads=8, kv_heads=1, head_dim=256, rope=64, idx_heads=4, idx_dim=128, ratio=4, budget=2048,
+        users=users, ctx=ctx, pad_to=2112,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("lanes,k", [(2, 16), (4, 8), (8, 8), (2, 4)])
+@pytest.mark.parametrize("row0", [0, 16])
+@pytest.mark.parametrize("pos", [0, 3, 100, 2047, 2055, 4000])
+def test_chain_tables_split_selection_matches_k1(lanes, k, row0, pos):
+    """``QsaChipStock.ksplit_host`` on the real ``StepInputs.host`` tables: the K-split selection (emulated like the kernel) holds the K=1 row's tokens."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import QsaChipStock, StepInputs, block_offsets_host
+
+    s = _real_shape(lanes)
+    cos = sin = torch.zeros(s.ctx, s.rope)
+    host = StepInputs(s, row0, cos, sin).host(pos)
+    ks = ksp.KSplit(k, lanes)
+    chain = SimpleNamespace(ks=ks, row0=row0)
+    split = QsaChipStock.ksplit_host(chain, host)
+    for name in ("keep_bits", "fill"):
+        assert tuple(split[name][0].shape) == (1, 1, ks.rows, ks.cols)
+        assert split[name][1:] == host[name][1:]
+    assert all(split[n] is host[n] for n in host if n not in ("keep_bits", "fill"))
+    g = torch.Generator().manual_seed(pos + k)
+    ids = torch.randint(0, (s.ctx // 4), (ksp.TILE, ksp.TOPK), generator=g)
+    keep1, fill1 = (host[n][0].reshape(ksp.TILE, -1).to(torch.int64) for n in ("keep_bits", "fill"))
+    one = ksp.selection_ref(ids, block_offsets_host(s, row0).to(torch.int64), keep1, fill1)  # K=1 rows (user = lane)
+    keep_s, fill_s = (split[n][0].reshape(ks.rows, -1).to(torch.int64) for n in ("keep_bits", "fill"))
+    view = ids.reshape(ksp.TILE * k, ks.ids_per_row)[row0 * k : (row0 + lanes) * k]
+    got = ksp.selection_ref(view, ksp.split_offsets(s.ctx, list(range(lanes)), ks), keep_s, fill_s)
+    for lane in range(lanes):
+        ref = one[row0 + lane]
+        mine = torch.cat([got[ks.row(lane, sp)] for sp in range(k)])
+        assert torch.equal(mine[mine != ksp.SENT], ref[ref != ksp.SENT]), (lane, pos)
+    # the chain's own ksplit_host is the identity without a K-split
+    assert QsaChipStock.ksplit_host(SimpleNamespace(ks=None, row0=row0), host) is host
+
+
+def test_kv_rows_layout():
+    v, k = torch.randn(3, 5, ksp.HD), torch.randn(3, 5, ksp.HD)
+    r = ksp.kv_rows(v, k)
+    assert r.shape == (3, 5, ksp.KV_WIDTH) and (r[..., ksp.HD : ksp.K_COL] == 1).all()
+    assert torch.equal(r[..., ksp.K_COL :], k.bfloat16()) and torch.equal(r[..., : ksp.HD], v.bfloat16())

@@ -135,6 +135,10 @@ class QsaPrefill:
     ):
         """``chain`` = the QsaChipStock whose pool this prefill fills; ``w`` = the chip's QsaWeights shard (same host weights the chain was built from);
         cos_tab / sin_tab [positions, rope] bf16 (the chain's StepInputs tables)."""
+        if getattr(chain, "ks", None):
+            raise NotImplementedError(
+                "QsaPrefill writes the plain 512-wide [V|K] pool rows; the K-split pool (544 wide, ones column, QWEN4_QSA_KSPLIT=1) needs the prefill to write [V|1|K] (F-QSA a follow-up)"
+            )
         self.dev, self.chain, self.s = dev, chain, chain.s
         self.cos, self.sin = cos_tab, sin_tab
         self.eps = chain.eps

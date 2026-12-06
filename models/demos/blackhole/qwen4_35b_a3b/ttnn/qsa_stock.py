@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (  # dm = main's decode_matmul.py loaded in place
     DTYPES,
     dm,
@@ -390,6 +391,7 @@ class QsaChipStock:
         seg_mask=False,
         mt_live=False,
         rows_per_user=1,
+        ksplit=False,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -429,9 +431,21 @@ class QsaChipStock:
         self.sel_pipe = sel_pipe and fused  # selection_row_pipe.cpp (rows pipelined per core)
         # main_tail into a PERSISTENT zero-initialised sparse query: only the live lanes' non-zero bytes are written (qsa_q4.main_tail_live)
         self.mt_live = mt_live and fused and kv_mode == "row"
+        # F-QSA (a) K-split (default OFF, QWEN4_QSA_KSPLIT=1): every lane = k virtual query tokens on 1/k of its selection (ksplit.py); the pool row is 544 wide
+        # [V | ones | K], the sparse query [1, 32, lanes * k, 544], sparse_sdpa runs with the sink and v_dim 288, post_attention merges. k = 1 (e.g. 16 users
+        # per chip: no gain) = the plain chain.
+        self.ks = None
+        if ksplit:
+            if not (fused and idx_tail and kv_mode == "row" and self.mt_live and seg_mask and post_tiles == 2):
+                raise ValueError(
+                    "ksplit needs fused + idx_tail + kv_mode 'row' + mt_live + seg_mask + post_tiles=2 (the FAST chain)"
+                )
+            k = ksp.pick_k(self.nl)
+            self.ks = ksp.KSplit(k, self.nl) if k > 1 else None
+        self.kv_cols = ksp.KV_WIDTH if self.ks else 2 * s.head_dim
         self.sq_buf = (
             ttnn.from_torch(
-                torch.zeros(1, 32, TILE, 2 * s.head_dim).bfloat16(),
+                torch.zeros(1, 32, self.ks.rows if self.ks else TILE, self.kv_cols).bfloat16(),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=dev,
@@ -527,14 +541,15 @@ class QsaChipStock:
         self.hidden = ttnn.from_torch(torch.zeros(1, 1, TILE, s.hidden).bfloat16(), **tile_bf)
         self.inp: dict = {}
         # ---- state
-        self.kv = ttnn.from_torch(
-            torch.zeros(1, s.users, s.ctx, 2 * s.head_dim).bfloat16(),
-            dtype=ttnn.bfloat16,
-            layout=rm,
-            device=dev,
-            memory_config=DRAM,
-        )
-        self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, s.users * s.ctx, 2 * s.head_dim))
+        kv0 = torch.zeros(1, s.users, s.ctx, self.kv_cols).bfloat16()
+        if self.ks:
+            kv0[
+                ..., s.head_dim : ksp.K_COL
+            ] = 1.0  # the constant-1 value columns (the writers never touch them... kv_row_writer_ks rewrites the same 1.0)
+        self.kv = ttnn.from_torch(kv0, dtype=ttnn.bfloat16, layout=rm, device=dev, memory_config=DRAM)
+        self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, s.users * s.ctx, self.kv_cols))
+        if self.ks:
+            self._init_ksplit(dev, w_scale=s.head_dim**-0.5)
         self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
         self.idx_flat = ttnn.experimental.view(self.idx, (1, 1, s.users * s.block_rows, s.idx_dim))
         self.ring = ttnn.from_torch(torch.zeros(1, s.users, TILE, s.idx_dim).bfloat16(), **tile_bf)
@@ -542,13 +557,50 @@ class QsaChipStock:
             torch.zeros(1, TILE if fused else s.users, TILE, 2 * s.head_dim).bfloat16(), **tile_bf
         )  # fused: one staging tile set per tile row (lane)
 
+    def _init_ksplit(self, dev, w_scale: float):
+        """Constant device tensors of the K-split chain: per-row offsets, the sink, the post_attention merge constants."""
+        s, ks, u32, rm = self.s, self.ks, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
+        user_of = [lane // self.rpu for lane in range(ks.lanes)]
+        offs = ksp.split_offsets(s.ctx, user_of, ks)
+        self.ks_offsets = ttnn.from_torch(
+            _u32(offs.reshape(1, 1, ks.rows, -1)), dtype=u32, layout=rm, device=dev, memory_config=DRAM
+        )
+        self.sink = ttnn.from_torch(  # [1,1,1,H]: the op multiplies the sink by the softmax scale, so the tensor holds X / scale
+            torch.full((1, 1, 1, 32), ksp.SINK_X / w_scale).bfloat16(),
+            dtype=ttnn.bfloat16,
+            layout=rm,
+            device=dev,
+            memory_config=DRAM,
+        )
+        tiles = [*ksp.group_matrices(self.row0, ks), ksp.dead_tile(self.row0, ks)]
+        self.ks_consts = ttnn.from_torch(
+            torch.cat(tiles, dim=0).reshape(1, 1, -1, TILE).bfloat16(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=DRAM,
+        )
+
+    def ksplit_host(self, host: dict) -> dict:
+        """The step inputs of ``StepInputs.host`` / ``host_lanes`` for the K-split chain: the selection tables ``keep_bits`` / ``fill`` become the
+        [1,1,rows,2048/k+64] tables of the virtual rows (identity when the chain is not K-split). Every lane must be live (the pool has no dead lanes).
+        """
+        if self.ks is None:
+            return host
+        out = dict(host)
+        keep, fill = (host[n][0].reshape(TILE, -1).to(torch.int64) for n in ("keep_bits", "fill"))
+        kv, fv = ksp.split_tables(keep, fill, self.row0, self.ks)
+        for name, t in (("keep_bits", kv), ("fill", fv)):
+            out[name] = (_u32(t.reshape(1, 1, self.ks.rows, -1)), host[name][1], host[name][2])
+        return out
+
     def seg_of(self, r: int) -> int:
         """User (= wide-score segment) of tile row r; the rows outside this chip's lanes read segment 0 (dead lanes)."""
         return (r - self.row0) // self.rpu if self.row0 <= r < self.row0 + self.nl else 0
 
     # ------------------------------------------------------------------ host <-> device
     def set_inputs(self, host: dict):
-        for name, (t, dt, lay) in host.items():
+        for name, (t, dt, lay) in self.ksplit_host(host).items():
             h = ttnn.from_torch(t, dtype=dt, layout=lay)
             if name in self.inp:
                 ttnn.copy_host_to_device_tensor(h, self.inp[name])
@@ -563,8 +615,12 @@ class QsaChipStock:
         """keys/values [U,1,S,D] post-RoPE bf16, raw_blocks [U,S//ratio,Dk] compressed index keys (post norm/RoPE) of the complete blocks."""
         s = self.s
         hist = keys.shape[2]
-        kv = torch.zeros(1, s.users, s.ctx, 2 * s.head_dim, dtype=torch.bfloat16)
-        kv[0, :, :hist] = torch.cat([values[:, 0], keys[:, 0]], dim=-1)
+        kv = torch.zeros(1, s.users, s.ctx, self.kv_cols, dtype=torch.bfloat16)
+        if self.ks:
+            kv[..., s.head_dim : ksp.K_COL] = 1.0
+            kv[0, :, :hist] = ksp.kv_rows(values[:, 0], keys[:, 0])
+        else:
+            kv[0, :, :hist] = torch.cat([values[:, 0], keys[:, 0]], dim=-1)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(kv, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT), self.kv)
         idx = torch.zeros(s.users, 1, s.block_rows, s.idx_dim, dtype=torch.bfloat16)
         idx[:, 0, : raw_blocks.shape[1]] = raw_blocks
@@ -749,6 +805,22 @@ class QsaChipStock:
             self._free("q8r")
 
         def sdpa():
+            if (
+                self.ks
+            ):  # K virtual tokens per lane: the sink makes the output the numerator x exp(-X), the ones columns return the denominator
+                T["att"] = ttnn.transformer.sparse_sdpa(
+                    T["sq"],
+                    self.kv_flat,
+                    T["sparse"],
+                    ksp.V_DIM,
+                    kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                    scale=hd**-0.5,
+                    k_chunk_size=self.ks.chunk,
+                    compute_kernel_config=self.ckc_sdpa,
+                    attention_sink=self.sink,
+                )
+                self._free("sq", "sparse")
+                return
             T["att"] = ttnn.transformer.sparse_sdpa(
                 T["sq"],
                 self.kv_flat,
@@ -849,6 +921,12 @@ class QsaChipStock:
                 self._free("scores")
 
             def f_select_row():
+                if self.ks:
+                    T["sparse"] = qsa_q4.selection_row_ks(
+                        T["ids"], self.ks_offsets, I["keep_bits"], I["fill"], row0=self.row0, ks=self.ks
+                    )
+                    self._free("ids")
+                    return
                 T["sparse"] = qsa_q4.selection_row(
                     T["ids"],
                     self.sentinel_pad1,
@@ -863,7 +941,12 @@ class QsaChipStock:
             def f_main_tail():
                 if self.kv_mode == "row":
                     stage = qsa_q4.kv_row_stage(
-                        T["y"], I["mt_row"], self.kv_flat, lanes=range(self.row0, self.row0 + self.nl), v_first=f_v
+                        T["y"],
+                        I["mt_row"],
+                        self.kv_flat,
+                        lanes=range(self.row0, self.row0 + self.nl),
+                        v_first=f_v,
+                        ks=self.ks is not None,
                     )
                     if self.mt_live:
                         qsa_q4.main_tail_live(
@@ -881,6 +964,7 @@ class QsaChipStock:
                             qg_first=f_qg,
                             k_first=f_k,
                             v_first=f_v,
+                            ks=self.ks,
                         )
                         T["sq"] = self.sq_buf  # generic_op's return value may be a new Python object on the same buffer
                         return
@@ -922,7 +1006,10 @@ class QsaChipStock:
                 )
 
             def f_post():
-                T["flat"] = qsa_q4.post_attention(T["att"], T["y"], qg_first=f_qg, tiles=self.post_tiles)
+                if self.ks:
+                    T["flat"] = qsa_q4.post_attention_ks(T["att"], T["y"], self.ks_consts, ks=self.ks, qg_first=f_qg)
+                else:
+                    T["flat"] = qsa_q4.post_attention(T["att"], T["y"], qg_first=f_qg, tiles=self.post_tiles)
                 self._free("att", "y")
 
             def f_out_proj():
@@ -994,5 +1081,6 @@ class QsaChipStock:
             self.staging,
             self.hidden,
             *self.inp.values(),
+            *((self.ks_offsets, self.sink, self.ks_consts) if self.ks else ()),
         ):
             ttnn.deallocate(x)

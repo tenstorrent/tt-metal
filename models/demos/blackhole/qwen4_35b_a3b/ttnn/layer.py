@@ -652,6 +652,9 @@ class QsaShard:
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
         inp = self.chain.inp
+        hosts = [
+            self.chain.ksplit_host(h) for h in hosts
+        ]  # K-split chain: selection tables of the virtual rows (identity otherwise)
         for name in hosts[0]:
             items = [h[name] for h in hosts]
             dt, lay = items[0][1], items[0][2]
