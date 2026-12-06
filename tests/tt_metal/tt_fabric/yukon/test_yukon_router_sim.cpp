@@ -444,6 +444,8 @@ TEST_P(YukonRouterSim, MulticastAllPeers) {
     const uint32_t n = log[0];
     ASSERT_GE(n, 1u);
     ASSERT_LE(n, 15u) << "counter changed too often";
+    // Preset to one credit per destination: 2 decrements bring it to 0.
+    EXPECT_EQ(log[1], 2u) << "first sample must be the preset (one credit per destination)";
     uint32_t zeros = 0;
     for (uint32_t k = 0; k < n; k++) {
         EXPECT_LE(log[1 + k], 2u) << "sample " << k << ": counter over its preset (underflow?)";
@@ -571,7 +573,7 @@ TEST_P(YukonRouterSim, InjectedSwqErrorFailStops) {
         return false;
     };
     const bool failed = poll([&] { return read_yukon_router_status(run.dev(), run.build(), 0) != RouterStatus::Ok; });
-    EXPECT_TRUE(failed) << "router never reported the injected error";
+    ASSERT_TRUE(failed) << "router never reported the injected error";
     EXPECT_EQ(read_yukon_router_status(run.dev(), run.build(), 0), RouterStatus::SwqError);
     write_words(run.dev(), src.logical, gate_addr, {1});
     const bool published = poll([&] { return read_words(run.dev(), src.logical, gate_addr + 16, 4)[0] != 0; });
