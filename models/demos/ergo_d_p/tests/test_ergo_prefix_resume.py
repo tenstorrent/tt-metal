@@ -49,6 +49,7 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfi
 # Resumes 26, 113, 1026 and 15617 KV blocks in: inside chunks 0, 1, 12 and 195.
 CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664, 999488)] + [
     ("loaded_below", 10240),
+    ("clamped", 6208),
     ("clamped", 10240),
     ("clamped", 999488),
     ("clamped", MAX_POSITIONS - CHUNK_SIZE),
