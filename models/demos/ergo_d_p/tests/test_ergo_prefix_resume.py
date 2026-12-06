@@ -8,16 +8,16 @@ full-depth cache's slot 0 prefills the prompt ``[0, N)`` in one request; slot 1 
 (local layers in two-chunk circular slabs) resumes it at ``P``. Its state at ``P`` is either its own (it prefilled ``[0,
 P)``) or loaded: slot 0 of the window-only cache prefills ``[0, P)`` while slot 1 serves another session up to ``P`` (or
 past it, at a chunk boundary ``P``), then slot 0's global KV and rings are copied into slot 1 as a KV-manager load does,
-so the resume must rebuild the local slabs from the rings and see none of the other session's KV. A third start is the
-engine's clamp: slot 1 prefills ``[0, P + 576)`` and resumes at the chunk boundary ``P`` below its own end, as a last
-chunk moved back to fit the cache does, so the slabs (not the rings, which end at ``P + 576``) must serve it. Every
-chunk goes through the runtime's ``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them.
+so the resume must rebuild the local slabs from the rings and see none of the other session's KV. A third start is a
+move back: slot 1 prefills ``[0, P + 1024)``, other tokens past ``P``, and resumes at ``P`` below its own end, as
+serving's last chunk clamped to end at the 2**20 position limit does, or a follow-up whose re-rendered history
+diverges inside the last chunk, so the slabs (not the rings, which end at ``P + 1024``) must serve it. Every chunk
+goes through the runtime's ``prefill_chunk``, its tokens rotated by its start as the H2D connector sends them.
 Every layer's output, the global layers' K/V over all ``N`` positions and the local layers' exported rings (the newest
 ``window`` positions, decode's format) must equal slot 0's bit for bit; each ring must also equal its slab rows exactly,
 and the teacher-forced argmax on the continuation must agree everywhere. The prompt is a prefix of the TTFT document
 (of ERGO_DOC_1M for the 1M cases) and the other session reads the document's tail; the cache slots run interleaved
-and layer outputs are compared from the chunk before the resume, so only the not-yet-compared rows stay on host. The
-1M clamp case resumes where serving moves a last chunk back to end at the 2**20 position limit.
+and layer outputs are compared from the chunk before the resume, so only the not-yet-compared rows stay on host.
 """
 
 import json
@@ -50,9 +50,10 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfi
 CASES = [(mode, p) for mode in ("loaded", "own") for p in (1664, 7232, 65664, 999488)] + [
     ("loaded_below", 10240),
     ("clamped", 10240),
+    ("clamped", 999488),
     ("clamped", MAX_POSITIONS - CHUNK_SIZE),
 ]
-CLAMP_OVERHANG = 576
+CLAMP_OVERHANG = 1024
 CONTINUATION = 6000
 FULL, RESUMED = 0, 1
 DONOR = 0
@@ -171,12 +172,8 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         return [(a, min(a + CHUNK_SIZE, end)) for a in range(begin, end, CHUNK_SIZE)]
 
     prefix_slot = DONOR if loaded else RESUMED
-    if mode != "clamped":
-        prefix_end = resume_at
-    elif resume_at % CHUNK_SIZE:
-        prefix_end = -(-resume_at // CHUNK_SIZE) * CHUNK_SIZE
-    else:
-        prefix_end = resume_at + CLAMP_OVERHANG
+    prefix_end = resume_at + CLAMP_OVERHANG if mode == "clamped" else resume_at
+    own_padded = padded[:resume_at] + document[len(document) - (prefix_end - resume_at) :] + padded[prefix_end:]
     plans = {
         FULL: [(FULL, a, b, b) for a, b in chunks(0, n)],
         RESUMED: [(prefix_slot, a, b, min(b, resume_at)) for a, b in chunks(0, prefix_end)]
@@ -187,7 +184,7 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
     top5 = {slot: torch.full((n - 1 - resume_at, 5), -1, dtype=torch.long) for slot in plans}
 
     def step(slot, slot_id, start, end, recorded):
-        window = padded[start : start + CHUNK_SIZE]
+        window = (own_padded if slot == RESUMED and start < resume_at else padded)[start : start + CHUNK_SIZE]
         inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, rows))
         capture.on = recorded > compared_from
         logits = runtime.prefill_chunk(
@@ -326,7 +323,8 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         errors = [hidden_stats[layer, 6].item(), kv_stats["k"][layer, 6].item(), kv_stats["v"][layer, 6].item()]
         logger.info(
             f"[ergo-pf] resume@{resume_at} {mode} L{layer} window-only vs full-depth recompute over {n} "
-            f"positions (outputs from {compared_from}): output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} v pcc={scores[2]:.6f} "
+            f"positions (outputs from {compared_from}): output pcc={scores[0]:.6f} k pcc={scores[1]:.6f} "
+            f"v pcc={scores[2]:.6f} "
             f"max_abs_err={errors[0]:.4g}/{errors[1]:.4g}/{errors[2]:.4g}"
         )
         if max(errors) > 0:
