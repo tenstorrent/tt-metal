@@ -1,13 +1,22 @@
-# task 1388 notes (times PST) - checkpoint of run 5072, 06:25 12-06
+# task 1388 notes (times PST) - FINAL, run 5079, 07:50 12-06
 
-Orders in force: coordinator updates of 05:35 and 06:05 12-06. (1) frame-change note: DONE. (2) hand off `waiting`
-on the scoring list's end, no model turns polling; when the scores are in (or 07:30 PST with what is in, missing
-seeds named): note `ROWS olderos-h3c-motion`. (3) On a miss of the motion line: NO second note to sulphur, nothing
-withdrawn, post the rows and hand off; the coordinator decides. If the line holds: short second note to sulphur
-(reply to 0621b12c0013ccf3), note `ROWS sulphur-note olderos-h3c-motion`, hand off. Capped output only.
+Order in force: coordinator update of 06:35 12-06: the offer of h3c to sulphur STANDS on a miss of the motion line
+(standing rule of message id 3135); RULE-H3C10 is not rewritten; second note to sulphur with the numbers; hand off
+done. All done in run 5079; nothing runs; no next step.
 
+## Run 5079 (07:30-07:50)
+- 07:30 the watcher posted `ROWS olderos-h3c-motion` (scratch/ROWS-h3c-motion.txt, `note rc 0`): the motion line is
+  MISSED, certain with 18 of 20 scores. seed served|h3c: 42 0|0, 43 1|1, 44 1|-, 45 1|1, 46 0|0, 47 1|0, 48 1|1,
+  49 1|-, 50 1|0, 51 1|0. Served 8 of 10; h3c 3 of 8; lower by at least 0.30 whatever 44 and 49 score.
+- 07:40 second note to sulphur sent: 3b16f796639336e1 (reply to 0621b12c0013ccf3), 1789 characters, text
+  scratch/note-h3c-motion-sulphur.sent.txt. Then note `ROWS sulphur-note olderos-h3c-motion`.
+- 07:42 scoring drivers vbten1388 (runs/5033) and vbh3c1388 (runs/5053) stopped with `ttp detach --stop --why`;
+  h3c seeds 44 and 49 stay unscored. `ttp detach --list`: none of this task running.
+- origin/ltx-rt = 71afe9c2c8b117ff101fdb7cd53a928335fcd8b8 at 07:45 (the landed head is still the tip).
+- Obligations o496 o497: progress and receipt filed. MESSAGE.md rewritten from scratch/MESSAGE-final.md.
+- No device job, no build, no code change in this run.
 
-## Done
+## Earlier runs: done
 - `ROWS olderos-h3c-10seeds` posted (scratch/ROWS-h3c-10seeds.txt). RULE-H3C10.txt sha256 db56b4b0...d519.
 - LANDED 05:14: origin/ltx-rt = 71afe9c2c8b117ff101fdb7cd53a928335fcd8b8 (decode cell) on 1b602d8126be (grid) on
   c66a4ba22f62. They are ttp push's rebase of 1f9728c08566 / 12381e251f60. Both `landed:` notes posted.
@@ -32,27 +41,9 @@ withdrawn, post the rows and hand off; the coordinator decides. If the line hold
 - Obligations o496 and o497: progress filed 06:20.
 
 ## Running
-- Watcher motion1388 (scratch/motionwatch1388.sh, detached from run 5072, pid 1607549): every 60 s it counts the
-  scores; at 20 of 20, or both scoring drivers ended, or 07:30 PST it builds the note with scratch/motion1388.py,
-  posts `ROWS olderos-h3c-motion` itself and writes scratch/ROWS-h3c-motion.txt (last line `note rc 0 | why | time`).
-  log and rc: tt-project/state/runs/5072/motion1388.log, motion1388.rc.
-- Scoring drivers (dynamic_degree): vbten1388 (rc tt-project/state/runs/5033/vbten1388.rc) and vbh3c1388
-  (rc tt-project/state/runs/5053/vbh3c1388.rc). Left alone.
-  Scores at 06:17, served | h3c: 42 0|0, 43 1|1, 44 1|-, 45 1|1, 46 -|0, 47 1|0, 48 1|-, 49 -|-, 50 1|0, 51 1|-.
-  The line holds only if h3c 44 48 49 51 are all 1 and served 46 49 both 0 (0.6 against 0.7, exactly 0.10).
+Nothing. The watcher motion1388 ended rc 0 at 07:30; the scoring drivers were stopped at 07:42 (run 5079).
 
-## Next (the wake after motion1388.rc exists)
-1. `tail -c 3000 scratch/ROWS-h3c-motion.txt`. No `note rc 0`: post it by hand
-   (`python3 scratch/motion1388.py note`, then ttp note). Check the verdict words against the scores.
-2. Miss or not decided at 07:30: no second note to sulphur, nothing withdrawn. Line holds: short second note
-   (`ttp note --reply 0621b12c0013ccf3 "<text> [Authored by AI]"`: motion holds, job 288 passed on the landed head),
-   then note `ROWS sulphur-note olderos-h3c-motion`.
-3. Scores still missing at the wake: leave the drivers running, say in the hand-off which seeds are missing and
-   that the row can be re-read with `python3 scratch/motion1388.py note`. Do not wait for them in a model run.
-4. Hand-off: scratch/MESSAGE-final.md (fill <OFFER> <MOTION> <GRID> <CELL>) into result.json `message`; cells per
-   scratch/handoff1388.py plus h3c-rule, h3c-10seeds, h3c-framechange, h3c-motion, h3c-note-sulphur, landed,
-   landed-note-sulphur; obligations o496 o497 progress and receipts; worktree on the task branch;
-   `tp-commit --check` none of t1388. No gap-table row: no row of fasth3-rows-owners.json is this task's, and
-   nothing served changes until sulphur sends num_inference_steps 4. Follow-up: the default-on change is sulphur's
-   (send 4 on old Eros stream clips). Say: ttp push rebased onto c66a4ba22f62; job 275 tested 1f9728c08566, job 288
-   the landed head (pass).
+## Next
+None: the task is handed off done in run 5079. The row can be re-read with `python3 scratch/motion1388.py note`.
+No gap-table row: no row of fasth3-rows-owners.json is this task's, and nothing served changes until sulphur sends
+num_inference_steps 4 on old Eros stream clips (its own A/B decides; the default-on change is sulphur's).

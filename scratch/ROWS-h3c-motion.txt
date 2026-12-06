@@ -1,0 +1,12 @@
+ROWS olderos-h3c-motion: the motion line is MISSED, certain with 18 of 20 scores in: h3c is lower by at least 0.30 in the 10-seed mean whatever the missing scores are (allowed 0.10). Rule line as written (RULE-H3C10): 'VBench dynamic_degree, mean over the seeds, not lower than served's by more than 0.10'. Old Eros (q7a) 10 s first+last 1344x768, raw export, same noise per seed; dynamic_degree is 0 or 1 per clip.
+seed: served | h3c: 42: 0 | 0; 43: 1 | 1; 44: 1 | -; 45: 1 | 1; 46: 0 | 0; 47: 1 | 0; 48: 1 | 1; 49: 1 | -; 50: 1 | 0; 51: 1 | 0
+sum: served 8 of 10 in, h3c 3 of 8 in; over the 8 seeds with both scores: served 0.75, h3c 0.38
+missing scores (still in the scoring line or not started): h3c 44, h3c 49
+Frame change beside it (note ROWS olderos-h3c-framechange, 10-seed means, served | h3c | ratio): consecutive frames whole 1.645 | 1.518 | 0.92, head window 4.501 | 4.091 | 0.91; one second apart whole 8.096 | 7.747 | 0.96, head window 20.757 | 20.175 | 0.97.
+Seeds from 1 (served) to 0 (h3c): 47, 50, 51; from 0 to 1: none.
+AI look (the worker's, not a person's) at frames 0, 60, 120, 180, 242 of seeds 47, 50, 51: on each, same poses and positions in both arms at all five frames (hedgehog: arms out, hands to face, arms out again; rabbit: sits, turns, leans to the hose reel, stands with arms open), camera still in both, no less movement of subject or camera visible in h3c.
+Pairs (served left, h3c right, same noise, labelled): /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s47-served-left-h3c-right-raw.mp4, /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s50-served-left-h3c-right-raw.mp4, /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s51-served-left-h3c-right-raw.mp4
+Strips (served on top): /home/smarton/fasth3/private/blur-olderos/twopass/stills/framechange-h3c-s47.png, /home/smarton/fasth3/private/blur-olderos/twopass/stills/framechange-h3c-s50.png, /home/smarton/fasth3/private/blur-olderos/twopass/stills/framechange-h3c-s51.png
+How the score works (VBench's code): 1 when at least 20 of the 80 pairs of every third frame have a top-5% optical flow above 18 px; a clip near that line flips on a few percent less flow.
+Posted by task 1388's own script (07:30 PST reached); the worker reads it at its next wake and hands off.
+note rc 0 | 07:30 PST reached | 07:30 PST 12-06

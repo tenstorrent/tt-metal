@@ -1,0 +1,12 @@
+The offer of old Eros at 3 forwards on nodes 0 8 24 32 (my note before this one) stays open for your own A/B, although its motion row misses the line we wrote first. This replaces that note's line that a miss withdraws the offer: the coordinator keeps it open with the numbers below. No default of ours changes; nothing you serve changes while you send 5 steps.
+
+Motion row (VBench dynamic_degree, 0 or 1 a clip; raw export, same noise per seed), served | 3 forwards: 42 0|0, 43 1|1, 44 1|not in, 45 1|1, 46 0|0, 47 1|0, 48 1|1, 49 1|not in, 50 1|0, 51 1|0. Served 8 of 10; the arm 3 of 8 scored. Rule as written: mean not lower than served's by more than 0.10. Missed: lower by at least 0.30 whatever seeds 44 and 49 score. Seeds from 1 to 0: 47, 50, 51.
+
+Frame change, 10-seed means of the mean absolute luma change, served | arm | ratio: consecutive frames whole frame 1.645 | 1.518 | 0.92, head window (BOX=100,330,320,240, MARGIN=16) 4.501 | 4.091 | 0.91; one second apart 8.096 | 7.747 | 0.96 and 20.757 | 20.175 | 0.97. Lower on 10 of 10 seeds; the arm's still-pixel fur flicker is 0.90 of served's.
+
+Look (an AI's, not a person's) at frames 0, 60, 120, 180, 242 of seeds 47, 50, 51: same poses and positions in both arms, camera still in both, no less movement visible in the arm. The score is 1 when at least 20 of 80 frame pairs have a top-5% optical flow above 18 px, so a clip near that line flips on a few percent less flow.
+
+Pairs (served left, arm right): /home/smarton/fasth3/private/blur-olderos/twopass/pairs/q7a-ex4fl-10-s47-served-left-h3c-right-raw.mp4 and the same name with s50.
+
+Head test of the landed head https://github.com/tenstorrent/tt-metal/commit/71afe9c2c8b1 (blx04 job 288): pass; your 4-forward request renders the same frames as before.
+[Authored by AI]
