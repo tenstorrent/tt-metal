@@ -102,23 +102,121 @@ class G6ZerosPlan:
             else:
                 yield k, tuple(self._bank_run(b, 0) if b < B else (0, 0) for b in range(k * bpc, k * bpc + bpc))
 
+    @property
+    def runs_per_core(self) -> int:
+        return self.banks_per_core
+
+    is_sharded = False
+
     def core_range_set(self) -> ttnn.CoreRangeSet:
-        """Used cores, merged into maximal horizontal runs per grid row (few rectangular ranges)."""
-        rows = {}
-        for x, y in self.cores:
-            rows.setdefault(y, []).append(x)
-        ranges = []
-        for y in sorted(rows):
-            xs = sorted(rows[y])
-            lo = prev = xs[0]
-            for x in xs[1:] + [None]:
-                if x is not None and x == prev + 1:
-                    prev = x
-                    continue
-                ranges.append(ttnn.CoreRange(ttnn.CoreCoord(lo, y), ttnn.CoreCoord(prev, y)))
-                if x is not None:
-                    lo = prev = x
-        return ttnn.CoreRangeSet(ranges)
+        return _core_range_set(self.cores)
+
+
+def _core_range_set(cores) -> ttnn.CoreRangeSet:
+    """Used cores, merged into maximal horizontal runs per grid row (few rectangular ranges)."""
+    rows = {}
+    for x, y in cores:
+        rows.setdefault(y, []).append(x)
+    ranges = []
+    for y in sorted(rows):
+        xs = sorted(rows[y])
+        lo = prev = xs[0]
+        for x in xs[1:] + [None]:
+            if x is not None and x == prev + 1:
+                prev = x
+                continue
+            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(lo, y), ttnn.CoreCoord(prev, y)))
+            if x is not None:
+                lo = prev = x
+    return ttnn.CoreRangeSet(ranges)
+
+
+@dataclass(frozen=True)
+class G6ZerosShardedPlan:
+    """Sharded output (height / width / block, L1 or DRAM). A shard is one contiguous byte range of its bank
+    (pages_per_shard * aps, the partial edge shard included: every bank holds whole shards), so it is ONE run
+    (first_page_of_shard, pages_per_shard) of the same R1 writer, addressed through the sharded TensorAccessor.
+    Shard s is written by writer core s % num_cores; for L1 the writers are the shard grid's own cores in
+    shard order, so each core zeroes its own shard (a local loopback write)."""
+
+    num_pages: int  # N (buffer pages)
+    aligned_page_size: int  # aps
+    shard_first_pages: tuple  # first tensor page id of every shard, shard order
+    pages_per_shard: int
+    cores: tuple  # writer cores, (x, y)
+    burst_pages: int
+
+    num_banks = 0  # unused by the sharded kernel branch
+    is_sharded = True
+
+    @property
+    def num_cores(self) -> int:
+        return len(self.cores)
+
+    @property
+    def runs_per_core(self) -> int:
+        return -(-len(self.shard_first_pages) // self.num_cores)
+
+    @property
+    def burst_bytes(self) -> int:
+        if self.aligned_page_size > MAX_WRITE_BURST_BYTES:
+            return MAX_WRITE_BURST_BYTES
+        return min(self.burst_pages, self.pages_per_shard) * self.aligned_page_size
+
+    @property
+    def zero_source_bytes(self) -> int:
+        return self.burst_bytes
+
+    def key(self):
+        return (
+            "sharded",
+            self.num_pages,
+            self.aligned_page_size,
+            self.shard_first_pages,
+            self.pages_per_shard,
+            self.cores,
+            self.burst_pages,
+        )
+
+    def core_coord(self, k: int) -> ttnn.CoreCoord:
+        x, y = self.cores[k]
+        return ttnn.CoreCoord(x, y)
+
+    def core_runs(self):
+        n, S = self.num_cores, len(self.shard_first_pages)
+        for k in range(n):
+            runs = [(self.shard_first_pages[s], self.pages_per_shard) for s in range(k, S, n)]
+            runs += [(0, 0)] * (self.runs_per_core - len(runs))
+            yield k, tuple(runs)
+
+    def core_range_set(self) -> ttnn.CoreRangeSet:
+        return _core_range_set(self.cores)
+
+
+# Runtime args per core are 2 per run; keep well under the per-core runtime-arg limit.
+MAX_RUNS_PER_CORE = 160
+
+
+def make_sharded_plan(shard_geometry, num_pages, aligned_page_size, memory_config, device, *, burst_pages=None):
+    """shard_geometry = (Hp, Wp, sr, sc): the tensor's page grid and the shard's extent in pages."""
+    Hp, Wp, sr, sc = shard_geometry
+    assert Hp * Wp == num_pages, (shard_geometry, num_pages)
+    spec = memory_config.shard_spec
+    firsts = tuple(i * sr * Wp + j * sc for i in range(-(-Hp // sr)) for j in range(-(-Wp // sc)))
+    grid = device.compute_with_storage_grid_size()
+    if memory_config.buffer_type == ttnn.BufferType.L1:
+        # Shard order -> core order (ROW_MAJOR orientation: row-wise; COL_MAJOR: column-wise).
+        row_wise = spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
+        writers = [(c.x, c.y) for c in ttnn.corerange_to_cores(spec.grid, row_wise=row_wise)]
+    else:
+        # DRAM shards: the spec grid names DRAM banks, so worker cores in row-major order write them.
+        writers = [(k % grid.x, k // grid.x) for k in range(grid.x * grid.y)]
+    writers = tuple(writers[: max(1, min(len(firsts), len(writers)))])
+    if burst_pages is None:
+        burst_pages = max(1, MAX_WRITE_BURST_BYTES // aligned_page_size)
+    plan = G6ZerosShardedPlan(num_pages, aligned_page_size, firsts, sr * sc, writers, burst_pages)
+    assert plan.runs_per_core <= MAX_RUNS_PER_CORE, (plan.runs_per_core, MAX_RUNS_PER_CORE)
+    return plan
 
 
 def num_dram_banks(device) -> int:
@@ -220,7 +318,14 @@ def create_program_descriptor(output_tensor: ttnn.Tensor, plan: G6ZerosPlan) -> 
         ],
     )
 
-    ct_args = [plan.num_banks, plan.burst_bytes, plan.aligned_page_size, CB_ZERO_SOURCE, plan.banks_per_core]
+    ct_args = [
+        plan.num_banks,
+        plan.burst_bytes,
+        plan.aligned_page_size,
+        CB_ZERO_SOURCE,
+        plan.runs_per_core,
+        int(plan.is_sharded),
+    ]
     ct_args.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
     rt_args = ttnn.RuntimeArgs()
@@ -238,6 +343,8 @@ def create_program_descriptor(output_tensor: ttnn.Tensor, plan: G6ZerosPlan) -> 
     )
 
     desc = ttnn.ProgramDescriptor(kernels=[writer], semaphores=[], cbs=[cb_zero_source])
-    buffer_type = str(output_tensor.memory_config().buffer_type)
-    desc.custom_program_hash = _stable_hash((str(output_tensor.dtype), buffer_type) + plan.key())
+    mc = output_tensor.memory_config()
+    desc.custom_program_hash = _stable_hash(
+        (str(output_tensor.dtype), str(output_tensor.layout), str(mc.buffer_type), str(mc.memory_layout)) + plan.key()
+    )
     return desc

@@ -7,7 +7,8 @@ r19, native fallback off), replayed against ttnn.zeros with the same positional 
 Each form calls ttnn.zeros and g6_zeros identically and compares what they return: shape, padded shape, dtype,
 layout, storage, memory config, tensor topology, the values bit for bit, and the number of device programs each
 launches (native fills on the device only for an interleaved TILE float32 / bfloat16 >= 128 KiB or bfloat8_b
-tensor; every other form is a host write on both sides).
+tensor and writes every other form from the host; g6_zeros runs exactly one program for every non-empty device
+form since Refinement 7).
 
 Before Refinement 5 every form here raised in g6_zeros (TypeError for the positional dtype, UnsupportedAxisValue
 for int32 / uint32 / uint16 / bfloat4_b, ValueError for rank 0 / rank > 4 / ttnn.Shape / L1 / sharded): the
@@ -32,6 +33,22 @@ def _height_sharded(num_shards, shard_w):
     spec = ttnn.ShardSpec(grid, [32, shard_w], ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
 
+
+def _sharded(layout, buffer_type, grid_xy, shard_hw, orientation=ttnn.ShardOrientation.ROW_MAJOR):
+    if buffer_type == ttnn.BufferType.DRAM:
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_xy[0] - 1, 0))})
+    else:
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_xy[0] - 1, grid_xy[1] - 1))})
+    return ttnn.MemoryConfig(layout, buffer_type, ttnn.ShardSpec(grid, list(shard_hw), orientation))
+
+
+HS, WS, BS = (
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+)
+BL1, BDRAM = ttnn.BufferType.L1, ttnn.BufferType.DRAM
+COL = ttnn.ShardOrientation.COL_MAJOR
 
 # (id, args, kwargs, native programs). args[0] is the shape; DEV in args / kwargs becomes the device.
 FORMS = [
@@ -68,6 +85,59 @@ FORMS = [
     # height sharded: test_sort_preallocated_sharded_outputs
     ("hs-bf16", [[128, 32]], dict(dtype=BF16, device=DEV, layout=TILE, memory_config=_height_sharded(4, 32)), 0),
     ("hs-uint16", [[256, 64]], dict(dtype=U16, device=DEV, layout=TILE, memory_config=_height_sharded(8, 64)), 0),
+    # Refinement 7: every sharded placement (native host-writes all of them; ours is one program)
+    (
+        "ws-l1-bf16",
+        [[64, 256]],
+        dict(dtype=BF16, device=DEV, layout=TILE, memory_config=_sharded(WS, BL1, (4, 1), (64, 64))),
+        0,
+    ),
+    (
+        "bs-l1-fp32",
+        [[1, 2, 128, 128]],
+        dict(dtype=FP32, device=DEV, layout=TILE, memory_config=_sharded(BS, BL1, (2, 4), (64, 64))),
+        0,
+    ),
+    (
+        "bs-l1-colmajor-ragged",
+        [[100, 90]],
+        dict(dtype=BF16, device=DEV, layout=TILE, memory_config=_sharded(BS, BL1, (2, 3), (64, 32), COL)),
+        0,
+    ),
+    (
+        "hs-l1-rm-uint32",
+        [[64, 48]],
+        dict(dtype=U32, device=DEV, layout=RM, memory_config=_sharded(HS, BL1, (1, 4), (16, 48))),
+        0,
+    ),
+    (
+        "ws-l1-rm-bf16",
+        [[8, 128]],
+        dict(dtype=BF16, device=DEV, layout=RM, memory_config=_sharded(WS, BL1, (4, 1), (8, 32))),
+        0,
+    ),
+    (
+        "hs-dram-bf16",
+        [[256, 64]],
+        dict(dtype=BF16, device=DEV, layout=TILE, memory_config=_sharded(HS, BDRAM, (4, 1), (64, 64))),
+        0,
+    ),
+    (
+        "ws-dram-bf8b",
+        [[64, 512]],
+        dict(dtype=BF8, device=DEV, layout=TILE, memory_config=_sharded(WS, BDRAM, (8, 1), (64, 64))),
+        0,
+    ),
+    (
+        "hs-l1-many-shards",
+        [[4096, 64]],
+        dict(dtype=BF16, device=DEV, layout=TILE, memory_config=_sharded(HS, BL1, (8, 8), (64, 64))),
+        0,
+    ),
+    # integer / bf4 / RM in L1 interleaved (native host write; ours one program)
+    ("uint8-rm-l1", [[3, 5, 7]], dict(dtype=ttnn.uint8, device=DEV, layout=RM, memory_config=L1), 0),
+    ("int8-tile", [[2, 40, 70]], dict(dtype=ttnn.int8, device=DEV, layout=TILE), 0) if hasattr(ttnn, "int8") else None,
+    ("bf4b-l1", [[2, 64, 96]], dict(device=DEV, dtype=BF4, layout=TILE, memory_config=L1), 0),
     # defaults: test_zeros (bfloat16, ROW_MAJOR, DRAM)
     ("defaults-32x32", [[32, 32]], dict(device=DEV), 0),
     ("defaults-5x96x64", [[5, 96, 64]], dict(device=DEV), 0),
@@ -102,6 +172,9 @@ def _programs(device, fn):
     return out, (device.num_program_cache_entries() if on_device else 0)
 
 
+FORMS = [f for f in FORMS if f is not None]
+
+
 @pytest.mark.parametrize("args, kwargs, programs", [pytest.param(*f[1:], id=f[0]) for f in FORMS])
 def test_g6_zeros_ttnn_call(device, args, kwargs, programs):
     a, kw = _bind(args, device), _bind_kw(kwargs, device)
@@ -110,7 +183,10 @@ def test_g6_zeros_ttnn_call(device, args, kwargs, programs):
     ours, our_programs = _programs(dev, lambda: g6_zeros(*a, **kw))
 
     assert ref_programs == programs, f"native launched {ref_programs} programs (form expects {programs})"
-    assert our_programs == ref_programs
+    # Refinement 7: g6_zeros writes every device output with its own program (one per call), the forms native
+    # writes from the host included; zero volume and host tensors launch none.
+    expect_ours = 1 if dev is not None and ttnn.is_tensor_storage_on_device(ref) and ref.volume() else 0
+    assert our_programs == expect_ours, f"g6_zeros launched {our_programs} programs (expects {expect_ours})"
     assert ours.shape == ref.shape
     assert ours.padded_shape == ref.padded_shape
     assert ours.dtype == ref.dtype
@@ -141,3 +217,45 @@ def test_g6_zeros_l1_dirty_destination(device, shape, dtype):
     out = g6_zeros(list(shape), dtype=dtype, layout=TILE, device=device, memory_config=L1)
     assert out.buffer_address() == address, "output did not reuse the poisoned range; case is vacuous"
     assert int((ttnn.to_torch(out).float().view(torch.int32) != 0).sum().item()) == 0
+
+
+_DIRTY_FORMS = [
+    "int32-tile-dram",
+    "uint32-rm-argmax",
+    "bf4b-5x96x64",
+    "uint8-rm-l1",
+    "defaults-5x96x64",
+    "rank0-bf16-tile",
+    "hs-bf16",
+    "ws-l1-bf16",
+    "bs-l1-fp32",
+    "bs-l1-colmajor-ragged",
+    "hs-l1-rm-uint32",
+    "ws-l1-rm-bf16",
+    "hs-dram-bf16",
+    "ws-dram-bf8b",
+    "hs-l1-many-shards",
+]
+
+
+@pytest.mark.parametrize("args, kwargs", [pytest.param(f[1], f[2], id=f[0]) for f in FORMS if f[0] in _DIRTY_FORMS])
+def test_g6_zeros_dirty_destination_every_placement(device, args, kwargs):
+    """Refinement 7: the device-written forms (formerly native's host path; sharded included) land on a freed
+    range that held 1 everywhere (padding included) and come out all zero."""
+    kw = _bind_kw(kwargs, device)
+    shape = list(args[0])
+    ttnn.deallocate(g6_zeros(shape, **kw))  # builds the program first
+    dtype, layout = kw.get("dtype", BF16), kw.get("layout", RM)
+    tdt = torch.int32 if dtype in (I32, U32, U16, ttnn.uint8) else torch.float32
+    dirty = ttnn.from_torch(
+        torch.ones(shape, dtype=tdt),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=kw.get("memory_config", DRAM),
+    )
+    address = dirty.buffer_address()
+    ttnn.deallocate(dirty)
+    out = g6_zeros(shape, **kw)
+    assert out.buffer_address() == address, "output did not reuse the poisoned range; case is vacuous"
+    assert int((ttnn.to_torch(out).float() != 0).sum().item()) == 0

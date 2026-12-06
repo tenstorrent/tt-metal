@@ -4,22 +4,22 @@
 """g6_zeros: the ttnn.zeros call (shape, dtype=None, layout=None, device=None, memory_config=None), answered by this op
 alone for every call form native takes (no fallback to ttnn.zeros).
 
-Where native ttnn.zeros fills on the device -- an interleaved (DRAM or L1) TILE tensor of bfloat8_b with
-non-zero volume, or of float32 / bfloat16 with at least 128 KiB of padded tile bytes -- g6_zeros runs ONE device
-program (single writer kernel, bank-affine coalesced zero runs). Every other form native builds on the host and
-uploads, launching no program (ROW_MAJOR, integer dtypes, bfloat4_b, small TILE, zero volume, sharded placement,
-or no device: a host tensor); g6_zeros takes that same host path, so the output equals native's in values, shape,
+Every call with a device and non-zero volume runs ONE device program of this op (single writer kernel): every
+byte of a zero tensor is zero for every dtype and layout, so the writer only needs the page count and page size.
+Interleaved (DRAM or L1) outputs use the bank-affine coalesced runs (R1); sharded outputs (height / width /
+block, L1 or DRAM) write one contiguous run per shard through the sharded TensorAccessor. Nothing is ever
+created on the host and uploaded (Refinement 7). Zero volume allocates and launches nothing. Without a device
+the call returns a host tensor (nothing is written to a device). The output equals native's in values, shape,
 padded shape, dtype, layout, memory config and tensor topology. Any rank (0 and above) and any shape form (list,
 tuple, torch.Size, ttnn.Shape) is accepted."""
 
 from __future__ import annotations
 
-import torch
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .g6_zeros_program_descriptor import create_program_descriptor, make_plan, num_banks
+from .g6_zeros_program_descriptor import create_program_descriptor, make_plan, make_sharded_plan, num_banks
 
 
 # ---------------------------------------------------------------------------
@@ -46,8 +46,7 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    # Every dtype ttnn.zeros documents. float32 / bfloat16 / bfloat8_b may be filled by the device program;
-    # the integer dtypes and bfloat4_b are always written from the host, as native does.
+    # Every dtype ttnn.zeros documents; every one is filled by the device program (all bytes zero).
     "dtype": [
         ttnn.float32,
         ttnn.bfloat16,
@@ -74,7 +73,7 @@ EXCLUSIONS = []
 # 4. validate()
 # ---------------------------------------------------------------------------
 
-_RM_ELEMENT_BYTES = {  # ROW_MAJOR element sizes (plan report only: every ROW_MAJOR form is a host write)
+_RM_ELEMENT_BYTES = {  # ROW_MAJOR element sizes (the ROW_MAJOR page is a row of these)
     ttnn.float32: 4,
     ttnn.bfloat16: 2,
     ttnn.uint8: 1,
@@ -162,48 +161,72 @@ def _pages(shape, dtype, layout, buffer_type=ttnn.BufferType.DRAM):
     return outer * H, -(-(W * _RM_ELEMENT_BYTES[dtype]) // align) * align
 
 
-def _plan_inputs(shape, dtype, layout, device, buffer_type=ttnn.BufferType.DRAM):
+def _plan_inputs(shape, dtype, layout, device, memory_config):
     """Host derivation of the plan inputs: N (pages), aps (page bytes), grid, B.
 
     The single source the plan report and the dispatch path share; on a descriptor-cache miss the
     dispatch path cross-checks N and aps against the allocated buffer (the allocator stays the
     source of truth)."""
+    buffer_type = memory_config.buffer_type
     num_pages, aps = _pages(tuple(shape), dtype, layout, buffer_type)
+    if _is_sharded(memory_config) and num_pages:
+        Hp, Wp, sr, sc = _shard_geometry(shape, layout, memory_config)
+        num_pages = Hp * Wp
+        if layout == ttnn.ROW_MAJOR_LAYOUT:  # sharded ROW_MAJOR page: one row of the shard width
+            align = ttnn.get_dram_alignment() if buffer_type == ttnn.BufferType.DRAM else ttnn.get_l1_alignment()
+            aps = -(-(memory_config.shard_spec.shape[1] * _RM_ELEMENT_BYTES[dtype]) // align) * align
     grid = device.compute_with_storage_grid_size()
     return num_pages, aps, grid.x, grid.y, num_banks(device, buffer_type)
 
 
 # Native ttnn.zeros fills with a device program only for an interleaved (DRAM or L1) TILE output of bfloat8_b
 # with non-zero volume, or of float32 / bfloat16 with at least this many padded tile bytes; every other form
-# (ROW_MAJOR, integer dtypes, bfloat4_b, small TILE, zero volume, sharded, no device) it builds on the host and
-# uploads, launching NO device program. Measured on BH (tests/.../g6_zeros/test_g6_zeros_native_probe.py and
-# the Refinement 5 probes): bf16 60 tiles host / 64 tiles program, fp32 28 / 32, the same in L1; int32 / uint32
-# / uint16 / bfloat4_b and every sharded placement host at any size.
-# Refinement 4: for exactly those forms g6_zeros takes native's own host path too (no program), since
-# no device program can beat zero programs; it keeps its one-program device fill everywhere else.
+# native builds on the host and uploads, and that tensor carries a 1-D replicate topology (MeshShape([1])) where a
+# device allocation carries the device's mesh-shaped one. Measured on BH (test_g6_zeros_native_probe.py and the
+# Refinement 5 probes): bf16 60 tiles host / 64 tiles program, fp32 28 / 32, the same in L1; integer dtypes,
+# bfloat4_b and every sharded placement host at any size.
+# Refinement 7: g6_zeros fills every one of those forms with its own device program too (no host write); this
+# gate now only decides which topology (host metadata) the output carries, so it equals native's.
 NATIVE_PROGRAM_MIN_BYTES = 128 * 1024
-_DEVICE_FILL_DTYPES = (ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b)
+_NATIVE_DEVICE_FILL_DTYPES = (ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b)
 
 
-def _native_writes_from_host(dtype, layout, num_pages, aps, memory_config=None, device=True):
-    if device is None or layout != ttnn.TILE_LAYOUT or num_pages == 0 or dtype not in _DEVICE_FILL_DTYPES:
+def _native_topology_is_1d(dtype, layout, num_pages, aps, memory_config):
+    if layout != ttnn.TILE_LAYOUT or num_pages == 0 or dtype not in _NATIVE_DEVICE_FILL_DTYPES:
         return True
-    if memory_config is not None and memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+    if memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
         return True
     return dtype != ttnn.bfloat8_b and num_pages * aps < NATIVE_PROGRAM_MIN_BYTES
 
 
-def _host_write(shape, dtype, layout, device, memory_config):
-    """Native's host path: the API ttnn.zeros is built on (ttnn.full with +0.0). Host fill (+ upload when a
-    device is given), zero device programs; output identical to native (values, shape, padded shape, dtype,
-    layout, memory config, topology). memory_config is passed as the caller gave it (None included)."""
-    return ttnn.from_torch(
-        torch.zeros([int(d) for d in shape], dtype=torch.float32),
-        dtype=dtype,
-        layout=layout,
-        device=device,
-        memory_config=memory_config,
+def _stamp_1d_topology(output):
+    """Native's host-upload topology: 1-D replicate over the tensor's mesh coordinates (host metadata only)."""
+    coords = list(output.tensor_topology().mesh_coords())
+    output.update_tensor_topology(
+        ttnn.TensorTopology(ttnn.MeshShape([len(coords)]), [ttnn.PlacementReplicate()], coords)
     )
+
+
+def _is_sharded(memory_config):
+    return memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+
+
+def _shard_geometry(shape, layout, memory_config):
+    """(Hp, Wp, sr, sc): the 2-D page grid of the tensor and the extent of one shard in pages.
+
+    TILE: page = one 32x32 tile, physical height = outer * H rounded up to whole tiles. ROW_MAJOR: page = one
+    row of the shard width (a whole row when height sharded)."""
+    shape = tuple(shape)
+    outer = 1
+    for d in shape[:-2]:
+        outer *= d
+    W = shape[-1] if len(shape) >= 1 else 1
+    H = shape[-2] if len(shape) >= 2 else 1
+    sh, sw = memory_config.shard_spec.shape
+    if layout == ttnn.TILE_LAYOUT:
+        T = ttnn.TILE_SIZE
+        return outer * (-(-H // T)), -(-W // T), sh // T, sw // T
+    return outer * H, -(-W // sw), sh, 1
 
 
 def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=None):
@@ -212,11 +235,22 @@ def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=N
     Pure host computation: allocates nothing on the device. A zero-volume shape has no pages and
     launches no program (regime "empty")."""
     mc = _resolve_memory_config(memory_config)
-    num_pages, aps, _, _, _ = _plan_inputs(_as_dims(shape), dtype, layout, device, mc.buffer_type)
+    num_pages, aps, _, _, _ = _plan_inputs(_as_dims(shape), dtype, layout, device, mc)
     if num_pages == 0:
         return {"regime": "empty_no_program", "num_pages": 0, "cores_used": 0}
-    if _native_writes_from_host(dtype, layout, num_pages, aps, mc, device):
-        return {"regime": "host_write_no_program", "num_pages": num_pages, "cores_used": 0}
+    if _is_sharded(mc):
+        plan = make_sharded_plan(_shard_geometry(_as_dims(shape), layout, mc), num_pages, aps, mc, device)
+        return {
+            "regime": "sharded_shard_runs",
+            "num_pages": plan.num_pages,
+            "aligned_page_size": plan.aligned_page_size,
+            "num_shards": len(plan.shard_first_pages),
+            "pages_per_shard": plan.pages_per_shard,
+            "cores_used": plan.num_cores,
+            "core_ranges": str(plan.core_range_set()),
+            "burst_bytes": plan.burst_bytes,
+            "zero_source_bytes": plan.zero_source_bytes,
+        }
     plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
     return {
         "regime": "R1_bank_affine_coalesced_runs",
@@ -243,20 +277,28 @@ def g6_zeros(shape, dtype=None, layout=None, device=None, memory_config=None):
     mc = _resolve_memory_config(memory_config)
 
     if device is None:
-        return _host_write(dims, dtype, layout, None, memory_config)
-    key = (str(dtype), str(layout), str(mc.buffer_type)) + _plan_inputs(dims, dtype, layout, device, mc.buffer_type)
-    num_pages, aps = key[3], key[4]
-    if _native_writes_from_host(dtype, layout, num_pages, aps, mc, device):
-        # Native launches no program for this form (host write / zero volume / sharded): match it exactly.
-        return _host_write(dims, dtype, layout, device, memory_config)
+        # No device: the host tensor native returns (nothing is written to a device).
+        import torch  # host-only path: the one host-built result allowed (no device, nothing uploaded)
 
+        return ttnn.from_torch(torch.zeros([int(d) for d in dims], dtype=torch.float32), dtype=dtype, layout=layout)
+
+    key = (str(dtype), str(layout), str(mc)) + _plan_inputs(dims, dtype, layout, device, mc)
+    num_pages = key[3]
     output = ttnn.allocate_tensor_on_device(ttnn.Shape(list(dims)), dtype, layout, device, mc)
+    if _native_topology_is_1d(dtype, layout, num_pages, key[4], mc):
+        _stamp_1d_topology(output)
+    if output.buffer_num_pages() == 0:
+        return output  # zero volume: nothing to write, no program (as native)
 
     desc = _DESCRIPTOR_CACHE.get(key)
     if desc is None:
+        aps = output.buffer_aligned_page_size()
         assert num_pages == output.buffer_num_pages(), (num_pages, output.buffer_num_pages())
-        assert aps == output.buffer_aligned_page_size(), (aps, output.buffer_aligned_page_size())
-        plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
+        assert key[4] == aps, (key[4], aps)
+        if _is_sharded(mc):
+            plan = make_sharded_plan(_shard_geometry(dims, layout, mc), num_pages, aps, mc, device)
+        else:
+            plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
         desc = create_program_descriptor(output, plan)
         _DESCRIPTOR_CACHE[key] = desc
     else:
@@ -265,7 +307,6 @@ def g6_zeros(shape, dtype=None, layout=None, device=None, memory_config=None):
         writer.common_runtime_args = [output.buffer_address()]
         desc.kernels = [writer]
 
-    # Device-filled forms carry the allocated (mesh-shaped) topology, as native's device fill does.
     return ttnn.generic_op([output], desc)
 
 

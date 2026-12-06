@@ -8,8 +8,10 @@
 // 1 for DRAM (one writer per bank or bank share) and the plan's banks_per_core for an output with many banks.
 // Interleaved bank-rows of one bank are contiguous bytes `aps` apart, so the whole run is one contiguous DRAM byte
 // range of run_pages * aps bytes, written in ceil(run_bytes / burst_bytes) NoC writes of <= burst_bytes from one L1
-// zero source. The page is a tile (TILE) or a row (ROW_MAJOR); burst_bytes is a whole number of pages when a page fits
-// the burst cap, and the cap itself when a page is wider (a wide ROW_MAJOR row).
+// zero source. Sharded output (is_sharded): a run is one whole shard (first page of the shard, pages per shard), a
+// contiguous range of its bank since every bank holds whole shards (partial edge shards included). The page is a tile
+// (TILE) or a row (ROW_MAJOR); burst_bytes is a whole number of pages when a page fits the burst cap, and the cap
+// itself when a page is wider (a wide ROW_MAJOR row).
 //
 // Block schedule (block = this core's whole run):
 //   fill_zero_source  — once: loopback zero-fill of cb_zero_source (Noc::async_write_zeros, overload 1)
@@ -34,8 +36,9 @@ void kernel_main() {
     constexpr uint32_t burst_bytes = get_compile_time_arg_val(1);        // bytes per NoC write
     constexpr uint32_t aligned_page_size = get_compile_time_arg_val(2);  // aps
     constexpr uint32_t cb_zero_source_id = get_compile_time_arg_val(3);
-    constexpr uint32_t runs_per_core = get_compile_time_arg_val(4);  // banks_per_core of the plan
-    constexpr auto output_args = TensorAccessorArgs<5>();
+    constexpr uint32_t runs_per_core = get_compile_time_arg_val(4);  // banks_per_core / shards per core
+    constexpr bool is_sharded = get_compile_time_arg_val(5) != 0;    // run = one whole shard
+    constexpr auto output_args = TensorAccessorArgs<6>();
 
     // ---- runtime args: runs_per_core (first_page, run_pages) pairs ----
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
@@ -50,7 +53,9 @@ void kernel_main() {
     }
 
     const auto output = TensorAccessor(output_args, output_addr, aligned_page_size);
-    ASSERT(output.contiguous_page_stride() == num_banks);
+    if constexpr (!is_sharded) {
+        ASSERT(output.contiguous_page_stride() == num_banks);
+    }
 
     Noc noc;
     CircularBuffer cb_zero_source(cb_zero_source_id);
@@ -70,7 +75,9 @@ void kernel_main() {
         if (run_pages == 0) {
             continue;
         }
-        ASSERT(output.num_contiguous_pages(first_page, first_page + (run_pages - 1) * num_banks + 1) == run_pages);
+        if constexpr (!is_sharded) {
+            ASSERT(output.num_contiguous_pages(first_page, first_page + (run_pages - 1) * num_banks + 1) == run_pages);
+        }
 
         uint64_t dst_noc = output.get_noc_addr(first_page);
         uint32_t remaining_bytes = run_pages * aligned_page_size;

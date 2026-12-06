@@ -6,8 +6,8 @@ TILE / ROW_MAJOR / omitted-memory_config forms. These forms are not in the golde
 
 Each output must equal native ttnn.zeros exactly: values (bit patterns), shape, padded shape, dtype,
 layout, memory config and tensor topology. A form native fills on the device runs exactly one
-program (ours); a form native writes from the host (ROW_MAJOR, small TILE, zero volume) runs none
-(Refinement 4), exactly as native.
+program (ours); since Refinement 7 so does a form native writes from the host (ROW_MAJOR, small TILE): g6_zeros
+never writes from the host. Zero volume runs none on either side.
 """
 
 import pytest
@@ -111,10 +111,12 @@ def test_g6_zeros_form_program_count(device, shape, dtype, layout, programs):
     device.clear_program_cache()
     before = device.num_program_cache_entries()
     _ours(shape, dtype, layout, False, device)
-    assert device.num_program_cache_entries() - before == programs
+    # Refinement 7: ours writes every non-empty device output with one program (no host write)
+    ours_programs = 0 if 0 in shape else 1
+    assert device.num_program_cache_entries() - before == ours_programs
     # native launches the same number of programs for the form
     device.clear_program_cache()
     before = device.num_program_cache_entries()
     _native(shape, dtype, layout, False, device)
     assert device.num_program_cache_entries() - before == programs
-    assert (g6_zeros_plan(shape, dtype, device, layout)["cores_used"] > 0) == bool(programs)
+    assert (g6_zeros_plan(shape, dtype, device, layout)["cores_used"] > 0) == bool(ours_programs)
