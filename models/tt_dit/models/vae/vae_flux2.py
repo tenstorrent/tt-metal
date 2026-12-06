@@ -30,7 +30,7 @@ from .vae import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     import torch
 
@@ -218,7 +218,8 @@ class Flux2VaeEncoder(Module):
 
     ``tall_context``, ``wide_context`` and ``use_context`` are the decoder's. A stride-2 downsample needs an
     even band per chip; before one that would get an odd band, ``forward`` gathers the activation and runs the
-    remaining layers with no spatial split, then restores the context.
+    remaining layers with no spatial split, then restores the context. ``conv3d_blockings`` becomes the
+    context's ``VaeContext.conv3d_blockings``.
     """
 
     def __init__(
@@ -233,6 +234,7 @@ class Flux2VaeEncoder(Module):
         ccl_manager: CCLManager | None,
         use_conv3d: bool = False,
         group_norm_max_block_rows: int | None = None,
+        conv3d_blockings: Mapping[tuple, tuple[int, int, int, int, int]] | None = None,
     ) -> None:
         super().__init__()
 
@@ -246,6 +248,7 @@ class Flux2VaeEncoder(Module):
             w_factor=parallel_config.w_parallel.factor if parallel_config.w_parallel is not None else 1,
             use_conv3d=use_conv3d,
             group_norm_max_block_rows=group_norm_max_block_rows,
+            conv3d_blockings=dict(conv3d_blockings or {}),
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:

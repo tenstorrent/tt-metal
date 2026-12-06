@@ -53,7 +53,9 @@ TRACE_REGION_SIZE = 64 * 1024 * 1024
 
 # Compute fidelity used for every conv3d measurement in this file (sweep +
 # baseline). HiFi2 trades some matmul precision for throughput vs HiFi4.
-MATH_FIDELITY = ttnn.MathFidelity.HiFi2
+# Override with CONV3D_SWEEP_MATH_FIDELITY=<LoFi|HiFi2|HiFi3|HiFi4> to sweep a
+# model that runs its conv3d at another fidelity.
+MATH_FIDELITY = getattr(ttnn.MathFidelity, os.environ.get("CONV3D_SWEEP_MATH_FIDELITY", "HiFi2"))
 
 
 TILE_SIZE = 2048  # bf16 tile = 32 * 32 * 2
@@ -354,7 +356,9 @@ def run_sweep(
     max_t_block=None,
     hw_product=None,
     trace_iters=TRACE_ITERS,
+    table_blocking=None,
 ):
+    """table_blocking: the blocking production uses for this shape, if not in _BLOCKINGS/_DEFAULT_BLOCKINGS."""
     padded_cin = aligned_channels(C_in)
     _num_cores = grid_size.x * grid_size.y if grid_size else 120
     if grid_size is None:
@@ -439,10 +443,12 @@ def run_sweep(
     kT, kH, kW = kernel_size
     H_out_key = H - (kH - 1)
     W_out_key = W - (kW - 1)
-    table_blk = _BLOCKINGS.get(
-        (h_factor, w_factor, C_in, C_out, kernel_size, T, H_out_key, W_out_key)
-    ) or _DEFAULT_BLOCKINGS.get((C_in, C_out, kernel_size))
-    table_us = None  # HiFi2 time of the original (table) blocking — the per-shape seed
+    table_blk = (
+        table_blocking
+        or _BLOCKINGS.get((h_factor, w_factor, C_in, C_out, kernel_size, T, H_out_key, W_out_key))
+        or _DEFAULT_BLOCKINGS.get((C_in, C_out, kernel_size))
+    )
+    table_us = None  # time of the original (table) blocking — the per-shape seed
     if table_blk is not None:
         cin, cout, t_blk, h_blk, w_blk = table_blk
         cfg_tbl = make_cfg(cin, cout, t_blk, h_blk, w_blk)

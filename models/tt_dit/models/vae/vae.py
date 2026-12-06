@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 import torch
@@ -56,6 +56,9 @@ class VaeContext:
     # VaeAttention computes only each device's own query rows (its H/W partition, split over tp_axis where even).
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
+    # conv3d blockings of this model, looked up before the shared tables: (h_factor, w_factor, C_in, C_out,
+    # kernel) -> (C_in_block, C_out_block, T_out_block, H_out_block, W_out_block), with each device's channels.
+    conv3d_blockings: Mapping[tuple, tuple[int, int, int, int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -266,12 +269,28 @@ class _VaeConv2dConv3d(Module):
         )
 
     def _lookup_conv_config(self, h_factor: int, w_factor: int) -> ttnn.Conv3dConfig:
+        grid_size = self._ctx.device.compute_with_storage_grid_size()
+        blocking = self._ctx.conv3d_blockings.get(
+            (h_factor, w_factor, self._local_in_channels, self._local_out_channels, self._kernel_3d)
+        )
+        if blocking is not None:
+            C_in_block, C_out_block, T_out_block, H_out_block, W_out_block = blocking
+            return ttnn.Conv3dConfig(
+                weights_dtype=ttnn.bfloat16,
+                output_layout=ttnn.ROW_MAJOR_LAYOUT,
+                T_out_block=T_out_block,
+                W_out_block=W_out_block,
+                H_out_block=H_out_block,
+                C_out_block=C_out_block,
+                C_in_block=C_in_block,
+                compute_with_storage_grid_size=grid_size,
+            )
         return get_conv3d_config(
             self._local_in_channels,
             self._local_out_channels,
             self._kernel_3d,
             ttnn.bfloat16,
-            grid_size=self._ctx.device.compute_with_storage_grid_size(),
+            grid_size=grid_size,
             h_factor=h_factor,
             w_factor=w_factor,
             T=1,
