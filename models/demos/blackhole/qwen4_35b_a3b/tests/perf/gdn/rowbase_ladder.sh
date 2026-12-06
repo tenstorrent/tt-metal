@@ -9,16 +9,20 @@ cd "$(dirname "$0")/../../../../../../.." || exit 1
 D=/home/ttuser/ssinghal/qwen4_program/b2/b2-gdn; OUT=${OUT:-$D/logs/rowbase}; mkdir -p "$OUT"
 PY=${PY:-/home/ttuser/ssinghal/main/tt-metal/python_env/bin/python}; T=models/demos/blackhole/qwen4_35b_a3b/tests/perf/gdn
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-30}
+# D-98: WATCH=1 runs the SMOKE under the watcher; TT_METAL_WATCHER=<N> is an interval in SECONDS (1000 dumps only at attach and sees nothing): use 1 and count the dumps.  The CB-bounds
+# sanitizer can soft-hang BRISC on an over-read that is harmless without it: if a watcher run hangs say so, then retry once with TT_METAL_WATCHER_DISABLE_CB_SANITIZE=1.  Timing (bench) never runs with the watcher.
+[ "${WATCH:-0}" = 1 ] && export TT_METAL_WATCHER=1
+wdumps() { local f; f=$(ls -t "${TT_METAL_HOME:-.}"/generated/watcher/watcher.log 2>/dev/null | head -1); echo "watcher dumps: $([ -n "$f" ] && grep -c 'Dump #' "$f" || echo 'log not found')"; }
 case ${1:-smoke} in
   smoke) rc=0
     for cfg in "p3 1 1" "p3 4 1" "p3 8 1" "p3 16 1" "nop3 4 1" "nop3 16 1" "p3 4 0" "p3 16 0"; do set -- $cfg; p3=1; [ $1 = nop3 ] && p3=0
       echo "== rowbase_smoke rows=$2 $1 snapout=$3"
       QWEN4_GDN_P3=$p3 timeout -s TERM 300 "$PY" $T/rowbase_smoke.py --label chip_rowbase_r$2_$1_s$3 --rows $2 --steps 2 --snapout $3 --digests $D/sim/rowbase/digests_r$2_$1_s$3.json 2>&1 | tee "$OUT/smoke_r$2_$1_s$3.log" | grep -E '^\{"ev": "step"|ROWBASE|Error|error'
       [ "${PIPESTATUS[0]}" = 0 ] || rc=1
-    done; exit $rc;;
+    done; [ "${WATCH:-0}" = 1 ] && wdumps; exit $rc;;
   bench) B=${2:-4}; case $B in 4) E=9.0;; *) E=0;; esac  # only B = 4 has a D-85 expectation; B = 8 / 16 are informational
     for only in "R0,RN,RW,RN2,RW2" "R0,RR,RX,RR2,RX2"; do tag=$(echo $only | cut -d, -f2,3 | tr -d ,)
-      QWEN4_GDN_PRESET=p3 QWEN4_GDN_DEPTH_OUT=2 timeout -s TERM 600 "$PY" $T/wp1_bench.py --label rowbase_bench_${tag}_b$B --rows $B --only $only --secs 6 2>&1 | tee "$OUT/bench_${tag}_b$B.log" | grep -E '"unit"|wp1_summary|Error|error'
+      env -u TT_METAL_WATCHER QWEN4_GDN_PRESET=p3 QWEN4_GDN_DEPTH_OUT=2 timeout -s TERM 600 "$PY" $T/wp1_bench.py --label rowbase_bench_${tag}_b$B --rows $B --only $only --secs 6 2>&1 | tee "$OUT/bench_${tag}_b$B.log" | grep -E '"unit"|wp1_summary|Error|error'
       "$PY" - "$OUT/bench_${tag}_b$B.log" "$B" "$E" "$tag" <<'PYEOF' | tee "$OUT/rowbase_gain_${tag}_b$B.json"
 import json, sys
 log, B, est, tag = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
