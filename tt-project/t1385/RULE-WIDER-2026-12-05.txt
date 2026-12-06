@@ -1,0 +1,54 @@
+RULE-WIDER-2026-12-05.txt - task #1385 (order o497). Written 20:55 PST 2026-12-05, before any spot-pair clip is
+rendered and before the motion rows of ero4, st31, st4 and Mystic are read. Never rewritten; additions are dated below.
+
+What it gates: the text-only prompt (flavor t2va, the picture only as a VAE keyframe; the model card's request form)
+as the default per model and recipe at every length and size, in place of one 10 s 1344x768 cell at a time
+(coordinator's update of 20:37 PST 12-05). The off switch stays MINIMAX_H3_PROMPT_KEYFRAMES=1 per request.
+
+Recipes in question
+  E1  ErosMax v1t, start picture, two passes 8 small + 3 full, LCM (landed at 10 s 1344x768 as 2e9396fa9340)
+  E2  ErosMax v1t, start picture, two passes 4 small + 3 full, LCM
+  E3  ErosMax v1t, first+last, 3 small + 1 full, Euler
+  E4  ErosMax v1t, first+last, one pass 4, Euler, as served
+  M1  Mystic v1tm025, start picture, two passes 8 small + 3 full, LCM
+Not covered and unchanged: reference-picture jobs, old Eros (q7a), LightX2V, HyperFlow, every other recipe.
+
+G1. The 10 s rows, already in: the recipe's 10 s 1344x768 rows hold text-only by task 1380's notes of 20:27 PST 12-05
+    (ROWS, ROWS ero4, ROWS st31, ROWS st4). M1's rows are in with two missed first-written lines (B, background kept on
+    3 of 3 seeds; F, head fur at frame 120); it goes ahead on the coordinator's word of 20:37 PST with G2 as its
+    condition, and its commit message and note carry both misses with their numbers.
+G2. The motion row of the recipe is posted (`ROWS motion`, `ROWS motion ero4|st31|st4` by task 1380, `ROWS
+    mystic-motion` by task 1386): the three-seed mean dynamic_degree of text-only is not lower than the tree request's
+    by more than 0.10, and the look finds the prompted action. A miss by one clip with the action seen: reported as a
+    miss, the recipe still goes ahead (message id 3135), `ROWS motion-one-clip <recipe>` posted with the seed and its
+    pair file. A miss by two or more clips: the recipe is not pushed and its rows are posted.
+    A recipe whose motion row is not posted when the spot pairs end waits for it in a later commit of its own.
+G3. Spot pairs, start-picture recipes only (E3 and E4 are served at 10 s 1344x768 and need none). One blx04 job per
+    model, the served recipe 8 small + 3 full LCM, case ex4's start picture, seed 42, the same noise in both arms
+    (checked by the noise hashes of the record), MINIMAX_H3_PROMPT_KEYFRAMES=0 against =1:
+      S5  5 s (124 frames), 1344x768
+      SP  10 s (243 frames), 768x1344
+    ErosMax's two pairs speak for E1 and E2; Mystic's two pairs for M1.
+    Measures, each on the x264 crf 17 export of the raw frames:
+      K   background kept: /home/smarton/chat-run/bgkept.py, kept_min (higher is better).
+      W   flicker on still windows only: mean |f[t+1] - f[t]| in grey levels over frames 24..last, each frame's mean
+          brightness step removed (the `static` measure of /home/smarton/chat-run/first.py), lower is better, in two
+          windows per shape, x, y of the top-left corner and the side in pixels of the clip:
+            1344x768:  sign text (1150, 300, 192)  and  leaves (0, 270, 192)        first.py's two windows
+            768x1344:  sign text (192, 160, 192)   and  wall and shelf (384, 560, 192)
+          The portrait windows are picked from the start picture alone (the 768x1344 cover crop): the shop sign's
+          letters, and the wall with the shelf boards behind the hose reel; the hedgehog and the rabbit stand at the
+          left and right edges below y 600 and the hose reel below y 770, outside both windows.
+          The head or fur window is not a still window and enters no line.
+    Line: text-only is not worse on K and not worse on either window, on both shapes. A change counts from 3%:
+      worse on K = kept_min lower than the tree request's by more than 3% of the tree request's value;
+      worse on a window = flicker higher than the tree request's by more than 3% of the tree request's value.
+    A spot shape that falls back to one pass (the tree's log line) is read as rendered and named in the note as not
+    measured as two passes.
+    A miss on either shape: that model's start-picture widening is not pushed and the rows are posted; the landed
+    10 s 1344x768 cell of E1 stays as it is.
+    Reported beside, entering no line: kept at each quarter, seconds per clip, the two arms' forwards and flavors.
+
+What a commit says when G1-G3 hold for a recipe: text-only by default for that model and recipe at every length and
+size of its request kind. The note to sulphur names every shape measured (10 s 1344x768 with three seeds; for start
+pictures the two spot shapes with one seed) and says the others are not measured.
