@@ -82,6 +82,8 @@ def test_selection_split_is_a_partition(lanes, k, pos):
     one = ksp.selection_ref(ids, offs1, keep, fill)
     got = ksp.selection_split_ref(ids, row0, ctx, users, keep, fill, ks)
     assert got.shape == (ks.rows, ks.cols)
+    assert ((got != ksp.SENT).sum(dim=1) >= 1).all()  # F-1: no all-sentinel virtual row reaches sparse_sdpa
+    got = ksp.strip_dummy(got, ctx)  # the partition property is about the real keys
     bc = ks.body_cols
     for l in range(lanes):
         ref = one[row0 + l]
@@ -250,7 +252,7 @@ def test_chain_tables_split_selection_matches_k1(lanes, k, row0, pos):
     cos = sin = torch.zeros(s.ctx, s.rope)
     host = StepInputs(s, row0, cos, sin).host(pos)
     ks = ksp.KSplit(k, lanes)
-    chain = SimpleNamespace(ks=ks, row0=row0)
+    chain = SimpleNamespace(ks=ks, row0=row0, s=s)
     split = QsaChipStock.ksplit_host(chain, host)
     for name in ("keep_bits", "fill"):
         assert tuple(split[name][0].shape) == (1, 1, ks.rows, ks.cols)
@@ -263,6 +265,8 @@ def test_chain_tables_split_selection_matches_k1(lanes, k, row0, pos):
     keep_s, fill_s = (split[n][0].reshape(ks.rows, -1).to(torch.int64) for n in ("keep_bits", "fill"))
     view = ids.reshape(ksp.TILE * k, ks.ids_per_row)[row0 * k : (row0 + lanes) * k]
     got = ksp.selection_ref(view, ksp.split_offsets(s.ctx, list(range(lanes)), ks), keep_s, fill_s)
+    assert ((got != ksp.SENT).sum(dim=1) >= 1).all()  # F-1
+    got = ksp.strip_dummy(got, s.ctx)
     for lane in range(lanes):
         ref = one[row0 + lane]
         mine = torch.cat([got[ks.row(lane, sp)] for sp in range(k)])
@@ -352,3 +356,92 @@ def test_d81_gain_event_and_program_counts():
         ksp.programs_per_layer(1, 2) == 28 and ksp.programs_per_layer(1, 2, tail_fused=True) == 27
     )  # plain B=4 before the key-less pairs
     assert ksp.programs_per_layer(2, 8, tail_fused=True) == 14
+
+
+def test_d85_expected_saved_us():
+    # D-85 gate rule: kernel us of the removed programs + 1.5 us x removed - kernel us added elsewhere (census B=4: (c) hides the smaller 13.7 us tail)
+    assert ksp.expected_saved_us(13.7, 1) == 15.2
+    assert ksp.expected_saved_us(0.0, 0, 0.0) == 0.0
+    assert ksp.expected_saved_us(40.0, 14, 14.7) == 40.0 + 21.0 - 14.7
+    # a lever that adds more kernel time than it removes has a negative expectation (K-split at the census context pos 23)
+    assert ksp.expected_saved_us(5.0, 0, 8.0) == -3.0
+
+
+@pytest.mark.parametrize("lanes,k", CONFIGS)
+@pytest.mark.parametrize("pos", [0, 3, 7, 64, 255, 700, 1800, 2100])
+def test_f1_empty_virtual_rows_get_the_zero_row(lanes, k, pos):
+    """F-1 (audit): a virtual row with no valid token holds exactly ONE key, the all-zero pool row ctx - 1; every other row is untouched."""
+    ks, row0, ctx = ksp.KSplit(k, lanes), 0, 8320
+    keep, fill = _tables(row0, lanes, [pos + l for l in range(lanes)], ctx=ctx)
+    kv_, fv_ = ksp.split_tables(keep, fill, row0, ks, ctx)
+    raw = fv_.clone()
+    for v in range(ks.rows):
+        valid = (fv_[v] != ksp.SENT).sum()
+        assert valid >= 1, (v, pos)
+        if valid == 1 and fv_[v, 0] == ctx - 1:  # an empty row: its keep column is 0 (the dummy comes from fill only)
+            assert kv_[v, 0] == 0 and (fv_[v, 1:] == ksp.SENT).all()
+    # the dummy key attends the zero row: V = 0 and ones = 0 -> N = D = 0 (the merge is exact even when every other split is empty)
+    pool = torch.zeros(ctx, ksp.KV_WIDTH)
+    pool[:20, ksp.HD : ksp.K_COL] = 1.0
+    q = torch.randn(2, 1, ksp.KV_WIDTH)
+    q[..., : ksp.K_COL] = 0.0
+    out = ksp.sdpa_ref(q, pool, torch.tensor([[ctx - 1] + [ksp.SENT] * 7]), ksp.V_DIM, 0.0625, sink_logit=ksp.SINK_X)
+    assert out.abs().max() == 0.0
+
+
+def test_qsa_shard_chain_users():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import QsaShard
+
+    cu = QsaShard.chain_users
+    assert cu(0, 16, 4, None, False) == 16  # flag off: unchanged
+    assert cu(0, 16, 4, None, True) == 4  # plain slice B = 4: pair 0 takes all, the K-split chain has 4 lanes
+    assert cu(1, 16, 4, None, True) == 16  # the pair without live users keeps its pool
+    assert cu(0, 16, 8, None, True) == 8 and cu(0, 16, 32, None, True) == 16
+    assert (
+        cu(0, 16, None, 4, True) == 4 and cu(1, 16, None, 4, True) == 4
+    )  # canonical rows: every pair the same live users
+    assert cu(0, 8, None, 2, True) == 2  # MTP lanes (rows_per_user 2): B = 4 -> 2 users per pair = 4 lanes
+    assert cu(0, 16, None, None, True) == 16  # every lane live
+
+
+@pytest.mark.parametrize("full,live,rpu", [(8, 2, 2), (8, 4, 2), (16, 4, 1), (16, 8, 1)])
+@pytest.mark.parametrize("row0", [0, 16])
+def test_live_lanes_pool_keeps_the_lane_tables(full, live, rpu, row0):
+    """``QsaShard.chain_users`` (QWEN4_QSA_LIVE_LANES=1 / K-split): the chain with the pool shrunk to the live users builds the SAME per-lane inputs for the live lanes
+    (MTP lanes = (user, row) at B = 4 / 8: users 8 -> 2 / 4; plain B = 4 / 8: 16 -> 4 / 8) as the full 16-lane pool: only the per-USER legacy vector ``block_idx`` is shorter.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import StepInputs
+
+    sf, sl = _real_shape(full), _real_shape(live)
+    g = torch.Generator().manual_seed(full + live)
+    cos, sin = torch.randn(sf.ctx, sf.rope, generator=g), torch.randn(sf.ctx, sf.rope, generator=g)
+    lp = [100 + 7 * k for k in range(live * rpu)]
+    hf = StepInputs(sf, row0, cos, sin, live, rpu).host_lanes(lp)
+    hl = StepInputs(sl, row0, cos, sin, live, rpu).host_lanes(lp)
+    nl = live * rpu
+    for name in hf:
+        a, b = hf[name][0], hl[name][0]
+        if name == "block_idx":
+            assert a.shape[0] == full and b.shape[0] == live
+            continue
+        assert a.shape == b.shape, name
+        rows = [i for i, d in enumerate(a.shape) if d == ksp.TILE]
+        if rows:
+            d = rows[-2] if len(rows) > 1 and a.shape[-1] != ksp.TILE else rows[0]
+            a, b = a.narrow(d, row0, nl), b.narrow(d, row0, nl)
+        assert torch.equal(a, b), name
+
+
+def test_flag_off_is_unchanged(monkeypatch):
+    """Default OFF: no K-split chain option, no pool shrink (``chain_users`` identity), the probe gating is inert."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import QsaShard
+
+    for env in (qsa_flag.ENV_KSPLIT, qsa_flag.ENV_LIVE):
+        monkeypatch.delenv(env, raising=False)
+    assert not qsa_flag.ksplit_on() and not qsa_flag.live_lanes_on()
+    assert "ksplit" not in qsa_flag.chain_options()
+    for users, live_total, live_users in [(16, 4, None), (16, 32, None), (8, None, 2), (16, None, None)]:
+        assert QsaShard.chain_users(0, users, live_total, live_users, qsa_flag.live_lanes_on()) == users
+    monkeypatch.setenv(qsa_flag.ENV_LIVE, "1")  # LIVE_LANES alone shrinks the pool but does not turn the K-split on
+    assert qsa_flag.live_lanes_on() and not qsa_flag.ksplit_on() and "ksplit" not in qsa_flag.chain_options()

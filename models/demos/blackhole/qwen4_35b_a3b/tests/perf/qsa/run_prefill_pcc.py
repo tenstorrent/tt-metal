@@ -15,6 +15,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.tests.perf.hcdense.bench_util import open_dev
 from models.demos.blackhole.qwen4_35b_a3b.tests.perf.qsa import qsa_data as qd
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import QsaPrefill
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import TILE, QsaChipStock, QsaShape, StepInputs
 
@@ -30,6 +31,24 @@ ap.add_argument("--seed", type=int, default=7)
 ap.add_argument(
     "--fast", type=int, default=1
 )  # the FAST decode chain (fused, idx_tail, kv row, chunk 96, pad 2112) vs the plain stock P0 chain
+ap.add_argument(
+    "--ksplit", type=int, default=0
+)  # 1 = chain P is the K-split chain (F-QSA a: 544-wide pool [V|1|K], K from pick_k(users)); chain A stays the plain K = 1 chain (R6: prefill / K-split coexistence)
+ap.add_argument(
+    "--probe", type=int, default=0
+)  # 1 = chain A (K = 1) margin probe after every decode step: the K-split merge precondition (row max logit in [X - 75, X - 10]) on THIS data
+ap.add_argument(
+    "--maskout", type=int, default=1
+)  # QsaChipStock(mask_out=): 0 = the R5 setting (no row-mask multiply after the out-proj)
+ap.add_argument(
+    "--tapflat", type=int, default=0
+)  # 1 = compare the pre-out-proj gated attention ("flat") of chain A / chain P in the follow-up steps (localizes attention vs out-proj)
+ap.add_argument(
+    "--dbgks", type=int, default=0
+)  # 1 = skip chain A; after the prefill run ONE K-split decode step with the sdpa taps and compare every virtual row with the float64 sparse_sdpa reference on the device pool / query / selection
+ap.add_argument(
+    "--asteps", type=int, default=0
+)  # --dbgks: how many chain A (K = 1) steps run before chain P is built (0 = none); bisects the device-state dependence of the prefill -> K-split follow failure
 ap.add_argument("--sdpa_fid", default="HiFi2")
 ap.add_argument("--sdpa_exact", type=int, default=0)  # 1 = non-approx exp
 ap.add_argument(
@@ -83,6 +102,7 @@ if a.fast:
         post_tiles=2,
         seg_mask=True,
         mt_live=True,
+        mask_out=bool(a.maskout),
     )
     shape = QsaShape.from_dims(ws.dims, users=U, ctx=cap, pad_to=2112)
 else:
@@ -92,21 +112,52 @@ dev = open_dev()
 rec(dict(event="init", chunks=chunks, follow=follow, users=U, cap=cap, chip=chip, fast=a.fast, total=total))
 
 
+FL = {}
+
+
 def decode_step(chain, inputs, t, hid):
     x32 = dead_rows.clone()
     x32[row0 : row0 + U] = hid
     chain.set_inputs(inputs.host(t))
     chain.set_hidden(x32)
     o = chain.run()
+    if "flat" in chain.tap:
+        FL[id(chain)] = chain.dbg.pop("flat")[0, 0, row0 : row0 + U].float()
     r = ttnn.to_torch(o)[0, 0, row0 : row0 + U].float()
     ttnn.deallocate(o)
     return r
 
 
+def ones_ok_but_dummy(whole):
+    """K-split pool [users, ctx, 544]: ones columns == 1 on every row except the F-1 dummy row (user 0, ctx - 1: all zero, ones too)."""
+    if whole.shape[-1] != ksp.KV_WIDTH:
+        return None
+    o = whole[..., ksp.HD : ksp.K_COL].clone()
+    dummy_zero = bool((o[0, -1] == 0).all())
+    o[0, -1] = 1.0
+    return bool((o == 1).all()) and dummy_zero
+
+
 def snapshot(chain, n_tok):
     nb = n_tok // 4
+    whole = ttnn.to_torch(chain.kv)[0].float()
+    idx_all = ttnn.to_torch(chain.idx)[:, 0].float()
+    ring_all = ttnn.to_torch(chain.ring)[0].float()
+    full = whole[:, :n_tok]
+    rec(
+        dict(
+            event="junk",
+            n_tok=n_tok,
+            kv_tail_absmax=float(ksp.strip_ones(whole[:, n_tok:]).abs().max()),
+            kv_last_row_absmax=float(ksp.strip_ones(whole[:, -1:]).abs().max()),
+            ones_all_but_dummy=ones_ok_but_dummy(whole),
+            idx_tail_absmax=float(idx_all[:, nb:].abs().max()),
+            ring_rows_beyond4_absmax=float(ring_all[:, 4:].abs().max()),
+        )
+    )
     return dict(
-        kv=ttnn.to_torch(chain.kv)[0, :, :n_tok].float(),
+        ones_ok=bool((full[..., ksp.HD : ksp.K_COL] == 1).all()) if full.shape[-1] == ksp.KV_WIDTH else None,
+        kv=ksp.strip_ones(full),
         idx=ttnn.to_torch(chain.idx)[:, 0, :nb].float(),
         ring=ttnn.to_torch(chain.ring)[0, :, :4].float(),
     )
@@ -134,10 +185,19 @@ inA = StepInputs(shape, row0, cos, sin)
 outA = torch.zeros(total + follow, U, H)
 snapA = None
 selA = {}
-if a.sel:
+if a.sel or a.probe:
     chainA.tap = ("sparse",)
-for t in range(total + follow):
+if a.tapflat:
+    chainA.tap = chainA.tap + ("flat",)
+flatA = {}
+margins = []
+for t in range(a.asteps if a.dbgks else total + follow):
     outA[t] = decode_step(chainA, inA, t, X[:, t])
+    if a.tapflat:
+        flatA[t] = FL.pop(id(chainA))
+    if a.probe:
+        sp_ = chainA.dbg.get("sparse")
+        margins.append(chainA.probe_margin()[0])
     if a.sel and t < total and t >= 2051:
         sp = chainA.dbg.pop("sparse")[0, 0].to(torch.int64) & 0xFFFFFFFF
         row = sp[row0]
@@ -147,12 +207,24 @@ for t in range(total + follow):
         selA[t] = m_
     if t == total - 1:
         snapA = snapshot(chainA, total)
+if margins:
+    mt_ = torch.stack(margins)  # [steps, heads, lanes]
+    rep_ = ksp.margin_report(mt_)
+    rec(
+        dict(
+            event="margin",
+            steps=len(margins),
+            per_step_max=[round(float(m.max()), 2) for m in margins[:: max(1, len(margins) // 12)]],
+            **rep_,
+        )
+    )
 snapA_end = snapshot(chainA, total + follow)
 rec(dict(event="chainA", steps=total + follow, s=round(time.time() - t0, 1), nan=bool(torch.isnan(outA).any())))
 chainA.close()
 
 # ------------------------------------------------------------------ chain P: prefill every slot, then the same follow-up decode steps
-chainP = QsaChipStock(dev, ws, shape, row0, **ck)
+chainP = QsaChipStock(dev, ws, shape, row0, ksplit=bool(a.ksplit), **ck)
+rec(dict(event="chainP", ksplit=bool(a.ksplit), k=chainP.ks.k if chainP.ks else 1, kv_cols=chainP.kv_cols))
 pre = QsaPrefill(
     dev,
     chainP,
@@ -293,11 +365,102 @@ if (
     chainP.close()
     ttnn.close_mesh_device(dev)
     raise SystemExit(0)
-cmp_state("after_prefill", snapA, snapshot(chainP, total))
+snapP = snapshot(chainP, total)
+rec(dict(event="ones", after="prefill", ok=snapP["ones_ok"]))
+if a.dbgks:
+    ks_ = chainP.ks
+    chainP.tap = ("sparse", "att", "flat")
+    inP = StepInputs(shape, row0, cos, sin)
+    decode_step(chainP, inP, total, X[:, total])
+    flat_dev = FL.pop(id(chainP))  # [U lane rows, 8 heads x 256]
+    sp = chainP.dbg["sparse"].reshape(-1, chainP.dbg["sparse"].shape[-1])
+    att = chainP.dbg["att"].float()
+    kvf = ttnn.to_torch(chainP.kv).reshape(-1, ksp.KV_WIDTH).float()
+    sq = ttnn.to_torch(chainP.sq_buf)[0].float()
+    rec(
+        dict(
+            event="dbgks_shapes",
+            sparse=list(chainP.dbg["sparse"].shape),
+            att=list(att.shape),
+            sq=list(sq.shape),
+            kv=list(kvf.shape),
+            rows=ks_.rows,
+            k=ks_.k,
+            lanes=ks_.lanes,
+        )
+    )
+    R = ks_.rows
+    sel = sp[:R].to(torch.int64) & 0xFFFFFFFF
+    ref = ksp.sdpa_ref(sq[:8, :R], kvf, sel, ksp.V_DIM, ws.dims.head_dim**-0.5, sink_logit=chainP.sink_x)
+    dv = att[0, :8, :R].double()
+    for lane in range(ks_.lanes):
+        per_split = []
+        for sidx in range(ks_.k):
+            v = ks_.row(lane, sidx)
+            nvalid = int((sel[v] != ksp.SENT).sum())
+            err_n = float((dv[:, v, : ksp.HD] - ref[:, v, : ksp.HD]).abs().max())
+            err_d = float((dv[:, v, ksp.HD : ksp.HD + 1] - ref[:, v, ksp.HD : ksp.HD + 1]).abs().max())
+            per_split.append(
+                (
+                    sidx,
+                    nvalid,
+                    round(err_n, 5),
+                    round(err_d, 6),
+                    round(float(ref[:, v, ksp.HD].abs().max()), 6),
+                    round(float(dv[:, v, ksp.HD].abs().max()), 6),
+                )
+            )
+        mr = ksp.merge_ref(ref[:, lane * ks_.k : (lane + 1) * ks_.k].reshape(8, ks_.k, ksp.V_DIM), ksp.KSplit(ks_.k, 1))
+        md = ksp.merge_ref(dv[:, lane * ks_.k : (lane + 1) * ks_.k].reshape(8, ks_.k, ksp.V_DIM), ksp.KSplit(ks_.k, 1))
+        fl = flat_dev[lane].reshape(8, ksp.HD)
+        rec(
+            dict(
+                event="dbgks_flat",
+                asteps=a.asteps,
+                lane=lane,
+                flat_absmax_per_head=[round(float(x), 4) for x in fl.abs().amax(1)],
+                merged_absmax_per_head=[round(float(x), 4) for x in md.abs().amax(-1)[:, 0]] if md.dim() == 3 else None,
+                ratio_per_head=[
+                    round(float(a_ / max(b_, 1e-9)), 3)
+                    for a_, b_ in zip(fl.abs().amax(1), md.abs().reshape(8, -1).amax(1))
+                ],
+            )
+        )
+        rec(
+            dict(
+                event="dbgks_lane",
+                lane=lane,
+                splits=per_split,
+                merged_pcc=round(qd.pcc(md.float(), mr.float()), 6),
+                merged_absmax_dev=float(md.abs().max()),
+                merged_absmax_ref=float(mr.abs().max()),
+            )
+        )
+    pre.close()
+    chainP.close()
+    ttnn.close_mesh_device(dev)
+    raise SystemExit(0)
+cmp_state("after_prefill", snapA, snapP)
 inP = StepInputs(shape, row0, cos, sin)
+if a.tapflat:
+    chainP.tap = ("flat",)
 for k in range(follow):
     t = total + k
     o = decode_step(chainP, inP, t, X[:, t])
+    if a.tapflat:
+        fp_, fa_ = FL.pop(id(chainP)), flatA[t]
+        rec(
+            dict(
+                event="follow_flat",
+                step=k,
+                pos=t,
+                pcc_min_user=round(min(qd.pcc(fp_[u], fa_[u]) for u in range(U)), 6),
+                pcc_per_user=[round(qd.pcc(fp_[u], fa_[u]), 4) for u in range(U)],
+                absmax_p=float(fp_.abs().max()),
+                absmax_a=float(fa_.abs().max()),
+                finite=bool(torch.isfinite(fp_).all()),
+            )
+        )
     rec(
         dict(
             event="follow",

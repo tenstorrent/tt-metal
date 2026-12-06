@@ -550,6 +550,9 @@ class QsaChipStock:
             kv0[
                 ..., s.head_dim : ksp.K_COL
             ] = 1.0  # the constant-1 value columns (the writers never touch them... kv_row_writer_ks rewrites the same 1.0)
+            kv0[
+                0, 0, s.ctx - 1, s.head_dim : ksp.K_COL
+            ] = 0.0  # F-1: the dummy-key row (all-zero, ones too) of the empty virtual rows
         self.kv = ttnn.from_torch(kv0, dtype=ttnn.bfloat16, layout=rm, device=dev, memory_config=DRAM)
         self.kv_flat = ttnn.experimental.view(self.kv, (1, 1, s.users * s.ctx, self.kv_cols))
         if self.ks:
@@ -593,7 +596,7 @@ class QsaChipStock:
             return host
         out = dict(host)
         keep, fill = (host[n][0].reshape(TILE, -1).to(torch.int64) for n in ("keep_bits", "fill"))
-        kv, fv = ksp.split_tables(keep, fill, self.row0, self.ks)
+        kv, fv = ksp.split_tables(keep, fill, self.row0, self.ks, self.s.ctx)
         for name, t in (("keep_bits", kv), ("fill", fv)):
             out[name] = (_u32(t.reshape(1, 1, self.ks.rows, -1)), host[name][1], host[name][2])
         return out
@@ -622,6 +625,9 @@ class QsaChipStock:
         kv = torch.zeros(1, s.users, s.ctx, self.kv_cols, dtype=torch.bfloat16)
         if self.ks:
             kv[..., s.head_dim : ksp.K_COL] = 1.0
+            kv[
+                0, 0, s.ctx - 1, s.head_dim : ksp.K_COL
+            ] = 0.0  # F-1: the dummy-key row stays all-zero (the model's reset zeroes the ones too)
             kv[0, :, :hist] = ksp.kv_rows(values[:, 0], keys[:, 0])
         else:
             kv[0, :, :hist] = torch.cat([values[:, 0], keys[:, 0]], dim=-1)

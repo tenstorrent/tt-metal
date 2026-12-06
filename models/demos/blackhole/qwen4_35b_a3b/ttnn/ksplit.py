@@ -115,6 +115,7 @@ def pick_k(lanes: int, default: int | None = None) -> int:
 # D-81 program-count budget (B6-FUSION): the in-situ gain report in the format of hcdense's absorb_insitu.py
 # --------------------------------------------------------------------------------------------------------------------------------------------
 FLOOR_US = 5.3  # stock program floor (B6-FUSION)
+LAUNCH_SAVE_US = 1.5  # D-85: launch overhead a removed program saves in a trace replay (the silicon census: full launch floor <= 4 ms for 760 programs)
 EST_US_PER_LAYER = {
     2: 58.0,
     4: 44.2,
@@ -128,6 +129,13 @@ def programs_per_layer(rows_per_user: int = 1, users: int = 8, tail_fused: bool 
     K-split changes no count (the merge lives in post_attention)."""
     n = 14 + (rows_per_user - 1) + (14 if rows_per_user == 1 and users < 4 else 0)
     return n - int(tail_fused)
+
+
+def expected_saved_us(removed_kernel_us: float, programs_removed: int, added_kernel_us: float = 0.0) -> float:
+    """D-85 gate rule (replaces ``removed x 5.3 us``): expected saved_us = kernel us of the removed programs + 1.5 us x programs_removed - kernel us added elsewhere.
+    A program merged into a concurrent one hides its kernel time (the merged program runs max(a, b)): pass the SMALLER kernel as ``removed_kernel_us``.
+    """
+    return removed_kernel_us + LAUNCH_SAVE_US * programs_removed - added_kernel_us
 
 
 def gain_event(off_us: list, on_us: list, programs_removed: int, est_us: float | None = None) -> dict:
@@ -145,8 +153,15 @@ def gain_event(off_us: list, on_us: list, programs_removed: int, est_us: float |
 # --------------------------------------------------------------------------------------------------------------------------------------------
 # selection tables
 # --------------------------------------------------------------------------------------------------------------------------------------------
-def split_tables(keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit) -> tuple[torch.Tensor, torch.Tensor]:
-    """The K=1 selection tables ``keep`` / ``fill`` [TILE, BODY + TAIL] (row ``row0 + l`` = lane l) -> [rows, cols] tables of the virtual rows."""
+def split_tables(
+    keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit, ctx: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The K=1 selection tables ``keep`` / ``fill`` [TILE, BODY + TAIL] (row ``row0 + l`` = lane l) -> [rows, cols] tables of the virtual rows.
+
+    F-1 (audit): a virtual row whose split holds no valid token (every entry SENT: positions below (s / K) * 2048) would give ``sparse_sdpa`` an all-sentinel row;
+    the op forces one valid key (sparse_sdpa_reader.cpp) and gathers pool page 0xFFFFFFFF (garbage, state dependent). Every such EMPTY row gets ONE dummy key
+    ``fill[v, 0] = ctx - 1``, the all-zero pool row (V = K = 0 and ones = 0, see ``QsaChipStock`` pool init): N and D contribute exactly 0 to the merge.
+    """
     if keep.shape[-1] != BODY + TAIL or fill.shape != keep.shape:
         raise ValueError(f"tables must be [*, {BODY + TAIL}], got {tuple(keep.shape)} / {tuple(fill.shape)}")
     bc, k = ks.body_cols, ks.k
@@ -160,7 +175,18 @@ def split_tables(keep: torch.Tensor, fill: torch.Tensor, row0: int, ks: KSplit) 
             if s == k - 1:
                 kv[v, bc:] = keep[row0 + lane, BODY:]
                 fv[v, bc:] = fill[row0 + lane, BODY:]
+    empty = (fv == SENT).all(dim=1)
+    kv[empty, 0] = 0
+    fv[empty, 0] = ctx - 1
     return kv, fv
+
+
+def strip_dummy(sel: torch.Tensor, ctx: int) -> torch.Tensor:
+    """``sel`` [R, cols] token rows -> the same with the F-1 dummy key (the only valid entry of a row, column 0 = ctx - 1) turned back into SENT."""
+    out = sel.clone()
+    only = ((sel != SENT).sum(dim=1) == 1) & (sel[:, 0] == ctx - 1)
+    out[only, 0] = SENT
+    return out
 
 
 def split_offsets(ctx: int, user_of: list[int], ks: KSplit) -> torch.Tensor:
@@ -185,7 +211,7 @@ def selection_split_ref(
 ) -> torch.Tensor:
     """K-split selection: ``ids`` [TILE, TOPK] (topk of every tile row) -> [rows, cols].  The ids are VIEWED as [TILE * k, TOPK / k] (row-major, free)."""
     view = ids.reshape(ids.shape[0] * ks.k, ks.ids_per_row)[row0 * ks.k : (row0 + ks.lanes) * ks.k]
-    kv, fv = split_tables(keep, fill, row0, ks)
+    kv, fv = split_tables(keep, fill, row0, ks, ctx)
     return selection_ref(view, split_offsets(ctx, user_of, ks), kv, fv)
 
 

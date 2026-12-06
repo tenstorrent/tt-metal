@@ -97,7 +97,7 @@ def r1(mesh, lanes, k, row0):
     keep[:, ::3] = ksp.SENT  # a realistic mix: pass-through columns, masked columns, random bits
     fill[:, ::3] = 0
     want = ksp.selection_split_ref(ids, row0, CTX, user_of, keep, fill, ks) & 0xFFFFFFFF
-    kv, fv = ksp.split_tables(keep, fill, row0, ks)
+    kv, fv = ksp.split_tables(keep, fill, row0, ks, CTX)
     offs = ksp.split_offsets(CTX, user_of, ks)
     t = lambda x, r, c: up(mesh, u32t(x).reshape(1, 1, r, c), U32, RM)  # noqa: E731
     out = qsa_q4.selection_row_ks(
@@ -251,6 +251,48 @@ def r4(mesh, lanes, k, row0):
                    max_rel_err=round(err, 5), off_lane_rows_zero=int(zeros), finite=int(fin))  # fmt: skip
 
 
+# ------------------------------------------------------------------------------------------------------------------------------------
+# Deliberately broken kernels (D-92 item 2): one mutation of a *_ks kernel, run through R4, to show which class of CB / dataflow bug the sim DETECTS.  The mutated copy
+# is written next to the original (the relative includes resolve), used through ``qsa_q4.POST_KS_*`` and removed afterwards; the committed kernels are never touched.
+#   dropped_push   compute: the per-tile ``cb_sum.push_back(1)`` is dropped            -> the denominator step waits for credits that never come   (expect: HANG = sim timeout)
+#   wrong_pages    compute: ``cb_att.wait_front(RT * (T + 1))`` waits one page more    -> waits for a page the reader never pushes                  (expect: HANG)
+#   reader_short   reader: ``cb_row.push_back(T + 1)`` pushes one page less            -> the compute tilize waits for a page that is not there      (expect: HANG)
+#   dropped_pop    compute: the final ``cb_att.pop_front`` is dropped                  -> a leaked credit at the END of a single-shot kernel: nothing waits for it (expect: NOT detected; honest negative)
+#   wrong_tile     compute: the denominator is read from tile T - 1 instead of T       -> wrong numbers                                              (expect: R4 PCC fails)
+#   none           control: the same copy, unmutated                                   -> R4 passes (proves the path override itself works)
+BROKEN = {
+    "none": ("compute", None, None),
+    "dropped_push": ("compute", "        CircularBuffer(cb_sum).push_back(1);\n", ""),
+    "wrong_pages": ("compute", "CircularBuffer(cb_att).wait_front(RT * (T + 1));", "CircularBuffer(cb_att).wait_front(RT * (T + 1) + 1);"),
+    "reader_short": ("reader", "CircularBuffer(cb_row).push_back(T + 1);", "CircularBuffer(cb_row).push_back(T);"),
+    "dropped_pop": ("compute", "CircularBuffer(cb_att).pop_front(RT * (T + 1));", ""),
+    "wrong_tile": ("compute", "copy_tile(cb_sum, T, 0);", "copy_tile(cb_sum, T - 1, 0);"),
+}  # fmt: skip
+
+
+def with_broken(name, run):
+    """Run ``run()`` with the ``name`` mutation of post_attention_ks active (the mutated kernel file is removed afterwards)."""
+    which, old, new = BROKEN[name]
+    src_attr = "POST_KS_COMPUTE" if which == "compute" else "POST_KS_READER"
+    src = REPO / getattr(qsa_q4, src_attr)
+    text = src.read_text()
+    if old is not None:
+        assert (
+            text.count(old) >= 1
+        ), f"mutation anchor of {name} not found in {src.name}: the kernel changed, update BROKEN"
+        text = text.replace(old, new, 1)
+    tmp = src.with_name(f"_sim_broken_{src.name}")
+    tmp.write_text(text)
+    saved = getattr(qsa_q4, src_attr)
+    setattr(qsa_q4, src_attr, str(tmp.relative_to(REPO)))
+    print(f"BROKEN variant={name} kernel={src.name} mutation={old!r} -> {new!r}", flush=True)
+    try:
+        return run()
+    finally:
+        setattr(qsa_q4, src_attr, saved)
+        tmp.unlink()
+
+
 CASES = {
     "R1": [
         (r1, dict(lanes=l, k=k, row0=r))
@@ -269,6 +311,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rungs", default="R1,R2,R3,R4")
     ap.add_argument("--only", type=int, default=None, help="run only case i of each rung")
+    ap.add_argument(
+        "--broken",
+        default=None,
+        choices=sorted(BROKEN),
+        help="D-92: run R4 case 0 (lanes 4, K 8) with one deliberately broken post_attention_ks kernel variant",
+    )
     ap.add_argument("--save-dir", default=None, help="sim run: save every case's kernel outputs (.pt)")
     ap.add_argument(
         "--compare-dir",
@@ -280,9 +328,22 @@ def main():
     SAVE, COMPARE = a.save_dir, a.compare_dir
     if SAVE:
         Path(SAVE).mkdir(parents=True, exist_ok=True)
+    if (
+        a.broken
+    ):  # a hung kernel leaves the host thread inside a native wait: the Python SIGTERM handler would never run and the sim.sh timeout could not stop it
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     ok = True
     try:
+        if a.broken:
+            fn, kw = CASES["R4"][0]
+            try:
+                ok = with_broken(a.broken, lambda: fn(mesh, **kw))
+            except Exception as e:  # noqa: BLE001
+                ok = False
+                summary("R4", False, broken=a.broken, error=repr(e)[:400])
+            summary("BROKEN", True, variant=a.broken, r4_passed=int(bool(ok)))
+            return 0
         for rung in a.rungs.split(","):
             for i, (fn, kw) in enumerate(CASES[rung]):
                 if a.only is not None and i != a.only:

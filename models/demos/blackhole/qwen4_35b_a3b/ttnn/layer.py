@@ -517,6 +517,20 @@ class QsaShard:
                 )
 
     @staticmethod
+    def chain_users(pair: int, users: int, live_total: int | None, live_users: int | None, ksplit: bool) -> int:
+        """Pool users of the chain.  F-QSA (a): the K-split chain has NO dead lanes (K is picked by the live lane count and every virtual row belongs to a live lane), so
+        with the flag on its pool / lanes are the live ones of this pair (B / 2 per chip = the BConfig.qsa_lanes_per_pair the K table is keyed by); a pair without live
+        users, and the flag off, keep the full ``users``."""
+        if not ksplit:
+            return users
+        n_live = (
+            live_users
+            if live_users is not None
+            else (users if live_total is None else QsaShard.live_lanes(pair, users, live_total))
+        )
+        return n_live if 0 < n_live < users else users
+
+    @staticmethod
     def live_lanes(pair: int, users: int, live_total: int) -> int:
         """Live lanes of ``pair`` (rows ``users * pair ..``) when rows 0..``live_total``-1 hold the live users."""
         return max(0, min(users, live_total - users * pair))
@@ -528,8 +542,12 @@ class QsaShard:
         (a balanced split, e.g. B / 2 per pair, needs it: ``live_total`` packs pair 0 first)."""
         fc = chip if files_chip is None else files_chip
         self.rpu = rows_per_user
-        lanes = self.lanes = users * rows_per_user  # tile rows of one pair
-        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, lanes * (chip // 2)
+        self.block = (
+            users * rows_per_user
+        )  # tile rows of one pair's block of the full tile (16): the row0 / lane-position offsets of pair p
+        users = self.chain_users(chip // 2, users, live_total, live_users, qsa_flag.live_lanes_on())
+        lanes = self.lanes = users * rows_per_user  # chain lanes (tile rows of this pair's chain)
+        self.chip, self.pair, self.head, self.row0 = chip, chip // 2, chip % 2, self.block * (chip // 2)
         self.global_row0 = (
             self.row0
         )  # first tile row of this pair's lanes in the full tile (row0 is 0 after the canonical-rows permutation)
@@ -656,7 +674,7 @@ class QsaShard:
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
-        by_pair = {p: si.host_lanes(lane_pos[self.lanes * p : self.lanes * p + n]) for p in set(pairs)}
+        by_pair = {p: si.host_lanes(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
         self._feed_devices([by_pair[p] for p in pairs], pd)
 
     def _feed_devices(self, hosts, pd):
@@ -686,13 +704,16 @@ class QsaShard:
                 compute_kernel_config=self._perm_ckc,
             )
         self.chain.hidden = block
-        if (
-            self.margin_probe
-        ):  # QWEN4_QSA_MARGIN_PROBE=1 (plain chain, never in a trace): the K-split merge precondition on real data
+        self._probe_calls = getattr(self, "_probe_calls", -1) + 1
+        probing = (
+            self.margin_probe and self._probe_calls % int(os.environ.get("QWEN4_QSA_MARGIN_EVERY", "1")) == 0
+        )  # QWEN4_QSA_MARGIN_PROBE=1 (plain chain, never in a trace): the K-split merge precondition on real data (every N-th call: the probe reads the pool back)
+        if probing:
             self.chain.tap = (*self.chain.tap, "sparse")
         out = self.chain.run()
-        if self.margin_probe:
+        if probing:
             self.margins.append(self.chain.probe_margin())
+            self.chain.tap = tuple(t for t in self.chain.tap if t != "sparse")
         if permute:
             out = ttnn.matmul(
                 self.perm_out,

@@ -13,6 +13,18 @@ the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 import os
 
 ENV, ENV_FID, ENV_KSPLIT = "QWEN4_QSA_FAST", "QWEN4_QSA_SDPA_FID", "QWEN4_QSA_KSPLIT"
+ENV_LIVE = "QWEN4_QSA_LIVE_LANES"
+
+
+def ksplit_on() -> bool:
+    return os.environ.get(ENV_KSPLIT, "0") == "1"
+
+
+def live_lanes_on() -> bool:
+    """``QWEN4_QSA_LIVE_LANES=1`` (default OFF; implied by the K-split): the QSA chain's pool / lanes are the LIVE ones of the pair, not the full 16 (QsaShard.chain_users).
+    Alone it is a K = 1 lever (chain 262.6 us at 16 lanes, 240.5 at 8, 237.7 at 4): the K-split gate runs with it ON in both flag states to isolate the K-split.
+    """
+    return ksplit_on() or os.environ.get(ENV_LIVE, "0") == "1"
 
 
 def chain_options() -> dict:
@@ -21,7 +33,7 @@ def chain_options() -> dict:
         os.environ.get(ENV, "1") == "1"
     ):  # coordinator: FAST set default ON (D-26, bit-identical, no new sync); QWEN4_QSA_FAST=0 = old chain
         opts.update(idx_tail=True, sel_pipe=True, post_tiles=2, seg_mask=True, mt_live=True)
-    if os.environ.get(ENV_KSPLIT, "0") == "1":
+    if ksplit_on():
         opts["ksplit"] = True
     if os.environ.get(ENV_FID):
         opts["fid_sdpa"] = os.environ[ENV_FID]

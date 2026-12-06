@@ -63,8 +63,8 @@ def parse_cfg(name: str):
 
 def lanes_per_chip(kind: str, live: int) -> int:
     return (
-        live if kind == "mtp" else max(1, live // 2)
-    )  # MTP: B / 2 users per pair x 2 rows; plain: B / 2 users per pair
+        live if kind == "mtp" else min(live, 16)
+    )  # MTP (lanes mode, balanced): B / 2 users per pair x 2 rows = B; plain slice (``mtp_pair_users`` default B: pair 0 takes ALL live users, the census B=4 is 4 users on the chip)
 
 
 def run_mtp(mesh, a, live, mtp):
@@ -73,6 +73,12 @@ def run_mtp(mesh, a, live, mtp):
         seed=a.seed, prompt_len=a.prompt_len, new_tokens=a.steps,
     )  # fmt: skip
     m = mtp.build(mesh, ns, lanes=True, use_trace=True)
+    if (
+        a.pos0
+    ):  # deep context without a long prefill: every position the round / commit see is shifted by pos0 (the pool holds zeros there: timing only; the QSA selection is the full top-k)
+        rnd0, com0 = m.round, m.commit
+        m.round = lambda x, d, pos: rnd0(x, d, pos + a.pos0)
+        m.commit = lambda pos, acc: com0(pos + a.pos0, acc)
     prompts = mtp.batch_prompts(ns, "random")
     res = m.generate_mtp(prompts, a.steps)  # eager prefill; first round of each variant = eager + capture
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
@@ -91,18 +97,19 @@ def run_plain(mesh, a, live):
     toks[live:] = 0
     m.reset_state()
     outs, pos = [], 0
+    P0 = a.pos0  # deep context: positions shifted by pos0 (pool zeros, timing only)
     while pos < a.steps:
-        r = m.step(toks[:, pos], pos)
+        r = m.step(toks[:, pos], P0 + pos)
         outs.append((r.tokens.clone(), ttnn.to_torch(m._cand).float().reshape(32, -1).clone()))
         pos += 1
     while True:  # the variants of the last position are captured on their second visit
         try:
-            rep = m.replay_only_us(pos - 1)
+            rep = m.replay_only_us(P0 + pos - 1)
             break
         except KeyError:
             if pos >= 40:
                 raise
-            r = m.step(toks[:, pos], pos)
+            r = m.step(toks[:, pos], P0 + pos)
             outs.append((r.tokens.clone(), ttnn.to_torch(m._cand).float().reshape(32, -1).clone()))
             pos += 1
     finite = all(bool(torch.isfinite(c).all()) for _, c in outs)
@@ -133,11 +140,29 @@ def main():
     ap.add_argument("--windows", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--context", type=int, default=8192)
+    ap.add_argument(
+        "--pos0",
+        type=int,
+        default=2100,
+        help="start position (the census runs at pos 23: the sparse_sdpa is 17.9 us there; the K-split gate needs >= 2100, the full top-k; 0 = the no-regression run at the census context)",
+    )
+    ap.add_argument(
+        "--no-live-lanes",
+        action="store_true",
+        help="do not set QWEN4_QSA_LIVE_LANES=1 for both flag states (default: ON, so the K-split is measured against the shrunk K = 1 chain, not against the 16-lane chain)",
+    )
     ap.add_argument("--prompt-len", type=int, default=32)
     ap.add_argument("--lever", default=ksp.ENV, help="the env flag toggled (0 / 1)")
     ap.add_argument(
         "--removed-per-layer", type=int, default=0, help="programs the lever removes per QSA layer (K-split 0, (c) 1)"
     )
+    ap.add_argument(
+        "--removed-kernel-us-per-layer",
+        type=float,
+        default=None,
+        help="D-85: kernel us of the removed programs per QSA layer (a merged concurrent program hides the SMALLER kernel: (c) = 13.7); with --removed-per-layer / --added-kernel-us-per-layer the estimate is removed_kernel + 1.5 x removed - added",
+    )
+    ap.add_argument("--added-kernel-us-per-layer", type=float, default=0.0)
     ap.add_argument(
         "--est-us-per-layer",
         type=float,
@@ -146,6 +171,10 @@ def main():
     )
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
+    if not a.no_live_lanes:
+        os.environ[
+            "QWEN4_QSA_LIVE_LANES"
+        ] = "1"  # QsaShard.chain_users: pool / lanes = the live ones in BOTH flag states (isolates the K-split from the lane shrink)
     fo = open(a.out, "a") if a.out else None
 
     def emit(**r):
@@ -178,7 +207,7 @@ def main():
                     gc.collect()
                 res.setdefault(flag, []).append(r)
                 us[flag].append(r["us"])
-                emit(ev="run", config=name, lanes_per_chip=lanes, lever=a.lever, flag=flag, layers=a.layers, qsa_layers=qsa_layers,
+                emit(ev="run", config=name, lanes_per_chip=lanes, pos0=a.pos0, lever=a.lever, flag=flag, layers=a.layers, qsa_layers=qsa_layers,
                      k=ksp.pick_k(lanes), replay_us=round(r["us"], 1), commit_us=r["commit_us"], finite=r["finite"],
                      secs=round(time.time() - t0, 1), sha=sha(r["tokens"]))  # fmt: skip
             off, on = res["0"], res["1"]
@@ -188,7 +217,14 @@ def main():
             ok &= good
             emit(ev="verdict", config=name, ok=good, sha_off=sha(off[0]["tokens"]), off_repeat_equal=len({sha(r["tokens"]) for r in off}) == 1,
                  token_agreement_on_vs_off=agree(off[0]["tokens"], on[0]["tokens"]), finite=all(r["finite"] for rs in res.values() for r in rs))  # fmt: skip
-            est_layer = a.est_us_per_layer if a.est_us_per_layer is not None else ksp.EST_US_PER_LAYER.get(lanes, 0.0)
+            if a.removed_kernel_us_per_layer is not None:  # D-85 rule
+                est_layer = ksp.expected_saved_us(
+                    a.removed_kernel_us_per_layer, a.removed_per_layer, a.added_kernel_us_per_layer
+                )
+            else:
+                est_layer = (
+                    a.est_us_per_layer if a.est_us_per_layer is not None else ksp.EST_US_PER_LAYER.get(lanes, 0.0)
+                )
             before = ksp.programs_per_layer(rpu, lanes // rpu)
             removed_layer = a.removed_per_layer
             emit(ev="gain", config=name, lever=a.lever, lanes_per_chip=lanes, k=ksp.pick_k(lanes), qsa_layers=qsa_layers,
