@@ -48,6 +48,26 @@ def load_rows(steps, batches):
     return rows, tk
 
 
+def load_all_rows():
+    """The WHOLE test split in dataset order, NO length filter (``load_rows`` keeps only the 96-190 long-solution questions: not a representative sample): (prompt, reference answer, annotation-stripped answer, prompt tokens), tokenizer."""
+    arrow = glob.glob(str(Path.home() / ".cache/huggingface/datasets/openai___gsm8k/main/0.0.0/*/gsm8k-test.arrow"))[0]
+    with open(arrow, "rb") as f:
+        table = pa.ipc.open_stream(f).read_all()
+    tk = Tokenizer.from_file(
+        glob.glob(
+            str(
+                Path.home()
+                / ".cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/*/tokenizer-compat/tokenizer.json"
+            )
+        )[0]
+    )
+    rows = []
+    for q, ans in zip(table.column("question").to_pylist(), table.column("answer").to_pylist()):
+        prompt = f"Question: {q}\nAnswer:"
+        rows.append((prompt, ans, re.sub(r"<<[^>]*>>", "", ans), len(tk.encode(prompt).ids)))
+    return rows, tk
+
+
 def fewshot_prefix(k: int, annotations: bool = True) -> str:
     """lm-eval style k-shot prefix: the first k TRAIN examples in dataset order, ``Question: {q}\\nAnswer: {reference solution}`` each followed by a blank line (lm-eval keeps the
     ``<<a*b=c>>`` calculator annotations, ``annotations=False`` strips them); the model ends its answer with ``#### N``.  Shared by every question of a k-shot run: the common

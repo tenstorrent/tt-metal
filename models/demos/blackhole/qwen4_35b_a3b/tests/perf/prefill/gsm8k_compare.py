@@ -44,7 +44,12 @@ def load_batches(label):
 
 def load(label):
     """-> {dataset index: (ids [S], plen)}"""
-    return {int(q): (tok[u].tolist(), int(pl[u])) for qidx, tok, pl in load_batches(label) for u, q in enumerate(qidx)}
+    return {
+        int(q): (tok[u].tolist(), int(pl[u]))
+        for qidx, tok, pl in load_batches(label)
+        for u, q in enumerate(qidx)
+        if int(q) >= 0
+    }  # -1 = a padded lane of --all
 
 
 def mcnemar_p(b, c):

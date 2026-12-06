@@ -527,11 +527,18 @@ def run_equal_v2(a, rec, model, io, driver, chips):
     return ok
 
 
+def batch_lanes(n_rows: int, users: int, b: int, order=None) -> list[int]:
+    """Dataset indices of the ``users`` lanes of batch ``b``; ``--all``: the last batch is padded with -1 (a lane that repeats the batch's first question, never scored)."""
+    order = list(range(n_rows)) if order is None else order
+    q = order[users * b : users * (b + 1)]
+    return q + [-1] * (users - len(q))
+
+
 def run_gsm8k(a, rec, model, io, driver):
     sys.path.insert(0, str(Path(sr.__file__).resolve().parents[1] / "mtp"))
-    from gsm8k_batches import fewshot_prefix, load_rows
+    from gsm8k_batches import fewshot_prefix, load_all_rows, load_rows
 
-    rows, tk = load_rows(192, a.nq)
+    rows, tk = load_all_rows() if a.all else load_rows(192, a.nq)  # --all: the whole test split, unfiltered
     prefix = (
         fewshot_prefix(a.fewshot) if a.fewshot else ""
     )  # k-shot: every prompt starts with the same k solved TRAIN examples (long prompts: p >= 128)
@@ -550,14 +557,15 @@ def run_gsm8k(a, rec, model, io, driver):
         )
     order = sorted(range(len(rows)), key=lambda q: (len(prompts_all[q]), q)) if a.sorted else list(range(len(rows)))
     PF.mkdir(parents=True, exist_ok=True)
-    for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
+    nbat = -(-len(rows) // a.users) if a.all else a.nq
+    for b in range(nbat) if a.batches is None else [int(x) for x in a.batches.split(",")]:
         dump = PF / f"{a.label}_b{b}.pt"
         if a.resume and dump.exists():
             rec(ev="resume_skip", b=b, path=str(dump))
             continue
         U = a.users
-        qidx = order[U * b : U * (b + 1)]
-        prompts = [prompts_all[q] for q in qidx]
+        qidx = batch_lanes(len(rows), U, b, order) if a.all else order[U * b : U * (b + 1)]
+        prompts = [prompts_all[q if q >= 0 else qidx[0]] for q in qidx]
         plen = [len(x) for x in prompts]
         t0 = time.time()
         if (
@@ -736,7 +744,16 @@ def main():
         action="store_true",
         help="gsm8k: prefill through ttnn/prefill/entry.prefill_batch (the product path) instead of the inline loop",
     )
-    ap.add_argument("--batches", default=None, help="gsm8k: batch indices (default: all --nq of them)")
+    ap.add_argument(
+        "--batches",
+        default=None,
+        help="gsm8k: batch indices (default: all --nq of them, or with --all all of ceil(1319 / users))",
+    )
+    ap.add_argument(
+        "--all",
+        action="store_true",
+        help="gsm8k: the WHOLE GSM8K test split (1319 questions, dataset order, no length filter; the last batch is padded with unscored lanes, qidx -1) instead of the 96-190 long-solution questions of --nq",
+    )
     ap.add_argument(
         "--nq",
         type=int,
