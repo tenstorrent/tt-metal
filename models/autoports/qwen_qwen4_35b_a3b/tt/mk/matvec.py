@@ -20,6 +20,10 @@ import ttnn
 
 from .builder import DTYPES, NBANKS, TILE, Call, MkBuilder, Stage, tile_bytes
 
+# CB_OUT left at a multiple of 4 pages after every matvec (kernels/stages/matvec.hpp OUT_ALIGN; the rpb 4 fault);
+# QMK_MV_OUT_ALIGN=0 restores the old code
+OUT_ALIGN = int(os.environ.get("QMK_MV_OUT_ALIGN", "1"))
+
 FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
        "hifi4": ttnn.MathFidelity.HiFi4}  # fmt: skip
 # HiFi4 for bf8 / bf16 (HiFi2 on bf16 weights biases the gain low by 0.2-0.4%, GDN agent; same speed: DRAM-bound)
@@ -427,7 +431,8 @@ class Matvec(Stage):
                         NC=self.nc, KT=self.kt, FID=int(FID[self.fid].value), CB_OUT=self.cb_out, CB_PART=self.cb_part,
                         CB_OWN=self.cb_own, CB_INBOX=self.cb_inbox, HW_A=self.cb_x, HW_B=self.cb_w, HW_OUT=self.cb_out,
                         PTR=b.ptr, XG_NT=(1 << 16) if self.x_local else (self.xg_nt or self.nt),
-                        REINIT=int(os.environ.get("QMK_MV_REINIT", "0")))  # fmt: skip
+                        REINIT=int(os.environ.get("QMK_MV_REINIT", "0")),
+                        OUT_ALIGN=OUT_ALIGN)  # fmt: skip
         out = self.out
         if isinstance(out, OutDram):
             gstride = 0
@@ -478,7 +483,7 @@ class Matvec(Stage):
         io_consts = dict(X_WAIT=int(self.x_wait), X_SEM=self.x_sem, X_EPOCH=self.xfeed.epoch, CB_X=self.cb_x,
                          XCAP=xcap, CB_PART=self.cb_part, CB_OUT=self.cb_out, CB_INBOX=self.cb_inbox,
                          RED_SEM=self.red_sem, PART_TB=ptb, OUT_TB=otb, NC=self.nc, KT=self.kt, OUT_MODE=mode,
-                         NDEST=ndest, DEST_SEM=dsem, GSTRIDE=gstride)  # fmt: skip
+                         NDEST=ndest, DEST_SEM=dsem, GSTRIDE=gstride, OUT_ALIGN=OUT_ALIGN)  # fmt: skip
         return [
             Call("readers", "br", "mv_stream", s_consts, rt=rt_stream),
             Call("readers", "tr", "mv_compute", c_consts, rt=rt_comp),

@@ -84,6 +84,13 @@ FORCE_INLINE void far_mv_io() {
         }
         u = e;
     }
+    if constexpr (C::OUT_ALIGN) {  // as mv_io: CB_OUT left at a multiple of 4 pages
+        const uint32_t pad = ((4 - (((u1 + C::KT - 1) / C::KT - (u0 + C::KT - 1) / C::KT) * C::NC & 3)) & 3);
+        if (pad) {
+            cb_wait_front(C::CB_OUT, pad);
+            cb_pop_front(C::CB_OUT, pad);
+        }
+    }
     noc_async_write_barrier();
     for (uint32_t h = 0; h < C::LANES; ++h) {  // every reader signals every lane once per stage
         qmk::sem_inc(get_arg_val<uint32_t>(D0 + 2 * h), get_arg_val<uint32_t>(D0 + 2 * h + 1), C::DEST_SEM);

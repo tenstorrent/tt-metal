@@ -141,6 +141,17 @@ FORCE_INLINE void mv_io() {
         }
         u = e;
     }
+    // (pops) OUT_ALIGN: leave CB_OUT (8 pages, shared by every matvec of this out dtype) at a multiple of 4 pages: this
+    // stage pushed NC per segment starting a group (complete or owner). An NC-tile block never wraps inside a CB, so
+    // a later NC 2 / 4 block from an unaligned offset was packed past the CB's end (rpb 4: attn_down owners leave
+    // an odd offset, attn_up NC 4 overwrote the next L1 region = the next matvec's ring chunk)
+    if constexpr (C::OUT_ALIGN) {
+        const uint32_t pad = ((4 - (((u1 + C::KT - 1) / C::KT - (u0 + C::KT - 1) / C::KT) * C::NC & 3)) & 3);
+        if (pad) {
+            cb_wait_front(C::CB_OUT, pad);
+            cb_pop_front(C::CB_OUT, pad);
+        }
+    }
     noc_async_write_barrier();
     if constexpr (C::OUT_MODE == 1) {  // every reader signals every destination once per stage
         for (uint32_t d = 0; d < C::NDEST; ++d) {
@@ -273,6 +284,17 @@ FORCE_INLINE void mv_compute() {
             }
         }
         cb_pop_front(C::CB_W, n);
+    }
+    // OUT_ALIGN: leave CB_OUT (8 pages, shared by every matvec of this out dtype) at a multiple of 4 pages: this
+    // stage pushed NC per segment starting a group (complete or owner). An NC-tile block never wraps inside a CB, so
+    // a later NC 2 / 4 block from an unaligned offset was packed past the CB's end (rpb 4: attn_down owners leave
+    // an odd offset, attn_up NC 4 overwrote the next L1 region = the next matvec's ring chunk)
+    if constexpr (C::OUT_ALIGN) {
+        const uint32_t pad = ((4 - (((u1 + C::KT - 1) / C::KT - (u0 + C::KT - 1) / C::KT) * C::NC & 3)) & 3);
+        if (pad) {
+            cb_reserve_back(C::CB_OUT, pad);
+            cb_push_back(C::CB_OUT, pad);
+        }
     }
     if constexpr (C::REINIT != 0) {
         // rpb 4 bisect (QMK_MV_REINIT): after the owner reduction (unpack-to-dest copies + SFPU adds) re-run the
