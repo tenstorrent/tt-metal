@@ -609,8 +609,8 @@ class MtpV2Model(Qwen4Model):
         else:
             self._commit_body()
 
-    def round_us(self, reps: int = 20, windows: int = 5):
-        """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured."""
+    def round_us(self, reps: int = 20, windows: int = 5, with_min: bool = False):
+        """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured.  Median over the windows; ``with_min`` appends the two minima."""
 
         def timed(fn):
             wins = []
@@ -621,11 +621,13 @@ class MtpV2Model(Qwen4Model):
                     fn()
                 self.driver.sync()
                 wins.append((time.perf_counter() - t0) / reps * 1e6)
-            return sorted(wins)[len(wins) // 2]
+            wins.sort()
+            return wins[len(wins) // 2], wins[0]
 
         handles = [self._traces[st.key(StepCtx(0, 0, 0))][0] for st in self.stages]
-        rnd = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
-        return rnd, timed(lambda: self.driver.replay(self._cm, blocking=False))
+        rnd, rnd_min = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
+        com, com_min = timed(lambda: self.driver.replay(self._cm, blocking=False))
+        return (rnd, com, rnd_min, com_min) if with_min else (rnd, com)
 
     def close(self):
         if self._cm is not None:
