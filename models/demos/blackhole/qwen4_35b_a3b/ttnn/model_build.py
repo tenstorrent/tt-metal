@@ -408,6 +408,10 @@ class ConverterLayer:
     def hc_write(self, which, reduced, R, coef):
         return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+    def hc_read_absorbed(self, which, R, reduced, coef_prev):
+        """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced)."""
+        return self.hc[which].read(R, absorb=(reduced, coef_prev))
+
     def set_position(self, pos):
         if self.kind == "qsa" and self.owns_inputs:
             self.mix.set_pos(pos, self.cos, self.sin)

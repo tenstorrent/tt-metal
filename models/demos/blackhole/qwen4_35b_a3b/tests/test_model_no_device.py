@@ -284,6 +284,37 @@ def test_step_hooks_and_order_fused_stage():
     assert log.count(("upload_ids",)) == 1 and sum(e[0] == "set_position" for e in log) == 40
 
 
+class FakeAbsorbLayer(FakeLayer):
+    def hc_read_absorbed(self, which, R, reduced, coef_prev):
+        self.log.append(("hc_read_absorbed", self.i, which, reduced))
+        return ("blk", self.i, which), ("coef", self.i, which), Box(R.v + 1)
+
+
+def test_hc_absorb_defers_writes_into_the_next_read_and_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("QWEN4_HC_ABSORB", raising=False)
+    assert not M.ModelOptions().hc_absorb
+    monkeypatch.setenv("QWEN4_HC_ABSORB", "1")
+    assert M.ModelOptions().hc_absorb
+    base, blog = make(split=False, trace=False)
+    rb = base.step(torch.arange(32), 0)
+    log = []
+    model = M.Qwen4Model(
+        None, CFG, None,
+        layer_factory=lambda spec: FakeAbsorbLayer(spec.index, "gdn" if spec.kind == LINEAR else "qsa", log),
+        parts_factory=lambda build: FakeParts(log, True), hooks=RecordingHooks(log),
+        options=M.ModelOptions(split_trace=False, use_trace=False, hc_absorb=True), driver=FakeDriver(log),
+    )  # fmt: skip
+    ra = model.step(torch.arange(32), 0)
+    assert (ra.tokens == rb.tokens).all() and ("resolve", 180) in log  # the residual accounting is unchanged
+    writes = [e for e in log if e[0] == "hc_write"]
+    assert [(e[1], e[2]) for e in writes] == [(0, "mlp"), (39, "mlp")]  # before the PLE step and before the head
+    assert sum(e[0] == "hc_read_absorbed" for e in log) == 78 and sum(e[0] == "hc_write" for e in blog) == 80
+    # an absorbed read gets the hook's result of the PREVIOUS sub-block, in the original order
+    names = [(e[0], e[1], e[2]) for e in log if e[0] in ("hc_read", "hc_read_absorbed", "hc_write", "allreduce", "ple")]
+    assert names.index(("hc_read_absorbed", 0, "mlp")) == names.index(("allreduce", 0, "attn")) + 1
+    assert ("hc_read_absorbed", 5, "attn", ("reduced", 4, "mlp")) in log
+
+
 def test_split_stage_ple_feed_overlaps_stage_a():
     model, log = make(split=True, trace=True)
     toks = torch.arange(32)

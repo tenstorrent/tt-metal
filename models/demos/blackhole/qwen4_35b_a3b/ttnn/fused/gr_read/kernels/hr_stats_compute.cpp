@@ -53,6 +53,51 @@ void kernel_main() {
     DataflowBuffer var(c_var);
     DataflowBuffer recip(c_recip);
 
+#ifdef HR_ABSORB
+    {
+        // R' = R + bf16(reduced * coef) per tile (the gr_write "bc" arithmetic: FPU column-broadcast multiply packed to
+        // bf16, then FPU add of the residual, two passes), packed into the x buffer the sum of squares reads
+        DeviceZoneScopedN("sc_abs");
+        constexpr uint32_t c_xr = get_named_compile_time_arg_val("cb_xr");
+        constexpr uint32_t c_red = get_named_compile_time_arg_val("cb_red");
+        constexpr uint32_t c_coef = get_named_compile_time_arg_val("cb_coef");
+        constexpr uint32_t c_upd = get_named_compile_time_arg_val("cb_upd");
+        DataflowBuffer xr(c_xr);
+        DataflowBuffer red(c_red);
+        DataflowBuffer coef(c_coef);
+        DataflowBuffer upd(c_upd);
+        coef.wait_front(1);
+        red.wait_front(width_tiles);
+        upd.reserve_back(width_tiles);
+        reconfig_data_format(c_red, c_coef);
+        pack_reconfig_data_format(c_upd);
+        mul_bcast_cols_init(c_red, c_coef);
+        for (uint32_t j = 0; j < width_tiles; ++j) {
+            acquire_and_wait_dst();
+            mul_tiles_bcast_cols(c_red, c_coef, j, 0, 0);
+            pack_tile(0, c_upd);
+            commit_and_release_dst();
+        }
+        upd.push_back(width_tiles);
+        red.pop_front(width_tiles);
+        coef.pop_front(1);
+        xr.wait_front(width_tiles);
+        upd.wait_front(width_tiles);
+        res.reserve_back(width_tiles);
+        reconfig_data_format(c_xr, c_upd);
+        pack_reconfig_data_format(c_res);
+        binary_tiles_init<true, ckernel::EltwiseBinaryType::ELWADD>(c_xr, c_upd);
+        for (uint32_t j = 0; j < width_tiles; ++j) {
+            acquire_and_wait_dst();
+            add_tiles(c_xr, c_upd, j, j, 0);
+            pack_tile(0, c_res);
+            commit_and_release_dst();
+        }
+        res.push_back(width_tiles);
+        xr.pop_front(width_tiles);
+        upd.pop_front(width_tiles);
+    }
+#endif
     {
         DeviceZoneScopedN("sc_sum");
         reconfig_data_format(c_res, c_res);

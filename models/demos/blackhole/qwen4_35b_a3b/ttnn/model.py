@@ -92,6 +92,9 @@ class ModelOptions:
     mesh_chips: tuple | None = None
     # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default OFF; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
     v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "off"))
+    # ---- F-HC: the HC write of sub-block n is absorbed into the HC read of sub-block n + 1 (one program instead of two; bit-identical; default OFF,
+    # env QWEN4_HC_ABSORB=1). The write stays a program at the stage / PLE / head boundaries. Needs a layer with ``hc_read_absorbed``.
+    hc_absorb: bool = field(default_factory=lambda: os.environ.get("QWEN4_HC_ABSORB", "0") == "1")
 
     def __post_init__(self):
         if not 1 <= self.live <= self.users:
@@ -392,19 +395,40 @@ class Qwen4Model:
         if st.name == "P":
             R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
         ids = st.layers
+        absorb = self.opts.hc_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
+        pend = None  # (layer, which, reduced, coef): a write deferred into the next read (``hc_absorb``); R is the residual BEFORE it
+
+        def read(layer, which, R, pend):  # -> block, coef, R (the residual the read saw: R' when a write was absorbed)
+            if pend is None:
+                block, coef = layer.hc_read(which, R)
+                return block, coef, R
+            return layer.hc_read_absorbed(which, R, pend[2], pend[3])
+
+        def flush(R, pend):  # a pending write must be a program before anything else touches the residual
+            return R if pend is None else pend[0].hc_write(pend[1], pend[2], R, pend[3])
+
         for i in ids:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
+                R, pend = flush(R, pend), None
                 R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
             layer = self.layers[self.layer_ids.index(i)]
             lc = StepCtx(ctx.pos, ctx.gdn_phase, ctx.ple_phase, i)
-            block, coef = layer.hc_read("attn", R)
+            block, coef, R = read(layer, "attn", R, pend)
             partial = layer.mixer(block, lc)
             reduced = yield Seam("allreduce", i, "attn", partial)
-            R = layer.hc_write("attn", reduced, R, coef)
-            block, coef = layer.hc_read("mlp", R)
+            if absorb:
+                pend = (layer, "attn", reduced, coef)
+            else:
+                R = layer.hc_write("attn", reduced, R, coef)
+            block, coef, R = read(layer, "mlp", R, pend)
             partial = layer.moe(block, lc)
             reduced = yield Seam("allreduce", i, "mlp", partial)
-            R = layer.hc_write("mlp", reduced, R, coef)
+            if absorb:
+                pend = (layer, "mlp", reduced, coef)
+            else:
+                pend = None
+                R = layer.hc_write("mlp", reduced, R, coef)
+        R, pend = flush(R, pend), None
         if st.head:
             self.R_head = (
                 R  # the 4H residual after the last layer, BEFORE the final mixer (the MTP draft's hidden input)

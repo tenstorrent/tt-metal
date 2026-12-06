@@ -41,12 +41,54 @@ void kernel_main() {
     constexpr auto residual_args = TensorAccessorArgs<0>();
 
     const auto residual = TensorAccessor(residual_args, residual_addr);
+#ifdef HR_ABSORB
+    // absorbed write: R' = R + bf16(reduced * coef_b) is computed here from the previous residual, the all-reduced
+    // block output and the previous read's coefficient vector (runtime args 11, 12: their addresses); nothing is
+    // exchanged with another core
+    constexpr auto reduced_args = TensorAccessorArgs<residual_args.next_compile_time_args_offset()>();
+    constexpr auto cprev_args = TensorAccessorArgs<reduced_args.next_compile_time_args_offset()>();
+    const auto reduced = TensorAccessor(reduced_args, get_arg_val<uint32_t>(11));
+    const auto cprev = TensorAccessor(cprev_args, get_arg_val<uint32_t>(12));
+#endif
     const uint32_t tile_bytes = get_tile_size(cb_x);
     const Noc noc;
     DataflowBuffer x(cb_x);
     DataflowBuffer stat(cb_stat);
     DataflowBuffer sp(cb_sp);
 
+#ifdef HR_ABSORB
+    {
+        DeviceZoneScopedN("sr_read");
+        constexpr uint32_t hidden_tiles = 64;
+        DataflowBuffer xr(get_named_compile_time_arg_val("cb_xr"));
+        DataflowBuffer red(get_named_compile_time_arg_val("cb_red"));
+        DataflowBuffer coef(get_named_compile_time_arg_val("cb_coef"));
+        DataflowBuffer cv(get_named_compile_time_arg_val("cb_cv"));
+        xr.reserve_back(part_tiles);
+        red.reserve_back(part_tiles);
+        coef.reserve_back(1);
+        cv.reserve_back(1);
+        noc.async_read(cprev, cv, 256, {.page_id = 0}, {.offset_bytes = 0});
+        for (uint32_t j = 0; j < part_tiles; ++j) {
+            noc.async_read(residual, xr, tile_bytes, {.page_id = first + j}, {.offset_bytes = j * tile_bytes});
+            noc.async_read(
+                reduced, red, tile_bytes, {.page_id = first % hidden_tiles + j}, {.offset_bytes = j * tile_bytes});
+        }
+        dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            1.0f);
+        noc.async_read_barrier();
+        // coefficient tile of branch b: column 0 = coef[b * 32 + row] (bf16 tile element (r, 0) is word (r >> 4) * 512
+        // + (r & 15) * 16)
+        const CoreLocalMem<volatile uint16_t> vec(cv.get_write_ptr());
+        const CoreLocalMem<volatile uint16_t> tile(coef.get_write_ptr());
+        for (uint32_t r = 0; r < 32; ++r) {
+            tile[(r >> 4) * 512 + (r & 15) * 16] = vec[b * 32 + r];
+        }
+        xr.push_back(part_tiles);
+        red.push_back(part_tiles);
+        coef.push_back(1);
+    }
+#else
     x.reserve_back(part_tiles);
     {
         DeviceZoneScopedN("sr_read");
@@ -58,6 +100,7 @@ void kernel_main() {
         noc.async_read_barrier();
         x.push_back(part_tiles);
     }
+#endif
     if (is_reducer) {
         sp.reserve_back(part_tiles);
         dataflow_kernel_lib::prepare_reduce_scaler<cb_avg, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
