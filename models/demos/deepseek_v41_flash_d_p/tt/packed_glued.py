@@ -1016,10 +1016,13 @@ class GluedCall(OneCall):
             self._keep(("cands", i), cands_all)
 
     # ------------------------------------------------------------------ indexer, PB.7C: ONE ring call a layer
-    def _ranges(self, lens: list, one_buffer: bool = False) -> list:
+    def _ranges(self, lens: list, one_buffer: bool = False, qc: int = 32) -> list:
         """ring_indexer_score lane_ranges: per chip [n, (row_lo, row_hi, segment = its key buffer, position of
         row_lo, kv_len) x RANGES_MAX] over its glued rows; rows no segment holds (the tail pad, an empty chip) a filler
-        range (buffer 0, position 0, kv_len 32: computed, never kept)."""
+        range (buffer 0, position 0, kv_len 32: computed, never kept). ``qc`` (IQ.1): the call's q chunk; every range
+        ends on a whole q chunk (the op's rule), so a segment's range ends at its rows rounded up to qc: the pad rows
+        of its last q chunk are scored with the segment's geometry (its keys, positions past its end; computed, never
+        kept, as the filler's), its own rows exactly as at q chunk 32 (one row's products and head sum)."""
         g = self.geo
         out = []
         for q in range(g.n):
@@ -1027,6 +1030,7 @@ class GluedCall(OneCall):
             last = 0
             for j, a, b in g.chip[q]:
                 assert a == last, (q, g.chip[q])
+                b = min(g.R, -(-b // qc) * qc)  # (chip-aligned lanes: one segment a chip, from row 0)
                 w.append((a, b, 0 if one_buffer else j, g.position(j, q, a), lens[j]))
                 last = b
             if last < g.R:
@@ -1038,21 +1042,15 @@ class GluedCall(OneCall):
             out += flat + [0] * (RANGE_STRIDE - len(flat))
         return out
 
-    def _cfg32(self, ix):
-        """The ring score's program config at q_chunk 32 (lane_ranges: a range's rows are whole q chunks; one tile
-        row a q chunk; the same products and head order as the model's q chunk, so the same bits)."""
-        from .indexer import K_CHUNK
+    def _ranges_qc(self, ix) -> int:
+        """The dynamic ring call's q chunk (lane_ranges: a range's rows are whole q chunks; the same products and head
+        order on any q chunk, so the same bits): IQ.1 (INDEXER_QCHUNK256=128, read per call) 128 where a chip holds
+        256 rows and the indexer kind takes it (TtIndexer.QCHUNK256: the plain indexer; 110 score cores; _ranges
+        rounds each segment's range up to it), else 32 (one tile row a q chunk: the path before, 88 cores at 256
+        rows)."""
+        from .indexer import qchunk256
 
-        c = ix.__dict__.get("score_cfg32")
-        if c is None:
-            c = ix.__dict__["score_cfg32"] = ttnn.bringup.ds41.IndexerScoreProgramConfig(
-                q_chunk_size=32,
-                k_chunk_size=K_CHUNK,
-                head_group_size=0,
-                max_grid_x=ix.score_cfg.max_grid_x,
-                max_grid_y=ix.score_cfg.max_grid_y,
-            )
-        return c
+        return 128 if self.geo.R == 256 and ix.QCHUNK256 and qchunk256() == 128 else 32
 
     def _index_dynamic(self, block, x: ttnn.Tensor, qr: ttnn.Tensor, pre=None) -> None:
         """PACKED_GLUED_DYNAMIC=on (PB.7C): the layer's indexer scores in ONE ring call (lane_ranges: each chip its
@@ -1111,13 +1109,16 @@ class GluedCall(OneCall):
             bias_full = ttnn.to_layout(brm, ttnn.TILE_LAYOUT, memory_config=DRAM, sub_core_grids=sub_cores(brm))
             dealloc(brm)
         keys = getattr(self, "keys", None)
+        # IQ.1: q chunk 128 at 256 rows a chip on the owned-keys call (HISTORY_FORMAT=bfp4, the shipped path); the
+        # non-owned branch below (HISTORY_FORMAT=bf16 only, not measured, not run by the isolation tests) keeps 32
+        qc = self._ranges_qc(ix) if keys is not None else 32
         if keys is not None:  # PB.KR (PACKED_KEYS_OWNED=on): every segment's keys on its own chips, scored there
             if self.hide is not None:  # GE.1: the gather engine's drain of this deadline first (a no-op off it)
                 self.hide.before_keys(block.kv_src)
             kg = keys.finish(block.kv_src)
             assert tuple(kg.shape) == tuple(ix._kbuf[t].shape), (tuple(kg.shape), tuple(ix._kbuf[t].shape))
             kargs = dict(
-                k_extra=[], k_local_extra=[], lane_ranges=self._ranges(lens, one_buffer=True), keys_gathered=True
+                k_extra=[], k_local_extra=[], lane_ranges=self._ranges(lens, one_buffer=True, qc=qc), keys_gathered=True
             )
             k_ring, kl0 = kg, k_locals[0]
         else:
@@ -1158,7 +1159,7 @@ class GluedCall(OneCall):
                 chunk_start_idx=0,
                 key_compression_ratio=ix.ratio,
                 # (P1.6d; GZ.1: keys gathered = no all-gather, no worker column: the same program in a region too)
-                program_config=score_config(self._cfg32(ix), gathered=gathered),
+                program_config=score_config(ix.score_cfg_for(qc), gathered=gathered),
                 compute_kernel_config=ix.score_ckc,
                 kv_len=max(lens),
                 seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,

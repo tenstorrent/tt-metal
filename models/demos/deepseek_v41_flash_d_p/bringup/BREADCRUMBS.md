@@ -1803,3 +1803,46 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py` (configs: IZ1_VARIANTS=off,lofi,qc128,
   lofi+qc128; phases of configs: on,on+lofi,on+qc128,on+lofi+qc128). Gate: `PYTHONPATH=$PWD python -m
   models.demos.common.bringup gate IZ.1 --spec $BRINGUP_SPEC --check`.
+
+## IQ.1 (perf, 2026-12-06): the ring indexer score at q chunk 128 where a chip holds 256 rows (INDEXER_QCHUNK256)
+
+- Bytes: meant to stay identical (each score is one row's products and head sum in the same order on any q chunk;
+  IZ.1 measured 0 differing bytes at 131k and 1M). Any differing byte is a bug.
+- Expected saving (before measuring), per 8192-token chunk = 3 score calls at 256 rows (layers with an indexer on the
+  packed / single path): device -0.24 ms at 131072, -3.0 ms at 1024000 (IZ.1: 1.024 -> 0.943 / 7.426 -> 6.414 ms a call
+  against q chunk 32, the dynamic glued call's config; the single path was at 64: 0.998 / 7.160 -> -0.17 / -2.2 ms a
+  chunk). Host: 0 (same launches, same runtime args; the range table is the one the host already builds).
+- Check plan (owner rule, iteration time): needs no full model for the op probe (the held model's indexer objects
+  only, one ring call a case); the model probe on the held layers 0-20 (BATCH_LAYERS executed), never a full load.
+- What changed: setting INDEXER_QCHUNK256 ("128" default / "64" the path before; call-time: hooks.batch_call_settings
+  and batch_call_apply's refresh). tt/indexer.py: score_qchunk(sq, wide) (the DS41-117 rule, cap = the setting at
+  256 rows), TtIndexer.score_cfg is a property (one config object a q chunk, score_cfg_for), class flag QCHUNK256
+  (TtIndexer True; TtCandidateIndexer / TtReindexer False). tt/packed_glued.py: the dynamic call's config
+  ix.score_cfg_for(_ranges_qc(ix)) (128 at R 256 for a QCHUNK256 kind, else 32 as before; _cfg32 went) and
+  _ranges(qc=): a segment's range ends at its rows rounded up to qc (chip-aligned lanes: (0, b) + filler; the pad
+  rows of its last q chunk scored with its geometry, never kept, as the filler was).
+- Decision, measured: the candidate source (layer 20) got slower at 1M with q chunk 128 (24.25 -> 24.91 ms a call;
+  DS41-521), so only the plain indexer takes it; the re-index layers do not run on the held layers 0-20 and stay too.
+- Gotchas: block-max strips must be compared as bytes (DS41-522: uninitialized pages hold NaN patterns); the HS.3
+  wrapper probe loses a packed_common.switch patch when the wrapped probe first imports test_packed_walls (DS41-523;
+  MP.2's wrapper had the same pattern: its on / off was real only if those modules were imported earlier).
+- The brief assumed chip-aligned 256-row lanes are whole q chunks; they are not when a segment ends inside its last
+  chip (any multiple of 32): hence the range rounding.
+- Probe (F340, verdict pays, results/probes/IQ.1.json): op (sync wall a call, TtIndexer, dynamic glued call)
+  131072 1.35-1.44 -> 1.16-1.24, 1024000 10.24-10.48 -> 9.03-9.25, 0 bytes differ (single / 4x2k / mid-chip ends);
+  model (layers 0-20, 10 rounds) 1024000 sync -2.4..-4.6 ms a chunk, device-clock end -2.5..-4.5 (4x2k / 8x1k /
+  single, steady and resumed), 131072 -0.2..-1.8; 0 of 21 layers differ, 0 builds, stress equal.
+- Per-chunk values (rule 20): the q chunk is a program attribute from a setting and the chip's row count (load-time
+  shapes), never from the chunk; the range table (lane_ranges, runtime common args, not hashed) is the one the host
+  already built from the layout, rounded; no new host work, no new program a layout (test_no_rebuild).
+- Core map (rule 18): ring_indexer_score unchanged per role: score (matmul) cores within max_grid 11 x 10 = 110 (now
+  all 110 at 256 rows instead of 88), the all-gather workers in the 12th column (ccl_beyond_grid), or none with
+  keys_gathered.
+- Re-run: probes `<walls env> IQ1_N=6 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py` and `<walls env> HS3_CELLS=... HS3_N=10
+  HS3_STRESS=2 ... tests/perf/test_iq1_model_probe.py` (through resident submit); gate `PYTHONPATH=$PWD python -m
+  models.demos.common.bringup gate IQ.1 --spec $BRINGUP_SPEC --check`.
+- Isolation reach (F339): the first gate check passed every metric but failed the reach check on the dynamic
+  call's non-owned-keys branch (k_extra buffers: HISTORY_FORMAT=bf16 only, never run by the isolation tests). That
+  branch now keeps q chunk 32 and its old ranges unchanged (`qc = ... if keys is not None else 32`), so the change
+  is only on the owned-keys (shipped) path the isolation tests run. HISTORY_FORMAT=bf16 does not get the speed-up.

@@ -1155,6 +1155,7 @@ def batch_call_settings(env=None) -> tuple:
     # IDS_READ_ASYNC (HS.3: tt/runners/adapter._run / prefill_packed, read per chunk, refreshed likewise)
     # HOST_SETUP_CPP (HS.4: tt/runners/adapter._run / prefill_packed, tt/model.begin_packed, read per chunk, likewise)
     # MHC_POST_TAIL (MP.2: tt/mhc.tail_kwargs, read per mhc_post call, refreshed likewise)
+    # INDEXER_QCHUNK256 (IQ.1: tt/indexer.qchunk256, read per indexer score call, refreshed likewise)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1189,6 +1190,7 @@ def batch_call_settings(env=None) -> tuple:
         "IDS_READ_ASYNC",
         "HOST_SETUP_CPP",
         "MHC_POST_TAIL",
+        "INDEXER_QCHUNK256",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1220,6 +1222,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["IDS_READ_ASYNC"] = _settings._read("IDS_READ_ASYNC")  # HS.3: likewise
         _settings.snap["HOST_SETUP_CPP"] = _settings._read("HOST_SETUP_CPP")  # HS.4: likewise
         _settings.snap["MHC_POST_TAIL"] = _settings._read("MHC_POST_TAIL")  # MP.2: likewise
+        _settings.snap["INDEXER_QCHUNK256"] = _settings._read("INDEXER_QCHUNK256")  # IQ.1: likewise
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")

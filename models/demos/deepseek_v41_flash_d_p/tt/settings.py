@@ -687,6 +687,19 @@ TABLE = {
         "262144 2258 -> 954 us on one p150b; candidate k 2048 182 -> 138 us). stock = "
         "ttnn.experimental.topk_large_indices (the path before)",
     ),
+    "INDEXER_QCHUNK256": Setting(
+        "128",
+        ("128", "64"),
+        "IQ.1 (overseer 2026-12-06, IZ.1 fix 1; DS41-519): the ring indexer score's q chunk where a chip holds 256 "
+        "query rows (the packed / 8192-token chunk on the 8x4), plain indexer layers only (TtIndexer.QCHUNK256: the "
+        "candidate source measured slower at 1M, the re-index layers unmeasured), read per call (call-time, bringup/hooks.py "
+        "batch_call_settings; one load serves both). 128 = 2 query groups x 5 row blocks = all 110 score cores (the "
+        "single path's TtIndexer.score_cfg and the glued paths' configs; the dynamic glued call's lane ranges end on "
+        "whole q chunks: a segment's last range is extended over the pad rows of its last q chunk, computed with the "
+        "segment's geometry and never kept). 64 = the path before: the cap of 64 (DS41-117) on the single / static "
+        "glued path, q chunk 32 on the dynamic glued call (88 cores). Bit-identical (each score is one row's products "
+        "and head sum in the same order on any q chunk). Other row counts keep the cap of 64",
+    ),
     "INDEXER_BLOCK_SELECT": Setting(
         "on",
         ("on", "off"),

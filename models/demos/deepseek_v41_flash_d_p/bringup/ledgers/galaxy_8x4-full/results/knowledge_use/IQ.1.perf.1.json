@@ -1,0 +1,76 @@
+{
+ "used": [
+  {
+   "id": "DS41-519",
+   "how": "The pick itself: q chunk 128 at 256 rows a chip (110 score cores, bit-identical); re-measured on the dynamic glued call (lane_ranges, keys_gathered) at the model's shapes.",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-117",
+   "how": "Kept the 'largest multiple of 32 <= cap dividing Sq' rule (tt/indexer.score_qchunk); only the 256-row cap moves to INDEXER_QCHUNK256, 160 / 1280 rows unchanged.",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-505",
+   "how": "Judged by sync walls (op probe) and walls + device-clock stamps (model probe), not rt device ms.",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-343",
+   "how": "Range rounding keeps one key buffer per range (no tensor passed twice); the scratch-key padding untouched.",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-362",
+   "how": "Chip-aligned lanes: one segment a chip from row 0, so a chip's ranges are (0, b) + filler; rounding b up to the q chunk is all lane_ranges needs.",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "Chip-aligned lanes still end segments mid-chip (any 32-row multiple), so lane_ranges are not whole 128-row q chunks without rounding the segment's range over its pad rows (the brief assumed they were).",
+  "Candidate-source score (fp32 8-key block-max epilogue) does not gain from more score cores at 1M (DS41-521).",
+  "F339 judges every hunk on its own, so a change in an unreached branch fails even when the function is reached; a setting-gated branch (HISTORY_FORMAT=bf16) needs its old behaviour kept or an isolation test that forces it."
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "No padding to fit a kernel limit: lane_ranges must be whole q chunks (the op's rule), and a segment's last range is rounded up over pad rows that were computed before as well (as filler at kv_len 32). That is at most 96 rows on a segment's last chip, never more than a full chip's 256 rows, so the call's slowest chip does not grow. The op probe's 'mid' case (segments ending inside chips) measures -0.18 / -1.24 ms a call at 131072 / 1024000, the same as whole-chip layouts."
+  }
+ ],
+ "cited_only": [
+  "DS41-521",
+  "DS41-522",
+  "DS41-523"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IQ.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T15:13:42",
+  "head": "98cd6f01674",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IQ.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IQ.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IQ.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/IQ.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

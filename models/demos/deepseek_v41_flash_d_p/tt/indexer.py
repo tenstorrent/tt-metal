@@ -73,6 +73,20 @@ INDEX_K_DTYPES = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bf
 Q_CHUNK, K_CHUNK = 64, 32  # score work unit: k 32 is the fork's fidelity-honouring head reduction (K-13 / K-14)
 
 
+def qchunk256() -> int:
+    """INDEXER_QCHUNK256 (IQ.1, read per call; DS41-519): the score's q chunk cap where a chip holds 256 query rows
+    (128: 110 score cores; 64: the cap before, 88 cores)."""
+    return int(settings.get("INDEXER_QCHUNK256"))
+
+
+def score_qchunk(sq: int, wide: bool = True, cap: int = Q_CHUNK) -> int:
+    """The score's q work unit for ``sq`` query rows a chip: the largest multiple of 32 <= the cap that divides sq
+    (indexer_score: whole q chunks; DS41-117), the cap INDEXER_QCHUNK256's at 256 rows (IQ.1) where ``wide`` (the
+    indexer kind's QCHUNK256)."""
+    cap = qchunk256() if sq == 256 and wide else cap
+    return max(q for q in range(32, min(cap, sq) + 1, 32) if sq % q == 0)
+
+
 def lowbit_host() -> bool:
     """LOWBIT_HOST=on (P.12): the low-bit writes' host time cut (bfp_round compact into persistent buffers here; the
     window blocks in one compact call in tt/attention.py)."""
@@ -292,6 +306,10 @@ class TtIndexer:
     all-device model sets it; component harnesses keep the gathered layout) [1, 1, Sq, topk], the chip's own query
     rows. Does not consume its inputs."""
 
+    # IQ.1 (INDEXER_QCHUNK256): this kind's score takes q chunk 128 at 256 rows a chip (110 score cores; measured
+    # -1.21..-1.24 ms a call at 1024000, -0.18 at 131072, bit-identical: tests/perf/test_iq1_qchunk_probe.py)
+    QCHUNK256 = True
+
     def __init__(
         self, mesh, w: dict[str, torch.Tensor], cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False
     ):
@@ -342,16 +360,11 @@ class TtIndexer:
         self.topology = ttnn.Topology.Linear  # FABRIC_2D: no wrap assumed on the SP axis (every box)
         self.num_links = 2 if mesh.arch() == ttnn.Arch.BLACKHOLE else 1
         # the q work unit divides the chip's query rows (indexer_score: whole q chunks): 64 at the seed's 1280 rows,
-        # 32 at 8x4's 160 (5 tiles; DS41-117)
-        q_chunk = max(q for q in range(32, min(Q_CHUNK, self.sq) + 1, 32) if self.sq % q == 0)
+        # 32 at 8x4's 160 (5 tiles; DS41-117), INDEXER_QCHUNK256 at 256 (IQ.1: 128, read per call: ``score_cfg``)
         mg = max_grid(mesh)  # rule 18: the score's matmul cores on the capped grid (its workers: score_config)
-        self.score_cfg = ttnn.bringup.ds41.IndexerScoreProgramConfig(
-            q_chunk_size=q_chunk,
-            k_chunk_size=K_CHUNK,
-            head_group_size=0,
-            max_grid_x=0 if mg is None else mg.x,
-            max_grid_y=0 if mg is None else mg.y,
-        )
+        self._score_grid = (0, 0) if mg is None else (mg.x, mg.y)
+        self._score_cfgs = {}  # q chunk -> its IndexerScoreProgramConfig (built once; score_config keys on the object)
+        self.score_cfg_for(score_qchunk(self.sq, self.QCHUNK256))
         self.score_ckc = attn_compute_config(mesh)  # the ring score: ATTN_FIDELITY (P.7)
         self._kbuf = {}  # compressed capacity T -> the ring's persistent gathered-key buffer [1, 1, T, hd]
         self._memo = None  # (tt/sparse_attention.ChunkMemo, KV source layer): ``share``
@@ -650,6 +663,25 @@ class TtIndexer:
             dealloc(u)
         return logits, kv_len
 
+    def score_cfg_for(self, q_chunk: int):
+        """The ring score's program config at ``q_chunk`` (one object a q chunk, kept: score_config's wide copy and
+        the program cache see the same config every call)."""
+        c = self._score_cfgs.get(q_chunk)
+        if c is None:
+            c = self._score_cfgs[q_chunk] = ttnn.bringup.ds41.IndexerScoreProgramConfig(
+                q_chunk_size=q_chunk,
+                k_chunk_size=K_CHUNK,
+                head_group_size=0,
+                max_grid_x=self._score_grid[0],
+                max_grid_y=self._score_grid[1],
+            )
+        return c
+
+    @property
+    def score_cfg(self):
+        """The score's program config at this call's q chunk (IQ.1: INDEXER_QCHUNK256 read per call at 256 rows)."""
+        return self.score_cfg_for(score_qchunk(self.sq, self.QCHUNK256))
+
     def topk_of(self, logits: ttnn.Tensor, kv_len: int, bsel_t: int | None = None) -> ttnn.Tensor:
         """The 512 best keys per query of the chip's scores -> [1, 1, W, topk] uint32, gathered over TP (``local``:
         the chip's own [1, 1, Sq, topk]). ``bsel_t`` (PB.BM): the capacity whose block maxes the score op wrote: the
@@ -699,6 +731,10 @@ class TtCandidateIndexer(TtIndexer):
     ``forward`` returns (top-k [1, 1, W, 512] uint32 gathered over TP, candidates [1, 1, Sq, 2048] uint32 of the chip's
     own query rows, not gathered: the dec_reindex layers 24-36 score the same rows of the same chunk). The order
     within a row is free (index sets; ties: bf16 scores, K-42)."""
+
+    # IQ.1: the old q chunk (32 / 64) at 256 rows: its fp32 8-key block-max epilogue made q chunk 128 slower at 1M
+    # (24.25 -> 24.91 ms a call; 131072 -0.09..-0.36), tests/perf/test_iq1_qchunk_probe.py
+    QCHUNK256 = False
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
@@ -790,6 +826,10 @@ class TtReindexer(TtIndexer):
     INDEXER_GLUE=on (P.16): the bias (the same scatter, then tiled) goes into the score op (ring_indexer_score's
     block epilogue: block_keys 8, block_bias): its writer writes -inf over every key of a non-candidate block, so the
     scores come out masked (no repeat_interleave, slice or add)."""
+
+    # IQ.1: the old q chunk at 256 rows (its block-bias epilogue is not measured at q chunk 128: the re-index layers
+    # do not run on the held layers 0-20 under DECODER_SKIP=decode)
+    QCHUNK256 = False
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
