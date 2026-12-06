@@ -578,6 +578,7 @@ def test_t1386(mesh_device):
         asked = forwards + 1
         req.clear()
         cur["text"] = c["token"].endswith("-x")  # task 1386: a token ending in -x asks for the text-only prompt
+        os.environ["MINIMAX_H3_PROMPT_REUSE"] = "0"  # task 1386: each clip pays its own prompt encode, so no kept copy crosses the two prompt arms
         held.clear()
         ushot = c["arm"] in USHOT or c["ushot"]
         cur.update(small=small_arm, ushot=ushot, name=name, picture=keys.get("image"), latent=lat, mixed=c["mixed"],
