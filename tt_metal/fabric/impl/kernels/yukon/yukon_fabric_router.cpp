@@ -44,6 +44,8 @@ T* uncached(uint32_t l1_addr) {
 }
 
 constexpr uint32_t kSlotBytes = 64;
+// Most workers one router serves: 8 modules' worth of a TT-sim module (at most 7 workers each, rounded up).
+constexpr uint32_t kMaxRouterWorkers = kMaxModules * 8;
 
 // Quasar NoC address layout (NOC_XY_ADDR): [l1 : NOC_ADDR_LOCAL_BITS][x : 6][y : 6].
 void decode_noc_addr(uint64_t noc_addr, uint8_t& x, uint8_t& y, uint32_t& l1) {
@@ -61,7 +63,7 @@ struct DeInbound {
     const WorkerRecord* workers;
     volatile uint32_t* published;
     uint32_t slot_free_addr;
-    uint32_t consumed[kMaxModules * 8] = {};
+    uint32_t consumed[kMaxRouterWorkers] = {};
 
     bool peek(uint8_t worker, const volatile YukonPacketHeader*& hdr) {
         if (published[worker] == consumed[worker]) {
@@ -122,7 +124,7 @@ void kernel_main() {
     DeCredits credits{workers};
     DeStatus status{status_block};
 
-    if (config->num_workers > kMaxModules * 8) {
+    if (config->num_workers > kMaxRouterWorkers) {
         status.fail(RouterStatus::BadConfig, kNoQueue, kNoQueue, kNoQueue, kNoQueue, config->num_workers);
         return;
     }

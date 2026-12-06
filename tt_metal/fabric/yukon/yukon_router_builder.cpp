@@ -141,6 +141,8 @@ YukonRouterBuildResult build_yukon_router(
         std::min(kMaxSlotsPerWorker, pick_slots_per_worker(kInboundBudget, num_workers, kHeaderSlotBytes));
     TT_FATAL(slots > 0, "Yukon mock: no inbound slots fit");
     const DeLayout l = make_de_layout(base, num_workers, slots);
+    TT_FATAL(
+        l.end <= device->l1_size_per_core(), "Yukon mock: DE layout ends at {:#x}, past L1", l.end);
 
     YukonRouterBuildResult result{};
     result.axis = axis;
@@ -180,6 +182,10 @@ YukonRouterBuildResult build_yukon_router(
         .hw_config = exp::DataMovementGen2Config{},
     };
     dma_spec.advanced_options.num_runtime_varargs = kSoftDmaVarargs;
+    if (tt::tt_metal::MetalContext::instance().rtoptions().get_simulator_enabled()) {
+        // TODO(yukon-ttsim-inline-write): sim-only replacement of NoC inline writes; never set for hardware.
+        dma_spec.compiler_options.defines["YUKON_TTSIM_INLINE_WRITE_WORKAROUND"] = "1";
+    }
 
     exp::KernelRunArgs router_args{.kernel = router_spec.unique_id};
     exp::KernelRunArgs dma_args{.kernel = dma_spec.unique_id};

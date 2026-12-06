@@ -44,7 +44,15 @@ struct DeNocOps {
         noc_async_atomic_barrier();
     }
     void inline_write(uint8_t x, uint8_t y, uint32_t l1, uint32_t value) {
+#if defined(YUKON_TTSIM_INLINE_WRITE_WORKAROUND)
+        // TODO(yukon-ttsim-inline-write): TT-sim rejects NoC inline dword writes with byte enable
+        // (rocc_cmdbuf_issue_trans misc=0xa24). Sim-only: stage the dword in the bounce buffer and send a 4 B write.
+        // The define is set by the host builder only when the simulator target is active, never on hardware.
+        *reinterpret_cast<volatile uint32_t*>(bounce_addr + MEM_L1_UNCACHED_BASE) = value;
+        noc_async_write(bounce_addr, get_noc_addr(x, y, l1), sizeof(uint32_t));
+#else
         noc_inline_dw_write(get_noc_addr(x, y, l1), value);
+#endif
         noc_async_write_barrier();
     }
 };
