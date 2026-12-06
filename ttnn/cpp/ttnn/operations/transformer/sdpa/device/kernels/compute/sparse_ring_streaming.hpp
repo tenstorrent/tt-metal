@@ -798,7 +798,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
             tile_regs_wait();
             if (n_alpha > 0) {
                 for (uint32_t i = 0; i < copy_base; ++i) {
-                    PACK((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(i)));
+                    PACK((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16, DST_ACCUM_MODE, scale_fp32>(i)));
                 }
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                 configure_single_tile_pack(cb_exp_max_diff);
