@@ -172,7 +172,13 @@ def format_link_end(bdf: str, channel: int) -> str:
 # below and FAIL if the rev can't be unambiguously detected.
 BOARD_ID_PREFIX_REVAB = "00000471"
 BOARD_ID_PREFIX_REVC = "00000473"
+# Revision digit 4 (board_id bits [35:32]) of the UBB board id: tools/scaleout/node/node.cpp
+# takes any digit >= 3 as BH_GALAXY_REV_C, and a galaxy whose UBB board ids start 0x474
+# runs its GDDR at 16G and trains its host links at Gen5, as RevC does. A label of its
+# own, so a galaxy mixing 0x473 and 0x474 boards is still indeterminate.
+BOARD_ID_PREFIX_REVC_474 = "00000474"
 BOARD_REV_EXPECTATIONS = {
     "RevA/B": {"gddr_speed": "14G", "pcie_gen": 4, "board_id_prefix": BOARD_ID_PREFIX_REVAB},
     "RevC": {"gddr_speed": "16G", "pcie_gen": 5, "board_id_prefix": BOARD_ID_PREFIX_REVC},
+    "RevC-474": {"gddr_speed": "16G", "pcie_gen": 5, "board_id_prefix": BOARD_ID_PREFIX_REVC_474},
 }

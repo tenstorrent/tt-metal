@@ -82,6 +82,7 @@ def resolve_qsfp_tool(override: str | None) -> tuple[str | None, str]:
 QSFP_REV_EQUIVALENT = {
     "RevA/B": "BH_GALAXY_REV_AB",
     "RevC": "BH_GALAXY_REV_C",
+    "RevC-474": "BH_GALAXY_REV_C",
 }
 
 # The ingest check this cross-check reads its half of the comparison from, after

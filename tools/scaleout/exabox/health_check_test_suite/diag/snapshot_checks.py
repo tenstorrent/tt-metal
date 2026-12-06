@@ -12,8 +12,6 @@ import re
 from collections import Counter, defaultdict
 
 from .galaxy import (
-    BOARD_ID_PREFIX_REVAB,
-    BOARD_ID_PREFIX_REVC,
     BOARD_REV_EXPECTATIONS,
     ETH_EXAMAX_BY_ASIC,
     ETH_INTERNAL_BY_ASIC,
@@ -67,7 +65,7 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
     """Classify chips by board ID prefix → revision.
 
     Returns (rev_label, per_rev_bdfs).
-    rev_label is 'RevA/B', 'RevC', or None when chips are mixed or any chip
+    rev_label is a BOARD_REV_EXPECTATIONS key, or None when chips are mixed or any chip
     has an unrecognised board_id (callers should treat None as indeterminate
     and surface a FAIL on the board_rev check).
     per_rev_bdfs maps each observed bucket label (including 'unknown:<prefix>')
@@ -77,12 +75,8 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
     for d in devs:
         bid = (d.get("board_info") or {}).get("board_id") or ""
         bdf = (d.get("board_info") or {}).get("bus_id", "?")
-        if bid.startswith(BOARD_ID_PREFIX_REVAB):
-            per_rev["RevA/B"].append(bdf)
-        elif bid.startswith(BOARD_ID_PREFIX_REVC):
-            per_rev["RevC"].append(bdf)
-        else:
-            per_rev[f"unknown:{bid[:8] or '<empty>'}"].append(bdf)
+        rev = next((r for r, e in BOARD_REV_EXPECTATIONS.items() if bid.startswith(e["board_id_prefix"])), None)
+        per_rev[rev or f"unknown:{bid[:8] or '<empty>'}"].append(bdf)
     buckets = list(per_rev.keys())
     if len(buckets) == 1 and buckets[0] in BOARD_REV_EXPECTATIONS:
         return buckets[0], dict(per_rev)
@@ -226,7 +220,7 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
 
 def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     """Run all snapshot checks. Returns the detected board revision
-    ('RevA/B', 'RevC') or None if indeterminate, so the caller can record it
+    (a BOARD_REV_EXPECTATIONS key) or None if indeterminate, so the caller can record it
     on the report.
     """
     devs = snap.get("device_info") or []
@@ -242,6 +236,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     # 1b. Board revision — gates GDDR speed + PCIe gen expectations below.
     # RevA/B (board_id 00000471xxxxxxxx): 14G GDDR, Gen4 PCIe.
     # RevC   (board_id 00000473xxxxxxxx): 16G GDDR, Gen5 PCIe.
+    # RevC-474 (board_id 00000474xxxxxxxx): 16G GDDR, Gen5 PCIe.
     # Mixed-rev or unknown-prefix board_ids => FAIL here, downstream
     # rev-dependent checks => SKIP.
     rev, per_rev_bdfs = detect_board_rev(devs)
