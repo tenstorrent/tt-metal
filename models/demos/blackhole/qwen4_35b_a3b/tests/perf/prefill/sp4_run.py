@@ -109,6 +109,9 @@ def main():
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--cache", default=str(OUT / "oracle"))
     ap.add_argument("--no-oracle", action="store_true", help="SP4 only (no comparison): timing / smoke")
+    ap.add_argument(
+        "--save-snap", default=None, help="torch.save the SP4 snapshot of the last n here (offline per-head analysis)"
+    )
     ap.add_argument("--text", action="store_true", help="real-text prompt (doc paragraphs) instead of random token ids")
     ap.add_argument(
         "--qsa-mask",
@@ -304,6 +307,8 @@ def main():
                     ]
                 rec(ev="resid_pcc_gain", items=cmp_)
             sn = snap(n)
+            if a.save_snap and last:
+                torch.save(sn, a.save_snap)
             fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, lane // 16)
             if (
                 fl is not None
