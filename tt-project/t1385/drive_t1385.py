@@ -58,12 +58,12 @@ JOB = os.environ.get("T1385_JOB", "")
 PLAN = [t for t in os.environ.get("T1385_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1385_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1385_LOAD_KEYS", "").split())
-MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025"}[LABEL]
+MODEL = {"srv": "v1t", "p2": "v1t", "p3": "v1tm025", "w2": "v1t", "w3": "v1tm025"}[LABEL]
 PDD = False
 REFINE = 3
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
             "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": str(REFINE),
-            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL == "p3" else {})}  # fmt: skip
+            "MINIMAX_H3_PROMPT_REUSE": "0", **({"H3_SOL_DENSE_JOB": "1"} if LABEL in ("p3", "w3") else {})}  # fmt: skip
 # arm: (forwards asked, request switches, forwards that run, noise draws, PDD node the refine forward starts from)
 ARMS = {
     "unset": (8, TWO_PASS, 8 + REFINE, 2, None),
@@ -73,14 +73,24 @@ ARMS = {
     "fl": (8, TWO_PASS, 8 + REFINE, 2, None),
     "s6": (6, {**TWO_PASS, "MINIMAX_H3_LOWRES_STEPS": "6"}, 6 + REFINE, 2, None),
     "r2": (8, {**TWO_PASS, "MINIMAX_H3_REFINE_STEPS": "2"}, 8 + 2, 2, None),
+    # the further recipes of the wider default (labels w2, w3), key unset, as task 1380 asked for them
+    "e4u": (4, {**TWO_PASS, "MINIMAX_H3_LOWRES_STEPS": "4"}, 4 + REFINE, 2, None),
+    "st31u": (3, {"MINIMAX_H3_SAMPLER": "euler", "MINIMAX_H3_PROMPT_REUSE": "0", "MINIMAX_H3_LOWRES_STEPS": "3",
+                  "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_LOWRES_UPSCALE": "learned",
+                  "MINIMAX_H3_REFINE_STEPS": "1"}, 3 + 1, 2, None),
+    "st4u": (4, {"MINIMAX_H3_SAMPLER": "euler", "MINIMAX_H3_PROMPT_REUSE": "0"}, 4, 1, None),
 }
+LAST_ARMS = ("fl", "st31u", "st4u")  # first+last requests
+# shape: (seconds, width, height, start picture)
+SHAPES = {"10": (10, 1344, 768, "first.png"), "5": (5, 1344, 768, "first.png"), "10p": (10, 768, 1344, "first-768x1344.png")}
+# the arms whose request, key unset, is text-only by default on the label's head
+TEXT_DEFAULT = {"p2": ("unset",), "p3": ("unset",), "w2": ("unset", "e4u", "st31u", "st4u"), "w3": ("unset",)}
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
 REQUEST_KEYS = ("H3_SOL_DENSE_JOB", "MINIMAX_H3_SAMPLER", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_REFINE_STEPS",
                 "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_PROMPT_REUSE",
                 policy.PROMPT_KEYFRAMES_ENV)  # fmt: skip
-WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile",
         "attention: ", "anchors=", "keyframe", "prompt encode", "ignored", "T1385", "low-res", "lowres", "LoFi",
         "fidelity", "step cache", "skipped", "sampler", "trace", "recaptur", "refine", "upscale", "text-only prompt")  # fmt: skip
@@ -141,15 +151,17 @@ def _sha(path):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex4)-10-(%s)-s(\d+)" % "|".join(ARMS), token)
+    m = re.fullmatch(r"(ex4)-(%s)-(%s)-s(\d+)" % ("|".join(sorted(SHAPES, key=len, reverse=True)), "|".join(ARMS)), token)
     assert m, f"bad plan token {token}"
-    case, arm, seed = m.group(1), m.group(2), int(m.group(3))
+    case, shape, arm, seed = m.group(1), m.group(2), m.group(3), int(m.group(4))
+    dur, width, height, picture = SHAPES[shape]
+    assert shape == "10" or arm not in LAST_ARMS, f"{token}: the last picture is staged at 1344x768 only"
     forwards, env, ran, draws, node = ARMS[arm]
     fr = os.environ["T1385_FRAMES"]
-    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": 10, "kind": "first+last frame" if arm == "fl" else "start picture",
-            "frames": policy.get_num_frames(10), "forwards": forwards, "env": dict(env), "ran": ran, "draws": draws,
-            "node": node, "arm": arm, "seed": seed,
-            "files": {"image": f"{fr}/{case}-first.png", **({"last_image": f"{fr}/{case}-last.png"} if arm == "fl" else {})}}  # fmt: skip
+    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "first+last frame" if arm in LAST_ARMS else "start picture",
+            "frames": policy.get_num_frames(dur), "forwards": forwards, "env": dict(env), "ran": ran, "draws": draws,
+            "node": node, "arm": arm, "seed": seed, "shape": shape, "width": width, "height": height, "warm": f"{shape}-{arm}",
+            "files": {"image": f"{fr}/{case}-{picture}", **({"last_image": f"{fr}/{case}-last.png"} if arm in LAST_ARMS else {})}}  # fmt: skip
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
@@ -163,7 +175,7 @@ def test_t1385(mesh_device):
         for k, f in c["files"].items():
             assert f and Path(f).exists(), f"{c['name']}: no picture for {k}"
             with Image.open(f) as im:
-                assert im.size == (WIDTH, HEIGHT), (f, im.size)
+                assert im.size == (c["width"], c["height"]), (f, im.size)
     for k in REQUEST_KEYS:
         assert k not in os.environ, f"{k} is a per-request switch here: unset it at load"
     for k in LOAD_KEYS:
@@ -391,10 +403,10 @@ def test_t1385(mesh_device):
         keys, notes = {}, {}
         for k, f in c["files"].items():
             notes[k] = {"from": Path(f).name, "sha256": _sha(f),
-                        "why": "case ex4's first.jpg of the chat's mode_matrix_inputs, fitted to 1344x768 by task 1315"}  # fmt: skip
+                        "why": "case ex4's pictures of the chat's mode_matrix_inputs, fitted to the clip's size (tasks 1315, 1327)"}  # fmt: skip
             keys[k] = Image.open(f).convert("RGB")
         env = dict(c["env"])
-        two, ran_forwards = True, c["ran"]
+        two, ran_forwards = "MINIMAX_H3_LOWRES_STEPS" in env, c["ran"]
         for k in REQUEST_KEYS:
             os.environ.pop(k, None)
         os.environ.update(env)
@@ -408,7 +420,7 @@ def test_t1385(mesh_device):
         t = clock["t0"] = time.perf_counter()
         try:
             out = pipeline(prompt, seed=c["seed"], on_event=on_event, num_inference_steps=asked, num_frames=c["frames"],
-                           height=HEIGHT, width=WIDTH, **keys)  # fmt: skip
+                           height=c["height"], width=c["width"], **keys)  # fmt: skip
         except Exception as e:  # noqa: BLE001
             error = e
         finally:
@@ -432,11 +444,11 @@ def test_t1385(mesh_device):
             "name": name, "token": c["token"], "case": c["case"], "kind": c["kind"], "seconds": c["dur"],
             "seed": c["seed"], "forwards": forwards, "arm": c["arm"], "request_env": env,
             "sampler": env.get("MINIMAX_H3_SAMPLER", "euler (no sampler key)"), "ran_forwards": ran_forwards,
-            "timed": bool(ran) and warmed.get(c["arm"], 0) > 0, "refine_forwards": ran_forwards - forwards,
+            "timed": bool(ran) and warmed.get(c["warm"], 0) > 0, "refine_forwards": ran_forwards - forwards,
             "pdd_refine_node": c["node"], "first_clip_of_process": not ran,
             "upscale_log": [x for x in lines if "upscale" in x or "refine" in x][:6],
-            "size": [WIDTH, HEIGHT], "frames": c["frames"], "pictures": c["files"], "picture_notes": notes,
-            "arm_renders_before_in_process": warmed.get(c["arm"], 0),
+            "size": [c["width"], c["height"]], "shape": c["shape"], "frames": c["frames"], "pictures": c["files"], "picture_notes": notes,
+            "arm_renders_before_in_process": warmed.get(c["warm"], 0),
             "prompt_encode": "reused" if any("prompt encode reused" in x for x in lines) else "paid",
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:12], "weights": weights,
             "lowres_forwards": int(low.group(1)) if low else 0, "lowres_latent": low.group(3) if low else None,
@@ -461,13 +473,14 @@ def test_t1385(mesh_device):
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         got = req.get("prompt", [])
         # on a default's head (labels p2 and p3) the cell's own request, key unset, is text-only by default
-        text = c["arm"] == "zero" or (c["arm"] == "unset" and LABEL in ("p2", "p3"))
+        text = c["arm"] == "zero" or c["arm"] in TEXT_DEFAULT.get(LABEL, ())
         want = ("t2va", 0) if text else ("fl2va", len(c["files"]))
         if len(got) != 1 or (got[0]["ran"], got[0]["pictures_in_prompt"]) != want:
             warnings.append(f"the prompt encode is not the arm's: {got}")
-        if len(req.get("lcm_steps", [])) < ran_forwards - 2:
+        lcm = env.get("MINIMAX_H3_SAMPLER") == "lcm"
+        if lcm and len(req.get("lcm_steps", [])) < ran_forwards - 2:
             warnings.append(f"{len(req.get('lcm_steps', []))} LCM steps recorded")
-        if ("MINIMAX_H3_SAMPLER" in env) != any("sampler: lcm" in x for x in lines):
+        if lcm != any("sampler: lcm" in x for x in lines):
             warnings.append("the log's sampler line does not match the arm")
         if ran_forwards > forwards and not any("refine pass" in x for x in lines):
             warnings.append("no refine pass line in the log")
@@ -502,14 +515,14 @@ def test_t1385(mesh_device):
 
     def need_of(c):  # warm forwards about 2 s each; a process's first clip, an arm's first clip and new shapes cost more
         cold = 0.0 if ran or errors else 45.0 + 70.0  # the process's first clip: two sizes, traces, the upscaler
-        return 16.0 + c["ran"] * 2.5 + cold
+        return 16.0 + c["ran"] * 2.5 + cold + (0.0 if c["warm"] in warmed else 25.0)
 
     try:
         for c, required in clips:
             name = c["name"]
             if (ROOT / f"{name}.json").exists() or (ROOT / f"{name}.error").exists():
                 continue
-            if c["arm"] in failed_arms:
+            if c["warm"] in failed_arms:
                 skipped.append(f"{name}: arm {c['arm']} failed on an earlier clip of this job")
                 (ROOT / f"{name}.error").write_text(skipped[-1] + "\n")
                 continue
@@ -518,12 +531,12 @@ def test_t1385(mesh_device):
             try:
                 render(c)
                 ran.append(name)
-                warmed[c["arm"]] = warmed.get(c["arm"], 0) + 1
+                warmed[c["warm"]] = warmed.get(c["warm"], 0) + 1
             except Exception as e:  # noqa: BLE001  the next arm still runs: a refused arm is an answer
                 errors.append(f"{name}: {type(e).__name__}: {e}"[:400])
                 logger.error(f"T1385 clip {name} failed: {type(e).__name__}: {e}")
                 (ROOT / f"{name}.error").write_text(errors[-1] + "\n")
-                failed_arms.add(c["arm"])
+                failed_arms.add(c["warm"])
                 if len(errors) >= 3:
                     break
     except KeyboardInterrupt as e:
