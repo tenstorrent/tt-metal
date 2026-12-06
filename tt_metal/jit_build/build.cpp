@@ -171,10 +171,6 @@ void JitBuildEnv::init(
         this->defines_ += "-D" + device_kernel_define.first + "=" + device_kernel_define.second + " ";
     }
     this->defines_ += "-DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 ";
-    if (rtoptions.get_simulator_enabled()) {
-        // Lets device code skip programming that the simulator does not model.
-        this->defines_ += "-DTT_METAL_SIMULATOR_BUILD ";
-    }
 
     if (rtoptions.get_profiler_enabled()) {
         uint32_t profiler_options = 1;
