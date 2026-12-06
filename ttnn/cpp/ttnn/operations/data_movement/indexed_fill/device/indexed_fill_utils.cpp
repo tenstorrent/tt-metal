@@ -6,7 +6,9 @@
 
 #include <algorithm>
 
+#include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -22,6 +24,11 @@ const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal:
 }
 
 }  // namespace
+
+uint32_t row_major_row_bytes(const tt::tt_metal::TensorSpec& tensor_spec) {
+    return tensor_spec.padded_shape()[-1] *
+           tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(tensor_spec.data_type()));
+}
 
 bool is_uneven(const tt::tt_metal::TensorSpec& t) {
     if (!t.memory_config().is_sharded()) {
@@ -115,6 +122,12 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
     if (in_shard.shape[1] != padded[-1]) {
+        return false;
+    }
+
+    // Native path assumes row stride == row bytes (32B DFB slots, one bulk read per batch).
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        row_major_row_bytes(input_a_spec) % ROW_MAJOR_DFB_SLOT_ALIGNMENT != 0) {
         return false;
     }
 

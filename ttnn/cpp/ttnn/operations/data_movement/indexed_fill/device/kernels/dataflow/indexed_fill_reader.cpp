@@ -41,6 +41,7 @@ void kernel_main() {
 
     // NOC addresses require 32B alignment; round up page_size so that shard-local direct
     // address arithmetic produces aligned base addresses on every core.
+    // Must match ROW_MAJOR_DFB_SLOT_ALIGNMENT in indexed_fill_utils.hpp.
     constexpr uint32_t shard_page_stride = (page_size + 31u) & ~31u;
 
     const auto s0 = TensorAccessor(tensor::input_a);

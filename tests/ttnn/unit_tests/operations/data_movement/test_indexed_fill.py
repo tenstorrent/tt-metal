@@ -1093,7 +1093,8 @@ def test_indexed_fill_docstring_nd_sharded_dram(device):
 
 
 def _row_major_height_sharded_padded(shape, num_cores, shard_width):
-    """L1 HEIGHT_SHARDED config over ``num_cores`` cores whose shards are ``shard_width`` wide, wider than the tensor."""
+    """L1 HEIGHT_SHARDED config over ``num_cores`` cores whose shards are ``shard_width`` wide. A ``shard_width`` wider
+    than the tensor pads its width."""
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
     rows = shape[0] * shape[1] * shape[2] // num_cores
     return ttnn.MemoryConfig(
@@ -1109,8 +1110,6 @@ def test_indexed_fill_docstring_padded_shape(device, expect_error):
     the padding when sharded the same way, and drops it when interleaved. The ttnn.indexed_fill docstring states
     both."""
     shape_a, shape_b = (4, 1, 32, 33), (2, 1, 32, 33)
-    # Shard rows of 48 BFLOAT16 values are 96 bytes, a multiple of 32, which the one-batch-per-core path needs
-    # (#67722).
     sharded_a = _row_major_height_sharded_padded(shape_a, 4, 48)
     torch_a = full_range_input(shape_a, ttnn.bfloat16, seed=1)
     torch_b = full_range_input(shape_b, ttnn.bfloat16, seed=2)
@@ -1135,6 +1134,68 @@ def test_indexed_fill_docstring_padded_shape(device, expect_error):
     unpadded_b = ttnn.from_torch(torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "must match on every dim except dim"):
         ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, unpadded_b)
+
+
+@pytest.mark.parametrize("input_b_buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["b_L1", "b_DRAM"])
+@pytest.mark.parametrize(
+    "dtype, width",
+    [
+        pytest.param(ttnn.bfloat16, 10, id="bf16_20B_rows"),
+        pytest.param(ttnn.bfloat16, 12, id="bf16_24B_rows"),
+        pytest.param(ttnn.bfloat16, 24, id="bf16_48B_rows"),
+        pytest.param(ttnn.bfloat16, 40, id="bf16_80B_rows"),
+        pytest.param(ttnn.bfloat16, 44, id="bf16_88B_rows"),
+        pytest.param(ttnn.float32, 12, id="fp32_48B_rows"),
+        pytest.param(ttnn.bfloat16, 48, id="bf16_96B_rows_native"),
+    ],
+)
+def test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows(device, dtype, width, input_b_buffer_type):
+    """Regression for #67722: an L1 HEIGHT_SHARDED ROW_MAJOR input with one batch per core, the output sharded the
+    same way and batch_id in L1 took the native path even when its rows were not a multiple of 32 bytes. Rows of
+    48 or 80 bytes overflowed the output shard (TT_FATAL); rows of 20, 24 or 88 bytes gave wrong output with no
+    error, since the single bulk copy per batch stopped short of the 16-byte-aligned shard rows. These now take the
+    generic path. The 96-byte case is a control that still takes the native path."""
+    shape_a, shape_b = (4, 1, 32, width), (2, 1, 32, width)
+    sharded = _row_major_height_sharded_padded(shape_a, 4, width)
+    torch_a = full_range_input(shape_a, dtype, seed=1)
+    torch_b = full_range_input(shape_b, dtype, seed=2)
+    input_a = ttnn.from_torch(torch_a, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded)
+    input_b = ttnn.from_torch(
+        torch_b,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, input_b_buffer_type),
+    )
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=sharded)
+
+    assert output.memory_config() == sharded
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
+    assert_exact(torch_a, ttnn.to_torch(input_a))
+
+
+@pytest.mark.parametrize("strategy", [ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK])
+def test_indexed_fill_docstring_shard_local_unaligned_rows(device, strategy, expect_error):
+    """For dim 0, a ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED input_a whose shard rows are not a multiple of 32 bytes
+    fails (#68165), while 64-byte shard rows work. The ttnn.indexed_fill docstring states the limit."""
+    grid = ttnn.CoreGrid(y=1, x=2)
+    for shard_width, fails in ((24, True), (32, False)):
+        shape_a = (4, 1, 32, shard_width * 2)
+        sharded = ttnn.create_sharded_memory_config(shape=shape_a, core_grid=grid, strategy=strategy)
+        assert sharded.shard_spec.shape[1] == shard_width
+        torch_a = full_range_input(shape_a, ttnn.bfloat16, seed=1)
+        torch_b = full_range_input((2, 1, 32, shard_width * 2), ttnn.bfloat16, seed=2)
+        input_a = ttnn.from_torch(torch_a, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded)
+        input_b = ttnn.from_torch(
+            torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        if fails:
+            with expect_error(RuntimeError, "dfb_bytes <= tensor_bytes"):
+                ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=sharded)
+        else:
+            output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b, memory_config=sharded)
+            assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
 
 
 @pytest.mark.parametrize("dim, input_b_shard_shape", [(2, (64, 64)), (3, (128, 32))], ids=["dim2", "dim3"])
