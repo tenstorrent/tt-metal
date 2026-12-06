@@ -166,3 +166,29 @@
   - `test_g6_zeros_ttnn_calls.py`: program counts now expect 1 for every non-empty device form. Added 11 forms: width/block/height sharded in L1 and DRAM, COL_MAJOR ragged block, ROW_MAJOR height/width sharded, many shards per grid, uint8 RM L1, int8 TILE, bf4b L1. Added `test_g6_zeros_dirty_destination_every_placement` (15 forms).
   - `test_g6_zeros_forms.py`: program counts are 1 for every non-empty form.
   - `test_g6_zeros_perf.py::test_g6_zeros_host_time_vs_stock`.
+
+## Refinement 8 — g6_zeros runs on a single sub-device when a sub-device manager is loaded
+- Date: 2026-12-06
+- What was done:
+  - The problem: while a custom sub-device manager is loaded, every program must sit on ONE sub-device. The C++ device knows the loaded sub-devices (`get_sub_device_ids()`, `worker_cores(TENSIX, id)`). This build binds neither to Python, and the bound `ttnn.SubDevice` has no getter for its cores. `_ttnn.so` cannot be rebuilt in this slot (the ninja build would have to re-run CMake first), and a new C++ binding would also tie the op to a custom build.
+  - New `g6_zeros_sub_devices.py` records the sub-devices on the Python side:
+    - `ttnn.SubDevice` becomes a thin subclass that keeps its core range sets.
+    - `MeshDevice.create_sub_device_manager` / `load_…` / `clear_loaded_…` / `remove_…` are wrapped. Each wrapper calls the bound method unchanged, then updates the state: manager → per-sub-device Tensix cores, and device → loaded manager.
+    - `allowed_writer_cores(device)` returns None without a loaded custom manager. Otherwise it returns the row-major Tensix cores of sub-device 0 (the first sub-device that has any).
+    - The state lives on the `MeshDevice` class: ttnn's loader imports the op file under two module names (`g6_zeros.…` and `ttnn.operations.g6_zeros.…`), and module-level state was split between the two copies.
+  - `make_plan(..., allowed_cores=)`: both placements place only on the allowed cores. `bank_near` picks the nearest free allowed core per bank; `row_major` takes the allowed cores in order. If there are fewer allowed cores than writers, it switches to the inverse split (`banks_per_core = ceil(B / A)`, row-major), so a 4-core sub-device still covers 8 DRAM banks or 110 L1 banks.
+  - `make_sharded_plan(..., allowed_cores=)`:
+    - DRAM shards are written by the allowed cores.
+    - L1 shards whose cores all lie inside the sub-device keep the local writes.
+    - L1 shards with any core outside the sub-device are written remotely by the sub-device's own cores, through the sharded TensorAccessor (NoC write to the shard's core).
+    - So a tensor whose shards live outside the sub-device is still served, with remote writes instead of local ones. No placement is left unrestricted.
+  - Call cache and descriptor cache: the allowed cores join the keys. Without a manager, `allowed` is None and the descriptor key and program hash are byte-identical to Refinement 7 (same cores, same cache keys).
+  - Limit (by construction): a manager that was created before g6_zeros was imported, or from C++, is unknown to the tracker. It reads as "not loaded", which is the pre-Refinement-8 behaviour. The fix for that is a Python binding of `get_sub_device_ids()` / `worker_cores()`.
+  - Reused: make_plan, `_place_cores` (both placements), the banks_per_core inverse split, make_sharded_plan, the writer kernel (unchanged), the descriptor and call caches. Added: the sub-device tracker module, the `allowed_cores` parameter, and one cache-key element.
+  - Still no host write: `grep from_torch|to_device|copy_host_to_device` finds only the `device is None` host tensor.
+- Accuracy achieved: exact. Every byte is zero, checked on a freed range poisoned with ones, for the 7 forms × 2 sub-device layouts in the new test. Golden PCC=1.0, relative RMS=0.
+- Golden test progress: 19/19 passing.
+- ttnn tests: `test_binary_composite.py::test_situ_glu_requires_cores_when_sub_devices_loaded` and `::test_clamped_silu_glu_requires_cores_when_sub_devices_loaded` pass with ttnn.zeros answered by g6_zeros (shim plugin: calls=2, refusals=0).
+- Production A/B: no manager loaded → the same plan, cores, program hash and kernel, so device time is unchanged. Host µs/call is unchanged within noise (`test_g6_zeros_host_time_vs_stock`): Qwen 2240 26.7, int32 27.5, bf4b 27.4 vs 26.0 / 26.9 / 26.8 in Refinement 7. The added cost is one empty-dict check.
+- Issues encountered: the double module import, described above.
+- Tests added: `test_g6_zeros_sub_devices.py`: 7 forms × 2 sub-device layouts ("row0" as in ttnn's test; "4cores", fewer cores than banks). Forms: bf16 TILE 32×32 and 1024×1024, ROW_MAJOR (4,3,2560), L1 TILE, L1 fp32 ROW_MAJOR, L1 height-sharded on cores spanning both sub-devices, DRAM height-sharded. Each checks that the writers lie inside sub-device 0, one program, all zeros on a poisoned destination, the memory config, and that the plan is the unrestricted one again after the manager is cleared.

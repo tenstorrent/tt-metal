@@ -197,8 +197,13 @@ class G6ZerosShardedPlan:
 MAX_RUNS_PER_CORE = 160
 
 
-def make_sharded_plan(shard_geometry, num_pages, aligned_page_size, memory_config, device, *, burst_pages=None):
-    """shard_geometry = (Hp, Wp, sr, sc): the tensor's page grid and the shard's extent in pages."""
+def make_sharded_plan(
+    shard_geometry, num_pages, aligned_page_size, memory_config, device, *, burst_pages=None, allowed_cores=None
+):
+    """shard_geometry = (Hp, Wp, sr, sc): the tensor's page grid and the shard's extent in pages.
+
+    allowed_cores (row-major (x, y) tuples, Refinement 8): the cores of the one sub-device the program must sit on
+    while a sub-device manager is loaded; None = the whole grid."""
     Hp, Wp, sr, sc = shard_geometry
     assert Hp * Wp == num_pages, (shard_geometry, num_pages)
     spec = memory_config.shard_spec
@@ -208,6 +213,12 @@ def make_sharded_plan(shard_geometry, num_pages, aligned_page_size, memory_confi
         # Shard order -> core order (ROW_MAJOR orientation: row-wise; COL_MAJOR: column-wise).
         row_wise = spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
         writers = [(c.x, c.y) for c in ttnn.corerange_to_cores(spec.grid, row_wise=row_wise)]
+        if allowed_cores is not None and not set(writers) <= set(allowed_cores):
+            # Some shard cores lie outside the allowed sub-device: its own cores write those shards remotely
+            # (the sharded TensorAccessor addresses any core's shard over the NoC).
+            writers = list(allowed_cores)
+    elif allowed_cores is not None:
+        writers = list(allowed_cores)
     else:
         # DRAM shards: the spec grid names DRAM banks, so worker cores in row-major order write them.
         writers = [(k % grid.x, k // grid.x) for k in range(grid.x * grid.y)]
@@ -236,16 +247,21 @@ DEFAULT_CORES_PER_BANK = 1
 DEFAULT_BANKS_PER_CORE = {True: 1, False: 14}  # L1: 110 banks -> 8 writers (wall-clock sweep, Refinement 5)
 
 
-def _place_cores(device, gx: int, gy: int, B: int, cores_per_bank: int, placement: str, n=None) -> tuple:
-    """cores[k] for ordinal k = slot * B + bank. One source of truth for the bank -> core map."""
+def _place_cores(
+    device, gx: int, gy: int, B: int, cores_per_bank: int, placement: str, n=None, allowed_cores=None
+) -> tuple:
+    """cores[k] for ordinal k = slot * B + bank. One source of truth for the bank -> core map.
+    allowed_cores (row-major (x, y)): the only cores to place on (one sub-device); None = the whole grid."""
     n = B * cores_per_bank if n is None else n
     if placement == "row_major":
+        if allowed_cores is not None:
+            return tuple(allowed_cores[:n])
         return tuple((k % gx, k // gx) for k in range(n))
     assert placement == "bank_near", f"g6_zeros: unknown placement {placement!r}"
     # The writer runs on BRISC / NoC1 (WriterConfigDescriptor), so anchor on the NoC1-optimal workers.
     anchors = [(c.x, c.y) for c in ttnn.get_optimal_dram_bank_to_logical_worker_assignment(device, ttnn.NOC.NOC_1)]
     assert len(anchors) >= B, (len(anchors), B)
-    free = {(x, y) for x in range(gx) for y in range(gy)}
+    free = set(allowed_cores) if allowed_cores is not None else {(x, y) for x in range(gx) for y in range(gy)}
     cores = []
     for s in range(cores_per_bank):
         for b in range(B):
@@ -267,7 +283,10 @@ def make_plan(
     placement=None,
     buffer_type=ttnn.BufferType.DRAM,
     banks_per_core=None,
+    allowed_cores=None,
 ) -> G6ZerosPlan:
+    """allowed_cores (row-major (x, y) tuples, Refinement 8): the cores of the one sub-device the program must sit
+    on while a sub-device manager is loaded; None = the whole grid (the unrestricted plan, unchanged)."""
     grid = device.compute_with_storage_grid_size()
     gx, gy = grid.x, grid.y
     B = num_banks(device, buffer_type)
@@ -285,11 +304,22 @@ def make_plan(
     if banks_per_core is None:
         banks_per_core = DEFAULT_BANKS_PER_CORE[buffer_type == ttnn.BufferType.DRAM]
     banks_per_core = max(1, min(banks_per_core, B))
+    if allowed_cores is not None:
+        A = len(allowed_cores)
+        assert A >= 1, "g6_zeros: the sub-device has no Tensix cores"
+        cores_per_bank = max(1, min(cores_per_bank, A // B))
+        if banks_per_core == 1 and B * cores_per_bank > A:
+            # Fewer cores than banks: each core writes several banks' runs (the inverse split).
+            banks_per_core = -(-B // A)
+        elif banks_per_core > 1 and -(-B // banks_per_core) > A:
+            banks_per_core = -(-B // A)
+        if banks_per_core > 1:
+            placement = "row_major"
     if banks_per_core > 1:
         cores_per_bank = 1
         assert placement == "row_major", "g6_zeros: banks_per_core > 1 places its writers row-major"
     n = -(-B // banks_per_core) if banks_per_core > 1 else B * cores_per_bank
-    cores = _place_cores(device, gx, gy, B, cores_per_bank, placement, n)
+    cores = _place_cores(device, gx, gy, B, cores_per_bank, placement, n, allowed_cores)
     plan = G6ZerosPlan(
         num_pages, aligned_page_size, B, gx, gy, cores_per_bank, burst_pages, placement, cores, banks_per_core
     )

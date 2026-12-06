@@ -20,6 +20,7 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .g6_zeros_program_descriptor import create_program_descriptor, make_plan, make_sharded_plan, num_banks
+from .g6_zeros_sub_devices import allowed_writer_cores
 
 
 # ---------------------------------------------------------------------------
@@ -230,8 +231,11 @@ def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=N
     num_pages, aps, _, _, _ = _plan_inputs(_as_dims(shape), dtype, layout, device, mc)
     if num_pages == 0:
         return {"regime": "empty_no_program", "num_pages": 0, "cores_used": 0}
+    allowed = allowed_writer_cores(device)
     if _is_sharded(mc):
-        plan = make_sharded_plan(_shard_geometry(_as_dims(shape), layout, mc), num_pages, aps, mc, device)
+        plan = make_sharded_plan(
+            _shard_geometry(_as_dims(shape), layout, mc), num_pages, aps, mc, device, allowed_cores=allowed
+        )
         return {
             "regime": "sharded_shard_runs",
             "num_pages": plan.num_pages,
@@ -243,7 +247,7 @@ def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=N
             "burst_bytes": plan.burst_bytes,
             "zero_source_bytes": plan.zero_source_bytes,
         }
-    plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
+    plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type, allowed_cores=allowed)
     return {
         "regime": "R1_bank_affine_coalesced_runs",
         "num_pages": plan.num_pages,
@@ -262,21 +266,22 @@ def g6_zeros_plan(shape, dtype, device, layout=ttnn.TILE_LAYOUT, memory_config=N
 # Per-call fast path (Refinement 7: keep host time per call as low as the device program allows). A call whose
 # raw arguments were validated and planned before reuses that entry: no validate(), no plan derivation, no
 # ttnn.Shape / topology construction -- only allocate, stamp the cached topology, patch the address, dispatch.
-# Key: the raw arguments (element types included, so a bool dim never aliases a validated int dim) and the device.
+# Key: the raw arguments (element types included, so a bool dim never aliases a validated int dim), the device, and
+# the writer cores a loaded sub-device manager allows (None without one, Refinement 8).
 _CALL_CACHE = {}
 
 
-def _call_key(shape, dtype, layout, device, memory_config):
+def _call_key(shape, dtype, layout, device, memory_config, allowed):
     try:
         dims = tuple(shape)
-        key = (dims, tuple(map(type, dims)), dtype, layout, id(device), memory_config)
+        key = (dims, tuple(map(type, dims)), dtype, layout, id(device), memory_config, allowed)
         hash(key)
         return key
     except TypeError:
         return None  # unhashable argument: take the full path every time
 
 
-def _build_entry(shape, dtype, layout, device, memory_config):
+def _build_entry(shape, dtype, layout, device, memory_config, allowed=None):
     """Full path: validate, derive the plan inputs, and return the call entry
     [ttnn_shape, dtype, layout, mc, topology_1d_or_None, descriptor_or_None, writer_or_None, plan_key]."""
     dims = _as_dims(shape)
@@ -285,6 +290,8 @@ def _build_entry(shape, dtype, layout, device, memory_config):
     validate(dims, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
     mc = _resolve_memory_config(memory_config)
     key = (str(dtype), str(layout), str(mc)) + _plan_inputs(dims, dtype, layout, device, mc)
+    if allowed is not None:  # one sub-device's cores (Refinement 8); without a manager the key is unchanged
+        key += (allowed,)
     topology = None
     if _native_topology_is_1d(dtype, layout, key[3], key[4], mc):
         topology = _1d_topology(device)
@@ -322,10 +329,12 @@ def g6_zeros(shape, dtype=None, layout=None, device=None, memory_config=None):
 
         return ttnn.from_torch(torch.zeros([int(d) for d in dims], dtype=torch.float32), dtype=dtype, layout=layout)
 
-    call_key = _call_key(shape, dtype, layout, device, memory_config)
+    # A loaded sub-device manager confines the program to ONE sub-device (Refinement 8); None = the whole grid.
+    allowed = allowed_writer_cores(device)
+    call_key = _call_key(shape, dtype, layout, device, memory_config, allowed)
     entry = _CALL_CACHE.get(call_key) if call_key is not None else None
     if entry is None:
-        entry = _build_entry(shape, dtype, layout, device, memory_config)
+        entry = _build_entry(shape, dtype, layout, device, memory_config, allowed)
         if call_key is not None:
             _CALL_CACHE[call_key] = entry
     ttnn_shape, dtype, layout, mc, topology, desc, writer = entry[:7]
@@ -345,9 +354,11 @@ def g6_zeros(shape, dtype=None, layout=None, device=None, memory_config=None):
             assert num_pages == key[3], (key[3], num_pages)
             assert aps == key[4], (key[4], aps)
             if _is_sharded(mc):
-                plan = make_sharded_plan(_shard_geometry(dims, layout, mc), num_pages, aps, mc, device)
+                plan = make_sharded_plan(
+                    _shard_geometry(dims, layout, mc), num_pages, aps, mc, device, allowed_cores=allowed
+                )
             else:
-                plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type)
+                plan = make_plan(num_pages, aps, device, buffer_type=mc.buffer_type, allowed_cores=allowed)
             desc = create_program_descriptor(output, plan)
             _DESCRIPTOR_CACHE[key] = desc
         writer = desc.kernels[0]
