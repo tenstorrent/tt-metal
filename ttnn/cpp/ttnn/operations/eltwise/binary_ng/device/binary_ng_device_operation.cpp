@@ -304,7 +304,17 @@ std::optional<tt::tt_metal::Shape> sharded_tensor_shape_in_pages(const Tensor& t
 }  // namespace
 
 ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
+    // Row-major inputs: the row-broadcast L1 buffer is sized from the page (rm_row_bcast_cache_bytes), so hash the
+    // rounded size. Tile pages are fixed by dtype and tile, already hashed.
+    const auto rm_cache_bucket = [](const Tensor& t) -> std::optional<uint32_t> {
+        if (t.layout() != Layout::ROW_MAJOR) {
+            return std::nullopt;
+        }
+        return rm_row_bcast_cache_bytes(t.mesh_buffer().aligned_page_size());
+    };
     return ttsl::hash::hash_objects_with_default_seed(
+        rm_cache_bucket(input_tensor_a),
+        input_tensor_b.has_value() ? rm_cache_bucket(*input_tensor_b) : std::nullopt,
         input_tensor_a.dtype(),
         input_tensor_a.memory_config(),
         input_tensor_a.tensor_spec().tensor_layout().get_alignment(),
