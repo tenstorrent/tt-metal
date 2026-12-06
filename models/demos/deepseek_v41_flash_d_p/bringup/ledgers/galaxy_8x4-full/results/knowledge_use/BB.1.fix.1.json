@@ -1,0 +1,52 @@
+{
+ "used": [
+  {
+   "id": "DS41-507",
+   "how": "the harness path's ids read blocks on CQ 0, so the back-to-back chunks run through the serving entry (prefill_packed / prefill_chunk, IDS_READ_ASYNC) instead of PD.ids_from_input + run_chunk, which would sync every chunk",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-513",
+   "how": "the b2b wall ends at one device sync; the next run's previous chunk goes through the serving entry, whose prefill_packed / _run waits for the engram chain first (wait_engram), so no slot tail is read before the chain is done",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-359",
+   "how": "the single b2b reuses the served entry's go(), which puts model.state back after each prefill_chunk",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how the ladder should measure the engine's back-to-back pattern (now in ladder_common's docstring and BREADCRUMBS BB.1)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only timing change (ladder_common.py, test_packed_walls.py, test_skip_positions.py); no kernel, fork or weight touched, nothing padded"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "BB.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T01:11:23",
+  "head": "c15a6dbf31f",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/BB.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/BB.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py"
+  ]
+ }
+}

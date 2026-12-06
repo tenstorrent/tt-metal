@@ -27,6 +27,18 @@ ttnn.LayerAckService draining it into a layer-completion ring this module pops; 
 layer (a segment) on the same command queue, no host sync), the same warm-up / median.
 
 ``HostSplit``: the serving entry's host work item by item (wrapped callables, perf_counter ms per call).
+
+Back to back (BB.1, OWNER 2026-12-05: the engine runs a request's chunks back to back): per rung also the steady chunks
+measured BACK TO BACK, next to the synced steady wall. One timed run: the real previous chunk (untimed, synced), then
+LADDER_B2B_N (default 3) consecutive chunks of the same requests (each segment at its next position: chunk j at
+base + j x its length, so every timed chunk is at a new position and carries its window / engram tail from the chunk
+just before), every engine input made before the clock, NO sync between them, one sync at the end; wall / N. base = h,
+pulled back (32-aligned) only where h + N x the longest segment passes the slots' capacity (``b2b_base``). They run
+through THE SERVING ENTRY without acks (adapter.prefill_packed / prefill_chunk, acks off: no per-layer host sync):
+the harness's blocking ids readback would sync every chunk. Warm-up (``time_b2b``): at least B2B_WARM runs and until a
+run adds no program-cache entry; then WALL_RUNS timed runs with program-cache misses refused (0 builds after warm-up,
+recorded as <...>b2b_new_programs), the median. Metrics: ladder_<path>_b2b_wall_ms_p<h>, ladder_<path>_b2b_tok_s_p<h>
+(packed); b2b_wall_ms_p<p>, b2b_tok_s_p<p> (test_skip_positions, the served entry). Timing only: no output read.
 """
 
 from __future__ import annotations
@@ -53,9 +65,11 @@ CASES = {
 }
 REPLAY = 128  # resumed: write_start = start + 128 (DeepSeek's Encoder SWA Bounded Replay)
 SPLIT_POS = 139264  # the host split's history (AgentX p50)
-ITEM_VARS = ("LADDER_POS", "LADDER_CASES", "LADDER_SERVING")
+ITEM_VARS = ("LADDER_POS", "LADDER_CASES", "LADDER_SERVING", "LADDER_B2B_N")
 SERVING_RUNS = 5  # the serving wall: timed runs after its warm-up (median)
 REST = "rest: host Python between the wrapped calls (wall - the items)"
+B2B_N = 3  # BB.1: consecutive chunks a back-to-back timed run (LADDER_B2B_N)
+B2B_WARM = 2  # BB.1: back-to-back warm-up runs at least (after the synced steady walls: the programs are mostly built)
 
 
 def on() -> bool:
@@ -111,6 +125,59 @@ def time_kind(mesh, one_run, runs: int | None = None) -> dict:
         "spread": round(kept[-1] - kept[0], 1),
         "warm_runs": len(w["walls"]),
         "settled": int(settled(w["walls"])),
+    }
+
+
+def b2b_n() -> int:
+    """BB.1: the chunks of one back-to-back timed run (LADDER_B2B_N, default B2B_N)."""
+    n = int(os.environ.get("LADDER_B2B_N", "").strip() or B2B_N)
+    assert n >= 2, f"LADDER_B2B_N must be >= 2 (got {n})"
+    return n
+
+
+def b2b_base(h: int, span: int, n: int, top: int) -> int:
+    """BB.1: the first timed chunk's start of a back-to-back run of ``n`` chunks of ``span`` rows (the longest
+    segment) at history ``h``: h itself, pulled back (32-aligned) only as far as the slots' capacity ``top`` needs; the
+    previous chunk still fits before it."""
+    base = h if h + n * span <= top else (top - n * span) // 32 * 32
+    assert base >= span, f"back to back at {h}: {n} x {span} rows do not fit under the capacity {top}"
+    return base
+
+
+def time_b2b(mesh, one_run, runs: int | None = None) -> dict:
+    """BB.1: the back-to-back wall. Warm-up: at least B2B_WARM runs and until a run adds no program-cache entry (at
+    most testing/profile.WALL_MAX_WARM); then ``runs`` (WALL_RUNS) timed runs with program-cache misses refused; the
+    median. {"wall", "runs", "spread", "warm_runs", "new_programs"} (new_programs: entries the timed runs added, 0;
+    -1 when the mesh cannot tell)."""
+    from models.demos.common.bringup.testing.profile import WALL_MAX_WARM, WALL_RUNS, cache_entries, misses_allowed
+
+    warm = []
+    e = cache_entries(mesh)
+    for _ in range(WALL_MAX_WARM):
+        warm.append(one_run())
+        e2 = cache_entries(mesh)
+        print(f"B2B warm-up run {len(warm)}: {warm[-1]} ms a chunk, program cache {e2} entries", flush=True)
+        if len(warm) >= B2B_WARM and (e2 is None or e2 == e):
+            break
+        e = e2
+    else:
+        raise AssertionError(f"back to back not warm after {len(warm)} runs")
+    e0 = cache_entries(mesh)
+    walls = []
+    misses_allowed(mesh, False)
+    try:
+        for _ in range(runs or WALL_RUNS):
+            walls.append(one_run())
+    finally:
+        misses_allowed(mesh, True)
+    e1 = cache_entries(mesh)
+    kept = sorted(walls)
+    return {
+        "wall": kept[len(kept) // 2],
+        "runs": walls,
+        "spread": round(kept[-1] - kept[0], 1),
+        "warm_runs": len(warm),
+        "new_programs": -1 if e0 is None or e1 is None else e1 - e0,
     }
 
 
@@ -491,6 +558,23 @@ def packed_ladder(
                         + ", ".join(f"{k} {v:.2f}" for k, v in sorted(phases.items(), key=lambda x: -x[1])),
                         flush=True,
                     )
+                row["b2b"] = b2b = packed_b2b(runtime, kv, mesh, chunk, h, lens, top, it)
+                pre = f"ladder_{path}_b2b"
+                record(f"{pre}_wall_ms_p{h}", b2b["wall"])
+                record(f"{pre}_wall_ms_runs_p{h}", b2b["runs"])
+                record(f"{pre}_wall_ms_spread_p{h}", b2b["spread"])
+                record(f"{pre}_warm_runs_p{h}", b2b["warm_runs"])
+                record(f"{pre}_new_programs_p{h}", b2b["new_programs"])
+                record(f"{pre}_chunks", b2b["chunks"])
+                record(f"{pre}_first_start_p{h}", b2b["base"])
+                record(f"{pre}_tok_s_p{h}", round(sum(lens) / (b2b["wall"] / 1e3), 1))
+                print(
+                    f"LADDER {path} p{h} back to back ({b2b['chunks']} chunks from {b2b['base']}, serving entry, no "
+                    f"sync between): {b2b['wall']} ms a chunk (runs {b2b['runs']}, spread {b2b['spread']}, warm-up "
+                    f"{b2b['warm_runs']}, timed runs built {b2b['new_programs']} programs), "
+                    f"{sum(lens) / (b2b['wall'] / 1e3):.0f} new tok/s; synced steady {row['steady']['wall']} ms",
+                    flush=True,
+                )
                 st = row["steady"]
                 record(f"ladder_{path}_tok_s_p{h}", round(st["new"] / (st["wall"] / 1e3), 1))
                 record(f"ladder_{path}_device_ms_p{h}", round(st["device"], 2))
@@ -539,6 +623,45 @@ def packed_ladder(
                 record(f"ladder_{path}_serving_error", err)
                 print(f"LADDER {path}: D2H ack service: {err}", flush=True)
     return rows
+
+
+def packed_b2b(runtime, kv, mesh, chunk, h: int, lens, top: int, it) -> dict:
+    """BB.1: the packed steady chunks back to back at history ``h`` (module docstring): ``chunk(h, prev, ws, back)``
+    the ladder's chunk maker (``back[k]`` < 0 moves segment k forward). Each timed run: the previous chunk through the
+    serving entry (synced), then N chunks (segment k of chunk j at base + j x lens[k]) through prefill_packed (acks
+    off), no sync between, one at the end; wall / N."""
+    import ttnn
+
+    model = runtime.model
+    n, nseg = b2b_n(), len(lens)
+    base = b2b_base(h, max(lens), n, top)
+
+    def one_run():
+        desc, ids, _ = chunk(base, True, False)
+        inp = runtime.make_packed_input(desc, ids)
+        try:
+            runtime.prefill_packed(inp, kv, desc, acks=False)  # the real previous chunk, untimed
+            model.sync()
+        finally:
+            ttnn.deallocate(inp)
+        work = []
+        try:
+            for j in range(n):
+                it[0] += 1  # (every chunk its own lane order, as the synced runs)
+                desc, ids, _ = chunk(base, False, False, [-j * lens[k] for k in range(nseg)])
+                assert sorted(len(x) for x in ids) == sorted(lens), "the text is too short for the back-to-back chunks"
+                work.append((runtime.make_packed_input(desc, ids), desc))  # (the engine's H2D: before the clock)
+            model.sync()
+            t0 = time.time()
+            for inp, desc in work:
+                runtime.prefill_packed(inp, kv, desc, acks=False)
+            model.sync()
+            return round((time.time() - t0) * 1e3 / n, 1)
+        finally:
+            for inp, _ in work:
+                ttnn.deallocate(inp)
+
+    return {**time_b2b(mesh, one_run), "chunks": n, "base": base, "new": sum(lens)}
 
 
 SPLIT_RUNS = 7  # the host split: chunks measured (median per item), after the walls' warm-up
@@ -625,6 +748,8 @@ def ladder_table(path: str, title: str, rows: list) -> str:
         "history",
         "steady wall ms (spread)",
         "new tok/s",
+        "back-to-back wall ms a chunk (spread)",
+        "back-to-back new tok/s",
         "resumed wall ms",
         "device ms",
         "exposed host ms",
@@ -641,8 +766,12 @@ def ladder_table(path: str, title: str, rows: list) -> str:
         sw = "-" if sv is None else f"{sv['wall']:.1f}"
         d = r.get("dram")
         dr = "-" if d is None else f"{d['peak_gib']} / {d['serving_gib']} / {d['free_gib']}"
+        bb = r.get("b2b")
+        bw = "-" if bb is None else f"{bb['wall']:.1f} ({bb['spread']:.1f})"
+        bt = "-" if bb is None else f"{bb['new'] / (bb['wall'] / 1e3):.0f}"
         lines.append(
-            f"| {h} | {st['wall']:.1f} ({st['spread']:.1f}) | {st['new'] / (st['wall'] / 1e3):.0f} | {rs['wall']:.1f} | "
+            f"| {h} | {st['wall']:.1f} ({st['spread']:.1f}) | {st['new'] / (st['wall'] / 1e3):.0f} | {bw} | {bt} | "
+            f"{rs['wall']:.1f} | "
             f"{st['device']:.1f} | {st['wall'] - st['device']:.1f} | {sw} | {st['gathers']} | {dr} |"
         )
     table = "\n".join(lines)

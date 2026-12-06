@@ -1546,3 +1546,44 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
 - Per-chunk values: none changed (test only).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IT.3 --spec
   models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+
+## BB.1 (fix 1): back-to-back steady walls in the ladders (test only)
+
+- Load check: no extra load. The gate's own units ran once on the resident runner (one load for both perf units).
+- What (OWNER 2026-12-05): the steady chunks measured BACK TO BACK, the engine's pattern, beside the synced steady wall.
+  Every existing metric name is unchanged.
+  - `tests/packed/ladder_common.py`: `b2b_n` (LADDER_B2B_N, default 3), `b2b_base`, `time_b2b`, `packed_b2b`.
+    packed_ladder runs it per rung after steady / resumed. Metrics: ladder_<path>_b2b_{wall_ms, wall_ms_runs,
+    wall_ms_spread, warm_runs, new_programs, first_start, tok_s}_p<h>, plus ladder_<path>_b2b_chunks. The table has
+    two new columns.
+  - `tests/test_skip_positions.py`: `_b2b_single`, served entry only. Metrics: b2b_{wall_ms, wall_ms_runs,
+    wall_ms_spread, warm_runs, new_programs, first_start, tok_s}_p<p>, plus b2b_chunks. The table has one new column.
+  - `tests/packed/test_packed_walls.py`: the docstring, LADDER_B2B_N in BATCH_ITEM_VARS, and the ladder text long
+    enough for N x the longest segment. It is the same prefix (texts repeat), so the existing cells' ids are unchanged.
+- Method, one timed run:
+  - The real previous chunk runs untimed and synced.
+  - Then N chunks of the same requests: segment k of chunk j sits at base + j x len_k, so every chunk is at a new
+    position and carries from the one before.
+  - Every engine input is made before the clock. No sync between chunks, one sync at the end. The wall is wall / N.
+  - Warm-up: at least 2 runs, and until a run adds no program-cache entry. Then WALL_RUNS (10) timed runs with misses
+    refused, and the median.
+  - base = h. It is pulled back (32-aligned) only where h + N x len passes the slots' capacity; never needed at the
+    gate's points.
+- Why the serving entry (prefill_packed / prefill_chunk with acks off) and not the harness: DS41-507. The harness's
+  PD.ids_from_input is a blocking read on CQ 0, which syncs every chunk. The serving entry's IDS_READ_ASYNC read does
+  not. With acks off there is no per-layer host sink sync. The synced steady wall stays the harness number as before.
+- DS41-513: the run ends at a device sync. The next run's first call goes through the serving entry, which waits for
+  the engram chain first.
+- Gate results (BB.1 check, 4x2k packed / single served, chunk 8192). Format: back to back vs synced steady, ms a chunk.
+  - Packed 131072: 90.9 vs 92.9 (device 80.5).
+  - Packed 1024000: 114.4 vs 115.1 (device 107.6). The b2b spread is 24.0, with two outlier runs.
+  - Single 131072: 90.4 vs 90.9 (device 80.8).
+  - Single 1024000: 113.1 vs 111.9 (device 100.5). The synced runs' spread is 24.7.
+  - Every timed b2b run built 0 programs.
+  - The b2b wall stays ~10 ms (131k) / ~7-13 ms (1M) above the profiled device ms. Back to back hides little of the
+    exposed host at these shapes.
+- Per-chunk values (rule 20): none changed (test only). Positions, slots and the header travel in the engine input as
+  in the serving column.
+- Gate: PASS BB.1 (698 s with determinism, determinism_max_abs_diff 0; 1 device open).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate BB.1 --spec
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.

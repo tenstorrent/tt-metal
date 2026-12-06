@@ -1,4 +1,28 @@
 {
+ "BB.1": {
+  "b2b_tok_s_p1024000_tagentic_cc": 72431.5,
+  "b2b_tok_s_p131072_tagentic_cc": 90619.5,
+  "ladder_lanes4x2k_b2b_tok_s_p1024000": 71608.4,
+  "ladder_lanes4x2k_b2b_tok_s_p1024000_tagentic_cc": 71608.4,
+  "ladder_lanes4x2k_b2b_tok_s_p131072": 90121.0,
+  "ladder_lanes4x2k_b2b_tok_s_p131072_tagentic_cc": 90121.0,
+  "ladder_lanes4x2k_resumed_tok_s_p1024000": 66840.7,
+  "ladder_lanes4x2k_resumed_tok_s_p1024000_tagentic_cc": 66840.7,
+  "ladder_lanes4x2k_resumed_tok_s_p131072": 83206.9,
+  "ladder_lanes4x2k_resumed_tok_s_p131072_tagentic_cc": 83206.9,
+  "ladder_lanes4x2k_steady_tok_s_p1024000": 71172.9,
+  "ladder_lanes4x2k_steady_tok_s_p1024000_tagentic_cc": 71172.9,
+  "ladder_lanes4x2k_steady_tok_s_p131072": 88180.8,
+  "ladder_lanes4x2k_steady_tok_s_p131072_tagentic_cc": 88180.8,
+  "ladder_lanes4x2k_tok_s_p1024000": 71172.9,
+  "ladder_lanes4x2k_tok_s_p1024000_tagentic_cc": 71172.9,
+  "ladder_lanes4x2k_tok_s_p131072": 88180.8,
+  "ladder_lanes4x2k_tok_s_p131072_tagentic_cc": 88180.8,
+  "steady_tok_s_p1024000_private_tagentic_cc": 70378.0,
+  "steady_tok_s_p1024000_tagentic_cc": 73208.2,
+  "steady_tok_s_p131072_private_tagentic_cc": 92252.3,
+  "steady_tok_s_p131072_tagentic_cc": 90121.0
+ },
  "DT.1": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,

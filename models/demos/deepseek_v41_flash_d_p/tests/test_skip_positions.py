@@ -61,6 +61,15 @@ Per point and kind (steady / resumed):
     <kind>_host_ms_p<p>        wall - device (slowest chip)
 and skip_positions_table: the markdown table of every point (also printed).
 
+BB.1 (OWNER 2026-12-05: the engine runs a request's chunks back to back): for the served entry, per point also the
+steady chunks BACK TO BACK, next to the synced steady wall: the real previous chunk (untimed, synced), then
+LADDER_B2B_N (default 3) consecutive chunks of the same request in slot 0 (chunk j at base + j x chunk, base = p unless
+that passes the slot's capacity: tests/packed/ladder_common.b2b_base; every timed chunk at a new position, its window /
+engram tail carried from the chunk just before), every engine input made before the clock, through
+runtime.prefill_chunk with no sync between them, one sync at the end; wall / N (ladder_common.time_b2b: warm-up until a
+run adds no program, WALL_RUNS timed runs with misses refused, the median): b2b_wall_ms_p<p>, b2b_tok_s_p<p>,
+b2b_wall_ms_runs_p<p>, b2b_wall_ms_spread_p<p>, b2b_new_programs_p<p> (0), b2b_first_start_p<p>. Timing only.
+
 PB.9C (OWNER 2026-11-21, the ladder's serving column; LADDER_SERVING=0 turns it off): per point also the steady chunk
 through THE SERVING ENTRY (the adapter's runtime over the same loaded model, adapter.build_runtime -> load_model; its
 KV cache of one slot at the load's max_seq): runtime.prefill_chunk(engine input, kv, slot 0, p, p + chunk) with the
@@ -128,6 +137,7 @@ BATCH_ITEM_VARS = (
     "WALLS_FRESH_PROF",
     "WALLS_FRESH_CASES",
     "LADDER_SERVING",
+    "LADDER_B2B_N",
 )
 BATCH_POS_VARS = ("SKIP_POS",)  # F288: the plan's model is loaded for the furthest point (core/batch.hints)
 BATCH_LAYERS = "executed"  # F285: a performance measurement: the layers it executes, in the resident runner  # F279: per-run (the points measured), not the model's configuration
@@ -362,7 +372,13 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
     "serving" (PB.9C's column) when ``serve``."""
     from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
 
-    g = PositionGolden(S, p, chunk)  # (random ids, seed 0, as test_profile's BRINGUP_POS)
+    b2b = None
+    if "served" in entries and srv is not None:  # BB.1: the served entry's back-to-back chunks (module docstring)
+        nb = LC.b2b_n()
+        top = min(int(model.max_seq), int(srv[0].config.max_seq_len))
+        b2b = (nb, LC.b2b_base(p, chunk, nb, top))
+    last = p if b2b is None else max(p, b2b[1] + (b2b[0] - 1) * chunk)  # (the furthest chunk start)
+    g = PositionGolden(S, last, chunk)  # (random ids, seed 0, as test_profile's BRINGUP_POS; the text's ids repeat)
     ids = g.tokens()
     prev_t, cur_t = ids[p - chunk : p], ids[p : p + chunk]
     # the private state: the private entry's, and the harness side of PB.9C's host split (at SPLIT_POS only)
@@ -432,6 +448,8 @@ def _point(model, mesh, layers, p: int, chunk: int, dram, srv=None, entries=("pr
                     pass
 
             out[entry] = _entry_kinds(model, mesh, p, chunk, entry, make, go, fin)
+            if entry == "served" and b2b is not None:
+                out[entry]["steady"]["b2b"] = _b2b_single(model, mesh, p, chunk, *b2b, make, go, fin)
         main = out[entries[0]]
         if serve and srv is not None and srv[2] is not None:  # PB.9C: the serving entry's wall (module docstring)
             out["serving"] = _serving_point(model, mesh, p, chunk, ids, srv, main, run, (prev_t, cur_t))
@@ -527,6 +545,49 @@ def _entry_kinds(model, mesh, p: int, chunk: int, entry: str, make, go, fin) -> 
             flush=True,
         )
     return out
+
+
+def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fin) -> dict:
+    """BB.1: the served entry's steady chunks back to back (module docstring): each timed run the previous chunk
+    (untimed, synced), then ``n`` chunks from ``base`` through ``go`` (runtime.prefill_chunk) with no sync between, one
+    at the end; wall / n. Records b2b_*_p<p>."""
+    from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
+
+    def one_run():
+        inp = make(base - chunk)
+        try:
+            go(inp, base - chunk)  # the real previous chunk, untimed
+            model.sync()
+        finally:
+            fin(inp)
+        inps = [make(base + j * chunk) for j in range(n)]  # (the engine's H2D: before the clock)
+        try:
+            model.sync()
+            t0 = time.time()
+            for j, inp in enumerate(inps):
+                go(inp, base + j * chunk)
+            model.sync()
+            return round((time.time() - t0) * 1e3 / n, 1)
+        finally:
+            for inp in inps:
+                fin(inp)
+
+    t = LC.time_b2b(mesh, one_run)
+    metrics.record(f"b2b_wall_ms_p{p}", t["wall"])
+    metrics.record(f"b2b_wall_ms_runs_p{p}", t["runs"])
+    metrics.record(f"b2b_wall_ms_spread_p{p}", t["spread"])
+    metrics.record(f"b2b_warm_runs_p{p}", t["warm_runs"])
+    metrics.record(f"b2b_new_programs_p{p}", t["new_programs"])
+    metrics.record(f"b2b_first_start_p{p}", base)
+    metrics.record("b2b_chunks", n)
+    metrics.record(f"b2b_tok_s_p{p}", round(chunk / (t["wall"] / 1e3), 1))
+    print(
+        f"POINT p{p} served back to back ({n} chunks from {base}, no sync between): {t['wall']} ms a chunk (runs "
+        f"{t['runs']}, spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs), "
+        f"{chunk / (t['wall'] / 1e3):.0f} tok/s",
+        flush=True,
+    )
+    return {**t, "chunks": n, "base": base}
 
 
 def _serving_point(model, mesh, p: int, chunk: int, ids, srv, out: dict, run, toks) -> dict:
@@ -668,7 +729,7 @@ def _table(rows, chunk: int, entries=("served",)) -> str:
         {ph for r in res for ph in r["phases"]}, key=lambda ph: -max((r["phases"].get(ph, 0.0) for r in res), default=0)
     )
     head = ["point", "entry", "chunk", "tokens", "wall ms (spread)", "device ms", "host ms", "tok/s"]
-    head += ["serving wall ms"] + [f"{ph} ms" for ph in phases]
+    head += ["serving wall ms", "back-to-back wall ms a chunk (spread)"] + [f"{ph} ms" for ph in phases]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for p, res_p, why in rows:
         if why is not None:
@@ -687,6 +748,7 @@ def _table(rows, chunk: int, entries=("served",)) -> str:
                     f"{r['wall'] - r['slowest']:.1f}",
                     f"{r['tok_s']:.0f}",
                     f"{r['serving_wall']:.1f}" if r.get("serving_wall") is not None else "-",
+                    f"{r['b2b']['wall']:.1f} ({r['b2b']['spread']:.1f})" if r.get("b2b") is not None else "-",
                 ] + [f"{r['phases'].get(ph, 0.0):.1f}" for ph in phases]
                 lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
