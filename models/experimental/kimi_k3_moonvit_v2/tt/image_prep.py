@@ -100,29 +100,35 @@ def _pad(pixels: np.ndarray, plan: ResizePlan) -> np.ndarray:
     return out
 
 
-def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int]:
-    """The patch grid (h, w) of `resize_image`'s output; ValueError unless it is uint8 [H, W, 3] with H and W multiples
-    of one merge window, and the grid is within the config's limits (`check_grid`)."""
+def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int, int]:
+    """The grid (t, h, w) of `resize_image`'s output, uint8 [H, W, 3] (t = 1), or of a video chunk of t such frames,
+    uint8 [t, H, W, 3]. ValueError unless H and W are multiples of one merge window and the grid is within the
+    config's limits (`check_grid`)."""
     fh, fw = (k * config.patch_size for k in config.merge_kernel_size)
     shape = pixels.shape
-    if pixels.dtype != np.uint8 or len(shape) != 3 or shape[2] != 3 or shape[0] % fh or shape[1] % fw:
-        raise ValueError(f"expected uint8 [H, W, 3], H a multiple of {fh} and W of {fw}; got {pixels.dtype} {shape}")
-    h, w = shape[0] // config.patch_size, shape[1] // config.patch_size
-    check_grid(torch.tensor([[1, h, w]]), config)
-    return h, w
+    frame = shape[-3:] if len(shape) in (3, 4) else shape
+    if pixels.dtype != np.uint8 or len(frame) != 3 or frame[2] != 3 or frame[0] % fh or frame[1] % fw:
+        raise ValueError(
+            f"expected uint8 [H, W, 3] or [t, H, W, 3], H a multiple of {fh} and W of {fw}; got {pixels.dtype} {shape}"
+        )
+    t = shape[0] if len(shape) == 4 else 1
+    h, w = frame[0] // config.patch_size, frame[1] // config.patch_size
+    check_grid(torch.tensor([[t, h, w]]), config)
+    return t, h, w
 
 
 def pixels_to_patches(pixels: np.ndarray, config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor]:
-    """`resize_image`'s uint8 [H, W, 3] -> `pixel_values` (h*w, 3, p, p) float32 in raster order and `grid_thws`
-    [[1, h, w]] int64: normalized and cut into patches as HF's processor does."""
-    h, w = check_pixels(pixels, config)
-    grid_thws = torch.tensor([[1, h, w]], dtype=torch.int64)
+    """`resize_image`'s uint8 [H, W, 3], or a chunk of t such frames [t, H, W, 3] -> `pixel_values` (t*h*w, 3, p, p)
+    float32, frame by frame, each in raster order, and `grid_thws` [[t, h, w]] int64: normalized and cut into patches
+    as HF's processor does."""
+    t, h, w = check_pixels(pixels, config)
+    grid_thws = torch.tensor([[t, h, w]], dtype=torch.int64)
     p = config.patch_size
 
     x = (pixels / 255.0).astype(np.float32)
     x -= IMAGE_MEAN
     x *= 1.0 / IMAGE_STD
-    x = x.reshape(h, p, w, p, 3).transpose(0, 2, 4, 1, 3).reshape(-1, 3, p, p)
+    x = x.reshape(t, h, p, w, p, 3).transpose(0, 1, 3, 5, 2, 4).reshape(-1, 3, p, p)
     return torch.from_numpy(x), grid_thws
 
 
