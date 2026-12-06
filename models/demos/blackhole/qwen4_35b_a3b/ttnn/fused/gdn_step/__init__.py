@@ -147,10 +147,30 @@ def state_allocs(depth_in: int):
     return allocs
 
 
-def l1_bytes(depth_in: int) -> int:
+EARLY_SIG_ENV = "QWEN4_GDN_EARLY_SIG"
+CB_SIGE = 34  # L-C: the early sigmoid(z) tiles (fp32, read exact: unpack-to-dest like CB 22)
+
+
+def early_sig_tiles() -> int:
+    """L-C: ``QWEN4_GDN_EARLY_SIG=N`` (0..4, default 0 = off) computes sigmoid(z) of the first N z tiles at kernel start, while the conv inputs are in flight, into a dedicated
+    fp32 CB (N x 4 KiB of L1); the gated norm's tail then has fewer serial stages.  Bit-identical to off (same ops per tile).  Needs the conv-ahead transaction ids (the p3 preset).
+    """
+    n = int(os.environ.get(EARLY_SIG_ENV, "0"))
+    if not 0 <= n <= HEAD_DIM // fp.TILE:
+        raise ValueError(f"{EARLY_SIG_ENV} counts z tiles, 0..{HEAD_DIM // fp.TILE}, got {n}")
+    if n and not int(os.environ.get("QWEN4_GDN_CONV_AHEAD", "0")):
+        raise ValueError(f"{EARLY_SIG_ENV} needs QWEN4_GDN_CONV_AHEAD (the z reads take the next transaction id)")
+    return n
+
+
+def l1_bytes(depth_in: int, early_sig: int = 0) -> int:
     """Static CB bytes of one core (any item count): the CB region ends at ``CB_REGION_START + l1_bytes`` (base a320f0de5e3, p3, DEPTH_OUT 2: 753,664 B, ends at 866,240)."""
     tile = {BF16: 2048, FP32: 4096}
-    return sum(tile[d] * p for _, d, p in CBS) + sum(t * tile[FP32] for _, t in state_allocs(depth_in))
+    return (
+        sum(tile[d] * p for _, d, p in CBS)
+        + sum(t * tile[FP32] for _, t in state_allocs(depth_in))
+        + early_sig * tile[FP32]
+    )
 
 
 CB_REGION_START = (
@@ -453,6 +473,10 @@ def run(
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
+    early_sig = early_sig_tiles()
+    if early_sig:  # L-C: kernels read GDN_EARLY_SIG (reader: z first; compute: sigmoid at start into CB_SIGE)
+        head_defines.append(("GDN_EARLY_SIG", str(early_sig)))
+        cbs.append(fp.cb_descriptor(CB_SIGE, FP32, fp.TILE_BYTES[FP32], early_sig, cores))
     # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM); the new state is read back by the compute
     # (CB_SNEW) and drained by the writer (CB_OUTS): one allocation each, and the same for the tiles of the NoC-1 splits
     for ids, tiles in state_allocs(depth_in):
@@ -496,7 +520,7 @@ def run(
         defines=[*defines, *head_defines[2:]],
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN_FIDELITY", "HiFi4")),
         fp32_dest=True,
-        unpack_to_dest_fp32=FP32_COPY_CBS,
+        unpack_to_dest_fp32=FP32_COPY_CBS + ((CB_SIGE,) if early_sig else ()),
         opt_level=os.environ.get("QWEN4_GDN_OPT") or None,  # bench knob (b2-gdn WP1): default = the JIT default (O3)
     )
     io = [

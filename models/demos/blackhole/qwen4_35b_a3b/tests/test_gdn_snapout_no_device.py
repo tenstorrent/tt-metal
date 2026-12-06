@@ -353,3 +353,74 @@ def test_busiest_core_items_and_freed_bytes(monkeypatch, rows, items):
     assert gs.state_depth(busiest) == items <= gs.DEPTH_IN
     # what the 40-layer model gets back per core (3 = the stock depth)
     assert gs.l1_bytes(gs.DEPTH_IN) - gs.l1_bytes(items) == (gs.DEPTH_IN - items) * gs.STATE_TILES * 4096
+
+
+# ---- QWEN4_GDN_EARLY_SIG (L-C): sigmoid(z) of the first N z tiles at kernel start ----
+COMPUTE = (KDIR / "compute.cpp").read_text()
+
+
+def test_early_sig_flag_default_off_and_validated(monkeypatch):
+    monkeypatch.delenv(gs.EARLY_SIG_ENV, raising=False)
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "3")
+    assert gs.early_sig_tiles() == 0
+    for n in range(5):
+        monkeypatch.setenv(gs.EARLY_SIG_ENV, str(n))
+        assert gs.early_sig_tiles() == n
+    for bad in ("5", "-1"):
+        monkeypatch.setenv(gs.EARLY_SIG_ENV, bad)
+        try:
+            gs.early_sig_tiles()
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} accepted")
+    monkeypatch.setenv(gs.EARLY_SIG_ENV, "2")
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "0")  # the z reads take the transaction id after the conv groups'
+    try:
+        gs.early_sig_tiles()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted without conv-ahead")
+
+
+def test_early_sig_cb_is_a_new_fp32_page_run_that_costs_n_tiles():
+    assert gs.CB_SIGE not in {i for i, _, _ in gs.CBS}
+    assert gs.CB_SIGE not in {
+        gs.CB_STATE,
+        gs.CB_SMM,
+        gs.CB_STATE_B,
+        gs.CB_SMM_B,
+        gs.CB_SNEW,
+        gs.CB_OUTS,
+        gs.CB_SNEW_B,
+        gs.CB_OUTS_B,
+    }
+    assert f"cb_sige = {gs.CB_SIGE}" in COMPUTE  # the kernel's index is the host's
+    for n in range(5):
+        assert gs.l1_bytes(gs.DEPTH_IN, n) - gs.l1_bytes(gs.DEPTH_IN) == n * fp.TILE_BYTES[gs.FP32]
+
+
+def test_early_sig_kernel_pieces():
+    # compute: the early sigmoid is the tail's op sequence (copy_tile, sigmoid_tile, pack fp32) on tiles 0..N-1; the tail keeps tiles N.. and reads the early ones from cb_sige
+    early = COMPUTE[COMPUTE.index("ALWI void early_sigmoid()") : COMPUTE.index("// gated = bf16(")]
+    assert (
+        "copy_tile(cb_z, j, j)" in early
+        and "sigmoid_tile<VectorMode::RC, false>(j)" in early
+        and "pack_tile(j, cb_sige)" in early
+    )
+    assert "pop_front" not in early  # z stays for the tail's other tiles
+    tail = COMPUTE[COMPUTE.index("ALWI void gated_norm()") : COMPUTE.index("void kernel_main()")]
+    assert "copy_tile(cb_z, early_sig + j, j)" in tail
+    assert (
+        tail.count("CircularBuffer(cb_sige).wait_front(early_sig)") == 1
+        and tail.count("CircularBuffer(cb_sige).pop_front(early_sig)") == 1
+    )
+    assert "j < early_sig ? cb_sige : cb_sig" in tail
+    assert tail.count("CircularBuffer(cb_z).pop_front(head_tiles)") == 1
+    assert "early_sigmoid();" in COMPUTE[COMPUTE.index("void kernel_main()") :]
+    # reader: z first with its own transaction id (conv groups use 1..AHEAD), barrier on that id only, then the push; off: z where it was
+    assert "constexpr uint32_t z_trid = GDN_CONV_AHEAD + 1;" in READER
+    assert "static_assert(!GDN_EARLY_SIG || GDN_CONV_AHEAD" in READER
+    assert READER.count("issue_z(head);") == 2 and "async_read_barrier<NocOptions::TXN_ID>({.trid = z_trid})" in READER
+    assert READER.count("CircularBuffer(cb_z).push_back(head_tiles)") == 2
+    assert "if constexpr (!GDN_EARLY_SIG)" in READER

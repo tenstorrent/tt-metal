@@ -161,6 +161,17 @@ struct ConvInputs {
 #endif
 constexpr NocOptions conv_opts = GDN_CONV_AHEAD ? NocOptions::TXN_ID : NocOptions::DEFAULT;
 
+// GDN_EARLY_SIG = N > 0 (L-C): z is read FIRST (before the conv groups, own transaction id) and pushed as soon as it
+// landed, so the compute can turn the first N z tiles into sigmoid(z) while the conv inputs are still in flight
+// (compute.cpp); off: z is read after the state, as before
+#ifndef GDN_EARLY_SIG
+#define GDN_EARLY_SIG 0
+#endif
+static_assert(
+    !GDN_EARLY_SIG || GDN_CONV_AHEAD, "GDN_EARLY_SIG needs GDN_CONV_AHEAD (the z reads take the next transaction id)");
+constexpr NocOptions z_opts = GDN_EARLY_SIG ? NocOptions::TXN_ID : NocOptions::DEFAULT;
+constexpr uint32_t z_trid = GDN_CONV_AHEAD + 1;
+
 // Issues (without a barrier) tile `tile`'s conv input group: page `page` of the projection, of the three older ring
 // slots and of the four taps.
 template <
@@ -380,6 +391,39 @@ void kernel_main() {
         }
     };
 
+    // z: the rows of this core's lanes only (the gated norm runs once per core for all of them), issued without a
+    // barrier into cb_z
+    auto issue_z = [&](uint32_t head) {
+        uint32_t z_pages[head_tiles];
+        for (uint32_t c = 0; c < head_tiles; ++c) {
+            z_pages[c] = z_tile0 + head * head_tiles + c;
+        }
+        CircularBuffer(cb_z).reserve_back(head_tiles);
+        const uint32_t z_l1 = CircularBuffer(cb_z).get_write_ptr();
+        if constexpr (!skip_abz) {
+            for (uint32_t i = 0; i < items; ++i) {
+                const uint32_t z_lane = get_arg_val<uint32_t>(arg_items0 + 2 * i);
+                const uint32_t row_offset = ((z_lane >> 4) * 2) * face_bytes + (z_lane & 15) * half_row_bytes;
+#if GDN_ROW_BASES
+                const uint32_t src_row_offset = tile_row_offset(z_lane + in_row_base);
+#else
+                const uint32_t src_row_offset = row_offset;
+#endif
+                for (uint32_t c = 0; c < head_tiles; ++c) {
+                    for (uint32_t half = 0; half < 2; ++half) {
+                        noc.async_read<z_opts>(
+                            projected,
+                            CoreLocalMem<uint32_t>(z_l1),
+                            half_row_bytes,
+                            {.page_id = z_pages[c], .offset_bytes = src_row_offset + half * face_bytes},
+                            {.offset_bytes = c * bf16_tile_bytes + row_offset + half * face_bytes},
+                            {.trid = z_trid});
+                    }
+                }
+            }
+        }
+    };
+
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t lane = get_arg_val<uint32_t>(arg++);
         const uint32_t head = get_arg_val<uint32_t>(arg++);
@@ -405,6 +449,9 @@ void kernel_main() {
                 .projected = CircularBuffer(cb_p).get_write_ptr(),
                 .slots = CircularBuffer(cb_s).get_write_ptr(),
                 .taps = CircularBuffer(cb_t).get_write_ptr()};
+            if constexpr (GDN_EARLY_SIG) {
+                issue_z(head);  // before the first conv group: the z reads are the smallest and land first
+            }
             if constexpr (GDN_TAPS_ROW == 2) {
                 fill_words(conv_l1.taps, 4 * qkv_tiles * bf16_tile_bytes / 4, 0x7FC07FC0u);  // bf16 NaN pairs
             }
@@ -425,6 +472,10 @@ void kernel_main() {
             }
             if constexpr (GDN_L2_EARLY) {
                 push_scalers();  // while the first groups are in flight
+            }
+            if constexpr (GDN_EARLY_SIG) {
+                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = z_trid});  // only the z reads
+                CircularBuffer(cb_z).push_back(head_tiles);
             }
             for (uint32_t t = 0; t < qkv_tiles; ++t) {
                 if constexpr (GDN_CONV_AHEAD) {
@@ -564,40 +615,17 @@ void kernel_main() {
         }
         CircularBuffer(cb_mask).push_back(1);
 
-        uint32_t z_pages[head_tiles];
-        for (uint32_t c = 0; c < head_tiles; ++c) {
-            z_pages[c] = z_tile0 + head * head_tiles + c;
-        }
         if (item == 0) {
-            // z: the rows of this core's lanes only (the gated norm runs once per core for all of them)
-            CircularBuffer(cb_z).reserve_back(head_tiles);
-            const uint32_t z_l1 = CircularBuffer(cb_z).get_write_ptr();
-            if constexpr (!skip_abz) {
-                for (uint32_t i = 0; i < items; ++i) {
-                    const uint32_t z_lane = get_arg_val<uint32_t>(arg_items0 + 2 * i);
-                    const uint32_t row_offset = ((z_lane >> 4) * 2) * face_bytes + (z_lane & 15) * half_row_bytes;
-#if GDN_ROW_BASES
-                    const uint32_t src_row_offset = tile_row_offset(z_lane + in_row_base);
-#else
-                    const uint32_t src_row_offset = row_offset;
-#endif
-                    for (uint32_t c = 0; c < head_tiles; ++c) {
-                        for (uint32_t half = 0; half < 2; ++half) {
-                            noc.async_read(
-                                projected,
-                                CoreLocalMem<uint32_t>(z_l1),
-                                half_row_bytes,
-                                {.page_id = z_pages[c], .offset_bytes = src_row_offset + half * face_bytes},
-                                {.offset_bytes = c * bf16_tile_bytes + row_offset + half * face_bytes});
-                        }
-                    }
-                }
+            if constexpr (!GDN_EARLY_SIG) {
+                issue_z(head);
             }
             // the norm weights (needed by the gated norm at the very end only)
             const uint32_t norm_pages[head_tiles] = {0, 1, 2, 3};
             read_pages(cb_w, norm, norm_pages, head_tiles, bf16_tile_bytes);
             noc.async_read_barrier();
-            CircularBuffer(cb_z).push_back(head_tiles);
+            if constexpr (!GDN_EARLY_SIG) {
+                CircularBuffer(cb_z).push_back(head_tiles);
+            }
             CircularBuffer(cb_w).push_back(head_tiles);
         }
     }

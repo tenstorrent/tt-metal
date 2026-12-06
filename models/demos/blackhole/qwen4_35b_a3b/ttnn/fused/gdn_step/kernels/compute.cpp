@@ -670,6 +670,38 @@ ALWI void recurrence(bool first, bool last) {
     }
 }
 
+// L-C (GDN_EARLY_SIG = N > 0): the sigmoid of the first N z tiles is computed at kernel start (the reader pushes z
+// before the conv groups), while the conv inputs are still in flight, into cb_sige (fp32, N pages, read exact like
+// cb_sig); the tail computes only the other head_tiles - N.  The op sequence per tile is the tail's own (copy_tile,
+// sigmoid_tile, pack to fp32), so the values are bit-identical.
+#ifndef GDN_EARLY_SIG
+#define GDN_EARLY_SIG 0
+#endif
+constexpr uint32_t early_sig = GDN_EARLY_SIG, cb_sige = 34;
+static_assert(early_sig <= head_tiles, "GDN_EARLY_SIG counts z tiles");
+ALWI void early_sigmoid() {
+    CircularBuffer(cb_z).wait_front(head_tiles);  // not popped: the tail still reads the other tiles
+    reconfig_data_format_srca(cb_z);
+    copy_init(cb_z);
+    sigmoid_tile_init<false>();
+    pack_reconfig_data_format(cb_sige);
+    CircularBuffer(cb_sige).reserve_back(early_sig);
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < early_sig; ++j) {
+        copy_tile(cb_z, j, j);
+    }
+    for (uint32_t j = 0; j < early_sig; ++j) {
+        sigmoid_tile<VectorMode::RC, false>(j);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < early_sig; ++j) {
+        pack_tile(j, cb_sige);
+    }
+    tile_regs_release();
+    CircularBuffer(cb_sige).push_back(early_sig);
+}
+
 // gated = bf16(bf16(w * bf16(o * rsqrt(mean(o^2) + eps))) * sigmoid(z)).
 ALWI void gated_norm() {
     CircularBuffer(cb_obf).wait_front(head_tiles);
@@ -752,29 +784,37 @@ ALWI void gated_norm() {
     CircularBuffer(cb_nrmw).push_back(head_tiles);
     CircularBuffer(cb_nrm).pop_front(head_tiles);
 
-    reconfig_data_format_srca(cb_z);
-    copy_init(cb_z);
-    sigmoid_tile_init<false>();
-    pack_reconfig_data_format(cb_sig);
-    CircularBuffer(cb_sig).reserve_back(head_tiles);
-    tile_regs_acquire();
-    for (uint32_t j = 0; j < head_tiles; ++j) {
-        copy_tile(cb_z, j, j);
+    constexpr uint32_t late_sig = head_tiles - early_sig;  // z tiles early_sig.. are still turned into sigmoid(z) here
+    if constexpr (late_sig) {
+        reconfig_data_format_srca(cb_z);
+        copy_init(cb_z);
+        sigmoid_tile_init<false>();
+        pack_reconfig_data_format(cb_sig);
+        CircularBuffer(cb_sig).reserve_back(late_sig);
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < late_sig; ++j) {
+            copy_tile(cb_z, early_sig + j, j);
+        }
+        for (uint32_t j = 0; j < late_sig; ++j) {
+            sigmoid_tile<VectorMode::RC, false>(j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < late_sig; ++j) {
+            pack_tile(j, cb_sig);
+        }
+        tile_regs_release();
+        CircularBuffer(cb_sig).push_back(late_sig);
     }
-    for (uint32_t j = 0; j < head_tiles; ++j) {
-        sigmoid_tile<VectorMode::RC, false>(j);
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t j = 0; j < head_tiles; ++j) {
-        pack_tile(j, cb_sig);
-    }
-    tile_regs_release();
-    CircularBuffer(cb_sig).push_back(head_tiles);
     CircularBuffer(cb_z).pop_front(head_tiles);
 
     CircularBuffer(cb_nrmw).wait_front(head_tiles);
-    CircularBuffer(cb_sig).wait_front(head_tiles);
+    if constexpr (late_sig) {
+        CircularBuffer(cb_sig).wait_front(late_sig);
+    }
+    if constexpr (early_sig) {
+        CircularBuffer(cb_sige).wait_front(early_sig);
+    }
     pack_reconfig_data_format(cb_outg);
     CircularBuffer(cb_outg).reserve_back(head_tiles);
     mul_binary_tile_init();
@@ -783,9 +823,10 @@ ALWI void gated_norm() {
         reconfig_data_format_srca(cb_nrmw);
         copy_init(cb_nrmw);
         copy_tile(cb_nrmw, j, 0);
-        reconfig_data_format_srca(cb_sig);
-        copy_init(cb_sig);
-        copy_tile(cb_sig, j, 1);
+        const uint32_t sig_cb = j < early_sig ? cb_sige : cb_sig;  // both fp32, read exact
+        reconfig_data_format_srca(sig_cb);
+        copy_init(sig_cb);
+        copy_tile(sig_cb, j < early_sig ? j : j - early_sig, 1);
         mul_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
@@ -794,7 +835,12 @@ ALWI void gated_norm() {
     }
     CircularBuffer(cb_outg).push_back(head_tiles);
     CircularBuffer(cb_nrmw).pop_front(head_tiles);
-    CircularBuffer(cb_sig).pop_front(head_tiles);
+    if constexpr (late_sig) {
+        CircularBuffer(cb_sig).pop_front(late_sig);
+    }
+    if constexpr (early_sig) {
+        CircularBuffer(cb_sige).pop_front(early_sig);
+    }
 }
 }  // namespace
 
@@ -805,6 +851,9 @@ void kernel_main() {
     }
     compute_kernel_hw_startup(cb_s, cb_t, cb_convsum);
     GDN_STAMP(1);
+    if constexpr (early_sig) {
+        early_sigmoid();
+    }
 
     for (uint32_t item = 0; item < items; ++item) {
         const bool first = item == 0, last = item + 1 == items;
