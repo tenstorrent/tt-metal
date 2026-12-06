@@ -41,6 +41,12 @@ PADDED_EXPERTS = 320  # router width rounded to a tile multiple for top-k (>= 25
 # On by default; GLM_PP_FUSED_EXPERTS=0 falls back to prefill's sparse-matmul path and leaves no decode step.
 FUSED_EXPERTS = os.environ.get("GLM_PP_FUSED_EXPERTS", "1") not in ("0", "", "false")
 FUSED_KEEP_SPARSE = os.environ.get("GLM_PP_FUSED_KEEP_SPARSE", "0") not in ("0", "", "false")
+# GLM_FE_FROM_CACHE=1 (default): FusedExperts loads per-expert fused-layout cache files straight into DRAM
+# (FusedExperts.from_cache; tools/fill_expert_cache.py fills them), never building the expert-sliced [1, E, ...] copy
+# (~1.4 GB per chip at TP4 on top of the layer during its build). 0: the device relayout from that copy.
+FUSED_FROM_CACHE = (
+    FUSED_EXPERTS and not FUSED_KEEP_SPARSE and os.environ.get("GLM_FE_FROM_CACHE", "1") not in ("0", "", "false")
+)
 if FUSED_EXPERTS:
     # bf4 weights: LoFi matches HiFi4 here (same PCC) and is ~20 us / layer faster on the op's matmul_tiles path
     os.environ.setdefault("TT_FUSED_EXPERTS_FIDELITY", "lofi")
@@ -100,7 +106,8 @@ class FusedExperts:
     device from the expert-sliced ``[1, E, D, 2 s]`` / ``[1, E, s, D]`` weights (bf4 tiles are moved, never requantized).
     """
 
-    def __init__(self, ctx: TPContext, gate_up: ttnn.Tensor, down: ttnn.Tensor, E: int, s: int, D: int):
+    @staticmethod
+    def _layout(ctx: TPContext, s: int, D: int):
         try:
             banks = ctx.device.dram_grid_size().x
         except Exception:
@@ -110,7 +117,47 @@ class FusedExperts:
         k_shards = int(os.environ.get("GLM_FE_KSHARDS", FUSED_K_SHARDS))
         gu_nd = _nd_dram(D // k_shards, 2 * s, 2 * TILE, banks)
         dn_nd = _nd_dram(s, D, 2 * TILE, banks)
-        self._nd = (s, D, gu_nd, dn_nd)
+        return s, D, gu_nd, dn_nd
+
+    @classmethod
+    def from_cache(cls, ctx: TPContext, load: WeightLoader, experts, E: int, s: int, D: int) -> "FusedExperts":
+        """The same per-expert weights, read from per-expert cache files straight into their ND-sharded DRAM layout
+        (``tt/fused_expert_cache.py``; ``tools/fill_expert_cache.py`` writes them for every layer in parallel). A
+        missing file is made here from the checkpoint (``experts()``: gate_up ``[E, D, 2 I]``, down ``[E, I, D]``) on
+        the host. No expert-sliced ``[1, E, ...]`` copy is ever on the device, so building a layer needs no room beyond
+        its own experts."""
+        from models.experimental.glm53.tt import fused_expert_cache as fec
+
+        self = cls.__new__(cls)
+        self._nd = cls._layout(ctx, s, D)
+        _, _, gu_nd, dn_nd = self._nd
+        self.shared_gate_up = self.shared_down = None
+        tp, mesh_shape = ctx.tp, tuple(ctx.device.shape)
+        paths = [fec.fe_paths(load.cache_dir, load.prefix, e, tp) for e in range(E)]
+        missing = [e for e, p in enumerate(paths) if p is None or not all(os.path.isfile(f) for f in p)]
+        made = {}
+        if missing:
+            ex = experts()
+            I = ex["down"].shape[1]
+            for e in missing:
+                gu_t = ex["gate_up"][e]
+                gu = fec.host_mesh_tensor(fec.gate_up_shards(gu_t[:, :I], gu_t[:, I:], tp), mesh_shape)
+                dn = fec.host_mesh_tensor(fec.down_shards(ex["down"][e], tp), mesh_shape)
+                if paths[e] is None:
+                    made[e] = (gu, dn)
+                else:
+                    fec.dump_atomic(gu, paths[e][0])
+                    fec.dump_atomic(dn, paths[e][1])
+        self.gate_up, self.down = [], []
+        for e in range(E):
+            gu, dn = made.pop(e) if e in made else (ttnn.load_tensor(paths[e][0]), ttnn.load_tensor(paths[e][1]))
+            self.gate_up.append(gu.to(ctx.device, gu_nd))
+            self.down.append(dn.to(ctx.device, dn_nd))
+        return self
+
+    def __init__(self, ctx: TPContext, gate_up: ttnn.Tensor, down: ttnn.Tensor, E: int, s: int, D: int):
+        self._nd = self._layout(ctx, s, D)
+        _, _, gu_nd, dn_nd = self._nd
         self.shared_gate_up = self.shared_down = None
         tiles = s // TILE
         self.gate_up, self.down = [], []
@@ -202,18 +249,23 @@ class GLM53MoE:
             e, n = ep.shape[1], ep.shape[3]
             return ttnn.slice(ep, (0, 0, q * s, 0), (1, e, (q + 1) * s, n))
 
-        self.gate_up = self._sliced(
-            load, "experts.gate_up_tp", -1, "experts.gate_up", lambda: experts()["gate_up"][None], gate_up_pieces
-        )  # [1, E, D, 2 I / tp] per chip
-        self.down = self._sliced(
-            load, "experts.down_tp", 2, "experts.down", lambda: experts()["down"][None], down_pieces
-        )  # [1, E, I / tp, D] per chip
-        self.down_flat = ttnn.reshape(self.down, (1, 1, self.E * self.inter, self.hidden))  # the same buffer
+        if FUSED_FROM_CACHE:
+            # straight into the fused_experts layout from per-expert cache files (no expert-sliced copy)
+            self.gate_up = self.down = self.down_flat = None
+            self.fused = FusedExperts.from_cache(ctx, load, experts, self.E, self.inter, self.hidden)
+        else:
+            self.gate_up = self._sliced(
+                load, "experts.gate_up_tp", -1, "experts.gate_up", lambda: experts()["gate_up"][None], gate_up_pieces
+            )  # [1, E, D, 2 I / tp] per chip
+            self.down = self._sliced(
+                load, "experts.down_tp", 2, "experts.down", lambda: experts()["down"][None], down_pieces
+            )  # [1, E, I / tp, D] per chip
+            self.down_flat = ttnn.reshape(self.down, (1, 1, self.E * self.inter, self.hidden))  # the same buffer
+            self.fused = (
+                FusedExperts(ctx, self.gate_up, self.down, self.E, self.inter, self.hidden) if FUSED_EXPERTS else None
+            )
         self.shared = self.mlp_class(ctx, src, "mlp.shared_experts", load, self.limit, "shared")
         self.grid = ctx.device.compute_with_storage_grid_size()
-        self.fused = (
-            FusedExperts(ctx, self.gate_up, self.down, self.E, self.inter, self.hidden) if FUSED_EXPERTS else None
-        )
         self.single_op = self.fused is not None and MOE_SINGLE_OP
         if self.single_op:
             # the op's router: the gate [D, E] bf16 ND-sharded in DRAM by 32-expert column (the op runs it at HiFi4 on
@@ -245,7 +297,7 @@ class GLM53MoE:
             self.fused.add_shared(sgu, sdn)
             ttnn.deallocate(sgu)
             ttnn.deallocate(sdn)
-        if self.fused is not None and not FUSED_KEEP_SPARSE:
+        if self.fused is not None and not FUSED_KEEP_SPARSE and self.gate_up is not None:
             ttnn.deallocate(self.gate_up)
             ttnn.deallocate(self.down)  # down_flat is a view of it
             self.gate_up = self.down = self.down_flat = None
