@@ -1,0 +1,82 @@
+{
+  "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x32x128-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op[1x512x3072-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x1x5120-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x1024-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose0-1x1x1x5120-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose1-1x512x3072-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose2-1x1x32x128-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose3-1x1x1024-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose4-1x512x3072-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose5-1x1x32x128-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose6-1x1x1x5120-dtype=FLOAT32-layout=TILE]": {
+    "dtype": "FLOAT32",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose7-1x1x1024-dtype=UINT32-layout=ROW_MAJOR]": {
+    "dtype": "UINT32",
+    "layout": "ROW_MAJOR"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose8-1x1x32x128-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose9-1x512x3072-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose10-1x1x32x128-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose11-1x1x32x128-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_regression.py::test_dirty_destination": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_regression.py::test_repeat": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_regression.py::test_cache_order": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_ones/test_regression.py::test_new_storage": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE"
+  }
+}
