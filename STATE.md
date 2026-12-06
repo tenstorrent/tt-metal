@@ -18,6 +18,9 @@ Order in force: coordinator update of 03:16 12-06 (h3c on 10 seeds; decision wri
 - vbh3c1388 (vbh3c1388.rc): after post-h3c.done, dynamic_degree of h3c s45-51 in lists of 3.
 - vbten1388 (runs/5033/vbten1388.rc): dynamic_degree of sv/h3t s45-51 and h3c s42-44 (started 02:54-03:15).
 
+- cpu1388land (cpu1388land.rc): CPU tests of the prepared, uncommitted offer-case change in worktrees/t1388-land
+  (PDD_STEP_NODES in policy.py; detail in NOTES.md). Nothing of it is committed or pushed.
+
 ## Next (detail: NOTES.md "Next")
 1. Job 263's outcome; hashes of h3c s45-51 against svr; tables capped; look sheets; look-h3c.json; rerun the table.
 2. The six RULE-H3C10 lines from verdict-h3c.json per seed; post `ROWS olderos-h3c-10seeds`.

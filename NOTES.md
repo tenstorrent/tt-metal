@@ -11,6 +11,18 @@ RULE-H3C10.txt; decision in advance: all lines but (iii) held -> offered to sulp
 - Root commit e842bafc36f4: arm h3co in drive_t1388.py and measure1388.py, seam1388.py takes SEAM_A/SEAM_B,
   post1388h3c.sh, vbh3c1388.sh. `tp-commit --check` clean.
 
+## Offer-case commit, prepared and NOT committed (push only if h3c holds all lines but (iii))
+Land worktree tt-project/worktrees/t1388-land (branch ...-land, on origin/ltx-rt 4179135b06b9), uncommitted:
+- policy.py: `PDD_STEP_NODES = {EROS_MAX_BETA7_FIX1: {3: (0, 8, 24, 32)}}` + `pdd_step_nodes(weights, forwards)`.
+  Its comment still holds the word ROWS_PLACEHOLDER: replace it with the 10-seed rows sentence before committing.
+- pipeline_minimax_h3.py `_build_schedulers`: `listed = pdd_step_nodes(self._lowres_weights(), n - 1)`; import added.
+- test_lowres_steps_minimax_h3.py: test_old_eros_at_three_forwards_keeps_the_first_and_last_step_of_its_trained_four
+  (failed 0 10 21 32 != 0 8 24 32 without the lookup: runs/5053/out/clip-2.log; passes with it: clip-4.log).
+- CPU tests need the ltx-rt build: B=tt-project/worktrees/t1140-land; env TT_METAL_HOME=$B
+  PYTHONPATH=<land>:$B/ttnn:$B/tools, root python_env's python -m pytest -q -p no:cacheprovider <files>.
+  Both files (lowres_steps, policy) run detached as cpu1388land (runs/5053/cpu1388land.rc, .log).
+- No-offer case: in the land worktree only, `git checkout -- <the three files>`.
+
 ## Running (detached; rc files in tt-project/state/runs/5053/)
 - chain c1388h3c -> blx04 job 263 (03:24; 600 s preemptable; MAXJOBS 1): h3c s45-51, optional h3co s45-51.
 - post1388h3c: waits for tt-project/t1388/c1388h3c.done, keeps the 3-seed h3c files as *-3seeds, runs the h3c pass on
@@ -39,4 +51,4 @@ RULE-H3C10.txt; decision in advance: all lines but (iii) held -> offered to sulp
    the grid of old Eros's 3-forward request on the q7a file only, CPU test failing on the base, size check,
    `ttp checks --target origin/ltx-rt`, `ttp push`; overlap cell (10, 1344, 768, 3) in policy.py if the seam row holds.
    Notes `landed: <sha> <link> <what>`, `ROWS sulphur-note olderos-h3c-10seeds`. Worktree back on the task branch.
-8. Final hand-off: scratch/MESSAGE-final.md reworked into `message`; cells per scratch/HANDOFF-DRAFT.md; receipts.
+8. Final hand-off: scratch/MESSAGE-final.md reworked into `message`; cells per scratch/handoff1388.py; receipts.
