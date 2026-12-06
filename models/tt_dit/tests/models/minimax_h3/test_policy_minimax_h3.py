@@ -715,7 +715,8 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     monkeypatch, tmp_path, expect_error
 ):
     """The video decode overlaps its tiles by 32 px only for a listed one-pass first+last-frame job of listed weights
-    (ErosMax v1t in 4 forwards at 10 s 1344x768, 10 s 768x1344 and 5 s 1344x768, old Eros at 10 s 1344x768);
+    (ErosMax v1t in 4 forwards at 10 s 1344x768, 10 s 768x1344 and 5 s 1344x768, old Eros in 4 and in 3 forwards at
+    10 s 1344x768);
     `H3_VAE_TILE_OVERLAP` overrides both ways. Every job of a pipeline sets the VAE's overlap, so a listed job's 32 px
     never reaches the next job, an adapter pipeline or the reference weights. Warm-up decodes each listed job once at
     32 px, at its own length, and leaves the VAE at its own overlap, also when that decode fails."""
@@ -724,6 +725,7 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     for seconds, width, height in ((10, 1344, 768), (10, 768, 1344), (5, 1344, 768)):
         assert policy.vae_tile_overlap({}, eros, both, frames[seconds], width, height, 4) == 32
     assert policy.vae_tile_overlap({}, old, both, frames[10], 1344, 768, 4) == 32
+    assert policy.vae_tile_overlap({}, old, both, frames[10], 1344, 768, 3) == 32
     assert policy.vae_tile_overlap({}, eros, ("first", "first_hold", "last"), frames[10], 1344, 768, 4) == 32
     for weights, anchors, seconds, width, height, forwards in (
         (eros, (), 10, 1344, 768, 4),
@@ -733,6 +735,8 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
         (eros, both, 5, 768, 1344, 4),
         (old, both, 10, 768, 1344, 4),
         (old, both, 5, 1344, 768, 4),
+        (old, both, 10, 768, 1344, 3),
+        (eros, both, 10, 1344, 768, 3),
         (eros, both, 10, 1344, 768, 8),
         (eros, both, 10, 1344, 768, None),  # a low-res stage or a refine pass ran
         (policy.EROS_MAX_V1_TURBO_MYSTIC, both, 10, 1344, 768, 4),

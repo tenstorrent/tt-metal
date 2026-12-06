@@ -419,10 +419,12 @@ VAE_TILE_OVERLAP_ENV = "H3_VAE_TILE_OVERLAP"
 #: file (header digest), each `(seconds, width, height, forwards)`, a one-pass job of that many forwards, judged
 #: against 64 from the same noise on two seeds (head position, fur detail, brightness, still-pixel flicker, background
 #: stability). Every other job decodes at the VAE's: ErosMax 10 s 768x768 decodes the same at both, and its 15 s
-#: 1344x768 clip failed the head row on one seed.
+#: 1344x768 clip failed the head row on one seed. Old Eros's 3-forward job (`PDD_STEP_NODES`) was judged on 7 seeds:
+#: luma PSNR against 64 at least 46.1 dB, the widest change across a tile seam 1.74 grey levels, flicker and
+#: background as at 64, the decode 0.17 s shorter.
 VAE_TILE_OVERLAP_32: Mapping[str, tuple[tuple[int, int, int, int], ...]] = {
     EROS_MAX_V1_TURBO: ((10, 1344, 768, 4), (10, 768, 1344, 4), (5, 1344, 768, 4)),
-    EROS_MAX_BETA7_FIX1: ((10, 1344, 768, 4),),
+    EROS_MAX_BETA7_FIX1: ((10, 1344, 768, 4), (10, 1344, 768, 3)),
 }
 
 
