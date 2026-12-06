@@ -420,6 +420,8 @@ def pair_split_sdpa(
         compute_kernel_config=None,  # the stock call passes none: the op default (HiFi2, fp32 dest off)
     )
     half_block = kv_pair_shard_enabled() and not group
+    # GEMMA4_SDPA_K_FROM_V: K's rotated tiles from the K cache, V * w_k elsewhere (w_k folded into q below)
+    k_tiles = weights.k_tiles  # K from V (set on the pair / group view, weights._load_pair_weights)
     # pair_split=True: the half-block mode runs on the pair split's meshes too (one program per column parity)
     reason = SdpaDecodeLse.unsupported_reason(
         tt_q,
@@ -430,6 +432,7 @@ def pair_split_sdpa(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         pair_split=True,
         half_block=half_block,
+        k_tiles=k_tiles,
         **split_kw,
         **kwargs,
     )
@@ -444,8 +447,9 @@ def pair_split_sdpa(
         else:
             log_once(f"sdpa_decode_lse refuses the call; the stock op attends every key on both chips: {reason}")
         return None
+    q_in = tt_q if k_tiles is None else ttnn.multiply(tt_q, weights.k_from_v_q_scale)
     out, stats = SdpaDecodeLse.op(
-        tt_q,
+        q_in,
         k_cache,
         v_cache,
         cache_pos,
@@ -454,9 +458,12 @@ def pair_split_sdpa(
         stats_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         pair_split=not half_block,
         half_block=half_block,
+        k_tiles=k_tiles,
         **split_kw,
         **kwargs,
     )
+    if q_in is not tt_q:
+        q_in.deallocate(True)
     if parts > 2:
         return group_merge(out, stats, weights.group_mask, mesh_config, ccl_manager, scale=kwargs["scale"])
     return pair_merge(out, stats, weights.pair_selector, mesh_config, ccl_manager, scale=kwargs["scale"])
@@ -1713,6 +1720,7 @@ def _prefix_lse_verify_rows(
         )
         if reason is not None:
             raise ValueError(f"packed verify: sdpa_decode_lse refuses the prefix call ({plan.describe()}): {reason}")
+        # no k_tiles: K from V (GEMMA4_SDPA_K_FROM_V) is measured on the pair / group split's decode call only
         out1, stats = SdpaDecodeLse.op(
             q_t,
             k_cache,
