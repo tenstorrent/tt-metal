@@ -483,9 +483,18 @@ class ConverterLayer:
         if self.kind == "gdn":
             self.mix.commit()
 
-    def set_lane_pos(self, lane_pos, pd=None, pairs=None):
+    def set_lane_pos(self, lane_pos, pd=None, pairs=None, hosts=None):
         if self.kind == "qsa" and self.owns_inputs:
-            self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
+            if hosts is None:
+                self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
+            else:
+                self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs, hosts=hosts)
+
+    def lane_pos_hosts(self, lane_pos, pd=None, pairs=None):
+        """The host half of ``set_lane_pos`` (worker-thread safe, per-device feeds only); None when this layer feeds nothing or the inline path must run."""
+        if self.kind == "qsa" and self.owns_inputs and pd is not None:
+            return self.mix.lane_pos_hosts(lane_pos, self.cos, self.sin, pairs)
+        return None
 
     def hc_read(self, which, R):
         if (

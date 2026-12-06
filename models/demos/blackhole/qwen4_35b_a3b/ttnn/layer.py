@@ -867,12 +867,13 @@ class QsaShard:
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
         self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
 
-    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None):
+    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None, hosts=None):
         """Per-lane positions (MTP k=1 and diverging users): ``lane_pos[row]`` = position of tile row ``row`` of the FULL tile (>= ``16 * pair + live lanes``
         entries; this pair's live lanes are rows ``16 p + 2 u + r`` of user u row r; entries of other pairs are ignored, so all chips may get the same list).
         ``cos`` / ``sin``: the rope tables [positions, 64]. In place, outside a trace, same device tensors as ``set_pos``.
         1x4 mesh (``pd`` = ``mesh_slices.PerDevice``, ``pairs`` = the QSA pair of every device): the two pairs hold different positions, so device d gets the inputs of ITS pair
-        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.
+        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.  ``hosts`` = ``lane_pos_hosts`` of the same arguments, built earlier
+        by a worker thread (``QWEN4_V2_FEED_THREAD``): the same bytes, only the ttnn feed runs here.
         """
         n = self.live * self.rpu
         lane_pos = [int(x) for x in lane_pos]
@@ -886,11 +887,24 @@ class QsaShard:
             return
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
+        if hosts is None:
+            hosts = self._lane_hosts(lane_pos, cos, sin, pairs)
+        self._feed_devices(hosts, pd)
+        self._tables_created = True
+
+    def _lane_hosts(self, lane_pos, cos, sin, pairs):
+        """The host half of the per-device ``set_lane_pos`` (numpy / torch only, no ttnn call): the ``StepInputs`` dict of every device (devices of one pair share the dict)."""
+        n = self.live * self.rpu
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
         build = self._lane_tables(si, cos)
         by_pair = {p: build(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
-        self._feed_devices([by_pair[p] for p in pairs], pd)
-        self._tables_created = True
+        return [by_pair[p] for p in pairs]
+
+    def lane_pos_hosts(self, lane_pos, cos, sin, pairs):
+        """``_lane_hosts`` for a worker thread: None until the first feed created the device tensors, or off the canonical-rows chain (``set_lane_pos`` then builds inline)."""
+        if self.perm_in is None or not self._tables_created:
+            return None
+        return self._lane_hosts([int(x) for x in lane_pos], cos, sin, pairs)
 
     _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
     _fast_tables = None  # (id of the cos table, LaneTables | None)
