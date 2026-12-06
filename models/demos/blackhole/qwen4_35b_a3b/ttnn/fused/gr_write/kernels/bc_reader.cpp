@@ -9,6 +9,7 @@
 // Named compile-time args: cb_block, cb_res, cb_coef, hidden_tiles, cols, coef_vec.  Compile-time args:
 // TensorAccessorArgs for block, residual, injection, chained from 0.
 // Runtime args: 0 block addr, 1 residual addr, 2 injection addr, 3 branch, 4 first column.
+// Define GW_PACK_USERS = B: the block operand is the packed all-reduce payload (ar_pack), gathered per tile.
 
 #include <cstdint>
 
@@ -18,6 +19,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#ifdef GW_PACK_USERS
+#include "../../ar_pack/kernels/ar_pack.h"
+#endif
 
 void kernel_main() {
     const uint32_t block_addr = get_arg_val<uint32_t>(0);
@@ -57,7 +61,12 @@ void kernel_main() {
         noc.async_read(injection, coef_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
     }
     for (uint32_t j = 0; j < cols; ++j) {
+#ifdef GW_PACK_USERS
+        // packed all-reduce payload: the tile's B live rows are 2 runs of B * 32 B, the dead rows are zeroed
+        ar_pack::gather_tile<GW_PACK_USERS>(noc, block, block_tiles, j * tile_bytes, first + j);
+#else
         noc.async_read(block, block_tiles, tile_bytes, {.page_id = first + j}, {.offset_bytes = j * tile_bytes});
+#endif
         noc.async_read(
             residual,
             residual_tiles,

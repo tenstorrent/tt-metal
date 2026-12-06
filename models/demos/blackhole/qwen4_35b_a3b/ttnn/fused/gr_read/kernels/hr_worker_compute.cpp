@@ -11,8 +11,11 @@
 //     (accumulated in dest tiles 0..3), sigmoid in place, nws_b copied to dest tiles 4..7, SFPU product, branch sum,
 //     one pack.
 // Named compile-time args: cb_x, cb_g (bf16 gamma row tiles), cb_r (fp32), cb_u, cb_nws, cb_wd, cb_wu, cb_q (partials),
-// cb_lr, cb_out; counts: branches, npart (9 down output tiles), k_tiles (8); sigmoid_mode (0 / 1 / 2).  Runtime args:
-// none.
+// cb_lr, cb_out; counts: branches, npart (9 down output tiles), k_tiles (8); sigmoid_mode (0 / 1 / 2); gate_r / gate_it
+// (QWEN4_HC_GATE_ROWS: the gate's SFPU ops (sigmoid, product, branch sum) visit only the live rows 0..2 * gate_it - 1:
+// gate_r = 1 -> VectorMode::R (faces 0 and 1 = rows 0..15), gate_it iterations per face; 0 / 8 = the whole tile).  The
+// dead rows keep the matmul pre-activation (finite, never stale: matmul_block writes every row of the dest tile).
+// Runtime args: none.
 
 #include <cstdint>
 
@@ -25,6 +28,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef HR_ABSORB
+#include "hr_absorb_mul.h"
+#endif
 
 ALWI void acquire_and_wait_dst() {
     tile_regs_acquire();
@@ -52,6 +58,9 @@ void kernel_main() {
     constexpr uint32_t sigmoid_mode =
         get_named_compile_time_arg_val("sigmoid_mode");  // 0 exact fp32, 1 fast approx, 2 exact bf16-precision
     constexpr bool gate_pipe = get_named_compile_time_arg_val("gate_pipe") != 0;
+    constexpr bool gate_r = get_named_compile_time_arg_val("gate_r") != 0;
+    constexpr int gate_it = get_named_compile_time_arg_val("gate_it");
+    constexpr VectorMode gate_vm = gate_r ? VectorMode::R : VectorMode::RC;
     constexpr bool fast_sigmoid = sigmoid_mode == 1;
     constexpr bool sigmoid_fp32 = sigmoid_mode == 0;
     constexpr uint32_t pass_tiles = 8;  // dest tiles per matmul pass (32-bit dest, full sync)
@@ -68,6 +77,57 @@ void kernel_main() {
     DataflowBuffer lr(c_lr);
     DataflowBuffer out(c_out);
 
+#ifdef HR_ABSORB
+    {
+        // R'[b] = R[b] + bf16(reduced * coef_b) (the gr_write "bc" arithmetic: FPU column-broadcast multiply packed to
+        // bf16, then FPU add), packed twice: into x (the norm input below) and into rw (the data-movement kernel writes
+        // it as the new residual)
+        DeviceZoneScopedN("wc_abs");
+        constexpr uint32_t c_xr = get_named_compile_time_arg_val("cb_xr");
+        constexpr uint32_t c_red = get_named_compile_time_arg_val("cb_red");
+        constexpr uint32_t c_coef = get_named_compile_time_arg_val("cb_coef");
+        constexpr uint32_t c_upd = get_named_compile_time_arg_val("cb_upd");
+        constexpr uint32_t c_rw = get_named_compile_time_arg_val("cb_rw");
+        DataflowBuffer xr(c_xr);
+        DataflowBuffer red(c_red);
+        DataflowBuffer coef(c_coef);
+        DataflowBuffer upd(c_upd);
+        DataflowBuffer rw(c_rw);
+        red.wait_front(1);
+        coef.wait_front(branches);
+        upd.reserve_back(branches);
+        reconfig_data_format(c_red, c_coef);
+        pack_reconfig_data_format(c_upd);
+        absorb_mul_init(c_red, c_coef);
+        for (uint32_t b = 0; b < branches; ++b) {
+            acquire_and_wait_dst();
+            absorb_mul_tile(c_red, c_coef, 0, b, 0);
+            pack_tile(0, c_upd);
+            commit_and_release_dst();
+        }
+        upd.push_back(branches);
+        red.pop_front(1);
+        coef.pop_front(branches);
+        xr.wait_front(branches);
+        upd.wait_front(branches);
+        x.reserve_back(branches);
+        rw.reserve_back(branches);
+        reconfig_data_format(c_xr, c_upd);
+        pack_reconfig_data_format(c_x);
+        binary_tiles_init<true, ckernel::EltwiseBinaryType::ELWADD>(c_xr, c_upd);
+        for (uint32_t b = 0; b < branches; ++b) {
+            acquire_and_wait_dst();
+            add_tiles(c_xr, c_upd, b, b, 0);
+            pack_tile(0, c_x);
+            pack_tile(0, c_rw);
+            commit_and_release_dst();
+        }
+        x.push_back(branches);
+        rw.push_back(branches);
+        xr.pop_front(branches);
+        upd.pop_front(branches);
+    }
+#endif
     // unit = x * r (column broadcast), per branch tile
     {
         DeviceZoneScopedN("wc_waitr");
@@ -171,19 +231,19 @@ void kernel_main() {
                 matmul_block(c_lr, c_wu, kt, b * k_tiles + kt, b, 0, 1, 1, 1);
             }
             sigmoid_tile_init<fast_sigmoid>();
-            sigmoid_tile<VectorMode::RC, fast_sigmoid, sigmoid_fp32>(b);
+            sigmoid_tile<gate_vm, fast_sigmoid, sigmoid_fp32, gate_it>(b);
             reconfig_data_format_srca(c_wu, c_nws);
             copy_init(c_nws);
             copy_tile(c_nws, b, branches + b);
             mul_binary_tile_init();
-            mul_binary_tile<true>(b, branches + b, b);
+            mul_binary_tile<true, gate_it>(b, branches + b, b, gate_vm);
             if (b == 1) {
                 add_binary_tile_init();
-                add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 1, 0);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 1, 0, gate_vm);
             } else if (b == 3) {
                 add_binary_tile_init();
-                add_binary_tile<ckernel::DstRoundingMode::Default, true>(2, 3, 2);
-                add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 2, 0);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(2, 3, 2, gate_vm);
+                add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 2, 0, gate_vm);
             }
         }
         wu.pop_front(branches * k_tiles);
@@ -221,7 +281,7 @@ void kernel_main() {
             DeviceZoneScopedN("g_sig");
             sigmoid_tile_init<fast_sigmoid>();
             for (uint32_t b = 0; b < branches; ++b) {
-                sigmoid_tile<VectorMode::RC, fast_sigmoid, sigmoid_fp32>(b);
+                sigmoid_tile<gate_vm, fast_sigmoid, sigmoid_fp32, gate_it>(b);
             }
         }
         {
@@ -238,15 +298,15 @@ void kernel_main() {
             DeviceZoneScopedN("g_mul");
             mul_binary_tile_init();
             for (uint32_t b = 0; b < branches; ++b) {
-                mul_binary_tile<true>(b, branches + b, b);
+                mul_binary_tile<true, gate_it>(b, branches + b, b, gate_vm);
             }
         }
         {
             DeviceZoneScopedN("g_add");
             add_binary_tile_init();
-            add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 1, 0);
-            add_binary_tile<ckernel::DstRoundingMode::Default, true>(2, 3, 2);
-            add_binary_tile<ckernel::DstRoundingMode::Default, true>(0, 2, 0);
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 1, 0, gate_vm);
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(2, 3, 2, gate_vm);
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, gate_it>(0, 2, 0, gate_vm);
         }
         tile_regs_commit();
         out.reserve_back(1);

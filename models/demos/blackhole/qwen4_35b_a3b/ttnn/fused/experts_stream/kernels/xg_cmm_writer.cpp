@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Qwen4 routed-expert gate|up feed + act writer for SHORT in0 tiles (BRISC, NOC1): the dataflow of xg_cmm_compute.cpp
+// (custom_mm, M = ROWS <= 8). Audit 1 E3/E5/E7 form; sibling of xg_writer.cpp (32-row tiles), same ids / score / act
+// conventions.
+//  1. x (bf16 TILE [32, K] in DRAM, standard 32 x 32 tiles, only rows < ROWS live): per k-tile TWO pieces of ROWS * 32
+//  B (face 0 rows 0..ROWS-1 at
+//     tile byte 0, face 1 rows 0..ROWS-1 at tile byte 512) land back to back in cb_x = one dense [ROWS, 32] tile (face
+//     0 | face 1, ROWS * 64 B),
+//  2. the bfp4 32 x 32 identity tile (cb_id), read once: custom_mm(scale tile, identity) lands the per-row routing
+//  weights in DEST,
+//  3. ids page [A, e_0 ..] and the score row of every active expert (bf16 RM [E_local, 32], entry t = weight of row t):
+//  per expert one scale tile
+//     [ROWS, 32] whose row r holds w[r] in all 32 columns (cb_sc, up to score_depth experts ahead of compute),
+//  4. every act tile (ROWS * 64 B: face 0 | face 1 of the [ROWS, 32] tile, expert slot j, intermediate tile col0 + p)
+//  goes to page j * it + col0 + p of
+//     the act tensor (bf16 ROW_MAJOR [MAX_ACTIVE * it, ROWS * 32]; one page = one tile = ROWS * 64 B).
+// A is clamped to XS_MAX_ACTIVE exactly like the readers (E5): a bad count cannot overrun cb_scr.
+//
+// runtime args: [x_addr, act_addr, ids_addr, scores_addr, ident_addr, col0]
+// defines: ROWS (2, 4, 8), XS_MAX_ACTIVE.  compile args: see xg_cmm.py (GateUpStreamCmm).
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+
+#ifndef ROWS
+#error "ROWS (the in0 tile height) must be defined"
+#endif
+#ifndef XS_MAX_ACTIVE
+#error "XS_MAX_ACTIVE must be defined"
+#endif
+#ifndef XS_E_LOCAL
+#error "XS_E_LOCAL must be defined (the expert-id clamp)"
+#endif
+#ifdef COMPUTE_ONLY
+#error "COMPUTE_ONLY is not a pass 2 mode (audit 2 E7): operands would be stale L1"
+#endif
+
+void kernel_main() {
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t act_addr = get_arg_val<uint32_t>(1);
+    const uint32_t ids_addr = get_arg_val<uint32_t>(2);
+    const uint32_t scores_addr = get_arg_val<uint32_t>(3);
+    const uint32_t ident_addr = get_arg_val<uint32_t>(4);
+    const uint32_t col0 = get_arg_val<uint32_t>(5);
+
+    constexpr uint32_t cb_x = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_act = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_sc = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_ids = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_scr = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_id = get_compile_time_arg_val(5);
+    constexpr uint32_t kx = get_compile_time_arg_val(6);
+    constexpr uint32_t pairs = get_compile_time_arg_val(7);
+    constexpr uint32_t it = get_compile_time_arg_val(8);  // intermediate tiles (act tiles per expert slot)
+    constexpr uint32_t score_depth = get_compile_time_arg_val(9);
+    constexpr uint32_t ids_page_bytes = get_compile_time_arg_val(10);
+    constexpr uint32_t score_row_bytes = get_compile_time_arg_val(11);
+    constexpr uint32_t ident_bytes = get_compile_time_arg_val(12);
+    constexpr auto x_args = TensorAccessorArgs<13>();
+    constexpr auto act_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto ids_args = TensorAccessorArgs<act_args.next_compile_time_args_offset()>();
+    constexpr auto scores_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
+    constexpr auto ident_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
+
+    constexpr uint32_t x_tile_bytes = 32 * 32 * 2;
+    constexpr uint32_t face_bytes = ROWS * 16 * 2;   // one face of the short tile (ROWS rows x 16 columns)
+    constexpr uint32_t tiny_bytes = 2 * face_bytes;  // the dense [ROWS, 32] tile
+    constexpr uint32_t x_face1_offset =
+        16 * 16 * 2;  // face 1 of a standard 32 x 32 tile starts after the 16 x 16 face 0
+    static_assert(
+        ROWS == 2 || ROWS == 4 || ROWS == 8,
+        "short in0 height: ROWS = 1 would make the x face pieces 32 B, not 64 B aligned (sim UndefinedBehavior)");
+    static_assert(score_row_bytes >= ROWS * 2, "a score row holds one weight per live row");
+
+    const auto s_x = TensorAccessor(x_args, x_addr, x_tile_bytes);
+    const auto s_act = TensorAccessor(act_args, act_addr, tiny_bytes);
+    const auto s_ids = TensorAccessor(ids_args, ids_addr, ids_page_bytes);
+    const auto s_scores = TensorAccessor(scores_args, scores_addr, score_row_bytes);
+    const auto s_ident = TensorAccessor(ident_args, ident_addr, ident_bytes);
+
+    cb_reserve_back(cb_ids, 1);
+    const uint32_t ids_l1 = get_write_ptr(cb_ids);
+    noc_async_read(s_ids.get_noc_addr(0), ids_l1, ids_page_bytes);
+
+    cb_reserve_back(cb_id, 1);
+    noc_async_read(s_ident.get_noc_addr(0), get_write_ptr(cb_id), ident_bytes);
+
+    cb_reserve_back(cb_x, kx);
+    const uint32_t x_l1 = get_write_ptr(cb_x);
+    for (uint32_t k = 0; k < kx; ++k) {
+        noc_async_read(s_x.get_noc_addr(k, 0), x_l1 + k * tiny_bytes, face_bytes);
+        noc_async_read(s_x.get_noc_addr(k, x_face1_offset), x_l1 + k * tiny_bytes + face_bytes, face_bytes);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_x, kx);
+    cb_push_back(cb_id, 1);
+
+    volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ids_l1);
+    uint32_t num_sel = ids[0];
+    if (num_sel > XS_MAX_ACTIVE) {
+        num_sel = XS_MAX_ACTIVE;
+    }
+
+    cb_reserve_back(cb_scr, 1);
+    const uint32_t scr = get_write_ptr(cb_scr);
+    for (uint32_t j = 0; j < num_sel; ++j) {
+        const uint32_t eid = ids[1 + j] < XS_E_LOCAL ? ids[1 + j] : 0;  // audit 2 E4 (the readers clamp the same way)
+        noc_async_read(s_scores.get_noc_addr(eid), scr + j * score_row_bytes, score_row_bytes);
+    }
+    noc_async_read_barrier();
+    for (uint32_t j = 0; j < num_sel;
+         ++j) {  // an out-of-range id contributes nothing: its scale is zero, so its act tiles are zero
+        if (ids[1 + j] >= XS_E_LOCAL) {
+            volatile tt_l1_ptr uint16_t* row =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr + j * score_row_bytes);
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                row[r] = 0;
+            }
+        }
+    }
+
+    // scale tile of expert j: row r = w[r] in all 32 columns (face 0 = columns 0..15, face 1 = columns 16..31)
+    auto push_score = [&](uint32_t j) {
+        volatile tt_l1_ptr uint16_t* row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr + j * score_row_bytes);
+        cb_reserve_back(cb_sc, 1);
+        volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            const uint32_t w = row[r];
+            const uint32_t pair = w | (w << 16);
+            for (uint32_t c = 0; c < 8; ++c) {  // 16 bf16 = 8 words per face row
+                tile[r * 8 + c] = pair;
+                tile[ROWS * 8 + r * 8 + c] = pair;
+            }
+        }
+        cb_push_back(cb_sc, 1);
+    };
+
+    for (uint32_t j = 0; j < num_sel && j < score_depth; ++j) {
+        push_score(j);
+    }
+    for (uint32_t j = 0; j < num_sel; ++j) {
+        for (uint32_t p = 0; p < pairs; ++p) {
+            cb_wait_front(cb_act, 1);
+            noc_async_write(get_read_ptr(cb_act), s_act.get_noc_addr(j * it + col0 + p), tiny_bytes);
+            noc_async_writes_flushed();
+            cb_pop_front(cb_act, 1);
+        }
+        if (j + score_depth < num_sel) {
+            push_score(j + score_depth);
+        }
+    }
+    noc_async_write_barrier();
+}

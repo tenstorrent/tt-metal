@@ -33,10 +33,13 @@ The worker rectangle must be one NoC rectangle (checked in ``Layout``).  Design 
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
 
+from .. import ar_pack
 from .. import hc_program as fp
 
 NAME = "gr_read"
@@ -80,6 +83,7 @@ CB = dict(
     x=0, gs=1, g=2, r=3, u=4, nws=5, wd=6, wu=7, q=8, part=9, lr=10, zero=11, out=16,
     sx=17, sscaler=18, sx2=19, sstat=20, sp=21, savg=22, seps=23, svar=24, sr=25,
     dlr=26, dinj=27, dvec=28, lrg=29,
+    axr=12, ared=13, acoef=14, aupd=15, arw=30, acv=31, saxr=12, sared=13, sacoef=14, saupd=15, sacv=30,
 )  # fmt: skip
 _NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
 
@@ -230,6 +234,17 @@ def prepare(device, host_w: dict[str, torch.Tensor], wdtype: str = "bf16") -> di
     return dict(weights=weights, gamma=gamma, wdtype=wdtype, wtile=fp.TILE_BYTES[dtype], wfmt=dtype)
 
 
+def gate_params(live_rows: int | None) -> tuple[int, int]:
+    """``(gate_r, gate_it)`` named compile-time args of the gate's SFPU ops (``QWEN4_HC_GATE_ROWS``): they visit only rows ``0 .. 2 * gate_it - 1`` of every tile.
+
+    ``live_rows`` = the live rows, a PREFIX of the 32-row tile (plain decode B; the MTP V2 round 2 B, k = 2 / 3: (k + 1) B).  One iteration is 4 rows of one column parity, so
+    the unit is 4 rows = 2 iterations: ``gate_it = 2 * ceil(live_rows / 4)``; up to 16 rows the faces 0 and 1 only (``VectorMode::R``, ``gate_r`` = 1), above that, or unknown
+    (None), the whole tile (``gate_r`` = 0, 8 iterations: exactly the code of the full-tile gate)."""
+    if live_rows is None or not 0 < int(live_rows) <= 16:
+        return 0, 8
+    return 1, 2 * -(-int(live_rows) // 4)
+
+
 def gr_read(
     residual,
     state: dict,
@@ -243,8 +258,23 @@ def gr_read(
     gate_pipe: bool | None = None,
     up_depth: int = 1,
     down_depth: int = 1,
+    absorb=None,
+    rnew_memory=None,
+    inplace: bool = False,
+    gate_rows: int | None = None,
 ):
-    """One HC read.  Returns ``(block [1, 1, rows, 2048] bf16 TILE, coef [1, 1, 1, 128] bf16 ROW_MAJOR)``."""
+    """One HC read.  Returns ``(block [1, 1, rows, 2048] bf16 TILE, coef [1, 1, 1, 128] bf16 ROW_MAJOR)``.
+
+    ``absorb = (reduced [1, 1, rows, 2048], coef_prev [1, 1, 1, 128])`` (bf16 TILE / ROW_MAJOR, the previous sub-block's all-reduced block output
+    and coefficient vector): ``residual`` is then the PREVIOUS residual and this program first computes ``R' = R + bf16(reduced * coef_b)`` (the
+    ``gr_write`` arithmetic, so the result is bit-identical to ``gr_write`` followed by this read on ``R'``) on the cores that need it (stats cores
+    for their tiles, workers for their column; no data is exchanged for it), reads ``R'`` and also writes it: returns
+    ``(block, coef, R')``.  One program instead of two (the HC write is a launch floor).
+
+    ``gate_rows`` = the number of live rows (a prefix of the tile, see ``gate_params``): the gate's sigmoid / silu / product / branch-sum run on those rows only; the live rows of
+    ``block`` / ``coef`` / ``R'`` are bit-identical, the dead rows hold finite junk (the matmul pre-activation: never stale, no sigmoid).
+    In the MTP V2 round use it with ``v2_dead_rows="moe"`` (the default; ``"ple"`` + ``QWEN4_HC_GATE_ROWS=1`` raises a ValueError, ``mtp_v2.check_gate_rows``).
+    """
 
     mesh = residual.device()
     layout = layout or Layout(mesh)
@@ -253,6 +283,52 @@ def gr_read(
         raise ValueError(f"gr_read residual must be TILE [1, 4, rows, 2048], got {tuple(residual.shape)}")
     block = fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, block_memory or ttnn.DRAM_MEMORY_CONFIG)
     coef = fp.allocate((1, 1, 1, BRANCHES * fp.TILE), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    rnew = reduced = coef_prev = packed = None
+    if absorb is not None:
+        reduced, coef_prev = absorb
+        packed = ar_pack.is_packed(
+            reduced
+        )  # the packed all-reduce payload (F-HC PACK): gathered per tile by the consumers
+        shape = (1, 1, fp.TILE, int(reduced.shape[-1])) if packed else (1, 1, rows, HIDDEN)
+        if (
+            tuple(int(v) for v in reduced.shape) != shape
+            or reduced.layout != ttnn.TILE_LAYOUT
+            or (packed and rows != fp.TILE)
+        ):
+            raise ValueError(
+                f"gr_read absorb: reduced must be TILE [1, 1, rows, 2048] or packed, got {tuple(reduced.shape)}"
+            )
+        if (
+            tuple(int(v) for v in coef_prev.shape) != (1, 1, 1, BRANCHES * fp.TILE)
+            or coef_prev.layout != ttnn.ROW_MAJOR_LAYOUT
+        ):
+            raise ValueError(
+                f"gr_read absorb: coef_prev must be ROW_MAJOR [1, 1, 1, 128], got {tuple(coef_prev.shape)}"
+            )
+        # inplace: R' overwrites R (the workers write it after the r flags, i.e. after every stats core has read R): one buffer instead of two.  Only for a residual
+        # buffer the caller owns (not a persistent stage input that must stay R)
+        rnew = (
+            residual
+            if inplace
+            else fp.allocate(
+                (1, BRANCHES, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, rnew_memory or residual.memory_config()
+            )
+        )
+    abs_defines = [("HR_ABSORB", "1")] if absorb is not None else []
+    if absorb is not None and packed:
+        abs_defines.append(("HR_PACK_USERS", str(packed)))
+    if (
+        absorb is not None and os.environ.get("QWEN4_ABSORB_HIFI2") == "1"
+    ):  # measurement only: the 1-ulp-off program-fidelity multiply
+        abs_defines.append(("HR_ABSORB_HIFI2", "1"))
+    if (
+        absorb is not None
+    ):  # fault injection for the sim ordering demo (tests/perf/hcdense/sim_inplace_fault.py); never set in production
+        if os.environ.get("QWEN4_HR_FAULT_RNEW_EARLY") == "1":
+            abs_defines.append(("HR_FAULT_RNEW_EARLY", "1"))
+        if int(os.environ.get("QWEN4_HR_FAULT_STATS_DELAY", "0")):
+            abs_defines.append(("HR_FAULT_STATS_DELAY", os.environ["QWEN4_HR_FAULT_STATS_DELAY"]))
+    gate_r, gate_it = gate_params(gate_rows)
     weights, gamma, wfmt, wtile = state["weights"], state["gamma"], state["wfmt"], state["wtile"]
     noc = layout.noc
     if gate_pipe is None:  # bf16: the up stream is on the critical path, so the gate follows the weight chunks
@@ -299,6 +375,20 @@ def gr_read(
         cb("dinj", BF16, TILE_BF16, 1, D),
         cb("dvec", BF16, 2 * BRANCHES * fp.TILE, 1, D),
     ]
+    if absorb is not None:  # indices 12..15, 30, 31 are free on the worker and stats cores (disjoint core sets)
+        cbs += [
+            cb("axr", BF16, TILE_BF16, BRANCHES, W),
+            cb("ared", BF16, TILE_BF16, 1, W),
+            cb("acoef", BF16, TILE_BF16, BRANCHES, W),
+            cb("aupd", BF16, TILE_BF16, BRANCHES, W),
+            cb("arw", BF16, TILE_BF16, BRANCHES, W),
+            cb("acv", BF16, 2 * BRANCHES * fp.TILE, 1, W),
+            cb("saxr", BF16, TILE_BF16, STATS_TILES, S),
+            cb("sared", BF16, TILE_BF16, STATS_TILES, S),
+            cb("sacoef", BF16, TILE_BF16, 1, S),
+            cb("saupd", BF16, TILE_BF16, STATS_TILES, S),
+            cb("sacv", BF16, 2 * BRANCHES * fp.TILE, 1, S),
+        ]
     all_cores = ttnn.CoreRangeSet(list(W.ranges()) + list(S.ranges()) + list(D.ranges()))
     sems = [fp.semaphore_descriptor(i, all_cores) for i in (SEM_SP,)]
 
@@ -308,6 +398,10 @@ def gr_read(
         cb_eps=CB["seps"], cb_var=CB["svar"], cb_r=CB["sr"], cb_r_land=CB["r"], sem_sp=SEM_SP, r_page=R_PAGE,
         part_tiles=STATS_TILES,
     )  # fmt: skip
+    if absorb is not None:
+        stats_named.update(
+            cb_xr=CB["saxr"], cb_red=CB["sared"], cb_coef=CB["sacoef"], cb_upd=CB["saupd"], cb_cv=CB["sacv"]
+        )
     first_pages = lambda s: (s // STATS_PER_BRANCH) * HIDDEN_TILES + (s % STATS_PER_BRANCH) * STATS_TILES  # noqa: E731
     # data movement on NOC 0 (the writer slot): the weight stream owns NOC 1
     stats_args = []
@@ -317,15 +411,20 @@ def gr_read(
         stats_args.append(
             (
                 ttnn.CoreCoord(*c),
-                [residual.buffer_address(), first_pages(s), int(h == 0), rx, ry, h, b, *layout.rect],
+                [residual.buffer_address(), first_pages(s), int(h == 0), rx, ry, h, b, *layout.rect]
+                + ([reduced.buffer_address(), coef_prev.buffer_address()] if absorb is not None else []),
             )
         )
-    stats_dm = fp.writer_kernel(KERNEL["stats_dm"], S, fp.accessor_args(residual), stats_args, named=stats_named)
+    stats_cargs = fp.accessor_args(residual) + (
+        fp.accessor_args(reduced) + fp.accessor_args(coef_prev) if absorb is not None else []
+    )
+    stats_dm = fp.writer_kernel(KERNEL["stats_dm"], S, stats_cargs, stats_args, defines=abs_defines, named=stats_named)
     stats_compute = fp.compute_kernel(
         KERNEL["stats_compute"],
         S,
         [],
         [(ttnn.CoreCoord(*c), [int(s % STATS_PER_BRANCH == 0)]) for s, c in enumerate(layout.stats)],
+        defines=abs_defines,
         named=stats_named,
         fp32_dest=True,
     )
@@ -336,8 +435,12 @@ def gr_read(
         cb_wu=CB["wu"], cb_q=CB["q"], cb_part=CB["part"], cb_lr=CB["lr"], cb_zero=CB["zero"], cb_out=CB["out"],
         hidden_tiles=HIDDEN_TILES, branches=BRANCHES,
         down_tiles=DOWN_TILES, up_tiles=UP_TILES, lr_tiles=RANK_TILES, npart=NPART, k_tiles=RANK_TILES,
-        sigmoid_mode=sigmoid_mode, r_page=R_PAGE, lr_page=LR_PAGE, part_page=PART_PAGE, gate_pipe=int(gate_pipe), up_chunks=BRANCHES if gate_pipe else 1, up_depth=up_depth, down_depth=down_depth, up_delay_cycles=int(up_delay_us * AICLK_MHZ),
+        sigmoid_mode=sigmoid_mode, gate_r=gate_r, gate_it=gate_it, r_page=R_PAGE, lr_page=LR_PAGE, part_page=PART_PAGE, gate_pipe=int(gate_pipe), up_chunks=BRANCHES if gate_pipe else 1, up_depth=up_depth, down_depth=down_depth, up_delay_cycles=int(up_delay_us * AICLK_MHZ),
     )  # fmt: skip
+    if absorb is not None:
+        worker_named.update(
+            cb_xr=CB["axr"], cb_red=CB["ared"], cb_coef=CB["acoef"], cb_upd=CB["aupd"], cb_rw=CB["arw"], cb_cv=CB["acv"]
+        )
     red_xy = [v for c in layout.reducers for v in noc[c]]
     dm_kernel, weights_kernel = (
         (fp.writer_kernel, fp.reader_kernel) if weights_noc == 1 else (fp.reader_kernel, fp.writer_kernel)
@@ -345,14 +448,27 @@ def gr_read(
     worker_dm = dm_kernel(
         KERNEL["worker_dm"],
         W,
-        fp.accessor_args(residual) + fp.accessor_args(gamma) + fp.accessor_args(block),
+        fp.accessor_args(residual)
+        + fp.accessor_args(gamma)
+        + fp.accessor_args(block)
+        + (
+            fp.accessor_args(reduced) + fp.accessor_args(coef_prev) + fp.accessor_args(rnew)
+            if absorb is not None
+            else []
+        ),
         [
             (
                 ttnn.CoreCoord(*c),
-                [residual.buffer_address(), gamma.buffer_address(), block.buffer_address(), i, *red_xy],
+                [residual.buffer_address(), gamma.buffer_address(), block.buffer_address(), i, *red_xy]
+                + (
+                    [reduced.buffer_address(), coef_prev.buffer_address(), rnew.buffer_address()]
+                    if absorb is not None
+                    else []
+                ),
             )
             for i, c in enumerate(layout.workers)
         ],
+        defines=abs_defines,
         named=worker_named,
     )
     worker_compute = fp.compute_kernel(
@@ -360,6 +476,7 @@ def gr_read(
         W,
         [],
         [],
+        defines=abs_defines,
         named=worker_named,
         fp32_dest=True,
         dst_full_sync=True,
@@ -376,7 +493,7 @@ def gr_read(
     # ---- reducers (items 0..7: lr multicast; item 8: the injection / coefficient vector): one kernel set, runtime item / inject
     red_named = dict(
         cb_part=CB["part"], cb_zero=CB["zero"], cb_lr=CB["dlr"], cb_inj=CB["dinj"], cb_vec=CB["dvec"],
-        cb_lr_land=CB["lr"], cb_lrg=CB["lrg"], lr_tiles=RANK_TILES, part_page=PART_PAGE, part_chunk=part_chunk, lr_page=LR_PAGE, workers=WORKERS, devices=WORKERS,
+        cb_lr_land=CB["lr"], cb_lrg=CB["lrg"], gate_r=gate_r, gate_it=gate_it, lr_tiles=RANK_TILES, part_page=PART_PAGE, part_chunk=part_chunk, lr_page=LR_PAGE, workers=WORKERS, devices=WORKERS,
     )  # fmt: skip
     cores = [ttnn.CoreCoord(*c) for c in layout.reducers]
     kernels = [stats_dm, stats_compute, worker_dm, worker_compute, worker_weights]
@@ -413,5 +530,16 @@ def gr_read(
             named=red_named,
         )
     )
-    fp.run_program([residual, gamma, weights, block, coef], fp.program_descriptor(kernels, cbs=cbs, semaphores=sems))
-    return block, coef
+    if absorb is None:
+        fp.run_program(
+            [residual, gamma, weights, block, coef], fp.program_descriptor(kernels, cbs=cbs, semaphores=sems)
+        )
+        return block, coef
+    fp.run_program(
+        [residual, reduced, coef_prev, gamma, weights, block, coef, rnew],
+        fp.program_descriptor(kernels, cbs=cbs, semaphores=sems),
+    )
+    rnew.update_tensor_topology(
+        residual.tensor_topology()
+    )  # generic_op leaves the allocation's default placement (as gr_write)
+    return block, coef, rnew

@@ -26,6 +26,28 @@ ap.add_argument("--defs", default="")  # extra kernel defines, comma list NAME[=
 ap.add_argument("--xrows", type=int, default=32)  # compute_only experiments: in0 tile height
 ap.add_argument("--fp32acc", action="store_true", default=True)
 ap.add_argument("--actives", default="8,20,41,64")
+ap.add_argument(
+    "--cases", type=int, default=0, help="gu_pcc: only the first N routing cases (0 = all; the simulator is slow)"
+)
+ap.add_argument("--calls", type=int, default=2, help="gu_pcc: calls per routing case")
+ap.add_argument(
+    "--pcc_active",
+    default="",
+    help="gu_pcc: instead of the routing cases, exactly A active local experts for each A in this comma list",
+)
+ap.add_argument(
+    "--poison_kb",
+    type=int,
+    default=0,
+    help="gu_pcc (simulator): before every call fill this many KB of user L1 of the 16 cores with random bit patterns (silicon L1 is not zeroed)",
+)
+ap.add_argument("--poison_mode", default="random", choices=["random", "nan", "inf", "mixed"])
+ap.add_argument(
+    "--exclude_col",
+    type=int,
+    default=-1,
+    help="simulator: keep this worker column unused (11 = emulate the 11-wide harvested chip on the 12-wide sim)",
+)
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--windows", type=int, default=12)
 ap.add_argument("--out", required=True)
@@ -66,6 +88,11 @@ def bound_us(active, gbps, fraction=2 / 3):  # gate|up is 2/3 of an expert's byt
 
 defines = {"full": [], "stream_only": [("STREAM_ONLY", "1")], "compute_only": [("COMPUTE_ONLY", "1")]}[a.variant]
 defines += [tuple((d.split("=") + ["1"])[:2]) for d in a.defs.split(",") if d]
+if a.exclude_col >= 0:
+    _orig_placement = xs.row_placement
+    xs.row_placement = lambda m, per_bank, exclude=(): _orig_placement(
+        m, per_bank, list(exclude) + [(a.exclude_col, y) for y in range(10)]
+    )
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=96 << 20)
 rep = ttnn.ReplicateTensorToMesh(mesh)
 rec(ev="open")
@@ -84,7 +111,13 @@ try:
     )
     banks = mesh.dram_grid_size().x
     w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0[0], w1[0], banks))
-    rec(ev="weights_ready", secs=round(time.time() - t0, 1), cores=len(gu.assignments))
+    rec(
+        ev="weights_ready",
+        secs=round(time.time() - t0, 1),
+        cores=len(gu.assignments),
+        grid=[mesh.compute_with_storage_grid_size().x, mesh.compute_with_storage_grid_size().y],
+        placement=[[c.x, c.y, b, r, vc] for c, b, r, vc in gu.assignments],
+    )
 
     def up(t, dtype, layout):
         return ttnn.from_torch(
@@ -109,13 +142,64 @@ try:
     def run():
         return gu(x_t, ids_t, sc_t, w_gu, act_t)
 
+    if a.poison_kb:
+        pages = a.poison_kb * 1024 // 2048
+        bits = torch.randint(
+            -32768, 32768, (pages, 1024), dtype=torch.int16, generator=torch.Generator().manual_seed(99)
+        )
+        if a.poison_mode == "nan":
+            bits[:] = 0x7FC1  # bf16 NaN
+        elif a.poison_mode == "inf":
+            bits[:] = 0x7F80  # bf16 +Inf
+        elif a.poison_mode == "mixed":
+            bits[::3] = 0x7FC1
+            bits[1::3] = -128  # 0xFF80 = bf16 -Inf
+        poison_src = up(bits.view(torch.bfloat16), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        poison_cb = ttnn.CBDescriptor(
+            total_size=pages * 2048,
+            core_ranges=gu.cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=2048)],
+        )
+        poison_rt = ttnn.RuntimeArgs()
+        for core, *_ in gu.assignments:
+            poison_rt[core.x][core.y] = [poison_src.buffer_address()]
+        poison_prog = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source=str(xs.KERNEL_DIR / "l1_poison.cpp"),
+                    core_ranges=gu.cores,
+                    compile_time_args=[0, pages, 2048] + ttnn.TensorAccessorArgs(poison_src).get_compile_time_args(),
+                    runtime_args=poison_rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                    ),
+                )
+            ],
+            semaphores=[],
+            cbs=[poison_cb],
+        )
+
+        def poison():
+            ttnn.generic_op([poison_src, act_t], poison_prog)
+            ttnn.synchronize_device(mesh)
+
+        rec(ev="poison", kb=a.poison_kb, mode=a.poison_mode)
+
     if a.mode == "gu_pcc":
         q0, q1 = es.quantize_like_device(w0[0], ttnn.bfloat4_b), es.quantize_like_device(w1[0], ttnn.bfloat4_b)
-        for name, idx, scores in es.routing_cases(geo):
+        gcase = torch.Generator().manual_seed(3)
+        cases_pcc = (
+            [(f"active{n}",) + es.route_active(gcase, geo, n) for n in [int(v) for v in a.pcc_active.split(",") if v]]
+            if a.pcc_active
+            else es.routing_cases(geo)[: a.cases or None]
+        )
+        for name, idx, scores in cases_pcc:
             x = torch.randn(32, geo.hidden).to(torch.bfloat16)
             ids, S = set_inputs(x, idx, scores)
             A = int(ids[0, 0])
-            for rpt in range(2):
+            for rpt in range(a.calls):
+                if a.poison_kb:
+                    poison()
                 run()
                 ttnn.synchronize_device(mesh)
                 got = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE, 32, geo.inter)

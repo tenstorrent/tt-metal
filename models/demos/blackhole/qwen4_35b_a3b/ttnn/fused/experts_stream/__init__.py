@@ -220,6 +220,16 @@ class GateUpStream(_BankStreamOp):
         self.expert_stride = 2 * self.P * self.col_bytes
         self.page_bytes = _page_bytes(self.kt, BFP4_TILE_BYTES)
         self.fidelity, self.fp32_acc, self.defines, self.score_depth = fidelity, fp32_acc, defines or [], score_depth
+        # custom_mm audit 1 guards (E2): a short in0 tile is only consistent where the dataflow does not touch x / act pages
+        names = {(d[0] if isinstance(d, (tuple, list)) else str(d).split("=")[0]) for d in self.defines}
+        if x_rows != 32:
+            assert (
+                "COMPUTE_ONLY" in names
+            ), "x_rows != 32 needs COMPUTE_ONLY: xg_writer/xd_* hard-code 2048 B tiles (audit F3)"
+        if "USE_CUSTOM_MM" in names:
+            assert x_rows in (1, 2, 4, 8), f"custom_mm in0 tile height must be 1/2/4/8, got {x_rows}"
+            assert self.kt <= 255, "custom_mm: kt above 255 needs the in0 page to be exactly the two faces"
+            assert "NO_EPI" in names, "USE_CUSTOM_MM needs NO_EPI in xg_compute.cpp (audit F1/F2; #error in the kernel)"
 
     def weight_rows(self, experts: int) -> int:
         return experts * 2 * self.P * self.kt * TILE
@@ -247,6 +257,10 @@ class GateUpStream(_BankStreamOp):
                 cb_act, ttnn.bfloat16, self.x_rows * 64, 2, tile=None if self.x_rows == 32 else [self.x_rows, TILE]
             ),
         ]
+        for i in (cb_x, cb_pre, cb_act):  # E4: the tiny-tile descriptors cannot be dropped by a refactor
+            f = next(c for c in cbs if c.format_descriptors[0].buffer_index == i).format_descriptors[0]
+            assert f.page_size == self.x_rows * 64, f"cb {i}: page {f.page_size} != x_rows * 64"
+            assert (f.tile.height == self.x_rows) if self.x_rows != 32 else True, f"cb {i}: tile height != x_rows"
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
             reader_rt[core.x][core.y] = [

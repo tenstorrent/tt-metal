@@ -11,6 +11,7 @@ kernel that holds the head count:
 
 Import this module before calling ``qsa_block.main_tail`` / ``post_attention`` (the functions read the globals at call time).
 """
+from ... import ksplit as ksp
 from .. import program as fp
 from .. import qsa_block as qb
 
@@ -90,7 +91,58 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
     return fp.run_program([*tensors[:-1], out], fp.program_descriptor(kernels, cbs=cbs))
 
 
+SELECTION_ROW_KS = fp.kernel_source("qsa_q4", "selection_row_ks.cpp")
+
+
+def selection_row_ks(block_ids, offsets, keep, fill, *, row0, ks):
+    """K-split selection (F-QSA a, selection_row_ks.cpp): one core per VIRTUAL row v = lane * k + s of ``ks`` (lane l = tile row ``row0 + l`` of ``block_ids``).
+    ``block_ids`` uint32 ROW_MAJOR [1, 1, >= row0 + lanes, 512] (the topk output, read in place: row r, byte offset s * 512/k * 4), ``offsets`` uint32 ROW_MAJOR
+    [1, 1, rows, 2048/k] (``ksplit.split_offsets``), ``keep`` / ``fill`` uint32 ROW_MAJOR [1, 1, rows, 2048/k + 64] (``ksplit.split_tables``). Returns the
+    selection [1, 1, rows, 2048/k + 64] uint32 ROW_MAJOR = sparse_sdpa's indices of the virtual tokens."""
+
+    ttnn = qb.ttnn
+    rows, width, body, n_ids = ks.rows, ks.cols, ks.body_cols, ks.ids_per_row
+    shape = tuple(block_ids.shape)
+    if len(shape) != 4 or shape[:2] != (1, 1) or shape[2] < row0 + ks.lanes or shape[3] != qb.BLOCK_IDS:
+        raise ValueError(f"block ids must be [1, 1, >= {row0 + ks.lanes}, {qb.BLOCK_IDS}], got {shape}")
+    if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError("block ids must be uint32 ROW_MAJOR")
+    for label, t, w in (("offsets", offsets, body), ("keep", keep, width), ("fill", fill, width)):
+        if tuple(t.shape) != (1, 1, rows, w) or t.dtype != ttnn.uint32 or t.layout != ttnn.ROW_MAJOR_LAYOUT:
+            raise ValueError(f"{label} must be uint32 ROW_MAJOR [1, 1, {rows}, {w}], got {tuple(t.shape)}")
+    mesh = block_ids.device()
+    nx = mesh.compute_with_storage_grid_size().x
+    if mesh.compute_with_storage_grid_size().x * mesh.compute_with_storage_grid_size().y < rows:
+        raise ValueError(f"{rows} virtual rows need one core each")
+    out = fp.allocate((1, 1, rows, width), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    cores = [ttnn.CoreCoord(v % nx, v // nx) for v in range(rows)]
+    core_set = qb._core_rows(cores)
+    region = -(-(1024 + 8 * width) // 64) * 64  # per half: ids 1024 | offsets, keep, fill, out: width / 2 words each
+    tensors = (block_ids, offsets, keep, fill, out)
+    compile_args = [a for t in tensors for a in fp.accessor_args(t)]
+    addresses = [t.buffer_address() for t in tensors]
+    kernels = [
+        make(
+            SELECTION_ROW_KS,
+            core_set,
+            compile_args,
+            [
+                (
+                    cores[ks.row(lane, s)],
+                    [*addresses, ks.row(lane, s), row0 + lane, s * n_ids * 4, n_ids, body, width, half, region],
+                )
+                for lane in range(ks.lanes)
+                for s in range(ks.k)
+            ],
+        )
+        for make, half in ((fp.reader_kernel, 0), (fp.writer_kernel, 1))
+    ]
+    cbs = [fp.cb_descriptor(0, ttnn.uint32, 2 * region, 1, core_set)]
+    return fp.run_program([*tensors[:-1], out], fp.program_descriptor(kernels, cbs=cbs))
+
+
 KV_ROW_WRITER = fp.kernel_source("qsa_q4", "kv_row_writer.cpp")
+KV_ROW_WRITER_KS = fp.kernel_source("qsa_q4", "kv_row_writer_ks.cpp")  # F-QSA (a): 544-wide pool row [V | ones | K]
 RING_ROW_WRITER = fp.kernel_source("qsa_q4", "ring_row_writer.cpp")
 SEGMENT_ROWS = fp.kernel_source("qsa_q4", "segment_rows.cpp")
 SEGMENT_ROWS_MASKED = fp.kernel_source("qsa_q4", "segment_rows_masked.cpp")
@@ -176,10 +228,82 @@ def _post_attention_split(attention, qg_ws, out, rows, qg_first, tiles):
     return fp.run_program([attention, qg_ws, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
 
-def kv_row_stage(v_ws, row_index, kv_cache, *, lanes, v_first: int = 0):
+POST_KS_READER = fp.kernel_source("qsa_q4", "post_attention_ks_reader.cpp")
+POST_KS_COMPUTE = fp.kernel_source("qsa_q4", "post_attention_ks_compute.cpp")
+
+
+def post_attention_ks(attention, qg_ws, consts, *, ks, qg_first: int = 0, memory_config=None):
+    """K-split ``post_attention`` (F-QSA a): ``attention`` [1, 32, ks.rows, 288] bf16 ROW_MAJOR (sparse_sdpa with the sink and the ones column: 256 numerator + 32
+    denominator columns per virtual row) -> [1, 1, rows, 2048] bf16 TILE = sigmoid(gate) x (sum of the lane's k numerators / sum of its k denominators), the lane's
+    result on its own tile row, every other row exactly 0. 32 cores x 2 tiles (the post_tiles=2 geometry). ``consts`` = bf16 TILE [1, 1, 32 * (row_tiles + 1), 32]:
+    the row-tile group matrices then the dead-row tile (``ksplit.group_matrices`` / ``dead_tile`` stacked)."""
+
+    ttnn = qb.ttnn
+    tiles = 2
+    rows = fp.rows_of(qg_ws)
+    qb._window(qg_ws, qg_first, qb.QG_WIDTH, "qg")
+    if (
+        tuple(attention.shape) != (1, qb.SPARSE_HEADS, ks.rows, ksp.V_DIM)
+        or attention.dtype != qb.BF16
+        or attention.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"attention must be ROW_MAJOR bf16 [1, 32, {ks.rows}, {ksp.V_DIM}], got {tuple(attention.shape)}"
+        )
+    rt = ks.row_tiles
+    if (
+        tuple(consts.shape) != (1, 1, fp.TILE * (rt + 1), fp.TILE)
+        or consts.dtype != qb.BF16
+        or consts.layout != ttnn.TILE_LAYOUT
+    ):
+        raise ValueError(f"consts must be bf16 TILE [1, 1, {fp.TILE * (rt + 1)}, {fp.TILE}], got {tuple(consts.shape)}")
+    mesh = qg_ws.device()
+    out = fp.allocate(
+        (1, 1, rows, qb.OUT_WIDTH), qb.BF16, ttnn.TILE_LAYOUT, mesh, memory_config or ttnn.DRAM_MEMORY_CONFIG
+    )
+    n = LOCAL_HEADS * qb.HEAD_TILES // tiles  # 32 cores, 8 per core row
+    core_list = [ttnn.CoreCoord(c % qb.LANE_COLUMNS, c // qb.LANE_COLUMNS) for c in range(n)]
+    cores = qb._rect(0, 0, qb.LANE_COLUMNS - 1, n // qb.LANE_COLUMNS - 1)
+    cbs = [fp.cb_descriptor(cb, qb.BF16, qb.TILE_BF16, qb.HEAD_TILES, cores) for cb in (0, 1, 2, 3, 16)]
+    cbs += [
+        fp.cb_descriptor(4, qb.BF16, qb.TILE_BF16, rt, cores),  # group matrices
+        fp.cb_descriptor(5, qb.BF16, qb.TILE_BF16, 1, cores),  # dead rows
+        fp.cb_descriptor(6, qb.BF16, qb.TILE_BF16, tiles + 1, cores),  # sums: numerator tiles + denominator
+        fp.cb_descriptor(7, qb.BF16, qb.TILE_BF16, 1, cores),  # reciprocal
+    ]
+    reader = fp.reader_kernel(
+        POST_KS_READER,
+        cores,
+        [*fp.accessor_args(attention), *fp.accessor_args(qg_ws), *fp.accessor_args(consts), tiles],
+        [
+            (
+                core,
+                [
+                    attention.buffer_address(),
+                    qg_ws.buffer_address(),
+                    consts.buffer_address(),
+                    ks.rows,
+                    c * tiles // qb.HEAD_TILES,
+                    qg_first,
+                    c * tiles % qb.HEAD_TILES,
+                    rt,
+                ],
+            )
+            for c, core in enumerate(core_list)
+        ],
+    )
+    compute = fp.compute_kernel(POST_KS_COMPUTE, cores, [tiles, rt], [(core, []) for core in core_list], fp32_dest=True)
+    writer = qb._writer(
+        cores, [(out, 16)], [(core, [(tiles, c * tiles, 1, tiles)]) for c, core in enumerate(core_list)]
+    )
+    return fp.run_program([attention, qg_ws, consts, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
+
+
+def kv_row_stage(v_ws, row_index, kv_cache, *, lanes, v_first: int = 0, ks: bool = False):
     """``qb.KVStage`` for ``main_tail(..., kv_stage=...)``: one core per lane in ``lanes`` (tile rows) writes the lane's packed [v | k] row
     to cache row ``row_index[lane]`` (``row_index`` uint32 ROW_MAJOR [1, 1, 1, 32]); other lanes are not staged (their k / v are dropped).
     Replaces main's staging tiles + 32-row slab write (``main_tail(..., staging, kv_cache)``) by one 1 KB row write per lane.
+    ``ks`` (F-QSA a, K-split): the cache rows are 544 wide [v | ones | k] (kv_row_writer_ks.cpp: 1088 bytes per lane).
     """
 
     lanes = list(lanes)
@@ -189,7 +313,7 @@ def kv_row_stage(v_ws, row_index, kv_cache, *, lanes, v_first: int = 0):
         acc = ctx["acc"]
         return [
             fp.reader_kernel(
-                KV_ROW_WRITER,
+                KV_ROW_WRITER_KS if ks else KV_ROW_WRITER,
                 ctx["staging_set"],
                 [*acc(v_ws), *acc(row_index), *acc(kv_cache)],
                 [
@@ -271,6 +395,48 @@ def segment_rows(scores, segments, width: int, positions=None):
     return fp.run_program([scores, *([positions] if masked else []), out], fp.program_descriptor([kernel], cbs=cbs))
 
 
+class Parts:
+    """The descriptor pieces of ONE program launch (``index_tail4`` / ``main_tail_live`` with ``build_only=True``): ``io`` = inputs first, the output last.
+    ``run()`` launches them as the program they came from; ``tails_fused`` launches the union of two."""
+
+    def __init__(self, kernels, cbs, semaphores, io):
+        self.kernels, self.cbs, self.semaphores, self.io = list(kernels), list(cbs), list(semaphores), list(io)
+
+    def run(self):
+        return fp.run_program(self.io, fp.program_descriptor(self.kernels, cbs=self.cbs, semaphores=self.semaphores))
+
+    def cores(self) -> set:
+        """Every core any kernel, CB or semaphore of the launch is placed on."""
+        found = set()
+        for item in (*self.kernels, *self.cbs, *self.semaphores):
+            for r in item.core_ranges.ranges():
+                found |= {(x, y) for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)}
+        return found
+
+    @property
+    def top(self) -> int:
+        """The number of core rows from row 0 down to the lowest row used."""
+        return 1 + max(y for _, y in self.cores())
+
+
+def index_pairs(users: int, heads: int, query: bool = True) -> int:
+    """``index_tail4``'s query-pair count (core pairs, two core rows each) for ``users`` key lanes and ``heads`` query heads."""
+    return max(users, heads if query else 1)
+
+
+def main_tail_rows(lanes: int) -> int:
+    """Core rows of ``main_tail_live`` + ``kv_row_stage`` for ``lanes`` live lanes: 2 (norm / rope) + 1 staging row per 8 lanes."""
+    return 3 + (lanes - 1) // qb.LANE_COLUMNS
+
+
+def tails_fit(mesh, lanes: int, npairs: int) -> bool:
+    """Whether ``main_tail_live`` (``lanes`` live lanes) and one ``index_tail4`` program of ``npairs`` pairs stack in the compute grid
+    (``tails_fused``): ``main_tail_rows(lanes) + 2 * ceil(npairs / 8)`` core rows, ``LOCAL_HEADS + 2`` columns."""
+    grid = mesh.compute_with_storage_grid_size()
+    rows = main_tail_rows(lanes) + 2 * -(-npairs // qb.LANE_COLUMNS)
+    return grid.x >= LOCAL_HEADS + 2 and grid.y >= rows
+
+
 INDEX_TAIL = {
     "reader_norm": fp.kernel_source("qsa_q4", "index_tail_reader_norm.cpp"),
     "writer_norm": fp.kernel_source("qsa_q4", "index_tail_writer_norm.cpp"),
@@ -297,6 +463,8 @@ def index_tail4(
     index_k_first: int = 16,
     user_of=None,
     query: bool = True,
+    first_row: int = 0,
+    build_only: bool = False,
 ):
     """``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
     key / compressed-cache update of the users in ``lanes`` (tile rows of ``projection``; user i = ``lanes[i]``), ONE program that replaces the
@@ -313,26 +481,41 @@ def index_tail4(
     (``query=False``: no index query, the returned ``[1, 1, rows, 128]`` tensor is dummy and the caller frees it); the program order is the ordering the two-row
     block edge needs (row 0 completes its block before row 1's key enters the ring; row 1 sees row 0's key). ``ring`` / ``compressed_cache`` then hold
     ``max(user_of) + 1 >= len(lanes)`` users.
+
+    ``lanes=()`` (D-69 fix S, draft passes): ALL pairs are key-less query-only pairs (lane_count 0, do_query 1 = the protocol of the pairs ``j >= users`` above): the program computes
+    the ``heads`` index query heads of every tile row and touches neither the ring nor the compressed cache (they are only passed along).
+
+    ``first_row`` (default 0, tail fusion): the program's core rows start at this row (``2 * ceil(npairs / 8)`` rows from there; the kernels hold no grid constant, every core
+    coordinate is a runtime argument built here); ``build_only``: return the ``Parts`` of the launch instead of running it (``tails_fused`` merges them with ``main_tail_live``'s).
     """
 
     ttnn = qb.ttnn
     lanes = list(lanes)
     users = len(lanes)
+    if users == 0 and not query:
+        raise ValueError(
+            "index_tail4 without lanes needs query=True (all pairs key-less: the query-only program of the draft passes)"
+        )
     if user_of is None:
-        if lanes != list(range(lanes[0], lanes[0] + users)):
+        if users and lanes != list(range(lanes[0], lanes[0] + users)):
             raise ValueError("lanes must be consecutive tile rows")
         user_of = list(range(users))
     user_of = list(user_of)
-    if len(user_of) != users or len(set(user_of)) != users or min(user_of) < 0:
+    if len(user_of) != users or len(set(user_of)) != users or (users and min(user_of) < 0):
         raise ValueError(f"user_of must give one distinct ring / cache user per lane, got {user_of} for lanes {lanes}")
-    pool = max(users, max(user_of) + 1)
+    pool = (
+        max(users, max(user_of) + 1) if users else int(ring.shape[1])
+    )  # no lanes: ring / cache are only passed along (never read or written)
     if not query:
         heads = 1
     rows = fp.rows_of(projection)
     qb._window(projection, index_q_first, heads * qb.INDEX_HEAD_DIM, "index query")
     qb._window(projection, index_k_first, qb.INDEX_HEAD_DIM, "raw key")
-    if not 1 <= heads <= users:
-        raise ValueError("one query pair per head needs heads <= users")
+    if not 1 <= heads or (heads > users and not query):
+        raise ValueError("one query pair per head: heads >= 1 (and heads <= users unless query)")
+    npairs = max(
+        users, heads
+    )  # pairs j >= users are key-less QUERY-ONLY pairs (lane_count 0, do_query 1: the protocol of the MTP row-1 program, mirrored)
     block_start, row_hit = qb._position_inputs(position, rows)
     for label, weight in (("index_q_norm", index_q_norm), ("index_k_norm", index_k_norm)):
         qb._expect(weight, (1, 1, 1, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
@@ -353,12 +536,12 @@ def index_tail4(
     lane_tile_rows = cache_shape[2] // fp.TILE
     mesh = projection.device()
     out = fp.allocate((1, heads, rows, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, mesh)
-    pair_rows = -(-users // qb.LANE_COLUMNS)
-    qb._require_grid(mesh, min(users, qb.LANE_COLUMNS), 2 * pair_rows, "index_tail lanes")
-    norm_cores, rope_cores = qb._lane_cores(users, 0, 2), qb._lane_cores(users, 1, 2)
+    pair_rows = -(-npairs // qb.LANE_COLUMNS)
+    qb._require_grid(mesh, min(npairs, qb.LANE_COLUMNS), first_row + 2 * pair_rows, "index_tail lanes")
+    norm_cores, rope_cores = qb._lane_cores(npairs, first_row, 2), qb._lane_cores(npairs, first_row + 1, 2)
     coords = qb.noc_coords(mesh, [*norm_cores, *rope_cores])
     norm_set, rope_set = qb._core_rows(norm_cores), qb._core_rows(rope_cores)
-    both = qb._rect(0, 0, min(users, qb.LANE_COLUMNS) - 1, 2 * pair_rows - 1)
+    both = qb._rect(0, first_row, min(npairs, qb.LANE_COLUMNS) - 1, first_row + 2 * pair_rows - 1)
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], pages, both) for i, dt, pages in qb._INDEX_TAIL_CBS]
     cbs.append(
         ttnn.CBDescriptor(
@@ -376,8 +559,13 @@ def index_tail4(
     acc = fp.accessor_args
     xy = lambda c: coords[(c.x, c.y)]
     base = [lane - user for lane, user in zip(lanes, user_of)]  # per pair: ring / cache user = lane - base
-    pairs = range(users)  # pair j: lane lanes[j], 1 lane, query head j when j < heads
+    pairs = range(npairs)  # pair j: lane lanes[j], 1 lane (none for j >= users), query head j when j < heads
     q = lambda j: int(query and j < heads)
+    lane_of = (
+        lambda j: lanes[j] if j < users else (lanes[0] if users else 0)
+    )  # key-less pairs: placeholder, never read (lane_count 0)
+    count = lambda j: int(j < users)
+    base_of = lambda j: base[j] if j < users else (base[0] if users else 0)
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
@@ -406,17 +594,21 @@ def index_tail4(
                         rows,
                         index_q_first + qb.INDEX_TILES * j,
                         index_k_first,
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
-                        base[j],
+                        base_of(j),
                     ],
                 )
                 for j in pairs
             ],
         ),
         fp.compute_kernel(
-            qb.INDEX_TAIL["compute_norm"], norm_set, [], [(norm_cores[j], [1, q(j)]) for j in pairs], fp32_dest=True
+            qb.INDEX_TAIL["compute_norm"],
+            norm_set,
+            [],
+            [(norm_cores[j], [count(j), q(j)]) for j in pairs],
+            fp32_dest=True,
         ),
         fp.writer_kernel(
             INDEX_TAIL["writer_norm"],
@@ -434,10 +626,10 @@ def index_tail4(
                         rows,
                         lane_tile_rows,
                         *xy(rope_cores[j]),
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
-                        base[j],
+                        base_of(j),
                         qb.INDEX_TILES * j,
                     ],
                 )
@@ -458,8 +650,8 @@ def index_tail4(
                         block_sin.buffer_address(),
                         rows,
                         *xy(norm_cores[j]),
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
                     ],
                 )
@@ -470,7 +662,7 @@ def index_tail4(
             qb.INDEX_TAIL["compute_rope"],
             rope_set,
             [],
-            [(rope_cores[j], [1, q(j)]) for j in pairs],
+            [(rope_cores[j], [count(j), q(j)]) for j in pairs],
             fp32_dest=False,
         ),
         fp.writer_kernel(
@@ -487,10 +679,10 @@ def index_tail4(
                         row_hit.buffer_address(),
                         rows,
                         lane_tile_rows,
-                        lanes[j],
-                        1,
+                        lane_of(j),
+                        count(j),
                         q(j),
-                        base[j],
+                        base_of(j),
                         qb.INDEX_TILES * j,
                     ],
                 )
@@ -513,13 +705,21 @@ def index_tail4(
         compressed_cache,
         out,
     )
-    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+    parts = Parts(kernels, cbs, semaphores, io)
+    return parts if build_only else parts.run()
 
 
 MAIN_TAIL_LIVE = {
     "writer_norm": fp.kernel_source("qsa_q4", "main_tail_writer_norm_live.cpp"),
     "writer_rope": fp.kernel_source("qsa_q4", "main_tail_writer_rope_live.cpp"),
 }
+MAIN_TAIL_LIVE_KS = (
+    {  # F-QSA (a): the query head writes the lane's q to its k virtual rows of the 544-wide sparse query
+        "writer_norm": fp.kernel_source("qsa_q4", "main_tail_writer_norm_live_ks.cpp"),
+        "writer_rope": fp.kernel_source("qsa_q4", "main_tail_writer_rope_live_ks.cpp"),
+    }
+)
+CB_ROWBUF = 29  # scratch of the *_live_ks writers: the lane's gathered row pieces
 
 
 def main_tail_live(
@@ -538,11 +738,16 @@ def main_tail_live(
     qg_first=0,
     k_first=0,
     v_first=0,
+    ks=None,
+    build_only: bool = False,
 ):
     """``qsa_block.main_tail`` (kv_stage form) into the PERSISTENT sparse-query buffer ``query`` [1, 32, rows, 512] bf16 ROW_MAJOR, which the caller zero-filled
     once: only the live lanes ``live = (lo, hi)`` of the 8 query heads are written, and only their non-zero bytes (the zero V half, the 24 absent heads
     and the dead lanes keep their zeros): the head's norm-core writer issues 192 instead of 512 NoC writes. Same cores, CBs, semaphores and
     handoffs as ``main_tail`` (the two writer kernels are the *_live copies with two more runtime args). Returns ``query``.
+    ``ks`` (``ksplit.KSplit``, F-QSA a): ``query`` is [1, 32, ks.rows, 544] and every live lane's q row is written to its ``ks.k`` virtual rows
+    (*_live_ks writers: gather into scratch CB 29, one write per virtual row; same CB / semaphore protocol plus the scratch CB).
+    ``build_only``: return the ``Parts`` of the launch instead of running it (``tails_fused``).
     """
 
     ttnn = qb.ttnn
@@ -552,13 +757,16 @@ def main_tail_live(
     qb._window(qg_ws, qg_first, qb.QG_WIDTH, "qg")
     qb._window(k_ws, k_first, qb.HEAD_DIM, "k")
     qb._window(v_ws, v_first, qb.HEAD_DIM, "v")
-    if tuple(query.shape) != (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH) or query.layout != ttnn.ROW_MAJOR_LAYOUT:
-        raise ValueError(f"query must be ROW_MAJOR [1, 32, {rows}, 512], got {tuple(query.shape)}")
+    lo, hi = live
+    want = (1, qb.SPARSE_HEADS, ks.rows, ksp.KV_WIDTH) if ks else (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH)
+    if tuple(query.shape) != want or query.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"query must be ROW_MAJOR {list(want)}, got {tuple(query.shape)}")
+    if ks and (ks.lanes != hi - lo or ks.k < 2):
+        raise ValueError(f"K-split geometry {ks} does not match the live lanes {live}")
     for label, weight in (("q_norm", q_norm), ("k_norm", k_norm)):
         qb._expect(weight, (1, 1, 1, qb.HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
     for label, table in (("cos", cos), ("sin", sin)):
         qb._expect(table, (1, 1, rows, qb.ROPE_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
-    lo, hi = live
     mesh = qg_ws.device()
     q_norm_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
     q_rope_cores = [ttnn.CoreCoord(h, 1) for h in range(LOCAL_HEADS)]
@@ -588,6 +796,9 @@ def main_tail_live(
     )
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, qb.POS_PAGE, 1, all_set) for cb in (qb.CB_MT_POS_R, qb.CB_MT_POS_W)]
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, qb.POSC_BYTES, 1, all_set) for cb in (qb.CB_MT_POSCR, qb.CB_MT_POSCW)]
+    writers, extra = (MAIN_TAIL_LIVE_KS, [ks.k, ks.rows]) if ks else (MAIN_TAIL_LIVE, [])
+    if ks:  # scratch of the *_ks writers: the gathered 384-byte (norm) / 128-byte (rope) row piece of every live lane
+        cbs.append(fp.cb_descriptor(CB_ROWBUF, ttnn.uint32, -(-ks.lanes * 384 // 64) * 64, 1, all_set))
     eps_bits = qb._bits(eps)
     acc = fp.accessor_args
     norm_set, rope_set = qb._rect(0, 0, LOCAL_HEADS, 0), qb._rect(0, 1, LOCAL_HEADS, 1)
@@ -614,16 +825,16 @@ def main_tail_live(
             qb.MAIN_TAIL["compute_norm"], norm_set, [], [(c, []) for c in [*q_norm_cores, k_norm_core]], fp32_dest=True
         ),
         fp.writer_kernel(
-            MAIN_TAIL_LIVE["writer_norm"],
+            writers["writer_norm"],
             q_norm_set,
             [0, *acc(query)],
             [
-                (c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0, lo, hi])
+                (c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0, lo, hi, *extra])
                 for h, c in enumerate(q_norm_cores)
             ],
         ),
         fp.writer_kernel(
-            MAIN_TAIL_LIVE["writer_norm"],
+            writers["writer_norm"],
             k_norm_set,
             [1, *acc(query)],
             [(k_norm_core, [query.buffer_address(), rows, 0, *xy(k_rope_core), *staging_xy])],
@@ -638,13 +849,13 @@ def main_tail_live(
             qb.MAIN_TAIL["compute_rope"], rope_set, [], [(c, []) for c in [*q_rope_cores, k_rope_core]], fp32_dest=False
         ),
         fp.writer_kernel(
-            MAIN_TAIL_LIVE["writer_rope"],
+            writers["writer_rope"],
             q_rope_set,
             [0, *acc(query)],
-            [(c, [query.buffer_address(), rows, h, 0, lo, hi]) for h, c in enumerate(q_rope_cores)],
+            [(c, [query.buffer_address(), rows, h, 0, lo, hi, *extra]) for h, c in enumerate(q_rope_cores)],
         ),
         fp.writer_kernel(
-            MAIN_TAIL_LIVE["writer_rope"],
+            writers["writer_rope"],
             k_rope_set,
             [1, *acc(query)],
             [(k_rope_core, [query.buffer_address(), rows, 0, *staging_xy])],
@@ -655,4 +866,41 @@ def main_tail_live(
         qg_ws, k_ws, v_ws, q_norm, k_norm, cos, sin, *kv_stage.io, query
     )  # the query last: run_program returns it
     semaphores = [fp.semaphore_descriptor(i, all_set) for i in range(3)]
-    return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
+    parts = Parts(kernels, cbs, semaphores, io)
+    return parts if build_only else parts.run()
+
+
+def tails_fused(index_args, index_kw, main_args, main_kw, *, _mutant=None):
+    """ONE program for ``index_tail4(*index_args, **index_kw)`` and ``main_tail_live(*main_args, **main_kw)`` (tail fusion): the two launches' kernels, CBs and semaphores
+    in one descriptor. ``main_tail_live`` keeps core rows 0 .. ``main_tail_rows(lanes) - 1``, ``index_tail4`` runs on the rows below (``first_row``), so the two bodies have
+    DISJOINT cores: CB indices and semaphore ids repeat across them but L1 is per core, every kernel sees only its own body's CBs / semaphores, and every cross-core NoC address
+    (norm -> rope core, key -> staging cores) is a core of its own body. The two bodies read the projection and write disjoint buffers (ring / compressed cache / index query vs
+    sparse query / KV rows), so the order of the two former programs does not matter. Returns ``(index query, main's query buffer)``; raises ValueError when the bodies would
+    share a core (the grid is too small: ``tails_fit``).
+    ``_mutant`` (sim ladder only; both skip the disjoint-cores check so the BUILD / RUN of a broken launch is exercised): ``"overlap"`` = the index body on row 0 (the rows of
+    main_tail), ``"swap_resources"`` = the core ranges of the two bodies' CBs and semaphores exchanged (the kernels stay).
+    """
+
+    main = main_tail_live(*main_args, build_only=True, **main_kw)
+    index = index_tail4(*index_args, first_row=0 if _mutant == "overlap" else main.top, build_only=True, **index_kw)
+    if _mutant == "swap_resources":
+        a, b = (
+            qb.ttnn.CoreRangeSet(list(x.cbs[0].core_ranges.ranges())) for x in (main, index)
+        )  # copies: the items alias their ranges
+        for item in (*main.cbs, *main.semaphores):
+            item.core_ranges = b
+        for item in (*index.cbs, *index.semaphores):
+            item.core_ranges = a
+    elif _mutant is None and main.cores() & index.cores():
+        raise ValueError(f"index_tail4 and main_tail_live share cores: {sorted(main.cores() & index.cores())[:4]} ...")
+    elif _mutant not in (None, "overlap"):
+        raise ValueError(f"unknown tail-fusion mutant {_mutant!r}")
+    merged = Parts(
+        [*main.kernels, *index.kernels],
+        [*main.cbs, *index.cbs],
+        [*main.semaphores, *index.semaphores],
+        qb._io(
+            *main.io[:-1], *index.io[:-1], main.io[-1], index.io[-1]
+        ),  # the index query last: run_program returns it
+    )
+    return merged.run(), main.io[-1]

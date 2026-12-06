@@ -27,6 +27,8 @@ resolved token row (same ops, no mid-stage read, no new sync); only the last pai
 
 from __future__ import annotations
 
+import logging
+import os
 import time
 from dataclasses import dataclass, replace
 
@@ -35,10 +37,14 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 
+logger = logging.getLogger(__name__)
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 SLOTS, STREAMS, HIDDEN, DIL = 9, 4, 2048, 3
 
@@ -87,11 +93,13 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 # ---- WP5: dead rows that route like a live row -------------------------------------------------------------------------------------------------
 # The rows 2B..31 of the carrier are dead (their outputs are never read).  After the PLE injection they are EXACTLY zero (``keep_x`` + ``down`` only carry the live rows), so from layer 1
 # on every dead row has the same all-zero router input, whose top-k is a fixed set of ~7 experts in the id range 0..63: chip 0 works on ~6 more experts per layer than the others at
-# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default off):
+# B = 4 / 8 (WP4 section 13.6) and bounds the step.  Modes (env ``QWEN4_V2_DEAD_ROWS`` / ``ModelOptions.v2_dead_rows``, default moe (D-75; ``off`` = opt-out)):
 #   ple: the PLE ``down`` matrix also copies row 0 of the second call into the dead rows (free: a constant, no op added); the dead rows then carry user 0's d row from layer 1 on, but their
 #        attention output stays 0, so they drift away from it: the router sees "a live-like row" (one more expert set, spread over the chips, not all in 0..63).
 #   moe: a 0/1 [32, 32] matmul (live rows identity, dead rows = row 0) on the MoE input of every layer incl. the MTP layer (41 small matmuls): the dead rows' router input IS live row 0's, so
 #        their top-k is row 0's and NO extra expert is activated (the kernel works on the union of the rows' experts; <= 32 rows per expert).
+#        ``QWEN4_MF_DEAD_FOLD=1`` (default off, needs the fused moe_front): the same effect without the matmuls: the front's token workers of the rows >= 2B read token 0's router logits
+#        (``V2Ctx.fold_dead``, ``live_tokens`` of fused/moe_front), so idx / scores of the dead rows are row 0's bit for bit; their x rows / shared partial are not copies of row 0 (never read).
 # Live rows are untouched either way (identity rows of an exact 0/1 matmul; dead rows never feed a live row: the QSA lane permutations and RowShift read only live rows, GDN / MoE are
 # row-wise); the matmuls would carry a NaN / Inf of a dead row into the live rows (0 * Inf), the dead rows are finite copies of live rows.
 DEAD_ROW_MODES = ("off", "ple", "moe")
@@ -102,6 +110,27 @@ def effective_dead_rows(mode: str, B: int) -> str:
     if mode not in DEAD_ROW_MODES:
         raise ValueError(f"v2_dead_rows must be one of {DEAD_ROW_MODES}, got {mode!r}")
     return mode if 2 * B < ROWS else "off"
+
+
+def check_gate_rows(mode: str, B: int, warn: bool = True) -> None:
+    """F-HC step 1 rule (D-130): ``QWEN4_HC_GATE_ROWS=1`` (row-limited HC read gate, ``model_build.gate_rows_on``) is validated with the default dead-row mode ``moe`` only.  With ``ple`` the
+    dead rows are meant to be "live-like" (their own router input, spread over the chips) and the limited gate leaves them junk, which changes the expert load: ValueError.  ``off`` (dead rows
+    zero) and B = 16 (``ple`` is then effectively ``off``: no dead rows) are not refused; ``off`` with dead rows (B < 16) logs a one-line warning (``warn``): perf only (D-130 follow-up).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import gate_rows_on
+
+    if not gate_rows_on():
+        return
+    eff = effective_dead_rows(mode, B)
+    if eff == "ple":
+        raise ValueError(
+            "QWEN4_HC_GATE_ROWS=1 is not supported with v2_dead_rows='ple' (the row-limited HC gate leaves the dead rows junk, 'ple' needs them live-like): "
+            "use v2_dead_rows='moe' (default, QWEN4_V2_DEAD_ROWS=moe) or unset QWEN4_HC_GATE_ROWS"
+        )
+    if eff == "off" and warn and 2 * B < ROWS:
+        logger.warning(
+            "QWEN4_HC_GATE_ROWS=1 with v2_dead_rows='off': the dead rows route junk through the MoE and may raise the busiest-chip expert count (perf only); use v2_dead_rows='moe'"
+        )
 
 
 def dead_fill_matrices(B: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -128,6 +157,7 @@ class V2Ctx:
     def __init__(self, mesh, B: int, h: int, shared: dict, pairs=None, dead_rows: str = "off"):
         self.mesh, self.B, self.h = mesh, B, h
         self.dead_rows = effective_dead_rows(dead_rows, B)
+        check_gate_rows(dead_rows, B, warn=False)  # backstop: ``MtpV2Model`` already checks before it builds the layers
         self.pairs = None if pairs is None else [int(p) for p in pairs]
         self.pd = None
         if self.pairs is not None:
@@ -136,6 +166,7 @@ class V2Ctx:
             self.pd = PerDevice(mesh)
         self.shift = RowShift(mesh, B)
         self.p_fill = self.p_dn_fill = None
+        self.fold = False  # ``fold_dead``: the dead rows are routed inside moe_front, no fill matmul
         if self.dead_rows != "off":
             fill, down_fill = dead_fill_matrices(B)
             self.p_fill = _dev(mesh, fill.reshape(1, 1, ROWS, ROWS))
@@ -178,8 +209,24 @@ class V2Ctx:
         return self._perms[key]
 
     def fill_dead(self, block):
-        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it)."""
-        return self.shift._mm(self.p_fill, block)
+        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it unless it IS ``block``: after ``fold_dead`` the fill is
+        inside moe_front and ``block`` itself is returned)."""
+        return block if self.fold else self.shift._mm(self.p_fill, block)
+
+    def fold_dead(self, layers) -> bool:
+        """``QWEN4_MF_DEAD_FOLD=1`` (default off), ``moe`` mode: every layer's fused moe_front routes the rows >= 2B by token 0's logits (idx / scores = row 0's, bit for bit), so the
+        0/1 fill matmul (one program per layer) is skipped.  All or nothing: a layer without the fused front keeps the matmul for all (the fold is undone).
+        """
+        self.fold = False
+        if self.dead_rows != "moe" or not moe_front_flag.dead_fold_enabled():
+            return False
+        layers = list(layers)
+        if all(getattr(layer, "set_dead_live", lambda n: False)(2 * self.B) for layer in layers):
+            self.fold = True
+        else:
+            for layer in layers:
+                getattr(layer, "set_dead_live", lambda n: False)(ROWS)
+        return self.fold
 
     def down(self, x):
         """``RowShift.down`` of the PLE second call (``ple`` mode: also fills the dead rows with row 0)."""
@@ -205,23 +252,32 @@ class PleLaneRing:
         self.call, self._tmp, self.slot_offset = 0, [], 0  # slot_offset != 0 = mutation sanity (a wrong per-lane slot)
 
     def _onehot(self, slots) -> torch.Tensor:
-        m = torch.zeros(SLOTS, 1, ROWS, 1)
-        for lane, s in enumerate(slots):
-            if s is not None:
-                m[s % SLOTS, 0, lane, 0] = 1
-        return m
+        """[9, 1, 32, 1] one-hot of ``slots[lane] % 9`` per lane (None = no slot: an all-zero column)."""
+        s = np.array([-1 if x is None else int(x) % SLOTS for x in slots], dtype=np.int64)
+        m = np.zeros((SLOTS, 1, ROWS, 1), dtype=np.float32)
+        lanes = np.flatnonzero(s >= 0)
+        m[s[lanes], 0, lanes, 0] = 1
+        return torch.from_numpy(m)
 
     def reset(self):
         _upload(torch.zeros(SLOTS, STREAMS, ROWS, HIDDEN), self.ring)
 
     def set_taps(self, pos):
+        pos = np.asarray(pos, dtype=np.int64)
         for c in range(2):
             for j in range(3):
-                _upload(self._onehot([int(p) + c + DIL * j + self.slot_offset for p in pos]), self.tap_masks[c][j])
+                _upload(self._onehot(pos + (c + DIL * j + self.slot_offset)), self.tap_masks[c][j])
+
+    def set_write0(self, pos):
+        """The commit's write mask of row 0 depends on the positions only: fed with the taps, before the stages, so it is off the critical path between the verdict and the commit."""
+        _upload(self._onehot(np.asarray(pos, dtype=np.int64)), self.write_masks[0])
+
+    def set_write1(self, pos, acc):
+        _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
 
     def set_writes(self, pos, acc):
-        _upload(self._onehot([int(p) for p in pos]), self.write_masks[0])
-        _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
+        self.set_write0(pos)
+        self.set_write1(pos, acc)
 
     # ---- PleDevice hooks
     def tap(self, j: int):
@@ -318,9 +374,21 @@ class MtpV2Model(Qwen4Model):
     """``Qwen4Model`` whose step is the V2 round (needs ``opts.mtp_lanes``, ``B = opts.live <= 16`` real users).  Plain stepping is NOT available (use a plain model of the
     same options minus ``mtp_lanes`` for the reference: G1')."""
 
+    phase_s = (
+        None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
+    )
+    _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
+
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
+        phase("v2_init_start")
+        o0 = kw.get("options")
+        if o0 is not None and o0.mtp_lanes:
+            check_gate_rows(
+                o0.v2_dead_rows, o0.live
+            )  # before the layers are built (the gate flag is read at layer build)
         super().__init__(*a, **kw)
+        phase("v2_base_model_built")
         o = self.opts
         if not o.mtp_lanes:
             raise ValueError("MtpV2Model needs ModelOptions(mtp_lanes=True)")
@@ -343,12 +411,24 @@ class MtpV2Model(Qwen4Model):
         self.check_chips = bool(
             getattr(self.parts, "multi", False)
         )  # every round: the verdict / draft rows must be identical on all devices
+        self.async_read = (
+            os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
+        )  # WP7a: one async D2H of both rows instead of two blocking reads (=0: the old reads)
         self.v2 = V2Ctx(self.mesh, B, self.h, self.build.shared, pairs=pairs, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_v2(self.v2)
+        phase("v2_enabled")
+        self.committer = None  # F-GDN: ONE program commits every GDN layer's ring roles and state (QWEN4_GDN_COMMIT=1; unrun on a device)
+        if gdn_commit.enabled():
+            self.committer = gdn_commit.GdnCommit(
+                [layer.mix for layer in self.layers if layer.kind == "gdn"], self.mesh
+            )
+            phase("gdn_commit_constructed", layers=self.committer.layers)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
+        phase("v2_draft_built")
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
+            self.v2.fold_dead([*self.layers, self.draft.layer])
             self.draft.block_hook = self.v2.fill_dead
         self.expert_log = None  # ``ExpertLog`` (eager rounds only)
         self.ple_rows2 = self.ple_lane = None
@@ -364,6 +444,7 @@ class MtpV2Model(Qwen4Model):
         self._forced = False  # the current round runs the 'Bf' stage-B variant
         self._bypass = False  # the current round runs EAGER even if a trace of its stage exists (an eager override round must not replay)
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
+        self._write0_pos = None  # positions of the round whose PLE write mask of row 0 is already on the device (``round`` feeds it, ``commit`` consumes it)
 
     def set_expert_log(self, log) -> None:
         self.expert_log = log
@@ -371,6 +452,7 @@ class MtpV2Model(Qwen4Model):
 
     def reset_state(self):
         super().reset_state()
+        self._pending = False
         self.draft.reset()
         if self.ple_lane is not None:
             self.ple_lane.reset()
@@ -397,7 +479,8 @@ class MtpV2Model(Qwen4Model):
             if self.v2.dead_rows == "moe":
                 moe_in = self.v2.fill_dead(block)
                 partial = layer.moe(moe_in, lc)
-                ttnn.deallocate(moe_in)
+                if moe_in is not block:
+                    ttnn.deallocate(moe_in)
             else:
                 partial = layer.moe(block, lc)
             if self.expert_log is not None:
@@ -466,25 +549,46 @@ class MtpV2Model(Qwen4Model):
         row[: self.B], row[self.B : 2 * self.B] = lane0, lane1
         self.parts.upload_token_row(row, self.forced_row)
 
+    def _ph(self, name: str, t0: float) -> float:
+        t1 = time.perf_counter()
+        if self.phase_s is not None:
+            self.phase_s.setdefault(name, []).append(t1 - t0)
+        return t1
+
     def round(self, x: torch.Tensor, d: torch.Tensor, pos, forced=None, eager: bool = False):
         """One verify round: x [B] current tokens, d [B] drafts, pos [B] the position of every user's x.  Nothing is committed yet (``commit`` next).  Returns
         ``(RoundOut, ctx_after)``.  ``forced = (lane0, lane1)``: traced forced prompt round (the ``Bf`` variant, the draft reads these host tokens); ``eager``: run the
         stages eagerly even when traces exist (the override rounds of ``generate_mtp(prefill="forced_traced")``)."""
         t0 = time.perf_counter()
+        if getattr(self, "stats", {}).get("steps", 3) < 3:  # (host tests build the model with __new__)
+            phase("round_start", n=self.stats["steps"])
+        if (
+            self._pending
+        ):  # audit 3 (Q8): exactly one commit per round, enforced here because a replayed trace never runs Python
+            raise RuntimeError(
+                "MtpV2Model.round: the previous round was not committed (one commit per round, in order)"
+            )
         n, users, B = x.numel(), self.opts.users, self.B
         if n != B:
             raise ValueError(f"V2 rounds need all {B} users, got {n}")
         pos = np.asarray(pos, dtype=np.int64)
         if int(pos.max()) + 2 > self.opts.context:
             raise ValueError(f"position {int(pos.max())} + 2 exceeds the context {self.opts.context}")
+        tp = time.perf_counter()
         ids = torch.zeros(users, dtype=torch.int64)
         ids[:n], ids[B : B + n] = x, d
         self.parts.upload_ids(ids, self.ids4)
+        tp = self._ph("ids", tp)
         self._feed_positions(pos)
+        tp = self._ph("lane_pos", tp)
         ctx_after = None
         if self.uses_ple:
             ctx_after = self._feed_ple_round(x, d)
+            tp = self._ph("ple_rows", tp)
             self.ple_lane.set_taps(pos)
+            self.ple_lane.set_write0(pos)
+            self._write0_pos = pos.copy()
+            tp = self._ph("ple_taps", tp)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         if forced is not None:
             self._feed_forced(*forced)
@@ -493,20 +597,39 @@ class MtpV2Model(Qwen4Model):
             flags = [self._run_stage(st, ctx)[1] for st in self.stages]
         finally:
             self._forced = self._bypass = False
+        tp = self._ph("stages_launch", tp)
+        pending = None
+        if (
+            self.check_chips and self.async_read
+        ):  # the D2H of both rows queues behind the stage launches: one wake-up instead of two blocking reads
+            try:
+                pending = self.parts.read_all_async((self.token_row, self.draft.draft_row))
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - an API problem must not cost the round: fall back to the blocking reads for good
+                self.async_read = False
+                logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
         if self.check_chips:
-            y, dd = self._read_rows_checked()
+            y, dd = self._read_rows_checked(pending)
         else:
             y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
             dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        self._ph("read_wait", tp)
         self.stats["steps"] += 1
+        self._pending = True
+        if self.stats["steps"] <= 3:
+            phase("round_done", n=self.stats["steps"] - 1, wall_ms=round((time.perf_counter() - t0) * 1e3, 1))
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 
-    def _read_rows_checked(self):
+    def _read_rows_checked(self, pending=None):
         """The verdict (``token_row``) and draft (``draft_row``) rows of every device: they come from the gathered head, so all devices must hold the same ids, else
-        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly."""
+        the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly.  ``pending`` = ``parts.read_all_async`` of both rows.
+        """
         out = []
-        for name, row in (("verdict", self.token_row), ("draft", self.draft.draft_row)):
-            a = self.parts.read_tokens_all(row)  # [devices, users]
+        rows = (("verdict", self.token_row), ("draft", self.draft.draft_row))
+        got = self.parts.read_all_finish(pending) if pending is not None else None
+        for i, (name, row) in enumerate(rows):
+            a = got[i] if got is not None else self.parts.read_tokens_all(row)  # [devices, users]
             bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
             if bad:
                 raise ChipMismatch(
@@ -519,28 +642,56 @@ class MtpV2Model(Qwen4Model):
 
     # ---- commit ---------------------------------------------------------------------------------------------------------------------------
     def _commit_body(self):
-        for layer in self.layers:
-            layer.commit_v2()
+        if self.committer is not None:
+            self.committer.run()
+        else:
+            for layer in self.layers:
+                layer.commit_v2()
         if self.ple_lane is not None:
             self.ple_lane.commit()
 
     def commit(self, pos, acc):
-        """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on."""
-        self.v2.set_accept(np.asarray(acc))
+        """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on.
+        Exactly once per round (audit 3, Q8): a second commit would roll the ring roles / flip ``sel`` again."""
+        tp = time.perf_counter()
+        if not self._pending:
+            raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
+        self._pending = False
+        steps = getattr(self, "stats", {}).get("steps", 0)  # (host tests build the model with __new__)
+        if steps <= 3:
+            phase("commit_start", n=steps - 1, committer=self.committer is not None)
+        if self.committer is None:
+            self.v2.set_accept(np.asarray(acc))
+        else:
+            if self.v2.mutate_ring:
+                raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
+            self.committer.set_accept(acc)
+            if steps <= 3:
+                phase("commit_accept_uploaded", n=steps - 1)
         if self.ple_lane is not None:
-            self.ple_lane.set_writes(pos, acc)
+            if self._write0_pos is None or not np.array_equal(
+                self._write0_pos, np.asarray(pos)
+            ):  # the round of these positions did not feed it
+                self.ple_lane.set_write0(pos)
+            self.ple_lane.set_write1(pos, acc)
+            self._write0_pos = None
+        tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
             if self._cm is None:
+                phase("commit_eager_start")
                 self._commit_body()  # eager (compile), a real commit
                 self.driver.sync()
+                phase("commit_eager_done")
                 self._cm, _ = self.driver.capture(self._commit_body)  # records only
+                phase("commit_captured")
             else:
                 self.driver.replay(self._cm, blocking=False)
+                self._ph("commit_launch", tp)
         else:
             self._commit_body()
 
-    def round_us(self, reps: int = 20, windows: int = 5):
-        """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured."""
+    def round_us(self, reps: int = 20, windows: int = 5, with_min: bool = False):
+        """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured.  Median over the windows; ``with_min`` appends the two minima."""
 
         def timed(fn):
             wins = []
@@ -551,11 +702,13 @@ class MtpV2Model(Qwen4Model):
                     fn()
                 self.driver.sync()
                 wins.append((time.perf_counter() - t0) / reps * 1e6)
-            return sorted(wins)[len(wins) // 2]
+            wins.sort()
+            return wins[len(wins) // 2], wins[0]
 
         handles = [self._traces[st.key(StepCtx(0, 0, 0))][0] for st in self.stages]
-        rnd = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
-        return rnd, timed(lambda: self.driver.replay(self._cm, blocking=False))
+        rnd, rnd_min = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
+        com, com_min = timed(lambda: self.driver.replay(self._cm, blocking=False))
+        return (rnd, com, rnd_min, com_min) if with_min else (rnd, com)
 
     def close(self):
         if self._cm is not None:

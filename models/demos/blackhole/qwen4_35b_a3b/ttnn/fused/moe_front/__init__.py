@@ -33,6 +33,7 @@ Synchronisation is **flag in payload** only (no semaphores): see ``kernels/mf_co
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -150,6 +151,9 @@ class FrontOpts:
     end_delay_us: float = (
         0.0  # debug: every worker's dm kernel spins this long before it ends (kernel-bound vs dispatch-bound)
     )
+    live_tokens: int = (
+        TOKENS  # dead-row fold: tokens >= live_tokens route by the logits of token 0 (32 = every token its own row)
+    )
 
     def __post_init__(self):
         if (
@@ -162,6 +166,8 @@ class FrontOpts:
             raise ValueError(f"routing_format {self.routing_format!r}")
         if self.spin_limit <= 0 or self.part_delay_us < 0:
             raise ValueError(f"spin_limit / part_delay_us must be positive in {self}")
+        if not 1 <= self.live_tokens <= TOKENS:
+            raise ValueError(f"live_tokens must be in 1..{TOKENS}, got {self.live_tokens}")
         if KG % self.part_chunk or self.part_chunk <= 0:
             raise ValueError(f"part_chunk {self.part_chunk} must divide {KG}")
 
@@ -509,7 +515,7 @@ def build_program(opts: FrontOpts, layout: Layout, t: dict) -> tuple[ttnn.Progra
         part_delay_cycles=int(opts.part_delay_us * WALL_TICKS_PER_US),
         shared_delay_cycles=int(opts.shared_delay_us * WALL_TICKS_PER_US),
         end_delay_cycles=int(opts.end_delay_us * WALL_TICKS_PER_US),
-        noop=int(opts.noop),
+        noop=int(opts.noop), live_tokens=opts.live_tokens,
     )  # fmt: skip
     drain_xy = noc[layout.drain]
     st_addr = t["status"].buffer_address()
@@ -736,6 +742,10 @@ class MoeFront:
         self.status = a((STATUS_PAGES, 16), ttnn.uint32)
         self._rep = ttnn.ReplicateTensorToMesh(mesh)
         self.reset_status()
+
+    def set_live_tokens(self, n: int) -> None:
+        """Dead-row fold: tokens >= ``n`` route like token 0 from the next launch on (32 = off).  Not trace-safe: set it before the capture."""
+        self.opts = dataclasses.replace(self.opts, live_tokens=n)
 
     def reset_status(self):
         """Zero the status tensor (host write, not trace-safe: do it before a launch / before capture, not inside a replay)."""
