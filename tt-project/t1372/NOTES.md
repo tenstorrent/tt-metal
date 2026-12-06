@@ -108,3 +108,27 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
   small forwards; served Mystic 8+3 is 13.96 s). Estimate, not measured here.
 - Part B's answer text as handed off in run 4965: /home/smarton/fasth3/data/t1372/tmp/msgB.txt (result.json `message`).
   The final message adds part A's table, the model card and sources lines and the spend rows.
+
+## State, run 4975 (woken 18:51 PST 12-05 by fin1372 rc 0)
+- Part A rendered, measured, looked at. Table: /home/smarton/fasth3/private/bg-kept/t1372/mystic/TABLE.txt (18:44 PST);
+  sheets (9, all looked at): mystic/sheets/strip-s4x.jpg, top-s4x-f121.jpg, top-s4x-f242.jpg; pairs: t1372/pairs/A-*.mp4.
+- AI look: served Mystic 8+3 REPAINTED 3 of 3 (sign slides up, gone by the end). Full-file Mystic (v1nm025) KEPT 3 of 3
+  in all four arms. Sign readable at 50% and 100% on 3 of 3 for lx4x2, lx4x2m, hf8; lx4 (one pass): sign doubled on
+  seed 42 from frame 121, ghost ears at the end on seeds 43/44, darker late. hf8 smooth and soft.
+- Judgement by RULE-BG part 5 (readings of c/d/f fixed above at 15:59 PST): no arm holds every line.
+  lx4x2 (LightX2V 4+3 LCM): a, b, d, e hold; c misses at frame 120 only (1.69 = 0.82 of served 2.06); f misses on the
+  whole frame at frame 120 only (-4.4 against served +1.0). PARTIAL. 11.1-11.3 s steady (served 13.96 s).
+  lx4x2m (Euler small): same lines (c 0.80 at f120; f -6.1 whole frame at f120). PARTIAL; needs a per-pass sampler key.
+  hf8: a, b, d, e hold; c misses at all three frames (0.97/0.73/0.55); 16.6-17.8 s, over the 14.10 s line. PARTIAL, blurry.
+  lx4: a holds, b misses on seed 42 (doubled sign), c and f miss.
+  RULE-MYSTIC-ADD-1 line a (2.09/2.15/2.01): every arm and the served arm miss. No recipe note to sulphur.
+- Read thought of after the numbers (counts for neither side): served's frame-120 fur and whole-frame luma are read on
+  a repainted, pushed-in picture.
+- Recommendation (message id 3135 rule; the coordinator decides): lx4x2 as a PARTIAL proposal.
+- Not rendered: the Mystic author's own setup (base H3 + LightX2V 0.75 + Mystic V5 1.0, 12 steps res_multistep). No
+  build of it on disk; needs two adapters merged (the tree merges one at load), a sampler the tree lacks; about 24 s a
+  clip (estimate). Does not fit the budget left; named as a `continue:` follow-up.
+- ROWS note for part A posted 19:02 PST (845 characters).
+- VBench: score1372.sh launched 19:01 PST (ttp detach t1372score, run 4975): 15 fast rows + 9 motion_smoothness rows,
+  logs /home/smarton/fasth3/private/bg-kept/t1372/mystic/vb/*.log. Console rows: task 1380's logs were empty at 19:00.
+- Answer drafts: /home/smarton/fasth3/data/t1372/tmp/msgB.txt (part B), msgA.txt (part A, this run).
