@@ -33,12 +33,8 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_s
     to_device,
     unpack_summary,
 )
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    assert_equal,
-    collect_accuracy_and_determinism_results,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 
 pytestmark = [
@@ -356,8 +352,11 @@ def test_summarize_chunk_recurrence_tail_and_init_select_distinct_programs(
             nrmse_threshold=0.005,
         )
         if tail and init:
-            assert_bit_identical(
-                identity.bfloat16(), host[1].bfloat16(), name="unsplit tail slots hold the identity (0, 0)"
+            assert_equal(
+                identity.bfloat16(),
+                host[1].bfloat16(),
+                name="unsplit tail slots hold the identity (0, 0)",
+                bitwise=True,
             )
         ttnn.deallocate(summaries)
 
@@ -379,7 +378,7 @@ def test_summarize_chunk_recurrence_default_compute_config_matches_explicit_defa
     )
     explicit = run_summary(inputs, compute_kernel_config=explicit_config, actual_start=zero_actual_start)
     assert device.num_program_cache_entries() == entries
-    assert_bit_identical(ttnn.to_torch(implicit), ttnn.to_torch(explicit), name="summaries explicit defaults")
+    assert_equal(ttnn.to_torch(implicit), ttnn.to_torch(explicit), name="summaries explicit defaults", bitwise=True)
 
 
 def test_summarize_chunk_recurrence_approximate_math_uses_distinct_accurate_program(
@@ -545,7 +544,7 @@ def test_summarize_chunk_recurrence_nd_sharded_l1_output(zero_actual_start, devi
     assert list(realized.nd_shard_spec.shard_shape) == [2, 1, dim, 2 * dim]
     assert realized.nd_shard_spec.grid == output_memory.nd_shard_spec.grid
     host = ttnn.to_torch(first[0])
-    assert_bit_identical(tail.bfloat16(), host[1], name="ND-sharded tail identity")
+    assert_equal(tail.bfloat16(), host[1], name="ND-sharded tail identity", bitwise=True)
     assert_summary_reconstructs_state(host_inputs, *unpack_summary(host[0]), nrmse_threshold=0.003)
 
 
@@ -573,7 +572,7 @@ def test_summarize_chunk_recurrence_height_sharded_l1_output(zero_actual_start, 
         pcc_threshold=0.999,
         nrmse_threshold=0.004,
     )
-    assert_bit_identical(identity.bfloat16(), host[1], name="height-sharded tail identity")
+    assert_equal(identity.bfloat16(), host[1], name="height-sharded tail identity", bitwise=True)
 
 
 @pytest.mark.parametrize(
@@ -641,12 +640,14 @@ def test_summarize_chunk_recurrence_emitted_outputs_reconstruct_scan(
         (zero + torch.matmul(identity - zero, entry.unsqueeze(1))).flatten(1, 2),
         name="chunk outputs from the emitted terms",
         nrmse_threshold=0.004,
+        pcc_threshold=0.999,
     )
     assert_accurate(
         expected_final,
         entry + (torch.matmul(e, entry) + b),
         name="final state from the emitted transform",
         nrmse_threshold=0.004,
+        pcc_threshold=0.999,
     )
     assert_outputs_accurate(
         (expected_a - torch.eye(dim), expected_b),
@@ -657,8 +658,8 @@ def test_summarize_chunk_recurrence_emitted_outputs_reconstruct_scan(
     )
     # The packed head is the same complement-form transform rounded to BFLOAT16.
     packed_host = ttnn.to_torch(packed).float()[0]
-    assert_accurate(e, packed_host[:, :, :dim], name="packed head E", nrmse_threshold=0.004)
-    assert_accurate(b, packed_host[:, :, dim:], name="packed head B", nrmse_threshold=0.004)
+    assert_accurate(e, packed_host[:, :, :dim], name="packed head E", nrmse_threshold=0.004, pcc_threshold=0.999)
+    assert_accurate(b, packed_host[:, :, dim:], name="packed head B", nrmse_threshold=0.004, pcc_threshold=0.999)
 
 
 @pytest.mark.parametrize("host_index", range(7))
