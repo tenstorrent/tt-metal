@@ -94,6 +94,13 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | H53 | An atomic increment waits behind a tile write of the same core on the same virtual channel | measured: turn on its own channel, 360 to 300 cycles per pass |
 | H54 | Which strip needs the fast path follows from what one Dst block needs, not from the totals: swapping the NoCs helped 8x2 blocks (+19%) and hurt 2048x1024x512 (-10%), whose 4x4 blocks need A and B equally | measured |
 | H55 | The output writer starts only when its kernel has moved its whole strip; a block finished earlier waits | measured: A kernel with the writer, 4096x512x256, -7% |
+| H56 | DRAM read rate does not depend on the request size: 2, 4 or 8 KB give 17.5 (one reader, one bank), 28.4 (one reader, all banks) and 167 to 179 B/cycle (16 readers) | measured, `perf/dram_read_probe.py` |
+| H57 | A NoC request carries at most 8 KB (4 bfloat16 tiles); longer reads are split by the API | `NOC_MAX_BURST_SIZE`, `noc_nonblocking_api.h` |
+| H58 | Pure DRAM reads on NoC 0: 155 B/cycle for 8 readers on 8 columns, 180 for 16 (194 in two full rows), 200 for 64; 42 for 8 readers in one column | measured, probe |
+| H59 | Pure DRAM reads on NoC 1: 65 B/cycle for 8, 16 or 64 readers; 34 for 8 readers in one row | measured, probe |
+| H60 | Both NoCs at once on 16 cores: NoC 0 drops from 180 to 148, NoC 1 stays at 65: 213 B/cycle in all | measured, probe |
+| H61 | Tiles on their way per reader: 4 gives 154, 8 gives 175, 16 gives 180, 32 gives 163, 64 gives 141 B/cycle (16 readers, NoC 0) | measured, probe |
+| H62 | One reader on one bank, waiting for each 16 tiles before asking for more: 17.5 B/cycle; the bank idles between windows | measured, probe |
 
 - Not verified: stock PCC differs between a sharded BFP8 tensor and its DRAM copy.
 - H32 is a residual risk for the chunk count: it follows the data on the same channel, which
@@ -168,6 +175,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | N33 | Both together: one-row-pair blocks and the swap | worse than O23 alone: HiFi2 43.5 vs 47.2, HiFi4 35.7 vs 37.9 | measured |
 | N34 | Stream blocks of 2 row pairs | between the two at LoFi and HiFi2, worst at HiFi4 on DRAM (32.4) | measured |
 | N35 | Wide regions: blocks of one column pair instead of four | DRAM much worse: 512x2048x1024 HiFi2 45.4 to 33.6; sharded within 1%; sharded BFP8 LoFi +3% (160.6 to 166.0) | measured; a block needs its whole share of B from its first k step |
+| N36 | DRAM reads of several tiles per request, strip memory in bank order | no gain possible: the rate does not depend on the request size (H56) | probe; not built |
 | N20 | MOP expander for the reuse and tail math, or for unpack | no gain expected: the FPU is already fed 98.4% to 99.5% of cycles; both expanders emit 1 instruction per cycle; a MOP adds a 1-cycle exit penalty; stream (MOP) is not ahead of reuse (pushes): 98.8% vs 99.0% HiFi2 | ISA `MOPExpander.md`, `REPLAY.md`; kernel-alone numbers; not built |
 | N19 | Relay: fan-out at the chain owner, or two chains per row | owner would send 2x: over its RISC and link budget at LoFi | estimate; not built |
 
@@ -184,7 +192,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | P17 | Wide regions, sharded BFP8 LoFi: blocks of one column pair | +3% (N35), but -26% on DRAM: the choice would depend on placement | measured both; not built |
 | P18 | Relay mode with unsharded output: the last row's writer runs on NoC 0 | DRAM takes writes there at a third of the rate | read from the code; not measured |
 | P14 | DRAM inputs: smaller NCRISC kernel (now 4.4 KB against 1.8 KB sharded) | about 450 cycles of start-up | measured cost (H45); no idea yet |
-| P15 | DRAM reads: several tiles per request (pages p, p + 12, ... are one run in a bank); strip memory would be in bank order and compute would index it | reads 190 to at most 264 B/cycle | cause of the 190 cap not verified (guess: fixed cost per 2 KB request); needs a compute change |
+| P15 | Close the gap to the pure read rate: R16 reads at 150 to 180 B/cycle, the probe at 213 on the same cores (H60) | up to 15% of the input time, about 5% to 8% of the total on DRAM | measured gap; cause not split between multicast traffic and chunk order |
 | P3 | A owners on the column that gets the go signal first | about 1% | estimate; needs a sender inside its rectangle |
 | P4 | Finish one combo of the second row pair early | about 100 cycles per block | estimate |
 | P5 | Pack overlap for float32 Dst blocks | not estimated | - |

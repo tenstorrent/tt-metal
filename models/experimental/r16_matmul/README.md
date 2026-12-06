@@ -255,7 +255,11 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 - Shards are placed in the order of the core list given to `CoreRangeSet`.
 - DRAM replies: along the DRAM tile's row, then down the reader's column, on NoC 0.
   - On NoC 1: up the DRAM tile's column first. All readers share the two DRAM columns.
-- Reads from DRAM, 64 cores: about 130 B/cycle on NoC 0, 70 on NoC 1, 190 on both; DRAM gives 264.
+- Reads from DRAM with nothing else on the NoC (`perf/dram_read_probe.py`), DRAM itself gives 264:
+  - NoC 0: 155 B/cycle for 8 readers on 8 columns, 180 for 16, 200 for 64; 42 for 8 in one column.
+  - NoC 1: 65 B/cycle whatever the readers; 34 for 8 in one row.
+  - Both at once, 16 cores: 150 + 65. R16 gets 150 to 180 with its multicasts running.
+  - Request size (2, 4 or 8 KB) changes nothing. 8 to 16 tiles on their way per reader is best.
 - Writes to DRAM: 140 to 200 B/cycle on NoC 1, 54 on NoC 0.
   - A bank takes 2 KB tiles at about 17 B/cycle, not the 22 of large writes.
 - The NCRISC kernel is copied to its instruction memory at every launch.
@@ -292,6 +296,7 @@ FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVM
 | `bench.py --relay` | Relay placement. `compare_stock.py` tries it by itself. |
 | `roofline.py --dtype bfloat8_b` | Targets for bfloat8_b operands. |
 | `perf/fp32_glitch_repro.py` | One wrong float32 accumulation, on `ttnn.matmul` and R16. |
+| `perf/dram_read_probe.py` | DRAM read rate by reader placement, NoC, request size and window. |
 | `TT_METAL_PROFILE_PERF_COUNTERS=1` with bench | Hardware FPU counter per core; checks the MVMUL count. |
 | `roofline.py` | Per-core limits and chip target for a shape. |
 | `tests/test_r16_matmul.py` | Per-tile PCC vs torch, stock parity, cache reuse, determinism, early reads, dtypes. |
