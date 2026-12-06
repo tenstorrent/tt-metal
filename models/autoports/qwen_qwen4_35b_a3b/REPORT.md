@@ -541,6 +541,22 @@ fixed 03:35Z so run_cost.py can attribute items).
   rpb 4 vs rpb 3): L2 GDN B=1 113.4 vs 120.5 us, B=8 183.4 vs 199.1; L3 QSA B=1 152.0 vs 161.0, B=8 217.1 vs 238.0
   (-6..-9 %). Traced not measured: the rpb 4 cache build needed a scratch layout-probe patch (B 1 / 8 variants
   only), and the board went to the decode hang loop.
+- Decode-hang release fix (GR feed multicast). QMK_GR_MCAST_UNICAST (68eba3120f7, opt-in, default off) is a decode-hang discriminator. Every GR feed rectangle
+  multicast (x / n / h feed data and the x-epoch semaphore sets, S0 / S4 / S7 / S14 / S18 / S21) becomes one unicast per
+  core, with the same landing address, semaphore and barrier. Bitwise equal to the multicast path (uni_smoke: L2 / L3,
+  B 1 / 8, row 0 and intermediates, 4 steps).
+  - Cost, in-program layer program: L2 B=1 120.7 -> 136.3 us (+13 %), B=8 198.2 -> 226.2 (+14 %); L3 B=1 161.1 -> 176.6
+    (+10 %), B=8 238.4 -> 265.7 (+11 %). Far over a 1 % release bar, so it is not a release fix (no flip; traced cost
+    and ties not run).
+  - Cheaper release-fix candidates, if the loop with the flag on runs clean. Costs and hours are estimates, not
+    measured. Each needs its own ~600K-step hang loop to validate.
+    (a) Unicast only on S7's x feed (the stuck multicast in the dump), the other feeds left as multicasts: ~1 h code +
+        smoke. Cost: roughly the x feed's share of the +10-14 %, so a few %.
+    (b) More, smaller rectangles (per column or half column, fewer destinations per multicast): ~2 h. Cost <~1 %
+        (a few more multicast issues per feed). Helps only if the fault depends on destination count or rectangle shape.
+    (c) Barrier before each unlinked multicast (wait for the previous multicast's acks before issuing the next, as
+        tt-metal's dispatcher does): ~1 h. Cost <~1-2 % (the 2 rectangles per RISC and the rounds of a feed
+        serialize).
 - Matvec fix 1b, more compute cores for the B=1 matvec chain (doc/MK_DESIGN.md "Fix 1b design"). Not done: the
   build condition was that rpb 4 land by ~01:00Z on 12-06. The rpb 4 fault's root cause was found at 02:26Z
   (CB_OUT NC-block overrun, fix fa830f81800 opt-in QMK_MV_OUT_ALIGN). Its gates and the traced rpb 4 stack

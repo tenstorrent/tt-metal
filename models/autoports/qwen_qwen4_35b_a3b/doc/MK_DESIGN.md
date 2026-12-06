@@ -986,6 +986,22 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   cores, so disjoint), and tt-metal validate_circular_buffer_region fails a launch whose static CBs reach the lowest
   occupied L1 address. So no QSA CB or tensor can overlap it; only an unchecked raw-address write could, and QSA's
   runtime args take every address from buffer_address(). No L1 map run (coordinator: the structural argument suffices).
+- QMK_GR_MCAST_UNICAST (68eba3120f7, opt-in, default off) is a decode-hang discriminator. Every GR feed rectangle
+  multicast (x / n / h feed data and the x-epoch semaphore sets, S0 / S4 / S7 / S14 / S18 / S21) becomes one unicast per
+  core, with the same landing address, semaphore and barrier. Bitwise equal to the multicast path (uni_smoke: L2 / L3,
+  B 1 / 8, row 0 and intermediates, 4 steps).
+  - Cost, in-program layer program: L2 B=1 120.7 -> 136.3 us (+13 %), B=8 198.2 -> 226.2 (+14 %); L3 B=1 161.1 -> 176.6
+    (+10 %), B=8 238.4 -> 265.7 (+11 %). Far over a 1 % release bar, so it is not a release fix (no flip; traced cost
+    and ties not run).
+  - Cheaper release-fix candidates, if the loop with the flag on runs clean. Costs and hours are estimates, not
+    measured. Each needs its own ~600K-step hang loop to validate.
+    (a) Unicast only on S7's x feed (the stuck multicast in the dump), the other feeds left as multicasts: ~1 h code +
+        smoke. Cost: roughly the x feed's share of the +10-14 %, so a few %.
+    (b) More, smaller rectangles (per column or half column, fewer destinations per multicast): ~2 h. Cost <~1 %
+        (a few more multicast issues per feed). Helps only if the fault depends on destination count or rectangle shape.
+    (c) Barrier before each unlinked multicast (wait for the previous multicast's acks before issuing the next, as
+        tt-metal's dispatcher does): ~1 h. Cost <~1-2 % (the 2 rectangles per RISC and the rounds of a feed
+        serialize).
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
