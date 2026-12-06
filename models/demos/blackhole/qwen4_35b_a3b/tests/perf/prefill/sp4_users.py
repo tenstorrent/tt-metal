@@ -18,7 +18,11 @@ Contract profile: 4 layers (pair) = ``ct.TOLERANCES`` (quality gate), all 40 lay
 ``--v2`` (equal; WP0b, default off): the model is the PRODUCT MTP model ``MtpV2Model`` (``mtp_lanes``, ``--live`` B users in lanes 0..B-1 = ``users_of_pair`` B / 2 per QSA pair on the ring; SP4's ``SlotTable``
   has B lanes).  Oracle = the model's own forced-round prompt feed (``feed_prompts``, V2 has no plain step); SP4 = B serial prefills (the V2 hand-off: role-keyed GDN conv ring, PLE ring
   tensor); per user the contract (``contract.snapshot(v2=True)``) and, from EACH state, ONE V2 round with the same x / d / positions: y0 (and y1 where accepted) must be equal
-  (``wp0b_gate.py``); the drafts are reported (the draft layer's prompt slots are empty after SP4: MTP-SP4 WP1-3).
+  (``wp0b_gate.py``); the drafts are reported (the draft layer's prompt slots are empty after SP4: MTP-SP4 WP1-3).  Harness-only masks: the odd-n QSA ring row n % 4 (``wp0b_gate.mask_odd_tail_ring``);
+  the non-owner zero check covers pair-0 lanes only (measured before any pair-1 user is prefilled).
+``--force-accept`` (``--v2``): after the first pass, BOTH states run again with d := the first pass's oracle y0 (every user accepted by construction: the SP4 hand-off's x / d = first token / 0 forced
+  reject never exercises the accepted path), two rounds (R0: x, d; R1: x = y1, d = d1, positions + 2, accept = the oracle's), y0 / y1 compared per round (``round_fa`` events): the 2-row advance and the commit
+  after the SP4 hand-off.
 ``--tap-router`` (equal, eager only): logging-only router tap (``router_tap.py``) -> ``OUT/router_tap/<label>.pt``; re-runs the oracle (nothing is read from or written to the oracle cache).
 """
 
@@ -341,14 +345,22 @@ def run_equal_v2(a, rec, model, io, driver, chips):
     def snap(u):
         return ct.snapshot(model, u, n, io.read, devices=k, qusers=h, p3=p3, v2=True, pool_users=pool)
 
-    def one_round(x, d):
-        """ONE V2 round (+ its commit, accept by the state's own y0 == d) from the current state; the logit rows of all 2B lanes (x rows 0..B-1 -> y0, d rows B..2B-1 -> y1)."""
-        ro, _ = model.round(x, d, pos)
+    def one_round(x, d, pos_=None, acc=None):
+        """ONE V2 round (+ its commit, accept by the state's own y0 == d unless ``acc`` is given) from the current state at positions ``pos_`` (default n); the logit rows of all 2B lanes
+        (x rows 0..B-1 -> y0, d rows B..2B-1 -> y1).  The PLE host contexts follow the commit as in ``generate_mtp`` (matters from the second round on).
+        """
+        pos_ = pos if pos_ is None else pos_
+        ro, ctx_after = model.round(x, d, pos_)
         rows = {}
         marg = lane_margins(model, io, range(2 * B), rows)
-        model.commit(pos, (ro.y0 == d).numpy())
+        acc_ = (ro.y0 == d).numpy() if acc is None else np.asarray(acc, dtype=bool)
+        model.commit(pos_, acc_)
+        host = model.parts.ple_host if getattr(model, "uses_ple", False) else None
+        if host is not None and ctx_after is not None:
+            host.contexts[:B] = ctx_after[np.arange(B), 1 + acc_.astype(np.int64)]
         io.sync()
         return dict(
+            acc=acc_.tolist(),
             y0=ro.y0.tolist(),
             y1=ro.y1.tolist(),
             d0=ro.d0.tolist(),
@@ -357,6 +369,14 @@ def run_equal_v2(a, rec, model, io, driver, chips):
             rows={l: r.bfloat16() for l, r in rows.items()},
             secs=ro.wall_s,
         )
+
+    def judge(x, d, ro, got):
+        """The ``wp0b_gate.round_gate`` of one round from the oracle (``ro``) vs the SP4 state (``got``): y0 / y1 disagreements are labelled by the oracle's logit rows (``classify_rows``)."""
+        cls0, cls1 = [], []
+        for u in lanes:
+            for cls, lane, key in ((cls0, u, "y0"), (cls1, B + u, "y1")):
+                cls.append(classify_rows([got[key][u]], [ro[key][u]], ro["rows"][lane].unsqueeze(0), [got["marg"][lane]], got["rows"][lane].unsqueeze(0), vocab, k)[0]["cls"])  # fmt: skip
+        return wp0b_gate.round_gate(list(map(int, x)), list(map(int, d)), ro, got, cls0, cls1)
 
     cache = (
         Path(a.cache) / f"v2users_{a.chips.replace(',', '')}_L{a.layer_ids.replace(',', '-')}_n{n}_s{a.seed}_B{B}.pt"
@@ -394,7 +414,7 @@ def run_equal_v2(a, rec, model, io, driver, chips):
     # SP4: B serial prefills into one V2 state
     model.reset_state()
     io.sync()
-    res, marg, taps, frow = {}, {}, {}, {}
+    res, marg, taps, frow, nonown = {}, {}, {}, {}, {}
     for u in lanes:
         t0 = time.time()
         r = driver.prefill_forward(prompts[u].tolist(), f"u{u}", user=u)
@@ -410,30 +430,31 @@ def run_equal_v2(a, rec, model, io, driver, chips):
             wall_s=round(time.time() - t0, 3),
             pos=getattr(model, "pos", None),
         )
+        if (
+            u == h - 1
+        ):  # the last lane of pair 0: pair 1's chips must still be ALL zero (no pair-1 user has written its slots yet; afterwards slot j of pair 1's chips is that pair's own user j)
+            for w in range(h):
+                fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, w // h)
+                nonown[w] = ct.nonowner_max_abs(model, w, io.read, k, qusers=h, owners=lambda dv, fl=fl: fl[dv] > 0.5, pool_users=pool) if fl is not None else {}  # fmt: skip
     snaps = {u: snap(u) for u in lanes}
     for u in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
         for dv in range(k):
             snaps[u][f"r_head_tap@{dv}"] = taps[u][dv]
-    nonown = (
-        {}
-    )  # BEFORE the round: a V2 round writes every lane's pool slot on the chips that serve its pair only, the masked hand-off must leave the other chips at 0
-    for u in lanes:
-        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, u // h)
-        nonown[u] = ct.nonowner_max_abs(model, u, io.read, k, qusers=h, owners=lambda dv, fl=fl: fl[dv] > 0.5, pool_users=pool) if fl is not None else {}  # fmt: skip
+    # nonown[u] (pair-0 lanes only, measured in the loop above): the masked hand-off leaves the other pair's chips at 0.  Pair-1 lanes: their slot j on pair 0's chips is pair 0's own user j, so
+    # a zero check is meaningless there (the 08:56Z WP0b report counted that as a failure: known harness bug); their masking is covered by the pair-0 lanes' owner contract (a pair-1
+    # prefill that wrote into pair 0's chips would corrupt pair 0's rows, which the contract compares)
     x, d, ro_ = torch.tensor(orc["x"], dtype=torch.int64), torch.tensor(orc["d"], dtype=torch.int64), orc["round"]
     got = one_round(x, d)
-    cls0, cls1 = [], []
-    for u in lanes:
-        for cls, lane, key in ((cls0, u, "y0"), (cls1, B + u, "y1")):
-            cls.append(classify_rows([got[key][u]], [ro_[key][u]], ro_["rows"][lane].unsqueeze(0), [got["marg"][lane]], got["rows"][lane].unsqueeze(0), vocab, k)[0]["cls"])  # fmt: skip
-    gate = wp0b_gate.round_gate(orc["x"], orc["d"], ro_, got, cls0, cls1)
+    gate = judge(x, d, ro_, got)
     rec(ev="round", ok=gate["ok"], n=n, B=B, accepted=sum(gate["accepted"]), y0_equal=sum(gate["y0_equal"]), y1_equal_accepted=sum(e and c for e, c in zip(gate["y1_equal"], gate["accepted"])),
         y0_class=gate["y0_class"], y1_class=gate["y1_class"], drafts_equal=gate["drafts_equal"], d0_equal=gate["d0_equal"], d1_equal=gate["d1_equal"],
         oracle=dict(y0=ro_["y0"], y1=ro_["y1"], d0=ro_["d0"], d1=ro_["d1"]), sp4=dict(y0=got["y0"], y1=got["y1"], d0=got["d0"], d1=got["d1"]), secs=[round(ro_["secs"], 3), round(got["secs"], 3)])  # fmt: skip
     ok = bool(gate["ok"])
     for u in lanes:
-        rep = ct.compare(snaps[u], orc["snaps"][u], profile)
-        summ, na = ct.summary(rep), nonown[u]
+        rep = ct.compare(
+            wp0b_gate.mask_odd_tail_ring(snaps[u], n), wp0b_gate.mask_odd_tail_ring(orc["snaps"][u], n), profile
+        )
+        summ, na = ct.summary(rep), nonown.get(u, {})
         cls1_old = wp0b_gate.first_class(res[u], orc["x"][u], marg[u]["gap"], sr.MARGIN_NEAR_TIE)
         new1 = classify_rows(
             [res[u]], [orc["x"][u]], orc["first_row"][u].unsqueeze(0), [marg[u]], frow[u].unsqueeze(0), vocab, k
@@ -445,6 +466,64 @@ def run_equal_v2(a, rec, model, io, driver, chips):
             tap_pcc=[round(ct.pcc(taps[u][0], orc["tap0"][u][0]), 6)], contract_ok=summ["ok"], kinds=summ["kinds"], gdn_skew=ct.gain_skew(rep, "gdn_state"), nonowner_ok=all(v == 0.0 for v in na.values()))  # fmt: skip
     for u in lanes:
         driver.release(f"u{u}")
+
+    def force_accept():
+        """Second pass, d := the first pass's oracle y0 (accepted by construction), R0 = (x, d) and R1 = (y1, d1, positions + 2), oracle vs SP4 state; the SP4 state commits with the oracle's accept flags."""
+        fa_cache = cache.with_name(cache.name.replace("v2users_", "v2fa_"))
+        fa = torch.load(fa_cache, weights_only=False) if fa_cache.exists() and not a.no_cache else None
+        if fa is None:
+            t0 = time.time()
+            x_o, _, pos_o, _ = model.feed_prompts(prompts)  # resets the state, as the first pass' oracle
+            io.sync()
+            if not (pos_o == n).all():
+                raise RuntimeError(f"feed_prompts ended at positions {pos_o.tolist()}, expected {n}")
+            r0 = one_round(x_o, torch.tensor(orc["round"]["y0"], dtype=torch.int64))
+            r1 = one_round(
+                torch.tensor(r0["y1"], dtype=torch.int64), torch.tensor(r0["d1"], dtype=torch.int64), pos + 2
+            )
+            fa = dict(x=x_o.tolist(), r0=r0, r1=r1)
+            torch.save(fa, fa_cache)
+            rec(
+                ev="oracle_fa",
+                secs=round(time.time() - t0, 1),
+                x_same=fa["x"] == orc["x"],
+                accepted_r0=int(sum(r0["acc"])),
+                accepted_r1=int(sum(r1["acc"])),
+            )
+        else:
+            rec(ev="oracle_fa_cached", path=str(fa_cache))
+        model.reset_state()
+        io.sync()
+        for u in lanes:
+            driver.prefill_forward(prompts[u].tolist(), f"f{u}", user=u)
+        io.sync()
+        t = lambda v: torch.tensor(v, dtype=torch.int64)  # noqa: E731
+        d_fa = orc["round"]["y0"]
+        rounds = (
+            ("R0", t(fa["x"]), t(d_fa), fa["r0"], one_round(t(fa["x"]), t(d_fa), acc=fa["r0"]["acc"])),
+            ("R1", t(fa["r0"]["y1"]), t(fa["r0"]["d1"]), fa["r1"], None),
+        )
+        ok_fa = True
+        for i, (name, x_, d_, ro, got_) in enumerate(rounds):
+            if got_ is None:
+                got_ = one_round(x_, d_, pos + 2, acc=ro["acc"])
+            gt = judge(x_, d_, ro, got_)
+            ok_fa &= bool(gt["ok"])
+            rec(ev="round_fa", which=name, ok=gt["ok"], n=n, B=B, accepted=sum(gt["accepted"]), y0_equal=sum(gt["y0_equal"]), y1_equal_accepted=sum(e and c for e, c in zip(gt["y1_equal"], gt["accepted"])),
+                y0_class=gt["y0_class"], y1_class=gt["y1_class"], drafts_equal=gt["drafts_equal"], oracle=dict(y0=ro["y0"], y1=ro["y1"], d0=ro["d0"], d1=ro["d1"]), sp4=dict(y0=got_["y0"], y1=got_["y1"], d0=got_["d0"], d1=got_["d1"]))  # fmt: skip
+        for u in lanes:
+            driver.release(f"f{u}")
+        rec(
+            ev="fa_summary",
+            ok=ok_fa,
+            all_accepted_r0=bool(all(rounds[0][3]["acc"])),
+            accepted_r1=int(sum(fa["r1"]["acc"])),
+            x_same=fa["x"] == orc["x"],
+        )
+        return ok_fa
+
+    if getattr(a, "force_accept", False):
+        ok = force_accept() and ok
     return ok
 
 
@@ -694,6 +773,11 @@ def main():
         help="equal (WP0b): the MtpV2Model build (needs --live B in {4, 8, 16} and the 4-chip ring): SP4 prefill of B users into the V2 state, contract + one V2 round vs the forced-round oracle",
     )
     ap.add_argument("--live", type=int, default=None, help="--v2: the B live users (lanes 0..B-1, B / 2 per QSA pair)")
+    ap.add_argument(
+        "--force-accept",
+        action="store_true",
+        help="--v2: a second pass with d := the oracle's y0 (all users accepted), two rounds per state: the accepted path (y1, 2-row advance, commit) after the SP4 hand-off",
+    )
     ap.add_argument(
         "--tap-router",
         action="store_true",

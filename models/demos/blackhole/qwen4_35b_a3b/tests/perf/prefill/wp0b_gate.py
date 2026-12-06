@@ -14,6 +14,24 @@ from __future__ import annotations
 from typing import Sequence
 
 PASS = ("same", "near_tie")
+QSA_RING_LIVE = (
+    4  # the QSA index ring slot of a user keeps tokens in rows pos % 4 (of [32, 128]); the other rows stay 0
+)
+
+
+def mask_odd_tail_ring(snap: dict, n: int) -> dict:
+    """Copy of ``snap`` with row ``n % 4`` of every ``qsa_index_ring`` item zeroed when ``n`` is odd (HARNESS-ONLY, the product path is untouched).  The oracle's forced prompt feed of an odd-length
+    prompt ends with a forced-reject round that leaves a (draft) key row in ring slot ``n % 4``; the SP4 hand-off leaves that slot empty, the next round's commit writes it before any read, so
+    the difference is benign and not part of the contract.  Every other row is still compared."""
+    if n % 2 == 0:
+        return snap
+    out = dict(snap)
+    for k, v in snap.items():
+        if k.startswith("qsa_index_ring"):
+            v = v.clone()
+            v[n % QSA_RING_LIVE] = 0
+            out[k] = v
+    return out
 
 
 def first_class(own: int, ref: int, own_gap: float | None, near_tie: float) -> str:

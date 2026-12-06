@@ -60,6 +60,39 @@ def test_gate_drafts_are_informational():
     assert r["ok"] and not r["drafts_equal"] and r["d0_equal"] == [True, False] and r["d1_equal"] == [False, True]
 
 
+def test_mask_odd_tail_ring_only_removes_the_ring_slot_residue_of_an_odd_n():
+    ring = torch.zeros(32, 128)
+    ring[:4] = torch.arange(1.0, 513.0).reshape(4, 128)
+    snap = {"qsa_index_ring[3]@0": ring, "qsa_index_keys[3]@0": torch.ones(2, 128), "position": 7}
+    assert g.mask_odd_tail_ring(snap, 6) is snap  # even n: nothing to mask
+    m = g.mask_odd_tail_ring(snap, 7)  # odd n: row 7 % 4 = 3 zeroed, in a copy
+    assert (
+        not m["qsa_index_ring[3]@0"][3].any()
+        and (m["qsa_index_ring[3]@0"][:3] == ring[:3]).all()
+        and snap["qsa_index_ring[3]@0"][3].any()
+    )
+    assert m["qsa_index_keys[3]@0"] is snap["qsa_index_keys[3]@0"] and m["position"] == 7
+
+
+@pytest.mark.parametrize(
+    "row, passes", [(3, True), (0, False), (31, False)]
+)  # n = 7: the residue row is 3; a mutation in any other row (live or dead) still fails
+def test_mask_odd_tail_ring_still_fails_a_mutation_in_another_row(su, row, passes):
+    ring = torch.zeros(32, 128)
+    ring[:4] = torch.randn(4, 128, generator=torch.Generator().manual_seed(3))
+    other = ring.clone()
+    other[row] = torch.randn(128, generator=torch.Generator().manual_seed(4)) * 3
+    cmp = lambda a, b: su.ct.ok(su.ct.compare({"qsa_index_ring[3]@0": a}, {"qsa_index_ring[3]@0": b}))  # noqa: E731
+    assert (
+        cmp(
+            g.mask_odd_tail_ring({"qsa_index_ring[3]@0": ring}, 7)["qsa_index_ring[3]@0"],
+            g.mask_odd_tail_ring({"qsa_index_ring[3]@0": other}, 7)["qsa_index_ring[3]@0"],
+        )
+        == passes
+    )
+    assert not cmp(ring, other)  # unmasked: all three fail
+
+
 def test_first_class():
     assert g.first_class(5, 5, 0.0, 0.25) == "same"
     assert g.first_class(5, 6, 0.2, 0.25) == "near_tie"
@@ -90,10 +123,10 @@ class FakeModel:
 
     layer_ids = [0, 1, 2, 3]
 
-    def __init__(self, B, n, y0_bad=(), near=()):
-        self.B, self.n, self.y0_bad, self.near = B, n, set(y0_bad), set(near)
+    def __init__(self, B, n, y0_bad=(), near=(), y1_bad=()):
+        self.B, self.n, self.y0_bad, self.near, self.y1_bad = B, n, set(y0_bad), set(near), set(y1_bad)
         self.state, self.sp4, self.lane_tok, self.lane_alt = None, {}, {}, {}
-        self.commits, self.rounds, self.feeds = [], 0, 0
+        self.commits, self.rounds, self.feeds, self.pos_seen = [], 0, 0, []
 
     def reset_state(self):
         self.state, self.sp4, self.lane_tok, self.lane_alt = None, {}, {}, {}
@@ -119,8 +152,10 @@ class FakeModel:
     def round(self, x, d, pos):
         B = self.B
         kind, prompts = self.state
-        y0 = [tok(p, 2) + (1000 if kind == "sp4" and u in self.y0_bad else 0) for u, p in enumerate(prompts)]
-        y1 = [tok(p, 3) for p in prompts]
+        self.pos_seen.append(np.asarray(pos).copy())
+        off = 10 * int(pos[0] - self.n)  # a later round (positions + 2) gives other tokens
+        y0 = [tok(p, 2) + off + (1000 if kind == "sp4" and u in self.y0_bad else 0) for u, p in enumerate(prompts)]
+        y1 = [tok(p, 3) + off + (1000 if kind == "sp4" and u in self.y1_bad else 0) for u, p in enumerate(prompts)]
         for u in range(B):
             self.lane_tok[u], self.lane_tok[B + u] = y0[u], y1[u]
             if kind == "orc" and u in self.near:
@@ -145,7 +180,18 @@ class FakeDriver:
         self.released.append(rid)
 
 
-def make_run(su, monkeypatch, tmp_path, B=4, n=6, nonowner_bad=False, snap_noise=False, **kw):
+def make_run(
+    su,
+    monkeypatch,
+    tmp_path,
+    B=4,
+    n=6,
+    nonowner_bad=False,
+    snap_noise=False,
+    force_accept=False,
+    ring_residue=False,
+    **kw,
+):
     model = FakeModel(B, n, **kw)
 
     def lane_margins(m, io, lanes, rows=None):
@@ -179,11 +225,21 @@ def make_run(su, monkeypatch, tmp_path, B=4, n=6, nonowner_bad=False, snap_noise
                 8, 128, 128, generator=torch.Generator().manual_seed(99)
             )  # a broken hand-off
         s.update({"position": n_, "ple_host_tail": p[-2:].copy()})
+        ring = torch.zeros(32, 128)
+        ring[:4] = torch.randn(4, 128, generator=torch.Generator().manual_seed(int(p.sum()) + 1))
+        if (
+            ring_residue and m.state[0] == "orc" and n_ % 2
+        ):  # the oracle's odd-tail forced-reject round leaves a draft row in slot n % 4
+            ring[n_ % 4] = torch.randn(128, generator=torch.Generator().manual_seed(77))
+        s["qsa_index_ring[3]@0"] = ring
         return s
 
-    nonowner = lambda m, u, read, devices, qusers, owners, pool_users: {
-        "kv[3]@2": 1.0 if nonowner_bad and u == 0 else 0.0
-    }  # noqa: E731
+    nonowner_calls = []
+
+    def nonowner(m, u, read, devices, qusers, owners, pool_users):
+        nonowner_calls.append((u, len(m.sp4)))  # (lane, how many users were prefilled at that moment)
+        return {"kv[3]@2": 1.0 if nonowner_bad and u == 0 else 0.0}
+
     monkeypatch.setattr(su, "lane_margins", lane_margins)
     monkeypatch.setattr(su, "lane_taps", lane_taps)
     monkeypatch.setattr(su.sr, "prompt_tokens", lambda n_, seed, text=False: np.arange(n_) * (seed + 3) + seed * 17)
@@ -191,7 +247,16 @@ def make_run(su, monkeypatch, tmp_path, B=4, n=6, nonowner_bad=False, snap_noise
     monkeypatch.setattr(su.ct, "qsa_pool_users", lambda m, read: 8)
     monkeypatch.setattr(su.ct, "nonowner_max_abs", nonowner)
     monkeypatch.setattr(su.gdn_p3, "enabled", lambda: True)
-    a = NS(live=B, n=n, seed=0, chips="0,1,2,3", layer_ids="0,1,2,3", cache=str(tmp_path), no_cache=False)
+    a = NS(
+        live=B,
+        n=n,
+        seed=0,
+        chips="0,1,2,3",
+        layer_ids="0,1,2,3",
+        cache=str(tmp_path),
+        no_cache=False,
+        force_accept=force_accept,
+    )
     ev, io = [], NS(k=4, read=None, sync=lambda: None)
 
     def run(model=model):
@@ -199,6 +264,7 @@ def make_run(su, monkeypatch, tmp_path, B=4, n=6, nonowner_bad=False, snap_noise
         ok = su.run_equal_v2(a, lambda **k_: ev.append(k_), model, io, driver, [0, 1, 2, 3])
         return ok, driver
 
+    model.nonowner_calls = nonowner_calls
     return model, ev, run
 
 
@@ -273,3 +339,60 @@ def test_run_equal_v2_near_tie_y0_flip_passes(su, monkeypatch, tmp_path):
     ok, _ = run()
     users = by(ev, "user")
     assert ok and users[1]["follow_class"][0] == "near_tie" and not by(ev, "round")[0]["y0_equal"] == 4
+
+
+def test_run_equal_v2_checks_the_nonowner_zeros_of_pair_0_while_pair_1_is_still_empty(su, monkeypatch, tmp_path):
+    model, ev, run = make_run(su, monkeypatch, tmp_path, B=4)
+    ok, _ = run()
+    assert ok and model.nonowner_calls == [
+        (0, 2),
+        (1, 2),
+    ]  # pair-0 lanes only, after the last pair-0 prefill and before the first pair-1 prefill
+    assert [e["nonowner_ok"] for e in by(ev, "user")] == [True] * 4
+
+
+def test_run_equal_v2_odd_n_ring_residue_is_masked_but_not_other_ring_rows(su, monkeypatch, tmp_path):
+    model, ev, run = make_run(su, monkeypatch, tmp_path, n=7, ring_residue=True)
+    ok, _ = run()
+    assert ok and all(e["contract_ok"] for e in by(ev, "user"))
+    model, ev, run = make_run(
+        su, monkeypatch, tmp_path / "even", n=6, ring_residue=True
+    )  # even n: the fake leaves no residue (and no mask is applied)
+    assert run()[0]
+
+
+def test_run_equal_v2_force_accept_runs_two_accepted_rounds_per_state(su, monkeypatch, tmp_path):
+    model, ev, run = make_run(su, monkeypatch, tmp_path, force_accept=True)
+    ok, driver = run()
+    assert ok
+    r0, r1 = by(ev, "round_fa")
+    assert (
+        (r0["which"], r1["which"]) == ("R0", "R1") and r0["accepted"] == 4 and r0["y1_equal_accepted"] == 4
+    )  # every user accepted (d := the oracle's y0)
+    summ = by(ev, "fa_summary")[0]
+    assert summ["ok"] and summ["all_accepted_r0"] and by(ev, "oracle_fa") and by(ev, "oracle_fa")[0]["x_same"]
+    assert [list(p) for p in model.pos_seen[-4:]] == [
+        [6] * 4,
+        [8] * 4,
+    ] * 2  # oracle R0 / R1, then the SP4 state's R0 / R1 at positions + 2
+    c = model.commits  # [first pass: oracle, SP4, force-accept: oracle R0, R1, SP4 R0, R1]
+    assert (
+        c[2].all() and c[4].all() and (c[3] == c[5]).all()
+    )  # R0 accepted everywhere; the SP4 state commits R1 with the oracle's flags
+    assert driver.released == [f"u{u}" for u in range(4)] + [f"f{u}" for u in range(4)]
+    feeds = model.feeds
+    ev.clear()
+    assert (
+        run()[0] and model.feeds == feeds and by(ev, "oracle_fa_cached") and not by(ev, "oracle_fa")
+    )  # both oracle caches reused
+
+
+def test_run_equal_v2_force_accept_catches_a_y1_error_the_first_pass_cannot_see(su, monkeypatch, tmp_path):
+    model, ev, run = make_run(
+        su, monkeypatch, tmp_path, y1_bad=[1]
+    )  # lane 1 is REJECTED in the first pass (d = y0 + 1): its y1 is not gated there
+    assert run()[0]
+    model, ev, run = make_run(su, monkeypatch, tmp_path / "fa", y1_bad=[1], force_accept=True)
+    ok, _ = run()
+    assert not ok and by(ev, "round_fa")[0]["y1_class"][1] == "REAL" and not by(ev, "fa_summary")[0]["ok"]
+    assert by(ev, "round")[0]["ok"]  # the first pass alone still passes
