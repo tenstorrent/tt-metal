@@ -448,12 +448,21 @@ def _asks(lowres, refine, sampler="lcm"):
         ({"env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(8, 3)}, False),  # the off switch
         ({"env": _asks(8, 3, "euler")}, False),
         ({"env": _asks(8, 3, None)}, False),  # no sampler named: Euler
-        ({"forwards": 4, "env": _asks(4, 3)}, False),
         ({"forwards": 6, "env": _asks(6, 3)}, False),
         ({"env": _asks(4, 3)}, False),  # 4 + 4 + 3: the first pass leaves forwards for full size
         ({"env": _asks(8, 2)}, False),
         ({"env": _asks(8, 0)}, False),
         ({"forwards": 4, "env": {}}, False),  # one pass
+        # A start frame, 4 + 3 forwards with LCM: at 10 s 1344x768 alone.
+        ({"forwards": 4, "env": _asks(4, 3)}, True),
+        ({"forwards": 4, "env": _asks(4, 3, "euler")}, False),
+        ({"forwards": 4, "env": _asks(4, 3, None)}, False),
+        ({"forwards": 4, "env": _asks(4, 3), "seconds": 5}, False),
+        ({"forwards": 4, "env": _asks(4, 3), "seconds": 15}, False),
+        ({"forwards": 4, "env": {PROMPT_KEYFRAMES_ENV: "1"} | _asks(4, 3)}, False),
+        ({"forwards": 4, "env": _asks(4, 3), "size": (768, 1344)}, False),
+        ({"forwards": 4, "env": _asks(4, 2)}, False),
+        ({"last_frame": True, "forwards": 4, "env": _asks(4, 3)}, False),
         # A start and a last frame: 3 + 1 forwards with Euler at 10 s 1344x768 alone.
         ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler")}, True),
         ({"last_frame": True, "forwards": 3, "env": _asks(3, 1, None)}, True),

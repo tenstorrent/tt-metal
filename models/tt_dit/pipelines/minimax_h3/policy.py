@@ -232,17 +232,20 @@ PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 #: request from the same noise at 10 s 1344x768 on three seeds (background kept, still-pixel flicker, fur detail,
 #: motion) under the listed sampler alone, the start-frame jobs (8 + 3 forwards, LCM) at 5 s on one seed too; no other
 #: length is measured.
+#: ErosMax's start-frame job of 4 + 3 forwards (LCM) keeps its background there on all three seeds (on none with the
+#: frame in the prompt) with 30% less flicker on the fur, and is listed at that length alone.
 #: ErosMax's jobs with a start and a last frame (3 + 1 forwards and one pass of 4, Euler) are level with their
 #: frames-in-prompt clips there (background kept, last frame within 0.2 dB) with 23% and 7% less flicker on the fur,
 #: and are listed at that length alone.
 #: Mystic 0.25's is listed for its flicker at 10 s, cut by over 60% on three seeds, though two lines miss there: the
 #: background is kept on 1 of 3 seeds (on none with the frames in the prompt) and the head fur at frame 120 falls 18%.
-#: Neither start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only clip
-#: kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and flickered
-#: twice as much on one.
+#: Neither 8 + 3 start-frame job is listed at 768x1344: on a second picture and two seeds there, Mystic's text-only
+#: clip kept less background than its frames-in-prompt clip on both seeds, and ErosMax's kept half as much and
+#: flickered twice as much on one.
 PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]] = {
     EROS_MAX_V1_TURBO: (
         ((1344, 768), None, ("first",), 8, 8, 3, "lcm"),
+        ((1344, 768), 10, ("first",), 4, 4, 3, "lcm"),
         ((1344, 768), 10, ("first", "last"), 3, 3, 1, "euler"),
         ((1344, 768), 10, ("first", "last"), 0, 4, 0, "euler"),
     ),
