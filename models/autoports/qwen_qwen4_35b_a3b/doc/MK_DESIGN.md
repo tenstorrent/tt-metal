@@ -980,6 +980,12 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   [in-program marks, not traced; the traced stack measurement decides]. The test_mk_matvec summary line in this job
   was lost to the tail filter: device teardown logs print after pytest's summary. It is rerun with a grep in
   mv_default for both ALIGN unset and 1.
+- GR feed landing vs QSA L1 (decode hang review, 12-06): x_land (X_LAND, e.g. 0x16B800, 32 KB at B=8) is a live
+  ttnn L1 tensor sharded on exactly b.rect_cores. That is the same reader rectangles the GR feeds multicast / unicast
+  into, QSA idle cores included, held for the whole program. QSA's buffers are allocator tensors (lockstep over all
+  cores, so disjoint), and tt-metal validate_circular_buffer_region fails a launch whose static CBs reach the lowest
+  occupied L1 address. So no QSA CB or tensor can overlap it; only an unchecked raw-address write could, and QSA's
+  runtime args take every address from buffer_address(). No L1 map run (coordinator: the structural argument suffices).
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
