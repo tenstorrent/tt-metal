@@ -3,7 +3,10 @@
 """ONE prefill entry for every host path (demo, server, B7 evals): ``prefill_batch(model, prompts, driver=, io=)`` -> ``Prefilled``, consumed by
 ``model.generate(.., prefilled=pf)`` (plain ``Qwen4Model``) or ``model.generate_mtp(.., prefilled=pf)`` (``MtpV2Model``).
 
-``QWEN4_PREFILL`` (default ``decode`` = OFF: the old prompt feed, bit-for-bit) | ``sp4``:
+``QWEN4_PREFILL`` (default ``DEFAULT_MODE`` = ``decode`` = OFF until the gates pass: the old prompt feed, bit-for-bit) | ``sp4`` | ``auto``:
+* ``auto``: SP4 iff ``min(len) >= AUTO_FACTOR x B`` (B = prompts in the batch), else the decode feed.  SP4 prefills the users SERIAL (~0.22-0.33 s per user) while the traced decode
+  feed advances all B at once (~24 ms per position), so SP4 loses TTFT below n ~ 9-14 x B (measured D-84 / gsm5_*; ``ttft_sweep`` measures the flip on chips).  V2 batches of unequal
+  lengths always take SP4 (the old V2 feed needs one length).
 * plain: U serial SP4 prefills (``driver.prefill_forward(prompt[:p], .., user=lane)``) with the common prefix ``p = min(len)`` (``lockstep.choose_p``), then the lanes decode in
   lockstep from position ``p`` and teacher-force their remaining prompt tokens (``lockstep.decode`` semantics, inside ``Qwen4Model.generate``).  Under the flag EVERY ``n >= 1`` goes
   through SP4 (the driver pads the last chunk to 128 rows with ``n_real`` masking); ``QWEN4_PREFILL_MIN_N`` still wins when it is set (a floor, below it prefill-by-decode).
@@ -15,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,19 +28,23 @@ import numpy as np
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import lockstep
 
 PREFILL_ENV, STRICT_ENV = "QWEN4_PREFILL", "QWEN4_PREFILL_STRICT"
-MODES = ("decode", "sp4")
+MODES = ("decode", "sp4", "auto")
+DEFAULT_MODE = (
+    "decode"  # the product flip (after the chip gates) is this constant: "sp4" (the user's directive) or "auto"
+)
+AUTO_FACTOR = 12  # auto: SP4 from n >= 12 x B (the measured break-even is ~9-14 x B)
 
 
 def mode(override: str | None = None) -> str:
-    m = (override or os.environ.get(PREFILL_ENV, "decode")).lower()
+    m = (override or os.environ.get(PREFILL_ENV, DEFAULT_MODE)).lower()
     if m not in MODES:
         raise ValueError(f"{PREFILL_ENV} must be one of {MODES}, got {m!r}")
     return m
 
 
-def floor() -> int | None:
-    """The ``choose_p`` floor under ``QWEN4_PREFILL=sp4``: 0 (any n), unless ``QWEN4_PREFILL_MIN_N`` is set (then that value, via ``None``)."""
-    return None if lockstep.MIN_N_ENV in os.environ else 0
+def floor(m: str = "sp4", users: int = 1) -> int | None:
+    """The ``choose_p`` floor: ``sp4`` 0 (any n), ``auto`` ``AUTO_FACTOR x users``; ``QWEN4_PREFILL_MIN_N`` wins when set (returned as ``None``)."""
+    return None if lockstep.MIN_N_ENV in os.environ else (AUTO_FACTOR * users if m == "auto" else 0)
 
 
 @dataclass
@@ -86,13 +94,18 @@ def prefill_batch(
     if not lens or min(lens) == 0:
         raise ValueError("empty prompt")
     t0 = time.perf_counter()
-    if mode(mode_) == "decode":
+    m = mode(mode_)
+    if m == "decode":
         return _old_feed(
             model, prompts, v2, t0, dict(ev="prefill_policy", mode="decode", reason=f"{PREFILL_ENV}=decode")
         )
     if driver is None:
         raise ValueError(f"{PREFILL_ENV}=sp4 needs the SP4 driver (entry.attach)")
-    p, policy = lockstep.choose_p(lens, None if v2 else requested, floor() if floor_ is None else floor_)
+    p, policy = lockstep.choose_p(lens, None if v2 else requested, floor(m, len(prompts)) if floor_ is None else floor_)
+    if not p and v2 and len(set(lens)) > 1:  # the old V2 feed needs ONE length: SP4 (per-user n) is the only route
+        p, policy = lockstep.choose_p(lens, None, 0)
+        policy["reason"] += " (V2 mixed lengths: no decode-feed route)"
+    policy["requested_mode"] = m
     rec(**policy)
     if not p:
         return _old_feed(model, prompts, v2, t0, policy)
@@ -164,3 +177,62 @@ def attach(model, mesh, ms, chips, holder, topo, *, chunk: int = 4096, g_offset=
     g = sp4_dev.PRODUCT_G_OFFSET if g_offset is None else g_offset
     driver, _, _ = sp4_dev.build_driver(model, io, chunk, lanes=model.opts.live, g_offset=g)
     return driver, io
+
+
+# ------------------------------------------------------------------------------------------------ TTFT measurement (chip windows)
+def flip_n(cells: list[tuple[int, float, float]]) -> str:
+    """Prompt length at which SP4 starts to beat the decode feed: ``cells`` = [(n, sp4_s, feed_s)] ascending in n.  Linear interpolation of ``feed - sp4`` between the bracketing cells."""
+    d = [(n, f - a) for n, a, f in cells]
+    if all(x > 0 for _, x in d):
+        return f"< {d[0][0]} (SP4 wins everywhere measured)"
+    if all(x <= 0 for _, x in d):
+        return f"> {d[-1][0]} (the decode feed wins everywhere measured)"
+    for (n0, d0), (n1, d1) in zip(d, d[1:]):
+        if d0 <= 0 < d1:
+            return f"~{n0 + (n1 - n0) * (-d0) / (d1 - d0):.0f} (between {n0} and {n1})"
+    return "non-monotonic: see the cells"
+
+
+def _feed_plain(model, prompts, io) -> float:
+    """The decode feed of ``Qwen4Model.generate`` for equal-length prompts: n teacher-forced steps (traced when the model is), seconds to the state after the prompt."""
+    import torch
+
+    model.reset_state()
+    cur = torch.zeros(model.opts.users, dtype=torch.int64)
+    t0 = time.perf_counter()
+    for pos in range(len(prompts[0])):
+        for u, x in enumerate(prompts):
+            cur[u] = int(x[pos])
+        model.step(cur, pos)
+    _sync(io)
+    return time.perf_counter() - t0
+
+
+def ttft_sweep(
+    model, driver, io, ns, *, seed: int = 0, v2: bool | None = None, v2_eager_max: int = 128, rec=print
+) -> list[dict]:
+    """Per prompt length n (B = the model's live users, equal-length random token ids): seconds of SP4 (``prefill_batch``, serial users) vs the decode feed (plain: n traced steps;
+    V2: ``feed_prompts`` traced forced rounds = H5b, and the eager feed for n <= ``v2_eager_max``).  The FIRST feed is cold (trace capture, one per process) and is reported
+    separately (``feed_cold_s``).  One record per n through ``rec``; returns them."""
+    v2 = hasattr(model, "feed_prompts") if v2 is None else v2
+    B, rng = model.B if v2 else model.opts.live, random.Random(seed)
+    out, cold = [], None
+    for n in ns:
+        prompts = [[rng.randrange(1000, 150000) for _ in range(n)] for _ in range(B)]
+        r = dict(ev="ttft_cell", kind="v2" if v2 else "plain", B=B, n=n)
+        if v2:
+            if cold is None:
+                cold = model.feed_prompts(prompts, prefill="forced_traced")[3]
+                r["feed_cold_s"] = round(cold, 3)
+            r["feed_s"] = round(model.feed_prompts(prompts, prefill="forced_traced")[3], 3)
+            if n <= v2_eager_max:
+                r["feed_eager_s"] = round(model.feed_prompts(prompts)[3], 3)
+        else:
+            if cold is None:
+                cold = _feed_plain(model, prompts, io)
+                r["feed_cold_s"] = round(cold, 3)
+            r["feed_s"] = round(_feed_plain(model, prompts, io), 3)
+        r["sp4_s"] = round(prefill_batch(model, prompts, driver=driver, io=io, mode_="sp4", strict=True).prefill_s, 3)
+        rec(**r)
+        out.append(r)
+    return out

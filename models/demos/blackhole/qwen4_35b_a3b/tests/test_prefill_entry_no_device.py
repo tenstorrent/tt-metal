@@ -171,3 +171,55 @@ def test_v2_entry_per_user_n_and_generate_mtp(expect_error):
     assert m.rounds[0].tolist() == lens and m.rounds[1].tolist() == [n + 1 for n in lens]  # forced reject: +1 each
     with expect_error(ValueError):
         mtp_v2.MtpV2Model.generate_mtp(m, prompts, 5)  # the old feed still wants one length
+
+
+def test_auto_mode_floor_is_12_x_b_and_v2_mixed_forces_sp4(monkeypatch):
+    short, long_ = [[1, 2, 3, 4, 5]] * USERS, [list(range(100))] * USERS  # floor = 12 x 8 = 96
+    m = FakeModel()
+    drv = FakeDriver(m)
+    pf = entry.prefill_batch(m, short, driver=drv, mode_="auto")
+    assert (pf.mode, pf.p, pf.policy["requested_mode"], drv.calls) == ("decode", 0, "auto", [])
+    assert pf.policy["min_n"] == entry.AUTO_FACTOR * USERS
+    assert entry.prefill_batch(m, long_, driver=drv, mode_="auto").p == 100
+    monkeypatch.setenv(lockstep.MIN_N_ENV, "0")
+    assert entry.prefill_batch(m, short, driver=drv, mode_="auto").p == 5  # QWEN4_PREFILL_MIN_N wins
+    monkeypatch.delenv(lockstep.MIN_N_ENV)
+    monkeypatch.setenv(entry.PREFILL_ENV, "auto")
+    assert entry.mode() == "auto" and entry.prefill_batch(m, short, driver=drv).p == 0
+    v2, mixed = FakeV2(), [[1, 2, 3]] * (USERS - 1) + [[1, 2, 3, 4]]
+    pf = entry.prefill_batch(
+        v2, mixed, driver=FakeDriver(v2), mode_="auto"
+    )  # below the floor, but the V2 feed cannot take unequal lengths
+    assert pf.mode == "sp4" and pf.pos.tolist() == [3] * (USERS - 1) + [4] and "V2 mixed" in pf.policy["reason"]
+
+
+def test_flip_n():
+    assert entry.flip_n([(34, 1.0, 0.5), (128, 1.0, 1.0), (1024, 1.0, 5.0)]).startswith("~128")
+    assert entry.flip_n([(34, 1.0, 0.5), (128, 1.0, 1.0), (512, 1.0, 3.0)]).startswith("~128")
+    assert entry.flip_n([(100, 1.0, 2.0), (200, 1.0, 3.0)]).startswith("< 100")
+    assert entry.flip_n([(100, 2.0, 1.0), (200, 3.0, 2.0)]).startswith("> 200")
+    assert entry.flip_n([(100, 6.0, 2.0), (500, 6.0, 8.0)]).startswith("~367")  # d = feed - sp4: -4 -> +2
+
+
+class FakeFeedV2(FakeV2):
+    def feed_prompts(self, prompts, prefill="eager"):
+        return None, None, None, 0.5 if prefill == "forced_traced" else 0.9
+
+
+def test_ttft_sweep_records():
+    recs = []
+    m = FakeModel()
+    out = entry.ttft_sweep(m, FakeDriver(m), None, [4, 6], rec=lambda **k: recs.append(k))
+    assert [(r["kind"], r["B"], r["n"]) for r in out] == [("plain", USERS, 4), ("plain", USERS, 6)] and recs == out
+    assert (
+        "feed_cold_s" in out[0]
+        and "feed_cold_s" not in out[1]
+        and all(r["sp4_s"] >= 0 and r["feed_s"] >= 0 for r in out)
+    )
+    v = FakeFeedV2()
+    out = entry.ttft_sweep(v, FakeDriver(v), None, [4, 300], rec=lambda **k: None)
+    assert (out[0]["feed_s"], out[0]["feed_eager_s"], out[0]["feed_cold_s"]) == (
+        0.5,
+        0.9,
+        0.5,
+    ) and "feed_eager_s" not in out[1]

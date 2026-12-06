@@ -41,6 +41,19 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG, SNAPSH
 ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"  # converter output (<root>/<unit>/<tensor>/{manifest.json, chipK.tensorbin})
 
 
+def ttft_sweep(a, model, driver, io):
+    """``--ttft-sweep n1,n2,..``: per prompt length the seconds of SP4 vs the decode feed (V2: H5b forced rounds + eager) for the model's B users, one json line per n (entry.ttft_sweep)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
+
+    def rec(**k):
+        print(json.dumps(k), flush=True)
+        if a.json:
+            with open(a.json, "a") as f:
+                f.write(json.dumps(k) + "\n")
+
+    entry.ttft_sweep(model, driver, io, [int(x) for x in a.ttft_sweep.split(",")], rec=rec)
+
+
 def load_prompts(a):
     if a.prompts_file:
         prompts = json.load(open(a.prompts_file))
@@ -197,12 +210,16 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None, sp4=False):
     pf = None
     if sp4:
         driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk)
+        if a.ttft_sweep:
+            ttft_sweep(a, model, driver, io)
+            model.close()
+            return
         pf = entry.prefill_batch(
             model,
             prompts,
             driver=driver,
             io=io,
-            mode_="sp4",
+            mode_=entry.mode(a.prefill),
             rec=lambda **k: print("  prefill", json.dumps(k), flush=True),
         )
     res = model.generate_mtp(
@@ -213,7 +230,7 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None, sp4=False):
     out = dict(ring=ms is not None, layers=a.layers, live=B, rows=2 * B, trace=opts.use_trace, rounds=len(res.rounds),
                tokens_per_round_per_user=round(tpr, 3), loop_acceptance=round(float(acc.mean()), 4),
                alpha_per_user=[round(float(x), 3) for x in acc.mean(0)], prefill_s=round(res.prefill_s, 2), rounds_s=round(res.rounds_s, 2),
-               prefill=pf.mode if pf is not None else "decode")  # fmt: skip
+               prefill=pf.mode if pf is not None else "decode", ttft_s=round(res.prefill_s, 3))  # fmt: skip
     steady = [b - x for x, b in zip(stamps, stamps[1:])][4:]
     if opts.use_trace and steady:
         med = statistics.median(steady)
@@ -255,9 +272,14 @@ def main():
     ap.add_argument("--prompts-file", default=None)
     ap.add_argument(
         "--prefill",
-        choices=("decode", "sp4"),
+        choices=("decode", "sp4", "auto"),
         default=None,
-        help="decode (prefill by decode, default) | sp4 (1x4 sequence-parallel prefill, --ring only); env QWEN4_PREFILL",
+        help="decode (prefill by decode, default) | sp4 (1x4 sequence-parallel prefill, --ring only) | auto (sp4 iff min(len) >= 12 x B); env QWEN4_PREFILL",
+    )
+    ap.add_argument(
+        "--ttft-sweep",
+        default=None,
+        help="n1,n2,..: measure SP4 vs the decode feed per prompt length instead of generating (needs --prefill sp4 --ring)",
     )
     ap.add_argument(
         "--prefill-chunk", type=int, default=4096, help="--prefill sp4: tokens per prefill chunk (multiple of 128)"
@@ -349,9 +371,14 @@ def main():
     pipelined = not a.sync and os.environ.get("QWEN4_PIPELINED", "1") == "1"
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
 
-    sp4 = entry.mode(a.prefill) == "sp4"
+    sp4 = entry.mode(a.prefill) in (
+        "sp4",
+        "auto",
+    )  # auto = SP4 iff min(len) >= 12 x B (entry.floor); the batch decides inside prefill_batch
     if sp4 and not a.ring:
-        raise SystemExit("--prefill sp4 needs --ring (the 1x4 mesh)")
+        raise SystemExit("--prefill sp4|auto needs --ring (the 1x4 mesh)")
+    if a.ttft_sweep and entry.mode(a.prefill) != "sp4":
+        raise SystemExit("--ttft-sweep needs --prefill sp4")
 
     prompts = load_prompts(a)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3
@@ -413,12 +440,16 @@ def main():
         pf = None
         if sp4:
             driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk)
+            if a.ttft_sweep:
+                ttft_sweep(a, model, driver, io)
+                model.close()
+                return
             pf = entry.prefill_batch(
                 model,
                 prompts,
                 driver=driver,
                 io=io,
-                mode_="sp4",
+                mode_=entry.mode(a.prefill),
                 rec=lambda **k: print("  prefill", json.dumps(k), flush=True),
             )
         res = model.generate(prompts, a.new_tokens, pipelined=pipelined, prefilled=pf)
@@ -433,6 +464,10 @@ def main():
         )
         summary = dict(chip=a.chip, layers=a.layers, users=len(prompts), ring=a.ring, trace=not a.no_trace, pipelined=pipelined,
                        device_feed=opts.device_feed, early_positions=opts.early_positions, ple_mode=opts.ple_mode, **t)  # fmt: skip
+        longest = max(
+            len(p) for p in prompts
+        )  # time to the first generated token of the slowest lane: the prefill (SP4) + the steps up to position longest - 1
+        summary.update(ttft_s=round((pf.prefill_s if pf is not None else 0.0) + sum(r.wall_s for r in res.steps if r.pos < longest), 3), prompt_len=[min(map(len, prompts)), longest])  # fmt: skip
         if pf is not None:
             summary.update(
                 prefill=pf.mode, prefill_p=pf.p, prefill_s=round(pf.prefill_s, 3), prefill_fell_back=pf.fell_back
