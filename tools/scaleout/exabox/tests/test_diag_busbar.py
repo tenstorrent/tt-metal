@@ -630,7 +630,7 @@ class TestPoll(SensorCase):
         with open(lock, "a+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.truncate(0)
-            f.write("tray-test pid 4242\n")
+            f.write("caller pid 4242\n")
             f.flush()
             poller.start()
             time.sleep(0.5)
@@ -638,7 +638,7 @@ class TestPoll(SensorCase):
         stop.set()
         poller.join(5)
         self.assertTrue(poll.gaps)
-        self.assertIn("tray-test pid 4242", poll.gaps[0])
+        self.assertIn("caller pid 4242", poll.gaps[0])
 
 
 if __name__ == "__main__":

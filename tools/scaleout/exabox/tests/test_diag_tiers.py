@@ -605,7 +605,7 @@ class TestStageOrder(unittest.TestCase):
         ), mock.patch.object(diag_runner, "call_hook", hook):
             _rc, report = run_weekly(
                 tt_smi_path="/usr/bin/true",
-                skip_triage=True,  # tray-test passes it with --stage-order and still gets the end reset
+                skip_triage=True,  # a caller passes it with --stage-order and still gets the end reset
                 skip_qsfp_tests=True,
                 skip_sys_triage=True,
                 stage_order="reset,end",

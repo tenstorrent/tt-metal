@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Tray power through the in-band BMC (``ipmitool raw 0x06 0x52``, root or ``sudo -n``): each tray's two HSCs, its
-CPLD's VR power-good byte and the bricks, under ``$HSC_I2C_LOCK`` (tray-test's lock: overlapping I2C write-reads latch a
-comm fault). The only writes are CLEAR_FAULTS, once after the load, and the brick mux select, restored after."""
+CPLD's VR power-good byte and the bricks, under ``$HSC_I2C_LOCK`` (the lock a caller's tools use: overlapping I2C
+write-reads latch a comm fault). The only writes are CLEAR_FAULTS, once after the load, and the brick mux select,
+restored after."""
 from __future__ import annotations
 
 import fcntl
