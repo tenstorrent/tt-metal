@@ -223,3 +223,16 @@ def test_forced_copy_method_skips_fill_without_caching_a_fallback(ops, monkeypat
     assert reset_fast.STATS["fallback"] == 0 and not reset_fast._method  # a measurement mode, not a refusal
     monkeypatch.delenv(reset_fast.METHOD_ENV)
     assert reset_fast.zero_(T("b")) == "fill"
+
+
+def test_lever_defaults_leave_the_reset_default_to_the_model(monkeypatch):
+    """The base ``LEVER_DEFAULTS`` / ``HC_LEVERS`` (``apply_lever_defaults``) never set ``QWEN4_RESET``: an unset value stays 'the model's own default' (plain device, V2 host)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
+
+    env = {k: v for k, v in os.environ.items() if k != reset_fast.ENV}
+    monkeypatch.setattr(os, "environ", env)  # apply_lever_defaults writes os.environ: keep it out of the other tests
+    M.apply_lever_defaults(4)
+    M.apply_lever_defaults(32)
+    assert reset_fast.ENV not in env and reset_fast.ENV not in dict(M.LEVER_DEFAULTS) | dict(M.HC_LEVERS)
+    assert env["QWEN4_MF_DEAD_FOLD"] == "1" and env["QWEN4_V2_READ0"] == "8"  # the base levers did land
+    assert not reset_fast.device()  # outside a model's reset the module default is still host

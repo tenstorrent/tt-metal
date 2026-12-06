@@ -156,6 +156,10 @@ class FakeV2(FakeModel):
     def commit(self, pos, acc):
         pass
 
+    final_chip_check = (
+        mtp_v2.MtpV2Model.final_chip_check
+    )  # base (QWEN4_V2_READ0): the real method; a no-op without ``check_chips``
+
 
 def test_v2_entry_per_user_n_and_generate_mtp(expect_error):
     rng = random.Random(0)
