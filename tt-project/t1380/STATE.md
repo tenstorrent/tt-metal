@@ -1,5 +1,5 @@
 # t1380 STATE (read only this on a wake; never open NOTES.md, tables, logs or JSON whole; no Read tool on them)
-Updated 21:41 PST 12-05 (run 5008; the 21:20 PST update: each shape's motion row and sulphur note go out by the detached post job).
+Updated 22:11 PST 12-05 (run 5012; the 22:05 PST update: read the scoring state, post `RATE:`, hand off waiting on t1380post2).
 BT=/home/smarton/fasth3/private/blur-textonly  OUT=/home/smarton/fasth3/data/t1380/out  D=tt-project/t1380
 Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:%M PST'`.
 ## Done (all checked; figures in $BT/ANSWER.txt, sha256 f3369e22... in $BT/ANSWER.sha256)
@@ -18,9 +18,13 @@ Host clock is UTC: every time for people from `TZ=America/Los_Angeles date '+%H:
   https://github.com/tenstorrent/tt-metal/commit/3170ed33b257 . My text-only clips used the driver's own request of that form.
 - `ttp obligation progress o496/o497` sent 20:29 PST (next by 22:29 PST). Mystic pair moved to task 1386; job 156 unmeasured.
 ## Running (take over, relaunch nothing blind; never signal a scoring process)
-- `t1380b` (run 4981): dynamic_degree of the 18 shape clips ($BT/shapes-dd.txt) -> $BT/{st31,st4,ero4}/vb/*.dd.log; exabox job
-  259280 (bh-glx-110-a08u14) started 21:15:40 PST, 30 min limit, a dd job takes about 23 min there; one clip is on a blx04
-  place since 21:08 PST (about 19 min a clip). 21:32 PST: 0 of 18 scores. TT Console's 3 clips are scored: dd 1/0/0.
+- `t1380b` (run 4981; its child post1380b.sh runs `fasth3-score --list $BT/shapes-dd.txt`): dynamic_degree of the 18 shape clips
+  -> $BT/{st31,st4,ero4}/vb/*.dd.log. 22:09 PST: st31 1/6, st4 0/6, ero4 0/6; TT Console's 3 clips scored (dd 1/0/0).
+  First exabox job 259280 (24 min asked) ended rc=75 after 23:25 with 1 of 18; the list's ONE retry is job 259306
+  (bh-glx-110-a08u14, 30 min limit, since 21:44:19 PST, ends by 22:14 PST; scores land about 4 min later); st31 tree s43 is on a
+  blx04 place. A dd clip takes about 1390 s on exabox (2-3 clips a job), over 1580 s on blx04. `RATE:` note sent 22:10 PST.
+- If the retry leaves clips out, the list ends and t1380post2 exits 3: relaunch only as the line under `Per-shape` says (the
+  driver's first job asks 24 min, too short for dd: expect its rc=75 and the 30 min retry, about 55 min in all; no other route).
 ## Per-shape motion rows (the 21:20 PST update; nothing else until the last shape is posted)
 - Detached `t1380post2` (run 5008, $D/postwait1380.sh; log tt-project/state/runs/5008/t1380post2.log, `tail -c 1500`) posts each
   shape the minute its 6 scores are in, model-free. Ends 0 = all three posted, 5 = a rule line misses (not sent: word that note
