@@ -31,7 +31,9 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operandA_id);
     constexpr bool swap_operands = reduce_swaps_operands<pool_type, reduce_dim>();
     // Only column SUM and AVG with MxFp4 data and scaler run on MxFp4_2x_B, like matmul.
-    const bool src_2x = pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL &&
+    // The 4-row variant has no MxFp4_2x formats: its source registers do not pack FP4.
+    const bool src_2x = ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT && pool_type != PoolType::MAX &&
+                        reduce_dim == ReduceDim::REDUCE_COL &&
                         get_operand_src_format(operandA_id) == static_cast<std::uint32_t>(DataFormat::MxFp4) &&
                         get_operand_src_format(operandB_id) == static_cast<std::uint32_t>(DataFormat::MxFp4);
     // MxFp4_2x_B deviates from unpack_dst_format[]; the tracker keys on formats, so it is still programmed.
