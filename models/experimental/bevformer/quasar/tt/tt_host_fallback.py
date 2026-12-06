@@ -1,0 +1,811 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Device ops with a host fallback, so the model runs end to end on Quasar while some of its ops do not.
+
+``qttnn.<op>`` calls the Quasar op where ``ttnn.experimental.quasar`` has one and the ttnn op otherwise.
+It computes the op on the host, in torch, instead:
+
+- when ``BEVFORMER_HOST_OPS`` names the op (``conv2d``) or one of its call sites
+  (``to_layout@tt_resnet.py:726``), in a comma-separated list. A device op that hangs needs this, as
+  nothing catches a hang.
+- when the device op raises, as an op Quasar does not run yet does (a ttnn op whose kernels have no
+  Quasar port raises as its program is built), and ``BEVFORMER_HOST_FALLBACK=1``. Unset or ``0``,
+  the default, the error is raised.
+
+Each host run is logged as it happens, and at exit the log lists every op that ran on the host, with
+its call sites and why: the ops Quasar still lacks for this model.
+
+The host result goes back to the device in the dtype and layout the device op produces, in the memory
+config the call asks for, else the input's, else interleaved DRAM when the input's shards do not fit it.
+"""
+
+import atexit
+import collections
+import math
+import os
+import sys
+
+import torch
+import torch.nn.functional as F
+import torchvision.ops
+from loguru import logger
+
+import ttnn
+
+HOST_OPS = frozenset(filter(None, os.environ.get("BEVFORMER_HOST_OPS", "").split(",")))
+FALLBACK = os.environ.get("BEVFORMER_HOST_FALLBACK", "0") == "1"
+
+_TORCH_DTYPES = {
+    ttnn.bfloat16: torch.bfloat16,
+    ttnn.float32: torch.float32,
+    ttnn.uint32: torch.int64,
+    ttnn.int32: torch.int32,
+    ttnn.uint16: torch.int32,
+    ttnn.uint8: torch.uint8,
+}
+
+# (op, call site, reason) -> host runs.
+_host_runs = collections.Counter()
+# HOST_OPS entries some call matched.
+_matched = set()
+
+
+def _call_site():
+    frame = sys._getframe(1)
+    while frame.f_code.co_filename == __file__:
+        frame = frame.f_back
+    return f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}"
+
+
+def _tensors(value):
+    if isinstance(value, ttnn.Tensor):
+        yield value
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _tensors(item)
+
+
+def _on_device(tensor):
+    return ttnn.is_tensor_storage_on_device(tensor)
+
+
+def _to_torch(value):
+    if isinstance(value, ttnn.Tensor):
+        tensor = ttnn.to_torch(value)
+        # Most torch CPU kernels lack torch.uint16 and torch.uint32.
+        return tensor.long() if tensor.dtype in (torch.uint16, torch.uint32) else tensor
+    if isinstance(value, ttnn.Shape):
+        return tuple(value)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_to_torch(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _to_torch(item) for key, item in value.items()}
+    return value
+
+
+class Spec:
+    """The dtype, layout, memory config and device of an op's output tensor."""
+
+    def __init__(self, dtype, layout, memory_config=None, device=None):
+        self.dtype, self.layout, self.memory_config, self.device = dtype, layout, memory_config, device
+
+
+def _like(tensor, kwargs, dtype=None, layout=None):
+    """The output of an op on ``tensor``: its dtype and layout unless the op sets them, the call's
+    memory config, else ``tensor``'s."""
+    device = tensor.device() if _on_device(tensor) else None
+    memory_config = kwargs.get("memory_config")
+    if memory_config is None and device is not None:
+        memory_config = tensor.memory_config()
+    return Spec(dtype or kwargs.get("dtype") or tensor.dtype, layout or tensor.layout, memory_config, device)
+
+
+def _from_torch(result, spec):
+    if result.dtype == torch.bool or result.dtype != _TORCH_DTYPES[spec.dtype]:
+        result = result.to(_TORCH_DTYPES[spec.dtype])
+    if spec.device is None:
+        return ttnn.from_torch(result, dtype=spec.dtype, layout=spec.layout)
+    try:
+        return ttnn.from_torch(
+            result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=spec.memory_config
+        )
+    except RuntimeError:
+        if spec.memory_config is None or not spec.memory_config.is_sharded():
+            raise
+        # The input's shards, which the call's output takes by default, need not fit a result of
+        # another shape.
+        return ttnn.from_torch(
+            result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+
+
+def _write_into(tensor, result):
+    """``result`` written into the device tensor ``tensor``, as an op with an output tensor does."""
+    host = _from_torch(result, Spec(tensor.dtype, tensor.layout))
+    ttnn.copy_host_to_device_tensor(host, tensor)
+    return tensor
+
+
+def _reason(error):
+    """The first sentence of a TT_FATAL's or TT_THROW's message, which follows its ``info:`` line."""
+    lines = [line.strip() for line in str(error).strip().splitlines() if line.strip()]
+    message = next((line for line in lines if line != "info:" and "@" not in line.split(":")[0]), None)
+    if message is None:
+        return lines[0] if lines else type(error).__name__
+    return message.split(". ")[0]
+
+
+_HOST = object()
+
+
+def _freed_input(kwargs):
+    """The input a device op frees as it runs: max_pool2d's with deallocate_input, conv2d's with
+    deallocate_activation."""
+    config = kwargs.get("conv_config")
+    if kwargs.get("deallocate_input") or getattr(config, "deallocate_activation", False):
+        return kwargs.get("input_tensor")
+    return None
+
+
+def _release_input(kwargs):
+    """Frees the input the device op would have freed, which the model's L1 plan counts on."""
+    freed = _freed_input(kwargs)
+    if freed is not None and _on_device(freed) and freed.is_allocated():
+        ttnn.deallocate(freed)
+
+
+class _Op:
+    """``device`` on the device, else ``host`` on the inputs in torch, whose results ``spec`` places."""
+
+    def __init__(self, name, device, host=None, spec=None):
+        self.name, self.device, self.host, self.spec = name, device, host, spec
+        self.__name__ = name
+
+    def _device_or_reason(self, *args, **kwargs):
+        """The device op's result, or _HOST and why the op runs on the host; and the op's input in
+        torch when the device op frees it (_freed_input), else None."""
+        if self.name in HOST_OPS:
+            _matched.add(self.name)
+            return _HOST, "BEVFORMER_HOST_OPS", None
+        if any("@" in entry for entry in HOST_OPS) and f"{self.name}@{_call_site()}" in HOST_OPS:
+            _matched.add(f"{self.name}@{_call_site()}")
+            return _HOST, "BEVFORMER_HOST_OPS", None
+        freed = _freed_input(kwargs)
+        # The device op frees its input after the halo, before the compute step that can raise.
+        saved = None if freed is None else _to_torch(freed)
+        try:
+            return self.device(*args, **kwargs), None, saved
+        except RuntimeError as error:
+            if not FALLBACK:
+                raise
+            return _HOST, _reason(error), saved
+
+    def _record(self, reason):
+        site = _call_site()
+        if _host_runs[(self.name, site, reason)] == 0:
+            logger.warning(f"[QSR] {self.name} at {site} on the host: {reason}")
+        _host_runs[(self.name, site, reason)] += 1
+
+    def __call__(self, *args, **kwargs):
+        result, reason, saved = self._device_or_reason(*args, **kwargs)
+        if result is not _HOST:
+            return result
+        self._record(reason)
+        torch_kwargs = _to_torch({key: value for key, value in kwargs.items() if key != "input_tensor"})
+        if "input_tensor" in kwargs:
+            torch_kwargs["input_tensor"] = _to_torch(kwargs["input_tensor"]) if saved is None else saved
+        result = self.host(*_to_torch(args), **torch_kwargs)
+        _release_input(kwargs)
+        if self.spec is None:
+            return result
+        output_tensor = kwargs.get("output_tensor")
+        if isinstance(output_tensor, ttnn.Tensor):
+            return _write_into(output_tensor, result)
+        specs = self.spec(*args, **kwargs)
+        if isinstance(result, tuple):
+            return tuple(_from_torch(r, s) for r, s in zip(result, specs))
+        return _from_torch(result, specs)
+
+
+def _report():
+    unmatched = sorted(HOST_OPS - _matched)
+    if unmatched:
+        # A misspelt op or a stale line number would otherwise leave the op on the device unnoticed.
+        logger.warning(f"[QSR] BEVFORMER_HOST_OPS entries no call matched: {', '.join(unmatched)}")
+    if not _host_runs:
+        return
+    by_op = collections.defaultdict(list)
+    for (name, site, reason), runs in _host_runs.items():
+        by_op[name].append(f"    {site} x{runs}: {reason}")
+    report = "\n".join(f"  {name}\n" + "\n".join(sorted(sites)) for name, sites in sorted(by_op.items()))
+    logger.warning(f"[QSR] ops that ran on the host:\n{report}")
+
+
+atexit.register(_report)
+
+
+class _Namespace:
+    def __getattr__(self, name):
+        raise AttributeError(f"qttnn has no op {name!r}; register it in tt_host_fallback")
+
+
+qttnn = _Namespace()
+
+
+def _device_op(name):
+    """The Quasar op ``name`` if there is one, else the ttnn op."""
+    quasar = ttnn.experimental.quasar
+    # ttnn.experimental last: some of its ops share a name with a ttnn op and take other arguments.
+    for module in (quasar, quasar.transformer, ttnn, ttnn.transformer, ttnn.experimental):
+        op = getattr(module, name, None)
+        if op is not None:
+            return op
+    raise AttributeError(f"no device op {name}")
+
+
+def _register(name, host, spec, aliases=()):
+    op = _Op(name, _device_op(name), host, spec)
+    for attribute in (name, *aliases):
+        setattr(qttnn, attribute, op)
+
+
+def _first_like(*args, **kwargs):
+    return _like(next(_tensors(args)), kwargs)
+
+
+def _activation(result, activation):
+    """``result`` through fused activations: a name, a UnaryOpType, a UnaryWithParam or a list of them."""
+    if activation is None:
+        return result
+    if isinstance(activation, (list, tuple)):
+        for each in activation:
+            result = _activation(result, each)
+        return result
+    op_type = getattr(activation, "op_type", activation)
+    params = list(getattr(activation, "params", ()))
+    name = op_type.lower() if isinstance(op_type, str) else op_type.name.lower()
+    if name == "hardtanh":
+        return result.clamp(*(params or (-1.0, 1.0)))
+    activations = {"relu": torch.relu, "gelu": F.gelu, "silu": F.silu, "sigmoid": torch.sigmoid}
+    if name not in activations:
+        raise NotImplementedError(f"no host version of the fused activation {name}")
+    return activations[name](result)
+
+
+# Binary and ternary: the output takes the first tensor operand's dtype, as the device ops do.
+def _binary(fn):
+    def host(a, b, *args, **kwargs):
+        a, b = (x.float() if torch.is_tensor(x) else x for x in (a, b))
+        a = _activation(a, kwargs.get("input_tensor_a_activations"))
+        b = _activation(b, kwargs.get("input_tensor_b_activations"))
+        result = fn(a, b, **{k: v for k, v in kwargs.items() if k == "rounding_mode"})
+        return _activation(result, kwargs.get("activations"))
+
+    return host
+
+
+for _name, _fn, _aliases in (
+    ("add", lambda a, b: a + b, ()),
+    ("subtract", lambda a, b: a - b, ("sub",)),
+    ("multiply", lambda a, b: a * b, ("mul",)),
+    ("divide", lambda a, b, rounding_mode=None: torch.div(a, b, rounding_mode=rounding_mode), ()),
+    ("maximum", lambda a, b: torch.maximum(a, torch.as_tensor(b, dtype=a.dtype)), ()),
+    ("atan2", torch.atan2, ()),
+    ("gt", lambda a, b: a > b, ()),
+    ("ge", lambda a, b: a >= b, ()),
+    ("lt", lambda a, b: a < b, ()),
+    ("le", lambda a, b: a <= b, ()),
+    ("eq", lambda a, b: a == b, ()),
+    ("logical_and", lambda a, b: torch.logical_and(a != 0, b != 0), ()),
+):
+    _register(_name, _binary(_fn), _first_like, aliases=_aliases)
+
+_register("div", _binary(lambda a, b, rounding_mode=None: torch.div(a, b, rounding_mode=rounding_mode)), _first_like)
+
+
+def _remainder(a, b, **_):
+    return torch.remainder(a if a.is_floating_point() else a.long(), b)
+
+
+_register("remainder", _remainder, _first_like)
+
+
+def _where(condition, a, b, **_):
+    a, b = (x.float() if torch.is_tensor(x) else x for x in (a, b))
+    return torch.where(condition != 0, a, b)
+
+
+def _where_spec(condition, a, b, **kwargs):
+    return _like(next((x for x in (a, b) if isinstance(x, ttnn.Tensor)), condition), kwargs)
+
+
+_register("where", _where, _where_spec)
+
+# Unary.
+
+
+def _fill_implicit_tile_padding(x, value):
+    # The host result goes back through from_torch, which pads tiles with zeros.
+    if value != 0:
+        raise NotImplementedError(f"host fill_implicit_tile_padding pads with 0, not {value}")
+    return x
+
+
+for _name, _fn in (
+    ("relu", torch.relu),
+    ("sigmoid", lambda x: torch.sigmoid(x.float())),
+    ("exp", lambda x: torch.exp(x.float())),
+    ("abs", torch.abs),
+    ("clone", lambda x: x.clone()),
+    ("fill_implicit_tile_padding", _fill_implicit_tile_padding),
+):
+    _register(_name, (lambda fn: lambda x, *args, **kwargs: fn(x, *args))(_fn), _first_like)
+
+_register("logit", lambda x, eps=None, **_: torch.logit(x.float(), eps=eps), _first_like)
+_register("clamp", lambda x, min=None, max=None, **_: torch.clamp(x.float(), min=min, max=max), _first_like)
+_register("zeros_like", lambda x, **_: torch.zeros_like(x), _first_like)
+
+
+def _typecast_spec(x, dtype, **kwargs):
+    return _like(x, kwargs, dtype=dtype)
+
+
+_register("typecast", lambda x, dtype, **_: x, _typecast_spec)
+
+
+_register("fill", lambda x, value, **_: torch.full(tuple(x.shape), value), _first_like)
+
+
+def _zeros(shape, dtype=None, layout=None, device=None, memory_config=None, **_):
+    return torch.zeros(tuple(shape))
+
+
+def _zeros_spec(shape, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=None, memory_config=None, **_):
+    return Spec(dtype, layout, memory_config, device)
+
+
+_register("zeros", _zeros, _zeros_spec)
+
+# Reductions.
+_register("sum", lambda x, dim=None, keepdim=False, **_: torch.sum(x.float(), dim=dim, keepdim=keepdim), _first_like)
+
+
+def _max(x, dim=None, keepdim=False, **_):
+    if dim is None:
+        return x.float().amax().reshape((1,) * x.dim())
+    return torch.amax(x.float(), dim=dim, keepdim=keepdim)
+
+
+_register("max", _max, _first_like)
+_register("cumsum", lambda x, dim, **_: torch.cumsum(x.float(), dim=dim), _first_like)
+
+
+def _topk(x, k, dim=-1, largest=True, sorted=True, **_):
+    values, indices = torch.topk(x.float(), k, dim=dim, largest=largest, sorted=sorted)
+    return values, indices
+
+
+def _topk_spec(x, k, dim=-1, **kwargs):
+    # As the device op: uint16 indices unless the dim is too long for them.
+    index_dtype = ttnn.uint16 if x.shape[dim] <= 65536 else ttnn.uint32
+    return _like(x, kwargs), _like(x, kwargs, dtype=index_dtype)
+
+
+_register("topk", _topk, _topk_spec)
+_register("softmax", lambda x, dim=-1, **_: torch.softmax(x.float(), dim=dim), _first_like)
+
+
+def _layer_norm(x, residual_input_tensor=None, weight=None, bias=None, epsilon=1e-12, **_):
+    x = x.float()
+    if residual_input_tensor is not None:
+        x = x + residual_input_tensor.float()
+    width = x.shape[-1]
+    weight = None if weight is None else weight.float().reshape(-1)[:width]
+    bias = None if bias is None else bias.float().reshape(-1)[:width]
+    return F.layer_norm(x, (width,), weight, bias, epsilon)
+
+
+_register("layer_norm", _layer_norm, _first_like)
+
+# Data movement.
+
+
+def _reshape_spec(x, shape, *args, **kwargs):
+    return _like(x, kwargs)
+
+
+_register("reshape", lambda x, shape, *args, **_: x.reshape(tuple(shape)), _reshape_spec)
+_register("to_layout", lambda x, layout, **_: x, lambda x, layout, **kwargs: _like(x, kwargs, layout=layout))
+_register(
+    "to_memory_config",
+    lambda x, memory_config, **_: x,
+    lambda x, memory_config, **kwargs: _like(x, {**kwargs, "memory_config": memory_config}),
+)
+_register(
+    "sharded_to_interleaved",
+    lambda x, memory_config=ttnn.DRAM_MEMORY_CONFIG, **_: x,
+    lambda x, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs: _like(x, {**kwargs, "memory_config": memory_config}),
+)
+_register("reallocate", lambda x, **_: x, _first_like)
+_register(
+    "to_device",
+    lambda x, device, memory_config=None, **_: x,
+    lambda x, device, memory_config=None, **_: Spec(
+        x.dtype, x.layout, memory_config or ttnn.DRAM_MEMORY_CONFIG, device
+    ),
+)
+_register("transpose", lambda x, dim0, dim1, **_: x.transpose(dim0, dim1), _first_like)
+_register("permute", lambda x, dims, **_: x.permute(tuple(dims)), _first_like)
+_register("unsqueeze", lambda x, dim, **_: x.unsqueeze(dim), _first_like)
+_register("repeat", lambda x, shape, **_: x.repeat(tuple(shape)), _first_like)
+_register("concat", lambda tensors, dim=0, **_: torch.cat(list(tensors), dim=dim), _first_like)
+
+
+def _pad(x, padding, value, **_):
+    # ttnn takes (before, after) per dim from the first; torch.nn.functional.pad from the last.
+    flat = [amount for before_after in reversed(padding) for amount in before_after]
+    return F.pad(x, flat, value=value)
+
+
+_register("pad", _pad, _first_like)
+
+
+def _slice(x, starts, ends, steps=None, **_):
+    steps = steps or [1] * len(starts)
+    return x[tuple(slice(s, e, st) for s, e, st in zip(starts, ends, steps))]
+
+
+_register("slice", _slice, _first_like)
+
+
+def _upsample(x, scale_factor, mode="nearest", **_):
+    assert mode == "nearest", f"host upsample supports nearest only, got {mode}"
+    scale_h, scale_w = (scale_factor, scale_factor) if isinstance(scale_factor, int) else scale_factor
+    return x.repeat_interleave(scale_h, dim=1).repeat_interleave(scale_w, dim=2)
+
+
+_register("upsample", _upsample, _first_like)
+
+
+def _embedding(indices, weight, **_):
+    rows = weight.reshape(-1, weight.shape[-1])
+    return rows[indices.long()]
+
+
+def _embedding_spec(indices, weight, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=None, **kwargs):
+    return _like(weight, kwargs, dtype=dtype, layout=layout)
+
+
+_register("embedding", _embedding, _embedding_spec)
+
+
+def _scatter(x, dim, index, src, **_):
+    return x.scatter(dim, index.long(), src.to(x.dtype))
+
+
+_register("scatter", _scatter, _first_like)
+
+
+class _SliceWrite(_Op):
+    """``slice_write``, which writes ``x`` into a slice of the device tensor ``output``."""
+
+    def __call__(self, x, output, begins, ends, steps, **kwargs):
+        result, reason, _ = self._device_or_reason(x, output, begins, ends, steps, **kwargs)
+        if result is not _HOST:
+            return result
+        self._record(reason)
+        whole = ttnn.to_torch(output)
+        whole[tuple(slice(b, e, s) for b, e, s in zip(begins, ends, steps))] = ttnn.to_torch(x).to(whole.dtype)
+        return _write_into(output, whole)
+
+
+qttnn.slice_write = _SliceWrite("slice_write", _device_op("slice_write"))
+
+
+def _convert_to_hwc(x, **_):
+    # [1, B, C, HW] to [1, 1, B * HW, C].
+    _, batch, channels, pixels = x.shape
+    return x.permute(0, 1, 3, 2).reshape(1, 1, batch * pixels, channels)
+
+
+_register(
+    "convert_to_hwc",
+    _convert_to_hwc,
+    lambda x, **kwargs: _like(x, kwargs),
+)
+
+# Matmuls and attention.
+
+
+def _linear(a, b, bias=None, transpose_a=False, transpose_b=False, activation=None, program_config=None, **_):
+    a = a.float().transpose(-2, -1) if transpose_a else a.float()
+    b = b.float().transpose(-2, -1) if transpose_b else b.float()
+    result = a @ b
+    if bias is not None:
+        result = result + bias.float().reshape(-1)[: result.shape[-1]]
+    if activation is None and program_config is not None:
+        activation = getattr(program_config, "fused_activation", None)
+    return _activation(result, activation)
+
+
+def _matmul_spec(a, b, *args, memory_config=None, **kwargs):
+    return _like(a, {**kwargs, "memory_config": memory_config or ttnn.DRAM_MEMORY_CONFIG}, layout=ttnn.TILE_LAYOUT)
+
+
+_register("linear", _linear, _matmul_spec)
+_register("matmul", lambda a, b, **kwargs: _linear(a, b, **kwargs), _matmul_spec)
+
+
+def _sdpa(q, k, v, is_causal=True, attn_mask=None, scale=None, **_):
+    return F.scaled_dot_product_attention(
+        q.float(), k.float(), v.float(), attn_mask=attn_mask, is_causal=is_causal, scale=scale
+    )
+
+
+_register("scaled_dot_product_attention", _sdpa, _first_like)
+
+
+def _split_qkv(x, num_heads, transpose_key=True, **_):
+    batch, seq, width = x.shape
+    head_dim = width // (3 * num_heads)
+    q, k, v = (t.reshape(batch, seq, num_heads, head_dim).permute(0, 2, 1, 3) for t in x.split(width // 3, dim=-1))
+    return q, (k.transpose(-2, -1) if transpose_key else k), v
+
+
+def _split_qkv_spec(x, num_heads, **kwargs):
+    return (_like(x, kwargs, layout=ttnn.TILE_LAYOUT),) * 3
+
+
+_register("split_query_key_value_and_split_heads", _split_qkv, _split_qkv_spec)
+
+
+def _concatenate_heads(x, **_):
+    batch, heads, seq, head_dim = x.shape
+    return x.permute(0, 2, 1, 3).reshape(batch, seq, heads * head_dim)
+
+
+_register("concatenate_heads", _concatenate_heads, _first_like)
+
+
+def _untilize_and_split_heads(x, num_heads, **_):
+    # (B, S, H*D) to head-major (B, H, ceil(S/32), 32*D): one tile row of a head per page.
+    batch, seq, width = x.shape
+    head_dim = width // num_heads
+    padded = math.ceil(seq / 32) * 32
+    heads = F.pad(x, (0, 0, 0, padded - seq)).reshape(batch, padded, num_heads, head_dim).permute(0, 2, 1, 3)
+    return heads.reshape(batch, num_heads, padded // 32, 32 * head_dim)
+
+
+_register(
+    "untilize_and_split_heads",
+    _untilize_and_split_heads,
+    lambda x, num_heads, **kwargs: _like(x, kwargs, layout=ttnn.ROW_MAJOR_LAYOUT),
+)
+
+
+def _fused_msda_from_offsets(
+    value,
+    reference_points,
+    sampling_offsets,
+    attention_weights,
+    spatial_shapes,
+    reference_mode="level",
+    align_corners=False,
+    value_layout="auto",
+    **_,
+):
+    """ttnn.experimental.fused_msda_from_offsets on the host: each level sampled bilinearly with
+    torch's grid_sample, zero outside the map, then weighted and summed over levels and points."""
+    batch, queries = attention_weights.shape[:2]
+    heads = attention_weights.shape[2]
+    levels = len(spatial_shapes)
+    points = attention_weights[0, 0, 0].numel() // levels
+    tokens = sum(h * w for h, w in spatial_shapes)
+    if value_layout == "head_major":
+        head_dim = value.shape[-1] // 32
+        value = value.reshape(batch, heads, -1, head_dim)[:, :, :tokens]
+    elif value.dim() == 3:
+        value = value.reshape(batch, tokens, heads, -1).permute(0, 2, 1, 3)
+    else:
+        value = value.permute(0, 2, 1, 3)
+    head_dim = value.shape[-1]
+    offsets = sampling_offsets.float().reshape(batch, queries, heads, levels, points, 2)
+    weights = attention_weights.float().reshape(batch, queries, heads, levels, points)
+    # The reference point of each (level, point), broadcast to (B, Q, H, L, P, 2).
+    if reference_mode == "level":
+        reference = reference_points.float()[:, :, None, :, None, :]
+    else:
+        reference = reference_points.float()[:, :, torch.arange(points) % reference_points.shape[2]]
+        reference = reference[:, :, None, None]
+    # One offset unit is one pixel of its level.
+    if align_corners:
+        scale = torch.tensor([[1 / max(w - 1, 1), 1 / max(h - 1, 1)] for h, w in spatial_shapes])
+    else:
+        scale = torch.tensor([[1 / w, 1 / h] for h, w in spatial_shapes])
+    locations = reference + offsets * scale[:, None, :]
+    output = torch.zeros(batch, heads, head_dim, queries)
+    start = 0
+    for level, (height, width) in enumerate(spatial_shapes):
+        level_value = value[:, :, start : start + height * width].float().permute(0, 1, 3, 2)
+        # grid_sample's [-1, 1] grid maps a [0, 1] location to the same pixel under either mapping.
+        grid = 2 * locations[:, :, :, level] - 1
+        sampled = F.grid_sample(
+            level_value.reshape(batch * heads, head_dim, height, width),
+            grid.permute(0, 2, 1, 3, 4).reshape(batch * heads, queries, points, 2),
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=align_corners,
+        ).reshape(batch, heads, head_dim, queries, points)
+        output += (sampled * weights[:, :, :, level].permute(0, 2, 1, 3)[:, :, None]).sum(-1)
+        start += height * width
+    return output.permute(0, 3, 1, 2).reshape(batch, queries, heads * head_dim)
+
+
+_register(
+    "fused_msda_from_offsets",
+    _fused_msda_from_offsets,
+    lambda value, *args, **kwargs: _like(value, kwargs, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
+)
+
+
+def _modulated_deform_conv2d(
+    x,
+    offset_mask,
+    weight,
+    bias=None,
+    kernel_size=(3, 3),
+    stride=(1, 1),
+    padding=(0, 0),
+    dilation=(1, 1),
+    relu=False,
+    **_,
+):
+    """ttnn.experimental.modulated_deform_conv2d on the host, through torchvision's deform_conv2d."""
+    batch, _, _, in_channels = x.shape
+    kh, kw = kernel_size
+    taps = kh * kw
+    offset_mask = offset_mask.float().permute(0, 3, 1, 2)
+    out_channels = weight.shape[-1]
+    torch_weight = weight.float().reshape(kh, kw, in_channels, out_channels).permute(3, 2, 0, 1)
+    result = torchvision.ops.deform_conv2d(
+        x.float().permute(0, 3, 1, 2),
+        offset_mask[:, : 2 * taps],
+        torch_weight,
+        bias=None if bias is None else bias.float().reshape(-1)[:out_channels],
+        stride=tuple(stride),
+        padding=tuple(padding),
+        dilation=tuple(dilation),
+        mask=torch.sigmoid(offset_mask[:, 2 * taps :]),
+    )
+    if relu:
+        result = torch.relu(result)
+    _, _, out_h, out_w = result.shape
+    return result.permute(0, 2, 3, 1).reshape(1, 1, batch * out_h * out_w, out_channels)
+
+
+_register(
+    "modulated_deform_conv2d",
+    _modulated_deform_conv2d,
+    lambda x, *args, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs: _like(
+        x, {"memory_config": memory_config}, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+    ),
+)
+
+# Convolution and pooling, on (1, 1, N*H*W, C) rows.
+
+
+def _nchw(x, batch, height, width):
+    """(1, 1, rows, C) to (N, C, H, W), the rows past N*H*W being an op's padding to whole tiles."""
+    rows = x.float().reshape(-1, x.shape[-1])[: batch * height * width]
+    return rows.reshape(batch, height, width, -1).permute(0, 3, 1, 2)
+
+
+def _rows(x):
+    batch, channels, height, width = x.shape
+    return x.permute(0, 2, 3, 1).reshape(1, 1, batch * height * width, channels)
+
+
+def _max_pool2d(
+    input_tensor, batch_size, input_h, input_w, channels, kernel_size, stride, padding, dilation, ceil_mode=False, **_
+):
+    pooled = F.max_pool2d(
+        _nchw(input_tensor, batch_size, input_h, input_w)[:, :channels],
+        tuple(kernel_size),
+        tuple(stride),
+        tuple(padding),
+        tuple(dilation),
+        ceil_mode=ceil_mode,
+    )
+    return _rows(pooled)
+
+
+def _max_pool2d_spec(input_tensor, *args, output_layout=None, memory_config=None, **kwargs):
+    return _like(input_tensor, {"memory_config": memory_config or ttnn.DRAM_MEMORY_CONFIG}, layout=output_layout)
+
+
+_register("max_pool2d", _max_pool2d, _max_pool2d_spec)
+
+
+def _conv_output_memory_config(shape, config, device):
+    """The L1 height sharding a device conv gives its output when the call names no memory config:
+    ops after it, max_pool2d among them, take another path for an interleaved input."""
+    if getattr(config, "shard_layout", None) != ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        return ttnn.DRAM_MEMORY_CONFIG
+    grid = device.compute_with_storage_grid_size()
+    rows = shape[-2]
+    per_core = math.ceil(rows / (grid.x * grid.y))
+    shard_height = math.ceil(per_core / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    cores = ttnn.num_cores_to_corerangeset(math.ceil(rows / shard_height), grid, True)
+    return ttnn.create_sharded_memory_config(
+        (shard_height, shape[-1]),
+        cores,
+        ttnn.ShardStrategy.HEIGHT,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+class _Conv2d(_Op):
+    """``conv2d`` on the host from the conv's torch-layout weights, which it hands back unprepared so
+    the next call gets them again. A conv that ran on the device once holds prepared weights, which
+    the host cannot read: such a conv runs on the host from its first call or not at all."""
+
+    def __call__(self, **kwargs):
+        result, reason, saved = self._device_or_reason(**kwargs)
+        if result is not _HOST:
+            return result
+        weight, bias = kwargs["weight_tensor"], kwargs.get("bias_tensor")
+        assert not _on_device(weight), (
+            f"conv2d at {_call_site()} holds weights the device prepared; put conv2d in BEVFORMER_HOST_OPS "
+            "to run it on the host from its first call"
+        )
+        self._record(reason)
+        batch, height, width = kwargs["batch_size"], kwargs["input_height"], kwargs["input_width"]
+        in_channels = kwargs["in_channels"]
+        x = kwargs["input_tensor"]
+        x = _nchw(ttnn.to_torch(x) if saved is None else saved, batch, height, width)[:, :in_channels]
+        _release_input(kwargs)
+        # A host-made input lacks the channel padding a device op adds and the conv counts in in_channels.
+        x = F.pad(x, (0, 0, 0, 0, 0, in_channels - x.shape[1]))
+        torch_weight = ttnn.to_torch(weight).float()
+        groups = kwargs.get("groups") or 1
+        if groups == 1:
+            # Channel padding holds whatever the device left there, inf included, and has zero weights;
+            # 0 * inf is nan on the host, so those channels are zeroed.
+            padded = torch_weight.abs().sum((0, 2, 3)) == 0
+            x = x.masked_fill(padded[: x.shape[1]].view(1, -1, 1, 1), 0)
+        out_channels = kwargs["out_channels"]
+        result = F.conv2d(
+            x,
+            torch_weight,
+            bias=None if bias is None else ttnn.to_torch(bias).float().reshape(-1)[:out_channels],
+            stride=tuple(kwargs["stride"]),
+            padding=tuple(kwargs["padding"]),
+            dilation=tuple(kwargs.get("dilation") or (1, 1)),
+            groups=groups,
+        )
+        config = kwargs.get("conv_config")
+        result = _activation(result, getattr(config, "activation", None))
+        out_h, out_w = result.shape[2], result.shape[3]
+        rows = _rows(result)
+        memory_config = kwargs.get("memory_config") or _conv_output_memory_config(rows.shape, config, kwargs["device"])
+        output = _from_torch(
+            rows,
+            Spec(
+                kwargs.get("dtype") or ttnn.bfloat16,
+                getattr(config, "output_layout", ttnn.TILE_LAYOUT),
+                memory_config,
+                kwargs["device"],
+            ),
+        )
+        returned = [output]
+        if kwargs.get("return_output_dim"):
+            returned.append([out_h, out_w])
+        if kwargs.get("return_weights_and_bias"):
+            returned.append([weight, bias])
+        return output if len(returned) == 1 else tuple(returned)
+
+
+qttnn.conv2d = _Conv2d("conv2d", _device_op("conv2d"))
