@@ -74,6 +74,9 @@ Two schedules:
 - Region (y, x) runs on core (x, y) when the regions fit the 8x8 grid.
   - A strip group is then one core row or column: one sender, the strip read once.
   - A plan that does not fit fills the grid row-major; strip groups fall apart, strips are read again.
+- Plan choice: the fitting plan with the most cores.
+  - A plan that does not fit is taken only with more than twice the cores.
+  - Measured on DRAM: up to twice the cores, the plan that does not fit is still slower.
 - Each strip has one sender. It multicasts the strip once: A on NoC 0, B on NoC 1.
 - Strips go out row block by row block (A) and column block by column block (B).
 - Receivers hold whole strips, so nothing back-pressures.
@@ -184,6 +187,18 @@ float32 Dst (`--fp32`), L1:
 - DRAM: both ops are bound by reading and writing DRAM; fidelity matters little.
 - Interleaved L1 operands and output, R16: 61 (LoFi), 58 (HiFi2), 44 (HiFi4) for 1024x1024x1024.
 - Tall, 2048x512x1024 on DRAM: R16 46.6 (HiFi2), 37.3 (HiFi4); best stock 22.1 and 22.0.
+- Shapes that are not multiples of 512, or thin, R16 at HiFi2 (TFLOP/s):
+
+| Shape (MxNxK) | Cores | DRAM | L1 sharded |
+|---|---|---|---|
+| 768x768x512 | 36 | 24.5 | 61.5 |
+| 768x1024x512 | 48 | 30.2 | 81.8 |
+| 1536x1536x256 | 48 | 26.8 | 71.2 |
+| 1280x1280x256 | 25 | 21.0 | 43.1 |
+| 640x640x512 | 25 | 18.7 | 42.9 |
+| 256x1024x1024 | 32 | 22.8 | 45.9 |
+| 1024x256x1024 | 32 | 22.5 | 47.1 |
+| 384x384x1024 | 36 | 19.6 | 45.5 |
 - Run-to-run spread is under 3% on both sides (min and max are in the tool output).
 - Not swept for stock: other grids, 1D multicast, sharded in1, in1 in DRAM with in0 in L1.
 
@@ -325,7 +340,8 @@ run; `test_no_operand_read_before_arrival` does.
 - bfloat16 or bfloat8_b operands; bfloat16 output.
 - M and N multiples of 64, K a multiple of 32, K <= 2016.
 - Per-core L1 holds both strips: `(2R + 2P) * K/32` tiles, plus shards on sender cores.
-- No-read, no-write path needs regions that fit the grid.
+- No-read, no-write path needs regions that fit the grid: 155 of 169 shapes with M, N from 64 to 2048.
+  - Not offered where the chosen plan does not fit: thin and long shapes (64x2048, 2048x128), or N of 4096.
 - Relay mode: only regions 2 tiles tall and 8 wide on a full grid; choose it per case.
 - LoFi is unpack-bound and NoC-bound with bfloat16 operands; use bfloat8_b.
 - bfloat8_b: a strip is at most 963 tiles (16-bit frame offset). The L1 budget keeps it lower.
@@ -344,6 +360,7 @@ run; `test_no_operand_read_before_arrival` does.
 - Relay mode for tall regions (A the large strip).
 - Output writes start only when the writer's kernel has moved its whole strip.
   - Wide regions with several column blocks would gain from writing earlier.
+- Plans that do not fit the grid (very wide or very thin shapes) run unevenly: 512x4096x256, 2048x128x512.
 - DRAM output in turns for small blocks too, where regions have many: 4096x512x256 HiFi4 lost 9%.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.

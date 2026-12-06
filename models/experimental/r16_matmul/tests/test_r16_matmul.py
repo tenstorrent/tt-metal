@@ -153,7 +153,15 @@ def _ones_after_twos(device, m, n, k, fidelity, a_config, b_config, out_config, 
     return run(1.0)
 
 
-@pytest.mark.parametrize("m, n, k", [(1024, 1024, 1024), (512, 2048, 1024), (2048, 2048, 512)])
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        (1024, 1024, 1024),
+        (512, 2048, 1024),
+        (2048, 2048, 512),
+        (768, 768, 512),  # regions on 6 x 6 of the 8 x 8 cores
+    ],
+)
 @pytest.mark.parametrize("fp32", [False, True], ids=["bf16_dst", "fp32_dst"])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
 @pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=lambda f: f.name)
@@ -268,6 +276,23 @@ def test_relay_mode(device, k, a_dtype, b_dtype, fidelity):
     ref = ttnn.to_torch(ta).float() @ ttnn.to_torch(tb).float()
     out = ttnn.to_torch(r16_matmul(ta, tb, math_fidelity=fidelity, memory_config=out_config))
     assert _worst_tile_pcc(out.float(), ref) > PCC_BAR[fidelity]
+
+
+@pytest.mark.parametrize(
+    "m, n, k, regions",
+    [
+        (1024, 1024, 1024, (8, 8)),
+        (2048, 512, 1024, (8, 8)),
+        (768, 768, 512, (6, 6)),  # fits the grid; a plan with 48 cores does not
+        (256, 1024, 1024, (8, 4)),  # fits with half the cores of a plan that does not
+        (1024, 256, 1024, (4, 8)),  # more row pairs per core, so that the region rows fit
+        (2048, 128, 512, (2, 32)),  # does not fit: a plan that fits has a quarter of the cores
+        (512, 4096, 256, (64, 1)),  # nothing fits: the plan that reads least
+    ],
+)
+def test_plan_choice(m, n, k, regions):
+    plan = make_plan(m, n, k, 64)
+    assert (plan.regions_x, plan.regions_y) == regions
 
 
 def test_relay_placement_only_for_narrow_regions(device):

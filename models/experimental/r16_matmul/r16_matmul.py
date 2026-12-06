@@ -64,6 +64,10 @@ DST_COMBOS_FP32 = 2
 # small when the sender owns the strip. A sender that has to read the strip opens one multicast
 # transaction per chunk and each pays a fixed route reservation, so those chunks are larger.
 OWNED_CHUNK_TILES = 4
+# Unsharded operands: a strip goes through its one sender at about 14 B/cycle, and all senders
+# together read about 170 B/cycle. So a tile of the largest strip costs as much time as reading
+# 12 tiles.
+STRIP_COST_TILES = 12
 # Share of the tiles read from DRAM that NoC 1 carries at its best: its replies all pass through
 # the two DRAM columns. Measured: about 70 of 200 B/cycle.
 DRAM_NOC1_READ_SHARE = 0.35
@@ -185,7 +189,7 @@ def _chunk_kt(kt, tiles_per_kt, max_tiles):
     return max(d for d in range(1, max(1, max_tiles // tiles_per_kt) + 1) if kt % d == 0)
 
 
-def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False):
+def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8):
     for name, dim, multiple in (("M", m, ROW_PAIR_TILES), ("N", n, COMBO_COL_TILES), ("K", k, 1)):
         if dim % (TILE_DIM * multiple):
             raise ValueError(f"{name}={dim} must be a multiple of {TILE_DIM * multiple}")
@@ -199,29 +203,42 @@ def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False):
         if nt % (COMBO_COL_TILES * p_dim):
             continue
         regions_x = nt // (COMBO_COL_TILES * p_dim)
-        # Fewest row pairs per core that still fits the core budget: most cores, least L1 per core.
-        for r_dim in range(1, row_pairs + 1):
-            if row_pairs % r_dim == 0 and (row_pairs // r_dim) * regions_x <= max_cores:
-                plan = R16Plan(
-                    mt,
-                    nt,
-                    kt,
-                    r_dim,
-                    p_dim,
-                    row_pairs // r_dim,
-                    regions_x,
-                    _chunk_kt(kt, ROW_PAIR_TILES * _block_shape(r_dim, p_dim, fp32_dest_acc_en)[0], READ_CHUNK_TILES),
-                    _chunk_kt(kt, COMBO_COL_TILES * _block_shape(r_dim, p_dim, fp32_dest_acc_en)[1], READ_CHUNK_TILES),
-                    fp32_dest_acc_en,
-                )
-                if plan.l1_bytes <= L1_CB_BUDGET_BYTES:
-                    plans.append(plan)
-                break
+        in_budget = [
+            r for r in range(1, row_pairs + 1) if row_pairs % r == 0 and (row_pairs // r) * regions_x <= max_cores
+        ]
+        # Fewest row pairs per core within the core budget: most cores, least L1 per core. And the
+        # fewest for which the region rows also fit the grid height.
+        r_dims = in_budget[:1] + [r for r in in_budget if row_pairs // r <= grid_y][:1]
+        for r_dim in dict.fromkeys(r_dims):
+            block = _block_shape(r_dim, p_dim, fp32_dest_acc_en)
+            plan = R16Plan(
+                mt,
+                nt,
+                kt,
+                r_dim,
+                p_dim,
+                row_pairs // r_dim,
+                regions_x,
+                _chunk_kt(kt, ROW_PAIR_TILES * block[0], READ_CHUNK_TILES),
+                _chunk_kt(kt, COMBO_COL_TILES * block[1], READ_CHUNK_TILES),
+                fp32_dest_acc_en,
+            )
+            if plan.l1_bytes <= L1_CB_BUDGET_BYTES:
+                plans.append(plan)
     if not plans:
         raise ValueError(f"{m}x{n}x{k} does not fit {max_cores} cores and {L1_CB_BUDGET_BYTES} B of L1 per core")
-    # Most cores first. Then full-width region rows, which make every strip group one rectangle.
-    # Then the fewest unpacked Src rows per MVMUL.
-    return max(plans, key=lambda p: (p.num_cores, p.regions_x == grid_x, -p.src_rows_per_mvmul))
+    # Of the plans that fit the grid, the one with the most cores, then the fewest unpacked Src
+    # rows per MVMUL. Only such a plan can have the operands sharded onto their senders, and it
+    # reads every unsharded strip once. A plan that does not fit is taken only when it has more
+    # than twice the cores (measured on DRAM: with up to twice the cores it is still slower), and
+    # then the one that costs least to feed.
+    fitting = [p for p in plans if _in_grid(p, grid_x, grid_y)]
+    others = [p for p in plans if not _in_grid(p, grid_x, grid_y)]
+    best = max(fitting, key=lambda p: (p.num_cores, -p.src_rows_per_mvmul), default=None)
+    other = min(others, key=lambda p: (_read_cost(p, grid_x, grid_y), p.src_rows_per_mvmul), default=None)
+    if best is None or (other is not None and other.num_cores > 2 * best.num_cores):
+        return other
+    return best
 
 
 def _in_grid(plan, grid_x, grid_y):
@@ -239,6 +256,25 @@ def _core_layout(plan, grid_x, grid_y):
     if _in_grid(plan, grid_x, grid_y):
         return [(x, y) for y in range(plan.regions_y) for x in range(plan.regions_x)]
     return [(i % grid_x, i // grid_x) for i in range(plan.num_cores)]
+
+
+def _strip_groups(plan, coords):
+    """Cores that share an A strip (a region row each) and cores that share a B strip (a region column each)."""
+    a_groups = [coords[u * plan.regions_x : (u + 1) * plan.regions_x] for u in range(plan.regions_y)]
+    b_groups = [coords[v :: plan.regions_x] for v in range(plan.regions_x)]
+    return a_groups, b_groups
+
+
+def _read_cost(plan, grid_x, grid_y):
+    """Cost of moving unsharded operands, in tiles read: all tiles read, plus the largest strip.
+
+    A strip group that is several rectangles on the grid has a sender in each, and each reads the
+    whole strip. The largest strip counts because it goes through one sender (STRIP_COST_TILES).
+    """
+    a_groups, b_groups = _strip_groups(plan, _core_layout(plan, grid_x, grid_y))
+    a_strip, b_strip = plan.region_rows * plan.kt, plan.region_cols * plan.kt
+    senders = lambda groups: sum(len(_rectangles(group)) for group in groups)
+    return senders(a_groups) * a_strip + senders(b_groups) * b_strip + STRIP_COST_TILES * max(a_strip, b_strip)
 
 
 def _owners(plan):
@@ -270,7 +306,7 @@ def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
     runs in relay mode when it is given tensors placed that way. None if the plan cannot relay.
     """
     grid = device.compute_with_storage_grid_size()
-    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
+    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en, grid.y)
     if not _in_grid(plan, grid.x, grid.y):
         return None
     if relay and not plan.relay:
@@ -303,7 +339,7 @@ def output_memory_config(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
     With it compute packs results straight into the output tensor and nothing is written out.
     """
     grid = device.compute_with_storage_grid_size()
-    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en)
+    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en, grid.y)
     if not _in_grid(plan, grid.x, grid.y):
         return None
     c_grid = ttnn.CoreRangeSet(
@@ -463,9 +499,7 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
     coords = _core_layout(plan, grid.x, grid.y)
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in coords])
 
-    # Cores of one region row share an A strip; cores of one region column share a B strip.
-    a_groups = [coords[u * plan.regions_x : (u + 1) * plan.regions_x] for u in range(plan.regions_y)]
-    b_groups = [coords[v :: plan.regions_x] for v in range(plan.regions_x)]
+    a_groups, b_groups = _strip_groups(plan, coords)
     m, n, k = plan.mt * TILE_DIM, plan.nt * TILE_DIM, plan.kt * TILE_DIM
     fp32 = plan.fp32_dest_acc_en
     sharded = input_memory_configs(device, m, n, k, max_cores, fp32) or (None, None)
@@ -680,7 +714,7 @@ def r16_matmul(
     device = a.device()
     grid = device.compute_with_storage_grid_size()
     max_cores = min(max_cores or grid.x * grid.y, grid.x * grid.y)
-    plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en)
+    plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y)
 
     out_shape = list(a.shape)[:-2] + [m, n]
     c = ttnn.allocate_tensor_on_device(
