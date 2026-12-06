@@ -11,6 +11,9 @@ front runs, in one command queue): ``QWEN4_MOE_FRONT_KEEP_STOCK=1`` keeps the st
 shared partial is folded in) and runs the experts in LoFi with the 1/0.991 gain trim; the tail's persistent output (= the block partial) is shared
 by the layers of a model.
 
+``QWEN4_MF_DEAD_FOLD=1`` (default OFF; needs the front and ``QWEN4_V2_DEAD_ROWS=moe``): the V2 dead rows (>= 2B) take token 0's router logits inside the front's token workers
+(``live_tokens`` of ``fused/moe_front``): their idx / scores equal row 0's bit for bit and the per-layer 0/1 fill matmul is gone (``V2Ctx.fold_dead``).
+
 ``QWEN4_R1_FOLD=1`` (default OFF; needs R1 and B <= 8 live users, ``QWEN4_B``): the tail's reader builds its act tiles from the B live rows of the RM
 combine buffer, so the ``ttnn.tilize`` program between ``moe_compute`` and the tail is gone (F-MOE b-fold; dead rows get the shared partial only).
 """
@@ -25,6 +28,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
 ENV = "QWEN4_MOE_FRONT"
 ENV_R1 = "QWEN4_EXPERTS_R1"
 ENV_FOLD = "QWEN4_R1_FOLD"
+ENV_DEAD_FOLD = "QWEN4_MF_DEAD_FOLD"
 FOLD_MAX_LIVE = 8
 OUTPUTS = (
     "idx",
@@ -51,6 +55,12 @@ def fold_live(live) -> int:
     if os.environ.get(ENV_FOLD, "0") != "1" or not r1_enabled() or live is None or not 1 <= live <= FOLD_MAX_LIVE:
         return 0
     return live
+
+
+def dead_fold_enabled() -> bool:
+    """``QWEN4_MF_DEAD_FOLD=1`` (default OFF; needs the fused front and the V2 ``moe`` dead-row mode): the front routes the dead rows (>= 2B) like row 0 by itself,
+    so ``V2Ctx.fill_dead``'s 0/1 matmul (one program per layer, 40 per round) is skipped."""
+    return os.environ.get(ENV_DEAD_FOLD, "0") == "1" and enabled()
 
 
 def experts_fidelity(requested: str) -> str:

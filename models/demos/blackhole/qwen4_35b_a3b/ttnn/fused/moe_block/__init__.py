@@ -221,6 +221,14 @@ class MoeBlock:
             self.front = mf.MoeFront(mesh, weights, experts.routing_l1, fo)
         self.use_front = self.front is not None
 
+    def set_dead_live(self, n: int) -> bool:
+        """Dead-row fold: the fused front routes the tokens >= ``n`` like token 0 (``n`` = 32: off).  True when it applies (the fused front is built and in use),
+        False when the stock chain runs: the caller then keeps its 0/1 fill matmul."""
+        if self.front is None or not self.use_front:
+            return False
+        self.front.set_live_tokens(n)
+        return True
+
     # --- pieces (each one timed alone by the bench)
     def reshard_x(self, x):
         return ttnn.to_memory_config(x, self.act_mc)

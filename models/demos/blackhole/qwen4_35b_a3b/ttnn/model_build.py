@@ -405,6 +405,10 @@ class ConverterLayer:
     def moe(self, block, ctx):
         return self.moe_shard.partial(block)
 
+    def set_dead_live(self, n: int) -> bool:
+        """Dead-row fold (``QWEN4_MF_DEAD_FOLD``): the fused moe_front routes the tokens >= ``n`` like token 0; False when this layer has no fused front."""
+        return self.moe_shard.blk.set_dead_live(n)
+
     def hc_write(self, which, reduced, R, coef):
         return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 

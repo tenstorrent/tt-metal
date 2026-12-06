@@ -33,6 +33,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
@@ -90,6 +91,8 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
 #        attention output stays 0, so they drift away from it: the router sees "a live-like row" (one more expert set, spread over the chips, not all in 0..63).
 #   moe: a 0/1 [32, 32] matmul (live rows identity, dead rows = row 0) on the MoE input of every layer incl. the MTP layer (41 small matmuls): the dead rows' router input IS live row 0's, so
 #        their top-k is row 0's and NO extra expert is activated (the kernel works on the union of the rows' experts; <= 32 rows per expert).
+#        ``QWEN4_MF_DEAD_FOLD=1`` (default off, needs the fused moe_front): the same effect without the matmuls: the front's token workers of the rows >= 2B read token 0's router logits
+#        (``V2Ctx.fold_dead``, ``live_tokens`` of fused/moe_front), so idx / scores of the dead rows are row 0's bit for bit; their x rows / shared partial are not copies of row 0 (never read).
 # Live rows are untouched either way (identity rows of an exact 0/1 matmul; dead rows never feed a live row: the QSA lane permutations and RowShift read only live rows, GDN / MoE are
 # row-wise); the matmuls would carry a NaN / Inf of a dead row into the live rows (0 * Inf), the dead rows are finite copies of live rows.
 DEAD_ROW_MODES = ("off", "ple", "moe")
@@ -134,6 +137,7 @@ class V2Ctx:
             self.pd = PerDevice(mesh)
         self.shift = RowShift(mesh, B)
         self.p_fill = self.p_dn_fill = None
+        self.fold = False  # ``fold_dead``: the dead rows are routed inside moe_front, no fill matmul
         if self.dead_rows != "off":
             fill, down_fill = dead_fill_matrices(B)
             self.p_fill = _dev(mesh, fill.reshape(1, 1, ROWS, ROWS))
@@ -176,8 +180,24 @@ class V2Ctx:
         return self._perms[key]
 
     def fill_dead(self, block):
-        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it)."""
-        return self.shift._mm(self.p_fill, block)
+        """``moe`` mode: the MoE input with the dead rows replaced by live row 0 (a new tensor, the caller frees it unless it IS ``block``: after ``fold_dead`` the fill is
+        inside moe_front and ``block`` itself is returned)."""
+        return block if self.fold else self.shift._mm(self.p_fill, block)
+
+    def fold_dead(self, layers) -> bool:
+        """``QWEN4_MF_DEAD_FOLD=1`` (default off), ``moe`` mode: every layer's fused moe_front routes the rows >= 2B by token 0's logits (idx / scores = row 0's, bit for bit), so the
+        0/1 fill matmul (one program per layer) is skipped.  All or nothing: a layer without the fused front keeps the matmul for all (the fold is undone).
+        """
+        self.fold = False
+        if self.dead_rows != "moe" or not moe_front_flag.dead_fold_enabled():
+            return False
+        layers = list(layers)
+        if all(getattr(layer, "set_dead_live", lambda n: False)(2 * self.B) for layer in layers):
+            self.fold = True
+        else:
+            for layer in layers:
+                getattr(layer, "set_dead_live", lambda n: False)(ROWS)
+        return self.fold
 
     def down(self, x):
         """``RowShift.down`` of the PLE second call (``ple`` mode: also fills the dead rows with row 0)."""
@@ -347,6 +367,7 @@ class MtpV2Model(Qwen4Model):
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
+            self.v2.fold_dead([*self.layers, self.draft.layer])
             self.draft.block_hook = self.v2.fill_dead
         self.expert_log = None  # ``ExpertLog`` (eager rounds only)
         self.ple_rows2 = self.ple_lane = None
@@ -390,7 +411,8 @@ class MtpV2Model(Qwen4Model):
             if self.v2.dead_rows == "moe":
                 moe_in = self.v2.fill_dead(block)
                 partial = layer.moe(moe_in, lc)
-                ttnn.deallocate(moe_in)
+                if moe_in is not block:
+                    ttnn.deallocate(moe_in)
             else:
                 partial = layer.moe(block, lc)
             if self.expert_log is not None:
