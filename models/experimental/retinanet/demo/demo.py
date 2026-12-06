@@ -18,6 +18,7 @@ from models.experimental.retinanet.tt.tt_regression_head import ttnn_retinanet_r
 from models.experimental.retinanet.tt.tt_classification_head import ttnn_retinanet_classification_head
 from models.experimental.retinanet.tt.tt_backbone import TTBackbone
 from models.experimental.retinanet.tt.tt_postprocess import TTDetectionDecoder, select_detections
+from models.experimental.retinanet.num_layers import load_reduced
 from ttnn.model_preprocessing import preprocess_model_parameters
 from models.experimental.retinanet.tt.custom_preprocessor import (
     create_custom_mesh_preprocessor,
@@ -55,6 +56,7 @@ class Demo:
         from the pretrained torchvision RetinaNet, whose postprocessing settings the demo keeps."""
         retinanet = retinanet_resnet50_fpn_v2(weights=RetinaNet_ResNet50_FPN_V2_Weights.DEFAULT)
         retinanet.eval()
+        load_reduced(retinanet)
 
         parameters = preprocess_model_parameters(
             initialize_model=lambda: retinanet,
