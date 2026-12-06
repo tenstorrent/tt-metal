@@ -1,0 +1,20 @@
+ROWS lengths ErosMax 8s: MISS by L4 (leaves flicker +4.8%); 8 s gets its picture back in the prompt (narrowing commit follows). Beside it: the difference is 0.014 on a flicker of 0.29 to 0.30, inside the seed spread (0.297 / 0.273 in the picture arm), and both arms keep the background (kept 0.86 / 0.86).
+ErosMax (v1t), hedgehog ex4, 8 s (192 frames), 1344x768, seeds 42/43; raw export x264 veryfast crf 17 mbtree=0, both arms alike
+  seed 42: noise EQUAL (video b553678e1c0f); weights 3b00e4c4ffc1176d; pictures arm ran fl2va with 1 picture(s), text arm ran t2va with 0; 8 small forwards at 32x56 + 3 full, 
+  seed 43: noise EQUAL (video 6edf6945bb5e); weights 3b00e4c4ffc1176d; pictures arm ran fl2va with 1 picture(s), text arm ran t2va with 0; 8 small forwards at 32x56 + 3 full, 
+  arm       seed      kept_min    fur flick   sign flick leaves flick        fur@8       fur@24       fur@96      luma120      drop1-8       s/clip
+  pictures  42          0.8570       0.6880       0.3945       0.2973       1.7300       2.1000       2.4200      -4.6000      -4.6000      11.7870  (first of its arm in the job: untimed)
+  pictures  43          0.8560       1.0106       0.3708       0.2733       1.7000       1.9200       2.4900      -4.9000      -6.2000      10.9510
+  pictures  mean        0.8565       0.8493       0.3826       0.2853       1.7150       2.0100       2.4550      -4.7500      -5.4000      11.3690
+  text      42          0.8520       0.6963       0.3887       0.3062       1.9800       2.1500       2.1800      -5.1000      -4.4000      28.0740  (first of its arm in the job: untimed)
+  text      43          0.8580       0.8694       0.3491       0.2918       1.8100       2.0700       2.4000      -5.1000      -5.6000      10.4650
+  text      mean        0.8550       0.7829       0.3689       0.2990       1.8950       2.1100       2.2900      -5.1000      -5.0000      19.2695
+  L1 background kept (kept_min, not lower; under 0.005 the same): text 0.8550 against pictures 0.8565 (-0.0015): holds
+  L2 fur flicker (perframe.py, head window), not over by 3% or more: text 0.7829 against pictures 0.8493 (-7.8%): holds
+  L3 sign-text flicker (first.py window, full precision), not over by 3% or more: text 0.3689 against pictures 0.3826 (-3.6%): holds
+  L4 leaves flicker (first.py window, full precision), not over by 3% or more: text 0.2990 against pictures 0.2853 (+4.8%): FAILS
+  reported, no line: head fur detail, text against pictures, frame 8: 1.90 against 1.71 (+0.18), frame 24: 2.11 against 2.01 (+0.10), frame 96: 2.29 against 2.46 (-0.17); no loss of 0.3 or more
+  seconds a clip, pictures: 10.95 (mean of 1 timed clip(s)); reconcile on ex4-8-one-s43: 8 small forwards 4.50 + 3 full 4.62 + rest of the denoising section (set-up, upscale) 0.00 + prompt 0.30 + picture encode 0.18 + audio 0.30 + decode 1.00 = 10.89; whole clip 10.95; residue +0.06 (between the stages)
+  seconds a clip, text: 10.46 (mean of 1 timed clip(s)); reconcile on ex4-8-zero-s43: 8 small forwards 4.33 + 3 full 4.43 + rest of the denoising section (set-up, upscale) 0.00 + prompt 0.19 + picture encode 0.18 + audio 0.29 + decode 0.99 = 10.41; whole clip 10.46; residue +0.05 (between the stages)
+  AI look (a subagent's look at 7 frames a clip and one strip a pair, both seeds): all three windows sit on the same content in both arms at frame 24 and at the last frame; both arms keep the frame-0 background; no fault only one arm has (the price card changes shape in both arms on s42); the arms look nearly identical.
+  No TT Console clip exists at this length; its 10 s row (head fur 2.39 / 2.45 / 2.31 at frames 8 / 24 / 120, kept 0.64 / 0.62 / 0.84) is the only reference. Job: blx04 job 271, head f0920c13c067. Pairs (picture in prompt left, text alone right): /home/smarton/fasth3/private/blur-textonly/lengths/pairs/erosmax-ex4-8s-s{42,43}.mp4; sheets and strips under .../lengths/look/; rule .../lengths/RULE-LENGTHS.txt (sha256 414b4062...); table .../lengths/TABLE-LENGTHS.txt

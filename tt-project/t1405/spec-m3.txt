@@ -1,0 +1,7 @@
+ID=t1405-m3
+TASK=t1405
+CONFIG=t1405-m3
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1405
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1405/run1405.sh m3 570 ex4-15-zero-s42,ex4-15-one-s42,ex4-15-zero-s43,ex4-15-one-s43,ex4-4-zero-s42,ex4-4-one-s42,ex4-4-zero-s43,ex4-4-one-s43,ex4-8-zero-s42,ex4-8-one-s42,ex4-8-zero-s43,ex4-8-one-s43,ex4-6-zero-s42,ex4-6-one-s42,ex4-6-zero-s43,ex4-6-one-s43 ex4-10-unset-s43

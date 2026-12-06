@@ -1,0 +1,63 @@
+ROWS mystic4 orbit: MISSES by numbers, lines (a) and (d). (a) brightness: whole-frame luma at frame 120 is -15.057 grey levels from the picture with text alone against -12.040 with the picture in the prompt (-3.017, over the 2.0 allowed; 0 of 3 seeds pass); the other 5 cells pass. (d) background kept: 0.265 against 0.285 (-0.020). Lines (b) detail, (c) flicker and (e) motion hold; (g) faces holds (AI look: all 30 crops whole, no frame where text alone garbles a face the picture arm keeps); (f) dynamic_degree follows in ROWS mystic4-motion. No cell commit, no note to sulphur: the coordinator decides. Served Mystic shape: v1tm025, start picture, one pass of 4 Euler forwards, 10 s 1344x768; 3 seeds, same noise.
+Mystic (v1tm025), orbit ex6 (woman and yak, the prompt asks for a slow camera orbit), 10 s (243 frames), 1344x768, seeds 42/43/44; blx04 job 276 (label c3), tree head f0920c13c067; raw export x264 veryfast crf 17 mbtree=0, both arms alike
+  rule: /home/smarton/fasth3/private/blur-textonly/mystic4/RULE-MYSTIC4.txt, ORBIT WINDOWS / MEASURES / LINES (a)-(e) and the Tracker paragraph; measures by measure1402.py's code (motion, track, rows, judge, print_arm) and chat-run perframe.py (through pf1405.py, flicker to 4 decimals) and bgkept.py; script tt-project/t1405/measure1405c.py
+  start picture /home/smarton/fasth3/data/t1405/frames/ex6-first.png; windows (x,y,w,h), MARGIN=16: DET 780,240,220,300 (tracked, under 0.30 = not found), SUBJ 230,60,800,560, DET2 250,130,220,300; measure1402.py's scene-A windows equal the rule's
+  seed 42: noise EQUAL (video 8373e3a61427); weights f0e1d2f0ad0c04ed; pictures arm ran fl2va with 1 picture(s), text arm ran t2va with 0; one pass of 4 forwards (0 small), sampler euler (no sampler key); warnings none; crc32 pictures 9d4be8d8 text 05fa12c7
+  seed 43: noise EQUAL (video 43ac775f2b95); weights f0e1d2f0ad0c04ed; pictures arm ran fl2va with 1 picture(s), text arm ran t2va with 0; one pass of 4 forwards (0 small), sampler euler (no sampler key); warnings none; crc32 pictures 5a177e6a text 4adc66bf
+  seed 44: noise EQUAL (video 3cf73970d8b8); weights f0e1d2f0ad0c04ed; pictures arm ran fl2va with 1 picture(s), text arm ran t2va with 0; one pass of 4 forwards (0 small), sampler euler (no sampler key); warnings none; crc32 pictures 087c6ed4 text a87d19c3
+  ROWS (measure1402.py's print_arm; per seed and the seeds' mean; luma in grey levels against the picture, detail as a share of the picture's)
+    picture: (a) picture in prompt, MINIMAX_H3_PROMPT_KEYFRAMES=1 (what serving sends)
+      seed | luma whole f8    f24   f120 | luma subj f8    f24   f120 | detail subj f8  f24   f120 | flick subj  whole | kept_min |   M2w    M2s
+        42 |        -4.78   -3.80   -9.23 |       -7.68   -8.13  -66.70 |         0.718   0.694   0.550 |     15.162  8.043 |    0.356 |   8.206  8.685
+        43 |        -4.78   -1.64  -12.54 |       -8.06  -12.37  -28.13 |         0.639   0.510   0.717 |     15.139 10.191 |    0.264 |  10.319 10.348
+        44 |        -3.67   -0.52  -14.35 |       -2.76   -5.56   -9.99 |         0.702   0.609   0.408 |     14.157  8.876 |    0.236 |   8.706  9.211
+      mean |        -4.41   -1.99  -12.04 |       -6.17   -8.69  -34.94 |         0.686   0.604   0.558 |     14.819  9.037 |    0.285 |   9.077  9.415
+      tracker (dx,dy px / correlation) per seed at f8, f24, f120: s42 (16,8)/0.90 (40,24)/0.90 (-712,-48)/0.58; s43 (24,8)/0.92 (80,32)/0.87 (-264,40)/0.49; s44 (16,8)/0.96 (48,24)/0.92 (296,48)/0.58
+      perframe.py fixed DET window (decides nothing on A): luma s42   7.20   7.50 -63.20; s43  17.10  18.40 -72.90; s44  14.00  14.80 -59.90
+                                                         detail s42  0.720  0.690  1.850; s43  0.640  0.460  2.600; s44  0.690  0.570  2.620
+      perframe.py whole-frame luma on its still pixels (decides nothing on A): s42  -4.10  -4.40   0.70 (still 19.0%); s43  -3.90  -4.00   3.80 (still 15.0%); s44  -2.30  -2.40  -1.90 (still 16.0%)
+      kept at 25/50/75/100% per seed: s42 0.448/0.356/0.402/0.378; s43 0.431/0.340/0.305/0.264; s44 0.439/0.236/0.292/0.247
+      DET2 250,130,220,300 (fixed window, reported): detail f8/f24/f120 s42 0.620/1.090/0.440; s43 0.780/0.940/0.960; s44 0.670/1.110/0.720 | luma s42 -3.00/-2.80/-6.00; s43 -4.60/-4.50/16.90; s44 -6.50/-6.50/10.30 | flicker s42 4.0517; s43 6.4322; s44 5.6556
+    text: (b) text alone, MINIMAX_H3_PROMPT_KEYFRAMES=0
+      seed | luma whole f8    f24   f120 | luma subj f8    f24   f120 | detail subj f8  f24   f120 | flick subj  whole | kept_min |   M2w    M2s
+        42 |        -4.86   -3.84  -12.06 |       -7.04   -8.67   -0.91 |         0.747   0.660   0.649 |     10.278  7.701 |    0.298 |   7.276  7.110
+        43 |        -4.88   -2.92  -16.47 |       -6.25  -11.42    1.28 |         0.726   0.515   0.428 |     12.999  9.337 |    0.273 |   9.250  9.194
+        44 |        -3.54    0.04  -16.64 |       -3.32   -7.45   -6.17 |         0.686   0.638   0.477 |     13.148  8.734 |    0.225 |   8.058  8.148
+      mean |        -4.43   -2.24  -15.06 |       -5.54   -9.18   -1.93 |         0.720   0.604   0.518 |     12.142  8.591 |    0.265 |   8.195  8.151
+      tracker (dx,dy px / correlation) per seed at f8, f24, f120: s42 (8,8)/0.97 (32,16)/0.91 (120,48)/0.69; s43 (16,8)/0.99 (72,24)/0.88 (144,48)/0.55; s44 (16,8)/0.97 (48,24)/0.89 (240,48)/0.61
+      perframe.py fixed DET window (decides nothing on A): luma s42   1.70   2.10   9.10; s43  14.80  16.10 -34.20; s44  12.10  12.70 -45.60
+                                                         detail s42  0.750  0.660  0.600; s43  0.710  0.480  0.810; s44  0.680  0.610  1.830
+      perframe.py whole-frame luma on its still pixels (decides nothing on A): s42  -4.10  -4.40  -8.00 (still 18.0%); s43  -4.40  -4.50  -8.80 (still 14.0%); s44  -2.60  -2.70  -2.90 (still 16.0%)
+      kept at 25/50/75/100% per seed: s42 0.438/0.453/0.556/0.298; s43 0.463/0.273/0.328/0.275; s44 0.428/0.434/0.343/0.225
+      DET2 250,130,220,300 (fixed window, reported): detail f8/f24/f120 s42 0.640/0.890/0.800; s43 0.680/0.850/0.740; s44 0.670/1.130/0.810 | luma s42 -3.40/-3.20/3.20; s43 -7.60/-7.80/12.60; s44 -7.00/-6.80/10.70 | flicker s42 3.7911; s43 5.8124; s44 5.9074
+  LINES, text alone against the picture in the prompt, 3-seed means (RULE-MYSTIC4 ORBIT LINES):
+  (a) brightness: whole-frame and subject-window luma against the picture at frames 8, 24, 120 (6 cells): text alone's within 2.0 grey levels of the picture-in-prompt arm's, or nearer the picture, on the 3-seed mean AND on at least 2 of 3 seeds, in every cell: FAILS
+      whole frame f8           picture   -4.410  text   -4.427  difference   -0.017  pass  mean ok, seeds ok 3 of 3 (s42 ok, s43 ok, s44 ok)
+      whole frame f24          picture   -1.987  text   -2.240  difference   -0.253  pass  mean ok, seeds ok 3 of 3 (s42 ok, s43 ok, s44 ok)
+      whole frame f120         picture  -12.040  text  -15.057  difference   -3.017  FAIL  mean NOT ok, seeds ok 0 of 3 (s42 no, s43 no, s44 no)
+      subject window f8        picture   -6.167  text   -5.537  difference    0.630  pass  mean ok, seeds ok 3 of 3 (s42 ok, s43 ok, s44 ok)
+      subject window f24       picture   -8.687  text   -9.180  difference   -0.493  pass  mean ok, seeds ok 3 of 3 (s42 ok, s43 ok, s44 ok)
+      subject window f120      picture  -34.940  text   -1.933  difference   33.007  pass  mean ok, seeds ok 3 of 3 (s42 ok, s43 ok, s44 ok)
+  (b) detail: subject detail (tracked DET, share of the picture's) at 8, 24, 120: text alone's 3-seed mean not lower than the picture-in-prompt arm's by more than 0.3 at any frame: holds
+      subject detail f8        picture    0.686  text    0.720  difference    0.033  pass
+      subject detail f24       picture    0.604  text    0.604  difference    0.000  pass
+      subject detail f120      picture    0.558  text    0.518  difference   -0.041  pass
+  (c) flicker: perframe.py flicker, subject window (DET as a fixed BOX) and whole frame: text alone's 3-seed mean not higher than the picture-in-prompt arm's by 3% of it or more, in either: holds
+      subject-window flicker   picture   14.819  text   12.142  difference   -2.678  pass  text -18.1% of the picture arm's
+      whole-frame flicker      picture    9.037  text    8.591  difference   -0.446  pass  text -4.9% of the picture arm's
+  (d) kept: bgkept.py kept_min: text alone's 3-seed mean not lower than the picture-in-prompt arm's (under 0.005 counts as equal): FAILS
+      kept_min                 picture    0.285  text    0.265  difference   -0.020  FAIL
+  (e) motion: M2w and M2s: text alone's 3-seed mean not lower than the picture-in-prompt arm's by more than 20% of it, in either: holds
+      M2w                      picture    9.077  text    8.195  difference   -0.882  pass  text -9.7% of the picture arm's
+      M2s                      picture    9.415  text    8.151  difference   -1.264  pass  text -13.4% of the picture arm's
+  tracker: found (correlation 0.30 or more) in every clip at frames 8, 24 and 120
+  told, decides nothing: the best match lies on the edge of the tracker's dy search (48 px) at picture s42 f120 (-712,-48); picture s44 f120 (296,48); text s42 f120 (120,48); text s43 f120 (144,48); text s44 f120 (240,48); the rule reads found by correlation alone, so these cells count
+  reported, decides nothing: line (c) on perframe.py's own 2-decimal flicker reads holds (the same as on 4 decimals)
+  RULE-SCENE2's NOT DECIDED case 1 (line (c) or (d) failing while text alone's M2w is more than 20% above the picture arm's): does not apply (M2w text 8.195 against picture 9.077, -9.7%)
+  seconds a clip, picture: 11.43 (mean of 3 timed clip(s)); reconcile on ex6-10-m4one-s43: 4 full forwards 7.44 + rest of the denoising section (set-up) 0.02 + prompt 0.31 + picture encode 0.08 + audio 0.35 + decode 1.28 = 9.49; whole clip 9.54; residue +0.06 (between the stages)
+  seconds a clip, text: 26.64 (mean of 3 timed clip(s)); reconcile on ex6-10-m4zero-s43: 4 full forwards 7.38 + rest of the denoising section (set-up) 0.02 + prompt 0.22 + picture encode 0.09 + audio 0.38 + decode 1.28 = 9.35; whole clip 9.41; residue +0.06 (between the stages)
+  told: s42 is each arm's first orbit clip in the process; its prompt section is 5.75 s (picture) and 51.84 s (text) against 0.31 / 0.22 s at s43; mean of s43 and s44: picture 9.56 / text 9.41
+  host of the timed clips (load1 / MemAvailable as in the record): picture s42 102.7/319.2, picture s43 118.1/322.8, picture s44 117.4/323.1, text s42 109.2/318.2, text s43 118.8/321.5, text s44 118.8/322.7
+  (g) faces (AI look at the 30 2x crops of a 224x224 window at frames 120, 150, 152, 154, 180; 13 windows placed by OpenCV's cascade, 17 by eye, none 'not visible'): every crop reads as a whole face (some in profile); text alone garbles a face the picture arm keeps whole at no frame; none garbled in both arms. Told: on s43 and s44 at frames 150 to 154 the text arm shows her face from the front where the picture arm shows a profile; no clearly different person in one arm only. Contact sheets: /home/smarton/fasth3/private/blur-textonly/mystic4/look/faces/mystic-ex6-10s-s{42,43,44}-faces.jpg; crops and windows: .../look/faces/ and faces.json; the windows' x,y are in the section file.
+  AI look (a subagent's look at the strips of frames 60/121/181/242, both arms, three seeds; read by an AI): both arms keep the same woman, yak and place on every seed, the camera moves as asked, brightness is steady to the eye, nothing is garbled or lost; no fault only text alone has and none only the picture arm has. The look does not turn the two misses into a hold.
+  No TT Console clip of the orbit scene exists. Job: blx04 job 276 (label c3), head f0920c13c067. Pairs (picture in prompt left, text alone right; all three seeds miss line (a) at frame 120): /home/smarton/fasth3/private/blur-textonly/mystic4/pairs/mystic-ex6-10s-s{42,43,44}.mp4; strips: /home/smarton/fasth3/private/blur-textonly/mystic4/look/mystic-ex6-10s-s<seed>-q-strip.jpg; section /home/smarton/fasth3/private/blur-textonly/mystic4/sections/mystic-ex6-10s.txt; rule .../mystic4/RULE-MYSTIC4.txt (sha256 76e8ae82...)

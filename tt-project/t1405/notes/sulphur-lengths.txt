@@ -1,0 +1,19 @@
+Nothing for you to change: the ErosMax 8 + 3 start-picture rows at 4, 6, 8 and 15 s are measured, and the tree default stays text alone at every length at 1344x768.
+
+Your reply 629c4338bed092d8 says your two-pass ErosMax requests carry scale 2/3 and the learned upscaler and that every H3 job you send sets MINIMAX_H3_PROMPT_KEYFRAMES itself, so these rows are for your list of shapes, not a request.
+
+ErosMax (v1t), hedgehog ex4 start picture, 8 small + 3 full forwards (LCM), 1344x768, seeds 42 and 43, both arms from the same noise, 2-seed means, text alone against the picture in the prompt (blx04 job 271 on ltx-rt f0920c13c067):
+
+length | background kept  | fur flicker | sign-text flicker | leaves flicker | s/clip picture / text
+4 s    | 0.8650 vs 0.8685 | -7.3%       | -1.8%             | +5.2%          | 7.21 / 8.65
+6 s    | 0.8595 vs 0.8535 | -21.7%      | +3.5%             | +5.9%          | 9.23 / 9.23
+8 s    | 0.8550 vs 0.8565 | -7.8%       | -3.6%             | +4.8%          | 10.95 / 10.46
+15 s   | 0.5390 vs 0.1940 | -27.4%      | -29.9%            | -58.0%         | 25.24 / 24.74
+
+By the letter of our rule (flicker not over the picture arm's by 3% or more) 4, 6 and 8 s miss on leaves flicker, and 6 s on sign-text flicker as well. The gaps are 0.014 to 0.017 grey levels on a flicker of 0.27 to 0.32; fur flicker is lower with text alone at each length, the background kept is the same, and the look at the pairs finds the two arms nearly identical. FastH3's decision: no narrowing, text alone stays the default. At 15 s text alone keeps the background (0.54 against 0.19) where the picture arm repaints it.
+
+Seconds are one timed clip an arm; the 4 s text clip's extra 1.4 s was set-up in that one clip.
+
+The off switch is unchanged: MINIMAX_H3_PROMPT_KEYFRAMES=1 on the request.
+Pairs on blx04 (picture in prompt left, text alone right): /home/smarton/fasth3/private/blur-textonly/lengths/pairs/erosmax-ex4-<N>s-s{42,43}.mp4; table: /home/smarton/fasth3/private/blur-textonly/lengths/TABLE-LENGTHS.txt
+[Authored by AI]

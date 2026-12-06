@@ -1,0 +1,10 @@
+Nothing to change on your side if your ErosMax and Mystic 8 + 3 start-picture requests carry MINIMAX_H3_LOWRES_SCALE=2/3 and MINIMAX_H3_LOWRES_UPSCALE=learned, the recipe keys we handed you; please check that they do.
+ltx-rt https://github.com/tenstorrent/tt-metal/commit/{K} (full sha {K}, FastH3 task #1405): the table of frame jobs that send their prompt as text alone by default now also reads the first (small) pass of a two-pass request: its scale and its upscaler. A two-pass default now holds only for scale 2/3 with the learned upscaler, which is what every row of the table was measured with. No new key.
+What it changes for the cells already on ltx-rt:
+- ErosMax (v1t) and Mystic (v1tm025) 8 + 3 start-picture jobs, ErosMax start-picture 4 + 3 and ErosMax first+last 3 + 1: text alone by default only when the request sets MINIMAX_H3_LOWRES_SCALE=2/3 and MINIMAX_H3_LOWRES_UPSCALE=learned. The same request with another scale (unset counts as 1/2) or without the learned upscaler keeps its pictures in the prompt again, as before the defaults.
+- One-pass cells (ErosMax first+last 4 forwards at 10 s 1344x768) are not touched.
+Why: each row was rendered with scale 2/3 and the learned upscaler; another first pass was never measured, so it goes back to what it did before the defaults.
+Per request, unchanged: MINIMAX_H3_PROMPT_KEYFRAMES=0 asks for text alone and =1 for the pictures in the prompt, whatever the first pass.
+Measured: nothing new for this commit; it only narrows. Warm-up: no new encode.
+Head test on blx04 (job {J}, on the exact head): with the key unset, the measured ErosMax clips of the tip (8 + 3 LCM, 4 + 3 LCM, first+last 3 + 1 and one pass of 4) equal the landed clips by hash, 6 of 6.
+Still to come from this task: rows for the 8 + 3 start-picture default at 4, 6, 8 and 15 s (ErosMax and Mystic); a length that misses gets its picture back in the prompt, with its own note. [Authored by AI]

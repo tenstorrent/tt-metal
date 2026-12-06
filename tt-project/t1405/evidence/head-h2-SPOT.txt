@@ -1,0 +1,13 @@
+PAIR 5 seed 42: clip h2-ex4-5-zero-s42 is not kept: not read
+PAIR 10p seed 42: clip h2-ex4-10p-zero-s42 is not kept: not read
+HEAD ex4-10-st4u-s42: crc32 c0bed629 latent 1119efda2649a6c3 EQUALS c0bed629 1119efda2649a6c3 (task 1380's text arm, first+last one pass 4 Euler); prompt t2va with 0 pictures; 103.298 s; warnings []
+HEAD ex4-10-st31u-s42: crc32 532f0538 latent d7f1e3afc05b332f EQUALS 532f0538 d7f1e3afc05b332f (task 1380's text arm, first+last 3+1 Euler); prompt t2va with 0 pictures; 6.909 s; warnings []
+HEAD ex4-10-unset-s43: crc32 59241e14 latent 1f62b68aeae61fb1 EQUALS 59241e14 1f62b68aeae61fb1 (text-only, job 171 on 2e9396fa9340); prompt t2va with 0 pictures; 14.591 s; warnings []
+HEAD ex4-10-one-s43: crc32 8bcb13ab latent 3c55131015720f8d EQUALS 8bcb13ab 3c55131015720f8d (frames in the prompt, job 171); prompt fl2va with 1 pictures; 14.356 s; warnings []
+HEAD ex4-10-e4u-s42: crc32 93342498 latent 9752fa7027b812fd EQUALS 93342498 9752fa7027b812fd (task 1380's text arm, 4+3 LCM); prompt t2va with 0 pictures; 15.261 s; warnings []
+HEAD ex4-10-st4one-s42: crc32 254d770c latent 5ea5300ce0197711 EQUALS 254d770c 5ea5300ce0197711 (first+last one pass 4 with the frames in the prompt, job 225's key-unset clip on head 4357e651603e); prompt fl2va with 2 pictures; 14.896 s; warnings []
+HEAD ex4-10-e4one-s42: crc32 edfc7da1 latent 94391f2993dc526a EQUALS edfc7da1 94391f2993dc526a (4+3 LCM with the frames in the prompt, job 190 on the reduced head); prompt fl2va with 1 pictures; 12.731 s; warnings []
+HEAD ex4-5-unset-s42: crc32 7be0a200 latent 2c877d6264c9990a EQUALS c2's key-unset clip 7be0a200 2c877d6264c9990a; prompt t2va with 0 pictures; 16.242 s; warnings []
+HEAD ex4-10p-unset-s42: crc32 d861acbb latent bba1fb45c3c08e25 EQUALS c2's key-unset clip d861acbb bba1fb45c3c08e25; prompt fl2va with 1 pictures; 17.484 s; warnings []
+NARROW ex4-10-nu-s43: prompt fl2va with 1 pictures, 8 low-res forwards at 32x56: KEEPS the picture in the prompt; crc32 3c14c8ff latent 4bfdd993f2964a97; 14.304 s; warnings []
+SPOT h2: no pair read
