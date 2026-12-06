@@ -725,11 +725,22 @@ def packed_split(runtime, kv, mesh, layers, harness, serving, h: int, it) -> dic
 
 def _engram_ms(model) -> dict:
     """The last chunk's engram jobs (worker threads): {"job": host ms summed over layers, "wait": the main thread's
-    exposed wait summed (inside the layer calls)}."""
+    exposed wait summed (inside the layer calls)}. HS.3: the C++ chain's times (key "ids") hold non-numeric entries
+    (chain_t: steady-clock stamps, a tuple), which are skipped; "ids" may be the same dict as the layer job that waited
+    for it, which is counted once. "layers": the engram layers (the "ids" entry is not one)."""
     t = getattr(model, "engram_times", {}) or {}
-    job = sum(float(x) for v in t.values() if isinstance(v, dict) for k, x in v.items() if k != "wait")
-    wait = sum(float(v.get("wait", 0.0) or 0.0) for v in t.values() if isinstance(v, dict))
-    return {"job": round(job, 2), "wait": round(wait, 2), "layers": len(t)}
+    seen, dicts = set(), []
+    for v in t.values():
+        if isinstance(v, dict) and id(v) not in seen:
+            seen.add(id(v))
+            dicts.append(v)
+
+    def num(x) -> bool:
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    job = sum(float(x) for v in dicts for k, x in v.items() if k != "wait" and num(x))
+    wait = sum(float(v["wait"]) for v in dicts if num(v.get("wait")))
+    return {"job": round(job, 2), "wait": round(wait, 2), "layers": sum(1 for k in t if k != "ids")}
 
 
 def print_split(path: str, h: int, sp: dict) -> None:

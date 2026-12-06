@@ -1587,3 +1587,21 @@ Row table: `scripts/run_safe_pytest.sh --run-all models/demos/deepseek_v41_flash
 - Gate: PASS BB.1 (698 s with determinism, determinism_max_abs_diff 0; 1 device open).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate BB.1 --spec
   models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.
+
+## FIX.51 (overseer): ladder_common._engram_ms tolerates HS.3's chain times
+
+- What: `tests/packed/ladder_common.py::_engram_ms` sums only numeric entries (int / float, not bool) of each
+  `model.engram_times` dict, counts a dict once even when it is stored under two keys, and counts as "layers" every
+  key except "ids". The output keys are the same (`job`, `wait`, `layers`). No model change.
+- Why (DS41-515): HS.3's C++ chain (`tt/engram_host_cpp.Chain.wait`) returns `chain_t`, a tuple of steady-clock
+  stamps. `model._wait_job` stores it under the layer and also under "ids" (the same dict). The old
+  `float(x)` crashed on the tuple. Without the dedupe, the chain's ms would have been counted twice.
+- PL.7S failed at p139264, not at >= 262144. That point is `LC.SPLIT_POS`, the only point `_single_split` runs at,
+  and the log shows p139264's SPLIT section never finishing. BB.1's own points (131072, 1024000) never reach it.
+- Check: the smallest run that reaches `_single_split` is PL.7S's command with `SKIP_POS=139264` on the resident
+  runner (needs the full model because `_single_split` runs only inside the served single ladder): 1 passed, 224 s.
+  Results: SPLIT harness wall 88.01 ms, engram job 19.15 / wait 2.53 ms; serving 89.28 ms; serving_noack 90.78 ms;
+  harness_fresh 89.54; serving_fresh 92.55. Served steady 90.2 ms, resumed 92.5 ms, b2b 90.8 ms (0 programs built).
+- Per-chunk values (rule 20): none touched (test helper only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate FIX.51 --spec
+  models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --check`.

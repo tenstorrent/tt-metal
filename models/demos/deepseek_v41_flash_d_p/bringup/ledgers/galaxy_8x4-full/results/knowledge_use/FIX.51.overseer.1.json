@@ -1,0 +1,66 @@
+{
+ "used": [
+  {
+   "id": "DS41-512",
+   "how": "pointed to the HS.3 C++ chain (engram_host_cpp.Chain) whose wait() dict holds the chain_t tuple that crashed _engram_ms",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "model.engram_times layout since HS.3 (non-numeric chain_t, 'ids' aliasing a layer's dict): now DS41-515"
+ ],
+ "overseer": [
+  {
+   "id": "FIX.51",
+   "answer": "done",
+   "evidence": "_engram_ms sums numeric entries only and dedupes aliased dicts; PL.7S command at SKIP_POS=139264 (LC.SPLIT_POS, the only point that runs _single_split; the original crash was at p139264, not >=262144) passed on the resident runner, 224 s, SPLIT harness engram {'job': 19.15, 'wait': 2.53}"
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test helper only; no padding"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "no op added or touched (superseded by rule 21 anyway)"
+  },
+  {
+   "id": "OV-25",
+   "answer": "done",
+   "evidence": "no fork suites run; one model-level check only"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder case list changed"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf numbers quoted as results; the check run reports steady and resumed both (90.2 / 92.5 ms)"
+  }
+ ],
+ "cited_only": [
+  "DS41-515"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.51",
+  "role": "overseer",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T02:10:06",
+  "head": "6e9890cb145",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FIX.51.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.51.overseer.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py"
+  ]
+ }
+}
