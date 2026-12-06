@@ -236,7 +236,7 @@ Tensor compute_reshape_mapping_host_tensor(
     const Shape& output_shape,
     const std::array<uint32_t, 2>& tile_shape,
     const std::array<uint32_t, 2>& face_shape,
-    const uint32_t l1_alignment) {
+    const uint32_t /*l1_alignment*/) {
     Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
 
     std::vector<std::vector<SegmentMapData>> mapping_vector;
@@ -252,9 +252,6 @@ Tensor compute_reshape_mapping_host_tensor(
         std::max_element(mapping_vector.begin(), mapping_vector.end(), [](const auto& a, const auto& b) {
             return a.size() < b.size();
         })->size();
-
-    // Ensure that map data is always aligned
-    max_input_segments += max_input_segments % l1_alignment;
 
     // initialize to 0 because that will be checked by the kernel as a stopping condition
     std::vector<uint32_t> flat_mapping_vector(SegmentMapData::size * num_output_pages * max_input_segments, 0);
