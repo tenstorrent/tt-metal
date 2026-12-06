@@ -500,6 +500,9 @@ class Sp4Ops:
                 if L.qp is not None:
                     L.qp.free_prepared()
 
+    def trace_mark(self, what: str) -> None:
+        persist_guard.trace(what, self.io)
+
     def begin_request(self, binding):
         """A fresh request starts with the empty n-gram history (a 1-token prompt must not see the previous request's last tokens)."""
         self._tail = np.full(2, self._eos, dtype=np.int64)

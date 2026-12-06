@@ -274,3 +274,26 @@ def test_trace_prints_bytes_and_delta_only_when_asked(monkeypatch, capsys):
     ops.finish_request(None, 4)
     out = capsys.readouterr().out.splitlines()
     assert out[0].startswith("persist_trace user3 begin_request") and "finish_request (tables freed)" in out[1]
+
+
+def test_backend_begin_marks_the_carry_swap_in_order_and_tolerates_views_without_the_hook():
+    order = []
+    layer = SimpleNamespace(new_carry=lambda: order.append("carry") or "c")
+    ple = SimpleNamespace(zero_state=lambda: order.append("ple") or "z")
+    v = SimpleNamespace(
+        layers=[layer, layer], layer_ids=[0, 1], ple=ple, trace_mark=order.append, begin_request=lambda b: None
+    )
+    be = sp4.Sp4Backend([v], devices=4, resolve_mesh=object())
+    be.begin("binding")
+    marks = [o for o in order if o.startswith("begin:")]
+    assert [m.split(":")[1].split("(")[0].strip() for m in marks] == [
+        "start",
+        "previous request's carries dropped",
+        "layer carries allocated",
+        "PLE zero state allocated",
+    ]
+    assert (
+        order.index("ple") < order.index(marks[3]) and order.count("carry") == 2 and be.states[0].carries == ["c", "c"]
+    )
+    plain = SimpleNamespace(layers=[], layer_ids=[], ple=None)
+    sp4.Sp4Backend([plain], devices=4, resolve_mesh=object()).begin("b")  # no hook: fine

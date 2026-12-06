@@ -332,14 +332,25 @@ class Sp4Backend:
         self.timings: dict = {}
         self._layers_seen = 0
 
+    def _mark(self, what: str) -> None:
+        """``QWEN4_PERSIST_TRACE=1``: DRAM bytes per bank at this point of ``begin`` (print only; views without ``trace_mark`` ignore it)."""
+        for v in self.views:
+            if hasattr(v, "trace_mark"):
+                v.trace_mark(what)
+
     # ---- driver.Backend
     def begin(self, binding: Binding) -> None:
         """New request: fresh carries only.  No lane reset is needed: the hand-off overwrites the lane's complete decode state (GDN state + the 3 live ring rows,
         PLE ring, QSA rows [0, n) + index blocks + ring); rows >= n are never read.  A failed request leaves a lane nobody reads.
         """
+        self._mark("begin: start (everything since the previous finish_request mark is before this)")
         self.states = []
+        self._mark("begin: previous request's carries dropped")
         for v in self.views:
-            st = ChunkState([L.new_carry() for L in v.layers], v.ple.zero_state() if v.ple is not None else None)
+            carries = [L.new_carry() for L in v.layers]
+            self._mark("begin: layer carries allocated")
+            st = ChunkState(carries, v.ple.zero_state() if v.ple is not None else None)
+            self._mark("begin: PLE zero state allocated")
             self.states.append(st)
             if hasattr(v, "begin_request"):  # model-level per-request host state (the n-gram tail)
                 v.begin_request(binding)
