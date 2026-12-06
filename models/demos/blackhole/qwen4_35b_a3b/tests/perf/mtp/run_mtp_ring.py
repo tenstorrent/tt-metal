@@ -356,9 +356,14 @@ def run_loop(mesh, a):
         resident = (
             round(table.resident_fraction(), 4) if table is not None else None
         )  # PLE table pages in the page cache before this batch
+        t_gen = time.time()
         res = m.generate_mtp(
             prompts, a.new_tokens, on_round=lambda r, ro: (stamps.append(time.perf_counter()), walls.append(ro.wall_s))
         )
+        loop_t = [
+            round(t_gen + res.prefill_s, 1),
+            round(time.time(), 1),
+        ]  # epoch s of the timed loop (after the prefill): the PLE residency samples inside it are looked up by these
         acc = np.array([r["acc"] for r in res.rounds])
         alpha_u = acc.mean(0)
         tpr = float(1 + acc.mean())
@@ -377,6 +382,7 @@ def run_loop(mesh, a):
             k: round(sorted(v[8:])[int(0.9 * len(v[8:]))] * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
         }
         row["ple_resident"] = resident
+        row["loop_epoch_s"] = loop_t
         if steady:
             row["wall_per_round_ms_p90_max"] = [
                 round(sorted(steady)[int(0.9 * len(steady))] * 1e3, 3),
@@ -407,12 +413,28 @@ def run_cells(mesh, a):
             dup_prompt=bool(a.dup_prompt),
             t=time.strftime("%FT%TZ", time.gmtime()),
         )
+        ok = True
         if mode == "g1":
-            H.run_g1(mesh, a, builder=make_builder(mesh, a))
+            nt, a.new_tokens = (
+                a.new_tokens,
+                a.g1_new_tokens,
+            )  # G1' compares against a 96-token reference; the loop cells run long (--new-tokens)
+            try:
+                ok = H.run_g1(mesh, a, builder=make_builder(mesh, a))
+            finally:
+                a.new_tokens = nt
         else:
             run_loop(mesh, a)
-        emit(ev="cell_done", cell=mode, live=B, t=time.strftime("%FT%TZ", time.gmtime()))
+        emit(ev="cell_done", cell=mode, live=B, ok=ok, t=time.strftime("%FT%TZ", time.gmtime()))
         ttnn.synchronize_device(mesh)
+        if not ok and a.stop_on_fail:
+            emit(
+                ev="cells_stop",
+                cell=mode,
+                live=B,
+                why="G1' not bit-equal: the remaining cells of this process are not run",
+            )
+            raise SystemExit(7)
 
 
 # ------------------------------------------------------------------------------------------------ experts
@@ -683,6 +705,22 @@ def main():
         choices=["off", "ple", "moe"],
         default=None,
         help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else moe)",
+    )
+    ap.add_argument(
+        "--canary",
+        action="store_true",
+        help="g1 / cells g1: audit-2 F2 diagnostic (report only): the trace-allocation tracker counts (start the process with TT_METAL_TRACE_ALLOC_TRACKING=1) + an L1 canary replayed over the V2 round after the cell; needs --trace",
+    )
+    ap.add_argument(
+        "--g1-new-tokens",
+        type=int,
+        default=48,
+        help="cells: --new-tokens of the g1 cells (the loop cells use --new-tokens)",
+    )
+    ap.add_argument(
+        "--stop-on-fail",
+        action="store_true",
+        help="cells: a g1 cell that is not bit-equal ends the process (exit 7) before the next cell",
     )
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)

@@ -141,6 +141,15 @@ def spreads(rounds, B):
 def run_g1(mesh, a, builder=None):
     B = a.live
     ref_all = json.load(open(a.ref))
+    canary = getattr(
+        a, "canary", False
+    )  # audit-2 F2 diagnostic (report only): the tracker counts per cell, the L1 canary runs after it
+    if canary:
+        import v2_diag
+
+        tr = v2_diag.tracker()
+        if tr is not None:
+            tr.cur = f"g1_B{B}"
     m = builder(True) if builder else build(mesh, a, lanes=True, use_trace=a.trace)
     if a.mutate == "ple":
         m.ple_lane.slot_offset = 1
@@ -216,7 +225,10 @@ def run_g1(mesh, a, builder=None):
     ]  # WP7a: the vectorised partial feed ran (QWEN4_FEED_FULL=1: none)
     emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()),
          feed_full=os.environ.get("QWEN4_FEED_FULL") == "1", qsa_shards_on_fast_feed=f"{sum(fast)}/{len(fast)}")  # fmt: skip
+    if canary:
+        v2_diag.report(emit, mesh, m, f"g1_B{B}")
     m.close()
+    return all(r["equal"] for r in res_all.values())
 
 
 def run_g3(mesh, a):
