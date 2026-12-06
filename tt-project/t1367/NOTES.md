@@ -43,3 +43,26 @@ See the dated lines below; the newest is last.
   The next wake reads, in this order: `rows/noise-<arm>.json` (same on 10 of 10 seeds before any row is read),
   `TABLE-<arm>.txt` and `verdict-<arm>.json`, `MOTION-<arm>.txt`, `CHEST-<arm>.txt`, `rows/bgstab-<arm>.jsonl`, then makes
   the pairs and the AI look, runs the tables again, sends the `ROWS` note and applies outcome (i), (ii) or (iii).
+- 17:10 PST 12-05 (run 4954): both chains ended clean (20 clips, same noise as served on 10 of 10 seeds), the tables
+  exist (`grid10b/TABLE-g16.txt`, `TABLE-g24.txt`, line 137 the rule lines). First `ROWS` note sent 17:10:47 PST (text in
+  `tt-project/state/runs/4954/progress.md`): g24 misses a2 (7 of 10 seeds), g16 holds a2, fur gain +0.10/+0.17/+0.15,
+  misses e1 on the as-served export at frame 120 by 0.02; line g open (g16 0 of 10, g24 2 of 10 dynamic_degree rows).
+  AI look at stills done for lines b and h (g16 sheets of seeds 44 45 48 51, fur crops 44 47 51, the chest sheet):
+  b and h hold for g16 by the look; noted in run 4958's second note.
+- 17:27 PST 12-05 (run 4958): blx04 rebooted about 17:12 PST; the scoring lists and the post loop of run 4933 died with
+  it (no score lost but g24 seed 44's, which was in progress). `post1367.sh` starts a list only once, so scoring was
+  restarted with `rescore1367.sh`: `ttp detach rescore1367` (pid 426927; log and rc
+  `tt-project/state/runs/4958/rescore1367.{log,rc}`), launched 17:23 PST. It runs list g16 (seed 42 up) and, beside it,
+  `vb/list-g16-ddrev.txt` (`--local`, g16's 10 dynamic_degree rows from seed 51 down; rows are skipped by the log's
+  flock and `VB ` line, so each is scored once), then list g24, one `post1367.sh pass` once g16 has its 10
+  dynamic_degree rows (flow count -> `MOTION-g16.txt`, tables), a last pass and `log/post.done` when both lists ended.
+  The exabox connection was down (since 16:31 PST); once it is back the lists hand over and adopt jobs 258942 (g16)
+  and 258902 (g24). A second job, `ttp detach report1367` (pid 638272), only reports each new score row
+  (`ttp progress report result --key t1367-scores`) for obligation o496. Never stop either by hand (scoring rule).
+  Wait probe: `bash tt-project/t1367/wait1367g.sh` (exit 0 once g16's 10 raw clips have dynamic_degree, or
+  `log/post.done` exists, or the rescore job is no longer running). Expected: about 19:00 to 21:15 PST 12-05.
+  Next wake: read g16's 10 `vb/q7a-ex4fl-10-g16-s*-raw.dd.log` `VB` lines beside served's (mean 0.80; line g: not lower
+  by more than 0.10; the other four dimensions when their rows exist), `MOTION-g16.txt` as the second view, send the
+  second `ROWS` note (g16 beside served, line g's verdict), then outcome (ii) if g holds for g16 (small gain at no
+  cost, e1 as8 miss of 0.02; the coordinator decides) or (iii) if not (rest the step-grid search). No third grid.
+  If the rescore job is gone (another reboot): launch `rescore1367.sh` again the same way; it resumes.
