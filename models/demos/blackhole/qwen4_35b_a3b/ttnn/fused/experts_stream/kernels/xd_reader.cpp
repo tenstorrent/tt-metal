@@ -41,7 +41,11 @@ void kernel_main() {
     noc_async_read(s_idx.get_noc_addr(0), idx_l1, idx_page_bytes);
     noc_async_read_barrier();
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_l1);
+#ifdef XS_MAX_ACTIVE  // audit E5: the readers, writers and (through cb_meta) compute all see the same clamped count
+    const uint32_t num_sel = ids[0] > XS_MAX_ACTIVE ? XS_MAX_ACTIVE : ids[0];
+#else
     const uint32_t num_sel = ids[0];
+#endif
 
     cb_reserve_back(cb_meta, 1);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = num_sel;
