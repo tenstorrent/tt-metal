@@ -265,6 +265,15 @@ class _GrFeed(Stage):
 
 
 # ---------------------------------------------------------------------------------------------- glue stage (gr role)
+def _uni_check(a, z, n):
+    """QMK_GR_MCAST_UNICAST: the kernel unicasts to every NoC coordinate between the corners a and z, so that span must
+    hold exactly the n worker cores (no DRAM / ethernet column inside)"""
+    if os.environ.get("QMK_GR_MCAST_UNICAST", "0") != "0":
+        span = (abs(z[0] - a[0]) + 1) * (abs(z[1] - a[1]) + 1)
+        if span != n:
+            raise ValueError(f"QMK_GR_MCAST_UNICAST: rectangle {a}..{z} spans {span} NoC cores, {n} workers")
+
+
 class _Glue(Stage):
     headers = ("stages/gr_sfpu.hpp", "stages/gr.hpp")  # inlined in this order (gr.hpp's TRISC code uses gr_sfpu)
 
@@ -286,6 +295,7 @@ class _Glue(Stage):
             for x0, y0, x1, y1 in b.readers.rects:
                 a, c = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
                 n = (x1 - x0 + 1) * (y1 - y0 + 1)
+                _uni_check(a, c, n)
                 rects += [a[0], a[1], c[0], c[1], n, int(a[0] <= px)]  # 1: NCRISC / NOC 1 (west), 0: BRISC (east)
             return [s, int(s < 8), lx, ly] + rects
 
@@ -304,7 +314,7 @@ class _Glue(Stage):
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
                       D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh), NOFF=int(rd.noff),
-                      ABL=abl_mask("GR"))  # fmt: skip
+                      ABL=abl_mask("GR"), UNI=int(os.environ.get("QMK_GR_MCAST_UNICAST", "0")))  # fmt: skip
         if rd.sh:  # the all-reduce producers (gr.hpp lane_addr / LanePos)
             (lx0, ly0), (lx1, ly1) = b.noc_xy(rd.ar1.lanes[0]), b.noc_xy(rd.ar1.lanes[-1])
             common.update(LX0=lx0, LY0=ly0, LX1=lx1, LY1=ly1)
@@ -325,6 +335,7 @@ class _Glue(Stage):
                     for x0, y0, x1, y1 in rs:
                         a, z = b.noc_xy((x0, y0)), b.noc_xy((x1, y1))
                         n = (x1 - x0 + 1) * (y1 - y0 + 1)
+                        _uni_check(a, z, n)
                         rects.append((a[0] | a[1] << 8 | z[0] << 16 | z[1] << 24, n | g << 16 | int(a[0] <= lx) << 24))
                 assert len(rects) <= 16, rects
                 c["XL_NRECT"] = len(rects)

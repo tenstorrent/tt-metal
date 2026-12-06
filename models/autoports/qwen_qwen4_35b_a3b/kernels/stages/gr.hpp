@@ -99,6 +99,37 @@ constexpr uint32_t MY_RISC = 1;
 #else
 constexpr uint32_t MY_RISC = 0;
 #endif
+// QMK_GR_MCAST_UNICAST (C::UNI, hang discriminator, opt-in): every rectangle multicast of the feeds becomes one unicast
+// write per core of the rectangle (same address, same barrier). Corners are NoC (translated) coordinates, either order
+template <class F>
+FORCE_INLINE void rect_each(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, F&& f) {
+    const uint32_t xa = x0 < x1 ? x0 : x1, xb = x0 < x1 ? x1 : x0, ya = y0 < y1 ? y0 : y1, yb = y0 < y1 ? y1 : y0;
+    for (uint32_t x = xa; x <= xb; x++) {
+        for (uint32_t y = ya; y <= yb; y++) {
+            f(x, y);
+        }
+    }
+}
+template <class C>
+FORCE_INLINE void rect_write(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t src, uint32_t addr, uint32_t bytes, uint32_t n) {
+    if constexpr (C::UNI) {
+        rect_each(
+            x0, y0, x1, y1, [&](uint32_t x, uint32_t y) { noc_async_write(src, get_noc_addr(x, y, addr), bytes); });
+    } else {
+        noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, addr), bytes, n);
+    }
+}
+template <class C>
+FORCE_INLINE void rect_sem_set(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t src, uint32_t addr, uint32_t n) {
+    if constexpr (C::UNI) {
+        rect_each(
+            x0, y0, x1, y1, [&](uint32_t x, uint32_t y) { noc_semaphore_set_remote(src, get_noc_addr(x, y, addr)); });
+    } else {
+        noc_semaphore_set_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, addr), n);
+    }
+}
 // multicast [src, src + bytes) to the x landing buffer + off on the reader rectangles of this RISC's direction
 template <class C>
 FORCE_INLINE void mcast_land(uint32_t src, uint32_t off, uint32_t bytes) {
@@ -107,13 +138,15 @@ FORCE_INLINE void mcast_land(uint32_t src, uint32_t off, uint32_t bytes) {
         if (arg<C>(R0 + 6 * r + 5) != MY_RISC) {
             continue;
         }
-        const uint64_t dst = qmk::mcast_addr(
+        rect_write<C>(
             arg<C>(R0 + 6 * r),
             arg<C>(R0 + 6 * r + 1),
             arg<C>(R0 + 6 * r + 2),
             arg<C>(R0 + 6 * r + 3),
-            C::X_LAND + off);  // fmt: skip
-        noc_async_write_multicast(src, dst, bytes, arg<C>(R0 + 6 * r + 4));
+            src,
+            C::X_LAND + off,
+            bytes,
+            arg<C>(R0 + 6 * r + 4));
     }
 }
 // this core's n_chunks flat chunks at src (bf16, RB rows of half v) -> the leader's gather buffer, landing tiles
@@ -240,7 +273,7 @@ FORCE_INLINE void leader_round_n(uint32_t r, uint32_t nr, uint32_t val_sem) {
             const uint32_t src = cb_base(C::CB_G) + (g - r * gpr) * GT * TB;
             if constexpr (!(C::ABL & 2)) {
                 xl_each<C>(g, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
-                    noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, C::X_LAND), GT * TB, n);
+                    rect_write<C>(x0, y0, x1, y1, src, C::X_LAND, GT * TB, n);
                 });
             }
         }
@@ -248,8 +281,7 @@ FORCE_INLINE void leader_round_n(uint32_t r, uint32_t nr, uint32_t val_sem) {
         *qmk::sem_ptr(val_sem) = C::EPOCH;
         for (uint32_t g = r * gpr; g < (r + 1) * gpr; g++) {
             xl_each<C>(g, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
-                noc_semaphore_set_multicast(
-                    get_semaphore(val_sem), qmk::mcast_addr(x0, y0, x1, y1, get_semaphore(C::X_SEM)), n);
+                rect_sem_set<C>(x0, y0, x1, y1, get_semaphore(val_sem), get_semaphore(C::X_SEM), n);
             });
         }
         noc_async_write_barrier();
@@ -265,13 +297,14 @@ FORCE_INLINE void epoch_set(uint32_t val_sem, uint32_t epoch) {
         if (arg<C>(R0 + 6 * r + 5) != MY_RISC) {
             continue;
         }
-        const uint64_t dst = qmk::mcast_addr(
+        rect_sem_set<C>(
             arg<C>(R0 + 6 * r),
             arg<C>(R0 + 6 * r + 1),
             arg<C>(R0 + 6 * r + 2),
             arg<C>(R0 + 6 * r + 3),
-            get_semaphore(C::X_SEM));  // fmt: skip
-        noc_semaphore_set_multicast(get_semaphore(val_sem), dst, arg<C>(R0 + 6 * r + 4));
+            get_semaphore(val_sem),
+            get_semaphore(C::X_SEM),
+            arg<C>(R0 + 6 * r + 4));
     }
     noc_async_write_barrier();
 }
