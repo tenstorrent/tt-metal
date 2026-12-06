@@ -489,7 +489,17 @@ fixed 03:35Z so run_cost.py can attribute items).
   hidden-column slices and two cross-core reductions per 32-row block (sum of squares [32 x 4]; the partial
   d = n16 @ W_down [32 x 288] over K = 8192, which spans every core's slice; W_down / W_up do not fit one core's L1); the
   reduction latency over 64 row blocks per call is the risk. Built instead, in steps: inject folded into the GR head (A,
-  ~-0.15-0.2 s), the W_up matmul with the tail in its epilogue (B, ~-0.16 s); doc/PREFILL.md.
+  ~-0.15-0.2 s, device gate pf_grinj22 pending), the W_up matmul with the tail in its epilogue (B): not built; the
+  op-level profile (pf_prof23, 32K: gr.w_up 0.130 s, tail 0.250 s) bounds it at ~-0.1 s, below the board window.
+
+- Prefill MoE host-overhead fixes (doc/PREFILL.md "Fix 1 re-scoped"), both built opt-in and measured, neither kept:
+  moe_overlap (top-8 read non-blocking, device work queued before the host wait): logits bitwise equal, gain within
+  noise (32K 3.901 -> 3.882 s, 2K suffix at 8K context 0.519 -> 0.517 s); the host wait is not on the critical path.
+  moe_dev_plan (routing plan built on device, kernels/prefill/pf_plan_dm.cpp): plan bitwise equal to the host's, logits
+  bitwise equal, 2K suffix 0.509 -> 0.471 s, but 32K 3.857 -> 5.3-5.7 s and a 1K suffix 0.433 -> 0.53-0.68 s, slower
+  each rep; the kernel alone is no faster than the host plan (2.44 vs 1.22 ms at 8192 rows). Lead, not debugged: the
+  device path allocates per call (table, weight upload, all_gather output). Experts kernel efficiency (1c) bounded on
+  paper only: DRAM-bound, ~-0.08 s at 32K.
 
 - QSA decode tile-row limit not lifted (estimate 2-3 h). A score core holds at most 256 compressed-key tile rows,
   so a step fits only if the sum over users of ceil(floor(n/4)/32) is at most 256 x the score cores. Over that, the
