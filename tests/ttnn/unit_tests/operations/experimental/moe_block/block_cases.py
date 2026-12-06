@@ -23,7 +23,11 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload, moe_block_words_slab
+from models.demos.deepseek_v3_d_p.tt.moe_impl import (
+    moe_block_fabric_payload,
+    moe_block_split_rows,
+    moe_block_words_slab,
+)
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -255,7 +259,7 @@ class BlockModel:
     def mesh_params(self, trace_region: int = 64 << 20) -> dict:
         width = getattr(self.cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or self.cfg.EMB_SIZE
         return dict(
-            fabric_payload_size=moe_block_fabric_payload(width),
+            fabric_payload_size=moe_block_fabric_payload(width, moe_block_split_rows(self.cfg)),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             # (the model's L1_SMALL_SIZE, else the block's words' slab and the allocator's 64 B alignment; + the perf
             # test's barrier: its all-gathers' semaphores go in L1_SMALL - DSv4.1's mesh opened with exactly the block's

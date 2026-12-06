@@ -139,7 +139,7 @@ class DecodeLinear:
             )
 
             # the op's own config here picks its K block itself: only the free mode plans this call
-            if prefill_mm_plan_enabled(self.k, self.n) and not prefill_mm_plan_keep_kb():
+            if prefill_mm_plan_enabled() and not prefill_mm_plan_keep_kb():
                 out = planned_linear(
                     x,
                     self.weight,
