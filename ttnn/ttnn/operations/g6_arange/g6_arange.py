@@ -125,8 +125,16 @@ def validate(start, end, step=1, *, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device)
 # ---------------------------------------------------------------------------
 
 
+# Call signatures that validate() already accepted (element types included: a bool or float never reuses an int
+# signature): a repeat call skips validate().
+_VALIDATED = set()
+
+
 def g6_arange(start, end, step=1, *, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device):
-    validate(start, end, step, dtype=dtype, layout=layout, device=device)
+    vkey = (start, end, step, type(start), type(end), type(step), dtype, layout, id(device))
+    if vkey not in _VALIDATED:
+        validate(start, end, step, dtype=dtype, layout=layout, device=device)
+        _VALIDATED.add(vkey)
     return _dispatch(start, end, step, dtype, layout, device)
 
 
