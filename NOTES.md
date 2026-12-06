@@ -1,5 +1,4 @@
 # task 1388 notes (times PST)
-
 ## Done
 - Code LANDED: 8f7435b42188 on origin/ltx-rt (12-05 about 21:40). Sulphur note ff434fb0edb51947 (about 22:29).
 - Jobs 179 and 209: arms A, B, C, D, F, G on seeds 42/43/44. No two-pass arm meets the six conditions (pose jump on

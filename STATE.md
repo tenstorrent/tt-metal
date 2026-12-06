@@ -1,5 +1,4 @@
 # task 1388 notes (times PST)
-
 ## Done
 - Code LANDED: 8f7435b42188 on origin/ltx-rt (12-05 about 21:40). Sulphur note ff434fb0edb51947 (about 22:29).
 - Jobs 179 and 209: arms A, B, C, D, F, G on seeds 42/43/44. No two-pass arm meets the six conditions (pose jump on
@@ -38,3 +37,4 @@
    follow-up for the hand-over. No note to sulphur, no 10-seed job, no default change.
 4. New arms' VBench: after log/post-q3b.done read the (g) lines of TABLE-{a31t,f24,f24t}.txt; fill HANDOFF-DRAFT.md.
 5. Hand-off: result.json in the run dir (message for the chat, cells, spend, follow-ups: 0.17 s decode overlap for
+   the 3-forward and two-pass requests; text-only tree default), receipts o496, o497, tp-commit --check.
