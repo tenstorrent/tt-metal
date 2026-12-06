@@ -300,8 +300,27 @@ constexpr std::uint32_t matmul_api_reuse_dir() {
     if constexpr (reuse_dir != MATMUL_REUSE_DIR_AUTO) {
         return reuse_dir;
     } else {
-        // pinned to main's direction until the automatic selection lands
+#if defined(UCK_CHLKC_MATH) || defined(UCK_CHLKC_UNPACK)
+        constexpr bool half_f32 =
+            DST_SYNC_MODE == DstSync::SyncHalf && (out_format == DataFormat::Float32 || out_format == DataFormat::Invalid);
+        if constexpr (MATH_FIDELITY != MathFidelity::LoFi) {
+            return 0;
+        } else if constexpr (in0 != DataFormat::Invalid && in1 != DataFormat::Invalid && block_rt != 0 && block_ct != 0) {
+            // one-row directions only: the math runs no two-row body
+            constexpr bool two_row_off = true;
+            return matmul_reuse_dir(MATH_FIDELITY, in0, in1, block_ct, block_rt, half_f32, two_row_off, MM_THROTTLE != 0);
+        } else if constexpr (row_mop || unpack_auto_ttsync != 0 || stream_z != 0 || kt_per_section != 0) {
+            return 0;
+        } else if constexpr (DST_SYNC_MODE == DstSync::SyncHalf) {
+            // half sync: the run-time direction where a 32-bit operand sits beside a fast one (matmul_kernel_lofi_mix)
+            return !LLK_SIZE_MODE && out_format != DataFormat::Float32 && matmul_kernel_lofi_mix(unpack_src_format, MM_THROTTLE != 0) ? 3
+                                                                                                                    : 0;
+        } else {
+            return llk_matmul_kernel_mixes_32bit<MM_THROTTLE != 0>() ? 3 : 0;
+        }
+#else
         return 0;
+#endif
     }
 }
 
@@ -358,7 +377,6 @@ static std::uint32_t throttled_mop_status = 0;
  *
  * Template parameter row_mop: run the unthrottled matmul as the row MOP (see matmul_block_init); the throttled
  * MOP ignores it.
- * The template parameters after row_mop are reserved, not read yet.
  *
  * Return value: None
  *
@@ -392,7 +410,8 @@ ALWI void matmul_block_math_dynamic_throttle(
     const std::uint32_t transpose,
     std::uint32_t ct_dim,
     std::uint32_t rt_dim,
-    std::uint32_t k_steps = 1) {
+    std::uint32_t k_steps = 1,
+    const std::uint32_t held_a = matmul_held_a_init) {
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
     // Dynamic throttling is only available on Blackhole architecture
@@ -400,18 +419,43 @@ ALWI void matmul_block_math_dynamic_throttle(
     volatile std::uint32_t mm_throttle_en = *(throttle_ptr) % 2;
     if (mm_throttle_en) {
         if (throttled_mop_status != 1) {
+            // the held operand of a reuse_dir 3 MOP
+            if constexpr (reuse_dir == 3) {
+                if (held_a != matmul_held_a_init) {
+                    matmul_runtime_reuse_a = held_a != 0;
+                }
+            }
             MATH((llk_math_matmul_init_switch<matmul_elided_fidelity<in0_format, in1_format, out_format>(), MM_THROTTLE_MAX, /*row_mop=*/false, /*tile_mop=*/true, in1_order, reuse_dir, /*row_end_fold=*/false, /*half_end_fold=*/false, key_ct, key_rt>(
                 in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
             throttled_mop_status = 1;
         }
-        MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE_MAX>(idst, ct_dim, rt_dim, k_steps)));
+        MATH((llk_math_matmul<
+              matmul_elided_fidelity<in0_format, in1_format, out_format>(),
+              MM_THROTTLE_MAX,
+              false,
+              4 /*num_faces*/,
+              true,
+              reuse_dir>(idst, ct_dim, rt_dim, k_steps, held_a)));
     } else {
         if (throttled_mop_status != 0) {
+            // the held operand of a reuse_dir 3 MOP
+            if constexpr (reuse_dir == 3) {
+                if (held_a != matmul_held_a_init) {
+                    matmul_runtime_reuse_a = held_a != 0;
+                }
+            }
             MATH((llk_math_matmul_init_switch<matmul_elided_fidelity<in0_format, in1_format, out_format>(), MM_THROTTLE, row_mop, tile_mop, in1_order, reuse_dir, row_end_fold, half_end_fold, key_ct, key_rt>(
                 in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
             throttled_mop_status = 0;
         }
-        MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim, k_steps)));
+        MATH((llk_math_matmul<
+              matmul_elided_fidelity<in0_format, in1_format, out_format>(),
+              MM_THROTTLE,
+              row_mop,
+              4 /*num_faces*/,
+              tile_mop,
+              reuse_dir,
+              row_end_fold>(idst, ct_dim, rt_dim, k_steps, held_a)));
     }
 #endif
 }
@@ -683,6 +727,7 @@ ALWI void matmul_block_init_llk_runtime(
     const std::uint32_t kt_dim) {
 #if defined(UCK_CHLKC_MATH) || defined(UCK_CHLKC_UNPACK)
     const std::uint32_t d = matmul_api_runtime_dir(in0_cb_id, in1_cb_id, ct_dim, rt_dim);
+    matmul_runtime_reuse_a = d == 0 ? ct_dim >= rt_dim : d == 1;
     if (__builtin_constant_p(d)) {
         if (d == 1) {
             matmul_block_init_llk<1, unpack_ttsync, stream_z, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim);
@@ -735,7 +780,7 @@ ALWI void matmul_block_llk(
             matmul_fe_unkeyed_hoist(),
             one_tile_key,
             llk_matmul_unhoist_cell<block_rt, block_ct, block_kt, in0_format, in1_format, out_format>()>(
-        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim)));
+        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim, held_a)));
 #ifdef TRISC_MATH
     if constexpr (matmul_fe_main_math<llk_dir, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct>()) {
         if constexpr (matmul_fe_rowform_min_kt<llk_dir, row_mop_on, kt_key>() != 0) {
@@ -751,7 +796,7 @@ ALWI void matmul_block_llk(
                     row_end_fold,
                     llk_math_matmul_half_end_fold<false, matmul_elided_fidelity<in0_format, in1_format, out_format>(), kt_key, out_format, in0_format, in1_format, block_rt, block_ct, block_kt>(),
                     block_ct,
-                    block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim);
+                    block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, 1, held_a);
                 return;
             }
         }
@@ -771,7 +816,7 @@ ALWI void matmul_block_llk(
           row_end_fold,
           llk_math_matmul_half_end_fold<row_mop_on, matmul_elided_fidelity<in0_format, in1_format, out_format>(), kt_key, out_format, in0_format, in1_format, block_rt, block_ct, block_kt>(),
           block_ct,
-          block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim)));
+          block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, 1, held_a)));
 }
 
 // reuse_dir 3 at a call: the held operand the init kept; where the CBs and the block are compile-time constants the direction folds
@@ -822,9 +867,8 @@ ALWI void matmul_block_llk_runtime(
             block_kt>(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, idst, transpose, ct_dim, rt_dim, kt_dim);
         return;
     }
-    const std::uint32_t d = matmul_api_runtime_dir(in0_cb_id, in1_cb_id, ct_dim, rt_dim);
-    const bool reuse_a = d == 0 ? ct_dim >= rt_dim : d == 1;
-    matmul_block_llk<3, unpack_ttsync, stream_z, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt>(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, idst, transpose, ct_dim, rt_dim, kt_dim, reuse_a);
+    // the held operand the init kept (a narrowed call must not flip it)
+    matmul_block_llk<3, unpack_ttsync, stream_z, row_mop_on, kt_key, form_out, in1_order, row_end_fold, in0_format, in1_format, out_format, block_rt, block_ct, block_kt>(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, idst, transpose, ct_dim, rt_dim, kt_dim, matmul_runtime_reuse_a);
 #endif
 }
 #endif

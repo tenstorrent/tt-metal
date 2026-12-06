@@ -21,6 +21,9 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
+// Reuse direction (ct_dim >= rt_dim) the unpack MOP was programmed for; written and read only under LLK asserts.
+inline bool unpack_matmul_init_reuse_a = true;
+
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
  *
@@ -33,6 +36,14 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
     LLK_ASSERT(tile_size > 0 && tile_size <= 0xffff, "Matmul tile size must fit the SrcA address-step register");
     LLK_ASSERT(stride_tiles > 0 && stride_tiles <= 0xffff / tile_size, "Matmul column stride must fit the SrcA address-step register");
     TT_SETDMAREG(0, LOWER_HALFWORD(tile_size * stride_tiles), 0, LO_16(p_gpr_unpack::TILE_SIZE_A));
+}
+
+// The matmul's unpack MOP: template 0 without B or halo, every MOP register as main programs it (a three-register write
+// moved the layout into a packer-done wait on some blocks, for no gain)
+inline void _llk_unpack_AB_matmul_program_mop_(const std::uint32_t context_0_instr, const std::uint32_t context_1_instr)
+{
+    ckernel_unpack_template tmp = ckernel_unpack_template(false, false, context_0_instr, 0, 0, 0, context_1_instr, 0, 0);
+    tmp.program();
 }
 
 /**
@@ -50,7 +61,7 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB).
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA).
  */
-template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>
 inline void _llk_unpack_AB_matmul_mop_config_(
     const std::uint32_t ct_dim, const std::uint32_t rt_dim, const ckernel::TensorShape in0_tensor_shape, const ckernel::TensorShape in1_tensor_shape)
 {
@@ -61,7 +72,28 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
 
-    const bool reuse_a                      = ct_dim >= rt_dim;
+    const bool reuse_a                      = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
+    if constexpr (stream_z != 0 && kernel_broadcast_b != 1)
+    {
+        if (reuse_a && !unpA_partial_face)
+        {
+            // dense in1 tiles back to back: the Z counter steps one tile (stream_z faces) per UNPACR, no config read and write
+            load_replay_buf(
+                0,
+                4,
+                []
+                {
+                    TTI_UNPACR(
+                        p_srcs::SrcA, 0, 0, 0, 0, 1 /*Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0 /* Set ContextIdInc */, 0, 0, 1);
+                    TTI_INCADCZW(p_setadc::UNP_A, 0, 0, 0, stream_z);
+                    TTI_UNPACR(
+                        p_srcs::SrcA, 0, 0, 0, 0, 1 /*Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0 /* Set ContextIdInc */, 0, 0, 1);
+                    TTI_INCADCZW(p_setadc::UNP_A, 0, 0, 0, stream_z);
+                });
+            _llk_unpack_AB_matmul_program_mop_(TT_OP_REPLAY(0, 2, 0, 0), TT_OP_REPLAY(2, 2, 0, 0));
+            return;
+        }
+    }
     const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 18 : ((!reuse_a && unpB_partial_face) ? 18 : 12);
     const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
 
@@ -306,18 +338,7 @@ inline void _llk_unpack_AB_matmul_mop_config_(
             });
     }
 
-    ckernel_unpack_template tmp = ckernel_unpack_template(
-        false,                                    // src B
-        false,                                    // halo - just used for 4 unpacks
-        TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), // runs when context is 0
-        0,
-        0,
-        0,
-        TT_OP_REPLAY(replay_buf_run_len, replay_buf_run_len, 0, 0), // runs when context is 1
-        0,
-        0);
-
-    tmp.program();
+    _llk_unpack_AB_matmul_program_mop_(TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), TT_OP_REPLAY(replay_buf_run_len, replay_buf_run_len, 0, 0));
 }
 
 /**
@@ -405,7 +426,9 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
 
     TT_SETDMAREG(0, LOWER_HALFWORD(kt_dim), 0, LO_16(p_gpr_unpack::KT_DIM)); // store kt_dim to gpr for scaling tile size
 
-    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
+    static_assert(reuse_dir == 0 || (!stream_narrow && stream_z == 0 && !auto_ttsync), "a forced reuse direction runs on the per-row unpack with the default stream");
+    LLK_ASSERT_BLOCK(unpack_matmul_init_reuse_a = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim));
+    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b, stream_z, reuse_dir>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
 }
 
 /**
@@ -418,6 +441,19 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
  */
 inline void _llk_unpack_AB_matmul_uninit_()
 {
+}
+
+/**
+ * @brief The hoist_rows argument of @ref _llk_unpack_AB_matmul_ for the keys a kernel fixes at compile time.
+ *
+ * Where the composed run is bound by the pack, a shorter unpack call only moves the hand-off between the threads and
+ * can lose; @ref matmul_default_form holds the measured choice.
+ */
+template <MathFidelity math_fidelity, DstSync dst_sync, bool fp32_dest = false, std::uint32_t kt_per_section = 0, DataFormat out_format = DataFormat::Invalid>
+constexpr bool unpack_AB_matmul_hoist_rows()
+{
+    constexpr char form = matmul_default_form<math_fidelity, dst_sync, fp32_dest, kt_per_section, out_format>();
+    return form == 'h' || form == 'R';
 }
 
 /**
@@ -468,7 +504,8 @@ inline void _llk_unpack_AB_matmul_(
     const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
     std::uint32_t ct_dim                        = 1,
     const std::uint32_t rt_dim                  = 1,
-    const std::uint32_t kt_dim                  = 1)
+    const std::uint32_t kt_dim                  = 1,
+    const std::uint32_t held_a                  = matmul_held_a_init)
 {
     // In0/InA -> srcB (supports partial face)
     // In1/InB -> srcA
@@ -476,14 +513,19 @@ inline void _llk_unpack_AB_matmul_(
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_", in1_tensor_shape);
     volatile std::uint32_t* cfg = get_cfg_pointer(); // get pointer to registers for current state ID
 
-    const bool reuse_a        = ct_dim >= rt_dim;
+    static_assert(reuse_dir == 0 || (!auto_ttsync && stream_z == 0), "a forced reuse direction runs on the per-row unpack with the default stream");
+    const bool reuse_a        = matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);
     const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
+    LLK_ASSERT(reuse_a == unpack_matmul_init_reuse_a, "matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction");
     LLK_ASSERT((reuse_a ? ct_dim : rt_dim) <= dest_max_tiles, "matmul: a row has more tiles than DEST holds");
     // a bit per tile of the row, which the 0xff form of main's code covers up to 8 tiles
     constexpr std::uint32_t context_1_zmask = (max_row_tiles > 8) ? 0xffff : 0xff;
     // Only one operand is unpacked here (in0 when reusing A, else in1). One flag instead of two keeps the TRISC
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
+    const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
+    // read from B49 on (the two-row assert)
+    [[maybe_unused]] const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
 
     if (!reuse_a)
     {
@@ -601,6 +643,14 @@ inline void _llk_unpack_AB_matmul_(
         }
 
         TT_MOP(0, (reuse_a ? ct_dim : rt_dim) - 1, unp_cfg_context == 0 ? 0 : context_1_zmask); // Run the MOP
+
+        if constexpr (stream_z != 0 && kernel_broadcast_b != 1)
+        {
+            if (reuse_a && !unpA_partial_face)
+            {
+                TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001); // the next row starts at Z = 0
+            }
+        }
 
         // T6::SEMGET for context release
         t6_semaphore_get(semaphore::UNPACK_SYNC);

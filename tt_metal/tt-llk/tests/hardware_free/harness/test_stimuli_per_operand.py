@@ -276,3 +276,13 @@ def test_bfp8a_exponent_zero_elements_flush_to_zero():
     assert out[0].item() == 0.0 and out[1].item() == tiny
     assert float_to_bfp8a_block([0.0] * 16) == (0, [0] * 16)
     assert bfp8a_to_float16(torch.zeros(16, dtype=torch.float16)).eq(0).all()
+
+
+def test_parametrize_smoke_rejects_runtime_axes():
+    from helpers.param_config import parametrize_smoke, runtime
+
+    try:
+        parametrize_smoke(lambda **params: True, size=runtime([1, 2]))
+    except ValueError:
+        return
+    pytest.fail("parametrize_smoke took a runtime axis")
