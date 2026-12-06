@@ -388,7 +388,7 @@ static std::uint32_t throttled_mop_status = 0;
  * | transpose      | The transpose flag for performing transpose operation on tiles in B.    | bool     | Must be true or false                          | True     |
  * | ct_dim         | The column dimension for the output block.                              | uint32_t | Must be equal to block B column dimension      | True     |
  * | rt_dim         | The row dimension for the output block.                                 | uint32_t | Must be equal to block A row dimension         | True     |
- * | k_steps        | Consecutive inner-dimension steps accumulated into the same output block | uint32_t | >= 1                                          | False    |
+ * | kt_dim         | The inner dimension.                                                    | uint32_t | Must be equal to block A column dimension      | True     |
  */
 // clang-format on
 template <
@@ -410,7 +410,6 @@ ALWI void matmul_block_math_dynamic_throttle(
     const std::uint32_t transpose,
     std::uint32_t ct_dim,
     std::uint32_t rt_dim,
-    std::uint32_t k_steps = 1,
     const std::uint32_t held_a = matmul_held_a_init) {
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
@@ -435,7 +434,7 @@ ALWI void matmul_block_math_dynamic_throttle(
               false,
               4 /*num_faces*/,
               true,
-              reuse_dir>(idst, ct_dim, rt_dim, k_steps, held_a)));
+              reuse_dir>(idst, ct_dim, rt_dim, 1, held_a)));
     } else {
         if (throttled_mop_status != 0) {
             // the held operand of a reuse_dir 3 MOP
@@ -455,7 +454,7 @@ ALWI void matmul_block_math_dynamic_throttle(
               4 /*num_faces*/,
               tile_mop,
               reuse_dir,
-              row_end_fold>(idst, ct_dim, rt_dim, k_steps, held_a)));
+              row_end_fold>(idst, ct_dim, rt_dim, 1, held_a)));
     }
 #endif
 }
@@ -570,6 +569,16 @@ constexpr std::uint32_t matmul_fe_named_arg(const char*) { return 0; }
 // HiFi2 row forms need M block 4 (M block 2 lands the compute's L1 bursts under the
 // reader's NoC writes) and no fused addcmul or swiglu epilogue on the math thread
 constexpr std::uint32_t matmul_fe_named_m_block() { return matmul_fe_named_arg("M_block_tiles"); }
+constexpr bool matmul_fe_hifi2_rowform_kernel() {
+#if defined(FUSE_TERNARY)
+    return false;
+#elif defined(FUSE_SWIGLU)
+    return matmul_fe_named_m_block() >= 4 && matmul_fe_named_arg("swiglu_in_k_loop") == 1;
+#else
+    return matmul_fe_named_m_block() >= 4;
+#endif
+}
+
 // HiFi3 with a 32-bit DEST below M block 4: the tile MOP for a one-tile-wide subblock of two or more rows and for a
 // wider one of 16-bit operands; a wider bfp8 one
 // keeps the row form, and so does a one-tile subblock
@@ -643,6 +652,10 @@ constexpr std::uint32_t matmul_fe_rowform_min_kt() {
         return 0;
     } else if constexpr (MATH_FIDELITY == MathFidelity::LoFi) {
         return 3;
+    } else if constexpr (
+        matmul_hifi2_half_wide(MATH_FIDELITY, true, DST_ACCUM_MODE, llk_math_matmul_kernel_has_32bit_cb()) &&
+        matmul_fe_hifi2_rowform_kernel()) {
+        return 2;
     } else {
         return 0;
     }
@@ -804,7 +817,7 @@ ALWI void matmul_block_llk(
                     row_end_fold,
                     llk_math_matmul_half_end_fold<false, matmul_elided_fidelity<in0_format, in1_format, out_format>(), kt_key, out_format, in0_format, in1_format, block_rt, block_ct, block_kt>(),
                     block_ct,
-                    block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, 1, held_a);
+                    block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, held_a);
                 return;
             }
         }
@@ -824,7 +837,7 @@ ALWI void matmul_block_llk(
           row_end_fold,
           llk_math_matmul_half_end_fold<row_mop_on, matmul_elided_fidelity<in0_format, in1_format, out_format>(), kt_key, out_format, in0_format, in1_format, block_rt, block_ct, block_kt>(),
           block_ct,
-          block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, 1, held_a)));
+          block_rt>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, held_a)));
 }
 
 // reuse_dir 3 at a call: the held operand the init kept; where the CBs and the block are compile-time constants the direction folds
@@ -1145,8 +1158,8 @@ ALWI void matmul_block_init(
         stream_z>();
     // a held operand other than main's runs main's tile form and per-row unpack with the default stream
     constexpr bool keyed = dir == 0 || dir == 3;
-    // the forms key (kt_key) and the front end's forms output key keep main's value
-    constexpr std::uint32_t kt_key = 0;
+    constexpr std::uint32_t kt_key =
+        keyed ? llk_matmul_form_key<kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format, MM_THROTTLE>() : 0;
     constexpr char row_mop_form =
         keyed ? llk_matmul_row_mop_form<row_mop, kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr bool row_mop_on =
@@ -1157,8 +1170,8 @@ ALWI void matmul_block_init(
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
     constexpr DataFormat form_out = row_mop_form != 0 ? matmul_forced_form_key(row_mop_form)
-                                    : keyed            ? out_format
-                                                       : DataFormat::Invalid;
+                                    : keyed ? (out_format != DataFormat::Invalid ? out_format : form_out_key)
+                                            : DataFormat::Invalid;
 #else
     constexpr std::uint32_t kt_key = kt_per_section;
 #endif
@@ -1272,8 +1285,8 @@ ALWI void matmul_block(
         stream_z>();
     // a held operand other than main's runs main's tile form and per-row unpack with the default stream
     constexpr bool keyed = dir == 0 || dir == 3;
-    // the forms key (kt_key) and the front end's forms output key keep main's value
-    constexpr std::uint32_t kt_key = 0;
+    constexpr std::uint32_t kt_key =
+        keyed ? llk_matmul_form_key<kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format, MM_THROTTLE>() : 0;
     constexpr char row_mop_form =
         keyed ? llk_matmul_row_mop_form<row_mop, kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr bool row_mop_on =
@@ -1284,8 +1297,8 @@ ALWI void matmul_block(
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
     constexpr DataFormat form_out = row_mop_form != 0 ? matmul_forced_form_key(row_mop_form)
-                                    : keyed            ? out_format
-                                                       : DataFormat::Invalid;
+                                    : keyed ? (out_format != DataFormat::Invalid ? out_format : form_out_key)
+                                            : DataFormat::Invalid;
 #else
     constexpr std::uint32_t kt_key = kt_per_section;
 #endif
@@ -1322,8 +1335,8 @@ ALWI void matmul_block(
  *   for (k = 0; k < k_steps; k++) matmul_block(in0, in1, i0 + k, i1 + k * in1_k_stride, idst, transpose, ct, rt, kt);
  *
  * which is the inner-dimension loop of a block matmul whose in0 block is row-major with kt_dim tiles per row and
- * whose in1 block is row-major with in1_k_stride tiles per row. The unpacker unpacks the k_steps in0/in1 sets and the
- * math thread runs them in one LLK call. With row_mop (Blackhole) and a single reuse row (rt_dim == 1, or
+ * whose in1 block is row-major with in1_k_stride tiles per row. With row_mop (Blackhole) the unpacker unpacks the
+ * k_steps in0/in1 sets and the math thread runs them in one LLK call; with a single reuse row (rt_dim == 1, or
  * ct_dim == 1) it writes the DEST offset once for all steps and runs one MOP per step with nothing between the runs.
  *
  * Template parameter row_mop: as at matmul_block_init (default false).
