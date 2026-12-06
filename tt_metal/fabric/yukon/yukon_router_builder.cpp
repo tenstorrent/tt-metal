@@ -174,6 +174,8 @@ YukonRouterBuildResult build_yukon_router(
     result.teardown_addr = l.teardown;
     result.shared_addr = l.shared;
     result.worker_user_base = base + kWorkerUserOffset;
+    result.worker_txn_counters_addr = txn_region;
+    result.worker_txn_counters_bytes = tensix_l1_size(tt::tt_metal::HalL1MemAddrType::FABRIC_TXN_COUNTERS);
 
     const AddressTable table = make_mock_address_table(num_modules);
 
@@ -340,6 +342,22 @@ uint32_t read_yukon_mock_fault(tt::tt_metal::IDevice* device, const YukonRouterB
     uint32_t v = 0;
     std::memcpy(&v, bytes.data(), sizeof(v));
     return v;
+}
+
+void set_yukon_mock_options(
+    tt::tt_metal::IDevice* device,
+    const YukonRouterBuildResult& build,
+    uint32_t module,
+    const YukonMockOptions& options) {
+    const CoreCoord de = build.modules.at(module).logical;
+    write_l1(device, de, build.shared_addr + offsetof(SoftDmaShared, inject_error_on_seq), options.inject_error_on_seq);
+    write_l1(
+        device,
+        de,
+        build.shared_addr + offsetof(SoftDmaShared, module_relative_cores),
+        static_cast<uint32_t>(options.module_relative_cores ? 1 : 0));
+    write_l1(device, de, build.shared_addr + offsetof(SoftDmaShared, delay_max_steps), options.delay_max_steps);
+    write_l1(device, de, build.shared_addr + offsetof(SoftDmaShared, delay_seed), options.delay_seed);
 }
 
 }  // namespace tt::tt_fabric::yukon

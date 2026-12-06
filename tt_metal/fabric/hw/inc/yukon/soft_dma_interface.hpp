@@ -64,6 +64,20 @@ struct alignas(8) SoftDmaShared {
     uint8_t module_index[kMaxModules];
     // Sticky fault word; 0 = none. First fault wins. See soft_dma_encode_fault.
     volatile uint32_t mock_fault;
+    // Sim-only test knobs, written by the host before launch; all zero = off.
+    // module_relative_cores != 0: a module's BAR window addresses that module's own cores, as on real Yukon where every
+    // module has the same core layout and one multicast NoC address names the same core in each. The decoded core's
+    // axis coordinate (x for Column, y for Row) must be some valid module's coordinate and is replaced by the decoded
+    // module's; any other coordinate is a wrong-module fault. When 0, the coordinate must already be the module's own.
+    volatile uint32_t module_relative_cores;
+    // delay_max_steps != 0: after running a descriptor, a queue sits out a pseudo-random 0..delay_max_steps engine
+    // steps (xorshift32 seeded from delay_seed, deterministic per seed). Per-queue order is unchanged; it only skews
+    // queues against each other and builds backpressure.
+    volatile uint32_t delay_max_steps;
+    volatile uint32_t delay_seed;
+    // Written once by the router kernel as it exits (drained on teardown, or halted). The mock exits only after this
+    // and with every queue empty, so no descriptor the router submitted is dropped.
+    volatile uint32_t router_exited;
     SoftDmaCommonEntry common[kCommonQueueDepth];
 };
 
@@ -210,6 +224,19 @@ inline uint32_t soft_dma_encode_fault(uint8_t queue, uint8_t cmd_idx) {
     return kMockFaultSet | (uint32_t(queue) << 8) | cmd_idx;
 }
 
+// True when the common queue and every DMA queue hold no unexecuted descriptor.
+inline bool soft_dma_idle(const SoftDmaShared& shared) {
+    if (shared.common_rd != shared.common_wr) {
+        return false;
+    }
+    for (uint32_t q = 0; q < kNumDmaQueues; q++) {
+        if (shared.q[q].rd != shared.q[q].wr) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Moves common-queue heads into their target queues in arrival order while the target has room.
 inline bool soft_dma_move_common(SoftDmaShared& shared) {
     bool moved = false;
@@ -243,19 +270,30 @@ template <typename NocOps>
 class SoftDmaEngine {
 public:
     SoftDmaEngine(SoftDmaShared& shared, const AddressTable& table, NocOps& noc) :
-        shared_(shared), table_(table), noc_(noc) {}
+        shared_(shared), table_(table), noc_(noc) {
+        const uint32_t seed = shared_.delay_seed;
+        rng_ = seed != 0 ? seed : 0x9E3779B9u;  // xorshift32 needs a non-zero state
+    }
 
-    // One sweep: move common entries, then run at most one descriptor per queue in queue index order. Returns true if
-    // anything was done.
+    // One sweep: move common entries, then run at most one descriptor per queue in queue index order (a queue that is
+    // sitting out a seeded delay only counts it down). Returns true if anything was done or work is pending.
     bool step() {
         bool progress = soft_dma_move_common(shared_);
+        const uint32_t max_delay = shared_.delay_max_steps;
         for (uint8_t q = 0; q < kNumDmaQueues; q++) {
             FWWriteDMADescriptor desc;
             if (!soft_dma_pop(shared_.q[q], desc)) {
                 continue;
             }
-            execute(q, desc);
             progress = true;
+            if (delay_left_[q] != 0) {
+                delay_left_[q]--;
+                continue;
+            }
+            execute(q, desc);
+            if (max_delay != 0) {
+                delay_left_[q] = next_random() % (max_delay + 1);
+            }
         }
         return progress;
     }
@@ -271,9 +309,32 @@ private:
         return ok;
     }
 
-    bool in_own_module(uint8_t module, uint8_t x, uint8_t y) const {
-        const uint8_t coord = shared_.module_axis == MockModuleAxis::Column ? x : y;
-        return coord == shared_.module_index[module];
+    uint32_t next_random() {
+        rng_ ^= rng_ << 13;
+        rng_ ^= rng_ >> 17;
+        rng_ ^= rng_ << 5;
+        return rng_;
+    }
+
+    // Checks that the decoded core belongs to `module`; with module_relative_cores, first moves a core named by any
+    // valid module's coordinate into `module`. Returns false on a wrong-module translation.
+    bool place_in_module(uint8_t module, uint8_t& x, uint8_t& y) const {
+        const bool column = shared_.module_axis == MockModuleAxis::Column;
+        uint8_t& coord = column ? x : y;
+        const uint8_t own = shared_.module_index[module];
+        if (coord == own) {
+            return true;
+        }
+        if (shared_.module_relative_cores == 0) {
+            return false;
+        }
+        for (uint32_t m = 0; m < kMaxModules; m++) {
+            if (((table_.valid_module_mask >> m) & 1u) && shared_.module_index[m] == coord) {
+                coord = own;
+                return true;
+            }
+        }
+        return false;
     }
 
     void execute(uint8_t q, const FWWriteDMADescriptor& desc) {
@@ -284,7 +345,7 @@ private:
             complete(q, false);
             return;
         }
-        if (!in_own_module(dst_module, dst_x, dst_y)) {
+        if (!place_in_module(dst_module, dst_x, dst_y)) {
             if (shared_.mock_fault == 0) {
                 shared_.mock_fault = soft_dma_encode_fault(q, desc.cmd_idx);
             }
@@ -307,7 +368,8 @@ private:
         uint32_t src_l1;
         bool src_atomic;
         if (dst_atomic || desc.transfer_size > kMaxChunkBytes ||
-            !mock_decode_bar(table_, desc.src_addr, src_module, src_x, src_y, src_l1, src_atomic) || src_atomic) {
+            !mock_decode_bar(table_, desc.src_addr, src_module, src_x, src_y, src_l1, src_atomic) || src_atomic ||
+            (shared_.module_relative_cores != 0 && !place_in_module(src_module, src_x, src_y))) {
             complete(q, false);
             return;
         }
@@ -321,6 +383,8 @@ private:
     const AddressTable& table_;
     NocOps& noc_;
     uint32_t completions_ = 0;  // completions posted so far across all queues (for inject_error_on_seq)
+    uint32_t rng_;
+    std::array<uint32_t, kNumDmaQueues> delay_left_{};  // steps each queue still sits out
 };
 
 // Router-side Backend policy (see RouterCore) over SoftDmaShared in DE L1.

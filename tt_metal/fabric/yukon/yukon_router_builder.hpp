@@ -53,10 +53,12 @@ struct YukonModuleDe {
 struct YukonRouterBuildResult {
     MockModuleAxis axis;
     std::vector<YukonModuleDe> modules;
-    uint32_t status_addr;       // DE L1, ErrorStatusBlock
-    uint32_t teardown_addr;     // DE L1, non-zero = router and mock DMA exit
-    uint32_t shared_addr;       // DE L1, SoftDmaShared
-    uint32_t worker_user_base;  // first worker L1 address free for the caller
+    uint32_t status_addr;                // DE L1, ErrorStatusBlock
+    uint32_t teardown_addr;              // DE L1, non-zero = router and mock DMA exit once drained
+    uint32_t shared_addr;                // DE L1, SoftDmaShared
+    uint32_t worker_user_base;           // first worker L1 address free for the caller
+    uint32_t worker_txn_counters_addr;   // worker L1: every sender DM's transaction counter bank
+    uint32_t worker_txn_counters_bytes;  // (MEM_FABRIC_TXN_COUNTERS_REGION / _SIZE)
     std::vector<tt::tt_metal::experimental::KernelSpec> kernels;
     std::vector<tt::tt_metal::experimental::WorkUnitSpec> work_units;
     std::vector<tt::tt_metal::experimental::KernelRunArgs> run_args;
@@ -82,5 +84,18 @@ RouterStatus read_yukon_router_status(
 
 // Mock DMA sticky fault word (0 = none) for the module.
 uint32_t read_yukon_mock_fault(tt::tt_metal::IDevice* device, const YukonRouterBuildResult& build, uint32_t module);
+
+// Sim-only mock DMA test knobs (SoftDmaShared); all off by default. Write after build_yukon_router, before launch.
+struct YukonMockOptions {
+    uint32_t inject_error_on_seq = 0;    // error completion on the Nth completion (1-based, all queues); 0 = never
+    bool module_relative_cores = false;  // one NoC address names the same core in every module (multicast tests)
+    uint32_t delay_max_steps = 0;        // seeded per-queue delays, 0 = none
+    uint32_t delay_seed = 0;
+};
+void set_yukon_mock_options(
+    tt::tt_metal::IDevice* device,
+    const YukonRouterBuildResult& build,
+    uint32_t module,
+    const YukonMockOptions& options);
 
 }  // namespace tt::tt_fabric::yukon

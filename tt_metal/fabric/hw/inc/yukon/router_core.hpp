@@ -113,6 +113,27 @@ public:
         return advance_staged();
     }
 
+    // True when no published header is unread, nothing is staged and no descriptor is in flight: every request the
+    // router has seen is fully done (data landed and credits returned). A teardown waits for this, because
+    // header-only ops (atomics, inline writes) owe the worker no credit, so the worker cannot wait for them itself.
+    bool idle() {
+        if (num_staged_ != 0) {
+            return false;
+        }
+        for (uint8_t q = 0; q < kNumDmaQueues; q++) {
+            if (tracker_.outstanding(q) != 0) {
+                return false;
+            }
+        }
+        for (uint8_t w = 0; w < config_.num_workers; w++) {
+            const volatile YukonPacketHeader* hdr = nullptr;
+            if (inbound_.peek(w, hdr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 private:
     struct StagedEntry {
         // Raw storage for the copied header (it has no usable constructor); the expander points into it.

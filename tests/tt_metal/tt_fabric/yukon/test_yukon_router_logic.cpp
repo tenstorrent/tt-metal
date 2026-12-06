@@ -1131,6 +1131,25 @@ TEST(RouterCore, UnicastEndToEnd) {
     EXPECT_EQ(f.status.fails, 0u);
 }
 
+// Teardown drain: the router is idle only with no published header unread, nothing staged and nothing in flight
+// (header-only ops such as atomics owe no credit, so a worker cannot wait for them).
+TEST(RouterCore, IdleOnlyWhenNothingPendingStagedOrInFlight) {
+    RouterFixture<> f;
+    EXPECT_TRUE(f.core.idle());
+    f.write(1, 1u << 2, 0x8000, 5);
+    f.atomic(1, 1u << 2, 0x9000);
+    EXPECT_FALSE(f.core.idle()) << "published, not read";
+    EXPECT_TRUE(f.core.step());
+    EXPECT_FALSE(f.core.idle());
+    EXPECT_TRUE(f.core.step());
+    ASSERT_EQ(f.backend.log.size(), 2u);
+    EXPECT_FALSE(f.core.idle()) << "in flight";
+    f.backend.complete(2, false, 2);
+    EXPECT_TRUE(f.core.step());
+    EXPECT_TRUE(f.core.idle());
+    EXPECT_EQ(f.status.fails, 0u);
+}
+
 TEST(RouterCore, MulticastCreditsPerDestination) {
     RouterFixture<> f;
     f.write(0, 0b1110, 0x8000, 9, 8704);
@@ -1655,6 +1674,19 @@ TEST(SoftDmaRing, CompletionInOrder) {
     }
 }
 
+TEST(SoftDmaRing, IdleTracksQueuesAndCommon) {
+    yukon::SoftDmaShared shared{};
+    EXPECT_TRUE(yukon::soft_dma_idle(shared));
+    ASSERT_TRUE(yukon::soft_dma_submit(shared.q[5], make_desc(1, 0, 0)));
+    EXPECT_FALSE(yukon::soft_dma_idle(shared));
+    yukon::FWWriteDMADescriptor d{};
+    ASSERT_TRUE(yukon::soft_dma_pop(shared.q[5], d));
+    yukon::soft_dma_post_completion(shared.q[5], false);
+    EXPECT_TRUE(yukon::soft_dma_idle(shared)) << "an unconsumed completion is not pending work";
+    shared.common_wr = 1;
+    EXPECT_FALSE(yukon::soft_dma_idle(shared));
+}
+
 TEST(SoftDmaRing, InjectError) {
     yukon::SoftDmaShared shared{};
     shared.inject_error_on_seq = 3;
@@ -1870,6 +1902,123 @@ TEST(SoftDma, WrongModuleFaults) {
     b2.submit(0, make_desc(2, row.bar(0, 1, 2, 0), row.bar(0, 9, 6, 0)));
     eng2.step();
     EXPECT_NE(row.shared.mock_fault, 0u);
+}
+
+// Module-relative cores (sim multicast): one NoC address names the same core in every module, so the decoded core's
+// axis coordinate is moved into the decoded module. A coordinate that is no module's still faults.
+TEST(SoftDma, ModuleRelativeCoresMapToDecodedModule) {
+    MockEnv env;
+    env.shared.module_relative_cores = 1;
+    FakeNoc noc;
+    yukon::SoftDmaEngine<FakeNoc> engine(env.shared, env.table, noc);
+    yukon::SoftDmaBackend backend(&env.shared);
+    // Column 1 is module 0's; translated with module 1's base it lands in module 1's column (2).
+    backend.submit(0, make_desc(0x11, env.bar(0, 1, 3, 0x400), env.bar(1, 1, 4, 0x800)));
+    yukon::FWWriteDMADescriptor inc = make_desc(0x12, 7, env.bar(1, 2, 4, 0x900, /*atomic=*/true));
+    inc.end_data_in_desc = 1;
+    backend.submit(1, inc);
+    engine.step();
+    bool e = true;
+    ASSERT_TRUE(backend.poll_completion(0, e));
+    EXPECT_FALSE(e);
+    ASSERT_TRUE(backend.poll_completion(1, e));
+    EXPECT_FALSE(e);
+    ASSERT_EQ(noc.ops.size(), 3u);
+    EXPECT_EQ(noc.ops[0].kind, 'R');
+    EXPECT_EQ(noc.ops[0].x, 1);
+    EXPECT_EQ(noc.ops[0].y, 3);
+    EXPECT_EQ(noc.ops[1].kind, 'W');
+    EXPECT_EQ(noc.ops[1].x, 2);
+    EXPECT_EQ(noc.ops[1].y, 4);
+    EXPECT_EQ(noc.ops[1].l1, 0x800u);
+    EXPECT_EQ(noc.ops[2].kind, 'S');
+    EXPECT_EQ(noc.ops[2].x, 2);
+    EXPECT_EQ(noc.ops[2].arg, 7u);
+    EXPECT_EQ(env.shared.mock_fault, 0u);
+
+    // Column 7 belongs to no module: still a wrong-module fault, no NoC traffic.
+    backend.submit(0, make_desc(0x13, env.bar(0, 1, 3, 0x400), env.bar(1, 7, 4, 0x800)));
+    engine.step();
+    ASSERT_TRUE(backend.poll_completion(0, e));
+    EXPECT_TRUE(e);
+    EXPECT_EQ(env.shared.mock_fault, yukon::soft_dma_encode_fault(0, 0x13));
+    EXPECT_EQ(noc.ops.size(), 3u);
+
+    // Row axis moves y.
+    MockEnv row;
+    row.shared.module_axis = yukon::MockModuleAxis::Row;
+    row.shared.module_index[0] = 5;
+    row.shared.module_index[1] = 6;
+    row.shared.module_relative_cores = 1;
+    FakeNoc noc2;
+    yukon::SoftDmaEngine<FakeNoc> eng2(row.shared, row.table, noc2);
+    yukon::SoftDmaBackend b2(&row.shared);
+    b2.submit(0, make_desc(1, row.bar(0, 3, 5, 0), row.bar(1, 9, 5, 0x40)));
+    eng2.step();
+    ASSERT_EQ(noc2.ops.size(), 2u);
+    EXPECT_EQ(noc2.ops[1].x, 9);
+    EXPECT_EQ(noc2.ops[1].y, 6);
+    EXPECT_EQ(row.shared.mock_fault, 0u);
+}
+
+// Seeded per-queue delays (sim backpressure): queues are deferred by pseudo-random step counts, deterministically per
+// seed, without breaking per-queue order; delay_max_steps == 0 keeps one descriptor per queue per step.
+TEST(SoftDma, SeededDelaysDeferQueuesInOrder) {
+    constexpr uint32_t kPerQueue = 6;
+    auto run = [](uint32_t max_steps, uint32_t seed, uint32_t& steps) {
+        MockEnv env;
+        env.shared.delay_max_steps = max_steps;
+        env.shared.delay_seed = seed;
+        FakeNoc noc;
+        yukon::SoftDmaEngine<FakeNoc> engine(env.shared, env.table, noc);
+        yukon::SoftDmaBackend backend(&env.shared);
+        for (uint32_t i = 0; i < kPerQueue; i++) {
+            backend.submit(0, make_desc(i, env.bar(0, 1, 3, 0), env.bar(0, 1, 4, 0x100 * i)));
+            backend.submit(1, make_desc(i, env.bar(1, 2, 3, 0), env.bar(1, 2, 4, 0x100 * i)));
+        }
+        steps = 0;
+        std::vector<FakeNoc::Op> writes;
+        while (env.shared.q[0].rd != kPerQueue || env.shared.q[1].rd != kPerQueue) {
+            EXPECT_TRUE(engine.step()) << "pending work must count as progress";
+            if (++steps > 1000) {
+                ADD_FAILURE() << "engine never drained";
+                break;
+            }
+        }
+        for (const auto& op : noc.ops) {
+            if (op.kind == 'W') {
+                writes.push_back(op);
+            }
+        }
+        EXPECT_EQ(env.shared.mock_fault, 0u);
+        return writes;
+    };
+    uint32_t steps = 0;
+    const auto plain = run(0, 0, steps);
+    EXPECT_EQ(steps, kPerQueue);
+    const auto delayed = run(4, 12345, steps);
+    EXPECT_GT(steps, kPerQueue);
+    ASSERT_EQ(delayed.size(), 2 * kPerQueue);
+    uint32_t next[2] = {0, 0};
+    for (const auto& w : delayed) {
+        const uint32_t q = w.x == 1 ? 0 : 1;
+        EXPECT_EQ(w.l1, 0x100 * next[q]) << "per-queue order";
+        next[q]++;
+    }
+    // The interleaving differs from the undelayed one and repeats exactly for the same seed.
+    bool differs = false;
+    for (uint32_t i = 0; i < delayed.size(); i++) {
+        differs |= delayed[i].x != plain[i].x;
+    }
+    EXPECT_TRUE(differs);
+    uint32_t steps2 = 0;
+    const auto again = run(4, 12345, steps2);
+    EXPECT_EQ(steps2, steps);
+    ASSERT_EQ(again.size(), delayed.size());
+    for (uint32_t i = 0; i < again.size(); i++) {
+        EXPECT_EQ(again[i].x, delayed[i].x);
+        EXPECT_EQ(again[i].l1, delayed[i].l1);
+    }
 }
 
 TEST(SoftDmaDecode, RoundTrip) {

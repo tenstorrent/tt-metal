@@ -10,7 +10,7 @@
 //   0: SoftDmaShared L1 address
 //   1: bounce buffer L1 address (>= kMaxChunkBytes)
 //   2: AddressTable L1 address
-//   3: teardown flag L1 address (non-zero = exit)
+//   3: teardown flag L1 address (non-zero = exit once the router has exited and every queue is empty)
 //
 // Descriptor convention: end_data_in_desc == 1 carries a 32-bit value in the low 32 bits of src_addr. If the
 // destination decodes into the atomics window it is a semaphore increment by that value, otherwise an inline dword
@@ -69,7 +69,11 @@ void kernel_main() {
 
     DeNocOps noc{bounce_addr};
     SoftDmaEngine<DeNocOps> engine(*shared, *table, noc);
-    while (*teardown == 0) {
+    // Teardown drains: exit only once the router has exited and every descriptor it submitted has run.
+    while (true) {
         engine.step();
+        if (*teardown != 0 && shared->router_exited != 0 && soft_dma_idle(*shared)) {
+            break;
+        }
     }
 }

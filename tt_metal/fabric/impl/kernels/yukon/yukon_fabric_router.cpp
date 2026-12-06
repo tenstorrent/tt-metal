@@ -21,7 +21,7 @@
 //   2: AddressTable L1 address
 //   3: SoftDmaShared L1 address
 //   4: ErrorStatusBlock L1 address
-//   5: teardown flag L1 address (non-zero = exit)
+//   5: teardown flag L1 address (non-zero = exit once idle; see RouterCore::idle)
 //   6: published counters L1 address (num_workers counters, kPublishCounterStride apart)
 //   7: DescriptorPoolStorage L1 address
 //   8: RouterCore storage L1 address (router-local; too large for kernel globals)
@@ -125,15 +125,23 @@ void kernel_main() {
 
     if (config->num_workers > kMaxRouterWorkers) {
         status.fail(RouterStatus::BadConfig, kNoQueue, kNoQueue, kNoQueue, kNoQueue, config->num_workers);
+        shared->router_exited = 1;
         return;
     }
     if (sizeof(Core) > core_storage_bytes) {
         status.fail(RouterStatus::BadConfig, kNoQueue, kNoQueue, kNoQueue, kNoQueue, sizeof(Core));
+        shared->router_exited = 1;
         return;
     }
 
     auto* core = new (reinterpret_cast<void*>(static_cast<uintptr_t>(core_storage_addr))) Core(
         *config, *table, single_cluster, decode_noc_addr, backend, inbound, credits, status, *pool_storage);
-    while (*teardown == 0 && core->step()) {
+    // Teardown drains: keep serving until everything published so far is done, so header-only ops (which owe the
+    // worker no credit) are not dropped. A halted router (step() false) exits at once.
+    while (core->step()) {
+        if (*teardown != 0 && core->idle()) {
+            break;
+        }
     }
+    shared->router_exited = 1;
 }
