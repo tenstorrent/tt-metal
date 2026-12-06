@@ -142,7 +142,7 @@ class FileParts:
             int(mesh.get_num_devices()) > 1
         )  # a real multi-device mesh (b5-ringlite): host reads take device 0's copy
         self.consts = gt.ResolveConstants(mesh, cfg, self.devices)
-        self.ple = self.ple_host = None
+        self.ple = self.ple_host = self.ple_warm_info = None
         if with_ple and cfg.ple_layers:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn import ple_device as pd
 
@@ -153,9 +153,11 @@ class FileParts:
             if with_ple_host:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleHostLookup, PleTable
 
-                self.ple_host = PleHostLookup(
-                    PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise), lanes=o.users
-                )
+                table = PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise)
+                self.ple_warm_info = (
+                    table.warm() if o.ple_warm else None
+                )  # WP7a: {"before", "after", "secs"} of the page-cache residency
+                self.ple_host = PleHostLookup(table, lanes=o.users)
         self._resolved = False
 
     # ---- persistent buffers (before any capture)
@@ -242,6 +244,23 @@ class FileParts:
         """int64 ``[devices, users]``: the token row of every device."""
         a = self.read_all(token_row)
         return a.float().reshape(a.shape[0], -1)[:, : self.users].long()
+
+    def read_all_async(self, tensors):
+        """WP7a: enqueue the D2H of every device's copy of every tensor (behind the launches already in the queue), then ONE event: ``read_all_finish`` wakes the host once, where
+        ``read_tokens_all`` per row is one blocking round trip each."""
+        hosts = [ttnn.from_device(t, blocking=False) for t in tensors]
+        return hosts, ttnn.record_event(self.mesh, 0)
+
+    def read_all_finish(self, pending) -> list[torch.Tensor]:
+        """int64 ``[devices, users]`` per tensor of ``read_all_async`` (as ``read_tokens_all``)."""
+        hosts, event = pending
+        ttnn.event_synchronize(event)
+        out = []
+        for h in hosts:
+            shards = ttnn.get_device_tensors(h) if self.multi else [h]
+            a = torch.stack([ttnn.to_torch(s) for s in shards])
+            out.append(a.float().reshape(a.shape[0], -1)[:, : self.users].long())
+        return out
 
     # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
     def read_tokens_async(self, token_row):
