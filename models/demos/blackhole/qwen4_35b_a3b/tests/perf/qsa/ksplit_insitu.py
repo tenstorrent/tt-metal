@@ -58,8 +58,10 @@ def _mtp_module():
 
 
 def parse_cfg(name: str):
+    """``mtp4`` / ``plain4``; ``mtp4k16`` = the same with ``QWEN4_QSA_KSPLIT_K=16`` for the cell (a K sweep inside one device process); returns (kind, live, k or 0)."""
     kind = "mtp" if name.startswith("mtp") else "plain"
-    return kind, int(name[len(kind) :])
+    live, _, k = name[len(kind) :].partition("k")
+    return kind, int(live), int(k or 0)
 
 
 def lanes_per_chip(kind: str, live: int) -> int:
@@ -212,14 +214,14 @@ def main():
     est_cfg = dict(kv.split("=") for kv in a.est_by_config.split(",")) if a.est_by_config else {}
     pos_list = [int(x) for x in str(a.pos0).split(",")]
     try:
-        for (
-            pos0
-        ) in (
-            pos_list
-        ):  # ONE device process for every cell (D-190): all positions x configs x flags inside the one open mesh
+        # ONE device process for every cell (D-190): all positions x configs x flags inside the one open mesh
+        for pos0 in pos_list:
             a.pos0 = pos0
             for name in a.configs.split(","):
-                kind, live = parse_cfg(name)
+                kind, live, kk = parse_cfg(name)
+                saved_k = os.environ.get(ksp.ENV_K)
+                if kk:
+                    os.environ[ksp.ENV_K] = str(kk)
                 lanes = lanes_per_chip(kind, live)
                 rpu = 2 if kind == "mtp" else 1
                 res, us = {}, {"0": [], "1": []}
@@ -261,6 +263,8 @@ def main():
                      programs_per_layer_before=before, programs_per_layer_after=before - removed_layer,
                      programs_step_before=before * qsa_layers, programs_step_after=(before - removed_layer) * qsa_layers,
                      **ksp.gain_event(us["0"], us["1"], removed_layer * qsa_layers, est_us=round(est_layer * qsa_layers, 1) or None))  # fmt: skip
+                if kk:
+                    os.environ.pop(ksp.ENV_K, None) if saved_k is None else os.environ.__setitem__(ksp.ENV_K, saved_k)
     finally:
         ttnn.close_mesh_device(mesh)
     emit(ev="done", ok=ok)
