@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
+#include <algorithm>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <vector>
@@ -85,6 +86,94 @@ uint32_t get_buffer_alignment(const ttnn::Tensor& tensor) {
     const auto props = tt::tt_metal::experimental::get_device_properties(*tensor.device());
     return tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM ? props.dram_alignment()
                                                                                   : props.node_local_mem_alignment();
+}
+
+// Copy intact exponent groups when W is unchanged, or gather and repack them
+// across rows/tiles. Each worker owns complete output tiles and their padding.
+ttnn::device_operation::ProgramArtifacts create_block_float_program(
+    const Tensor& input, Tensor& output, const ttsl::SmallVector<uint32_t>& dims) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
+    // The inverse coordinate mapping must assign every input dimension once.
+    (void)get_inverse_permutation(dims);
+    const auto& input_mesh = input.mesh_tensor();
+    const auto& output_mesh = output.mesh_tensor();
+    const uint32_t tile_bytes = tile_size(input);
+    const uint32_t rank = dims.size();
+    const uint32_t group_bytes = input.dtype() == DataType::BFLOAT8_B ? 16 : 8;
+    const bool width_from_batch = dims.back() < rank - 2;
+    const uint32_t source_tiles = width_from_batch ? std::min(16u, input.logical_shape()[dims.back()]) : 1;
+    // With one logical output row, each output tile uses exactly one input tile.
+    // Visit adjacent rows/columns of that input tile before switching sources,
+    // while retaining the same balanced division of complete output tiles.
+    const auto [num_cores, all_cores, group_1, group_2, tiles_1, tiles_2] =
+        split_work_to_cores(input.device()->compute_with_storage_grid_size(), num_tiles(output));
+    const uint32_t moved_dim = dims.back() == rank - 2 ? rank - 1 : rank - 2;
+    const bool source_ordered = !width_from_batch && output.logical_shape()[rank - 2] == 1 &&
+                                input.logical_shape()[moved_dim] > 1 && num_tiles(output) > num_cores;
+
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const ScratchpadSpecName SOURCE_TILE{"source_tile"};
+    const ScratchpadSpecName OUTPUT_TILE{"output_tile"};
+    const KernelSpecName COPY{"permute_groups"};
+
+    KernelSpec kernel{
+        .unique_id = COPY,
+        .source =
+            "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
+            "permute_block_float_rows.cpp",
+        .scratchpad_bindings =
+            {ScratchpadBinding{.scratchpad_spec_name = SOURCE_TILE, .accessor_name = "source_tile"},
+             ScratchpadBinding{.scratchpad_spec_name = OUTPUT_TILE, .accessor_name = "output_tile"}},
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+             TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args =
+            {{"rank", rank},
+             {"group_bytes", group_bytes},
+             {"tile_bytes", tile_bytes},
+             {"width_dim", dims.back()},
+             {"source_tiles", source_tiles},
+             {"source_ordered", source_ordered}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_work", "end_work"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+        .advanced_options = {.num_runtime_varargs = 4 * rank},
+    };
+
+    std::vector<uint32_t> mapping_args;
+    mapping_args.reserve(4 * rank);
+    for (const auto& shape : {output.logical_shape(), get_tiled_shape(input), get_tiled_shape(output)}) {
+        mapping_args.insert(mapping_args.end(), shape.view().begin(), shape.view().end());
+    }
+    mapping_args.insert(mapping_args.end(), dims.begin(), dims.end());
+    KernelRunArgs kernel_args{.kernel = COPY};
+    uint32_t start = 0;
+    for (const auto& core : corerange_to_cores(all_cores, std::nullopt)) {
+        const uint32_t count = group_1.contains(core) ? tiles_1 : tiles_2;
+        AddRuntimeArgsForNode(
+            kernel_args.runtime_arg_values, core, {{"start_work", start}, {"end_work", start + count}});
+        kernel_args.advanced_options.runtime_varargs.emplace(core, mapping_args);
+        start += count;
+    }
+
+    ProgramSpec spec;
+    spec.name = "permute_block_float_rows";
+    spec.kernels = {std::move(kernel)};
+    spec.scratchpads = {
+        ScratchpadSpec{.unique_id = SOURCE_TILE, .size_per_node = source_tiles * tile_bytes},
+        ScratchpadSpec{.unique_id = OUTPUT_TILE, .size_per_node = tile_bytes}};
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT, .spec = input_mesh.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_mesh.tensor_spec()}};
+    spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {COPY}, .target_nodes = all_cores}};
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(kernel_args)};
+    run_args.tensor_args.insert({INPUT, input_mesh});
+    run_args.tensor_args.insert({OUTPUT, output_mesh});
+    return {.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace detail
@@ -283,6 +372,13 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
     auto padded_output_shape = output_tensor.padded_shape();
     uint32_t rank = operation_attributes.dims.size();
     bool swap_hw = dims[rank - 1] == rank - 2;
+
+    const bool block_float = input_tensor.dtype() == DataType::BFLOAT8_B || input_tensor.dtype() == DataType::BFLOAT4_B;
+    // Standard block-float tiles with zero padding, including sharded output.
+    if (block_float && tile_shape[0] == 32 && tile_shape[1] == 32 && face_shape[0] == 16 && face_shape[1] == 16 &&
+        pad_value == 0.0f) {
+        return detail::create_block_float_program(input_tensor, output_tensor, dims);
+    }
 
     if (swap_hw) {
         for (uint32_t i = 0; i < rank; i++) {
@@ -629,6 +725,12 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
     const auto& face_shape = input_tensor.tensor_spec().tile().get_face_shape();
     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
+
+    const bool block_float = input_tensor.dtype() == DataType::BFLOAT8_B || input_tensor.dtype() == DataType::BFLOAT4_B;
+    if (block_float && tile_shape[0] == 32 && tile_shape[1] == 32 && face_shape[0] == 16 && face_shape[1] == 16 &&
+        pad_value == 0.0f) {
+        return detail::create_block_float_program(input_tensor, output_tensor, dims);
+    }
 
     uint32_t logical_volume = static_cast<uint32_t>(input_shape.volume());
     uint32_t num_rows = logical_volume / input_shape[rank - 1];
