@@ -103,6 +103,10 @@ try:
         ids, S = xs.stream_routing(geo.local_lo, geo.local_experts, idx, scores)  # S [E_local, R]
         S32 = torch.zeros(geo.local_experts, 32, dtype=torch.bfloat16)
         S32[:, :R] = S
+        if (
+            a.bad_id >= 0
+        ):  # the clamped read of a bad id (id >= E_LOCAL -> expert 0) must find NON-zero scores, or the writer's zeroing of the bad slot's score row is invisible (mutant no_bad_zero)
+            S32[0, :R] = 0.25
         for dst, src, dt, lay in (
             (x_t, x.reshape(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
             (ids_t, ids, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT),
