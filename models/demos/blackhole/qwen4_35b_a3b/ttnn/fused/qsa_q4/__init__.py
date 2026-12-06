@@ -437,19 +437,28 @@ def index_tail4(
     (``query=False``: no index query, the returned ``[1, 1, rows, 128]`` tensor is dummy and the caller frees it); the program order is the ordering the two-row
     block edge needs (row 0 completes its block before row 1's key enters the ring; row 1 sees row 0's key). ``ring`` / ``compressed_cache`` then hold
     ``max(user_of) + 1 >= len(lanes)`` users.
+
+    ``lanes=()`` (D-69 fix S, draft passes): ALL pairs are key-less query-only pairs (lane_count 0, do_query 1 = the protocol of the pairs ``j >= users`` above): the program computes
+    the ``heads`` index query heads of every tile row and touches neither the ring nor the compressed cache (they are only passed along).
     """
 
     ttnn = qb.ttnn
     lanes = list(lanes)
     users = len(lanes)
+    if users == 0 and not query:
+        raise ValueError(
+            "index_tail4 without lanes needs query=True (all pairs key-less: the query-only program of the draft passes)"
+        )
     if user_of is None:
-        if lanes != list(range(lanes[0], lanes[0] + users)):
+        if users and lanes != list(range(lanes[0], lanes[0] + users)):
             raise ValueError("lanes must be consecutive tile rows")
         user_of = list(range(users))
     user_of = list(user_of)
-    if len(user_of) != users or len(set(user_of)) != users or min(user_of) < 0:
+    if len(user_of) != users or len(set(user_of)) != users or (users and min(user_of) < 0):
         raise ValueError(f"user_of must give one distinct ring / cache user per lane, got {user_of} for lanes {lanes}")
-    pool = max(users, max(user_of) + 1)
+    pool = (
+        max(users, max(user_of) + 1) if users else int(ring.shape[1])
+    )  # no lanes: ring / cache are only passed along (never read or written)
     if not query:
         heads = 1
     rows = fp.rows_of(projection)
@@ -505,9 +514,11 @@ def index_tail4(
     base = [lane - user for lane, user in zip(lanes, user_of)]  # per pair: ring / cache user = lane - base
     pairs = range(npairs)  # pair j: lane lanes[j], 1 lane (none for j >= users), query head j when j < heads
     q = lambda j: int(query and j < heads)
-    lane_of = lambda j: lanes[j] if j < users else lanes[0]  # key-less pairs: placeholder, never read (lane_count 0)
+    lane_of = (
+        lambda j: lanes[j] if j < users else (lanes[0] if users else 0)
+    )  # key-less pairs: placeholder, never read (lane_count 0)
     count = lambda j: int(j < users)
-    base_of = lambda j: base[j] if j < users else base[0]
+    base_of = lambda j: base[j] if j < users else (base[0] if users else 0)
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],

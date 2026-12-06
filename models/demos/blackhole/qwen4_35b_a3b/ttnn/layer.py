@@ -22,6 +22,7 @@ the manifest and the tensorbin files itself.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -712,6 +713,44 @@ class QsaShard:
                 pd.feed(pd.hosts([t for t, _, _ in items], dt, lay), inp[name])
             else:
                 inp[name] = pd.upload([t for t, _, _ in items], dt, lay, DRAM)
+
+    # ---- WP6 (MTP k >= 2): draft pass i = another invocation of the lanes chain on its OWN step-input dict (positions + i), the same KV / index / ring tensors ----
+    # (signatures = b5-model's side branch ssinghal/qwen4-model-wp6q).  QWEN4_QSA_DRAFT_SCRATCH unset / 0: the naive pass (the known clobber: row j of pass i overwrites
+    # the KV row, ring slot and compressed index block of row j + i of pass 1).  =1 (D-69 fix S): the pass reads the true history + its OWN scratch entries and writes a per-user
+    # scratch KV row and no index state (``StepInputs.host_lanes_draft``, ``QsaChipStock.draft``).
+    def enable_passes(self, n: int):
+        """``n`` extra passes (draft passes 2 .. n + 1 of the MTP layer): ``n`` fresh step-input dicts, never aliased to the trunk's (``share_qsa_inputs``)."""
+        if qsa_flag.draft_scratch_on() and (self.rpu < 2 or not self.chain.idx_tail or n * self.rpu > qs.SCRATCH_ROWS):
+            raise ValueError(
+                f"scratch draft passes need rows_per_user >= 2, the idx_tail chain and passes x rows_per_user <= {qs.SCRATCH_ROWS}: {n} x {self.rpu}"
+            )
+        self.pass_inp = [{} for _ in range(n)]
+
+    @contextlib.contextmanager
+    def _pass(self, i: int):
+        saved = self.chain.inp, self.chain.draft
+        self.chain.inp, self.chain.draft = self.pass_inp[i - 1], i if qsa_flag.draft_scratch_on() else 0
+        try:
+            yield
+        finally:
+            self.chain.inp, self.chain.draft = saved
+
+    def set_lane_pos_pass(self, i: int, lane_pos, cos, sin):
+        """Pass ``i`` (1-based extra pass): ``lane_pos`` = the PASS-1 lane positions of ``set_lane_pos``, the lanes run at position + ``i``; written into the pass dict (every tensor of it)."""
+        n = self.live * self.rpu
+        lp = [int(x) for x in lane_pos[self.global_row0 : self.global_row0 + n]]
+        if self.perm_in is not None:
+            raise NotImplementedError(
+                "draft passes on the canonical-rows (1x4 mesh) chain: per-device feeds are not wired yet"
+            )
+        si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
+        host = si.host_lanes_draft(lp, i) if qsa_flag.draft_scratch_on() else si.host_lanes([x + i for x in lp])
+        with self._pass(i):
+            self.chain.set_inputs(host)
+
+    def mixer_lanes_pass(self, i: int, block):
+        with self._pass(i):
+            return self.mixer_lanes(block)
 
     def mixer(self, block, permute: bool = True):
         """block [1,1,32,2048] bf16 TILE (the HC-attn read output) -> this chip's PARTIAL [1,1,32,2048] bf16 DRAM.

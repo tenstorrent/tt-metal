@@ -9,6 +9,7 @@ the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_KSPLIT=1`` (default OFF; F-QSA a): sparse_sdpa K-split (ksplit.py: 544-wide KV row with a ones column, sink merge folded into post_attention);
 ``QWEN4_QSA_KSPLIT_K`` overrides the per-lane-count K table.  Off = the chain options and every plain token are unchanged.
 ``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3) in ``QsaShard`` / ``QsaChipStock`` / ``StepInputs``.
+``QWEN4_QSA_DRAFT_SCRATCH=1`` (default OFF; D-69 fix S): draft passes 2 .. k on the same caches without clobbering pass 1's KV / ring / compressed index rows.
 """
 
 import os
@@ -16,6 +17,7 @@ import os
 ENV, ENV_FID, ENV_KSPLIT = "QWEN4_QSA_FAST", "QWEN4_QSA_SDPA_FID", "QWEN4_QSA_KSPLIT"
 ENV_LIVE = "QWEN4_QSA_LIVE_LANES"
 ENV_ROWS34 = "QWEN4_QSA_ROWS34"
+ENV_DRAFT = "QWEN4_QSA_DRAFT_SCRATCH"
 
 
 def ksplit_on() -> bool:
@@ -32,6 +34,13 @@ def live_lanes_on() -> bool:
 def max_rows_per_user() -> int:
     """``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3: k + 1 rows per user, one index_tail4 program per row) are accepted; off = 1 | 2 only."""
     return 4 if os.environ.get(ENV_ROWS34, "0") == "1" else 2
+
+
+def draft_scratch_on() -> bool:
+    """``QWEN4_QSA_DRAFT_SCRATCH=1`` (default OFF; D-69 fix S): the draft passes 2 .. k of the MTP layer (``QsaShard.enable_passes`` / ``set_lane_pos_pass`` / ``mixer_lanes_pass``)
+    write a per-user scratch KV row and no index state, so they never overwrite pass 1's true entries; off = the naive pass (same caches at positions + i, the known clobber).
+    """
+    return os.environ.get(ENV_DRAFT, "0") == "1"
 
 
 def check_rows_per_user(rpu: int, users: int, lane_cap: int) -> None:

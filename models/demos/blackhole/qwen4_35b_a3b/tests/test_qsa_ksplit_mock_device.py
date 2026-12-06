@@ -137,3 +137,26 @@ def test_index_tail4_rows34_programs(mesh, users, rpu):
             lanes=[rpu * u + row for u in range(users)], user_of=range(users), heads=4, query=row == 0,
         )  # fmt: skip
         assert tuple(out.shape) == (1, 4 if row == 0 else 1, 32, 128)
+
+
+@pytest.mark.parametrize("users", [5, 16])
+def test_index_tail4_query_only_no_lanes(mesh, users):
+    """D-69 fix S: ``lanes=()`` = the all-key-less query-only program of the draft passes (more users than the 4 query pairs); the ring / cache are only passed along."""
+    pos = SimpleNamespace(
+        kv_block_start=up(mesh, u32t(torch.full((1, 1, 1, 32), 100)), U32, RM),
+        kv_row_hit=up(mesh, torch.zeros(1, 32, 32, 1).bfloat16(), BF, TILE),
+    )
+    y = up(mesh, torch.randn(1, 1, 32, Y_WIDTH).bfloat16(), BF, TILE)
+    g = up(mesh, torch.ones(1, 1, 1, 128).bfloat16(), BF, TILE)
+    t64 = lambda: up(mesh, torch.randn(1, 1, 32, 64).bfloat16(), BF, TILE)
+    ring = up(mesh, torch.zeros(1, users, 32, 128).bfloat16(), BF, TILE)
+    cache = up(mesh, torch.zeros(users, 1, 64, 128).bfloat16(), BF, TILE)
+    args = (y, pos, g, g, t64(), t64(), t64(), t64(), ring, cache)
+    out = qsa_q4.index_tail4(*args, lanes=(), heads=4, query=True)
+    assert tuple(out.shape) == (1, 4, 32, 128)
+    try:
+        qsa_q4.index_tail4(*args, lanes=(), heads=4, query=False)
+    except ValueError as e:
+        assert "needs query=True" in str(e)
+    else:
+        raise AssertionError("lanes=() without query must be rejected")

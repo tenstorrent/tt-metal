@@ -171,6 +171,16 @@ def block_offsets_host(s: QsaShape, row0: int, rpu: int = 1) -> torch.Tensor:
     return offs
 
 
+SCRATCH_ROWS = 8  # D-69 fix S: top rows of every user region reserved for the draft passes' own KV entries: (k - 1) passes x (k + 1) rows <= 2 x 4
+
+
+def scratch_row(s: "QsaShape", rpu: int, d: int, j: int) -> int:
+    """Pool row (inside user 0..U-1's own region, relative) of the scratch KV entry of row ``j`` in draft pass ``d`` (d = 1: pass 2): ``ctx - 2 - (d - 1) * rpu - j``; the dead-lane
+    zero row ``ctx - 1`` stays untouched and true positions stay below ``ctx - 1 - SCRATCH_ROWS`` (``ctx = context + 128``).
+    """
+    return s.ctx - 2 - (d - 1) * rpu - j
+
+
 class StepInputs:
     """Host builders of every position-dependent / per-step device tensor (all users at position ``pos``; this chip's users = rows row0..row0+U-1)."""
 
@@ -282,6 +292,63 @@ class StepInputs:
             "ring_slot": (_u32(ring_slot.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT),
             "mt_hit": (hit_lanes.bfloat16(), bf, ttnn.TILE_LAYOUT),
         }
+
+    def host_lanes_draft(
+        self, lane_pos, d: int = 1, broken_index_state: bool = False
+    ) -> dict[str, tuple[torch.Tensor, object, object]]:
+        """Inputs of the DRAFT pass ``d`` + 1 (D-69 fix S; d = 1: pass 2) of the MTP layer on the SAME caches as pass 1. ``lane_pos[k]`` = the PASS-1 position p of every live lane (as for
+        ``host_lanes``); the lane (user u, row j) runs at q = p + d with its own hidden: RoPE rows at q, but its attention sees only (a) the TRUE history <= p (complete blocks by the
+        indexer top-k of the true compressed cache, the incomplete block's true tokens as tail), (b) the scratch entries of this row's earlier draft passes and (c) its own entry, all as
+        tail tokens; its own KV row goes to the per-user scratch row ``scratch_row`` (``mt_row``), so pass 1's true entry at q (written by row j + 1) is never overwritten. The length
+        mask (``it_pos`` = p) counts the TRUE complete blocks only. The chain must run its index pass query-only (``QsaChipStock.draft``): pass 1's ring / compressed index rows stay
+        as they are. ``broken_index_state`` (mutation sanity only): ``it_pos`` = q, for a chain that DOES run the row programs (writes real index state at q).
+        """
+        s, r0, rpu = self.s, self.row0, self.rpu
+        lane_pos = [int(p) for p in lane_pos]
+        if d < 1 or d * rpu > SCRATCH_ROWS:
+            raise ValueError(
+                f"draft pass index d in 1..{SCRATCH_ROWS // rpu} (d = 1 is pass 2; {SCRATCH_ROWS} scratch rows per user), got {d}"
+            )
+        if any(p + d >= s.ctx - 1 - SCRATCH_ROWS for p in lane_pos):
+            raise ValueError(
+                f"draft positions must stay below ctx - 1 - {SCRATCH_ROWS} = {s.ctx - 1 - SCRATCH_ROWS}: {lane_pos} + {d}"
+            )
+        h = dict(
+            self.host_lanes([p + d for p in lane_pos])
+        )  # rope rows at q, dead lanes, legacy vectors; the five tables below are rebuilt
+        nlive = self.live * rpu
+        keep = torch.zeros(TILE, s.sel_width, dtype=torch.int64)
+        fill = torch.full((TILE, s.sel_width), SENT, dtype=torch.int64)
+        neg = h["neg_mask"][0].reshape(1, 1, TILE, -1).float().clone()
+        neg[..., r0 : r0 + nlive, :] = 0
+        P = h["it_pos"][0].reshape(TILE).to(torch.int64).clone()
+        rows_abs = h["mt_row"][0].reshape(TILE).to(torch.int64).clone()
+        for r in list(range(r0)) + list(range(r0 + nlive, TILE)):  # dead rows: as host_lanes (the one all-zero KV row)
+            fill[r, 0] = s.ctx - 1
+        for k in range(nlive):
+            r, user, j, p = r0 + k, k // rpu, k % rpu, lane_pos[k]
+            cb = (p + 1) // s.ratio  # TRUE complete blocks (written by pass 1 / earlier rounds)
+            done_tok = s.ratio * min(cb, s.topk)
+            tail_start = s.ratio * cb
+            tail = [user * s.ctx + t for t in range(tail_start, p + 1)]  # true tokens of the incomplete block (<= p)
+            tail += [
+                user * s.ctx + scratch_row(s, rpu, dd, j) for dd in range(1, d + 1)
+            ]  # this row's scratch entries, own last
+            if done_tok + len(tail) > s.sel_width:
+                raise ValueError(f"draft selection needs {done_tok + len(tail)} columns > {s.sel_width}")
+            keep[r, :done_tok] = SENT
+            fill[r, :done_tok] = 0
+            fill[r, done_tok : done_tok + len(tail)] = torch.tensor(tail)
+            neg[0, 0, r, cb:] = NEG
+            P[r] = p + d if broken_index_state else p
+            rows_abs[r] = user * s.ctx + scratch_row(s, rpu, d, j)
+        u32 = ttnn.uint32
+        h["keep_bits"] = (_u32(keep.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT)
+        h["fill"] = (_u32(fill.reshape(1, 1, TILE, -1)), u32, ttnn.ROW_MAJOR_LAYOUT)
+        h["neg_mask"] = (neg.bfloat16(), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        h["it_pos"] = (_u32(P.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT)
+        h["mt_row"] = (_u32(rows_abs.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT)
+        return h
 
     def host_lanes(self, lane_pos) -> dict[str, tuple[torch.Tensor, object, object]]:
         """Per-LANE inputs (MTP k=1 / any per-lane positions): ``lane_pos[k]`` = position of lane k = tile row ``row0 + k`` for the ``live * rows_per_user``
@@ -669,6 +736,10 @@ class QsaChipStock:
 
     # ------------------------------------------------------------------ the chain
     row_order: tuple | None = None  # MTP index passes, None = rows 0 .. rpu - 1 in order; (1, 0) = the WRONG order, only for the ordering mutation sanity (run_mtp_pcc --mutate 1)
+    draft: int = 0  # D-69 fix S: draft pass index d (d = 1: pass 2) while ``QsaShard.mixer_draft`` runs the chain: the index pass is ONE query-only index_tail4 (no ring / cache write)
+    draft_index_state: bool = (
+        False  # mutation sanity ONLY: the draft pass runs the normal row programs (writes real index state)
+    )
     tap: tuple = ()  # names whose value is copied to host (self.dbg) before they are freed (PCC debugging; never in a trace)
 
     def _free(self, *names):
@@ -952,6 +1023,11 @@ class QsaChipStock:
                     self.idx,
                 )
                 kw = dict(eps=self.eps, index_q_first=o_iq // TILE, index_k_first=o_ik // TILE)
+                if (
+                    self.draft and not self.draft_index_state
+                ):  # fix S: query only, pass 1's ring / compressed index rows stay as they are
+                    T["iqr"] = qsa_q4.index_tail4(*args, lanes=(), heads=ih, **kw)
+                    return
                 if self.rpu == 1:
                     T["iqr"] = qsa_q4.index_tail4(*args, lanes=range(self.row0, self.row0 + s.users), heads=ih, **kw)
                     return
