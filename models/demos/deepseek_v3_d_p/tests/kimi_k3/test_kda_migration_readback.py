@@ -19,7 +19,7 @@ holds the devices and a second, bare UMD cluster pins 1 GiB of host memory per c
       'models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_migration_readback.py::test_published_kda_state_reads_back[blackhole-kimi_k3-torus-xy-8x4-L4]' -vv -s
 
 ``test_published_kda_state_reads_back_4x4`` runs the same check on one 4x4 stage (a Galaxy tray half,
-run_4x4_stage_tests.sh: SP=4 on the axis-1 ring, TP=4 on axis 0, 2560-token chunks) for Kimi-K3 (22 chunks, the
+run_4x4_stage_tests.sh: SP=4 and TP=4 on the model's manifest axes, 2560-token chunks) for Kimi-K3 (22 chunks, the
 same 56320 tokens and golden row) and Kimi-K3.1 (3 chunks of its 8192-token prompt; K3.1 has no KDA state golden,
 so only the exact read-back runs). Each reads its weight cache from the adapter's default path.
 """
@@ -46,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
 )
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail
 from models.demos.deepseek_v3_d_p.tests.kda.utils import read_slab_layer
+from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import SP_AXIS_4X4
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.kda_geometry import kimi_k3_kda_geometry
@@ -255,14 +256,14 @@ def _prefill_publish_and_read_back(
     assert not failed, f"layer states below {PCC_BAR}: {failed}"
 
 
-# One 4x4 stage: SP on the tray half's axis-1 ring, 2560-token chunks (640 tokens per chip, as on 8x4). The KV cache
-# length is a multiple of the chunk, of 8192 and of the 16 TP-deduped stripes' 20480 (synthetic.py).
+# One 4x4 stage at each model's manifest SP axis (K3: 1; K3.1: 0), 2560-token chunks (640 tokens per chip, as on
+# 8x4). The KV cache length is a multiple of the chunk, of 8192 and of the 16 TP-deduped stripes' 20480 (synthetic.py).
 CHUNK_4X4 = 2560
 MAX_SEQ_LEN_4X4 = 81920
 _MODELS_4X4 = {
-    # model: (config class, chunks of the model's prompt)
-    "kimi_k3": (KimiK3Config, REAL_LEN // CHUNK_4X4),
-    "kimi_k3_1": (KimiK31Config, 3),
+    # model: (config class, chunks of the model's prompt, SP axis)
+    "kimi_k3": (KimiK3Config, REAL_LEN // CHUNK_4X4, 1),
+    "kimi_k3_1": (KimiK31Config, 3, SP_AXIS_4X4),
 }
 
 
@@ -280,18 +281,18 @@ _MODELS_4X4 = {
             ),
             model,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id=f"4x4-sp1-{model}",
+            id=f"4x4-sp{axis}-{model}",
         )
-        for model, (config, _) in _MODELS_4X4.items()
+        for model, (config, _, axis) in _MODELS_4X4.items()
     ],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Kimi-K3 requires Blackhole")
 @pytest.mark.timeout(0)
 def test_published_kda_state_reads_back_4x4(mesh_device, device_params, model, num_layers, tmp_path):
-    sp_axis, mesh_shape = 1, (4, 4)
+    mesh_shape = (4, 4)
     adapter = get_adapter(model)
-    model_cfg, num_chunks = _MODELS_4X4[model]
+    model_cfg, num_chunks, sp_axis = _MODELS_4X4[model]
     weight_cache_path = adapter.weight_cache_path(mesh_shape, sp_axis)
     if weight_cache_path is None or not any(weight_cache_path.resolve().glob(".layer_*.complete")):
         pytest.skip(f"no {model} TTNN weight cache at {weight_cache_path}")

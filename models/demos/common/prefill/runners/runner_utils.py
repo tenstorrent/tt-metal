@@ -156,15 +156,17 @@ SP_AXIS_ENV = "PREFILL_SP_AXIS"
 
 
 def default_sp_axis(mesh_shape: tuple) -> int:
-    """The axis tests put SP on for a stage of ``mesh_shape`` when ``$PREFILL_SP_AXIS`` is unset: axis 1 on a 4x4
-    tray half (its only ring), else axis 0. The runner does not use it: the manifest sets the stage's axis."""
+    """The axis tests put SP on for a stage of ``mesh_shape`` when ``$PREFILL_SP_AXIS`` is unset and the model gives no
+    default (Kimi-K3; Kimi-K3.1 and GLM-5.3 pass 0): axis 1 on a 4x4 tray half (its only ring), else axis 0. The runner
+    does not use it: the manifest sets the stage's axis."""
     return 1 if tuple(mesh_shape) == (4, 4) else 0
 
 
-def stage_sp_axis(mesh_shape: tuple) -> int:
-    """The axis SP runs on for a stage of ``mesh_shape``: ``$PREFILL_SP_AXIS`` when set, else ``default_sp_axis``."""
+def stage_sp_axis(mesh_shape: tuple, default: int | None = None) -> int:
+    """The axis SP runs on for a stage of ``mesh_shape``: ``$PREFILL_SP_AXIS`` when set, else ``default`` (a model's
+    manifest axis), else ``default_sp_axis``."""
     value = os.environ.get(SP_AXIS_ENV, "").strip()
-    axis = int(value) if value else default_sp_axis(mesh_shape)
+    axis = int(value) if value else (default_sp_axis(mesh_shape) if default is None else default)
     assert axis in (0, 1), f"{SP_AXIS_ENV} must be 0 or 1, got {value!r}"
     return axis
 

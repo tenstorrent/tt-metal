@@ -84,6 +84,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     there.
                 chunk_start_tensor: Trace-safe form of ``chunk_start``: a 1-element uint32 DRAM tensor holding the
                     row, read on device. Mutually exclusive with ``chunk_start``.
+                active_from: Build the plan only for chunks starting at or after this row (default 0: always);
+                    for an earlier chunk the op returns at once and its outputs stay unwritten. Needs a chunk start.
 
             Returns:
                 List[ttnn.Tensor]: ``[table, compact_indices, rank_table]``: the plan table (uint32 [1, 1, chips,
@@ -96,7 +98,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("stripe_chunk"),
         nb::arg("max_rows"),
         nb::arg("chunk_start") = nb::none(),
-        nb::arg("chunk_start_tensor") = nb::none());
+        nb::arg("chunk_start_tensor") = nb::none(),
+        nb::arg("active_from") = 0);
 
     ttnn::bind_function<"sparse_kv_dispatch", "ttnn.experimental.">(
         mod,
@@ -134,6 +137,12 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     chips' cores do not fit one placement.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
                     workers a port.
+                chunk_start_tensor, active_from: Do nothing for chunks starting before ``active_from`` (default 0:
+                    always run), the chunk start read on device from ``chunk_start_tensor`` (a 1-element uint32 DRAM
+                    tensor holding the same value on every chip), so one captured call serves chunks on both sides.
+                natural_landing: Land each row where a gather of the whole prefix puts it in ``output_tensor`` (of
+                    ``max_rows`` rows: owner ``o``'s local rows at ``o * max_rows / chips``) instead of at its
+                    compact page: readers keep the natural indices, and ``rank_table`` is unused. Part ALL only.
         )doc",
         &sparse_kv_dispatch,
         nb::arg("input_tensor").noconvert(),
@@ -160,7 +169,10 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("single_program") = false);
+        nb::arg("single_program") = false,
+        nb::arg("chunk_start_tensor") = nb::none(),
+        nb::arg("active_from") = 0,
+        nb::arg("natural_landing") = false);
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

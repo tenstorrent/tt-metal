@@ -14,6 +14,7 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_mux_buffers, tp_gather_resources
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+    TOPK_TWO_LEVEL_DEFAULT_CUTOVER,
     NullIndexer,
     ReuseIndexer,
     TtIndexer,
@@ -826,21 +827,38 @@ class ttMLA:
         # whole prefix. Only a shared layer, and a layer whose successor in this stage is one (its pre-send), needs the
         # planner.
         self._dispatch = None
+        self._early_out_eligible = False
         # One chip's rows of a chunk: the cache's block-cyclic block.
         dispatch_stripe_chunk = self.active_seq_len_local // self.tp_factor
         next_layer = layer_idx + 1
         next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
         next_is_shared = next_in_stage and not next_kv_only and indexer_layer_is_reused(config, next_layer)
         own_is_shared = not self.kv_only and indexer_layer_is_reused(config, layer_idx)
+        # A full layer with no shared successor (Kimi-K3.1's DSA layers) needs the planner only to dispatch its own
+        # rows from the model's full-layers cutoff on (_full_layer_dispatches); with no cutoff it always gathers.
+        own_is_full = (
+            self._has_indexer
+            and not self.kv_only
+            and not indexer_layer_is_reused(config, layer_idx)
+            and getattr(config, "sparse_kv_full_layers_from", None) is not None
+        )
         if (
             self._sparse_kv_gather_buffer is not None
-            and (own_is_shared or next_is_shared)
+            and (own_is_shared or next_is_shared or own_is_full)
             and sparse_kv_dispatch_supported(
                 mesh_device, dispatch_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
             )
         ):
             dense = self._sparse_kv_gather_buffer
             self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
+            # The model's full-layer dispatch cutoff (None: full layers always gather).
+            self._dispatch.full_layers_from = getattr(config, "sparse_kv_full_layers_from", None)
+            # A full layer switches from top-k || gather to top-k, then the dispatch at the cutoff, chunk by chunk on
+            # device: the gather copies nothing from the cutoff on, and the plan and dispatch do nothing before it. The
+            # dispatch lands rows where the gather would (sp_axis 0: its owner order is the gather's), so attention
+            # reads the same buffer with the same indices either way. (Its plan is its own: a shared successor's
+            # pre-send builds and exchanges the plan it sends from, on either side of the cutoff.)
+            self._early_out_eligible = own_is_full and self.sp_axis == 0
             self._dispatch_stripe_chunk = dispatch_stripe_chunk
             _, _, query_rows, topk = self.indexer_indices_shape()
             self._dispatch_geometry = dict(
@@ -2357,6 +2375,7 @@ class ttMLA:
                 index_kv_cache=index_kv_cache,
                 actual_end=actual_end,
                 metadata=metadata,
+                two_level_from=self._two_level_from(),
                 **indexer_qr_kwargs,
             )
             indices = None
@@ -2838,6 +2857,62 @@ class ttMLA:
         ttnn.deallocate(tt_q)
         return v
 
+    @property
+    def _early_out_from(self):
+        """The early-out cutoff of this full layer (the planner's full_layers_from), or None when it has none."""
+        if not self._early_out_eligible or not self._dispatch.full_layers_from:
+            return None
+        return self._dispatch.full_layers_from
+
+    def _dispatch_from_cutoff(self, indices, kvpe_cache, cache_batch_idx, metadata):
+        """The early-out path's send: for a chunk at or past the cutoff, every row `indices` needs into the gather
+        buffer, where the gather (which copied nothing) would have put it; before the cutoff the plan and dispatch
+        return at once."""
+        storage, gather = kvpe_cache.storage, self._sparse_kv_gather_buffer
+        # With a shared successor the plan is built on both sides of the cutoff anyway (its pre-send sends from it), so
+        # share it and gate only the dispatch; otherwise the plan is gated too.
+        shared_plan = self._dispatch_next_layer
+        plan = self._dispatch.plan(
+            indices,
+            stripe_chunk=self._dispatch_stripe_chunk,
+            max_rows=gather.shape[2],
+            chunk_start_tensor=metadata[1],
+            active_from=0 if shared_plan else self._early_out_from,
+        )
+        self._dispatch.dispatch(
+            storage,
+            gather,
+            plan,
+            SparseKvDispatchPart.ALL,
+            query_rows=self.indexer_indices_shape()[2],
+            sp_axis=self.sp_axis,
+            chunk_start_tensor=metadata[1],
+            active_from=self._early_out_from,
+            natural_landing=True,
+            **self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
+        )
+        if shared_plan:
+            # Before the cutoff this call exchanged and recorded nothing: the pre-send exchanges and records again.
+            plan.sp_axis = None
+
+    def _two_level_from(self):
+        """The search length from which this layer's top-k selects in two levels, or None for single-level: always
+        when the full layer dispatches (top-k alone), from the dispatch cutoff when top-k runs beside the gather."""
+        if self._full_layer_dispatches():
+            return TOPK_TWO_LEVEL_DEFAULT_CUTOVER
+        # Beside the gather two-level top-k costs more than single-level: only from the cutoff, where the gather stops.
+        return self._early_out_from
+
+    def _full_layer_dispatches(self):
+        """Whether this full layer runs its top-k alone, then dispatches its rows (ALL), instead of top-k || gather:
+        the planner's full_layers_dispatch, which the runtime sets per forward from the chunk start."""
+        return (
+            self._dispatch is not None
+            and self._early_out_from is None  # (an early-out layer switches per chunk, on device)
+            and self._dispatch.full_layers_dispatch
+            and self._dispatch_buffer_parity.get(self.layer_idx, 0) is None
+        )
+
     def _select_and_gather_overlapped(
         self,
         *,
@@ -2847,8 +2922,10 @@ class ttMLA:
         populated_global,
         seq_len_local,
         metadata=None,
+        gathered_active_below=None,
     ):
-        """Run the closed two-program overlap region and return joined branch outputs.
+        """Run the closed two-program overlap region and return joined branch outputs. gathered_active_below: the
+        gather copies nothing for chunks starting at or after it (on device, from the metadata).
 
         Manager clear is the device-side join. Any exception restores the default manager and resets
         caller-owned semaphores only after draining, so an unknown residue is never reused.
@@ -2878,6 +2955,7 @@ class ttMLA:
                     block_cyclic_chunk_local=seq_len_local,
                     overlap_resources=resources,
                     metadata=metadata,
+                    gathered_active_below=gathered_active_below,
                 )
         except Exception:
             failed = True
@@ -2911,6 +2989,26 @@ class ttMLA:
         **_,
     ):
         """Full-indexer sparse attention with local top-k || SP KV-prefix gather."""
+        if self._full_layer_dispatches() or (
+            self._early_out_from is not None and metadata is None and (kv_actual_isl or 0) >= self._early_out_from
+        ):
+            # top-k on the whole grid, then the dispatch sends only the rows it selected (ALL) instead of the gather
+            ttnn.tracy_message("`TT_SIGNPOST: SPARSE_MLA_LOCAL_TOPK`")
+            indices = self._indexer.finalize_distribution(self._indexer.select_local(selection_state), selection_state)
+            output = self._sparse_dispatched_attn(
+                next_step=next_step,
+                tt_q=tt_q,
+                tt_kvpe=tt_kvpe,
+                indices=indices,
+                kvpe_cache=kvpe_cache,
+                kv_actual_isl=kv_actual_isl,
+                cache_layer_idx=cache_layer_idx,
+                cache_user_id=cache_user_id,
+                seq_len_local=seq_len_local,
+                actual_end=actual_end,
+                metadata=metadata,
+            )
+            return output, indices
         cache_batch_idx, populated_global = self._prepare_sparse_kv_prefix(
             tt_kvpe=tt_kvpe,
             kvpe_cache=kvpe_cache,
@@ -2921,6 +3019,11 @@ class ttMLA:
             actual_end=actual_end,
             metadata=metadata,
         )
+        # Forwards with a chunk at or past the cutoff (the planner's full_layers_dispatch, set per forward) run the
+        # gated path; the others gather as before, launching no plan or dispatch.
+        early_out = self._early_out_from
+        if metadata is None or early_out is None or not self._dispatch.full_layers_dispatch:
+            early_out = None
         indices, kvpe_dev = self._select_and_gather_overlapped(
             selection_state=selection_state,
             kvpe_cache=kvpe_cache,
@@ -2928,7 +3031,10 @@ class ttMLA:
             populated_global=populated_global,
             seq_len_local=seq_len_local,
             metadata=metadata,
+            gathered_active_below=early_out,
         )
+        if early_out is not None:
+            self._dispatch_from_cutoff(indices, kvpe_cache, cache_batch_idx, metadata)
         # This full layer reads the dense gather buffer (parity None).
         prefetch = self._presend(
             next_step,
@@ -3266,6 +3372,7 @@ class ttMLA:
         block_cyclic_chunk_local: int,
         metadata=None,
         overlap_resources=None,
+        gathered_active_below=None,
     ) -> MlaKvCache:
         """On-device read-back of the chunked KVPE prefix for sparse attention, as ONE full-mesh snake
         gather. The cache is ND-sharded / block-cyclic across SP*TP in the op's format (BF16 or packed
@@ -3358,6 +3465,9 @@ class ttMLA:
         # Externally scheduled resources (#54740): when the caller is overlapping index selection with
         # this gather, the gather runs on its own sub-device core grid and signals through the two
         # semaphores instead of owning the whole compute rectangle. None = the standalone path.
+        if gathered_active_below is not None:
+            assert metadata is not None, "gathered_active_below reads the chunk start from the metadata"
+            gather_kwargs.update(gathered_active_below=gathered_active_below)
         if overlap_resources is not None:
             gather_kwargs.update(
                 subdevice_id=overlap_resources.gather_subdevice_id,

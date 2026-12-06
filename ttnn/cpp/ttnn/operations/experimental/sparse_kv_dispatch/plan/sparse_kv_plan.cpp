@@ -13,8 +13,9 @@ std::vector<Tensor> sparse_kv_plan(
     uint32_t stripe_chunk,
     uint32_t max_rows,
     std::optional<uint32_t> chunk_start,
-    const std::optional<Tensor>& chunk_start_tensor) {
-    return ttnn::prim::sparse_kv_plan(indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor);
+    const std::optional<Tensor>& chunk_start_tensor,
+    uint32_t active_from) {
+    return ttnn::prim::sparse_kv_plan(indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor, active_from);
 }
 
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

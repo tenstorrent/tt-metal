@@ -55,4 +55,8 @@ def kimi_k3_1_hf_config(max_seq: int = 8192):
     cfg.index_hadamard = False
     # Overlap the indexer TopK with the sparse-KV gather, as GLM-5.3 (serial on SP=1).
     cfg.sparse_mla_overlap_profile = "auto"
+    # DSA layers dispatch their rows (two-level top-k, then sparse_kv_dispatch) instead of top-k || gather for chunks
+    # starting at 256K on: real-prompt L31 (median) crosses over at ~224K, L11 (max) at ~260-300K on 8x4 (~160K and
+    # ~290K on a 4x4 [RING,RING] stage).
+    cfg.sparse_kv_full_layers_from = 256000
     return cfg

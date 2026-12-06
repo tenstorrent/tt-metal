@@ -89,7 +89,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_summary, render_table
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
-from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import is_4x4
+from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import GLM_SP_AXIS_4X4, is_4x4
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.test_utils import (
     cache_half_pccs,
@@ -1662,8 +1662,8 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4
-        # on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on GLM_SP_AXIS_4X4, TP=4 on the
+        # other axis.
         pytest.param(
             (4, 4),
             torus_x_device_params(
@@ -1672,9 +1672,9 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            GLM_SP_AXIS_4X4,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id=f"torus-x-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
         pytest.param(
             (4, 4),
@@ -1684,9 +1684,9 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            GLM_SP_AXIS_4X4,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id=f"torus-xy-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -3219,8 +3219,8 @@ def test_ds_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4 on the
-        # axis-0 line, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on GLM_SP_AXIS_4X4, TP=4 on the
+        # other axis, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
         # perf gate's baselines are 8x4's.
         pytest.param(
             (4, 4),
@@ -3230,10 +3230,10 @@ def test_ds_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            GLM_SP_AXIS_4X4,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id=f"torus-x-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
         pytest.param(
             (4, 4),
@@ -3243,10 +3243,10 @@ def test_ds_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            GLM_SP_AXIS_4X4,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id=f"torus-xy-4x4-sp{GLM_SP_AXIS_4X4}",
         ),
     ],
     indirect=["mesh_device", "device_params"],

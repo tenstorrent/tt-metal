@@ -24,7 +24,9 @@ sparse KV plan and the next layer's prefix dispatch where the mesh supports the 
 test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers and Kimi-K3.1 DSA layers on a captured prompt. Galaxy
 8x4 gates 64K and 512K and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when
 the capture and checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (the
-median and maximum distinct KV rows on Galaxy at long context).
+median and maximum distinct KV rows on Galaxy at long context). A full layer runs the model's path: from its model's
+cutoff, top-k then the dispatch instead of top-k beside the gather, decided on device and checked against the
+host-decided path.
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
 GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse with a BF16 or
@@ -35,6 +37,7 @@ import os
 import time
 
 import pytest
+import torch
 
 import ttnn
 from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
@@ -66,26 +69,25 @@ MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
 # untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, TT_METAL_SHM_TRACKING_DISABLED=1, one pytest
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
-# traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
-# Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
-# the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
-# LoudBox by the Galaxy 8x4 ratios.
+# traced replay. Galaxy: mean of CI runs on the SC1 high-power legs; long full layers dispatch from their model's cutoff,
+# so those entries are scaled by the dispatch / gather ratio measured in one process on a Galaxy 8x4. Galaxy 4x4 (the
+# tray-half stage) and Galaxy 4x4 subtorus run SP on mesh axis 0, where full layers dispatch from the cutoff: measured on
+# one Galaxy (bh-glx-120-b07u02), to re-centre on CI. LoudBox: estimates scaled from one Galaxy by the Galaxy 8x4 ratios.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.19, 1.82, 5.78, 5.47),
-        "glm_5_3": (2.37, 1.79, 5.98, 5.52),
+        "kimi_k3_1": (2.19, 1.82, 4.32, 3.98),
+        "glm_5_3": (2.37, 1.79, 4.33, 3.86),
         "glm_5_3-no_indexer": (1.52, 1.16, 1.52, 1.16),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.27, 2.07, 6.26, 5.96),
-        "glm_5_3": (2.49, 2.16, 6.41, 5.99),
-        "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
+        "kimi_k3_1": (2.01, 1.81, 4.19, 3.95),
+        "glm_5_3": (2.10, 1.79, 4.20, 3.85),
+        "glm_5_3-no_indexer": (1.32, 1.11, 1.36, 1.17),
     },
     "Galaxy 4x4 subtorus": {
-        "kimi_k3_1": (2.42, 2.24, 6.04, 5.86),
-        "glm_5_3": (2.16, 1.83, 6.08, 5.71),
-        "glm_5_3-no_indexer": (1.32, 1.10, 1.35, 1.14),
+        "kimi_k3_1": (2.17, 1.76, 4.15, 3.91),
+        "glm_5_3": (2.04, 1.73, 4.17, 3.83),
+        "glm_5_3-no_indexer": (1.30, 1.09, 1.34, 1.12),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
@@ -102,20 +104,21 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
     ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
 }
 # Real-data cases, gated on Galaxy 8x4 (the subtorus only reports), per case and layer: (untraced, traced) at 64k and
-# 512k; 128k and 256k only report. Mean of CI runs, as for the Galaxy entries of _TARGETS_MS.
+# 512k; 128k and 256k only report. Mean of CI runs, as for the Galaxy entries of _TARGETS_MS; full layers' 512k scaled
+# by the dispatch / gather ratio measured in one process on a Galaxy 8x4.
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.51, 2.01, 6.27, 5.80),
-        "L42-max": (2.51, 2.02, 6.98, 6.52),
+        "L58-median": (2.51, 2.01, 4.93, 4.44),
+        "L42-max": (2.51, 2.02, 6.28, 5.84),
     },
     "glm_5_3-no_indexer": {
         "L58-median": (1.58, 1.19, 1.69, 1.23),
         "L42-max": (1.65, 1.23, 2.34, 1.95),
     },
     "kimi_k3_1": {
-        "L31-median": (2.30, 2.00, 6.05, 5.70),
-        "L11-max": (2.42, 2.11, 6.10, 5.81),
+        "L31-median": (2.30, 2.00, 4.97, 4.55),
+        "L11-max": (2.42, 2.11, 5.31, 5.03),
     },
 }
 PERF_TARGETS_MS = {
@@ -136,6 +139,18 @@ CI_RUN = os.environ.get("CI") == "true"
 
 def _device_tensors(tensor):
     return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(tensor)]
+
+
+def _metadata_scalar(mesh_device, value):
+    """A replicated 1-element uint32 DRAM tensor, as the runtime's per-chunk metadata."""
+    return ttnn.from_torch(
+        torch.tensor([value], dtype=torch.int64).reshape(1, 1, 1, 1),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
 
 
 def _time_untraced(mesh_device, case, start, repeat=None):
@@ -299,6 +314,20 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
         sp_axis=BOX.sp_axis,
         real_data=real_data,
     )
+    planner = case.mla._dispatch
+    if planner is not None and case.mla._early_out_from is not None:
+        # The model's path: a forward with a chunk at or past the cutoff runs the gated path, whose gather, plan and
+        # dispatch read the chunk start on device (metadata); it must match the host-decided path.
+        planner.full_layers_dispatch = False
+        reference = case.forward(cache)  # (no metadata: gather before the cutoff, top-k then dispatch from it)
+        reference_out = _device_tensors(reference)
+        ttnn.deallocate(reference)
+        planner.full_layers_dispatch = cache >= planner.full_layers_from
+        case.metadata = tuple(_metadata_scalar(mesh_device, v) for v in (0, cache, cache + BOX.chunk))
+        out = case.forward(cache)
+        pcc = min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(reference_out, _device_tensors(out)))
+        ttnn.deallocate(out)
+        assert pcc >= TRACE_PCC, f"{label}: on-device path differs from the host-decided one: min PCC {pcc:.6f}"
     _measure_and_gate(
         request,
         mesh_device,

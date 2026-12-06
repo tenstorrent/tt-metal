@@ -32,6 +32,10 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 # DSA indexer weight names are owned by TtIndexer.WEIGHT_NAMES (single source of truth). A
 # module-level INDEXER_WEIGHT_NAMES alias is defined at the bottom of this file for back-compat.
 
+# topk_large_indices' default two-level cutover (two_level_default_cutover in its program factory): the search length
+# from which it selects in two levels.
+TOPK_TWO_LEVEL_DEFAULT_CUTOVER = 98_304
+
 
 # Opt-in diagnostic for the chunked-prefill end-to-end timer. The ring-indexer call is asynchronous,
 # so this measures host operation setup / program-cache handling / command submission, not device completion.
@@ -55,6 +59,9 @@ class IndexerSelectionState:
     valid_length_tensor: ttnn.Tensor | None = None
     valid_length_offset: int = 0
     valid_end_tensor: ttnn.Tensor | None = None
+    block_max: ttnn.Tensor | None = None
+    # top-k's two-level cutover (with block_max): the search length from which it selects in two levels
+    two_level_from: int | None = None
 
 
 def _fused_ring_host_timing_enabled() -> bool:
@@ -874,6 +881,7 @@ class TtIndexerBase:
         actual_end: int = None,
         metadata=None,
         qr_tp_local: bool = False,
+        two_level_from: int | None = None,
     ) -> IndexerSelectionState:
         """Run indexer stems and scoring, returning device logits plus selection metadata.
 
@@ -1028,6 +1036,25 @@ class TtIndexerBase:
         # the host scalars a captured program would freeze at their capture-time values.
         traced = metadata is not None
         host_start = time.perf_counter() if _fused_ring_host_timing_enabled() else None
+        # two_level_from: the score also writes each row's 32-key block maxima for search lengths from it, from which
+        # top-k then selects in two levels (shorter searches run single-level); None: single-level. Two-level pays when
+        # top-k runs alone, not beside the KV gather, so the early-out path starts it at the full-layer dispatch cutoff.
+        width = k_full.shape[2]
+        block_max = None
+        if (
+            two_level_from is not None
+            and self.index_topk_capacity == 2048
+            and 65536 <= width <= 2097152
+            and width % 32 == 0
+            and (traced or valid_pos % 32 == 0)
+        ):
+            block_max = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, q_dev.shape[2], width // 32]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                q_dev.device(),
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
         logits = ttnn.experimental.ring_indexer_score_dsa(
             q_dev,
             k_full,
@@ -1062,6 +1089,9 @@ class TtIndexerBase:
             block_cyclic_sp_axis=None,
             # The per-device slab is this chip's Q rows.
             block_cyclic_chunk_local=q_dev.shape[2],
+            block_max_output=block_max,
+            # top-k's two-level cutover: below it top-k runs single-level and never reads them.
+            block_max_from_length=two_level_from or 0,
             # The full mesh stripes the key cache over every device already.
             block_cyclic_cache_tp_sharded=False,
             # Q rows and the index cache are SP-major (sp_coord*tp + tp_coord): row-major on the mesh at
@@ -1100,6 +1130,8 @@ class TtIndexerBase:
             valid_end_tensor=metadata[2] if metadata is not None else None,
             valid_length_offset=glob if metadata is not None else 0,
             requires_tp_redistribution=tpsp and not self.output_tp_sequence_sharded,
+            block_max=block_max,
+            two_level_from=two_level_from if block_max is not None else None,
         )
 
     def select_local(
@@ -1120,6 +1152,10 @@ class TtIndexerBase:
                 valid_length_tensor=state.valid_length_tensor,
                 valid_length_offset=state.valid_length_offset,
                 valid_end_tensor=state.valid_end_tensor,
+            )
+        if state.block_max is not None:
+            metadata_kwargs.update(
+                block_select=32, block_max_tensor=state.block_max, two_level_cutover=state.two_level_from
             )
         return ttnn.experimental.topk_large_indices(
             state.logits,

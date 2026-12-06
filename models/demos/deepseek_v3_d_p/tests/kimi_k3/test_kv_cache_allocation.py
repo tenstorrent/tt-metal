@@ -6,8 +6,8 @@
 K3 keeps its bf8 TILE kvpe cache and gets no index cache. K3.1 gets a scaled-FP8 kvpe cache and a
 bf8 TILE indexer key cache with the kvpe cache's slabs and SP/TP split, on its full-attention layers
 only. Both get the same KDA state slabs. The device test allocates every stage at K3's ``max_seq_len``, on
-the PP4 8x4 stages (SP on axis 0) and on the eight 4x4 stages of the manifest's layout (SP on axis 1, TP-deduped
-over 16 chips), and asserts each model's cache layouts, that K3's caches are unchanged, and that one more K3.1
+the PP4 8x4 stages (SP on axis 0) and on the eight 4x4 stages of the manifest layout (SP on axis 0 for K3.1, axis 1
+for K3, TP-deduped over 16 chips), and asserts each model's cache layouts, that K3's caches are unchanged, and that one more K3.1
 user costs exactly its kvpe and index rows more per chip than one more K3 user.
 """
 
@@ -136,7 +136,7 @@ _PLACEMENTS = [
 @pytest.mark.parametrize("mesh_device, placement, stages, stage_slabs", _PLACEMENTS, indirect=["mesh_device"])
 def test_caches_per_stage_and_per_chip_footprint(mesh_device, placement, stages, stage_slabs):
     k3, k31 = get_adapter("kimi_k3"), get_adapter("kimi_k3_1")
-    mesh, sp_axis, tp_axis, _ = placement
+    mesh, _, _, chunk = placement
     # TP-deduped: every chip of the stage holds its own 1/(sp*tp) of the sequence.
     tokens_per_chip = MAX_SEQ_LEN // (mesh[0] * mesh[1])
     per_user = {}
@@ -148,10 +148,13 @@ def test_caches_per_stage_and_per_chip_footprint(mesh_device, placement, stages,
         for adapter in (k3, k31):
             # K3.1 as the runner builds it: the adapter's default format.
             fmt = adapter.default_sparse_kv_cache_format
+            # Each model at its manifest's axes: a 4x4 K3 stage keeps SP on axis 1 (the same per-chip share).
+            own = (mesh, 1, 0, chunk) if adapter is k3 and mesh == MESH_4X4 else placement
+            _, sp_axis, tp_axis, _ = own
             footprint = []
             for num_users in (1, 2):
                 before = _dram_bytes(mesh_device)
-                caches = _allocate(adapter, mesh_device, _params(first, count, num_users, fmt, placement=placement))
+                caches = _allocate(adapter, mesh_device, _params(first, count, num_users, fmt, placement=own))
                 footprint.append(_dram_bytes(mesh_device) - before)
 
                 kvpe = caches.kvpe
