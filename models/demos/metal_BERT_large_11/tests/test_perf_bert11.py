@@ -8,7 +8,7 @@ from loguru import logger
 from transformers import BertTokenizer
 
 import ttnn
-from models.common.utility_functions import profiler, run_for_wormhole_b0
+from models.common.utility_functions import is_blackhole, profiler
 from models.demos.metal_BERT_large_11.tt.bert_model import TtBertBatchDram
 from models.demos.metal_BERT_large_11.tt.model_config import (
     get_model_config,
@@ -141,11 +141,10 @@ def run_perf_bert11(
     logger.info(f"bert11 compile time: {compile_time}")
 
 
-@run_for_wormhole_b0(reason_str="WH specific batch size")
 @pytest.mark.models_performance_bare_metal
 @pytest.mark.parametrize(
     "batch_size, model_config_str, expected_inference_time, expected_compile_time, inference_iterations",
-    ([8, "BFLOAT8_B-SHARDED", 0.0300, 12, 10],),
+    ([8, "BFLOAT8_B-SHARDED", 0.0220 if is_blackhole() else 0.0300, 12, 10],),
 )
 def test_perf_bare_metal_wh(
     device,
