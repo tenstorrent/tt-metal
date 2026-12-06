@@ -20,7 +20,14 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as d
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4
 
 H, K, V, LAYERS, PLE_AT = 8, 4, 40, 3, 1
-torch.set_default_dtype(torch.float64)
+
+
+@pytest.fixture(autouse=True)
+def _float64():  # module-level set_default_dtype leaked into every other test file of the session
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(old)
 
 
 class Model:
