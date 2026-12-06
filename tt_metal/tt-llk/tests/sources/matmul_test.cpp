@@ -133,6 +133,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 [[maybe_unused]] static auto* const matmul_init_switch_probe     = &_llk_math_matmul_init_switch_<MATH_FIDELITY, THROTTLE_LEVEL>;
 [[maybe_unused]] static auto* const matmul_init_switch_probe_thr = &_llk_math_matmul_init_switch_<MATH_FIDELITY, 1>;
 #endif
+// a run-time direction call runs the tile MOP whatever direction it resolves to (matmul_block: llk_dir 3)
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
