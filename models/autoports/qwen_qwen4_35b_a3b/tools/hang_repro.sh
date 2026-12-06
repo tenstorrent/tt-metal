@@ -1,15 +1,16 @@
 #!/bin/bash
 # Decode-hang repro for the served gpqa_cut8_172k stop (B=8, 3 active rows, ~102.4K, page-table reloads): a 9.5M
 # all-reduce iteration soak (2^23 lead) first, then the vLLM-block crossing cases (test_decode_stack --cross-pos), then fixed-position traced timing at long context.
-# A stall monitor runs live tt-triage once per case when the case prints nothing for STALL_S (default 120 s, under
-# devjob's HANG_S; see run_case), so the dump shows which RISC waits on what.
+# A hang dump per case: Metal's operation timeout (OP_TIMEOUT_S) serializes Inspector and runs tt-triage on it (see
+# triage_big.py); a stall monitor with live triage is the backup (STALL_S, under devjob's HANG_S; see run_case).
 # Run from the repo root under devjob:
-#   PRIO=1 SNAPSHOT=1 HANG_S=900 bash models/autoports/qwen_qwen4_35b_a3b/tools/devjob.sh hang_repro 6000 \
+#   PRIO=1 SNAPSHOT=1 HANG_S=1800 bash models/autoports/qwen_qwen4_35b_a3b/tools/devjob.sh hang_repro 6000 \
 #     bash models/autoports/qwen_qwen4_35b_a3b/tools/hang_repro.sh <out_dir> [start_by_utc]
 set -u
 OUT=${1:-/tmp/hang_repro}
 START_BY=${2:-}
-STALL_S=${STALL_S:-120}
+STALL_S=${STALL_S:-600}  # backup only: the operation timeout (OP_TIMEOUT_S) catches a hang first
+OP_TIMEOUT_S=${OP_TIMEOUT_S:-120}
 mkdir -p "$OUT"
 cd "$(dirname "$0")/../../../.." || exit 1
 if [ -n "$START_BY" ] && [ "$(date +%s)" -gt "$(date -u -d "$START_BY" +%s)" ]; then
@@ -47,6 +48,12 @@ run_case() {
   local log="$OUT/$name.log"
   echo "RUN $name $(date -u +%H:%M:%SZ)"
   : > "$log"
+  # the hang dump that works (see triage_big.py): Metal's operation timeout serializes Inspector, then runs triage on
+  # the serialized replies while the hung process is alive; the process then raises and the case ends (rc 99 below)
+  local tl="$OUT/${name}_logs" tf="$OUT/${name}_timeout"
+  rm -rf "$tl"; mkdir -p "$tl"
+  TT_METAL_LOGS_PATH="$tl" TT_METAL_OPERATION_TIMEOUT_SECONDS=$OP_TIMEOUT_S TT_METAL_INSPECTOR_SERIALIZE_ON_DISPATCH_TIMEOUT=1 \
+  TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE="timeout 600 $TB --inspector-log-path=$tl/generated/inspector --inspector-rpc-port=1 --disable-progress --disable-colors --llm-output-path=$tf.csv --triage-summary-path=${tf}_summary.txt > $tf.txt 2>&1" \
   "$@" > >(tee "$log") 2>&1 &
   local pid=$! armed=0 early=0 hung=0
   while kill -0 $pid 2>/dev/null; do
@@ -71,6 +78,11 @@ run_case() {
   wait $pid
   local rc=$?
   [ $hung = 1 ] && rc=99
+  if [ -e "$tf.txt" ]; then
+    echo "[timeout] $name: Metal operation timeout -> triage on serialized Inspector: $(wc -l < "$tf.txt") lines, $(grep -c ": pass" "$tf.txt") pass, $(grep -c ": FAIL" "$tf.txt") FAIL -> $tf.*"
+    grep -E ": FAIL" "$tf.txt" | head -n 5
+    rc=99
+  fi
   echo "rc=$rc ($name) $(date -u +%H:%M:%SZ)"
   [ $rc = 99 ] && { echo "hang_repro: HANG in $name, stopping (boards need a reset)"; exit 99; }
   return $rc
