@@ -39,6 +39,7 @@ import torch  # noqa: E402
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog, MtpV2Model  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase  # noqa: E402
@@ -77,6 +78,7 @@ def make_builder(mesh, a, use_trace=None):
             context=a.context, live=a.live, split_trace=True, ple_mode=a.ple_mode, ple_warm=a.ple_warm, mtp_lanes=lanes, ring_devices=len(CHIPS),
             mesh_chips=CHIPS, warm_calls=1, use_trace=(a.trace if use_trace is None else use_trace) if lanes else False,
             **(dict(v2_dead_rows=a.dead_rows) if lanes and a.dead_rows else {}),
+            **(dict(mtp_pair_users=a.pair_users) if lanes and a.pair_users else {}),
         )  # fmt: skip
         ms = msl.MeshSlices(mesh, CHIPS)
         ms.install()
@@ -312,7 +314,8 @@ def run_dup(mesh, a):
 
 def run_dupv2(mesh, a):
     """V2 on the ring: user h + u gets the SAME prompt as user u (pair 0 serves users 0..h-1, pair 1 users h..2h-1): do the two pairs give the same tokens?"""
-    B, h = a.live, a.live // 2
+    B = a.live
+    h = pair_users(B, a.pair_users or None)
     m = make_builder(mesh, a)(True)
     m.opts.use_trace = False
     for batch in a.batches.split(","):
@@ -435,7 +438,7 @@ def run_hostbench(mesh, a):
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import lane_positions
 
     B = a.live
-    h, n, ctx = B // 2, B, a.context + 128
+    h, n, ctx = pair_users(B, a.pair_users or None), B, a.context + 128
     pd = msl.PerDevice(mesh)
     pairs = [int(c) // 2 for c in CHIPS]
     g = torch.Generator().manual_seed(0)
@@ -620,6 +623,12 @@ def main():
     )
     ap.add_argument("--layer-ids", default=None)
     ap.add_argument("--live", type=int, default=4)
+    ap.add_argument(
+        "--pair-users",
+        type=int,
+        default=0,
+        help="V2 only: users per QSA pair (default B // 2). B = 1 or odd B needs ceil(B / 2) (B = 1: --pair-users 1, pair 1 runs dead lanes); B = 1 or odd B without it is a ValueError",
+    )
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--prompt-len", type=int, default=32)
     ap.add_argument("--new-tokens", type=int, default=48)
@@ -652,7 +661,7 @@ def main():
     a = ap.parse_args()
     if a.k != 1:
         raise SystemExit("--k > 1 on the ring needs the WP6 ring side (branch ssinghal/qwen4-model-wp6q)")
-    a.chip, a.pair_users = 0, 0
+    a.chip = 0
     torch.set_num_threads(1)
     mesh = open_ring(a)
     try:

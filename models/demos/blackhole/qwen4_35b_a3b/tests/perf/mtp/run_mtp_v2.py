@@ -145,7 +145,7 @@ def run_g1(mesh, a, builder=None):
         if ref_all.get(
             "pair_dup"
         ):  # ring: rows u (pair 0) and 16 + u (pair 1) carry prompt u; V2 user u sits on pair u // (B / 2)
-            h = B // 2
+            h = m.h  # users per pair (B // 2, or the explicit pair_users of B = 1 / odd B)
             naive, ref = ref[:B], [ref[16 * (u // h) + u] for u in range(B)]
         for name, p_ok in (("forced", a.p_correct), ("forced_lo", 0.25), ("forced_hi", 0.9), ("own", None)):
             rng = np.random.default_rng(a.seed + len(name))
@@ -254,7 +254,7 @@ def run_g3(mesh, a):
         prompts, a.new_tokens, draft_hook=hook
     )  # second pass: every variant replays (steady-state host-driven rounds: uploads + replay + token read + commit)
     wall = res.rounds_s / max(1, len(res.rounds))
-    emit(ev="g3", accept="alpha75", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
+    emit(ev="g3", accept="alpha75", live=B, layers=a.layers, chip=a.chip, pair_users=m.h, round_us=round(rnd, 1), commit_us=round(com, 1),
          total_ms=round((rnd + com) / 1e3, 3), wall_per_round_ms=round(wall * 1e3, 3))  # fmt: skip
     m.close()
 

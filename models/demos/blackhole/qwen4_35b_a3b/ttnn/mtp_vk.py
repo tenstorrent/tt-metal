@@ -26,6 +26,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_k as K
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RowShift
@@ -230,7 +231,7 @@ class MtpVkModel(MtpV2Model):
             )
         k, B = o.mtp_k, o.live
         K.check_users(k, B)
-        self.K, self.B, self.h = k, B, o.mtp_pair_users or B // 2
+        self.K, self.B, self.h = k, B, pair_users(B, o.mtp_pair_users)
         self.pairs = None
         if getattr(self.parts, "multi", False):
             raise NotImplementedError("MTP k >= 2 on the ring waits for the QSA lanes chain (rows_per_user = k + 1)")

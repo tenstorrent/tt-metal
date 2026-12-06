@@ -50,6 +50,7 @@ import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 
 USERS = 32  # one tile row of decode users
 
@@ -162,6 +163,10 @@ class ModelOptions:
             raise ValueError(f"mtp_k (QWEN4_MTP_K) must be 1, 2 or 3, got {self.mtp_k!r}")
         if not 1 <= self.live <= self.users:
             raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
+        if self.mtp_lanes:
+            pair_users(
+                self.live, self.mtp_pair_users
+            )  # B = 1 / odd B without mtp_pair_users: ValueError here, not a silently dropped user later
 
     def pack_users(self) -> int | None:
         """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""

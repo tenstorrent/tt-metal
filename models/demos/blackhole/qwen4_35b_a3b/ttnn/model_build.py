@@ -24,6 +24,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
@@ -388,10 +389,11 @@ class ConverterLayer:
             pu = b.opts.mtp_pair_users
             if b.opts.mtp_lanes:
                 kk = b.opts.mtp_k
+                pair_h = pair_users(b.opts.live, pu)  # the one pair-split rule (bconfig.pair_users)
                 lanes = (
-                    dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                    dict(users=b.opts.users // 4, rows_per_user=2, live_users=pair_h)
                     if kk == 1
-                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pu or b.opts.live // 2)
+                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pair_h)
                 )  # WP6: k + 1 rows per user (qsa_stock supports rows_per_user 1 | 2 only: the QSA layers of k >= 2 wait for b2-qsa)
             elif L.QSA_CANONICAL_ROWS:
                 # 1x4 mesh (WP4): one program on every chip = the same live lanes on both pairs.  Pair 0 serves the B real users (rows 0..B-1); pair 1's lanes

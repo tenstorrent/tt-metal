@@ -129,3 +129,24 @@ class BConfig:
         import ttnn  # lazy: the host derivation above needs no ttnn
 
         return ttnn.Tile((self.rows_tile, TILE))
+
+
+def pair_users(live: int, override: int | None = None) -> int:
+    """Users each of the two QSA pairs serves in the MTP lanes layout (pair p serves users ``[p h, min((p + 1) h, B))``, ``mtp_v2.users_of_pair``): the ONE place of the rule.
+
+    Default ``h = B // 2`` (balanced).  B = 1 and odd B have no balanced split: ``B // 2`` would leave user B - 1 on NO pair (B = 1: h = 0, nobody) and nothing downstream raises, the
+    users just get zero attention output.  They need an explicit ``mtp_pair_users = ceil(B / 2)`` (pair 1 then runs dead lanes: the 1x4 mesh runs one program on every chip, so both
+    pairs keep the same lane slots).  An explicit value must cover every user (``B <= 2 h``).  The chain's own bound (``live_users <= users per pair``) is checked by ``QsaShard``.
+    """
+    if override:
+        if override < 1 or live > 2 * override:
+            raise ValueError(
+                f"mtp_pair_users = {override} serves at most {2 * override} users, B = {live} live: users would be dropped"
+            )
+        return int(override)
+    if live < 2 or live % 2:
+        raise ValueError(
+            f"MTP lanes mode splits B live users evenly over the 2 QSA pairs: B = {live} has no balanced split (B // 2 = {live // 2} would leave a user on no pair); "
+            f"pass mtp_pair_users = {-(-live // 2)} (--pair-users in the ring harness)"
+        )
+    return live // 2

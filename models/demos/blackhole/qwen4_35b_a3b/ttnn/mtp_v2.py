@@ -37,6 +37,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
@@ -477,7 +478,7 @@ class MtpV2Model(Qwen4Model):
         if o.device_feed or o.early_positions:
             raise ValueError("the MTP round feeds its ids from the host (device_feed / early_positions off)")
         B = o.live
-        self.B, self.h = B, o.mtp_pair_users or B // 2
+        self.B, self.h = B, pair_users(B, o.mtp_pair_users)
         pairs = None
         if getattr(
             self.parts, "multi", False
