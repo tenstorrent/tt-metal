@@ -1812,7 +1812,7 @@ tasks:
     change:
       INDEXER_QK_LOFI: 'on'
   deps:
-  - IQ.1
+  - IL.0
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
@@ -1886,8 +1886,21 @@ tasks:
       option of ttnn.bringup.ds41.ring_indexer_score (native C++, its own unit tests at the model''s shapes: products bit-equal
       to HiFi2, scores within one bf16 rounding of relu(q.k)), behind INDEXER_QK_LOFI (old off, new on). Judge by the indexer''s
       top-k overlap gates and every accuracy limit. Measured lower bound (plain LoFi + q 128): -1.19 ms a call at 1M. Probe
-      first at op level (bit-equality of the products, the call time at 131k / 1M), then the full model on / off; stop as
-      no_gain under ~1 ms a chunk at 1M. Owner rules (every one binding): at most 110 cores of a chip run matmul at the same
+      first at op level (bit-equality of the products, the call time at 131k / 1M), then the full model ON side only.
+      OWNER 2026-12-06 (binding, supersedes the no_gain line): IL.0 (plain LoFi, committed 070741bdbe0, INDEXER_QK_FIDELITY
+      lofi, NOT bit-exact) is only a checkpoint; this task is done regardless: the goal is scores BIT-IDENTICAL to the HiFi2
+      path (INDEXER_QK_FIDELITY=hifi2) at LoFi speed or better. It pays when it is bit-identical to HiFi2 and not slower than
+      IL.0 (the bf16 relu pack should make it faster); a slower result is a cost to find and fix, then probe again. The
+      transposed score tile, cheapest first: (A) handle S^T inside ring_indexer_score: head weights as bcast-row tiles,
+      transposed causal mask, the 32-key block max as a column reduce (check whether it lands in the orientation
+      block_max_bf16(strip_major) builds today and simplify or drop that step), and the one transpose folded into the existing
+      re-read before untilize (transpose_wh in place of the copy), so the row-major [q, k] output and every reader
+      (block_gather, topk_large_indices, block_keys) stay unchanged. (B) if A fails for any reason (correctness, L1, speed):
+      write S^T and make the readers read it transposed, keeping the output contract exact. If one fails try the other; report
+      both timings. With the bf16 relu pack the scores may differ from the fp32 pack by one bf16 rounding (the reference''s
+      own width, reference/ds41_ref.py:999-1003): show the products / fp32 path bit-equal to HiFi2 first, then the bf16
+      pack as its own measured step. NO off side: today''s committed ladder is results/IL.0.json (and results/RB.1.json for
+      HiFi2); measure only the new side (MAXIMIZE MEASUREMENT REUSE). Owner rules (every one binding): at most 110 cores of a chip run matmul at the same
       time, nothing else capped; every Python-built program the change adds is a native C++ TTNN op (NATIVE_PORT_RULES.md),
       never a prepared program; serving never rebuilds (test_no_rebuild 0 builds) and no per-chunk host derivation; tt-d-gen
       contract unchanged; determinism first; do NOT touch the MoE (experts). State up front whether the change keeps bytes

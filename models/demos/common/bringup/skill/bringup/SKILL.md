@@ -527,6 +527,12 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   new side. A ladder after a pick runs only the cells no run on the same code has measured. Before queueing any
   measurement, list what already ran on the same code and run only the delta (DeepSeek-V4.1, 12-06: IQ.1's A/B
   re-measured the whole 'off' ladder; PL.9 was queued in full although half its cells were measured an hour before).
+- Owner pages state current facts, not history (owner, 2026-12-06, binding; every page: perf, provenance, mainlining;
+  put it in every page agent's brief). Before any page update, read the LIVE version with the Artifact tool and build on
+  it, never on an older local copy. No task ids, commit shas, env-switch names or run dates in prose; no file:line
+  references; no lists of today's changes, no before/after columns against superseded runs, no owner quotes, no process
+  notes. Keep the current numbers, definitions, true caveats, estimates marked as such, and one provenance line in the
+  footer (branch @ head sha + the result files).
 - Perf pick order (owner, 2026-12-05, binding): (1) a quick accuracy probe that nothing is broken (minutes); (2) a small
   perf probe (op, then the fewest layers); (3) only if it pays: full accuracy and the full perf ladder. "There is no point
   in measuring accuracy of something that is a perf regression." The overseer NEVER accepts on a probe: only a measured
