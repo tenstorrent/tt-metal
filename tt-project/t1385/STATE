@@ -1,9 +1,12 @@
-t1385 STATE, 23:50 PST 12-05 (run 5019)
+t1385 STATE, 00:00 PST 12-06 (run 5019)
 landed: piece 1 3170ed33b257, piece 2 2e9396fa9340, D1 3c7abf8888f2, D2 ef206bbfd4a5 on ltx-rt (tip ef206bbfd4a5).
-to land: head 193d8a4e7387 (branch t1385-land2) = N1 ace3f96ccd60 (ErosMax 8+3 start picture text-only at 1344x768 only)
-  + D3 193d8a4e7387 (ErosMax first+last 3+1 text-only at 1344x768). Ponytail pass, checks7 pass, slop clean, 31 added lines.
-running: detached land1385n2 (run 5019) = land-n2.sh: waits for the head test (chain1385n2, blx04 job 225), gates, ttp push,
-  landed: notes, notes to sulphur, o497 progress. Log land-n2.out; ledger evidence/posted-n2.txt.
-probe: tt-project/harness/bin/ttp detach --check tt-project/state/runs/5019/land1385n2.rc
+to land: head 4357e651603e (branch t1385-land2) = N1 ace3f96ccd60 (ErosMax 8+3 start picture text-only at 1344x768 only,
+  every length) + D3 4357e651603e (ErosMax first+last 3+1 text-only at 10 s 1344x768 alone, by the 23:44 PST update).
+  Ponytail pass on this head, slop clean, 42 added lines; checks8 running when this was written.
+running: detached land1385n2b (run 5019) = land-n2.sh: waits for the head test (chain1385n2, blx04 job 225, runs
+  tree-4357e651603e), checks8, gates, ttp push, landed: notes, notes to sulphur, o497 progress. Log land-n2.out;
+  ledger evidence/posted-n2.txt.
+probe: tt-project/harness/bin/ttp detach --check tt-project/state/runs/5019/land1385n2b.rc
 next: NOTES.md, last section (per exit code of land-n2.sh).
-open: st4 (first+last one pass 4) and ero4 (4+3 start picture) wait for task 1380's ROWS motion st4 / ero4: own commits.
+open: st4 (first+last one pass 4) and ero4 (4+3 start picture) wait for task 1380's ROWS motion st4 / ero4: own commit,
+  each at its measured cell 10 s 1344x768.

@@ -1,0 +1,8 @@
+{
+ "head": "4357e651603ed59f4ca6ff6b0b06889b5209ca1d",
+ "verdict": "pass",
+ "findings": [],
+ "reviewer": "fresh subagent, model opus, skill tt-ponytail-review 0.2.1964 (agent a0e42a6425fb0dcf5)",
+ "range": "origin/ltx-rt (ef206bbfd4a5)..4357e651603e: ace3f96ccd60, 4357e651603e",
+ "summary": "PROMPT_TEXT_ONLY now keys on (width,height), seconds|None, anchors and recipe; the only caller passes (width,height) and the latent frame count, which comes from the aligned num_frames. Of the served lengths 4-15 s only 10 s gives 72 latent frames, so 5 s/15 s and the rest miss. ErosMax 8+3 is narrowed to 1344x768, the ErosMax first+last 3+1 job is text-only at 10 s 1344x768 only, and Mystic is unchanged. No other caller, and no reference to PROMPT_TEXT_ONLY_AT is left. The tests cover size, length, anchors, the off switch and the weights, and fail if either the size or length check is removed. 119 passed on CPU. The added lines are lean. Not checked: on-device behaviour."
+}

@@ -42,8 +42,8 @@ EXPECT["y3"] = EXPECT["w3"]
 EXPECT["z2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43")} | {
     "ex4-10-e4u-s42": ("edfc7da1", "94391f2993dc526a", "4+3 LCM with the frames in the prompt, job 190 on the reduced head")}
 EXPECT["z3"] = EXPECT["w3"]
-# n2: the head 193d8a4e7387 on ltx-rt ef206bbfd4a5. ErosMax: 8+3 start picture text-only at 1344x768 alone (every length),
-# the first+last 3 + 1 Euler job text-only at 1344x768 too with `1` as its off switch; 4+3 LCM and the first+last one pass
+# n2: the head 4357e651603e on ltx-rt ef206bbfd4a5. ErosMax: 8+3 start picture text-only at 1344x768 alone (every length),
+# the first+last 3 + 1 Euler job text-only at 10 s 1344x768 alone with `1` as its off switch; 4+3 LCM and the first+last one pass
 # with their frames in the prompt.
 EXPECT["n2"] = {k: EROS[k] for k in ("ex4-10-unset-s43", "ex4-10-one-s43", "ex4-10-st31u-s42")} | {
     "ex4-10-st31one-s42": ("787c85e6", "4bbaf901225284c8", "first+last 3+1 Euler with the frames in the prompt, job z2's key-unset clip on head 9039ff49a1e4"),

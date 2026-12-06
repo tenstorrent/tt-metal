@@ -178,3 +178,31 @@ Mystic 8+3 s43: tree 9fa0b903/c6da4fddaeca9a62; text 43354526/3f92cfd66036bc9d.
 - For the final hand-off's `followups`: (1) `continue:` st4 and ero4; (2) a CPU test row for a held start-picture
   request (`MINIMAX_H3_FIRST_LATENT_HOLD=1`) under the text-only default; (3) optionally the low-res scale in the
   table's job key.
+
+## State at 00:00 PST 12-06 (run 5019): the head changed for the 23:44 PST update; it supersedes the 23:50 section's head
+
+- 23:44 PST update (newest, wins): (1) the narrowing stands; (2) one note to sulphur with the pair-2 rows as a reply to
+  225e7f3275c94fe1: sent, note id a239818ebd2d7f35 (`notes/sulphur-pair2.txt`, `evidence/sulphur-pair2.out`),
+  `ROWS sulphur-note portrait-pair2` posted 23:47 PST; (3) the first+last 3 + 1 default is scoped to its measured cell,
+  10 s 1344x768; st4 and ero4 join only if their motion rows are in before the head test starts, else their own commit.
+- New landing head: branch `t1385-land2` = 4357e651603ed59f4ca6ff6b0b06889b5209ca1d on ltx-rt ef206bbfd4a5:
+  N1 ace3f96ccd60 (unchanged) and D3 4357e651603e "the ErosMax first+last job of 3 + 1 forwards at 10 s 1344x768
+  sends its prompt as text alone". `PROMPT_TEXT_ONLY` entries are now
+  `((width, height), seconds | None, anchors, low-res forwards, forwards, refine forwards)`: v1t
+  `((1344, 768), None, ("first",), 8, 8, 3)` and `((1344, 768), 10, ("first", "last"), 3, 3, 1)`; v1tm025
+  `((1344, 768), None, ("first",), 8, 8, 3)`. The length is matched in latent frames (10 s = 243 frames = 72 latent
+  frames); `prompt_keyframes` takes `num_latent_frames` from its one caller. Head 193d8a4e7387 is superseded.
+- Gates on 4357e651603e: file tests 119 pass; base-fail of D3 with N1's policy.py and pipeline file:
+  `test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default[job10-True]` fails (1 failed, 26 passed,
+  92 deselected); N1's base-fail as in the 23:50 section. Slop: none. Added lines 42. Ponytail (fresh opus subagent):
+  pass, 0 findings (`ponytail-4357e651603e.json`, run 5019's `ponytail.json`). `ttp checks --target origin/ltx-rt`
+  runs detached as `checks8` (`state/runs/5019/checks8.rc`); the landing script waits for it and needs rc 0.
+- Head test: the same blx04 job 225 (chain `chain1385n2`), still queued when `n2.head` was swapped to the new head
+  (23:52 PST); `run1385.sh n2 check ...` printed "T1385 check ok: n2 on 4357e651603e..."; tree-4357e651603e is staged.
+  The plan and the expected hashes are unchanged (every clip of the plan is 10 s or a start-picture clip). The landing
+  script refuses the push unless every load record of the job names 4357e651603e.
+- Detached `land1385n2b` (run 5019) = `land-n2.sh <run dir>` with HEAD 4357e651603e and the checks8 gate; rc file
+  `tt-project/state/runs/5019/land1385n2b.rc`. Exit codes and what to do at each: as in the 23:50 section (the old
+  `land1385n2` was stopped by its own pid, rc 143, before anything was pushed or posted except WAIT20).
+- st4 / ero4: task 1380 had 5 of 6 dynamic_degree scores for each at 23:45 PST; their `ROWS motion` notes were not in
+  at 23:56 PST, so they are commit (c): one own commit, each listed at 10 s 1344x768 (`seconds` 10), only if its row holds.
