@@ -54,8 +54,8 @@ __attribute__((noinline, cold)) void reset_link() {
 namespace fabric_router::sender {
 
 __attribute__((noinline)) void restart_worker_channels(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (is_sender_channel_serviced[CH] && is_sender_channel_worker[CH]) {
