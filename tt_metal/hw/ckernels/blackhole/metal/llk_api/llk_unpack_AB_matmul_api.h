@@ -6,11 +6,24 @@
 #include <cstdint>
 #include "llk_unpack_AB_matmul.h"
 #include "llk_unpack_common_api.h"
+#include "llk_size_mode.h"
+#include "api/compute/matmul_named_args.h"
 #include "sanitizer/api.h"
 
 /*************************************************************************
  * LLK UNPACK AB MATMUL
  *************************************************************************/
+
+// matmul_kernel_ttsync of the kernel's JIT inputs
+constexpr bool llk_unpack_AB_matmul_kernel_ttsync() {
+    // a kernel bound by the kernel config buffer keeps the polling unpack at LoFi (the ttsync unpack is larger); a LoFi
+    // half-sync kernel of long-K one-tile calls takes it (its poll binds the call)
+    return (matmul_kernel_ttsync(
+                MATH_FIDELITY, DST_SYNC_MODE == DstSync::SyncFull, DST_ACCUM_MODE, unpack_src_format) ||
+            (MATH_FIDELITY == MathFidelity::LoFi && DST_SYNC_MODE == DstSync::SyncHalf &&
+             llk_unpack_AB_matmul_named_1x1_long_k())) &&
+           !(MATH_FIDELITY == MathFidelity::LoFi && LLK_SIZE_MODE);
+}
 
 // Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is
 // FORMAT-FREE at the op level (src/dst formats are programmed at compute_kernel_hw_startup<SrcOrder::Reverse>),
