@@ -64,13 +64,11 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
-# untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, one pytest process per
-# model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
-# traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
-# Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
-# the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
-# LoudBox by the Galaxy 8x4 ratios.
+# untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, one pytest process per model). Each value
+# is the mean over runs of that run's measurement: the fastest untraced sample, the traced replay. Galaxy: mean of CI
+# runs on the SC1 high-power legs. Galaxy 4x4 (the tray-half stage) and Galaxy 4x4 subtorus run SP on mesh axis 0:
+# measured on one Galaxy (bh-glx-120-b07u02), to re-centre on CI. LoudBox: estimates scaled from one Galaxy by the
+# Galaxy 8x4 ratios.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.19, 1.82, 5.78, 5.47),
@@ -78,14 +76,14 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.52, 1.16, 1.52, 1.16),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.27, 2.07, 6.26, 5.96),
-        "glm_5_3": (2.49, 2.16, 6.41, 5.99),
-        "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
+        "kimi_k3_1": (2.01, 1.81, 6.04, 5.74),
+        "glm_5_3": (2.10, 1.79, 6.15, 5.80),
+        "glm_5_3-no_indexer": (1.32, 1.11, 1.36, 1.17),
     },
     "Galaxy 4x4 subtorus": {
-        "kimi_k3_1": (2.42, 2.24, 6.04, 5.86),
-        "glm_5_3": (2.16, 1.83, 6.08, 5.71),
-        "glm_5_3-no_indexer": (1.32, 1.10, 1.35, 1.14),
+        "kimi_k3_1": (2.17, 1.76, 5.61, 5.38),
+        "glm_5_3": (2.04, 1.73, 5.77, 5.37),
+        "glm_5_3-no_indexer": (1.30, 1.09, 1.34, 1.12),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
@@ -96,8 +94,7 @@ _TARGETS_MS = {
 }
 # Cases whose run-to-run spread on CI exceeds MARGIN[mode]: (case, box, scenario, mode) -> margin. GLM-5.3 shared layer,
 # subtorus long, untraced: the fastest of 10 measured 1.901 and 2.138 ms in two runs of the same commit's chunked perf leg.
-# GLM-5.3 full layer, subtorus: CI hosts differ by more than MARGIN (up to ~13% apart); its targets are the mean across
-# hosts.
+# GLM-5.3 full layer, subtorus: CI hosts differ by more than MARGIN (up to ~13% apart).
 MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10} | {
     ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
 }

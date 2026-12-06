@@ -793,9 +793,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertIn("PCC GATE PASS" if passes else "PCC GATE FAIL: expected mtp caches", out)
 
     def test_kimi_k3_1_sc4_rr_is_eight_ring_ring_stages_on_twelve_ranks(self):
-        """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. SP moves to mesh
-        axis 1, so the probe checks that axis's cache; layer acks keep the manifest's D2H transport, packed or not, and
-        each producer rank follows its runner rank's host."""
+        """sc4_rr: sc4's eight 4x4 stages on the [RING,RING] carve, the seam stages on two hosts each. SP runs on the
+        manifests' mesh axis 0, so the probe checks the tray-half cache; layer acks keep the manifest's D2H transport,
+        packed or not, and each producer rank follows its runner rank's host."""
         for variant in ([], ["--variant", "packed"]):
             with self.subTest(variant=variant):
                 result, records = self.run_harness("kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=variant)
@@ -811,8 +811,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
                 self.assertEqual(runner["PREFILL_FUSED_RMSNORM"], "0")
                 self.assertNotIn("PREFILL_LAYER_ACK_D2H", runner)
-                self.assertEqual(runner["PREFILL_SP_AXIS"], "1")
-                self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1", 1)
+                self.assertNotIn("PREFILL_SP_AXIS", runner)  # (the manifest's axis 0)
+                self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1", 0)
                 producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
                 mpi_args = producer_mpi[0]["args"]
                 self.assertIn("rankfile:file=generated/ttrun/producer_rankfile", mpi_args)
@@ -1039,9 +1039,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
         self.assertNotIn("PREFILL_STAGE_HOSTS", runner)
         self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm53_4x4.json"))
-        # SP on axis 1 over the manifest's tray-half axis 0: the probe checks the axis-1 cache, glm_5_3_bh_16dev/4x4_sp1.
-        self.assertEqual(runner["PREFILL_SP_AXIS"], "1")
-        self.assertRegex(result.stdout, rf"4x4 weight cache {re.escape(self.root)}/cache/glm_5_3_bh_16dev/4x4_sp1\n")
+        # SP on the manifest's axis 0, as the tray-half stages: the probe checks their cache, glm_5_3_bh_16dev/4x4.
+        self.assertNotIn("PREFILL_SP_AXIS", runner)
+        self.assertRegex(result.stdout, rf"4x4 weight cache {re.escape(self.root)}/cache/glm_5_3_bh_16dev/4x4\n")
         self.assertIn("PCC GATE PASS", result.stdout)
 
     def test_glm53_sc1_4x4_packed_runs_two_chunks_per_forward(self):
