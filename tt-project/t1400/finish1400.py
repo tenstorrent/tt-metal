@@ -13,6 +13,7 @@ Exit 3: line (a) misses on a scene: nothing is written; the scores, the seeds th
 printed, and a run words the rows with its look (no note to sulphur; the coordinator decides).
 Exit 4: anything else (a score lacking, another line changed, a row not found, the reply too long).
 """
+import glob
 import json
 import os
 import re
@@ -90,15 +91,18 @@ def vb_scores(R, scene):
             except OSError:
                 pass
             sc[arm].append(v)
-        try:
-            for l in open(os.path.join(R, "vb", "score-%s-%s.log" % (scene, arm)), errors="replace"):
-                jobs.update(re.findall(r"exabox job[= ](\d+)", l))
-                m = re.match(r"fasth3-score: (\S+) done in (\d+) s(?: \((.*)\))?", l)
-                if m:
-                    w = m.group(3) or ""
-                    where[m.group(1)] = "exabox" if w.startswith("exabox job") else "blx04"
-        except OSError:
-            pass
+        # the arm's list log, and before it the logs of extra list calls for single clips of the arm
+        # (score-<scene>-<arm>-*.log, e.g. scene 2's tree request s44, sent to exabox in run 5071)
+        for p in sorted(glob.glob(os.path.join(R, "vb", "score-%s-%s*.log" % (scene, arm)))):
+            try:
+                for l in open(p, errors="replace"):
+                    m = re.match(r"fasth3-score: (\S+) done in (\d+) s(?: \((.*)\))?", l)
+                    if m:
+                        w = m.group(3) or ""
+                        where[m.group(1)] = "exabox" if w.startswith("exabox job") else "blx04"
+                        jobs.update(re.findall(r"exabox job (\d+)", w))
+            except OSError:
+                pass
     return sc, where, jobs
 
 

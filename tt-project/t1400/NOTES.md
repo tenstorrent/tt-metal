@@ -1,8 +1,14 @@
-# Task 1400 notes (read first on a wake; updated 04:20 PST 12-06, run 5059)
+# Task 1400 notes (read first on a wake; updated 06:20 PST 12-06, run 5071)
 
-What is waited on: scene 2's last three VBench dynamic_degree scores (text s43, tree s43, tree s44), scored on blx04's
+What is waited on: scene 2's last three VBench dynamic_degree scores. Text s43 and tree s43 are scored on blx04's
 4 shared places by the detached job after1400s2 of run 5039 (tt-project/state/runs/5039/after1400s2.log; its .rc
-appears there when it ends). Marker of the end: /home/smarton/fasth3/private/blur-textonly/motion2/vb-s2.done.
+appears there when it ends); marker of its end: /home/smarton/fasth3/private/blur-textonly/motion2/vb-s2.done.
+Tree s44 is scored on exabox (Slurm job 259741, started 06:09 PST) by the detached job score1400s2x of run 5071
+(tt-project/state/runs/5071/score1400s2x.log; its .rc appears there when it ends). The wait's probe passes when both
+have ended, or at 08:05 PST for the progress line of obligation o497.
+
+Why it took this long: blx04's load average was about 97 from 03:30 to 06:11 PST, so the two local scorers got about
+a third of a core each (55 min CPU in 2.7 h). They are alive; a scoring process is never touched by hand.
 
 What the result means: scene 1 holds on every line of RULE-MOTION2. Scene 2 misses line (e) only; the coordinator
 decided at 03:20 PST 12-06 that the default stays (the customer's head passes the sign window). Line (a) on scene 2

@@ -1,4 +1,4 @@
-# Task 1400 state (short; updated 04:20 PST 12-06, run 5059)
+# Task 1400 state (short; updated 06:20 PST 12-06, run 5071)
 
 R=/home/smarton/fasth3/private/blur-textonly/motion2
 
@@ -11,9 +11,15 @@ R=/home/smarton/fasth3/private/blur-textonly/motion2
 - Scene 1: DONE, holds on every line. Six dynamic_degree scores all 1 (exabox jobs 259570 and 259571); note
   "ROWS motion2-vbench s1" posted 03:51 PST.
 - Scene 2: lines (b), (c), (d), (f) hold; line (e) MISSES (sign flicker text-only 0.603 against tree request 0.540,
-  x1.117, limit 1.03). Scores at 04:14 PST: 3 of 6 in, all 1 (text s42, text s44, tree s42); text s43, tree s43 and
-  tree s44 are being scored on blx04's 4 shared places (41-55 min a clip there) by after1400.sh s2 of run 5039
-  (detached, still running; it rebuilds R/ROWS-s2.txt and R/table-s2.json and then writes R/vb-s2.done).
+  x1.117, limit 1.03). Scores at 06:11 PST: 3 of 6 in, all 1 (text s42, text s44, tree s42). Text s43 and tree s43
+  are still being scored on blx04's 4 shared places by after1400.sh s2 of run 5039 (detached, still running; it
+  rebuilds R/ROWS-s2.txt and R/table-s2.json and then writes R/vb-s2.done). blx04's load average was about 97, so
+  each scorer got about a third of a core for 2.7 h (55 min CPU each at 06:11 PST; alive, never touched by hand).
+- Run 5071 (06:09 PST): tree s44 had not started, so it went to exabox: R/vb/list-s2-tree-s44.txt, detached job
+  score1400s2x of run 5071 (log tt-project/state/runs/5071/score1400s2x.log, its .rc appears when it ends), Slurm job
+  259741 on bh-glx-110-a08u14, CPU only, 30 min limit. The local tree list skips a clip whose log is locked or scored.
+  R/vb/score-s2-tree-x.log links to that log, and finish1400.py now reads score-<scene>-<arm>*.log, so the texts
+  name where each clip was scored and the Slurm jobs that scored one (tested on a temp copy with stand-in scores).
 - Coordinator's decision of 03:20 PST 12-06 (the spec's Update): the miss on (e) is read as the walking customer's head
   passing the sign window; the default stays. Once both scenes' VBench rows are in and line (a) holds on both: ONE
   reply to sulphur with both scenes' rows, the (e) miss with that read, and the pairs path; then the note
