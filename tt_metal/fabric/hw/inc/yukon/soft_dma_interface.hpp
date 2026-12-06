@@ -89,11 +89,13 @@ static_assert(sizeof(FWWriteDMADescriptor) % sizeof(uint64_t) == 0, "descriptor 
 constexpr uint32_t kDescWords = sizeof(FWWriteDMADescriptor) / sizeof(uint64_t);
 
 // Descriptors are copied as three 8-byte words: the struct is packed (u64 members at unaligned offsets), so
-// field-wise access is avoided. Ring slots are 8-byte aligned (offset 8 + 24 * i within an 8-aligned queue).
+// field-wise access is avoided. Ring slots are 8-byte aligned (offset 8 + 24 * i within an 8-aligned queue); the
+// casts go through uintptr_t because the packed type's own alignment (1) says nothing about where the slot sits.
 inline void soft_dma_store_desc(FWWriteDMADescriptor& slot, const FWWriteDMADescriptor& desc) {
     uint64_t words[kDescWords];
     __builtin_memcpy(words, &desc, sizeof(desc));
-    volatile uint64_t* dst = reinterpret_cast<volatile uint64_t*>(&slot);
+    const uintptr_t slot_addr = reinterpret_cast<uintptr_t>(&slot);
+    volatile uint64_t* dst = reinterpret_cast<volatile uint64_t*>(slot_addr);
     for (uint32_t i = 0; i < kDescWords; i++) {
         dst[i] = words[i];
     }
@@ -101,7 +103,8 @@ inline void soft_dma_store_desc(FWWriteDMADescriptor& slot, const FWWriteDMADesc
 
 inline void soft_dma_load_desc(const FWWriteDMADescriptor& slot, FWWriteDMADescriptor& desc) {
     uint64_t words[kDescWords];
-    const volatile uint64_t* src = reinterpret_cast<const volatile uint64_t*>(&slot);
+    const uintptr_t slot_addr = reinterpret_cast<uintptr_t>(&slot);
+    const volatile uint64_t* src = reinterpret_cast<const volatile uint64_t*>(slot_addr);
     for (uint32_t i = 0; i < kDescWords; i++) {
         words[i] = src[i];
     }

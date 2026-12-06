@@ -1421,6 +1421,7 @@ private:
     }
 } __attribute__((aligned(16)));
 // NOLINTEND(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
+#undef YUKON_HEADER_ASSERT
 
 static_assert(std::is_standard_layout_v<YukonPacketHeader>, "YukonPacketHeader must be standard-layout");
 static_assert(sizeof(YukonPacketHeader) == 64, "YukonPacketHeader must be 64B");
