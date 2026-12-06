@@ -89,7 +89,7 @@ class VkCtx:
             raise ValueError("v2_dead_rows = ple is a k = 1 mode; use moe or off with QWEN4_MTP_K >= 2")
         self.dead_rows = dead_rows if K.dead_rows(k, B) > 0 else "off"
         self.pd = None
-        self.mutate_ring = False  # (the V2 mutation switch: not supported here)
+        self.mutate_ring = False  # mutation sanity (``--mutate gdn``): the device advance index is wrong
         self.rs = RowShiftK(mesh, k, B)
         self.p_fill = _dev(mesh, dead_fill_matrix(k, B).reshape(1, 1, ROWS, ROWS)) if self.dead_rows != "off" else None
         out2 = shared.get("gdn_out2")
@@ -116,6 +116,10 @@ class VkCtx:
         a = torch.as_tensor(np.asarray(adv), dtype=torch.float32)
         if a.numel() != self.B or int(a.min()) < 1 or int(a.max()) > self.k + 1:
             raise ValueError(f"advance index must be {self.B} values in 1..{self.k + 1}, got {a.tolist()}")
+        if (
+            self.mutate_ring
+        ):  # mutation sanity: every lane's ring roles / state move by the WRONG amount (adv -> adv % (k + 1) + 1)
+            a = a % (self.k + 1) + 1
         _upload(a.reshape(1, 1, self.B, 1), self.adv_ring)
         _upload(a.reshape(1, self.B, 1, 1), self.adv_state)
         if self.host_masks:
