@@ -1,33 +1,34 @@
 # task 1388 notes (times PST)
 
-## Done (checkpoint 21:55 12-05)
-- Code LANDED: 8f7435b42188 is the tip of origin/ltx-rt (ttp push, about 21:40). `ttp note "landed: ..."` records
-  "not landed" because it reads the task branch head 092bc6572c8f (notes commit): harness quirk, in result.json.
-- Checks: 5 CPU tests pass (state/runs/4994/out/clip-4.log); new test fails on base (old ValueError);
-  ttp checks --target origin/ltx-rt passed; ponytail pass; slop clean.
-- Landing evidence: ErosMax 2p4 seed 42 same latent (6699c2100db89b2c) and frames crc (fbce8df2) on base
-  (job 183) and head (job 185); old Eros two passes ran in job 179 (refine nodes [31, 32], sigma 0.279).
-- Job 179: arms a31 (3 small + 1 full), b41 (4 small + 1 full), tx (text-only prompt, one pass 4), sv (served),
-  seeds 42/43/44, same full-size start noise by hash.
-- Tables (rerun by hand 21:42 with look lines, as-served rows, background rows):
-  /home/smarton/fasth3/private/blur-olderos/twopass/TABLE-{a31,b41,tx}.txt, CHEST-{a31,b41,tx}.txt, verdict-<arm>.json.
-- Verdicts on 3 seeds: a31 misses a1 a2 b c1 d f h j; b41 misses a1 b c1 d f h j; tx misses d (frame 24, -0.04).
-  Seconds: sv 9.33, a31 6.75, b41 7.09, tx 9.12. Both two-pass arms miss RULE-2P line 2 -> NO 10-seed job.
-- Notes posted: FIRST, ROWS olderos-2p-3seeds, ROWS olderos-textonly (with a correction on task 1315's 8 steps).
-- Obligation progress o496, o497 recorded 21:48 (next due by 23:48).
+## Done
+- Code LANDED: 8f7435b42188 on origin/ltx-rt (12-05 about 21:40). Sulphur note for it: ff434fb0edb51947 (about 22:29),
+  posted as `ROWS sulphur-note 8f7435b42188`.
+- Job 179 (12-05): arms a31 (A), b41 (B), tx (C), sv (served), seeds 42/43/44. A and B miss the rule: closed, no
+  note, no 10-seed job (Update 21:55). C misses only line d (head fur frame 24, -0.04).
+- Job 209 (22:27-22:30): arms a31t (D = A + text-only key), f24 (F = 3 small on nodes 0 8 16, learned upscale, last
+  stage nodes 24 -> 32, sigma 0.799, by keys alone), f24t (G = F + text-only key). 9 clips, no warnings, noise equal
+  to job 179's by hash. Seconds (2 timed clips, host load about 100): D 6.34, F 6.49, G 6.16; served 9.33 (job 179).
+- RULE-2P.txt: dated addition 22:08 for D, F, G before any clip (sha256 cc0e15c7...).
+- VBench fast dimensions (served, A, B, C; 3 clips each): none more than 0.01 under served
+  (imaging sv 0.7742, a31 0.7806, b41 0.7809, tx 0.7750; motion_smoothness all 0.9944-0.9946).
+- Scripts: tt-project/t1388/vb1388.sh (dd lists of at most 3 clips, Update 22:19), post1388.sh, measure1388.py.
 
-## Running (detached, run dir state/runs/4994)
-- post1388 loop (pid 643671/643678) waits on fasth3-score --list (pid 1012472; 36 rows; exabox batch
-  tt-project/state/fasth3-score/exabox/261206-052708-ef142a, clip upload running since 21:27). When scores are in,
-  the loop reruns the tables with the (g) lines and writes twopass/log/post-q3.done.
+## Running (detached, run dir state/runs/5010)
+- post2 (pid 429607): post1388.sh loop for a31t f24 f24t; writes twopass/log/rows-q3b.done after the full pass
+  (tables, pairs, crops), then starts scoring (vb1388.sh, key a31t_f24_f24t-42_43_44), then log/post-q3b.done.
+- vbc (pid 337741): dd lists cmotion-dd0 (sv s42-44; exabox job 259327) and cmotion-dd1 (tx s42-44; blx04's 4 places,
+  about 19 min a clip). Scores land in twopass/vb/q7a-ex4fl-10-{sv,tx}-s4x-raw.dd.r2.log; log/vb-cmotion.done at the end.
+- vbm (pid 595574): copies a score from .dd.r2.log into .dd.log. Old 36-row driver (pid 1012472): not mine to stop.
 
-## Next (at the wake)
-1. grep the (g) lines and the rule/outcome lines of TABLE-{a31,b41,tx}.txt (capped); if a table failed, rerun:
-   cd twopass && T1388_ARM=<arm> T1388_SEEDS="42 43 44" fasth3-cpu python_env/bin/python -I tt-project/t1388/measure1388.py table
-2. One LINE note with the VBench reading; obligation progress, then receipts o496 and o497.
-3. result.json (status done): fill HANDOFF-DRAFT.md's message with the (g) lines. tp-commit --check first.
-4. Ledger #7481 (data/t1388) stays open until 2026-12-20.
-
-## Recipe keys (old Eros two passes; not for serving: rule lines miss)
-request: MINIMAX_H3_LOWRES_STEPS=3|4 MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned
-MINIMAX_H3_REFINE_STEPS=1 MINIMAX_H3_REFINE_DENOISE=0.1; load: MINIMAX_H3_LOWRES_UPSCALER=<upscaler file>.
+## Next
+1. Arms D/F/G: check TABLE-{a31t,f24,f24t}.txt rule lines and verdict-<arm>.json "six" (capped reads); read the
+   sheets, write look-<arm>.json (pose_seen, h, notes), rerun: cd twopass && T1388_ARM=<arm> T1388_SEEDS="42 43 44"
+   fasth3-cpu python_env/bin/python -I tt-project/t1388/measure1388.py table. Post `ROWS olderos-2p-arms2`.
+2. An arm holds all six conditions (two: lower flicker): 10-seed job, seeds 45-51 with served:
+   ttp detach <name> --idle-ok "waits on the blx04 broker" -- tt-project/t1388/first1388.sh <name> q10d|q10f|q10g
+   (box-health and occupancy first; 600 s, never 1200), tables on 42-51, VBench (dd in lists of 3), then the
+   recipe note to sulphur + `ROWS sulphur-note olderos-2p`; a miss: rows to the coordinator, no note.
+3. Arm C motion: when the 6 dd scores are in, post `ROWS olderos-textonly-motion`; by the rule send
+   NOTE-TEXTONLY-DRAFT.txt's text with `ttp note --reply 225e7f3275c94fe1`, then `ROWS sulphur-note olderos-textonly`.
+4. Hand-off: HANDOFF-DRAFT.md (add arms D/F/G, VBench, spend, the 0.17 s decode follow-up, old Eros text-only
+   default follow-up); obligation receipts o496, o497; tp-commit --check. Ledger #7481 open until 2026-12-20.
