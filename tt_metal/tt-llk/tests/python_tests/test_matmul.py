@@ -42,6 +42,7 @@ from helpers.test_variant_parameters import (
     MATMUL_PHASE_ELIDE,
     MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
+    MATMUL_STREAM_NARROW,
     NUM_FACES,
     PERF_RUN_TYPE,
     THROTTLE_LEVEL,
@@ -177,6 +178,14 @@ def test_matmul(
             THROTTLE_LEVEL(),
             *([MATMUL_ROW_MOP()] if row_mop else []),
             *([MATMUL_DYN_SWITCH()] if dyn_switch else []),
+            *MATMUL_STREAM_NARROW.for_block(
+                formats,
+                dest_acc,
+                dest_sync,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                math_fidelity=math_fidelity,
+            ),
             *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
         ],
         runtimes=[
