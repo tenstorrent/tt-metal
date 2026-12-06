@@ -5,7 +5,7 @@
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_bit_identical
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 
 
 def device_shards(tensor: ttnn.Tensor) -> list[torch.Tensor]:
@@ -19,4 +19,4 @@ def sp_rank(index: int, mesh_device: ttnn.MeshDevice, axis: int) -> int:
 def assert_immutable(tensors: list[ttnn.Tensor], before: list[list[torch.Tensor]]) -> None:
     for tensor, snapshots in zip(tensors, before, strict=True):
         for expected, actual in zip(snapshots, device_shards(tensor), strict=True):
-            assert_bit_identical(expected, actual, name="immutable SP input")
+            assert_equal(expected, actual, name="immutable SP input", bitwise=True)

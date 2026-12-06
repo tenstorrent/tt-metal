@@ -43,9 +43,8 @@ constexpr int kTpAxis = 1;
 constexpr int kShardDim = 3;
 constexpr uint32_t kTpSize = 2U;
 
-// Every intermediate (step1 partial sums, their sum, sqrt, the coefficient, the scaled grads) is stored in
-// bf16, so each stage rounds to 2^-8 relative. Five such stages bound the error at ~2e-2 for gradients of at most
-// a few hundred tiles per device; beyond that step1's bf16 accumulation dominates (see DISABLED_LargeGradientNorm).
+// The norm is computed in fp32; the coefficient and the scaled grads are stored in bf16, so each rounds to 2^-8
+// relative. kRtol leaves room for that.
 constexpr float kRtol = 2e-2F;
 constexpr float kAtol = 1e-3F;
 
@@ -558,10 +557,9 @@ protected:
     }
 };
 
-// step1 accumulates each gradient's Sum[|g|^p] in bf16, so the norm drifts low as gradients grow: about 0.6x the
-// true norm at 4096 tiles (#63505). TODO(tstepanovic): enable with the ttml::metal op, which accumulates in fp32
-// (#64517).
-TEST_F(ClipGradNormTpSingleDeviceTest, DISABLED_LargeGradientNorm) {
+// step1 accumulates each gradient's Sum[|g|^p] in fp32, so the norm holds for large gradients. In bf16 it read about
+// 0.6x the true norm at 4096 tiles (#63505).
+TEST_F(ClipGradNormTpSingleDeviceTest, LargeGradientNorm) {
     auto* device = &autograd::ctx().get_device();
     const auto values = test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U * 4096U, 32U}, -1.0F, 1.0F, 42U);
     serialization::NamedParameters params;
@@ -577,4 +575,29 @@ TEST_F(ClipGradNormTpSingleDeviceTest, DISABLED_LargeGradientNorm) {
     auto norm = clip(params, 1.0F);
 
     EXPECT_NEAR(core::to_vector(norm->get_value()).front(), expected, kRtol * expected);
+}
+
+// Each gradient's sum and their total stay in fp32, so the norm of many gradients is within 1e-3 of an fp64
+// reference, below bf16's rounding of it (up to 2^-8). 300 gradients take several step1 launches.
+TEST_F(ClipGradNormTpSingleDeviceTest, ManyGradientsNorm) {
+    auto* device = &autograd::ctx().get_device();
+    serialization::NamedParameters params;
+    double pow_sum = 0.0;
+    for (uint32_t i = 0; i < 300U; ++i) {
+        const auto values = test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U, 32U}, -1.0F, 1.0F, 100U + i);
+        const auto name = fmt::format("grad{:03}", i);
+        params[name] = make_param(core::from_xtensor(values, device));
+        // fp64 reference over the bf16-rounded values the device holds.
+        for (const float v : core::to_xtensor(params[name]->get_grad())) {
+            pow_sum += static_cast<double>(v) * v;
+        }
+    }
+    const double expected = std::sqrt(pow_sum);
+
+    auto norm = clip(params, 1.0F);
+
+    // get_value() would give the bf16 view.
+    const auto& native = norm->get_value(autograd::PreferredPrecision::NATIVE);
+    ASSERT_EQ(native.dtype(), ttnn::DataType::FLOAT32);
+    EXPECT_NEAR(core::to_vector(native).front(), expected, 1e-3 * expected);
 }
