@@ -33,10 +33,7 @@ PUSH STARTED 09:42:57 PST: `ttp push --detach`, marker
 /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1409-20261206-174257-2367357.json (log beside it), probe
 `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result <marker>`.
 
-Next, in order:
-a. Push result 0 (pushed): `git fetch origin ltx-rt`, read the landed sha (the head is on the tip, so 74d30a3909cd
-   unless the tip moved and ttp push rebased), `ttp note "landed: <sha> ..."`, `ttp obligation receipt o497 "..."`,
-   then `python_env/bin/python -I -B tt-project/state/runs/5092/finalize.py pushed "$(cat tt-project/state/runs/5092/head-test-row.txt)" <sha>`
-   (in a later run: copy finalize.py and the old result.json's content into the new run dir first).
-b. Push result 3/4/5/2/6: read the log's tail; 5 or 75 -> waiting; 4 -> name the failing check; no new device job.
-c. Before any hand-off: tp-commit every tracked tt-project/ file changed; `tp-commit --check` lists none of mine.
+LANDED 09:44 PST: ttp push put 74d30a3909cd40dedd637b3e458001c13a5e30f0 on origin/ltx-rt (71afe9c2c8b1..74d30a3909cd,
+git ls-remote confirms). Landed note posted, o497 receipt recorded, final result.json (status done) in state/runs/5092.
+
+Nothing is left for this task. No blx04 job, chain or push of this task is running.

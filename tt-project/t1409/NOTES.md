@@ -33,3 +33,6 @@ Read STATE.md first. This file holds what a resumed run needs beyond it.
   65f2acbb26b678a5, t2va 0 pictures, 7 forwards; H14u crc32 5b046453, fl2va 1 picture, 4 forwards. Its records are
   in out/hd-3a5a9adc668d. The new head's test is chain hdt2 (detached hdt1409b, job 329), rc
   state/runs/5092/hdt1409b.rc; hd.commit names 74d30a3909cd.
+
+Run 5092 end (12-06 09:45 PST): head test on the final head passed (blx04 job 329, exit 0, 132 s; same hashes as job
+326); `ttp push` landed 74d30a3909cd on ltx-rt at 09:44 PST; landed note and o497 receipt done. Task finished.
