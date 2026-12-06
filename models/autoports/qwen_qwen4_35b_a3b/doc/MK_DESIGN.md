@@ -967,6 +967,19 @@ earlier in the same program); NCRISC waits, then releases the TRISC through a 1-
   needs ALIGN=1, the ties at rpb 4 (~50 min of board with rpb 3) and the traced 40-layer measurement that decides it
   and 1b. mv_align (chains / test_mk_matvec / layers L2-L3 B 1 / 8 at rpb 3 and 4, ALIGN=1) and mv_default
   (test_mk_matvec, ALIGN unset) results: see below when they land.
+  mv_align (05:24Z, snapshot fa0b775a502, QMK_MV_OUT_ALIGN=1): ALL PASS. Relay chains at rpb 4 (gr, nogr,
+  gr_c2048nc4, gr2048) and rpb 3 (gr), and the owner chains at rpb 3 / 4: 0 bad tiles, max rel <= 0.0025. Before the
+  fix, gr / nogr / gr_c2048nc4 were bad at rpb 4. Layers at ring_kb 400, P200, 4 steps, all PASS (pcc >= 0.999991):
+  | layer | rpb 4 (lanes 6,8;6,9) | rpb 3 |
+  |---|---|---|
+  | L2 GDN B=1 | 113.4 us | 120.5 us |
+  | L2 GDN B=8 | 183.4 us | 199.1 us |
+  | L3 QSA B=1 | 152.0 us | 161.0 us |
+  | L3 QSA B=8 | 217.1 us | 238.0 us |
+  Before the fix, L2 had 28 bad in_proj tiles and L3 B=8 was NaN at rpb 4. rpb 4 is -7..-21 us per layer program
+  [in-program marks, not traced; the traced stack measurement decides]. The test_mk_matvec summary line in this job
+  was lost to the tail filter: device teardown logs print after pytest's summary. It is rerun with a grep in
+  mv_default for both ALIGN unset and 1.
   Audit of the default configs (tools/mv_owner_audit.py, paper): rpb 3 at B 1 / 8 / 16 / 32, GDN and QSA layers and
   the head (mix GR + lm_head): NO reader has owner -> complete-only -> format change. Where it would bite: any rpb
   (or matvec shape) that makes the GR W_up complete-only on a reader that owned in W_down: rpb 4 at every B (GDN /
