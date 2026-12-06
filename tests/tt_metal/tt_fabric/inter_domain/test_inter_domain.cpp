@@ -1352,15 +1352,11 @@ TEST(InterDomain, RelayingPlanes) {
             };
             const std::tuple<uint64_t, uint32_t, uint32_t> port_channel{exit_asic, port.eth_chan, ~0u};
             add(port_channel, exit_asic, port.peer_asic, slot_base[i], std::nullopt, 0, through_port);
-            // into the peer's other chips only through a far end that owns a plane (an aux router lands nothing in
-            // its domain), and in the far-only round only from a port owning one (so what crosses the peer on an aux
-            // link's plane was split off)
-            bool far_end_owned = false;
-            for (const auto& q : peer_routed) {
-                far_end_owned |= q.asic == port.peer_asic && q.chan == port.peer_chan && q.owned;
-            }
+            // into the peer's other chips through any far end: one owning a plane forwards on it, an aux one relays into
+            // its owner's receive relay (scenario 4). In the far-only round only from a port owning a plane (so what
+            // crosses the peer on an aux link's plane was split off).
             for (const auto& [far, _] : peer_rx) {
-                if (!far_end_owned || (far_only && !mine_routed[i].owned)) {
+                if (far_only && !mine_routed[i].owned) {
                     break;
                 }
                 // (in the mesh it lands in: the peer domain may have several)
@@ -1457,29 +1453,48 @@ TEST(InterDomain, RelayingPlanes) {
                 ++checked;
             }
         }
-        // scenario 4 (#65599): a link on no plane here (an aux link, more links than planes) lands only what is for
-        // its own chip. Where the peer splits nothing (it owns a plane on every link), a stream crosses the link of the
-        // port it left by: then some cross this domain's aux links, and their bytes were checked above. (A peer that
-        // splits onto a link whose end here is aux is outside the design: Galaxy has at most one more link than planes
-        // on one side of a pair.)
-        const bool peer_splits =
-            std::any_of(peer_routed.begin(), peer_routed.end(), [](const RoutedPort& q) { return q.live && !q.owned; });
-        if (!peer_splits && node_of.size() > 1) {
-            size_t through_aux = 0;
+        // scenario 4 (#65599): a link on no plane here (an aux link, more links than planes) relays what it receives
+        // into its owner's receive relay, which lands it anywhere in this domain. A stream crosses the link of the
+        // port it left by, so streams for other chips cross this domain's aux links, and their bytes were checked
+        // above. Each aux link's streams are logged with its direction (cardinal or Z), so a run can show which kinds
+        // of aux link the receive relay carried.
+        if (node_of.size() > 1 && !far_only) {
+            std::map<std::pair<uint64_t, uint32_t>, size_t> to_other_chips;  // aux link here -> streams for elsewhere
             for (const auto& [to, slot] : peer_streams) {
                 const auto& q = peer_slotted.at(slot / 3);  // the peer port the stream left by
                 for (const auto& p : mine_routed) {
-                    if (p.asic == q.peer_asic && p.chan == q.peer_chan && p.live && !p.owned) {
-                        EXPECT_EQ(to, p.asic)
-                            << "slot " << slot << " crosses aux chan " << p.chan << " for another chip";
-                        ++through_aux;
+                    if (p.asic == q.peer_asic && p.chan == q.peer_chan && p.live && !p.owned && to != p.asic) {
+                        to_other_chips[{p.asic, p.chan}]++;
                     }
                 }
             }
+            for (const auto& [link, n] : to_other_chips) {
+                const auto it = std::find_if(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
+                    return get_inter_domain_port_asic(port) == link.first && port.eth_chan == link.second;
+                });
+                log_info(
+                    tt::LogTest,
+                    "domain {}: aux chan {} on asic {} ({}) relayed {} stream(s) for other chips",
+                    *domain,
+                    link.second,
+                    link.first,
+                    it != ports.end() ? std::string(enchantum::to_string(it->direction)) : std::string("?"),
+                    n);
+            }
             const bool has_aux = std::any_of(
                 mine_routed.begin(), mine_routed.end(), [](const RoutedPort& p) { return p.live && !p.owned; });
-            if (has_aux && !far_only) {
-                EXPECT_GT(through_aux, 0u) << "this domain has aux links but nothing crossed one";
+            if (has_aux) {
+                EXPECT_FALSE(to_other_chips.empty())
+                    << "this domain has aux links but no stream for another chip crossed one";
+            }
+            if (const char* want = std::getenv("TT_INTER_DOMAIN_EXPECT_Z_AUX"); want != nullptr && *want == '1') {
+                const bool z = std::any_of(to_other_chips.begin(), to_other_chips.end(), [&](const auto& kv) {
+                    return std::any_of(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
+                        return get_inter_domain_port_asic(port) == kv.first.first &&
+                               port.eth_chan == kv.first.second && port.direction == RoutingDirection::Z;
+                    });
+                });
+                EXPECT_TRUE(z) << "TT_INTER_DOMAIN_EXPECT_Z_AUX=1, but no Z aux link relayed a stream";
             }
         }
         if (!far_only) {
