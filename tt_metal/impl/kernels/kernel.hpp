@@ -14,11 +14,11 @@
 #include <utility>
 #include <vector>
 
-#include "api/tt-metalium/workload/legacy/kernel_types.hpp"
-#include "api/tt-metalium/workload/legacy/runtime_args_data.hpp"
-#include "api/tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/host_api/temp_quasar_api.hpp"
-#include "api/tt-metalium/experimental/offline_kernel_compile.hpp"
+#include <tt-metalium/experimental/offline_kernel_compile.hpp>
 #include <tt-metalium/workload/specification/scratchpad_spec.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>

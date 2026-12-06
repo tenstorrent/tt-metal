@@ -20,7 +20,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/utils/runtime_config.hpp>
-#include <experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -70,7 +70,7 @@
 #include <tt_stl/overloaded.hpp>
 #include "get_platform_architecture.hpp"
 #include "common/tt_backend_api_types.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <internal/service/service_core_manager.hpp>
