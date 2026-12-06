@@ -23,6 +23,10 @@ ALIGN = 64  # DRAM alignment (allocate_dfb aligns the CB start with it)
 SEEN = {}  # (program label) -> dict(end, calls, cb_bytes)
 
 
+def _flag(x):  # has_buffer / has_global_circular_buffer are methods in the bindings
+    return x() if callable(x) else x
+
+
 def _key(r):
     return (r.start.x, r.start.y, r.end.x, r.end.y)
 
@@ -33,7 +37,7 @@ def _intersects(a, b):
 
 def cb_region_end(descriptor):
     """The static CB region end (bytes, max over the regions) of a ProgramDescriptor, in creation order of ``descriptor.cbs`` (globally allocated / buffer-backed CBs excluded)."""
-    cbs = [c for c in descriptor.cbs if not (c.has_buffer or c.has_global_circular_buffer)]
+    cbs = [c for c in descriptor.cbs if not (_flag(c.has_buffer) or _flag(c.has_global_circular_buffer))]
     regions = {}  # core range -> [first, last]
     for c in cbs:
         for r in c.core_ranges.ranges():
