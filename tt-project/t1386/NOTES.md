@@ -15,3 +15,7 @@ Order of work: the coordinator's updates of 19:36, 20:02, 20:15 and 20:24 PST 12
 - motion1386.sh --post posts ROWS mystic-motion and the one sulphur note (reply to 225e7f3275c94fe1) once all six scores are in (exit 3 while one is missing; marker files motion-note.posted and sulphur-note.posted beside the table: never post twice). It is this hand-off's on_pass_cmd.
 - The driver sets MINIMAX_H3_PROMPT_REUSE=0 per clip (the run script's line was not added). After the job check every clip record has prompt_arm (a missing one means a kept prompt copy was uploaded).
 - Budget: the $30 stop leaves room for the motion notes only; step 1b's read and step 1c need a continue follow-up or a raised stop.
+## Hand-off of run 4983 at 20:36 PST 12-05
+- Posted: ROWS mystic-author-plan (20:31 PST). Step 1b = blx04 job 175 (state: lxtext.1 job 175; driver copy in the job tree carries the prompt-reuse line: 1; clip records on disk: 0).
+- Handed off waiting on the scoring (dd1386.rc); on_pass_cmd = motion1386.sh --post. The light wake only checks /home/smarton/fasth3/private/blur-textonly/mystic/motion-note.posted and sulphur-note.posted (else runs the script once) and hands off done.
+- Step 1b's read by the rule's dated addition, the note ROWS mystic-fullfile-textonly, its dynamic_degree list and step 1c are in the continue follow-up of that hand-off (the 30 dollar stop). Do not file it twice.

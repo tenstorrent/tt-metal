@@ -1,5 +1,5 @@
 #!/bin/bash
-# Task #1386: a names-changed copy of tt-project/t1372/run1372.sh: own data root, task 1372 v1nm025 loader folder read in place, MINIMAX_H3_PROMPT_REUSE=0.
+# Task #1386: a names-changed copy of tt-project/t1372/run1372.sh: own data root, task 1372 v1nm025 loader folder read in place (the driver sets MINIMAX_H3_PROMPT_REUSE=0 for each clip).
 # run1386.sh <label> <budget s, at most 570>|check <plan> [<optional plan>|-]
 # One blx04 broker job of task #1372 (order o497: an arm that keeps the background of start-picture clips, for Mystic
 # and for ErosMax at 4 steps): one model load, then the plan's clips of the hedgehog ex4 picture at 10 s, kept as
