@@ -147,10 +147,115 @@ def state_allocs(depth_in: int):
     return allocs
 
 
-def l1_bytes(depth_in: int) -> int:
-    """Static CB bytes of one core (any item count): the CB region ends at ``CB_REGION_START + l1_bytes`` (base a320f0de5e3, p3, DEPTH_OUT 2: 753,664 B, ends at 866,240)."""
+EARLY_SIG_ENV = "QWEN4_GDN_EARLY_SIG"
+CB_SIGE = 34  # L-C: the early sigmoid(z) tiles (fp32, read exact: unpack-to-dest like CB 22)
+
+
+def early_sig_tiles() -> int:
+    """L-C: ``QWEN4_GDN_EARLY_SIG=N`` (0..4, default 0 = off) computes sigmoid(z) of the first N z tiles at kernel start, while the conv inputs are in flight, into a dedicated
+    fp32 CB (N x 4 KiB of L1); the gated norm's tail then has fewer serial stages.  Bit-identical to off (same ops per tile).  Needs the conv-ahead transaction ids (the p3 preset).
+    """
+    n = int(os.environ.get(EARLY_SIG_ENV, "0"))
+    if not 0 <= n <= HEAD_DIM // fp.TILE:
+        raise ValueError(f"{EARLY_SIG_ENV} counts z tiles, 0..{HEAD_DIM // fp.TILE}, got {n}")
+    if n and not int(os.environ.get("QWEN4_GDN_CONV_AHEAD", "0")):
+        raise ValueError(f"{EARLY_SIG_ENV} needs QWEN4_GDN_CONV_AHEAD (the z reads take the next transaction id)")
+    return n
+
+
+TAPS_PACKED_ENV = "QWEN4_GDN_TAPS_PACKED"
+CB_TAPS = 2
+CONV_TILES = 12  # q, k, v x 4 tiles of one value head's item
+TAP_PIECE_BYTES, TAP_FACE_OFFSET = (
+    96,
+    512,
+)  # cb_t page stride (a tile index is only an address stride) / row 0 of face 1 from row 0 of face 0
+TAP_IMAGE_PAGES = 54
+TAP_IMAGE_BYTES = TAP_IMAGE_PAGES * TAP_PIECE_BYTES  # 5,184 B = 81 x 64 B (DRAM page alignment)
+
+
+def taps_packed_enabled() -> bool:
+    """E1 (opt-in, default off): ``QWEN4_GDN_TAPS_PACKED=1`` reads the conv taps as one packed image per item (``pack_taps``) instead of 96 row reads; cb_t shrinks from 48 x 2 KiB to 54 x 96 B.
+    Needs the p3 conv flags (TAPS_ROW=1 and CONV_AHEAD)."""
+    if os.environ.get(TAPS_PACKED_ENV, "0") != "1":
+        return False
+    if os.environ.get("QWEN4_GDN_TAPS_ROW", "0") != "1" or not int(os.environ.get("QWEN4_GDN_CONV_AHEAD", "0")):
+        raise ValueError(f"{TAPS_PACKED_ENV} needs QWEN4_GDN_TAPS_ROW=1 and QWEN4_GDN_CONV_AHEAD (the p3 preset)")
+    return True
+
+
+def tap_pages_of(head: int) -> list[int]:
+    """The 12 conv tile pages (tile index along the 2048 conv channels) of the item of value head ``head``, in the kernel's order: q tiles, k tiles, v tiles."""
+    per = HEAD_DIM // fp.TILE
+    qk, k0 = head // (HEADS // QK_HEADS), QK_HEADS * per
+    return (
+        [qk * per + c for c in range(per)]
+        + [k0 + qk * per + c for c in range(per)]
+        + [2 * k0 + head * per + c for c in range(per)]
+    )
+
+
+def tap_image(taps: torch.Tensor) -> torch.Tensor:
+    """``taps`` [4, QKV_WIDTH] bf16 -> [HEADS, TAP_IMAGE_BYTES // 2] bf16, one row (= one DRAM page) per value head: piece p = 4 t + i (conv tile t of the head, tap i) holds the 32 channels of
+    tile page ``tap_pages_of(head)[t]`` with columns 0-15 at byte ``96 p`` and columns 16-31 at ``96 p + 512`` (row 0 of faces 0 and 1 of a 32 x 32 tile), the layout the unpacker reads at tile index p of a
+    CB whose page size is 96 B.  The 48 x 2 pieces are disjoint (96 B stride; 512 = 5 x 96 + 32, so the second half of p ends exactly where the first half of p + 5 starts) and end at byte 5,056 < 5,184.
+    """
+    img = torch.zeros(HEADS, TAP_IMAGE_BYTES // 2, dtype=torch.bfloat16)
+    half = fp.TILE // 2
+    for head in range(HEADS):
+        for t, page in enumerate(tap_pages_of(head)):
+            for i in range(4):
+                p, row = 4 * t + i, taps[i, fp.TILE * page : fp.TILE * (page + 1)]
+                lo, hi = p * TAP_PIECE_BYTES // 2, (p * TAP_PIECE_BYTES + TAP_FACE_OFFSET) // 2
+                img[head, lo : lo + half] = row[:half]
+                img[head, hi : hi + half] = row[half:]
+    return img
+
+
+def pack_taps(taps):
+    """Once at load: the gdn_step-only packed tap tensor from the four original tap tensors (kept for everything else, e.g. the prefill): per device ``[1, 1, HEADS, TAP_IMAGE_BYTES // 2]`` bf16
+    ROW_MAJOR, DRAM interleaved, one page of ``TAP_IMAGE_BYTES`` per value head (+ 41,472 B per layer per chip in DRAM, bf16 like the originals).
+    """
+    mesh = taps[0].device()
+    per_tap = [
+        [ttnn.to_torch(local).bfloat16().reshape(-1)[:QKV_WIDTH] for local in ttnn.get_device_tensors(t)] for t in taps
+    ]
+    devices = len(per_tap[0])
+    host = torch.stack([tap_image(torch.stack([per_tap[i][d] for i in range(4)])) for d in range(devices)]).reshape(
+        devices, 1, HEADS, TAP_IMAGE_BYTES // 2
+    )
+    return ttnn.from_torch(
+        host,
+        dtype=BF16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 0)),
+    )
+
+
+_PACKED_TAPS = (
+    {}
+)  # (the four tap buffer addresses, mesh id) -> the packed tensor: built at the first call (warm-up, before any trace capture) when the caller did not pass one
+
+
+def packed_taps_for(taps):
+    key = (tuple(t.buffer_address() for t in taps), id(taps[0].device()))
+    if key not in _PACKED_TAPS:
+        _PACKED_TAPS[key] = pack_taps(taps)
+    return _PACKED_TAPS[key]
+
+
+def l1_bytes(depth_in: int, early_sig: int = 0, taps_packed: bool = False) -> int:
+    """Static CB bytes of one core (any item count): the CB region ends at ``CB_REGION_START + l1_bytes`` (base a320f0de5e3, p3, DEPTH_OUT 2: 753,664 B, ends at 866,240).  ``taps_packed`` (E1): cb_t is 5,184 B, not 98,304 B."""
     tile = {BF16: 2048, FP32: 4096}
-    return sum(tile[d] * p for _, d, p in CBS) + sum(t * tile[FP32] for _, t in state_allocs(depth_in))
+    taps_saved = (tile[BF16] * 4 * CONV_TILES - TAP_IMAGE_BYTES) if taps_packed else 0
+    return (
+        sum(tile[d] * p for _, d, p in CBS)
+        + sum(t * tile[FP32] for _, t in state_allocs(depth_in))
+        + early_sig * tile[FP32]
+        - taps_saved
+    )
 
 
 CB_REGION_START = (
@@ -333,6 +438,7 @@ def run(
     recurrent_out=None,
     in_row_base=None,
     out_row_base=None,
+    packed_taps=None,
 ):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
@@ -342,6 +448,7 @@ def run(
     full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT).  ``recurrent_out`` (L-A): another state tensor
     of the same layout that receives the NEW state; ``recurrent`` is then only read (not updated in place).  ``in_row_base`` / ``out_row_base`` (L-B; give either or both):
     lane L reads projection tile row L + in_row_base and writes its gated row to out tile row L + out_row_base (default 0); ``out`` keeps every other row.
+    ``packed_taps`` (E1, only with ``QWEN4_GDN_TAPS_PACKED=1``): ``pack_taps(taps)`` made once at load; default = built at the first call and cached (do not let that call be inside a trace capture).
     """
 
     if rows is None:
@@ -379,6 +486,18 @@ def run(
     def pairs(w):
         return [value for item in items[w.start : w.start + w.count] for value in item]
 
+    taps_packed = taps_packed_enabled()
+    if (
+        taps_packed
+    ):  # the packed image takes the place of tap 0 (the reader reads the head's image from its page `head`); taps 1..3 stay in the argument chain, unread
+        packed_taps = packed_taps_for(taps) if packed_taps is None else packed_taps
+        if tuple(packed_taps.shape) != (1, 1, HEADS, TAP_IMAGE_BYTES // 2) or packed_taps.dtype != BF16:
+            raise ValueError(
+                f"packed taps must be [1, 1, {HEADS}, {TAP_IMAGE_BYTES // 2}] bf16, got {packed_taps.shape} {packed_taps.dtype}"
+            )
+        taps = [packed_taps, *taps[1:]]
+    elif packed_taps is not None:
+        raise ValueError(f"packed_taps given but {TAPS_PACKED_ENV} is not 1")
     reader_cta = [rows]
     for tensor in (projected, *older, *taps, constants, norm, recurrent, newest):
         reader_cta.extend(fp.accessor_args(tensor))
@@ -448,11 +567,26 @@ def run(
         head_defines.append(("GDN_TAPS_ROW", os.environ["QWEN4_GDN_TAPS_ROW"]))
     if int(os.environ.get("QWEN4_GDN_SILU_ROWS", "0")):  # compute: SiLU only on the core's lane rows
         defines.append(("GDN_SILU_ROWS", os.environ["QWEN4_GDN_SILU_ROWS"]))
+    if int(
+        os.environ.get("QWEN4_GDN_OUTLINE", "0")
+    ):  # compute: the TRISC binary shrink, 1 = loop / init helpers, 2 = + CB ops (noinline, bit-identical)
+        defines.append(("GDN_OUTLINE", os.environ["QWEN4_GDN_OUTLINE"]))
+    if taps_packed:  # reader + compute: cb_t is the 54 x 96 B tap image (E1)
+        head_defines.append(("GDN_TAPS_PACKED", "1"))
     if os.environ.get("QWEN4_GDN_TRACE"):  # wall-clock stamps + DPRINT, see kernels/trace.h
         head_defines.append(("GDN_TRACE", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
-    cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
+    cbs = [
+        fp.cb_descriptor(index, dtype, TAP_PIECE_BYTES, TAP_IMAGE_PAGES, cores)
+        if taps_packed and index == CB_TAPS
+        else fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
+        for index, dtype, pages in CBS
+    ]
+    early_sig = early_sig_tiles()
+    if early_sig:  # L-C: kernels read GDN_EARLY_SIG (reader: z first; compute: sigmoid at start into CB_SIGE)
+        head_defines.append(("GDN_EARLY_SIG", str(early_sig)))
+        cbs.append(fp.cb_descriptor(CB_SIGE, FP32, fp.TILE_BYTES[FP32], early_sig, cores))
     # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM); the new state is read back by the compute
     # (CB_SNEW) and drained by the writer (CB_OUTS): one allocation each, and the same for the tiles of the NoC-1 splits
     for ids, tiles in state_allocs(depth_in):
@@ -496,7 +630,7 @@ def run(
         defines=[*defines, *head_defines[2:]],
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN_FIDELITY", "HiFi4")),
         fp32_dest=True,
-        unpack_to_dest_fp32=FP32_COPY_CBS,
+        unpack_to_dest_fp32=FP32_COPY_CBS + ((CB_SIGE,) if early_sig else ()),
         opt_level=os.environ.get("QWEN4_GDN_OPT") or None,  # bench knob (b2-gdn WP1): default = the JIT default (O3)
     )
     io = [

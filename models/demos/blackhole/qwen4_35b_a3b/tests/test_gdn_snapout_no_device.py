@@ -353,3 +353,199 @@ def test_busiest_core_items_and_freed_bytes(monkeypatch, rows, items):
     assert gs.state_depth(busiest) == items <= gs.DEPTH_IN
     # what the 40-layer model gets back per core (3 = the stock depth)
     assert gs.l1_bytes(gs.DEPTH_IN) - gs.l1_bytes(items) == (gs.DEPTH_IN - items) * gs.STATE_TILES * 4096
+
+
+# ---- QWEN4_GDN_EARLY_SIG (L-C): sigmoid(z) of the first N z tiles at kernel start ----
+COMPUTE = (KDIR / "compute.cpp").read_text()
+
+
+def test_early_sig_flag_default_off_and_validated(monkeypatch):
+    monkeypatch.delenv(gs.EARLY_SIG_ENV, raising=False)
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "3")
+    assert gs.early_sig_tiles() == 0
+    for n in range(5):
+        monkeypatch.setenv(gs.EARLY_SIG_ENV, str(n))
+        assert gs.early_sig_tiles() == n
+    for bad in ("5", "-1"):
+        monkeypatch.setenv(gs.EARLY_SIG_ENV, bad)
+        try:
+            gs.early_sig_tiles()
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} accepted")
+    monkeypatch.setenv(gs.EARLY_SIG_ENV, "2")
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "0")  # the z reads take the transaction id after the conv groups'
+    try:
+        gs.early_sig_tiles()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted without conv-ahead")
+
+
+def test_early_sig_cb_is_a_new_fp32_page_run_that_costs_n_tiles():
+    assert gs.CB_SIGE not in {i for i, _, _ in gs.CBS}
+    assert gs.CB_SIGE not in {
+        gs.CB_STATE,
+        gs.CB_SMM,
+        gs.CB_STATE_B,
+        gs.CB_SMM_B,
+        gs.CB_SNEW,
+        gs.CB_OUTS,
+        gs.CB_SNEW_B,
+        gs.CB_OUTS_B,
+    }
+    assert f"cb_sige = {gs.CB_SIGE}" in COMPUTE  # the kernel's index is the host's
+    for n in range(5):
+        assert gs.l1_bytes(gs.DEPTH_IN, n) - gs.l1_bytes(gs.DEPTH_IN) == n * fp.TILE_BYTES[gs.FP32]
+
+
+def test_early_sig_kernel_pieces():
+    # compute: the early sigmoid is the tail's op sequence (copy_tile, sigmoid_tile, pack fp32) on tiles 0..N-1; the tail keeps tiles N.. and reads the early ones from cb_sige
+    early = COMPUTE[COMPUTE.index("ALWI void early_sigmoid()") : COMPUTE.index("// gated = bf16(")]
+    assert (
+        "copy_n(cb_z, 0, early_sig)" in early
+        and "sigmoid_tile<VectorMode::RC, false>(j)" in early
+        and "pack_n(cb_sige, early_sig)" in early
+    )
+    assert "cb_pop" not in early  # z stays for the tail's other tiles
+    tail = COMPUTE[COMPUTE.index("ALWI void gated_norm()") : COMPUTE.index("void kernel_main()")]
+    assert "copy_n(cb_z, early_sig, late_sig)" in tail
+    assert tail.count("cb_wait(cb_sige, early_sig)") == 1 and tail.count("cb_pop(cb_sige, early_sig)") == 1
+    assert "j < early_sig ? cb_sige : cb_sig" in tail
+    assert tail.count("cb_pop(cb_z, head_tiles)") == 1
+    assert "early_sigmoid();" in COMPUTE[COMPUTE.index("void kernel_main()") :]
+    # reader: z first with its own transaction id (conv groups use 1..AHEAD), barrier on that id only, then the push; off: z where it was
+    assert "constexpr uint32_t z_trid = GDN_CONV_AHEAD + 1;" in READER
+    assert "!GDN_EARLY_SIG || GDN_CONV_AHEAD" in READER and "static_assert(" in READER
+    assert READER.count("issue_z(head);") == 2 and "async_read_barrier<NocOptions::TXN_ID>({.trid = z_trid})" in READER
+    assert READER.count("CircularBuffer(cb_z).push_back(head_tiles)") == 2
+    assert "if constexpr (!GDN_EARLY_SIG)" in READER
+
+
+def test_outline_helpers_and_plumbing():
+    # QWEN4_GDN_OUTLINE (TRISC binary shrink): one noinline + noclone copy of every repeated sequence (IPA-CP would otherwise clone one per constant-argument call site), the old
+    # inline code when off; every circular-buffer op of the kernel goes through the cb_* wrappers (level 2), none is left raw
+    assert "#define GDN_OL __attribute__((noinline, noclone))" in COMPUTE and "#define GDN_OL ALWI" in COMPUTE
+    assert "#if GDN_OUTLINE >= 2" in COMPUTE and "#define GDN_OL2 ALWI" in COMPUTE
+    for helper in (
+        "pack_n",
+        "copy_n",
+        "mul_n",
+        "mulc_n",
+        "mulr_n",
+        "reduce_n",
+        "cfg_copy",
+        "cfg_mul",
+        "cfg_mulr",
+        "cfg_mulc",
+        "cfg_mm",
+        "mulb",
+        "mulb_init",
+        "mm_vread",
+        "mm_readout",
+    ):
+        assert re.search(rf"GDN_OL void {helper}\(", COMPUTE), helper
+    raw = re.findall(r"CircularBuffer\(\w+\)\.(?:wait_front|pop_front|reserve_back|push_back)\(", COMPUTE)
+    assert len(raw) == 4, raw  # only the four wrapper bodies
+    assert "mul_binary_tile(" not in COMPUTE.replace("{ mul_binary_tile(a, b, c); }", "")
+    src = (Path(gs.__file__).parent / "__init__.py").read_text()
+    assert (
+        'defines.append(("GDN_OUTLINE", os.environ["QWEN4_GDN_OUTLINE"]))' in src
+    )  # default off: no define, the kernel keeps the inline code
+
+
+def test_taps_packed_flag(monkeypatch, expect_error):
+    monkeypatch.delenv(gs.TAPS_PACKED_ENV, raising=False)
+    assert gs.taps_packed_enabled() is False  # default off
+    monkeypatch.setenv(gs.TAPS_PACKED_ENV, "1")
+    monkeypatch.delenv("QWEN4_GDN_TAPS_ROW", raising=False)
+    monkeypatch.delenv("QWEN4_GDN_CONV_AHEAD", raising=False)
+    with expect_error(ValueError, "TAPS_ROW"):
+        gs.taps_packed_enabled()
+    monkeypatch.setenv("QWEN4_GDN_TAPS_ROW", "1")
+    with expect_error(ValueError, "CONV_AHEAD"):
+        gs.taps_packed_enabled()
+    monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "3")
+    assert gs.taps_packed_enabled() is True
+    monkeypatch.setenv("QWEN4_GDN_TAPS_ROW", "2")  # the NaN-fill check mode is not packed
+    with expect_error(ValueError, "TAPS_ROW"):
+        gs.taps_packed_enabled()
+
+
+def test_tap_image_layout_and_padding():
+    import torch
+
+    # the geometry the kernels and the host agree on
+    assert (
+        gs.TAP_IMAGE_BYTES == gs.TAP_IMAGE_PAGES * gs.TAP_PIECE_BYTES == 5184 and gs.TAP_IMAGE_BYTES % 64 == 0
+    )  # DRAM page alignment
+    assert (
+        gs.TAP_PIECE_BYTES % 16 == 0 and gs.TAP_FACE_OFFSET == 512
+    )  # unpacker addresses are 16 B words; face 1 is 512 B (16 x 16 bf16) after face 0
+    pieces = 4 * gs.CONV_TILES
+    taps = torch.arange(4 * gs.QKV_WIDTH, dtype=torch.float32).reshape(4, gs.QKV_WIDTH).to(torch.bfloat16)
+    img = gs.tap_image(taps)
+    assert tuple(img.shape) == (gs.HEADS, gs.TAP_IMAGE_BYTES // 2)
+    raw = img.view(torch.int16)
+    cover = torch.zeros(gs.TAP_IMAGE_BYTES, dtype=torch.int32)  # how many pieces claim each byte: 1 or 0, never 2
+    for p in range(pieces):
+        for off in (p * gs.TAP_PIECE_BYTES, p * gs.TAP_PIECE_BYTES + gs.TAP_FACE_OFFSET):
+            cover[off : off + 32] += 1
+    assert (
+        int(cover.max()) == 1 and int((cover > 0).sum()) == pieces * 64
+    )  # no collision for all 12 tiles x 4 taps (x 2 halves)
+    assert int(cover.nonzero().max()) + 1 <= 5056 < gs.TAP_IMAGE_BYTES  # the last piece ends at byte 5,056
+    for head in range(gs.HEADS):
+        pages = gs.tap_pages_of(head)
+        assert len(pages) == gs.CONV_TILES and all(0 <= pg < gs.QKV_WIDTH // 32 for pg in pages)
+        for t, page in enumerate(pages):
+            for i in range(4):
+                p = (
+                    4 * t + i
+                )  # what mul_tiles_bcast_rows(cb_s, cb_t, 3t + tap, 4t + tap) / (cb_p, cb_t, t, 4t + 3) addresses
+                lo, hi = p * gs.TAP_PIECE_BYTES // 2, (p * gs.TAP_PIECE_BYTES + gs.TAP_FACE_OFFSET) // 2
+                want = taps[i, 32 * page : 32 * page + 32].view(torch.int16)
+                assert torch.equal(raw[head, lo : lo + 16], want[:16]) and torch.equal(
+                    raw[head, hi : hi + 16], want[16:]
+                )
+    # q / k tile pages are shared by the two value heads of a GQA pair, v pages are not
+    per = gs.HEAD_DIM // 32
+    assert (
+        gs.tap_pages_of(0)[: 2 * per] == gs.tap_pages_of(1)[: 2 * per]
+        and gs.tap_pages_of(0)[2 * per :] != gs.tap_pages_of(1)[2 * per :]
+    )
+    assert len({pg for h in range(gs.HEADS) for pg in gs.tap_pages_of(h)[2 * per :]}) == gs.HEADS * per
+
+
+def test_taps_packed_l1_and_kernel_pieces():
+    assert gs.l1_bytes(gs.DEPTH_IN, 0, True) == gs.l1_bytes(gs.DEPTH_IN) - (
+        98304 - 5184
+    )  # cb_t 48 x 2 KiB -> 54 x 96 B: 93,120 B per core
+    assert gs.l1_bytes(gs.DEPTH_IN, 0, False) == gs.l1_bytes(gs.DEPTH_IN)
+    assert (
+        f"{gs.CB_TAPS}" == re.search(r"cb_t = (\d+)", COMPUTE).group(1) == re.search(r"cb_t = (\d+)", READER).group(1)
+    )
+    assert (
+        f"constexpr uint32_t tap_piece_bytes = {gs.TAP_PIECE_BYTES}, tap_image_pages = {gs.TAP_IMAGE_PAGES}" in READER
+    )
+    assert f"GDN_TAPS_PACKED ? {gs.TAP_IMAGE_PAGES} : 4 * 12" in COMPUTE
+    # reader: the per-group tap reads are compiled out, ONE image read (page = head, group 0's transaction id), the image is pushed once with group 0
+    assert "!skip_taps && !GDN_TAPS_PACKED" in READER and READER.count("tap_image_bytes,") == 1
+    assert "{.page_id = head}" in READER and "if (t == 0) {" in READER and "push_back(tap_image_pages)" in READER
+    assert "GDN_TAPS_ROW == 1 && GDN_CONV_AHEAD" in READER
+    # compute indexes the image exactly like the 4-page-per-tile layout (piece 4t + i) and pops the whole image once
+    assert "cb_pop(cb_t, tap_pages)" in COMPUTE and "4 * (t0 + u) + tap" in COMPUTE and "4 * (t0 + u) + 3" in COMPUTE
+
+
+def test_taps_packed_keeps_the_original_taps():
+    # the packed tensor is gdn_step-only: run() builds a NEW list for the reader and never touches the caller's taps, and nothing outside gdn_step (the prefill, the model layers) uses it
+    src = (Path(gs.__file__).parent / "__init__.py").read_text()
+    assert "taps = [packed_taps, *taps[1:]]" in src and "taps.append" not in src and "taps[0] =" not in src
+    root = Path(gs.__file__).parents[2]  # ttnn/
+    users = [
+        p.name for p in root.rglob("*.py") if "fused/gdn_step" not in p.as_posix() and "pack_taps" in p.read_text()
+    ]
+    assert users == [], users
+    for name in ("gdn_prefill.py", "layer.py"):
+        assert "gdn_conv_taps" in (root / name).read_text()  # still read from the original weights

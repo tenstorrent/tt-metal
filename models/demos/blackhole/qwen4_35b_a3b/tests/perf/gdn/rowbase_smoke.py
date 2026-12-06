@@ -210,6 +210,13 @@ for t in range(args.steps):
         out_d_bits=same(both[..., ROWS : 2 * ROWS, :], out[..., ROWS : 2 * ROWS, :]), out_dead_zero=bool((out[..., 2 * ROWS :, :] == 0).all()),
         w2_bits=same(down(stock.w2), down(cand.w2)), s2_maxabs=float((s2_stock - s2_cand).abs().max()),
     )  # fmt: skip
+    # diagnostics (not part of the verdict): rows == 1 runs the stock whole-tile writer, which copies the gated tile's non-lane rows (uninitialised L1 on silicon, zero on the sim) into
+    # out rows 1..31, in the stock reference AND in the candidate's call 1, so the rows >= 1 compare is only meaningful for rows >= 2
+    diag = dict(
+        stock_dead_zero=bool((both[..., 2 * ROWS :, :] == 0).all()), stock_finite=bool(torch.isfinite(both).all()),
+        cand_finite=bool(torch.isfinite(out).all()),
+        d_rows_maxabs=float((both[..., ROWS : 2 * ROWS, :] - out[..., ROWS : 2 * ROWS, :]).abs().nan_to_num(float("inf")).max()),
+    )  # fmt: skip
     ok = all(v for k, v in {**c1, **c2}.items() if k != "s2_maxabs")
     digests = {
         "s1": sha(s1_cand),
@@ -223,7 +230,7 @@ for t in range(args.steps):
         dig_ok = DIGESTS.get(str(t)) == digests
         ok = ok and dig_ok
         c2["digests_equal"] = dig_ok
-    rec(ev="step", step=t, rows=ROWS, **c1, **c2, passed=ok)
+    rec(ev="step", step=t, rows=ROWS, **c1, **c2, diag=diag, passed=ok)
     passed = passed and ok
 if not DIGESTS and args.digests and not args.mutant and passed:
     json.dump(NEW, open(args.digests, "w"), indent=1)
