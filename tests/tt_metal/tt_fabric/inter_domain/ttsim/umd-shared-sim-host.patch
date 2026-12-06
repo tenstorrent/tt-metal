@@ -1,0 +1,83 @@
+diff --git a/tools/sim_server.cpp b/tools/sim_server.cpp
+index da4eb7d2..4c475bc9 100644
+--- a/tools/sim_server.cpp
++++ b/tools/sim_server.cpp
+@@ -45,6 +45,8 @@
+ #include "tt-umd/simulation/simulation_connector.hpp"
+ #include "tt-umd/simulation/simulation_device_identity.hpp"
+ #include "tt-umd/simulation/simulation_server_protocol.hpp"
++#include "tt-umd/simulation/tt_sim_communicator.hpp"
++#include "tt-umd/tt_device/tt_sim_tt_device.hpp"
+ #include "tt-umd/types/arch.hpp"
+ #include "tt-umd/types/cluster_types.hpp"
+ 
+@@ -172,7 +174,10 @@ int cmd_start(const std::filesystem::path& simulator_path, bool detach) {
+     // target_devices empty then means "every chip in it". Without one, Cluster falls back to a mock
+     // descriptor built *from* target_devices -- so leaving it empty there yields a Cluster with zero
+     // chips that serves zero sockets. Name chip 0 in that case, and only that case.
+-    if (!std::filesystem::exists(SimulationChip::get_cluster_descriptor_path_from_simulator_path(simulator_path))) {
++    // A wh/bh libttsim .so is discovered like silicon (every chip it exposes), so leave target_devices
++    // empty for it too; only other simulators fall back to the chip-0 mock.
++    if (!std::filesystem::exists(SimulationChip::get_cluster_descriptor_path_from_simulator_path(simulator_path)) &&
++        simulator_path.extension() != ".so") {
+         options.target_devices = {0};
+     }
+     // Serving the per-chip sockets is opt-in, and it is this tool's whole job.
+@@ -192,8 +197,26 @@ int cmd_start(const std::filesystem::path& simulator_path, bool detach) {
+     }
+ 
+     log_info(tt::LogUMD, "Simulation host up. Stop it with Ctrl-C, SIGTERM, or `sim_server kill`.");
++    const char* free_run_env = std::getenv("TT_UMD_SIM_SERVER_FREE_RUN");
++    const int free_run_batch = free_run_env != nullptr ? std::atoi(free_run_env) : 0;
++    const char* free_run_sleep_env = std::getenv("TT_UMD_SIM_SERVER_FREE_RUN_SLEEP_US");
++    const int free_run_sleep_us = free_run_sleep_env != nullptr ? std::atoi(free_run_sleep_env) : 1000;
++    TTSimCommunicator* clock_communicator = nullptr;
++    if (free_run_batch > 0 && !cluster->get_target_device_ids().empty()) {
++        auto* sim_device =
++            dynamic_cast<TTSimTTDevice*>(cluster->get_chip(*cluster->get_target_device_ids().begin())->get_tt_device());
++        clock_communicator = sim_device != nullptr ? sim_device->get_communicator() : nullptr;
++        log_info(tt::LogUMD, "Free-running the simulation clock, {} clocks per batch.", free_run_batch);
++    }
+     while (stop_requested == 0) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        if (clock_communicator == nullptr) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++            continue;
++        }
++        // one libttsim_clock(n) call: the whole system advances n clocks under a single acquisition of the lock
++        clock_communicator->advance_clock(static_cast<uint32_t>(free_run_batch));
++        // let the client-serving threads take the simulator lock between batches
++        std::this_thread::sleep_for(std::chrono::microseconds(free_run_sleep_us));
+     }
+ 
+     log_info(tt::LogUMD, "Shutting down; closing client connections.");
+diff --git a/tt-umd-workload/src/cluster.cpp b/tt-umd-workload/src/cluster.cpp
+index 7ff3c95f..fdd97654 100644
+--- a/tt-umd-workload/src/cluster.cpp
++++ b/tt-umd-workload/src/cluster.cpp
+@@ -481,6 +481,25 @@ Cluster::Cluster(ClusterOptions options) {
+                 tt_devices = std::move(discovered.devices);
+                 cluster_desc = ClusterDescriptor::create_constrained_cluster_descriptor(
+                     discovered.cluster_descriptor.get(), options.target_devices);
++                // Constraining to a subset (TT_VISIBLE_DEVICES) renumbers the chips from 0, but the sockets are
++                // keyed by the host's chip ids: re-key the devices by chip unique id so each logical chip drives
++                // its own socket, not the host chip that happens to share its new number.
++                if (cluster_desc->get_all_chips().size() < discovered.cluster_descriptor->get_all_chips().size()) {
++                    std::unordered_map<uint64_t, ChipId> host_chip_by_unique_id;
++                    for (const auto& [host_chip, unique_id] : discovered.cluster_descriptor->get_chip_unique_ids()) {
++                        host_chip_by_unique_id.emplace(unique_id, host_chip);
++                    }
++                    std::map<ChipId, std::unique_ptr<TTDevice>> rekeyed;
++                    for (const auto& [chip, unique_id] : cluster_desc->get_chip_unique_ids()) {
++                        const auto host_chip = host_chip_by_unique_id.find(unique_id);
++                        UMD_ASSERT(
++                            host_chip != host_chip_by_unique_id.end() && tt_devices.count(host_chip->second) != 0,
++                            error::RuntimeError,
++                            fmt::format("No simulation socket for visible chip {} (unique id {})", chip, unique_id));
++                        rekeyed.emplace(chip, std::move(tt_devices.at(host_chip->second)));
++                    }
++                    tt_devices = std::move(rekeyed);
++                }
+ 
+                 // Every chip the topology names must have a socket-backed device (single-chip today;
+                 // a multichip host will publish one socket per chip). Fail clearly rather than later
