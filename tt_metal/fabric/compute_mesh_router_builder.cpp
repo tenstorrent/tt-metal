@@ -597,9 +597,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         edm_builder->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::WAIT_FOR_IDLE);
         // An idle TX queue returns the acknowledgements for its paired RX queue only in a keepalive. At the
         // firmware's period (8000 cycles) that caps one-way traffic; 1000 lifts the cap and costs the link nothing
-        // measurable.
+        // measurable. ttsim doesn't model the keepalive register (ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT) and stops on
+        // the router's first access to it, so the simulator keeps the firmware's period.
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
-        edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        if (fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
+            edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        }
     }
 
     // Create tensix builder if needed
