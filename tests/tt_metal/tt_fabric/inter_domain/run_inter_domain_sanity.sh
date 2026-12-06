@@ -37,11 +37,12 @@ side() {  # devices id peer; MGD_1 / MGD_2 override the MGD per domain (e.g. one
     local apps=()
     for m in "${!meshes[@]}"; do
         [[ $m -gt 0 ]] && apps+=(:)
-        apps+=(-np 1 -x TT_MESH_ID=$m -x TT_VISIBLE_DEVICES=${meshes[$m]} "$BIN" --gtest_filter=InterDomain.$TEST)
+        # a JIT cache per process: two processes building into one race on its generated files
+        apps+=(-np 1 -x TT_MESH_ID=$m -x TT_VISIBLE_DEVICES=${meshes[$m]} -x TT_METAL_CACHE=$DIR/cache$2.m$m "$BIN" --gtest_filter=InterDomain.$TEST)
     done
     timeout "${TIMEOUT:-600}" "$MPIRUN" --allow-run-as-root --oversubscribe --tag-output -x TT_METAL_HOME -x TT_METAL_RUNTIME_ROOT \
         -x TT_METAL_FABRIC_GRAPH_BUILDER -x TT_METAL_FABRIC_INTER_DOMAIN -x TT_INTER_DOMAIN_DIR -x TT_MESH_GRAPH_DESC_PATH \
-        -x TT_INTER_DOMAIN_ID -x TT_INTER_DOMAIN_PEER_ID -x TT_METAL_CACHE -x TT_INTER_DOMAIN_FABRIC -x TT_INTER_DOMAIN_ROUNDS -x TT_METAL_FABRIC_TELEMETRY -x TT_METAL_OPERATION_TIMEOUT_SECONDS -x TT_INTER_DOMAIN_DEADLINE_S -x TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES \
+        -x TT_INTER_DOMAIN_ID -x TT_INTER_DOMAIN_PEER_ID -x TT_INTER_DOMAIN_FABRIC -x TT_INTER_DOMAIN_ROUNDS -x TT_METAL_FABRIC_TELEMETRY -x TT_METAL_OPERATION_TIMEOUT_SECONDS -x TT_INTER_DOMAIN_DEADLINE_S -x TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES \
         -x TT_INTER_DOMAIN_ROUTING_PLANES_1 -x TT_INTER_DOMAIN_ROUTING_PLANES_2 -x TT_INTER_DOMAIN_AS_FOUND -x TT_INTER_DOMAIN_EXPECT_Z_AUX "${apps[@]}" \
         > "$DIR/d$2.log" 2>&1
 }
