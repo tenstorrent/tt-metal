@@ -100,7 +100,12 @@ def apply_lever_defaults(live: int | None = None) -> tuple:
     key = (live, on)
     if key not in _PRINTED:
         _PRINTED.add(key)
-        print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}", flush=True)
+        note = (
+            "  [HC_ABSORB / HC_R_L1: plain decode only, inert on the MTP V2 round until the absorbed read is ported into MtpV2Model._stage_body]"
+            if any(n.startswith("QWEN4_HC_") and n.split("=")[0] in HC_LEVER_NAMES for n in on)
+            else ""
+        )
+        print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}{note}", flush=True)
     return on
 
 
