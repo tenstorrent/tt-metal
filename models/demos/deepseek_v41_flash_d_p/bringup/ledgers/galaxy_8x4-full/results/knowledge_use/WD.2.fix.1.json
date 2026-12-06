@@ -1,0 +1,68 @@
+{
+ "used": [
+  {
+   "id": "DS41-505",
+   "how": "the clock deficit kept as one term (end stamp -> sync - 0.17) and effective GHz per chip reported, as WD.1",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-506",
+   "how": "1M device ms taken as medians of 4 profiled runs; the 104.9 serving run read as booking, not host",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "K-83",
+   "how": "WD.1's 1M indexer 30.2 ms split into the real score 22.2 and 7.1 ms of booked mesh_partition before comparing",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-507",
+   "how": "the host-bound prefix (prologue + L0-L2) reported as its own row for the comparison",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-512",
+   "how": "explained why only the serving entry sees HS.3: the chain starts at the read in prefill_packed, so a serving-entry option was added to the probe",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "WD.1's section-1 summary script was not committed (only the raw record); its column definitions had to be reverse-engineered (now tests/perf/wd2_tables.py)",
+  "that HS.3 / HS.4 change only the serving entries, not the ladder's harness clock that WD.1's probe uses"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement only: a probe option in tests/perf/test_wd1_chunk_time.py and tests/perf/wd2_tables.py; no model, kernel or fork code touched, nothing padded"
+  }
+ ],
+ "cited_only": [
+  "DS41-524"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WD.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-06T16:51:08",
+  "head": "7084c33ec09",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WD.2.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_wd1_chunk_time.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/wd2_tables.py"
+  ]
+ }
+}

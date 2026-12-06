@@ -1846,3 +1846,26 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   call's non-owned-keys branch (k_extra buffers: HISTORY_FORMAT=bf16 only, never run by the isolation tests). That
   branch now keeps q chunk 32 and its old ranges unchanged (`qc = ... if keys is not None else 32`), so the change
   is only on the owned-keys (shipped) path the isolation tests run. HISTORY_FORMAT=bf16 does not get the speed-up.
+
+## WD.2 (overseer 2026-12-06, for the perf page): WD.1's split and non-MoE op rows on the current head (no model change)
+
+- Report: ledgers/galaxy_8x4-full/results/WD.2_report.md. 4x2k steady at 131072 and 1024000, harness + serving entry,
+  head 7084c33ec09 (HS.3, HS.4, MP.2, IQ.1 in). Raw: /scratch/dnijemcevic/wd2/wd2.json.gz (+ wd2_prof3.json.gz: 3 more
+  profiled runs a cell), printed tables /scratch/dnijemcevic/wd2/tables.md.
+- Needs the full model because the question is the 21-layer host / device interplay (as WD.1). One load (F269 sent
+  the chunk-8192 request to a fresh process), cells 92 s + 42 s after it.
+- Test change: test_wd1_chunk_time.py `WD1_ENTRY=harness,serving`. serving = runtime.prefill_packed(acks=False) for
+  the timed chunk (the previous chunk stays harness), key suffix `|serving`. Reason: HS.3 / HS.4 act only in the
+  serving entries; WD.1's harness clock (ids_from_input + run_chunk) never reaches them.
+- tests/perf/wd2_tables.py: WD.1's section 1 columns (reproduces WD.1's summary rows exactly from wd1.json.gz: every
+  interval idle clipped at 0, over-booked = the negatives, deficit = end -> sync - 0.17, eff GHz = stamp ticks over
+  wall - 0.17 - begin's host time) and per-op medians over every profiled run of a cell (row ops' target count 24/12
+  normalised to N).
+- Results: harness wall 92.8 -> 91.3 (131k), 114.1 -> 110.7 (1M); serving 90.4 / 110.1. Device: ring score (IQ.1)
+  -0.37 / -2.85 ms a chunk, mhc_post (MP.2) -0.8. Serving prologue 2.0 / 2.15 ms (2.76 / 3.30). Harness L1 engram wait
+  0.94 -> 2.94 ms (DS41-524).
+- Gotchas: (1) one per-call profiled run at 1M can book +5 ms (serving 104.9 vs 99.3-99.5 in its other runs, DS41-506):
+  take medians of >= 3. (2) WD.1's 1M indexer 30.2 included 7.1 ms of mesh_partition booking (K-83); the real score
+  delta is 22.2 -> 19.3.
+- Per-chunk values (rule 20): no model code changed; the probe only stamps and times.
+- Re-run: the report's "Re-run" block.

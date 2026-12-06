@@ -50,5 +50,9 @@
   "steady_tok_s_p524288_tagentic_cc": 85244.5,
   "steady_tok_s_p786432_private_tagentic_cc": 78019.0,
   "steady_tok_s_p786432_tagentic_cc": 76920.2
+ },
+ "WD.2": {
+  "selftest_failed": 0,
+  "selftest_passed": 13
  }
 }

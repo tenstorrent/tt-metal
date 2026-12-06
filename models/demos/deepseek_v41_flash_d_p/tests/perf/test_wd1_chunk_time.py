@@ -23,6 +23,9 @@ order rotating every iteration (the ladder's harness). Per cell:
   with an extra callback for every program record (chip, start, end, core count), the same marks and stamps. From it:
   the ladder's device ms (testing/profiler kernel sum, slowest chip), the union-busy per chip and per stamp interval,
   the gaps between programs, the per-call rows.
+WD1_ENTRY (WD.2): harness (default: ids_from_input + run_chunk, the ladder's harness clock) and / or serving
+(runtime.prefill_packed without acks: the serving entry, where IDS_READ_ASYNC / HOST_SETUP_CPP act; packed cases
+only); a serving cell's key ends in ``|serving``.
 Raw records -> WD1_OUT (json.gz, default /scratch/$USER/wd1/wd1.json.gz); the analysis is offline
 (tests/perf/wd1_tables.py -> results/WD.1_report.md).
 
@@ -63,6 +66,7 @@ BATCH_ITEM_VARS = (
     "WD1_RTL",
     "WD1_FINE_LAYERS",
     "WD1_OUT",
+    "WD1_ENTRY",
 )
 BATCH_POS_VARS = ("WD1_POS",)
 BATCH_LAYERS = "executed"
@@ -123,12 +127,14 @@ class Records:
 
 
 class Cell:
-    def __init__(self, runtime, kv, mesh, layers, case, h, text, resumed):
+    def __init__(self, runtime, kv, mesh, layers, case, h, text, resumed, entry="harness"):
         from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as L
         from models.demos.deepseek_v41_flash_d_p.tt.packed import ChunkDescriptor, GluedChunk
 
         self.runtime, self.mesh, self.layers, self.h, self.text = runtime, mesh, layers, h, text
         self.case, self.resumed = case, resumed
+        self.kv, self.entry = kv, entry
+        assert entry == "harness" or case != "single", "WD1_ENTRY=serving: packed cases only"
         self.lens = (CHUNK,) if case == "single" else L.CASES[case]
         self.make = (
             (lambda segs: ChunkDescriptor.packed(CHUNK, segs))
@@ -184,9 +190,12 @@ def _run(cell, prev: bool, mode: str, tr=None, ss: StampSet | None = None, cores
         ss.start(t0, fine=mode == "fine")
         ss("begin")
     try:
-        if inp is not None:
-            ids = PD.ids_from_input(cell.mesh, inp, desc)
-        PD.run_chunk(model, desc, ids, sts, cell.layers, last=False, inp=inp)
+        if cell.entry == "serving" and not prev:  # (WD.2: the serving entry, no acks; the previous chunk stays harness)
+            cell.runtime.prefill_packed(inp, cell.kv, desc, acks=False)
+        else:
+            if inp is not None:
+                ids = PD.ids_from_input(cell.mesh, inp, desc)
+            PD.run_chunk(model, desc, ids, sts, cell.layers, last=False, inp=inp)
         out["host"] = (time.perf_counter() - t0) * 1e3
         if timed:
             ss("end")
@@ -322,6 +331,7 @@ def test_wd1_chunk_time(mesh_device, monkeypatch):
     n_fine = int(os.environ.get("WD1_FINE", "3"))
     n_rtl = int(os.environ.get("WD1_RTL", "2"))
     fine_layers = {int(x) for x in _env_list("WD1_FINE_LAYERS", ["0", "1", "2", "8", "14"])}
+    entries = _env_list("WD1_ENTRY", ["harness"])
     deploy = int(S.get("deploy.seq") or S.get("target.seq"))
     want = max(W._cap(deploy), int(S.data["target"]["seq"]))
     monkeypatch.setitem(S.data["target"], "seq", want)
@@ -396,8 +406,8 @@ def test_wd1_chunk_time(mesh_device, monkeypatch):
         HI._instrument(model, tr, type(runtime.state(kv, 0)))
         for h in pos:
             for case in cases:
-                for kind in kinds:
-                    cell = Cell(runtime, kv, mesh_device, layers, case, h, text, kind == "resumed")
+                for kind, entry in [(k, e) for k in kinds for e in entries if e == "harness" or case != "single"]:
+                    cell = Cell(runtime, kv, mesh_device, layers, case, h, text, kind == "resumed", entry)
                     with ExitStack() as es:
                         if case == "single":
                             es.enter_context(packed("off"))
@@ -405,7 +415,7 @@ def test_wd1_chunk_time(mesh_device, monkeypatch):
                             es.enter_context(packed("on"))
                             es.enter_context(_pc.switch("PACKED_GLUED", "on"))
                         res = _measure(cell, mesh_device, tr, ss, cores, n_runs, n_prof, n_fine, n_rtl)
-                    key = f"{case}|{kind}|{h}"
+                    key = f"{case}|{kind}|{h}" + ("" if entry == "harness" else f"|{entry}")
                     report[key] = res
                     print(f"WD1 {key}: {_quick(res, ghz)}", flush=True)
                     dump()
