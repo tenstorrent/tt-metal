@@ -1,4 +1,4 @@
-STATUS: current item: gpqa198 cut-answer rerun at 172032 (gpqa_cut8_172k, B=8; served_check gate ALL PASS) | started at: 2026-12-05T22:43Z | next item: restore_park3 + b32_served (RESTORE_FAST), rel_gate, gdn_abl, qsa_ctx, pf_prof23 chain, hyb_long, midrd_revert, abl_b32/gaps; board cutoff 09:30Z 12-06, then final_release + o1_final | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
+STATUS: current item: gpqa_cut8 served hang at pos ~102.4K (B=8, EngineCore stall; paper checks clear block tables, QSA plan, cache sizes, counters) -> hang_repro queued PRIO; gdn_abl on board | started at: 2026-12-05T23:24Z | next item: hang_repro (crossing 102400, fixed 100K/131K, 140K replays), restore_park4 (RESTORE_FAST), qsa_ctx, mv_relay2 (rpb4), midrd_revert, long3, pf_moeovl21 chain, abl_b32/gaps; board cutoff 09:30Z, then final_release + o1_final | decode DRAM util @ b1 ctx32768: 0.30 (t77, random keys)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
