@@ -13,7 +13,7 @@ def test_matmul_harness_packs_through_production():
         "llk_pack_block<ntiles, is_fp32_dest_acc_en, false, matmul_kt, arm_form>(start_tile_index, output);"
         in shim
     ), "pack_api_shim::pack_block no longer calls llk_pack_block"
-    for name in ("math_matmul_test.cpp",):
+    for name in ("matmul_test.cpp", "math_matmul_test.cpp"):
         src = (TESTS / "sources" / name).read_text()
         assert '#include "pack_api_shim.h"' in src, name
         assert (
