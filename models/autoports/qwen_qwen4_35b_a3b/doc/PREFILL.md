@@ -370,7 +370,11 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
   n16 == inject + head bitwise; logits bitwise equal (1K, 32K, 4K, 2K suffix). Kernel: folded head vs inject + head
   3.634 vs 4.005 ms (Sl 8192), 1.004 vs 1.153 ms (Sl 2048). Model: 32K base 3.886 / 3.907 s vs 3.823 / 3.957 s (no
   gain beyond noise); 2K suffix at ctx 8192 base 0.531 / 0.539 / 0.526 vs 0.509 / 0.505 / 0.513 s (-0.023 s, 1.8x the
-  0.013 s base spread: under the 2x flip bar). Stays opt-in.
+  0.013 s base spread: under the 2x flip bar). Stays opt-in. A reps-6 re-measure (job pf_grinj25) did not get board
+  time before the release check.
+- Not run (no board time before the release check): pf_abscuts24 (tests/test_prefill_abs_cuts.py, abs_cuts stays
+  off: CPU cut-rule check only) and pf_qsalong17 (256K / 393K long-path checks and the 393K prefill time; existing:
+  128K long == in-L1 bitwise, pf_qsalong20).
 - Op-level profile (pf_prof23, d3cb7c9d01c; 32K plain 3.882 s, profiled 5.035 s): qsa 1.213, moe.experts 0.554, ccl
   0.476, gr.head 0.302, inject 0.262, gr (tail) 0.250, gdn.core 0.227, moe.combine 0.217, moe.tables 0.185, moe.route
   0.181, gdn.conv_gates 0.144, gdn.in_proj 0.143, moe.items 0.135, gr.w_down 0.132, gr.w_up 0.130, gr.mid 0.099,

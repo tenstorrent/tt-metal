@@ -456,9 +456,12 @@ fixed 03:35Z so run_cost.py can attribute items).
   ms/step at B=1 and B=8 (QMK_GR_ABL=8 above; the whole glue chain 0.24 ms at B=1). Reverted (the opt-in X_PRE path
   touched every program's matvec TRISC source); never run on the device.
 - swe100 rerun with github.com and own-package PyPI downloads blocked in the task containers (~2 h of board): would replace the audited lower bound / raw upper bound pair with one clean score. Deferred by the coordinator for speed gates; run if a 2 h idle board window opens late in the budget.
-- Prefill chunk cuts at absolute multiples of 8192 (not from the start position): cold prefill would then not depend on
-  where a prompt starts, narrowing warm vs cold prefix-cache differences (the vLLM cut at the last cached block remains).
-  Estimate 1-2 h with validation (chunk_at / Prefill.run, QSA buckets for the shorter first chunk, served checks).
+- Prefill chunk cuts at absolute multiples of the chunk (Opts.abs_cuts, 1f490d136a5, opt-in, off): a resumed prompt
+  then re-joins a cold run's cuts after its first chunk (CPU-checked: resumes at 3072, 5000 and 21504 hit the cold cut
+  set). Device check written (tests/test_prefill_abs_cuts.py, 0215d8709d7: cold vs resumed bitwise / KL / TTFT, plus
+  program-cache coverage after warm) but NOT RUN: no board time before the release check. Known limit either way: vLLM
+  resumes at 1024-token block boundaries, mostly mid-chunk, so a served hit is not bitwise equal to cold; the served
+  replay gate (0.1 nat, 3x p99) decides any flip.
 - restore_l1 fast path (QWEN4_RESTORE_FAST, d1c623433b2): served FAST_CHECK ALL PASS at B=8 / 16 (0 asserts, swap_refs
   132 -> 3-5 ms); park test B=1/16/32 and the timing run pending, default still off. Next: cached CB descriptors
   (rebind ~85 ms -> tens of ms).
@@ -489,7 +492,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   hidden-column slices and two cross-core reductions per 32-row block (sum of squares [32 x 4]; the partial
   d = n16 @ W_down [32 x 288] over K = 8192, which spans every core's slice; W_down / W_up do not fit one core's L1); the
   reduction latency over 64 row blocks per call is the risk. Built instead, in steps: inject folded into the GR head (A,
-  bitwise equal, 2K suffix -0.023 s (under the 2x-spread flip bar), 32K within noise: kept opt-in), the W_up matmul with the tail in its epilogue (B): not built; the
+  bitwise equal, kernel -0.37 ms per GR at 8192 rows, model gain at the 2K suffix 1.8x the run-to-run spread, below the 2x bar, 32K within noise; opt-in; the reps-6 re-measure did not get board time), the W_up matmul with the tail in its epilogue (B): not built; the
   op-level profile (pf_prof23, 32K: gr.w_up 0.130 s, tail 0.250 s) bounds it at ~-0.1 s, below the board window.
 
 - Prefill MoE host-overhead fixes (doc/PREFILL.md "Fix 1 re-scoped"), both built opt-in and measured, neither kept:
@@ -589,7 +592,7 @@ fixed 03:35Z so run_cost.py can attribute items).
   QWEN4_BT_SYNC=1 (9970f855852, opt-in, default off: device sync before every block-table write) is not the fix: hang_preload hung with zero block-table reloads, and its dump localizes the hang to QSA on chip 0.
 - One decode bucket per server (= max_num_seqs): a B=32 server serves light load at the B=32 step cost (one user 43.5 tok/s vs 84 on a B=8 server). For latency-sensitive single-user serving, launch with max_num_seqs 8 or 16.
 - Served speed vs max_model_len, A/B inconclusive about the swe100-gate slowdown. On HEAD 0685554192a (headchk_ab, 2026-12-05 19:23-19:41Z) max_model_len 172032 and 65536 serve alike: B=1 73.5 / 73.4 tok/s, B=16 64.8 / 64.8 per user, 389 / 395 total, TTFT 6.6 / 6.4 s. The 65536 leg started at load average 13.9 (the 172032 leg at 0.7), so the pair does not test an idle host. The swe100 gate on 69ab8274e74 at 172032 was slower (59.1; 52.6 per user, 180 total, TTFT 17.9 s); between the two runs three defaults flipped (fused GDN prefill, ids-first top-k, QSA ExpApprox) and the host load at that gate was not recorded, so its cause is not isolated. The current release numbers (section 3) are the HEAD rows.
-- Served ceiling max_model_len 172032 (the QSA prefill select scratch in L1 caps the context: 400K fails at init, `select scratch 628736 B per RISC`). The card's 393K is not servable. QSA_PF_LONG (58ba4ed36ca, opt-in) removes the cap; it is not served until its device gates pass. At 172032 the B=16 DRAM headroom is 0.088 GB at pool 655360, so the measured plan cuts the pool to 616448 tokens (B<=8: 656384).
+- Served ceiling max_model_len 172032 (the QSA prefill select scratch in L1 caps the context: 400K fails at init, `select scratch 628736 B per RISC`). The card's 393K is not servable. QSA_PF_LONG (58ba4ed36ca, opt-in) removes the cap; it is not served until its device gates pass. Gate 1 passed: at 131072 tokens the long path equals the in-L1 path bitwise on every sub-chunk (sel / attn / mask; pf_qsalong20, 2026-12-05 19:41Z). The 256K / 393K checks and the 393K prefill time (pf_qsalong17) were NOT RUN: no board time before the release check. At 172032 the B=16 DRAM headroom is 0.088 GB at pool 655360, so the measured plan cuts the pool to 616448 tokens (B<=8: 656384).
 - Prefill output depends on the call chunk size at rounding level. Exact math is chunk-invariant, but rows are
   split across chips by chunk size, which changes the fp32 summation order of the reduce-scatter (first difference:
   L0 stream_mid, rel 2.6e-4). MoE top-k near-ties then flip and amplify it (40-layer last-token logits pcc 0.957 at
