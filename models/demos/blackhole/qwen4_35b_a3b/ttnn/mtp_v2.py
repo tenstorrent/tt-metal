@@ -37,6 +37,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RoundOut, RowShift, shift_matrices
@@ -109,6 +110,11 @@ def read0_cadence() -> int:
     if n < 0:
         raise ValueError(f"QWEN4_V2_READ0 must be >= 0 (the full-check cadence in rounds), got {n}")
     return n
+
+
+def v2_absorb_on() -> bool:
+    """``QWEN4_V2_ABSORB=1`` (default OFF until the ring G1' + A/B): the V2 round's HC writes ride on the next HC read (``hc_chain.HcChain``) when ``QWEN4_HC_ABSORB`` is on too."""
+    return os.environ.get("QWEN4_V2_ABSORB", "0") == "1"
 
 
 def effective_dead_rows(mode: str, B: int) -> str:
@@ -468,16 +474,19 @@ class MtpV2Model(Qwen4Model):
         R = p.residual(self.ids4) if st.embed else self.R_buf
         if st.name == "P":
             R = self._ple(R)
+        chain = HcChain(
+            self.opts.hc_absorb and v2_absorb_on() and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
+        )  # QWEN4_HC_ABSORB + QWEN4_V2_ABSORB: the write rides on the next read
         for i in st.layers:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
-                R = self._ple(R)
+                R = self._ple(chain.flush(R))
             layer = self.layers[self.layer_ids.index(i)]
             lc = StepCtx(0, 0, 0, i)
-            block, coef = layer.hc_read("attn", R)
+            block, coef, R = chain.read(layer, "attn", R)
             partial = layer.mixer_v2(block, lc)
             reduced = yield Seam("allreduce", i, "attn", partial)
-            R = layer.hc_write("attn", reduced, R, coef)
-            block, coef = layer.hc_read("mlp", R)
+            R = chain.write(layer, "attn", reduced, R, coef)
+            block, coef, R = chain.read(layer, "mlp", R)
             if self.v2.dead_rows == "moe":
                 moe_in = self.v2.fill_dead(block)
                 partial = layer.moe(moe_in, lc)
@@ -488,7 +497,8 @@ class MtpV2Model(Qwen4Model):
             if self.expert_log is not None:
                 self.expert_log.record(i, layer)
             reduced = yield Seam("allreduce", i, "mlp", partial)
-            R = layer.hc_write("mlp", reduced, R, coef)
+            R = chain.write(layer, "mlp", reduced, R, coef)
+        R = chain.flush(R)
         if st.head:
             self.R_head = R
             logits = p.head_logits(R)

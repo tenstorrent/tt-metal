@@ -105,7 +105,7 @@ def apply_lever_defaults(live: int | None = None) -> tuple:
     if key not in _PRINTED:
         _PRINTED.add(key)
         note = (
-            "  [HC_ABSORB / HC_R_L1: plain decode only, inert on the MTP V2 round until the absorbed read is ported into MtpV2Model._stage_body]"
+            "  [HC_ABSORB / HC_R_L1: plain decode only; on the MTP V2 round they stay inert until QWEN4_V2_ABSORB=1 (ported into MtpV2Model._stage_body, ring G1' + A/B pending)]"
             if any(n.startswith("QWEN4_HC_") and n.split("=")[0] in HC_LEVER_NAMES for n in on)
             else ""
         )
