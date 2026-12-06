@@ -79,8 +79,11 @@ struct SfpuSrcsOpBase {
 /** @brief What every SrcS pipeline shares. */
 template <typename Op>
 struct SfpuSrcsOpCommon {
-    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO).
+    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD/SFPSTORE done bits).
     static constexpr bool hw_clears_valids = false;
+    // True when the op has load() / op_store() phases and releases the SrcS read bank on its last load (done=1), so the
+    // unpack of slice g+2 can be issued between the two phases of slice g.
+    static constexpr bool split_release = false;
 
     static void init_op() {}
 
@@ -127,11 +130,12 @@ struct SfpuSrcsOpBase<Op, 2> : SfpuSrcsOpCommon<Op> {
 
 /**
  * @brief SrcS op type: out = MATH(inputs...) over one slice, for any math policy. An op specializes this type next
- *        to its math for a LoadMacro version and declares it with @ref srcs_has_loadmacro.
+ *        to its math for a LoadMacro version and declares it with @ref srcs_has_loadmacro (or for a Tti version,
+ *        declared with @ref srcs_default_impl).
  *
  * @tparam MATH: Math policy; MATH::value_type is the vector type its inputs load into.
  * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices.
- * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
+ * @tparam IMPL: Sfpi, LoadMacro or Tti, see @ref resolve_sfpu_impl.
  * @note Call init() once before the first tile.
  */
 template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
@@ -161,6 +165,10 @@ private:
 template <typename MATH>
 inline constexpr bool srcs_has_loadmacro = false;
 
+/** @brief SrcS implementation an op gets by default: Sfpi, or Tti where a raw TTI version is set next to its math. */
+template <typename MATH>
+inline constexpr SfpuImpl srcs_default_impl = SfpuImpl::Sfpi;
+
 /** @brief Layout the math of a SrcS op is picked on: Int32 slices hold sign-magnitude values (SM32 math). */
 template <sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
@@ -170,9 +178,12 @@ inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout:
  *
  * @tparam OP: Op tag (ckernel::op).
  * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices, see @ref srcs_layout.
- * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
+ * @tparam IMPL: Sfpi, LoadMacro or Tti, see @ref resolve_sfpu_impl; defaults to @ref srcs_default_impl.
  */
-template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+template <
+    typename OP,
+    sfpi::DataLayout LAYOUT,
+    SfpuImpl IMPL = srcs_default_impl<math_for_t<OP, srcs_math_layout<LAYOUT>>>>
 using srcs_op_t = SfpuSrcsOp<
     math_for_t<OP, srcs_math_layout<LAYOUT>>,
     LAYOUT,
