@@ -116,8 +116,7 @@ bool run_l2_flush_test(distributed::MeshDevice& mesh_device, const L2FlushTestCo
 struct L1DCacheTestConfig {
     uint32_t num_words;
     uint32_t value;
-    uint32_t test_mode;  // 0=flush_line, 1=flush_full, 2=invalidate_line, 3=invalidate_full
-    bool expect_new_values;  // true for flush tests, false for invalidate tests
+    uint32_t test_mode;  // 0=flush_line, 1=flush_full
 };
 
 bool run_l1_dcache_test(distributed::MeshDevice& mesh_device, const L1DCacheTestConfig& config) {
@@ -125,10 +124,8 @@ bool run_l1_dcache_test(distributed::MeshDevice& mesh_device, const L1DCacheTest
     constexpr CoreCoord core = {0, 0};
     const NodeCoord node{0, 0};
 
-    // For invalidate tests, we need to pre-populate with known "old" values
-    // that should persist after invalidation (since invalidate doesn't write back)
-    uint32_t old_value = 0xDEADBEEF;
-    std::vector<uint32_t> init_data(config.num_words, old_value);
+    // Poison the buffer so only the kernel's flushed values can pass.
+    std::vector<uint32_t> init_data(config.num_words, 0xDEADBEEF);
     slow_dispatch::WriteToL1(mesh_device, core, base_addr, init_data);
 
     const KernelSpecName DM_KERNEL{"l1_dcache"};
@@ -180,7 +177,7 @@ bool run_l1_dcache_test(distributed::MeshDevice& mesh_device, const L1DCacheTest
 
     bool pass = true;
     for (uint32_t i = 0; i < config.num_words; i++) {
-        uint32_t expected = config.expect_new_values ? (config.value + i) : old_value;
+        uint32_t expected = config.value + i;
         if (output_data[i] != expected) {
             log_error(tt::LogTest, "Mismatch at index {}: expected 0x{:08x}, got 0x{:08x}",
                       i, expected, output_data[i]);
@@ -256,53 +253,13 @@ class QuasarL1DCacheOps : public QuasarMeshDeviceSingleCardFixture {};
 
 TEST_F(QuasarL1DCacheOps, FlushLine) {
     unit_tests::dm::quasar_cache::L1DCacheTestConfig config = {
-        .num_words = 16,
-        .value = 0x11110000,
-        .test_mode = 0,  // flush line
-        .expect_new_values = true};
+        .num_words = 16, .value = 0x11110000, .test_mode = 0};  // flush line
     EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l1_dcache_test(this->device(), config));
 }
 
 TEST_F(QuasarL1DCacheOps, FlushFull) {
     unit_tests::dm::quasar_cache::L1DCacheTestConfig config = {
-        .num_words = 16,
-        .value = 0x22220000,
-        .test_mode = 1,  // flush full
-        .expect_new_values = true};
-    EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l1_dcache_test(this->device(), config));
-}
-
-TEST_F(QuasarL1DCacheOps, InvalidateLine) {
-    // Invalidate should NOT write back - old values should persist
-    unit_tests::dm::quasar_cache::L1DCacheTestConfig config = {
-        .num_words = 16,
-        .value = 0x33330000,
-        .test_mode = 2,             // invalidate line
-        .expect_new_values = false  // should see old values
-    };
-    EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l1_dcache_test(this->device(), config));
-}
-
-TEST_F(QuasarL1DCacheOps, InvalidateFull) {
-    // Invalidate should NOT write back - old values should persist
-    unit_tests::dm::quasar_cache::L1DCacheTestConfig config = {
-        .num_words = 16,
-        .value = 0x44440000,
-        .test_mode = 3,             // invalidate full
-        .expect_new_values = false  // should see old values
-    };
-    EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l1_dcache_test(this->device(), config));
-}
-
-TEST_F(QuasarL1DCacheOps, InvalidateFreshRead) {
-    // Test that invalidation causes fresh read from TL1:
-    // Kernel reads (caches), writes new value via uncached path, invalidates L1+L2, host verifies new value
-    unit_tests::dm::quasar_cache::L1DCacheTestConfig config = {
-        .num_words = 16,
-        .value = 0xFE5B0000,
-        .test_mode = 4,            // invalidate fresh read
-        .expect_new_values = true  // After invalidation, new values written via uncached path should be visible
-    };
+        .num_words = 16, .value = 0x22220000, .test_mode = 1};  // flush full
     EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l1_dcache_test(this->device(), config));
 }
 

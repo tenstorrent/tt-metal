@@ -210,7 +210,7 @@ inline __attribute__((always_inline)) void invalidate_l1_cache() {
 //   - L1 and L2 are coherent: L2 flush probes L1 D$ for dirty data before writing to TL1
 //
 // References:
-//   - SiFive X280 Core Manual, sections 3.4.2, 6.1.1, 6.1.2 (CFLUSH.D.L1, CDISCARD.D.L1)
+//   - SiFive X280 Core Manual, sections 3.4.2, 6.1.1, 6.1.2 (CFLUSH.D.L1)
 //   - Chipyard rocket-chip (basis for Quasar DM cores)
 //   - overlay/software/metal_lib/freedom-metal/src/cache.c (reference implementation)
 //
@@ -221,7 +221,7 @@ inline __attribute__((always_inline)) void invalidate_l1_cache() {
 // -----------------------------------------------------------------------------
 // L1 Data Cache Operations
 // -----------------------------------------------------------------------------
-// Uses tt.cache.cflush.d.l1 and tt.cache.cdiscard.d.l1 instructions.
+// Uses the tt.cache.cflush.d.l1 instruction.
 // If rs1=x0, operates on entire L1 D$.
 
 // Flush L1 D$ line (or entire cache if addr=0) to L2.
@@ -231,17 +231,6 @@ inline __attribute__((always_inline)) void flush_l1_dcache(uintptr_t addr) {
         __asm__ __volatile__("tt.cache.cflush.d.l1 %0" ::"r"(addr) : "memory");
     } else {
         __asm__ __volatile__("tt.cache.cflush.d.l1 x0" ::: "memory");
-    }
-    __asm__ __volatile__("fence" ::: "memory");
-}
-
-// Invalidate L1 D$ line (or entire cache if addr=0) without writeback.
-// Discards dirty data - use only when data is known to be stale.
-inline __attribute__((always_inline)) void invalidate_l1_dcache(uintptr_t addr) {
-    if (addr) {
-        __asm__ __volatile__("tt.cache.cdiscard.d.l1 %0" ::"r"(addr) : "memory");
-    } else {
-        __asm__ __volatile__("tt.cache.cdiscard.d.l1 x0" ::: "memory");
     }
     __asm__ __volatile__("fence" ::: "memory");
 }
@@ -324,18 +313,6 @@ inline void invalidate_l2_cache(uint32_t hartid) {
 // Most cases that previous architectures invalidated the l1 cache either do not need
 // invalidation for Quasar or should invalidate the l2 cache instead.
 inline __attribute__((always_inline)) void invalidate_l1_cache() {}
-
-// Invalidate entire cache hierarchy: L2 + L1 D$ + L1 I$.
-// Must be called from all DM cores for proper synchronization.
-// After return, all caches are cold and will fetch fresh data from TL1.
-inline void invalidate_cache_all(uint32_t hartid) {
-    // 1. Coordinate L2 wipe across all cores
-    invalidate_l2_cache(hartid);
-
-    // 2. Invalidate local L1 (D$ + I$)
-    invalidate_l1_dcache(0);
-    invalidate_l1_icache();
-}
 
 #endif  // ARCH_QUASAR && COMPILE_FOR_DM
 
