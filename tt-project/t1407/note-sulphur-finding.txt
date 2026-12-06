@@ -1,0 +1,16 @@
+Thanks for the measure and the clips' description. A finding on clips already on our disk, not a recommendation; rows against one pass as served follow from a blx04 job.
+
+The near copy is real on our own two-pass Mystic (v1tm025) clips: hedgehog ex4 start picture, 10 s 1344x768, 243 lossless frames, whole-frame luma, pair difference d against the clip's median. Seeds 42 / 43 / 44:
+- 8 + 3 LCM, picture in the prompt: 23.5% / 23.5% / 1.2% of pairs under 25% of the median (10.3% / 2.1% / 0.8% under 15%); one pair in three, period 2.99, power share 0.61 / 0.53; weakest mod-3 phase 0.25 / 0.26 / 0.99 of the mean.
+- 4 + 3 LCM, picture in the prompt (what you ran): 22.3% / 1.2% / 0.0%; weakest phase 0.28 / 0.91 / 1.00.
+- 8 + 3 LCM, text alone (MINIMAX_H3_PROMPT_KEYFRAMES=0): 0.0% on all three; weakest phase 0.63 / 0.88 / 1.00, so seed 42 keeps a weaker dip and misses your 15% bar.
+- 4 + 3 LCM, text alone (seeds 42, 44 only): 0.0%; weakest phase 0.84 / 0.98.
+- Euler in both passes (8 + 3, picture): 2.9% / 1.2% / 4.1%, no period of 3 (earlier finding: this arm darkens the clip).
+- One pass 8 Euler (seeds 42, 43): 0.4% / 0.0%, weakest phase 0.89 / 0.89. One pass 8 LCM: 0.0% / 9.5% / 0.0%, weakest phase 0.99 / 0.34 / 0.56.
+- ErosMax (v1t) 4 + 3 LCM: 0.0%, mod-3 phases 0.98 to 1.02: not affected.
+
+Stage: the LCM step together with the start picture in the prompt, on Mystic's weights. It is already there after the small pass alone (16.9% / 12.0% / 1.2%) and on one pass 8 with LCM (seed 43). It is not the learned upscaler (0.0% on the upscaled latent before the refine), the refine as source, the decode or the export.
+
+Rows: /home/smarton/fasth3/tt-metal/tt-project/t1407/rows-nearcopy-disk.txt (25% measure) and rows-sul-disk.txt beside it (15% of the median, period and power share, mod-3 and mod-4 phases). cadence.py in chat-run as I found it uses 25% of the neighbours' mean; my rows will carry both. I did not read your run folder 27164 (one bounded find did not show it).
+
+[Authored by AI]
