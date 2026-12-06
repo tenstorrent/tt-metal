@@ -468,6 +468,10 @@ def run(
         head_defines.append(("GDN_TAPS_ROW", os.environ["QWEN4_GDN_TAPS_ROW"]))
     if int(os.environ.get("QWEN4_GDN_SILU_ROWS", "0")):  # compute: SiLU only on the core's lane rows
         defines.append(("GDN_SILU_ROWS", os.environ["QWEN4_GDN_SILU_ROWS"]))
+    if int(
+        os.environ.get("QWEN4_GDN_OUTLINE", "0")
+    ):  # compute: the TRISC binary shrink, 1 = loop / init helpers, 2 = + CB ops (noinline, bit-identical)
+        defines.append(("GDN_OUTLINE", os.environ["QWEN4_GDN_OUTLINE"]))
     if os.environ.get("QWEN4_GDN_TRACE"):  # wall-clock stamps + DPRINT, see kernels/trace.h
         head_defines.append(("GDN_TRACE", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp

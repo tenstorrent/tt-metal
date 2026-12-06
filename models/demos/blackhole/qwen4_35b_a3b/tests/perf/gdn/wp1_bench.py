@@ -15,6 +15,7 @@
                                    alternating A/B: --only R0,RN,RR,RN2,RR2 -> snapout_saved_us_* (D-85 expected 12.8 us per layer at B = 4)
   RW / RX [pre, gdn_step A, (copy,) gdn_step B with in/out row bases, post]  L-B alone / on top of L-A (no shift.up / shift.down / add); --only R0,RN,RW,RN2,RW2 -> rowbase_saved_us_RN_RW
                                    (D-85 expected 9.0 us per layer at B = 4), --only R0,RR,RX,RR2,RX2 -> the increment over L-A
+  RO1 / RO2 (+ b) = RN / RN2 built with QWEN4_GDN_OUTLINE=1 / 2 (TRISC binary shrink, bit-identical; --only R0,RN,RO2,RN2,RO2b -> outline_saved_us_L2_*; analytic ~0.17 us per KB)
   RD / RD2 = RN / RN2 built with QWEN4_GDN_DEPTH_IN_ITEMS=1 (state-in CBs sized by the busiest core's items: host-only, no kernel change, expected 0 us);
                                    alternating A/B: --only R0,RN,RD,RN2,RD2 -> depth_saved_us_* (informational; the gain is L1 headroom: 131,072 B per core at B <= 8)
   RE<n> / RE<n>b = RN / RN2 built with QWEN4_GDN_EARLY_SIG=n (L-C, sigmoid(z) of n z tiles at kernel start; both gdn_step calls of the chain):
@@ -334,6 +335,11 @@ UNITS = {
     "RR2": lambda s: (s.pre(), s.redirect(), s.post()),
     "RD": with_depth_items(lambda s: (s.pre(), s.naive(), s.post())),  # RN with the depth = items state CBs
     "RD2": with_depth_items(lambda s: (s.pre(), s.naive(), s.post())),
+    **{
+        f"RO{lvl}{w}": with_env("QWEN4_GDN_OUTLINE", str(lvl), lambda s: (s.pre(), s.naive(), s.post()))
+        for lvl in (1, 2)
+        for w in ("", "b")
+    },  # TRISC binary shrink: RN with QWEN4_GDN_OUTLINE=lvl (RO<lvl>b = the second window of the alternating A/B)
     "RRD": with_depth_items(lambda s: (s.pre(), s.redirect(), s.post())),  # RR (L-A) with the depth = items state CBs
     "RRD2": with_depth_items(lambda s: (s.pre(), s.redirect(), s.post())),
     **{
@@ -471,6 +477,14 @@ try:
             if {a, b} <= set(res):
                 summary[f"earlysig_saved_us_n{n}_{a}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
                 summary[f"earlysig_saved_min_us_n{n}_{a}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for lvl in (
+        1,
+        2,
+    ):  # TRISC binary shrink windows: saved_us per layer = default - outlined (D-85 analytic: ~0.17 us per KB of TRISC binary)
+        for a, b in (("RN", f"RO{lvl}"), ("RN2", f"RO{lvl}b")):
+            if {a, b} <= set(res):
+                summary[f"outline_saved_us_L{lvl}_{a}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
+                summary[f"outline_saved_min_us_L{lvl}_{a}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
     if {"R0", "RS"} <= set(res):
         summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
     if "RB" in res:

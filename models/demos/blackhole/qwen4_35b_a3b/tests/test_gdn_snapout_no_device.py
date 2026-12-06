@@ -404,23 +404,52 @@ def test_early_sig_kernel_pieces():
     # compute: the early sigmoid is the tail's op sequence (copy_tile, sigmoid_tile, pack fp32) on tiles 0..N-1; the tail keeps tiles N.. and reads the early ones from cb_sige
     early = COMPUTE[COMPUTE.index("ALWI void early_sigmoid()") : COMPUTE.index("// gated = bf16(")]
     assert (
-        "copy_tile(cb_z, j, j)" in early
+        "copy_n(cb_z, 0, early_sig)" in early
         and "sigmoid_tile<VectorMode::RC, false>(j)" in early
-        and "pack_tile(j, cb_sige)" in early
+        and "pack_n(cb_sige, early_sig)" in early
     )
-    assert "pop_front" not in early  # z stays for the tail's other tiles
+    assert "cb_pop" not in early  # z stays for the tail's other tiles
     tail = COMPUTE[COMPUTE.index("ALWI void gated_norm()") : COMPUTE.index("void kernel_main()")]
-    assert "copy_tile(cb_z, early_sig + j, j)" in tail
-    assert (
-        tail.count("CircularBuffer(cb_sige).wait_front(early_sig)") == 1
-        and tail.count("CircularBuffer(cb_sige).pop_front(early_sig)") == 1
-    )
+    assert "copy_n(cb_z, early_sig, late_sig)" in tail
+    assert tail.count("cb_wait(cb_sige, early_sig)") == 1 and tail.count("cb_pop(cb_sige, early_sig)") == 1
     assert "j < early_sig ? cb_sige : cb_sig" in tail
-    assert tail.count("CircularBuffer(cb_z).pop_front(head_tiles)") == 1
+    assert tail.count("cb_pop(cb_z, head_tiles)") == 1
     assert "early_sigmoid();" in COMPUTE[COMPUTE.index("void kernel_main()") :]
     # reader: z first with its own transaction id (conv groups use 1..AHEAD), barrier on that id only, then the push; off: z where it was
     assert "constexpr uint32_t z_trid = GDN_CONV_AHEAD + 1;" in READER
-    assert "static_assert(!GDN_EARLY_SIG || GDN_CONV_AHEAD" in READER
+    assert "!GDN_EARLY_SIG || GDN_CONV_AHEAD" in READER and "static_assert(" in READER
     assert READER.count("issue_z(head);") == 2 and "async_read_barrier<NocOptions::TXN_ID>({.trid = z_trid})" in READER
     assert READER.count("CircularBuffer(cb_z).push_back(head_tiles)") == 2
     assert "if constexpr (!GDN_EARLY_SIG)" in READER
+
+
+def test_outline_helpers_and_plumbing():
+    # QWEN4_GDN_OUTLINE (TRISC binary shrink): one noinline + noclone copy of every repeated sequence (IPA-CP would otherwise clone one per constant-argument call site), the old
+    # inline code when off; every circular-buffer op of the kernel goes through the cb_* wrappers (level 2), none is left raw
+    assert "#define GDN_OL __attribute__((noinline, noclone))" in COMPUTE and "#define GDN_OL ALWI" in COMPUTE
+    assert "#if GDN_OUTLINE >= 2" in COMPUTE and "#define GDN_OL2 ALWI" in COMPUTE
+    for helper in (
+        "pack_n",
+        "copy_n",
+        "mul_n",
+        "mulc_n",
+        "mulr_n",
+        "reduce_n",
+        "cfg_copy",
+        "cfg_mul",
+        "cfg_mulr",
+        "cfg_mulc",
+        "cfg_mm",
+        "mulb",
+        "mulb_init",
+        "mm_vread",
+        "mm_readout",
+    ):
+        assert re.search(rf"GDN_OL void {helper}\(", COMPUTE), helper
+    raw = re.findall(r"CircularBuffer\(\w+\)\.(?:wait_front|pop_front|reserve_back|push_back)\(", COMPUTE)
+    assert len(raw) == 4, raw  # only the four wrapper bodies
+    assert "mul_binary_tile(" not in COMPUTE.replace("{ mul_binary_tile(a, b, c); }", "")
+    src = (Path(gs.__file__).parent / "__init__.py").read_text()
+    assert (
+        'defines.append(("GDN_OUTLINE", os.environ["QWEN4_GDN_OUTLINE"]))' in src
+    )  # default off: no define, the kernel keeps the inline code
