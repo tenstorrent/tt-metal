@@ -66,3 +66,18 @@ See the dated lines below; the newest is last.
   second `ROWS` note (g16 beside served, line g's verdict), then outcome (ii) if g holds for g16 (small gain at no
   cost, e1 as8 miss of 0.02; the coordinator decides) or (iii) if not (rest the step-grid search). No third grid.
   If the rescore job is gone (another reboot): launch `rescore1367.sh` again the same way; it resumes.
+
+**17:40 PST 12-05, run 4964 (woken by the 17:25 PST update after the reboot).** Nothing started, stopped or signalled.
+  - The two `fasth3-score` drivers of run 4958 for g16 are alive (pids 427046 and 449293, parent `rescore1367.sh` pid
+    426929) and are left alone: their list is line g's own rows (10 raw clips, five dimensions, dynamic_degree first;
+    RULE-GRID10 names no other export for line g). 0 of 10 g16 dynamic_degree rows at 17:36 PST.
+  - g24's list is not restarted (the update: g24 misses a2, its line g decides nothing): `grid10b/vb/list-g24.txt` now
+    holds only its 2 scored rows, so the rescore job's later `fasth3-score --list list-g24.txt` finds nothing to score
+    and `post1367.sh` does not write the list again. The full 30-row list is kept as `vb/list-g24.full.txt`; to score
+    g24 later: `mv list-g24.full.txt list-g24.txt` and one `fasth3-score --list` on it.
+  - `ROWS` part 2 (chest fur, flicker, brightness) and part 3 (background stability, seconds, rule lines per grid,
+    recommendation so far) sent at about 17:38 PST, each under 900 characters, figures from TABLE-/CHEST-/verdict-
+    files and rows/bgstab-*.jsonl.
+  - Wait: `bash tt-project/t1367/wait1367g.sh` (g16's 10 dynamic_degree rows). Next wake as written above: line g for
+    g16 beside served (0.80), one more `ROWS` note with the verdict and the recommendation, then outcome (ii) or (iii),
+    the spend line, `ttp obligation receipt o496`.
