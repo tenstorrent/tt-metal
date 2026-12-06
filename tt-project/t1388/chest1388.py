@@ -169,7 +169,9 @@ def cmd_table():
         return r and ([r["detail"][f] for f in m.FR], r["flicker"], r["still"])
 
     out = []
-    p = out.append
+    def p(line):
+        out.append(line.replace("g31", m.ARM))
+
     p("Task 1388, second view (decides nothing; the chest window of task 1367): chest fur beside the head window.")
     p("chest fur   = BOX=270,520,120,90 MARGIN=16 (chest fur only)")
     p("head window = BOX=100,330,320,240 MARGIN=16 (the first-written fur window; it also holds the head, the raised")

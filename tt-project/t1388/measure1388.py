@@ -121,11 +121,12 @@ def cmd_noise():
         row = {"seed": s, **{a: n[a] for a in ARMS}, "same": bool(n["sv"]) and n["sv"] == n[ARM],
                "nodes": {a: (r[a].get("main_pdd_nodes") if r[a] else None) for a in ARMS}}
         if ARM in TWO:
-            # a two-pass arm draws its start noise at the small size, so its hash cannot equal served's: the seed is
-            # judged when it is the same seed and the two two-pass arms drew the same noise
+            # the records' first noise hash is the full-size draw (the small pass resizes it), so it equals served's
+            # on the same seed; the seed is judged when it does and the two two-pass arms drew the same noise
             twin = draw(record("b41" if ARM == "a31" else "a31", s))
             row["twin"] = None if twin is None else twin == n[ARM]
-            row["same"] = bool(n["sv"]) and bool(n[ARM]) and row["twin"] is not False
+            row["eq_sv"] = bool(n["sv"]) and n["sv"] == n[ARM]
+            row["same"] = row["eq_sv"] and row["twin"] is not False
             row["refine_nodes"] = (r[ARM] or {}).get("refine_pdd_nodes_ran")
         h = record("sv", s, here=True)
         if h and r["sv"]:
@@ -399,7 +400,9 @@ def seconds(arm, here=True):
 
 def cmd_table():
     out, verdict = [], {}
-    w = out.append
+    def w(line):
+        out.append(line.replace("g31", ARM))
+
     seeds_ok = []
     noise = json.loads((G / "rows" / f"noise-{ARM}.json").read_text()) if (G / "rows" / f"noise-{ARM}.json").exists() else {}
     for s in SEEDS:
@@ -418,6 +421,9 @@ def cmd_table():
     w("after task 1357's tree (97b1dfc1ca7c: 32 px tile overlap on old Eros 10 s 1344x768 first+last-frame jobs).")
     w(f"{ARM} = {what}.")
     if ARM in TWO:
+        w("Decode: served's request gets the tree's 32 px tile overlap (97b1dfc1ca7c); the two-pass request does not (64 px),")
+        w("so the arm's decode is about 0.17 s longer and differs from served's by that too (seconds table below).")
+    if ARM in TWO:
         w(f"  its record of seed {SEEDS[0]}: small-pass nodes {r0.get('main_pdd_nodes') or r0.get('pdd_main_nodes')}, refine forward on nodes "
           f"{(r0.get('refine_pdd_nodes_ran') or {}).get('video')} (video sigma "
           f"{' '.join('%.3f' % x for x in (r0.get('refine_video_sigmas') or []))}), small size {r0.get('lowres_latent')}")
@@ -425,7 +431,7 @@ def cmd_table():
         w("  MINIMAX_H3_REFINE_STEPS=1 MINIMAX_H3_REFINE_DENOISE=0.1 (0.1 picks node 31, sigma 0.28; the default 0.3 picks")
         w("  node 26, sigma 0.73); load key MINIMAX_H3_LOWRES_UPSCALER=<upscaler file>. Euler steps (LCM is refused for this file).")
     w(f"Rules: {RULE} sha256 {sha(RULE)} (unchanged)")
-    w(f"       {RULE2} sha256 {sha(RULE2)} (written 12-05 20:48 PST, before any clip)")
+    w(f"       {RULE2} sha256 {sha(RULE2)} (written 12-05 20:48 PST, before any clip; dated addition 21:27 PST on served's side)")
     w(f"perframe.py sha256 {sha(CHAT / 'perframe.py')}  (BOX={FUR_BOX} MARGIN=16 for the head-window fur row)")
     w(f"first.py    sha256 {sha(CHAT / 'first.py')}")
     w("Exports (task 1345's measure1345.py, x264 veryfast crf 17 mbtree=0 from the lossless frames): raw; as8 = as")
@@ -442,8 +448,8 @@ def cmd_table():
     verdict["sv_here_equal"] = [s for s in SEEDS if ((noise.get(str(s)) or {}).get("sv_here") or {}).get("crc32")]
     w("")
     if ARM in TWO:
-        w("Start noise: a two-pass arm draws its noise at the small size, so its hash cannot equal served's. Same seed;")
-        w("the two two-pass arms (a31, b41) must have drawn the same noise:")
+        w("Start noise (records' noise_sha256, video/audio; the first hash is the full-size draw, which the small pass")
+        w("resizes), served against g31, and the two two-pass arms (a31, b41) against each other:")
     else:
         w("Start noise (records' noise_sha256, video/audio), served against g31:")
     for s in SEEDS:
@@ -452,7 +458,7 @@ def cmd_table():
             w(f"  seed {s}: a clip is missing; the seed is not judged")
             continue
         if ARM in TWO:
-            w(f"  seed {s}: {n[ARM]['video']}/{n[ARM]['audio']}  " + {None: "the other two-pass arm has no clip", True: "same in a31 and b41",
+            w(f"  seed {s}: {n[ARM]['video']}/{n[ARM]['audio']}  {'same as served' if n.get('eq_sv') else 'DIFFERS from served: not judged'}; " + {None: "the other two-pass arm has no clip", True: "same in a31 and b41",
                                                                  False: "DIFFERS between a31 and b41: not judged"}[n.get("twin")]
               + f"; refine nodes {n.get('refine_nodes')}")
         else:
@@ -582,7 +588,7 @@ def cmd_table():
     w("  a1 seeds ducking (D >= 3 px): served %d, g31 %d of %d (rule: g31 <= served): %s" % (
         cnt["sv"], cnt[ARM], len(seeds_ok), word(verdict["a1"]["holds"])))
     w("  a2 seeds where g31 travels more than 1.0 px further: %d (%s) (rule: at most 5 of 10; here at most %d of %d): %s" % (
-        len(further), len(SEEDS) // 2, len(SEEDS), " ".join(map(str, further)) or "none", word(verdict["a2"]["holds"])))
+        len(further), " ".join(map(str, further)) or "none", len(SEEDS) // 2, len(SEEDS), word(verdict["a2"]["holds"])))
     w("")
 
     # (b) pose
