@@ -18,10 +18,13 @@ with a bad word or a destination that did not finish, named by BDF, tray, ASIC a
 destination core (logical x,y) or DRAM bank, the NOC, the pattern, the byte offset and the word got and wanted; a
 mismatch every chip shows is one NUMERIC WARN naming the chips (the test's or software's, never a chip FAIL); a check
 that could not run is a NUMERIC WARN; then one summary line."""
+import os
+import sys
 import time
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))  # the suite dir: diag.galaxy
+from diag.galaxy import parse_bdf_physical
 from noc_a2a import end_name, grid, mcfg
-from numeric_pinpoint import asic_of
 
 SLICE = 1024  # bytes each core writes into each destination
 WORDS = SLICE // 4
@@ -235,7 +238,7 @@ def nocwalk_lines(r, chips):
         )
         out.append(
             f"NUMERIC FAIL {m['name']} chip "
-            f"{m.get('dev')}: NOC data check {WHY}: ASIC {asic_of(m.get('pci')) or '?'}, {c['bad']} bad words, "
+            f"{m.get('dev')}: NOC data check {WHY}: ASIC {(parse_bdf_physical(m.get('pci')) or (0, 0))[1] or '?'}, {c['bad']} bad words, "
             f"{c['unfinished']} destinations unfinished, NOC0 {c['noc_bad'][0]} / NOC1 {c['noc_bad'][1]} failing "
             f"core-destinations; first: {ex}"
         )

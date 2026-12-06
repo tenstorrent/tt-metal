@@ -101,9 +101,8 @@ def noc_walk_lines(ttnn, torch, m, secs: float) -> list:
     try:
         sys.path.append(str(Path(__file__).resolve().parent.parent / "galaxy"))
         import noc_walk
-        from chunk_sched import tray_of
         from diag.eth_status import sysfs_chip_bdfs
-        from diag.galaxy import format_bdf
+        from diag.galaxy import format_bdf, parse_bdf_physical
 
         bdfs = sysfs_chip_bdfs(SYS)
         chips = {}
@@ -111,7 +110,7 @@ def noc_walk_lines(ttnn, torch, m, secs: float) -> list:
             bdf = bdfs.get(int(did))
             chips[i] = dict(
                 pci=bdf,
-                tray=tray_of(bdf) if bdf else None,
+                tray=(parse_bdf_physical(bdf) or (None,))[0],
                 dev=int(did),
                 name=format_bdf(bdf) if bdf else f"device id {did}",
             )
