@@ -279,20 +279,49 @@ def test_relay_mode(device, k, a_dtype, b_dtype, fidelity):
 
 
 @pytest.mark.parametrize(
-    "m, n, k, regions",
+    "m, n, k, sharded, regions",
     [
-        (1024, 1024, 1024, (8, 8)),
-        (2048, 512, 1024, (8, 8)),
-        (768, 768, 512, (6, 6)),  # fits the grid; a plan with 48 cores does not
-        (256, 1024, 1024, (8, 4)),  # fits with half the cores of a plan that does not
-        (1024, 256, 1024, (4, 8)),  # more row pairs per core, so that the region rows fit
-        (2048, 128, 512, (2, 32)),  # does not fit: a plan that fits has a quarter of the cores
-        (512, 4096, 256, (64, 1)),  # nothing fits: the plan that reads least
+        (1024, 1024, 1024, False, (8, 8)),
+        (2048, 512, 1024, False, (8, 8)),
+        (768, 768, 512, False, (6, 6)),  # fits the grid; a plan with 48 cores does not
+        (256, 1024, 1024, False, (8, 4)),  # fits with half the cores of a plan that does not
+        (1024, 256, 1024, False, (4, 8)),  # more row pairs per core, so that the region rows fit
+        (2048, 128, 512, False, (2, 32)),  # does not fit: a plan that fits has a quarter of the cores
+        (2048, 128, 512, True, (2, 8)),  # sharded: the plan that fits, whatever its core count
+        (1536, 1536, 256, False, (6, 8)),  # unsharded: regions 8 tiles wide on 48 cores
+        (1536, 1536, 256, True, (8, 8)),  # sharded: regions 6 tiles wide on 64 cores
+        (512, 4096, 256, False, (8, 8)),  # regions 16 tiles wide: nothing narrower fits the grid
+        (512, 4096, 256, True, (8, 8)),
+        (256, 4096, 256, False, (64, 1)),  # the wider plan fits but costs more to feed
+        (256, 4096, 256, True, (8, 4)),
     ],
 )
-def test_plan_choice(m, n, k, regions):
-    plan = make_plan(m, n, k, 64)
+def test_plan_choice(m, n, k, sharded, regions):
+    plan = make_plan(m, n, k, 64, sharded=sharded)
     assert (plan.regions_x, plan.regions_y) == regions
+
+
+@pytest.mark.parametrize(
+    "m, n, k",
+    [
+        (1536, 1536, 256),  # the plan for sharded operands differs from the one for unsharded ones
+        (512, 4096, 256),  # regions 16 tiles wide, two column blocks of four combos
+        (1024, 2560, 256),  # regions 10 tiles wide, five column blocks
+        (1024, 3072, 256),  # regions 12 tiles wide, three column blocks
+        (2048, 128, 512),  # sharded on 16 cores; the plan for unsharded operands does not fit the grid
+    ],
+)
+@pytest.mark.parametrize("placement", ["dram", "sharded", "a_sharded", "out_sharded"])
+def test_wide_regions(device, m, n, k, placement):
+    """Regions of other widths than 2, 4 and 8 tiles, and the plan that follows the placement."""
+    fidelity = ttnn.MathFidelity.HiFi2
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    sharded = input_memory_configs(device, m, n, k)
+    a_config = sharded[0] if placement in ("sharded", "a_sharded") else dram
+    b_config = sharded[1] if placement == "sharded" else dram
+    out_config = output_memory_config(device, m, n, k) if placement in ("sharded", "out_sharded") else dram
+    out = _ones_after_twos(device, m, n, k, fidelity, a_config, b_config, out_config)
+    assert torch.equal(out, torch.full_like(out, float(k)))
 
 
 def test_relay_placement_only_for_narrow_regions(device):

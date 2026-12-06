@@ -77,6 +77,14 @@ Two schedules:
 - Plan choice: the fitting plan with the most cores.
   - A plan that does not fit is taken only with more than twice the cores.
   - Measured on DRAM: up to twice the cores, the plan that does not fit is still slower.
+- The plan depends on where the operands are.
+  - Sharded operands: regions of any width, and always a plan that fits the grid.
+    - N of 1536, 2560, 3072 or 4096 gets 8 region columns.
+    - Thin shapes (2048x128) run on fewer cores, with no reads.
+  - Unsharded operands: regions 2, 4 or 8 tiles wide.
+    - A wider plan only if no such plan fits and the wider one costs no more to feed.
+    - Otherwise wider regions are slower from and to DRAM.
+  - `r16_matmul` takes the sharded plan when a tensor is placed as the config helpers ask.
 - Each strip has one sender. It multicasts the strip once: A on NoC 0, B on NoC 1.
 - Strips go out row block by row block (A) and column block by column block (B).
 - Receivers hold whole strips, so nothing back-pressures.
@@ -199,6 +207,15 @@ float32 Dst (`--fp32`), L1:
 | 256x1024x1024 | 32 | 22.8 | 45.9 |
 | 1024x256x1024 | 32 | 22.5 | 47.1 |
 | 384x384x1024 | 36 | 19.6 | 45.5 |
+| 1536x1536x256 | 48 / 64 | 26.4 | 88.9 |
+| 512x1536x1024 | 48 / 64 | 37.4 | 96.4 |
+| 1024x2560x256 | 64 | 25.8 | 90.0 |
+| 3072x3072x256 | 64 | 23.9 | 114.2 |
+| 1024x4096x256 | 64 | 29.7 | 110.2 |
+| 2048x4096x256 | 64 | 34.0 | 113.8 |
+| 2048x128x512 | 64 / 16 | 7.6 | 23.2 |
+
+- Two core counts: the DRAM plan and the sharded plan differ.
 - Run-to-run spread is under 3% on both sides (min and max are in the tool output).
 - Not swept for stock: other grids, 1D multicast, sharded in1, in1 in DRAM with in0 in L1.
 
@@ -340,8 +357,9 @@ run; `test_no_operand_read_before_arrival` does.
 - bfloat16 or bfloat8_b operands; bfloat16 output.
 - M and N multiples of 64, K a multiple of 32, K <= 2016.
 - Per-core L1 holds both strips: `(2R + 2P) * K/32` tiles, plus shards on sender cores.
-- No-read, no-write path needs regions that fit the grid: 155 of 169 shapes with M, N from 64 to 2048.
-  - Not offered where the chosen plan does not fit: thin and long shapes (64x2048, 2048x128), or N of 4096.
+- No-read, no-write path needs regions that fit the grid: all 169 shapes with M, N from 64 to 2048.
+  - N up to 4096 fits too, with regions up to 16 tiles wide, while the strips fit L1.
+  - Thin and long shapes (64x2048, 2048x128) fit on a quarter of the cores or fewer.
 - Relay mode: only regions 2 tiles tall and 8 wide on a full grid; choose it per case.
 - LoFi is unpack-bound and NoC-bound with bfloat16 operands; use bfloat8_b.
 - bfloat8_b: a strip is at most 963 tiles (16-bit frame offset). The L1 budget keeps it lower.
@@ -360,7 +378,10 @@ run; `test_no_operand_read_before_arrival` does.
 - Relay mode for tall regions (A the large strip).
 - Output writes start only when the writer's kernel has moved its whole strip.
   - Wide regions with several column blocks would gain from writing earlier.
-- Plans that do not fit the grid (very wide or very thin shapes) run unevenly: 512x4096x256, 2048x128x512.
+- Unsharded plans that do not fit the grid (very thin shapes) run unevenly: 2048x128x512.
+- Unsharded operands, N of 3072: 1024x3072x256 and 640x3072x256 lost 8% to 21% on DRAM.
+  - DRAM writes are slower there (116 against 165 to 177 B/cycle); cause not confirmed.
+- Unsharded operands, 512x4096x256 and 640x4096x256: -5% to -8% at HiFi2, +13% to +17% at HiFi4.
 - DRAM output in turns for small blocks too, where regions have many: 4096x512x256 HiFi4 lost 9%.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.

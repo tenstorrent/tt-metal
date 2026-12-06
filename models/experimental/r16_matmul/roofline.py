@@ -95,7 +95,7 @@ def main():
 
     from models.experimental.r16_matmul.r16_matmul import make_plan
 
-    plan = make_plan(args.m, args.n, args.k, args.cores)
+    plan = make_plan(args.m, args.n, args.k, args.cores, sharded=True)
     rows, cols = plan.region_rows, plan.region_cols
     kernel = "r16_reuse" if plan.reuse else f"r16_c{plan.c_dim}"
     print(

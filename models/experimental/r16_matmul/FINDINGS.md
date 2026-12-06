@@ -31,6 +31,7 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | B16 | All output tiles wrong for regions of 3 or 6 row pairs that are not 2x2 blocks: 6 of the 100 shapes of the test grid (M of 384, 768 or 1536 with some N, e.g. 1536x512, 768x768, 384x2048); no error raised; present since the first commit | The planner chose Dst blocks of 3 combos; compute steps Dst by 1024 / combos rows, which needs 1, 2 or 4 | Planner restricted; `static_assert` in the compute kernel | `test_shape_grid` (fails on the old planner), `test_region_shapes` (192x64x64, 1536x512x96) |
 | B17 | DRAM output, regions of several 16-tile blocks: run time 52K to 90K cycles for the same program (1536x1536x256 on 6x8 regions) | Two write turns per grid column stall each other when a core's next block is not packed yet | One turn per column: 46K, steady | benchmark only; 4 invocations each |
 | B18 | Plans whose regions do not fill 8 columns were laid out row-major: strip groups in several rectangles, each strip read 2 to 6 times, no sharded configs offered | Layout did not use a sub-rectangle of the grid | Region (y, x) on core (x, y) when the regions fit | `test_plan_choice`, sharded sweep of 155 shapes |
+| B19 | Plan choice took the cheapest plan that does not fit, then checked it for twice the cores: a costlier one with enough cores was never taken | The check came after the choice | Only plans with more than twice the cores are compared | 0 of 1,172 plans change with regions 2, 4 or 8 tiles wide; seen with wider ones |
 
 - B3 was hidden by warm runs: strip memory still held the same operands.
 - B6 leaves the device wrong without a hang. Recovery: board reset, or one clean R16 run.
@@ -107,6 +108,13 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | H64 | Unsharded operands: a plan whose regions fit the grid beats one that does not, with up to twice the cores (256x1024x1024: 32 cores 22.8 vs 64 cores 10.6; 640x640x512: 25 vs 50 cores, 18.7 vs 10.3); with 4x the cores the larger plan wins (2048x256x512: 8 cores 6.9 vs 64 cores 17.8) | measured, 21 shapes x 3 plans, HiFi2 and HiFi4 |
 | H65 | Time to feed unsharded operands follows tiles read (counting every sender of a strip) plus about 12 times the largest strip: one sender moves 14 B/cycle, all together 170 | fit to the same sweep; picks within 5% of the best plan on average |
 | H66 | Run time of plans that do not fit the grid varies by 30% between invocations (1024x256x1024 at 64 cores: 27K to 51K cycles) | measured |
+| H67 | Regions 6 tiles wide (3 column blocks of one combo) on 64 cores against 8 tiles wide on 48 cores, N of 1536: sharded +10% to +29%, DRAM -12% to -24% | measured, 5 shapes, HiFi2 and HiFi4 |
+| H68 | A plan that does not fit with 2.4 to 3 times the cores of one that fits, DRAM, 5 thin shapes: -43% to +37%, no threshold separates them (1536x64x256: 24 cores 5.3 vs 8 cores 3.1; 2560x192x256: 60 cores 9.6 vs 24 cores 13.2) | measured, HiFi2 and HiFi4 |
+| H69 | Regions 10 to 16 tiles wide run correctly: up to 5 column blocks per region, 16-tile B strips | 121-shape DRAM sweep, 363 sharded runs |
+| H70 | Thin shapes, sharded on the fitting plan with a quarter of the cores, beat their DRAM plan: 2048x128x512 16 cores 23.2 vs 64 cores 7.6; 2560x192x256 24 cores 31.1 vs 60 cores 9.4; 64x2048x512 8 cores 13.5 vs 32 cores 8.6 | measured, 8 shapes, HiFi2 |
+| H71 | Unsharded, wide plan that fits against narrow plan that does not: the gain follows the read cost ratio. Ratio up to 0.6: +10% to +120% (7 shapes). Ratio above 1: -14% to -37% at HiFi2 (M of 256, N of 2560 to 4096) | measured, 19 shapes, HiFi2 and HiFi4 |
+| H72 | DRAM writes are slower with regions 12 tiles wide (N of 3072): 1024xNx256, sharded inputs, extra cycles over a sharded output: 116 B/cycle against 165 (N of 2560) and 177 (N of 4096) | measured, HiFi2 |
+| H73 | Likely cause of H72: C has a multiple of 12 tiles per row and DRAM has 12 banks, so the same column block of every region goes to the same 4 banks; writers of all grid columns then share them. Same for 6-tile regions with N of 1536 | read from the page to bank map; not tested |
 
 - Not verified: stock PCC differs between a sharded BFP8 tensor and its DRAM copy.
 - H32 is a residual risk for the chunk count: it follows the data on the same channel, which
@@ -146,6 +154,9 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | O24 | DRAM write turns: one per column (was two), and only for 16-tile blocks | steady run time (B17); 512x512x1024 27.2 to 29.2; 512x1024x1024 33.5 to 39.2 |
 | O25 | Regions laid out as a sub-rectangle of the grid when they fit; sharded configs offered for every such plan | DRAM, same plan: 384x384x1024 7.7 to 19.6, 512x256x1024 8.0 to 16.6, 1024x768x512 14.0 to 29.7 |
 | O26 | Plan choice: most cores among plans that fit the grid; a plan that does not fit only with more than twice the cores; candidates with more row pairs per core so that region rows fit | DRAM HiFi2, 32 shapes: geomean +39%, none slower by over 5%; HiFi4 +32%; L1 interleaved up to +234%; sharding offered for 155 of 169 shapes (was 37): 768x768x512 61.5 sharded vs 10.9 on DRAM before |
+| O27 | Regions of any width for sharded operands (was 2, 4 or 8 tiles): 8 region columns for N of 1536 and of 2560 to 4096 | sharded: 1536x1536x256 71.5 to 88.9, 512x1536x1024 74.9 to 96.4; N of 2560 to 4096 can be sharded at all: 86 to 114 TFLOP/s against 9.5 to 31 on DRAM |
+| O28 | Plan follows placement: the sharded plan when a tensor is placed as it asks. Unsharded: a wider plan only when no narrow one fits the grid and the wider costs no more to feed | DRAM, 12 shapes changed and measured: 1024x2560x256 14.4 to 25.8, 512x1536x2016 16.5 to 33.0, 768x2560x256 16.7 to 23.9, 1024x4096x256 26.2 to 29.7; four slower (P21, P22); N of 1536 keeps its plan |
+| O29 | Sharded operands always get a plan that fits the grid, whatever its core count: sharding offered for all 169 shapes with M, N from 64 to 2048 (was 155) | thin shapes 9.8 to 31 TFLOP/s sharded against 5.4 to 10.6 on DRAM (H70) |
 
 ## 4. Tried or analysed, and dropped
 
@@ -188,6 +199,9 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | N37 | Two or four writers per column for small blocks | no better than no turns | measured (H63) |
 | N38 | Plan choice by read cost alone (tiles read + 12 x largest strip) | picks plans that do not fit over fitting ones (4096x512x256), which removes sharding there; among fitting plans it cannot tell 16 cores from 64 | sweep scores: 0.953 of best; replaced by O26 |
 | N39 | Plan choice: any fitting plan first, whatever its core count | 2048x256x512 on 8 cores: 6.9 vs 17.8 | measured; the factor-of-two rule of O26 fixes it |
+| N40 | Regions of any width for unsharded operands too | N of 1536 on DRAM: -12% to -24% (H67) | measured; O28 instead |
+| N41 | A plan that does not fit needs three times the cores (was two) | 5 thin shapes on DRAM: 2 faster by 19% to 37%, 3 slower by 5% to 43% (H68) | measured; kept at two |
+| N42 | Unsharded: the wider plan whenever no narrow plan fits, with no cost check | M of 256, N of 2560 to 4096: -14% to -37% at HiFi2 (H71) | measured; read cost check of O28 instead |
 | N20 | MOP expander for the reuse and tail math, or for unpack | no gain expected: the FPU is already fed 98.4% to 99.5% of cycles; both expanders emit 1 instruction per cycle; a MOP adds a 1-cycle exit penalty; stream (MOP) is not ahead of reuse (pushes): 98.8% vs 99.0% HiFi2 | ISA `MOPExpander.md`, `REPLAY.md`; kernel-alone numbers; not built |
 | N19 | Relay: fan-out at the chain owner, or two chains per row | owner would send 2x: over its RISC and link budget at LoFi | estimate; not built |
 
@@ -204,7 +218,9 @@ Wormhole B0, n150, 64 cores. Numbers are TFLOP/s or cycles at 1 GHz unless said 
 | P17 | Wide regions, sharded BFP8 LoFi: blocks of one column pair | +3% (N35), but -26% on DRAM: the choice would depend on placement | measured both; not built |
 | P18 | Relay mode with unsharded output: the last row's writer runs on NoC 0 | DRAM takes writes there at a third of the rate | read from the code; not measured |
 | P19 | DRAM write turns for small blocks when a region has many of them | 4096x512x256 HiFi4: 46K with turns vs 52K without; other small-block shapes lose 7% to 11% with turns | measured; no rule found that separates them |
-| P20 | Shapes whose regions cannot fit the grid (N of 4096; very thin N with large M) | uneven run time (H66); a layout for 16 or 32 region columns is not built | measured |
+| P20 | Unsharded shapes whose narrow regions cannot fit the grid (very thin N with large M, or the reverse) | uneven run time (H66); all of them can now be sharded (O29) | measured |
+| P21 | Start each grid column at a different column block, so that DRAM writers spread over all banks (H73) | N of 3072 unsharded: 1024x3072x256 -12% / -8%, 640x3072x256 -21% / -18% against the plans that did not fit; may also let N of 1536 use 64 cores on DRAM (H67) | not tried; the cause is not confirmed |
+| P22 | Unsharded 512x4096x256 and 640x4096x256: tell when the wider plan is worse at HiFi2 | -8% and -5% at HiFi2, +13% and +17% at HiFi4 | measured; read cost ratio 1.0 and 0.88 does not separate them |
 | P14 | DRAM inputs: smaller NCRISC kernel (now 4.4 KB against 1.8 KB sharded) | about 450 cycles of start-up | measured cost (H45); no idea yet |
 | P15 | Close the gap to the pure read rate: R16 reads at 150 to 180 B/cycle, the probe at 213 on the same cores (H60) | up to 15% of the input time, about 5% to 8% of the total on DRAM | measured gap; cause not split between multicast traffic and chunk order |
 | P3 | A owners on the column that gets the go signal first | about 1% | estimate; needs a sender inside its rectangle |

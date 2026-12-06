@@ -25,7 +25,8 @@ TILE_BYTES = {ttnn.bfloat16: TILE_BYTES_BF16, ttnn.bfloat8_b: TILE_DIM * TILE_DI
 ROW_PAIR_TILES = 2
 COMBO_COL_TILES = 2
 TILES_PER_COMBO = ROW_PAIR_TILES * COMBO_COL_TILES
-P_DIM_CHOICES = (4, 2, 1)
+# Column pairs per core that give a region one or two column blocks.
+NARROW_P_DIMS = (4, 2, 1)
 
 CB_A = 0
 CB_B = 1
@@ -189,7 +190,16 @@ def _chunk_kt(kt, tiles_per_kt, max_tiles):
     return max(d for d in range(1, max(1, max_tiles // tiles_per_kt) + 1) if kt % d == 0)
 
 
-def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8):
+def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8, sharded=False):
+    """The plan for C = A @ B with A of M x K and B of K x N.
+
+    sharded: the plan is for operands sharded onto their senders (see input_memory_configs).
+    Regions of any width are then used, so that N of 1536 or of 2560 and more still gets 8
+    region columns, and the plan always fits the grid if any does.
+    For unsharded operands regions are 2, 4 or 8 tiles wide. Wider ones, or 6 tiles, are taken
+    only when no such plan fits the grid and the wider plan costs no more to feed: from and to
+    DRAM they are otherwise slower (measured: N of 1536, 12% to 24%; M of 256, up to 37%).
+    """
     for name, dim, multiple in (("M", m, ROW_PAIR_TILES), ("N", n, COMBO_COL_TILES), ("K", k, 1)):
         if dim % (TILE_DIM * multiple):
             raise ValueError(f"{name}={dim} must be a multiple of {TILE_DIM * multiple}")
@@ -199,7 +209,7 @@ def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8):
     row_pairs = mt // ROW_PAIR_TILES
 
     plans = []
-    for p_dim in P_DIM_CHOICES:
+    for p_dim in range(1, nt // COMBO_COL_TILES + 1):
         if nt % (COMBO_COL_TILES * p_dim):
             continue
         regions_x = nt // (COMBO_COL_TILES * p_dim)
@@ -227,18 +237,35 @@ def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8):
                 plans.append(plan)
     if not plans:
         raise ValueError(f"{m}x{n}x{k} does not fit {max_cores} cores and {L1_CB_BUDGET_BYTES} B of L1 per core")
-    # Of the plans that fit the grid, the one with the most cores, then the fewest unpacked Src
-    # rows per MVMUL. Only such a plan can have the operands sharded onto their senders, and it
-    # reads every unsharded strip once. A plan that does not fit is taken only when it has more
-    # than twice the cores (measured on DRAM: with up to twice the cores it is still slower), and
-    # then the one that costs least to feed.
-    fitting = [p for p in plans if _in_grid(p, grid_x, grid_y)]
-    others = [p for p in plans if not _in_grid(p, grid_x, grid_y)]
-    best = max(fitting, key=lambda p: (p.num_cores, -p.src_rows_per_mvmul), default=None)
-    other = min(others, key=lambda p: (_read_cost(p, grid_x, grid_y), p.src_rows_per_mvmul), default=None)
-    if best is None or (other is not None and other.num_cores > 2 * best.num_cores):
-        return other
-    return best
+
+    def choose(plans, must_fit):
+        # Of the plans that fit the grid, the one with the most cores, then the fewest unpacked
+        # Src rows per MVMUL. Only such a plan can have the operands sharded onto their senders,
+        # and it reads every unsharded strip once. For unsharded operands a plan that does not
+        # fit is taken when it has more than twice the cores (measured on DRAM: with up to twice
+        # the cores it is slower, beyond that the results are mixed), and then the one that costs
+        # least to feed.
+        fitting = [p for p in plans if _in_grid(p, grid_x, grid_y)]
+        best = max(fitting, key=lambda p: (p.num_cores, -p.src_rows_per_mvmul), default=None)
+        others = [
+            p
+            for p in plans
+            if p not in fitting and (best is None or (not must_fit and p.num_cores > 2 * best.num_cores))
+        ]
+        if others:
+            return min(others, key=lambda p: (_read_cost(p, grid_x, grid_y), p.src_rows_per_mvmul))
+        return best
+
+    if sharded:
+        return choose(plans, must_fit=True)
+    plan = choose(plans, must_fit=False)
+    narrow = choose([p for p in plans if p.p_dim in NARROW_P_DIMS], must_fit=False)
+    if narrow is None:
+        return plan
+    only_wide_fits = _in_grid(plan, grid_x, grid_y) and not _in_grid(narrow, grid_x, grid_y)
+    if only_wide_fits and _read_cost(plan, grid_x, grid_y) <= _read_cost(narrow, grid_x, grid_y):
+        return plan
+    return narrow
 
 
 def _in_grid(plan, grid_x, grid_y):
@@ -296,20 +323,15 @@ def _relay_owners(plan):
     return a_cores, b_cores
 
 
-def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False, relay=False):
-    """L1 memory configs that put every operand strip on its multicast sender, or None.
-
-    With these configs no operand tile is read before it is sent. They exist when the regions
-    fit the grid (see _core_layout): A strips then sit on grid column 0 and B strips on grid row 0.
-
-    relay asks for the relay placement instead (see R16Plan.relay and _relay_owners); r16_matmul
-    runs in relay mode when it is given tensors placed that way. None if the plan cannot relay.
-    """
+def _sharded_plan(device, m, n, k, max_cores, fp32_dest_acc_en):
     grid = device.compute_with_storage_grid_size()
-    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en, grid.y)
-    if not _in_grid(plan, grid.x, grid.y):
-        return None
-    if relay and not plan.relay:
+    max_cores = min(max_cores or grid.x * grid.y, grid.x * grid.y)
+    return make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y, sharded=True)
+
+
+def _input_configs(plan, grid, relay=False):
+    """Memory configs of A and B for input_memory_configs, or None if the plan has none."""
+    if not _in_grid(plan, grid.x, grid.y) or (relay and not plan.relay):
         return None
     if relay:
         # Shards follow the order of the core list.
@@ -320,6 +342,7 @@ def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
     else:
         a_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, plan.regions_y - 1))])
         b_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(plan.regions_x - 1, 0))])
+    k = plan.kt * TILE_DIM
     a_shard = [plan.region_rows * TILE_DIM, k]
     b_shard = [k, plan.region_cols * TILE_DIM // (2 if relay else 1)]
     row_major = ttnn.ShardOrientation.ROW_MAJOR
@@ -333,13 +356,8 @@ def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
     )
 
 
-def output_memory_config(device, m, n, k, max_cores=None, fp32_dest_acc_en=False):
-    """L1 memory config that makes every core's region of C its own shard, or None.
-
-    With it compute packs results straight into the output tensor and nothing is written out.
-    """
-    grid = device.compute_with_storage_grid_size()
-    plan = make_plan(m, n, k, min(max_cores or grid.x * grid.y, grid.x * grid.y), grid.x, fp32_dest_acc_en, grid.y)
+def _output_config(plan, grid):
+    """Memory config of C for output_memory_config, or None if the plan has none."""
     if not _in_grid(plan, grid.x, grid.y):
         return None
     c_grid = ttnn.CoreRangeSet(
@@ -351,6 +369,28 @@ def output_memory_config(device, m, n, k, max_cores=None, fp32_dest_acc_en=False
         ttnn.BufferType.L1,
         ttnn.ShardSpec(c_grid, c_shard, ttnn.ShardOrientation.ROW_MAJOR),
     )
+
+
+def input_memory_configs(device, m, n, k, max_cores=None, fp32_dest_acc_en=False, relay=False):
+    """L1 memory configs that put every operand strip on its multicast sender, or None.
+
+    With these configs no operand tile is read before it is sent. They exist when the regions
+    fit the grid (see _core_layout): A strips then sit on grid column 0 and B strips on grid row 0.
+
+    relay asks for the relay placement instead (see R16Plan.relay and _relay_owners); r16_matmul
+    runs in relay mode when it is given tensors placed that way. None if the plan cannot relay.
+    """
+    plan = _sharded_plan(device, m, n, k, max_cores, fp32_dest_acc_en)
+    return _input_configs(plan, device.compute_with_storage_grid_size(), relay)
+
+
+def output_memory_config(device, m, n, k, max_cores=None, fp32_dest_acc_en=False):
+    """L1 memory config that makes every core's region of C its own shard, or None.
+
+    With it compute packs results straight into the output tensor and nothing is written out.
+    """
+    plan = _sharded_plan(device, m, n, k, max_cores, fp32_dest_acc_en)
+    return _output_config(plan, device.compute_with_storage_grid_size())
 
 
 def _strip_owners(tensor, expected_config, owners):
@@ -490,7 +530,7 @@ def _relay_args(device, plan):
     return a_args, b_args
 
 
-def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores=None):
+def build_program(a, b, c, plan, math_fidelity, device, preload=False):
     """Build the ProgramDescriptor.
 
     preload makes compute wait for all operand tiles first; it is for timing the kernel alone.
@@ -502,12 +542,12 @@ def build_program(a, b, c, plan, math_fidelity, device, preload=False, max_cores
     a_groups, b_groups = _strip_groups(plan, coords)
     m, n, k = plan.mt * TILE_DIM, plan.nt * TILE_DIM, plan.kt * TILE_DIM
     fp32 = plan.fp32_dest_acc_en
-    sharded = input_memory_configs(device, m, n, k, max_cores, fp32) or (None, None)
-    relayed = input_memory_configs(device, m, n, k, max_cores, fp32, relay=True)
+    sharded = _input_configs(plan, grid) or (None, None)
+    relayed = _input_configs(plan, grid, relay=True)
     relay = relayed is not None and (a.memory_config(), b.memory_config()) == relayed
     a_owners = _strip_owners(a, sharded[0], _owners(plan)[0])
     b_owners = _strip_owners(b, sharded[1], _owners(plan)[1])
-    out_config = output_memory_config(device, m, n, k, max_cores, fp32)
+    out_config = _output_config(plan, grid)
     out_in_place = out_config is not None and c.memory_config() == out_config
     out_defines = [("R16_OUT_IN_PLACE", "1")] if out_in_place else []
     slow_math = FIDELITY_PHASES[math_fidelity] >= 3
@@ -714,11 +754,18 @@ def r16_matmul(
     device = a.device()
     grid = device.compute_with_storage_grid_size()
     max_cores = min(max_cores or grid.x * grid.y, grid.x * grid.y)
-    plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y)
+    # The plan made for sharded operands when a tensor is placed as it asks, else the plan for
+    # unsharded ones. The two differ only for some N (see make_plan).
+    plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y, sharded=True)
+    placed = [config for config in (a.memory_config(), b.memory_config(), memory_config) if config is not None]
+    asked = [*(_input_configs(plan, grid) or ()), *(_input_configs(plan, grid, relay=True) or ())]
+    asked.append(_output_config(plan, grid))
+    if not any(config == wanted for config in placed for wanted in asked if wanted is not None):
+        plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y)
 
     out_shape = list(a.shape)[:-2] + [m, n]
     c = ttnn.allocate_tensor_on_device(
         ttnn.Shape(out_shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config or ttnn.DRAM_MEMORY_CONFIG
     )
-    program = build_program(a, b, c, plan, math_fidelity, device, preload, max_cores)
+    program = build_program(a, b, c, plan, math_fidelity, device, preload)
     return ttnn.generic_op([a, b, c], program)

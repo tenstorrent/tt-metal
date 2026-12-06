@@ -109,7 +109,7 @@ def run_case(device, m, n, k, fidelity_name, mem, runs, max_cores, with_stock, p
         mem_config = ttnn.DRAM_MEMORY_CONFIG
         out_config = output_memory_config(device, m, n, k, max_cores, fp32) if mem == "sharded" else mem_config
     grid = device.compute_with_storage_grid_size()
-    plan = make_plan(m, n, k, max_cores or grid.x * grid.y, grid.x, fp32)
+    plan = make_plan(m, n, k, max_cores or grid.x * grid.y, grid.x, fp32, sharded=mem in ("sharded", "sharded-in"))
 
     a = torch.randn(1, 1, m, k).to(torch.bfloat16)
     b = torch.randn(1, 1, k, n).to(torch.bfloat16)
