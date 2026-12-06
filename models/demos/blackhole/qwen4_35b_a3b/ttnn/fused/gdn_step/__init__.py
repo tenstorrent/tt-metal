@@ -34,6 +34,11 @@ KERNEL_ROOT = "models/demos/blackhole/qwen4_35b_a3b/ttnn/fused"
 
 
 def kernel_source(file: str) -> str:
+    override = os.environ.get(
+        "QWEN4_GDN_KERNEL_DIR"
+    )  # the sim ladder's deliberately-broken kernel copies (tests/perf/gdn/snapout_mutants.sh); never set in the model
+    if override:
+        return os.path.join(override, file)
     relative = f"{KERNEL_ROOT}/{NAME}/kernels/{file}"
     if not (fp.REPO_ROOT / relative).is_file():
         raise FileNotFoundError(f"fused kernel source {relative} is absent under {fp.REPO_ROOT}")
@@ -115,6 +120,42 @@ CB_STATE_B, CB_SMM_B = 20, 21  # the NoC-1 part of the state (SPLIT_TILES), same
 CB_STATE, CB_SMM = 7, 28  # one allocation: copy-only view (exact fp32 unpack) and matmul-operand view
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
 FP32_COPY_CBS = (5, 7, 18, 19, 22) + ((CB_STATE_B,) if SPLIT_TILES else ())
+
+DEPTH_IN_ITEMS_ENV = "QWEN4_GDN_DEPTH_IN_ITEMS"
+
+
+def depth_in_items_enabled() -> bool:
+    """Opt-in (default off: it changes the default CB allocation).  ``QWEN4_GDN_DEPTH_IN_ITEMS=1`` sizes the state-in CBs (CB_STATE / CB_SMM and the NoC-1 part) for the busiest
+    core's item count instead of the fixed ``DEPTH_IN``: one item per core at B <= 8 (frees 128 KB per core), two at B = 16, three at B = 32 (nothing freed).  Host only: the
+    kernels take the page counts from the CB descriptors; the writer still prefetches every item (needs depth >= items, asserted in ``run``).
+    """
+    return os.environ.get(DEPTH_IN_ITEMS_ENV, "0") == "1"
+
+
+def state_depth(max_items: int) -> int:
+    return max_items if depth_in_items_enabled() else DEPTH_IN
+
+
+def state_allocs(depth_in: int):
+    """The four fp32 state allocations ``[(ids, tiles)]`` (several ids over one allocation = alias views): state in (copy view + matmul view), its NoC-1 part, new state, its NoC-1 part."""
+    allocs = [((CB_STATE, CB_SMM), (STATE_TILES - SPLIT_TILES) * depth_in)]
+    if SPLIT_TILES:
+        allocs.append(((CB_STATE_B, CB_SMM_B), SPLIT_TILES * depth_in))
+    allocs.append(((CB_SNEW, CB_OUTS), (STATE_TILES - OUT_SPLIT) * DEPTH_OUT))
+    if OUT_SPLIT:
+        allocs.append(((CB_SNEW_B, CB_OUTS_B), OUT_SPLIT * DEPTH_OUT))
+    return allocs
+
+
+def l1_bytes(depth_in: int) -> int:
+    """Static CB bytes of one core (any item count): the CB region ends at ``CB_REGION_START + l1_bytes`` (base a320f0de5e3, p3, DEPTH_OUT 2: 753,664 B, ends at 866,240)."""
+    tile = {BF16: 2048, FP32: 4096}
+    return sum(tile[d] * p for _, d, p in CBS) + sum(t * tile[FP32] for _, t in state_allocs(depth_in))
+
+
+CB_REGION_START = (
+    112576  # where the static CB region begins in the 40-layer model (= gdn_step2.MODEL_L1_BUDGET's constant)
+)
 
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
@@ -230,13 +271,78 @@ def bank_placed_work(rows, mesh):
     return work
 
 
-def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=None):
+SNAPOUT_ENV = "QWEN4_GDN_SNAPOUT"
+ROWBASE_ENV = "QWEN4_GDN_ROWBASE"
+
+
+def rowbase_enabled() -> bool:
+    """b2-gdn L-B (default OFF): the V2 / V1 two-row mixers run call 2 on the SAME projection with ``in_row_base = B`` (the kernel reads the d rows as lanes 0..B-1) and
+    write its gated rows into rows B..2B-1 of the same out tensor (``out_row_base = B``): no ``shift.up`` / ``shift.down`` / ``add`` programs.
+    """
+    return os.environ.get(ROWBASE_ENV, "0") == "1"
+
+
+def check_row_bases(rows, in_row_base, out_row_base) -> None:
+    for name, base in (("in_row_base", in_row_base), ("out_row_base", out_row_base)):
+        if not isinstance(base, int) or base < 0 or rows + base > fp.TILE:
+            raise ValueError(
+                f"gdn_step {name} must be an int with rows + base <= {fp.TILE} (one tile of lane rows), got {base} at rows {rows}"
+            )
+    if in_row_base and in_row_base < rows:
+        raise ValueError(
+            f"gdn_step in_row_base {in_row_base} < rows {rows}: the in-place row shift needs sources (rows >= base) disjoint from the lanes"
+        )
+
+
+def snapout_enabled() -> bool:
+    """b2-gdn L-A (default OFF): the V2 / V1 two-row mixers let call 1 write S1 straight into the snapshot tensor and call 2 read it from there and write S2 into the
+    state (``recurrent_out``), instead of an in-place call, a state -> snap ``ttnn.copy`` and a second in-place call."""
+    return os.environ.get(SNAPOUT_ENV, "0") == "1"
+
+
+def check_state_out(recurrent, recurrent_out) -> None:
+    """``recurrent_out`` must be a different buffer with the SAME layout as ``recurrent`` (one accessor description, two bases): the kernels build the write accessor
+    from the read accessor's compile-time args."""
+    if recurrent_out.buffer_address() == recurrent.buffer_address():
+        raise ValueError(
+            "gdn_step recurrent_out must be a different buffer than recurrent (omit it for the in-place update)"
+        )
+    same = (
+        tuple(recurrent_out.shape) == tuple(recurrent.shape)
+        and recurrent_out.dtype == recurrent.dtype
+        and recurrent_out.layout == recurrent.layout
+        and recurrent_out.memory_config() == recurrent.memory_config()
+    )
+    if not same or fp.accessor_args(recurrent_out) != fp.accessor_args(recurrent):
+        raise ValueError(
+            "gdn_step recurrent_out must have the shape, dtype, layout and memory config of recurrent: "
+            f"{tuple(recurrent_out.shape)} {recurrent_out.memory_config()} vs {tuple(recurrent.shape)} {recurrent.memory_config()}"
+        )
+
+
+def run(
+    projected,
+    older,
+    newest,
+    taps,
+    constants,
+    norm,
+    recurrent,
+    out,
+    rows=None,
+    recurrent_out=None,
+    in_row_base=None,
+    out_row_base=None,
+):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
     this token lands in, [1,1,rows,2048] bf16; ``taps`` 4 x [1,1,1,2048] bf16; ``constants`` from ``constant_tiles``;
     ``norm`` [1,1,1,128] bf16; ``recurrent`` [rows,8,128,128] fp32 (updated in place); ``out`` [1,1,rows,1024] bf16
     (any memory layout the TensorAccessor addresses).  ``rows`` (live lanes, default = the logical rows of ``projected``): pass it with a
-    full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT)."""
+    full 32-row ``projected`` that cannot be viewed as ``[1,1,rows,W]`` (a sharded projection, QWEN4_GDN_DIRECT).  ``recurrent_out`` (L-A): another state tensor
+    of the same layout that receives the NEW state; ``recurrent`` is then only read (not updated in place).  ``in_row_base`` / ``out_row_base`` (L-B; give either or both):
+    lane L reads projection tile row L + in_row_base and writes its gated row to out tile row L + out_row_base (default 0); ``out`` keeps every other row.
+    """
 
     if rows is None:
         rows = fp.rows_of(projected)
@@ -250,6 +356,12 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         )
     if len(older) != 3 or len(taps) != 4:
         raise ValueError("gdn_step takes three older ring slots and four taps")
+    if recurrent_out is not None:
+        check_state_out(recurrent, recurrent_out)
+    row_bases = in_row_base is not None or out_row_base is not None
+    if row_bases:
+        in_row_base, out_row_base = in_row_base or 0, out_row_base or 0
+        check_row_bases(rows, in_row_base, out_row_base)
     mesh = projected.device()
     # head-major items, one head per core: the conv / l2 norm / k^T of a head are built once per core and shared by its lanes
     items = [(lane, head) for head in range(HEADS) for lane in range(rows)]
@@ -262,6 +374,7 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         else head_major_work(rows, mesh)
     )
     cores = fp.core_set(work)
+    depth_in = state_depth(max(w.count for w in work))
 
     def pairs(w):
         return [value for item in items[w.start : w.start + w.count] for value in item]
@@ -280,6 +393,18 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
     ]
     writer_cta = [rows, *fp.accessor_args(recurrent), *fp.accessor_args(out)]
     writer_addrs = [recurrent.buffer_address(), out.buffer_address()]
+    out_defines, reader_state_out, writer_state_out = [], [], []
+    if (
+        recurrent_out is not None
+    ):  # L-A: reader arg after write_flags, writer arg after the out address (kernels: GDN_STATE_OUT)
+        out_defines = [("GDN_STATE_OUT", "1")]
+        reader_state_out = writer_state_out = [recurrent_out.buffer_address()]
+    reader_row_base, writer_row_base = [], []
+    if (
+        row_bases
+    ):  # L-B: reader arg after the state_out one, writer arg after the state_out one (kernels: GDN_ROW_BASES)
+        out_defines.append(("GDN_ROW_BASES", "1"))
+        reader_row_base, writer_row_base = [in_row_base], [out_row_base]
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
     head_defines = [("GDN_VALUE_HEADS", str(HEADS)), ("GDN_QK_HEADS", str(QK_HEADS))]
@@ -292,7 +417,7 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
     if STATE_IN_WRITER:
         # the writer blocks on the CB space while it prefetches: every item must fit, or it would wait on a state write
         assert (
-            max(w.count for w in work) <= DEPTH_IN
+            max(w.count for w in work) <= depth_in
         ), f"QWEN4_GDN_STATE_IN_WRITER needs DEPTH_IN >= {max(w.count for w in work)}"
         head_defines.append(("GDN_STATE_IN_WRITER", "1"))
     if int(
@@ -328,48 +453,16 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
-    # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM)
-    split_tiles = SPLIT_TILES
-    cbs.append(
-        ttnn.CBDescriptor(
-            total_size=(STATE_TILES - split_tiles) * DEPTH_IN * fp.TILE_BYTES[FP32],
-            core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_STATE, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                ttnn.CBFormatDescriptor(buffer_index=CB_SMM, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-            ],
-        )
-    )
-    if split_tiles:
+    # the state read by the reader: copy_tile consumes it exact (CB_STATE), the k read-out matmul sees the same tiles (CB_SMM); the new state is read back by the compute
+    # (CB_SNEW) and drained by the writer (CB_OUTS): one allocation each, and the same for the tiles of the NoC-1 splits
+    for ids, tiles in state_allocs(depth_in):
         cbs.append(
             ttnn.CBDescriptor(
-                total_size=split_tiles * DEPTH_IN * fp.TILE_BYTES[FP32],
+                total_size=tiles * fp.TILE_BYTES[FP32],
                 core_ranges=cores,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=CB_STATE_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                    ttnn.CBFormatDescriptor(buffer_index=CB_SMM_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                ],
-            )
-        )
-    # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
-    cbs.append(
-        ttnn.CBDescriptor(
-            total_size=(STATE_TILES - OUT_SPLIT) * DEPTH_OUT * fp.TILE_BYTES[FP32],
-            core_ranges=cores,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_SNEW, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                ttnn.CBFormatDescriptor(buffer_index=CB_OUTS, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-            ],
-        )
-    )
-    if OUT_SPLIT:  # the same for the tiles the reader RISC writes
-        cbs.append(
-            ttnn.CBDescriptor(
-                total_size=OUT_SPLIT * DEPTH_OUT * fp.TILE_BYTES[FP32],
-                core_ranges=cores,
-                format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=CB_SNEW_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
-                    ttnn.CBFormatDescriptor(buffer_index=CB_OUTS_B, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                    ttnn.CBFormatDescriptor(buffer_index=i, data_format=FP32, page_size=fp.TILE_BYTES[FP32])
+                    for i in ids
                 ],
             )
         )
@@ -382,15 +475,18 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         READER,
         cores,
         reader_cta,
-        [(w.core, [*reader_addrs, w.count, write_flags(w), *pairs(w)]) for w in work],
-        defines=head_defines,
+        [
+            (w.core, [*reader_addrs, w.count, write_flags(w), *reader_state_out, *reader_row_base, *pairs(w)])
+            for w in work
+        ],
+        defines=[*head_defines, *out_defines],
     )
     writer = fp.writer_kernel(
         WRITER,
         cores,
         writer_cta,
-        [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work],
-        defines=[*defines, *head_defines],
+        [(w.core, [*writer_addrs, *writer_state_out, *writer_row_base, w.count, *pairs(w)]) for w in work],
+        defines=[*defines, *head_defines, *out_defines],
     )
     compute = fp.compute_kernel(
         COMPUTE,
@@ -403,7 +499,16 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out, rows=No
         unpack_to_dest_fp32=FP32_COPY_CBS,
         opt_level=os.environ.get("QWEN4_GDN_OPT") or None,  # bench knob (b2-gdn WP1): default = the JIT default (O3)
     )
-    io = [projected, *older, *taps, constants, norm, recurrent, newest]
+    io = [
+        projected,
+        *older,
+        *taps,
+        constants,
+        norm,
+        recurrent,
+        newest,
+        *([recurrent_out] if recurrent_out is not None else []),
+    ]
     fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs))
     return out
 

@@ -48,6 +48,20 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #ifndef GDN_STATE_WRITE_IN_READER
 #define GDN_STATE_WRITE_IN_READER 0
 #endif
+// 1: the new state goes to a SECOND state tensor with the same layout (runtime arg after write_flags): this kernel's
+// state READS keep the first, its state WRITES (OUT_SPLIT tail, WRITE_IN_READER) use the second; 0: in place (see
+// writer.cpp)
+#ifndef GDN_STATE_OUT
+#define GDN_STATE_OUT 0
+#endif
+// 1 (b2-gdn L-B): runtime arg in_row_base (after the state_out arg, if any): the projection rows of lane L are read
+// from tile row L + in_row_base (the d rows of a two-row round, no shift.up program): the conv tiles are shifted in
+// place in L1 after their read (own lanes; all lanes for the tiles this core writes into the newest ring slot), the
+// a/b/z sub-row reads take the shifted source row.  The writer's out_row_base is the output side (writer.cpp).  0: lane
+// L reads row L.
+#ifndef GDN_ROW_BASES
+#define GDN_ROW_BASES 0
+#endif
 // the last GDN_STATE_SPLIT_TILES tiles of every item's state: read here (NoC 1) into cb_stateb (see writer.cpp)
 #ifndef GDN_STATE_SPLIT_TILES
 #define GDN_STATE_SPLIT_TILES 0
@@ -107,6 +121,26 @@ void fill_words(uint32_t l1_addr, uint32_t words, uint32_t value) {
         dst[k] = value;
     }
 }
+
+// Byte offset of tile row r (32 x 32 bf16 tile = 4 faces of 16 x 16): its left 16 columns, the right 16 are one face
+// (512 B) further.
+constexpr uint32_t tile_row_offset(uint32_t r) { return ((r >> 4) * 2) * 512 + (r & 15) * 32; }
+
+#if GDN_ROW_BASES
+// rows lo..hi of the tile page at page_l1 <- rows lo + base .. hi + base, in place (base > hi: sources and destinations
+// are disjoint)
+void shift_tile_rows(uint32_t page_l1, uint32_t lo, uint32_t hi, uint32_t base) {
+    for (uint32_t r = lo; r <= hi; ++r) {
+        for (uint32_t half = 0; half < 2; ++half) {
+            CoreLocalMem<volatile uint32_t> dst(page_l1 + tile_row_offset(r) + half * 512);
+            CoreLocalMem<volatile uint32_t> src(page_l1 + tile_row_offset(r + base) + half * 512);
+            for (uint32_t w = 0; w < 8; ++w) {
+                dst[w] = src[w];
+            }
+        }
+    }
+}
+#endif
 
 // The L1 bases of an item's conv inputs: P, S and T reserved for the whole item.
 struct ConvInputs {
@@ -255,6 +289,12 @@ void kernel_main() {
     // bit 0: this core writes its head's v tiles into the newest ring slot, bit 1: also the q/k tiles (one core per
     // tile)
     const uint32_t write_flags = get_arg_val<uint32_t>(arg++);
+#if GDN_STATE_OUT
+    const uint32_t state_out_addr = get_arg_val<uint32_t>(arg++);
+#endif
+#if GDN_ROW_BASES
+    const uint32_t in_row_base = get_arg_val<uint32_t>(arg++);
+#endif
 
     constexpr auto projected_args = TensorAccessorArgs<1>();
     constexpr auto slot0_args = TensorAccessorArgs<projected_args.next_compile_time_args_offset()>();
@@ -280,6 +320,11 @@ void kernel_main() {
     const auto dtna = TensorAccessor(dtna_args, dtna_addr);
     const auto norm = TensorAccessor(norm_args, norm_addr);
     const auto state = TensorAccessor(state_args, state_addr);
+#if GDN_STATE_OUT
+    const auto state_w = TensorAccessor(state_args, state_out_addr);  // same layout, other base: the writes only
+#else
+    const auto& state_w = state;
+#endif
     const auto newest = TensorAccessor(newest_args, newest_addr);
 
     const Noc noc;
@@ -312,12 +357,17 @@ void kernel_main() {
                 for (uint32_t i = 0; i < items; ++i) {
                     const uint32_t lane = get_arg_val<uint32_t>(arg_items0 + 2 * i);
                     const uint32_t row_offset = ((lane >> 4) * 2) * face_bytes + (lane & 15) * half_row_bytes;
+#if GDN_ROW_BASES
+                    const uint32_t src_row_offset = tile_row_offset(lane + in_row_base);
+#else
+                    const uint32_t src_row_offset = row_offset;
+#endif
                     for (uint32_t tile = 0; tile < 2; ++tile) {
                         noc.async_read(
                             projected,
                             CoreLocalMem<uint32_t>(ab_l1),
                             half_row_bytes,
-                            {.page_id = a_tile + tile, .offset_bytes = row_offset},
+                            {.page_id = a_tile + tile, .offset_bytes = src_row_offset},
                             {.offset_bytes = tile * bf16_tile_bytes + row_offset});
                     }
                 }
@@ -403,6 +453,19 @@ void kernel_main() {
                     noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the
                                                // newest slot
                 }
+#if GDN_ROW_BASES
+                if (in_row_base) {  // tile t landed (barrier above): the lane rows come from rows + in_row_base before
+                                    // the compute and the newest-slot write see the page
+                    constexpr uint32_t rows_ct = get_compile_time_arg_val(0);
+                    const bool writes = write_flags & (t < 2 * head_tiles ? 2u : 1u);
+                    invalidate_l1_cache();
+                    shift_tile_rows(
+                        conv_l1.projected + t * bf16_tile_bytes,
+                        writes ? 0 : get_arg_val<uint32_t>(arg_items0),
+                        writes ? rows_ct - 1 : get_arg_val<uint32_t>(arg_items0 + 2 * (items - 1)),
+                        in_row_base);
+                }
+#endif
                 if constexpr (!skip_newest) {
                     if (write_flags & (t < 2 * head_tiles ? 2u : 1u)) {
                         noc.async_write(
@@ -513,13 +576,18 @@ void kernel_main() {
                 for (uint32_t i = 0; i < items; ++i) {
                     const uint32_t z_lane = get_arg_val<uint32_t>(arg_items0 + 2 * i);
                     const uint32_t row_offset = ((z_lane >> 4) * 2) * face_bytes + (z_lane & 15) * half_row_bytes;
+#if GDN_ROW_BASES
+                    const uint32_t src_row_offset = tile_row_offset(z_lane + in_row_base);
+#else
+                    const uint32_t src_row_offset = row_offset;
+#endif
                     for (uint32_t c = 0; c < head_tiles; ++c) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             noc.async_read(
                                 projected,
                                 CoreLocalMem<uint32_t>(z_l1),
                                 half_row_bytes,
-                                {.page_id = z_pages[c], .offset_bytes = row_offset + half * face_bytes},
+                                {.page_id = z_pages[c], .offset_bytes = src_row_offset + half * face_bytes},
                                 {.offset_bytes = c * bf16_tile_bytes + row_offset + half * face_bytes});
                         }
                     }
@@ -550,7 +618,7 @@ void kernel_main() {
             for (uint32_t c = 0; c < (skip_state_write ? 0 : split_tiles * fp32_tile_bytes / state_chunk); ++c) {
                 noc.async_write(
                     outsb,
-                    state,
+                    state_w,
                     state_chunk,
                     {.offset_bytes = c * state_chunk},
                     {.page_id =
@@ -572,7 +640,7 @@ void kernel_main() {
                 for (uint32_t c = 0; c < head_state_tiles * fp32_tile_bytes / state_chunk; ++c) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state,
+                        state_w,
                         state_chunk,
                         {.offset_bytes = c * state_chunk},
                         {.page_id =
@@ -582,8 +650,8 @@ void kernel_main() {
                 for (uint32_t t = 0; t < head_state_tiles; ++t) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state,
-                        state.get_aligned_page_size(),
+                        state_w,
+                        state_w.get_aligned_page_size(),
                         {.offset_bytes = t * fp32_tile_bytes},
                         {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
                 }
