@@ -6,6 +6,8 @@
 # or signals a scoring process itself. A row another list's driver holds (the 36-row list of 12-05 21:27 PST) gets a
 # second log beside the first (<clip>.dd.r2.log); the tables read every log under vb/.
 # Usage: vb1388.sh <tag> "<arms>" "<seeds>" [dd]       (dd: only the dynamic_degree lists)
+#        vb1388.sh <tag> "<arms>" "<seeds>" mirror     (only copies second-log scores into the first logs, once a
+#                                                       minute until log/vb-<tag>.done exists, at most 2 hours)
 # Ends when every list's call has ended; then writes log/vb-<tag>.done. Run again: rows with a score are skipped.
 set -u
 T=/home/smarton/fasth3/tt-metal/tt-project
@@ -28,6 +30,23 @@ for a in $ARMS; do
     done
 done
 [ ${#rows[@]} -gt 0 ] || { say "no clip to score"; exit 1; }
+
+# a score that landed in the second log also goes into the first when that has none, so the driver that holds the
+# first log does not score the clip again (it looks for a score before it starts a row)
+mirror() {
+    local n
+    for n in "${rows[@]}"; do
+        if scored "$G/vb/$n.dd.r2.log" && ! scored "$G/vb/$n.dd.log"; then grep -m 1 '^VB ' "$G/vb/$n.dd.r2.log" >> "$G/vb/$n.dd.log"; fi
+    done
+}
+if [ "$ONLY" = mirror ]; then
+    for _ in $(seq 120); do
+        mirror
+        [ -e "$G/log/vb-$TAG.done" ] && exit 0
+        sleep 60
+    done
+    exit 0
+fi
 
 pids=()
 if [ "$ONLY" != dd ]; then
@@ -67,16 +86,20 @@ for f in "$G"/vb/list-"$TAG"-dd[0-9]*.txt; do
     "$S" --exabox --list "$f" > "$G/log/score-${j#list-}.log" 2>&1 &
     pids+=($!)
     say "dynamic_degree list $j: $(wc -l < "$f") clips (log/score-${j#list-}.log)"
-    sleep 5
+    # the next list starts once this one has its exabox job or has given the route up, 4 minutes at most: two calls
+    # that ask for the shared connection in the same seconds sent one of them to blx04's places (cmotion, 22:27 PST)
+    for _ in $(seq 24); do
+        grep -qs 'exabox job=\|not usable' "$G/log/score-${j#list-}.log" && break
+        sleep 10
+    done
 done
+( while :; do mirror; sleep 60; done ) &
+mp=$!
 
 bad=0
 for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || bad=$((bad + 1)); done
-# a score that landed in the second log also goes into the first when that has none, so the driver that holds the
-# first log does not score the clip again
-for n in "${rows[@]}"; do
-    if scored "$G/vb/$n.dd.r2.log" && ! scored "$G/vb/$n.dd.log"; then grep -m 1 '^VB ' "$G/vb/$n.dd.r2.log" >> "$G/vb/$n.dd.log"; fi
-done
+kill "$mp" 2> /dev/null
+mirror
 got=0
 for n in "${rows[@]}"; do if scored "$G/vb/$n.dd.log" || scored "$G/vb/$n.dd.r2.log"; then got=$((got + 1)); fi; done
 say "ended: dynamic_degree on $got of ${#rows[@]} clips; $bad list call(s) failed"
