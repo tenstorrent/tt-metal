@@ -26,7 +26,12 @@ constexpr uint32_t heads_per_group = get_compile_time_arg_val(6);   // heads res
 constexpr uint32_t num_out_groups = get_compile_time_arg_val(7);    // output groups; score [B, num_out_groups, Sq, T]
 constexpr uint32_t block_tiles = get_compile_time_arg_val(8);       // block-max-pool width in k-tiles; 0 = no pooling
 constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(9);  // query tokens represented by one K row
-constexpr uint32_t num_dim_args = 10;
+// The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
+// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
+// scratch row pitch for them (see writer_indexer_score.cpp).
+constexpr bool block_max_out = get_compile_time_arg_val(10) != 0;
+constexpr uint32_t block_max_row_bytes = get_compile_time_arg_val(11);
+constexpr uint32_t num_dim_args = 12;
 
 // Heads summed per output plane. num_out_groups==1 sums all heads into one plane; >1 partitions into
 // num_out_groups groups of reduce_heads each, summed within a group (per-group planes).
@@ -47,6 +52,7 @@ constexpr uint32_t cb_acc_strip = get_compile_time_arg_val(num_dim_args + iscore
 constexpr uint32_t cb_out_strip = get_compile_time_arg_val(num_dim_args + iscore::cb_out_strip_arg);
 constexpr uint32_t cb_scaler = get_compile_time_arg_val(num_dim_args + iscore::cb_scaler_arg);
 constexpr uint32_t cb_pool_scratch = get_compile_time_arg_val(num_dim_args + iscore::cb_pool_scratch_arg);
+constexpr uint32_t cb_block_max = get_compile_time_arg_val(num_dim_args + iscore::cb_block_max_arg);
 
 // Dim args + CB indices are common to all kernels; per-kernel compile-time args start here.
 constexpr uint32_t num_common_ct_args = num_dim_args + iscore::num_cb_args;

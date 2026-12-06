@@ -45,7 +45,10 @@ struct TopkLargeIndicesDeviceOperation {
         const std::optional<Tensor>& valid_end_tensor = std::nullopt,
         // NoC the reader streams the input from DRAM on (the writer takes the other). nullopt = the arch's
         // preferred DRAM-read NoC.
-        std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+        std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+        // Two-level selection; see tensor_args_t and operation_attributes_t.
+        const std::optional<Tensor>& block_max_tensor = std::nullopt,
+        uint32_t two_level_cutover = 0);
 };
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
@@ -67,6 +70,12 @@ Tensor topk_large_indices(
     const std::optional<Tensor>& valid_end_tensor = std::nullopt,
     // NoC the reader streams the input from DRAM on (the writer takes the other). nullopt = the arch's
     // preferred DRAM-read NoC. Pick the NoC a concurrently running program uses less.
-    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+    // Two-level selection for long rows from block_max_tensor, the [rows, ceil(n/32)] maxima of the input's 32-key
+    // blocks: the top 2048 blocks by their maxima first, then the exact top k among their keys. Needs k in
+    // (1024, 2048] and a last dimension in [65568, 2097152] that is a multiple of 32. Rows whose search length is
+    // below two_level_cutover run single-level.
+    const std::optional<Tensor>& block_max_tensor = std::nullopt,
+    uint32_t two_level_cutover = 0);
 
 }  // namespace ttnn::experimental

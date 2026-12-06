@@ -11,6 +11,7 @@ from loguru import logger
 from tt_py_test_utils_common.utility_functions import skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 from tests.ttnn.utils_for_testing import assert_equal
+from tests.ttnn.nightly.unit_tests.operations.experimental.topk_two_level_reference import block_maxima
 
 pytestmark = [
     pytest.mark.use_module_device,
@@ -1464,31 +1465,40 @@ def test_topk_large_indices_one_core_segmented_rows(device, k, num_chunks, tail_
 
 
 @pytest.mark.parametrize(
-    "num_rows,n,k",
+    "num_rows,n,k,two_level",
     [
-        (None, 36 * 2048 - 7, 2048),  # a later segment of four chunks round-trips the accumulator through L1
-        (3, 102400, 2048),  # halves of a row merged over the NoC
+        ("cores", 36 * 2048 - 7, 2048, False),  # a later segment of four chunks round-trips the accumulator through L1
+        (3, 102400, 2048, False),  # halves of a row merged over the NoC
+        ("cores+1", 36 * 2048 - 7, 2048, False),  # a whole row, then a held half, on the split body
+        (160, 131_072, 2048, True),  # two-level selection from block maxima, then also a single-level top-k
     ],
-    ids=["seg_36_acc", "split_3"],
+    ids=["seg_36_acc", "split_3", "whole_then_half", "two_level"],
 )
-def test_topk_large_indices_leaves_the_next_op_intact(device, num_rows, n, k):
+def test_topk_large_indices_leaves_the_next_op_intact(device, num_rows, n, k, two_level):
     # The raw pack/unpack round trips (the L1 accumulator and the survivor transfer) must not leave unpacker state
     # that a later program's init fails to reset.
     grid = device.compute_with_storage_grid_size()
     num_cores = grid.x * grid.y
-    if num_rows is None:
-        num_rows = num_cores
+    num_rows = {"cores": num_cores, "cores+1": num_cores + 1}.get(num_rows, num_rows)
     torch_input = _make_spread_large_index_input(n=n, k=k).repeat(num_rows, 1)
     tt_input = _to_device(torch_input, device)
+    options = {}
+    if two_level:
+        options["block_max_tensor"] = _to_device(block_maxima(torch_input, n).to(torch.bfloat16), device)
     a = torch.randint(-8, 8, (1, 1, 32 * num_cores, 64)).to(torch.bfloat16)
     b = torch.randint(-8, 8, (1, 1, 32 * num_cores, 64)).to(torch.bfloat16)
     tt_a = ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     tt_b = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     for _ in range(3):
-        tt_indices = ttnn.experimental.topk_large_indices(tt_input, k=k)
+        tt_indices = ttnn.experimental.topk_large_indices(tt_input, k=k, **options)
         total = ttnn.to_torch(ttnn.add(tt_a, tt_b))
         assert_equal(total, a + b)
     _assert_topk_matches_torch(torch_input, tt_indices, k)
+    if two_level:
+        # A two-level program right before a single-level one on the same cores: the latter's init must reset the
+        # state the former leaves.
+        ttnn.experimental.topk_large_indices(tt_input, k=k, **options)
+        _assert_topk_matches_torch(torch_input, ttnn.experimental.topk_large_indices(tt_input, k=k), k)
 
 
 @pytest.mark.parametrize("k", [512, 2048])
@@ -1710,3 +1720,29 @@ def test_topk_large_indices_long_rows_ties(device, valid_end, grid):
         )
         if label == "metadata":
             assert not differ, f"end={valid_end} grid={grid}: scalar vs metadata: {len(differ)} rows differ"
+
+
+def test_topk_large_indices_load_order_zero_class(device):
+    """The load order two-level selection relies on: topk_large_indices ranks subnormals of either sign and -0 equal
+    to +0, between -min_normal and +min_normal."""
+    n = 4096
+    words = torch.full((n,), 0xBF80, dtype=torch.int32)
+    zero_class = {10: 0x0001, 20: 0x0040, 30: 0x007F, 40: 0x0000, 50: 0x8000, 60: 0x8001}
+    for position, word in zero_class.items():
+        words[position] = word
+    words[70] = 0x0080
+    words[80] = 0x8080
+    # The control row holds +0 at every zero-class position: both rows must rank the same.
+    control = words.clone()
+    for position in zero_class:
+        control[position] = 0x0000
+    rows = (torch.stack([words, control]) << 16).view(torch.float32).to(torch.bfloat16)
+    out = ttnn.experimental.topk_large_indices(
+        _to_device(rows.reshape(1, 1, 2, n), device), k=16, sub_core_grids=_rect_core_grid(0, 0, 0)
+    )
+    indices, control_indices = ttnn.to_torch(out, dtype=torch.uint32).reshape(2, 16).to(torch.int64).tolist()
+    assert indices[0] == 70
+    assert set(indices[1:7]) == set(zero_class)
+    assert indices[7] == 80
+    # Equal values, so the same tie order as the control: not ranked by magnitude.
+    assert indices[:8] == control_indices[:8]

@@ -19,13 +19,12 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/reduce.h"            // block-max-pool: PoolType / ReduceDim enums
+#include "api/compute/reduce.h"
 #include "api/compute/reduce_custom.h"     // block-max-pool: batched reduce_block_max_row (scaler-resident)
 #include "api/dataflow/circular_buffer.h"  // Device 2.0 CircularBuffer wrapper (cb ops)
 #include "indexer_score_metadata.hpp"
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"  // block-max-pool: compute_kernel_lib::reduce
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
 
@@ -376,38 +375,37 @@ inline void matmul_cols_to_acc(uint32_t head, uint32_t r, uint32_t c_base, uint3
     tile_regs_release();
 }
 
-/** Custom batched block-max-pool (vs compute_kernel_lib::reduce<MAX,REDUCE_ROW> for the pooled path). bf16
- *  MAX+REDUCE_ROW is the FPU/GMPOOL path, so per-output cost beyond the reduce is just acquire/release +
- *  pack. The library reduces ONE block per acquire; this batches ALL blocks_per_unit blocks of a q-row
- *  into one acquire (one DEST reg per block), cutting acquire/release ~blocks_per_unit x. reduce_init's
- *  packer mask puts each block's per-query max in col 0 (writer reads col 0). Requires
- *  blocks_per_unit <= DEST cap (8 half-sync); fall back to the library reduce when it exceeds that. */
-template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb>
-inline void block_max_pool_batched(uint32_t unit_strip) {
+/** Row-max reduce each q-row of a masked unit in blocks of `tiles_per_block` k-tiles: block b's 32 row maxima land
+ *  in column 0 of tile b of that row's push to out_cb (reduce_init's packer mask). One reduce_block_max_row per
+ *  block folds its k-tiles into one DEST register with the 1.0 scaler resident in srcB, and up to a DEST's worth of
+ *  blocks share an acquire (half-sync bf16 DEST, validated on the host). acc stays at the front. */
+template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb, uint32_t tiles_per_block>
+inline void row_block_maxima() {
+    constexpr uint32_t blocks = k_tiles_per_unit / tiles_per_block;
+    constexpr uint32_t dest_tiles = 8;
     CircularBuffer acc(acc_cb);
     CircularBuffer out(out_cb);
-    acc.wait_front(unit_strip);
-    // One reduce_block_max_row per block folds block_tiles k-tiles into DEST[b] in one call, the 1.0
-    // scaler resident in srcB across the block_tiles GMPOOL-MAX ops -- killing the per-reduce_tile
-    // math-thread dispatch overhead that bound the pool. block_tiles is compile-time -> template arg.
-    reduce_block_max_row_init<block_tiles>(acc_cb, scaler_cb, out_cb);
+    acc.wait_front(q_tiles_per_unit * k_tiles_per_unit);
+    reduce_block_max_row_init<tiles_per_block>(acc_cb, scaler_cb, out_cb);
     for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
-        out.reserve_back(blocks_per_unit);
-        tile_regs_acquire();
-        for (uint32_t b = 0; b < blocks_per_unit; ++b) {
-            const uint32_t base = r * k_tiles_per_unit + b * block_tiles;
-            reduce_block_max_row<block_tiles>(acc_cb, scaler_cb, base, b);
+        out.reserve_back(blocks);
+        for (uint32_t b0 = 0; b0 < blocks; b0 += dest_tiles) {
+            const uint32_t n = blocks - b0 < dest_tiles ? blocks - b0 : dest_tiles;
+            tile_regs_acquire();
+            for (uint32_t b = 0; b < n; ++b) {
+                reduce_block_max_row<tiles_per_block>(
+                    acc_cb, scaler_cb, r * k_tiles_per_unit + (b0 + b) * tiles_per_block, b);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < n; ++b) {
+                pack_tile<true>(b, out_cb, b0 + b);
+            }
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t b = 0; b < blocks_per_unit; ++b) {
-            pack_tile<true>(b, out_cb, b);  // DEST[b] (block b col-0 maxes) -> slot b
-        }
-        tile_regs_release();
-        out.push_back(blocks_per_unit);
+        out.push_back(blocks);
     }
     reduce_block_max_row_uninit(acc_cb);
-    acc.pop_front(unit_strip);
 }
 
 /** Stamp the causal -inf mask onto row r's masked suffix [valid, KC) in place (empty when fully valid).
@@ -500,6 +498,7 @@ void kernel_main() {
     // Both 0 on every non-boundary device and in the chunk-aligned case, leaving the diagonal linear.
     uint32_t straddle_q_tile = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleQ);
     uint32_t straddle_jump_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleJump);
+    const uint32_t block_max_from_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::BlockMaxFrom);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_qk);
 
@@ -520,7 +519,7 @@ void kernel_main() {
     matmul_block_init(
         cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
     CircularBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
-    if constexpr (block_pool) {
+    if constexpr (block_pool || block_max_out) {
         CircularBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
     }
 
@@ -690,28 +689,20 @@ void kernel_main() {
                 }
 
                 // PHASE 3 -- emit this plane's output. block_size==0: untilize the QC strips in one
-                // pack_untilize bracket. block-pool: reduce<MAX,REDUCE_ROW> over the masked unit, each block
+                // pack_untilize bracket. block-pool: row-max over the masked unit, each block
                 // folded to one col-0 tile (writer reads col 0). Future keys are -inf so straddling/future
                 // blocks pool correctly.
                 if constexpr (block_pool) {
-                    // Batch all blocks of a q-row into one DEST acquire when they fit (<= 8 half-sync);
-                    // else the library reduce (one acquire per block).
-                    if constexpr (blocks_per_unit <= 8) {
-                        block_max_pool_batched<cb_acc_strip, cb_scaler, cb_out_strip>(unit_strip);
-                    } else {
-                        compute_kernel_lib::reduce<
-                            PoolType::MAX,
-                            ReduceDim::REDUCE_ROW,
-                            cb_acc_strip,
-                            cb_scaler,
-                            cb_out_strip,
-                            compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
-                            compute_kernel_lib::ReduceInputBlockShape::of(
-                                /*rows = blocks/row */ blocks_per_unit,
-                                /*cols = tiles/block */ block_tiles,
-                                /*batches = q-rows */ q_tiles_per_unit));
-                    }
+                    row_block_maxima<cb_acc_strip, cb_scaler, cb_out_strip, block_tiles>();
+                    acc.pop_front(unit_strip);
                 } else {
+                    if constexpr (block_max_out) {
+                        if (kv_len_tiles >= block_max_from_tiles) {
+                            reconfig_data_format(cb_acc_strip, cb_scaler);
+                            pack_reconfig_data_format(cb_block_max);
+                            row_block_maxima<cb_acc_strip, cb_scaler, cb_block_max, 1>();
+                        }
+                    }
                     compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
                 }
             }
