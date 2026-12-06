@@ -133,6 +133,12 @@ def run_g1(mesh, a, builder=None):
     for batch in a.batches.split(","):
         prompts = batch_prompts(a, batch)
         ref = ref_all["tokens"][batch]
+        naive = None
+        if ref_all.get(
+            "pair_dup"
+        ):  # ring: rows u (pair 0) and 16 + u (pair 1) carry prompt u; V2 user u sits on pair u // (B / 2)
+            h = B // 2
+            naive, ref = ref[:B], [ref[16 * (u // h) + u] for u in range(B)]
         for name, p_ok in (("forced", a.p_correct), ("forced_lo", 0.25), ("forced_hi", 0.9), ("own", None)):
             rng = np.random.default_rng(a.seed + len(name))
 
@@ -152,7 +158,13 @@ def run_g1(mesh, a, builder=None):
             ]  # (the reference is longer: users that run ahead consult it)
             n = len(res.rounds)
             acc = np.array([r["acc"] for r in res.rounds])
-            row = dict(ev="g1", batch=batch, drafts=name, mutate=a.mutate, equal=bool(all(same)), per_user_equal=same, rounds=n,
+            if (
+                naive is not None
+            ):  # informational: against the pair-0-only plain run (every user's attention on devices 0, 1)
+                row_naive = dict(equal_pair0_plain=[res.tokens[u] == naive[u][: a.new_tokens] for u in range(B)])
+            else:
+                row_naive = {}
+            row = dict(ev="g1", batch=batch, drafts=name, mutate=a.mutate, equal=bool(all(same)), per_user_equal=same, rounds=n, **row_naive,
                        tokens_per_round_per_user=round(float(1 + acc.mean()), 3), acc_per_user=[round(float(x), 3) for x in acc.mean(0)],
                        **spreads(res.rounds, B), secs=round(time.time() - t0, 1))  # fmt: skip
             res_all[f"{batch}/{name}"] = row

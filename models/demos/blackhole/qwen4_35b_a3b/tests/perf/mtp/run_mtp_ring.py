@@ -42,7 +42,9 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog, MtpV2Model  # noqa: E402
 
-CHIPS = (0, 1, 2, 3)
+CHIPS = tuple(
+    int(c) for c in os.environ.get("RING_CHIPS", "0,1,2,3").split(",")
+)  # RING_CHIPS=2,3,0,1: device d holds converter slice 2,3,0,1 (diagnostics)
 emit = H.emit
 
 
@@ -142,6 +144,69 @@ def run_probe(mesh, a):
     emit(ev="probe_read_all", shape=list(r.shape), identical=bool((r == r[0]).all()))
 
 
+def first_diffs(res_tokens, ref, n):
+    for u, (t, r) in enumerate(zip(res_tokens, ref)):
+        if t != r[:n]:
+            k = next(i for i, (p, q) in enumerate(zip(t, r)) if p != q)
+            emit(ev="first_diff", user=u, index=k, v2=t[max(0, k - 2) : k + 3], plain=r[max(0, k - 2) : k + 3])
+
+
+def run_arprobe(mesh, a):
+    """all_reduce numerics on the ring: is the result of a row independent of the tile row and of WHICH devices hold the nonzero terms?"""
+    pd = msl.PerDevice(mesh)
+    g = torch.Generator().manual_seed(1)
+    ar = lambda ts: ttnn.all_reduce(  # noqa: E731
+        pd.upload(ts, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+        cluster_axis=1,
+        topology=ttnn.Topology.Ring,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    rd = lambda t: ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(4, 32, 2048)
+    # 1. four nonzero terms: row r and row r + 16 hold the same per-device values
+    base = [torch.randn(16, 2048, generator=g).bfloat16().float() * 4 for _ in range(4)]
+    ts = [torch.cat([b, b]).reshape(1, 1, 32, 2048) for b in base]
+    out = rd(ar(ts))
+    emit(
+        ev="arprobe_rows",
+        devices_identical=bool((out == out[0]).all()),
+        rows_lo_hi_equal=bool(torch.equal(out[0, :16], out[0, 16:])),
+        n_diff_elems=int((out[0, :16] != out[0, 16:]).sum()),
+    )
+    # 2. two nonzero terms (a, b) on devices (0, 1) vs the same values on devices (2, 3)
+    a_, b_ = [torch.randn(32, 2048, generator=g).bfloat16().float() for _ in range(2)]
+    z = torch.zeros(32, 2048)
+    outs2 = {}
+    for name, terms in (
+        ("01", [a_, b_, z, z]),
+        ("23", [z, z, a_, b_]),
+        ("02", [a_, z, b_, z]),
+        ("13", [z, a_, z, b_]),
+        ("10", [b_, a_, z, z]),
+        ("32", [z, z, b_, a_]),
+    ):
+        out = rd(ar([t.reshape(1, 1, 32, 2048) for t in terms]))
+        ref = (a_ + b_).bfloat16().float()
+        outs2[name] = out[0]
+        emit(
+            ev="arprobe_two_terms",
+            on_devices=name,
+            devices_identical=bool((out == out[0]).all()),
+            equals_bf16_sum=bool(torch.equal(out[0], ref)),
+            n_diff=int((out[0] != ref).sum()),
+            max_rel_err=float(((out[0] - (a_ + b_)).abs() / (a_ + b_).abs().clamp(min=1e-3)).max()),
+        )
+    emit(ev="arprobe_placement", n_diff_vs_01={k: int((v != outs2["01"]).sum()) for k, v in outs2.items()})
+    # 3. four nonzero terms: different association
+    terms = [torch.randn(32, 2048, generator=g).bfloat16().float() * 4 for _ in range(4)]
+    outs = {}
+    for perm in ((0, 1, 2, 3), (2, 3, 0, 1), (1, 0, 3, 2)):
+        outs[perm] = rd(ar([terms[i].reshape(1, 1, 32, 2048) for i in perm]))[0]
+    emit(
+        ev="arprobe_order",
+        n_diff_vs_identity_order={str(k): int((v != outs[(0, 1, 2, 3)]).sum()) for k, v in outs.items()},
+    )
+
+
 # ------------------------------------------------------------------------------------------------ smoke
 def run_smoke(mesh, a):
     builder = make_builder(mesh, a)
@@ -171,6 +236,7 @@ def run_smoke(mesh, a):
         same = [res.tokens[u] == ref[u][: a.new_tokens] for u in range(B)]
         acc = np.array([r["acc"] for r in res.rounds])
         ok[name] = all(same)
+        first_diffs(res.tokens, ref, a.new_tokens)
         emit(
             ev="smoke_v2_eager",
             drafts=name,
@@ -199,6 +265,66 @@ def run_smoke(mesh, a):
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
     emit(ev="smoke_round_us", round_us=round(rnd, 1), commit_us=round(com, 1))
     emit(ev="smoke_done", ok=all(ok.values()), detail=ok)
+    m.close()
+
+
+# ------------------------------------------------------------------------------------------------ dup
+def run_dup(mesh, a):
+    """Plain ring, B = 32: user u + 16 gets the SAME prompt as user u (pair 1 serves rows 16..31, pair 0 rows 0..15). Do the two pairs give the same tokens?
+    Writes ``--out``: the G1' reference for every B (V2 user u sits on pair u // (B / 2), so its reference row is 16 * (u // (B / 2)) + u).
+    """
+    a.live = 32
+    m = make_builder(mesh, a)(False)
+    out = {}
+    for batch in a.batches.split(","):
+        base = H.batch_prompts(a, batch)[:16]
+        t0 = time.time()
+        res = m.generate(base + base, a.new_tokens + a.margin)
+        out[batch] = res.tokens
+        bad = {}
+        for u in range(16):
+            x, y = res.tokens[u][: a.new_tokens], res.tokens[u + 16][: a.new_tokens]
+            if x != y:
+                bad[u] = next(i for i, (p, q) in enumerate(zip(x, y)) if p != q)
+        emit(
+            ev="dup",
+            batch=batch,
+            layers=a.layers,
+            new_tokens=a.new_tokens,
+            pairs_differ_users=bad,
+            n_differ=len(bad),
+            secs=round(time.time() - t0, 1),
+        )
+        json.dump(
+            dict(live=32, layers=a.layers, new_tokens=a.new_tokens, prompt_len=a.prompt_len, pair_dup=True, tokens=out),
+            open(a.out, "w"),
+        )
+    m.close()
+
+
+def run_dupv2(mesh, a):
+    """V2 on the ring: user h + u gets the SAME prompt as user u (pair 0 serves users 0..h-1, pair 1 users h..2h-1): do the two pairs give the same tokens?"""
+    B, h = a.live, a.live // 2
+    m = make_builder(mesh, a)(True)
+    m.opts.use_trace = False
+    for batch in a.batches.split(","):
+        base = H.batch_prompts(a, batch)[:h]
+        res = m.generate_mtp(base + base, a.new_tokens)
+        bad = {
+            u: next(i for i, (p, q) in enumerate(zip(res.tokens[u], res.tokens[u + h])) if p != q)
+            for u in range(h)
+            if res.tokens[u] != res.tokens[u + h]
+        }
+        emit(
+            ev="dupv2",
+            batch=batch,
+            live=B,
+            layers=a.layers,
+            new_tokens=a.new_tokens,
+            pairs_differ_users=bad,
+            n_differ=len(bad),
+            of=h,
+        )
     m.close()
 
 
@@ -260,7 +386,7 @@ def run_experts(mesh, a):
         m.set_expert_log(None)
         s = log.summary()
         per_layer = {k: v for k, v in s.items() if not k.startswith("per_layer")}
-        emit(ev="experts", batch=batch, live=B, layers=a.layers, decode_rounds=n["rounds"], **per_layer)
+        emit(ev="experts", batch=batch, live=B, model_layers=a.layers, decode_rounds=n["rounds"], **per_layer)
         json.dump(s, open(Path(a.out).with_suffix(f".{batch}.json"), "w"))
     m.close()
 
@@ -268,7 +394,7 @@ def run_experts(mesh, a):
 # ------------------------------------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts"])
+    ap.add_argument("mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe"])
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--layer-ids", default=None)
     ap.add_argument("--live", type=int, default=4)
@@ -302,6 +428,12 @@ def main():
             H.run_plain(mesh, a, builder=make_builder(mesh, a))
         elif a.mode == "g1":
             H.run_g1(mesh, a, builder=make_builder(mesh, a))
+        elif a.mode == "arprobe":
+            run_arprobe(mesh, a)
+        elif a.mode == "dup":
+            run_dup(mesh, a)
+        elif a.mode == "dupv2":
+            run_dupv2(mesh, a)
         elif a.mode == "loop":
             run_loop(mesh, a)
         else:
