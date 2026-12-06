@@ -1307,7 +1307,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_topk_xl": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1315,6 +1315,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1345,7 +1346,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_topk_xl": "perf_topk_xl"},
     },
     "perf_topk_xl_split": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1353,6 +1354,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
