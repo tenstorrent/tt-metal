@@ -16,7 +16,8 @@
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
-SHA=3170ed33b25739852fdc01e2ad2d18bf046d89a6
+# label srv runs the landed key commit; label p2 the head named in p2.head (the default for the cell, piece 2)
+case $LABEL in p2) SHA=$(cat /home/smarton/fasth3/data/t1385/p2.head 2>/dev/null) ;; *) SHA=3170ed33b25739852fdc01e2ad2d18bf046d89a6 ;; esac
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1385; D=$P/t1385; RO=$R
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$RO/jit
@@ -45,7 +46,7 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
-srv) STEM=v1t ;;
+srv|p2) STEM=v1t ;;
 *) echo "T1385_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors

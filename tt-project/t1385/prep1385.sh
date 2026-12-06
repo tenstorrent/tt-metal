@@ -4,7 +4,7 @@
 # kernels of the served matmul switches and of all of them at full fidelity), the ex4 pictures as task 1315's
 # driver fitted them (1344x768) and its cases.json (the prompt). Safe to run again: it skips what is there.
 set -eo pipefail
-SHA=$(git -C /home/smarton/fasth3/tt-metal rev-parse 3170ed33b25739852fdc01e2ad2d18bf046d89a6)
+SHA=$(git -C /home/smarton/fasth3/tt-metal rev-parse ${1:-3170ed33b25739852fdc01e2ad2d18bf046d89a6})
 G=/home/smarton/fasth3/tt-metal; D=/home/smarton/fasth3/data; R=$D/t1385; Q=$D/t1342; T=$R/tree-${SHA:0:12}
 mkdir -p $R/tmp $R/out $R/jit $R/frames
 if [ ! -e $T/COMMIT ]; then

@@ -12,6 +12,9 @@ A plan token is ex4-10-<arm>-s<seed>. Arms (request switches are set per clip an
   one    MINIMAX_H3_PROMPT_KEYFRAMES=1: the same request, asked for.
   zero   MINIMAX_H3_PROMPT_KEYFRAMES=0: a text-only prompt (flavor t2va, no picture), the picture as a VAE keyframe
          alone. Its clips are compared with task #1380's arm text, whose driver replaced the prompt encode by hand.
+Piece 2 (the cell's default): label p2 runs the head in p2.head with the same load; there arm unset must encode
+text-only (the cell, 10 s 1344x768 8 + 3 start picture) and the neighbour arms, key unset, must keep the picture in
+the prompt and the landed head's hashes: fl (first + last frame, 8 + 3), s6 (6 small + 3 full), r2 (8 small + 2 full).
 The driver changes no call of the pipeline: its prompt hook only records what the pipeline asked the encoder for.
 MINIMAX_H3_PROMPT_REUSE=0 on every request: each clip pays its own prompt encode.
 Equal noise: per clip the record holds the sha256 of each noise draw (the request's keyframe, video and audio rows at
@@ -52,7 +55,7 @@ JOB = os.environ.get("T1385_JOB", "")
 PLAN = [t for t in os.environ.get("T1385_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1385_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1385_LOAD_KEYS", "").split())
-MODEL = {"srv": "v1t"}[LABEL]
+MODEL = {"srv": "v1t", "p2": "v1t"}[LABEL]
 PDD = False
 REFINE = 3
 TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3",
@@ -63,6 +66,10 @@ ARMS = {
     "unset": (8, TWO_PASS, 8 + REFINE, 2, None),
     "one": (8, {**TWO_PASS, policy.PROMPT_KEYFRAMES_ENV: "1"}, 8 + REFINE, 2, None),
     "zero": (8, {**TWO_PASS, policy.PROMPT_KEYFRAMES_ENV: "0"}, 8 + REFINE, 2, None),
+    # the cell's neighbours, key unset: their hashes on the piece 2 head equal the landed head's
+    "fl": (8, TWO_PASS, 8 + REFINE, 2, None),
+    "s6": (6, {**TWO_PASS, "MINIMAX_H3_LOWRES_STEPS": "6"}, 6 + REFINE, 2, None),
+    "r2": (8, {**TWO_PASS, "MINIMAX_H3_REFINE_STEPS": "2"}, 8 + 2, 2, None),
 }
 TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736,
             56832, 61184, 66048)  # fmt: skip
@@ -136,10 +143,10 @@ def clip_of(token):
     case, arm, seed = m.group(1), m.group(2), int(m.group(3))
     forwards, env, ran, draws, node = ARMS[arm]
     fr = os.environ["T1385_FRAMES"]
-    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": 10, "kind": "start picture",
+    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": 10, "kind": "first+last frame" if arm == "fl" else "start picture",
             "frames": policy.get_num_frames(10), "forwards": forwards, "env": dict(env), "ran": ran, "draws": draws,
             "node": node, "arm": arm, "seed": seed,
-            "files": {"image": f"{fr}/{case}-first.png"}}  # fmt: skip
+            "files": {"image": f"{fr}/{case}-first.png", **({"last_image": f"{fr}/{case}-last.png"} if arm == "fl" else {})}}  # fmt: skip
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
@@ -231,6 +238,7 @@ def test_t1385(mesh_device):
     assert weights == policy.EROS_MAX_V1_TURBO, weights
     applied = _applied(pipeline)
     want = {"srv": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
+            "p2": {"ff1_fidelity": "LoFi", "qkv_fidelity": "HiFi2", "sdpa_fidelity": "LoFi"},
             "full": {"ff1_fidelity": "HiFi4", "qkv_fidelity": "HiFi4", "sdpa_fidelity": "HiFi4"}}[LABEL]  # fmt: skip
     wrong = {k: applied.get(k) for k, v in want.items() if v.lower() not in str(applied.get(k)).lower()}
     _append("setup.jsonl", {"kind": "matmul check", "want": want, "applied": applied, "wrong": wrong})
@@ -410,7 +418,7 @@ def test_t1385(mesh_device):
         low = next((re.search(r"low-res first stage: (\d+) of (\d+) forwards at latent (\d+x\d+)", x) for x in lines
                     if "low-res first stage" in x), None)  # fmt: skip
         schedule = getattr(pipeline, "_sol_schedule", None)
-        anchors = ("first",)
+        anchors = ("first", "last")[: len(c["files"])]
         try:
             step_cache_default = policy.step_cache_default(asked, pm.video_latent_num_frames(c["frames"]), weights,
                                                            keyframe_anchors=anchors)  # fmt: skip
@@ -448,7 +456,9 @@ def test_t1385(mesh_device):
         if len(req.get("noise_sha256", [])) != c["draws"]:
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         got = req.get("prompt", [])
-        want = ("t2va", 0) if c["arm"] == "zero" else ("fl2va", 1)
+        # on the piece 2 head (label p2) the cell's own request, key unset, is text-only by default
+        text = c["arm"] == "zero" or (c["arm"] == "unset" and LABEL == "p2")
+        want = ("t2va", 0) if text else ("fl2va", len(c["files"]))
         if len(got) != 1 or (got[0]["ran"], got[0]["pictures_in_prompt"]) != want:
             warnings.append(f"the prompt encode is not the arm's: {got}")
         if len(req.get("lcm_steps", [])) < ran_forwards - 2:
