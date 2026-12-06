@@ -67,7 +67,7 @@ def drop_bounds(sv, h3):
     return lo, hi
 
 
-def verdict(sv, h3):
+def motion_verdict(sv, h3):
     """The motion line holds when the drop is at most LIMIT; decided early when the bounds agree."""
     n = len(known(sv)) + len(known(h3))
     lo, hi = drop_bounds(sv, h3)
@@ -139,8 +139,8 @@ def flip_lines(sv, h3):
     return out
 
 
-def note(sv, h3):
-    head = f"ROWS olderos-h3c-motion: {verdict(sv, h3)}. Rule line as written (RULE-H3C10): '{RULE}'. {CLIPS}"
+def motion_note(sv, h3):
+    head = f"ROWS olderos-h3c-motion: {motion_verdict(sv, h3)}. Rule line as written (RULE-H3C10): '{RULE}'. {CLIPS}"
     return "\n".join([head] + score_lines(sv, h3) + [FRAMECHANGE] + flip_lines(sv, h3) + [HOW])
 
 
@@ -149,7 +149,7 @@ def main():
     if sys.argv[1:] == ["count"]:
         print(len(known(sv)) + len(known(h3)))
     else:
-        print(note(sv, h3))
+        print(motion_note(sv, h3))
 
 
 if __name__ == "__main__":
