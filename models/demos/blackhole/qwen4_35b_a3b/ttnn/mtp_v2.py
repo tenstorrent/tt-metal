@@ -937,9 +937,12 @@ class MtpV2Model(Qwen4Model):
         self.opts.use_trace = traced
         rounds = []
         glue4 = "c4" in feed_levels()  # QWEN4_V2_FEED_THREAD c4: one tolist per row instead of 4 tensor reads per user
-        while min(len(e) for e in emitted) < new_tokens:
-            if draft_hook is not None:
-                d = draft_hook(len(rounds), emitted, d)
+        more = lambda: min(len(e) for e in emitted) < new_tokens  # noqa: E731
+        if (
+            draft_hook is not None and more()
+        ):  # (the hook runs once per round that runs, at the end of the previous round: the prefetch needs the final d)
+            d = draft_hook(0, emitted, d)
+        while more():
             ro, ctx_after = self.round(x, d, pos)
             acc = (ro.y0 == d).numpy()
             adv = 1 + acc.astype(np.int64)
@@ -948,7 +951,7 @@ class MtpV2Model(Qwen4Model):
             if host is not None:
                 host.contexts[:B] = ctx_after[np.arange(B), adv]
             self.commit(pos, acc)
-            if draft_hook is None:  # (a hook rewrites d at the top of the next round: nothing to prefetch for)
+            if draft_hook is None:  # (with a hook the prefetch follows it, below)
                 self.prefetch_feeds(nx, nd, npos)  # c2 / c3: after the commit launch; no-op without the flag
             if glue4:
                 y0l, y1l, accl = ro.y0.tolist(), ro.y1.tolist(), acc.tolist()
@@ -962,6 +965,9 @@ class MtpV2Model(Qwen4Model):
             if on_round is not None:
                 on_round(rounds[-1], ro)
             x, d, pos = nx, nd, npos
+            if draft_hook is not None and more():
+                d = draft_hook(len(rounds), emitted, d)
+                self.prefetch_feeds(x, d, pos)
         self._drop_prefetch()  # the round after the last one will not run
         self.final_chip_check()
         return V2Result([e[:new_tokens] for e in emitted], rounds, prefill_s, time.perf_counter() - tr)

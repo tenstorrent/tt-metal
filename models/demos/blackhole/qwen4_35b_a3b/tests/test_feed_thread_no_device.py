@@ -333,7 +333,16 @@ def uploads(monkeypatch):
     return log
 
 
-def _run(monkeypatch, uploads, flag, B=4, commit_s=0.0, rounds=24):
+def _hook(rnd, emitted, d):  # per-user random forced drafts, deterministic in (round, d): the G1' variants of the ring
+    g = np.random.default_rng(rnd)
+    out = d.clone()
+    for u in range(len(d)):
+        if g.random() < 0.5:
+            out[u] = (int(d[u]) + 1 + int(g.integers(0, 3))) % V
+    return out
+
+
+def _run(monkeypatch, uploads, flag, B=4, commit_s=0.0, rounds=24, hook=None):
     if flag is None:
         monkeypatch.delenv("QWEN4_V2_FEED_THREAD", raising=False)
     else:
@@ -342,7 +351,7 @@ def _run(monkeypatch, uploads, flag, B=4, commit_s=0.0, rounds=24):
     m = _Sim(B, uploads, commit_s)
     prompts = np.random.default_rng(B).integers(0, V, (B, 6)).tolist()
     try:
-        res = m.generate_mtp(prompts, rounds)
+        res = m.generate_mtp(prompts, rounds, draft_hook=hook)
     finally:
         m.close()
     return res, [e for e in uploads if e[0] != "job"], list(uploads)
@@ -375,6 +384,25 @@ def _worker_jobs_inside_the_commit(log):
             n += 1
             bad += [e] * inside
     return bad, n
+
+
+@pytest.mark.parametrize("B", [2, 4])
+def test_forced_drafts_hook_runs_once_per_round_and_the_bytes_are_serial(monkeypatch, uploads, B):
+    """The G1' variants force the drafts through ``draft_hook``: the hook now runs at the end of the previous round (same arguments, same count), the prefetch follows it."""
+    calls = []
+    hook = lambda rnd, emitted, d: calls.append((rnd, [len(e) for e in emitted], d.tolist())) or _hook(
+        rnd, emitted, d
+    )  # noqa: E731
+    ref, ref_up, _ = _run(monkeypatch, uploads, None, B, hook=hook)
+    ref_calls = list(calls)
+    assert [c[0] for c in ref_calls] == list(range(len(ref_calls))) and len(ref_calls) == len(ref.rounds)
+    for flag in ("c4", "c2,c3", "1"):
+        calls.clear()
+        res, up, log = _run(monkeypatch, uploads, flag, B, hook=hook)
+        assert res.tokens == ref.tokens and res.rounds == ref.rounds and up == ref_up, flag
+        assert calls == ref_calls, flag  # the hook saw the same (round, emitted lengths, d) in the same order
+    bad, n = _worker_jobs_inside_the_commit(log)
+    assert n >= 10 and not bad
 
 
 def test_the_worker_never_runs_while_the_commit_is_launched(monkeypatch, uploads):
