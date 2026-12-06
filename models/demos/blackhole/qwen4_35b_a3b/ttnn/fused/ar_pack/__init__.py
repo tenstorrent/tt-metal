@@ -4,7 +4,8 @@
 """``ar_pack``: the packed all-reduce payload of the decode step (F-HC PACK, env ``QWEN4_AR_PACK``).
 
 The stock ring all-reduce of the ``[32, 2048]`` partial moves 128 KB although only the B live rows (B = 2 .. 16 users) carry data
-(rows >= B are dead lanes): its time scales with the wire payload (pair: 16 KB 9.97 us, 32 KB 12.7, 64 KB 14.0, 128 KB 16.1).  The
+(rows >= B are dead lanes; "B" = LIVE ROWS: the users of a plain step, 2 * users in an MTP k=1 round, i.e. 8 / 16 rows at B = 4 / 8 users,
+and 32 rows has no dead rows: never packed): its time scales with the wire payload (pair: 16 KB 9.97 us, 32 KB 12.7, 64 KB 14.0, 128 KB 16.1).  The
 packed form is the same elements in ``[1, 1, 32, 64 B]`` bf16 TILE (2 B tiles = 4 KB per user, no dead rows):
 
     element (user u, hidden h)  ->  packed row R = (h >> 4) * B + u of 16 elements (column h & 15)

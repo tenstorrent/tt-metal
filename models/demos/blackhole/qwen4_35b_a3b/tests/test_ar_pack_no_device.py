@@ -127,3 +127,64 @@ def test_converter_layer_moe_sets_the_tail_pack_only_around_one_call_and_only_if
         pack=4,
     )
     assert seen[-1] == "plain" and not hasattr(old, "pack")
+
+
+class _FakeTensor:
+    def __init__(self, shape, addr, layout=None):
+        self.shape, self._addr, self.layout = tuple(shape), addr, layout
+
+    def buffer_address(self):
+        return self._addr
+
+
+def test_routed_tail_with_pack_writes_the_packed_payload_and_not_tail_out(monkeypatch):
+    """The seam of QWEN4_AR_PACK on the R1 tail: with ``pack`` set the packing writer replaces the stock one and the output tensor of the
+    program is the packed payload (``tail.out`` is NOT written, so every consumer must read the payload); with pack = None nothing changed.
+    """
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+
+    allocated = []
+
+    def fake_from_torch(t, **kw):
+        allocated.append(tuple(t.shape))
+        return _FakeTensor(t.shape, 4096 * len(allocated))
+
+    calls = []
+    monkeypatch.setattr(et.ttnn, "from_torch", fake_from_torch)
+    monkeypatch.setattr(et.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    monkeypatch.setattr(
+        et.ttnn, "TensorAccessorArgs", lambda t: SimpleNamespace(get_compile_time_args=lambda: [len(t.shape), 7])
+    )
+    monkeypatch.setattr(et.ttnn, "generic_op", lambda io, program: calls.append((io, program)) or io[-1])
+    geo = SimpleNamespace(tokens=32, hidden=2048, top_k=8, local_lo=0, local_experts=64)
+    tail = et.RoutedTail(object(), geo, with_shared=True)
+    assert allocated == [(1, 1, 32, 2048)] and tail.pack is None
+    ins = [
+        _FakeTensor((256, 2048), 1, et.ttnn.TILE_LAYOUT),
+        _FakeTensor((32, 8), 2),
+        _FakeTensor((32, 8), 3),
+        _FakeTensor((1, 1, 32, 2048), 4),
+    ]
+
+    out = tail(*ins)  # stock
+    io, program = calls[-1]
+    writer = program.kernels[1]
+    assert (
+        out is tail.out
+        and io[-1] is tail.out
+        and writer.kernel_source == et.STOCK_WRITER
+        and allocated == [(1, 1, 32, 2048)]
+    )
+
+    tail.pack = 4  # the packed payload of 4 live rows
+    out = tail(*ins)
+    io, program = calls[-1]
+    writer = program.kernels[1]
+    assert out is not tail.out and tail.out not in io and tuple(out.shape) == (1, 1, 32, 256) and io[-1] is out
+    assert writer.kernel_source == et.PACK_WRITER and list(writer.compile_time_args)[:2] == [16, 4]
+    assert allocated == [(1, 1, 32, 2048), (1, 1, 32, 256)]
+    assert tail(*ins) is out  # persistent: allocated once per B
+    tail.pack = None
+    assert tail(*ins) is tail.out
