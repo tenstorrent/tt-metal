@@ -20,7 +20,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt import fused_swiglu_glue as FS
 from models.demos.blackhole.deepseek_v41_flash.tt import paged_attention as PA
 from models.demos.blackhole.deepseek_v41_flash.tt import shared_expert_tp as SET
 
-SERVED_T = (8, 12, 16, 24)  # B=8: k=3 / k=5; B=16: k=3 / k=5 (rows per mesh row = users per row x (k + 1))
+SERVED_T = (4, 6, 8, 12, 16, 24)  # B=4 / B=8 / B=16 at k=3 / k=5 (rows per mesh row = users per row x (k + 1))
 
 
 def test_flags_default_off(monkeypatch):
@@ -155,7 +155,7 @@ def test_step_state_call_site_flag_on(monkeypatch, ratio):
 # ---------------------------------------------------------------------------------------------------------------------------------
 # host plans
 # ---------------------------------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("T", [1, 8, 12, 16, 24, 32, 33, 64])
+@pytest.mark.parametrize("T", [1, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 33, 64])
 def test_swiglu_plan(T):
     ic = 288
     half_w, n_out, per = FSG.plan(T, ic)
@@ -221,7 +221,7 @@ def test_step_state_fallback_reasons():
     tab = P([4096, 64], dtype=ttnn.bfloat16)
     ss = types.SimpleNamespace(T=16, ratio=2, rope=types.SimpleNamespace(sharded=False, t={"C": tab, "S": tab}))
     assert FSS._reason(ss, P([16])) is None
-    assert FSS._reason(ss, P([16], npages=16)) is None
+    assert "pages" in FSS._reason(ss, P([16], npages=16))
     assert "pages" in FSS._reason(ss, P([16], npages=4))
     assert "pos" in FSS._reason(ss, P([16, 1]))
     assert "DRAM" in FSS._reason(ss, P([16], mc=ttnn.L1_MEMORY_CONFIG))

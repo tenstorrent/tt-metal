@@ -24,9 +24,8 @@ KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decfuse_kernels
 HEAD_DIM, INDEX_DIM, ROPE_DIM = 512, 128, 64
 BF16_ONE, BF16_ZERO = 0x3F80, 0x0000
 CB_SCRATCH = 0
-SCRATCH_BYTES = (
-    40 * 1024
-)  # pos + rope rows (2 sets x 2 tables x 32 x 128 B) + tile templates / build buffers + pos staging (ss_build.cpp)
+# scratch CB of ss_build.cpp: pos + rope rows (2 sets x 2 tables x 32 x 128 B) + tile templates / build buffers
+SCRATCH_BYTES = 40 * 1024
 K_ROPE_USER, K_ROPE_ROWS, K_ENT, K_VALID, K_NVALID = 0, 1, 2, 3, 4
 _TAG = 0xD55
 _LOGGED = set()
@@ -37,7 +36,7 @@ def enabled():
 
 
 def n_cores_default():
-    return int(os.environ.get("DSV41_FUSE_STEP_STATE_CORES", "32"))
+    return int(os.environ.get("DSV41_FUSE_STEP_STATE_CORES", "64"))
 
 
 def _log_once(key, msg):
@@ -130,7 +129,7 @@ def _reason(ss, pos):
         return f"pos {list(pos.shape)} {pos.dtype} {pos.layout}"
     if not _dram_interleaved(pos):
         return "pos not interleaved DRAM"
-    if pos.buffer_num_pages() not in (1, T):
+    if pos.buffer_num_pages() != 1:  # (the spec decoder's reshape of the ctrl column gives one page of T x int32)
         return f"pos with {pos.buffer_num_pages()} pages"
     for n in ("C", "S"):
         t = rope.t[n]
@@ -177,8 +176,7 @@ def build(ss, pos, n_cores=None):
     for (x, y), (first, cnt) in zip(cores, per):
         rt[x][y] = [pos.buffer_address(), C.buffer_address(), S.buffer_address(), first, cnt] + desc
     log2r = {0: 0, 1: 0, 2: 1}[r]
-    pos_pages = int(pos.buffer_num_pages())
-    ct = [T, r, log2r, len(outs), CB_SCRATCH, C.buffer_page_size(), SCRATCH_BYTES, pos_pages]
+    ct = [T, r, log2r, len(outs), CB_SCRATCH, C.buffer_page_size(), SCRATCH_BYTES]
     kd = ttnn.KernelDescriptor(
         kernel_source=os.path.join(KDIR, "ss_build.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -197,7 +195,7 @@ def build(ss, pos, n_cores=None):
     )
     prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=[cb])
     # program inputs other than runtime-arg VALUES (addresses, page ranges and the output descriptors are re-applied from this
-    # descriptor on a cache hit): the compile-time args (T, ratio, outputs, pos layout) and the core split
+    # descriptor on a cache hit): the compile-time args (T, ratio, outputs) and the core split
     prog.custom_program_hash = (_TAG << 40) | (hash((tuple(ct), len(per), grid.x, total)) & ((1 << 40) - 1))
     ttnn.generic_op([pos, C, S] + [tens[n] for n, *_ in outs], prog)
     st = {"pos": pos}

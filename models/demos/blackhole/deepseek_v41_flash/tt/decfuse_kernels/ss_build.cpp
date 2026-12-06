@@ -17,10 +17,7 @@
 // zero-initialised build buffers whose data rows are overwritten per page (no per-page zeroing).
 // Tile layout (bf16, 32x32): 4 faces of 16x16, face = (row/16)*2 + col/16, element offset in face (row%16)*16 + col%16.
 //
-// Compile-time args: 0 T, 1 r, 2 log2(r), 3 number of outputs, 4 scratch CB, 5 table page bytes (128), 6 scratch bytes,
-//                    7 pos pages (1: one page of T x int32, as the bench uploaded it; T: one 4 B page per user, the
-//                    layout a row-major [T,1] slice keeps; each such page is read into its own 64 B slot, so source and
-//                    L1 offsets agree)
+// Compile-time args: 0 T, 1 r, 2 log2(r), 3 number of outputs, 4 scratch CB, 5 table page bytes (128), 6 scratch bytes
 // Runtime args: 0 pos addr, 1 C table addr, 2 S table addr, 3 first global page, 4 page count,
 //               5 + 8k: output k = {addr, page bytes, kind, width tiles, const bf16 bits, table, negate, position set}
 // SS_BROKEN_MATH: gi = pos and ent = pos (S2 must fail). SS_BROKEN_NOPUSH: waits on semaphore 0 forever (S3 hang).
@@ -90,9 +87,7 @@ void kernel_main() {
     constexpr uint32_t NOUT = get_compile_time_arg_val(3);
     constexpr uint32_t cb_scr = get_compile_time_arg_val(4);
     constexpr uint32_t TAB_PAGE = get_compile_time_arg_val(5);
-    constexpr uint32_t POS_PAGES = get_compile_time_arg_val(7);
     static_assert(T >= 1 && T <= 32, "one tile row of users");
-    static_assert(POS_PAGES == 1 || POS_PAGES == T, "pos: one page or one page per user");
 
     const uint32_t pos_addr = get_arg_val<uint32_t>(0);
     const uint32_t c_addr = get_arg_val<uint32_t>(1);
@@ -113,24 +108,12 @@ void kernel_main() {
     const uint32_t BUILD = TPL + 6 * TILE_BF16;         // 2 rope build buffers x 2 KiB
     const uint32_t FBUILD = BUILD + 2 * TILE_BF16;      // fp32 build buffer 4 KiB (nvalid), RM staging after it
     const uint32_t RMST = FBUILD + TILE_FP32;           // 128 B for ent / valid
-    const uint32_t PSTG = RMST + 128;                   // 32 x 64 B pos staging (POS_PAGES > 1 only)
 
     // (1) positions
+    const InterleavedAddrGen<true> pos_g = {.bank_base_address = pos_addr, .page_size = T * 4};
+    noc_async_read(pos_g.get_noc_addr(0), POS, T * 4);
+    noc_async_read_barrier();
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(POS);
-    if constexpr (POS_PAGES == 1) {
-        const InterleavedAddrGen<true> pos_g = {.bank_base_address = pos_addr, .page_size = T * 4};
-        noc_async_read(pos_g.get_noc_addr(0), POS, T * 4);
-        noc_async_read_barrier();
-    } else {
-        const InterleavedAddrGen<true> pos_g = {.bank_base_address = pos_addr, .page_size = 4};
-        for (uint32_t u = 0; u < T; ++u) {
-            noc_async_read(pos_g.get_noc_addr(u), PSTG + u * 64, 4);
-        }
-        noc_async_read_barrier();
-        for (uint32_t u = 0; u < T; ++u) {
-            pos[u] = *reinterpret_cast<volatile tt_l1_ptr int32_t*>(PSTG + u * 64);
-        }
-    }
 
     // (2) integer maths, as the stock ops compute it (see step_state.py docstring)
     uint32_t idx[32], gi[32], ent[32], nu[32];
