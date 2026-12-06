@@ -1,0 +1,7 @@
+ID=t1386-lxtext
+TASK=t1386
+CONFIG=t1386-v1nm025lx-text
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1386
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1386/run1386.sh v1nm025lx 570 ex4s-10-f4-2p-s43-x,ex4s-10-f4-2p-s42-x,ex4s-10-f4-2p-s44-x ex4s-10-f4-2p-s43,ex4s-10-f4-2p-s42,ex4s-10-f4-2p-s44
