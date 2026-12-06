@@ -11,12 +11,71 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <set>
+#include <tuple>
 #include <utility>
 
 #include <tt_stl/assert.hpp>
 
 namespace tt::tt_fabric::graph {
+
+namespace {
+
+// a router by its side (chip and direction) and plane
+using SidePlane = std::tuple<FabricNodeId, PortDirection, uint32_t>;
+
+std::map<SidePlane, RouterIndex> routers_by_side_plane(const LogicalGraph& g) {
+    std::map<SidePlane, RouterIndex> by_side_plane;
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        const auto& p = g.routers[r].port;
+        by_side_plane.emplace(SidePlane{p.node, p.direction, p.plane}, r);
+    }
+    return by_side_plane;
+}
+
+// The router a relaying router's traffic ends at: each relaying router hands it to its side's router on its relay
+// plane. Nothing where the chain leaves the side or loops.
+std::optional<RouterIndex> relay_chain_end(
+    const LogicalGraph& g, const std::map<SidePlane, RouterIndex>& by_side_plane, RouterIndex r) {
+    for (size_t hops = 0; hops <= g.routers.size(); ++hops) {
+        const auto& p = g.routers[r].port;
+        if (!p.relay_plane) {
+            return r;
+        }
+        const auto it = by_side_plane.find({p.node, p.direction, *p.relay_plane});
+        if (it == by_side_plane.end()) {
+            return std::nullopt;
+        }
+        r = it->second;
+    }
+    return std::nullopt;
+}
+
+// Relays: every relay chain ends at a router whose link is up, and each relay sender takes one router's relay.
+template <typename Where>
+void find_relay_problems(const LogicalGraph& g, const Where& where, std::vector<std::string>& problems) {
+    const auto by_side_plane = routers_by_side_plane(g);
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        if (!relay_chain_end(g, by_side_plane, r)) {
+            problems.push_back(g.routers[r].id + ": relay chain does not end at a live link");
+        }
+    }
+
+    std::map<ChannelIndex, std::set<RouterIndex>> relayed_by;  // relay sender -> the routers relaying into it
+    for (const auto& e : g.edges) {
+        if (e.transport == Transport::Noc && g.channels[e.from].kind == ChannelKind::Sender) {
+            relayed_by[e.to].insert(g.channels[e.from].router);
+        }
+    }
+    for (const auto& [relay, routers] : relayed_by) {
+        if (routers.size() != 1) {
+            problems.push_back(where(relay) + ": relayed into by " + std::to_string(routers.size()) + " routers");
+        }
+    }
+}
+
+}  // namespace
 
 std::vector<std::string> find_problems(
     const LogicalGraph& g, const WiringRules& rules, const ValidationLimits& limits) {
@@ -28,13 +87,16 @@ std::vector<std::string> find_problems(
 
     std::vector<std::vector<const LogicalEdge*>> link_out(g.channels.size());
     std::vector<bool> noc_fed(g.channels.size(), false);
+    std::vector<size_t> relays_out(g.channels.size(), 0);
     for (const auto& e : g.edges) {
         if (e.transport == Transport::Noc) {
             noc_fed[e.to] = true;
+            relays_out[e.from] += g.channels[e.from].kind == ChannelKind::Sender;
         } else {
             link_out[e.from].push_back(&e);
         }
     }
+    find_relay_problems(g, where, problems);
 
     std::map<std::pair<RouterIndex, uint32_t>, std::pair<uint32_t, uint32_t>> counts;  // -> (senders, receivers)
     for (ChannelIndex c = 0; c < g.channels.size(); ++c) {
@@ -46,6 +108,21 @@ std::vector<std::string> find_problems(
             continue;
         }
         ++senders;
+        if (!ch.injection && !noc_fed[c]) {
+            problems.push_back(where(c) + ": forwarding sender with no inbound noc edge");
+        }
+        if (router.port.relay_plane) {
+            if (!link_out[c].empty()) {
+                problems.push_back(where(c) + ": relaying sender with a link edge");
+            }
+            if (relays_out[c] != 1) {
+                problems.push_back(where(c) + ": expected one relay edge, found " + std::to_string(relays_out[c]));
+            }
+            continue;
+        }
+        if (relays_out[c] != 0) {
+            problems.push_back(where(c) + ": relay edge from a router whose link is up");
+        }
         const bool perimeter = router.port.capability == EdgeCapability::INTERDOMAIN;
         const Transport link = perimeter ? Transport::Dynamic : Transport::Eth;
         size_t links = 0;
@@ -66,9 +143,6 @@ std::vector<std::string> find_problems(
         if (links != 1) {
             problems.push_back(where(c) + ": expected one link edge, found " + std::to_string(links));
         }
-        if (!ch.injection && !noc_fed[c]) {
-            problems.push_back(where(c) + ": forwarding sender with no inbound noc edge");
-        }
     }
 
     for (const auto& e : g.edges) {
@@ -80,6 +154,16 @@ std::vector<std::string> find_problems(
         const auto& up = g.routers[from.router].port;
         const auto& down = g.routers[to.router].port;
         const std::string what = where(e.from) + " -> " + where(e.to);
+        if (from.kind == ChannelKind::Sender && up.relay_plane) {
+            // a relay: from a down perimeter router into the relay sender of its side's router on its relay plane
+            if (down.capability != EdgeCapability::INTERDOMAIN || up.node != down.node ||
+                up.direction != down.direction || down.plane != *up.relay_plane || to.kind != ChannelKind::Sender ||
+                to.vc != 0 || to.injection || !is_relay_sender(g, to)) {
+                problems.push_back(
+                    what + ": relay edge that does not reach its side's relay sender on its relay plane");
+            }
+            continue;
+        }
         if (from.kind != ChannelKind::Receiver || to.kind != ChannelKind::Sender) {
             problems.push_back(what + ": noc edge must run receiver -> sender");
         } else if (to.injection || to.from != up.direction) {
@@ -171,7 +255,12 @@ std::vector<std::string> bubble_flow_control_problems(
     for (const auto& e : graph.edges) {
         const auto& from = graph.channels[e.from];
         const auto& to = graph.channels[e.to];
-        if (to.vc < from.vc) {
+        // A relay (or split) into a perimeter router's relay sender (VC0) may come off any VC: that sender only sends
+        // over its link, into the peer domain's VC2 receiver, so nothing it waits on waits back on this domain's VCs.
+        const bool into_relay_sender = e.transport == Transport::Noc && from.kind == ChannelKind::Sender &&
+                                       graph.routers[to.router].port.capability == EdgeCapability::INTERDOMAIN &&
+                                       is_relay_sender(graph, to);
+        if (to.vc < from.vc && !into_relay_sender) {
             problems.push_back(fmt::format(
                 "{} VC{} {} feeds {}'s VC{}: a lower VC",
                 graph.routers[from.router].id,

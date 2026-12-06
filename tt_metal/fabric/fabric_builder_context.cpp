@@ -165,6 +165,15 @@ void FabricBuilderContext::compute_max_channel_counts() {
                 std::max(max_receiver_channels_per_vc_[vc], static_cast<std::size_t>(shape.receiver_counts[vc]));
         }
     }
+
+    // An inter-domain router that takes a relay (a down link on its side) has one more VC0 sender, its relay sender.
+    // This is the fabric's capacity only: each router is laid out from its own channels (the graph's counts), so a
+    // router without a relay sender has no slots for one.
+    if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
+        is_2D_topology(fabric_context_.get_fabric_topology())) {
+        max_sender_channels_per_vc_[0] =
+            std::max(max_sender_channels_per_vc_[0], builder_config::num_sender_channels_2d_vc0_inter_domain);
+    }
 }
 
 FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) : fabric_context_(fabric_context) {
