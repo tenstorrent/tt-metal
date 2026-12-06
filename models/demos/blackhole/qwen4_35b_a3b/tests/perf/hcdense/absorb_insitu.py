@@ -52,7 +52,41 @@ KERNEL_US_REMOVED = {"QWEN4_HC_ABSORB": 6.39, "QWEN4_AR_PACK": 0.0}
 GAP_US = 1.5
 
 
-def run_one(mesh, root, chip, layers, steps, seed, traced):
+def l1_canary_replays(mesh, m, pos, nbytes=6144):
+    """Audit M2 (R in L1 is a per-stage L1 temporary whose address is baked into the trace; after the capture its range is free for the allocator): allocate a persistent
+    L1 canary (one ``nbytes`` page on every L1 bank = the size of one R) AFTER the last capture, fill it, replay the captured traces, and compare it.  The canary is
+    declared corruptible to the trace-allocation tracker (``TT_METAL_TRACE_ALLOC_TRACKING=1`` raises at ``execute_trace`` for any other buffer allocated after a capture that is
+    still alive at a replay = the real guard).  Returns the diagnosis: ``intact`` False means the replays write into the range the allocator hands out after a capture.
+    """
+    grid = mesh.compute_with_storage_grid_size()
+    nb = grid.x * grid.y
+    pat = (torch.arange(nb * nbytes // 2) % 97 + 1).float().reshape(1, 1, nb, nbytes // 2).bfloat16()
+    low0 = mesh.lowest_occupied_compute_l1_address()
+    can = ttnn.from_torch(
+        pat, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    low1 = mesh.lowest_occupied_compute_l1_address()
+    from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker
+
+    TraceAllocationTracker.acknowledge_corruptible(can)  # no-op unless tracking is on
+    m.replay_only_us(pos - 1)
+    bad = ttnn.to_torch(can).reshape(1, 1, nb, nbytes // 2) != pat
+    cols = bad.any(dim=(0, 1, 2)).nonzero().flatten()
+    out = dict(
+        banks=nb,
+        bytes_per_bank=nbytes,
+        lowest_before=low0,
+        lowest_after=low1,
+        intact=bool(not bad.any()),
+        bad_banks=int(bad.any(dim=3).sum()),
+        bad_bytes_lo=int(cols.min()) * 2 if len(cols) else None,
+        bad_bytes_hi=int(cols.max()) * 2 + 1 if len(cols) else None,
+    )
+    ttnn.deallocate(can)
+    return out
+
+
+def run_one(mesh, root, chip, layers, steps, seed, traced, canary=False):
     """Build the slice model under the current env, run ``steps`` steps; returns (outs [(tokens, cand)], live, replay-only dict|None)."""
     m = M.Qwen4Model(
         mesh,
@@ -85,6 +119,8 @@ def run_one(mesh, root, chip, layers, steps, seed, traced):
                 if pos >= 40:
                     raise
                 step()
+        if canary:
+            rep["canary"] = l1_canary_replays(mesh, m, pos)
     build_s = round(m.build_s, 1)
     m.close()
     del m
@@ -149,6 +185,11 @@ def main():
         help="kernel us ADDED to the surviving programs per step (ABSORB measured +6.0 us per absorbed read with R in DRAM, "
         "+0.7 with R in L1: prof_fused_read.py --absorb), subtracted in expected_us",
     )
+    ap.add_argument(
+        "--l1-canary",
+        action="store_true",
+        help="audit M2: after the last capture of every traced run allocate an L1 canary, replay, compare (run with TT_METAL_TRACE_ALLOC_TRACKING=1)",
+    )
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     base_env = json.loads(a.base_env)
@@ -182,7 +223,7 @@ def main():
                 t0 = time.time()
                 try:
                     outs, live, absorb, rep, build_s = run_one(
-                        mesh, a.root, a.slice, a.layers, a.steps, a.seed, mode == "traced"
+                        mesh, a.root, a.slice, a.layers, a.steps, a.seed, mode == "traced", a.l1_canary
                     )
                 finally:
                     for k, v in saved.items():
