@@ -10,9 +10,17 @@
 
 #include "api/compute/bcast.h"
 
+// HR_ABSORB_HIFI2 (env QWEN4_ABSORB_HIFI2=1, measurement only): the program fidelity, i.e. the pre-fix multiply that
+// differs from gr_write by 1 ulp
+#ifdef HR_ABSORB_HIFI2
+#define HR_ABSORB_FIDELITY MATH_FIDELITY
+#else
+#define HR_ABSORB_FIDELITY MathFidelity::HiFi4
+#endif
+
 ALWI void absorb_mul_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MathFidelity::HiFi4>(
+    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, HR_ABSORB_FIDELITY>(
         icb0, icb1, false)));
     UNPACK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
 }
@@ -22,7 +30,7 @@ ALWI void absorb_mul_tile(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_
           EltwiseBinaryType::ELWMUL,
           BroadcastType::COL,
           DST_ACCUM_MODE,
-          MathFidelity::HiFi4,
+          HR_ABSORB_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
     UNPACK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
 }

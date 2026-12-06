@@ -33,6 +33,8 @@ The worker rectangle must be one NoC rectangle (checked in ``Layout``).  Design 
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -288,6 +290,10 @@ def gr_read(
     abs_defines = [("HR_ABSORB", "1")] if absorb is not None else []
     if absorb is not None and packed:
         abs_defines.append(("HR_PACK_USERS", str(packed)))
+    if (
+        absorb is not None and os.environ.get("QWEN4_ABSORB_HIFI2") == "1"
+    ):  # measurement only: the 1-ulp-off program-fidelity multiply
+        abs_defines.append(("HR_ABSORB_HIFI2", "1"))
     weights, gamma, wfmt, wtile = state["weights"], state["gamma"], state["wfmt"], state["wtile"]
     noc = layout.noc
     if gate_pipe is None:  # bf16: the up stream is on the critical path, so the gate follows the weight chunks
