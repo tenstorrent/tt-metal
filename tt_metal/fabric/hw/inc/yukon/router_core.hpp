@@ -29,13 +29,12 @@
 // per-queue occupancy is checked equal after every submit (mismatch fail-stops with BadConfig).
 //
 // Ordering: the descriptors of request R for destination queue q may submit only if no earlier-arrived staged
-// request from the same source core (src_noc_x, src_noc_y) still owes q a descriptor. A core may feed several inbound
-// channels (one per sender DM), so the key is the core, not the channel. Each queue is FIFO, so this keeps a core's
-// requests to a given node in arrival order (and an atomic behind that core's earlier writes) while requests from
-// other cores, or to other nodes, may overtake a parked one.
-// Arrival order is the router's intake order (round-robin over the inbound channels), which follows issue order only
-// within one channel. So ordering is guaranteed per sender DM; a request issued from another DM on the same core is
-// ordered after earlier requests only if the earlier DM's request has completed (credit returned) before the handoff.
+// request from the same request queue (inbound channel) still owes q a descriptor. Each request queue belongs to
+// exactly one sender DM and is read in issue order, and each DMA queue is FIFO, so this keeps one DM's requests to a
+// given node in issue order (and an atomic behind that DM's earlier writes) while requests from other request queues,
+// or to other nodes, may overtake a parked one. Ordering is therefore guaranteed per request queue, i.e. per sender
+// DM; each DM is a separate core and there is no ordering between DMs. The header's src_noc_x/y is not an ordering
+// key; the router uses it only as the DMA source of the payload.
 //
 // Fail-stop: on any error the router reports once through Status, then never reads inbound slots or submits again,
 // and step() returns false. A config with more inbound slots than MaxInboundSlots fails at construction (BadConfig).
@@ -151,12 +150,20 @@ public:
         return true;
     }
 
+    // Inspection (host tests): the destination queues the request staged from `worker`'s inbound slot `slot` may not
+    // submit to yet, because an earlier request from the same request queue still owes them. 0 if none is staged.
+    uint8_t held_queues_of(uint8_t worker, uint8_t slot) const {
+        const uint32_t index = static_cast<uint32_t>(worker) * config_.slots_per_worker + slot;
+        for (uint32_t i = 0; i < num_staged_; i++) {
+            if (order_[i] == index) {
+                return held_queues(i);
+            }
+        }
+        return 0;
+    }
+
 private:
     using StagedEntry = RouterStagedEntry;
-
-    static bool same_core(const YukonPacketHeader& a, const YukonPacketHeader& b) {
-        return a.src_noc_x == b.src_noc_x && a.src_noc_y == b.src_noc_y;
-    }
 
     void fail(RouterStatus s, uint8_t queue, uint8_t dest, uint8_t worker, uint8_t txn, uint32_t detail) {
         halted_ = true;
@@ -242,13 +249,13 @@ private:
     }
 
     // Queues that `order_[order_index]` may not submit to yet: those an earlier-arrived staged request from the same
-    // source core still owes.
+    // request queue (inbound channel, one sender DM) still owes.
     uint8_t held_queues(uint32_t order_index) const {
-        const YukonPacketHeader& h = entries_[order_[order_index]].header();
+        const uint8_t worker = entries_[order_[order_index]].worker;
         uint8_t held = 0;
         for (uint32_t i = 0; i < order_index; i++) {
             const StagedEntry& earlier = entries_[order_[i]];
-            if (same_core(earlier.header(), h)) {
+            if (earlier.worker == worker) {
                 held = static_cast<uint8_t>(held | earlier.expander.pending_queues());
             }
         }

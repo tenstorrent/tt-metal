@@ -126,14 +126,13 @@ using FabricRequestRef = volatile tt::tt_fabric::
 // parameters come from the connection table at
 // MEM_TENSIX_FABRIC_CONNECTIONS_BASE, indexed by the route's direction.
 //
-// Ordering (AllToAll / Yukon router): requests are ordered per sender DM. The
-// requests one DM publishes reach each destination in the order it issued them
-// (an atomic stays behind that DM's earlier writes). Every sender DM has its
-// own router queue, and the router orders a core's requests by the order it
-// takes them in from those queues, not by issue time across DMs. So a request
-// issued from another DM on the same core is ordered after an earlier request
-// only if that earlier DM's request has completed (its credit returned) before
-// the handoff to the second DM.
+// Ordering (AllToAll / Yukon router): ordering is guaranteed per request
+// queue, and every sender DM has its own request queue, so it is guaranteed
+// per sender DM. The requests one DM publishes reach each destination in the
+// order it issued them (an atomic stays behind that DM's earlier writes). Each
+// DM is a separate core and there is no ordering between DMs: requests from
+// different DMs, even DMs of the same Tensix, may reach a destination in
+// either order.
 class Fabric {
 public:
     Fabric() = default;

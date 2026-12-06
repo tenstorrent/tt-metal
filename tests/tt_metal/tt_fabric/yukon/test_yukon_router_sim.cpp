@@ -603,7 +603,7 @@ TEST_P(YukonRouterSim, InjectedSwqErrorFailStops) {
 // Every module multicasts sequence-numbered writes of mixed sizes (one in 8 splits into two chunks) from two sender
 // cores to the receiver core of every other module, with an atomic inc after every 4 writes, while every mock DMA
 // delays its queues by seeded random step counts and the common queue is on (the queues fill and spill into it).
-// Receivers check, as data arrives: (a) per (source core, receiver) sequence order, (b) every atomic only after the
+// Receivers check, as data arrives: (a) per (sender DM, receiver) sequence order, (b) every atomic only after the
 // source's earlier writes landed, no corruption; mock_fault stays 0 and every router stays Ok.
 TEST_P(YukonRouterSim, OrderingStress) {
     using namespace yukon_stress;

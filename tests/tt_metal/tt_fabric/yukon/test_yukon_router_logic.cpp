@@ -1194,8 +1194,8 @@ struct RouterFixture {
     FakeInbound inbound;
     FakeCredits credits;
     FakeStatus status;
-    // Source core of each inbound channel (worker). Distinct by default; tests that model several sender DMs on one
-    // core give their channels the same coordinates.
+    // Source core stamped by each inbound channel (worker). Distinct by default. The router's ordering gate keys on
+    // the channel (request queue), not on these, so tests vary them to show they do not matter.
     std::array<uint8_t, 4> src_x{kSrcX, kSrcX + 1, kSrcX + 2, kSrcX + 3};
     static constexpr uint8_t kFillerSrcX = kSrcX + 8;
     static constexpr uint8_t kFillerTxn = yukon::kMaxTransactionIds - 1;  // reserved for fillers in these tests
@@ -1207,9 +1207,9 @@ struct RouterFixture {
         backend(config.common_queue_enabled),
         core(config, table, TestClusterOfNoc, DecodeNoc, backend, inbound, credits, status, pool_storage) {}
 
-    // Saturates `queue` the way real traffic does: `n` filler descriptors from a core of their own (one multi-chunk
-    // request on `worker`'s channel) that stay in flight until free_queue(). Fillers owe no credit to tests
-    // (FakeCredits drops them) and are hidden from tags_on(). Call before queueing the traffic under test.
+    // Saturates `queue` the way real traffic does: `n` filler descriptors (one multi-chunk request on `worker`'s
+    // channel, fully submitted, so it holds nothing back) that stay in flight until free_queue(). Fillers owe no credit
+    // to tests (FakeCredits drops them) and are hidden from tags_on(). Call before queueing the traffic under test.
     void saturate(uint8_t queue, uint32_t n = yukon::kDmaQueueDepth, uint8_t worker = 3) {
         auto& h = inbound.push(worker);
         MakeWrite(h, static_cast<uint16_t>(n * yukon::kMaxChunkBytes), 1u << queue);
@@ -1338,13 +1338,16 @@ TEST(RouterCore, FullQueueDoesNotBlockOtherDestinations) {
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x300}));
 }
 
+// An atomic from the same request queue stays behind that queue's parked write, whatever source core it stamps.
 TEST(RouterCore, AtomicNeverOvertakesParkedWrite) {
     RouterFixture<> f;
     f.saturate(2);
     f.write(0, 1u << 2, 0x100, 1);
+    f.src_x[0] = kSrcX + 5;
     f.atomic(0, 1u << 2, 0x200);
     f.write(0, 1u << 3, 0x300, 3);
     EXPECT_TRUE(f.steps(4));
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/0, /*slot=*/1), 1u << 2) << "the atomic is held on queue 2";
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x300}));
     EXPECT_TRUE(f.tags_on(2).empty());
     f.free_queue(2);
@@ -1358,16 +1361,20 @@ TEST(RouterCore, AtomicNeverOvertakesParkedWrite) {
     EXPECT_EQ(f.credits.decrements[1].second, 3u);
 }
 
-// A multicast parked on one destination still owes it, so a later request from the same core to that destination must
-// wait; a later same-core request to a destination the multicast has finished proceeds, as does another core's request.
+// A multicast parked on one destination still owes it, so a later request from the same request queue to that
+// destination must wait; a later same-queue request to a destination the multicast has finished proceeds, as does
+// another queue's request (here from the same source core: queues, not cores, are the ordering unit).
 TEST(RouterCore, ParkedMulticastHoldsLaterSameWorkerRequests) {
     RouterFixture<> f;
+    f.src_x[1] = f.src_x[0];
     f.saturate(2);
-    f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // dest 3 completes, dest 2 is parked
-    f.write(1, 1u << 2, 0x400, 4);                // another core: arrives second, ordered only by queue 2's FIFO
+    f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // queue 0: dest 3 completes, dest 2 is parked
+    f.write(1, 1u << 2, 0x400, 4);                // queue 1: arrives second, ordered only by DMA queue 2's FIFO
     f.atomic(0, 1u << 3, 0x200);                  // dest 3 already finished by the multicast: proceeds
     f.atomic(0, 1u << 2, 0x300);                  // dest 2 still owed by the multicast: held
     EXPECT_TRUE(f.steps(3));
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/1, /*slot=*/0), 0u);
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/0, /*slot=*/2), 1u << 2);
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x100, 0x200}));
     EXPECT_TRUE(f.tags_on(2).empty());
     f.free_queue(2);
@@ -1398,14 +1405,20 @@ TEST(RouterCore, MulticastDoesNotBlockOnSaturatedDest) {
     EXPECT_EQ(f.status.fails, 0u);
 }
 
-TEST(RouterCore, LaterSameCoreRequestWaitsOnlyForSharedDest) {
+// Requests A..D from one request queue, each stamped with a different source core: still ordered (same queue).
+TEST(RouterCore, LaterSameQueueRequestWaitsOnlyForSharedDest) {
     RouterFixture<> f;
     f.saturate(2);
     f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // A: dest 3 goes, dest 2 parked
-    f.write(0, 1u << 2, 0x200, 2);                // B: shares dest 2 with A -> held
-    f.write(0, 1u << 3, 0x300, 3);                // C: dest 3 is done by A -> proceeds
+    f.src_x[0] = kSrcX + 5;
+    f.write(0, 1u << 2, 0x200, 2);  // B: shares dest 2 with A -> held
+    f.src_x[0] = kSrcX + 6;
+    f.write(0, 1u << 3, 0x300, 3);  // C: dest 3 is done by A -> proceeds
+    f.src_x[0] = kSrcX + 7;
     f.write(0, (1u << 2) | (1u << 4), 0x400, 4);  // D: dest 4 proceeds, dest 2 held
     EXPECT_TRUE(f.steps(5));
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/0, /*slot=*/1), 1u << 2) << "B";
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/0, /*slot=*/3), 1u << 2) << "D";
     EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x100, 0x300}));
     EXPECT_EQ(f.tags_on(4), std::vector<uint32_t>({0x400}));
     EXPECT_TRUE(f.tags_on(2).empty());
@@ -1435,25 +1448,28 @@ TEST(RouterCore, StagingPerSlotNoCrossWorkerHol) {
     EXPECT_EQ(f.status.fails, 0u);
 }
 
-// Two inbound channels of one core: a request on channel 1 must not overtake an earlier one from channel 0 to the same
-// destination, even when the queue frees up in between. Another core's request may.
-TEST(RouterCore, OrderingKeyedBySourceCore) {
+// The ordering gate keys on the request queue (inbound channel = one sender DM), not on the source NoC address: a
+// later request from another queue is never held behind an earlier one, even when both queues stamp the same
+// src_noc; a later request from the same queue is held behind every destination an earlier one still owes, whatever
+// src_noc it stamps.
+TEST(RouterCore, OrderingKeyedByRequestQueue) {
     RouterFixture<> f;
-    f.src_x[1] = f.src_x[0];
-    // Queue 2 has one free slot: core A's first request (channel 0) takes it, the other two park on a full queue. When
-    // completions free two slots the parked requests go in arrival order, so core A's channel-1 request cannot pass
-    // channel 0's. Freed capacity only appears at the start of a step now (a submit never fails mid-step), so a
-    // request parked on a full queue is always visited before later ones; the source-core gate is then redundant for
-    // capacity parking; it stays as a guard, so this test checks the resulting order rather than the gate itself.
-    f.saturate(2, yukon::kDmaQueueDepth - 1);
-    f.write(0, 1u << 2, 0x100, 1);
-    f.write(1, 1u << 2, 0x200, 2);
-    f.write(2, 1u << 2, 0x300, 3);
-    EXPECT_TRUE(f.core.step());
-    EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100}));
-    f.backend.complete(2, false, 2);
+    f.src_x[1] = f.src_x[0];  // queues 0 and 1 stamp the same source core
+    f.saturate(2);
+    f.write(0, (1u << 2) | (1u << 3), 0x100, 1);  // queue 0, slot 0: dest 3 goes, dest 2 parked (still owed)
+    f.write(1, 1u << 2, 0x200, 2);                // queue 1, slot 0: same src_noc, another queue
+    f.src_x[0] = kSrcX + 5;
+    f.write(0, (1u << 2) | (1u << 4), 0x300, 3);  // queue 0, slot 1: another src_noc, same queue; dest 4 goes
+    EXPECT_TRUE(f.steps(3));
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/1, /*slot=*/0), 0u) << "another queue is independent";
+    EXPECT_EQ(f.core.held_queues_of(/*worker=*/0, /*slot=*/1), 1u << 2) << "same queue: held on what it still owes";
+    EXPECT_EQ(f.tags_on(3), std::vector<uint32_t>({0x100}));
+    EXPECT_EQ(f.tags_on(4), std::vector<uint32_t>({0x300}));
+    EXPECT_TRUE(f.tags_on(2).empty());
+    f.free_queue(2);
     EXPECT_TRUE(f.core.step());
     EXPECT_EQ(f.tags_on(2), std::vector<uint32_t>({0x100, 0x200, 0x300}));
+    EXPECT_EQ(f.status.fails, 0u);
 }
 
 TEST(RouterCore, PerWorkerOrderAcrossWorkers) {
