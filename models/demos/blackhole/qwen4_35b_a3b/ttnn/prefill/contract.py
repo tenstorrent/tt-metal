@@ -55,6 +55,22 @@ TOLERANCES = {
 }
 
 
+# 40-layer ring NON-REGRESSION table (a tripwire, not a quality gate: decode-equality and the GSM8K gate are the quality metrics).  Extremes of every 40-layer ring run so
+# far (n = 40 .. 8K, 1-4 users, stock + unified experts, g-offset on and off), deep-layer GDN state / conv ring carry the known stock-scan offset (D-67: TF32 truncation of the
+# scan state + an unexplained extra loss):  gdn_state PCC >= 0.953, gain 0.910 .. 1.054 | conv ring 0.972, 0.967 .. 1.022 | qsa_kv_rows 0.982, 0.983 | qsa_index_keys 0.996 |
+# qsa_index_ring 0.980, 0.965 .. 1.023 | r_head_tap 0.984, 0.989 .. 1.022 | ple_ring 1.0.  Each bound below sits ~0.01 PCC / ~0.015 gain outside those extremes.
+TOLERANCES_RING40 = {
+    "gdn_state": Tol(0.94, gain=(0.89, 1.07)),
+    "gdn_conv_ring": Tol(0.96, gain=(0.95, 1.04)),
+    "qsa_kv_rows": Tol(0.97, gain=(0.97, 1.03)),
+    "qsa_index_keys": Tol(0.99),
+    "qsa_index_ring": Tol(0.97, gain=(0.95, 1.04)),
+    "ple_ring": Tol(0.999),
+    "r_head_tap": Tol(0.975, gain=(0.975, 1.035)),
+}
+PROFILES = {"pair4": TOLERANCES, "ring40": TOLERANCES_RING40}
+
+
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     a, b = a.double().flatten(), b.double().flatten()
     if torch.equal(a, b):
