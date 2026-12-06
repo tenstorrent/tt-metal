@@ -154,3 +154,23 @@ Goal: an arm that keeps the background on hedgehog ex4 start-picture clips (10 s
 An arm is "worse" on a dimension when its three-seed mean is more than 0.01 under the row it is set beside (0-1
 scale). Rows beside: the served Mystic 8+3 clips for every arm; LightX2V one pass (full-resolution steps, same
 weights) for the two 4+3 arms. tt-project/t1372/vb1372.py <vb log dir> <out file> prints the table and the sentence.
+
+## Final state, 2026-12-05 19:24 PST (run 4975)
+
+- Scoring ended rc 0 at 19:20 PST: 24 logs with a VB line (exabox Slurm job 259179, node bh-glx-110-a08u14,
+  partition bh_110a_sc16, CPU only, 19:04 to 19:19 PST, COMPLETED rc 0 in tt-project/exabox/JOBS.md).
+  Nothing of this task runs on exabox or on blx04's broker now.
+- VBench, three-seed means (subject / background / imaging; motion smoothness where scored), table in
+  /home/smarton/fasth3/private/bg-kept/t1372/mystic/vb/VB.txt:
+  served Mystic 8+3 0.954 / 0.950 / 0.775, 0.990; LightX2V 4+3 LCM 0.982 / 0.989 / 0.785, 0.995;
+  Euler-small 0.982 / 0.989 / 0.787, 0.995; LightX2V one pass 0.976 / 0.984 / 0.788; HyperFlow one pass
+  0.983 / 0.990 / 0.786. By the reading fixed at 19:20 PST no arm is worse than served, and neither 4+3 arm
+  is worse than LightX2V one pass. The VBench row changes no verdict: the rule lines c and f still miss.
+- Answer: /home/smarton/fasth3/private/bg-kept/t1372/ANSWER.md (msgA + msgB lines 3-46 + msgTail through
+  /home/smarton/fasth3/data/t1372/tmp/assemble.sh); it is result.json's `message`.
+- Verdict: part A keeps the background 3 of 3 in all four full-file arms, no arm holds every line of
+  RULE-BG part 5; LightX2V 4 small + 3 full LCM is a PARTIAL, recommended as a proposal (coordinator
+  decides); no recipe note went to sulphur. Part B: no arm; stays on served 4+3.
+- For the 19:14 PST restatement of order o497: no arm changed; work committed.
+- Not done: the Mystic author's own setup arm (continue: follow-up); HyperFlow two-pass (tree refuses).
+- Hand-off written by /home/smarton/fasth3/data/t1372/tmp/mkresult.py.
