@@ -27,6 +27,12 @@ ap.add_argument("--ref", default="", help="a .pt saved by --save: bit-compare ev
 ap.add_argument(
     "--real", default="", help="a b5 acc .pt (route_idx/route_scores per layer): real-text routing cases (PCC + timing)"
 )
+ap.add_argument(
+    "--mtp_users",
+    type=int,
+    default=0,
+    help="real-text rows of N users x 2 MTP rows (steps t, t+1, user-major, tokens = 2N); default: tokens = 64 uses all 32 users, tokens <= 32 the first rows of step t",
+)
 ap.add_argument("--layers", default="28,33,39")
 ap.add_argument(
     "--steps", default="8,40", help="decode steps t: T=64 rows = steps t,t+1 (user-major), T=32 rows = step t"
@@ -151,11 +157,13 @@ try:
             for layer in [int(v) for v in a.layers.split(",")]:
                 for t in [int(v) for v in a.steps.split(",")]:
                     ri, rs = acc["route_idx"][layer], acc["route_scores"][layer]
-                    if a.tokens == 64:  # users x 2 MTP rows, user-major
-                        idx = ri[t : t + 2].transpose(0, 1).reshape(64, -1).to(torch.int64)
-                        sc = rs[t : t + 2].transpose(0, 1).reshape(64, -1).float()
-                    else:
-                        idx, sc = ri[t].to(torch.int64), rs[t].float()
+                    n_u = a.mtp_users or (32 if a.tokens == 64 else 0)
+                    if n_u:  # users x 2 MTP rows, user-major (the first n_u users)
+                        assert a.tokens == 2 * n_u, f"--tokens {a.tokens} must be 2 x users {n_u}"
+                        idx = ri[t : t + 2, :n_u].transpose(0, 1).reshape(2 * n_u, -1).to(torch.int64)
+                        sc = rs[t : t + 2, :n_u].transpose(0, 1).reshape(2 * n_u, -1).float()
+                    else:  # plain: the first `tokens` rows (users) of step t
+                        idx, sc = ri[t][: a.tokens].to(torch.int64), rs[t][: a.tokens].float()
                     cases2.append((f"real_L{layer}_t{t}", idx, sc))
         gr = torch.Generator().manual_seed(11)
         for i in range(0 if a.active_sweep else 3):  # pessimistic bound: uniform random routing
