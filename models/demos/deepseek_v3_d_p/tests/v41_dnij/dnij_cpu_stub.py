@@ -86,6 +86,14 @@ class FakeTensor:
     def buffer_address(self):
         return self._addr
 
+    def buffer_num_pages(self):
+        """Native pages, as the device buffer counts them: TILE 32x32 tiles, ROW_MAJOR one row each."""
+        *lead, rows, width = self.shape
+        n = 1
+        for d in lead:
+            n *= int(d)
+        return n * ((rows // 32) * (width // 32) if self.layout == TILE_LAYOUT else rows)
+
     def device(self):
         return self._dev
 
@@ -238,6 +246,15 @@ def _kv_cache_utils_module() -> types.ModuleType:
         @staticmethod
         def op(t):
             t.t.zero_()
+
+        @staticmethod
+        def op_range(t, first_page, num_pages):
+            """Logical pages [first_page, first_page + num_pages). The stub models whole dim-0 batches only (all the
+            export asks for); a TILE page run inside a batch is not row-contiguous in torch order."""
+            per = t.buffer_num_pages() // int(t.shape[0])
+            assert first_page % per == 0 and num_pages % per == 0, (first_page, num_pages, per)
+            assert 0 <= first_page and first_page + num_pages <= t.buffer_num_pages(), (first_page, num_pages)
+            t.t[first_page // per : (first_page + num_pages) // per].zero_()
 
     m.init_kvpe_cache, m.DRAMZeroFill = init_kvpe_cache, DRAMZeroFill
     return m

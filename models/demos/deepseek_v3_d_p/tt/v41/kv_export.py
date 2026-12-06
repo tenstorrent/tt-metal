@@ -125,6 +125,16 @@ def table_host() -> str:
     raise ValueError(f"PREFILL_V41_TABLE_HOST={mode!r}: expected placeholder or hostname")
 
 
+def zero_slot_mode() -> str:
+    """``V41_EXPORT_ZERO_SLOT``: how ``zero_slot`` / ``zero_windows`` zero ONE user of a multi-user export (num_users > 1;
+    a single user always takes ``zero_all``). ``range`` (default, DS41F-0178 12-06): one page-range DRAMZeroFill a tensor.
+    ``loop``: the per-batch, per-piece update loop (before 12-06; ~440 ms a 1M slot on a Galaxy)."""
+    mode = os.environ.get("V41_EXPORT_ZERO_SLOT", "range")
+    if mode not in ("range", "loop"):
+        raise ValueError(f"V41_EXPORT_ZERO_SLOT={mode!r}: expected range or loop")
+    return mode
+
+
 def _roles(cfg):
     return {L: cfg.role(L) for L in range(cfg.n_layers)}
 
@@ -187,6 +197,8 @@ class V41KvExport:
         self._zero_batches(slot, ["swa", "win"])
 
     def _zero_batches(self, slot: int, names) -> None:
+        if zero_slot_mode() == "range":
+            return self._zero_batches_range(slot, names)
         tensors = self.tensors()
         for name in names:
             t = tensors[name]
@@ -216,6 +228,29 @@ class V41KvExport:
                             t, z, slot_idx=b, layer_idx=0, num_layers=1, kv_actual_global=r * sp, cluster_axis=0
                         )
             ttnn.deallocate(z)
+
+    def _zero_batches_range(self, slot: int, names) -> None:
+        """DS41F-0178 (12-06, 2 prefill slots): ONE page-range ``DRAMZeroFill`` a tensor. A user's batches are contiguous
+        (user-major, ``init_kvpe_cache``), so slot ``s`` is the logical page run ``[s * per * P, (s + 1) * per * P)``,
+        P = pages of one batch. The per-batch, per-piece loop below it cost ~21,700 dispatches (~440 ms) on every
+        request's chunk 0 of a 1M two-slot runner. The buffer's page count must be the logical one (no ND-shard padding),
+        or the run would not be the slot's rows."""
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import DRAMZeroFill
+
+        tensors = self.tensors()
+        for name in names:
+            t = tensors[name]
+            b, rows, width = int(t.shape[0]), int(t.shape[2]), int(t.shape[3])
+            tiled = t.layout == ttnn.TILE_LAYOUT
+            pages = int(t.shape[1]) * ((rows // TILE) * (width // TILE) if tiled else rows)
+            total = int(t.buffer_num_pages())
+            if b % self.num_users or total != b * pages:
+                raise ValueError(
+                    f"export {name} {tuple(t.shape)} {t.layout}: {total} buffer pages, expected {b} batches x {pages} "
+                    f"logical pages over {self.num_users} users -- not a user-major contiguous page run"
+                )
+            per = b // self.num_users
+            DRAMZeroFill.op_range(t, slot * per * pages, per * pages)
 
     def zero_all(self) -> None:
         """DS4F-0271: no row of a previous request survives into the next one (the migrate's row range is one range for
@@ -265,7 +300,10 @@ def allocate_v41_kv_export(
         sources2=sources2,
         n_win=int(n_win),
     )
-    logger.info(f"[v41 kv export] {', '.join(f'{k} {tuple(t.shape)}' for k, t in exp.tensors().items())}")
+    logger.info(
+        f"[v41 kv export] {', '.join(f'{k} {tuple(t.shape)}' for k, t in exp.tensors().items())}"
+        + (f"; zero_slot {zero_slot_mode()} (V41_EXPORT_ZERO_SLOT)" if int(num_users) > 1 else "")
+    )
     return exp
 
 
