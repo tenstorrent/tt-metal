@@ -136,15 +136,57 @@ void kernel_main() {
     }
     const uint32_t valid = vmax < 512 ? 512 : vmax;
 
-    // (3) rope rows: set 0 = idx, set 1 = gi (ratio > 0); table 0 = C, 1 = S; 128 B pages, page-aligned reads
+    // (3) rope rows: set 0 = idx, set 1 = gi (ratio > 0); table 0 = C, 1 = S; 128 B pages, page-aligned reads.
+    // Only the rows this core's rope pages use: a pre-pass over its page range marks them (per-user page: its user; rows-layout
+    // page: all T users), so a core that writes a few pages does not wait for all 4 T row reads.
+    uint32_t need[2][2] = {{0, 0}, {0, 0}};  // bit u: row of user u, per (position set, table)
+    {
+        const uint32_t all_users = T == 32 ? 0xFFFFFFFFu : ((1u << T) - 1);
+        uint32_t g = 0, done = 0;
+        for (uint32_t k = 0; k < NOUT && done < count; ++k) {
+            const uint32_t a = 5 + 8 * k;
+            const uint32_t kind = get_arg_val<uint32_t>(a + 2);
+            const uint32_t wt = get_arg_val<uint32_t>(a + 3);
+            const uint32_t table = get_arg_val<uint32_t>(a + 5);
+            const uint32_t set = get_arg_val<uint32_t>(a + 7);
+            const uint32_t n = kind == K_ROPE_USER ? (ROPE_ONLY ? T * 2 : T * wt)
+                               : kind == K_ROPE_ROWS ? (ROPE_ONLY ? 2 : wt)
+                               : kind == K_NVALID    ? T
+                                                     : 1;
+            if (g + n <= first) {
+                g += n;
+                continue;
+            }
+            for (uint32_t q = 0; q < n; ++q, ++g) {
+                if (g < first || done >= count) {
+                    continue;
+                }
+                ++done;
+                if (kind != K_ROPE_USER && kind != K_ROPE_ROWS) {
+                    continue;
+                }
+                const uint32_t p = !ROPE_ONLY             ? q
+                                   : kind == K_ROPE_USER ? (q >> 1) * wt + wt - 2 + (q & 1)
+                                                         : wt - 2 + q;
+                const uint32_t j = kind == K_ROPE_USER ? p % wt : p;
+                if (j + 2 >= wt) {  // a rope page
+                    need[set][table] |= kind == K_ROPE_USER ? (1u << (p / wt)) : all_users;
+                }
+            }
+        }
+    }
     const InterleavedAddrGen<true> cg = {.bank_base_address = c_addr, .page_size = TAB_PAGE};
     const InterleavedAddrGen<true> sg = {.bank_base_address = s_addr, .page_size = TAB_PAGE};
     const uint32_t nsets = R ? 2 : 1;
     for (uint32_t set = 0; set < nsets; ++set) {
         for (uint32_t u = 0; u < T; ++u) {
             const uint32_t p = set ? gi[u] : idx[u];
-            noc_async_read(cg.get_noc_addr(p), ROWS + ((set * 2 + 0) * 32 + u) * TAB_PAGE, TAB_PAGE);
-            noc_async_read(sg.get_noc_addr(p), ROWS + ((set * 2 + 1) * 32 + u) * TAB_PAGE, TAB_PAGE);
+            if (need[set][0] & (1u << u)) {
+                noc_async_read(cg.get_noc_addr(p), ROWS + ((set * 2 + 0) * 32 + u) * TAB_PAGE, TAB_PAGE);
+            }
+            if (need[set][1] & (1u << u)) {
+                noc_async_read(sg.get_noc_addr(p), ROWS + ((set * 2 + 1) * 32 + u) * TAB_PAGE, TAB_PAGE);
+            }
         }
     }
     // templates and build buffers start as zeros (pad rows of every output tile are 0, as to_layout pads)
