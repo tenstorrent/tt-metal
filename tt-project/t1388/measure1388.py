@@ -673,6 +673,27 @@ def cmd_table():
         w("  - " + n)
     w("")
 
+    # background stability (task 990's bgstab.py), the arm against served's dense full-size steps on the same seed
+    bg = {r["label"]: r for r in rows(f"bgstab-{ARM}.jsonl")}
+    w("Background stability (task 990's bgstab.py, raw export; swim of the still background, mean / 95th percentile; served =")
+    w("the dense arm, 4 full-size forwards, same seed; ratio = g31's mean over served's; printed, the judged background line is (f))")
+    if not bg:
+        w("  not measured yet")
+    for s_ in seeds_ok:
+        r = bg.get("s%d" % s_)
+        if r and r.get("valid"):
+            w("  %d    served %.3f / %.3f | g31 %.3f / %.3f | ratio %.3f (inside the arm's own mask %.3f)" % (
+                s_, r["dense"]["swim_mean"], r["dense"]["swim_p95"], r["arm"]["swim_mean"], r["arm"]["swim_p95"],
+                r["ratio_mean"], r.get("ratio_own", float("nan"))))
+        elif r:
+            w("  %d    not valid" % s_)
+    rb = [bg["s%d" % s_]["ratio_mean"] for s_ in seeds_ok if bg.get("s%d" % s_, {}).get("valid")]
+    if rb:
+        verdict["bgstab"] = {"ratio_mean": mean(rb), "ratio_max": max(rb)}
+        w("  mean ratio %.3f, highest %.3f: g31's background %s" % (
+            mean(rb), max(rb), "swims no more than served's" if max(rb) <= 1.03 else "swims more than served's on a seed"))
+    w("")
+
     # first pass
     pr = {r["seed"]: r for r in rows(f"pairs-{ARM}.jsonl")}
     w("First pass (reported, not judged): g31 against served on the raw export, PSNR >= 30 dB and PCC >= 0.99")
@@ -683,7 +704,8 @@ def cmd_table():
         verdict["first_pass"] = {"pass": fp, "psnr_min": min(ps), "psnr_mean": mean(ps), "pcc_min": min(pc), "pcc_mean": mean(pc)}
         w("  mean %.1f dB (lowest %.1f), PCC mean %.3f (lowest %.3f): %s" % (
             mean(ps), min(ps), mean(pc), min(pc),
-            "pass" if fp else "a first-pass MISS, as expected of another step grid (two different samples from one noise); "
+            "pass" if fp else "a first-pass MISS, as expected of %s (two different samples from one noise); " % (
+                "another prompt" if ARM == "tx" else "another step grid") +
                               "reported, not a drop"))
     w("")
 
