@@ -16,6 +16,15 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import prepare_from
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--wdtype", default="bf16")
+ap.add_argument("--red-l1", action="store_true", help="absorb: the all-reduced block in L1 (default DRAM)")
+ap.add_argument(
+    "--coef-l1",
+    action="store_true",
+    help="absorb: the previous coefficient vector in L1 (instead of one DRAM page read by 96 cores)",
+)
+ap.add_argument(
+    "--absorb", action="store_true", help="profile the absorbed read (the preceding gr_write folded in; random reduced)"
+)
 ap.add_argument("--layer", default="20:mlp")
 ap.add_argument("--runs", type=int, default=4)
 ap.add_argument("--out", default="")
@@ -51,8 +60,20 @@ if not args.analyze_only:
         make_residual(5).reshape(1, 4, 32, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
         memory_config={"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}[args.mem],
     )  # fmt: skip
+    ab = {}
+    if args.absorb:
+        import torch
+
+        _b, coef = grr.gr_read(Rd, state, layout=layout, **KW)
+        red = ttnn.from_torch(
+            (torch.randn(1, 1, 32, 2048) * 3).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+            memory_config=ttnn.L1_MEMORY_CONFIG if args.red_l1 else ttnn.DRAM_MEMORY_CONFIG,
+        )  # fmt: skip
+        if args.coef_l1:
+            coef = ttnn.to_memory_config(coef, ttnn.L1_MEMORY_CONFIG)
+        ab = dict(absorb=(red, coef))
     for _ in range(args.runs):
-        grr.gr_read(Rd, state, layout=layout, **KW)
+        grr.gr_read(Rd, state, layout=layout, **KW, **ab)
         ttnn.synchronize_device(dev)
     ttnn.ReadDeviceProfiler(dev)
     ttnn.close_mesh_device(dev)

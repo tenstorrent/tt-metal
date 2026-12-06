@@ -12,6 +12,7 @@
 """
 
 import argparse
+import faulthandler
 import json
 import os
 import signal
@@ -31,6 +32,9 @@ def _term(*_):
 
 
 signal.signal(signal.SIGTERM, _term)
+faulthandler.register(
+    signal.SIGTERM, all_threads=True, chain=True
+)  # a window step killed by its timeout dumps every thread's Python stack into the log first (where it was stuck)
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -39,6 +43,8 @@ import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_vk import MtpVkModel  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase  # noqa: E402
 
 
 def emit(**kw):
@@ -51,12 +57,14 @@ def build(mesh, a, lanes: bool, **opt_kw):
     gdn_p3.configure()
     opts = M.ModelOptions(
         context=a.context, live=a.live, split_trace=True, ple_mode="mmap", mtp_lanes=lanes,
-        mtp_pair_users=a.pair_users or None, **opt_kw,
+        mtp_pair_users=a.pair_users or None, mtp_k=a.k, **opt_kw,
     )  # fmt: skip
     ids = [int(i) for i in a.layer_ids.split(",") if i != ""] if a.layer_ids is not None else list(range(a.layers))
     t0 = time.time()
-    cls = MtpV2Model if lanes else M.Qwen4Model
+    phase("construct_start", lanes=lanes, layers=len(ids), live=a.live)
+    cls = (MtpV2Model if a.k == 1 else MtpVkModel) if lanes else M.Qwen4Model
     m = cls(mesh, CFG, a.root, chip=a.chip, layer_ids=ids, options=opts, hooks=M.SliceGatherHooks(a.chip))
+    phase("construct_done")
     emit(
         ev="built",
         lanes=lanes,
@@ -147,6 +155,12 @@ def run_g1(mesh, a, builder=None):
             ):  # every user independently correct (p_ok) or wrong in every round
                 out = d.clone()
                 for u in range(B):
+                    if a.k > 1:  # k drafts: each independently right (the plain stream after x) or wrong
+                        for j in range(a.k):
+                            i = len(emitted[u]) + j
+                            nxt = ref[u][i] if i < len(ref[u]) else 0
+                            out[u, j] = nxt if rng.random() < p_ok else (nxt + 1) % CFG.vocab_size
+                        continue
                     nxt = ref[u][len(emitted[u])] if len(emitted[u]) < len(ref[u]) else 0
                     out[u] = nxt if rng.random() < p_ok else (nxt + 1) % CFG.vocab_size
                 return out
@@ -180,7 +194,14 @@ def run_g1(mesh, a, builder=None):
                         plain=ref[u][max(0, k - 2) : k + 3],
                     )
                     break
-    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()))
+    shards = [getattr(layer, "mix", None) for layer in m.layers if layer.kind == "qsa"] + (
+        [m.draft.layer] if m.draft is not None else []
+    )
+    fast = [
+        bool(getattr(s, "_fast_tables", None) and s._fast_tables[1] is not None) for s in shards
+    ]  # WP7a: the vectorised partial feed ran (QWEN4_FEED_FULL=1: none)
+    emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()),
+         feed_full=os.environ.get("QWEN4_FEED_FULL") == "1", qsa_shards_on_fast_feed=f"{sum(fast)}/{len(fast)}")  # fmt: skip
     m.close()
 
 
@@ -211,12 +232,29 @@ def run_g3(mesh, a):
         emit(ev="r_stats", chip=a.chip, finite=bool(torch.isfinite(R).all()), nan=int(torch.isnan(R).sum()), inf=int(torch.isinf(R).sum()),
              absmax=float(rows.abs().max()), rms_per_row=[round(float(x), 2) for x in rows.pow(2).mean(dim=(0, 2)).sqrt()],
              dead_rows_absmax=float(R[:, 2 * B :].abs().max()))  # fmt: skip
+
+    def set_flags(
+        acc,
+    ):  # the commit's flags are DATA (a host upload outside the trace); the per-layer where chain does not care what they are
+        if m.committer is not None:
+            m.committer.set_accept(acc)
+        else:
+            m.v2.set_accept(acc)
+
+    typical = np.arange(B) % 4 != 3  # alpha 0.75: one lane in four rejected
+    set_flags(typical)
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    set_flags(
+        np.zeros(B, dtype=bool)
+    )  # the worst case of the batched program (every lane rejected: the full state copy)
+    _, com_reject = m.round_us(reps=a.reps, windows=a.windows)
+    emit(ev="g3_all_reject", live=B, layers=a.layers, commit_us=round(com_reject, 1))
+    set_flags(typical)
     res = m.generate_mtp(
         prompts, a.new_tokens, draft_hook=hook
     )  # second pass: every variant replays (steady-state host-driven rounds: uploads + replay + token read + commit)
     wall = res.rounds_s / max(1, len(res.rounds))
-    emit(ev="g3", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
+    emit(ev="g3", accept="alpha75", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
          total_ms=round((rnd + com) / 1e3, 3), wall_per_round_ms=round(wall * 1e3, 3))  # fmt: skip
     m.close()
 
@@ -232,6 +270,12 @@ def main():
         type=int,
         default=-1,
         help="live users of the slice's QSA pair; default: plain / g1 min(B, 8) (every user the pair can serve, both builds identical), g3 B / 2 (balanced, 0)",
+    )
+    ap.add_argument(
+        "--k",
+        type=int,
+        default=int(os.environ.get("QWEN4_MTP_K", "1")),
+        help="WP6: drafts per round (1 | 2 | 3); >= 2 needs QWEN4_MTP_NO_DRAFT=1 and a QSA-free trunk (--layer-ids 0,1,2)",
     )
     ap.add_argument("--chip", type=int, default=0)
     ap.add_argument("--context", type=int, default=8192)

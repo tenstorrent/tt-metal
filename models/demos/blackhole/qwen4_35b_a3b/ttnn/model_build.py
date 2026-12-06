@@ -23,12 +23,17 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_p3, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.weights import Unit
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
+# the residual R' of the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1; then in place after the first absorbed read of a stage: ONE 6 KB/bank buffer, the L1
+# above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
+# (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
+R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 RESOLVE_STRIDE = 16  # packed candidate row (fp32 [max | local id | 14 zeros])
 
 
@@ -142,7 +147,7 @@ class FileParts:
             int(mesh.get_num_devices()) > 1
         )  # a real multi-device mesh (b5-ringlite): host reads take device 0's copy
         self.consts = gt.ResolveConstants(mesh, cfg, self.devices)
-        self.ple = self.ple_host = None
+        self.ple = self.ple_host = self.ple_warm_info = None
         if with_ple and cfg.ple_layers:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn import ple_device as pd
 
@@ -153,9 +158,13 @@ class FileParts:
             if with_ple_host:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleHostLookup, PleTable
 
-                self.ple_host = PleHostLookup(
-                    PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise), lanes=o.users
-                )
+                table = PleTable.open(SNAPSHOT, mode=o.ple_mode, advise=o.ple_advise)
+                phase("ple_warm_start")
+                self.ple_warm_info = (
+                    table.warm() if o.ple_warm else None
+                )  # WP7a: {"before", "after", "secs"} of the page-cache residency
+                phase("ple_warm_done", **(self.ple_warm_info or {}))
+                self.ple_host = PleHostLookup(table, lanes=o.users)
         self._resolved = False
 
     # ---- persistent buffers (before any capture)
@@ -243,6 +252,23 @@ class FileParts:
         a = self.read_all(token_row)
         return a.float().reshape(a.shape[0], -1)[:, : self.users].long()
 
+    def read_all_async(self, tensors):
+        """WP7a: enqueue the D2H of every device's copy of every tensor (behind the launches already in the queue), then ONE event: ``read_all_finish`` wakes the host once, where
+        ``read_tokens_all`` per row is one blocking round trip each."""
+        hosts = [ttnn.from_device(t, blocking=False) for t in tensors]
+        return hosts, ttnn.record_event(self.mesh, 0)
+
+    def read_all_finish(self, pending) -> list[torch.Tensor]:
+        """int64 ``[devices, users]`` per tensor of ``read_all_async`` (as ``read_tokens_all``)."""
+        hosts, event = pending
+        ttnn.event_synchronize(event)
+        out = []
+        for h in hosts:
+            shards = ttnn.get_device_tensors(h) if self.multi else [h]
+            a = torch.stack([ttnn.to_torch(s) for s in shards])
+            out.append(a.float().reshape(a.shape[0], -1)[:, : self.users].long())
+        return out
+
     # ---- lagged token read (decode_pipelined): enqueue the D2H after the launches, wait on an event later
     def read_tokens_async(self, token_row):
         host = ttnn.from_device(token_row, blocking=False)
@@ -304,6 +330,8 @@ def share_experts_workspace(build, se) -> None:
 class ConverterLayer:
     """``DeviceLayer`` (see ``ttnn/model.py``) from b4-layer0's pieces for chip slice ``build.chip``."""
 
+    direct = 0  # QWEN4_GDN_DIRECT bitmask of a GDN layer (set in __init__), 0 for QSA layers
+
     def __init__(self, spec, L):
         b, cfg = spec.build, spec.build.cfg
         mesh, chip = b.mesh, b.chip
@@ -319,12 +347,28 @@ class ConverterLayer:
             )  # only the first N GDN layers keep their aux in DRAM (L1 headroom for the ring's CCL)
             if n_dram and sum(cfg.layer_types[i] == "linear_attention" for i in range(spec.index)) < n_dram:
                 aux = ttnn.DRAM_MEMORY_CONFIG
-            self.mix = L.GdnShard(mesh, unit, chip, aux=aux, rows=b.opts.live)
+            self.direct = (
+                gdn_direct.flags()
+            )  # QWEN4_GDN_DIRECT (default 0): drop the layout-glue programs around gdn_step, see gdn_direct.py
+            key = (
+                "gdn_out_direct",
+                b.opts.live,
+            )  # ONE out-projection-shard buffer for every GDN layer (L1: 4 KB per shard core, not 30x)
+            self.mix = L.GdnShard(
+                mesh, unit, chip, aux=aux, rows=b.opts.live, direct=self.direct, out_direct_buf=b.shared.get(key)
+            )
+            if self.direct & gdn_direct.OUT:
+                b.shared.setdefault(key, self.mix.out_d)
         else:
             self.cos, self.sin = _rope_tables(cfg, b.opts.context + 256)
             pu = b.opts.mtp_pair_users
             if b.opts.mtp_lanes:
-                lanes = dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                kk = b.opts.mtp_k
+                lanes = (
+                    dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                    if kk == 1
+                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pu or b.opts.live // 2)
+                )  # WP6: k + 1 rows per user (qsa_stock supports rows_per_user 1 | 2 only: the QSA layers of k >= 2 wait for b2-qsa)
             elif L.QSA_CANONICAL_ROWS:
                 # 1x4 mesh (WP4): one program on every chip = the same live lanes on both pairs.  Pair 0 serves the B real users (rows 0..B-1); pair 1's lanes
                 # (rows 16..16+B-1 of a B <= 16 batch) are DEAD ROWS of the plain batch (finite junk in, junk out, never read: every op is row-wise)
@@ -388,6 +432,21 @@ class ConverterLayer:
     def mixer_v2(self, block, ctx):
         return self.mix.mixer_v2(block) if self.kind == "gdn" else self.mix.mixer_lanes(block)
 
+    # ---- WP6 (MTP k >= 2): k + 1 rows per user (``mtp_vk.VkCtx``) ----------------------------------------------------------------------------
+    def enable_vk(self, vk):
+        if self.kind == "gdn":
+            self.mix.enable_vk(vk)
+        else:
+            raise NotImplementedError(
+                "MTP k >= 2 needs the QSA lanes chain with rows_per_user = k + 1 (qsa_stock.py supports 1 | 2): b2-qsa"
+            )
+
+    def mixer_vk(self, block, ctx):
+        return self.mix.mixer_vk(block)
+
+    def commit_vk(self):
+        self.mix.commit_vk()
+
     def commit_v2(self):
         if self.kind == "gdn":
             self.mix.commit()
@@ -397,20 +456,50 @@ class ConverterLayer:
             self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
 
     def hc_read(self, which, R):
+        if (
+            self.kind == "gdn" and which == "attn" and self.direct & gdn_direct.HC
+        ):  # block straight into the in-projection's activation shard
+            return self.hc[which].read(R, block_memory=self.mix.act_mc)
         return self.hc[which].read(R)
 
-    def mixer(self, block, ctx):
-        return self.mix.mixer(block, ctx.gdn_phase) if self.kind == "gdn" else self.mix.mixer(block)
+    supports_pack = True  # ``mixer(..., pack=B)`` returns the packed all-reduce payload, ``hc_write`` / ``hc_read_absorbed`` consume it (F-HC PACK)
 
-    def moe(self, block, ctx):
-        return self.moe_shard.partial(block)
+    def mixer(self, block, ctx, pack=None):
+        if self.kind == "gdn":
+            return self.mix.mixer(block, ctx.gdn_phase, pack=pack)
+        return self.mix.mixer(block, pack=pack)
+
+    def moe(self, block, ctx, pack=None):
+        """The block partial; ``pack`` = B: the R1 tail's packing writer (``experts_tail.RoutedTail.pack``, F-HC PACK) hands the all-reduce the packed
+        payload. Only a tail that has the writer (R1 on, ``xt_pack_writer`` merged): otherwise the partial stays unpacked (the consumers detect it).
+        """
+        tail = getattr(self.moe_shard.blk, "tail", None)
+        if not pack or tail is None or not hasattr(tail, "pack"):
+            return self.moe_shard.partial(block)
+        tail.pack = pack
+        try:
+            return self.moe_shard.partial(block)
+        finally:
+            tail.pack = None
 
     def set_dead_live(self, n: int) -> bool:
         """Dead-row fold (``QWEN4_MF_DEAD_FOLD``): the fused moe_front routes the tokens >= ``n`` like token 0; False when this layer has no fused front."""
         return self.moe_shard.blk.set_dead_live(n)
 
     def hc_write(self, which, reduced, R, coef):
-        return self.hc[which].write(reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return self.hc[which].write(
+            reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )  # the 2 flushed writes per step stay DRAM: R_MEM would add a second L1 R
+
+    def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
+        """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced);
+        ``inplace`` (the caller's private residual buffer, R in L1 only): R' overwrites R."""
+        return self.hc[which].read(
+            R,
+            absorb=(reduced, coef_prev),
+            rnew_memory=R_MEM,
+            inplace=inplace and R_MEM is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
+        )
 
     def set_position(self, pos):
         if self.kind == "qsa" and self.owns_inputs:

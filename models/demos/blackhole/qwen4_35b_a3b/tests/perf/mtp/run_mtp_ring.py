@@ -41,6 +41,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog, MtpV2Model  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase  # noqa: E402
 
 CHIPS = tuple(
     int(c) for c in os.environ.get("RING_CHIPS", "0,1,2,3").split(",")
@@ -51,9 +52,12 @@ emit = H.emit
 # ------------------------------------------------------------------------------------------------ mesh + model
 def open_ring(a):
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    return ttnn.open_mesh_device(
+    phase("mesh_open_start")
+    mesh = ttnn.open_mesh_device(
         ttnn.MeshShape(1, len(CHIPS)), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small
     )
+    phase("mesh_open_done")
+    return mesh
 
 
 def close_ring(mesh):
@@ -70,13 +74,14 @@ def make_builder(mesh, a, use_trace=None):
         gdn_p3.configure()
         ids = [int(i) for i in a.layer_ids.split(",") if i != ""] if a.layer_ids is not None else list(range(a.layers))
         opts = M.ModelOptions(
-            context=a.context, live=a.live, split_trace=True, ple_mode="mmap", mtp_lanes=lanes, ring_devices=len(CHIPS),
+            context=a.context, live=a.live, split_trace=True, ple_mode=a.ple_mode, ple_warm=a.ple_warm, mtp_lanes=lanes, ring_devices=len(CHIPS),
             mesh_chips=CHIPS, warm_calls=1, use_trace=(a.trace if use_trace is None else use_trace) if lanes else False,
             **(dict(v2_dead_rows=a.dead_rows) if lanes and a.dead_rows else {}),
         )  # fmt: skip
         ms = msl.MeshSlices(mesh, CHIPS)
         ms.install()
         t0 = time.time()
+        phase("construct_start", lanes=lanes, layers=len(ids), live=a.live)
         try:
             cls = MtpV2Model if lanes else M.Qwen4Model
             m = cls(
@@ -86,8 +91,10 @@ def make_builder(mesh, a, use_trace=None):
             )  # fmt: skip
         finally:
             ms.uninstall()
+        phase("construct_done")
         emit(ev="built", lanes=lanes, layers=len(ids), live=a.live, secs=round(time.time() - t0, 1), uploads=ms.stats,
-             check_chips=getattr(m, "check_chips", None), dead_rows=m.v2.dead_rows if lanes else None)  # fmt: skip
+             check_chips=getattr(m, "check_chips", None), dead_rows=m.v2.dead_rows if lanes else None,
+             ple_warm=getattr(m.parts, "ple_warm_info", None))  # fmt: skip
         if lanes and a.mutate == "pairpos":
             m.feed_pairs = [0] * len(CHIPS)  # mutation sanity: every device gets pair 0's lane positions
         return m
@@ -340,6 +347,11 @@ def run_loop(mesh, a):
     for batch in a.batches.split(","):
         prompts = H.batch_prompts(a, batch)
         stamps, walls = [], []
+        m.phase_s = {}
+        table = getattr(getattr(m.parts, "ple_host", None), "table", None)
+        resident = (
+            round(table.resident_fraction(), 4) if table is not None else None
+        )  # PLE table pages in the page cache before this batch
         res = m.generate_mtp(
             prompts, a.new_tokens, on_round=lambda r, ro: (stamps.append(time.perf_counter()), walls.append(ro.wall_s))
         )
@@ -353,8 +365,22 @@ def run_loop(mesh, a):
                    tokens_per_round_per_user=round(tpr, 3), wall_per_round_ms_median=round(med * 1e3, 3),
                    round_wall_ms_median=round(statistics.median(walls[4:]) * 1e3, 3) if len(walls) > 4 else None,
                    tok_s_user_wall=round(tpr / med, 2), prefill_s=round(res.prefill_s, 1), **H.spreads(res.rounds, B))  # fmt: skip
+        ph = {
+            k: round(statistics.median(v[8:]) * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
+        }  # steady rounds, host ms (read_wait = the device round)
+        row["phase_ms"] = ph
+        row["phase_p90_ms"] = {
+            k: round(sorted(v[8:])[int(0.9 * len(v[8:]))] * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
+        }
+        row["ple_resident"] = resident
+        if steady:
+            row["wall_per_round_ms_p90_max"] = [
+                round(sorted(steady)[int(0.9 * len(steady))] * 1e3, 3),
+                round(max(steady) * 1e3, 3),
+            ]
         out.append(row)
         emit(**row)
+    m.phase_s = None
     rnd, com = m.round_us(reps=a.reps, windows=a.windows)
     tot = (rnd + com) / 1e3
     emit(ev="loop_replay_only", dead_rows=m.v2.dead_rows, live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
@@ -400,11 +426,198 @@ def run_experts(mesh, a):
     m.close()
 
 
+# ------------------------------------------------------------------------------------------------ hostbench
+def run_hostbench(mesh, a):
+    """WP7a, no model: what the per-round feeds of the V2 round cost on the ring.  The 21 per-lane QSA tables of the 2 pairs (``StepInputs.host_lanes``) are converted
+    (``PerDevice.hosts``), assembled (``from_host_shards``) and copied in place (``copy_host_to_device_tensor``) the way ``QsaShard.set_lane_pos`` does; compared with ONE
+    packed copy of the same bytes, with the 10 small mask tensors, and with the cost of a single tiny copy."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import lane_positions
+
+    B = a.live
+    h, n, ctx = B // 2, B, a.context + 128
+    pd = msl.PerDevice(mesh)
+    pairs = [int(c) // 2 for c in CHIPS]
+    g = torch.Generator().manual_seed(0)
+    cos, sin = torch.randn(ctx, 64, generator=g), torch.randn(ctx, 64, generator=g)
+    si = qs.StepInputs(qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, h, ctx), 0, cos, sin, h, 2)
+    rng = np.random.default_rng(0)
+
+    def lanes():
+        lp = lane_positions(rng.integers(100, 3000, size=B), B, h)
+        return {p: si.host_lanes(lp[16 * p : 16 * p + n]) for p in set(pairs)}
+
+    def med(fn, reps=50):
+        ts = []
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            fn()
+            ts.append(time.perf_counter() - t0)
+        return round(statistics.median(ts) * 1e6, 1)
+
+    def sync():
+        ttnn.synchronize_device(mesh)
+
+    by_pair = lanes()
+    names = list(by_pair[pairs[0]])
+    dev = {
+        nm: pd.upload(
+            [by_pair[p][nm][0] for p in pairs],
+            by_pair[pairs[0]][nm][1],
+            by_pair[pairs[0]][nm][2],
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for nm in names
+    }
+    emit(
+        ev="hb_setup",
+        live=B,
+        tensors=len(names),
+        bytes_per_pair=sum(t.numel() * t.element_size() for t, _, _ in by_pair[pairs[0]].values()),
+    )
+    emit(ev="hb_host_lanes_x2pairs_us", us=med(lanes, 30))
+    hosts = {
+        nm: pd.hosts([by_pair[p][nm][0] for p in pairs], by_pair[pairs[0]][nm][1], by_pair[pairs[0]][nm][2])
+        for nm in names
+    }
+    emit(
+        ev="hb_convert_all_us",
+        us=med(
+            lambda: [
+                pd.hosts([by_pair[p][nm][0] for p in pairs], by_pair[pairs[0]][nm][1], by_pair[pairs[0]][nm][2])
+                for nm in names
+            ],
+            30,
+        ),
+    )
+    emit(ev="hb_from_host_shards_all_us", us=med(lambda: [pd.shards(hosts[nm]) for nm in names], 30))
+    shards = {nm: pd.shards(hosts[nm]) for nm in names}
+
+    def copy_all():
+        for nm in names:
+            ttnn.copy_host_to_device_tensor(shards[nm], dev[nm])
+
+    emit(ev="hb_copy21_enqueue_us", us=med(copy_all, 30))
+    sync()
+
+    def copy_all_sync():
+        copy_all()
+        sync()
+
+    emit(ev="hb_copy21_plus_sync_us", us=med(copy_all_sync, 30))
+    emit(ev="hb_sync_idle_us", us=med(sync, 50))
+    big = ["keep_bits", "fill", "neg_mask"]
+    emit(
+        ev="hb_copy_big3_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(shards[nm], dev[nm]) for nm in big], sync()), 30),
+    )
+    small = [nm for nm in names if nm not in big]
+    emit(
+        ev="hb_copy_small18_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(shards[nm], dev[nm]) for nm in small], sync()), 30),
+        tensors=len(small),
+    )
+    one = small[0]
+    emit(
+        ev="hb_copy_one_tiny_plus_sync_us",
+        name=one,
+        us=med(lambda: (ttnn.copy_host_to_device_tensor(shards[one], dev[one]), sync()), 50),
+    )
+    # one packed copy of the same bytes per device (uint32 words, what a device-side unpack would receive)
+    words = [
+        torch.cat(
+            [
+                by_pair[p][nm][0].reshape(-1).view(torch.uint8)
+                if by_pair[p][nm][0].dtype != torch.bfloat16
+                else by_pair[p][nm][0].reshape(-1).view(torch.uint8)
+                for nm in names
+            ]
+        )
+        for p in pairs
+    ]
+    pad = (-words[0].numel()) % 4
+    packed = [torch.cat([w, torch.zeros(pad, dtype=torch.uint8)]).view(torch.int32).reshape(1, 1, 1, -1) for w in words]
+    pdev = pd.upload(packed, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+    emit(ev="hb_packed_bytes", bytes=packed[0].numel() * 4)
+    phost = pd.shards(pd.hosts(packed, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT))
+    emit(ev="hb_copy_packed1_plus_sync_us", us=med(lambda: (ttnn.copy_host_to_device_tensor(phost, pdev), sync()), 50))
+    emit(ev="hb_pack_convert_us", us=med(lambda: pd.shards(pd.hosts(packed, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)), 50))
+    # the 10 small mask tensors (6 PLE taps + 2 writes + 2 accepts: tile bf16 [9,1,32,1] / [1,1,B,1])
+    masks = [torch.zeros(9, 1, 32, 1).bfloat16() for _ in range(8)] + [
+        torch.zeros(1, 1, B, 1).bfloat16(),
+        torch.zeros(1, B, 1, 1).bfloat16(),
+    ]
+    mdev = [ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh) for m in masks]
+    mhost = [ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for m in masks]
+    emit(
+        ev="hb_masks10_replicated_copy_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(hh, dd) for hh, dd in zip(mhost, mdev)], sync()), 50),
+    )
+    # WP7a: the 8 tables the chain reads every round (``host_feed.LaneTables``) instead of 21: host build and the copy
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import host_feed as HF
+
+    used = [nm for nm in names if nm in HF.SUPPORTED and nm not in ("neg_mask", "row_mask")]
+    fast = HF.LaneTables(si, used)
+
+    def lanes_fast():
+        lp = lane_positions(rng.integers(100, 3000, size=B), B, h)
+        return {p: fast(lp[16 * p : 16 * p + n]) for p in set(pairs)}
+
+    emit(ev="hb_host_lanes_fast_x2pairs_us", us=med(lanes_fast, 30), tensors=len(used))
+    fp = lanes_fast()
+    fhosts = {nm: pd.hosts([fp[p][nm][0] for p in pairs], fp[pairs[0]][nm][1], fp[pairs[0]][nm][2]) for nm in used}
+    fshards = {nm: pd.shards(fhosts[nm]) for nm in used}
+    emit(
+        ev="hb_copy8_enqueue_us",
+        us=med(lambda: [ttnn.copy_host_to_device_tensor(fshards[nm], dev[nm]) for nm in used], 30),
+    )
+    sync()
+    emit(
+        ev="hb_copy8_plus_sync_us",
+        us=med(lambda: ([ttnn.copy_host_to_device_tensor(fshards[nm], dev[nm]) for nm in used], sync()), 30),
+    )
+    # the verdict / draft rows: two blocking mesh reads vs one async read of both (``FileParts.read_all_async`` / ``read_all_finish``)
+    rows = [
+        ttnn.from_torch(torch.arange(32.0).reshape(1, 1, 1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        for _ in range(2)
+    ]  # fmt: skip
+    nd = int(mesh.get_num_devices())
+
+    def read_blocking():
+        return [ttnn.to_torch(r, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(nd, -1) for r in rows]
+
+    def read_async():
+        hosts_ = [ttnn.from_device(r, blocking=False) for r in rows]
+        ev = ttnn.record_event(mesh, 0)
+        ttnn.event_synchronize(ev)
+        return [torch.stack([ttnn.to_torch(s) for s in ttnn.get_device_tensors(hh)]).reshape(nd, -1) for hh in hosts_]
+
+    assert all(torch.equal(x, y) for x, y in zip(read_blocking(), read_async()))
+    emit(ev="hb_read2_blocking_us", us=med(read_blocking, 50))
+    emit(ev="hb_read2_async_us", us=med(read_async, 50))
+    emit(ev="hb_done")
+
+
 # ------------------------------------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe"])
+    ap.add_argument(
+        "mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench"]
+    )
     ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument(
+        "--ple-mode",
+        choices=["pread", "mmap"],
+        default="pread",
+        help="host PLE row gather (WP7a: pread + advise is 2-3x faster than mmap first touches on a resident table and bounded when cold)",
+    )
+    ap.add_argument(
+        "--no-ple-warm",
+        dest="ple_warm",
+        action="store_false",
+        help="skip the page-cache warm-up of the PLE table (default: warm it before decode)",
+    )
     ap.add_argument("--layer-ids", default=None)
     ap.add_argument("--live", type=int, default=4)
     ap.add_argument("--context", type=int, default=8192)
@@ -425,12 +638,20 @@ def main():
         "--dead-rows",
         choices=["off", "ple", "moe"],
         default=None,
-        help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else off)",
+        help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else moe)",
     )
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--windows", type=int, default=5)
+    ap.add_argument(
+        "--k",
+        type=int,
+        default=1,
+        help="MTP k: the ring harness here runs k = 1 (k = 2 | 3 on the ring: ssinghal/qwen4-model-wp6q); run_mtp_v2.run_g1 reads a.k",
+    )
     a = ap.parse_args()
+    if a.k != 1:
+        raise SystemExit("--k > 1 on the ring needs the WP6 ring side (branch ssinghal/qwen4-model-wp6q)")
     a.chip, a.pair_users = 0, 0
     torch.set_num_threads(1)
     mesh = open_ring(a)
@@ -445,6 +666,8 @@ def main():
             H.run_g1(mesh, a, builder=make_builder(mesh, a))
         elif a.mode == "arprobe":
             run_arprobe(mesh, a)
+        elif a.mode == "hostbench":
+            run_hostbench(mesh, a)
         elif a.mode == "dup":
             run_dup(mesh, a)
         elif a.mode == "dupv2":

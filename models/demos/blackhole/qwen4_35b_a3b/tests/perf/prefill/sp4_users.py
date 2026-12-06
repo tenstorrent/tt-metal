@@ -1,0 +1,498 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Multi-user SP4 prefill -> B=32 lockstep decode (b6-prefill, serial users first).  Chips via ``chips.sh run`` (pair 0,1 --fabric 1d, or the ring).
+
+``--mode equal``: U users of the SAME length n in lanes ``--lanes`` (e.g. 0,1,16,17 = both QSA pairs on the ring).  Oracle = prefill-by-decode of all U prompts in ONE
+  eager pass (the other lanes feed 0; cached); SP4 = U serial ``prefill_forward(.., user=lane)`` into one decode state, then ``--follow`` teacher-forced decode steps of all
+  lanes together.  Per user: contract (every lane's GDN / QSA / PLE / MTP-tap item vs the oracle), first token (+ top-4 margins, near-tie class), follow-ups, tap PCC.
+``--mode gsm8k``: the 96 0-shot GSM8K questions of ``tests/perf/mtp/gsm8k_batches.py`` in batches of 32 lanes (dataset order, or ``--sorted`` by prompt length), hybrid
+  hand-off of ``ttnn/prefill/lockstep.py`` (``--p auto`` = min prompt length of the batch, ``0`` = pure prefill-by-decode = the baseline harness, N), greedy to position
+  ``--steps`` (345 = the baseline dumps).  Writes ``b6/integ/gsm_pf/<label>_b<i>.pt`` for ``gsm8k_compare.py``.
+
+PAIR-MESH WARNING (k = 2): the greedy tail's ``vocab_starts`` are d * V/k (124160) but the LM-head shards are 62080 columns wide, so every device-1 token id the pair
+model returns (all ids >= 124160) is 62080 ABOVE its column in the logit rows (``lane_margins`` / the oracle rows).  Never read pair greedy tokens against those rows
+without ``row_index`` (``classify_rows`` does it); the old top-4 labels (``follow_class``) compare ids to row indices and call such flips REAL.  The 4-chip ring is exact.
+Contract profile: 4 layers (pair) = ``ct.TOLERANCES`` (quality gate), all 40 layers = ``ct.TOLERANCES_RING40`` (non-regression tripwire).
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import sp4_run as sr  # noqa: E402  (REPO on sys.path, SIGTERM handler, helpers)
+import torch  # noqa: E402
+
+import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mbd  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import contract as ct  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import lockstep, sp4_dev  # noqa: E402
+
+CFG, LANES, OUT = sr.CFG, sr.LANE_USERS, sr.OUT
+PF = OUT / "gsm_pf"
+
+
+def lane_vec(per_lane: dict) -> torch.Tensor:
+    t = torch.zeros(LANES, dtype=torch.int64)
+    for lane, tok in per_lane.items():
+        t[lane] = int(tok)
+    return t
+
+
+def lane_margins(model, io, lanes, rows: dict | None = None) -> dict:
+    """``sr.lane_margin`` of several lanes from ONE head pass over the whole R_head tile.  ``rows`` (if given) receives each lane's full logit row [vocab] fp32."""
+    lg = model.parts.head_logits(model.R_head)
+    try:
+        shards = [io.read(lg, d).float().reshape(-1, int(lg.shape[-1])) for d in range(io.k)]
+    finally:
+        ttnn.deallocate(lg)
+    out = {}
+    for lane in lanes:
+        full = torch.cat([r[lane] for r in shards])
+        if rows is not None:
+            rows[lane] = full.clone()
+        t = full.topk(4)
+        out[lane] = dict(
+            v=[round(float(x), 4) for x in t.values],
+            ids=[int(i) for i in t.indices],
+            gap=round(float(t.values[0] - t.values[1]), 4),
+        )
+    return out
+
+
+def row_index(tok: int, width: int, vocab: int, k: int) -> int:
+    """Index of the model's token ``tok`` in the concatenated logit row (``k`` shards of ``width // k`` columns).  The greedy tail returns ``d * vocab // k + local id``
+    for device d, but the LM-head shard is 62080 columns wide: on the 4-chip ring both are 62080 (identity); on a PAIR mesh the tail's d * 124160 offset puts device-1 ids
+    62080 above their row index (every pair token >= 124160 is such an id)."""
+    vk, ws = vocab // k, width // k
+    return (tok // vk) * ws + tok % vk
+
+
+def classify_rows(own_toks, ref_toks, ref_rows, own_marg, own_rows, vocab: int, k: int) -> list:
+    """Rank-free label per step: the ORACLE's logit of OUR token against the oracle's top-1 (``ref_rows`` [steps, vocab], the oracle's full rows).
+    near_tie iff that gap <= ``sr.MARGIN_NEAR_TIE``, whatever the rank of our token; 'unseen' = a token outside the row (never a pass).  Also logged: our own
+    top-1/top-2 gap and OUR logit of the oracle's token."""
+    out = []
+    for i, (ot, rt) in enumerate(zip(own_toks, ref_toks)):
+        r, o = ref_rows[i].float(), own_rows[i].float()
+        w = int(r.numel())
+        io_, ir_ = row_index(ot, w, vocab, k), row_index(rt, w, vocab, k)
+        if max(io_, ir_) >= w:
+            out.append(dict(step=i, own=ot, ref=rt, cls="unseen", oracle_gap=None, own_gap12=own_marg[i]["gap"]))
+            continue
+        gap = float(r.max() - r[io_])
+        out.append(dict(
+            step=i, own=ot, ref=rt, oracle_logit_own_tok=round(float(r[io_]), 4), oracle_top1=round(float(r.max()), 4), oracle_gap=round(gap, 4),
+            own_gap12=own_marg[i]["gap"], own_gap_ref_tok=round(float(o.max() - o[ir_]), 4),
+            cls="same" if ot == rt else ("near_tie" if gap <= sr.MARGIN_NEAR_TIE else "REAL"),
+        ))  # fmt: skip
+    return out
+
+
+def lane_taps(model, io, lanes) -> dict:
+    """{lane: {device: R_head row [4, 2048] fp32}} of the current R_head tile."""
+    full = {d: io.read(model.R_head, d).float().reshape(4, -1, 2048) for d in range(io.k)}
+    return {lane: {d: full[d][:, lane].clone() for d in full} for lane in lanes}
+
+
+def decode_steps(model, io, first: dict, steps: int, force: dict | None = None):
+    """``steps`` decode steps of all lanes in ``first`` together (greedy, or teacher-forced with ``force[lane]`` tokens).  -> tokens, margins, taps, full logit rows [steps, vocab] bf16 per lane."""
+    lanes = list(first)
+    toks, marg, taps, rws = (
+        {l: [] for l in lanes},
+        {l: [] for l in lanes},
+        {l: [] for l in lanes},
+        {l: [] for l in lanes},
+    )
+    fed = dict(first)
+    for s in range(steps):
+        r = model.step(lane_vec(fed))
+        rows = {}
+        m, tp = lane_margins(model, io, lanes, rows), lane_taps(model, io, lanes)
+        for l in lanes:
+            toks[l].append(int(r.tokens[l]))
+            marg[l].append(m[l])
+            taps[l].append(tp[l][0])
+            rws[l].append(rows[l].bfloat16())  # the head logits are bf16: lossless
+        fed = {l: (force[l][s] if force is not None else toks[l][-1]) for l in lanes}
+    return toks, marg, taps, {l: torch.stack(v) for l, v in rws.items()}
+
+
+def build(a):
+    chips = [int(c) for c in a.chips.split(",")]
+    k = len(chips)
+    layer_ids = list(range(CFG.num_hidden_layers)) if a.layer_ids == "all" else [int(x) for x in a.layer_ids.split(",")]
+    ring = a.fabric == "ring"
+    topo = ttnn.Topology.Ring if ring else ttnn.Topology.Linear
+    if k > 1:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, k), trace_region_size=a.trace_mb << 20, l1_small_size=a.l1_small)
+    ms = msl.MeshSlices(mesh, chips)
+    ms.install()
+    holder: dict = {}
+    try:
+        model = M.Qwen4Model(
+            mesh, CFG, a.root, chip=chips[0], layer_ids=layer_ids,
+            layer_factory=msl.layer_factory(ms, sp4_dev.sp4_layer_factory(mbd.default_layer_factory, chips, holder)),
+            parts_factory=msl.parts_factory(ms, sp4_dev.sp4_parts_factory(mbd.default_parts_factory)),
+            hooks=M.RingHooks(cluster_axis=1, topology=topo, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG),
+            options=M.ModelOptions(split_trace=True, use_trace=False, ring_devices=k, warm_calls=1, share_qsa_inputs=True, ple_mode="mmap"),
+            log=lambda s: print("  " + s, flush=True),
+        )  # fmt: skip
+    finally:
+        ms.uninstall()
+    io = sp4_dev.MeshIO(mesh, chips, ms.topology, topo)
+    holder["io"] = io
+    driver, ops, seams = sp4_dev.build_driver(model, io, a.chunk, lanes=LANES, g_offset=a.g_offset)
+    return mesh, chips, model, io, driver
+
+
+def run_equal(a, rec, model, io, driver, chips):
+    lanes = [int(x) for x in a.lanes.split(",")]
+    n, k, F = a.n, len(chips), a.follow
+    prompts = [
+        sr.prompt_tokens(n, a.seed + i, True) for i in range(len(lanes))
+    ]  # distinct real-text prompts (paragraph rotation), all n tokens
+    p3 = int(model.layers[0].mix.state.shape[0]) == 8 if model.layers[0].kind == "gdn" else True
+
+    def snap(lane):
+        return ct.snapshot(model, lane, n, io.read, devices=k, qusers=16, p3=p3)
+
+    cache = (
+        Path(a.cache)
+        / f"users_{a.chips.replace(',', '')}_L{a.layer_ids.replace(',', '-')}_n{n}_s{a.seed}_lanes{a.lanes.replace(',', '-')}_F{F}.pt"
+    )
+    orc = torch.load(cache, weights_only=False) if cache.exists() and not a.no_cache else None
+    if orc is not None and "follow_rows" in orc:
+        rec(ev="oracle_cached", path=str(cache))
+    else:  # (a cache without the full oracle logit rows is rebuilt)  # prefill by decode: all U lanes in one eager pass
+        t0 = time.time()
+        model.reset_state()
+        io.sync()
+        for t in range(n):
+            r = model.step(lane_vec({l: prompts[i][t] for i, l in enumerate(lanes)}))
+        io.sync()
+        first = {l: int(r.tokens[l]) for l in lanes}
+        frows = {}
+        orc = dict(
+            first=first,
+            first_m=lane_margins(model, io, lanes, frows),
+            first_row={l: frows[l].bfloat16() for l in lanes},
+            tap0=lane_taps(model, io, lanes),
+            snaps={l: snap(l) for l in lanes},
+        )
+        orc["follow"], orc["follow_m"], orc["follow_taps"], orc["follow_rows"] = decode_steps(model, io, first, F)
+        orc["secs"] = time.time() - t0
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(orc, cache)
+        rec(ev="oracle", secs=round(orc["secs"], 1), first=first)
+    profile = ct.TOLERANCES_RING40 if len(model.layer_ids) == CFG.num_hidden_layers else ct.TOLERANCES
+    rec(
+        ev="contract_profile",
+        name="ring40 (tripwire)" if profile is ct.TOLERANCES_RING40 else "pair4 (gate)",
+        layers=len(model.layer_ids),
+    )
+    w = int(next(iter(orc["first_row"].values())).numel())
+    rec(ev="vocab_map", row_width=w, vocab=CFG.vocab_size, k=k, token_offset_fix=(w != CFG.vocab_size),
+        note="logit rows = k head shards of 62080 columns; " + ("identity token -> row index" if w == CFG.vocab_size else "*** pair mesh: the tail's vocab_starts (d * V/k) exceed the head shard width, device-1 token ids sit 62080 above their row index: mapped for the row lookup ***"))  # fmt: skip
+    # SP4: U serial prefills into one decode state
+    model.reset_state()
+    io.sync()
+    res, marg, taps, tp, frow = {}, {}, {}, {}, {}
+    for i, l in enumerate(lanes):
+        t0 = time.time()
+        r = driver.prefill_forward(prompts[i].tolist(), f"u{l}", user=l)
+        io.sync()
+        rw = {}
+        res[l], marg[l], taps[l] = r.first_token, lane_margins(model, io, [l], rw)[l], lane_taps(model, io, [l])[l]
+        frow[l] = rw[l]
+        rec(ev="prefill", lane=l, n=n, first=r.first_token, wall_s=round(time.time() - t0, 3), pos=int(model.pos))
+    snaps = {l: snap(l) for l in lanes}
+    for l in lanes:  # R_head holds the LAST user's tile only: the per-user tap rows were read right after each prefill
+        for d in range(k):
+            snaps[l][f"r_head_tap@{d}"] = taps[l][d]
+    nonown = (
+        {}
+    )  # BEFORE the follow decode: B=32 decode steps write every lane's pool slot on every chip, only the masked SP4 hand-off leaves non-owner chips at 0
+    for l in lanes:
+        fl = sp4_dev.qsa_own_flags(os.environ.get(sp4_dev.QSA_MASK_ENV, "auto"), chips, l // 16)
+        nonown[l] = (
+            ct.nonowner_max_abs(model, l, io.read, k, owners=lambda d, fl=fl: fl[d] > 0.5) if fl is not None else {}
+        )
+    toks, fmarg, ftaps, frows = decode_steps(model, io, orc["first"], F, force={l: orc["follow"][l] for l in lanes})
+    ok = True
+    for l in lanes:
+        na = nonown[l]
+        rep = ct.compare(snaps[l], orc["snaps"][l], profile)
+        summ = ct.summary(rep)
+        cls1 = sr.classify_flips([marg[l]], [orc["first_m"][l]], [res[l]], [orc["first"][l]])[0]
+        cls = sr.classify_flips(fmarg[l], orc["follow_m"][l], toks[l], orc["follow"][l])
+        pcc = [round(ct.pcc(x, y), 6) for x, y in zip(ftaps[l], orc["follow_taps"][l])]
+        new1 = classify_rows(
+            [res[l]],
+            [orc["first"][l]],
+            orc["first_row"][l].unsqueeze(0),
+            [marg[l]],
+            frow[l].unsqueeze(0),
+            CFG.vocab_size,
+            k,
+        )[0]
+        steps = classify_rows(toks[l], orc["follow"][l], orc["follow_rows"][l], fmarg[l], frows[l], CFG.vocab_size, k)
+        cls_new = [x["cls"] for x in steps]
+        # gate: no REAL by the rank-free oracle-logit rule (the old one-sided top-4 labels are kept in the record), contract ok, non-owner QSA slots untouched
+        ok &= (
+            new1["cls"] in ("same", "near_tie")
+            and all(c in ("same", "near_tie") for c in cls_new)
+            and bool(summ["ok"])
+            and all(v == 0.0 for v in na.values())
+        )
+        rec(ev="user", first_new=new1, first_class_new=new1["cls"], follow_steps=steps, follow_class_new=cls_new, lane=l, n=n, first=res[l], first_oracle=orc["first"][l], first_class=cls1, first_margin=marg[l], first_margin_oracle=orc["first_m"][l],
+            follow=toks[l], follow_oracle=orc["follow"][l], follow_class=cls, tap_pcc=pcc,
+            tap0_pcc=round(ct.pcc(taps[l][0], orc["tap0"][l][0]), 6), contract_ok=summ["ok"], kinds=summ["kinds"],
+            gdn_skew=ct.gain_skew(rep, "gdn_state"), nonowner_ok=all(v == 0.0 for v in na.values()))  # fmt: skip
+    for l in lanes:
+        driver.release(f"u{l}")
+    return ok
+
+
+def run_gsm8k(a, rec, model, io, driver):
+    sys.path.insert(0, str(Path(sr.__file__).resolve().parents[1] / "mtp"))
+    from gsm8k_batches import fewshot_prefix, load_rows
+
+    rows, tk = load_rows(192, a.nq)
+    prefix = (
+        fewshot_prefix(a.fewshot) if a.fewshot else ""
+    )  # k-shot: every prompt starts with the same k solved TRAIN examples (long prompts: p >= 128)
+    prompts_all = [tk.encode(prefix + r[0]).ids for r in rows]
+    if prefix:
+        npre = len(tk.encode(prefix).ids)
+        assert all(
+            x[:npre] == prompts_all[0][:npre] for x in prompts_all
+        ), "the few-shot prefix must tokenize identically in every prompt"
+        rec(
+            ev="fewshot",
+            k=a.fewshot,
+            prefix_tokens=npre,
+            plen_min=min(map(len, prompts_all)),
+            plen_max=max(map(len, prompts_all)),
+        )
+    order = sorted(range(len(rows)), key=lambda q: (len(prompts_all[q]), q)) if a.sorted else list(range(len(rows)))
+    PF.mkdir(parents=True, exist_ok=True)
+    for b in range(a.nq) if a.batches is None else [int(x) for x in a.batches.split(",")]:
+        U = a.users
+        qidx = order[U * b : U * (b + 1)]
+        prompts = [prompts_all[q] for q in qidx]
+        plen = [len(x) for x in prompts]
+        p, policy = lockstep.choose_p(plen, None if a.p == "auto" else int(a.p), a.min_n)
+        rec(b=b, **policy)  # SP4 prefill only from QWEN4_PREFILL_MIN_N (default 128) tokens on, else prefill by decode
+        t0 = time.time()
+        model.reset_state()
+        io.sync()
+        first, fell_back = None, False
+        if (
+            0 < p < 128
+        ):  # n_pad = 128 path: validated per op on chip, not yet as an SP4 integration (QSA tp < n_pad glue, HC at 32 rows, unified at T = 128)
+            rec(
+                ev="small_n",
+                b=b,
+                p=p,
+                note="prefill below 128 tokens; an exception falls back to p = 0 (prefill by decode) for the whole batch",
+            )
+        if p:
+            first = []
+            try:
+                for u in range(U):
+                    r = driver.prefill_forward(prompts[u][:p], f"q{b}_{u}", user=u)
+                    first.append(r.first_token)
+                io.sync()
+            except (
+                Exception
+            ) as e:  # noqa: BLE001  host-side failure only; a hang / numerics failure is caught by the pair smoke (u_pair, N=40)
+                rec(ev="fallback", b=b, p=p, lane=len(first), err=repr(e)[:400], tb=traceback.format_exc()[-1200:],
+                    note="*** SP4 prefill FAILED: this batch runs with p = 0 (prefill by decode) ***")  # fmt: skip
+                for u in range(U):
+                    try:
+                        driver.release(f"q{b}_{u}")
+                    except Exception:  # noqa: BLE001  lanes after the failing one were never bound
+                        pass
+                model.reset_state()
+                io.sync()
+                p, first, fell_back = 0, None, True
+        t1 = time.time()
+
+        def step(t, fed):
+            r = model.step(torch.tensor(fed + [0] * (LANES - U), dtype=torch.int64))
+            return [int(x) for x in r.tokens[:U]]
+
+        total = a.steps or (
+            max(plen) + 271 if a.fewshot else 345
+        )  # 345 = the 0-shot baseline dumps; k-shot: 271 generated tokens after the longest prompt
+        ids = lockstep.decode(prompts, p, total, step, first)
+        io.sync()
+        for u in range(U) if p else ():
+            driver.release(f"q{b}_{u}")
+        torch.save(
+            dict(tokens=torch.tensor(ids), plen=torch.tensor(plen), qidx=qidx, p=p, first=first),
+            PF / f"{a.label}_b{b}.pt",
+        )
+        rec(ev="batch", b=b, p=p, plen_min=min(plen), plen_max=max(plen), prefilled_frac=round(p * U / sum(plen), 3),
+            prefill_s=round(t1 - t0, 1), decode_s=round(time.time() - t1, 1), first=first, fell_back=fell_back)  # fmt: skip
+    return True
+
+
+def run_gsm_div(a, rec, model, io):
+    """Oracle logit gap at the FIRST DIVERGENCE of each own GSM8K generation (``--own-labels``) from the baseline generation: replay the baseline tokens
+    teacher-forced through the p = 0 decode path (the baseline state exactly, g_ctrl reproduces it 96/96), and at the step that produced generation token d read
+    the logit row.  gap = top-1 logit - logit of OUR token (rank-free; near_tie iff <= ``sr.MARGIN_NEAR_TIE``): near-tie flips = greedy chaos, larger gaps = a state error.
+    """
+    import gsm8k_compare as gc
+
+    owns = {lb: gc.load(lb) for lb in a.own_labels.split(",")}
+    for b, (qs, btok, plen) in enumerate(
+        gc.load_batches(a.base_label)
+    ):  # the base run's own lane composition (same-composition control)
+        if a.batches is not None and b not in [int(x) for x in a.batches.split(",")]:
+            continue
+        ids = [btok[u].tolist() for u in range(len(qs))]
+        need = {}  # step -> [(lane, label, d, own token)]
+        for u, q in enumerate(qs):
+            for lb, own in owns.items():
+                if q not in own:
+                    continue
+                g, h = own[q][0][plen[u] :], ids[u][plen[u] :]
+                d = next((i for i in range(min(len(g), len(h))) if g[i] != h[i]), None)
+                if d is not None:
+                    need.setdefault(plen[u] + d - 1, []).append((u, lb, d, g[d]))
+        if not need:
+            continue
+        model.reset_state()
+        io.sync()
+        t0 = time.time()
+        for t in range(max(need) + 1):
+            model.step(torch.tensor([x[t] for x in ids], dtype=torch.int64))
+            if t not in need:
+                continue
+            rows = {}
+            lane_margins(model, io, sorted({u for u, *_ in need[t]}), rows)
+            for u, lb, d, tok in need[t]:
+                r = rows[u].float()
+                top = r.topk(4)
+                gap = float(r.max() - r[tok])
+                rec(ev="div", own=lb, q=qs[u], lane=u, plen=plen[u], d=d, step=t, own_tok=tok, base_tok=ids[u][plen[u] + d],
+                    base_is_top1=int(top.indices[0]) == ids[u][plen[u] + d], top4=[int(i) for i in top.indices], top4_v=[round(float(x), 4) for x in top.values],
+                    oracle_logit_own=round(float(r[tok]), 4), oracle_gap=round(gap, 4), cls="near_tie" if gap <= sr.MARGIN_NEAR_TIE else "REAL")  # fmt: skip
+        io.sync()
+        rec(ev="div_batch", b=b, steps=max(need) + 1, secs=round(time.time() - t0, 1))
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["equal", "gsm8k", "gsm_div"], required=True)
+    ap.add_argument(
+        "--own-labels",
+        default="gsm_pf,gsm_pf_uni",
+        help="gsm_div: gsm_pf dumps whose first divergence from --base-label is measured",
+    )
+    ap.add_argument("--base-label", default="baseline")
+    ap.add_argument("--chips", default="0,1,2,3")
+    ap.add_argument("--fabric", default="ring", choices=["1d", "ring"])
+    ap.add_argument("--layer-ids", default="all")
+    ap.add_argument("--chunk", type=int, default=4096)
+    ap.add_argument("--root", default=sr.ROOT)
+    ap.add_argument("--label", default="users")
+    ap.add_argument("--cache", default=str(OUT / "oracle"))
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument(
+        "--g-offset", type=float, default=None, help="GDN prefill g += c (product: sp4_dev.PRODUCT_G_OFFSET = 2e-5)"
+    )
+    ap.add_argument("--qsa-mask", default=None)
+    ap.add_argument("--l1-small", type=int, default=4096)
+    ap.add_argument("--trace-mb", type=int, default=256)
+    ap.add_argument("--lanes", default="0,1,16,17", help="equal: the decode lanes of the users")
+    ap.add_argument("--n", type=int, default=1024, help="equal: prompt length of every user")
+    ap.add_argument("--follow", type=int, default=16, help="equal: teacher-forced decode steps after the first token")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--p",
+        default="auto",
+        help="gsm8k: hand-off position (auto = min prompt length of the batch | 0 = prefill by decode | N)",
+    )
+    ap.add_argument(
+        "--min-n",
+        type=int,
+        default=None,
+        help="gsm8k: SP4 prefill only if the common prefix >= this (default QWEN4_PREFILL_MIN_N, 128; 0 = always)",
+    )
+    ap.add_argument("--batches", default=None, help="gsm8k: batch indices (default: all --nq of them)")
+    ap.add_argument(
+        "--nq",
+        type=int,
+        default=3,
+        help="gsm8k: 32-question batches of the question set (3 = the 96 of gsm8k_score.json; at most 5 eligible)",
+    )
+    ap.add_argument(
+        "--users",
+        type=int,
+        default=32,
+        help="gsm8k: lanes per batch (16 on a single QSA pair: lanes >= 16 would alias the pair's pool slots)",
+    )
+    ap.add_argument(
+        "--sorted",
+        action="store_true",
+        help="gsm8k: batches of 32 by ascending prompt length (more of each prompt prefilled)",
+    )
+    ap.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="gsm8k: total positions per lane (default 345 = the 0-shot baseline dumps; k-shot: longest prompt + 271)",
+    )
+    ap.add_argument("--fewshot", type=int, default=0, help="gsm8k: k-shot prefix (5 = the long-prompt gate)")
+    a = ap.parse_args()
+    jl = OUT / f"{a.label}.jsonl"
+
+    def rec(**kw):
+        kw.setdefault("label", a.label)
+        line = json.dumps(kw, default=str)
+        print(line, flush=True)
+        with open(jl, "a") as f:
+            f.write(line + "\n")
+
+    if a.qsa_mask is not None:
+        os.environ[sp4_dev.QSA_MASK_ENV] = a.qsa_mask
+    rec(
+        ev="args",
+        **vars(a),
+        visible=os.environ.get("TT_VISIBLE_DEVICES"),
+        env={k: v for k, v in os.environ.items() if k.startswith("QWEN4_")},
+    )
+    ok, t0 = False, time.time()
+    mesh, chips, model, io, driver = build(a)
+    try:
+        rec(ev="built", secs=round(time.time() - t0, 1))
+        if a.mode == "equal":
+            ok = run_equal(a, rec, model, io, driver, chips)
+        elif a.mode == "gsm8k":
+            ok = run_gsm8k(a, rec, model, io, driver)
+        else:
+            ok = run_gsm_div(a, rec, model, io)
+    except BaseException as e:  # noqa: BLE001
+        rec(ev="error", err=repr(e)[:600], tb=traceback.format_exc()[-1800:])
+        raise
+    finally:
+        rec(ev="verdict", ok=ok)
+        try:
+            msl.MeshSlices.reset_programs()
+            ttnn.close_mesh_device(mesh)
+        finally:
+            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()

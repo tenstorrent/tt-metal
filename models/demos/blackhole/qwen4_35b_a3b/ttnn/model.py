@@ -83,6 +83,7 @@ class ModelOptions:
     ple_advise: bool = (
         True  # pread mode: posix_fadvise(WILLNEED) every row first (cold table; ~0.1 ms when the table is resident)
     )
+    ple_warm: bool = False  # WP7a: make the whole PLE table page-cache resident before decode (``PleTable.warm``: a cold page is a serial ~0.04-0.4 ms disk read in an mmap gather)
     # ---- B5-RINGLITE: devices of the ring the candidate gather spans (4 = the TP4 design; 2 = the pair run, ttnn/mesh_slices.py) --------
     ring_devices: int = 4
     # ---- WP2b: MTP k=1 with per-user advance: the QSA layers take lane = (user, row) (b2-qsa WP3, 8 users x 2 rows per pair, balanced B / 2 users per pair)
@@ -90,12 +91,28 @@ class ModelOptions:
     mtp_pair_users: int | None = None  # live users served by the slice's QSA pair: lanes mode default B / 2 (balanced), plain default B (pair 0 takes all)
     # ---- WP4: the converter chips of a multi-device mesh, in device order (None = one slice); the MTP round needs the QSA pair of every device
     mesh_chips: tuple | None = None
-    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default OFF; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
-    v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "off"))
+    # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``)
+    v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "moe"))
+    # ---- WP6: drafts per round (env QWEN4_MTP_K = 1 | 2 | 3; 1 = the V2 round, bit-identical; >= 2 = ``mtp_vk.MtpVkModel``: k + 1 rows per user, B <= 16 | 10 | 8)
+    mtp_k: int = field(default_factory=lambda: int(os.environ.get("QWEN4_MTP_K", "1")))
+    # ---- F-HC: the HC write of sub-block n is absorbed into the HC read of sub-block n + 1 (one program instead of two; bit-identical; default OFF,
+    # env QWEN4_HC_ABSORB=1). The write stays a program at the stage / PLE / head boundaries. Needs a layer with ``hc_read_absorbed``.
+    hc_absorb: bool = field(default_factory=lambda: os.environ.get("QWEN4_HC_ABSORB", "0") == "1")
+    # ---- F-HC PACK: the GDN / QSA (and, with the R1 packing writer, MoE) partials go to the all-reduce as the packed payload [1,1,32,64 B] (B live users
+    # in 2 / 4 / 8 / 16; ``ttnn/fused/ar_pack``); the HC write / absorbed read gather it. Default OFF, env QWEN4_AR_PACK=1. Plain decode only (not the MTP lanes).
+    ar_pack: bool = field(default_factory=lambda: os.environ.get("QWEN4_AR_PACK", "0") == "1")
 
     def __post_init__(self):
+        if self.mtp_k not in (1, 2, 3):
+            raise ValueError(f"mtp_k (QWEN4_MTP_K) must be 1, 2 or 3, got {self.mtp_k!r}")
         if not 1 <= self.live <= self.users:
             raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
+
+    def pack_users(self) -> int | None:
+        """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
+
+        return self.live if self.ar_pack and ar_pack.supported(self.live) and not self.mtp_lanes else None
 
     @property
     def bconfig(self):
@@ -116,6 +133,7 @@ class ModelOptions:
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
         kw.setdefault("early_positions", env("QWEN4_EARLY_POSITIONS", "1") == "1")
         kw.setdefault("ple_mode", env("QWEN4_PLE_MODE", "mmap"))
+        kw.setdefault("ple_warm", env("QWEN4_PLE_WARM", "1") == "1")
         return cls(**kw)
 
 
@@ -392,19 +410,50 @@ class Qwen4Model:
         if st.name == "P":
             R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
         ids = st.layers
+        absorb = self.opts.hc_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
+        pack = self.opts.pack_users() if all(getattr(l, "supports_pack", False) for l in self.layers) else None
+        pk = (
+            {"pack": pack} if pack else {}
+        )  # the mixers hand the all-reduce the packed payload (the consumers detect it by its width)
+        pend = None  # (layer, which, reduced, coef): a write deferred into the next read (``hc_absorb``); R is the residual BEFORE it
+        priv = [
+            None
+        ]  # the R the last absorbed read of this chain returned: private to the chain, only THAT object may be updated in place by the next absorbed read (R in L1)
+
+        def read(layer, which, R, pend):  # -> block, coef, R (the residual the read saw: R' when a write was absorbed)
+            if pend is None:
+                block, coef = layer.hc_read(which, R)
+                return block, coef, R
+            out = layer.hc_read_absorbed(which, R, pend[2], pend[3], **({"inplace": True} if R is priv[0] else {}))
+            priv[0] = out[2]
+            return out
+
+        def flush(R, pend):  # a pending write must be a program before anything else touches the residual
+            priv[0] = None
+            return R if pend is None else pend[0].hc_write(pend[1], pend[2], R, pend[3])
+
         for i in ids:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
+                R, pend = flush(R, pend), None
                 R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
             layer = self.layers[self.layer_ids.index(i)]
             lc = StepCtx(ctx.pos, ctx.gdn_phase, ctx.ple_phase, i)
-            block, coef = layer.hc_read("attn", R)
-            partial = layer.mixer(block, lc)
+            block, coef, R = read(layer, "attn", R, pend)
+            partial = layer.mixer(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "attn", partial)
-            R = layer.hc_write("attn", reduced, R, coef)
-            block, coef = layer.hc_read("mlp", R)
-            partial = layer.moe(block, lc)
+            if absorb:
+                pend = (layer, "attn", reduced, coef)
+            else:
+                R = layer.hc_write("attn", reduced, R, coef)
+            block, coef, R = read(layer, "mlp", R, pend)
+            partial = layer.moe(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "mlp", partial)
-            R = layer.hc_write("mlp", reduced, R, coef)
+            if absorb:
+                pend = (layer, "mlp", reduced, coef)
+            else:
+                pend = None
+                R = layer.hc_write("mlp", reduced, R, coef)
+        R, pend = flush(R, pend), None
         if st.head:
             self.R_head = (
                 R  # the 4H residual after the last layer, BEFORE the final mixer (the MTP draft's hidden input)

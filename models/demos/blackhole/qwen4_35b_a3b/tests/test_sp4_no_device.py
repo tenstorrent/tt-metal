@@ -402,3 +402,27 @@ def test_gain_skew_reports_one_sided_gains():
     sk = ct.gain_skew(rep, "gdn_state")
     assert (sk["n"], sk["below_1"], sk["above_1"]) == (4, 3, 1) and sk["worst"] == {"0": 1.02, "1": 0.97}
     assert ct.gain_skew(rep, "nothing")["n"] == 0
+
+
+def test_ring40_profile_is_a_looser_tripwire_with_the_same_items():
+    assert set(ct.TOLERANCES_RING40) == set(ct.TOLERANCES)
+    for k, t in ct.TOLERANCES_RING40.items():  # never tighter than the 4-layer table
+        assert (
+            t.pcc <= ct.TOLERANCES[k].pcc
+            and t.gain[0] <= ct.TOLERANCES[k].gain[0]
+            and t.gain[1] >= ct.TOLERANCES[k].gain[1]
+        )
+    g = torch.Generator().manual_seed(0)
+    b = torch.randn(8, 128, 128, generator=g)
+    a = b + 0.29 * torch.randn(
+        8, 128, 128, generator=g
+    )  # PCC ~0.96, gain ~1: a deep-layer state of the accepted ring runs
+    assert not ct.compare({"gdn_state[0]@0": a}, {"gdn_state[0]@0": b})["items"]["gdn_state[0]@0"]["ok"]
+    assert ct.compare({"gdn_state[0]@0": a}, {"gdn_state[0]@0": b}, ct.PROFILES["ring40"])["items"]["gdn_state[0]@0"][
+        "ok"
+    ]
+    assert not ct.compare({"gdn_state[0]@0": 0.8 * b}, {"gdn_state[0]@0": b}, ct.TOLERANCES_RING40)["items"][
+        "gdn_state[0]@0"
+    ][
+        "ok"
+    ]  # a 20 % scale error still trips

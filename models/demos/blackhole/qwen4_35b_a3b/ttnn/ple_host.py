@@ -25,8 +25,10 @@ PR #67897 (eae99625a20: numpy lane hash, mmap gather, persistent payload), every
 
 from __future__ import annotations
 
+import logging
 import mmap
 import os
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -36,6 +38,8 @@ from numpy.lib.stride_tricks import as_strided
 
 from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
 from models.demos.blackhole.qwen4_35b_a3b.tt.ple import HostPLEEmbedding
+
+logger = logging.getLogger(__name__)
 
 
 def ngram_token_ids_decode_step(
@@ -176,6 +180,73 @@ class PleTable:
         """Queue the whole table into the page cache (asynchronous readahead; no copy, no RSS)."""
         for fd, _, _ in self._files.values():
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+
+    def _page_scan(self, advise: bool = False) -> tuple[int, int]:
+        """``(pages, resident)`` of the table's byte ranges in the page cache (``mincore`` over a temporary mapping of every table part; nothing is touched).
+        ``advise``: queue WILLNEED for the missing runs (neighbouring runs closer than 16 pages are merged: the gap is cheaper than a second request).
+        """
+        import ctypes
+
+        libc, page = ctypes.CDLL(None, use_errno=True), mmap.PAGESIZE
+        pages = resident = 0
+        for i in range(len(self._byte_base)):
+            fd, start, nbytes = int(self._fd_of[i]), int(self._byte_base[i]), self.rows_per_shard * self.width * 2
+            lo = start // page * page
+            length = start + nbytes - lo
+            mm = mmap.mmap(fd, length, offset=lo, prot=mmap.PROT_READ)
+            view = np.frombuffer(mm, dtype=np.uint8)
+            vec = np.zeros(-(-length // page), dtype=np.uint8)
+            rc = libc.mincore(
+                ctypes.c_void_p(view.ctypes.data), ctypes.c_size_t(length), ctypes.c_void_p(vec.ctypes.data)
+            )
+            err = ctypes.get_errno()
+            del view
+            mm.close()
+            if rc != 0:
+                raise OSError(err, "mincore failed on a PLE table part")
+            pages += vec.size
+            hit = (vec & 1).astype(bool)
+            resident += int(hit.sum())
+            if advise and not hit.all():
+                miss = np.flatnonzero(~hit)
+                cut = (
+                    np.flatnonzero(np.diff(miss) > 16) + 1
+                )  # runs of missing pages separated by < 16 resident ones are one request
+                for run in np.split(miss, cut):
+                    os.posix_fadvise(
+                        fd, lo + int(run[0]) * page, (int(run[-1]) - int(run[0]) + 1) * page, os.POSIX_FADV_WILLNEED
+                    )
+        return pages, resident
+
+    def resident_fraction(self) -> float:
+        """Fraction of the table's pages that are in the page cache right now (a cold page costs a serial ~0.04-0.4 ms disk read per mmap fault)."""
+        pages, resident = self._page_scan()
+        return resident / max(pages, 1)
+
+    def warm(self, timeout_s: float = 300.0, poll_s: float = 0.5) -> dict:
+        """Make every page of the table resident (asynchronous WILLNEED of the missing runs, then wait until ``mincore`` shows them all): a decode round then never waits for
+        the disk (the B = 4 / 8 ring rounds of WP4 / WP5 gather 128 / 256 rows per round; a 5 % cold table costs ~2 ms per round with ``mmap``, ~0.4 ms with ``pread`` + advise).
+        Returns ``{"before": fraction, "after": fraction, "secs": waited}``; a timeout is not an error (the gather still works, it only may wait).
+        """
+        t0 = time.perf_counter()
+        pages, resident = self._page_scan(advise=True)
+        before = resident / max(pages, 1)
+        last = t0
+        while resident < pages and time.perf_counter() - t0 < timeout_s:
+            time.sleep(poll_s)
+            pages, resident = self._page_scan()
+            if (
+                time.perf_counter() - last >= 10
+            ):  # a cold table (evicted by other jobs) makes this loop run for minutes: say so
+                last = time.perf_counter()
+                logger.warning(
+                    "PLE table warm: %.1f %% resident after %.0f s", 100 * resident / max(pages, 1), last - t0
+                )
+        return {
+            "before": round(before, 4),
+            "after": round(resident / max(pages, 1), 4),
+            "secs": round(time.perf_counter() - t0, 2),
+        }
 
     def lookup_tokens_lanes(self, tokens: np.ndarray, contexts: np.ndarray, out: np.ndarray | None = None):
         """``tokens`` ``[lanes, R]`` chained from ``contexts`` ``[lanes, k]``: rows int16 ``[lanes, R, heads * head_dim]``

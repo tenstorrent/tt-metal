@@ -27,6 +27,9 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 _RED = "ttnn/cpp/ttnn/operations/experimental/reduction/"
 STOCK_COMPUTE = _RED + "deepseek_moe_fast_reduce_nc_fused/device/kernels/deepseek_moe_fast_reduce_nc_fused_compute.cpp"
 STOCK_WRITER = _RED + "deepseek_moe_fast_reduce_nc/device/kernels/deepseek_moe_fast_reduce_nc_writer.cpp"
+PACK_WRITER = str(
+    KERNEL_DIR / "xt_pack_writer.cpp"
+)  # F-HC PACK: the stock writer's job, but into the packed all-reduce payload (ttnn/fused/ar_pack)
 TILE = 32
 TILE_BYTES = 2048
 ROW_BYTES = 16  # one routing row = top_k (8) u16, the L1-aligned page of the routing shards
@@ -112,6 +115,8 @@ class RoutedTail:
         self.grid = grid
         self.k_total = geo.top_k + (1 if with_shared else 0)
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid[0] - 1, grid[1] - 1))])
+        self.pack = None  # B live users (2 / 4 / 8 / 16): the writer packs the output for the all-reduce; set around ONE call by ``ConverterLayer.moe`` (F-HC PACK)
+        self._packed = {}
         self.out = ttnn.from_torch(
             torch.zeros(1, 1, geo.tokens, geo.hidden),
             dtype=ttnn.bfloat16,
@@ -120,6 +125,19 @@ class RoutedTail:
             memory_config=out_mem or ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+
+    def packed_out(self, users: int):
+        """F-HC PACK: the persistent packed payload ``[1,1,32,64 users]`` (``ar_pack`` layout) the tail writes when ``self.pack == users`` (lazily built)."""
+        if users not in self._packed:
+            self._packed[users] = ttnn.from_torch(
+                torch.zeros(1, 1, TILE, 64 * users),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        return self._packed[users]
 
     def _cb(self, index, page, pages):
         return ttnn.CBDescriptor(
@@ -138,6 +156,7 @@ class RoutedTail:
         else:
             shared = stack  # accessor args only, never read
         cb_act, cb_scores, cb_rm, cb_zero, cb_out = 0, 1, 2, 3, 16
+        out = self.packed_out(self.pack) if self.pack else self.out
         cbs = [
             self._cb(cb_act, TILE_BYTES, 2 * kt),
             self._cb(cb_scores, TILE_BYTES, kt),
@@ -158,7 +177,7 @@ class RoutedTail:
                     shared.buffer_address(),
                     c,
                 ]
-                writer_rt[x][y] = [c, c + n, 0, c, self.out.buffer_address()]
+                writer_rt[x][y] = [c, out.buffer_address()] if self.pack else [c, c + n, 0, c, out.buffer_address()]
                 compute_rt[x][y] = [c]
 
         def reader_ct_for(local_lo):
@@ -168,8 +187,8 @@ class RoutedTail:
                 ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
             return ct + [self.fold_live, cb_zero]
 
-        writer_ct = [cb_out, TILE_BYTES, n, self.wt, self.wt, 1, TILE_BYTES]
-        writer_ct += ttnn.TensorAccessorArgs(self.out).get_compile_time_args()
+        writer_ct = [cb_out, self.pack] if self.pack else [cb_out, TILE_BYTES, n, self.wt, self.wt, 1, TILE_BYTES]
+        writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args()
         compute_ct = [1, kt, kt, cb_act, cb_scores, cb_out, n, self.wt, 1]
         dm = ttnn.DataMovementConfigDescriptor
 
@@ -183,7 +202,7 @@ class RoutedTail:
                     config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=STOCK_WRITER,
+                    kernel_source=PACK_WRITER if self.pack else STOCK_WRITER,
                     core_ranges=self.cores,
                     compile_time_args=writer_ct,
                     runtime_args=writer_rt,
@@ -202,7 +221,7 @@ class RoutedTail:
             ]
             return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
-        io = [stack, idx_l1, scores_l1, shared, self.out]
+        io = [stack, idx_l1, scores_l1, shared, out]
         if PER_DEVICE_LOCAL_LO is None:
             return ttnn.generic_op(io, program_for(g.local_lo))
         mpd = ttnn.MeshProgramDescriptor()

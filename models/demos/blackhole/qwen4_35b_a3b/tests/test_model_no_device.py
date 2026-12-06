@@ -284,6 +284,86 @@ def test_step_hooks_and_order_fused_stage():
     assert log.count(("upload_ids",)) == 1 and sum(e[0] == "set_position" for e in log) == 40
 
 
+class FakeAbsorbLayer(FakeLayer):
+    def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
+        self.log.append(("hc_read_absorbed", self.i, which, reduced))
+        self.log.append(("inplace", self.i, which, inplace))
+        return ("blk", self.i, which), ("coef", self.i, which), Box(R.v + 1)
+
+
+def test_hc_absorb_defers_writes_into_the_next_read_and_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("QWEN4_HC_ABSORB", raising=False)
+    assert not M.ModelOptions().hc_absorb
+    monkeypatch.setenv("QWEN4_HC_ABSORB", "1")
+    assert M.ModelOptions().hc_absorb
+    base, blog = make(split=False, trace=False)
+    rb = base.step(torch.arange(32), 0)
+    log = []
+    model = M.Qwen4Model(
+        None, CFG, None,
+        layer_factory=lambda spec: FakeAbsorbLayer(spec.index, "gdn" if spec.kind == LINEAR else "qsa", log),
+        parts_factory=lambda build: FakeParts(log, True), hooks=RecordingHooks(log),
+        options=M.ModelOptions(split_trace=False, use_trace=False, hc_absorb=True), driver=FakeDriver(log),
+    )  # fmt: skip
+    ra = model.step(torch.arange(32), 0)
+    assert (ra.tokens == rb.tokens).all() and ("resolve", 180) in log  # the residual accounting is unchanged
+    writes = [e for e in log if e[0] == "hc_write"]
+    assert [(e[1], e[2]) for e in writes] == [(0, "mlp"), (39, "mlp")]  # before the PLE step and before the head
+    assert sum(e[0] == "hc_read_absorbed" for e in log) == 78 and sum(e[0] == "hc_write" for e in blog) == 80
+    # an absorbed read gets the hook's result of the PREVIOUS sub-block, in the original order
+    names = [(e[0], e[1], e[2]) for e in log if e[0] in ("hc_read", "hc_read_absorbed", "hc_write", "allreduce", "ple")]
+    assert names.index(("hc_read_absorbed", 0, "mlp")) == names.index(("allreduce", 0, "attn")) + 1
+    assert ("hc_read_absorbed", 5, "attn", ("reduced", 4, "mlp")) in log
+    # R' may overwrite R only in a buffer an earlier absorbed read made: not the first absorbed read of the stage, nor the first after a flushed write (the PLE step)
+    flags = [e[3] for e in log if e[0] == "inplace"]
+    assert flags.count(False) == 2 and flags.count(True) == 76 and flags[0] is False
+
+
+class FakePackLayer(FakeLayer):
+    supports_pack = True
+
+    def mixer(self, block, ctx, pack=None):
+        self.log.append(("mixer_pack", self.i, pack))
+        return ("partial", self.i, "attn")
+
+    def moe(self, block, ctx, pack=None):
+        self.log.append(("moe_pack", self.i, pack))
+        return ("partial", self.i, "mlp")
+
+
+def test_ar_pack_hands_the_mixers_B_only_when_on_legal_and_supported(monkeypatch):
+    monkeypatch.delenv("QWEN4_AR_PACK", raising=False)
+    assert not M.ModelOptions().ar_pack and M.ModelOptions().pack_users() is None
+    monkeypatch.setenv("QWEN4_AR_PACK", "1")
+    assert M.ModelOptions(live=4).pack_users() == 4 and M.ModelOptions(live=16).pack_users() == 16
+    assert (
+        M.ModelOptions(live=32).pack_users() is None and M.ModelOptions(live=6).pack_users() is None
+    )  # no gain at 32, B | 16
+    assert M.ModelOptions(live=4, mtp_lanes=True).pack_users() is None
+
+    def run(opts, layer_cls):
+        log = []
+        model = M.Qwen4Model(
+            None, CFG, None,
+            layer_factory=lambda spec: layer_cls(spec.index, "gdn" if spec.kind == LINEAR else "qsa", log),
+            parts_factory=lambda build: FakeParts(log, True), hooks=RecordingHooks(log),
+            options=opts, driver=FakeDriver(log),
+        )  # fmt: skip
+        model.step(torch.arange(32), 0)
+        return log
+
+    log = run(M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=True), FakePackLayer)
+    assert [e[2] for e in log if e[0] == "mixer_pack"] == [4] * 40  # every mixer seam and every MoE seam
+    assert [e[2] for e in log if e[0] == "moe_pack"] == [4] * 40
+    log = run(M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=False), FakePackLayer)
+    assert [e[2] for e in log if e[0] == "mixer_pack"] == [None] * 40
+    assert [e[2] for e in log if e[0] == "moe_pack"] == [None] * 40
+    log = run(
+        M.ModelOptions(split_trace=False, use_trace=False, live=4, ar_pack=True), FakeLayer
+    )  # a layer without pack support: untouched
+    assert sum(e[0] == "mixer" for e in log) == 40
+
+
 def test_split_stage_ple_feed_overlaps_stage_a():
     model, log = make(split=True, trace=True)
     toks = torch.arange(32)
@@ -695,6 +775,9 @@ def test_best_options_default_and_env_overrides(monkeypatch):
     o = M.ModelOptions.best()
     assert (o.device_feed, o.early_positions, o.ple_mode) == (True, True, "mmap")
     assert not M.ModelOptions().device_feed  # the class defaults stay off
+    assert (
+        o.ple_warm and not M.ModelOptions().ple_warm
+    )  # WP7a: best() warms the PLE table (QWEN4_PLE_WARM=0 opts out), the class default is off
     monkeypatch.setenv("QWEN4_DEVICE_FEED", "0")
     monkeypatch.setenv("QWEN4_PLE_MODE", "pread")
     o = M.ModelOptions.best(context=64)
