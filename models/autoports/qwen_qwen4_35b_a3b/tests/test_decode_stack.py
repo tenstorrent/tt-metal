@@ -448,7 +448,9 @@ def run(args):
                          num_blocks=args.num_blocks)  # fmt: skip
         # --fill: the QSA caches extended to --time-pos with random keys at the prefill's statistics (timing only: the
         # correctness checks then fail by construction); without it the cache past P is empty (all-tie top-k)
-        st.load_prefilled(gdir, range(B), fill_to=args.time_pos if args.fill else None)
+        # --cross-pos: only the active rows hold a sequence (the others are idle: no blocks with a served-size pool)
+        nload = len(args.cross_pos.split(",")) if args.cross_pos else B
+        st.load_prefilled(gdir, range(nload), fill_to=args.time_pos if args.fill else None)
         res["state_s"] = time.time() - t0
         ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers, tiny=args.tiny, probe=args.gaps,
                          head=args.head)  # fmt: skip
