@@ -17,7 +17,8 @@
   walking customer's head crosses the sign window, and one seed (43) carries it; with nobody in front the sign reads the
   same (0.27 and 0.27 in frames 24-120). No note to sulphur for scene 2; the coordinator decides.
 - VBench (dynamic_degree only), started by after1400.sh of run 5039 (still running, detached): s1 on exabox, Slurm jobs
-  259570 (tree, bh-glx-110-a08u14) and 259571 (text, bh-glx-110-a02u14), 30 min each; s2 fell back to blx04's 4 places
+  259570 (tree, bh-glx-110-a08u14) and 259571 (text, bh-glx-110-a02u14), 30 min each; s2 text on exabox job 259573
+  (bh-glx-110-a08u14, 02:36 PST); s2 tree fell back to blx04's 4 places
   (the exabox connection was busy at 02:31-02:35 PST): about 19 min a clip, one after another a list.
   Markers: R/vb-s1.done, R/vb-s2.done (both lists of the scene ended; "scores N of 6" inside). Scores: R/vb/<clip>.log, line "VB {json}".
 
