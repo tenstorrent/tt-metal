@@ -54,11 +54,12 @@ def test_input_mask_num_groups_not_divisible_by_num_cores(expect_error):
 #   RuntimeError — no valid DRAM grid (calls find_expected_dram_grid)
 # ---------------------------------------------------------------------------
 def test_find_expected_dram_grid_no_valid_grid(expect_error):
+    # 32 is not divisible by 3, so no column count is legal.
     with expect_error(RuntimeError, "Cannot find a valid DRAM group-norm grid"):
         _find_expected_dram_grid(
             max_x=8,
             max_y=8,
-            num_channels=33,
+            num_channels=32,
             num_groups=3,
             input_nhw=32,
         )
@@ -66,18 +67,25 @@ def test_find_expected_dram_grid_no_valid_grid(expect_error):
 
 # ---------------------------------------------------------------------------
 # normalization.py  dram_group_norm_virtual_columns():
-#   AssertionError — no valid num_virtual_cols (wraps compute_num_virtual_cols)
-#
-# No num_virtual_cols can satisfy (num_channels / nvc) % 32 == 0 and
-# num_groups % nvc == 0 for grid_x=1, num_channels=48, num_groups=16, so the
-# helper must raise instead of returning 0.
+#   group size divides the tile → channels split; otherwise one column.
+#   AssertionError when num_channels is not divisible by num_groups.
 # ---------------------------------------------------------------------------
+def test_dram_group_norm_virtual_columns_splits_on_group_tile():
+    # C=40, groups=5, group size 8. 32 % 8 == 0, padded width 64 → nvc=2.
+    nvc = ttnn.operations.normalization.dram_group_norm_virtual_columns(
+        core_grid=ttnn.CoreGrid(x=8, y=8),
+        num_channels=40,
+        num_groups=5,
+    )
+    assert nvc == 2
+
+
 def test_dram_group_norm_virtual_columns_none_valid(expect_error):
     with expect_error(AssertionError, "could not find a valid num_virtual_cols for"):
         ttnn.operations.normalization.dram_group_norm_virtual_columns(
             core_grid=ttnn.CoreGrid(x=1, y=1),
             num_channels=48,
-            num_groups=16,
+            num_groups=10,
         )
 
 
@@ -99,8 +107,8 @@ def test_dram_group_norm_virtual_columns_none_valid(expect_error):
             id="invalid_grid_with_suggestion",
         ),
         pytest.param(
-            (1, 1, 32, 48),
-            16,
+            (1, 1, 32, 40),  # C=40, 5 groups: padded 64 splits into 2 slices, so 32 columns need 16 rows but Ht=1
+            5,
             ttnn.CoreGrid(x=32, y=1),
             r"Requested core_grid .* is invalid for the input dimensions",
             id="invalid_grid_for_padded_channels",
