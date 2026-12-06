@@ -44,6 +44,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,
@@ -67,8 +68,9 @@ GATE_CASES = {
     "glm_5_3-no_indexer": ("glm_5_3", True),
 }
 
-# Real-data cases: GLM-5.3 full layers on a real prompt (the 1M golden trace's), from a Galaxy prefill's
-# LayerOutputCapture (test_prefill_transformer_chunked.py) of rows [0, 517120). Shorter caches read a prefix.
+# Real-data cases: GLM-5.3 full layers and Kimi-K3.1 DSA layers on a real prompt (the 1M golden trace's), rows
+# [0, 517120); shorter caches read a prefix. GLM-5.3: from a Galaxy prefill's LayerOutputCapture
+# (test_prefill_transformer_chunked.py).
 REAL_DATA_TRACE = Path(
     os.environ.get(
         "GLM53_MLA_REAL_DATA_TRACE", Path(GLM53Adapter.prefill_trace_default).parent / "glm53-real-prompt-517k"
@@ -79,6 +81,11 @@ REAL_DATA_CASES = {"64k": 61440, "128k": 128000, "256k": 256000, "512k": LONG_CA
 # The full layers whose top-k picks the median and the most distinct rows on this prompt. (The fewest, L2's, times like
 # the median: its dispatch hides under sparse SDPA at every length.)
 REAL_DATA_LAYERS = {"L58-median": 58, "L42-max": 42}
+# Kimi-K3.1 DSA layers on the same prompt (InfiniteBench code_debug, rows [0, 517120)): each layer's attention input
+# (the AttnRes output its attn_norm reads), from a Galaxy 8x4 prefill of the whole model (#67993). L11 selects the most
+# distinct rows from 256K on; L31 sits at the middle rank at both 256K and 512K.
+K31_REAL_DATA_TRACE = Path(KimiK31Adapter.prefill_trace_default).parents[1] / "k31-real-prompt-517k"
+K31_REAL_DATA_LAYERS = {"L31-median": 31, "L11-max": 11}
 
 
 def _glm53_checkpoint() -> Path:
@@ -132,6 +139,57 @@ class RealData:
         key = f"model.layers.{self.layer}.input_layernorm.weight"
         with safe_open(self._shards(key)[0], framework="pt") as f:
             return f.get_tensor(key)
+
+
+@dataclass(frozen=True)
+class K31RealData:
+    """A Kimi-K3.1 DSA layer on the real prompt: its pretrained weights, and its input (the captured attention input,
+    normalized by the layer's attn_norm)."""
+
+    layer: int
+    trace_dir: Path = K31_REAL_DATA_TRACE
+    checkpoint: Path = field(default_factory=lambda: KimiK31Adapter().moe_block_checkpoint())
+
+    @property
+    def captured(self) -> Path:
+        return self.trace_dir / "decoder_io" / f"mla_attn_input_layer_{self.layer}"
+
+    def missing(self) -> str | None:
+        """Why this machine can't run it, or None."""
+        if not self.captured.exists():
+            return f"real-data capture {self.captured} not found"
+        if not (self.checkpoint / "model.safetensors.index.json").exists():
+            return f"Kimi-K3.1 checkpoint {self.checkpoint} not found"
+        return None
+
+    def weights(self, config) -> dict:
+        from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import load_attention_weights
+
+        return load_attention_weights(self.checkpoint, self.layer, model_cfg=KimiK31Config)["mla_weights"]
+
+    def layer_input(self, config, start: int, end: int) -> torch.Tensor:
+        """Rows [start, end) of the layer's attention input, [1, 1, end - start, hidden] bf16."""
+        h = read_sharded_rows(self.captured, self.captured.name, start, end)
+        assert h.shape[0] == end - start, f"{self.captured} holds rows up to {start + h.shape[0]}, need {end}"
+        return rms_norm(h, self._attn_norm, config.rms_norm_eps).to(torch.bfloat16).reshape(1, 1, end - start, -1)
+
+    @functools.cached_property
+    def _attn_norm(self) -> torch.Tensor:
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import layer_prefix, load_tensors
+
+        key = layer_prefix(self.checkpoint, self.layer) + "input_layernorm.weight"
+        return load_tensors(self.checkpoint, {"w": key})["w"]
+
+
+# Per model variant: its captured layers' loader and their names.
+REAL_DATA = {"glm_5_3": (RealData, REAL_DATA_LAYERS), "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS)}
+
+
+def real_data_for(variant_name: str, layer_name: str):
+    """The real-data layer `layer_name` of a gate case's model."""
+    loader, layers = REAL_DATA[variant_name]
+    return loader(layers[layer_name])
 
 
 @dataclass(frozen=True)
@@ -230,7 +288,7 @@ def build_sparse_perf_case(
     tp_shard_kv: bool = True,
     shared_layer: bool = False,
     sp_axis: int = 0,
-    real_data: RealData | None = None,
+    real_data: RealData | K31RealData | None = None,
     fill_synthetic_prefix: bool = False,
 ) -> SparsePerfCase:
     """ttMLA, its caches and one chunk of input for forwards over a `cache + chunk` prefix.
@@ -241,9 +299,9 @@ def build_sparse_perf_case(
     next layer's prefix beside its sparse SDPA.
     shared_layer (GLM-5.3, sparse): the shared layer after it; it reuses the full layer's top-k, sends only the rest of
     its KV and sends the next layer's prefix beside its sparse SDPA.
-    real_data (GLM-5.3, sparse): that full layer, with its pretrained weights on the real prompt, one forward per earlier
-    chunk filling its caches, so its top-k (which the shared layer reuses) is the model's. The shared layer keeps random
-    weights: it runs no indexer, so they don't change which rows it reads.
+    real_data (GLM-5.3 or Kimi-K3.1, sparse): that full (DSA) layer, with its pretrained weights on the real prompt, one
+    forward per earlier chunk filling its caches, so its top-k (which a GLM-5.3 shared layer reuses) is the model's. The
+    shared layer keeps random weights: it runs no indexer, so they don't change which rows it reads.
     fill_synthetic_prefix: fill the measured layer's KV and the full layer's index keys from seeded chunks before timing.
     """
     has_indexer = attn_mode == "sparse"
@@ -269,7 +327,7 @@ def build_sparse_perf_case(
     full_indexer_layers = num_full_indexer_layers(config) if has_indexer else None
     index_cache_layers = 1
     mla_layer_idx, mla_layer_num, cache_layer_idx, first_layer_idx = 0, 1, 0, None
-    assert real_data is None or full_indexer_layers, f"real_data needs a GLM-5.3 sparse layer, got {variant.name}"
+    assert real_data is None or has_indexer, f"real_data needs a sparse layer, got {variant.name} {attn_mode}"
     assert not fill_synthetic_prefix or (has_indexer and real_data is None)
     assert not shared_layer or full_indexer_layers, f"{variant.name} has no shared (indexer-reuse) layers"
     if full_indexer_layers:
@@ -282,10 +340,10 @@ def build_sparse_perf_case(
         first_layer_idx, mla_layer_idx = full_layer_indices[pos - 1 : pos + 1]
         cache_layer_idx = mla_layer_idx - first_layer_idx
         mla_layer_num, index_cache_layers = cache_layer_idx + 2, 2
-    # Kimi-K3.1: the last DSA layer's slot of a 24-slot cache.
+    # Kimi-K3.1: the last DSA layer's (real_data's) slot of a 24-slot cache.
     if variant.name == "kimi_k3_1" and has_indexer:
         mla_layer_ids = variant.model_config.mla_layer_ids()
-        mla_layer_num, mla_layer_idx = len(mla_layer_ids), mla_layer_ids[-1]
+        mla_layer_num, mla_layer_idx = len(mla_layer_ids), real_data.layer if real_data else mla_layer_ids[-1]
         cache_layer_idx = variant.model_config.mla_kv_slot(mla_layer_idx)
         index_cache_layers = mla_layer_num
 
@@ -483,7 +541,7 @@ def gate_params():
 
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
-    if BOX is None or BOX.name not in ("Galaxy", "LoudBox"):
+    if BOX is None or BOX.name not in ("Galaxy", "Galaxy 4x4 subtorus", "LoudBox"):
         return [
             pytest.param(
                 (8, 4),
@@ -493,7 +551,7 @@ def real_data_params():
                 next(iter(REAL_DATA_LAYERS)),
                 next(iter(REAL_DATA_CASES)),
                 marks=pytest.mark.skip(
-                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4 or LoudBox 2x4"
+                    reason="real-data sparse MLA perf requires a Blackhole Galaxy 8x4, its 4x4 subtorus or a LoudBox 2x4"
                 ),
             )
         ]
@@ -502,7 +560,6 @@ def real_data_params():
     return [
         pytest.param(*p.values, layer, data, id=f"{p.id}-{layer}-{data}")
         for p in gate_params()
-        if GATE_CASES[p.values[3]][0] == "glm_5_3"
-        for layer in REAL_DATA_LAYERS
+        for layer in REAL_DATA[GATE_CASES[p.values[3]][0]][1]
         for data in depths
     ]

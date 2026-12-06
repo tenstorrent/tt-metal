@@ -33,3 +33,7 @@ dashboards:
       - job: check-sweeps-workflow
       - job: check-interleaved-addr-gen-usage
       - job: check-docker-bake-ci
+      # build (Release, Ubuntu 22.04).
+      - job: release-build
+        when:
+          changed: [cmake, any-code, docs, ttsim-ci, image]
