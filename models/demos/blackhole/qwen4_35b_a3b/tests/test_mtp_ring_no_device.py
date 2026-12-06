@@ -14,10 +14,14 @@ import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import layer as L
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import shift_matrices
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import (
+    DEAD_ROW_MODES,
     ChipMismatch,
     ExpertLog,
     MtpV2Model,
+    dead_fill_matrices,
+    effective_dead_rows,
     lane_perm_matrix,
     lane_positions,
     lane_row,
@@ -179,3 +183,93 @@ def test_expert_log_device_disagreement_fails():
     log = ExpertLog(SimpleNamespace(read_all=read_all), [(0, 64)] * 4, live_rows=2)
     with pytest.raises(ChipMismatch, match="router ids differ"):  # allow-pytest.raises: run with --noconftest
         log.record(0, _layer(torch.zeros(1, 1, 32, 8, dtype=torch.int64)))
+
+
+# ---- WP5: dead rows that route like a live row ------------------------------------------------------------------------------------------------
+def test_dead_row_mode_validation_and_default(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import ModelOptions
+
+    assert DEAD_ROW_MODES == ("off", "ple", "moe")
+    assert [effective_dead_rows(m, 4) for m in DEAD_ROW_MODES] == ["off", "ple", "moe"]
+    assert [effective_dead_rows(m, 16) for m in DEAD_ROW_MODES] == [
+        "off"
+    ] * 3  # B = 16: no dead rows, the lever is a no-op
+    with pytest.raises(ValueError, match="v2_dead_rows"):  # allow-pytest.raises: run with --noconftest
+        effective_dead_rows("tok", 4)
+    monkeypatch.delenv("QWEN4_V2_DEAD_ROWS", raising=False)
+    assert ModelOptions().v2_dead_rows == "off"  # default OFF
+    monkeypatch.setenv("QWEN4_V2_DEAD_ROWS", "moe")
+    assert ModelOptions().v2_dead_rows == "moe"
+    assert ModelOptions(v2_dead_rows="ple").v2_dead_rows == "ple"
+
+
+@pytest.mark.parametrize("B", [1, 2, 4, 8, 15])
+def test_dead_fill_matrices(B):
+    fill, down_fill = dead_fill_matrices(B)
+    x = torch.randn(32, 5)
+    y, d = fill @ x, down_fill @ x
+    assert torch.equal(y[: 2 * B], x[: 2 * B])  # live rows (x rows and d rows): identity
+    assert all(torch.equal(y[r], x[0]) for r in range(2 * B, 32))  # dead rows = live row 0
+    dn = shift_matrices(B)[1] @ x
+    assert torch.equal(d[: 2 * B], dn[: 2 * B])  # the PLE ``down``: unchanged on the live rows
+    assert all(torch.equal(d[r], x[0]) for r in range(2 * B, 32))
+    assert set(fill.unique().tolist()) <= {0.0, 1.0} and set(down_fill.unique().tolist()) <= {0.0, 1.0}
+    with pytest.raises(ValueError, match="B < 16"):  # allow-pytest.raises: run with --noconftest
+        dead_fill_matrices(16)
+
+
+@pytest.mark.parametrize("B,h", [(4, 2), (8, 4), (2, 1)])
+def test_dead_rows_never_feed_live_rows(B, h):
+    """Every constant matmul of the V2 round that reads the compact carrier reads only its live rows (< 2 B) for the live destination rows, so a dead row (a copy of a live row, or
+    any finite value) cannot reach a live row; the lane permutations back to the compact rows write nothing into the dead rows.
+    """
+    up, dn, _ = shift_matrices(B)
+    fill, down_fill = dead_fill_matrices(B)
+    perms = [lane_perm_matrix(B, h, p, canonical=True) for p in (0, 1)]
+    x = torch.randn(32, 7)
+    y = x.clone()
+    y[2 * B :] = torch.randn(32 - 2 * B, 7) * 100  # any other dead rows
+    for name, m in {
+        "up": up,
+        "down": dn,
+        "down_fill": down_fill,
+        "fill": fill,
+        "perm0": perms[0],
+        "perm1": perms[1],
+    }.items():
+        assert not m[: 2 * B, 2 * B :].any(), name
+        assert torch.equal((m @ x)[: 2 * B], (m @ y)[: 2 * B]), name
+    for m in perms:  # canonical lanes -> compact rows: nothing lands on a dead compact row
+        assert not m.t()[2 * B :].any()
+
+
+def test_router_input_copy_activates_no_extra_expert():
+    """Toy router: zero rows (the dead rows after the PLE) all select the SAME top-k (ties -> lowest ids); a copy of live row 0 selects row 0's experts, so the union over the 32 rows is the live rows'."""
+    torch.manual_seed(0)
+    E, K, B = 256, 8, 4
+    w = torch.randn(2048, E)
+    block = torch.randn(32, 2048)
+    block[2 * B :] = 0  # dead rows today
+    fill, _ = dead_fill_matrices(B)
+
+    def union(b, rows):
+        top = (b @ w).topk(K, dim=1).indices[rows]
+        return set(top.flatten().tolist())
+
+    live_rows = slice(0, 2 * B)
+    assert len(union(block, slice(None))) > len(union(block, live_rows))  # the dead rows add experts
+    filled = fill @ block
+    assert union(filled, slice(None)) == union(filled, live_rows) == union(block, live_rows)
+    assert torch.equal(filled[: 2 * B], block[: 2 * B])
+
+
+def test_expert_log_busiest_chip():
+    parts = SimpleNamespace(read_all=lambda t: t.unsqueeze(0).repeat(4, 1, 1, 1, 1))
+    log = ExpertLog(parts, [(0, 64), (64, 128), (128, 192), (192, 256)], live_rows=2)
+    ids = torch.zeros(32, 8, dtype=torch.int64)
+    ids[0] = torch.tensor([0, 1, 2, 70, 71, 130, 200, 255])
+    ids[1] = torch.tensor([0, 1, 3, 70, 72, 131, 201, 254])
+    ids[2:] = torch.tensor([5, 6, 7, 8, 9, 10, 11, 12])
+    log.record(3, _layer(ids.reshape(1, 1, 32, 8)))
+    s = log.summary()
+    assert s["mean_busiest_chip_live_rows"] == 4.0 and s["mean_busiest_chip_all_rows"] == 12.0
