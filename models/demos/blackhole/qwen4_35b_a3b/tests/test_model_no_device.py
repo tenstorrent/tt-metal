@@ -28,6 +28,16 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.state import StateSpec
 
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    """``ModelOptions.best()`` / ``apply_lever_defaults`` write ``os.environ`` (D-148): nothing may leak into the other tests of the process."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
+
+
 ROOT = Path(os.environ.get("QWEN4_WEIGHTS_ROOT", "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"))
 MIB = 1 << 20
 
@@ -876,3 +886,107 @@ def test_live_users_bconfig_rows_tile_and_dead_rows():
         c = M.ModelOptions(live=b).bconfig
         assert (c.users, c.rows, c.rows_tile, c.dead_rows) == (b, b, tile, dead)
     assert M.ModelOptions(live=4).bconfig.stock_mm_tile == 16  # stock DRAM-sharded matmul minimum
+
+
+# ------------------------------------------------------------------------------------------------ D-148: the bit-identical levers are default ON through best()
+LEVERS = {name: value for name, value in M.LEVER_DEFAULTS}
+
+
+def _clear_levers(monkeypatch):
+    for k in (
+        *LEVERS,
+        *M.HC_LEVER_NAMES,
+        "QWEN4_B",
+        "QWEN4_MTP_K",
+        "QWEN4_GDN_P3",
+        "QWEN4_V2_DEAD_ROWS",
+        "QWEN4_QSA_KSPLIT",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _readers():
+    """What the model reads: the flag readers that do not need the device (gdn_step's are checked through the env: importing it here would pin the p3 preset of the whole process)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build, moe_front_flag, qsa_flag
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
+
+    return dict(
+        commit=gdn_commit.enabled(),
+        tailfuse=qsa_flag.tailfuse_on(),
+        gate_rows=model_build.gate_rows_on(),
+        dead_fold=moe_front_flag.dead_fold_enabled(),
+    )
+
+
+def test_levers_are_off_for_the_raw_options_and_on_through_best(monkeypatch):
+    _clear_levers(monkeypatch)
+    M.ModelOptions()  # the class defaults / tests / fakes: nothing is written
+    assert not any(k in os.environ for k in LEVERS) and not any(_readers().values())
+    o = M.ModelOptions.best()
+    assert all(os.environ[k] == v for k, v in LEVERS.items())  # the whole set, OUTLINE = 2
+    assert all(_readers().values())
+    assert o.v2_dead_rows == "moe"  # GATE_ROWS needs the default dead-row mode
+    assert "QWEN4_QSA_KSPLIT" not in os.environ  # K-split is not bit-identical: stays off
+
+
+def test_levers_env_zero_opts_out_and_overrides_win(monkeypatch):
+    _clear_levers(monkeypatch)
+    for k in LEVERS:
+        monkeypatch.setenv(k, "0")
+    M.ModelOptions.best()
+    assert all(os.environ[k] == "0" for k in LEVERS) and not any(_readers().values())
+    monkeypatch.setenv("QWEN4_GDN_OUTLINE", "1")  # a non-default explicit value is kept
+    monkeypatch.delenv("QWEN4_QSA_TAILFUSE")
+    M.apply_lever_defaults()
+    assert os.environ["QWEN4_GDN_OUTLINE"] == "1" and os.environ["QWEN4_QSA_TAILFUSE"] == "1"
+
+
+def test_levers_skip_what_does_not_apply(monkeypatch):
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_MTP_K", "2")  # a different round: the k = 1 levers stay unset
+    M.apply_lever_defaults()
+    assert all(k not in os.environ for k in M.K1_LEVERS)
+    assert os.environ["QWEN4_GDN_DEPTH_IN_ITEMS"] == "1" and os.environ["QWEN4_GDN_TAPS_PACKED"] == "1"
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_GDN_P3", "0")  # packed taps need the p3 preset
+    M.apply_lever_defaults()
+    assert "QWEN4_GDN_TAPS_PACKED" not in os.environ and os.environ["QWEN4_GDN_COMMIT"] == "1"
+
+
+def test_hc_absorb_and_r_l1_follow_the_live_batch(monkeypatch, capsys):
+    """D-151: HC_ABSORB + HC_R_L1 default ON for B <= 16 only (L1 margin 136 KB / 70 KB; B = 32: 5,184 B < 8,192), and only with DEPTH_IN_ITEMS on."""
+    _clear_levers(monkeypatch)
+    M.ModelOptions.best()  # no live given, QWEN4_B unset: B = 32
+    assert not any(k in os.environ for k in M.HC_LEVER_NAMES) and os.environ["QWEN4_GDN_DEPTH_IN_ITEMS"] == "1"
+    for live in (4, 8, 16):
+        _clear_levers(monkeypatch)
+        o = M.ModelOptions.best(live=live)
+        assert o.live == live and o.hc_absorb  # the ModelOptions field reads the env AFTER the defaults were applied
+        assert all(os.environ[k] == "1" for k in M.HC_LEVER_NAMES), live
+    _clear_levers(monkeypatch)
+    M.ModelOptions.best(live=32)
+    assert not any(k in os.environ for k in M.HC_LEVER_NAMES)
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_B", "8")  # the env batch counts like the keyword
+    M.ModelOptions.best()
+    assert os.environ["QWEN4_HC_R_L1"] == "1"
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_GDN_DEPTH_IN_ITEMS", "0")  # R in L1 needs the freed CBs: not without the flag
+    M.ModelOptions.best(live=4)
+    assert not any(k in os.environ for k in M.HC_LEVER_NAMES)
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_HC_R_L1", "0")  # an explicit 0 wins
+    o = M.ModelOptions.best(live=4)
+    assert os.environ["QWEN4_HC_R_L1"] == "0" and o.hc_absorb
+    capsys.readouterr()
+    M._PRINTED.clear()
+    on = M.apply_lever_defaults(4)  # the on-set is printed at startup (once per set)
+    out = capsys.readouterr().out
+    assert (
+        out.startswith("levers on (B=4")
+        and "QWEN4_HC_ABSORB=1" in out
+        and "QWEN4_HC_R_L1" not in out
+        and "QWEN4_GDN_COMMIT=1" in out
+    )
+    M.apply_lever_defaults(4)
+    assert capsys.readouterr().out == "" and "QWEN4_HC_ABSORB=1" in on
