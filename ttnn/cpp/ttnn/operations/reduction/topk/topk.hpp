@@ -50,6 +50,7 @@ std::vector<Tensor> topk(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<Tensor>& indices_tensor = std::nullopt,
     std::optional<std::tuple<Tensor&, Tensor&>> preallocated_output_tensors = std::nullopt,
-    bool stable = false);
+    bool stable = false,
+    std::optional<uint32_t> prefetcher_signal_id = std::nullopt);
 
 }  // namespace ttnn

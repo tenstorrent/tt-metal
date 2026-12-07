@@ -6,9 +6,11 @@
 
 #include "create_qkv_heads_program_factory.hpp"
 #include "create_qkv_heads_device_operation.hpp"
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 using namespace tt::constants;
 using namespace tt;
@@ -16,10 +18,22 @@ using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
-ProgramDescriptor CreateQKVHeadsProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts CreateQKVHeadsProgramFactory::create_program_artifacts(
     const CreateQKVHeadsParams& operation_attributes,
     const CreateQKVHeadsInputs& tensor_args,
     CreateQKVHeadsResult& output) {
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName IN{"in"};
+    const DFBSpecName OUT_Q{"out_q"};
+    const DFBSpecName OUT_K{"out_k"};
+    const DFBSpecName OUT_V{"out_v"};
+    const DFBSpecName K_PRE_TRANSPOSE{"k_pre_transpose"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT_Q{"output_q"};
+    const TensorParamName OUTPUT_K{"output_k"};
+    const TensorParamName OUTPUT_V{"output_v"};
+
     const auto& input_tensor = tensor_args.input;
     auto& [output_q, output_k, output_v] = output;
 
@@ -116,63 +130,159 @@ ProgramDescriptor CreateQKVHeadsProgramFactory::create_descriptor(
         num_tiles_per_group.push_back(heads * head_dim / TILE_WIDTH);
     }
 
-    ProgramDescriptor desc;
+    ProgramSpec spec;
+    spec.name = "create_qkv_heads";
 
-    std::vector<uint32_t> reader_compile_time_args = {
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT_Q, .spec = output_q.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT_K, .spec = output_k.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT_V, .spec = output_v.tensor_spec()});
 
-        (std::uint32_t)heads_per_group[0],  // q heads in group
-        (std::uint32_t)heads_per_group[1],  // k heads in group
-        (std::uint32_t)heads_per_group[2],  // v heads in group
+    KernelSpec::CompileTimeArgs reader_compile_time_args = {
 
-        (std::uint32_t)head_dim / TILE_WIDTH * single_tile_size,  // size of a q head
-        (std::uint32_t)head_dim / TILE_WIDTH * single_tile_size,  // size of a k head
-        (std::uint32_t)head_dim / TILE_WIDTH * single_tile_size,  // size of a v head
+        {"q_heads_per_group", (std::uint32_t)heads_per_group[0]},  // q heads in group
+        {"k_heads_per_group", (std::uint32_t)heads_per_group[1]},  // k heads in group
+        {"v_heads_per_group", (std::uint32_t)heads_per_group[2]},  // v heads in group
 
-        (std::uint32_t)tiles_per_group *
-            single_tile_size,             // group size, used to skip past group to the rest of the three tensors
-        (std::uint32_t)block_ht,          // how many tiles to read along sequence dimension
-        (std::uint32_t)groups_per_block,  // groups per shard (kv heads per core)
+        {"q_head_size_bytes", (std::uint32_t)head_dim / TILE_WIDTH * single_tile_size},  // size of a q head
+        {"k_head_size_bytes", (std::uint32_t)head_dim / TILE_WIDTH * single_tile_size},  // size of a k head
+        {"v_head_size_bytes", (std::uint32_t)head_dim / TILE_WIDTH * single_tile_size},  // size of a v head
 
-        (std::uint32_t)block_ht * num_tiles_per_group[0] * groups_per_block,  // number of pages in q output tensor
-        (std::uint32_t)block_ht * num_tiles_per_group[1] * groups_per_block,  // number of pages in k output tensor
-        (std::uint32_t)block_ht * num_tiles_per_group[2] * groups_per_block,  // number of pages in v output tensor
+        {"group_t_size_bytes",
+         (std::uint32_t)tiles_per_group *
+             single_tile_size},                 // group size, used to skip past group to the rest of the three tensors
+        {"block_ht", (std::uint32_t)block_ht},  // how many tiles to read along sequence dimension
+        {"groups_per_block", (std::uint32_t)groups_per_block},  // groups per shard (kv heads per core)
 
-        (std::uint32_t)num_tiles_per_group[0] * single_tile_size,  // size of n*Q tiles in each group, in bytes
-        (std::uint32_t)num_tiles_per_group[1] * single_tile_size,  // size of K tiles in each group, in bytes
-        (std::uint32_t)num_tiles_per_group[2] * single_tile_size,  // size of V tiles in each group, in bytes
+        {"q_num_tiles",
+         (std::uint32_t)block_ht * num_tiles_per_group[0] * groups_per_block},  // number of pages in q output tensor
+        {"k_num_tiles",
+         (std::uint32_t)block_ht * num_tiles_per_group[1] * groups_per_block},  // number of pages in k output tensor
+        {"v_num_tiles",
+         (std::uint32_t)block_ht * num_tiles_per_group[2] * groups_per_block},  // number of pages in v output tensor
+
+        {"q_size_per_group_t_bytes",
+         (std::uint32_t)num_tiles_per_group[0] * single_tile_size},  // size of n*Q tiles in each group, in bytes
+        {"k_size_per_group_t_bytes",
+         (std::uint32_t)num_tiles_per_group[1] * single_tile_size},  // size of K tiles in each group, in bytes
+        {"v_size_per_group_t_bytes",
+         (std::uint32_t)num_tiles_per_group[2] * single_tile_size},  // size of V tiles in each group, in bytes
     };
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/create_qkv_heads/device/kernels/"
-        "reader_create_qkv_heads_sharded.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/create_qkv_heads/device/kernels/"
+            "reader_create_qkv_heads_sharded.cpp",
+        // Self-loops: the reader alone reads the input shard and fills the Q / V output shards in place.
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = IN,
+                    .accessor_name = "in",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = IN,
+                    .accessor_name = "in",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_Q,
+                    .accessor_name = "out_q",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_Q,
+                    .accessor_name = "out_q",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_V,
+                    .accessor_name = "out_v",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUT_V,
+                    .accessor_name = "out_v",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .compile_time_args = std::move(reader_compile_time_args),
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
     if (transpose_k) {
-        reader_desc.defines = {{"TRANSPOSE_K_HEADS", "1"}};
+        reader.compiler_options.defines.emplace("TRANSPOSE_K_HEADS", "1");
+        reader.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = K_PRE_TRANSPOSE,
+            .accessor_name = "k_pre_transpose",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    } else {
+        reader.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = OUT_K,
+            .accessor_name = "out_k",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        reader.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = OUT_K,
+            .accessor_name = "out_k",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
     }
-    desc.kernels.push_back(std::move(reader_desc));
+    spec.kernels.push_back(std::move(reader));
+
+    WorkUnitSpec work_unit{
+        .name = "create_qkv_heads",
+        .kernels = {READER},
+        .target_nodes = all_cores,
+    };
 
     if (transpose_k) {
-        std::vector<uint32_t> compute_args = {
-            (std::uint32_t)block_ht * num_tiles_per_group[1] * groups_per_block,  // number of K tiles
+        KernelSpec::CompileTimeArgs compute_args = {
+            {"num_tiles", (std::uint32_t)block_ht * num_tiles_per_group[1] * groups_per_block},  // number of K tiles
         };
         // For FLOAT32 input, enable fp32 dest accumulation so the JIT data-format selection
-        // resolves the unpack-dst CB to Tf32 (10-bit mantissa) instead of Float16_b (7-bit
+        // resolves the unpack-dst DFB to Tf32 (10-bit mantissa) instead of Float16_b (7-bit
         // mantissa). Mirrors the per-dtype promotion in eltwise unary/binary primitives.
         const bool fp32_dest_acc_en = input_tensor.dtype() == tt_metal::DataType::FLOAT32;
-        KernelDescriptor compute_desc;
-        compute_desc.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/transformer/split_query_key_value_and_split_heads/device/kernels/"
-            "compute/transpose_wh_sharded.cpp";
-        compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_desc.core_ranges = all_cores;
-        compute_desc.compile_time_args = std::move(compute_args);
-        compute_desc.config = ComputeConfigDescriptor{.fp32_dest_acc_en = fp32_dest_acc_en};
-        desc.kernels.push_back(std::move(compute_desc));
+        ComputeHardwareConfig compute_hw{.enable_32_bit_dest = fp32_dest_acc_en};
+        if (fp32_dest_acc_en) {
+            // Float32 DFBs consumed with 32-bit Dest need an explicit mode; UnpackToSrc is the legacy default.
+            compute_hw.unpack_modes.emplace(K_PRE_TRANSPOSE, UnpackMode::UnpackToSrc);
+            compute_hw.unpack_modes.emplace(OUT_K, UnpackMode::UnpackToSrc);
+        }
+        KernelSpec compute{
+            .unique_id = COMPUTE,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/transformer/split_query_key_value_and_split_heads/device/"
+                "kernels/compute/transpose_wh_sharded_metal2.cpp",
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = K_PRE_TRANSPOSE,
+                        .accessor_name = "in",
+                        .endpoint_type = DFBEndpointType::CONSUMER,
+                    },
+                    DFBBinding{
+                        .dfb_spec_name = OUT_K,
+                        .accessor_name = "out",
+                        .endpoint_type = DFBEndpointType::PRODUCER,
+                    },
+                    DFBBinding{
+                        .dfb_spec_name = OUT_K,
+                        .accessor_name = "out",
+                        .endpoint_type = DFBEndpointType::CONSUMER,
+                    },
+                },
+            .compile_time_args = std::move(compute_args),
+            .hw_config = compute_hw,
+        };
+        spec.kernels.push_back(std::move(compute));
+        work_unit.kernels.push_back(COMPUTE);
     }
+    spec.work_units.push_back(std::move(work_unit));
 
     uint32_t input_size = block_ht * block_wt * single_tile_size;
     uint32_t q_size = block_ht * num_tiles_per_group[0] * single_tile_size * groups_per_block;
@@ -180,64 +290,60 @@ ProgramDescriptor CreateQKVHeadsProgramFactory::create_descriptor(
     uint32_t v_size = block_ht * num_tiles_per_group[2] * single_tile_size * groups_per_block;
 
     // qkv tensor
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = input_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = CBIndex::c_0,
-            .data_format = data_format,
-            .page_size = single_tile_size,
-        }}},
-        .buffer = input_tensor.buffer(),
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = IN,
+        .entry_size = single_tile_size,
+        .num_entries = input_size / single_tile_size,
+        .data_format_metadata = data_format,
+        .borrowed_from = INPUT,
     });
 
     // q sharded
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = q_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = CBIndex::c_16,
-            .data_format = data_format,
-            .page_size = single_tile_size,
-        }}},
-        .buffer = output_q.buffer(),
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_Q,
+        .entry_size = single_tile_size,
+        .num_entries = q_size / single_tile_size,
+        .data_format_metadata = data_format,
+        .borrowed_from = OUTPUT_Q,
     });
     // k sharded
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = k_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = CBIndex::c_17,
-            .data_format = data_format,
-            .page_size = single_tile_size,
-        }}},
-        .buffer = output_k.buffer(),
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_K,
+        .entry_size = single_tile_size,
+        .num_entries = k_size / single_tile_size,
+        .data_format_metadata = data_format,
+        .borrowed_from = OUTPUT_K,
     });
     // v sharded
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = v_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = CBIndex::c_18,
-            .data_format = data_format,
-            .page_size = single_tile_size,
-        }}},
-        .buffer = output_v.buffer(),
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_V,
+        .entry_size = single_tile_size,
+        .num_entries = v_size / single_tile_size,
+        .data_format_metadata = data_format,
+        .borrowed_from = OUTPUT_V,
     });
 
     if (transpose_k) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = k_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = CBIndex::c_24,
-                .data_format = data_format,
-                .page_size = single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = K_PRE_TRANSPOSE,
+            .entry_size = single_tile_size,
+            .num_entries = k_size / single_tile_size,
+            .data_format_metadata = data_format,
         });
     }
 
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {INPUT, input_tensor.mesh_tensor()},
+        {OUTPUT_Q, output_q.mesh_tensor()},
+        {OUTPUT_K, output_k.mesh_tensor()},
+        {OUTPUT_V, output_v.mesh_tensor()},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::experimental::prim

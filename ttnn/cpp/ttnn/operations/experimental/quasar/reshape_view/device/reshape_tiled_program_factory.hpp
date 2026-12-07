@@ -6,8 +6,8 @@
 
 #include <array>
 
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/device/reshape_device_operation_types.hpp"
@@ -25,7 +25,8 @@ Tensor compute_reshape_mapping_host_tensor(
     const Shape& input_shape,
     const Shape& output_shape,
     const std::array<uint32_t, 2>& tile_shape,
-    const std::array<uint32_t, 2>& face_shape);
+    const std::array<uint32_t, 2>& face_shape,
+    uint32_t l1_alignment);
 
 }  // namespace detail
 
