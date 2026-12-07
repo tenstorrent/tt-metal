@@ -37,3 +37,7 @@ dashboards:
       - job: release-build
         when:
           changed: [cmake, any-code, docs, ttsim-ci, image]
+      # The TSan build the TSan smoke legs install from.
+      - job: tsan-build
+        when:
+          changed: [any-code, image]
