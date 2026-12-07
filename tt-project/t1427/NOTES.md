@@ -40,8 +40,10 @@ pairs and ROWS notes of both scenes exist and were checked).
 
 - The reply for the chat is `scratch/message.md` (result.json `message`). The look does not wait for VBench (spec), so
   the hand-off is `done` with rule (ii) "not scored yet".
-- VBench: list vb1427 (started 03:35 PST) was still copying the 18 clips to exabox at 03:48 PST (0 of 18 rows, no rc
-  file). result.json `next_step` names `runs/5164/vb1427.rc`, so the daemon keeps the job.
+- VBench: list vb1427 (started 03:35 PST): its copy of the 18 clips to exabox failed at about 03:49 PST (rsync rc 10,
+  broken pipe; the driver's own fallback), so it scores on blx04's places one clip at a time (first clip running at
+  03:51 PST, 0 of 18 rows, no rc file; about 3 min a clip, due about 04:45 PST). result.json `next_step` names
+  `runs/5164/vb1427.rc`, so the daemon keeps the job.
 - No arm is reported as passing its verdict (L flickers more than D, T is softer in motion, (ii) not scored): no
   default-on change is proposed; the cell stays off users until the user's own word after Steve's look.
 
