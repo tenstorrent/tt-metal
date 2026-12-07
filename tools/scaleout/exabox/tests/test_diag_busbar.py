@@ -510,6 +510,33 @@ class TestStage(BusbarCase):
         self.assertIn("host power event during burst1 -> POWER", by["busbar_reboot"].details)
         self.assertEqual([c.name for c in phase.checks].count("busbar_reboot"), 1)
 
+    def run_with_sel(self, start, after_load):
+        """the SEL's power lines at the stage start, then as read after each step"""
+        self.sel[:] = start
+        orig = busbar._after_step
+
+        def after(*a):
+            self.sel[:] = after_load
+            return orig(*a)
+
+        with mock.patch.object(busbar, "_after_step", after):
+            return self.run_stage(STEPS)
+
+    def test_a_longer_sel_with_no_new_power_line_is_no_fail(self):
+        a = "5 | 11/14/2026 | 02:10:18 | Power Supply PSU_Redundancy | Redundancy Lost | Asserted"
+        b = "7b0 | 12/02/2026 | 19:49:37 | Power Unit PowerState | Power off/down | Deasserted"
+        _, by = self.run_with_sel([a, b], [a, a, b])  # the list grew, but only by a line the start read had
+        self.assertNotIn("busbar_reboot", by)
+
+    def test_a_sel_fail_quotes_the_new_line_not_the_last_one(self):
+        a = "5 | 11/14/2026 | 02:10:18 | Power Supply PSU_Redundancy | Redundancy Lost | Asserted"
+        b = "7b0 | 12/02/2026 | 19:49:37 | Power Unit PowerState | Power off/down | Deasserted"
+        c = "7c1 | 12/07/2026 | 11:20:00 | Power Supply PSU1_Input | Power Supply AC lost | Asserted"
+        _, by = self.run_with_sel([a, b], [a, c, b])
+        self.assertEqual(by["busbar_reboot"].status, FAIL)
+        self.assertIn(f"see SEL: {c}", by["busbar_reboot"].details)
+        self.assertNotIn(b, by["busbar_reboot"].details)
+
     def test_sigterm_stops_the_load_cleanly(self):
         self.loads["didt"] = "import time; time.sleep(60)"
         got = []

@@ -532,8 +532,11 @@ def _after_step(phase, step, missing0, links0, sel0, sys_root) -> tuple[bool, li
         _add(phase, BUSBAR_PCIE_LINK, WARN, why, parts=down, ip="pcie")
         links0.update(now)
     sel = sel_power_lines(False)
-    if sel0 is not None and sel is not None and len(sel) > len(sel0):
-        why = f"host power event during {step} -> POWER: PSU/feed, see SEL: {sel[-1][:160]}"
+    # only power lines the start read did not have: a longer list need not hold a new one, and its last line may be old
+    old = set(sel0 or [])
+    new = [] if sel0 is None or sel is None else [ln for ln in sel if ln not in old]
+    if new:
+        why = f"host power event during {step} -> POWER: PSU/feed, see SEL: {'; '.join(new)[:320]}"
         _add(phase, BUSBAR_REBOOT, FAIL, why, ip="other", cause="POWER")
     return bool(lost), (sel0 if sel is None else sel)
 
