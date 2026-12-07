@@ -29,7 +29,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import click
 import yaml
@@ -1769,7 +1769,7 @@ def compute_phase1_cache_fingerprint_full(
     mgd_is_mapping_yaml: Optional[bool] = None,
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
-    cpu_exclude: Optional[str] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> str:
     """Full SHA-256 hex (64 chars) of MGD (or MGD mapping + all referenced MGDs) + hosts or mock descriptor contents.
 
@@ -1831,10 +1831,10 @@ def compute_phase1_cache_fingerprint_full(
     if factory_system_descriptor is not None:
         h.update(b"\0fsd\0")
         h.update(factory_system_descriptor.read_bytes())
-    # The rankfile lists each rank's cores out of those Phase 1 may use, without the excluded CPUs. Only this host's
+    # The rankfile lists each rank's cores out of those Phase 1 may use, as rank_cpu_args shape them. Only this host's
     # CPU set is known here, so a change on another host needs --force-rediscovery.
     h.update(b"\0rankfile cores\0")
-    h.update((cpu_exclude or "").encode())
+    h.update("\0".join(rank_cpu_args).encode())
     h.update(b"\0" + ",".join(map(str, sorted(os.sched_getaffinity(0)))).encode())
     return h.hexdigest()
 
@@ -2231,7 +2231,7 @@ def build_generate_rank_bindings_mpi_cmd(
     *,
     mgd_is_mapping_yaml: Optional[bool] = None,
     factory_system_descriptor: Optional[Path] = None,
-    cpu_exclude: Optional[str] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> List[str]:
     """Build MPI command for running generate_rank_bindings.
 
@@ -2306,7 +2306,7 @@ def build_generate_rank_bindings_mpi_cmd(
         ["--mesh-graph-descriptor-mapping", str(mgd_path.resolve())]
         if use_mapping
         else ["--mesh-graph-descriptor", str(mgd_path.resolve())]
-    ) + (["--cpu-exclude", cpu_exclude] if cpu_exclude else [])
+    ) + list(rank_cpu_args)
 
     if mock_rank_to_desc:
         # Mock cluster: all processes on localhost
@@ -2385,7 +2385,7 @@ def build_generate_rank_bindings_offline_cmd(
     output_dir: Path,
     *,
     mgd_is_mapping_yaml: Optional[bool] = None,
-    cpu_exclude: Optional[str] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> List[str]:
     """Command for ``generate_rank_bindings --offline``: Phase 1 on the FSD alone, as one process without mpirun, in
     tt-run-rank like any rank (it names the process and stops it the same way).
@@ -2403,7 +2403,7 @@ def build_generate_rank_bindings_offline_cmd(
         str(mgd_path.resolve()),
         "--output-dir",
         str(output_dir.resolve()),
-        *(["--cpu-exclude", cpu_exclude] if cpu_exclude else []),
+        *rank_cpu_args,
     ]
 
 
@@ -2427,7 +2427,7 @@ def run_phase1_generate_rank_bindings(
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
-    cpu_exclude: Optional[str] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> tuple[Path, Path]:
     """Run Phase 1: generate_rank_bindings for rank_bindings (or overlay mapping), rankfile, and mocks.
 
@@ -2469,7 +2469,7 @@ def run_phase1_generate_rank_bindings(
             factory_system_descriptor,
             output_dir,
             mgd_is_mapping_yaml=mgd_is_mapping_yaml,
-            cpu_exclude=cpu_exclude,
+            rank_cpu_args=rank_cpu_args,
         )
         # One process, no mpirun to carry its environment: the same rank environment mpirun gets with -x.
         config = TTRunConfig(
@@ -2488,7 +2488,7 @@ def run_phase1_generate_rank_bindings(
             mpi_args,
             mgd_is_mapping_yaml=mgd_is_mapping_yaml,
             factory_system_descriptor=factory_system_descriptor,
-            cpu_exclude=cpu_exclude,
+            rank_cpu_args=rank_cpu_args,
         )
 
     logger.info(f"{TT_RUN_PREFIX} Phase 1: Running generate_rank_bindings...")
@@ -4182,6 +4182,11 @@ def new_mode_flow(
             logger.info(f"{TT_RUN_PREFIX} Mock cluster: {len(mock_rank_to_desc)} ranks")
 
     hosts_for_phase1: Optional[List[str]] = sorted(hosts) if hosts else None
+    # Unbound ranks need no cores, so Phase 1 then leaves them out of the rankfile and cannot fail over them.
+    if rank_cpu_binding == "none":
+        phase1_cpu_args = ["--no-cpu-binding"]
+    else:
+        phase1_cpu_args = ["--cpu-exclude", rank_cpu_exclude] if rank_cpu_exclude else []
     try:
         fingerprint_full = compute_phase1_cache_fingerprint_full(
             resolved_mgd,
@@ -4190,7 +4195,7 @@ def new_mode_flow(
             mgd_is_mapping_yaml=mgd_mapping_yaml,
             factory_system_descriptor=resolved_fsd,
             offline=offline,
-            cpu_exclude=rank_cpu_exclude,
+            rank_cpu_args=phase1_cpu_args,
         )
     except FileNotFoundError as e:
         raise click.ClickException(
@@ -4276,7 +4281,7 @@ def new_mode_flow(
                             resolved_fsd,
                             run_dir,
                             mgd_is_mapping_yaml=mgd_mapping_yaml,
-                            cpu_exclude=rank_cpu_exclude,
+                            rank_cpu_args=phase1_cpu_args,
                         ),
                         prefix=f"{TT_RUN_PREFIX} Phase 1 (generate_rank_bindings --offline) — dry-run, not executed",
                     )
@@ -4290,7 +4295,7 @@ def new_mode_flow(
                         phase1_mpi_args,
                         mgd_is_mapping_yaml=mgd_mapping_yaml,
                         factory_system_descriptor=resolved_fsd,
-                        cpu_exclude=rank_cpu_exclude,
+                        rank_cpu_args=phase1_cpu_args,
                     )
                     print_command(
                         phase1_cmd,
@@ -4331,7 +4336,7 @@ def new_mode_flow(
                 factory_system_descriptor=resolved_fsd,
                 offline=offline,
                 job_timeout=job_timeout,
-                cpu_exclude=rank_cpu_exclude,
+                rank_cpu_args=phase1_cpu_args,
             )
         except Phase1Failed as e:
             # tt-run has said how Phase 1 ended (its job end line); return the same code as Phase 2 would: 128 + a

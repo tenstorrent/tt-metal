@@ -778,9 +778,30 @@ class TestRankCpuBinding:
             temp_dir,
             mock_rank_to_desc={0: desc, 1: desc},
             mgd_is_mapping_yaml=False,
-            cpu_exclude="1,2",
+            rank_cpu_args=["--cpu-exclude", "1,2"],
         )
         assert list(zip(cmd, cmd[1:])).count(("--cpu-exclude", "1,2")) == 2
+
+    @pytest.mark.parametrize(
+        "ttrun_args, phase1_args",
+        [
+            ([], []),
+            (["--rank-cpu-exclude", "1,2"], ["--cpu-exclude", "1,2"]),
+            (["--rank-cpu-binding", "none"], ["--no-cpu-binding"]),
+        ],
+        ids=["auto", "exclude", "opted_out"],
+    )
+    def test_phase1_gets_the_cpu_args_of_the_mode(self, runner, temp_dir, ttrun_args, phase1_args):
+        """Unbound ranks need no cores, so Phase 1 leaves them out and cannot fail over a host it has none for."""
+        mgd = temp_dir / "mgd.textproto"
+        mgd.write_text("mesh")
+        with patch.object(
+            ttrun_module, "find_generate_rank_bindings_executable", return_value=Path("/bin/generate_rank_bindings")
+        ), patch.object(ttrun_module, "print_command") as printed:
+            runner.invoke(main, ["-m", str(mgd), "--hosts", "h", *ttrun_args, "--dry-run", "echo"])
+        phase1_cmd = printed.call_args_list[0].args[0]
+        tail = phase1_cmd[phase1_cmd.index("--mesh-graph-descriptor") + 2 :]
+        assert tail[: len(phase1_args) + 1] == [*phase1_args, "--output-dir"]
 
     @pytest.mark.parametrize(
         "bind_to", [["--bind-to", "core"], ["--bind-to=socket"], []], ids=["split", "equals", "no_bind_to"]
@@ -801,9 +822,14 @@ class TestRankCpuBinding:
         mgd.write_text("mesh")
         keys = {
             ttrun_module.compute_phase1_cache_fingerprint_full(mgd, ["h"], None, mgd_is_mapping_yaml=False, **kw)
-            for kw in ({}, {"cpu_exclude": "1,2"}, {"cpu_exclude": "1"})
+            for kw in (
+                {},
+                {"rank_cpu_args": ["--cpu-exclude", "1,2"]},
+                {"rank_cpu_args": ["--cpu-exclude", "1"]},
+                {"rank_cpu_args": ["--no-cpu-binding"]},
+            )
         }
-        assert len(keys) == 3
+        assert len(keys) == 4
 
     def test_launch_cpus_change_the_phase1_cache_key(self, temp_dir):
         mgd = temp_dir / "mgd.textproto"

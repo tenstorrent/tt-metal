@@ -533,15 +533,25 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
 }
 
 /**
- * @brief Every Phase 1 host's usable cores on rank 0, keyed by gethostname(); other ranks get an empty map.
+ * @brief The name the rankfile gives this process's host: the discovery name, which is TT_METAL_CLUSTER_ID when that
+ * is set. A mock rankfile names every host "localhost", and write_rankfile looks that up as this machine's hostname.
+ */
+std::string rankfile_host_name(const PhysicalSystemDescriptor& psd) {
+    const char* mock_desc = std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH");
+    return mock_desc != nullptr && *mock_desc != '\0' ? get_actual_hostname("localhost") : psd.my_host_name();
+}
+
+/**
+ * @brief Every Phase 1 host's usable cores on rank 0, keyed by rankfile_host_name(); other ranks get an empty map.
  *
  * Several Phase 1 processes can share a host, as in mock mode, and each reports that host's cores, so a host keeps
  * the first report.
  */
 std::map<std::string, std::vector<int>> gather_host_cores(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
+    const PhysicalSystemDescriptor& psd,
     const std::string& exclude) {
-    const auto hostnames = gather_strings_to_root(distributed_context, get_actual_hostname("localhost"));
+    const auto hostnames = gather_strings_to_root(distributed_context, rankfile_host_name(psd));
     auto cores = gather_to_root(distributed_context, usable_logical_cores(exclude));
     std::map<std::string, std::vector<int>> host_cores;
     for (std::size_t r = 0; r < hostnames.size(); ++r) {
@@ -562,6 +572,7 @@ struct ProgramArgs {
     // --offline: map on this FSD instead of a discovered cluster
     std::optional<std::string> offline_fsd;
     std::string cpu_exclude;  // --cpu-exclude: CPUs no rank is bound to, on every host
+    bool cpu_binding = true;  // --no-cpu-binding: the rankfile gives each rank only its index on its host
 };
 
 /**
@@ -613,7 +624,10 @@ ProgramArgs parse_arguments(int argc, char** argv) {
         "cpu-exclude",
         "CPUs to keep every rank off on every host, as a Linux CPU list such as 1,2 or 0-3. The rankfile gives each "
         "rank its own share of every host's other cores.",
-        cxxopts::value<std::string>())("h,help", "Print usage information");
+        cxxopts::value<std::string>())(
+        "no-cpu-binding",
+        "Give each rank only its index on its host in the rankfile, not cores of its own, for ranks that run unbound.")(
+        "h,help", "Print usage information");
 
     // Hidden/advanced options (in a separate group so they do NOT appear in --help).
     options.add_options("hidden")(
@@ -679,6 +693,9 @@ ProgramArgs parse_arguments(int argc, char** argv) {
         }
         if (result.contains("cpu-exclude")) {
             args.cpu_exclude = result["cpu-exclude"].as<std::string>();
+        }
+        if (result.contains("no-cpu-binding")) {
+            args.cpu_binding = false;
         }
 
         return args;
@@ -749,7 +766,10 @@ int main(int argc, char** argv) {
         if (!args.offline_fsd.has_value()) {
             gather_mock_cluster_desc_paths(context, mpi_rank_to_cluster_desc_path);
         }
-        const std::map<std::string, std::vector<int>> host_cores = gather_host_cores(context, args.cpu_exclude);
+        // Every process takes the same branch, so none waits in a gather the others skip.
+        const std::map<std::string, std::vector<int>> host_cores =
+            args.cpu_binding ? gather_host_cores(context, psd, args.cpu_exclude)
+                             : std::map<std::string, std::vector<int>>{};
         // Offline, Phase 1 runs on the launch host alone, so the FSD's other hosts report no cores.
         const bool every_host_reported = !args.offline_fsd.has_value();
 
