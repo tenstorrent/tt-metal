@@ -1,0 +1,55 @@
+{
+ "about": "deepswe-short: two DeepSWE v1.1 tasks, fixed before the first eval and reused for every recheck. Run the smoke task alone first.",
+ "task_set": "github.com/datacurve-ai/deep-swe @ 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea (v1.1 tasks, images *-v1.1, agent timeout 10800 s)",
+ "selection_source": "per-task stats from the DeepSWE v1.1 leaderboard trial index https://deepswe.datacurve.ai/artifacts/v1.1/trials.json (31,462 scored trials, 70 model/effort configs, about 4 rollouts each), downloaded 2026-12-04 (copy: work/evals/sources/lb/trials.json, per-task table work/evals/sources/lb/per_task.tsv); verifier and container times from our oracle runs (work/evals/jobs/oracle-cands)",
+ "smoke": {
+  "task": "ofetch-per-origin-circuit-breaker",
+  "language": "typescript",
+  "repo": "unjs/ofetch",
+  "role": "smoke, run alone first: checks harness, container, proxy route to the server, tool calls, commit/collect, verifier",
+  "why": "among the most-solved tasks (86.6% of all leaderboard trials; qwen3.8-max[xhigh] 4/4) and the shortest: median 35 agent steps, 39K output tokens, 84K peak context, 617 s over all models (qwen3.8-max: 50 steps, 74K output, 115K peak context, 1663 s); small TS repo; fastest verifier of the candidates we timed (oracle: env start 45 s with image pull, verifier 20 s incl. building the verifier image); image 4-5 GB",
+  "leaderboard": {
+   "pass_all": 0.866,
+   "pass_qwen3_8_max_xhigh": "4/4",
+   "steps_median": 35,
+   "output_tokens_median": 39250,
+   "peak_context_median": 84390,
+   "agent_seconds_median": 617
+  }
+ },
+ "hard": {
+  "task": "helm-array-merge-strategies",
+  "language": "go",
+  "repo": "helm/helm",
+  "role": "hard: a long agentic attempt; shows whether the model sustains a reasonable long-horizon run and long contexts on our server",
+  "why": "solved by only 20.1% of all leaderboard trials but solved 2/4 by qwen3.8-max[xhigh] (the only Qwen on the board) and by some flash-class models (glm-5-3-flash, deepseek-v4-flash), so it is known to be solvable by models of this class; long: qwen3.8-max median 142 steps, 114K output tokens, 194K peak context, 3506 s on API serving; verifier 96 s (oracle). Its peak context (145K-222K for qwen3.8-max) needs a server max_model_len of at least 256K",
+  "leaderboard": {
+   "pass_all": 0.201,
+   "pass_qwen3_8_max_xhigh": "2/4",
+   "steps_median": 98,
+   "output_tokens_median": 64398,
+   "peak_context_median": 141656,
+   "agent_seconds_median": 1412
+  }
+ },
+ "alternates_timed": {
+  "ytt-jsonpath-query-api": "go, pass_all 0.815, qwen 3/4, 38 steps, verifier 26 s (smoke alternate)",
+  "prometheus-transactional-reload-status": "typescript, pass_all 0.229, qwen 3/4, 103 steps, verifier 129 s (hard alternate)",
+  "anko-default-function-arguments": "go, pass_all 0.732, 68 steps, verifier 25 s"
+ },
+ "ci4": {
+  "tasks": [
+   "abs-module-cache-flags",
+   "httpx-streaming-json-iteration",
+   "ts-pattern-match-each",
+   "wasmi-trap-coredumps"
+  ],
+  "source": "tenstorrent/tt-inference-server reference_config/evals/eval_config.py, MiMo-V2.6-Flash-MOPD deepswe EvalTask, task_names_map CI_NIGHTLY (main 626067e, 2026-12-07): one task per language family (Go, Python, TypeScript, Rust)",
+  "run_b": {
+   "abs-module-cache-flags": "1 (85 calls, 38K out, peak ctx 67K, agent 979 s)",
+   "httpx-streaming-json-iteration": "0 (55 calls, 40K out, peak 67K, 1033 s)",
+   "ts-pattern-match-each": "1 (45 calls, 37K out, peak 59K, 968 s)",
+   "wasmi-trap-coredumps": "0 (133 calls, 121K out, peak 220K, 3310 s)"
+  }
+ }
+}
