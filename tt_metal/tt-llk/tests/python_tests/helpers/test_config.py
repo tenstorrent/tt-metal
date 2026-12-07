@@ -75,7 +75,10 @@ from .golden_generators import (
     get_golden_proxied,
 )
 from .harness_files import (
+    BUNDLED_HELPERS_INCLUDE,
+    BUNDLED_TOOLS_INCLUDE,
     build_helpers_tree,
+    bundled_include_ids,
     harness_files_root,
     harness_is_installed,
 )
@@ -759,7 +762,7 @@ class TestConfig:
         harness = harness_files_root()
         installed = harness_is_installed()
         TestConfig.INCLUDES = (
-            [f"-I{harness}/tests/helpers/include"] * installed
+            [f"-I{harness / BUNDLED_HELPERS_INCLUDE}"] * installed
             + [
                 TestConfig.sfpi_include_flag(),
                 # Relative to tests/ (compile cwd), not pytest's cwd.
@@ -781,7 +784,7 @@ class TestConfig:
                 # TODO: remove this after kernels get moved into Metal experimental (#52837)
                 "-I../../../ttnn/cpp/ttnn/operations/experimental",
             ]
-            + [f"-I{harness}/tools/include"] * installed
+            + [f"-I{harness / BUNDLED_TOOLS_INCLUDE}"] * installed
         )
         TestConfig._apply_extra_includes()
 
@@ -1590,11 +1593,12 @@ class TestConfig:
         )
         # Where the toolchain is installed differs between hosts and is not what it is (sfpi.version records
         # that), so the id takes one spelling for its headers: the in-tree one, which keeps those ids.
-        sfpi_flag = TestConfig.sfpi_include_flag()
-        header_tokens = [
-            TestConfig.SFPI_INCLUDE_ID if token == sfpi_flag else token
-            for token in header_tokens
-        ]
+        # The same goes for where the harness is installed: its own headers are named by their contents.
+        stable_ids = {
+            TestConfig.sfpi_include_flag(): TestConfig.SFPI_INCLUDE_ID,
+            **bundled_include_ids(),
+        }
+        header_tokens = [stable_ids.get(token, token) for token in header_tokens]
         src_include_prepend, src_include_append = self._extra_src_include_flag_lists()
         search_dirs = [
             "<<headers>>",
