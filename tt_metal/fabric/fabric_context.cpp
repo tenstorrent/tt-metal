@@ -267,6 +267,24 @@ bool FabricContext::is_wrap_around_mesh(MeshId mesh_id) const {
     return it->second;
 }
 
+void FabricContext::keep_vc2_links_on_planes() {
+    if (!this->inter_domain_mesh_) {
+        return;
+    }
+    const auto planes = this->control_plane_.get_domain_routing_plane_count();
+    auto& vc2_links = this->inter_domain_mesh_->vc2_links;
+    const auto all = vc2_links.size();
+    vc2_links = links_on_planes(vc2_links, planes);
+    if (vc2_links.size() < all) {
+        log_info(
+            tt::LogFabric,
+            "inter-domain: VC2-only links on {} routing planes, {} of {} left unused",
+            planes,
+            all - vc2_links.size(),
+            all);
+    }
+}
+
 bool FabricContext::is_switch_mesh(MeshId mesh_id) const {
     // Stub: returns false for now (all meshes are compute meshes)
     // TODO: Implement when switch mesh support lands - delegate to ControlPlane

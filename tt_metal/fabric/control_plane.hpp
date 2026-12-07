@@ -266,6 +266,10 @@ public:
     // routing plane count minus any planes that have been reserved.
     size_t get_num_usable_routing_planes(FabricNodeId fabric_node_id, RoutingDirection routing_direction) const;
 
+    // The routing plane count every router of this fabric shares: the fewest live planes in any direction, across all
+    // hosts. A link beyond it carries no fabric traffic (VC2 over an inter-domain domain routes on exactly this many).
+    size_t get_domain_routing_plane_count() const;
+
     // Reserve `num_reserved` routing planes in `routing_direction` from `fabric_node_id` so they are excluded
     // from the usable count. Not intended as a query API. Set semantics: the latest call wins, so repeated
     // invocation during fabric re-init is idempotent (reserving 0 is a no-op).
@@ -486,6 +490,9 @@ private:
     std::map<FabricNodeId, std::unordered_map<RoutingDirection, size_t>>
         router_port_directions_to_num_routing_planes_map_;
 
+    // min over every host's router_port_directions_to_num_routing_planes_map_; 0 until computed or if none
+    size_t domain_routing_plane_count_ = 0;
+
     // map[mesh_fabric_id][direction] has the number of reserved routing planes in that direction
     std::map<FabricNodeId, std::unordered_map<RoutingDirection, size_t>>
         router_port_directions_to_num_reserved_planes_map_;
@@ -591,6 +598,8 @@ private:
         tt_fabric::FabricConfig fabric_config,
         tt_fabric::FabricReliabilityMode reliability_mode);
     void trim_ethernet_channels_not_mapped_to_live_routing_planes();
+    // Collective: every host calls it once the live plane counts are final.
+    void compute_domain_routing_plane_count();
 
     void validate_mesh_connections(MeshId mesh_id) const;
     void validate_mesh_connections() const;

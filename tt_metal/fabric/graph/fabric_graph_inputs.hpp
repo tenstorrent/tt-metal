@@ -76,9 +76,13 @@ struct ChannelPort {
 std::vector<ChannelPort> ports_from_domain_links(
     const std::vector<DomainLink>& links, const std::vector<Port>& ports, const MeshGraph& mesh_graph);
 
-// Stops when a chip has more routing planes toward one domain neighbour than another: VC2 needs a router on every plane
-// in each of its directions (a plane-count mismatch is the routing-plane-mismatch feature's).
-void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain);
+// The ports, less any on a domain edge beyond the first `planes`: VC2 routes the domain on the control plane's routing
+// planes, and a link beyond them (an untrimmed Z) carries nothing.
+std::vector<Port> on_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain, size_t planes);
+
+// Stops unless every chip has planes 0..planes-1, and no others, in each of its domain directions: VC2 routes the
+// domain on the control plane's routing planes, so every one needs a router that way.
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain, size_t planes);
 
 // Each port on one of the domain's edges, by its direction in the domain: where VC2 forwards.
 std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions(
