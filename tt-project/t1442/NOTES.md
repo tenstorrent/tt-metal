@@ -262,3 +262,22 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   ROWS-L3.txt (three-seed rows, colour, head-move dip against -14.4 %), then `ROWS eros-adapters L3 part 2`
   and `touch log/judged-cC3`.
 - This run's hand-off builder: `tt-project/state/runs/5332/mk_result.py` reads `l3.json` beside it.
+
+### 14:55 PST 12-07 (run 5332): seed-43 looks and pulse rows of arm L3
+
+- Looked at the seed-43 crops (`crops/c3-s43-{sign,leaves,fur,eyes}.jpg`, `c3-eyes-move-s43.jpg`): 3 forwards
+  read like 4 forwards on sign, leaves, fur and eyes, also while the head moves (frames 48-64). No colour fringe
+  on the eye rim at frame 120 of seed 43: the faint one of seed 42 is one seed only.
+- Pulse tool, three seeds 44 / 42 / 43 (`pulse/c3-s4{4,2,3}-table.txt`):
+  still-area flicker S 0.272 / 0.276 / 0.249, 50 0.124 / 0.131 / 0.122, L 0.173 / 0.149 / 0.145,
+  L3 0.176 / 0.165 / 0.159 (mean 0.167, 37 % under served's 0.266);
+  pulse amplitude S +0.320 / +0.315 / +0.324, L +0.134 / +0.156 / +0.143, L3 +0.173 / +0.191 / +0.182
+  (against served 0.54 / 0.61 / 0.56, mean 0.57; L 0.42 / 0.50 / 0.44, mean 0.45);
+  sign flicker S 0.465 / 0.470 / 0.458, L 0.248 / 0.248 / 0.253, L3 0.211 / 0.217 / 0.222;
+  fur pulse amplitude S +0.891 / +0.194 / +0.936, L +0.589 / +0.564 / +0.325, L3 +0.503 / +0.826 / +0.332:
+  seed 42's high fur value at 3 forwards is not a trend over the seeds.
+- Diff means of frames 25-240 (`log/look.log`, all / sign / leaves / fur), seed 44: L 11.34 / 3.10 / 2.52 / 23.42,
+  L3 11.27 / 2.80 / 2.69 / 23.87; seed 42: L 10.96 / 3.14 / 2.53 / 24.15, L3 10.87 / 2.90 / 2.76 / 23.86.
+  Fur under motion at 3 forwards is at the level of 4 forwards.
+- Still to come from the post step: seed 43's diff mean, the head-turn eye series (`headturn/series3.txt`,
+  `dip3.txt`) and `ROWS-L3.txt`; the verdict on 3 forwards waits for them.
