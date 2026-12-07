@@ -154,6 +154,105 @@ inline void llk_math_matmul_init(
         get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
 
+// the init of a throttle switch (_llk_math_matmul_init_switch_), for matmul_block_math_dynamic_throttle only
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool row_mop = false,
+    bool tile_mop = true,
+    int in1_order = 0,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold = false,
+    bool half_end_fold = false,
+    std::uint32_t key_ct = 0,
+    std::uint32_t key_rt = 0,
+    bool light_switch = false>
+inline void llk_math_matmul_init_switch_impl(
+    const ckernel::TensorShape in0_tensor_shape,
+    const ckernel::TensorShape in1_tensor_shape,
+    const std::uint32_t transpose,
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim) {
+    if constexpr (light_switch && !row_mop) {
+        // only for a caller that guarantees no op between the matmul inits rewrote ADDR_MOD 0, 1, 2 and 4: writes ADDR_MOD_5 (ADDR_MOD_6 is the matmul call's), the replay and the MOP
+        _llk_math_matmul_init_switch_<
+            math_fidelity,
+            THROTTLE_LEVEL,
+            row_mop,
+            tile_mop,
+            in1_order,
+            !(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE),
+            (DST_SYNC_MODE == DstSync::SyncFull && key_ct != 0 && key_rt != 0) || half_end_fold,
+            reuse_dir,
+            row_end_fold,
+            key_ct,
+            key_rt,
+            (key_ct == 0 || key_rt == 0)>(in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
+    } else {
+        // main's switch: the full init again (also with row_mop: the light switch programs only the per-tile MOP)
+        llk_math_matmul_init_impl<
+            math_fidelity,
+            THROTTLE_LEVEL,
+            row_mop,
+            tile_mop,
+            in1_order,
+            reuse_dir,
+            row_end_fold,
+            half_end_fold,
+            key_ct,
+            key_rt>(in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
+    }
+}
+
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool row_mop = false,
+    bool tile_mop = true,
+    int in1_order = 0,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold = false,
+    bool half_end_fold = false,
+    std::uint32_t key_ct = 0,
+    std::uint32_t key_rt = 0,
+    bool light_switch = false>
+inline void llk_math_matmul_init_switch(
+    const std::uint32_t operandA,
+    const std::uint32_t operandB,
+    const std::uint32_t transpose = 0,
+    const std::uint32_t ct_dim = 1,
+    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t in0_id = get_operand_id(operandA);
+    const std::uint32_t in1_id = get_operand_id(operandB);
+
+    // In0/operandA -> srcB, In1/operandB -> srcA
+    SAN_HOOK(init<OperationFpuMatmul>(
+        StateVal<OperationFpuMatmul::MathFidelity>(to_underlying(math_fidelity)),
+        StateVal<OperationFpuMatmul::ThrottleLevel>(THROTTLE_LEVEL),
+        StateVal<OperationFpuMatmul::CtDim>(ct_dim),
+        StateVal<OperationFpuMatmul::RtDim>(rt_dim),
+        StateVal<Operand<Exu::Fpu>::Format>(unpack_dst_format[in1_id]),
+        StateDiscard<std::uint32_t>(transpose),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in1_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
+        StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
+
+    llk_math_matmul_init_switch_impl<
+        math_fidelity,
+        THROTTLE_LEVEL,
+        row_mop,
+        tile_mop,
+        in1_order,
+        reuse_dir,
+        row_end_fold,
+        half_end_fold,
+        key_ct,
+        key_rt,
+        light_switch>(get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
+}
+
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL = 0,
