@@ -93,6 +93,7 @@ inline void _llk_unpack_hw_configure_(
 
 /**
  * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_hw_configure_, kept for experimental/2_0 callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_num_faces: num_faces=2 becomes 16x32, never 32x16.
  */
 template <bool is_fp32_dest_acc_en>
 inline void _llk_unpack_hw_configure_(
@@ -360,6 +361,7 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
 /**
  * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srca_impl_, kept for the metal
  *        llk_unpack_reconfig_data_format_srca and kernels that still pass face_r_dim/num_faces.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_num_faces: num_faces=2 becomes 16x32, never 32x16.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void _llk_unpack_reconfig_data_format_srca_impl_(
@@ -376,6 +378,7 @@ inline void _llk_unpack_reconfig_data_format_srca_impl_(
 /**
  * @brief Legacy face_r_dim/num_faces overload of @ref _llk_unpack_reconfig_data_format_srcb_impl_, kept for the metal
  *        llk_unpack_reconfig_data_format_srcb and kernels that still pass face_r_dim/num_faces.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_num_faces: num_faces=2 becomes 16x32, never 32x16.
  */
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void _llk_unpack_reconfig_data_format_srcb_impl_(
