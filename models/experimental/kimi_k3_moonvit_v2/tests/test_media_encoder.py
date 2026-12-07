@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import copy
 import json
-from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -21,11 +19,9 @@ import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoint_path
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service import media as media_module
 from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     MEDIA_CONFIG,
-    MEDIA_PAD,
     REAL,
     REAL_MARK,
     RING_TRACE,
@@ -34,6 +30,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     assert_quality,
     assert_same_as_untraced,
     random_array,
+    write_synthetic_tokenizer,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
@@ -72,22 +69,16 @@ def untraced_gather(media: KimiK3Media, item) -> torch.Tensor:
         ttnn.deallocate(out)
 
 
-@pytest.fixture
-def stub_tokenizer(monkeypatch):
-    """load and encode never tokenize, so these tests need no checkpoint folder: the constructor gets a tokenizer
-    that knows only <|media_pad|>."""
-    tokenizer = SimpleNamespace(special_tokens={"<|media_pad|>": MEDIA_PAD})
-    monkeypatch.setattr(media_module, "tokenizer_source", lambda weights_path=None: "a stub")
-    monkeypatch.setattr(media_module, "load_tokenizer", lambda source: tokenizer)
-
-
 @RING_TRACE
 @SYNTHETIC
 @REAL
-def test_load_encode_close(stub_tokenizer, mesh_device, sp_axis, num_links, weights, reference, tmp_path, expect_error):
-    weights_path = str(checkpoint_path()) if weights == REAL_MARK else write_checkpoint(reference, tmp_path)
+def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, tmp_path, expect_error):
+    if weights == REAL_MARK:
+        config, weights_path = MEDIA_CONFIG, str(checkpoint_path())
+    else:
+        config, weights_path = write_synthetic_tokenizer(tmp_path), write_checkpoint(reference, tmp_path)
     golden_model = to_fp32(copy.deepcopy(reference))
-    media = KimiK3Media(MEDIA_CONFIG)
+    media = KimiK3Media(config, weights_path=weights_path)
 
     media.load(mesh_device, weights_path, "image", {})
     try:
@@ -120,8 +111,9 @@ def test_load_encode_close(stub_tokenizer, mesh_device, sp_axis, num_links, weig
 
 
 @SIMULATOR
-def test_load_rejects_one_chip(stub_tokenizer, mesh_device, sp_axis, num_links, tmp_path, expect_error):
-    media = KimiK3Media(MEDIA_CONFIG)
+def test_load_rejects_one_chip(mesh_device, sp_axis, num_links, tmp_path, expect_error):
+    config = write_synthetic_tokenizer(tmp_path)
+    media = KimiK3Media(config, weights_path=str(tmp_path))
     with expect_error(ValueError, r"sp factor 4 != mesh axis 1 size \(1, 1\)"):
         media.load(mesh_device, str(tmp_path), "image", {})
     media.load(None, "", "image", {"stub_embeddings": True})  # the failed load left nothing loaded

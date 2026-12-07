@@ -83,7 +83,11 @@ mark (ids `synthetic` and `real`; select with `-m synthetic` or `-m real`):
 - `real`: the checkpoint at `KIMI_K3_HF_MODEL`; skipped when it is unset. Only the shards with
   `vision_tower.*` and `mm_projector.*` keys are read, so `model.safetensors.index.json`,
   `config.json`, `model-00095-of-000096.safetensors` and `model-00096-of-000096.safetensors` are
-  enough.
+  enough for the vision weights. The real media encoder test also needs `tiktoken.model` and
+  `tokenizer_config.json` in that folder.
+
+The checkpoint-free media tests generate a small local tokenizer. Only `test_media.py`'s two
+comparisons against the checkpoint's own tokenizer and chat template require `$KIMI_K3_HF_MODEL`.
 
 CPU tests use random weights only (`test_load_checkpoint.py` reads the checkpoint itself). On device,
 only attention, the MLP, the projector and what contains them (block, full model, full size) use the
