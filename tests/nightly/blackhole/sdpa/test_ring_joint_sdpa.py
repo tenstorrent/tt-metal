@@ -7744,14 +7744,11 @@ def run_ring_joint_non_causal(
     pad_rows,
     q_chunk_size,
     k_chunk_size,
-    head_dim=128,
     kv_dtype=ttnn.bfloat16,
     use_attention_sink=False,
     program_config_kwargs=None,
     inputs=None,
     check_rows=None,
-    pcc_threshold=DEFAULT_PCC_THRESHOLD,
-    rmse_threshold=DEFAULT_RMSE_THRESHOLD,
     timed_iterations=0,
 ):
     """Non-causal ring attention without joint tensors over local_seq * sp rows, the last pad_rows of them padding
@@ -7760,6 +7757,7 @@ def run_ring_joint_non_causal(
     sp, tp = mesh_config.sp_size, mesh_config.tp_size
     nh, sq = heads_per_chip * tp, local_seq * sp
     logical_n = sq - pad_rows
+    head_dim = 128
     mesh_device = runtime.mesh_device
     torch.manual_seed(1234)
     if inputs is None:
@@ -7839,8 +7837,8 @@ def run_ring_joint_non_causal(
     assert_pcc_rmse(
         ref.float(),
         out[:, :, rows],
-        pcc_threshold,
-        rmse_threshold,
+        DEFAULT_PCC_THRESHOLD,
+        DEFAULT_RMSE_THRESHOLD,
         f"non-causal ring SDPA {heads_per_chip}h x {sq - pad_rows} rows q{q_chunk_size} k{k_chunk_size} "
         f"kv {kv_dtype} sink {use_attention_sink} {program_config_kwargs or ''}",
     )
@@ -7853,7 +7851,9 @@ def run_ring_joint_non_causal(
 NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
 
 
-@pytest.mark.parametrize("local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"])
+@pytest.mark.parametrize(
+    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
+)
 @pytest.mark.parametrize(
     "kv_dtype, use_attention_sink",
     [(ttnn.bfloat16, True), (ttnn.bfloat8_b, False), (ttnn.bfloat8_b, True)],
