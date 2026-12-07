@@ -4,7 +4,6 @@
 
 import math
 import os
-import re
 import pytest
 import torch
 import ttnn
@@ -15,6 +14,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
@@ -1254,15 +1254,6 @@ _DOCSTRING_PAD_VALUES = {
 }
 
 
-def _docstring_quasar_dtypes(op, side):
-    """The dtypes the op docstring's Quasar sentence allows for the input or the output (``side``): "On Quasar, the
-    input must be a ``A``, ``B`` or ``C`` tensor, and the output must be ``A``, ``B`` or ``C``."."""
-    text = " ".join(op.__doc__.split())
-    match = re.search(r"On Quasar, the input must be an? (.+?) tensor, and the output must be (.+?)\.", text)
-    assert match, f"no Quasar dtype sentence in the {op} docstring"
-    return [getattr(ttnn.DataType, name) for name in re.findall(r"``(\w+)``", match.group(1 if side == "input" else 2))]
-
-
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.tilize_with_val_padding))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.tilize_with_val_padding))
 @pytest.mark.parametrize(
@@ -1294,7 +1285,7 @@ def test_tilize_with_val_padding_docstring_supported_inputs(
         device=device,
         memory_config=memory_config,
     )
-    if is_quasar() and dtype not in _docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "input"):
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "input"):
         with expect_error(RuntimeError, "not supported on architecture quasar"):
             ttnn.tilize_with_val_padding(input_tensor, list(output_tensor_shape), pad_value)
         return
@@ -1439,7 +1430,7 @@ def test_tilize_with_val_padding_docstring_dtype_conversions(input_dtype, output
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
     )
-    if is_quasar() and output_dtype not in _docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "output"):
+    if is_quasar() and output_dtype not in docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "output"):
         with expect_error(RuntimeError, "not supported on architecture quasar"):
             ttnn.tilize_with_val_padding(input_tensor, (2, 3, 64, 96), 0.0, dtype=output_dtype)
         return
