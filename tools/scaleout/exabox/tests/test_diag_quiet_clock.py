@@ -77,6 +77,13 @@ class QuietClockTest(unittest.TestCase):
         self.assertEqual((rec["at_idle"], rec["never"]), (4, []))
         self.assertLess(rec["settle_s"], 1)
 
+    def test_chips_all_throttled_at_the_first_read_stay_at_idle_through_the_quiet(self):
+        chips = FakeChips(4, no_fd=(3,), throttled=(0, 1, 2, 3))
+        q = self.quiet(chips)
+        rec = q.settle("q1")
+        self.assertEqual((rec["at_idle"], rec["never"]), (4, []))
+        self.assertEqual(set(q.clocks().values()), {800})  # later in the quiet, the vote and busy message gone
+
     def test_kmd_vote_sets_only_the_read_write_fds_of_the_chips_asked(self):
         with tempfile.TemporaryDirectory() as d:
             for c in ("3", "5", "x"):

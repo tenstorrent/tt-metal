@@ -186,11 +186,12 @@ class QuietClock:
         t0 = self.clock()
         clocks = self.clocks()
         hot = self.hot(clocks)
-        rec = dict(label=label, chips=len(self.ids), requested=len(hot), cap_s=self.cap_s)
-        if hot:
-            # every live chip's vote, not only the hot ones: a chip still throttled at this read rises later
-            self.vote([c for c, v in clocks.items() if alive(v) and c not in self.stuck], False)
-            r = self.send(hot, MSG_GO_LONG_IDLE)
+        # every live chip, not only the hot ones: a chip still throttled at this read rises later
+        live = [c for c, v in clocks.items() if alive(v) and c not in self.stuck]
+        rec = dict(label=label, chips=len(self.ids), requested=len(live), cap_s=self.cap_s)
+        if live:
+            self.vote(live, False)
+            r = self.send(live, MSG_GO_LONG_IDLE)
             if r.get("failed") or r.get("error"):
                 rec["send"] = r
         last_send = last_say = t0
