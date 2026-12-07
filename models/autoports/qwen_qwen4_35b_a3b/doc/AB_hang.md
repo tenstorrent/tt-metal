@@ -52,3 +52,8 @@ tt-smi -r, 60 s, restart with the same args, wait healthy, append a watchdog_res
   ~20 s + tt-smi -r + 60 s + server load ~215-250 s, i.e. ~6 min of lost service per hang.
   Use: SERVE_WATCHDOG_S=300 (decode, > any decode step incl. a recapture) and SERVE_WATCHDOG_PREFILL_S above the longest
   prefill chunk (default 3600); the eval client must retry connection errors (lm_eval's local-chat-completions does).
+
+## Note: test_decode_stack CB clash (cb_bisect, 12-07 16:54Z)
+Decode-stack A/Bs at B=1 need --tiny on both legs. Without it, B=1 builds 32-row tiles and the static CBs clash with
+L1 buffers on cores 4-7..6-9; the clash is already there at 6eaacd40835, so it is not a regression. With --tiny,
+19dab245412 traces fine (5777 us/step).
