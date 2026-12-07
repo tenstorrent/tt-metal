@@ -1285,9 +1285,10 @@ TEST_F(MeshBufferTestSuite, EnqueueReadShardsWithPinnedMemoryFullRange) {
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithHostPageStride) {
-    // Writes the second half of each double-width host row to consecutive pages 4..23 of every shard, with pages that
-    // are aligned (64 bytes) and not (48 bytes).
-    constexpr uint32_t num_pages = 32, first_page = 4, written_pages = 20;
+    // Writes the second half of each double-width host row to consecutive pages 20..4019 of every shard, with pages
+    // that are aligned (64 bytes) and not (48 bytes). Each strided write is over 128 KB, so dispatch splits it into
+    // several commands.
+    constexpr uint32_t num_pages = 4096, first_page = 20, written_pages = 4000;
     for (uint32_t page_words : {16u, 12u}) {
         const uint32_t page_size = page_words * sizeof(uint32_t);
         DeviceLocalBufferConfig per_device_buffer_config{
