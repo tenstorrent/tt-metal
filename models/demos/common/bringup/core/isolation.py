@@ -328,5 +328,9 @@ def judge(spec, task: dict, p: dict, got: dict, units: list[tuple[str, str]]) ->
     out += [f"    note: {m}" for m in notes]
     if missed:
         out += [f"    not reached: {m}" for m in missed]
-        out.append("    add an isolation test that reaches it (ISOLATION_TEST = True in its file) to the gate")
+        out.append(
+            "    every measured unit stays kept: never change or revert code to get around this check (F348: that"
+            " re-runs the whole gate); add one isolation test that reaches it (ISOLATION_TEST = True in its file),"
+            " or the overseer asks the owner for a waiver (tests.isolation_waivers) of load-time code"
+        )
     return not missed, out

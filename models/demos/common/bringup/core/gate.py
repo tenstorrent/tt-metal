@@ -1458,6 +1458,28 @@ def restore_saved_reports(ledger: Ledger) -> list[Path]:
     return out
 
 
+def passed_rerun_refusal(spec: Spec, ledger: Ledger, tid: str, fresh: bool = False, why: str = "") -> str | None:
+    """F348 (owner 2026-12-07, DeepSeek-V4.1 MO.1: all 11 units passed, the gate failed only on F339's reach of two
+    load-time functions; the agent reverted that code to dodge the check and its next gate --check re-ran every unit,
+    ~1 h of device time, to measure what had already passed): an agent's gate --check whose EVERY unit already passed
+    in this task's gate, on other code, is refused unless it says why the change needs the measurements again
+    (``--rerun-passed "<why>"``). The message: restore the measured code (the units come back as kept), and fix what
+    is missing alone (one test, a waiver from the overseer)."""
+    if fresh or why:
+        return None
+    st = delta_status(spec, ledger, tid)
+    if not st or any(not s.startswith("stale") for _, s in st):
+        return None  # a unit never run, failed or kept: the gate has real work (or nothing) to do
+    return (
+        f"F348: every unit of {tid}'s gate ({len(st)}) already PASSED on earlier code; a gate --check now re-runs "
+        "them all. If the gate failed only on a check that is not a measurement (F339 isolation reach, a missing "
+        "artifact), do NOT change or revert code to get around it: restore the code the units passed on (`gate "
+        f"{tid} --status` shows them kept again) and fix only what is missing (one isolation test file, or ask the "
+        "overseer for a waiver). If your change really needs every measurement again, say why: "
+        f'`gate {tid} --check --rerun-passed "<why>"` (the reason goes in the log and to the overseer).'
+    )
+
+
 def run_gate(
     spec: Spec,
     ledger: Ledger,
@@ -1473,6 +1495,7 @@ def run_gate(
     on_unit=None,
     check: bool = False,
     pre: dict | None = None,
+    rerun_passed: str = "",
 ) -> GateResult:
     """Run the gate. record=False runs it without touching state.json (used by freeze's stub check).
     check (F170, `gate <task> --check`, the agent's way to run its gate): like record=False (no state, no commit), but
@@ -1505,6 +1528,9 @@ def run_gate(
         from models.demos.common.bringup.core import probe
 
         why = probe.refusal(spec, ledger, task)
+        if why:
+            return GateResult(tid, "REFUSED", lines=[f"  {why}"])
+        why = passed_rerun_refusal(spec, ledger, tid, fresh, rerun_passed)
         if why:
             return GateResult(tid, "REFUSED", lines=[f"  {why}"])
 

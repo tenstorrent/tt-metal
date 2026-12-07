@@ -3459,3 +3459,15 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   test_perf_ab.py::test_the_perf_brief_runs_accuracy_once_through_gate_check_when_the_off_side_is_reused.
 - Skill (same day, owner): estimate a pick on the SERVING path before starting it (IL.2's changed calls never run under
   DECODER_SKIP=decode); a pick that does not reach serving is asked first and gated in the mode where it runs.
+
+## F348: an agent's gate --check never re-measures a gate whose every unit passed (owner 2026-12-07, DeepSeek-V4.1 MO.1)
+- MO.1's gate: all 11 units PASS (accuracy, isolation, no-rebuild, every ladder packing); the verdict FAILED only on
+  F339's reach of two load-time functions (moe_weights.py same_packing, FlatRoutedExpert.__init__). The agent reverted
+  that file to dodge the check; the under-test key moved, every unit went stale and its next gate --check re-ran the
+  whole gate (~1 h) to measure what had already passed. Owner: "run what's missing and that's it".
+- core/gate.passed_rerun_refusal: gate --check is REFUSED when every unit is stale-PASS, unless `--rerun-passed
+  "<why>"` (or --fresh, owner). The message: restore the measured code (the units come back kept), fix only what is
+  missing. isolation.judge's FAIL text: never change or revert code to get around the check; one isolation test or an
+  owner waiver of load-time code. Selftest: test_gate_passed_rerun.py.
+- MO.1 recovered by hand: the agent's merged moe_weights.py restored (the key matched the units' 11f5e823ed645038),
+  owner waiver tests.isolation_waivers.MO.1 for the two load-time functions, gate --continue: committed in 4 s.

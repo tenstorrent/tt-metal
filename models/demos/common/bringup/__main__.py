@@ -107,7 +107,7 @@ def cmd_gate(a):
     elif a.unit:
         res = run_gate(spec, led, a.task, units=[u for x in a.unit for u in x.split(",") if u])
     elif a.check:  # F170: the agent's run of its gate: recorded per unit, no state, no commit
-        res = run_gate(spec, led, a.task, check=True, force=a.force)
+        res = run_gate(spec, led, a.task, check=True, force=a.force, rerun_passed=a.rerun_passed or "")
     else:  # --continue is the default: the units not yet passed (F169)
         rerun = [u for x in (a.rerun or []) for u in x.split(",") if u]
         res = run_gate(spec, led, a.task, commit=gate_commits(a), force=a.force, fresh=a.fresh, rerun=rerun)
@@ -523,6 +523,9 @@ def build_parser(extra=None) -> argparse.ArgumentParser:
     )
     ap.add_argument("--rerun", action="append", help="gate: run these passed units again too (F169)")
     ap.add_argument("--status", action="store_true", help="gate: each unit kept / failed / stopped / not run (F169)")
+    ap.add_argument(
+        "--rerun-passed", help="gate --check: why every already-passed unit must be measured again (F348; logged)"
+    )
     ap.add_argument(
         "--check", action="store_true", help="gate: an agent's run, kept per unit for the orchestrator's gate (F170)"
     )
