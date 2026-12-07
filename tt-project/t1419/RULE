@@ -1,0 +1,46 @@
+RULE of task #1419 (HyperFlow on the still-camera hedgehog, trees M, P, S, O). Written 2026-12-06 22:47 PST on blx04,
+before any frame of this task's clips was rendered or opened. Never rewritten; a later change is a new file RULE.2.
+
+Request: hedgehog ex4 start picture (data/t1409/frames/ex4-first.png, sha256 fa775f75695c...), ex4 prompt, still camera,
+1344x768, HyperFlow 8 forwards (video shift 12, audio shift 3, Euler), seeds 44, 42, 43, the same start noise in every
+tree (sha256 of the start latent per seed and shape, checked in every tree; a tree whose noise differs is no arm).
+Shapes: 4 s (107 frames, the order of message id 3556, rendered first) and 10 s (243 frames). Each shape is judged
+on its own; a miss in either is a miss.
+Trees: M = tt-metal main's tip 87a83b29395d at its defaults. P = origin/pshah/sol-attn-v3 f537e97173d1 at its own
+defaults (its Sol attention is off unless MINIMAX_H3_SOL_ATTN=1; a row with it on, where rendered, is shown beside and
+counts as P's too). S = ltx-rt 3170ed33b257, the commit serving runs, with serving's HyperFlow keys (h3.py on
+github/main). O = S with every speed default of ours off (each switch named in its row). O is the bisect arm, not a
+pass line.
+Export and decode: every tree decodes with its own default VAE path; every clip is encoded once, the same way, from
+its lossless frames (x264 veryfast crf 17, mbtree=0, bt709 tags, no filter). The S row under serving's export filter
+is shown beside and is no pass line.
+Measures (the scripts of /home/smarton/chat-run, read-only, python -I): first.py (flicker of the sign text window
+1150,300,192 and of the leaves window 0,270,192), perframe.py BOX=100,330,320,240 MARGIN=16 (head-fur detail against
+the start picture, fur flicker), dark.py (luma fit on still pixels at frames 0, 8, 24, 120 [0, 8, 24, 96 at 4 s]),
+bgkept.py (kept_min), cadence.py (near-copy frames).
+
+Pass lines, on three-seed means, S against M and P:
+ 1 detail: S's head-fur detail at frames 8, 24 and 120 (4 s: 8, 24, 96), each frame on its own, is not under the
+   better (higher) of M and P by more than 0.10.
+ 2 flicker: S's sign-text, leaves and fur flicker, each on its own, is not above the lower of M and P by more than 3%
+   (S <= 1.03 x min(M, P)).
+ 3 luma: S's luma gain and offset on still pixels, at each frame read, are no worse than the better of M and P by
+   more than 1 grey level (gain read as the fitted line's shift at grey 128; worse = further from gain 1 / offset 0).
+ 4 kept: S's kept_min is not under the higher of M's and P's (as the script prints it, two decimals).
+ 5 look: at 2x crops (head fur, sign text, leaves) and in the diff videos (frame minus previous, absolute per colour
+   channel, x8) S shows no artifact that M or P lacks: flicker on still regions, blur against the start picture,
+   darkening or contrast loss, background repaint or drift, near-copy frames, decode joins in space or time, text
+   wobble, colour shift or banding, ghost or double subject.
+A number is quoted only after the diff videos and crops show the same thing. Seeds are also listed one by one; a line
+missed on one seed but held on the mean is named as such, not as a miss.
+Cross-check before S is compared with M and P: my S 10 s rows beside the relayer's as-served rows
+(/home/smarton/chat-run/cb/b4, tree 3170ed33b257) with the same measure script; a gap over 3% in flicker or 0.10 in
+detail is named with its cause (tree, export, start noise) first.
+Miss: bisect O against S one switch at a time, then code differences between S and M or P; the fix is one default or
+cell change for HyperFlow on ltx-rt with its off switch. No miss: no commit.
+
+Fast against full (base H3 at 50 steps = 49 forwards, shift 12 / 3, no guidance: the tree's full-steps recipe; the card
+names no step count), HyperFlow 8 and LightX2V 4 as served, S tree, same noise, 10 s: no pass line of the order; each
+known artifact of line 5 is reported per model as same / better / worse than full, where a difference counts from 3%
+in flicker, 0.10 in detail, 1 grey level in luma, 0.02 in kept_min, any near-copy frame, and anything the crops and
+diff videos show.
