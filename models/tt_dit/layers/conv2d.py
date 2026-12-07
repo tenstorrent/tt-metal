@@ -690,6 +690,19 @@ class Conv2d(Module):
         return x
 
 
+def fixed_slice_output_channels(module: Module) -> list[int]:
+    """Return the output channel count per device of conv2d, before any
+    reduce-scatter, for every Conv2d with fixed slices in ``module``'s tree,
+    for `warm_fixed_slice_flatten`. A conv with output channel parallelism
+    flattens its share of the channels."""
+    channels = []
+    if isinstance(module, Conv2d) and module.fixed_slice_hw is not None:
+        channels.append(module.out_channels // module.out_mesh_axis_size)
+    for _, child in module.named_children():
+        channels.extend(fixed_slice_output_channels(child))
+    return channels
+
+
 def warm_fixed_slice_flatten(
     mesh_device: ttnn.MeshDevice, channels: Sequence[int], dtype: ttnn.DataType = ttnn.bfloat16
 ) -> None:

@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 
-from ...layers.conv2d import configure_conv2d, warm_fixed_slice_flatten
+from ...layers.conv2d import configure_conv2d, fixed_slice_output_channels, warm_fixed_slice_flatten
 from ...layers.linear import Linear
 from ...layers.module import Module, ModuleList, Parameter
 from ...parallel.config import Flux2VaeParallelConfig
@@ -149,7 +149,7 @@ class Flux2VaeDecoder(Module):
             for level, modules in enumerate(self._conv_levels()):
                 for module in modules:
                     configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
-            warm_fixed_slice_flatten(ctx.device, [*channel_counts, out_channels])
+            warm_fixed_slice_flatten(ctx.device, fixed_slice_output_channels(self))
         # Warm the mid block's token gather where the token rows per chip are
         # not whole tiles, which the warm size (1024x1024) does not have.
         warm_token_gather(ctx, channel_counts[0])
@@ -428,7 +428,7 @@ class Flux2VaeEncoder(Module):
             for level, modules in enumerate(self._conv_levels()):
                 for module in modules:
                     configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
-            warm_fixed_slice_flatten(ctx.device, [*channel_counts, z_channels])
+            warm_fixed_slice_flatten(ctx.device, fixed_slice_output_channels(self))
         warm_token_gather(ctx, channel_counts[-1])
 
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
