@@ -58,6 +58,7 @@ PLAN = [t for t in os.environ.get("T1448_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1448_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1448_LOAD_KEYS", "").split())
 REF = LABEL.endswith("ref")
+FACE_SRC = os.environ.get("T1448_FACE_SRC", "fat-10-f8r3-2p-s44")  # the text clip the face scene's pictures come from
 MODEL = LABEL[:-3] if REF else LABEL
 V1T_LABELS = ("srv", "off", "bf", "bs", "ba", "bv")
 MODEL = "v1t" if MODEL in V1T_LABELS else MODEL  # the follow-up cells render the v1t file under their own label
@@ -144,19 +145,54 @@ def _host():
     return {**mem, "load1": os.getloadavg()[0]}
 
 
-def last_frame_rgb(path):
-    """The last frame of a planar yuv420p dump (BT.601, limited range) as 8-bit RGB: task 1205's function."""
+def sharpest_frame(path, lo, hi, step=4):
+    """The frame in lo..hi (every step-th) whose centre half has the highest mean |Laplacian| of luma: least blurred."""
     size = HEIGHT * 3 // 2 * WIDTH
     m = np.memmap(path, np.uint8, "r")
     n = m.size // size
     assert n and m.size == n * size, f"{path}: {m.size} bytes is no whole number of {WIDTH}x{HEIGHT} yuv420p frames"
-    f = np.array(m[(n - 1) * size:n * size]).reshape(HEIGHT * 3 // 2, WIDTH)
+    best = (-1.0, max(0, min(lo, n - 1)))
+    for i in range(best[1], min(hi, n - 1) + 1, step):
+        y = np.array(m[i * size:i * size + HEIGHT * WIDTH]).reshape(HEIGHT, WIDTH)
+        y = y[HEIGHT // 4:3 * HEIGHT // 4, WIDTH // 4:3 * WIDTH // 4].astype(np.float32)
+        lap = 4 * y[1:-1, 1:-1] - y[:-2, 1:-1] - y[2:, 1:-1] - y[1:-1, :-2] - y[1:-1, 2:]
+        best = max(best, (float(np.abs(lap).mean()), i))
+    return best[1]
+
+
+def face_pictures(src):
+    """Task 1448 step 2 (spec of 12:21 PST 12-07): the face scene's start and last picture come from a text clip of
+    this task's own, rendered earlier in the plan. Made once per label folder; the note file is written last."""
+    first, last, note = ROOT / "fa-first.png", ROOT / "fa-last.png", ROOT / "fa-pictures.json"
+    if not (first.exists() and last.exists() and note.exists()):
+        y = ROOT / f"{src}.yuv"
+        n = np.memmap(y, np.uint8, "r").size // (HEIGHT * 3 // 2 * WIDTH)
+        i, j = sharpest_frame(y, 24, 120), sharpest_frame(y, n - 25, n - 1)
+        for p, k in ((first, i), (last, j)):
+            Image.fromarray(last_frame_rgb(y, k)[0]).save(p)
+        why = ("a frame of our own text clip %s (the least blurred of frames %s by the mean |Laplacian| of luma in the "
+               "centre half), from its lossless frames (BT.601 limited range to RGB, chroma bilinear, 8 bits)")
+        tmp = ROOT / "fa-pictures.json.tmp"
+        tmp.write_text(json.dumps({"image": {"from": f"frame {i} of {src}.yuv", "why": why % (src, "24-120")},
+                                   "last_image": {"from": f"frame {j} of {src}.yuv", "why": why % (src, f"{n - 25}-{n - 1}")}}))
+        os.replace(tmp, note)
+    return json.loads(note.read_text())
+
+
+def last_frame_rgb(path, index=None):
+    """A frame (the last when index is None) of a planar yuv420p dump (BT.601, limited range) as 8-bit RGB: task 1205's function."""
+    size = HEIGHT * 3 // 2 * WIDTH
+    m = np.memmap(path, np.uint8, "r")
+    n = m.size // size
+    assert n and m.size == n * size, f"{path}: {m.size} bytes is no whole number of {WIDTH}x{HEIGHT} yuv420p frames"
+    i = n - 1 if index is None else min(index, n - 1)
+    f = np.array(m[i * size:(i + 1) * size]).reshape(HEIGHT * 3 // 2, WIDTH)
     q = HEIGHT // 4  # a chroma plane is HEIGHT/2 x WIDTH/2 bytes = HEIGHT/4 rows of the planar frame
     y = (f[:HEIGHT].astype(np.float32) - 16.0) * (255.0 / 219.0)
     u, v = ((np.asarray(Image.fromarray(f[HEIGHT + i * q:HEIGHT + (i + 1) * q].reshape(HEIGHT // 2, WIDTH // 2)).resize(
         (WIDTH, HEIGHT), Image.BILINEAR), np.float32) - 128.0) * (255.0 / 224.0) for i in (0, 1))
     rgb = np.stack([y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u], -1)
-    return np.clip(np.rint(rgb), 0, 255).astype(np.uint8), n - 1
+    return np.clip(np.rint(rgb), 0, 255).astype(np.uint8), i
 
 
 def _crc(frames):
@@ -171,13 +207,16 @@ def _numbers(profile):
 
 def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
-    m = re.fullmatch(r"(ex4|ex1|ex6|mo)(s|fl|t)-(4|6|10)-f(1|2|3|4|5|6|8|12|49)(?:r(1|2|3))?-(eu|lc|ga|gb|2p|2e|al|ah|bb|e8|f8|d|s1|s2|s3)-s(\d+)(-w|-b|-wb|-c[1-4])?", token)
+    m = re.fullmatch(r"(ex4|ex1|ex6|mo|fa)(s|fl|t)-(4|6|10)-f(1|2|3|4|5|6|8|12|49)(?:r(1|2|3))?-(eu|lc|ga|gb|2p|2e|al|ah|bb|e8|f8|d|s1|s2|s3)-s(\d+)(-w|-b|-wb|-c[1-4])?", token)
     assert m, f"bad plan token {token}"
     case, shape, dur, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), m.group(6), int(m.group(7))
     refine = int(m.group(5) or REFINE)
     assert arm in TWO_ARMS or not m.group(5), f"{token}: a refine count goes with the two-pass arm only"
     assert arm in TWO_ARMS or (arm in SOL_ARMS) == (LABEL == "sol"), f"{token}: arm {arm} does not run under label {LABEL}"
     fr = os.environ["T1448_FRAMES"]  # follow-up cells: the pictures of the token's case
+    src = None
+    if case == "fa" and shape != "t":  # the face scene: pictures from our own text clip of the same label folder
+        fr, src = str(ROOT), f"{LABEL}-{FACE_SRC}"
     assert (shape == "r") == REF, f"{token}: a reference clip runs under a ...ref label only"
     files = {
         "s": {"image": f"{fr}/{case}-first.png"},
@@ -193,7 +232,7 @@ def clip_of(token):
         files["image"] = str(ROOT / f"{LABEL}-{token}.start.png")
     return {"name": f"{LABEL}-{token}", "token": token, "case": case, "shape": shape, "dur": dur,
             "kind": {"s": "image", "fl": "first+last", "r": "reference", "t": "text"}[shape], "frames": policy.get_num_frames(dur),
-            "forwards": forwards, "refine": refine, "arm": arm, "seed": seed, "files": files, "warmup": m.group(8) in ("-w", "-wb"), "repeat": m.group(8) in ("-b", "-wb"), "chain": chain, "prev": prev}  # fmt: skip
+            "forwards": forwards, "refine": refine, "arm": arm, "seed": seed, "files": files, "warmup": m.group(8) in ("-w", "-wb"), "repeat": m.group(8) in ("-b", "-wb"), "chain": chain, "prev": prev, "src": src}  # fmt: skip
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
@@ -207,6 +246,8 @@ def test_t1448(mesh_device):
         for k, f in c["files"].items():
             if c["prev"] and k == "image":
                 continue  # a chain clip's start picture is made when its turn comes
+            if c["src"] and not Path(f).exists():
+                continue  # the face scene's pictures are made from the text clip when the first face clip's turn comes
             assert f and Path(f).exists(), f"{c['name']}: no picture for {k}"
             if k != "reference":
                 with Image.open(f) as im:
@@ -375,6 +416,9 @@ def test_t1448(mesh_device):
             notes["image"] = {"from": f"frame {last} (the last) of {c['prev']}.yuv", "why": "clip %d of the chain starts "
                               "from the last frame of the same arm's clip %d, from its lossless frames (BT.601 limited "
                               "range to RGB, chroma bilinear, 8 bits)" % (c["chain"], c["chain"] - 1)}  # fmt: skip
+        if c["src"]:
+            made = face_pictures(c["src"])
+            notes.update({k: v for k, v in made.items() if k in c["files"] and not (c["prev"] and k == "image")})
         for k, f in c["files"].items():
             img = Image.open(f).convert("RGB")
             if k == "reference":
@@ -492,6 +536,11 @@ def test_t1448(mesh_device):
         for c, required in clips:
             name = c["name"]
             if (ROOT / f"{name}.json").exists():
+                continue
+            if c["src"] and not (ROOT / f"{c['src']}.yuv").exists() and not (ROOT / "fa-pictures.json").exists():
+                errors.append(f"{name}: no frames of {c['src']}, the text clip the face pictures are made from")
+                (ROOT / f"{name}.error").write_text(errors[-1] + "\n")
+                logger.error(f"T1448 clip skipped: {errors[-1]}")
                 continue
             if c["prev"] and not (ROOT / f"{c['prev']}.yuv").exists():
                 errors.append(f"{name}: no frames of {c['prev']}, the clip before it in the chain")

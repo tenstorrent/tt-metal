@@ -75,7 +75,7 @@ E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32, the tree's default
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$RO/out/$LABEL
-export T1448_ROOT=$O T1448_LABEL=$LABEL T1448_CASES=$R/cases.json T1448_FRAMES=$R/frames T1448_PLAN=$PLAN T1448_OPT=$OPT
+export T1448_ROOT=$O T1448_LABEL=$LABEL T1448_CASES=$RO/cases.json T1448_FRAMES=$R/frames T1448_PLAN=$PLAN T1448_OPT=$OPT
 MODEL_DIR=$MINIMAX_H3_MODEL_PATH/transformer
 for f in $H3_TRANSFORMER_FILE $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MODEL_DIR \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
