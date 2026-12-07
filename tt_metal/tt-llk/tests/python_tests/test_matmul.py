@@ -110,7 +110,8 @@ def matmul_parameters(math_fidelity, dest_sync, matmul_dims, loop_factor):
     """Templates and runtimes of matmul_test.cpp, shared by test_matmul and perf_matmul.
 
     The kernel also reads the dest index, block, tile-shape and partial-face params; perf_matmul's
-    report has no columns for them, so they stay compile-only.
+    report has no columns for them, so they stay compile-only. Parameters with one value per variant
+    are templates, so the kernel sees them as constants.
     """
     templates = [
         MATH_FIDELITY(math_fidelity),
@@ -118,16 +119,16 @@ def matmul_parameters(math_fidelity, dest_sync, matmul_dims, loop_factor):
         THROTTLE_LEVEL(),
         compile_only(MATMUL_ROW_MOP()),
         LOOP_FACTOR(loop_factor),
-    ]
-    runtimes = [
         UNPACK_TRANS_FACES(Transpose.No),
         NUM_FACES(),
-        TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
         compile_only(DEST_INDEX()),
-        compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
         compile_only(PARTIAL_FACE()),
         compile_only(IN_TILE_DIMS()),
         compile_only(NUM_BLOCKS()),
+    ]
+    runtimes = [
+        TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+        compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
         compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
         CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
     ]

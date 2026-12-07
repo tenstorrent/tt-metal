@@ -295,17 +295,9 @@ def test_perf_math_matmul(
             # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
             # factoring path remains exercised.
             LOOP_FACTOR(128),
-        ],
-        runtimes=[
             DEST_INDEX(matmul_config.dst_index),
             UNPACK_TRANS_FACES(transpose),
-            UNPACK_TRANS_WITHIN_FACE(transpose),
-            TILE_COUNT(variant_tile_count * num_blocks),
             NUM_BLOCKS(num_blocks),
-            NUM_TILES_IN_BLOCK(
-                matmul_config.tile_dimensions.rt_dim
-                * matmul_config.tile_dimensions.ct_dim
-            ),
             NUM_FACES(
                 num_faces, num_faces_in0, num_faces_in1
             ),  # In0 -> Input A, In1 -> Input B
@@ -315,16 +307,24 @@ def test_perf_math_matmul(
                 partial_b=matmul_config.face_layout_config.partial_face_in1,
                 partial_face_math=matmul_config.face_layout_config.partial_face_math,
             ),
-            CRK_TILE_DIMM(
-                matmul_config.tile_dimensions.ct_dim,
-                matmul_config.tile_dimensions.rt_dim,
-                matmul_config.tile_dimensions.kt_dim,
-            ),
             IN_TILE_DIMS(
                 matmul_config.tile_dimensions.in0_tile_r_dim,
                 matmul_config.tile_dimensions.in0_tile_c_dim,
                 matmul_config.tile_dimensions.in1_tile_r_dim,
                 matmul_config.tile_dimensions.in1_tile_c_dim,
+            ),
+        ],
+        runtimes=[
+            UNPACK_TRANS_WITHIN_FACE(transpose),
+            TILE_COUNT(variant_tile_count * num_blocks),
+            NUM_TILES_IN_BLOCK(
+                matmul_config.tile_dimensions.rt_dim
+                * matmul_config.tile_dimensions.ct_dim
+            ),
+            CRK_TILE_DIMM(
+                matmul_config.tile_dimensions.ct_dim,
+                matmul_config.tile_dimensions.rt_dim,
+                matmul_config.tile_dimensions.kt_dim,
             ),
         ],
         variant_stimuli=StimuliConfig(

@@ -31,27 +31,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t in0_tile_r_dim = params.in0_tile_r_dim;
-    const std::uint32_t in0_tile_c_dim = params.in0_tile_c_dim;
-    const std::uint32_t in1_tile_r_dim = params.in1_tile_r_dim;
-    const std::uint32_t in1_tile_c_dim = params.in1_tile_c_dim;
-
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
-    const std::uint32_t num_faces_A        = params.num_faces_A;
-    const std::uint32_t num_faces_B        = params.num_faces_B;
 
     const std::uint32_t CT_DIM        = params.CT_DIM;
     const std::uint32_t RT_DIM        = params.RT_DIM;
     const std::uint32_t KT_DIM        = params.KT_DIM;
-    const int NUM_BLOCKS              = params.NUM_BLOCKS;
-    const bool UNPACK_TRANSPOSE_FACES = params.UNPACK_TRANSPOSE_FACES;
     const Operand& buffer_A           = params.buffer_A;
     const Operand& buffer_B           = params.buffer_B;
 #endif
 
-    const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
-    const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
+    constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+    constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
         START_PERF_MEASURE("INIT")
@@ -126,23 +117,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t in0_tile_r_dim = params.in0_tile_r_dim;
-    const std::uint32_t in0_tile_c_dim = params.in0_tile_c_dim;
-    const std::uint32_t in1_tile_r_dim = params.in1_tile_r_dim;
-    const std::uint32_t in1_tile_c_dim = params.in1_tile_c_dim;
-
-    const int DST_INDEX                    = params.DST_INDEX;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
 
     const std::uint32_t CT_DIM        = params.CT_DIM;
     const std::uint32_t RT_DIM        = params.RT_DIM;
     const std::uint32_t KT_DIM        = params.KT_DIM;
-    const int NUM_BLOCKS              = params.NUM_BLOCKS;
-    const bool UNPACK_TRANSPOSE_FACES = params.UNPACK_TRANSPOSE_FACES;
 #endif
 
-    const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
-    const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
+    constexpr ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+    constexpr ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
         START_PERF_MEASURE("INIT")
@@ -213,12 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t in0_tile_r_dim     = params.in0_tile_r_dim;
-    const bool PARTIAL_FACE_PACK           = params.PARTIAL_FACE_PACK;
     const std::uint32_t TILE_SIZE_PACK     = params.TILE_SIZE_PACK;
-    const int num_faces                    = params.num_faces;
-    const int DST_INDEX                    = params.DST_INDEX;
-    const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res              = params.buffer_Res;
 #endif

@@ -1902,7 +1902,7 @@ class GROUP_KT_DIM(RuntimeParameter):
 
 
 @dataclass
-class UNPACK_TRANS_FACES(RuntimeParameter):
+class UNPACK_TRANS_FACES(TemplateParameter, RuntimeParameter):
     unpack_transpose_faces: Transpose = Transpose.No
 
     def convert_to_cpp(self) -> str:
@@ -1935,7 +1935,7 @@ class NARROW_TILE(RuntimeParameter):
 
 
 @dataclass
-class DEST_INDEX(RuntimeParameter):
+class DEST_INDEX(TemplateParameter, RuntimeParameter):
     dst_index: int = 0
 
     def convert_to_cpp(self) -> str:
@@ -2126,7 +2126,7 @@ class SRCA_REUSE_COUNT(RuntimeParameter):
 
 
 @dataclass
-class PARTIAL_FACE(RuntimeParameter):
+class PARTIAL_FACE(TemplateParameter, RuntimeParameter):
     # Only PARTIAL_FACE_PACK is read by C++ sources. PARTIAL_FACE_A/B/MATH are perf-schema-only: they
     # feed the partial_a/partial_b/partial_face_math perf columns (see helpers/perf/test_schemas.py).
     partial_a: bool = False
@@ -2208,7 +2208,7 @@ class NUM_TILES_IN_BLOCK(RuntimeParameter):
 
 
 @dataclass
-class NUM_BLOCKS(RuntimeParameter):
+class NUM_BLOCKS(TemplateParameter, RuntimeParameter):
     num_blocks: int = 1
     input_num_blocks: int = None
     output_num_blocks: int = None
@@ -2237,7 +2237,7 @@ class NUM_BLOCKS(RuntimeParameter):
 
 
 @dataclass
-class NUM_FACES(RuntimeParameter):
+class NUM_FACES(TemplateParameter, RuntimeParameter):
     num_faces: int = 4  # Number of active faces for result matrix
     num_faces_A: int = 4  # Number of active faces for matrix A
     num_faces_B: int = 4  # Number of active faces for matrix B
@@ -2364,7 +2364,7 @@ class TEST_FACE_DIMS(RuntimeParameter):
 
 
 @dataclass
-class IN_TILE_DIMS(RuntimeParameter):
+class IN_TILE_DIMS(TemplateParameter, RuntimeParameter):
     in0_r_dim: int = 32
     in0_c_dim: int = 32
     in1_r_dim: int = 32
