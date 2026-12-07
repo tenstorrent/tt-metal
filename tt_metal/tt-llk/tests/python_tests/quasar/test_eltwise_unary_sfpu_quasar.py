@@ -1292,6 +1292,106 @@ def prepare_inverse_trig_edge_inputs(
     return flat.reshape(src_A.shape)
 
 
+# Sigmoid / silu edge inputs, as bit patterns planted in every face with both signs: zero, the
+# smallest normal, 1.0, the exp overflow neighbourhood (88, 100), the largest finite, infinity and
+# a quiet NaN. The NaN of either sign is the probe for a negate that is not a plain sign flip.
+_SIGMOID_EDGE_BITS = {
+    DataFormat.Float32: (
+        torch.int32,
+        32,
+        (
+            0x00000000,
+            0x00800000,
+            0x3F800000,
+            0x42B00000,
+            0x42C80000,
+            0x7F7FFFFF,
+            0x7F800000,
+            0x7FC00000,
+        ),
+    ),
+    DataFormat.Float16_b: (
+        torch.int16,
+        16,
+        (0x0000, 0x0080, 0x3F80, 0x42B0, 0x42C8, 0x7F7F, 0x7F80, 0x7FC0),
+    ),
+}
+
+
+def prepare_sigmoid_edge_inputs(
+    src_A: torch.Tensor, input_format: DataFormat
+) -> torch.Tensor:
+    """An even grid over [-10, 10] with the edge patterns of both signs planted in every face."""
+    int_dtype, width, patterns = _SIGMOID_EDGE_BITS[input_format]
+    flat = (
+        torch.linspace(-10.0, 10.0, src_A.numel(), dtype=torch.float64)
+        .to(format_dict[input_format])
+        .contiguous()
+    )
+    bits = flat.view(int_dtype)
+    sign_bit = 1 << (width - 1)
+    signed_patterns = [p | sign for p in patterns for sign in (0, sign_bit)]
+    for face, base in enumerate(range(0, flat.numel(), FACE_ELEMS)):
+        _write_raw_bits(bits, _edge_run_start(base, face), signed_patterns, width)
+    return flat.reshape(src_A.shape)
+
+
+# Bound on the finite lanes: sigmoid is off by up to 0.0051 at 0 (the reciprocal is approximate);
+# silu by about 0.5 % of its value, plus one Float16_b step.
+SIGMOID_EDGE_ATOL = 2.0**-7
+SIGMOID_EDGE_RTOL = 2.0**-6
+
+
+def sigmoid_edge_expected(mathop: MathOperation, src: torch.Tensor) -> torch.Tensor:
+    """The fp64 reference on the input values, not rounded to the output format."""
+    x = src.flatten().to(torch.float64)
+    sigmoid = torch.sigmoid(x)
+    return sigmoid if mathop == MathOperation.Sigmoid else x * sigmoid
+
+
+def assert_sigmoid_edge_result(
+    mathop: MathOperation,
+    src: torch.Tensor,
+    res_tensor: torch.Tensor,
+    variant: QuasarSfpuVariant,
+) -> None:
+    """
+    Every lane within SIGMOID_EDGE_ATOL / SIGMOID_EDGE_RTOL of the fp64 reference, and the lanes the
+    reference has no value for as below.
+
+    Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN depends on its sign:
+    the kernel negates the input and a negated positive NaN turns the exponential path into a finite
+    saturation, so a NaN with the sign bit set returns NaN and one with it clear returns 1.0. That is what
+    the kernel does today, not a contract: a kernel that negates through a different instruction (an
+    SFPLOADMACRO MAD) can change it, and then this check names the lanes. The sign the datacopy leaves in
+    Dest decides which: the 32-bit-Dest FPU datacopy (ELWADD) clears the sign of a negative NaN.
+    """
+    res = res_tensor.flatten().to(torch.float64)
+    ref = sigmoid_edge_expected(mathop, src)
+    x = src.flatten()
+    in_dtype = _SIGMOID_EDGE_BITS[variant.formats.input_format][0]
+    nan = torch.isnan(x)
+    nan_negative = nan & (x.contiguous().view(in_dtype) < 0)
+    if variant.uses_fpu and variant.dest_acc == DestAccumulation.Yes:
+        nan_negative = torch.zeros_like(nan_negative)
+
+    ref_nan = torch.isnan(ref)
+    close = torch.isclose(res, ref, rtol=SIGMOID_EDGE_RTOL, atol=SIGMOID_EDGE_ATOL)
+    if mathop == MathOperation.Sigmoid:
+        close_to_one = torch.isclose(
+            res, torch.ones_like(res), rtol=0.0, atol=SIGMOID_EDGE_ATOL
+        )
+        ok_nan = torch.where(nan_negative, torch.isnan(res), close_to_one)
+        ok = torch.where(nan, ok_nan, close)
+    else:
+        ok = torch.where(ref_nan, torch.isnan(res), close)
+    bad = ~ok
+    assert not bool(bad.any()), (
+        f"{mathop.name} differs from its model in {int(bad.sum())} lanes, "
+        f"{int((bad & nan).sum())} of them NaN inputs ({int((bad & nan_negative).sum())} with the sign set)"
+    )
+
+
 _INVERSE_TRIG_REFERENCE = {
     MathOperation.Atan: torch.atan,
     MathOperation.Asin: torch.asin,
@@ -1922,6 +2022,7 @@ def run_eltwise_unary_sfpu_quasar(
     power_iterative_exponent=None,
     power_iterative_runtime=False,
     zero_comp_edges=False,
+    sigmoid_edges=False,
     int32_case=None,
     sfpu_iterations=None,
 ):
@@ -1933,6 +2034,7 @@ def run_eltwise_unary_sfpu_quasar(
     *power_iterative_exponent* sets the exponent and swaps in the power_iterative stimulus and model;
     *power_iterative_runtime* has the kernel see it as a runtime value.
     *zero_comp_edges* swaps it for prepare_zero_comp_edge_inputs and the golden for zero_comp_expected.
+    *sigmoid_edges* swaps the stimulus for prepare_sigmoid_edge_inputs and holds the result to assert_sigmoid_edge_result.
     *int32_case* (an :class:`Int32TwosComplementCase`) supplies the stimuli, kernel parameters
     and exact integer reference of a two's-complement Int32 run.
     *sfpu_iterations* runs that many SFPU iterations per face; the elements past them must come back unchanged.
@@ -1994,6 +2096,8 @@ def run_eltwise_unary_sfpu_quasar(
         src_A = prepare_zero_comp_edge_inputs(
             src_A, src_B, formats.input_format, formats.output_format
         )
+    if sigmoid_edges:
+        src_A = prepare_sigmoid_edge_inputs(src_A, formats.input_format)
 
     num_faces = MAX_NUM_FACES
 
@@ -2018,6 +2122,8 @@ def run_eltwise_unary_sfpu_quasar(
             golden_tensor = heaviside_expected(src_A, format_variant)
         elif mathop in FLOAT_CLASS_PREDICATES:
             golden_tensor = float_class_expected(mathop, src_A, formats.output_format)
+        elif sigmoid_edges:
+            golden_tensor = sigmoid_edge_expected(mathop, src_A)
         elif inverse_trig_edges:
             golden_tensor = inverse_trig_expected(mathop, src_A, formats.output_format)
         elif power_iterative_exponent is not None:
@@ -2183,6 +2289,10 @@ def run_eltwise_unary_sfpu_quasar(
         res_tensor = get_golden_generator(UntilizeGolden)(
             res_tensor, formats.output_format, input_dimensions
         )
+
+    if sigmoid_edges:
+        assert_sigmoid_edge_result(mathop, src_A, res_tensor, format_variant)
+        return
 
     if inverse_trig_edges:
         # The suite tolerance and its PCC have no verdict for a golden with NaN and infinite lanes.
@@ -2904,6 +3014,33 @@ def test_eltwise_unary_sfpu_inverse_trig_edges_quasar(
         DestSync.Half,
         format_variant=format_variant,
         inverse_trig_edges=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    format_variant=float_edge_variants,
+    input_dimensions=runtime(list(TENSOR_DIMS[:1])),
+)
+def test_eltwise_unary_sfpu_sigmoid_edges_quasar(
+    mathop,
+    format_variant,
+    input_dimensions,
+):
+    """sigmoid and silu on signed zeros, infinities, NaNs of either sign and the exp overflow range.
+
+    See prepare_sigmoid_edge_inputs for the stimulus and assert_sigmoid_edge_result for the bound.
+    """
+    run_eltwise_unary_sfpu_quasar(
+        format_variant.formats,
+        format_variant.dest_acc,
+        mathop,
+        ApproximationMode.No,
+        input_dimensions,
+        DestSync.Half,
+        format_variant=format_variant,
+        sigmoid_edges=True,
     )
 
 
