@@ -506,9 +506,9 @@ def local_bench(runtime):
 
 @pytest.mark.parametrize("variant", list(LOCAL_VARIANTS))
 def test_local_window_perf(local_bench, results_file, variant):
-    """Local-window attention with global queries: MHA with K/V chains (64-token blocks, at most 64 pieces) against
-    no chains, 128-token blocks, GQA, more pieces, and the global queries split over the devices as side queries
-    (their merge is not timed)."""
+    """Local-window attention, with or without global queries: MHA with K/V chains against no chains, 128-token
+    blocks, GQA, smaller K pieces, and the global queries split over the devices as side queries (their merge is not
+    timed)."""
     fn, tensors = local_bench.call(variant)
     try:
         times = traced_ms(local_bench.rt.mesh_device, fn)
