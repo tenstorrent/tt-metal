@@ -86,7 +86,7 @@ or thresholds. To run them in GitHub Actions, search for `Nightly tt-metal L2
 tests`.
 
 ### wandb support
-If you don't have an account to wandb (or don't want to use it), use `-w 0` argument or run `wandb offline` beforehand (creates `wandb/settings` file)
+The NanoGPT examples (C++ `nano_gpt` and Python `train.py`) do not log to wandb and have no wandb flag. Built-in wandb logging is available only in the GRPO trainer (`report_to="wandb"`); see [GRPO_TRAINER.md](docs/GRPO_TRAINER.md).
 
 ### GPU baseline
 [This repository](https://github.com/philei-tt/tt-train_nanoGPT-gpu-baseline) can be used to compare speed and accuracy to GPU implementation of nanoGPT and gpt2s

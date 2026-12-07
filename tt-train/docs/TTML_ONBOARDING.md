@@ -93,43 +93,9 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 
 ### WanDB Integration
 
-TTML supports Weights & Biases (wandb) for experiment tracking. Training metrics are automatically logged during training.
+Built-in Weights & Biases (wandb) logging is available only in the GRPO trainer: set `report_to="wandb"` in `GRPOConfig` and the built-in `GRPOMonitor` calls `wandb.init()` for you (project/entity/mode come from the `WANDB_PROJECT` / `WANDB_ENTITY` / `WANDB_MODE` env vars). See [GRPO_TRAINER.md](GRPO_TRAINER.md) for details.
 
-**Setup:**
-
-1. **Install wandb** (if not already installed):
-```bash
-pip install wandb
-```
-
-2. **Login to wandb** (first time only):
-```bash
-wandb login
-```
-
-3. **Configure in training config**:
-```yaml
-training_config:
-  project_name: "my_training_project"  # wandb project name
-```
-
-4. **Disable wandb** (if desired):
-```bash
-# Option 1: Use offline mode
-wandb offline
-
-# Option 2: Disable in code (C++ examples)
-# Pass -w 0 flag to disable wandb logging
-```
-
-**What gets logged:**
-- Training loss per step
-- Learning rate (if using scheduler)
-- Model parameters count
-- Training metrics (samples/sec, tokens/sec)
-
-**Example wandb dashboard:**
-See the [NanoGPT training example](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt) for a live dashboard.
+The NanoGPT examples (C++ `nano_gpt` and Python `train.py`) do not log to wandb and have no flag to enable or disable it.
 
 
 ## **Getting Started**
