@@ -261,6 +261,7 @@ function describeChannels(channelsByVc, kind, categories) {
                 status: data.status ?? "unknown",
                 servicedBy: (data.serviced_by_eriscs ?? []).map((erisc) => `erisc${erisc}`),
                 ringBuffer: data.ring_buffer ?? null,
+                slotHeaders: describeSlotHeaders(data.ring_buffer),
                 fields,
             };
             if (kind === "sender") {
@@ -287,6 +288,18 @@ function describeChannels(channelsByVc, kind, categories) {
         }
     }
     return channels;
+}
+
+// Each slot of a ring buffer, in slot order: { header, path } for a slot a packet was written to, null for one never
+// written. The header is the slot's decoded value; whether it was written and its path are the ring buffer's analysis.
+function describeSlotHeaders(ringBuffer) {
+    const headers = ringBuffer?.decoded?.elements ?? [];
+    const slots = ringBuffer?.analysis?.slots ?? [];
+    return headers.map((header, index) => {
+        const slot = slots[index];
+        const written = slot ? slot.written : header !== null;
+        return written ? { header, path: slot?.path ?? null } : null;
+    });
 }
 
 // What feeds a sender channel: { kind: "worker" | "tensix_mux" | "sibling_router", routerPath }, or null.
@@ -354,7 +367,8 @@ function describeFieldsByErisc(fieldsByErisc, categories) {
 }
 
 // One field: { name, category, kind, value, region }. kind is flag, number or name for a value the builder fed the
-// kernel, and l1 or stream_reg for a region capture read, whose `region` holds its address and decode's `decoded`.
+// kernel, and l1 or stream_reg for a region capture read, whose `region` holds its address, decode's `decoded`, and
+// decode's `analysis` where decode concludes something about the value.
 function describeField(name, value, category) {
     if (value === null || value === undefined) return null;
     const field = { name, category, kind: "other", value: null, region: null };
