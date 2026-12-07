@@ -1,18 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The weight-streaming layer (layer.py) on its three meshes:
+"""The weight-streaming layer (layer.py) on its two meshes:
 
-- one chip (the proxy: no fabric, every expert the chip's own; on a multi-chip box TT_VISIBLE_DEVICES and a 1 x 1
-  mesh graph descriptor in TT_MESH_GRAPH_DESC_PATH);
 - the QuietBox (4 chips as a 1 x 4 X torus; TT_MESH_GRAPH_DESC_PATH a 1 x 4 RING descriptor, 2 links a pair): one-way
   lanes, G 4 (WS_QB_LANES=bidir: bidirectional, G 2);
 - the Galaxy (8 x 4, FABRIC_2D_TORUS_XY).
 
 Eager runs check every phase against torch and report per-phase device times; traced runs replay the whole layer and
-compare it bit for bit with the eager one; soaks replay it WS_SOAK_ITERS times. Environment: WS_WARM / WS_MEAS (layers
+compare it bit for bit with the eager one; soaks replay it WS_SOAK_ITERS times; test_layer_qb_perf times both QuietBox
+lane kinds in one device open. Environment: WS_PERF=1 (timing only), WS_WARM / WS_MEAS (layers
 or replays), WS_TOKENS (tokens a chip checked), WS_CHIPS (chips checked), WS_T (tokens a chip), WS_HASH=1 (the outputs'
-hashes logged), WS_CHECK=0 (eager runs: timing only, no torch checks), WS_CAPTURE=<path> (every kernel's build and
+hashes logged), WS_CHECK=0 / full (eager runs: timing only / every list entry and output row), WS_CAPTURE=<path> (every kernel's build and
 every program's runtime args, CBs and semaphores appended to <path>.kernels / <path>.programs as JSON lines: the
 cleanup's no-change check). On this repo's device tests use ./scripts/run_safe_pytest.sh."""
 
@@ -22,15 +21,19 @@ import os
 import pytest
 
 import ttnn
-from models.demos.weight_streaming.config import LayerConfig, group_config, proxy_stream, ring_stream, torus_stream
+from models.demos.weight_streaming.config import LayerConfig, group_config, ring_stream, torus_stream
 from models.demos.weight_streaming.layer import run_layer, run_soak, run_trace
 from models.demos.weight_streaming.schedule import make_tables, replay, slot_packets, slot_types
 
 WARM = int(os.environ.get("WS_WARM", "20"))
 MEAS = int(os.environ.get("WS_MEAS", "5"))
 TOKENS = int(os.environ.get("WS_TOKENS", "64"))
-HASH = os.environ.get("WS_HASH", "0") == "1"
-CHECK = os.environ.get("WS_CHECK", "1") != "0"  # (WS_CHECK=0: timing only, no torch checks - eager layers)
+HASH = os.environ.get("WS_HASH", "0") == "1"  # (the outputs' hashes: 128 tokens' rows a chip; full: every row)
+# WS_CHECK: 1 (default) the torch checks on WS_TOKENS tokens a checked chip, 0 timing only, full also every list entry
+# (and with WS_HASH every output row hashed); WS_PERF=1 timing only (as WS_CHECK=0, no hashes)
+CHECK = os.environ.get("WS_CHECK", "1") != "0"
+FULL = os.environ.get("WS_CHECK") == "full"
+PERF = os.environ.get("WS_PERF", "0") == "1"
 TRACE_REGION = 64 << 20
 
 
@@ -40,19 +43,19 @@ def _router_cfg(payload):
     return c
 
 
-# (the stream's weight packets: 24 bfp4 tiles = 13.8 KB; the router's payload 15232 B)
+# (the stream's weight packets: 20 bfp4 tiles = 11.5 KB; the router's payload 15232 B)
 GALAXY = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "fabric_router_config": _router_cfg(15232)}
 QB_RING = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X, "fabric_router_config": _router_cfg(15232)}
 
 
 def _chips(default):
     """The checked chips (none with WS_CHECK=0)."""
-    return [int(c) for c in os.environ.get("WS_CHIPS", default).split(",")] if CHECK else []
+    return [int(c) for c in os.environ.get("WS_CHIPS", default).split(",")] if CHECK and not PERF else []
 
 
 def _assert_ok(res):
     """Every checked chip's head exact and its routed rows and y against torch (nothing with WS_CHECK=0)."""
-    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
+    assert all(r["counts"] and r["lists"] is not False and r["dests"] for r in res)
     assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
 
 
@@ -142,26 +145,6 @@ def test_schedule(shape):
         assert ok, f"schedule replay {seed} deadlocked"
 
 
-# ---------------------------------------------------------------- one chip (the proxy)
-
-
-@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("device_params", [{}], indirect=True)
-def test_layer_chip(mesh_device):
-    lc = _layer(int(os.environ.get("WS_G", "4")))
-    res = run_layer(
-        mesh_device, lc, proxy_stream(lc.G), f"chip e{lc.nexp} T {lc.T}", _chips("0"), TOKENS, WARM, MEAS, HASH
-    )
-    _assert_ok(res)
-
-
-@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
-def test_layer_trace_chip(mesh_device):
-    lc = _layer()
-    run_trace(mesh_device, lc, proxy_stream(lc.G), f"trace chip e{lc.nexp} T {lc.T}", [0], TOKENS, WARM, MEAS)
-
-
 # ---------------------------------------------------------------- the QuietBox (1 x 4 ring)
 
 
@@ -169,8 +152,21 @@ def test_layer_trace_chip(mesh_device):
 @pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
 def test_layer_qb(mesh_device):
     lc, sc = _qb()
-    res = run_layer(mesh_device, lc, sc, f"qb G {lc.G} e{lc.nexp} T {lc.T}", _chips("0,3"), TOKENS, WARM, MEAS, HASH)
+    tag = f"qb G {lc.G} e{lc.nexp} T {lc.T}"
+    res = run_layer(mesh_device, lc, sc, tag, _chips("0,3"), TOKENS, WARM, MEAS, HASH and not PERF, FULL)
     _assert_ok(res)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
+def test_layer_qb_perf(mesh_device):
+    """Timing only, both lane kinds in one device open: one-way G 4, then bidirectional G 2;
+    WS_WARM / WS_MEAS default 2 / 3."""
+    warm, meas = int(os.environ.get("WS_WARM", "2")), int(os.environ.get("WS_MEAS", "3"))
+    for bidir in (False, True):
+        lc = _layer(2 if bidir else 4)
+        sc = ring_stream(4, oneway=not bidir)
+        run_layer(mesh_device, lc, sc, f"perf qb G {lc.G} e{lc.nexp} T {lc.T}", [], 0, warm, meas)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
@@ -187,9 +183,9 @@ def test_layer_trace_qb(mesh_device):
 @pytest.mark.parametrize("device_params", [GALAXY], indirect=True)
 def test_layer_galaxy(mesh_device):
     lc = _layer()
-    res = run_layer(
-        mesh_device, lc, torus_stream((8, 4)), f"galaxy e{lc.nexp} T {lc.T}", _chips("0,31"), TOKENS, WARM, MEAS, HASH
-    )
+    tag = f"galaxy e{lc.nexp} T {lc.T}"
+    sc = torus_stream((8, 4))
+    res = run_layer(mesh_device, lc, sc, tag, _chips("0,31"), TOKENS, WARM, MEAS, HASH and not PERF, FULL)
     _assert_ok(res)
 
 

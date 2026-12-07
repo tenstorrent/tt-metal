@@ -7,11 +7,11 @@ Lanes (lanes()): lane g is one Hamiltonian cycle of the mesh on one link. A bidi
 experts part of the way round in each direction; one-way lanes come in pairs on a (cycle, link), one a direction, every
 expert all the way round. An expert is owned (held in DRAM) by one chip of its lane and forwarded cut-through, packet
 by packet, by the group cores themselves into a weight slot of the next chip's same core. Every group core has K typed
-weight slots (the same index on all 20 cores of a group; the layer runs 4: one for experts arriving on direction 0,
+weight slots (the same index on all 25 cores of a group; the layer runs 4: one for experts arriving on direction 0,
 one on direction 1, one either, one any including the chip's own experts). A slot frees once its expert is computed
 and forwarded on.
 
-The schedule (lane_sched()) comes from a lock-step model of one lane (packet steps: the 20 cores move one packet each
+The schedule (lane_sched()) comes from a lock-step model of one lane (packet steps: the 25 cores move one packet each
 over the link a step; P packets a slice, compute C steps, starting after the first GU packets) with a greedy policy -
 passing experts take any allowed free slot of the next chip, an owner injects its next expert only while `keep` slots
 stay free after it and no passing expert waits for its slots - and records per chip and slot the experts it holds in
@@ -232,7 +232,7 @@ def lanes(shape, sc: StreamConfig):
     cycles = [list(c) for c in (sc.cycles or [snake(shape)])]
     out = []
     for cyc in cycles:
-        assert sc.nofab or sorted(cyc) == every, "a cycle visits every chip once"
+        assert sorted(cyc) == every, "a cycle visits every chip once"
         for link in range(sc.NL):
             out += [(cyc, link), (rev(cyc), link)] if sc.oneway else [(cyc, link)]
     return out
@@ -244,9 +244,12 @@ def lane_cycles(lane):
 
 
 def slot_packets(cfg: GroupConfig, sc: StreamConfig):
+    """(gate / up packets, packets) a slot as the schedule model times it: 2 KT gate/up tiles and an owner's PAIRS x
+    DCOLS down tiles (5 x 5 groups: 12 / 16 packets; the cores' slices are 10 + 4 (owners) and 8 + 8 (row 4) packets,
+    the model's 16 is the larger one's)."""
     WGU, WDN = 2 * cfg.KT, cfg.PAIRS * cfg.DCOLS
     assert WGU % sc.CHT == 0 and WDN % sc.CHT == 0
-    return WGU // sc.CHT, (WGU + WDN) // sc.CHT  # (gate / up packets, packets) a slice
+    return WGU // sc.CHT, (WGU + WDN) // sc.CHT
 
 
 def schedule(N, E, cfg: GroupConfig, sc: StreamConfig):
