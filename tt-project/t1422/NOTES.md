@@ -104,3 +104,34 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   `ttp task FastH3 list` first and file it again only if no such task exists. Among the rendered arms only arm 5
   (11.8 s) holds every line: S is level with 5 on fur (1.07) and blinks clean, but sits 3.8% over 5 on the sign and
   5.3% on the leaves.
+
+## State (02:15 PST 12-07, run 5147: arm 50 on seeds 44 and 42 read; seed 43 and arm O queued)
+- v1n job 470 (rendered 01:37-01:45 PST) hit its 600 s limit after seeds 44 and 42 (s44 cold 190.5 s, s42 warm 134.5 s:
+  denoise 132.2 s, 2.7 s a forward, decode 1.2 s). The chain resubmitted seed 43 (+ optional ex6 s44) as job 492,
+  eighth in blx04's queue at 02:08 PST. A partial post step ran at 02:04 PST (`R/log/post-v1p.done`): TABLE.txt, rows-s44,
+  rows-s42, the fur/sign crops and `R/pairs/F-50-s44|s42.mp4` now carry arm 50 on two seeds (table means of arm 50 are
+  two-seed means until job 492's post step).
+- F against arm 50 (seeds 44, 42): P1 detail holds (+0.15/+0.63/+0.33 and +0.23/+0.26/+0.08); P2 flicker misses (fur +48%
+  and +83%, sign 3.1x and 2.6x, leaves 3.5x); P3 luma misses by 4.2-4.6 grey levels (v1t arms sit about -6 under the
+  start picture, arm 50 about -1.5); P4 kept_min 0.001-0.002 under (0.757/0.758, 0.758/0.760: inside rounding, report as
+  level). S and 5 miss P2 and P3 against 50 by as much as F, so the gap belongs to the low-step file v1t at 4-5 forwards,
+  not to the fast recipe's small pass; 5 full-size steps do not close it. Arm 50 also has lower start/end flash
+  (0.23/0.36 against 0.59-0.92) and a last frame nearer the last picture (36.1 dB against 30.5-31).
+- Look done for s44 and s42: `R/crops/diffmean-50-s44.jpg`, `diffmean-50-s42.jpg` (columns F, 5, 50: sign text and
+  bunny outlines are far dimmer in 50; mean diff x8 frames 24-96, sign F 5.12/4.85, 5 5.84/5.52, 50 1.74/1.66; leaves
+  4.70/4.69, 4.80/4.70, 1.94/1.99), `fur-s44.jpg`, `fur-s42.jpg`, `sign-s44.jpg` (arm 50 visibly brighter, near the
+  picture), `chest3x-50-s44.jpg` (rows F, 5, 50 at frames 24 and 120: F's fur strands are as crisp as 5's, arm 50's
+  are a little softer; F's higher detail ratio is real texture plus some speckle). Chroma speckle in the eye window
+  282,350,160,140 (median p99.5): F 7.05/6.32, 5 5.42 (s44), 50 4.94/5.49; arm 50 has no spike frame. Arm 50's held
+  frames 7-9% are slow stretches in its motion series (0.3 0.3 0.1 0.1 0.3 0.5), not an on/off stutter pattern; its
+  content is another realisation (other file, 49 forwards), so pose and motion columns do not compare one to one.
+- Notes posted 02:12 PST: `ROWS fast-vs-full erosmax s44` and `s42` with arm 50, and a correction (the s42 note's
+  'malformed eye at frame 120' line is wrong: a plain mid-blink frame, seed 42 blinks clean, see eyesF-s42-s44.jpg).
+- Arm O: started early as detached job `offchain1422` of run 5147 (same command chains1422.sh issues after v1n); blx04
+  job 496 submitted 02:06 PST, twelfth in line. chains1422.sh's own call for `off` finds the driver through `off.pid`
+  and waits for it. If v1n needed a third job after the off driver ended, chains1422.sh would submit one more off
+  job that renders nothing (kept clips are skipped).
+- `R/log/wake-by` is set to 04:10 PST. The cheapest-arm follow-up of run 5138 is not a task yet (`ttp task FastH3 list
+  --all` at 02:10 PST): the hand-off of run 5147 carries it again, word for word.
+- Still open: arm 50 seed 43 and the three-seed lines against 50 (touch `R/log/judged-v1n` after its look), arm O and
+  the bisect decision, the VBench read, page clips with arm 50, the final table and answer, the obligation receipt.
