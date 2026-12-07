@@ -352,10 +352,8 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
     make_cb(cb_w_arg, Hi * QC, tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    // cb_qk stages the batched relu(q.kT) strip for the gate-mul phase (IL.1 qk_bf16: bf16 tiles).
-    const tt::DataFormat qk_fmt = args.qk_bf16 ? tt::DataFormat::Float16_b : acc_fmt;
-    const uint32_t qk_tile = args.qk_bf16 ? bf16_tile : acc_tile;
-    make_cb(cb_qk_arg, qk_col_batch * qk_batch_heads, qk_fmt, qk_tile);
+    // cb_qk stages the batched relu(q.kT) strip for the gate-mul phase.
+    make_cb(cb_qk_arg, qk_col_batch * qk_batch_heads, acc_fmt, acc_tile);
     // cb_out_strip holds the untilized output, double-buffered (2*KC; no block-pool on the DSA path).
     make_cb(cb_out_strip_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.

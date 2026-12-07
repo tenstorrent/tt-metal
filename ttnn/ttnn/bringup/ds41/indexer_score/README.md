@@ -126,15 +126,14 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   `tests/unit/test_block_max_compute.py`; a reduce straight from the fp32 accumulator was 1 ulp low, DS41-389). No pin / bias. `ttnn.bringup.ds41.block_max_bf16(strip_major=True)`
   turns the output into `[Sq, NB]`. Hashed; works in the single, ranges and keys_gathered forms.
 
-- `qk_transposed`, `qk_lofi`, `qk_bf16` (ring op, fork, opt-in, default False; deepseek_v41_flash_d_p IL.1; k chunk 32
+- `qk_transposed`, `qk_lofi` (ring op, fork, opt-in, default False; deepseek_v41_flash_d_p IL.1; k chunk 32
   only): `qk_transposed` scores transposed tiles S^T = k q^T (matmul in0 = the keys -> srcB, in1 = q -> srcA, q read
   into L1 as [Dt][heads] a row; the gates broadcast as rows, the reader expanding each gate column into a tile's first
   row; transposed causal masks), then copies each masked fp32 S^T tile once to a bf16 [q, k] tile (the unpacker
   transposes it into srcA: the conversions the untilize applies) that the block max (`block_max_compute`) and the
   untilize read. `qk_lofi` (needs `qk_transposed`) runs the qk matmul alone at LoFi (the gate multiply keeps the
   compute config's fidelity): with q bfloat4_b (<= 2 explicit mantissa bits, srcA keeps 4) and keys bfloat8_b (<= 6,
-  srcB keeps 6) every product is exact (K-30), so LoFi == HiFi2 in this order bit for bit. `qk_bf16` stages relu(q.k)
-  as bf16 tiles (one bf16 rounding a head). Hashed.
+  srcB keeps 6) every product is exact (K-30), so LoFi == HiFi2 in this order bit for bit. Hashed.
 
 ## Diagnostics
 - Phase timers (IZ.1): env `DS41_INDEXER_SCORE_ZONES=1` (diagnostic, read when the program is built: clear the program
@@ -151,7 +150,7 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   fp32 in-tile sum order follows the operand roles, rel ~3e-8, but no bf16 output moves on the tested data). Device
   span (IZ.1 zones probe, slowest chip): 131072 hifi2 932 / plain LoFi 828-839 / transposed LoFi 843-867 us,
   1024000 6412 / 5232-5306 / 5116-5145 us. At LoFi the unpacker is the bound (qk unpack ~2870, gate-MAC unpack
-  ~1500 cycles a score tile), not the relu packs: `qk_bf16` measured no gain (5115 vs 5116 us at 1M).
+  ~1500 cycles a score tile), not the relu packs (bf16 relu tiles measured no gain: 5115 vs 5116 us at 1M).
 
 ## Limits
 - fp32 DEST: DSA only (not MSA, not block pooling); `dst_full_sync_en` must stay False.

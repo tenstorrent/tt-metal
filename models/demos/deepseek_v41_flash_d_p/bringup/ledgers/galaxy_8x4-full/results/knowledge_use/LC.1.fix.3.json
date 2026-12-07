@@ -1,0 +1,56 @@
+{
+ "used": [
+  {
+   "id": "DS41-542",
+   "how": "kept INDEXER_QK_LOFI=on (q in srcA, exact LoFi) as the only LoFi path; its bytes = HiFi2's is the before/after byte argument (probe: 0 differ at 131072 / 1024000)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-525",
+   "how": "IL.0's plain LoFi is the path removed; entry updated to say LC.1 removed INDEXER_QK_FIDELITY and point at test_il1_qk_probe.py",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-522",
+   "how": "the probe compares block maxes as int16 bytes and hashes the bytes (sha256), not torch.equal on floats",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to show 'bytes identical before / after' for an option removal without a second build: the transitive argument (shipped == HiFi2 before, IL.1; and after, this probe; HiFi2 program unchanged) was worked out here"
+ ],
+ "cited_only": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "cleanup only: no padding or inflated work; an option and a setting removed"
+  },
+  {
+   "id": "OV-132",
+   "answer": "done",
+   "evidence": "used the trimmed gate (8192 accuracy, packed fast tier, no-rebuild, served isolation, determinism); no deep sweep, no ladder"
+  }
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "LC.1",
+  "role": "fix",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T11:28:05",
+  "head": "15aadf8321e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/LC.1.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/LC.1.fix.3.json"
+  ]
+ }
+}

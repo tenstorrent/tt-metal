@@ -1,0 +1,13 @@
+{
+ "used": [
+  {"id": "DS41-542", "how": "the shipped exact-LoFi call equals the HiFi2 call bytewise, so the before/after byte check compares on vs the untouched HiFi2 call in one load"},
+  {"id": "DS41-525", "how": "kept its key-order decode method in test_il1_qk_probe; updated its Fix to say LC.1 removed INDEXER_QK_FIDELITY and the il0 probe"},
+  {"id": "DS41-522", "how": "block maxes compared as bytes in the probe"}
+ ],
+ "contradicted": [],
+ "missing": ["before LC.1, INDEXER_QK_LOFI=off did not mean HiFi2: it fell back to INDEXER_QK_FIDELITY (default lofi); no entry said so"],
+ "overseer": [
+  {"id": "OV-3", "answer": "n/a", "evidence": "cleanup only: no padding or inflated work added"},
+  {"id": "OV-132", "answer": "done", "evidence": "attempt 1 made no change (tree clean at start); this attempt ran the trimmed gate units of the brief"}
+ ]
+}

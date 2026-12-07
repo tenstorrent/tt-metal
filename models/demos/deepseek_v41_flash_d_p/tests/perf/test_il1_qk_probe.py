@@ -3,15 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """IL.1 probe (op level, accuracy first, then time): the plain indexer's ring score (ttnn.bringup.ds41.ring_indexer_score,
 the dynamic glued call's form: lane_ranges, keys_gathered, q chunk 128 at 256 rows a chip; the block-select epilogue
-where the model takes it) in four forms, on the held model's TtIndexer (its dtypes, grid, ring and compute settings; no
+where the model takes it) in two forms, on the held model's TtIndexer (its dtypes, grid, ring and compute settings; no
 layer runs; BATCH_LAYERS executed):
-- hifi2: INDEXER_QK_FIDELITY=hifi2 (ATTN_FIDELITY, q in srcB; RB.1's committed reference);
-- lofi:  INDEXER_QK_FIDELITY=lofi (IL.0, committed default: plain LoFi, keys truncated in srcA);
-- exact: INDEXER_QK_LOFI=on (qk_transposed + qk_lofi: q in srcA, LoFi, relu tiles fp32);
-- bf16:  INDEXER_QK_LOFI=bf16 (+ qk_bf16: relu tiles bf16).
+- hifi2: INDEXER_QK_LOFI=off (ATTN_FIDELITY, q in srcB: the HiFi2 path);
+- exact: INDEXER_QK_LOFI=on (qk_transposed + qk_lofi: q in srcA, LoFi, relu tiles fp32; the shipped path).
+(IL.1 also ran IL.0's plain LoFi and qk_bf16's bf16 relu tiles: both removed by LC.1.)
 Per history position (IL1_POS, default 131072,1024000), one 8192-row segment (the single layout):
-1. bytes: exact vs hifi2 over every visible score of every chip (the owner's target: bit-identical), bf16 vs hifi2 (one
-   bf16 rounding a head: counted), block maxes likewise where the epilogue runs; bf16 twice (determinism);
+1. bytes: exact vs hifi2 over every visible score of every chip (the owner's target: bit-identical), block maxes
+   likewise where the epilogue runs; exact twice (determinism); a sha256 of each form's bytes (every chip's visible
+   scores, then its block maxes) in the json, to compare across code versions (the random inputs are seeded);
 2. accuracy (IL.0's method: the key order decoded on the device, random q / keys / gates, the CPU native score):
    top-512 overlap vs native per form, limit 1 - calib x the official reference's miss;
 3. time: IL1_N rounds, every form a round (rotating order), sync before and after each call: host wall, median.
@@ -22,6 +22,7 @@ Per history position (IL1_POS, default 131072,1024000), one 8192-row segment (th
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import statistics
@@ -120,13 +121,12 @@ def test_il1_qk_probe(mesh_device):
     poss = [int(x) for x in os.environ.get("IL1_POS", "131072,1024000").split(",") if x.strip()]
     nrounds = int(os.environ.get("IL1_N", "6"))
     nrows = int(os.environ.get("IL1_ROWS", "16"))
-    forms = [f for f in os.environ.get("IL1_FORMS", "hifi2,lofi,exact,bf16").split(",") if f]
-    hi, lo = ix._score_ckc_hifi, ix._score_ckc_lofi
+    forms = [f for f in os.environ.get("IL1_FORMS", "hifi2,exact").split(",") if f]
+    assert forms[0] == "hifi2" and set(forms) <= {"hifi2", "exact"}, forms
+    hi = ix.score_ckc
     variant = {
         "hifi2": (hi, {}),
-        "lofi": (lo, {}),
         "exact": (hi, dict(qk_transposed=True, qk_lofi=True)),
-        "bf16": (hi, dict(qk_transposed=True, qk_lofi=True, qk_bf16=True)),
     }
     qc = 128
     cfg = score_config(ix.score_cfg_for(qc), gathered=True)
@@ -252,8 +252,17 @@ def test_il1_qk_probe(mesh_device):
         def bits_of(t, d_):
             return ttnn.to_torch(ttnn.get_device_tensors(t)[d_]).reshape(R, -1)[:, :kv].contiguous().view(torch.int16)
 
+        def digest(out_t, bm):
+            h = hashlib.sha256()
+            for d_ in range(n):
+                h.update(bits_of(out_t, d_).numpy().tobytes())
+            for b_ in bm or ():
+                h.update(b_.numpy().tobytes())
+            return h.hexdigest()
+
         out_ref = call(qd, kg, wd, "hifi2")
         ref_bm = [bmax_bits(d_) for d_ in range(n)] if bm_buf is not None else None
+        digests = {"hifi2": digest(out_ref, ref_bm)}
         byte_rows = {}
         for f in forms:
             if f == "hifi2":
@@ -265,18 +274,24 @@ def test_il1_qk_probe(mesh_device):
                 nd += int((a_ != b_).sum())
                 tot += a_.numel()
             ndm = None
+            f_bm = None
             if ref_bm is not None:
                 # (DS41-522: compare as bytes; pages no call writes keep the buffer's bytes on both)
-                ndm = sum(int((bmax_bits(d_) != ref_bm[d_]).sum()) for d_ in range(n))
+                f_bm = [bmax_bits(d_) for d_ in range(n)]
+                ndm = sum(int((f_bm[d_] != ref_bm[d_]).sum()) for d_ in range(n))
+            digests[f] = digest(out_f, f_bm)
             ttnn.deallocate(out_f)
             byte_rows[f] = (nd, tot, ndm)
             print(f"IL1 bytes p{pos} {f} vs hifi2: scores differ {nd} / {tot}, block maxes differ {ndm}", flush=True)
+            if nd or ndm:
+                fails.append(f"p{pos}: {f} differs from hifi2 ({nd} scores, {ndm} block maxes)")
         determ = True
-        if "bf16" in forms:
-            o1, o2 = call(qd, kg, wd, "bf16"), call(qd, kg, wd, "bf16")
+        if "exact" in forms:
+            o1, o2 = call(qd, kg, wd, "exact"), call(qd, kg, wd, "exact")
             determ = all(torch.equal(bits_of(o1, d_), bits_of(o2, d_)) for d_ in range(n))
             ttnn.deallocate(o1)
             ttnn.deallocate(o2)
+        print(f"IL1 digests p{pos}: {digests}", flush=True)
         ttnn.deallocate(out_ref)
         dout = {f: chip_out(call(qd, kg, wd, f), dev) for f in forms}
         r_sp, r_tp = divmod(dev, tp)
@@ -312,8 +327,9 @@ def test_il1_qk_probe(mesh_device):
             "kv": kv,
             "rows": len(rows),
             "bsel": bool(bsel),
-            "determinism_bf16": determ,
+            "determinism_exact": determ,
             "bytes_vs_hifi2": {f: list(v) for f, v in byte_rows.items()},
+            "sha256": digests,
             "limit": round(lim, 4),
             "limit_source": f"1 - calib {calib} x official miss {floor_miss:.4f} (mean over rows)",
         }
@@ -322,7 +338,7 @@ def test_il1_qk_probe(mesh_device):
             row[f"ov_{k_}_min"] = round(min(v), 4)
         for k_, v in rel.items():
             row[f"rel_{k_}_vs_devfmt"] = round(statistics.mean(v), 5)
-        ok = all(row[f"ov_{f}_mean"] >= lim for f in forms if f in ("exact", "bf16")) and determ
+        ok = all(row[f"ov_{f}_mean"] >= lim for f in forms if f == "exact") and determ
         print(f"IL1 acc {row} -> {'PASS' if ok else 'FAIL'}", flush=True)
         if not ok:
             fails.append(f"p{pos}: an IL.1 form's overlap < limit {lim:.4f} or not deterministic")

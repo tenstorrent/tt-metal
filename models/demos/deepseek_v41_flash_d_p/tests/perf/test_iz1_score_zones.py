@@ -133,7 +133,7 @@ class Case:
 
     def call(self, fidelity="HiFi2", qc=32, qk=None):
         """The model's call (HiFi2, q chunk 32); ``fidelity`` / ``qc`` the candidate configs (IZ.1 ranking); ``qk`` the
-        IL.1 options (qk_transposed / qk_lofi / qk_bf16)."""
+        IL.1 options (qk_transposed / qk_lofi)."""
         sems = self.sems[self.ncall % 2]
         self.ncall += 1
         return ttnn.bringup.ds41.ring_indexer_score(
@@ -165,12 +165,12 @@ class Case:
 
 def _variant(v: str) -> dict:
     """off | on (the phase timers) | tokens joined by '+': lofi (MathFidelity.LoFi), qc64 / qc128 (q_chunk_size), xt
-    (IL.1: qk_transposed + qk_lofi at HiFi2, relu tiles fp32), xb (xt + qk_bf16)."""
+    (IL.1: qk_transposed + qk_lofi at HiFi2, relu tiles fp32)."""
     toks = set(v.split("+"))
     qc = 128 if "qc128" in toks else (64 if "qc64" in toks else 32)
     qk = None
-    if "xt" in toks or "xb" in toks:
-        qk = dict(qk_transposed=True, qk_lofi=True, qk_bf16="xb" in toks)
+    if "xt" in toks:
+        qk = dict(qk_transposed=True, qk_lofi=True)
     return dict(zones="on" in toks, fidelity="LoFi" if "lofi" in toks else "HiFi2", qc=qc, qk=qk)
 
 

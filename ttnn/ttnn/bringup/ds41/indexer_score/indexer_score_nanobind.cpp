@@ -194,8 +194,6 @@ void bind_indexer_score(nb::module_& mod) {
             qk_lofi: optional bool (default False; needs qk_transposed): the qk matmul alone at LoFi (the gate
                 multiply keeps the compute config's fidelity). With q bfloat4_b and the keys bfloat8_b the products
                 equal HiFi2's (both operands fit LoFi's mantissa bits in this operand order).
-            qk_bf16: optional bool (default False): relu(q.k) staged as bf16 tiles (the reference's bf16 einsum)
-                instead of the accumulator format (fp32 under fp32 DEST): one bf16 rounding of each head's score.
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -245,7 +243,6 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("block_max_compute") = false,
         nb::arg("qk_transposed") = false,
         nb::arg("qk_lofi") = false,
-        nb::arg("qk_bf16") = false,
         nb::arg("full_mesh_outer_axis") = 0);
 }
 

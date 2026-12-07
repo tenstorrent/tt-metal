@@ -1156,7 +1156,6 @@ def batch_call_settings(env=None) -> tuple:
     # HOST_SETUP_CPP (HS.4: tt/runners/adapter._run / prefill_packed, tt/model.begin_packed, read per chunk, likewise)
     # MHC_POST_TAIL (MP.2: tt/mhc.tail_kwargs, read per mhc_post call, refreshed likewise)
     # INDEXER_QCHUNK256 (IQ.1: tt/indexer.qchunk256, read per indexer score call, refreshed likewise)
-    # INDEXER_QK_FIDELITY (IL.0: tt/indexer.qk_lofi, read per indexer score call, refreshed likewise)
     # INDEXER_QK_LOFI (IL.1: tt/indexer.qk_mode, read per indexer score call, refreshed likewise)
     # HOST_UCLAMP (UC.1: tt/host_clamp.ensure, read per chunk and in batch_call_apply, refreshed likewise)
     # HOST_WORKER_REPIN (WR.1: tt/worker_repin.ensure, read per chunk and in batch_call_apply, refreshed likewise)
@@ -1195,7 +1194,6 @@ def batch_call_settings(env=None) -> tuple:
         "HOST_SETUP_CPP",
         "MHC_POST_TAIL",
         "INDEXER_QCHUNK256",
-        "INDEXER_QK_FIDELITY",
         "INDEXER_QK_LOFI",
         "HOST_UCLAMP",
         "HOST_WORKER_REPIN",
@@ -1231,7 +1229,6 @@ def batch_call_apply(model) -> None:
         _settings.snap["HOST_SETUP_CPP"] = _settings._read("HOST_SETUP_CPP")  # HS.4: likewise
         _settings.snap["MHC_POST_TAIL"] = _settings._read("MHC_POST_TAIL")  # MP.2: likewise
         _settings.snap["INDEXER_QCHUNK256"] = _settings._read("INDEXER_QCHUNK256")  # IQ.1: likewise
-        _settings.snap["INDEXER_QK_FIDELITY"] = _settings._read("INDEXER_QK_FIDELITY")  # IL.0: likewise
         _settings.snap["INDEXER_QK_LOFI"] = _settings._read("INDEXER_QK_LOFI")  # IL.1: likewise
         _settings.snap["HOST_UCLAMP"] = _settings._read("HOST_UCLAMP")  # UC.1: likewise
         _settings.snap["HOST_WORKER_REPIN"] = _settings._read("HOST_WORKER_REPIN")  # WR.1: likewise

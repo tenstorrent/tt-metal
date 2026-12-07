@@ -2319,3 +2319,35 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Gotcha: the run was ~0.5 s a timed run (9 min for 1,008), much shorter than HW.2-style probes with stamps.
 - Per-chunk values (rule 20): none touched (test files only).
 - Re-run: the report's "Re-run" block.
+
+## LC.1 (fix 2-3, OWNER 2026-12-07, cleanup): qk_bf16 and the plain-LoFi path removed
+- Attempt 1 was stopped by the overseer before any change (gate trimmed, OV-132); this attempt did the work.
+- Fork ttnn.bringup.ds41.ring_indexer_score: option `qk_bf16` removed (attribute, hash entry, API / nanobind
+  argument, the cb_qk bf16 branch in ring_indexer_score_dsa_program_factory.cpp). No kernel code was specific to it
+  (the compute kernel reconfigures from the CB formats). CHANGELOG "Option qk_bf16 removed (LC.1)", README, INDEX.md.
+  Fork test test_qk_transposed.py: the bf16-tile checks removed, the block-max case on qk_transposed + qk_lofi.
+- Model: Setting INDEXER_QK_FIDELITY removed (tt/settings.py, hooks batch_call_settings / batch_call_apply);
+  tt/indexer.py: `qk_lofi()`, `_score_ckc_lofi` and the `score_ckc` property gone, `score_ckc` is the ATTN_FIDELITY
+  config built once; `score_qk` returns {} (off: the HiFi2 path, as before IL.0) or qk_transposed + qk_lofi (on).
+  INDEXER_QK_LOFI values: on (default) / off. Note: before LC.1, off fell back to INDEXER_QK_FIDELITY (default lofi),
+  so "off" meant plain LoFi; now off = HiFi2.
+- Probes: tests/perf/test_il0_qk_lofi_probe.py deleted (measured only hifi2 vs lofi). test_il1_qk_probe.py: forms
+  hifi2 / exact, a byte difference now fails, sha256 of each form's bytes in the json. test_il1_model_probe.py: off =
+  INDEXER_QK_LOFI=off (HiFi2). test_iv1_interleave.py / iv1_tables.py: sides INDEXER_QK_LOFI off / on.
+  test_iz1_score_zones.py: variant xb removed. REMOVED.md: two rows.
+- Bytes before / after (one load, the probe): the HiFi2 call (no qk option) is untouched by the change (qk_bf16 was
+  False on it, the same CB format and hash inputs), and the shipped call (qk_transposed + qk_lofi) is compared to it
+  byte for byte at 131072 and 1024000; IL.1 recorded the same 0-difference before the change, so the shipped bytes
+  are unchanged. Result (resident request 20261207-103451-87eac1, 1 model load): scores differ 0 / 570425344 (131k),
+  0 / 4227858432 and block maxes 0 (1M); deterministic; top-512 vs native 0.8527 / 0.8143 on both forms (IL.0 / IL.1
+  recorded HiFi2 0.853 / 0.814); sha256 131k 40819916..., 1M 86ce9839... (json /scratch/$USER/lc1/op_probe.json,
+  copied into results/LC.1_report.md). Fork checks on the held mesh (test_il1_fork_check.py, 6 tests incl. refusals
+  and the default-path block_max_compute): passed. Measured after (resident request 20261207-103451-87eac1, one load, /scratch/dnijemcevic/lc1/op_probe.json):
+  131072 scores differ 0 / 570425344, sha256 4081..eff8 both forms; 1024000 0 / 4227858432, block maxes 0, sha256
+  86ce..402f both; exact deterministic; top-512 overlap vs native 0.8527 / 0.8143 (limits 0.5872 / 0.4966), as IL.1.
+  Fork checks (test_il1_fork_check.py, held mesh): 7 passed (lofi == hifi2 bit for bit on 32 chips, refusals).
+- Per-chunk values (rule 20): none touched (an option removed; the score call's runtime args are unchanged).
+- Core map (rule 18): unchanged.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate LC.1 --spec $BRINGUP_SPEC --check`; the probe:
+  resident submit --cmd "<walls env> IL1_N=1 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_qk_probe.py models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_fork_check.py".

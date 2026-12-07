@@ -1429,8 +1429,82 @@
   "waiting": null
  },
  "LC.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "7ca6d3e061beda82f8a1ef69734d01cb9c797708",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "77a3f087af79e63534528975964c59be73589bf6",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "77c400fc-937d-4e6b-bdb7-617f6e61c01d"
+  },
+  "attempt": 3,
   "attempts": 0,
-  "status": "TODO"
+  "duration_s": 478.2,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-07T10:29:55",
+    "why": "overseer: gate trimmed to the change's size (owner rule); same brief"
+   },
+   {
+    "attempt": 2,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-07T10:30:17"
+   },
+   {
+    "reused": [
+     "LC.1#test_determinism",
+     "LC.1#test_chunk8192_reference",
+     "LC.1#test_packed_fast_tier",
+     "LC.1#test_no_rebuild"
+    ],
+    "s": 478.2,
+    "status": "PASS",
+    "t": "2026-12-07T11:36:12"
+   }
+  ],
+  "last_run": "2026-12-07T11:36:07",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/LC.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "LC.1#test_determinism",
+    "LC.1#test_chunk8192_reference",
+    "LC.1#test_packed_fast_tier",
+    "LC.1#test_no_rebuild"
+   ],
+   "units": {
+    "LC.1#test_chunk8192_reference": "7c9457641348043b",
+    "LC.1#test_determinism": "dacb6e4b71cf7196",
+    "LC.1#test_no_rebuild": "6978709e2ef9dcf9",
+    "LC.1#test_packed_fast_tier": "1c6ea526a7f51528",
+    "LC.1#test_served_isolation": "0f2f7bdc592fbed7"
+   }
+  },
+  "started": "2026-12-07T11:28:08",
+  "status": "PASS",
+  "units": {
+   "LC.1#test_chunk8192_reference": "PASS",
+   "LC.1#test_determinism": "PASS",
+   "LC.1#test_no_rebuild": "PASS",
+   "LC.1#test_packed_fast_tier": "PASS",
+   "LC.1#test_served_isolation": "PASS"
+  },
+  "waiting": null
  },
  "LS.1": {
   "attempts": 0,

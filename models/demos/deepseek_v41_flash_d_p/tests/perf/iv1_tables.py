@@ -7,7 +7,7 @@
 
 Sections:
   A/B       per cell and variant: per-chunk wall (b2b: wall / N; resumed: the round = a steady + a resumed chunk)
-            median, IQR, n; lofi - hifi2: median of the paired (same round) differences and a bootstrap 95 % CI of it,
+            median, IQR, n; second side - first (e.g. on - off): median of the paired (same round) differences and a bootstrap 95 % CI of it,
             the difference of medians and its bootstrap CI; the same over the chunk-level rounds only (closest to the
             ladder: 1 stamp a chunk).
   sections  device ms per profiler section (fine-level runs: stamp intervals per chip, summed over the chunk's
@@ -129,7 +129,7 @@ def per_chunk_device(run, ghz):
     return out
 
 
-def ab_table(meta, cells, sides=("hifi2", "lofi")):
+def ab_table(meta, cells, sides=("off", "on")):
     a, b = sides
     lines = [
         "| cell | " + a + " median (IQR) | " + b + " median (IQR) | n | paired diff median [95% CI] | slower pairs |"
@@ -158,7 +158,7 @@ def ab_table(meta, cells, sides=("hifi2", "lofi")):
     return "\n".join(lines)
 
 
-def section_table(meta, cells, sides=("hifi2", "lofi"), top=12):
+def section_table(meta, cells, sides=("off", "on"), top=12):
     ghz = meta["ghz"]
     a, b = sides
     out = []
@@ -399,7 +399,7 @@ def dev_excess(meta, cell_runs, thr=4.0):
     return out
 
 
-def sync_table(meta, cells, side="lofi"):
+def sync_table(meta, cells, side="on"):
     """OV-130: per cell the back-to-back wall a chunk (``side``) vs the synced chunks' own walls (call -> its sync),
     per chunk label; and the device ms a chunk (stamps, slowest chip) on both."""
     ghz = meta["ghz"]

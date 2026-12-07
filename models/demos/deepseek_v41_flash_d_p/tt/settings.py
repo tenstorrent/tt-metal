@@ -700,28 +700,16 @@ TABLE = {
         "glued path, q chunk 32 on the dynamic glued call (88 cores). Bit-identical (each score is one row's products "
         "and head sum in the same order on any q chunk). Other row counts keep the cap of 64",
     ),
-    "INDEXER_QK_FIDELITY": Setting(
-        "lofi",
-        ("lofi", "hifi2"),
-        "IL.0 (overseer 2026-12-06, IZ.1 ranking; DS41-520): the plain indexers' ring score (TtIndexer only: the "
-        "candidate source and the re-index layers keep ATTN_FIDELITY) at MathFidelity.LoFi, fp32 DEST as before, "
-        "operand order unchanged (keys in srcA keep 4 explicit mantissa bits: NOT bit-identical; the qk products and "
-        "the gate multiply both at LoFi). Read per call (call-time, bringup/hooks.py batch_call_settings; one load "
-        "serves both). IZ.1: 256 rows q chunk 128 0.943 -> 0.836 ms a call at 131072, 6.414 -> 5.228 at 1024000. "
-        "hifi2 = the path before (ATTN_FIDELITY, tt/common.attn_compute_config)",
-    ),
     "INDEXER_QK_LOFI": Setting(
         "on",
-        ("on", "bf16", "off"),
+        ("on", "off"),
         "IL.1 (overseer 2026-12-06, IZ.1 fix 2; owner: scores bit-identical to the HiFi2 path at LoFi speed): the plain "
-        "indexers' ring score (TtIndexer only, as IL.0) as transposed score tiles S^T = k q^T: q (bfp4) in the FPU's "
+        "indexers' ring score (TtIndexer only) as transposed score tiles S^T = k q^T: q (bfp4) in the FPU's "
         "srcA, the keys (bfp8) in srcB, so the qk matmul runs LoFi with every product exact (K-30), the gate multiply "
-        "at ATTN_FIDELITY (fork options qk_transposed + qk_lofi of ttnn.bringup.ds41.ring_indexer_score). on = "
-        "relu(q.k) staged fp32 as before: scores and block maxes bit-identical to INDEXER_QK_FIDELITY=hifi2 (op probe "
-        "at 131072 / 1024000: 0 bytes differ); bf16 = staged bf16 (qk_bf16, the reference's bf16 einsum, "
-        "ds41_ref.py:999-1003: one bf16 rounding a head, no measured speed-up: LoFi is unpacker-bound, IL.1 zones); "
-        "off = the path before (INDEXER_QK_FIDELITY decides). Read per call (call-time, bringup/hooks.py "
-        "batch_call_settings)",
+        "at ATTN_FIDELITY (fork options qk_transposed + qk_lofi of ttnn.bringup.ds41.ring_indexer_score), relu(q.k) "
+        "staged fp32: scores and block maxes bit-identical to off (op probe at 131072 / 1024000: 0 bytes differ). "
+        "off = the HiFi2 path (ATTN_FIDELITY, q in srcB; tt/common.attn_compute_config). Read per call (call-time, "
+        "bringup/hooks.py batch_call_settings)",
     ),
     "INDEXER_BLOCK_SELECT": Setting(
         "on",

@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""IV.1 (OWNER 2026-12-06, investigation, no model change): is any 51k / 128k ladder cell really slower with IL.0's
-INDEXER_QK_FIDELITY=lofi, and where does the back-to-back walls' variance come from (OV-128, OV-129, OV-130).
+"""IV.1 (OWNER 2026-12-06, investigation, no model change): is any 51k / 128k ladder cell really slower with the
+indexer score's qk matmul at LoFi, and where does the back-to-back walls' variance come from (OV-128, OV-129, OV-130).
+(IV.1 ran IL.0's INDEXER_QK_FIDELITY hifi2 / lofi, removed by LC.1; the sides are now INDEXER_QK_LOFI off / on.)
 
 One model load (BATCH_SHARED; layers 0-20 under DECODER_SKIP=decode; the gate's packed walls env). The chunks are
 exactly the ladder's back-to-back ones (tests/packed/ladder_common.packed_b2b / packed_resumed_b2b; the single served
@@ -14,10 +15,10 @@ prefill_chunk, acks off), every engine input made before the clock, the real pre
 the KV cache 2 x the segments' slots (set 1 in slots [n, 2n); single: slots 0 and 1).
 
 Per cell (history, case, kind) IV1_ROUNDS rounds; a round runs every VARIANT once in a seeded random order:
-    hifi2, lofi      INDEXER_QK_FIDELITY (call-time), back to back (the A / B);
-    sync             (IV1_SYNC=<fidelity>, default lofi; "" = none) the same chunks with a sync after EVERY chunk:
+    off, on          INDEXER_QK_LOFI (call-time), back to back (the A / B);
+    sync             (IV1_SYNC=<side>, default on; "" = none) the same chunks with a sync after EVERY chunk:
                      each chunk's own synced wall (OV-130: what back to back adds, per chunk).
-IV1_XPOS=1 (OV-130): per (case, kind) the HISTORIES of IV1_POS are the variants instead (the first side's fidelity):
+IV1_XPOS=1 (OV-130): per (case, kind) the HISTORIES of IV1_POS are the variants instead (the first side's value):
 every round runs each history once in a seeded random order (key <case>|<kind>|xpos, variant = the history).
 IV1_DUMP_MS > 0: a faulthandler watchdog dumps every thread's stack when a layer call (not layer 1) runs longer
 (<IV1_OUT>.stacks.txt).
@@ -289,8 +290,8 @@ def test_iv1_interleave(mesh_device, monkeypatch):
     kinds = _env_list("IV1_KINDS", ["steady", "resumed"])
     pos = [int(x) for x in _env_list("IV1_POS", ["51200", "131072"])]
     rounds = int(os.environ.get("IV1_ROUNDS", "24"))
-    sides = _env_list("IV1_SIDES", ["hifi2", "lofi"])
-    sync_side = os.environ.get("IV1_SYNC", "lofi").strip()
+    sides = _env_list("IV1_SIDES", ["off", "on"])
+    sync_side = os.environ.get("IV1_SYNC", "on").strip()
     levels = _env_list("IV1_LEVELS", ["chunk", "layer", "fine"])
     seed = int(os.environ.get("IV1_SEED", "11"))
     n = L.b2b_n()
@@ -318,15 +319,14 @@ def test_iv1_interleave(mesh_device, monkeypatch):
     ghz = W._ghz(mesh_device, st)
     rec = Rec(st)
 
-    # the plain indexers' fidelity is call-time (IL.0): prove the switch reaches the config
+    # the plain indexers' INDEXER_QK_LOFI is call-time (IL.1): prove the switch reaches the score's options
     ix = next(
         (b.indexer for i in model.layers if type(getattr(b := model.blocks[i], "indexer", None)) is TtIndexer), None
     )
     assert ix is not None, "no plain TtIndexer in the loaded layers"
     for fid in sides + ([sync_side] if sync_side else []):
-        with _pc.switch("INDEXER_QK_FIDELITY", fid):
-            want_ckc = ix._score_ckc_lofi if fid == "lofi" else ix._score_ckc_hifi
-            assert ix.score_ckc is want_ckc, f"INDEXER_QK_FIDELITY={fid} does not reach TtIndexer.score_ckc"
+        with _pc.switch("INDEXER_QK_LOFI", fid):
+            assert bool(ix.score_qk) == (fid == "on"), f"INDEXER_QK_LOFI={fid} does not reach TtIndexer.score_qk"
 
     # ------------------------------------------------------------------ instrumentation
     undo = []
@@ -532,7 +532,7 @@ def test_iv1_interleave(mesh_device, monkeypatch):
         synced = variant == "sync"
         plan, base = cell.plan()
         cell.run += 1
-        with _pc.switch("INDEXER_QK_FIDELITY", fid):
+        with _pc.switch("INDEXER_QK_LOFI", fid):
             inp, call = cell.make(*plan[0][:3])
             try:
                 call()  # the real previous chunk, untimed

@@ -480,7 +480,6 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         attrs.block_max_compute,  // bring-up fork (PB.FBM): the block maxes on the compute kernel
         attrs.qk_transposed,      // bring-up fork (IL.1): transposed score tiles (q in srcA)
         attrs.qk_lofi,            // bring-up fork (IL.1): the qk matmul at LoFi
-        attrs.qk_bf16,            // bring-up fork (IL.1): bf16 relu tiles
         tensor_args.block_bias.has_value(),
         tensor_args.block_max_out.has_value(),
         tensor_args.block_bias.has_value() ? tensor_args.block_bias->logical_shape()[-1] : 0u,
@@ -985,10 +984,9 @@ ttnn::Tensor launch_indexer_score(
     bool keys_gathered = false,
     // Bring-up fork (PB.FBM): block maxes on the compute kernel (operation_attributes_t::block_max_compute).
     bool block_max_compute = false,
-    // Bring-up fork (IL.1): operation_attributes_t::qk_transposed / qk_lofi / qk_bf16.
+    // Bring-up fork (IL.1): operation_attributes_t::qk_transposed / qk_lofi.
     bool qk_transposed = false,
-    bool qk_lofi = false,
-    bool qk_bf16 = false) {
+    bool qk_lofi = false) {
     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
     const auto [cluster_axis, seq_subshard_axis] = split_seq_shard_axes(seq_shard_axes, allow_subshard);
     using OperationType = ttnn::operations::bringup::ds41::indexer_score::IndexerScoreDeviceOperation;
@@ -1356,7 +1354,6 @@ ttnn::Tensor launch_indexer_score(
     }
     operation_attributes.qk_transposed = qk_transposed;
     operation_attributes.qk_lofi = qk_lofi;
-    operation_attributes.qk_bf16 = qk_bf16;
     tensor_args.block_bias = std::move(block_bias);
     tensor_args.block_max_out = std::move(block_max_out);
     TT_FATAL(!lane_own_extent || lane_rows > 0, "indexer_score lane_own_extent: needs lane_rows (the lanes ring)");
@@ -1525,7 +1522,6 @@ ttnn::Tensor ring_indexer_score_dsa(
     bool block_max_compute,
     bool qk_transposed,
     bool qk_lofi,
-    bool qk_bf16,
     uint32_t full_mesh_outer_axis) {
     // Fused DSA: same knobs as indexer_score_dsa (relu, one plane, no pool, real weights) + the all-gather it
     // subsumes. The factory auto-reserves the AG worker column(s) off the compute rectangle.
@@ -1658,8 +1654,7 @@ ttnn::Tensor ring_indexer_score_dsa(
         keys_gathered,
         block_max_compute,
         qk_transposed,
-        qk_lofi,
-        qk_bf16);
+        qk_lofi);
 }
 
 }  // namespace ttnn::experimental::bringup::ds41

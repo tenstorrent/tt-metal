@@ -59,3 +59,16 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Needed by: deepseek_v41_flash_d_p IL.1 (INDEXER_QK_LOFI).
 - Files: device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, device/ring_indexer_score_dsa_program_factory.cpp,
   device/kernels/{compute,reader}_indexer_score.cpp, indexer_score_nanobind.cpp, tests/unit/test_qk_transposed.py.
+
+### Option qk_bf16 removed (LC.1)
+- What: the ring op option `qk_bf16` (cb_qk staged bf16 instead of the accumulator format) is gone: the attribute, its
+  program hash entry, the API / nanobind argument and its factory branch (cb_qk is the accumulator format again, as
+  with qk_bf16 False). No kernel code was specific to it (the compute kernel reconfigures from the CB formats).
+  tests/unit/test_qk_transposed.py: the bf16-tile checks removed; the block-max case now runs on the fp32-staged
+  transposed path (qk_transposed + qk_lofi).
+- Why: OWNER 2026-12-07 (deepseek_v41_flash_d_p LC.1): unused (IL.1 measured no gain: LoFi is unpacker-bound).
+- Bit identity: the shipped call (qk_transposed + qk_lofi) and the default HiFi2 call keep their programs (qk_bf16 was
+  False on both); results/LC.1_report.md has the byte check at 131072 / 1024000.
+- Needed by: deepseek_v41_flash_d_p LC.1.
+- Files: device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, device/ring_indexer_score_dsa_program_factory.cpp,
+  indexer_score_nanobind.cpp, tests/unit/test_qk_transposed.py, README.md.

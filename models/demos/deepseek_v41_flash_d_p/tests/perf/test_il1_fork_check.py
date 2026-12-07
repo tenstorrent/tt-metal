@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""IL.1: the indexer_score fork's held-mesh checks of qk_transposed / qk_lofi / qk_bf16
+"""IL.1: the indexer_score fork's held-mesh checks of qk_transposed / qk_lofi
 (ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py: check_qk_transposed, the refusals) and of the
 default path (test_block_max_compute.py: check_block_max_compute, scores and block maxes exact) as a model test file,
 so the resident runner can run them on its held mesh (0 model loads; the runner shares only model test files).

@@ -79,14 +79,9 @@ def qchunk256() -> int:
     return int(settings.get("INDEXER_QCHUNK256"))
 
 
-def qk_lofi() -> bool:
-    """INDEXER_QK_FIDELITY (IL.0, read per call; DS41-520): the plain indexers' ring score at LoFi."""
-    return settings.get("INDEXER_QK_FIDELITY") == "lofi"
-
-
 def qk_mode() -> str:
-    """INDEXER_QK_LOFI (IL.1, read per call): the plain indexers' transposed exact-LoFi ring score ("on": fp32 relu
-    tiles, bit-identical to the HiFi2 path; "bf16": bf16 relu tiles; "off": the path before)."""
+    """INDEXER_QK_LOFI (IL.1, read per call): the plain indexers' transposed exact-LoFi ring score ("on": bit-identical
+    to the HiFi2 path; "off": the HiFi2 path)."""
     return settings.get("INDEXER_QK_LOFI")
 
 
@@ -320,8 +315,7 @@ class TtIndexer:
     # IQ.1 (INDEXER_QCHUNK256): this kind's score takes q chunk 128 at 256 rows a chip (110 score cores; measured
     # -1.21..-1.24 ms a call at 1024000, -0.18 at 131072, bit-identical: tests/perf/test_iq1_qchunk_probe.py)
     QCHUNK256 = True
-    # IL.0 (INDEXER_QK_FIDELITY): this kind's ring score at LoFi (IZ.1 measured the plain indexer's config only); IL.1
-    # (INDEXER_QK_LOFI): its transposed exact-LoFi score
+    # IL.1 (INDEXER_QK_LOFI): this kind's transposed exact-LoFi ring score (IZ.1 measured the plain indexer only)
     QK_LOFI = True
 
     def __init__(
@@ -379,16 +373,9 @@ class TtIndexer:
         self._score_grid = (0, 0) if mg is None else (mg.x, mg.y)
         self._score_cfgs = {}  # q chunk -> its IndexerScoreProgramConfig (built once; score_config keys on the object)
         self.score_cfg_for(score_qchunk(self.sq, self.QCHUNK256))
-        # the ring score: ATTN_FIDELITY (P.7), or LoFi (IL.0: INDEXER_QK_FIDELITY, read per call: ``score_ckc``);
-        # both configs built once (the program cache keys on the config's values)
-        self._score_ckc_hifi = attn_compute_config(mesh)
-        self._score_ckc_lofi = ttnn.init_device_compute_kernel_config(
-            mesh.arch(),
-            math_fidelity=ttnn.MathFidelity.LoFi,
-            math_approx_mode=False,
-            fp32_dest_acc_en=self._score_ckc_hifi.fp32_dest_acc_en,
-            packer_l1_acc=False,
-        )
+        # the ring score at ATTN_FIDELITY (P.7); with INDEXER_QK_LOFI=on the op runs its qk matmul alone at LoFi
+        # (IL.1: ``score_qk``)
+        self.score_ckc = attn_compute_config(mesh)
         self._kbuf = {}  # compressed capacity T -> the ring's persistent gathered-key buffer [1, 1, T, hd]
         self._memo = None  # (tt/sparse_attention.ChunkMemo, KV source layer): ``share``
         self.local = False  # INDEXER_TOPK_LOCAL=on (P.8): the top-k not gathered over TP (tt/model.py sets it)
@@ -702,22 +689,12 @@ class TtIndexer:
         return c
 
     @property
-    def score_ckc(self):
-        """The ring score's compute config at this call (IL.0: INDEXER_QK_FIDELITY=lofi -> LoFi on QK_LOFI kinds; IL.1:
-        INDEXER_QK_LOFI on / bf16 -> ATTN_FIDELITY, the op runs the qk matmul alone at LoFi: ``score_qk``)."""
-        if self.QK_LOFI and qk_mode() != "off":
-            return self._score_ckc_hifi
-        return self._score_ckc_lofi if self.QK_LOFI and qk_lofi() else self._score_ckc_hifi
-
-    @property
     def score_qk(self) -> dict:
-        """The ring score's IL.1 options at this call (INDEXER_QK_LOFI on QK_LOFI kinds): transposed score tiles with
-        the qk matmul at LoFi (exact products), relu tiles fp32 ("on": the HiFi2 path's bytes) or bf16 ("bf16");
-        {} = the path before."""
-        m = qk_mode() if self.QK_LOFI else "off"
-        if m == "off":
+        """The ring score's IL.1 options at this call (INDEXER_QK_LOFI=on on QK_LOFI kinds): transposed score tiles with
+        the qk matmul at LoFi (exact products: the HiFi2 path's bytes); {} = the HiFi2 path."""
+        if not self.QK_LOFI or qk_mode() == "off":
             return {}
-        return dict(qk_transposed=True, qk_lofi=True, qk_bf16=m == "bf16")
+        return dict(qk_transposed=True, qk_lofi=True)
 
     @property
     def score_cfg(self):
@@ -777,7 +754,7 @@ class TtCandidateIndexer(TtIndexer):
     # IQ.1: the old q chunk (32 / 64) at 256 rows: its fp32 8-key block-max epilogue made q chunk 128 slower at 1M
     # (24.25 -> 24.91 ms a call; 131072 -0.09..-0.36), tests/perf/test_iq1_qchunk_probe.py
     QCHUNK256 = False
-    QK_LOFI = False  # IL.0: ATTN_FIDELITY (its block selection at LoFi is unmeasured)
+    QK_LOFI = False  # the HiFi2 path (its block selection on the transposed score is unmeasured)
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
@@ -873,7 +850,7 @@ class TtReindexer(TtIndexer):
     # IQ.1: the old q chunk at 256 rows (its block-bias epilogue is not measured at q chunk 128: the re-index layers
     # do not run on the held layers 0-20 under DECODER_SKIP=decode)
     QCHUNK256 = False
-    QK_LOFI = False  # IL.0: ATTN_FIDELITY (biased scores; unmeasured at LoFi)
+    QK_LOFI = False  # the HiFi2 path (biased scores; the transposed score is unmeasured)
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
