@@ -1,29 +1,32 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 loop schedule and damp gates on device: the tier-1 reduced stack (tests/glm54_weights.py) as one
+"""GLM-5.4 looped stack accuracy on device: the tier-1 reduced stack (tests/glm54_weights.py) as one
 TtGlm54Transformer on the 8x4 mesh, running
 
     L0 prelude | L1 L2 (pass 1) | gate 1 | L1 L2 again, the same blocks (pass 2) | gate 2 | L3 coda
 
-Pass 2 runs the two-bank attention (pass-1 KVPE at the pass-1 group's top-k plus its own
-window); its CPU step is ``glm54_pass2_layer_reference`` on the pass-1 step's KVPE and top-k. The run is one chunk.
-What this test owns is the schedule, the gates and the pass-2 wiring: which tensor each step reads, that pass 2
-reruns the pass-1 weights on pass 1's top-k, and the gate math.
+Pass 2 runs the two-bank attention (pass-1 KVPE at the pass-1 group's top-k plus its own window); its CPU step is
+``glm54_pass2_layer_reference`` on the pass-1 step's KVPE and top-k. One test, ``test_glm54_stack_free_running_on_device``,
+answers whether the stack is accurate, with two groups of checks on one device run of one slot's prompt in
+FREE_CHUNKS:
 
-Checks, all on rows < ROWS (below index_topk every causal key is selected and a row depends on nothing after it,
-so the CPU reference needs only those rows):
+* Step checks (``loop_accuracy``), on the first chunk's rows < ROWS (below index_topk every causal key is selected and
+  a row depends on nothing after it, so the CPU reference needs only those rows). They own the schedule, the gates
+  and the pass-2 wiring: which tensor each step reads, that pass 2 reruns the pass-1 weights on pass 1's top-k, and
+  the gate math.
 
-* Teacher-forced, per step: each CPU step on the device's own input against the device's output. Gates: the
-  gate bars (``accuracy.BARS``) on x_k, the update x_k - x_{k-1} and the per-token beta implied by the update
-  (scale checks: NRMSE and the update's gain). Layers: the layer's contribution (output - input) under the
-  contribution bar (PCC 0.95, the load bar, plus NRMSE and gain).
-  The block after each gate (pass-2 entry, coda entry) must also fit the gate output better than either gate
-  input (attribution: catches a skipped gate, which the contribution bar alone misses after gate 2).
-* Negative controls: the checks against wiring faults computed on CPU (pass 2 on another layer's weights; gate 2
-  with gate 1's weights or reading x0; gate 1 reading its pass output) must fail, or they could not see them.
-* Free-running over these rows: the device chain against the CPU chain of these steps, reported only. The
-  free-running bar is ``test_glm54_stack_free_running_on_device``'s, against ``glm54_stack_reference``.
+  - Teacher-forced, per step: each CPU step on the device's own input against the device's output. Gates: the gate
+    bars (``accuracy.BARS``) on x_k, the update x_k - x_{k-1} and the per-token beta implied by the update (scale
+    checks: NRMSE and the update's gain). Layers: the layer's contribution (output - input) under the contribution
+    bar (PCC 0.95, the load bar, plus NRMSE and gain). The block after each gate (pass-2 entry, coda entry) must also
+    fit the gate output better than either gate input (attribution: catches a skipped gate, which the contribution
+    bar alone misses after gate 2).
+  - Negative controls: the checks against wiring faults computed on CPU (pass 2 on another layer's weights; gate 2
+    with gate 1's weights or reading x0; gate 1 reading its pass output) must fail, or they could not see them.
+  - The device schedule equals the reference schedule, and the first forward makes the expected sparse-KV pushes.
+
+* The model-level bar over the whole context (``stack_floor.py``): per-site and free-running stream bars.
 
 This is the one owner of layer loading on device. Determinism and trace replay of the looped stack are
 ``test_glm54_stage_device``'s (the stages and the undivided runtime, eager and traced).
@@ -67,11 +70,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     step_names,
     teacher_forced,
 )
-from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
-    GLM54ReducedConfig,
-    glm54_reduced_config,
-    glm54_tier1_weights,
-)
+from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54ReducedConfig
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
@@ -85,7 +84,6 @@ ROWS = 512
 BETA_MAX_ABS_ERR = 0.01  # as test_glm54_damp_gate
 SP = 8
 CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
-TOKEN_SEED = 5
 
 
 def _stage(msg: str, t0: float) -> None:
@@ -176,21 +174,6 @@ class _CpuSteps:
         return out.to(torch.bfloat16).float(), beta
 
 
-def _free_reference(cpu: _CpuSteps, names, x: torch.Tensor) -> dict:
-    """Free-running CPU chain of the schedule, named as the device's steps."""
-    out, topk, pass_in = {}, None, None
-    for name, s in names:
-        if s.kind == "gate":
-            x, _ = cpu.gate(s.loop_pass, pass_in, x)
-            pass_in = None
-        else:
-            if s.loop_pass and pass_in is None:
-                pass_in = x
-            x, topk = cpu.layer(s.layer, x, topk, loop_pass=s.loop_pass)
-        out[name] = x
-    return out
-
-
 def _implied_beta(x_prev, h, x_k):
     """Per-token scalar beta that best explains x_k - x_prev = beta * (h - x_prev) (least squares) [rows, 1]."""
     d = h - x_prev
@@ -219,7 +202,7 @@ def _layer_check(dev_in, dev_out, ref_out) -> tuple[dict, list]:
     return {"contribution": metrics}, failures
 
 
-def _build(mesh_device, device_params, num_links, config, weights, max_seq: int = CHUNK):
+def _build(mesh_device, device_params, num_links, config, weights, max_seq: int):
     """The stack and its caches: one user slot of max_seq pass-1 positions (the cache adds the window ring)."""
     sp_axis, tp_axis = 0, 1
     n = config.num_hidden_layers
@@ -269,16 +252,9 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int 
     return transformer, kvpe_cache, index_kv_cache
 
 
-def _loop_config(max_seq: int):
-    config = glm54_reduced_config(max_seq)
-    config.loop_window_format = "bf16"  # the window lives in the KVPE cache, which this test keeps in BF16_RM
-    return config
-
-
 def loop_accuracy(config, weights, dev: dict) -> list[str]:
-    """test_glm54_loop_on_device's CPU checks on its device step outputs ``dev`` (rows < ROWS, natural order): the
-    teacher-forced step checks, the negative controls and the free-running report (module docstring), on the tier-1
-    ``weights`` the device ran. Returns every failure."""
+    """The step checks on the device step outputs ``dev`` (rows < ROWS, natural order): the teacher-forced step checks
+    and the negative controls (module docstring), on the tier-1 ``weights`` the device ran. Returns every failure."""
     t0 = time.perf_counter()
     names = _step_names(config)
     failures = []
@@ -343,14 +319,6 @@ def loop_accuracy(config, weights, dev: dict) -> list[str]:
         if not fails:
             failures.append(f"control '{name}' passes: the checks cannot see it")
     _stage("negative controls done", t0)
-
-    # Free-running, reported only.
-    free_ref = _free_reference(cpu, names, dev["embed"])
-    logger.info(
-        "free-running device vs reference PCC: "
-        + ", ".join(f"{name} {pearson(free_ref[name], dev[name]):.5f}" for name, _ in names)
-    )
-    _stage("free-running reference done", t0)
     return failures
 
 
@@ -370,97 +338,11 @@ def loop_accuracy(config, weights, dev: dict) -> list[str]:
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(0)
-def test_glm54_loop_on_device(mesh_device, device_params, num_links):
-    if not is_blackhole():
-        pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
-    t0 = time.perf_counter()
-    sp = mesh_device.shape[0]
-    assert sp == SP
-    chunk_local = PREFILL_CHUNK_TOKENS_PER_CHIP
-    config = _loop_config(CHUNK)
-    assert ROWS <= config.index_topk
-    weights = glm54_tier1_weights(config)
-    assert all(g["proj_weight"].shape[0] == 1 for g in weights.gates), "tier 1 uses scalar gates"
-    logger.info(f"tier-1 provenance: {weights.provenance}")
-    _stage("weights ready", t0)
-    transformer, kvpe_cache, index_kv_cache = _build(mesh_device, device_params, num_links, config, weights)
-    names = _step_names(config)
-    assert [(s.kind, s.loop_pass, s.layer) for s in transformer.steps] == [
-        (s.kind, s.loop_pass, s.layer) for _, s in names
-    ], "device schedule differs from the reference schedule"
-    _stage("transformer built", t0)
-
-    tokens = torch.randint(0, config.vocab_size, (CHUNK,), generator=torch.Generator().manual_seed(TOKEN_SEED))
-    tt_tokens = ttnn.from_torch(
-        torch.tensor(pack_forward_tokens([tokens.tolist()], [0], sp), dtype=torch.int64).reshape(sp, 1, chunk_local),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(
-            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, 0)
-        ),
-    )
-    positions = rotated_chunk_positions(0, sp, chunk_local)
-    order = torch.tensor([positions[c][r] for c in range(sp) for r in range(chunk_local)])
-
-    def natural(h: torch.Tensor) -> torch.Tensor:
-        h = h.to(torch.float32)[0]
-        nat = torch.empty_like(h)
-        nat[order] = h
-        return nat
-
-    def eager():
-        out = transformer.forward(
-            tt_tokens,
-            kvpe_cache,
-            actual_isl=CHUNK,
-            actual_start=0,
-            actual_end=CHUNK,
-            cache_user_id=0,
-            return_intermediates=True,
-            index_kv_cache=index_kv_cache,
-        )
-        ttnn.synchronize_device(mesh_device)
-        return {k: natural(v) for k, v in out.items()}
-
-    planner = transformer.layers[config.loop_first_layer].mla._push
-    before = dict(planner.pushes)
-    first = eager()
-    pushes = {k: planner.pushes[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
-    _stage("eager forward done", t0)
-    failures = []
-    # Sparse-KV pushes per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends L2's
-    # prefix and L2 pushes the rest; pass 2's L1 pushes all its rows and pre-sends L2's bank A, L2 pushes
-    # its ring rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
-    if pushes != {"ALL": 1, "PREFIX": 2, "REST": 2}:
-        failures.append(f"sparse-KV pushes per forward {pushes}, expected ALL 1, PREFIX 2, REST 2")
-    for name, _ in [("embed", None)] + names:
-        assert torch.isfinite(first[name]).all(), f"{name} not finite"
-
-    # --- accuracy on rows < ROWS: teacher-forced on the device's own step inputs (``loop_accuracy``).
-    failures += loop_accuracy(config, weights, {k: v[:ROWS] for k, v in first.items()})
-    assert not failures, failures
-
-
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM54ReducedConfig), l1_small_size=GLM53Adapter.l1_small_size
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        )
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.timeout(0)
 def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_links):
-    """The model-level bar: the tier-1 looped stack runs free on device (each step fed the device's previous output)
+    """The looped stack's accuracy (module docstring). First the step checks (``loop_accuracy``) on the first chunk's
+    rows < ROWS, the schedule and the first forward's sparse-KV pushes; any failure there fails the test.
+
+    Then the model-level bar: the tier-1 looped stack runs free on device (each step fed the device's previous output)
     over one slot's prompt in FREE_CHUNKS, against ``glm54_stack_reference`` on the same weights and tokens, chunked
     the same way, over all rows. Two bars, from one composition (stack_floor.py):
 
@@ -481,17 +363,25 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
     assert sp * PREFILL_CHUNK_TOKENS_PER_CHIP == CHUNK
     chunk_local = PREFILL_CHUNK_TOKENS_PER_CHIP
     config, weights, x, chunk = free_running_inputs()
-    assert chunk == CHUNK
+    assert chunk == CHUNK and ROWS <= config.index_topk
+    assert all(g["proj_weight"].shape[0] == 1 for g in weights.gates), "tier 1 uses scalar gates"
+    logger.info(f"tier-1 provenance: {weights.provenance}")
     tokens = free_running_tokens(config)
     _stage("weights ready", t0)
     transformer, kvpe_cache, index_kv_cache = _build(
         mesh_device, device_params, num_links, config, weights, max_seq=FREE_CHUNKS[-1][1]
     )
+    assert [(s.kind, s.loop_pass, s.layer) for s in transformer.steps] == [
+        (s.kind, s.loop_pass, s.layer) for _, s in _step_names(config)
+    ], "device schedule differs from the reference schedule"
     _stage("transformer built", t0)
 
     steps = step_names(config)
     device = {name: [] for name in ["embed", *steps]}
+    planner = transformer.layers[config.loop_first_layer].mla._push
+    pushes = None
     for start, end in FREE_CHUNKS:
+        before = dict(planner.pushes)
         padded = torch.zeros(CHUNK, dtype=torch.int64)
         padded[: end - start] = tokens[start:end]
         tt_tokens = ttnn.from_torch(
@@ -517,6 +407,8 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
             index_kv_cache=index_kv_cache,
         )
         ttnn.synchronize_device(mesh_device)
+        if pushes is None:
+            pushes = {k: planner.pushes[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
         positions = rotated_chunk_positions(start, sp, chunk_local)
         offsets = torch.tensor([positions[c][r] - start for c in range(sp) for r in range(chunk_local)])
         for name in device:
@@ -528,6 +420,17 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
     device = {name: torch.cat(rows) for name, rows in device.items()}
     assert torch.equal(device["embed"], x[0].float()), "the device embedding differs from the reference's input"
 
+    # --- the step checks, first chunk, rows < ROWS: hard failures.
+    step_failures = []
+    # Sparse-KV pushes per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends L2's
+    # prefix and L2 pushes the rest; pass 2's L1 pushes all its rows and pre-sends L2's bank A, L2 pushes
+    # its ring rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
+    if pushes != {"ALL": 1, "PREFIX": 2, "REST": 2}:
+        step_failures.append(f"sparse-KV pushes per forward {pushes}, expected ALL 1, PREFIX 2, REST 2")
+    step_failures += loop_accuracy(config, weights, {k: v[:ROWS] for k, v in device.items()})
+    assert not step_failures, step_failures
+
+    # --- the model-level bar, whole context.
     reference = reference_streams(run_reference(config, weights, x, chunk))
     _stage("reference stack done", t0)
     with teacher_forced(config, device, FREE_CHUNKS) as forced:

@@ -90,7 +90,7 @@ BARS = {
     #   composed drift, and they pass on the margin.
     # Faults through the same reference: the last chunk on empty caches (cross-chunk state lost) drops every tap to
     # PCC <= 0.665 (caught); a skipped gate 2 (coda 0.9963) or a zeroed window carry (0.9998) is far inside the noise,
-    # so those stay with the teacher-forced step checks of test_glm54_loop_on_device.
+    # so those stay with the step checks (loop_accuracy) of the same test.
     **{
         f"stack.site.{name}": Bar(pcc=0.95, nrmse=level, gain=0.03)
         for name, level in (
