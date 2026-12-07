@@ -187,7 +187,8 @@ CodePlanes planes_of(DataType type, int blk) {
             case GGUF_Q3_K:   lb = 32 + 32 * h + e; ls = 2 * t; hb = e; hs = j; break;
             case GGUF_Q2_K:   lb = 16 + 32 * h + e; ls = 2 * t; break;
             case GGUF_IQ4_XS: lb = 8 + 16 * j + w % 16; ls = 4 * (w % 32 / 16); break;
-            case GGUF_Q2_0:   lb = 2 + w / 4; ls = 2 * (w % 4); break;
+            case GGUF_Q2_0:
+            case GGUF_PQ2_0:  lb = 2 + w / 4; ls = 2 * (w % 4); break;
             case GGUF_Q1_0:   lb = 2 + w / 8; ls = w % 8; break;
             default:          break;
         }
@@ -259,6 +260,7 @@ uint8_t* group_planes(
         case GGUF_Q4_0:
         case GGUF_IQ4_NL:
         case GGUF_Q2_0:
+        case GGUF_PQ2_0:
         case GGUF_Q1_0: pair16(t, g, 0, S[0]); break;
         case GGUF_Q4_1:
             pair16(t, g, 0, S[0]);  // d
@@ -713,9 +715,9 @@ struct BitTable {
 };
 
 const BitTable& bit_table(DataType type) {
-    static std::array<BitTable, 25> tables;
-    static std::array<std::once_flag, 25> once;
-    const int index = static_cast<int>(type) - static_cast<int>(GGUF_Q8_0);
+    static std::array<BitTable, 26> tables;
+    static std::array<std::once_flag, 26> once;
+    const int index = static_cast<int>(type) - static_cast<int>(GGUF_PQ2_0);
     std::call_once(once[index], [type, &table = tables[index]] {
         const GgufTraits& f = gguf_traits(type);
         table.unit_k = std::lcm(int64_t(f.page_height()), int64_t(f.block_elems));
