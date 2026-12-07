@@ -86,7 +86,8 @@ the tile kind; the halt listener decodes x, y only for a tile source.
    be findable without it, the way waits find a halted core's record. For an example, see
    `l1_ecc_halt_event_handler()` in `l1_ecc_halt.cpp`.
 4. **Test**: check the record, the mailbox word and the event end to end, as `ArcPmmCoreTypeTest` does for Tensix,
-   Ethernet and DRAM cores, and for a kernel sending through `arc_pmm_prepare_message()`. What to expect depends on two things, which `device_event_test_utils.hpp` checks separately:
+   Ethernet and DRAM cores, and for a kernel sending through `arc_pmm_prepare_message()`. What to expect depends on two
+   things, which `device_event_test_utils.hpp` checks separately:
    - **ARC takes the record**: ARC firmware 19.18 or later with device events on in its firmware table (telemetry
      `FW_ACTIVE_CONFIG_0` bit 3), and coordinate translation on.
    - **The host reads the event**: KMD 2.14.0 or later, delivering this chip's firmware events.
@@ -113,5 +114,5 @@ for 10 s.
 On an L1 double-bit error (or an unexpected IRQ 3), the BRISC handler writes `l1_ecc_halt_msg_t` at
 `MEM_L1_ECC_HALT_BASE`: the tile record header, then `ECC_CTRL`, the L1 error counts, both last-error words and the
 program ID. It stops NCRISC, which may be writing through the command buffer the message uses, then sends the PMM
-message `arc_pmm_prepare_message()` prepares and spins. The host handler checks that the event came from a Tensix core, reads the whole record from it and
-reports the error with its location and program. The next device open releases the BRISC and restarts NCRISC.
+message `arc_pmm_prepare_message()` prepares and spins. The host handler checks that the event came from a Tensix core,
+reads the whole record from it and reports the error with its location and program. The next device open releases the BRISC and restarts NCRISC.
