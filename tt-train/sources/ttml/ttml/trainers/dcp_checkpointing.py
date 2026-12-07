@@ -19,8 +19,8 @@ With ``trainable_only`` a run saves only the parameters that take a gradient, wi
 writes its adapters, not the frozen base it loads from elsewhere at every start.
 
 ``saver`` and ``loader`` are ``save`` and ``load`` on the step directory. A caller that lays its checkpoints out
-another way calls those two with a directory of its own: ``ttml.jobs`` keeps the state in ``ckpt-step-<N>/state``,
-next to the PEFT adapter or HuggingFace model it exports.
+another way calls those two with a directory of its own: ``ttml.training`` keeps the state in
+``ckpt-step-<N>/state``, next to the PEFT adapter or HuggingFace model it exports.
 """
 
 from __future__ import annotations
