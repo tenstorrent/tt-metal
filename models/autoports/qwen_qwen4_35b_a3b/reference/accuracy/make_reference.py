@@ -163,7 +163,19 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cases", nargs="+")
     ap.add_argument("--chunk", type=int, default=0, help="prefill chunk (0: 8192 for long, whole text otherwise)")
-    ap.add_argument("--phase", default="all", choices=["all", "prompt", "resume"], help="long cases: see above")
+    ap.add_argument(
+        "--phase",
+        default="all",
+        choices=["all", "prompt", "resume", "skeleton"],
+        help="long cases: see above; skeleton: <case>_skel.pt without logits",
+    )
     a = ap.parse_args()
     for c in a.cases:
+        if a.phase == "skeleton":  # positions / categories only (device runs before the logits exist)
+            ids, cats, positions, scored = case_tokens(c)
+            os.makedirs(f"{OUT}/accuracy", exist_ok=True)
+            torch.save(dict(token_ids=ids, categories=cats, positions=positions, target_ids=ids[positions + 1],
+                            scored=scored), f"{OUT}/accuracy/{c}_skel.pt")  # fmt: skip
+            print(f"[{c}] skeleton {OUT}/accuracy/{c}_skel.pt: N={len(ids)} stored={len(positions)}")
+            continue
         run(c, a.chunk or (8192 if c in LONG_CASES else 1 << 20), a.phase)

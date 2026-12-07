@@ -28,3 +28,7 @@
   long131.pt ~15:30-16:00Z (needs the device response first). Then the v1 emulation (same cost) -> ~21:00Z if run.
   A sparse (gather) QSA path was tried and dropped: per-query gather of 2051 K/V rows costs as much as the dense GEMM
   at 131K (~0.25 s per 64 queries at 4 threads), no gain.
+- 10:55Z: lead moved the CPU reference to qb2-120-p05t05 (16 idle CPUs, 228 GB RAM; its boards not used). Copied
+  there under the same paths: the checkpoint snapshot (106 GB, ~17 min at 105 MB/s), ref_env, this worktree's model
+  folder (git archive), long131_prompt.json. Chain there (ref_ab/remote_prompt.sh): fp32 prompt phase at 14 threads,
+  then the v1 emulation prompt phase. The p06t04 run (at layer 5 of 40) is stopped once the remote one runs.
