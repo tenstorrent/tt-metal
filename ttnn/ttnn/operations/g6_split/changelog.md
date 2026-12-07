@@ -36,3 +36,59 @@
 - **Golden test progress**: 10/10 passing.
 - **Issues encountered**: Tracy capture intermittently produced no CSV, so those variants were re-run. No kernel issues.
 - **Tests added**: the `prod_k1` guard case (`split_size = 248320`) in `test_g6_split_perf_bench.py`.
+
+## Refinement 2 — g6_split answers every ttnn.split call itself
+- Date: 2026-12-07
+- What was done:
+  - **API.** `g6_split(input_tensor, split_size, dim=0, *, memory_config=None)`, the signature of `ttnn.split`.
+    - `split_size` takes an int (numpy ints included) or a list/tuple. `dim` takes any value in [-rank, rank-1].
+    - Error forms raise what `ttnn.split` raises: RuntimeError for zero/negative sizes, empty or non-covering lists, a zero-size split dim, an out-of-range dim, uint8 or bfloat4_b TILE cuts inside a tile, and invalid shard specs. TypeError for float or None arguments, a positional memory_config, and output-tensor kwargs.
+    - A host input (stock segfaults) raises RuntimeError.
+  - **Output specs** follow the stock rules, reverse-engineered black-box: padded shape, the bfp→bf16 dtype for pieces that start inside a tile, the memory config (inherit / rescale / DRAM fallback / synthesized shard spec) and zero-volume outputs (no program).
+  - **Regime A (permute).** The Phase 0 reader/writer is generalised to any rank, dtype and layout, list sizes, and sharded or interleaved tensors.
+    - Pieces are reached through ≤ 4 TensorAccessor groups plus a shared piece table (`kernels/g6_split_pieces.hpp`).
+    - The stage page stride is now explicit. `get_tile_size()` was wrong for ROW_MAJOR rows.
+  - **Regime B (gather, new `kernels/g6_split_gather.cpp`).** It handles TILE element shifts (incl. the bfp8/bfp4 → bf16 decode), ROW_MAJOR last-dim cuts, page-width changes and very wide rows.
+    - It runs two instances per core (NCRISC and BRISC).
+    - The ROW_MAJOR path is batched: alignment-matched reads land directly in the stage, the rest use a funnel-shift copy, one read barrier per batch, and writes are overlapped with write trids.
+  - **Program cache.** The key was `repr(tensor.spec)`, which is an object address: it never hit and could collide on a reused address. It is now an explicit (shape, padded shape, dtype, layout, memory-config) key.
+  - Reused: the reader, the writer's carry cursor and the work split. Added: the piece table and accessor groups, the gather kernel, and the output-spec rules.
+- Accuracy achieved: bit-exact against `ttnn.split` (and torch) on every grid case. PCC = 1.0, relative RMS = 0 for every bf16/fp32/int case, and bfp8 pieces equal stock's bit for bit. The 135 call forms of `test_g6_split_ttnn_calls.py` cover ranks 1–6, 8 dtypes, TILE/ROW_MAJOR, aligned and non-aligned cuts, DRAM/L1, H/W/B sharded in and out, nospec memory configs, zero volume and the error forms.
+- Golden test progress: 10/10 passing.
+- `ttnn_unit_test_refusals.md` lists no refused call: no test in ttnn's unit suite calls `ttnn.split`. ttnn's nightly `test_universal_input_tm_split.py` with `ttnn.split` shimmed to `g6_split` gives 88/88 passing, 182 calls answered and 0 forwarded.
+- A/B device kernel time vs stock (median of 11 launches per side, same session; `test_g6_split_ab_stock.py` + `ab_stock_report.py`), in ns, g6 vs stock:
+
+  | Case | g6 (ns) | stock (ns) | g6/stock |
+  |---|---|---|---|
+  | prod | 72 859 | 88 087 (4 slices) | 0.83 |
+  | tile_w_aligned | 10 672 | 11 981 | 0.89 |
+  | tile_h_aligned | 10 712 | 12 754 | 0.84 |
+  | tile_batch | 5 341 | 7 883 | 0.68 |
+  | tile_list | 8 194 | 9 185 | 0.89 |
+  | tile_w_nonal | 31 032 | 43 818 | 0.71 |
+  | tile_h_nonal | 23 179 | 34 335 | 0.68 |
+  | tile_fp32 | 10 619 | 14 639 | 0.73 |
+  | tile_bfp8 | 3 003 | 5 321 | 0.56 |
+  | tile_l1_to_dram | 1 466 | 1 856 | 0.79 |
+  | rm_w | 5 826 | 9 051 | 0.64 |
+  | rm_w_odd | 22 207 | 27 997 | 0.79 |
+  | rm_h | 5 396 | 7 899 | 0.68 |
+  | rm_small | 964 | 1 884 | 0.51 |
+  | rm_hs_in | 1 089 | 1 314 | 0.83 |
+  | many_chunks (130 pieces) | 3 888 | 53 571 (91 programs) | 0.07 |
+
+  - **Ties / losses:** `tile_hs_in` (H-sharded 128×64 TILE, split 32 on W) ties at 724 vs 711 ns (+2%). `tile_small` (64×64 L1 TILE, split 32) loses at 711 vs 616 ns (+95 ns, 1.15×). It is fixed-latency: one tile per core through reader → CB → writer. Fewer cores is worse (`MIN_PAGES_PER_CORE` 4 → 1037 ns, 16 → 1039 ns), so the knob stays at 1.
+  - The flagged production case did not regress: 72.7 µs before, 72.7–73.2 µs now.
+  - `prod_k1` (K = 1) has no stock baseline because stock `ttnn.split` segfaults on it.
+- Issues encountered:
+  - ROW_MAJOR permute used `get_tile_size(cb)` as the L1 stride (wrong for rows). Fixed with an explicit CT arg.
+  - The `repr`-based cache key collided (see above).
+  - Stock quirks matched rather than "fixed":
+    - bfp8 pieces at a non-aligned offset come back as bf16;
+    - bfp4 and uint8 non-aligned TILE cuts raise;
+    - a nospec sharded memory_config with a non-tile-aligned piece width falls back to DRAM.
+  - One structural limit: at most 4 distinct output accessor specs per call and ≤ 330 runtime words for the piece table (equal splits: ~329 pieces; unequal lists: ~109 pieces). Beyond that, g6_split raises RuntimeError where stock answers.
+- Tests added:
+  - `test_g6_split_ttnn_calls.py`: 135 grid cases + 5 call-style tests, each against `ttnn.split` on the same input.
+  - `test_g6_split_ab_stock.py` + `ab_stock_report.py`: the A/B device-time bench.
+  - `test_g6_split.py`: Phase 0 refusal tests turned into positive tests (rank 3, L1 input, list split_size, non-aligned cut). Error-kind tests now match stock (float → TypeError).

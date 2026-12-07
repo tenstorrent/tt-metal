@@ -53,7 +53,8 @@ void kernel_main() {
     const uint32_t p_begin = get_arg_val<uint32_t>(0);
     const uint32_t num_pages = get_arg_val<uint32_t>(1);
 
-    const uint32_t page_size = get_tile_size(cb_page_stage);
+    // CB page = x's aligned page size (a tile for TILE, a padded row for ROW_MAJOR).
+    const uint32_t page_size = x_args.AlignedPageSize;
     const auto x_accessor = TensorAccessor(x_args, x_addr, page_size);
     const uint32_t num_blocks = (num_pages + block_tiles - 1) / block_tiles;
 

@@ -248,3 +248,43 @@ There is no kernel_lib helper for "stream interleaved DRAM pages through a CB". 
 | EXCLUSIONS (empty) | ExcludedCell |
 
 The checks run in that order. The structural ValueErrors come first because the tagger needs a rank-4 shape and an int split_size. `INPUT_TAGGERS = {"alignment": tag_alignment}`. The tagger receives `(scenario,)` with `scenario = {"shape", "split_size", "dim"}` and canonicalises dim. It returns "w_non_aligned" when `N_3 % 32` or `(d==3 and s % 32)`; else "h_non_aligned" when `N_2 % 32` or `(d==2 and s % 32)`; else "tile_aligned".
+
+
+## Refinement 2 — the full ttnn.split call surface (two regimes, one dispatch each)
+
+`g6_split(input_tensor, split_size, dim=0, *, memory_config=None)` takes every call form of
+`ttnn.split`: int or list/tuple split_size, every rank, every dtype the native op takes, TILE and
+ROW_MAJOR, DRAM/L1, interleaved and height/width/block sharded (L1 and DRAM, either
+orientation) inputs and outputs. Output specs follow ttnn.split's black-box rules
+(`_output_memory_configs`, `_output_dtypes` in `g6_split.py`): an interleaved input keeps its
+config; a sharded input keeps its spec with the split-axis shard extent divided by K when the
+split is equal and the result is valid (tile multiples for TILE), else DRAM interleaved; a
+sharded `memory_config` without a shard spec reuses the rescaled input spec (same layout) or
+synthesizes one row-wise from the piece's tile counts; bfloat8_b/bfloat4_b pieces that start
+inside a tile come back as bfloat16. Zero-volume inputs return allocated pieces with no program.
+
+Every tensor is viewed as a **page grid** in TensorAccessor page-id order: TILE pages are tiles
+(`dims[:-2] + [Ht, Wt]`), ROW_MAJOR pages are row segments of the page width (the whole row, or
+the shard width for width/block-sharded tensors; `dims[:-1] + [pages per row]`). Sharded and
+interleaved tensors go through the same TensorAccessor; pieces whose accessor args differ only
+in the aligned page size share an accessor group (≤ 4 groups per call), and every piece's base
+address / length / group / aligned page size comes from one piece table
+(`kernels/g6_split_pieces.hpp`, compact for equal splits, full for lists).
+
+* **Regime A — permute** (Phase 0 reader + writer, generalised): chosen when every output page is
+  one whole input page — TILE with every cut on a tile boundary or along a batch dim; ROW_MAJOR
+  with the cut along a row dim, equal page widths and rows ≤ 64 KB. Same flat-page split over the
+  full grid, same double-buffered stage CB, same knobs; the writer's carry cursor walks the piece
+  table instead of a uniform `T`.
+* **Regime B — gather** (`kernels/g6_split_gather.cpp`): every other form. The global output-page
+  enumeration is split over the grid and halved between two instances per core (NCRISC/NoC0 and
+  BRISC/NoC1). TILE: an output tile is assembled from ≤ 2 source tiles by face-row run copies
+  (element shift along H or W), with a bfp→bf16 decode for bfloat8_b/bfloat4_b pieces; aligned
+  pieces are whole-tile copies. ROW_MAJOR: output chunks are packed into an 8 KB stage, sources
+  whose byte offset matches the slot (mod 64) are read straight into place, the others land in
+  scratch and are moved by a funnel-shift copy; one read barrier per batch, writes overlap the
+  next batch through per-stage write trids.
+
+Knobs added: `MIN_PAGES_PER_CORE` (permute core count for tiny tensors; 1 = full grid, measured
+best), `PERMUTE_CB_BUDGET_BYTES`, `PERMUTE_MAX_PAGE_BYTES`, `GATHER_STAGE_BYTES_RM`,
+`GATHER_SCRATCH_BYTES_RM`, all single-source in `g6_split_program_descriptor.py`.

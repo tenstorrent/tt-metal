@@ -142,32 +142,21 @@ def test_g6_split_repeat_new_tensors(device):
 
 
 @pytest.mark.parametrize(
-    "split_size,dim",
+    "split_size,dim,error",
     [
-        pytest.param(0, 3, id="split_size-0"),
-        pytest.param(-32, 3, id="split_size-negative"),
-        pytest.param(32.0, 3, id="split_size-float"),
-        pytest.param([32, 32], 3, id="split_size-list"),
-        pytest.param(32, 4, id="dim-4"),
-        pytest.param(32, -5, id="dim-minus5"),
+        pytest.param(0, 3, RuntimeError, id="split_size-0"),
+        pytest.param(-32, 3, RuntimeError, id="split_size-negative"),
+        pytest.param(32.0, 3, TypeError, id="split_size-float"),
+        pytest.param([32, 16], 3, RuntimeError, id="split_size-list-not-covering"),
+        pytest.param(32, 4, RuntimeError, id="dim-4"),
+        pytest.param(32, -5, RuntimeError, id="dim-minus5"),
     ],
 )
-def test_g6_split_rejects_bad_args(device, expect_error, split_size, dim):
+def test_g6_split_rejects_bad_args(device, expect_error, split_size, dim, error):
+    """The error forms of ttnn.split raise the same exception kind (Refinement 2)."""
     x_tt = _to_device(torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16), device)
-    with expect_error((ValueError, RuntimeError), ""):
+    with expect_error(error, ""):
         g6_split(x_tt, split_size, dim=dim)
-
-
-def test_g6_split_rejects_rank3(device, expect_error):
-    x_tt = _to_device(torch.zeros((1, 32, 64), dtype=torch.bfloat16), device)
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_split(x_tt, 32, dim=2)
-
-
-def test_g6_split_rejects_l1_input(device, expect_error):
-    x_tt = _to_device(torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16), device, ttnn.L1_MEMORY_CONFIG)
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_split(x_tt, 32, dim=3)
 
 
 def test_g6_split_rejects_host_tensor(expect_error):
@@ -176,8 +165,35 @@ def test_g6_split_rejects_host_tensor(expect_error):
         g6_split(x, 32, dim=3)
 
 
-def test_g6_split_refuses_non_tile_aligned_cut(device, expect_error):
-    """alignment != tile_aligned is outside SUPPORTED: a support refusal (NotImplementedError)."""
-    x_tt = _to_device(torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16), device)
-    with expect_error(NotImplementedError, ""):
-        g6_split(x_tt, 16, dim=3)
+# --- forms Phase 0 refused, answered since Refinement 2 ---------------------------
+
+
+def _check_values(out, expected):
+    assert len(out) == len(expected)
+    for k, (piece, ref) in enumerate(zip(out, expected)):
+        got = ttnn.to_torch(piece).to(torch.bfloat16)
+        assert list(got.shape) == list(ref.shape), f"piece {k} shape {list(got.shape)} != {list(ref.shape)}"
+        assert torch.equal(_bits(got), _bits(ref)), f"piece {k} values differ"
+
+
+def test_g6_split_rank3(device):
+    x = torch.randn((1, 32, 64), dtype=torch.float32).to(torch.bfloat16)
+    _check_values(g6_split(_to_device(x, device), 32, dim=2), pytorch_g6_split(x, 32, 2))
+
+
+def test_g6_split_l1_input(device):
+    x = torch.randn((1, 1, 32, 64), dtype=torch.float32).to(torch.bfloat16)
+    x_tt = _to_device(x, device, ttnn.L1_MEMORY_CONFIG)
+    out = g6_split(x_tt, 32, dim=3)
+    assert all(p.memory_config() == ttnn.L1_MEMORY_CONFIG for p in out)
+    _check_values(out, pytorch_g6_split(x, 32, 3))
+
+
+def test_g6_split_list_split_size(device):
+    x = torch.randn((1, 1, 32, 96), dtype=torch.float32).to(torch.bfloat16)
+    _check_values(g6_split(_to_device(x, device), [32, 64], dim=3), pytorch_g6_split(x, [32, 64], 3))
+
+
+def test_g6_split_non_tile_aligned_cut(device):
+    x = torch.randn((1, 1, 32, 64), dtype=torch.float32).to(torch.bfloat16)
+    _check_values(g6_split(_to_device(x, device), 16, dim=3), pytorch_g6_split(x, 16, 3))

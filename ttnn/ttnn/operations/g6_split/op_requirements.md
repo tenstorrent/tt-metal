@@ -60,7 +60,7 @@ What binds is the DRAM / NoC-endpoint side. The ablation measured read-only (wri
 
 Next to try: per-core DRAM endpoint selection, so writes from different cores use different NoC ports of a bank, if the accessor ever exposes one. It was not tried here because the interleaved TensorAccessor fixes one endpoint per bank per NoC, and changing that is outside this op.
 
-### [ ] Refinement 2 — g6_split answers every ttnn.split call itself
+### [x] Refinement 2 — g6_split answers every ttnn.split call itself
 
 **Type**: feature
 
@@ -74,3 +74,11 @@ Next to try: per-core DRAM endpoint selection, so writes from different cores us
 - The golden suite and the unit tests pass on a healthy chip; the golden suite's L1-capture exemptions (conftest) stay by test-name prefix.
 - ttnn's own unit tests that call `ttnn.split` pass with the op switched in and every call answered by the op (the shim counts refusals; zero allowed).
 - A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: done.
+- **Signature and output specs.** `g6_split(input_tensor, split_size, dim=0, *, memory_config=None)` answers every call form in the grid of `test_g6_split_ttnn_calls.py`: 135 cases plus 5 call-style tests, all bit-exact against `ttnn.split` in shape, padded shape, dtype, layout, memory config and values. Error forms raise the same exception kind.
+- **ttnn's own tests.** ttnn's nightly universal split test passes 88/88 with the op shimmed in (182 calls answered, 0 refused). No unit-suite test calls `ttnn.split`.
+- **One dispatch per call.** Each call runs one program: the permute regime, or the new gather kernel for intra-page cuts. Zero-volume calls launch none. There is no native op and no host upload.
+- **A/B vs stock** (median of 11): faster on 16 of 18 cases (0.07–0.89×), including the production split at 72.9 vs 88.1 µs. `tile_hs_in` ties (+2%). `tile_small` loses by 95 ns (711 vs 616 ns, 1.15×) on a 4-tile split.
+- **Remaining limit:** ≤ 4 distinct output specs and ≤ 330 piece-table words per call.
+- **Next to try** for `tile_small`: a single-kernel path that reads and writes on one RISC for tiny tensors. It was not tried because the loss is under 0.1 µs and every core-count setting measured worse.

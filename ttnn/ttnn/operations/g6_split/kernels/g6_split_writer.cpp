@@ -6,14 +6,18 @@
 // Drains cb_page_stage block by block and sends every page to the piece that owns it.
 // The destination (k, q) of each input page p = (o*A_d + i)*inner + r is tracked by a
 // carry cursor (o, i, j, k, r) initialised once from p_begin — no per-page division:
-//   k = i div T, j = i mod T, q = (o*Lt_k + j)*inner + r,
-//   Lt_k = T (k < K-1), Lt_{K-1} = lt_last.
+//   piece k covers i in [S_k, S_k + Lt_k), j = i - S_k, q = (o*Lt_k + j)*inner + r.
+// Piece lengths Lt_k (pages along the split dim), base addresses, accessor groups and
+// aligned page sizes come from the shared piece table (g6_split_pieces.hpp), so int and
+// list split sizes and pieces with different memory specs take the same path.
 //
 // Raw dataflow API: kernel_lib has no DRAM page-stream helper (op_design.md).
 //
-// CT args:  [0] cb_page_stage, [1] block_tiles, [2] A_d, [3] inner, [4] T, [5] K,
-//           [6] lt_last, [7] bank_stride, [8] P, [9] write_trids, [10] cb_depth_blocks,
-//           [11..] TensorAccessorArgs(out_0) (shared by every piece)
+// CT args:  [0] cb_page_stage, [1] block_tiles, [2] A_d, [3] inner, [4] page_bytes,
+//           [5] bank_stride, [6] P, [7] write_trids, [8] cb_depth_blocks, [9] num_acc_groups,
+//           [10] stage page stride (x aligned page size = cb_page_stage page size),
+//           [11..18] piece table CT block (g6_split_pieces.hpp),
+//           [19..] PIECE_ACC_GROUPS x TensorAccessorArgs (one per accessor group)
 //
 // Retire policy (host knob WRITE_TRIDS): 0 = one noc_async_writes_flushed() per block;
 // >= 2 = write-trid sliding window (each slot is popped when its own writes have left L1).
@@ -21,25 +25,31 @@
 // Page walk: identical to the reader's (p += bank_stride, wrap to the next bank class
 // past P). Consecutive pages whose destination NoC addresses are contiguous are
 // coalesced into one wider noc_async_write.
-// Common RT: [0..K-1] piece base addresses
+// Common RT: piece table (base addresses first)
 // Per-core RT: [0] p_begin, [1] num_pages
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "g6_split_pieces.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_page_stage = get_compile_time_arg_val(0);
     constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
     constexpr uint32_t A_d = get_compile_time_arg_val(2);
     constexpr uint32_t inner = get_compile_time_arg_val(3);
-    constexpr uint32_t T = get_compile_time_arg_val(4);
-    constexpr uint32_t K = get_compile_time_arg_val(5);
-    constexpr uint32_t lt_last = get_compile_time_arg_val(6);
-    constexpr uint32_t bank_stride = get_compile_time_arg_val(7);
-    constexpr uint32_t total_pages = get_compile_time_arg_val(8);
-    constexpr uint32_t write_trids = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(10);
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    constexpr uint32_t page_bytes = get_compile_time_arg_val(4);
+    constexpr uint32_t bank_stride = get_compile_time_arg_val(5);
+    constexpr uint32_t total_pages = get_compile_time_arg_val(6);
+    constexpr uint32_t write_trids = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_depth_blocks = get_compile_time_arg_val(8);
+    constexpr uint32_t num_groups = get_compile_time_arg_val(9);
+    constexpr uint32_t stage_page_bytes = get_compile_time_arg_val(10);
+    using Pieces = PieceTable<11, 0>;
+    constexpr uint32_t K = Pieces::K;
+    constexpr auto acc0 = TensorAccessorArgs<11 + PIECE_TABLE_CT_ARGS>();
+    constexpr auto acc1 = TensorAccessorArgs<acc0.next_compile_time_args_offset()>();
+    constexpr auto acc2 = TensorAccessorArgs<acc1.next_compile_time_args_offset()>();
+    constexpr auto acc3 = TensorAccessorArgs<acc2.next_compile_time_args_offset()>();
 
     static_assert(write_trids == 0 || write_trids >= 2, "write_trids: 0 (flush-all) or >= 2 (sliding window)");
     static_assert(write_trids <= NOC_MAX_TRANSACTION_ID, "write_trids exceeds the NoC transaction id range");
@@ -48,21 +58,32 @@ void kernel_main() {
     const uint32_t p_begin = get_arg_val<uint32_t>(0);
     const uint32_t num_pages = get_arg_val<uint32_t>(1);
 
-    const uint32_t page_size = get_tile_size(cb_page_stage);
+    constexpr uint32_t page_size = stage_page_bytes;  // CB page = x aligned page (not a tile for ROW_MAJOR)
 
-    // Carry cursor over input page p: p = (o*A_d + i)*inner + r, i = k*T + j.
+    // Carry cursor over input page p: p = (o*A_d + i)*inner + r, i = S_k + j.
     constexpr uint32_t slab = A_d * inner;
-    uint32_t p, o, i, r, k, j, lt_k, piece_addr;
+    uint32_t p, o, i, r, k, j, lt_k, piece_addr, piece_grp, piece_apsz;
+    auto enter_piece = [&](uint32_t kk) {
+        k = kk;
+        lt_k = Pieces::len(kk);
+        piece_addr = Pieces::addr(kk);
+        piece_grp = Pieces::group(kk);
+        piece_apsz = Pieces::apsz(kk);
+    };
     auto decode = [&](uint32_t page) {  // full decode: once per kernel and per bank-class wrap
         p = page;
         o = page / slab;
         const uint32_t rem = page - o * slab;
         i = rem / inner;
         r = rem - i * inner;
-        k = i / T;
-        j = i - k * T;
-        lt_k = (k < K - 1) ? T : lt_last;
-        piece_addr = get_common_arg_val<uint32_t>(k);
+        uint32_t kk = 0;
+        uint32_t start = 0;
+        while (kk + 1 < K && i >= start + Pieces::len(kk)) {
+            start += Pieces::len(kk);
+            ++kk;
+        }
+        j = i - start;
+        enter_piece(kk);
     };
     auto step = [&]() {  // p -> p + 1 without division
         ++p;
@@ -72,15 +93,13 @@ void kernel_main() {
             if (++i == A_d) {
                 i = 0;
                 j = 0;
-                k = 0;
                 ++o;
-                lt_k = (K > 1) ? T : lt_last;
-                piece_addr = get_common_arg_val<uint32_t>(0);
-            } else if (j == T) {
+                if (k != 0) {
+                    enter_piece(0);
+                }
+            } else if (j == lt_k) {
                 j = 0;
-                ++k;
-                lt_k = (k < K - 1) ? T : lt_last;
-                piece_addr = get_common_arg_val<uint32_t>(k);
+                enter_piece(k + 1);
             }
         }
     };
@@ -107,11 +126,11 @@ void kernel_main() {
         if constexpr (bank_stride == 1) {
             // Contiguous walk: consecutive pages sit in different banks — nothing to coalesce.
             for (uint32_t n = 0; n < n_pages; ++n) {
-                {
-                    const auto piece_accessor = TensorAccessor(out_args, piece_addr, page_size);
-                    const uint32_t q = (o * lt_k + j) * inner + r;
-                    noc_async_write_page(q, piece_accessor, l1_addr);
-                }
+                const uint32_t q = (o * lt_k + j) * inner + r;
+                with_piece_accessor<num_groups>(
+                    acc0, acc1, acc2, acc3, piece_grp, piece_addr, piece_apsz, [&](const auto& piece_accessor) {
+                        noc_async_write_page(q, piece_accessor, l1_addr, page_bytes);
+                    });
                 l1_addr += page_size;
                 step();
             }
@@ -119,9 +138,12 @@ void kernel_main() {
             uint64_t run_dst = 0;
             uint32_t run_bytes = 0;
             for (uint32_t n = 0; n < n_pages; ++n) {
-                const auto piece_accessor = TensorAccessor(out_args, piece_addr, page_size);
                 const uint32_t q = (o * lt_k + j) * inner + r;
-                const uint64_t dst = piece_accessor.get_noc_addr(q);
+                uint64_t dst = 0;
+                with_piece_accessor<num_groups>(
+                    acc0, acc1, acc2, acc3, piece_grp, piece_addr, piece_apsz, [&](const auto& piece_accessor) {
+                        dst = piece_accessor.get_noc_addr(q);
+                    });
                 if (run_bytes != 0 && dst != run_dst + run_bytes) {
                     noc_async_write(l1_addr, run_dst, run_bytes);
                     l1_addr += run_bytes;
