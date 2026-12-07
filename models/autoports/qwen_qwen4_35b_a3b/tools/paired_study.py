@@ -97,8 +97,9 @@ def main():
     ap.add_argument("--B", type=int, default=2000)
     ap.add_argument("--block", type=int, default=32)
     ap.add_argument("--json")
+    ap.add_argument("--threads", type=int, default=4)
     a = ap.parse_args()
-    torch.set_num_threads(4)
+    torch.set_num_threads(a.threads)
     vs = a.variants.split(",")
     data = {t: load_text(t, a.dir, a.ref_dir, [a.base] + vs) for t in a.texts.split(",")}
     res = {}

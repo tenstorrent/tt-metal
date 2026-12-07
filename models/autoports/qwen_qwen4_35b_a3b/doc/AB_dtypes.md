@@ -36,3 +36,58 @@ Scale of the noise, for reading the intervals (smoke test of the tool on A's two
 in_proj bf8 fix, reasoning + agentic): ALL pool KL mean difference +0.004 [-0.006, +0.016], top-1 -1.15 [-1.89,
 -0.48] pt (agentic alone -3.8 [-6.4, -1.5] pt: route-flip cascades on the system prompt); model-written pool KL
 -0.0001 [-0.0009, +0.0005], top-1 -0.21 [-0.69, +0.23] pt.
+
+## Results, short texts (2026-12-07 13:05Z; p05t01, 8 threads, 4 variants per run: 12-15 min per text)
+
+v1 of this run vs A's stored v1b emulation: not bitwise equal (max |logit diff| 1.7 on reasoning: thread count
+changes the fp32 summation order, which flips near-tie routes). So every comparison here is within one run (paired);
+the long texts recompute v1's 32K prompt state in the same run as the variant.
+
+Paired differences (variant - v1), 95% block-bootstrap interval (block 32, 1000 resamples); pools over reasoning, code,
+agentic, golden (ALL n 11028; model-written n 6160):
+
+| variant | pool | KL mean v1 -> var, d [95%] | KL p95 d [95%] | top-1 v1 -> var, d [95%] |
+|---|---|---|---|---|
+| PLE table bf8 | ALL | 0.1174 -> 0.1162, -0.0011 [-0.0126, +0.0105] | +0.004 [-0.041, +0.048] (v1 0.431) | 92.87 -> 93.42, +0.54 [+0.09, +1.03] |
+| PLE table bf8 | model-written | 0.0095 -> 0.0100, +0.0006 [-0.0002, +0.0014] | -0.000 [-0.004, +0.003] (v1 0.038) | 97.87 -> 97.95, +0.08 [-0.23, +0.39] |
+| GR bf8 | ALL | 0.1174 -> 0.1301, +0.0127 [-0.0006, +0.0246] | +0.036 [-0.006, +0.094] | 92.87 -> 92.83, -0.05 [-0.52, +0.42] |
+| GR bf8 | model-written | 0.0095 -> 0.0108, +0.0013 [+0.0006, +0.0021] | +0.005 [+0.001, +0.010] | 97.87 -> 97.73, -0.15 [-0.51, +0.23] |
+| PLE bf8 + GR bf8 | ALL | 0.1174 -> 0.1338, +0.0165 [+0.0004, +0.0330] | +0.017 [-0.017, +0.080] | 92.87 -> 93.18, +0.31 [-0.16, +0.74] |
+| PLE bf8 + GR bf8 | model-written | 0.0095 -> 0.0106, +0.0012 [+0.0002, +0.0023] | +0.004 [-0.001, +0.009] | 97.87 -> 97.92, +0.05 [-0.28, +0.39] |
+
+Per text, PLE table bf8 (KL d; top-1 d): reasoning -0.0004 [-0.0050, +0.0032]; -0.11 [-0.76, +0.57] pt. code +0.0013
+[-0.0002, +0.0027]; +0.18 [-0.18, +0.50]. agentic -0.0346 [-0.0764, -0.0034]; +4.11 [+1.29, +7.46] (system-prompt
+cascades: every variant gains 3-4 pt there, i.e. v1's own draw is unlucky on that text). golden +0.0040 [-0.0252,
++0.0374]; +0.47 [-0.54, +1.42] (A's n=496 golden: -1.8 pt; at n=4080 the sign reverses: A's result was noise).
+GR bf8 per text: golden KL +0.0313 [-0.0002, +0.0613], p95 +0.261 [+0.071, +0.544]; reasoning +0.0046 [-0.0035,
++0.0127], top-1 -0.61 [-1.32, +0.08].
+
+Against the rule:
+- PLE table bf8: (a) pass in both pools (ALL upper +0.0105 <= 0.0117; model-written +0.0014 <= 0.005); (c) pass
+  (lower -0.23 / +0.09 pt); (d) pass (no text harmful; agentic significant the other way); (b) model-written pass
+  (+0.003 <= 0.0038), ALL: upper +0.048 vs 0.043 with point +0.004 = wide interval, no harm shown: inconclusive on the
+  short texts alone -> decided with long2 / long3 added (below).
+- GR bf8: (a) fails (ALL upper +0.0246 > 0.0117 with point +0.0127; model-written KL higher by +14%, interval
+  excludes 0); (b) fails (model-written p95 upper +0.010 > 0.0038). REJECTED (GR stays bf16). Same for PLE + GR.
+
+Long texts: the long2 / long3 run on p05t01 was lost when that host went unreachable (~13:40Z, during long2's 32K
+prompt); restarted on p05t05 at 14:05Z (long2 and long3 in parallel, 7 threads each, v1 and v1 + PLE table bf8 per
+run; ~1-1.5 h).
+
+## Item 1 device format (built, not yet run on device)
+
+tools/ple_bfp8.py: per row 128 code bytes (sign << 7 | |q|) in one 128-byte DRAM page + 8 block exponents, packed 8
+rows per 64-byte page (DRAM pages are 64-byte aligned, so a 136-byte row page would be padded to 192). 136 bytes per
+row vs 256: 5.44 instead of 10.24 GB per chip, frees 4.80 GB per chip (not 5.12: the exponents). Values are exactly the
+study's emulation (blockfloat.quantize_rows16(row, 7)): checked bitwise on 200K random table rows; decode to bf16 is
+exact (|q| < 2^7, every block exponent of the table is 123..127, so no subnormals). Encoding from the checkpoint:
+147 s per head slot (4 slots, 8 threads, disk-bound) on p06t04, so the table can be built in host RAM at load
+(5.4 GB per slot transient) with no disk copy; an optional cache (21.8 GB, dir ple_cache_bfp8r1, a new name) skips it.
+Decode kernel (kernels/stages/ple.hpp, C::BFP8): 4 code pages + 4 exponent pages per user, decoded on the "pl" data
+movers to the same 4 x 256 B bf16 rows as before. Prefill (tt/prefill.py ple_rows_bfp8): the rows' code and exponent
+pages are gathered on device (ttnn.embedding, row-major: raw bits), decoded on the host, uploaded as the host-table
+path does. Switch: QWEN4_PLE_FMT=bfp8 (default bf16).
+
+1M with bf16 KV: A's measured B=1 pool ~653K tokens at 10.88 KB / token / chip; + 4.80 GB / 10.88 KB = +441K ->
+~1.09M tokens, ~48K (0.5 GB) above 1,048,576 before any other DRAM change since A's measurement (bucket stacks etc.):
+fits, with a thin margin; the served pool must be re-measured (tools/dram_measure.py) with the bfp8 table.
