@@ -26,10 +26,16 @@ mapfile -t nodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
 E=tests/tt_metal/tt_fabric/fabric_rerun_experiment
 OUT="${FABRIC_RESULTS_DIR:-/data/rsong/jobs/fabric_rerun}/job-$SLURM_JOB_ID"
 echo "hosts ${nodes[*]} out $OUT commit $(git rev-parse --short HEAD) $(date -u +%FT%TZ)"
-# A node that is "idle" to Slurm can still hold its devices: a leftover docker container (an inference server
-# left up) or a stuck process holds the KMD locks from another namespace and the validation's port-down hangs on
-# them. Refuse such a node at once instead of burning the validation's 300 s timeouts on it.
-srun --nodes=2 --ntasks=2 --ntasks-per-node=1 bash -c 'h=$(hostname); n=$(ls /dev/tenstorrent | wc -l); own=$(for p in $(find /proc/[0-9]*/fd -maxdepth 1 -lname "/dev/tenstorrent*" -printf "%h\n" 2>/dev/null | sed "s#/proc/##;s#/fd##" | sort -u); do c=$(cat /proc/$p/comm 2>/dev/null); [ "$c" != tt_telemetry_se ] && echo -n "$p:$c "; done); ctr=$(docker ps --format "{{.Image}} {{.Status}}" 2>/dev/null | grep -i "inference\|tt-metal\|blaze" | head -2 | tr "\n" ";"); echo "$h: $n devices; foreign holders: ${own:-none}; containers: ${ctr:-none}"; [ -z "$own" ] && [ -z "$ctr" ]' || { echo "a node of the pair is not free (see above): refusing to run"; exit 6; }
+# A node that is "idle" to Slurm can still hold its devices: a leftover docker container with the devices
+# mounted (an inference server left up) or a stuck process holds the KMD locks from another namespace and the
+# validation's port-down hangs on them. Wait for such a node to clear (another user's job finishing), then refuse
+# it instead of burning the validation's 300 s timeouts on it. A container without the devices is not a holder.
+precheck='h=$(hostname); n=$(ls /dev/tenstorrent | wc -l); own=$(for p in $(find /proc/[0-9]*/fd -maxdepth 1 -lname "/dev/tenstorrent*" -printf "%h\n" 2>/dev/null | sed "s#/proc/##;s#/fd##" | sort -u); do c=$(cat /proc/$p/comm 2>/dev/null); [ "$c" != tt_telemetry_se ] && echo -n "$p:$c "; done); ctr=$(for c in $(docker ps -q 2>/dev/null); do docker inspect --format "{{.Config.Image}} {{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}{{range .Mounts}}{{.Source}} {{end}}" $c 2>/dev/null | grep tenstorrent | cut -d" " -f1; done | sort -u | tr "\n" ";"); echo "$h: $n devices; foreign holders: ${own:-none}; device containers: ${ctr:-none}"; [ -z "$own" ] && [ -z "$ctr" ]'
+for attempt in $(seq 1 "${FABRIC_PRECHECK_TRIES:-20}"); do
+    if srun --nodes=2 --ntasks=2 --ntasks-per-node=1 bash -c "$precheck"; then break; fi
+    [[ $attempt -lt "${FABRIC_PRECHECK_TRIES:-20}" ]] || { echo "a node of the pair is not free (see above): refusing to run"; exit 6; }
+    echo "a node of the pair is not free; waiting 60 s ($attempt)"; sleep 60
+done
 echo "=== cluster validation before anything (recover-hosts: reset + validation of both hosts) $(date -u +%FT%TZ)"
 mkdir -p "$OUT"
 HOSTS="${nodes[0]},${nodes[1]}" bash -ic "${FABRIC_VALIDATE_COMMAND:-recover-hosts}" > "$OUT/validate-initial.log" 2>&1; vrc=$?
