@@ -154,6 +154,15 @@ class Flux2VaeDecoder(Module):
         # not whole tiles, which the warm size (1024x1024) does not have.
         warm_token_gather(ctx, channel_counts[0])
         warm_zero_padding(ctx)
+        # And padding_masks' programs, which a warm size that splits evenly
+        # over the devices does not run. Upsample's program serves every size
+        # with more rows per device than the grid has cores; this one has two
+        # rows of that many pixels.
+        if ctx.h_factor > 1 or ctx.w_factor > 1:
+            grid = ctx.device.compute_with_storage_grid_size()
+            width = ctx.w_factor * grid.x * grid.y + 1
+            for mask in self.padding_masks(height=ctx.h_factor + 1, width=width):
+                ttnn.deallocate(mask)
 
     def attention_tokens(self, image_size: tuple[int, int]) -> int:
         """Return the tokens per device of the mid block's attention for an
@@ -245,26 +254,33 @@ class Flux2VaeDecoder(Module):
         padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
         if (padded_h, padded_w) == (height, width):
             return None
+        # Only the latent's mask is uploaded, [1, local H, local W, 32] per
+        # device in row major, the 32 channels alike. Each resolution's mask is
+        # the previous one's nearest upsample, as each local block of the image
+        # doubles, so the larger ones are built on the device; host-built tiled
+        # masks of [H * W, 1] move 32 times their size per device, about 2 s at
+        # 3600x4640 on a 4x8 mesh. Every op serves every size with one program.
+        image = torch.arange(padded_h)[:, None] < height
+        image = image & (torch.arange(padded_w)[None, :] < width)
+        mask = tensor.from_torch(
+            image[None, :, :, None].expand(1, padded_h, padded_w, ttnn.TILE_SIZE).to(torch.bfloat16),
+            device=self._ctx.device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_axes=(None, self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None),
+        )
         masks = []
         for level in range(len(self.up_blocks)):
-            scale = 2**level
-            rows = torch.arange(padded_h * scale) < height * scale
-            cols = torch.arange(padded_w * scale) < width * scale
-            image = (rows[:, None] & cols[None, :]).to(torch.bfloat16)
-            local_h, local_w = padded_h * scale // h_factor, padded_w * scale // w_factor
-            # [h_factor, w_factor, local H * local W, 1], each device's block of
-            # the image, flattened.
-            blocks = image.reshape(h_factor, local_h, w_factor, local_w).permute(0, 2, 1, 3)
-            blocks = blocks.reshape(h_factor, w_factor, local_h * local_w, 1)
-            # The masks are tilized on the host, since tilizing on the device
-            # would compile a program per size.
-            host = tensor.from_torch(
-                blocks,
-                device=self._ctx.device,
-                mesh_axes=(self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None, None),
-                on_host=True,
-            )
-            masks.append(ttnn.to_device(host, self._ctx.device))
+            if level > 0:
+                previous = mask
+                mask = ttnn.upsample(previous, scale_factor=2, runtime_shapes=True)
+                ttnn.deallocate(previous)
+            n, local_h, local_w, c = mask.shape
+            flat = ttnn.reshape(mask, (n, 1, local_h * local_w, c))
+            flat = ttnn.to_layout(flat, ttnn.TILE_LAYOUT, runtime_shapes=True)
+            # [1, 1, H * W, 1] over the same tiles: where broadcasts its first
+            # column, which the other 31 equal.
+            masks.append(ttnn.reshape(flat, (n, 1, local_h * local_w, 1), flat.padded_shape))
+        ttnn.deallocate(mask)
         return tuple(masks)
 
     def padded_to_real_ratio(self, *, height: int, width: int) -> float:
