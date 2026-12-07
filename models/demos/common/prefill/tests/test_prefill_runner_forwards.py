@@ -3,6 +3,7 @@
 
 """Host-only: the runner's request loop over packed forwards, with the socket and runtime faked."""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from models.demos.common.prefill.prefill_chunk import (
     sentinel_words,
 )
 from models.demos.common.prefill.runners import prefill_runner as runner
+from models.demos.common.prefill.runners.layer_completion_ring_reader import LayerCompletionRingReader
 from models.demos.common.prefill.runners.stage_layout import StageLayout
 
 C, SP, F = 1024, 8, 4
@@ -338,6 +340,60 @@ def test_per_chunk_forwards_run_each_chunk_once(loop, monkeypatch):
     assert runtime.calls == list(zip(_request_ids(FORWARDS), (c for f in FORWARDS for c in f)))
 
 
+@pytest.mark.parametrize(
+    "max_refs, first_rank, has_hook, attached",
+    [(2, True, True, True), (0, True, True, False), (2, False, True, False), (2, True, False, False)],
+    ids=["first_rank_with_media", "no_media", "later_rank", "runtime_without_hook"],
+)
+def test_d2h_first_rank_with_media_gets_a_failure_sink(monkeypatch, max_refs, first_rank, has_hook, attached):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", max_refs)
+    sinks = []
+    runtime = SimpleNamespace(config=SimpleNamespace(is_first_rank=first_rank))
+    if has_hook:
+        runtime.set_chunk_failure_sink = sinks.append
+    producer = runner._attach_media_failure_sink(runtime, lambda: "producer")
+    assert [type(s) for s in sinks] == ([runner.LayerCompletionRingWriter] if attached else [])
+    assert producer == ("producer" if attached else None)
+
+
+def test_d2h_failed_record_and_device_acks_share_the_ring(monkeypatch):
+    """With D2H acks, stage 0's ring has two producers: the device's layer acks (LayerAckService) and the host writer
+    _attach_media_failure_sink connects, whose failed-chunk record goes before the forward's first layer. The reader
+    completes the failed chunk as failed with all its layers, and the other chunk as it is."""
+    from ttnn._experimental.layer_completion import LayerCompletionQueue
+
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    name = f"/tt_lcq_failure_sink_test_{os.getpid()}"
+    if os.path.exists(f"/dev/shm{name}"):  # left by a killed run
+        os.remove(f"/dev/shm{name}")
+    queues = [LayerCompletionQueue.create(name, 4)]
+    ring = queues[0]
+    sinks = []
+    runtime = SimpleNamespace(config=SimpleNamespace(is_first_rank=True), set_chunk_failure_sink=sinks.append)
+
+    def connect():
+        queues.append(LayerCompletionQueue.connect(name, connect_timeout_ms=1000))
+        return queues[-1]
+
+    try:
+        runner._attach_media_failure_sink(runtime, connect)
+        device = connect()
+        sinks[0].chunk_failed(slot_id=5, pos_start=0, pos_end=C)
+        for layer in range(4):
+            for slot_id in (5, 6):
+                assert device.try_push(slot_id=slot_id, pos_start=0, pos_end=C, layer_start=layer, layer_end=layer + 1)
+        completed = []
+        reader = LayerCompletionRingReader(
+            ring, num_layers=4, on_chunk_complete=lambda key, cov: completed.append((key, cov.failed))
+        )
+        while reader.step():
+            pass
+    finally:
+        for queue in reversed(queues):  # the owner, shut down last, unlinks the segment
+            queue.shutdown()
+    assert completed == [((5, 0, C), True), ((6, 0, C), False)]
+
+
 def test_per_chunk_forwards_pass_each_chunk_its_media_refs(monkeypatch):
     _configure(monkeypatch, supports_packed_forward=False)
     monkeypatch.setattr(runner, "_chunk_rows", lambda inp, k, rows: _Tensor())
@@ -626,3 +682,12 @@ def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_er
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
     with expect_error(RuntimeError, "DIFFERENT prefill configs"):
         runner._assert_ranks_agree_on_config(1, 2)
+
+
+def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
+    runner._check_media_first_stage_hosts(StageLayout((1, 2)))
+    with expect_error(RuntimeError, "needs the first stage on one host, not 2"):
+        runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    runner._check_media_first_stage_hosts(StageLayout((2, 1)))
