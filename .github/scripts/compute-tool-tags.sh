@@ -46,6 +46,7 @@ CURL_VERSION=$(grep -E "^ARG CURL_VERSION=" dockerfile/Dockerfile.tools | head -
 OPENMPI_VERSION=$(grep -E "^ARG OMPI_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 SFPI_VERSION=$(grep -E "^sfpi_version=" tt_metal/sfpi-version | cut -d"'" -f2)
 ORAS_VERSION=$(grep -E "^ARG ORAS_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
+WHEELHOUSE_VERSION=$(grep -E "^ARG WHEELHOUSE_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 SYFT_SCANNER_VERSION=$(grep -E "^ARG SYFT_SCANNER_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 DOCKERFILE_FRONTEND_VERSION=$(grep -E "^ARG DOCKERFILE_FRONTEND_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 
@@ -82,10 +83,25 @@ done
 
 # sfpi and openmpi read configuration from files of their own as well.
 SFPI_HASH=$(cat dockerfile/scripts/install-sfpi.sh tt_metal/sfpi-version | sha1sum | cut -d' ' -f1 | head -c 12)
+# The openmpi layer is built by three scripts, not one: UCX and Slurm are built
+# into the same prefix before OpenMPI is configured against them. install-ucx.sh
+# was missing here, so editing it - which the riscv64 cross build does - left the
+# tag unchanged and the stale image reused.
 OPENMPI_HASH=$({
-    cat dockerfile/scripts/install-openmpi.sh .github/scripts/install-slurm.sh
+    cat dockerfile/scripts/install-openmpi.sh \
+        dockerfile/scripts/install-ucx.sh \
+        .github/scripts/install-slurm.sh
     tool_args ompi
     tool_args ucx
+} | sha1sum | cut -d' ' -f1 | head -c 12)
+
+# wheelhouse mirrors pinned wheels rather than building anything, so its
+# content is fully determined by the manifest plus the script that fetches it.
+# It does not source lib-tool-arch.sh, which is why it sits outside the loop
+# below: the wheels are selected by the manifest's own platform tags, not by
+# the architecture the layer happens to be built on.
+WHEELHOUSE_HASH=$({
+    cat dockerfile/scripts/fetch-riscv64-wheels.sh dockerfile/riscv64-wheels-cp312.txt
 } | sha1sum | cut -d' ' -f1 | head -c 12)
 
 # Every tool's install path now depends on lib-tool-arch.sh, so it feeds every
@@ -118,6 +134,7 @@ jq -n \
   --arg sfpi "${BASE}/sfpi:${SFPI_VERSION}-${SFPI_HASH}${SUFFIX}" \
   --arg openmpi "${BASE}/openmpi:${OPENMPI_VERSION}-${OPENMPI_HASH}${SUFFIX}" \
   --arg oras "${BASE}/oras:${ORAS_VERSION}-${ORAS_HASH}${SUFFIX}" \
+  --arg wheelhouse "${BASE}/wheelhouse:${WHEELHOUSE_VERSION}-${WHEELHOUSE_HASH}${SUFFIX}" \
   --arg syftscanner "${BASE}/syft-scanner:${SYFT_SCANNER_VERSION}${SUFFIX}" \
   --arg dockerfilefrontend "${BASE}/dockerfile-frontend:${DOCKERFILE_FRONTEND_VERSION}${SUFFIX}" \
   '{
@@ -134,6 +151,7 @@ jq -n \
     "sfpi-tag": $sfpi,
     "openmpi-tag": $openmpi,
     "oras-tag": $oras,
+    "wheelhouse-tag": $wheelhouse,
     "syft-scanner-tag": $syftscanner,
     "dockerfile-frontend-tag": $dockerfilefrontend
   }'

@@ -1,0 +1,49 @@
+# Pinned riscv64 CPython 3.12 wheels for the release image's virtualenv.
+#
+# Why this file exists
+# --------------------
+# The ttnn wheel's dependency closure contains eight packages that ship
+# compiled extensions. PyPI publishes no riscv64 wheel for any of them, so a
+# plain `uv pip install ttnn-*.whl` inside the riscv64 release image falls back
+# to building each one from its sdist - under emulation, on a runner, every
+# single build. numpy and pandas alone are the better part of an hour.
+#
+# The RISE project (the RISC-V Software Ecosystem, a Linux Foundation project)
+# builds these on native riscv64 hardware and publishes them to a GitLab
+# package index. We mirror that output rather than depend on it at build time:
+# the wheelhouse tool layer downloads these files once, verifies each against
+# the hash below, and publishes them to Tenstorrent's own registry as a
+# content-addressed tool image like every other tool layer. The release build
+# then installs from that image and reaches no third-party index at all.
+#
+# Upstream index (fetched by dockerfile/scripts/fetch-riscv64-wheels.sh):
+#   https://gitlab.com/api/v4/projects/56254198/packages/pypi/simple
+#
+# Why cp312 specifically
+# ----------------------
+# riscv64 release images are restricted to Ubuntu 24.04 (see
+# publish-release-image-wrapper.yaml), which pins PYTHON_VERSION to 3.12, and
+# uv's managed Python has no riscv64 3.10 build. These wheels are cp312-only
+# and the fetch script refuses anything else, so a future Python bump fails
+# loudly here instead of silently falling back to sdist builds.
+#
+# Updating
+# --------
+# Re-resolve against the index above, replace the lines, and bump
+# ARG WHEELHOUSE_VERSION in Dockerfile.tools so the tool tag moves. The URLs
+# are themselves content-addressed by sha256, so a changed hash is a changed
+# URL: a tampered file cannot be served under the same name.
+#
+# Format: <sha256>  <url>
+#
+# numpy is held below 2.0 because that is what the ttnn wheel's metadata asks
+# for; the others are the newest riscv64 build the index carries that resolves
+# against it.
+bc46e962cac10eefc78cc5371d213ad1d0168a84ddebd242f91b098e6ea2f03e  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/bc46e962cac10eefc78cc5371d213ad1d0168a84ddebd242f91b098e6ea2f03e/numpy-1.26.4-cp312-cp312-linux_riscv64.whl
+ecf354c0d41ef695a5130d66dc867cd8e70beb22478dbe25671d0db5ceaf1694  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/ecf354c0d41ef695a5130d66dc867cd8e70beb22478dbe25671d0db5ceaf1694/pandas-2.3.3-cp312-cp312-manylinux_2_34_riscv64.manylinux_2_39_riscv64.whl
+a23886716eafd7e12988527c2e109f36c604e310f38e5d71641403fc417b4439  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/a23886716eafd7e12988527c2e109f36c604e310f38e5d71641403fc417b4439/pyyaml-6.0.3-cp312-cp312-manylinux_2_31_riscv64.manylinux_2_39_riscv64.whl
+071d56bd95705714b7989ab7235ee5f2d3220ef556f03fd3c79ab14aa324cbbf  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/071d56bd95705714b7989ab7235ee5f2d3220ef556f03fd3c79ab14aa324cbbf/pillow-12.2.0-cp312-cp312-manylinux_2_38_riscv64.manylinux_2_39_riscv64.whl
+bfa54241e45b13efaceba851d068dbb5811d13ae526f84b85376da02e85f4e5d  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/bfa54241e45b13efaceba851d068dbb5811d13ae526f84b85376da02e85f4e5d/matplotlib-3.10.9-cp312-cp312-manylinux_2_39_riscv64.whl
+508615db72e520b224940bfe37a357c3118ed404b625b2d74fcbc13ac02a1504  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/508615db72e520b224940bfe37a357c3118ed404b625b2d74fcbc13ac02a1504/contourpy-1.3.3-cp312-cp312-manylinux_2_39_riscv64.whl
+98e38f0e77c98369f6dff9a1f6bff0e4ed1c42c9fc7ee3b6c70cb29e733668dc  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/98e38f0e77c98369f6dff9a1f6bff0e4ed1c42c9fc7ee3b6c70cb29e733668dc/kiwisolver-1.4.9-cp312-cp312-manylinux_2_39_riscv64.whl
+11edfd01cc57295fa1c4bc33e501478a4daf18e5a3809b2a1ddb5939b1c9a702  https://gitlab.com/api/v4/projects/56254198/packages/pypi/files/11edfd01cc57295fa1c4bc33e501478a4daf18e5a3809b2a1ddb5939b1c9a702/ml_dtypes-0.5.4-cp312-cp312-manylinux_2_31_riscv64.manylinux_2_39_riscv64.whl

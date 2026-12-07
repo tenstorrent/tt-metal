@@ -45,6 +45,7 @@ jobs:
       runs-on: ${{ steps.resolve.outputs.runs-on }}
       tool-runs-on: ${{ steps.resolve.outputs.tool-runs-on }}
       emulate: ${{ steps.resolve.outputs.emulate }}
+      images: ${{ steps.resolve.outputs.images }}
     steps:
       - name: Resolve toolchain and runner
         id: resolve
@@ -54,6 +55,8 @@ jobs:
           # cross-compiled on an amd64 runner and only the image assembly is
           # emulated. amd64 and arm64 build natively and leave it false.
           EMULATE=false
+          # Both release images, unless an architecture cannot build one.
+          IMAGES='["release","release-models"]'
           case "${{ inputs.architecture }}" in
             amd64)
               echo "toolchain=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
@@ -77,8 +80,27 @@ jobs:
               # to run on the build host.
               echo "toolchain=cmake/riscv64-linux-clang-20-cross-toolchain.cmake" >> "$GITHUB_OUTPUT"
               DEFAULT_RUNNER=tt-ubuntu-2204-large-stable
-              TOOL_RUNNER=ubuntu-latest
+              # The other architectures build their tool layers natively, so a
+              # shared runner is plenty. riscv64's are emulated, and that is
+              # the slowest thing in this whole pipeline: openmpi took 1h57m on
+              # 20 cores, and most of the rest of the set is minutes. On a
+              # 4-core shared runner that risks the 6-hour job limit, so send
+              # these to the pool with the cores. They are content-addressed
+              # and so only rebuild when a tool version actually moves.
+              TOOL_RUNNER=tt-ubuntu-2204-large-stable
               EMULATE=true
+              # release-models is not buildable here, and not for want of
+              # trying. Unlike `release`, which installs a wheel built
+              # elsewhere, release-models clones tt-metal and runs
+              # ./build_metal.sh INSIDE the image - so on riscv64 that is a
+              # full tt-metal compile under emulation, which measured ~8x
+              # native on this project's own tool builds. It then runs
+              # create_venv.sh, whose requirements-dev.txt has 75 direct
+              # entries, most with no riscv64 wheel on PyPI and several needing
+              # a Rust toolchain. Together that is far past the six-hour job
+              # limit, so publish the release image alone rather than fail the
+              # whole run after burning a day of runner time.
+              IMAGES='["release"]'
               # The release image builds its venv with uv's managed Python,
               # and astral-sh/python-build-standalone publishes riscv64 builds
               # only from 3.11 up. Ubuntu 22.04 would ask for 3.10 and fail
@@ -102,11 +124,12 @@ jobs:
           fi
           {
             echo "runs-on=$RUNNER"
-            # The tool layers are small, so they build on a shared runner
-            # rather than the large pool the wheel needs - still a native one
-            # wherever the architecture has one.
+            # The tool layers are small where they are native, so those
+            # build on a shared runner rather than the large pool the wheel
+            # needs. Emulated ones override TOOL_RUNNER above.
             echo "tool-runs-on=${TOOL_RUNNER:-$RUNNER}"
             echo "emulate=$EMULATE"
+            echo "images=$IMAGES"
           } >> "$GITHUB_OUTPUT"
 
   # Tool layers are per-architecture, so an architecture nothing has published
@@ -137,9 +160,15 @@ jobs:
         id: data
         env:
           ARCHITECTURE: ${{ inputs.architecture }}
+          IMAGES: ${{ needs.resolve-architecture.outputs.images }}
         run: |
           set -euo pipefail
-          TOOL_DATA=$(.github/scripts/compute-tool-data.sh "$GITHUB_REPOSITORY" --arch "$ARCHITECTURE")
+          # Only the tool layers the images this run publishes actually copy.
+          # riscv64 publishes `release` alone, so it no longer waits on - or
+          # fails to build - the nine layers only the CI and developer images
+          # use.
+          TARGETS=$(echo "$IMAGES" | jq -r 'join(" ")')
+          TOOL_DATA=$(.github/scripts/compute-tool-data.sh "$GITHUB_REPOSITORY" --arch "$ARCHITECTURE" --targets "$TARGETS")
           {
             echo "tool_data<<EOJSON"
             echo "$TOOL_DATA"
@@ -191,7 +220,7 @@ jobs:
   publish-release-image:
     strategy:
       matrix:
-        image: [release, release-models]
+        image: ${{ fromJson(needs.resolve-architecture.outputs.images) }}
     uses: ./.github/workflows/publish-release-image.yaml
     permissions:
       packages: write

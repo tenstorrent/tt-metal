@@ -81,6 +81,7 @@ FROM scratch AS zstd-layer
 FROM scratch AS curl-layer
 FROM scratch AS sfpi-layer
 FROM scratch AS openmpi-layer
+FROM scratch AS wheelhouse-layer
 FROM scratch AS ci-build-venv-layer
 FROM scratch AS ci-test-venv-layer
 
@@ -156,10 +157,19 @@ RUN test -x /usr/local/bin/cmake || { echo "ERROR: cmake not found in cmake-laye
 # UCX links libmpi.so against libibverbs/librdmacm/libnuma. These live in `base`, not in
 # a CI stage: release, mig-client and release-models all derive straight from base, and
 # without them libmpi.so fails to load in exactly the images that ship.
+#
+# libevent is in the same DT_NEEDED list and was only ever present by accident:
+# nothing in install_dependencies.sh asks for it, and whether it arrives as
+# some other package's dependency differs by architecture. On riscv64 it does
+# not arrive at all, and libmpi.so then fails to load with "libevent_core-2.1
+# .so.7: cannot open shared object file". Listing it is the same fix, for the
+# same reason, as the three above.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libibverbs1 \
     librdmacm1 \
     libnuma1 \
+    libevent-core-2.1-7 \
+    libevent-pthreads-2.1-7 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Auto-detect Python version from Ubuntu version if not explicitly provided
@@ -451,15 +461,17 @@ ADD $WHEEL_FILENAME $WHEEL_FILENAME
 # or security-sensitive deployments. Consider using user-specific venvs in those cases.
 # Patch relocatable venv activate for POSIX sh (Docker RUN uses /bin/sh)
 COPY /scripts/patch_activate_posix.sh /opt/tt_metal_infra/scripts/patch_activate_posix.sh
-RUN umask 000 && \
-    uv venv --python "$PYTHON_VERSION" --link-mode copy --managed-python --relocatable "$PYTHON_ENV_DIR" && \
-    /bin/sh /opt/tt_metal_infra/scripts/patch_activate_posix.sh "$PYTHON_ENV_DIR" && \
-    umask 002 && \
-    echo "source $PYTHON_ENV_DIR/bin/activate" >> /etc/bash.bashrc && \
-    mkdir -p /etc && \
-    echo "[global]\nextra-index-url = https://download.pytorch.org/whl/cpu" > /etc/pip.conf && \
-    umask 000 && \
-    uv pip install $WHEEL_FILENAME
+COPY dockerfile/scripts/create-release-venv.sh /opt/tt_metal_infra/scripts/create-release-venv.sh
+# Mirrored riscv64 wheels for the eight compiled packages PyPI has no riscv64
+# build of. Empty on amd64 and arm64, which resolve everything from PyPI - the
+# COPY stays unconditional so there is one code path to reason about.
+COPY --from=wheelhouse-layer --link /install/wheelhouse/ /opt/tt_metal_infra/wheelhouse/
+ARG TARGETARCH
+RUN TARGET_ARCH="${TARGETARCH}" \
+    PYTHON_VERSION="${PYTHON_VERSION}" \
+    PYTHON_ENV_DIR="${PYTHON_ENV_DIR}" \
+    WHEEL_FILENAME="${WHEEL_FILENAME}" \
+    /bin/bash /opt/tt_metal_infra/scripts/create-release-venv.sh
 
 # -----------------------------------------------------------------------------
 # Disaggregated-prefill client source (selected by Python version)

@@ -119,6 +119,12 @@ ARG SYFT_SCANNER_DIGEST=sha256:79e7b013cbec16bbb436f312819a49a4a57752b2270c1a933
 ARG DOCKERFILE_FRONTEND_VERSION=1.25
 ARG DOCKERFILE_FRONTEND_DIGEST=sha256:0adf442eae370b6087e08edc7c50b552d80ddf261576f4ebd6421006b2461f12
 
+# Revision of dockerfile/riscv64-wheels-cp312.txt. The manifest pins each wheel
+# by sha256, so this is not a package version - it is the knob that moves the
+# wheelhouse tool tag when the pinned set changes. Bump it whenever that file
+# is edited.
+ARG WHEELHOUSE_VERSION=1
+
 # NOTE: SFPI version/hash are NOT defined here as ARGs.
 # The single source of truth for SFPI version information is:
 #   - tt_metal/sfpi-version (version number, hashes for all platforms)
@@ -635,7 +641,7 @@ COPY --from=sfpi-builder /install/ /install/
 # which produces /opt/openmpi-<tag>-ulfm/ in the final image.
 #############################################################
 
-FROM manylinux-base AS openmpi-builder
+FROM manylinux-base AS openmpi-builder-native
 ARG OMPI_VERSION
 ARG OMPI_COMMIT_SHA
 ARG UCX_VERSION
@@ -705,6 +711,109 @@ RUN OMPI_VERSION=${OMPI_VERSION} \
     INSTALL_DIR=/opt \
     /bin/bash /tmp/install-openmpi.sh
 
+#############################################################
+# OpenMPI, cross-built for riscv64
+#
+# Emulated, this layer took 1h57m on 20 cores - the single most expensive
+# thing in the riscv64 pipeline. Almost none of that is compilation: UCX's
+# and OpenMPI's configure scripts, and OpenMPI's autogen.pl, are thousands of
+# small compile-link-run probes, which is the workload QEMU is worst at.
+#
+# So run the toolchain natively and give it a riscv64 sysroot. The sysroot is
+# assembled by the target distribution's own dnf, in an emulated container,
+# which costs about 45s and is the only emulated step left; the glibc the
+# result is built against is therefore exactly the one the native build used.
+#############################################################
+
+FROM manylinux-riscv64 AS openmpi-sysroot
+# Same repo fix-up as the native builder (see above); Rocky 10 has no baseurl
+# to restore, so this is a no-op there and kept only for symmetry.
+RUN FILES=(/etc/yum.repos.d/*.repo) && \
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
+# The target-side libraries OpenMPI and UCX link against. Headers and
+# libraries only - nothing here is ever executed.
+RUN dnf install -y --setopt=install_weak_deps=False \
+        glibc-devel \
+        hwloc-devel \
+        libevent-devel \
+        numactl-devel \
+        zlib-devel \
+        libibverbs-devel \
+        librdmacm-devel \
+        rdma-core-devel \
+    && dnf clean all
+
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/ubuntu:24.04 AS openmpi-builder-cross
+ARG OMPI_VERSION
+ARG OMPI_COMMIT_SHA
+ARG UCX_VERSION
+ARG UCX_SHA256
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# The cross toolchain plus what autogen.pl and the configure scripts need.
+# No gfortran: MPI's Fortran bindings cannot be configured cross (see
+# install-openmpi.sh), so this build disables them.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        autoconf \
+        automake \
+        bison \
+        bzip2 \
+        ca-certificates \
+        curl \
+        file \
+        flex \
+        g++-riscv64-linux-gnu \
+        gawk \
+        gcc-riscv64-linux-gnu \
+        git \
+        libtool \
+        m4 \
+        make \
+        perl \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The sysroot. Rocky keeps /lib and /lib64 as symlinks into /usr, and the
+# dynamic linker is named through /lib, so recreate both or the link step
+# fails with "cannot find /lib/ld-linux-riscv64-lp64d.so.1 inside /sysroot".
+ENV CROSS_SYSROOT=/sysroot
+ENV CROSS_HOST=riscv64-linux-gnu
+COPY --from=openmpi-sysroot /usr/include/ /sysroot/usr/include/
+COPY --from=openmpi-sysroot /usr/lib/ /sysroot/usr/lib/
+COPY --from=openmpi-sysroot /usr/lib64/ /sysroot/usr/lib64/
+RUN ln -s usr/lib /sysroot/lib && ln -s usr/lib64 /sysroot/lib64
+
+# zstd for the target, from the same stage the native builder uses. Landing it
+# under the sysroot's /usr is what lets --sysroot find it without extra flags.
+COPY --from=zstd-builder /install/ /sysroot/usr/
+
+COPY .github/scripts/install-slurm.sh /tmp/install-slurm.sh
+RUN /bin/bash /tmp/install-slurm.sh
+
+COPY dockerfile/scripts/install-ucx.sh /tmp/install-ucx.sh
+RUN UCX_VERSION=${UCX_VERSION} \
+    UCX_SHA256=${UCX_SHA256} \
+    UCX_PREFIX=/opt/openmpi-${OMPI_VERSION}-ulfm \
+    UCX_JOBS=$(nproc) \
+    /bin/bash /tmp/install-ucx.sh
+
+COPY dockerfile/scripts/install-openmpi.sh /tmp/install-openmpi.sh
+RUN OMPI_VERSION=${OMPI_VERSION} \
+    OMPI_COMMIT_SHA=${OMPI_COMMIT_SHA} \
+    UCX_PREFIX=/opt/openmpi-${OMPI_VERSION}-ulfm \
+    INSTALL_DIR=/opt \
+    /bin/bash /tmp/install-openmpi.sh
+
+# amd64 and arm64 have runners of their own, so they build natively and the
+# cross stages above are pruned from their graph.
+FROM openmpi-builder-native AS openmpi-builder-amd64
+FROM openmpi-builder-native AS openmpi-builder-arm64
+FROM openmpi-builder-cross AS openmpi-builder-riscv64
+FROM openmpi-builder-${TARGETARCH} AS openmpi-builder
+
 # Destination path must match consumers: Dockerfile copies /install/ to /opt/, yielding /opt/openmpi-<tag>-ulfm/
 FROM scratch AS openmpi
 ARG OMPI_VERSION
@@ -746,6 +855,46 @@ LABEL org.opencontainers.image.description="oras - OCI Registry As Storage CLI"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${ORAS_VERSION}"
 COPY --from=oras-builder /install/ /install/
+
+#############################################################
+# wheelhouse - pinned riscv64 Python wheels for the release venv
+#
+# The ttnn wheel pulls in eight packages with compiled extensions that PyPI
+# has no riscv64 build of. Without this layer the emulated release build
+# compiles every one of them from its sdist; numpy and pandas alone are most
+# of an hour. See dockerfile/riscv64-wheels-cp312.txt for what is pinned and
+# where it comes from.
+#
+# Mirroring a wheel is a download and a checksum, not a build, so every stage
+# here is pinned to $BUILDPLATFORM: this tool layer is never emulated, on any
+# target architecture. amd64 and arm64 install from PyPI as before and get an
+# empty wheelhouse, which keeps the release stage's COPY the same everywhere.
+#
+# Outputs: /install/wheelhouse/*.whl
+#############################################################
+
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS wheelhouse-empty
+RUN mkdir -p /install/wheelhouse
+
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS wheelhouse-mirror
+RUN apk add --no-cache bash curl coreutils findutils
+COPY dockerfile/riscv64-wheels-cp312.txt /tmp/riscv64-wheels-cp312.txt
+COPY dockerfile/scripts/fetch-riscv64-wheels.sh /tmp/fetch-riscv64-wheels.sh
+RUN /bin/bash /tmp/fetch-riscv64-wheels.sh \
+    /tmp/riscv64-wheels-cp312.txt \
+    /install/wheelhouse
+
+FROM wheelhouse-empty AS wheelhouse-builder-amd64
+FROM wheelhouse-empty AS wheelhouse-builder-arm64
+FROM wheelhouse-mirror AS wheelhouse-builder-riscv64
+FROM wheelhouse-builder-${TARGETARCH} AS wheelhouse-builder
+
+FROM scratch AS wheelhouse
+ARG WHEELHOUSE_VERSION
+LABEL org.opencontainers.image.source="https://gitlab.com/api/v4/projects/56254198/packages/pypi/simple"
+LABEL org.opencontainers.image.description="Pinned riscv64 CPython 3.12 wheels mirrored from the RISE package index"
+LABEL org.opencontainers.image.version="${WHEELHOUSE_VERSION}"
+COPY --from=wheelhouse-builder /install/ /install/
 
 #############################################################
 # syft-scanner - BuildKit's SBOM attestation generator image, re-hosted
