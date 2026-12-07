@@ -41,6 +41,29 @@ B=32).
 - tools/served_check.py `--extra-conc` (more concurrency levels in the speed check).
 
 ## Gates and measurements
-(filled below as they run)
+Host p05t02 (QB2, firmware 19.11), the agentic-models pin tree (plugin f6fe76b, vLLM 0.32, state in model) with this
+model folder; logs under p05t02:~/bringup-qwen4-ab-pins/{devlogs,serve_logs}.
+
+Bucket switch test (tests/test_buckets.py, B=8 generator, 40 greedy steps, logits compared every step):
+| run (UTC) | build | result |
+|---|---|---|
+| bk_t3 13:17 (72269f13520) | plain stacks | B=4 bitwise = B=8; B=2 tokens = but down_b2 near-tie FAIL (0.14 / 0.06); B=1 FAIL step 17 (gap 0.57 / 2.83) |
+| bk_t4 13:27 | + IDDEAL, GDN split 1 | B=1 near-tie PASS at step 22, B=2 unchanged FAIL |
+| bk_t5 13:32 (14188f120c8) | + glue RB >= 4, tiny tiles >= 4 | ALL PASS: B=1 / 2 / 4 logits bitwise = B=8 (40 / 40 steps), every down / up case identical |
+| bk_t6 13:40 | same, GDN split default | ALL PASS bitwise; B=1 6.55 ms |
+| bk_t16b 15:05 (e9d69d52b15) | B=16 generator, buckets 1, 8 | ALL PASS (tokens identical; B=1 / 8 logits bitwise to each other, not to B=16: pcc 0.82) |
+
+Traced step with one active user (ms; bk_t3 / bk_abl / bk_t6): B=1 plain 5.84; + IDDEAL 6.06; + RB 4 glue and 4-row
+tiles only 6.33; both (bitwise) 6.55. B=2 7.28, B=4 8.02, B=8 9.97, B=16 11.68. Switch 70-106 ms (park 4-8 ms,
+restore 62-77 ms). Per extra stack: build ~25 s, capture 0.3-0.6 s, DRAM +17 MB per chip (+0.76 GB for the first B <= 8
+stack under a B 16 / 32 generator: the ng16x GR weights), trace 3.1 / 6.1 / 9.0 / 12.8 / 17.5 MB (B 1 / 2 / 4 / 8 / 16),
+L1 resident 31.5 / 32.4 / 35.1 / 43.2 / 49.7 MB.
+
+Served (tools/served_check.py via serve_run.sh, QWEN4_DECODE_BUCKETS=auto, default hysteresis):
+| run (UTC) | max_num_seqs, buckets | checks | 1 user tok/s, TTFT | 8 users per user / total, TTFT | 16 users |
+|---|---|---|---|---|---|
+| bk_b8 13:57 (2949861ba96) | 8: 1, 2, 4, 8 | ALL PASS | 142.6, 0.47 s | 78.8 / 318, 3.19 s | |
+| bk_b16 15:13 (e9d69d52b15) | 16: 1, 2, 4, 8, 16 | ALL PASS | 134.6, 0.45 s | 79.6 / 323, 3.14 s | 67.9 / 412, 6.18 s |
+Before buckets (pins, max 8): batched_equals_solo / solo_repeat FAIL with plain B=1 buckets; 1 user 84.8 tok/s on B=8.
 
 ## Hours: estimated vs actual
