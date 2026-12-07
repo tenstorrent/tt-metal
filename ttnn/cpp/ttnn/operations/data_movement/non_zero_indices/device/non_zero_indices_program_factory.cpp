@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <ttnn/tensor/types.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
