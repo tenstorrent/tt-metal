@@ -26,6 +26,7 @@ import collections
 import os
 import types
 
+import copy
 import ttnn
 
 from . import _debug
@@ -211,6 +212,21 @@ class AutoMatmulWeight:
     def tile_h_for(self, M):
         return _op().automatmul_input_tile_height(self.layout, M)
 
+    def with_dst(self, dst_fp32):
+        """ISR-7: this weight with the Dst accumulation format a caller's compute_kernel_config asks for (fp32_dest_acc_en):
+        the same device tensor, a layout copy with its own plans (cached on the weight)."""
+        if dst_fp32 == self.layout.dst_fp32:
+            return self
+        cache = self.__dict__.setdefault("_dst_copies", {})
+        w = cache.get(dst_fp32)
+        if w is None:
+            w = copy.copy(self)
+            w.layout = _op().automatmul_layout_dst(self.layout, bool(dst_fp32))
+            w.__dict__.pop("_dst_copies", None)
+            cache[dst_fp32] = w
+        w.W = self.W
+        return w
+
 
 def _pair_parts(weight, nd, mesh_shard_dim):
     if isinstance(weight, list) and all(isinstance(p, (list, tuple)) and len(p) == 2 for p in weight):
@@ -367,7 +383,7 @@ def _raw_weight(t, fidelity):
 
 
 def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activation=None, math_fidelity=None,
-           dtype=None):
+           dtype=None, compute_kernel_config=None):
     """y = act(a @ W).
 
     a: ttnn tensor [..., M, K] (leading dims 1), bfloat16, TILE layout (32x32 tiles, or 8/16-row tiles for M <= 16),
@@ -385,14 +401,26 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        silu(a @ W_gate) * (a @ W_up), [..., M, n]).
     math_fidelity: for a plain ttnn weight only (default HiFi2, as ttnn.linear with a bf16 activation).
     dtype: output dtype, ttnn.bfloat16 (default) or ttnn.float32 (the fp32 accumulator, after the activation).
+    compute_kernel_config: optional, as ttnn.linear's: its math_fidelity (a plain ttnn weight; a prepared weight must
+       match it) and fp32_dest_acc_en (False: a bf16 Dst and bf16 partials, the caller's accuracy choice, as tt-metal;
+       without a config the Dst is fp32). A float32 output keeps the fp32 Dst.
     Returns [..., M, N] (swiglu: [..., M, n]) in dtype, TILE layout with the input's tile height."""
     raw = isinstance(w, ttnn.Tensor)
+    dst_fp32 = True
+    if compute_kernel_config is not None:  # ISR-7: the caller's compute config (fidelity, Dst accumulation format)
+        mf = getattr(compute_kernel_config, "math_fidelity", None)
+        if math_fidelity is None and mf is not None:
+            math_fidelity = mf
+        dst_fp32 = bool(getattr(compute_kernel_config, "fp32_dest_acc_en", True))
     if raw:
         w = _raw_weight(w, math_fidelity)
     elif not isinstance(w, AutoMatmulWeight):
         raise TypeError("w must come from ttnn.experimental.automatmul.prepare_weight or be a ttnn weight tensor")
     elif math_fidelity is not None and _fid_name(math_fidelity) != w.fidelity:
         raise ValueError(f"w was prepared with math_fidelity={w.fidelity}; prepare another copy for {math_fidelity}")
+    w0 = w
+    if not dst_fp32:
+        w = w.with_dst(False)
     try:
         act = _act_arg(activation)
         if _is_swiglu(act) and not w.pairs:
@@ -403,7 +431,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
                                  kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0")
     finally:
         if raw:
-            w.W = None  # the cache does not keep the caller's tensor alive
+            w.W = w0.W = None  # the cache does not keep the caller's tensor alive
     return output_tensor if output_tensor is not None else y
 
 

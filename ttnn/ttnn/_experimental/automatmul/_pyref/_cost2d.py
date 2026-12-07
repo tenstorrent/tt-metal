@@ -248,6 +248,29 @@ CONST = {
                       "1 mis-orders 3 release-vs-previous pairs)"),
     "BW_W_DRAM_BCLK": (236.0, "B/AICLK all cores writing to interleaved DRAM [M] MEAS_dm s1 (236-243)"),
     "BW_W_L1_BCLK": (700.0, "B/AICLK all cores writing to interleaved L1 [M] MEAS_dm s1 (680-722)"),
+    "WR_DOOR_CYC": (45.8, "ISR-7: AICLK cycles per 2 KB write page a DRAM door (and every link of a backed-up write path) "
+                          "passes [M] CLK / N14 W1 (one door alone 45.6-46.0 at 1.35 GHz, a NoC-side pace in cycles): "
+                          "_mode1d.WR_DOOR_CYC / _cost_bands WR_DOOR_CYC, the same measurement"),
+    "WR_FLIT_CYC": (2048 / 64 + 1, "ISR-7d: AICLK cycles a 2 KB write page passing through a NoC link takes: 32 flits of 64 B + "
+                                   "the header flit, one flit per cycle [B] NOC-1 (LINK_B_CLK 64 B/clk). The busiest "
+                                   "link's eject pages take WR_DOOR_CYC each (out_write_cycles). [M] per-core stamps of the "
+                                   "link-bound output phases (exabox 258161 a08u02, 257713 a07u08): gdn_out M=2048 43.6 k "
+                                   "cycles measured vs 43.2 k (640 eject + 420 pass-through pages), lm_head M=1024 70.4 "
+                                   "vs 69.1 k (1024 + 672), qsa_merged M=1024 32.1 vs 32.4 k (480 + 315), l70_ff1_p2k "
+                                   "47.9 vs 47.1 k (741 + 399); door-bound ff2 M=4096 (exabox 257781 a09u08, in place, "
+                                   "out_perm 8; 230 eject + 920 pass-through = 40.9 k < its doors' 920 x 45.8 = 42.1 k): "
+                                   "the bf16-Dst write phase ends <= 43.5 k cycles after the last block's first "
+                                   "subblock"),
+    "RELOAD_D16_SAVE": (113.0, "ISR-7: cycles per reloaded partials tile the last K block saves with a bf16 Dst and bf16 "
+                               "partials (copy_block from 2 KB bf16 tiles) instead of the fp32 ones (4 KB tiles, "
+                               "UnpackToDestFp32) [M] exabox 257781 bh-glx-110-a09u08, per-block compute stamps, fp32 vs bf16 "
+                               "of the same plans: every other K block equal in cycles, the last one 2.72 k (Llama-70B wo, 24 "
+                               "tiles) / 7.93 k (ff1, 70) / 8.49 k (ff2, 78) cycles shorter = 113 / 113 / 109 per tile; the "
+                               "calibrate_clock probe's cycles per pair (32 tiles reloaded per 2048 pairs) 1.72-1.91 lower = "
+                               "110-122 per tile"),
+    "OUT_LINKS": (int(os.environ.get("AMM_2D_OUT_LINKS", "1")), "ISR-7: a DRAM output's write phase priced on its routes "
+                  "(out_write_pages x WR_DOOR_CYC from the first packed subblock; the writer's own round trip per "
+                  "subblock) where the plan knows the die's columns (cfg out_px); 0 = the writer table (W_TAB)"),
 }
 C = {k: v[0] for k, v in CONST.items()}
 
@@ -318,7 +341,8 @@ def contour_from_mb1a(points):
     clock() reads (the probe kernel's power per cycle relative to the contour's reference)."""
     out = {}
     for (dt, fid), pts in points.items():
-        g = [(f, n * f * duty_k(dt, fid, 16 * PHASES[fid] / cyc)) for n, f, cyc in pts]
+        fb = fid.split("|")[0]  # ISR-7: "fid|d16" (the bf16-Dst probe): its fidelity's phases and duty table
+        g = [(f, n * f * duty_k(dt, fb, 16 * PHASES[fb] / cyc)) for n, f, cyc in pts]
         out[(dt, fid)] = censor(g)
     return out
 
@@ -346,11 +370,13 @@ def use_contour(tdp):
     _BC.clear()
 
 
-def clock(dtype, fid, gcyc):
+def clock(dtype, fid, gcyc, dst16=False):
     """AICLK (GHz) at gcyc G busy core-cycles per second (busy-cycle model on the per-precision contour, MEAS_cp s2:
     automatmul's kernel draws the probe kernel's power per busy cycle, 1.00 +- 0.03). Never below F_MIN: the firmware
     holds AICLK at asic_fmin when the load is still above TDP there (CLK)."""
-    pts = TDP.get((dtype, fid)) or TDP.get(("bf8", fid)) or TDP[("bf8", "HiFi2")]
+    # ISR-7: a bf16 Dst reads its own contour (calibrate_clock's "fid|d16" points); without them the fp32 one
+    pts = ((TDP.get((dtype, fid + "|d16")) or TDP.get(("bf8", fid + "|d16"))) if dst16 else None) or \
+        TDP.get((dtype, fid)) or TDP.get(("bf8", fid)) or TDP[("bf8", "HiFi2")]
     f0, g0 = pts[0]
     if gcyc <= g0:  # 1.35 below half the 32-core activity, linear to the 32-core point
         return C["F_MAX"] if gcyc <= g0 / 2 else C["F_MAX"] + (f0 - C["F_MAX"]) * (gcyc - g0 / 2) / (g0 / 2)
@@ -397,7 +423,11 @@ def solve_clock(run, act, f_max=None, tol=5e-4, iters=10, f_lo=None):
 
 
 # ----------------------------------------------------------------------------------------------- compute cycles / pair
-def reload_cycles(tiles):
+def reload_cycles(tiles, dst16=False):
+    """the last K block's reload of the fp32 partials (RELOAD_PTS); ISR-7 dst16: bf16 partials, RELOAD_D16_SAVE less
+    per tile (not below 0)"""
+    if dst16:
+        return max(0.0, reload_cycles(tiles) - C["RELOAD_D16_SAVE"] * tiles)
     if tiles >= 32:
         return 4725.0 + 148.0 * (tiles - 32)
     for (t0, r0), (t1, r1) in zip(RELOAD_PTS, RELOAD_PTS[1:]):
@@ -619,6 +649,61 @@ def _w_cap(mem, col):
     of them for "n0" / "n1"), over the subblock sizes 1 / 2 / 4"""
     n = W_CORES[-1] if col == "max" else W_CORES[-1] / 2
     return max(n * stv * 2048 / W_TAB[(mem, stv)][col][-1] for stv in (1, 2, 4))
+
+
+@lru_cache(maxsize=8192)
+def out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7 / ISR-7d: (pages of the busiest DRAM door, ((eject pages, pass-through pages) of every NoC link)) of one 2D
+    program's DRAM output writes. Core (bx, by) writes output rows by pcm .. and columns nt0 + bx pcn .. (transposed:
+    on logical core (by, bx)); page m Nt_out + c, bank (m Nt_out + c) % 8, or with an in-place interleaved weight's
+    column permutation (AMM_OPAGE: computed column c is output column (c % perm) 8 + c / perm) bank
+    (m Nt_out + c / perm) % 8. Untransposed, grid row 0 and column 0 write on NoC0 (program_2d keeps K1 there), the
+    interior on NoC1; transposed every core on NoC1. Each page runs the dimension-order route from its core (physical
+    column phys_x[logical x], row y + 2) to its bank's door on that NoC (_noc.EP_NOC0 / EP_NOC1); the door counts it,
+    and every router link on the way counts it as an eject page (the link ends at the page's door node) or a
+    pass-through page."""
+    door, ej, ps = {}, {}, {}
+    nbx, nby = -(-Nt // pcn), -(-Mt // pcm)
+    for by in range(nby):
+        for bx in range(nbx):
+            if tr:
+                src, noc = (phys_x[by], bx + 2), 1
+            else:
+                src, noc = (phys_x[bx], by + 2), (0 if (bx == 0 or by == 0) else 1)
+            EP = _noc.EP_NOC0 if noc == 0 else _noc.EP_NOC1
+            hist = [0] * 8
+            for m in range(by * pcm, min(Mt, (by + 1) * pcm)):
+                base = m * Nt_out
+                for n in range(nt0 + bx * pcn, nt0 + min(Nt, (bx + 1) * pcn)):
+                    hist[(base + (n // perm if perm else n)) % 8] += 1
+            for b in range(8):
+                if not hist[b]:
+                    continue
+                d = tuple(EP[b])
+                door[(noc, d)] = door.get((noc, d), 0) + hist[b]
+                for l in _noc.route(noc, src, d):
+                    if l[0] == noc:
+                        tgt = ej if tuple(l[2]) == d else ps
+                        tgt[l] = tgt.get(l, 0) + hist[b]
+    links = tuple((ej.get(l, 0), ps.get(l, 0)) for l in sorted(set(ej) | set(ps)))
+    return max(door.values(), default=0), links
+
+
+def out_write_pages(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7: pages of the busiest resource (a NoC link or a DRAM door) of one 2D program's DRAM output writes."""
+    d, links = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x)
+    return max([d] + [e + p for e, p in links])
+
+
+def out_write_cycles(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x):
+    """ISR-7d: AICLK cycles of the write phase's pacing resource (2 KB pages): the busiest door, WR_DOOR_CYC per page, or
+    the busiest link. A page that leaves a link into its door is held by the door, WR_DOOR_CYC; a page passing through
+    takes its WR_FLIT_CYC flit cycles; on a door-ended link the pass-through pages queue behind the eject pages (a
+    writer's next pages wait for its previous ones: tt-metal's barrier per subblock, and the single request queue of
+    a writer's NoC), so the link's time is eject x WR_DOOR_CYC + pass-through x WR_FLIT_CYC."""
+    d, links = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x)
+    dc, fc = C["WR_DOOR_CYC"], C["WR_FLIT_CYC"]
+    return max(d * dc, max([e * dc + p * fc for e, p in links], default=0.0))
 
 
 def writer_subblock_cycles(mem, st, cores, nbx, nby, writer=None):
@@ -1037,7 +1122,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     blk_cyc = pcm * pcn * ibw * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)
     t_blk = blk_cyc / fk
     nsub = n_subblocks(cfg)
-    rl_cyc = reload_cycles(pcm * pcn) if nb >= 2 else 0.0
+    rl_cyc = reload_cycles(pcm * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     reload = rl_cyc / fk
     # cfg["first_split"] = s (W4b item 2, a candidate needing kernel work in every 2D kernel): the first K block runs as
     # s blocks of ibw / s, so compute starts after a fraction of the first block's reads and multicasts
@@ -1063,6 +1148,15 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     tiles = sh * sw
     osc = cfg.get("oscale", 1.0)  # epilogue hook (_hw.out_scale): output bytes per computed tile vs bf16
     w = writer_subblock_cycles("dram" if dout else "l1", tiles * osc, cores, nbx, nby, "all1" if tr else cfg.get("writer")) / fk
+    # ISR-7: a DRAM output on its routes (cfg out_px: the die's columns): each subblock costs its writer the issue of its
+    # pages and, with tt-metal's ack barrier per subblock, one round trip (MEAS_dm s1 alone: 389 + 48 per page); the
+    # doors and links pace the phase (out_door below). AMM_OUT_PERM_WB's writer flushes: issue only
+    out_door = 0.0
+    if dout and nob == 1 and C["OUT_LINKS"] and cfg.get("out_px"):
+        perm = int(cfg.get("out_perm", 0) or 0)
+        w = (C["C_WPG"] * tiles * osc + (0.0 if perm else C["RTT_W_DRAM_CYC"])) / fk
+        out_door = out_write_cycles(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
+                                    tuple(cfg["out_px"])) * osc / fk
     wdone = []  # nob > 1: when each output block's writes end (they free the output CB for the next block's packs)
     C_end = [0.0] * nbt
 
@@ -1332,6 +1426,10 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         avail = max(avail, last_start + (j + 1) * per_sub) + p_act
         wr = max(wr, avail) + w
     span = max(wr, C_end[-1], avail)
+    if out_door:  # ISR-7: from the first packed subblock the busiest door or link paces the writes (out_write_cycles,
+        # ISR-7d; the kernel writes banks 4-7 on VC 3 on NoC1, AMM_OUT_WVC, so a door row's doors do not block each
+        # other's queues)
+        span = max(span, last_start + per_sub + p_act + out_door)
     rho_new = min(1.0, rd_busy0 / max(1e-9, sum(stream0v)))
 
     # ---- activity for the TDP: compute busy cycles + DRAM bytes + NoC-only bytes
@@ -1480,7 +1578,8 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, f_lo=None, act_c
         T, tm = run(f_at)
         tm.update(dispatch_terms_2d(Mt, Nt, cfg, f_at))  # TRC: reported, not priced (model-like context)
         return T, tm
-    f, T, tm = solve_clock(run, lambda T, tm, f: clock(dtype, fid, tm["busy"] / (T * 1e3)), f_lo=f_lo)
+    d16 = bool(cfg.get("dst16"))  # ISR-7: a bf16 Dst's own contour
+    f, T, tm = solve_clock(run, lambda T, tm, f: clock(dtype, fid, tm["busy"] / (T * 1e3), d16), f_lo=f_lo)
     tm.update(dispatch_terms_2d(Mt, Nt, cfg, f))  # TRC: reported, not priced (model-like context)
     return T, tm
 
@@ -1503,7 +1602,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     din, dout = _io(io)
     cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw)
     blk_cyc = pcm * pcn * ibw * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)
-    rl_cyc = reload_cycles(pcm * pcn) if nb >= 2 else 0.0
+    rl_cyc = reload_cycles(pcm * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     comp_cyc = nob * (nb * blk_cyc + rl_cyc)
     B0 = pcm * ibw * 2048
     nrho = max(1.0, nby / 16.0 + 15.0 / 16.0)
@@ -1527,6 +1626,12 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     tr = bool(cfg.get("tr"))  # PF: the transposed orientation (as simulate)
     w_cyc = writer_subblock_cycles("dram" if dout else "l1", sh * sw * osc, cores, nbx, nby, "all1" if tr else cfg.get("writer"))
     out_cyc = (nbt - 1) * blk_cyc + nsub * w_cyc
+    if dout and nob == 1 and C["OUT_LINKS"] and cfg.get("out_px"):  # ISR-7 (as simulate): own round trip + the routes
+        perm = int(cfg.get("out_perm", 0) or 0)
+        w_cyc = C["C_WPG"] * sh * sw * osc + (0.0 if perm else C["RTT_W_DRAM_CYC"])
+        door = out_write_cycles(Mt, Nt, pcm, pcn, tr, cfg.get("nt0", 0), cfg.get("Nt_full") or Nt, perm,
+                                tuple(cfg["out_px"])) * osc
+        out_cyc = (nbt - 1) * blk_cyc + max(nsub * w_cyc, (blk_cyc + rl_cyc) / nsub + door)
 
     def span_at(f):
         fk = f * 1e3
@@ -1567,7 +1672,8 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     A_b, W_b, O_b = nobw * Mt * Kt * 2048, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * ((A_b if nbx > 1 else 0) + (W_b if nby > 1 else 0) + (0 if din else A_b) + (0 if dout else O_b))
-    h = lambda T: period(span_at(clock(dtype, fid, busy / (T * 1e3))), cores)
+    d16 = bool(cfg.get("dst16"))
+    h = lambda T: period(span_at(clock(dtype, fid, busy / (T * 1e3), d16)), cores)
     hi = h(T0)
     lo = T0
     if hi > T0:
@@ -1578,7 +1684,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
             else:
                 hi = mid
     # with_clock: also the clock at the bound's activity, a lower bracket of the estimate's clock (T >= lo)
-    return (lo, clock(dtype, fid, busy / (lo * 1e3))) if with_clock else lo
+    return (lo, clock(dtype, fid, busy / (lo * 1e3), d16)) if with_clock else lo
 
 
 # ------------------------------------------------------------------------------------------------------------ chooser
@@ -1722,6 +1828,15 @@ def _pref(c, fid):
 
 
 _BC = {}
+OUT_KW = ("out_px", "out_perm", "dst16")
+
+
+def _split_kw(cand_kw):
+    """(candidates() filters, ISR-7 output keys set on every cfg: out_px = the die's physical column of each logical
+    grid column, out_perm = the in-place interleaved weight's output column permutation)"""
+    return ({k: v for k, v in cand_kw.items() if k not in OUT_KW},
+            {k: (tuple(v) if k == "out_px" else (bool(v) if k == "dst16" else int(v))) for k, v in cand_kw.items()
+             if k in OUT_KW and v})
 
 
 def bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, nt0, **cand_kw):
@@ -1731,8 +1846,9 @@ def bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, 
     r = _BC.get(key)
     if r is None:
         r = []
-        for c in candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, **cand_kw):
-            c.update(Nt_full=Nt_full or Nt, nt0=nt0)
+        ckw, okw = _split_kw(cand_kw)
+        for c in candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, **ckw):
+            c.update(Nt_full=Nt_full or Nt, nt0=nt0, **okw)
             r.append((lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, clocked=False), c))
         r.sort(key=lambda p: p[0])
         if len(_BC) > 512:
@@ -1806,7 +1922,7 @@ def _plan(K, N, M, dtype, fid, io="dram", grid=(11, 10), budget=1400 * 1024, w_t
         return memo[key]
 
     def feasible(mt, nt):
-        return any(True for _ in candidates(mt, Kt, nt, fid, w_tb, grid, budget, **cand_kw))
+        return any(True for _ in candidates(mt, Kt, nt, fid, w_tb, grid, budget, **_split_kw(cand_kw)[0]))
 
     lbmin = {}
 

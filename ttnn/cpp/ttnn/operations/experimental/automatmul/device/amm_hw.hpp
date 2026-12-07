@@ -55,6 +55,11 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
 uint32_t out_tile_bytes(uint32_t th, bool fp32_out);
+// ISR-7: fp32 Dst unless the weight's layout asks for a bf16 one (WeightLayout::dst_fp32 false, the caller's
+// compute_kernel_config) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the partials CBs follow
+inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }
+inline uint32_t part_tile_bytes(uint32_t th, bool dst32) { return th * 32 * (dst32 ? 4 : 2); }
+
 
 // all logical cores of the bounding box of `cores`, y-major (bbox_cores)
 std::vector<Core> bbox_cores(const std::vector<Core>& cores);

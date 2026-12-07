@@ -299,11 +299,24 @@ def act_cycles(key, half=False):
 # none) are in DESIGN.md 3.
 
 
-def p32_partials(cc, cb_part=24, cb_recv=25, ncbs=64, odt="bf16"):
+def dst_fp32(w, odt="bf16"):
+    """ISR-7: the Dst accumulates in fp32 unless the weight asks for a bf16 one (w.dst_fp32 False: the caller's
+    compute_kernel_config fp32_dest_acc_en) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the
+    partials CBs (2D / 1D cb 5, BANDS / L1S / ROWS cb_part / cb_recv) follow it (C++ hw::dst_fp32)."""
+    return bool(getattr(w, "dst_fp32", True)) or odt == "fp32"
+
+
+def part_tile_bytes(th, d32):
+    """bytes of one partials tile of th rows: fp32 or bf16 (C++ hw::part_tile_bytes)"""
+    return th * 32 * (4 if d32 else 2)
+
+
+def p32_partials(cc, cb_part=24, cb_recv=25, ncbs=64, odt="bf16", d32=True):
     """The compute config with the fp32 partials CBs unpacked to Dst: the K-split partials (cb_recv) always, the
     spill copy-out (cb_part) for an fp32 output."""
     modes = [ttnn.UnpackToDestMode.Default] * ncbs
-    modes[cb_recv] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if d32:  # ISR-7: bf16 partials (a bf16 Dst) unpack as they are
+        modes[cb_recv] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if odt == "fp32":
         modes[cb_part] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cc.unpack_to_dest_mode = modes

@@ -173,6 +173,7 @@ def program_2d(
     tr=False,
     nob=1,
     nobw=1,
+    dst_fp32=True,
 ):
     """a: [M, K] bf16 tiles; w: weight tensor (interleaved [K, N], or the strip-layout weight for in1='strips');
     out: [M, N] bf16. strips: list of Strip(bank, j, w, c0, off_tiles) when in1='strips'.
@@ -217,7 +218,8 @@ def program_2d(
     assert (nby <= gx and nbx <= gy) if tr else (nbx <= gx and nby <= gy), (nbx, nby, grid, tr)
     num_blocks = Kt // ibw
     l1acc_en = bool(l1acc) and num_blocks > 2
-    in0_tb, out_tb, int_tb = 2048, out_tile_bytes(32, odt), 4096
+    d32 = bool(dst_fp32) or odt == "fp32"  # ISR-7 (_hw.dst_fp32): the partials in the Dst's format
+    in0_tb, out_tb, int_tb = 2048, out_tile_bytes(32, odt), (4096 if d32 else 2048)
     in1_tb = w_tb or TILE_BYTES[w_dtype]
     assert in1_tb % 64 == 0, "tile size not DRAM aligned: the aligned-stride CB logic is not ported"
     dbuf = 2 if num_blocks > 1 else 1
@@ -413,7 +415,8 @@ def program_2d(
         + ([("IN1_STRIPS", "1")] if in1 == "strips" else [])
         + ([("IN1_KPERM", str(kt8)), ("IN1_KPERM_R", str(kr))] if in1 == "strips" and kt8 else [])
     )
-    comp_def = [("FP32_DEST_ACC_EN", "1")] + ([("PACKER_L1_ACC", "1")] if l1acc_en else [])
+    comp_def = ([("FP32_DEST_ACC_EN", "1")] if (dst_fp32 or odt == "fp32") else []) + \
+        ([("PACKER_L1_ACC", "1")] if l1acc_en else [])  # ISR-7: the define only with the fp32 Dst
 
     # --- runtime args
     rt_in0_s, rt_in0_r, rt_in0_ro = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -467,6 +470,8 @@ def program_2d(
         if vc is not None:
             in1_s_def = in1_s_def + [("AMM_IN1_VCMAP", str(sum((vc[b] & 3) << (2 * b) for b in range(8))))]
     perm_def = [("AMM_OUT_PERM_WB", str(out_perm))] if out_perm else []
+    if out.memory_config().buffer_type == ttnn.BufferType.DRAM:  # ISR-7: banks 4-7 on VC 3 on NoC1 (DESIGN 2.24)
+        perm_def = perm_def + [("AMM_OUT_WVC", "1")]
     in1_s_def = in1_s_def + perm_def
     # the in1 receiver-writer: tt-metal's (own copy, kernels/tt_mm2d_in1_receiver_writer.cpp), or automatmul's
     # variant that permutes the output columns
@@ -627,9 +632,10 @@ def program_2d(
         )
         roles.append("in0_ro")
     cc = ttnn.ComputeConfigDescriptor()
-    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[fidelity], True, False, False
+    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[fidelity], d32, False, False
     modes = [ttnn.UnpackToDestMode.Default] * NUM_CBS
-    modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if d32:
+        modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cc.unpack_to_dest_mode = modes
     ks.append(
         ttnn.KernelDescriptor(
@@ -672,7 +678,7 @@ def program_2d(
             total_size=pcm * pcno_cb * out_tb, core_ranges=all_cores, format_descriptors=[fmt(4, odt_ttnn(odt), out_tb)]
         ),
         ttnn.CBDescriptor(
-            total_size=pcm * pcn * int_tb, core_ranges=all_cores, format_descriptors=[fmt(5, ttnn.float32, int_tb)]
+            total_size=pcm * pcn * int_tb, core_ranges=all_cores, format_descriptors=[fmt(5, ttnn.float32 if d32 else ttnn.bfloat16, int_tb)]
         ),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in range(4)]

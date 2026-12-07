@@ -2365,6 +2365,13 @@ def simulate(w, pl, f, c=C, fid=None):
     return end, busy, detail
 
 
+def _dst16(w):
+    """ISR-7: the weight's calls run a bf16 Dst (a caller's fp32_dest_acc_en=False, a bf16 output): _cost2d.clock reads
+    the bf16-Dst contour"""
+    from ._hw import dst_fp32
+    return not dst_fp32(w, getattr(w, "odt", "bf16"))
+
+
 def _activity(w, det, T):
     """G busy core-cycle equivalents per second: compute + DRAM bytes + NoC bytes (MEAS_cp s3)."""
     return (det["busy_cyc"] + C.DRAM_CYC_PER_B * det["dram_bytes"] + C.NOC_CYC_PER_B * det["noc_bytes"]) / (T * 1e3)
@@ -2489,7 +2496,8 @@ def lower_bound(w, pl, c=C):
         noc_b += len(g["rects"]) * NB * m_r * kb * pl["act_tb"]
     act = busy + c.DRAM_CYC_PER_B * dram_b + c.NOC_CYC_PER_B * noc_b
     wdt = dtype_name(w)
-    h = lambda T: max(disp, base + max(l_dram + t_bank, comp_max / (_c2.clock(wdt, w.fidelity, act / (T * 1e3)) * 1e3)))
+    d16 = _dst16(w)  # ISR-7: a bf16 Dst's own contour
+    h = lambda T: max(disp, base + max(l_dram + t_bank, comp_max / (_c2.clock(wdt, w.fidelity, act / (T * 1e3), d16) * 1e3)))
     hi = h(T0)
     if hi <= T0:
         return T0
@@ -2541,7 +2549,7 @@ def estimate_plan(w, pl, c=C):
         end, busy, det = simulate(w, pl, f, c)
         return fixed_us(f, c) + end, det
 
-    f, T, det = _c2.solve_clock(run, lambda T, det, f: _c2.clock(wdt, w.fidelity, _activity(w, det, T)), c.F_MAX,
+    f, T, det = _c2.solve_clock(run, lambda T, det, f: _c2.clock(wdt, w.fidelity, _activity(w, det, T), _dst16(w)), c.F_MAX,
                                 tol=1e-3)
     disp = launch_floor(pl, c)
     det.update(clk=f, dispatch_floor=disp, swap=pl["swap"], act=pl["act"], compact=pl["compact"],
@@ -2711,7 +2719,7 @@ def rows_estimate(w, M, in_l1=False, out_l1=False, c=C, n1_rows=2):
                    t_w=t_w, t_ch=t_ch, comp_max=max(t for _, t in ends), t_out=t_out)
         return T, det
 
-    f, T, det = _c2.solve_clock(run, lambda T, det, f: _c2.clock(wdt, w.fidelity, _activity(w, det, T)), c.F_MAX,
+    f, T, det = _c2.solve_clock(run, lambda T, det, f: _c2.clock(wdt, w.fidelity, _activity(w, det, T), _dst16(w)), c.F_MAX,
                                 tol=1e-3)
     det["clk"] = f
     return T, det

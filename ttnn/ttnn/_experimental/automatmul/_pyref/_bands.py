@@ -31,6 +31,8 @@ import ttnn
 
 from ._hw import (
     KDIR,
+    dst_fp32,
+    part_tile_bytes,
     act_cycles,
     act_defines,
     act_half,
@@ -255,6 +257,9 @@ class AutoMatmulWeight:
     act = None
     # Per call: the output dtype ("bf16" | "fp32", matmul(..., dtype=)); plans and programs are cached per (act, odt).
     odt = "bf16"
+    # ISR-7: the compute's Dst format (C++ WeightLayout::dst_fp32): False when the caller's compute_kernel_config asks
+    # for fp32_dest_acc_en=False (a bf16 Dst and bf16 partials for a bf16 output, _hw.dst_fp32); a copy of the weight
+    dst_fp32 = True
     # A paired weight (prepare_weight(..., swiglu=True)): its columns are gate / up tile pairs [g0 u0 g1 u1 ...], every
     # strip holds whole pairs (even widths), and activation="swiglu" packs silu(g) * u, N / 2 columns. n_half: the
     # logical width of gate (and up).
@@ -819,8 +824,13 @@ class AutoMatmulWeight:
             p = self._plans[key]
             return p if (p is None or bound is None or p.t_us < bound) else None
         Mt = math.ceil(M / 32)
+        # ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
+        from ._cost_bands import geometry
+        from ._hw import dst_fp32
+        okw = dict(out_px=tuple(geometry(self).phys_x[:self.g.x]), out_perm=int(getattr(self, "out_perm", 0) or 0),
+                   dst16=not dst_fp32(self, self.odt))
         r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
-                    budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw())
+                    budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw(), **okw)
         if r is None and bound is not None:
             return None
         self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt, len(r[1]), 0)
@@ -1082,6 +1092,8 @@ class AutoMatmulWeight:
         in1_tiles = kb * max(Dw[w] * w for w in widths)
         wslot = self.ring_slot(widths, Dw, kb, NB)  # slot-padded ring (no common LCM ring): AMM_WSLOT in both kernels
         wslot_def = [("AMM_WSLOT", str(wslot))] if wslot else []
+        d32 = dst_fp32(self, self.odt)  # ISR-7: the partials in the Dst's format (_hw.dst_fp32)
+        ptb, pfmt = part_tile_bytes(th, d32), (ttnn.float32 if d32 else ttnn.bfloat16)
         cbs = [
             ttnn.CBDescriptor(
                 total_size=Da * kb * m_r * act_tb,
@@ -1098,11 +1110,11 @@ class AutoMatmulWeight:
                 ],
             ),
             ttnn.CBDescriptor(
-                total_size=(m_r * wmax if sh["spill"] else 1) * th * 32 * 4,
+                total_size=(m_r * wmax if sh["spill"] else 1) * ptb,
                 core_ranges=everyone,
                 format_descriptors=[
                     ttnn.CBFormatDescriptor(
-                        buffer_index=cb_part, data_format=ttnn.float32, page_size=th * 32 * 4, tile=td
+                        buffer_index=cb_part, data_format=pfmt, page_size=ptb, tile=td
                     )
                 ],
             ),
@@ -1117,11 +1129,11 @@ class AutoMatmulWeight:
         if ks > 1:  # band 0 receives the other bands' fp32 partials here (same L1 address on every core)
             cbs.append(
                 ttnn.CBDescriptor(
-                    total_size=(ks - 1) * m_r * wmax * th * 32 * 4,
+                    total_size=(ks - 1) * m_r * wmax * ptb,
                     core_ranges=everyone,
                     format_descriptors=[
                         ttnn.CBFormatDescriptor(
-                            buffer_index=cb_recv, data_format=ttnn.float32, page_size=th * 32 * 4, tile=td
+                            buffer_index=cb_recv, data_format=pfmt, page_size=ptb, tile=td
                         )
                     ],
                 )
@@ -1276,11 +1288,11 @@ class AutoMatmulWeight:
         cc = ttnn.ComputeConfigDescriptor()
         cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = (
             FID[self.fidelity],
-            True,
+            d32,
             True,
             False,
         )
-        cc = p32_partials(cc, cb_part, cb_recv, odt=self.odt)  # fp32 output: lossless partials copy-out / K-split sum
+        cc = p32_partials(cc, cb_part, cb_recv, odt=self.odt, d32=d32)  # fp32 output: lossless partials copy-out / K-split sum
 
         def subs(w):
             sbw = max(d for d in divisors(w) if d <= 8)
@@ -1416,6 +1428,7 @@ class AutoMatmulWeight:
                         act=self.act,
                         out_perm=self.out_perm,
                         odt=self.odt,
+                        dst_fp32=getattr(self, "dst_fp32", True),
                     )
                     info = {
                         "mode": "2D",

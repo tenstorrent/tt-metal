@@ -285,9 +285,11 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         return std::make_pair(T, d);
     };
     const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
+    const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: a bf16 Dst's own contour
     auto act = [&](double T, const RowsDetail& d, double) {
         return clk::clock(wdt, fid,
-                          (d.busy_cyc + C::DRAM_CYC_PER_B * d.dram_bytes + C::NOC_CYC_PER_B * d.noc_bytes) / (T * 1e3));
+                          (d.busy_cyc + C::DRAM_CYC_PER_B * d.dram_bytes + C::NOC_CYC_PER_B * d.noc_bytes) / (T * 1e3),
+                          d16);
     };
     auto r = clk::solve_clock<RowsDetail>(run, act, C::F_MAX, 1e-3);
     r.state.clk = r.f;

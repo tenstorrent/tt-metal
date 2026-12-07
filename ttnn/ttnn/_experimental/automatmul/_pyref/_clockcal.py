@@ -36,7 +36,11 @@ import ttnn
 from . import _cost2d
 from ._hw import KDIR, num_devices
 
-PRECISIONS = (("bf8", "LoFi"), ("bf8", "HiFi2"), ("bf8", "HiFi4"), ("bf16", "HiFi2"), ("bf16", "HiFi4"), ("bf4", "LoFi"))
+PRECISIONS_FP32 = (("bf8", "LoFi"), ("bf8", "HiFi2"), ("bf8", "HiFi4"), ("bf16", "HiFi2"), ("bf16", "HiFi4"), ("bf4", "LoFi"))
+# ISR-7: the same probe with a bf16 Dst and bf16 partials (a caller's fp32_dest_acc_en=False), key "dtype|fid|d16":
+# its own contour points (_cost2d.clock(..., dst16=True) reads them; without them the fp32 points)
+PRECISIONS_D16 = tuple((d, f + "|d16") for d, f in PRECISIONS_FP32)
+PRECISIONS = PRECISIONS_FP32 + PRECISIONS_D16
 # 66 / 77 (ISR item 4, 2026-12-05): a 75 W Galaxy chip reaches the clamp between 55 and 88 cores.
 CORES = (16, 32, 55, 66, 77, 88, 99, 110, 120)  # 99 (CLK): a die whose 110-core point sits on the 0.800 GHz clamp still has a
 # measured point between 88 cores and the clamp (_cost2d.censor turns the clamped one into a bound). 16 and 120 (GLX,
@@ -69,6 +73,8 @@ _SEEN = {}  # id(device) -> (key, contour or None)
 # between 55 and 88 (ISR item 4): at 75 W the probe sits on the 0.800 GHz clamp from 66 cores in every precision (bf16
 # HiFi2 from 55). The earlier record (a08u08, fw 19.16, job 239956) had no point between 55 and 88, and the contour
 # interpolated across that gap: Llama-70B wo M=1024 priced at 0.859 GHz on 88 cores, measured 0.801. DESIGN.md 2.21, 2.24.
+# ISR-7: the "dtype|fid|d16" points (a caller's bf16 Dst, PRECISIONS_D16) are the same probe with a bf16 Dst and bf16
+# partials on the same chip (exabox job 257942, 2026-12-05); clock(..., dst16) reads them. DESIGN.md 2.24 ISR-7.
 GLX_DEFAULT = {
     75.0: {"fw": "19.17.1.0", "chip": "bh-glx-110-a08u02 chip 0 (6655572297407282638)", "probe": "1.0 / 2.0 s runs, equal start", "points": {
         "bf8|LoFi": [[16, 1.34733, 20.1883], [32, 1.14806, 20.1885], [55, 0.83604, 20.1886], [66, 0.80026, 20.1887], [77, 0.80015, 20.1888], [88, 0.80001, 20.1889], [99, 0.79992, 20.1891], [110, 0.79975, 20.189], [120, 0.80041, 20.1892]],
@@ -76,7 +82,13 @@ GLX_DEFAULT = {
         "bf8|HiFi4": [[16, 1.34806, 68.1529], [32, 1.18105, 68.1531], [55, 0.90012, 68.1536], [66, 0.80004, 68.1537], [77, 0.79992, 68.1539], [88, 0.79946, 68.1542], [99, 0.79941, 68.1543], [110, 0.79954, 68.1546], [120, 0.80068, 68.1547]],
         "bf16|HiFi2": [[16, 1.32938, 36.097], [32, 1.10684, 36.1002], [55, 0.8001, 36.0977], [66, 0.80025, 36.1006], [77, 0.7991, 36.098], [88, 0.79951, 36.101], [99, 0.80006, 36.0983], [110, 0.79932, 36.1012], [120, 0.79947, 36.0985]],
         "bf16|HiFi4": [[16, 1.34495, 68.0931], [32, 1.14382, 68.0932], [55, 0.83366, 68.0944], [66, 0.79992, 68.094], [77, 0.79992, 68.0948], [88, 0.79997, 68.0947], [99, 0.80007, 68.0954], [110, 0.80074, 68.0952], [120, 0.79931, 68.0958]],
-        "bf4|LoFi": [[16, 1.34716, 20.1081], [32, 1.17794, 20.1137], [55, 0.89854, 20.1116], [66, 0.80342, 20.1156], [77, 0.79947, 20.1117], [88, 0.80006, 20.1156], [99, 0.79957, 20.1118], [110, 0.8, 20.1157], [120, 0.79988, 20.1119]]
+        "bf4|LoFi": [[16, 1.34716, 20.1081], [32, 1.17794, 20.1137], [55, 0.89854, 20.1116], [66, 0.80342, 20.1156], [77, 0.79947, 20.1117], [88, 0.80006, 20.1156], [99, 0.79957, 20.1118], [110, 0.8, 20.1157], [120, 0.79988, 20.1119]],
+        "bf8|LoFi|d16": [[16, 1.34894, 18.4722], [32, 1.15032, 18.4724], [55, 0.8383, 18.4725], [66, 0.80093, 18.4725], [77, 0.79985, 18.4726], [88, 0.80006, 18.4726], [99, 0.80099, 18.4727], [110, 0.80006, 18.4727], [120, 0.80038, 18.4728]],
+        "bf8|HiFi2|d16": [[16, 1.34898, 34.3291], [32, 1.18842, 34.3171], [55, 0.91553, 34.3269], [66, 0.79962, 34.3173], [77, 0.79994, 34.3233], [88, 0.80012, 34.3175], [99, 0.79606, 34.3231], [110, 0.79944, 34.3177], [120, 0.80057, 34.3186]],
+        "bf8|HiFi4|d16": [[16, 1.34974, 66.244], [32, 1.19806, 66.2443], [55, 0.98276, 66.2442], [66, 0.85507, 66.2448], [77, 0.79929, 66.2447], [88, 0.80039, 66.2454], [99, 0.80018, 66.2453], [110, 0.79995, 66.2458], [120, 0.80017, 66.2458]],
+        "bf16|HiFi2|d16": [[16, 1.34495, 34.2351], [32, 1.13759, 34.2355], [55, 0.81886, 34.236], [66, 0.80014, 34.2358], [77, 0.8, 34.2361], [88, 0.80406, 34.2362], [99, 0.79975, 34.2365], [110, 0.80011, 34.2364], [120, 0.79899, 34.2366]],
+        "bf16|HiFi4|d16": [[16, 1.34878, 66.2309], [32, 1.19012, 66.2314], [55, 0.92006, 66.232], [66, 0.79988, 66.2322], [77, 0.80008, 66.2325], [88, 0.80032, 66.2329], [99, 0.79969, 66.2331], [110, 0.79979, 66.2334], [120, 0.79985, 66.2335]],
+        "bf4|LoFi|d16": [[16, 1.34811, 18.3856], [32, 1.1828, 18.3857], [55, 0.9057, 18.3858], [66, 0.79638, 18.3859], [77, 0.80028, 18.3858], [88, 0.80037, 18.386], [99, 0.80008, 18.3858], [110, 0.80011, 18.386], [120, 0.79975, 18.3859]]
     }},
 }
 
@@ -98,7 +110,7 @@ def contour_from_record(rec):
     """A cache record or a plain {"dtype|fid": [[f, G], ...]} -> {(dtype, fid): ((f, G), ...)}. A record with measured
     points is converted afresh (so a later duty_k change applies to old caches)."""
     if "points" in rec:
-        pts = {tuple(k.split("|")): tuple(tuple(p) for p in v) for k, v in rec["points"].items() if v}
+        pts = {tuple(k.split("|", 1)): tuple(tuple(p) for p in v) for k, v in rec["points"].items() if v}
         return _cost2d.contour_from_mb1a(pts)
     src = rec.get("contour", rec)
     out = {}
@@ -107,7 +119,7 @@ def contour_from_record(rec):
             continue
         pts = tuple(sorted((tuple(map(float, p)) for p in v), key=lambda p: p[1]))
         if all(len(p) == 2 and 0.2 < p[0] < 3.0 and p[1] > 0 for p in pts):
-            out[tuple(k.split("|"))] = _cost2d.censor(pts)  # points on the 0.800 GHz clamp are bounds (CLK)
+            out[tuple(k.split("|", 1))] = _cost2d.censor(pts)  # points on the 0.800 GHz clamp are bounds (CLK)
     return out
 
 
@@ -373,12 +385,13 @@ class _Probe:
         return self.ops[key]
 
     def program(self, cores, wdt, fid, npass, stride):
+        fid, d16 = fid.split("|")[0], fid.endswith("|d16")  # ISR-7: "fid|d16" = the bf16-Dst probe
         pcm, pcn, ibw, nb, sh, sw = self.pcm, self.pcn, self.ibw, self.nb, self.sh, self.sw
         Kt, ablk, wblk, nout, ns = ibw * nb, pcm * ibw, ibw * pcn, pcm * pcn, 2
         a, w = self.operands(wdt, ns * ablk, ns * wblk, Kt * 32)
         ct = [ibw, pcm // sh, pcm * ibw, sh * ibw, pcn // sw, pcn * ibw, pcn, nb, 1, 1, sh, sw, sh * sw, 1, pcm * pcn,
               0, 0, 0]
-        defs = [("FP32_DEST_ACC_EN", "1"), ("AMM_FAST_MM", "1"), ("PACKER_L1_ACC", "1")]
+        defs = ([] if d16 else [("FP32_DEST_ACC_EN", "1")]) + [("AMM_FAST_MM", "1"), ("PACKER_L1_ACC", "1")]
         crs = _crs(cores)
         feed, drain, comp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(cores):
@@ -390,9 +403,10 @@ class _Probe:
         R0, R1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
         cc = ttnn.ComputeConfigDescriptor()
         cc.math_fidelity = getattr(ttnn.MathFidelity, fid)
-        cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = True, False, False
+        cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = not d16, False, False
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if not d16:
+            modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc.unpack_to_dest_mode = modes
         named = [("cb_in0", 0), ("cb_in1", 1), ("cb_bias", 3), ("cb_out", 4), ("cb_intermed0", 5),
                  ("cb_in0_transposed", 10), ("bias_ntiles", 1)]
@@ -413,7 +427,8 @@ class _Probe:
             ttnn.CBDescriptor(total_size=ablk * ns * 2048, core_ranges=crs, format_descriptors=[fmt(0, ttnn.bfloat16, 2048)]),
             ttnn.CBDescriptor(total_size=wblk * ns * _TB[wdt], core_ranges=crs, format_descriptors=[fmt(1, wdf, _TB[wdt])]),
             ttnn.CBDescriptor(total_size=nout * 2048, core_ranges=crs, format_descriptors=[fmt(4, ttnn.bfloat16, 2048)]),
-            ttnn.CBDescriptor(total_size=nout * 4096, core_ranges=crs, format_descriptors=[fmt(5, ttnn.float32, 4096)]),
+            ttnn.CBDescriptor(total_size=nout * (2048 if d16 else 4096), core_ranges=crs,
+                              format_descriptors=[fmt(5, ttnn.bfloat16 if d16 else ttnn.float32, 2048 if d16 else 4096)]),
             ttnn.CBDescriptor(total_size=2048, core_ranges=crs, format_descriptors=[fmt(6, ttnn.uint32, 2048)]),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=crs, initial_value=0)]

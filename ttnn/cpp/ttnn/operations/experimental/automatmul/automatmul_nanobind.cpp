@@ -298,6 +298,7 @@ void bind_automatmul(nb::module_& mod) {
             nb::arg("tb"), nb::arg("pairs"), nb::arg("n_half"), nb::arg("out_perm"), nb::arg("kt8"), nb::arg("kr"),
             nb::arg("gx"), nb::arg("gy"), nb::arg("co"), nb::arg("readers"), nb::arg("strips"))
         .def_prop_ro("content_hash", &prim::WeightLayout::content_hash)
+        .def_ro("dst_fp32", &prim::WeightLayout::dst_fp32)
         .def_ro("K", &prim::WeightLayout::K)
         .def_ro("N", &prim::WeightLayout::N)
         .def_ro("Kt", &prim::WeightLayout::Kt)
@@ -751,6 +752,19 @@ void bind_automatmul(nb::module_& mod) {
         mod,
         R"doc(The layout of a ttnn weight read in place (DRAM WIDTH_SHARDED, or DRAM interleaved with N a multiple of 256).)doc",
         &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2");
+    mod.def(
+        "automatmul_layout_dst",
+        [](const std::shared_ptr<const prim::WeightLayout>& layout, bool dst_fp32) {
+            // ISR-7: a copy of a weight's layout whose programs accumulate in a bf16 (dst_fp32 false) or fp32 Dst (the
+            // caller's compute_kernel_config fp32_dest_acc_en); its own plans and program-cache key
+            auto c = std::make_shared<prim::WeightLayout>(*layout);
+            c->dst_fp32 = dst_fp32;
+            c->cached_hash_ = 0;
+            c->call_cache.reset();
+            return std::shared_ptr<const prim::WeightLayout>(c);
+        },
+        nb::arg("layout"), nb::arg("dst_fp32"),
+        R"doc(ISR-7: the layout with the Dst accumulation format the caller asked for (compute_kernel_config).)doc");
     ttnn::bind_function<"automatmul_matmul", "ttnn.experimental.">(
         mod,
         R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and

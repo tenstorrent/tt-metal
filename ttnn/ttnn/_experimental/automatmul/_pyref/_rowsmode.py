@@ -21,7 +21,7 @@ import os
 import ttnn
 
 from . import _debug
-from ._hw import KDIR, FID, act_defines, p32_partials, divisors, fast_mm_defines, out_scale, out_tile_bytes, probe_coords, rects_crs, Plan
+from ._hw import KDIR, FID, act_defines, p32_partials, dst_fp32, part_tile_bytes, divisors, fast_mm_defines, out_scale, out_tile_bytes, probe_coords, rects_crs, Plan
 
 ROWS_L1 = 1400 * 1024  # CB budget (as the 2D path)
 W_SENDERS = 2  # weight senders: one per grid rectangle (count semaphores 8, 9)
@@ -173,6 +173,7 @@ def program(w, M, a, out):
     # one cb_in0 for every core, sized for mr rows: two descriptors for one buffer index with different sizes made
     # the cores of the second one overrun the next CB (NaN). The activation is resident (shape), so a core with fewer
     # rows just uses part of it.
+    d32 = dst_fp32(w, w.odt)  # ISR-7: the partials in the Dst's format (_hw.dst_fp32)
     cbs = [ttnn.CBDescriptor(total_size=NB * kb * mr * act_tb, core_ranges=everyone, format_descriptors=[
         ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)])]
     otb = out_tile_bytes(th, w.odt)
@@ -180,9 +181,10 @@ def program(w, M, a, out):
         ttnn.CBDescriptor(total_size=mr * w.out_Nt() * otb, core_ranges=everyone,
                           format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_out, data_format=w.out_dtype(),
                                                                       page_size=otb, tile=td)]),
-        ttnn.CBDescriptor(total_size=(mr * Nt if sh["spill"] else 1) * th * 128, core_ranges=everyone,
-                          format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_part, data_format=ttnn.float32,
-                                                                      page_size=th * 128, tile=td)]),
+        ttnn.CBDescriptor(total_size=(mr * Nt if sh["spill"] else 1) * part_tile_bytes(th, d32), core_ranges=everyone,
+                          format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_part,
+                                                                      data_format=ttnn.float32 if d32 else ttnn.bfloat16,
+                                                                      page_size=part_tile_bytes(th, d32), tile=td)]),
         ttnn.CBDescriptor(total_size=Kt * Nt * w.tb, core_ranges=everyone, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=cb_in1, data_format=w.wdtype, page_size=w.tb)]),
     ]
@@ -254,8 +256,8 @@ def program(w, M, a, out):
     ) for cs, _, wnoc in parts]
     # --- compute: one binary per row count
     cc = ttnn.ComputeConfigDescriptor()
-    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], True, True, False
-    cc = p32_partials(cc, cb_part, cb_recv, odt=w.odt)  # fp32 output: lossless partials copy-out
+    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], d32, True, False
+    cc = p32_partials(cc, cb_part, cb_recv, odt=w.odt, d32=d32)  # fp32 output: lossless partials copy-out
     computes = []
     for n, cs in groups.items():
         if n == 0:

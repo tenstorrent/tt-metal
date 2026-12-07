@@ -36,6 +36,11 @@ struct Cfg {
     bool tr = false;
     uint32_t nob = 1, nobw = 1;  // output blocks per core along M / N
     uint32_t Nt_full = 0, nt0 = 0;
+    // ISR-7: a DRAM output priced on its routes (cfg out_px / out_perm): the die's physical column of each logical
+    // grid column (empty: the writer table) and the in-place interleaved weight's output column permutation
+    std::vector<int> out_px;
+    uint32_t out_perm = 0;
+    bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": the bf16-Dst contour, clk::clock dst16)
     double osc() const { return oscale.value_or(1.0); }
     uint32_t ocbv() const { return ocb.value_or(2048); }
 };
@@ -59,7 +64,23 @@ struct CandKw {
     uint32_t nob = 1, nob_min = 1, nobw = 1;
     uint32_t ibw_only = 0;  // candidates' ibw_only (0: None): only this K block (also above the cap)
     bool amm_only = false;  // candidates' in0s=("amm",) (_ccl.plan_2d: the fused programs extend automatmul's sender)
+    std::vector<int> out_px;  // ISR-7 (_cost2d.OUT_KW): set on every candidate (Cfg::out_px / out_perm / dst16)
+    uint32_t out_perm = 0;
+    bool dst16 = false;
 };
+// ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
+int64_t out_write_pages(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x);
+// ISR-7d (_cost2d.out_write_loads / out_write_cycles): the busiest door's pages and every link's (eject, pass-through)
+// pages; the write phase's pacing cycles = max(door x WR_DOOR_CYC, max over links of eject x WR_DOOR_CYC + pass x
+// WR_FLIT_CYC)
+const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_loads(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x);
+double out_write_cycles(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x);
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,

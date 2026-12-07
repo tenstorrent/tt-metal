@@ -11,7 +11,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <array>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -19,6 +24,7 @@
 #include "clock.hpp"
 #include "cost2d_internal.hpp"
 #include "noc.hpp"
+#include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost2d {
 
@@ -39,6 +45,17 @@ constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 =
 constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
+constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
+constexpr double WR_FLIT_CYC = 2048.0 / 64.0 + 1.0;  // ISR-7d (_cost2d C): a 2 KB page passing through a link
+constexpr double RELOAD_D16_SAVE = 113.0;                                  // ISR-7 (_cost2d C)
+// AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
+inline bool out_links() {
+    static const bool v = [] {
+        const char* e = std::getenv("AMM_2D_OUT_LINKS");
+        return !(e && std::string(e) == "0");
+    }();
+    return v;
+}
 // AMM_2D_NOC: from _noc's mechanisms
 double MC_PR_CYC() { return noc::mc_packet(16384, 0, 1); }
 constexpr double MC_PR_HOP = noc::PR_HOP;
@@ -65,7 +82,10 @@ int phases(const std::string& fid) {
     return fid == "LoFi" ? 1 : (fid == "HiFi2" ? 2 : (fid == "HiFi3" ? 3 : 4));
 }
 
-double reload_cycles(int64_t tiles) {
+double reload_cycles(int64_t tiles, bool dst16) {
+    if (dst16) {  // ISR-7 (_cost2d RELOAD_D16_SAVE): bf16 partials reload 113 cycles per tile faster [M] exabox 257781
+        return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(tiles));
+    }
     if (tiles >= 32) {
         return 4725.0 + 148.0 * double(tiles - 32);
     }
@@ -501,12 +521,21 @@ std::pair<double, Terms> simulate(
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
     const double t_blk = blk_cyc / fk;
     const int64_t nsub = n_subblocks(cfg);
-    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
+    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nbt = nob * nb;
     const double tiles = double(sh * sw);
     const double osc = cfg.osc();
-    const double w = writer_subblock_cycles(dout ? "dram" : "l1", tiles * osc, cores, nbx, nby, tr) / fk;
+    double w = writer_subblock_cycles(dout ? "dram" : "l1", tiles * osc, cores, nbx, nby, tr) / fk;
+    // ISR-7: a DRAM output on its routes (cfg out_px): the writer's own issue (+ the ack round trip of tt-metal's
+    // barrier per subblock), the doors / links paced (out_door) from the first packed subblock
+    double out_door = 0.0;
+    if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
+        w = (C::C_WPG * tiles * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC)) / fk;
+        out_door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                   osc / fk;
+    }
     std::vector<double> wdone;
     std::vector<double> C_end(nbt, 0.0), Cs_end(nbt, 0.0);
     const double iss0pg = C::C_ISS0_PG();
@@ -764,7 +793,10 @@ std::pair<double, Terms> simulate(
         avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
         wr = std::max(wr, avail) + w;
     }
-    const double span = std::max({wr, C_end.back(), avail});
+    double span = std::max({wr, C_end.back(), avail});
+    if (out_door > 0.0) {  // ISR-7: the busiest door or link paces the writes (out_write_cycles, ISR-7d)
+        span = std::max(span, last_start + per_sub + p_act + out_door);
+    }
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
     const double A_bytes = double(nobw * Mt * Kt * 2048), W_bytes = double(nobm * Kt * Nt * w_tb);
@@ -839,7 +871,7 @@ std::pair<double, Terms> estimate(
         r.second.disp = dispatch_terms_2d(Mt, Nt, cfg, *f_at);  // TRC: reported, not priced
         return r;
     }
-    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3)); };
+    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);  // TRC: reported, not priced
     return {r.T, r.state};
@@ -875,7 +907,7 @@ std::pair<double, double> lower_bound(
     const bool din = io.din, dout = io.dout;
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
-    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn) : 0.0;
+    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
     const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc);
     const double B0 = double(pcm * ibw * 2048);
     const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;
@@ -893,8 +925,15 @@ std::pair<double, double> lower_bound(
     const int64_t nsub = n_subblocks(cfg);
     const double osc = cfg.osc();
     const bool tr = cfg.tr;
-    const double w_cyc = writer_subblock_cycles(dout ? "dram" : "l1", double(sh * sw) * osc, cores, nbx, nby, tr);
-    const double out_cyc = double(nbt - 1) * blk_cyc + double(nsub) * w_cyc;
+    double w_cyc = writer_subblock_cycles(dout ? "dram" : "l1", double(sh * sw) * osc, cores, nbx, nby, tr);
+    double out_cyc = double(nbt - 1) * blk_cyc + double(nsub) * w_cyc;
+    if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
+        w_cyc = C::C_WPG * double(sh * sw) * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
+        const double door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                             cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                            osc;
+        out_cyc = double(nbt - 1) * blk_cyc + std::max(double(nsub) * w_cyc, (blk_cyc + rl_cyc) / double(nsub) + door);
+    }
     const double iss0pg = C::C_ISS0_PG();
     auto span_at = [&](double f) {
         const double fk = f * 1e3;
@@ -932,7 +971,7 @@ std::pair<double, double> lower_bound(
                  O_b = double(Mt * Nt * 2048) * osc;
     busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
     busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b));
-    auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3))), cores); };
+    auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16)), cores); };
     double hi = h(T0);
     double lo = T0;
     if (hi > T0) {
@@ -945,7 +984,7 @@ std::pair<double, double> lower_bound(
             }
         }
     }
-    return {lo, clk::clock(dtype, fid, busy / (lo * 1e3))};
+    return {lo, clk::clock(dtype, fid, busy / (lo * 1e3), cfg.dst16)};
 }
 
 // ---------------------------------------------------------------------------------------------------- chooser
@@ -1100,6 +1139,9 @@ std::vector<std::pair<double, Cfg>> bounded_candidates(
     for (auto c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
         c.Nt_full = Nt_full ? Nt_full : Nt;
         c.nt0 = nt0;
+        c.out_px = kw.out_px;
+        c.out_perm = kw.out_px.empty() ? 0 : kw.out_perm;
+        c.dst16 = kw.dst16;
         r.emplace_back(lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, false).first, c);
     }
     std::stable_sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -1107,6 +1149,91 @@ std::vector<std::pair<double, Cfg>> bounded_candidates(
 }
 
 }  // namespace
+
+// ISR-7d (_cost2d.out_write_loads): (busiest door's pages, (eject, pass-through) pages of every NoC link)
+const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_loads(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t, uint32_t, std::vector<int>>;
+    using Val = std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>;
+    static std::map<Key, Val> cache;
+    static std::mutex mu;
+    const Key key{Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x};
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto it = cache.find(key); it != cache.end()) {
+            return it->second;
+        }
+    }
+    std::map<noc::Link, int64_t> door, ej, ps;
+    const uint32_t nbx = uint32_t(cdiv(Nt, pcn)), nby = uint32_t(cdiv(Mt, pcm));
+    for (uint32_t by = 0; by < nby; ++by) {
+        for (uint32_t bx = 0; bx < nbx; ++bx) {
+            const noc::XY src = tr ? noc::XY{phys_x.at(by), int(bx) + 2} : noc::XY{phys_x.at(bx), int(by) + 2};
+            const int nc = tr ? 1 : ((bx == 0 || by == 0) ? 0 : 1);
+            const auto& EP = nc == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
+            std::array<int64_t, 8> hist{};
+            for (uint32_t m = by * pcm; m < std::min(Mt, (by + 1) * pcm); ++m) {
+                const int64_t base = int64_t(m) * Nt_out;
+                for (uint32_t n = nt0 + bx * pcn; n < nt0 + std::min(Nt, (bx + 1) * pcn); ++n) {
+                    hist[(base + (perm ? n / perm : n)) % 8] += 1;
+                }
+            }
+            for (int b = 0; b < 8; ++b) {
+                if (!hist[b]) {
+                    continue;
+                }
+                const noc::XY d = EP[b];
+                door[noc::Link::ej(nc, d)] += hist[b];
+                for (const auto& l : noc::route(nc, src, d)) {
+                    if (l.kind == noc::Link::Hop && l.noc == nc) {
+                        (l.b == d ? ej : ps)[l] += hist[b];  // the link ends at the page's door node: an eject page
+                    }
+                }
+            }
+        }
+    }
+    Val v{0, {}};
+    for (const auto& [l, n] : door) {
+        v.first = std::max(v.first, n);
+    }
+    std::map<noc::Link, std::pair<int64_t, int64_t>> lk_;
+    for (const auto& [l, n] : ej) {
+        lk_[l].first = n;
+    }
+    for (const auto& [l, n] : ps) {
+        lk_[l].second = n;
+    }
+    for (const auto& [l, p] : lk_) {
+        v.second.push_back(p);
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    return cache.emplace(key, std::move(v)).first->second;
+}
+
+int64_t out_write_pages(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
+    int64_t mx = d;
+    for (const auto& [e, p] : links) {
+        mx = std::max(mx, e + p);
+    }
+    return mx;
+}
+
+double out_write_cycles(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
+    // a door-ended link's pass-through pages queue behind its eject pages' door time (_cost2d.out_write_cycles)
+    const double dc = C::WR_DOOR_CYC, fc = C::WR_FLIT_CYC;
+    double mx = double(d) * dc;
+    for (const auto& [e, p] : links) {
+        mx = std::max(mx, double(e) * dc + double(p) * fc);
+    }
+    return mx;
+}
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,

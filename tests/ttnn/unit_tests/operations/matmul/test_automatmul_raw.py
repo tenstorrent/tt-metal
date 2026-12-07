@@ -54,7 +54,7 @@ def width_mc(device, C, M, K, th):
 
 
 def run(device, M, K, N, kind="interleaved", wdt="bf8", fid=None, in_mc=ttnn.DRAM_MEMORY_CONFIG, out_mc=None, th=32,
-        plan=None, act=None, mode=None, w=None, w_t=None, calls=1):
+        plan=None, act=None, mode=None, w=None, w_t=None, calls=1, ckc=None, pcc_min=None):
     if w is None:
         torch.manual_seed(0)
         w_t = torch.randn(K, N) / math.sqrt(K)
@@ -64,7 +64,8 @@ def run(device, M, K, N, kind="interleaved", wdt="bf8", fid=None, in_mc=ttnn.DRA
         a_t = torch.randn(1, 1, M, K) * 0.5
         a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mc,
                             tile=ttnn.Tile((th, 32)))
-        y = amm.matmul(a, w, memory_config=out_mc, plan=plan, activation=act, math_fidelity=fid)
+        kw = {} if ckc is None else {"compute_kernel_config": ckc}
+        y = amm.matmul(a, w, memory_config=out_mc, plan=plan, activation=act, math_fidelity=fid, **kw)
         n_out = y.shape[-1]
         got = ttnn.to_torch(y).float()[..., :N]
         ref = a_t.float() @ w_t.float()
@@ -73,10 +74,11 @@ def run(device, M, K, N, kind="interleaved", wdt="bf8", fid=None, in_mc=ttnn.DRA
         elif act == "relu":
             ref = torch.relu(ref)
         p = pcc(got, ref)
-        info = last_info(w)
+        info = last_info(w, ckc is None or bool(getattr(ckc, "fp32_dest_acc_en", True)))
         if mode is not None:
             assert info.get("mode") == mode, f"ran {info.get('mode')}, expected {mode}"
-        assert p >= PCC[wdt], f"call {i}: PCC {p:.5f} < {PCC[wdt]} ({info.get('mode')}, N out {n_out})"
+        lim = PCC[wdt] if pcc_min is None else pcc_min
+        assert p >= lim, f"call {i}: PCC {p:.5f} < {lim} ({info.get('mode')}, N out {n_out})"
         pad = ttnn.to_torch(y).float()[..., N:]
         if kind == "sharded" and pad.numel():  # tt-metal's padded columns come out as zeros
             assert float(pad.abs().max()) == 0.0
@@ -85,12 +87,16 @@ def run(device, M, K, N, kind="interleaved", wdt="bf8", fid=None, in_mc=ttnn.DRA
     return w
 
 
-def last_info(t):
-    """last_info of a prepared weight, or of the cached wrapper of a raw weight"""
-    if isinstance(t, amm.AutoMatmulWeight):
-        return dict(t.last_info or {})
-    ent = [w for k, w in amm._RAW.items() if k[1] == t.buffer_address()]
-    return dict(ent[-1].last_info or {}) if ent else {}
+def last_info(t, dst_fp32=True):
+    """last_info of a prepared weight, or of the cached wrapper of a raw weight (dst_fp32 False: its bf16-Dst copy)"""
+    if not isinstance(t, amm.AutoMatmulWeight):
+        ent = [w for k, w in amm._RAW.items() if k[1] == t.buffer_address()]
+        if not ent:
+            return {}
+        t = ent[-1]
+    if not dst_fp32:
+        t = t.__dict__.get("_dst_copies", {}).get(False, t)
+    return dict(t.last_info or {})
 
 
 # ---------------------------------------------------------------- DRAM-interleaved, in place
@@ -124,6 +130,24 @@ MODES = {
 def test_raw_interleaved_modes(device, case, act):
     M, K, N, plan, th, mode = MODES[case]
     run(device, M, K, N, th=th, plan=plan, act=act, mode=mode)
+
+
+@pytest.mark.parametrize("case", list(MODES) + ["gather", "gather_ks"])
+def test_raw_bf16_dst(device, case):
+    """ISR-7: a caller's compute_kernel_config with fp32_dest_acc_en=False (tt-metal's model configs) runs every mode
+    with a bf16 Dst and bf16 partials (K split, spill, 2D / 1D packer L1 accumulation): the caller's accuracy choice,
+    checked against the fp32 reference at the bf16-accumulation level"""
+    ckc = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                                                 math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=True)
+    K = 2560
+    if case == "gather":
+        run(device, 32, K, 2048, in_mc=width_mc(device, 8, 32, K, 32), mode="L1S_GATHER", ckc=ckc, pcc_min=0.995)
+    elif case == "gather_ks":
+        run(device, 1, K, 256, in_mc=width_mc(device, 8, 1, K, 16), th=16, plan="gather:ks=2", mode="L1S_GATHER",
+            ckc=ckc, pcc_min=0.995)
+    else:
+        M, K, N, plan, th, mode = MODES[case]
+        run(device, M, K, N, th=th, plan=plan, mode=mode, ckc=ckc, pcc_min=0.995)
 
 
 @pytest.mark.parametrize("case", ["gather", "gather_tiny", "gather_ks", "gather_interleaved", "fallback_2d"])

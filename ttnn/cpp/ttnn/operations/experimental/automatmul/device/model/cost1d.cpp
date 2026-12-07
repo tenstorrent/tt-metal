@@ -830,6 +830,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.place = place;
                                 c.w_interleaved = kw.w_interleaved;
                                 c.geo = kw.geo;
+                                c.dst16 = kw.dst16;
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
                                 }
@@ -930,7 +931,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // ---- compute
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
     const double t_blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
-    const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn) : 0.0;
+    const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
 
@@ -1084,7 +1085,7 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
         const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp : 0.0;
         return std::make_pair(d > per ? d : per, tm);
     };
-    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3)); };
+    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
 }
@@ -1100,7 +1101,7 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const double fk = f * 1e3;
     const double cyc = c2::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
     const double blk = (double(Mt * pcn * ibw) * cyc + c2::c_blk(sh * sw, 0, false) + C::C_NOCW) / fk;
-    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn) / fk : 0.0);
+    const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) / fk : 0.0);
     const int64_t B0 = Mt * ibw * 2048;
     double r0, L0;
     if (din) {
@@ -1271,6 +1272,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.geo = Geo{cost::east_anchor_of(w), int(w.gx), int(w.gy), g.phys_x};
     // an in-place DRAM-interleaved weight on one die is read tile by tile (layout_kind "interleaved")
     kw.w_interleaved = w_interleaved || (w.out_perm != 0 && w.num_devices == 1);
+    kw.dst16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: a caller's bf16 Dst (priced activity)
     const double osc = hw::out_scale(epi.act, epi.fp32_out);
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);

@@ -527,7 +527,7 @@ def _slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, ocb=2048):
 
 def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, in0s=IN0_KINDS, corners=(True,),
                ibw_only=None, sub_only=None, places=PLACES, w_interleaved=False, pair=False, oscale=1.0, ocb=2048,
-               geo=(6, 11, 10), segs=None, ns1_only=None):
+               geo=(6, 11, 10), segs=None, ns1_only=None, dst16=False):
     """The 1D configurations program_1d builds: every distinct core count n = ceil(Nt / pcn) from 2 to the grid; output
     subblock one row of the widest width <= 4 dividing pcn and the last core's width (below HiFi4 also the widest
     dividing pcn, the last core padded), plus the tallest height <= 4 / width dividing Mt; every K block dividing Kt up
@@ -585,7 +585,8 @@ def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, in0s=I
                                     continue
                                 out.append(dict(pcn=pcn, n=n, bbox=lay[2], ibw=ibw, sub=(sh, sw), pad=pad, in0=in0,
                                                 corner=lay[3], nslot0=sl[0], nslot1=sl[1], Mt=Mt, Nt=Nt, place=place,
-                                                w_interleaved=w_interleaved, geo=geo, **epi))
+                                                w_interleaved=w_interleaved, geo=geo, **epi,
+                                                **({"dst16": True} if dst16 else {})))
     return out
 
 
@@ -762,7 +763,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     # ---- compute (mm2d_compute.cpp without AMM_FASTBLK)
     cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
     t_blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
-    rl_cyc = C2.reload_cycles(Mt * pcn) if nb >= 2 else 0.0
+    rl_cyc = C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     reload = rl_cyc / fk
     nsub = (Mt // sh) * (pcn // sw)
 
@@ -970,7 +971,8 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, segs=None, f_lo=
         tm.update(dispatch_terms(cfg, Nt, w_tb, segs, f))
         return max(C2.period(span, tm["cores"]), tm.get("disp", 0.0)), tm
 
-    f, T, tm = C2.solve_clock(run, lambda T, tm, f: C2.clock(dtype, fid, tm["busy"] / (T * 1e3)), f_lo=f_lo)
+    d16 = bool(cfg.get("dst16"))  # ISR-7: a bf16 Dst's own contour (_cost2d.clock)
+    f, T, tm = C2.solve_clock(run, lambda T, tm, f: C2.clock(dtype, fid, tm["busy"] / (T * 1e3), d16), f_lo=f_lo)
     return T, tm
 
 
@@ -988,7 +990,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
     fk = f * 1e3
     cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
     blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
-    comp = nb * blk + (C2.reload_cycles(Mt * pcn) / fk if nb >= 2 else 0.0)
+    comp = nb * blk + (C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) / fk if nb >= 2 else 0.0)
     B0 = Mt * ibw * 2048
     if din:
         r0 = min(2048 * f / in0_page_cyc(cfg), 8 * C["CH_PG_GBPS"] * C2.in0_bank_balance(Mt, Kt, ibw, nb))
@@ -1102,6 +1104,9 @@ def plan(w, M, io, bound=None):
     kw = dict(dict(places=PLANNER_PLACES), **_cand_kw())
     kw["geo"] = (east_anchor_of(w), w.g.x, w.g.y, tuple(geometry(w).phys_x))  # the weight's die (N9: real harvest)
     kw["w_interleaved"] = getattr(w, "layout_kind", "strips") == "interleaved" and w.num_devices == 1
+    from ._hw import dst_fp32
+    if not dst_fp32(w, getattr(w, "odt", "bf16")):  # ISR-7: a caller's bf16 Dst (priced activity)
+        kw["dst16"] = True
     r = choose(Mt, w.Kt, w.Nt, C2.TB_NAME[w.tb], w.fidelity, tuple(io), (w.g.x, w.g.y), w.cb_budget2d(), w.tb, segs,
                bound=bound, act_cyc=act_cycles(w.act), **kw, **w.epi_kw())
     if r is None:
@@ -1290,7 +1295,7 @@ def program_1d(device, a, w, out, cfg, act=None):
     SwiGLU (act "SWIGLU", a paired weight): pcn and the subblock width are even, the compute packs one tile per gate /
     up pair and the writers get the output geometry halved along N (as program_2d)."""
     import ttnn
-    from ._hw import KDIR, FID, act_defines, is_pair, odt_ttnn, out_tile_bytes, probe_coords, rects_crs
+    from ._hw import KDIR, FID, act_defines, is_pair, odt_ttnn, out_tile_bytes, probe_coords, rects_crs, dst_fp32, part_tile_bytes
 
     Mt, Kt, Nt, NF = cfg["Mt"], w.Kt, w.Nt, w.Nt
     pcn, ibw = cfg["pcn"], cfg["ibw"]
@@ -1450,11 +1455,13 @@ def program_1d(device, a, w, out, cfg, act=None):
     ]
     roles = ["in0_s", "in1", "in0_r"]
     cc = ttnn.ComputeConfigDescriptor()
-    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], True, False, False
+    d32 = dst_fp32(w, odt)  # ISR-7: the Dst and the partials (cb 5) in fp32 unless the caller asked for bf16
+    cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = FID[w.fidelity], d32, False, False
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if d32:
+        modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cc.unpack_to_dest_mode = modes
-    comp_def = [("FP32_DEST_ACC_EN", "1")] + ([("PACKER_L1_ACC", "1")] if l1acc_en else [])
+    comp_def = ([("FP32_DEST_ACC_EN", "1")] if d32 else []) + ([("PACKER_L1_ACC", "1")] if l1acc_en else [])
     ks.append(
         ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "mm2d_compute.cpp"),
@@ -1476,7 +1483,8 @@ def program_1d(device, a, w, out, cfg, act=None):
         ttnn.CBDescriptor(total_size=pcn * ibw * nslot1 * w_tb, core_ranges=box,
                           format_descriptors=[fmt(1, w_dtype, w_tb)]),
         ttnn.CBDescriptor(total_size=Mt * pcno * otb, core_ranges=box, format_descriptors=[fmt(4, odt_ttnn(odt), otb)]),
-        ttnn.CBDescriptor(total_size=Mt * pcn * 4096, core_ranges=box, format_descriptors=[fmt(5, ttnn.float32, 4096)]),
+        ttnn.CBDescriptor(total_size=Mt * pcn * part_tile_bytes(32, d32), core_ranges=box,
+                          format_descriptors=[fmt(5, ttnn.float32 if d32 else ttnn.bfloat16, part_tile_bytes(32, d32))]),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=box, initial_value=0) for i in range(4)]
     info = dict(mode="1D", cores=n, grid=(gx, gy), pcn=pcn, ibw=ibw, sub=(sh, sw), in0=in0_kind, corner=cfg["corner"],

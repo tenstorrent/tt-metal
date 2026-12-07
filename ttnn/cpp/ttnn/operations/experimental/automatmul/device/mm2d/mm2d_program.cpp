@@ -102,7 +102,8 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
              "accumulation", nob, nobw);
-    const uint32_t in0_tb = 2048, out_tb = hw::out_tile_bytes(32, epi.fp32_out), int_tb = 4096;
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7
+    const uint32_t in0_tb = 2048, out_tb = hw::out_tile_bytes(32, epi.fp32_out), int_tb = hw::part_tile_bytes(32, d32);
     const uint32_t in1_tb = w.tb;
     TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
@@ -198,7 +199,10 @@ Mm2dProgram build_mm2d_program(
         in1_s_def.emplace_back("IN1_KPERM", std::to_string(w.kt8));
         in1_s_def.emplace_back("IN1_KPERM_R", std::to_string(w.kr));
     }
-    hw::Defines comp_def{{"FP32_DEST_ACC_EN", "1"}};
+    hw::Defines comp_def;
+    if (hw::dst_fp32(w.dst_fp32, epi.fp32_out)) {  // ISR-7: only with the fp32 Dst (as tt-metal's matmul defines it)
+        comp_def.emplace_back("FP32_DEST_ACC_EN", "1");
+    }
     if (l1acc_en) {
         comp_def.emplace_back("PACKER_L1_ACC", "1");
     }
@@ -265,6 +269,9 @@ Mm2dProgram build_mm2d_program(
     hw::Defines perm_def;
     if (w.out_perm) {
         perm_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+    }
+    if (!io.out_l1) {  // ISR-7: DRAM output pages of banks 4-7 on static VC 3 where a writer writes on NoC1 (DESIGN 2.24)
+        perm_def.emplace_back("AMM_OUT_WVC", "1");
     }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
@@ -468,11 +475,13 @@ Mm2dProgram build_mm2d_program(
     {
         ComputeConfigDescriptor cc;
         cc.math_fidelity = fidelity(w.fidelity);
-        cc.fp32_dest_acc_en = true;
+        cc.fp32_dest_acc_en = d32;
         cc.dst_full_sync_en = false;
         cc.math_approx_mode = false;
         cc.unpack_to_dest_mode.assign(NUM_CBS, UnpackToDestMode::Default);
-        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        if (d32) {
+            cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        }
         KernelDescriptor k;
         k.kernel_source = kdir + "/mm2d_compute.cpp";
         k.core_ranges = all_cores;
@@ -495,7 +504,7 @@ Mm2dProgram build_mm2d_program(
     pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, tt::DataFormat::Float16_b, in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
-    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, tt::DataFormat::Float32, int_tb));
+    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;
         s.id = i;
