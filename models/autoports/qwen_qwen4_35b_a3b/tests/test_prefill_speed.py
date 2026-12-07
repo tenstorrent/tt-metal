@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
                     "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--buckets", action="store_true", help="served prefill buckets (gen_core.PREFILL_BUCKETS: Sp)")
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
@@ -87,6 +88,9 @@ def main():
             head=a.layers == 40,
             qsa=qsa,
             ple_dev=ple_dev,
+            buckets=__import__("models.autoports.qwen_qwen4_35b_a3b.tt.gen_core", fromlist=["x"]).PREFILL_BUCKETS
+            if a.buckets
+            else None,
             opts=PF.Opts(
                 xp_xrm=not a.no_xrm,
                 inject_kernel=not a.no_inject_kernel,
