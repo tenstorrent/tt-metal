@@ -39,6 +39,15 @@ def far_sync(mesh, lanes):
     return _SYNC[key]
 
 
+def auto_sched(batch: int) -> str:
+    """the all-reduce schedule of a batch: rs from B 8, else mcast; QMK_AR_SCHED=rs / mcast forces it (decode buckets:
+    a smaller stack summing in the same order as the B 8 stack)"""
+    env = os.environ.get("QMK_AR_SCHED")
+    if env in ("rs", "mcast"):
+        return env
+    return "rs" if batch >= 8 else "mcast"
+
+
 class Geometry:
     """packed layout of the [B, 2048] partial for `lanes` lanes and schedule sched (0 mcast, 1 rs).
     Optional (additive): ntiles column tiles instead of 64, rows packed rows per tile instead of B (e.g. the consumer's
@@ -136,7 +145,7 @@ class FabricAllReduceStage(Stage):
             b.role("far_lanes", self.lanes)
         sched = self.sched_req
         if sched == "auto":
-            sched = "rs" if b.batch >= 8 else "mcast"
+            sched = auto_sched(b.batch)
         self.sched = {"mcast": 0, "rs": 1}[sched]
         self.geom = gm = Geometry(b.batch, self.L, self.sched, self.ntiles, self.rows, self.dtype)
         # full tiles (16 rows for B <= 16, 32 above) or tiny [TR, 32] tiles with TR >= B (faces [TR, 16])
