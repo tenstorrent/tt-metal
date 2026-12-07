@@ -14,7 +14,8 @@ Per runner and draw, the arms off, <variants> alternate MB_ALT times: verify log
 compared bit for bit with the first arm of the same ids (run-to-run determinism), then the unprofiled replay wall of M
 (the round), median of 3 x 20 replays after 3 warm ones. Results: FD_OUT/moebal_ab.json and MB_AB lines.
 Env: MB_ROUTES, MB_VARIANTS (default every variant of the npz), MB_SEEDS (draws, default 3), MB_ALT (default 3),
-MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_HOSTS_FILE / MB_AGENT
+MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_DISPATCH (a
+ttnn.DispatchAlgorithm name for every runner's MoE dispatch, default the config's), MB_HOSTS_FILE / MB_AGENT
 (TIMED start / end lines around the timing loops), plus the FD_* variables of test_fusedec_round_prof.py except FD_ROUTES.
 """
 
@@ -38,6 +39,7 @@ BUDGET_S = float(os.environ.get("MB_BUDGET_S", "0"))
 HOSTS = os.environ.get("MB_HOSTS_FILE", "")
 HOST_IP = os.environ.get("MB_HOST_IP", "10.82.97.43")
 AGENT = os.environ.get("MB_AGENT", "moebal")
+DISPATCH = os.environ.get("MB_DISPATCH", "")
 
 
 def _log(m):
@@ -147,6 +149,14 @@ def test_moebal_round_ab(mesh_device):
     master = spec.seedr if hasattr(spec, "seedr") else runner
     have = sorted({k.split("_k")[0] for k in Z if not k.startswith(("pred_", "fb_"))} - {"off"})
     variants = [v for v in os.environ.get("MB_VARIANTS", ",".join(have)).split(",") if v]
+    if DISPATCH:
+        alg = getattr(ttnn.DispatchAlgorithm, DISPATCH)
+        for r in runners.values():
+            for _, layer, _ in r.dec.layers:
+                d = layer.moe.decode
+                d.config = d.config.model_copy(
+                    update={"dispatch": d.config.dispatch.model_copy(update={"dispatch_algorithm": alg})}
+                )
     routes = {}
     for k, r in runners.items():
         assert Z[f"off_k{k}_s0"].shape[1] == r.U * r.n * md.shape[0], (k, Z[f"off_k{k}_s0"].shape, r.U, r.n)
@@ -170,6 +180,7 @@ def test_moebal_round_ab(mesh_device):
             seeds=SEEDS,
             alt=ALT,
             routes=ROUTES,
+            dispatch=DISPATCH or "default",
             host=socket.gethostname(),
         )
     )
