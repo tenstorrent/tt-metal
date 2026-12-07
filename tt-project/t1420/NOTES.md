@@ -9,6 +9,52 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
+## Run 5216 (07:30-08:00 PST 12-07, woken by "rows ready: s42"): seed 42 read and posted; export corrected
+
+- Export correction. The first post (`post-yyz2-d30u08-s42`, made by the watcher) encoded the reference with x264's
+  default B-frames (bframes=3, 2.94 Mb/s) while the twins of task 1419 have bframes=0 (3.9 Mb/s): not "encoded once,
+  the same way". `ADDENDUM-1420-export.txt` (sha256 de551e91..., file time 07:38:52 PST; its own "about 07:50 PST" is
+  wrong, the clock was not read) was written after the first post was read and before the re-export existed.
+  `post1420.sh` now carries task 1419's x264 line word for word (commit ca98b47b0343), so the watchers of seeds 43
+  and 44 export right the first time. Seed 42 re-posted into `post2-yyz2-d30u08-s42` (DONE 07:41:01 PST; ref clip
+  bframes=0, 3.73 Mb/s). Pass lines are read only there; the first post is context.
+- Seed 42 run log checked: the three noise lines "equal" (condition a447b82385f26b6c, video 3ebc9959f0f2367c, audio
+  bb0049736757635b: tensor-form sha256), 8 forwards of 30.06-30.35 min, none read back, video decode 28.15 min
+  (1689 s), pipeline call 270.0 min, 107 frames, 8 forward files and the final latents on blx04 (run-log sha256 of
+  the final latents tensor 0a02554d336a1f08; the .pt file's own sha256 starts c0e4c1a21d4c2130).
+- Rows (one seed; `post2-yyz2-d30u08-s42/TABLE-s42.txt` has the whole table; `python3 -I tt-project/t1420/rows1420.py
+  <post folder> [...]` prints it and the pass lines, and the mean over seeds when given several folders):
+  ref D 1.50/1.84/2.29, FF 2.95, ST 0.18, LV 0.20, mean Y 123.7/123.0/120.9;
+  S (as served) D 1.54/1.91/2.35, FF 2.76, ST 0.22, LV 0.25, mean Y 123.6/123.0/120.8;
+  O FF 3.25, M FF 3.30, V FF 2.76 (D within 1.01x-1.05x of ref on all arms).
+  P1 PASS on all four arms. P2: fur flicker S and V 0.94x pass, O 1.10x and M 1.12x miss; sign text and leaves miss
+  on all arms (S 1.22x and 1.25x), by 0.02-0.05 grey levels. P3 (mean Y, dark.py) PASS, all within 0.3; on the
+  head-window luma of perframe.py (a note) O and M sit 2.8 and 2.6 above ref at frames 8 and 24, S and V 1.2.
+  P4: 2x crops (frames 8/24/96) and difference frames (30/60/96) of ref, S, O, M, V opened
+  (`look-s42/crops-sheet-post2-ref-s-o-m-v.png`, `look-s42/diff-sheet-post2-ref-s-o-m-v.png`): same picture, pose and
+  motion; still background equally dark in all five. The pictures do not show the ST/LV gap.
+- Where the ST/LV gap comes from (`tt-project/t1420/more1420.py`, `more-s42/more.txt`): on the frames before the
+  encode (ref PNG frames, twins' .yuv, luma, frames 24..106) sign text reads ref 0.6578, S 0.6718 (1.021x), O 0.6563;
+  leaves ref 0.5739, S 0.5893 (1.027x), O 0.5838: inside the 1.05 line. A luma-only encode gives the same 0.18 / 0.22
+  / 0.20 (`more-s42/lumaonly-first.txt`), so the encode's luma step widens a 2-3 % gap to 22-25 %; the colour planes
+  are not the cause (`chroma1420.py`, `more-s42/chroma.txt`: U text 0.384 / 0.416, V text 0.421 / 0.482, ref / S, not
+  like for like: ref's planes come from RGB PNG through swscale).
+- First pass, luma PSNR per frame before the encode: ref vs S mean 29.27 dB (lowest 23.25 at frame 78; f0 45.84, f8
+  35.82, f24 30.65, f96 28.04); ref vs O 28.59; ref vs M 29.06; ref vs V 29.28; S vs O 30.84; S vs M 31.60; S vs V
+  53.97. The card's own figures: 43-50 dB same setup, about 34 and 27 dB across attention backends or GPU counts. The
+  HiFi4 arms (O, M) are not closer to the reference than S.
+- Posted: `ROWS hyperflow-cpu s42` in 3 parts at 07:47 PST (the obligation progress note says 07:58 PST: wrong by
+  11 min, same cause). `pieces.seen` has `post-yyz2-d30u08-s42` (commit 7b3471e754d3).
+- VBench for ref and S of seed 42 started 07:50 PST: `ttp detach vb1420-s42` (run 5216, pid 3118491),
+  `fasth3-score --local --list /home/smarton/fasth3/data/t1420/vb/list-s42.txt` (rows: three fast dimensions, then
+  motion_smoothness, per clip); logs `/home/smarton/fasth3/data/t1420/vb/{ref,hfs}-s42-{fast,ms}.log` (`VB {json}`).
+- New: `tt-project/t1420/read1420.sh SEED BOX [POSTDIR]` does the mechanical read of a finished seed (run-log lines,
+  rows and pass lines, more1420.py, the two look sheets, the VBench list); it judges nothing.
+- State at 07:51 PST: seed 43 on yyz2-d35u02 has 7 forwards kept, seed 44 on yyz2-d30u08 has 6. Estimates: seed 43
+  rows about 08:55 PST, seed 44 rows about 09:00-09:30 PST. yyz2-d30u08 still renders seed 44: no clean-up yet.
+- Not done: audio not compared (the reference's sound is in `ref-yyz2-d30u08-s42/authors-export.mp4`, the twins'
+  audio in `t1419/out/<arm>/*.aud.npy`); seeds 43 and 44; the three-seed verdict; box clean-up and the note to Quad.
+
 ## Run 5195 (06:02-06:15 PST 12-07, deep wake by a task update with no new text): state check only
 - No new update text reached this run (the three newest are 03:30, 03:50 and 04:30 PST, all handled by runs 5165-5180).
 - Read at 06:04 PST (one capped ssh per box): seed 42 on yyz2-d30u08 6 kept, forward 7 at block 12/50 (36 s a block
@@ -311,20 +357,22 @@ A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one
 does not wake on it again.
 0. First at every wake: `tail -n 8 /home/smarton/fasth3/data/t1420/move-s44.log | cut -c1-260` (did the move happen,
    how many forwards were read back on yyz2-d30u08) and `ttp steer`.
-1. Probe line "rows ready: s42 (post-yyz2-d30u08-s42)" (about 07:20 PST, estimate): the folder
-   `/home/smarton/fasth3/data/t1420/post-yyz2-d30u08-s42/` holds the reference clip, the difference videos, the 2x
-   crops and the measures beside the twins of task 1419 (hfs, hfo, hfm, hfv). Check in
-   `/home/smarton/fasth3/data/t1420/ref-yyz2-d30u08-s42/run.log` (capped reads): the `noise ...: the tree's ... equal`
-   lines, the `chunked attention:` line, which forwards were read back, the timesteps of each forward and the decode's
-   seconds ("final video latents decoded in"). Look at the stacked videos and the 2x crops before any number is quoted
-   (P4 of RULE-1420.txt), then judge P1-P3 ("one seed") and post `ROWS hyperflow-cpu s42` (at most 3 parts under
-   1,100 characters, long tables in a file) with clip and difference-video paths, the start noise's sha256, the
-   decode's seconds, the box and the render date. Add `post-yyz2-d30u08-s42` to `pieces.seen`. Then wait on the probe.
-2. The same for seed 43 (`post-yyz2-d35u02-s43`) and seed 44 (`post-yyz2-d30u08-s44`; say which forwards each box
-   computed: yyz2-d35u02 the first 4 or 5, yyz2-d30u08 the rest; forward 1 was also computed on blx04 and
-   yyz2-d26u08, PCC 0.99999999992 between the two). With all three: the mean-over-seeds verdict by RULE-1420.txt, the
-   conclusion (what is known and not known about NVIDIA's HyperFlow output on this request; whether the authors'
-   render is sharper or steadier than ours at the same recipe), `ttp obligation receipt o569 "<evidence>"`.
+1. Seed 42 is read and posted (run 5216; `post2-yyz2-d30u08-s42/TABLE-s42.txt`). Read its VBench lines:
+   `grep -m 1 '^VB ' /home/smarton/fasth3/data/t1420/vb/*-s42-*.log | cut -c1-330` and add them to the next ROWS note.
+2. Probe line "rows ready: s43 (post-yyz2-d35u02-s43)" or "s44 (post-yyz2-d30u08-s44)": run
+   `tt-project/t1420/read1420.sh <seed> <box> 2>&1 | head -c 8000` (run-log lines, rows and pass lines, frames before
+   the encode, sheets, VBench list), open `look-s<seed>/crops-sheet-ref-s-o-m-v.png` and
+   `look-s<seed>/diff-sheet-ref-s-o-m-v.png` (P4) before any number is quoted, check the export line says bframes=0,
+   then post `ROWS hyperflow-cpu s<seed>` at once (at most 3 parts under 1,100 characters; verdict and numbers in the
+   first 1,000; clip and difference-video paths, start noise sha256 from the section below, decode seconds, box,
+   render date, diffusers 0.40.0 / torch 2.14.0+cpu), start the VBench list it names with `ttp detach`, add the piece
+   to `pieces.seen` and commit. For seed 44 say which box computed which forwards: yyz2-d35u02 the first 5,
+   yyz2-d30u08 the rest (forward 1 was also computed on blx04 and yyz2-d26u08, PCC 0.99999999992 between the two).
+   With all three: `python3 -I tt-project/t1420/rows1420.py $D/post2-yyz2-d30u08-s42 $D/post-yyz2-d35u02-s43
+   $D/post-yyz2-d30u08-s44` gives the mean-over-seeds lines; then the verdict by RULE-1420.txt (say it as seed 42's
+   note does: the encoded-clip reading, the reading before the encode, what the pictures show), the conclusion (what
+   is known and not known about NVIDIA's HyperFlow output on this request; whether the authors' render is sharper or
+   steadier than ours at the same recipe), `ttp obligation receipt o569 "<evidence>"`.
 3. Probe line "a job ended without rows": read the last 20 lines of the named log
    (`/home/smarton/fasth3/data/t1420/bean-<box>-s<seed>.log` or `move-s44.log`) and, on the box, of
    `/home/smarton/fasth3-ref1420/detach/bean-s<seed>.log` and `ref-s<seed>/run.log`, and the first error line, before
