@@ -2,6 +2,24 @@
 
 ## State after run 5157 (03:45 PST 12-07): the renders are set up on the three Beanfield boxes. Read this first.
 
+UPDATE 03:54 PST (same run): all three renders run.
+- yyz2-c28u02, served seed 44: driver started 03:51:45 PST (pid 3879023), forward 1 of 4 in work. yyz2-c31u02, served seed 42:
+  03:51:44 PST (pid 2619983). Their first start (03:47 PST, weights whole at 03:46:52 PST) failed twice with "p2: the start noise is
+  not the kept one": in the sampling pass ref1417.py drew the seed's noise again and compared it with noise.json, which
+  devnoise1417.py had set to the device twin's. Fix (ref1417.py, sha256 270b9442a5347302 here and on the three boxes): when
+  noise-device.json is in the clip's folder the pass reads the start noise from the kept p2-noise-*.npy files; the check against
+  noise.json stays. run.log then says "p2: start noise read from the kept files". Each of the two boxes' results.txt holds one FAILED
+  row from before the fix; bf.seen counts it (1, 0, 1). chain-failed was removed from the two clip folders before the restart.
+- yyz2-c28u08, card clip: resumed 03:47:26 PST; forwards 1-4 of the small pass replayed from blx04's state, forward 5 of 8 in work.
+  The blx04 render still runs: stop it at the next wake once this box has kept a forward of its own (RATE row).
+- NOISE rows (the twin's hashes reproduced): seed 44 on yyz2-c28u02, seed 42 on yyz2-c31u02, seed 43 on yyz2-c28u08, 03:41 PST.
+- Weights whole on the boxes at 03:46:51-03:47:04 PST: 7 minutes for 98 GB a box. q7r (published file) was still downloading on
+  yyz2-c28u02 at 03:48 PST. `bfstate-c28u08` ended rc 0 (8 forward files). `shaq7r` had no result yet at 03:46 PST.
+- At 2 minutes into forward 1 the render process used 13.5 of its 26 cpus (pcpu 1353): read the RATE rows before judging threads.
+- To restart a driver alone (not the fetch): on the box `cd /home/smarton/fasth3-ref1417 && BF1417_SMOKE=0 setsid nohup bash
+  code/bf1417.sh >> job/driver.out 2>&1 < /dev/null &` (it refuses a second copy).
+
+
 What changed against the 03:20 section below:
 - The rsync copies from blx04 are stopped for good (`bfpush2-*`). The ssh route to the boxes is a tunnel (alias -> 127.0.0.1:224x on
   blx04, round trip 55-60 ms): 1 MB took 34 s up and 19 s down at 03:30 PST, the venv copy moved 0.18 MB/s a stream. 98 GB a box

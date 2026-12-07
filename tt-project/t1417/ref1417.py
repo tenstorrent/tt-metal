@@ -455,6 +455,17 @@ def run_pass(tag, latent, sigmas):
 
     latent_image = comfy.sample.fix_empty_latent_channels(guider.model_patcher, latent["samples"], None, None)
     start = noise.generate_noise(latent)
+    if os.path.exists(path("noise-device.json")):  # devnoise1417.py put the device twin's start noise in the kept files
+        import glob as dn_glob
+        dn_parts = []
+        for dn_s, dn_part in zip(("video", "audio"), start.unbind()):
+            dn_names = sorted(dn_glob.glob(str(path(f"{tag}-noise*{dn_s}*.npy"))))
+            assert len(dn_names) == 1, f"{tag}: kept {dn_s} start noise files: {dn_names}"
+            dn_t = torch.from_numpy(np.load(dn_names[0], allow_pickle=False)).to(dn_part.dtype)
+            assert dn_t.shape == dn_part.shape, f"{tag}: kept {dn_s} start noise is {tuple(dn_t.shape)}, the seed's draw {tuple(dn_part.shape)}"
+            dn_parts.append(dn_t)
+        start = type(start)(dn_parts)
+        say(f"{tag}: start noise read from the kept files (the device twin's), not drawn from the seed")
     kept = json.load(open(path("noise.json")))[tag]
     v, au = start.unbind()
     assert sha(v) == kept["noise_video_sha256"] and sha(au) == kept["noise_audio_sha256"], f"{tag}: the start noise is not the kept one"
