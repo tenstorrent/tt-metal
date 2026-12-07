@@ -10,14 +10,14 @@ Frame pairs are split across the chips. On each chip:
   into its convs) runs on each pair's first frame.
 - The 4-level correlation pyramid is ``fmap1 @ avgpool^l(fmap2)^T / 16``: average pooling commutes with
   the dot product, so this equals RAFT's pooled all-pairs volume.
-- The lookup samples each pixel's 9x9 window with bilinear weights. Those weights are separable, so the
-  sample is two small matmuls per pixel, ``Wx @ C_p^T @ Wy^T``, with ``Wx`` / ``Wy`` built from the
-  pixel's coordinates (tent weights, zero outside the map). That reproduces
-  ``grid_sample(align_corners=True, padding_mode="zeros")`` exactly, with no gather.
+- The lookup samples each pixel's 9x9 window bilinearly: ``ttnn.gather`` copies the 10x10 integer block
+  around the pixel's coordinates out of its zero-bordered correlation map, and a fixed 0/1 matmul plus
+  an fp32 blend interpolate it. That reproduces ``grid_sample(align_corners=True, padding_mode="zeros")``
+  (see ``corr.py``).
 - The update block (motion encoder, separable ConvGRU, flow head) runs per iteration. Flow accumulates
   in fp32; the mask head runs only on the last iteration, the only one VBench keeps.
 
-The convex upsampling of the last flow runs on the host in fp32.
+The convex upsampling of the last flow runs on the device in fp32 (``_convex_upsample``).
 """
 
 from __future__ import annotations
@@ -98,10 +98,10 @@ class _Update:
         enc, gru, head = ub.encoder, ub.gru, ub.flow_head
         self.mesh = mesh
         self.compute = compute_config(mesh)
-        # convc1 is 1x1 over the 4 x 81 lookup channels; the lookup emits each level as 9 rows of 32
-        # (window x-offset i, y-offset j padded to 32), so its weight is laid out the same way.
-        w = enc.convc1.weight.detach()[:, :, 0, 0].reshape(256, LEVELS, WINDOW, WINDOW)
-        w = F.pad(w, (0, 32 - WINDOW)).reshape(256, LEVELS * WINDOW * 32)
+        # convc1 is 1x1 over the 4 x 81 lookup channels; the lookup emits each level's 81 window values
+        # packed and padded to 96, so its weight is laid out the same way.
+        w = enc.convc1.weight.detach()[:, :, 0, 0].reshape(256, LEVELS, WINDOW * WINDOW)
+        w = F.pad(w, (0, -(-WINDOW * WINDOW // 32) * 32 - WINDOW * WINDOW)).reshape(256, -1)
         self.convc1_w = ttnn.from_torch(
             w.T.contiguous(),
             dtype=ttnn.bfloat16,
@@ -193,6 +193,40 @@ class _Update:
         return net, delta, mask
 
 
+def _convex_upsample(flow32, mask, n, h, w):
+    """RAFT ``upsample_flow`` on the device, in fp32: each of a pixel's 8x8 sub-pixels is a softmax-weighted
+    sum of ``8 * flow`` at its 3x3 neighbours (zero outside the image).
+
+    flow32: (1, 1, P, 32) fp32, x / y in channels 0 / 1. mask: (1, 1, P, 576) with torch channel
+    ``k * 64 + i * 8 + j`` (neighbour k = 3 * dy + dx, sub-pixel row i, column j), already scaled by 0.25.
+    Returns (1, 1, P, 128) fp32: x for the 64 sub-pixels, then y.
+    """
+    p = n * h * w
+    m = ttnn.typecast(mask, ttnn.float32)
+    logits = [ttnn.slice(m, [0, 0, 0, 64 * k], [1, 1, p, 64 * (k + 1)]) for k in range(9)]
+    ttnn.deallocate(m)
+    top = logits[0]
+    for x in logits[1:]:
+        top = ttnn.maximum(top, x)
+    weights = [ttnn.exp(ttnn.subtract(x, top)) for x in logits]
+    total = weights[0]
+    for x in weights[1:]:
+        total = ttnn.add(total, x)
+    # 3x3 neighbours of 8 * flow, zero padded, as nine shifted copies
+    f = ttnn.to_layout(ttnn.multiply(flow32, 8.0), ttnn.ROW_MAJOR_LAYOUT)
+    f = ttnn.pad(ttnn.reshape(f, (n, h, w, 32)), [(0, 0), (1, 1), (1, 1), (0, 0)], 0.0)
+    out = [None, None]
+    for k in range(9):
+        dy, dx = divmod(k, 3)
+        nb = ttnn.slice(f, [0, dy, dx, 0], [n, dy + h, dx + w, 32])
+        nb = ttnn.to_layout(ttnn.reshape(nb, (1, 1, p, 32)), ttnn.TILE_LAYOUT)
+        for c in range(2):
+            term = ttnn.multiply(weights[k], ttnn.slice(nb, [0, 0, 0, c], [1, 1, p, c + 1]))
+            out[c] = term if out[c] is None else ttnn.add(out[c], term)
+    inv = ttnn.reciprocal(total)
+    return ttnn.concat([ttnn.multiply(out[0], inv), ttnn.multiply(out[1], inv)], dim=-1)
+
+
 def _round32(n):
     return (n + 31) // 32 * 32
 
@@ -257,12 +291,10 @@ class TTRaft:
             corr = lookup(ttnn.add(coords0, flow))
             net, delta, mask = self.update(net, inp, corr, flow, want_mask=it == self.iters - 1)
             flow = ttnn.add(flow, delta)
-        flow_lo = ttnn.to_torch(flow, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        mask = ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        h, w = fmaps.h, fmaps.w
-        flow_lo = flow_lo[..., :2].reshape(chips * n, h, w, 2).permute(0, 3, 1, 2)
-        mask = mask[..., :576].reshape(chips * n, h, w, 576).permute(0, 3, 1, 2)
         lookup.release()
-        with torch.no_grad():
-            up = self.model.upsample_flow(flow_lo, mask)
+        h, w = fmaps.h, fmaps.w
+        up = _convex_upsample(flow, mask, n, h, w)  # (1, 1, n*h*w, 128): x then y, 8x8 sub-pixels each
+        up = ttnn.to_torch(up, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        # (N, h, w, xy, i, j) -> (N, xy, 8h + i, 8w + j), as RAFT's upsample_flow lays it out
+        up = up.reshape(chips * n, h, w, 2, 8, 8).permute(0, 3, 1, 4, 2, 5).reshape(chips * n, 2, 8 * h, 8 * w)
         return up[:total]

@@ -28,8 +28,8 @@ import torch
 import ttnn
 
 from .common import num_chips
-from .conv import Act, Conv, blocks, concat_layouts, expand_vector, instance_norm, upload_nhwc, width
-from .corr import CorrLookup
+from .conv import Act, Conv, Relayout, blocks, concat_layouts, expand_vector, instance_norm, upload_nhwc, width
+from .corr import CorrLookup, lookup_layout
 
 TILE = 32
 
@@ -328,15 +328,21 @@ class TTAmt:
             + tuple((4 * n + k,) * 3 for k in range(n))
             + tuple(tuple(range(5 * n + 3 * k, 5 * n + 3 * k + 3)) for k in range(n))
         )
-        self.dec1 = _Decoder(mesh, model.decoder1, in_layout=blocks(c[0], c[0], c[0], 2, 2), out_layout=mf_layout)
+        # The transposed conv writes its 8n channels compactly (one block at full resolution, not 4n blocks:
+        # 12x less conv work); a placement matmul then spreads them into mf_layout.
+        self.dec1 = _Decoder(mesh, model.decoder1, in_layout=blocks(c[0], c[0], c[0], 2, 2), out_layout=blocks(8 * n))
+        self.mf_relayout = Relayout(mesh, blocks(8 * n), mf_layout)
         self.lookup_layout = concat_layouts(
-            _lookup_layout(self.levels, self.radius), _lookup_layout(self.levels, self.radius)
+            lookup_layout(self.levels, self.radius), lookup_layout(self.levels, self.radius)
         )
         self.update4 = _Update(mesh, model.update4, self.lookup_layout, c[2])
         self.update3 = _Update(mesh, model.update3, self.lookup_layout, c[1])
         self.update2 = _Update(mesh, model.update2, self.lookup_layout, c[0])
         comb = model.comb_block
-        self.comb1 = ConvPReLU(mesh, comb, tuple(tuple(range(3 * k, 3 * k + 3)) for k in range(n)))
+        # comb1 reads the n warped images packed into one block (3n channels) instead of n padded blocks.
+        warps_layout = tuple(tuple(range(3 * k, 3 * k + 3)) for k in range(n))
+        self.comb_relayout = Relayout(mesh, warps_layout, blocks(3 * n))
+        self.comb1 = ConvPReLU(mesh, comb, blocks(3 * n))
         self.comb2 = Conv(mesh, comb[2], in_layout=self.comb1.conv.out_layout)
         self.warp = Warper(mesh)
         self._lookups = {}
@@ -456,15 +462,17 @@ class TTAmt:
 
         # 1st decoder: multi-flow at full resolution
         w0, w1 = self.warp(f0[0], flow0), self.warp(f1[0], flow1)
-        out = self.dec1(cat(ft, w0, w1, flow0, flow1))
+        out = self.mf_relayout(self.dec1(cat(ft, w0, w1, flow0, flow1)))
         nf = self.num_flows
         parts = split(out, [1] * (4 * nf))
         base0 = resize_up(flow0, 2)
         base1 = resize_up(flow1, 2)
         base0 = ttnn.multiply(ttnn.typecast(base0.t, ttnn.float32), 2.0)
         base1 = ttnn.multiply(ttnn.typecast(base1.t, ttnn.float32), 2.0)
-        orig = upload_nhwc(self.mesh, _pad_channels(_per_chip(img0, img1, chips, n)), dtype=ttnn.float32)
-        orig = Act(ttnn.to_layout(orig.t, ttnn.TILE_LAYOUT), orig.b, orig.h, orig.w)
+        # Upload the 3 real channels and pad to a tile on the device: 10x less PCIe traffic than padding first.
+        orig = upload_nhwc(self.mesh, _per_chip(img0, img1, chips, n), dtype=ttnn.float32)
+        orig_t = ttnn.pad(orig.t, [(0, 0), (0, 0), (0, 0), (0, TILE - orig.c)], 0.0)
+        orig = Act(ttnn.to_layout(orig_t, ttnn.TILE_LAYOUT), orig.b, orig.h, orig.w)
         o0 = Act(ttnn.slice(orig.t, [0, 0, 0, 0], [1, 1, n * H * W, TILE]), n, H, W)
         o1 = Act(ttnn.slice(orig.t, [0, 0, n * H * W, 0], [1, 1, 2 * n * H * W, TILE]), n, H, W)
         warps = []
@@ -488,21 +496,14 @@ class TTAmt:
             W,
             tuple(tuple(range(3 * k, 3 * k + 3)) for k in range(nf)),
         )
-        comb = self.comb2(self.comb1(comb_in))
+        comb = self.comb2(self.comb1(self.comb_relayout(comb_in)))
         pred = ttnn.clamp(ttnn.add(mean_warp, ttnn.typecast(comb.t, ttnn.float32)), 0.0, 1.0)
+        # Keep only the 3 image channels before downloading (a tile row carries 32).
+        pred = ttnn.slice(ttnn.to_layout(pred, ttnn.ROW_MAJOR_LAYOUT), [0, 0, 0, 0], [1, 1, n * H * W, 3])
         pred = ttnn.to_torch(pred, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        pred = pred[..., :3].reshape(chips * n, H, W, 3).permute(0, 3, 1, 2)
+        pred = pred.reshape(chips * n, H, W, 3).permute(0, 3, 1, 2)
         return pred[:total]
 
 
 def _per_chip(img0, img1, chips, n):
     return torch.cat([torch.cat([img0[k * n : (k + 1) * n], img1[k * n : (k + 1) * n]]) for k in range(chips)])
-
-
-def _pad_channels(x, c=TILE):
-    return torch.nn.functional.pad(x, (0, 0, 0, 0, 0, c - x.shape[1]))
-
-
-def _lookup_layout(levels, radius):
-    win = 2 * radius + 1
-    return tuple(tuple(l * win * win + i * win + j for j in range(win)) for l in range(levels) for i in range(win))

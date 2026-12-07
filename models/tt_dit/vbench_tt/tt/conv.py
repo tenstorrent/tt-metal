@@ -131,16 +131,23 @@ def _pair(v):
     return tuple(v) if isinstance(v, (tuple, list)) else (v, v)
 
 
+# Explicit DRAM height-slice counts tried, in order, for convs at least CALIBRATE_MIN_ELEMENTS
+# (batch * h * w * max(in, out channels)) large. See Conv._calibrate.
+SLICE_CANDIDATES = (2, 4, 8, 16, 32, 64, 128, 256)
+CALIBRATE_MIN_ELEMENTS = 32 << 20
+
+
 class Conv:
     """One nn.Conv2d (optionally with a BatchNorm folded in) on the mesh."""
 
     def __init__(
         self, mesh, conv=None, *, weight=None, bias=None, stride=None, padding=None, bn=None, dilation=1, groups=1,
-        activation=None, in_layout=None, out_layout=None, transpose=False,
+        activation=None, in_layout=None, out_layout=None, transpose=False, calibrate=True,
     ):  # fmt: skip
         """``in_layout`` / ``out_layout`` (see ``Act``) scatter the torch weight into padded device channels.
 
         ``transpose``: a ConvTranspose2d (weight (in, out, kh, kw)), run with ttnn.conv_transpose2d.
+        ``calibrate``: pick an explicit DRAM slicing per input shape (see ``_calibrate``); False keeps ttnn's.
         """
         self.mesh = mesh
         if conv is not None:
@@ -185,10 +192,15 @@ class Conv:
         )
         self.compute = compute_config(mesh)
         self._prepared = {}
+        self.slice_config = None  # explicit ttnn.Op2DSliceConfig; None calibrates one per input shape
+        self._slices = {}
+        self.calibrate = calibrate
 
     def out_hw(self, h, w):
-        (kh, kw), (sh, sw), (ph, pw), (dh, dw) = self.kernel, self.stride, self.padding, self.dilation
-        return (h + 2 * ph - dh * (kh - 1) - 1) // sh + 1, (w + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+        (kh, kw), (sh, sw), (dh, dw) = self.kernel, self.stride, self.dilation
+        p = self.padding
+        pad_h, pad_w = (p[0] + p[1], p[2] + p[3]) if len(p) == 4 else (2 * p[0], 2 * p[1])  # ttnn (t, b, l, r)
+        return (h + pad_h - dh * (kh - 1) - 1) // sh + 1, (w + pad_w - dw * (kw - 1) - 1) // sw + 1
 
     def __call__(self, x: Act, *, dtype=ttnn.bfloat16) -> Act:
         if x.c != self.in_channels and x.t.layout == ttnn.TILE_LAYOUT:
@@ -196,6 +208,38 @@ class Conv:
         if self.in_layout is not None and x.layout is not None and tuple(x.layout) != tuple(self.in_layout):
             raise ValueError(f"Conv input layout {x.layout} != expected {self.in_layout}")
         key = (x.b, x.h, x.w)
+        if self.slice_config is None and key not in self._slices:
+            return self._calibrate(x, key, dtype)
+        return self._run(x, key, self.slice_config or self._slices[key], dtype)
+
+    def _calibrate(self, x: Act, key, dtype) -> Act:
+        """Pick an explicit DRAM height slicing for a large conv, once per input shape.
+
+        Left to choose (``slice_config=None``), ttnn searches slice counts 1, 2, 3, ... on every call,
+        estimating L1 use for each; for full-resolution convs that search costs 100-400 ms of host time
+        per call against a few ms on the device. Here the first count in ``SLICE_CANDIDATES`` that runs
+        (fewer slices run faster) is kept; counts that do not fit in L1 fail before anything is enqueued.
+        Small convs keep ttnn's choice, which is cheap to make for them.
+        """
+        self._slices[key] = None
+        if self.calibrate and x.b * x.h * x.w * max(self.in_channels, self.out_channels) >= CALIBRATE_MIN_ELEMENTS:
+            if self.transpose:
+                out_h = (x.h - 1) * self.stride[0] - 2 * self.padding[0] + self.dilation[0] * (self.kernel[0] - 1) + 1
+            else:
+                out_h = self.out_hw(x.h, x.w)[0]
+            for n in SLICE_CANDIDATES:
+                if n > out_h:
+                    break
+                cfg = ttnn.Op2DSliceConfig(slice_type=ttnn.Op2DDRAMSliceHeight, num_slices=n)
+                try:
+                    out = self._run(x, key, cfg, dtype)
+                except RuntimeError:
+                    continue
+                self._slices[key] = cfg
+                return out
+        return self._run(x, key, None, dtype)
+
+    def _run(self, x: Act, key, slice_config, dtype) -> Act:
         weight, bias = self._prepared.get(key, (self.weight, self.bias))
         conv_config = ttnn.Conv2dConfig(
             weights_dtype=ttnn.bfloat16,
@@ -210,34 +254,18 @@ class Conv:
                 padding=self.padding, output_padding=(0, 0), dilation=self.dilation, groups=self.groups,
                 conv_config=conv_config, compute_config=self.compute, dtype=dtype,
                 return_output_dim=True, return_weights_and_bias=True, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                dram_slice_config=slice_config,
             )  # fmt: skip
-            self._prepared[key] = (weight, bias)
-            if out.layout != ttnn.TILE_LAYOUT:
-                out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
-            out = ttnn.reshape(out, (1, 1, x.b * oh * ow, out.shape[-1]))
-            return Act(out, x.b, oh, ow, self.out_layout)
-        out, (oh, ow), (weight, bias) = ttnn.conv2d(
-            input_tensor=x.t,
-            weight_tensor=weight,
-            bias_tensor=bias,
-            in_channels=self.in_channels,
-            out_channels=self.out_channels,
-            device=self.mesh,
-            kernel_size=self.kernel,
-            stride=self.stride,
-            padding=self.padding,
-            dilation=self.dilation,
-            groups=self.groups,
-            batch_size=x.b,
-            input_height=x.h,
-            input_width=x.w,
-            conv_config=conv_config,
-            compute_config=self.compute,
-            dtype=dtype,
-            return_output_dim=True,
-            return_weights_and_bias=True,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        else:
+            out, (oh, ow), (weight, bias) = ttnn.conv2d(
+                input_tensor=x.t, weight_tensor=weight, bias_tensor=bias, device=self.mesh,
+                in_channels=self.in_channels, out_channels=self.out_channels, batch_size=x.b,
+                input_height=x.h, input_width=x.w, kernel_size=self.kernel, stride=self.stride,
+                padding=self.padding, dilation=self.dilation, groups=self.groups,
+                conv_config=conv_config, compute_config=self.compute, dtype=dtype,
+                return_output_dim=True, return_weights_and_bias=True, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                slice_config=slice_config,
+            )  # fmt: skip
         self._prepared[key] = (weight, bias)
         if out.layout != ttnn.TILE_LAYOUT:
             out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
@@ -261,17 +289,44 @@ def instance_norm(x: Act, *, relu=False, eps=1e-5) -> Act:
     return x.like(ttnn.reshape(y, (1, 1, x.b * x.h * x.w, x.c)))
 
 
+class Relayout:
+    """Move channels between block layouts with one matmul by a 0/1 placement matrix.
+
+    Exact for bf16 activations (each output is one input times 1, accumulated in fp32). Lets a conv write
+    a compact layout, which is much cheaper at full resolution than one 32-channel block per small group,
+    and still hand later elementwise ops one tile-aligned block per group. A channel may appear in several
+    destination blocks (it is copied).
+    """
+
+    def __init__(self, mesh, src_layout, dst_layout):
+        src = {c: d for d, c in positions(src_layout)}
+        place = torch.zeros(width(src_layout), width(dst_layout))
+        for d, c in positions(dst_layout):
+            place[src[c], d] = 1.0
+        self.layout = dst_layout
+        self.compute = compute_config(mesh)
+        self.place = ttnn.from_torch(
+            place, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )  # fmt: skip
+
+    def __call__(self, x: Act) -> Act:
+        return x.like(ttnn.matmul(x.t, self.place, compute_kernel_config=self.compute), self.layout)
+
+
 def upload_nhwc(mesh, images, *, dtype=ttnn.bfloat16):
     """(B, C, H, W) torch, B already a multiple of the chip count -> batch-sharded flattened Act."""
     b_total, c, h, w = images.shape
     chips = mesh.get_num_devices()
     b = b_total // chips
-    x = images.permute(0, 2, 3, 1).reshape(chips, 1, b * h * w, c)
+    # Upload one image row per DRAM page, then reshape on the device: a row-major page per pixel is only
+    # c elements, and writing millions of 6-12 byte pages made the upload ~3x slower.
+    x = images.permute(0, 2, 3, 1).reshape(chips, 1, b * h, w * c)
     t = ttnn.from_torch(
         x.contiguous(), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0), memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )  # fmt: skip
-    return Act(t, b, h, w)
+    return Act(ttnn.reshape(t, (1, 1, b * h * w, c)), b, h, w)
 
 
 def download_nchw(mesh, x: Act):

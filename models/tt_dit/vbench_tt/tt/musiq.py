@@ -92,31 +92,42 @@ class _GroupNorm:
 
 
 class _Stem:
-    """conv_root + gn_root + ReLU + same-padded 3x3/2 max-pool + Bottleneck block1."""
+    """conv_root + gn_root + ReLU + same-padded 3x3/2 max-pool + Bottleneck block1.
+
+    Its convs run on many small patches; ttnn's own DRAM slicing is as fast for them in steady state and
+    cheaper on the first call than calibrating (``Conv(calibrate=False)``).
+    """
 
     def __init__(self, mesh, model, patch, *, dtype=ttnn.bfloat16):
         self.mesh = mesh
         self.dtype = dtype
         k, s = model.conv_root.kernel_size[0], model.conv_root.stride[0]
         pt, pb = _same_pad(patch, k, s)
-        self.root = Conv(mesh, weight=_std_weight(model.conv_root), stride=s, padding=(pt, pb, pt, pb))
+        self.root = Conv(mesh, weight=_std_weight(model.conv_root), stride=s, padding=(pt, pb, pt, pb), calibrate=False)
         self.gn_root = _GroupNorm(mesh, model.gn_root)
         self.pool_in = patch // s
         self.pool_pad = _same_pad(self.pool_in, 3, 2)
         b = model.block1
         pad = lambda conv, size: _same_pad(size, conv.kernel_size[0], conv.stride[0])  # noqa: E731
         size = -(-self.pool_in // 2)
-        self.c1 = Conv(mesh, weight=_std_weight(b.conv1), stride=b.conv1.stride, padding=pad(b.conv1, size) * 2)
+        self.c1 = Conv(
+            mesh, weight=_std_weight(b.conv1), stride=b.conv1.stride, padding=pad(b.conv1, size) * 2, calibrate=False
+        )
         self.gn1 = _GroupNorm(mesh, b.gn1)
-        self.c2 = Conv(mesh, weight=_std_weight(b.conv2), stride=b.conv2.stride, padding=pad(b.conv2, size) * 2)
+        self.c2 = Conv(
+            mesh, weight=_std_weight(b.conv2), stride=b.conv2.stride, padding=pad(b.conv2, size) * 2, calibrate=False
+        )
         self.gn2 = _GroupNorm(mesh, b.gn2)
-        self.c3 = Conv(mesh, weight=_std_weight(b.conv3), stride=b.conv3.stride, padding=pad(b.conv3, size) * 2)
+        self.c3 = Conv(
+            mesh, weight=_std_weight(b.conv3), stride=b.conv3.stride, padding=pad(b.conv3, size) * 2, calibrate=False
+        )
         self.gn3 = _GroupNorm(mesh, b.gn3)
         self.proj = None
         if b.needs_projection:
             self.proj = Conv(
-                mesh, weight=_std_weight(b.conv_proj), stride=b.conv_proj.stride, padding=pad(b.conv_proj, size) * 2
-            )
+                mesh, weight=_std_weight(b.conv_proj), stride=b.conv_proj.stride,
+                padding=pad(b.conv_proj, size) * 2, calibrate=False,
+            )  # fmt: skip
             self.gn_proj = _GroupNorm(mesh, b.gn_proj)
 
     def __call__(self, x: Act) -> Act:
