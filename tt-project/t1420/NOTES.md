@@ -9,7 +9,52 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
-## What runs now
+## Run 5153 (02:31-03:10 PST 12-07): the renders moved to three Beanfield boxes
+Orders: coordinator updates of 02:10 and 02:50 PST 12-07 (user msg #3618, verbatim: "can you move them elsewhere?").
+- Renders started 02:47 PST 12-07 with `ttp detach --remote <alias> --dir /home/smarton/fasth3-ref1420/detach bean-s<seed>
+  -- bash /home/smarton/fasth3-ref1420/bin/job1420.sh <seed>`:
+  yyz2-d26u08 (bh-glx-803-d26u08) seed 44; yyz2-d30u08 (bh-glx-803-d30u08) seed 42; yyz2-d35u02 (bh-glx-803-d35u02) seed 43.
+  Same request and switches as blx04: authors' code at 1dd2f342, fp32, dense, 107 frames 1344x768, 8 forwards, the start
+  noise of `noise-s<seed>` (the ltx-rt tree's own noise call), text conditioning `ref-s44/text-state.pt` from blx04.
+  Seed 44 has blx04's `forward00.pt` staged: ref1420.py reads it back only if its input equals the loop's bit for bit
+  (run.log line "forward 1: read back from forward00.pt"), else it computes forward 1 again.
+- Each box: AMD EPYC 9354P, 32 cores / 64 threads, 566 GB memory. Weka client pinned to CPUs 1 and 2. The render runs
+  `taskset -c 4-31` with 28 threads: one per physical core, cores 0-3 left free, SMT siblings (32-63) unused.
+  Host CPU only; nothing done to the chips. Everything is under `/home/smarton/fasth3-ref1420` (venv, uv cache, HF home,
+  model files, outputs); nothing installed outside it; no token or key on a box.
+- A departure from the update's "copied from blx04 over ssh", kept and reported: the ssh route from blx04 carries about
+  0.5 MB/s up (20 MB took 40.7 s) and 0.7 MB/s down, so 75 GB of weights would take about two days. Each box fetched the
+  public files itself without a token (`hf download MiniMaxAI/MiniMax-H3` parts + `VideoRebirthAI/hyperflow`
+  `minimax_h3_hyperflow_8step_v1.0.safetensors`, 73 GB + 2.7 GB in 3 min) and the packages of
+  `exabox/requirements-ref.txt` from PyPI and download.pytorch.org (torch 2.14.0+cpu, uv, Python 3.10). job1420.sh
+  starts the render only if every file's sha256 equals blx04's lists (`bean/SHA256SUMS.h3-parts`, 37 files, from
+  `/home/smarton/models/minimax-h3/SHA256SUMS`; `bean/SHA256SUMS.lora`). Code, runner, noise, prompt, start picture and
+  text conditioning went from blx04 by rsync (`bean/stage1420.sh ALIAS SEED`, 48-49 files, manifest checked on the box).
+- Quad told first: note 97d3dcd02bb9ec65 (boxes held from about 03:00 PST, released by 15:00 PST 12-07).
+  Ledger: `ttp machines change` 7756 (yyz2-d26u08), 7757 (yyz2-d30u08), 7758 (yyz2-d35u02), undo
+  `ssh <alias> rm -rf /home/smarton/fasth3-ref1420`, expire in 3 days.
+- Watchers on blx04 (`bean/watch1420.sh ALIAS SEED`, `ttp detach ... --resumable --idle-ok`): `beanw2-s44`
+  (`STOP_BLX=1 PROG=1`), `beanw-s42`, `beanw-s43`; rc and log in `tt-project/state/runs/5153/`; their own logs and state
+  in `/home/smarton/fasth3/data/t1420/bean-<alias>-s<seed>.{log,state}`. Every 4 min one ssh reads
+  `bin/status1420.sh <seed>` on the box. They post `ROWS hyperflow-cpu <alias>-rate` (projected from the block rows,
+  then measured after the first forward computed there), a result row per forward, and at DONE fetch
+  `ref-s<seed>/` (frames first, forward files after) to `/home/smarton/fasth3/data/t1420/ref-<alias>-s<seed>` and run
+  `post1420.sh` into `/home/smarton/fasth3/data/t1420/post-<alias>-s<seed>` beside the twins that exist of
+  `/home/smarton/fasth3/data/t1419/post/clips/{hfs,hfo,hfm,hfv}-ex4s-n107-f8-a-s<seed>-raw.mp4`.
+  (`beanw-s44` was stopped by me at 02:52 PST and restarted as `beanw2-s44` with one more sentence in its note.)
+- Hand-over of the blx04 render (update 02:10 PST, rule 3) is in the seed-44 watcher: once yyz2-d26u08 has more forward
+  files than blx04, has computed one itself in under 154 min, is alive and has block rows in the next forward, it runs
+  `ttp detach --stop tt-project/state/runs/5119/chain1420c.rc`, writes `/home/smarton/fasth3/data/t1420/blx04-s44-ended`
+  and posts a note. blx04's forward files stay in `ref-s44/`.
+- blx04 rate: forward 1 of 8 took 9,248.4 s (154.14 min), ended 02:05 PST 12-07 (12 threads on shared CPUs 48-63).
+  Note `ROWS hyperflow-cpu blx04-rate` posted 02:36 PST.
+- Exabox in this run: `start1420.sh 44` at 02:32 PST picked bh-glx-120-b04u02; its CPU-only pre-check (Slurm job 260819,
+  02:32-02:35 PST, ended by itself) did not pass: HugePages_Free 0 and 168.8 GB available. The node stays out by the
+  charter's rule; the chain `exa1420` ended rc 1 having submitted nothing else; no batch of this task is pending there.
+  `exabox-state/chain.state` exists now, so the probe no longer looks for an exabox node.
+
+
+## The blx04 render (what ran before run 5153, and still runs until the hand-over)
 - `ttp detach chain1420c` (started 23:24 PST 12-06; chain pid 1214517): `tt-project/t1420/chain1420.sh`, seeds 44, 42, 43
   one after another. Log `tt-project/state/runs/5119/chain1420c.log`, rc `tt-project/state/runs/5119/chain1420c.rc`.
   (`chain1420` and `chain1420b` were stopped by me, rc 137: not failures.)
@@ -153,24 +198,28 @@ Scripts made ready in this run (none has run on exabox yet; self-tests on blx04 
   reuse, VAE decoder fidelity (see `arm_env` in the json). Both ran dense attention on all 8 forwards (pattern dddddddd).
 
 ## Next step (exact)
-Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason: the blx04 render of
-seed 44 done, or ended without DONE, or a listed exabox node idle and usable; exit 1 until then).
-1. Probe line "exabox node free": inside a worker run, `bash tt-project/t1420/start1420.sh 44`; hand off `waiting` on the
-   retry_when that `ttp detach` prints. If the coordinator names a node outside `exabox/nodes-allowed`: add it as the
-   first line of that file with the coordinator's words, set `exabox/part` if it is not in bh_wan_machines (the toolkit
-   maps its fallback nodes itself), then the same command. The chain posts the timing notes and fetches the frames.
-2. Probe line "blx04 render done": `chain1420c` runs `post1420.sh 44` by itself into
-   `/home/smarton/fasth3/data/t1420/post-s44/`. Pair with the twins:
-   `DIRECT=1 OUT=/home/smarton/fasth3/data/t1420/pairs-s44 tt-project/t1420/post1420.sh 44 hfs-s44=<S raw.mp4> hfo-s44=<O raw.mp4>`.
-   Probe line "ended without DONE" or "process gone": read the last 20 lines of `ref-s44/run.log` and of
-   `tt-project/state/runs/5119/chain1420c.log`, and its first error line, before naming a cause; a restart replays the
-   forwards on disk (`chain1420.sh`, `--resumable`).
-3. Check in the reference's `run.log`: the `noise ...: the tree's ... equal` lines, the `chunked attention:` line and the
-   timesteps of each forward (they must be 1000 x the shifted video grid above).
-4. Look at the stacked videos and the 2x crops before any number is quoted (P4 of RULE-1420.txt), then judge P1-P3 and
-   post `ROWS ref-s44 ...` with paths. If both boxes end seed 44, compare their frames and forward files.
-5. Seeds 42 and 43: only after seed 44's rate is known; on exabox `exabox/stage1420.sh 42` first (copy
-   `ref-s44/text-state.pt` to `ref-s42/` there), then `start1420.sh 42` on the same node; if hours do not allow, say so.
+Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason; exit 1 until then).
+A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one per line: `post-<alias>-s<seed>`,
+`fail-<alias>-s<seed>`, `blx04-s44`), so the probe does not wake on it again.
+1. Probe line "rows ready: s44 ...": `/home/smarton/fasth3/data/t1420/post-yyz2-d26u08-s44/` holds the reference clip, the
+   difference videos, the 2x crops and the measures beside the twins. Check in
+   `/home/smarton/fasth3/data/t1420/ref-yyz2-d26u08-s44/run.log`: the `noise ...: the tree's ... equal` lines, the
+   `chunked attention:` line, which forwards were read back, and the timesteps of each forward (1000 x the shifted grid).
+   Look at the stacked videos and the 2x crops before any number is quoted (P4 of RULE-1420.txt), then judge P1-P3 and
+   post `ROWS hyperflow-cpu s44` (at most 3 parts under 1,100 characters, long tables in a file) with clip and
+   difference-video paths and the start noise's sha256; say which forwards each host computed. Then seeds 42 and 43 the
+   same way, the conclusion, `ttp obligation receipt o569 "<evidence>"`.
+2. Probe line "a watcher ended without rows": read the last 20 lines of `/home/smarton/fasth3/data/t1420/bean-<alias>-s<seed>.log`
+   and, on the box, of `/home/smarton/fasth3-ref1420/detach/bean-s<seed>.log` and `ref-s<seed>/run.log`, and the first
+   error line, before naming a cause. A restart replays the forwards on the box: the same `ttp detach --remote` line as
+   above, then the watcher again under a new name (and that name in the probe's table).
+3. If the blx04 render was not ended by the watcher and a box has passed its forward:
+   `tt-project/harness/bin/ttp detach --stop tt-project/state/runs/5119/chain1420c.rc --why "<which box, which forward>"`,
+   then `touch /home/smarton/fasth3/data/t1420/blx04-s44-ended`.
+4. When a box's frames and forward files are on blx04 and read: `ssh <alias> rm -rf /home/smarton/fasth3-ref1420`, check
+   it is gone, `ttp machines change close <7756|7757|7758>`, and tell Quad the box is free
+   (`ttp note --to Quad "... [Authored by AI]"`). All three by 15:00 PST 12-07 (what Quad was told), or tell Quad the new time.
+5. If two hosts end seed 44 (blx04 too), compare their frames and forward files.
 
 ## Files
 - `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before
