@@ -1,0 +1,87 @@
+#!/bin/bash
+# Task #1445, arm A, one blx04 broker job: one model load, HyperFlow Flash as its author's branch runs it
+# (pshah/hyperflow-flash at <commit>), the clips named by the plan (drive_flash1445.py).
+#   runa1445.sh <commit> <flasha> <budget seconds <= 570 | check> <plan: wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,...> [more clips | -]
+# The branch differs from its merge base with main only in python files under models/tt_dit, so its tree copy
+# $R/tree-<commit 12> runs on task #1419's built tt-metal main (worktrees/t1419-main at 87a83b29395d, read only), at the
+# branch's own defaults: no switch of ours reaches it. From tt-project/t1419/runm1419.sh (label phf). No file of the
+# built tree is edited; the driver is copied into the tree copy as an extra test file and removed again.
+# Kernels: $R/jit-a. #1108's converted leaves (text encoder, VAEs) are read through links; the Flash transformer is
+# converted in memory by the first job, which writes its leaf to $R/dit_cache-a; later jobs load it.
+# Weights: MINIMAX_H3_FLASH_PATH=/home/smarton/fasth3/data/flash (task #1444's folder, read only; safetensors only).
+# Ends by itself before the 600 s job limit.
+# Exit 0 = the clips are there; 7 = out of time, the next job goes on; 3 = an input is missing; else the pytest code.
+set -o pipefail
+P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1445; D=$(cd "$(dirname "$0")" && pwd)
+C60=/home/smarton/fasth3/data/t1108/dit_cache/minimax-h3; BBASE=87a83b29395dbb034cbc227508fc5d83e6b2232f
+F=/home/smarton/fasth3/data/flash
+SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:--}; START=$(date +%s)
+die() { echo "T1205 main: $*"; echo "T1205_EXIT=3"; exit 3; }
+[ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
+[ "$OPT" = - ] || PLAN="$PLAN,$OPT"
+for c in ${PLAN//,/ }; do [[ $c =~ ^w?(ex4s-n(107|243)-f[468]-[ea]|mos-n(107|243)-f[468]-t)-s4[234]$ ]] || die "unknown clip $c"; done
+G=/home/smarton/fasth3/tt-metal
+case $LABEL in
+  flasha*) W=$R/tree-${SHA:0:12}; B=$P/worktrees/t1419-main; TREE=pshahflash; KEY=a
+    [ "$(cat $W/COMMIT 2>/dev/null)" = "$(git -C $G rev-parse "$SHA^{commit}" 2>/dev/null)" ] || die "$W is not a copy of $SHA"
+    [ "$(cat $P/t1419/build1419.done 2>/dev/null)" = 0 ] || die "the build of $B is not done clean"
+    [ "$(cat $P/t1419/COMMIT.build 2>/dev/null)" = $BBASE ] || die "the build of $B is not of $BBASE"
+    [ "$(git -C $B rev-parse HEAD)" = $BBASE ] || die "$B is not at $BBASE"
+    [ -z "$(git -C $B status --porcelain --untracked-files=no -- ttnn tt_metal)" ] || die "$B has edits under ttnn or tt_metal" ;;
+  *) die "unknown label $LABEL" ;;
+esac
+MODEL=flashA
+source /home/smarton/fasth3/tt-metal/python_env/bin/activate || die "no python_env"
+export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
+JIT=$R/jit-$KEY; DC=$R/dit_cache-$KEY
+export TT_METAL_CACHE=$JIT
+unset CI SLURM_JOB_ID LTX_TRACED
+# the tree's own defaults: no switch of ours reaches it
+for v in $(env | grep -oE '^(H3_|MINIMAX_H3_|TT_DIT_|LTX_EXPORT_)[A-Za-z0-9_]*'); do unset "$v"; done
+export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 TT_DIT_CACHE_DIR=$DC MINIMAX_H3_FLASH_PATH=$F
+M=/home/smarton/models/minimax-h3
+NEED="$B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $D/drive_flash1445.py $R/frames/ex4-first.png $R/frames/ex4-last.png
+  $R/cases.json $W/models/tt_dit/tests/models/minimax_h3/common_av.py $W/pytest.ini $W/conftest.py
+  $W/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py $M/text_encoder $M/vae $M/audio_vae $M/tokenizer
+  $C60/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP/cache_dict.json $F/DONE-fl2va $F/fl2va_bf16/config.json $F/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json"
+for f in $NEED; do [ -e "$f" ] || die "missing $f"; done
+mkdir -p $R/tmp $JIT $R/out $DC/minimax-h3 || die "cannot write under $R"
+# #1108's converted leaves (made by main ef845e9eb28a), read through links
+for leaf in $C60/*; do
+  [ -d "$leaf" ] || continue
+  [ -e "$DC/minimax-h3/$(basename $leaf)" ] || ln -s "$leaf" "$DC/minimax-h3/$(basename $leaf)" || die "cannot link $leaf"
+done
+O=$R/out/$LABEL
+export T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_CASES=$R/cases.json T1205_PLAN=$PLAN
+if [ "${T1205_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
+  DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_flash1445_${LABEL}_collect.py
+  cp $D/drive_flash1445.py $DRV; rc=0
+  (cd $R/tmp && T1205_ROOT=$R/tmp/collect-$KEY T1205_LABEL=$MODEL T1205_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1205) || rc=$?
+  rm -f $DRV; exit $rc
+fi
+if [ "$BUDGET" = check ]; then echo "T1205 check ok: $TREE $LABEL at ${SHA:0:12} on the build of $(git -C $B rev-parse --short=12 HEAD), clips $PLAN, kernels $(ls $JIT | wc -l) entries"; exit 0; fi
+mkdir -p $O/frames || die "cannot write $O"
+rm -f $O/done $O/stopped
+OUT=$O/batch; mkdir -p $OUT/home; cd $OUT || die "no $OUT"
+END=$((START + BUDGET))
+export HOME=$OUT/home T1205_ROOT=$O T1205_LABEL=$MODEL T1205_SHA=$SHA T1205_DEADLINE=$((END - 30))
+export T1205_JOB=${TT_DEVICE_MCP_JOB_TAG%%-*}
+DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_flash1445_${LABEL}_job.py
+cp $D/drive_flash1445.py $DRV || die "cannot copy the driver"
+trap 'rm -f $DRV' EXIT
+left=$((END - $(date +%s)))
+echo "T1205 main: $LABEL ($TREE) from ${SHA:0:12}, plan $PLAN, $left s left, job ${T1205_JOB:-none}, $(date '+%F %T %Z')"
+timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
+  --timeout=$((left - 15)) "$DRV" -k test_t1205 2>&1 | tee run.last.log | tee -a run.log
+prc=${PIPESTATUS[0]}
+ok=0; grep -aqE '(^|[^0-9])1 passed' run.last.log && ! grep -aqE '[0-9]+ (failed|error|skipped)' run.last.log && [ $prc = 0 ] && ok=1
+echo "T1205 main: pytest rc $prc ok $ok clips $(ls $O/*.json 2>/dev/null | grep -c .) done $([ -e $O/done ] && echo yes || echo no) stopped $(cat $O/stopped 2>/dev/null | cut -c1-120)"
+if [ $ok = 1 ] && [ -e $O/done ]; then echo "T1205_EXIT=0"; exit 0; fi
+# pytest's own timeout cutting the one test is out of time too: what a job compiles stays in the kernel cache, so the
+# next job goes on from there
+cut=0; grep -aqE 'Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && grep -aqE '(^|[^0-9])1 failed' run.last.log && ! grep -aqE '[0-9]+ error' run.last.log && cut=1
+if [ $ok = 1 ] || [ $cut = 1 ] || [ $prc = 124 ] || [ $prc = 130 ] || [ $prc = 143 ]; then echo "T1205_EXIT=7 (pytest rc $prc, cut by its timeout $cut)"; exit 7; fi
+echo "T1205_PYTEST_FAIL rc=$prc first error: $(grep -anE 'Error|FAILED|Traceback|refus|T1205 main:' run.last.log | head -1 | cut -c1-300)"
+[ $prc != 0 ] || prc=6
+echo "T1205_EXIT=$prc"; exit $prc
