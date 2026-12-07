@@ -19,6 +19,23 @@ dashboards:
       - job: runtime-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # runtime-smoke-tests (cpu-only leg).
+      - job: smoke-cpu-asan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # train-merge-gate-tests, four GTEST shards on one p150b each.
+      - job: train-merge-gate-p150b-0
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn]
+      - job: train-merge-gate-p150b-1
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn]
+      - job: train-merge-gate-p150b-2
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn]
+      - job: train-merge-gate-p150b-3
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn]
       # ttnn-basic-tests, one card per SKU.
       - job: ttnn-basic-n150-asan
         when:
