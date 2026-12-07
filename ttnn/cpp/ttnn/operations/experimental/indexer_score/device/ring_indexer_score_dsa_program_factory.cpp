@@ -691,7 +691,10 @@ ProgramDescriptor build_ring_program_descriptor(
         // This consumer uses midpoint/completion readiness rather than diametric split forwarding.
         /*split_forwarding_enabled=*/false,
         /*partial_readiness_enabled=*/partial_readiness_enabled,
-        rank_mapping);
+        rank_mapping,
+        // One read-back in flight per reader. This op's score writers write DRAM on the reader's NoC, and several
+        // 11,968-byte reads in flight next to DRAM writes can lock up the NoC 1 DRAM endpoint (#66031, #68516).
+        /*reader_prefetch_packets=*/1);
 
     log_debug(
         tt::LogOp,
