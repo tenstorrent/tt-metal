@@ -45,7 +45,7 @@ This task submits no device job and changes no code on ltx-rt (no_push).
    Post `ROWS ref-s44`, then the verdict (A), (B) or (C) by RULE-REF4S.txt, naming CPU, seeds, frames and size.
 2. Record o569 progress every 2 h; `ttp obligation receipt o569` once the verdict is posted.
 
-## Run 5150, 02:35 PST 12-07 (fresh context; reads capped)
+## Run 5150, 02:28 PST 12-07 (fresh context; reads capped)
 - Committed exa1417.sh and exabox/sub1417.sh (feccaa5d4f53). wait1417.sh is the wait probe now (probe1417.sh is the old one).
 - blx04 render (card two-pass, seed 44, pid 924454, never stop it here): pieces.log has 3 small forwards ended (01:54 PST the
   third), mean 3,421 s; forward 4 of 8 running; driver's projected end 23:22 PST 12-07 (estimate). pieces.seen = 3.
@@ -55,7 +55,7 @@ This task submits no device job and changes no code on ltx-rt (no_push).
   02:23 PST, PRECHECK_FAIL only on free hugepages 0 MiB of 1412 pages (160 GB memory free, 32 cores EPYC 9354P, load 4-8 on an
   idle node). The charter's node rule names free hugepages, so b04u02 stays out until a later pre-check passes. Nothing else
   submitted. Staging on exabox: folders only (ledger #7725); dl/up holds an empty .rsync-partial (the upscaler never arrived).
-- machines.allowed read at 02:30 PST names yyz2-c28u02, yyz2-c28u08, yyz2-c31u02 (ours) and d26u08, d30u08, d35u02 (#1420's).
+- machines.allowed read at 02:26 PST names yyz2-c28u02, yyz2-c28u08, yyz2-c31u02 (ours) and d26u08, d30u08, d35u02 (#1420's).
   This run was limited to four steps, so no ssh to them yet.
 - NEXT RUN (spec step 3), in this order: `ttp occupancy yyz2-c28u02 --step test`; one ssh look (nproc, lscpu model, free memory,
   df /home, the two weka-pinned cores: `ps -eo pid,psr,comm | grep -i weka`); `ttp note --to Quad` (box, how long);
