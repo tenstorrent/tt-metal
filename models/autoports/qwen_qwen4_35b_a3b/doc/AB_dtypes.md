@@ -91,3 +91,23 @@ path does. Switch: QWEN4_PLE_FMT=bfp8 (default bf16).
 1M with bf16 KV: A's measured B=1 pool ~653K tokens at 10.88 KB / token / chip; + 4.80 GB / 10.88 KB = +441K ->
 ~1.09M tokens, ~48K (0.5 GB) above 1,048,576 before any other DRAM change since A's measurement (bucket stacks etc.):
 fits, with a thin margin; the served pool must be re-measured (tools/dram_measure.py) with the bfp8 table.
+
+## Item 1 device checks (p06t04, devjob)
+
+- dt_ple_ab (14:50Z): test_mk_ple B 1 / 8: bf16 ALL PASS; QWEN4_PLE_FMT=bfp8 ALL PASS with the device's all-gathered
+  embedding bitwise equal to the study's emulation (blockfloat.quantize_rows16) at every step, chip and user (out pcc
+  0.99994 vs the bf16-table golden). Table upload from ple_cache_bfp8r1: 13 s. (Its test_decode_stack part was run
+  without --tiny and hit a static-CB clash at the base too: an invocation error, not this change.)
+- dt_ple_ab2 (15:38Z): bf16 default unchanged: test_generator_accuracy B 1 (served prefill + traced decode) code
+  (3289 positions) and agentic (570): logits bitwise equal between the base (19dab245412) and this change.
+- dt_ple_time (15:48Z): traced decode step, 40 layers + head, ctx 4096 (--tiny --fill, distinct tokens at B > 1),
+  A/B interleaved:
+
+  | B | bf16 us/step | bfp8 us/step | change |
+  |---|---|---|---|
+  | 1 | 6043 / 6043 (two runs) | 6057 / 6057 | +14 us (+0.23%), reproducible |
+  | 8 | 12336 | 12283 | -53 us (noise) |
+  | 16 | 16881 | 16850 | -31 us (noise) |
+
+  B 1: +14 us = the 4 rows' bf16 decode on the one data mover serving the single user (the PLE stage is on the step's
+  critical path at B 1); at B >= 8 it is hidden in the run-to-run noise.
