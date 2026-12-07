@@ -37,7 +37,7 @@ Post step (written and dry-run on decodes of two 11-27 clips at 08:52 PST; 45 s 
   denoise 0.3 at 1344x768, 10% sparse attention). This job, both sides: 4 Euler forwards on nodes 0 8 16 24 32,
   shift 12/3, one pass at 1344x768, dense attention.
 
-Result (run 5261, 12-07 about 10:55 PST): all five cells done, 2 of 3 device jobs used, nothing left to run
+Result (run 5261, 12-07 about 10:35 PST; note 1/3 carries 10:50 PST by mistake): all five cells done, 2 of 3 device jobs used, nothing left to run
 - blx04 jobs 590 (warm, ended 09:51 PST) and 591 (clips, ended 09:55 PST): rc 0; 18 renders, 15 kept (S 10 s,
   S 6 s, L 6 s; seeds 0-4), none missing, noise_as_checked true on all. Post step rc 0 (`post1440.sh`).
 - `twin/table.txt` now has C2 (job results), R (rows), V (verdict by RULE.txt), N (limits, not known), after
