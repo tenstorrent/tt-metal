@@ -458,6 +458,10 @@ void bind_sdpa(nb::module_& mod) {
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
+                                   Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
+                                   with round_scale_to_power_of_two=True, every 128-column block's max abs value at
+                                   most 448 * 2^7 = 57344. The op does not check this; other scales give
+                                   incorrect output.
                                    When cache_batch_idx is set, B may exceed 1 and kv may be ND-sharded.
             indices (ttnn.Tensor): [1, 1, S, TOPK] uint32
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
@@ -489,7 +493,7 @@ void bind_sdpa(nb::module_& mod) {
                 first subdevice). Part of the program-cache key.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
         Returns:
-            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved; dtype matches q (bf16->bf16, fp8->fp8).
+            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
         &ttnn::transformer::sparse_sdpa,
         nb::arg("q").noconvert(),

@@ -58,9 +58,8 @@ void kernel_main() {
 
     fabric_connection.close();
 
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto packet_buffer = TensorAccessor(packet_buffer_args, intermediate_base_addr, packet_size_bytes);
+    // Each page of the intermediate buffer is one packet.
+    const auto packet_buffer = TensorAccessor(packet_buffer_args, intermediate_base_addr);
 
     cb_reserve_back(packet_cb_id, 1);
     const uint64_t packet_l1_addr = get_write_ptr(packet_cb_id);

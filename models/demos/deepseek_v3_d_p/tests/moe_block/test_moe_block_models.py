@@ -26,9 +26,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -37,11 +35,9 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
-from op_checks import (  # noqa: E402
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
+from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     PERF_RUNS,
     DeterminismMarker,
@@ -52,6 +48,7 @@ from op_checks import (  # noqa: E402
     perf_failure,
     traced_op_device_times,
 )
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -389,27 +386,27 @@ BLOCK_US = {
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
-    # (GLM-5.3 8x4 5k and carve: 14 kW CI Galaxy, mean of 3 runs; carve 5k / 10k moe_head: one CI run)
-    "glm53-8x4-5120": (197.7, 213.7, 689.3, 52.7),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (699.5, 425.7, 1632.3, 140.0),
-    "glm53-xy4-sp1-2560": (197.0, 131.3, 1024.7, 77.3),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (346.7, 229.7, 1181.0, 102.0),
+    # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
+    "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (774.7, 446.4, 1382.6, 154.2),
+    "glm53-xy4-sp1-2560": (205.2, 135.3, 871.6, 52.2),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (381.0, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
     "kimi_k3-4x4-y-7680": (585.4, 363.5, 2867.4, 143.9),
     "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
-    "kimi_k3-8x4-5120": (408.3, 184.4, 1495.9, 140.0),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
+    "kimi_k3-8x4-5120": (414.4, 188.0, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
     "kimi_k3-xy4-sp1-10240": (1395.5, 357.6, 3163.6, 394.3),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1393.5, 377.0, 3120.3, 403.7),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1390.6, 379.7, 2875.5, 399.3),
     "kimi_k3-xy4-sp1-2560": (396.5, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-sp1-5120": (695.5, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (695.0, 203.0, 2736.8, 220.1),
-    "kimi_k3_1-xy4-sp1-2560": (394.5, 113.4, 2670.1, 126.4),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (693.8, 209.0, 2432.6, 219.0),
+    "kimi_k3_1-xy4-sp1-2560": (394.5, 115.4, 2308.5, 126.4),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
@@ -462,6 +459,8 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_perf(case, mesh_device, device_params):
+    if case.mesh == "xy4-sp1":
+        require_high_power("[RING, RING] 4x4 MoE block perf")
     run = _setup(case, mesh_device)
     ttnn.deallocate(run())  # (weights, programs)
 

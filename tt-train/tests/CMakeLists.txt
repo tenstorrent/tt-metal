@@ -8,6 +8,7 @@ set(SOURCES
     core/clip_grad_norm_test.cpp
     core/parameter_dtype_test.cpp
     core/synchronize_tensor_test.cpp
+    core/clip_grad_norm_tp_test.cpp
     core/random_tests.cpp
     core/program_utils_test.cpp
     core/two_command_queues_test.cpp
@@ -62,6 +63,7 @@ set(SOURCES
     ops/distributed/comm_ops_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
     ops/distributed/ring_shift_test.cpp
+    ops/distributed/cp_sharding_test.cpp
     ops/distributed/ring_sdpa_test.cpp
     ops/distributed/ring_sdpa_schedule_test.cpp
     ops/distributed/ring_attention_merge_test.cpp
@@ -159,23 +161,6 @@ endif()
 
 add_definitions(-DTEST_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
 add_definitions(-DTEST_LOCAL_DATA_DIR="${CMAKE_SOURCE_DIR}/tt-train/tests/local_data")
-
-# Define the target file location
-set(SHAKESPEARE_URL "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt")
-set(SHAKESPEARE_FILE "${CMAKE_CURRENT_BINARY_DIR}/shakespeare.txt")
-
-# Check if the file already exists before downloading
-if(NOT EXISTS "${SHAKESPEARE_FILE}")
-    message(STATUS "Downloading Shakespeare text file to ${SHAKESPEARE_FILE}")
-    file(
-        DOWNLOAD
-            ${SHAKESPEARE_URL}
-            ${SHAKESPEARE_FILE}
-        SHOW_PROGRESS
-    )
-else()
-    message(STATUS "Shakespeare text file already exists at ${SHAKESPEARE_FILE}, skipping download.")
-endif()
 
 include(GoogleTest)
 gtest_discover_tests(ttml_tests)

@@ -1,0 +1,4 @@
+# GitHub logins whose llk-perf-accept-regression label lets one PR merge with an LLK perf
+# regression, besides tenstorrent/regression-approve. Read from main by
+# .github/scripts/llk-perf-regression-accepted.sh. One login per line.
+nstojicTT
