@@ -12,6 +12,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <tt-umd/types/arch.hpp>
+#include <tt-umd/firmware_telemetry/firmware_telemetry_reader.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 
 #include "llrt/get_platform_architecture.hpp"
