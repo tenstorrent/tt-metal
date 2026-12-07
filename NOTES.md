@@ -39,7 +39,7 @@ State at 2026-12-07 09:25 PST.
   `ttp detach chains1434 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/tt-metal/tt-project/t1434/chains1434.sh`
   (the chains adopt jobs already submitted from their state files) and point `probe1434.sh` at the new run folder.
 - Wait probe: `bash /home/smarton/fasth3/tt-metal/tt-project/t1434/probe1434.sh` (exit 0 when both chains ended, one
-  failed, the launcher died, or the `wake-by` time of 12:21 PST passed).
+  failed, the launcher died, or the `wake-by` time of 11:19 PST passed, set so o569 gets a progress line within 2 h).
 
 ## Next step
 1. From the project root: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1434/cmp1434.py`;
