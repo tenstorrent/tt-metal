@@ -5161,6 +5161,23 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     compute end vs 12.7 k measured. The pick's chunks are priced right in time with offsetting errors (model clock
     1.11 vs 1.17-1.21 GHz measured, its compute cycles over by ~13 %). Same family as ISR-7e (the cores' / rows'
     start skew in the 2D K loop); not priced.
+  - **gdn_inproj bf16 HiFi2 M=2048 on QB2 (round 7, qb2-120-p01t06, exabox 261339).** The pick (one transposed chunk, pcm 6
+    pcn 13 ibw 10, the round-5 config; C++ = _pyref on the die, 297.58 us) vs the pre-ISR-7 pick (untransposed pcm 8
+    pcn 12): three fresh processes each, unlocked, 308.8-310.7 vs 308.1-310.0 us: a tie in this session (the lock-band
+    session's +2.7 % was 321.9 vs 313.5). The model prefers the pick by 2.5 %. Per-phase stamps vs the model (cycles at
+    each model's clock): the pick is priced right (fill 20.6 vs 21.7 k, block 26.1 vs 25.3 k, out_tail 29.8 vs ~30 k);
+    the pre-ISR-7 pick is priced high in its fill (17.0 vs 14.4 k) and its output tail (10.3 k past the compute end vs
+    3.9-4.8 k: its writes are pacing-bound, 49.7 k from the median first subblock against the link rule's 1.9 + 54.0 k
+    for 826 eject + 490 pass pages). Not start skew (its last blocks start within 1.5 k). The QB2 door probe (exabox
+    261352, 1.19-1.25 GHz, the same chunk as 258281's) fits the rule for the prepared (barrier) writer (54.0-55.2 vs 54.2
+    k) but not for the in-place one (60.5 vs 49.3 k), which matched at 0.80 GHz on Galaxy (48.1 k): a clock-dependent
+    part of the eject time is not in WR_DOOR_CYC. Open; not priced.
+  - **Single-K-block start skew is the same row asymmetry (round 7).** k512 M=4096's round-5 80-row chunk, compute start
+    per core (exabox 261172): by grid row 16.1-17.1 k cycles (rows 0-2 = physical 2-4), 19.1-19.4 k (3-4), 20.7-21.1 k
+    (5-7), 23.0 k (8), 13.8 k (9 = physical 11, a partial row); within a row the columns differ by < 0.5 k. So the skew
+    is the in0 rows' read rates (ISR-7e's pattern, now at block 0 with every row reading at once), not the in1 columns
+    or the multicast order; the lab probe of the same readers (258371) gives equal rows: not priceable from first
+    principles yet.
   - **test_lm_identical pins the 1D config (round 7, test only).** On QB2 (11 x 10) the planner prices ACT_FAST 3 and 4
     differently and picks another 1D config for each (case 1d, M 128 K 2560 N 2048: ibw 10 vs 8; 64 cores, corner, amm
     in0): another K blocking, another fp32 summation order, so 106 (gelu) / 93 (gelu_tanh) bf16 outputs differ. It
