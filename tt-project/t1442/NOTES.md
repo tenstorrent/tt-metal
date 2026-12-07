@@ -2,6 +2,39 @@
 
 Read this first on a wake. Times are PST.
 
+## State at 12:45 PST 12-07 (run 5296)
+- Arm L (v1n + LightX2V, 4 forwards, four speed defaults on) is rendered (job 630), read, looked at on three seeds
+  and posted (`ROWS eros-adapters L`, three notes at 12:37 PST; `log/judged-cL` touched; `TIMES-L.txt` written by
+  hand from `ab.jsonl`). By RULE.txt it holds R1, R2, R4, R5, R6 and R7 by eye and misses R3 on one cell of nine
+  (eyes band c at frame 120: 1.30 against S 1.34, 3.2 % under; per seed 1.05 / 1.46 / 1.38: on seed 44 the eyes are
+  half closed at that frame, not blurred). The coordinator decides whether that miss counts; no job 3 for L before.
+  Three-seed means S / 50 / L / Lo: sign flicker 0.55 / 0.15 / 0.29 / 0.14, leaves 0.40 / 0.11 / 0.19 / 0.10, pulse
+  amp 0.32 / 0.11 / 0.15 / 0.11, luma against the start picture about -6.5 / -1.6 / -3.7 / -3.6. So the speed
+  defaults give back about half of the shimmer gain. Clean warm clip 9.74 s (4 x 1.89 s, as S), +1.74 s to 8.0 s,
+  -0.44 s against S (10.18 s); two of three timed clips had stalled forwards under host load (12.42 s, 16.17 s).
+- Arm H: one more conversion try only (update of 12:10 PST). It is job 637 (`cH.2`, queued 12:19 PST, third in line
+  at 12:37 PST). `cH.ran` carries the line `cap-after-637 ...` so the chain's own job cap (3) stops it after job 637
+  with end code 16 instead of submitting `cH.3`. On the wake: `tail -c 3000` of the job's log
+  (`tt-device-mcp status -j 637` names it), whether the leaf folder under
+  `/home/smarton/fasth3/data/t1442/dit_cache-v1n/minimax-h3` got its HyperFlow leaf, the clips under
+  `/home/smarton/fasth3/data/t1442/out/H`. Clips: looks, rows, `ROWS eros-adapters H`, `touch log/judged-cH`.
+  Conversion missed again: H stays unrendered, say so in a rows note, H cells unrunnable, `touch log/seen-fail-cH`
+  and `log/judged-cH`. Leaf written but clips missing: that is not a conversion miss; one render job (4 clips,
+  about 8 x 2.6 s each) fits a job, submit it by hand with `blx04-submit.sh` only if the coordinator has not said
+  otherwise.
+- VBench (Lo holds R1-R7; L scored beside it because its one miss is a pose): `score1442.sh`, detached at 12:39 PST
+  as `score1442` of run 5296 (log and rc in that run folder), 12 rows (fast dimensions and motion_smoothness for
+  L and Lo, three seeds) under `/home/smarton/fasth3/private/eros-adapters/vb/`. S and 50 rows are task 1422's:
+  `/home/smarton/fasth3/private/fast-vs-full/vb/{srv-ex4fl-10-f4-eu,v1n-ex4fl-10-f49-eu}-s<seed>.{fast,ms}.log`.
+  A rerun scores only what is new (H's clips once exported).
+- Disk at 12:35 PST: `/home/smarton/fasth3/data/t1442` 135G (L's and Lo's lossless frames deleted); /home 1.9T free.
+- Load keys of the arms (run1442.sh): both `MINIMAX_H3_MODEL_PATH=<hybrid folder v1n>`, the LightX2V file
+  `minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors` x1.0 folded in, `H3_SOL_ATTN=0`,
+  `MINIMAX_H3_DYNAMIC_LENGTH=0`, `MINIMAX_H3_QKV_MM_FIDELITY=hifi2`, Euler, 4 forwards, no small pass.
+  L: `MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi
+  H3_VAE_TILE_OVERLAP=32`. Lo: `MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2
+  MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 H3_VAE_TILE_OVERLAP=64 MINIMAX_H3_STEP_CACHE=0 H3_VAE_ASSEMBLE_BESIDE_DECODE=0`.
+
 ## State at 11:45 PST 12-07 (run 5277)
 - Arm Lo (v1n + LightX2V, 4 forwards, four speed defaults off) is rendered (job 608), read and posted
   (`ROWS eros-adapters Lo`, three notes at 11:40 PST; `log/judged-cLo` touched). It holds R1-R7 and fails the time
