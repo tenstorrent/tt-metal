@@ -59,6 +59,10 @@ GroupNormParams check_support(
 // as one contiguous run.
 bool rm_shard_sticks_padded(const Tensor& input);
 
+// Whether the program cache already holds the program a launch of these arguments would run (the key the launch
+// looks up, plan included). False with the cache disabled.
+bool program_cached(const GroupNormParams& attrs, const GroupNormInputs& t);
+
 }  // namespace ttnn::operations::normalization::group_norm
 
 namespace ttnn::prim {
