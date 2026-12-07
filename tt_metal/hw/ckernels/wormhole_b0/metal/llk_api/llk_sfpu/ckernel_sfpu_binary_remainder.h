@@ -301,8 +301,12 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     // Compute floor(a/b)
     sfpi::vFloat floor_div = _floor_body_(div_result);
 
-    // Compute remainder = a - floor(a/b) * b
-    sfpi::vFloat result = a - floor_div * b;
+    // Compute remainder = a - floor(a/b) * b, and the product for the next quotient that the magnitude
+    // correction below needs, next to it.
+    const sfpi::vFloat prod = floor_div * b;
+    const sfpi::vFloat floor_div_next = floor_div + 1.0f;
+    const sfpi::vFloat prod_next = floor_div_next * b;
+    sfpi::vFloat result = a - prod;
 
     // Sign correction: remainder must match the sign of b (or be zero).
     // XOR of the float bit-patterns detects sign mismatch via the MSB,
@@ -324,19 +328,21 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     // sign of b. With the same sign a correct floor leaves a - q * b exact, so those lanes always
     // correct: there the product rounding in next could block a needed correction. Quasar's copy uses a single
     // |result| >= |b| check without this guard, so there remainder(-1, 2^26) gives 0 (#68018).
-    sfpi::vFloat next = a - (floor_div + 1.0f) * b;
-    // Same-sign lanes always correct. a = -0.0 counts as negative here; its diff never passes the check below.
-    v_if((sfpi::as<sfpi::vInt>(a) ^ sfpi::as<sfpi::vInt>(b)) >= 0) { next = 0.0f; }
-    v_endif;
-    sfpi::vFloat diff = result - b;
-    v_if(b > sfpi::vFloat(0.0f)) {
-        v_and(diff >= sfpi::vFloat(0.0f));
-        v_and(next >= sfpi::vFloat(0.0f));
+    // The gates test sign bits: with b >= 0, correct when diff >= 0 and (a >= 0 or next >= 0); with b < 0, when
+    // diff <= 0 and (a < 0 or next <= 0). Same-sign lanes always correct.
+    const sfpi::vFloat diff = result - b;
+    const sfpi::vFloat next = a - prod_next;
+    const auto a_bits = sfpi::as<sfpi::vInt>(a);
+    const auto diff_bits = sfpi::as<sfpi::vInt>(diff);
+    const auto next_bits = sfpi::as<sfpi::vInt>(next);
+    const sfpi::vInt neg_gate = (diff_bits - 1) & (a_bits | (next_bits - 1));
+    const sfpi::vInt pos_gate = diff_bits | (a_bits & next_bits);
+    v_if(sfpi::as<sfpi::vInt>(b) >= 0) {
+        v_and(pos_gate >= 0);
         result = diff;
     }
-    v_elseif(b < sfpi::vFloat(0.0f)) {
-        v_and(diff <= sfpi::vFloat(0.0f));
-        v_and(next <= sfpi::vFloat(0.0f));
+    v_elseif(sfpi::as<sfpi::vInt>(b) < 0) {
+        v_and(neg_gate < 0);
         result = diff;
     }
     v_endif;
@@ -381,6 +387,7 @@ inline void calculate_sfpu_binary_remainder(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
+#pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
