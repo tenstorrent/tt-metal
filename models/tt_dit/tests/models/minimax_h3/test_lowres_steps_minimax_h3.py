@@ -532,8 +532,8 @@ def test_only_the_listed_frame_jobs_send_their_prompt_as_text_alone_by_default(m
 @pytest.mark.parametrize("last_frame", [False, True])
 def test_a_frame_request_gets_no_stage_from_the_default_table(monkeypatch, last_frame):
     """`LOWRES_DEFAULTS` holds text cells: a frame request of a cell's weights, length, size and forwards runs whole."""
-    assert (EROS_MAX_V1_TURBO, 72, 48, 84, 4) in LOWRES_DEFAULTS
-    encoded, stages, _draws = _frame_request(monkeypatch, {}, last_frame, weights=EROS_MAX_V1_TURBO)
+    assert (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4) in LOWRES_DEFAULTS
+    encoded, stages, _draws = _frame_request(monkeypatch, {}, last_frame, weights=EROS_MAX_BETA7_FIX1, seconds=6)
 
     assert encoded == [[(1344, 768)] * (1 + last_frame)]
     ((_layout, _video, kwargs),) = stages
@@ -680,13 +680,14 @@ def test_a_listed_request_whose_first_pass_cannot_run_still_sends_its_prompt_as_
     assert len(stages) == 1 and prompts == [("t2va", [])]  # one pass, as the request's kind sends its prompt
 
 
-@pytest.mark.parametrize(("weights", "forwards"), [(None, [4, 3]), (EROS_MAX_V1_TURBO, [4])])
+@pytest.mark.parametrize(("weights", "forwards"), [(None, [4, 3]), (EROS_MAX_BETA7_FIX1, [4])])
 def test_a_request_for_the_refine_pass_alone_gets_it_unless_a_default_stage_did_not_run(monkeypatch, weights, forwards):
     """With no first stage asked, the request's forwards and then the refine pass. Where `LOWRES_DEFAULTS` gives the
     request a stage, which a frame job does not run, the log line's one pass is what renders."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
     lines, refine_draws = [], _refine_draws(monkeypatch)
-    _encoded, stages, _draws = _frame_request(monkeypatch, {REFINE_STEPS_ENV: "3"}, weights=weights, log=lines)
+    job = dict(weights=weights, seconds=6, log=lines)
+    _encoded, stages, _draws = _frame_request(monkeypatch, {REFINE_STEPS_ENV: "3"}, **job)
 
     assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == forwards
     assert sum("one pass at full size" in line for line in lines) == (weights is not None)
@@ -908,7 +909,7 @@ def test_the_full_resolution_stage_counts_the_lowres_forwards_only_under_the_swi
     cell = (EROS_MAX_BETA7_FIX1, 47, 4)  # 6 s: 2 low-res forwards, then 2 at full resolution
     # no cell counts by default
     assert _fullres_sol_first_step(*cell) == 0
-    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # 10 s: both full-resolution forwards dense
+    assert _fullres_sol_first_step(EROS_MAX_V1_TURBO, 72, 4) == 0  # 10 s: no low-res stage
 
     # the switch wins: 1 counts for every low-res clip, 0 is off for every request
     monkeypatch.setenv("H3_SOL_COUNT_LOWRES", "1")
@@ -973,9 +974,8 @@ def _lowres_stages(weights, frames, forwards, height=48, width=84):
 
 @pytest.mark.parametrize(
     "weights, frames, forwards, lowres",
-    [  # 47 latent frames: 6 s, 72: 10 s
+    [  # 47 latent frames: 6 s
         (EROS_MAX_BETA7_FIX1, 47, 4, 2),
-        (EROS_MAX_V1_TURBO, 72, 4, 2),  # 3 showed new artifacts on 20 seeds against dense full resolution, 2 did not
     ],
 )
 def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, frames, forwards, lowres):
@@ -998,6 +998,7 @@ def test_cells_that_passed_run_their_setting_by_default(monkeypatch, weights, fr
         (LIGHTX2V_V13, 47, 4, (48, 84)),  # failed the look
         (EROS_MAX_BETA7_FIX1, 72, 8, (48, 84)),  # 10 s at 8 forwards failed the look
         (EROS_MAX_BETA7_FIX1, 72, 4, (48, 84)),  # 10 s at 4 forwards: nobody judged it on this file
+        (EROS_MAX_V1_TURBO, 72, 4, (48, 84)),  # 3 low-res showed new artifacts, 2 more flicker than dense
         (EROS_MAX_V1_TURBO, 72, 8, (48, 84)),  # a forward count nobody judged on this file
         (EROS_MAX_V1_TURBO, 47, 4, (48, 84)),  # a length nobody judged on this file
         (EROS_MAX_BETA7_FIX1, 47, 8, (48, 84)),  # a forward count nobody judged

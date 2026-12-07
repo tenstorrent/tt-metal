@@ -154,7 +154,6 @@ from .packing_ref2va import (
 )
 from .policy import (
     EROS_MAX_BETA7_FIX1,
-    EROS_MAX_V1_TURBO,
     FIRST_LATENT_HOLD_ENV,
     LOWRES_SCALE_ENV,
     LOWRES_UPSCALE_ENV,
@@ -741,12 +740,13 @@ LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # at 896x512. `MINIMAX_H3_LOWRES_STEPS=0` turns the stage off for every request. The v1.0 Turbo 10 s cell at 4
 # forwards was listed with (3, "2/3") until its 20 seeds showed new artifacts against dense full-resolution steps:
 # `MINIMAX_H3_LOWRES_STEPS=3` with `MINIMAX_H3_LOWRES_SCALE=2/3` and `H3_SOL_COUNT_LOWRES=1` runs it as it ran then.
-# With 2 low-res forwards and both full-resolution forwards dense the same 20 seeds are level with dense.
+# It was then listed with (2, "2/3"), both full-resolution forwards dense, level with dense on VBench, until 3
+# same-noise pairs showed 12-14 % more flicker on still regions and twice dense's one-frame brightness jumps at
+# decode joins: `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
 # HyperFlow has no cell: its card describes no low-res pass. Its 10 s cell at 8 forwards was listed with
 # (2, "2/3"): `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
 LOWRES_DEFAULTS = {
     (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
-    (EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3"),  # 10 s
 }
 #: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
 #: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. Unset or any other value: it
