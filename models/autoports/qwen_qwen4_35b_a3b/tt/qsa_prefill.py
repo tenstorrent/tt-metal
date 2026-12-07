@@ -95,6 +95,11 @@ def _transient_over(Sp, Tc):
     return qsa_transient(Sp, Tc) > QSA_TRANSIENT_MAX
 
 
+# QSA_PF_LONG auto: the in-L1 selection scratch (12 gmax + 88 KB per RISC, 2 RISCs < 1200 KB) holds score rows up to
+# 43008 groups (172032 tokens); longer rows take the streamed path
+LONG_AUTO_GMAX = 43008
+
+
 def rup(a, b):
     return (a + b - 1) // b * b
 
@@ -140,7 +145,11 @@ class QsaPrefill:
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
         #                     (2 x scratch < 1200 KB; uint16 histogram counters at Gp >= 65536). Needs the split path
         #                     (mode 0 and the row-major _select keep the cap: asserted)
-        self.long = os.environ.get("QSA_PF_LONG", "0") == "1"
+        #                     Default "auto" (since the 262K / 1M gates, l1m_pflong262k / l1m_pflong1m): on exactly
+        #                     where the in-L1 path cannot run (score row > 43008 groups, contexts > 172032); "1" always,
+        #                     "0" never
+        _lg = os.environ.get("QSA_PF_LONG", "auto")
+        self.long = None if _lg == "auto" else _lg == "1"  # None: auto (per call, by the score row length)
         #   QSA_PF_KSLICE=1   (opt-in, timing: warm does not cover every pos0 yet) SDPA's K / V / mask columns cut to
         #                     the chunk's last key rounded up to a context bucket (keys past it are all masked)
         self.kslice = os.environ.get("QSA_PF_KSLICE", "0") == "1"
@@ -430,7 +439,12 @@ class QsaPrefill:
         `mask` = the output tensor (mode 1: the bits; its address is not read)"""
         nr = 2 * len(self.cores)
         sel2 = (self.fine and mode == 1) or (self.fastmask and mode == 2)
-        if self.long:
+        # the streamed layout exists for the split's modes 1 / 2 only; mode 0 (unsplit: rows without sparse groups, or
+        # a row count that does not split over the chips) keeps the in-L1 scratch, whose own assert bounds it (the
+        # served path's sparse chunks always split: row buckets are multiples of 32 x ndev). Forcing QSA_PF_LONG=1
+        # used to assert on every mode-0 call (warm-up buckets at small contexts)
+        lng = (self.long if self.long is not None else gmax > LONG_AUTO_GMAX) and sel2 and mode in (1, 2)
+        if lng:
             # qsa_pf_selt2.cpp QSA_PF_LONG layout: 2 score chunks + uint32 histogram + h8 + candidates (g, key) + one
             # chunk's bit words + the 32 rows' bit window + tile ring + dbg + constant tile (no gmax term)
             assert sel2 and mode in (
@@ -455,7 +469,7 @@ class QsaPrefill:
                     self.ndev]  # fmt: skip
 
         return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
-                                [("QSA_PF_LONG", "1")] if self.long else [])  # fmt: skip
+                                [("QSA_PF_LONG", "1")] if lng else [])  # fmt: skip
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16

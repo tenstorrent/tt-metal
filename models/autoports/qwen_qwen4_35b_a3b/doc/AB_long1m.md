@@ -51,3 +51,36 @@ bf16 KV of 1M plus the 10 GB n-gram table do not fit until kv8):
 - Per-chip sequence split of the indexer (each chip scores 1/4 of the keys, partial top-k merged over the fabric):
   bound ~ -1.5 ms/step at 1M (score + top-k per chip / 4, plus one 512-candidate exchange per QSA layer ~10-20 us),
   9.7 -> ~8.2 ms; A's estimate 10-16 h. Not built (not asked; 1M decode is already 104 tok/s, 0.7x B=1 at 32K).
+
+## 2. QSA prefill long path (QSA_PF_LONG)
+- Memory at long buckets (a0c86a9bd31): the K/V gather staging (row-major [Tp, 512] + its tilized copy, 1 GB each per
+  chip at a 1M bucket) is freed right after K / V are sliced; the decode rope table ([max_pos, 64] fp32, 268 MB per
+  chip at 1M) is one tensor for the 10 QSA layers instead of one per layer (-2.4 GB per chip at 1M).
+- QsaPrefill.warm skips (rows, context) pairs prefill.chunk_at never runs (rows > 1024 over the QSA transient cap):
+  1M warm 784 -> 547 calls (2c8b5961d85).
+- Gate l1m_pflong262k (a0c86a9bd31, 2026-12-07 11:26Z, test_qsa_prefill --rand 32 x 8192 --rand-mask-tiles 1
+  --rand-check-last 2 --rand-lite --tie, QSA_PF_LONG=1; 262144 tokens, layer 3 random weights, sampled rows of the last
+  2 chunks vs the fp32 oracle on the device's projections):
+  plain: attention pcc 0.999596 (bound 0.999), selection exact vs own scores 32/32, == oracle 23/32, unexplained flips 0;
+  tie case: rel err 3.49e-2 (bound 2 x plain 5.7e-2), selection exact 32/32, == oracle 32/32. kv within 1 ulp, tail
+  exact on all chips. The strict kc check fails on ONE value per chip of 16.7M (kc[2995, 7] -1.66893e-05 vs
+  -1.64509e-05): the open defect A recorded at 32K (RoPE cancellation near 0 in the ttnn kc pooling path, all chips
+  and settings alike; not the selection path QSA_PF_LONG changes). Check kept as is; the run's verdict is FAIL for
+  that reason only. Log devlogs/20261207T110127_l1m_pflong262k.log; QSA layer 262K in 32 chunks ~100 s incl. debug reads.
+
+Prefill time (l1m_pfspeed, ae11e30e567, 2026-12-07 11:38-11:51Z; test_prefill_speed --chunk 8192 --ple dev, 40 layers
++ head, FPU floor tools/roofline.py; logs wt/long1m-logs/pfspeed/). Host loaded during the run (load ~10.5: the
+ref131k CPU reference at ~650% CPU); A measured 4K 0.604 / 32K 4.235 s on an idle host, so 4K / 32K here are 1.5-2x
+A's on the same code path (the prefill host steps are CPU-sensitive) and are not a regression signal.
+| length | s | tok/s | FPU floor s | FPU util | note |
+|---|---|---|---|---|---|
+| 4096 | 1.174 | 3489 | 0.0204 | 0.017 | warm (rep 1) |
+| 32768 | 6.301 | 5200 | 0.166 | 0.026 | warm (rep 1) |
+| 262144 | 154.9 | 1692 | 1.39 | 0.009 | first use (programs compiled in the run), QSA_PF_LONG=1 |
+262144 profiled (sync per stage, 190.8 s): qsa 103.9 (54%), moe.tables 29.6 (host), moe.route 8.3, moe.experts 5.7,
+ccl 4.7, gr.head 4.7, inject 4.3, gdn.* 10.1, gr.* 9.4, moe.* other 7.6, ple 1.8.
+Per-row cost by position (rep 0): 0.29 ms/row at 0-32K, 0.47 at 131K, 0.59 at 164K (8192-row chunks), then 0.84 at
+184K -> 1.20 at 258K (4096-row chunks, long path): the QSA part grows linearly with the context per row.
+- dec_gold (rope table sharing check, test_decode_stack 40 layers + head, golden P200, 4 steps traced): KL per step
+  0.033 / 0.0096 / 1e-6 / 0.0022, top-1 = golden, stream pcc 0.96436 (A release 0.96431); verdict FAIL only by the
+  default --min-pcc 0.999 that A's runs set lower (same pcc as A).
