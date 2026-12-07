@@ -2072,6 +2072,38 @@
    "PL.11#test_skip_positions": "PASS"
   }
  },
+ "PL.12": {
+  "attempts": 0,
+  "duration_s": 1279.0,
+  "history": [
+   {
+    "s": 1279.0,
+    "status": "PASS",
+    "t": "2026-12-07T22:19:11"
+   }
+  ],
+  "last_run": "2026-12-07T22:19:08",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.12.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "PL.12#test_determinism": "9fbd258545a3f04a",
+    "PL.12#test_packed_walls": "bc69b569029f8360",
+    "PL.12#test_skip_positions": "a9d1e257ca2813cf",
+    "PL.12#test_skip_positions.3.0": "fbb9afa1f4d035ab"
+   }
+  },
+  "started": "2026-12-07T21:57:49",
+  "status": "PASS",
+  "units": {
+   "PL.12#test_determinism": "PASS",
+   "PL.12#test_packed_walls": "PASS",
+   "PL.12#test_skip_positions": "PASS",
+   "PL.12#test_skip_positions.3.0": "PASS"
+  }
+ },
  "PL.7": {
   "attempts": 0,
   "duration_s": 1374.1,
