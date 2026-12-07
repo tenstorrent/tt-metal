@@ -44,7 +44,7 @@ a{color:var(--acc2)}
 .gantt{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;overflow-x:auto}.gantt svg{min-width:900px;max-width:100%;height:auto;display:block}
 .steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
 .steps .card h4{display:flex;justify-content:space-between;gap:8px}.steps .card h4 span{color:var(--mut);font-weight:400;font-family:var(--mono);font-size:12px;white-space:nowrap}
-.steps .card ul{margin:4px 0 0;padding-left:18px;font-size:13.5px}.steps .card li{margin:3px 0;max-width:none}
+.steps .card p{margin:4px 0 6px;font-size:13px;color:var(--mut);max-width:none}.steps .card ul{margin:4px 0 0;padding-left:18px;font-size:13.5px}.steps .card li{margin:3px 0;max-width:none}
 </style>
 <main>
 <nav class="pages"><a href="https://claude.ai/artifact/RJPNFXSp26MjyJN61HyyGn">the rerun experiment (what main does today)</a> · <a href="https://claude.ai/artifact/SS5gWpLEpWnUK3X3WJ6R3U">tt-metal and fabric</a></nav>
@@ -88,16 +88,16 @@ a{color:var(--acc2)}
 <rect x="398" y="70" width="80" height="22" rx="4" style="fill:var(--acc)"/><text x="438" y="85" text-anchor="middle" font-size="12" fill="#fff">land · 2 wk</text>
 <text x="8" y="117">Rerun experiment · close-stress gtest</text>
 <rect x="337" y="102" width="61" height="22" rx="4" style="fill:var(--ok)"/><text x="367" y="117" text-anchor="middle" font-size="12" style="fill:var(--okfg)">done</text>
-<text x="8" y="157">1 · Teardown cleanup: unload everything</text>
-<rect x="438" y="142" width="162" height="22" rx="4" style="fill:var(--acc)"/><text x="519" y="157" text-anchor="middle" font-size="12" fill="#fff">routers · kernels · eth · 4 wk</text>
-<text x="8" y="189">2 · Reclaim at the next open</text>
-<rect x="600" y="174" width="141" height="22" rx="4" style="fill:var(--acc)"/><text x="670" y="189" text-anchor="middle" font-size="12" fill="#fff">stuck eth cores · 3.5 wk</text>
-<text x="8" y="221">3 · Dynamic Ethernet link retrain</text>
+<text x="8" y="157">1 · Fabric teardown, clean path (S cells)</text>
+<rect x="438" y="142" width="162" height="22" rx="4" style="fill:var(--acc)"/><text x="519" y="157" text-anchor="middle" font-size="12" fill="#fff">TERMINATED · kernels · eth at base · 4 wk</text>
+<text x="8" y="189">2 · Fabric teardown, bad endings (E cells)</text>
+<rect x="600" y="174" width="141" height="22" rx="4" style="fill:var(--acc)"/><text x="670" y="189" text-anchor="middle" font-size="12" fill="#fff">reclaim at open · 3.5 wk</text>
+<text x="8" y="221">3 · Link layer: retrain (S11, B rows)</text>
 <rect x="681" y="206" width="162" height="22" rx="4" style="fill:var(--acc2)"/><text x="762" y="221" text-anchor="middle" font-size="12" fill="#fff">start · launch · named · 4 wk</text>
 <rect x="843" y="206" width="121" height="22" rx="4" style="fill:var(--ext)"/><text x="903" y="221" text-anchor="middle" font-size="12" style="fill:var(--extfg)">active-time: FW teams</text>
-<text x="8" y="253">4 · Blaze stops cleanly</text>
+<text x="8" y="253">4 · Blaze pipeline (H rows)</text>
 <rect x="478" y="238" width="182" height="22" rx="4" style="fill:var(--acc2)"/><text x="569" y="253" text-anchor="middle" font-size="12" fill="#fff">pin · terminate · sockets · 4.5 wk</text>
-<text x="8" y="285">5 · Mapper hardening (mock only)</text>
+<text x="8" y="285">5 · Mapper (mock M rows)</text>
 <rect x="438" y="270" width="101" height="22" rx="4" style="fill:var(--acc2)"/><text x="488" y="285" text-anchor="middle" font-size="12" fill="#fff">2.5 wk</text>
 <text x="8" y="317">Verification on silicon</text>
 <rect x="337" y="302" width="61" height="22" rx="4" style="fill:var(--ok)"/><text x="367" y="317" text-anchor="middle" font-size="12" style="fill:var(--okfg)">2 pairs</text>
@@ -121,22 +121,25 @@ a{color:var(--acc2)}
 </section>
 
 <section>
-<h2>The steps<small>a few lines each</small></h2>
+<h2>The steps<small>what each is, the cases it covers, how it is proved</small></h2>
 <div class="steps">
-<div class="card"><h4>1 · Teardown cleanup: unload everything <span>4 wk</span></h4>
+<div class="card"><h4>1 · Fabric teardown, the clean path <span>4 wk</span></h4>
+<p><strong>Cases:</strong> S0 clean, S5 idle loop, S6 soak, S7 single-ERISC, S8 timeouts and slow dispatch (all pass); S1 S2 S4 close under load (built, queued); S10 skew (measured); S11 link down under the close (not built).<br><strong>Proof:</strong> each cell with the census after the run and after the no-reset rerun: routers TERMINATED, kernels stopped, all 320 channels per host at base firmware, nothing left on the host.</p>
 <ul>
 <li><strong>Fabric unloaded:</strong> after the termination word, confirm every router and mux reads TERMINATED; a barrier before any RISC reset so no peer still sends into a reset core.</li>
 <li><strong>Workloads unloaded:</strong> every launched kernel stopped and its cores idle at close, bounded; today a running kernel blocks the close before the routers are ever terminated.</li>
 <li><strong>Ethernet cores at base:</strong> verify each active core is back at base firmware with its heartbeat up, not just that the run flag was cleared.</li>
 <li><strong>Close from <code>teardown()</code></strong> on a stop or failure, not only on the clean path; cold exits (SIGKILL, crash) cleaned by the rank's wrapper.</li>
 </ul></div>
-<div class="card"><h4>2 · Reclaim at the next open <span>3.5 wk</span></h4>
+<div class="card"><h4>2 · Fabric teardown, the bad endings <span>3.5 wk</span></h4>
+<p><strong>Cases:</strong> E1 Ctrl-C, E2 raise, E3 kill a rank, E4 job timeout, E5 kill the daemon, E6 kill everything. Measured: E4 during init comes back; E1 with routers running does not ("Try resetting the board").<br><strong>Proof:</strong> the same cells: the ending, the census, the rerun with no reset opens (R5) and its own close leaves the device clean.</p>
 <ul>
 <li>A core left in the router kernel is returned to base firmware by the host at open (reset, reload) instead of waiting for a heartbeat that never comes: the "Try resetting the board" path measured on Ctrl-C.</li>
 <li>Routers and counters re-zeroed before the handshake so a late frame from the previous session cannot land in it.</li>
 <li>Both hosts reclaim before either launches a router.</li>
 </ul></div>
-<div class="card"><h4>3 · Dynamic Ethernet link retrain <span>4 wk + external</span></h4>
+<div class="card"><h4>3 · The link layer: dynamic Ethernet retrain <span>4 wk + external</span></h4>
+<p><strong>Cases:</strong> S11 a link down under the close; a cable down before open; a router-sync timeout at launch; a link dying mid-run.<br><strong>Proof:</strong> the mailbox port-down injection with the census (Retrain Count, link state), the launch-retry row, the mid-run row under a two-rank pipeline; the job ends with the link named.</p>
 <ul>
 <li><strong>Today:</strong> base firmware retrains on loss of signal by itself; the only software retrain (port down, barrier, MAC/PCS reinit, 120 s) lives in cluster validation and tt-fabric-manager, nothing at runtime; Blackhole needs Ethernet FW 1.9+.</li>
 <li><strong>At start:</strong> land the retrain in the first control plane (#67080 #67092 #67098) so a cable that trained down is retrained before routes are built.</li>
@@ -144,9 +147,11 @@ a{color:var(--acc2)}
 <li><strong>During the run:</strong> a dead link ends the job within the timeout with the link named. Surviving it (router-level recovery, ERISC 2.0 FW) is the fabric and firmware teams' work.</li>
 <li><strong>Where it meets teardown:</strong> a link down under a close leaves that chip's routers running; step 2 reclaims them, this step retrains the link first.</li>
 </ul></div>
-<div class="card"><h4>4 · Blaze stops cleanly <span>4.5 wk</span></h4>
+<div class="card"><h4>4 · The blaze pipeline on top <span>4.5 wk</span></h4>
+<p><strong>Cases:</strong> H3 park a stage, H4 SIGTERM the ring, H5 kill a rank, a raise after open.<br><strong>Proof:</strong> emule for the logic, the galaxy arrays for the timing, one nightly CI row graded by the verdict script.</p>
 <ul><li>Pin bump to PR2 and its hooks; a symmetric, bounded <code>terminate</code>; termination-aware socket waits in the kernels; the CLI closes the mesh on error; the hang watcher stops the rank instead of SIGKILL; real exit codes.</li></ul></div>
-<div class="card"><h4>5 · Mapper hardening <span>2.5 wk · mock only</span></h4>
+<div class="card"><h4>5 · The mapper, before any device opens <span>2.5 wk · mock only</span></h4>
+<p><strong>Cases:</strong> UNSAT, a slow solve, an MGD mismatch, a duplicate host rank, the phase-1 cache.<br><strong>Proof:</strong> the 17 mapper cases on the mock with log-line injection; no hardware.</p>
 <ul><li>UNSAT ends the job without the wrapper; one clock for a slow solve; MGD hash and duplicate host rank named; three solver verdicts; a safe phase-1 cache.</li></ul></div>
 <div class="card"><h4>Verification <span>3 wk of galaxy time</span></h4>
 <ul><li>The census after every cell; the campaign cells rerun on two cabled galaxies after steps 1, 2 and 3 so each claim is measured; the link rows; one teardown cell in a nightly galaxy row.</li></ul></div>
