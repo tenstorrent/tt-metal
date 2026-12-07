@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "all_gather_minimal_matmul_async.hpp"
 #include "device/all_gather_minimal_matmul_async_device_operation.hpp"
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
@@ -42,7 +42,9 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool fuse_swiglu,
     const std::vector<uint32_t>& chunk_sizes,
     std::optional<bool> transpose_core_grid,
-    bool use_mcast) {
+    bool use_mcast,
+    bool gather_in1,
+    bool transpose_b) {
     return ttnn::prim::all_gather_minimal_matmul_async(
         input_tensor,
         weight_tensor,
@@ -73,7 +75,9 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         fuse_swiglu,
         chunk_sizes,
         transpose_core_grid,
-        use_mcast);
+        use_mcast,
+        gather_in1,
+        transpose_b);
 }
 
 }  // namespace ttnn

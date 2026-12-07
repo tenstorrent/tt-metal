@@ -9,9 +9,9 @@
 #include <initializer_list>
 #include <optional>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "ttnn/tensor/tensor.hpp"  // ttnn::Tensor, tt::tt_metal::DataType
 
 namespace ttnn::prim {
@@ -222,9 +222,9 @@ struct GroupNormShardedStaticCbSizes {
     uint32_t repack_CB_size = 0;            // c_11/c_12 repack
     uint32_t x_CB_size = 0;                 // c_13 x
     uint32_t ex_partial_CB_size = 0;        // c_8  ex_partial
-    uint32_t ex_global_CB_size = 0;         // c_9/c_15 ex_global
+    uint32_t ex_global_CB_size = 0;         // c_15 ex_global (c_9 aliases it under Welford)
     uint32_t ex2pe_CB_size = 0;             // c_17 ex2pe
-    uint32_t single_tile_size = 0;          // c_10 ex_external
+    uint32_t single_tile_size = 0;          // c_10 ex_external, and c_9 ex when !welford
     uint32_t scalar_tile_size = 0;          // c_26 ones -- bf16 even on the legacy fp32 path
     uint32_t rowvalid_CB_size = 0;          // c_18, bf16, 1 tile, pad correction only
     uint32_t composed_mask_CB_size = 0;     // c_19, bf16, block_wt tiles, pad correction only

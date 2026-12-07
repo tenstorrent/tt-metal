@@ -6,7 +6,7 @@
 
 #include <cstdint>
 #include <optional>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "metal/common/program_utils.hpp"
 #include "metal/ops/common/swiglu_packed_common.hpp"
@@ -37,9 +37,6 @@ constexpr auto kUpCbIndex = tt::CBIndex::c_1;     // up branch
 constexpr auto kDhCbIndex = tt::CBIndex::c_2;     // upstream grad dL/dh
 constexpr auto kDGateCbIndex = tt::CBIndex::c_3;  // output: grad wrt gate branch
 constexpr auto kDUpCbIndex = tt::CBIndex::c_4;    // output: grad wrt up branch
-constexpr auto kSigmoidCbIndex = tt::CBIndex::c_5;
-constexpr auto kScratchCbIndex = tt::CBIndex::c_6;
-constexpr auto kSiluGradCbIndex = tt::CBIndex::c_7;
 
 }  // namespace
 
@@ -83,9 +80,6 @@ tt::tt_metal::ProgramDescriptor SwigluPackedBwProgramFactory::create_descriptor(
     program.cbs.push_back(make_cb_descriptor(all_cores, kDhCbIndex, data_format, tile_size_bytes, twice_block));
     program.cbs.push_back(make_cb_descriptor(all_cores, kDGateCbIndex, data_format, tile_size_bytes, twice_block));
     program.cbs.push_back(make_cb_descriptor(all_cores, kDUpCbIndex, data_format, tile_size_bytes, twice_block));
-    program.cbs.push_back(make_cb_descriptor(all_cores, kSigmoidCbIndex, data_format, tile_size_bytes, twice_block));
-    program.cbs.push_back(make_cb_descriptor(all_cores, kScratchCbIndex, data_format, tile_size_bytes, twice_block));
-    program.cbs.push_back(make_cb_descriptor(all_cores, kSiluGradCbIndex, data_format, tile_size_bytes, twice_block));
 
     auto* const packed_buf = packed.buffer();
     auto* const dh_buf = dh.buffer();
@@ -103,13 +97,14 @@ tt::tt_metal::ProgramDescriptor SwigluPackedBwProgramFactory::create_descriptor(
         make_writer_kernel_descriptor(all_cores, writer_ct_args, {}, kWriterKernelPath));
 
     std::vector<uint32_t> compute_g1_args = {num_blocks_g1, block_size};
-    program.kernels.push_back(
-        make_compute_kernel_descriptor(core_group_1, compute_g1_args, {}, kComputeKernelPath, true));
+    // BF16 DEST: swiglu_gate_bw_block's swiglu_gate_bw_tile evaluates a BF16 DEST (see swiglu_gate_bw_compute.hpp).
+    program.kernels.push_back(make_compute_kernel_descriptor(
+        core_group_1, compute_g1_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
 
     if (!core_group_2.ranges().empty()) {
         std::vector<uint32_t> compute_g2_args = {num_blocks_g2, block_size};
-        program.kernels.push_back(
-            make_compute_kernel_descriptor(core_group_2, compute_g2_args, {}, kComputeKernelPath, true));
+        program.kernels.push_back(make_compute_kernel_descriptor(
+            core_group_2, compute_g2_args, {}, kComputeKernelPath, /*fp32_dest_acc_en=*/false));
     }
 
     // Slots as named at the top of the file; override_runtime_arguments() rewrites the addresses on every cache hit.

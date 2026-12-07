@@ -66,6 +66,8 @@ _OPS = {
     "divide": (lambda: ttnn.experimental.quasar.divide, torch.divide),
     "maximum": (lambda: ttnn.experimental.quasar.maximum, torch.maximum),
     "minimum": (lambda: ttnn.experimental.quasar.minimum, torch.minimum),
+    # rsub(a, b) = b - a. fp32 takes the SFPU rsub_binary_tile; bf16 takes the FPU (negate a, then add).
+    "rsub": (lambda: ttnn.experimental.quasar.rsub, lambda a, b: torch.subtract(b, a)),
 }
 
 # PCC thresholds. Never weaken these.
@@ -132,14 +134,15 @@ def bound_kernel_sources():
 # on ttsim); the Wormhole and Blackhole runs share these bounds. bf16 takes production's bound of 1: on Quasar the SFPU
 # multiply truncates and the FPU add rounds twice. maximum and minimum select an operand, so they are exact.
 _ULP = {
-    ttnn.float32: {"add": 0, "subtract": 0, "multiply": 0, "divide": 2, "maximum": 0, "minimum": 0},
+    ttnn.float32: {"add": 0, "subtract": 0, "multiply": 0, "divide": 2, "maximum": 0, "minimum": 0, "rsub": 0},
     ttnn.bfloat16: {"add": 1, "subtract": 1, "multiply": 1, "divide": 1, "maximum": 0, "minimum": 0},
 }
 
 
-def _fpu_add_bf16(a, b):
-    """bf16 a + b as Quasar's FPU rounds it. The FPU aligns the operand with the smaller exponent to the other's with 7
-    bits below the bf16 ULP, rounds it half away from zero, and rounds the sum to nearest even."""
+def _fpu_aligned_sum(a, b):
+    """bf16 a + b as Quasar's FPU computes it before its last rounding. The FPU aligns the operand with the smaller
+    exponent to 7 bits below the other's bf16 ULP, rounds it half away from zero, then adds exactly. A 32-bit DST keeps
+    this sum, which has at most 16 significant bits. A zero or non-finite operand gives torch's sum."""
     a, b = a.double(), b.double()
     ea, eb = torch.frexp(a).exponent, torch.frexp(b).exponent
     a_big = ea >= eb
@@ -147,9 +150,15 @@ def _fpu_add_bf16(a, b):
     # frexp's mantissa is in [0.5, 1), so the larger operand's bf16 ULP is 2**(e - 8); the FPU keeps 7 bits below it.
     step = torch.exp2((torch.maximum(ea, eb) - (8 + 7)).double())
     aligned = torch.sign(small) * torch.floor(small.abs() / step + 0.5) * step
-    rounded = (big + aligned).float().to(torch.bfloat16)
-    # frexp gives a zero the exponent 0, which can make the zero the larger operand.
-    return torch.where((a == 0) | (b == 0), (a + b).float().to(torch.bfloat16), rounded)
+    # frexp gives a zero the exponent 0, which can make the zero the larger operand. The frexp exponent of an inf or a
+    # NaN is not defined, so these operands also take torch's sum.
+    exact = (a == 0) | (b == 0) | ~a.isfinite() | ~b.isfinite()
+    return torch.where(exact, a + b, big + aligned).float()
+
+
+def _fpu_add_bf16(a, b):
+    """bf16 a + b as Quasar's FPU rounds it: _fpu_aligned_sum, rounded to nearest even."""
+    return _fpu_aligned_sum(a, b).to(torch.bfloat16)
 
 
 def _truncate_to_bf16(x):
@@ -163,6 +172,11 @@ def _sfpu_multiply_bf16(a, b):
     """bf16 a * b as Quasar's SFPU multiply gives it out of fast mode: the float32 product, truncated to bf16. The
     product of two bf16 values is exact in float32, so only the truncation rounds."""
     return _truncate_to_bf16(a.float() * b.float())
+
+
+def _sfpu_square_bf16(x):
+    """SQUARE on the SFPU in a 16-bit DST: the float32 square with its low 16 bits dropped."""
+    return (x.float() * x.float()).contiguous().view(torch.int32).bitwise_and(-65536).view(torch.float32)
 
 
 # The bf16 sum as Quasar rounds it: twice, as the hardware and ttsim do.
