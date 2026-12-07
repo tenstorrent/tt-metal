@@ -28,10 +28,13 @@ constexpr uint32_t BLOCK_SHIFT = 10;
 // copying its share of every block, so it costs less on more cores. Misses slow attention only while fewer than about
 // KNEE_PCT of the picks hit; above that compute paces it. Measured op alone on Blackhole (forced block counts, 2048-row
 // blocks): the copy takes 3.1-3.5 us per block on 80 cores (GLM-5.3) and 1.7 us on 120 (Kimi K3.1), and the op turns
-// compute-bound at 45-50% hits (GLM-5.3) and 40% (K3.1).
+// compute-bound at 45-50% hits (GLM-5.3) and 40% (K3.1). KNEE_PCT is in sampled coverage, which overrates the hits:
+// the same samples choose the blocks and score them. On the owner's real prompts (16-chip mesh, GLM-5.3 and K3.1,
+// 128K-256K) a set at 50% sampled coverage hits 30-47% per chip, and the mesh waits for its slowest chip; 65% sampled
+// reaches about 50%.
 constexpr uint32_t COPY_COST_PER_1K_CORE = 1200;
 constexpr uint32_t MISS_COST = 30;
-constexpr uint32_t KNEE_PCT = 50;
+constexpr uint32_t KNEE_PCT = 65;
 // Copy: rows of one DRAM bank per read (fewer when a block-cyclic chunk is small).
 constexpr uint32_t MAX_RUN_ROWS = 8;
 
