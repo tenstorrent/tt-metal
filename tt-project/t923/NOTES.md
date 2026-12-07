@@ -42,6 +42,17 @@ like-for-like row is needed." no_push: measurement, sheet and notes only.
 - Page: `/home/smarton/fasth3/private/fasth3-preview-sol-sheet/index.html` (ledger #6510).
 - Ledger: #6507 (cache-t923 and data/t923), #6510 (sheet folder); both end 2026-12-04.
 
+## 2026-12-07 12:25 PST: the weight cache folder is gone (task #1450, disk clean-up, coordinator's decision)
+
+- `/home/smarton/fasth3/cache-t923` was removed whole (63.6 G: the converted transformer entry
+  `transformer_resident_adaln_adapter_model_4ce198c83132_x1.0`; the other entries were links into
+  `/home/smarton/fasth3/data/t772/dit_cache`, which is untouched). No result was in it: clips, logs and the sheet
+  are under `/home/smarton/fasth3/data/t923` and are kept.
+- Before any further device job of this task (the lofi arm is still open): run `merge923.sh` again (CPU, about
+  25 minutes, writes the 62 G merged file), remove the marker `/home/smarton/fasth3/data/t923/out/fill/done`, and
+  let `chain923.sh` run its `fill` job first (`prep923.sh` recreates the folder and the links). With the marker
+  left in place the chain would skip the fill and the next job would find no transformer entry.
+
 ## Next steps (the wake, once post923b has ended)
 
 1. `cat tt-project/t923/chain923.results; tail -30 tt-project/state/runs/3322/post923b.log`. A failed device job:
