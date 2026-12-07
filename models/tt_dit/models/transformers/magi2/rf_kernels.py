@@ -2,11 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 refiner layer-chain kernels (stage 4, a45), each one `ttnn.generic_op` with the fp32 SFPU arithmetic of
-the ttnn ops it replaces (kernels in `mhc_kernels/`):
+"""MAGI-2 refiner kernels, each one `ttnn.generic_op` with fp32 SFPU arithmetic (kernels in `mhc_kernels/`):
 
 - `add_sumsq`: the residual add h = x + d (x fp32, d bf16 widened exactly) and the next norm's row sums of squares
-  of h (router_kernel.row_sumsq's order) in one pass: replaces typecast(d) + add + row_sumsq (h read back).
+  of h (router_kernel.row_sumsq's order) in one pass, instead of typecast + add + row_sumsq reading h back.
+- `side_merge`: the merge of the window attention's per-device side-query partials.
 """
 
 from __future__ import annotations
@@ -95,10 +95,9 @@ SM_O, SM_ST, SM_MX, SM_W, SM_RD, SM_WN, SM_WHI, SM_WLO, SM_OUT = 0, 1, 2, 3, 4, 
 
 
 def side_merge(g: ttnn.Tensor, heads: int, scale: float) -> ttnn.Tensor:
-    """a66: the merge of the gathered side partials in one op. g [1, SP * H, Ts, D + 64] bf16 (shard-major heads; per
-    row: the partial output, then the (max, sum) stats tiles with the values in column 0) -> [1, H, Ts, D] bf16 =
-    sum_s O_s w_s / sum_s w_s, w_s = l_s exp(scale (m_s - max_s m_s)) over the partials with l_s > 0
-    (ops_magi2.side_merge's arithmetic in fp32; see compute_rf_side_merge.cpp)."""
+    """The gathered side partials g [1, SP * H, Ts, D + 64] bf16 (shard-major heads; per row the partial output, then
+    the (max, sum) stats tiles with the values in column 0) -> [1, H, Ts, D] bf16 = sum_s O_s w_s / sum_s w_s,
+    w_s = l_s exp(scale (m_s - max_s m_s)) over the partials with l_s > 0, in fp32 (compute_rf_side_merge.cpp)."""
     from .mhc_mix import f32_bits
 
     assert _ok(g, ttnn.bfloat16), (g.dtype, g.layout)

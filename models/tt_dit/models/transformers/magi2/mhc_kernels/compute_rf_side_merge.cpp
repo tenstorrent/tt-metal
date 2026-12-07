@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a66 rf_kernels.side_merge, compute: the merge of the SP per-device side partials of one (head, row tile) unit, as
-// ops_magi2.side_merge computes it with ttnn ops (fp32):
+// rf_kernels.side_merge, compute: the merge of the SP per-device side partials of one (head, row tile) unit, in fp32:
 //   m'_s = m_s if l_s > 0 else m_s - 1e30          (a partial with no kept key takes no part)
 //   mx   = max_s m'_s
 //   w_s  = l_s * exp(scale * (m'_s - mx))
