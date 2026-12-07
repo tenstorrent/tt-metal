@@ -1068,8 +1068,7 @@ CoreRangeSet experimental::GetKernelCores(const Program& program, HalProgrammabl
 }
 
 CoreRangeSet ProgramImpl::kernel_cores(HalProgrammableCoreType core_type) const {
-    // An index past kernels_ (including the -1 the HAL returns for a core type this architecture lacks) has no
-    // kernels.
+    // The HAL maps a core type this architecture lacks to -1, past the end of kernels_.
     const uint32_t index = MetalContext::instance(context_id_).hal().get_programmable_core_type_index(core_type);
     CoreRangeSet cores;
     if (index >= kernels_.size()) {
