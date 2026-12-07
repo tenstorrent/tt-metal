@@ -3,8 +3,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# Run the 4x4-stage test rows on one BH Galaxy tray half: a single [4,4] mesh with SP on the axis-1
-# ring and TP on the axis-0 line, the layout of each 4x4 prefill stage.
+# Run the 4x4-stage test rows on one BH Galaxy tray half: a single [4,4] mesh with a line on axis 0 and a
+# ring on axis 1, the mesh of each 4x4 prefill stage (SP on axis 0, TP on the ring).
 #
 # The rows (ids containing "4x4") need the Galaxy narrowed to one tray half: TT_VISIBLE_DEVICES set to
 # that half's 16 chips and TT_MESH_GRAPH_DESC_PATH naming the [LINE, RING] 4x4 descriptor, which is what
@@ -33,7 +33,7 @@ case "$HALF" in
 esac
 
 TOPO=models/demos/common/prefill/runners/topology_configuration
-BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml"
+BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml"
 if [[ ! -f "$BINDING" ]]; then
   python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4
 fi

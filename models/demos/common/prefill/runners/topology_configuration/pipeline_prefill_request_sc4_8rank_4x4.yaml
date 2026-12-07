@@ -1,4 +1,4 @@
-# 8-stage SC4 pipeline prefill at stage shape [4,4] with SP on mesh axis 1: two ranks per galaxy,
+# 8-stage SC4 pipeline prefill at stage shape [4,4], SP on mesh axis 0: two ranks per galaxy,
 # rank 2k on host k's top tray half (rows 0-3) and rank 2k+1 on its bottom half (rows 4-7), chained
 # top(H) -> bottom(H) -> top(H+1) along the hosts' cabling ring h0 -> h1 -> h2 -> h3.
 #
@@ -27,11 +27,10 @@ rank_bindings:
 mesh_graph_desc_path: models/demos/common/prefill/runners/topology_configuration/ci/sc4_4x4_sp1_mgd.textproto
 
 global_env:
-  # SP's ring is the X axis, matched by the descriptor's dim_types [LINE, RING].
+  # The ring is the X axis (TP's), matched by the descriptor's dim_types [LINE, RING].
   PREFILL_FABRIC_MODE: "2d_torus_x"
   PREFILL_SP: "4"
   PREFILL_TP: "4"
-  PREFILL_SP_AXIS: "1"
   # Dense TP dedup of the MLA KV cache (ring_mla split-KV, SP-major stripes down the mesh columns):
   # each chip holds 1/16 of a stage's KV, as an 8x4 stage's chip holds 1/32. Pinned, since tt-run's
   # global_env wins over a manifest. 16 stripes put the window on multiples of 16 x 256 = 4096 rows

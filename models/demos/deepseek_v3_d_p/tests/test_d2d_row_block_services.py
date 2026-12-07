@@ -9,7 +9,7 @@ into one whole-mesh destination; each op runs only on its service's rows. This i
 halves of one Galaxy (each rank owns both of its peer's row blocks, so the test needs one host).
 
 Launch with the intragalaxy binding of this host:
-    tt-run --rank-binding models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml \\
+    tt-run --rank-binding models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml \\
         --mpi-args "--bind-to none" pytest models/demos/deepseek_v3_d_p/tests/test_d2d_row_block_services.py
 """
 

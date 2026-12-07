@@ -19,7 +19,7 @@ carving the single-process test uses.
 
 --layout 4x4 carves the same 8x4 into create_submeshes(MeshShape(4,4)) instead: the top tray half
 (rows 0-3) and the bottom one (rows 4-7), the stages of the 4x4 SC4 pipeline. The bottom half's rows
-are listed in reverse, asking for TP row t on physical row 7-t (shorter top/bottom D2D hops). The
+are listed in reverse, asking for mesh row t on physical row 7-t (shorter top/bottom D2D hops). The
 topology mapper does not honour list order today -- it places the half's rows 4..7 in natural
 order -- so taking effect needs mesh-graph-descriptor pinnings (ci/sc4_4x4_sp1_mgd.textproto
 carries them, Rev C only). For more than one galaxy, stitch the per-host outputs with
@@ -46,7 +46,7 @@ DEFAULT_TEMPLATE = TOPO / "pipeline_prefill_request_intragalaxy_4rank_8x1_torus_
 # first -- leaving an "e2e" binding that carries TT_METAL_PROFILER_DIR, so every matrix cell runs
 # instrumented and reports inflated times with no indication why.
 PROFILE_TEMPLATE = TOPO / "pipeline_prefill_request_intragalaxy_4rank_8x1_torus_y_profile.yaml"
-TEMPLATE_4X4 = TOPO / "pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.yaml"
+TEMPLATE_4X4 = TOPO / "pipeline_prefill_request_intragalaxy_2rank_4x4.yaml"
 
 # layout -> (submesh shape, number of submeshes)
 LAYOUTS = {"8x1": ((8, 1), 4), "4x4": ((4, 4), 2)}

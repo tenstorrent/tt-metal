@@ -68,10 +68,8 @@ def _create_fabric_router_config(max_payload_size):
 
 
 def open_mesh_device(
-    mesh_shape: tuple, max_payload_size: int, l1_small_size: int = 0, trace_region_size: int = 0, sp_axis: int = 0
+    mesh_shape: tuple, max_payload_size: int, l1_small_size: int = 0, trace_region_size: int = 0
 ) -> ttnn.MeshDevice:
-    assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
-    sp = mesh_shape[sp_axis]
     fabric_mode = os.environ.get("PREFILL_FABRIC_MODE", "").strip().lower()
     fabric_mode_map = {
         "1d": ttnn.FabricConfig.FABRIC_1D,
@@ -88,14 +86,12 @@ def open_mesh_device(
     elif os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
         # A torus mode needs a descriptor declaring RING on each wrapped axis; a LINE one hangs at bring-up. So the
         # descriptor decides: the control plane wraps exactly its RING axes (8x4 [RING, RING]: torus XY; a 4x4 tray
-        # half [LINE, RING]: torus X), whichever axis SP is on. tt-run always sets the descriptor.
+        # half [LINE, RING]: torus X). tt-run always sets the descriptor.
         fabric_config = ttnn.FabricConfig.MGD_DEFAULT
     else:
-        # No descriptor: the system default. SP on axis 1 is the 4x4 tray-half stage: wrap X only.
-        fabric_config = ttnn.FabricConfig.FABRIC_2D_TORUS_XY if sp_axis == 0 else ttnn.FabricConfig.FABRIC_2D_TORUS_X
-    logger.info(
-        f"Fabric config: {fabric_config} (sp={sp} on axis {sp_axis}, PREFILL_FABRIC_MODE={fabric_mode or 'unset'})"
-    )
+        # No descriptor: the system default.
+        fabric_config = ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+    logger.info(f"Fabric config: {fabric_config} (PREFILL_FABRIC_MODE={fabric_mode or 'unset'})")
 
     fabric_router_config = _create_fabric_router_config(
         max_payload_size=max_payload_size,
@@ -150,23 +146,10 @@ def mtp_union_rows(chunk_size: int, sp_factor: int, mtp_levels: int) -> int:
     return rows
 
 
-# The SP-axis knob: the mesh axis that carries SP (TP takes the other). The runner reads it with the manifest's stage
-# layout as the default; tests read it through stage_sp_axis.
-SP_AXIS_ENV = "PREFILL_SP_AXIS"
-
-
-def default_sp_axis(mesh_shape: tuple) -> int:
-    """The axis tests put SP on for a stage of ``mesh_shape`` when ``$PREFILL_SP_AXIS`` is unset: axis 1 on a 4x4
-    tray half (its only ring), else axis 0. The runner does not use it: the manifest sets the stage's axis."""
-    return 1 if tuple(mesh_shape) == (4, 4) else 0
-
-
-def stage_sp_axis(mesh_shape: tuple) -> int:
-    """The axis SP runs on for a stage of ``mesh_shape``: ``$PREFILL_SP_AXIS`` when set, else ``default_sp_axis``."""
-    value = os.environ.get(SP_AXIS_ENV, "").strip()
-    axis = int(value) if value else default_sp_axis(mesh_shape)
-    assert axis in (0, 1), f"{SP_AXIS_ENV} must be 0 or 1, got {value!r}"
-    return axis
+# Every prefill stage runs SP on mesh axis 0 and TP on axis 1, so on a 4x4 tray half ([LINE, RING]) TP, the group
+# with the heavier collectives, has the ring. The runner and the stage tests take the axes from here.
+SP_AXIS = 0
+TP_AXIS = 1
 
 
 def stage_mesh_shape(sp_factor: int, tp_factor: int, sp_axis: int = 0) -> tuple:

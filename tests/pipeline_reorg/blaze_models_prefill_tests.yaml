@@ -2462,7 +2462,7 @@
 
 
 # SC1 model perf jobs (Kimi-K3, Kimi-K3.1, GLM-5.3): one per model, all run the same way. Two 4x4 stages, one per tray
-# half, SP on mesh axis 0 (Kimi-K3: axis 1, the only axis its 4x4 weight cache is built for), 2,560-token chunks, traced,
+# half, SP on mesh axis 0, 2,560-token chunks, traced,
 # timed to the 1M request. [1/2] runs batch 1 (one chunk per
 # forward), [2/2] batch 4 (four chunks per forward, packed, D2H layer acks), each PCC'd against the model's golden and
 # gated at every probe on its own perf_baselines.json entry (<config>, <config>_packed or <config>_<variant>); a leg
@@ -2568,7 +2568,7 @@
 # sp/tp are auto-selected by MeshConfig.detect() on Galaxy (sp=8, tp=4).
 
 # SC4 Kimi-K3.1 on the production prefill shape: 93 layers as 8 [4,4] stages on the SC4 [RING,RING] carve
-# (sc4_4x4_rr_mgd, 12 ranks; the four seam stages span two neighbouring hosts), SP on mesh axis 1; chunk, KV dedup and
+# (sc4_4x4_rr_mgd, 12 ranks; the four seam stages span two neighbouring hosts), SP on mesh axis 0; chunk, KV dedup and
 # slots come from the kimi_k3_1 manifest. Replaces K3's SC4 leg (K3's own SC4 run stays reachable by hand:
 # run_multirank_pcc.sh kimi_k3), and the tray-half 8x[4,4] layout (run_multirank_pcc.sh kimi_k3_1 sc4, by hand).
 # Own test_type, so the scarce 4-galaxy leg is dispatchable without a single-galaxy one.
