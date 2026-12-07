@@ -103,3 +103,24 @@ Per-row cost by position (rep 0): 0.29 ms/row at 0-32K, 0.47 at 131K, 0.59 at 16
   - DRAM peak 33.494 of 33.910 GB (headroom 0.39 GB) -> tools/dram_measured.json "16@262144".
 - B=4 172032 served (lead's qwen4-ab server) got 59 QSA cores from QMK_QSA_LONG_CORES and hung in decode, cause unknown.
   The long cores are now B=1 only (4fd99869e95). B 2-7 keep 23 cores and the generator warns, as before.
+
+## 1M prefill bound by stage (l1m_qpftime, 9cbb81c5dac, 2026-12-07 14:13Z)
+
+One QSA layer call at chunk end T and chunk n (ms): total / K/V gather / sdpa / mask from bits / select / scores.
+| T, n | total | gather | sdpa | mask | select | scores |
+|---|---|---|---|---|---|---|
+| 32K, 8192 | 54.3 | 16.1 | 13.3 | 6.8 | 6.3 | 2.8 |
+| 262K, 4096 | 306.8 | 138.9 | 63.0 | 51.8 | 23.4 | 20.0 |
+| 524K, 2048 | 615.7 | 443.9 | 63.6 | 51.4 | 24.4 | 24.2 |
+| 1M, 1024 | 1176.1 | 895.5 | 115.4 | 101.5 | 26.8 | 20.0 |
+| 1M, 2048 | 1327.1 | 1029.1 | 123.3 | 100.5 | 37.9 | 27.5 |
+
+The 1M schedule has 583 calls per layer (1024 x 352, 2048 x 168, 4096 x 42, 8192 x 21), times 10 QSA layers, interpolated:
+- K/V gather: 59 min. The cost is the zeros, the paged copy, the RM tilize and two slices: ~7 GB of ttnn traffic per
+  call at 1M, at ~1.1 GB/s.
+- Everything else in QSA: 20 min.
+- Non-QSA: ~7 min.
+- Total: ~86 min.
+
+A fused gather (paged rows -> tiled K / V in one kernel) bounds the gather at ~2 min, so ~29 min in total. Under that,
+8192 chunks at 1M are needed (the sparse SDPA kernel).
