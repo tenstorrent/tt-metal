@@ -42,7 +42,7 @@ def row(d, tag):
         if m: r["fit120"] = "%s*Y0%s" % (m[1], m[2])
     return r
 
-COLS = ["sign", "leaves", "fur_flicker", "det8", "det24", "det120", "luma24", "luma120", "kept_min", "pulse", "held", "fit120"]
+COLS = ["sign", "leaves", "fur_flicker", "det8", "det24", "det96", "det120", "luma24", "luma120", "kept_min", "pulse", "held", "fit120"]
 
 def main():
     d = sys.argv[1]
