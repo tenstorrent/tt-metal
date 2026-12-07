@@ -2374,6 +2374,11 @@ def mid_run_dump_default(drain_loaded: bool, env=None) -> bool:
     produce. Making it fire on -9 instead would be worse: -9 is equally what a peer test's reaper
     leaves behind, and guessing wrong costs ten hours of capture. An exit code cannot tell those
     apart, so the operator decides.
+
+    THE SIGNAL THAT CAN TELL THEM APART (2026-12-07). The kernel counts its own OOM kills per cgroup
+    (oom_kill_count, memory.events) and a reaper's SIGKILL never moves that count. make_run_profiled
+    reads it around each attempt and, when it rose and nobody set this flag either way, re-runs once
+    with the dump on. So this default stays off and fast; only a run the host could not hold pays.
     """
     if not drain_loaded:
         return False
@@ -2644,6 +2649,7 @@ def make_run_profiled(
             for _attempt in range(retries + 1):
                 watermark = time.time() - 0.05
                 csv_before = _csv_marks()
+                ooms_before = oom_kill_count()
                 try:
                     code = execute(cmd, root, env, timeout_s, log_path)
                     break
@@ -2666,6 +2672,27 @@ def make_run_profiled(
                 break
             if code != 0:
                 log_text = log_path.read_text(errors="ignore") if log_path.is_file() else ""
+                # THE HOST RAN OUT OF MEMORY HOLDING MARKERS: release them as they are read, once.
+                # Decided by the kernel's own OOM-kill count, not the exit code (see
+                # mid_run_dump_default), so the slow dump is paid only by a run that cannot finish
+                # without it -- GLM-5.3-Flash on a 32-chip BH Galaxy, 2026-12-07: three profiles
+                # killed at ~408 GB, no CSV, nothing ever measured. An operator's explicit "off" wins.
+                if (
+                    _drain
+                    and not mid_run_dump
+                    and _forced_profiler_flag(_MID_RUN_DUMP_ENV, env) is None
+                    and oom_killed_since(ooms_before)
+                ):
+                    mid_run_dump = True
+                    cmd = _build_cmd()
+                    with open(log_path, "a") as fh:
+                        fh.write(
+                            f"\n[harness] tracy exit {code}: the kernel OOM-killed the profiled run; "
+                            "re-profiling with the device markers dumped as they are read\n"
+                        )
+                    _set_aside_log()
+                    _reset_before_retry(log_text)
+                    continue
                 # A device or capture-tool crash (the tracy capture tool segfaulting at shutdown
                 # after "1 passed", WH Galaxy 2026-09-28) leaves no CSV and a dirty board: reset
                 # and run again. Any other non-zero exit is tracy's own verdict, raised as before.
@@ -3186,7 +3213,7 @@ def available_memory_gb():
     return None
 
 
-def _own_pressure_cgroup_path():
+def _own_pressure_cgroup_path(leaf: bool = False):
     """The cgroup directory whose memory.pressure best represents what systemd-oomd would act on
     for this process, found by walking /proc/self/cgroup -- never a hardcoded UID/session name, so
     this resolves correctly under whatever account and login mechanism this tool happens to run
@@ -3203,6 +3230,8 @@ def _own_pressure_cgroup_path():
         parts = [p for p in path.split("/") if p]
         if not parts:
             return None
+        if leaf:  # this process's own cgroup: what it and its children are accounted to
+            return Path("/sys/fs/cgroup").joinpath(*parts)
         for i, p in enumerate(parts):
             if re.fullmatch(r"user@\d+\.service", p):
                 return Path("/sys/fs/cgroup").joinpath(*parts[: i + 1])
@@ -3236,6 +3265,33 @@ def memory_pressure_percent():
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+def oom_kill_count():
+    """How many processes in this process's own cgroup (and below) the kernel has OOM-killed, or None.
+
+    The kernel's own count (cgroup v2 memory.events `oom_kill`: "killed by any kind of OOM killer",
+    hierarchical, so a profiled child in the same scope is counted). It is what an exit code cannot
+    say: -9 is equally a reaper's SIGKILL, and a reaper never moves this number. Unreadable (no
+    cgroup v2, no memory controller) -> None, and callers then decide nothing from it.
+    """
+    d = _own_pressure_cgroup_path(leaf=True)
+    if d is None:
+        return None
+    try:
+        for line in (d / "memory.events").read_text().splitlines():
+            key, _, val = line.partition(" ")
+            if key == "oom_kill":
+                return int(val)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def oom_killed_since(before) -> bool:
+    """True only when both readings exist and the kernel OOM-killed something in between."""
+    after = oom_kill_count()
+    return before is not None and after is not None and after > before
 
 
 def memory_cap_preexec_fn(margin_gb: float = None):
