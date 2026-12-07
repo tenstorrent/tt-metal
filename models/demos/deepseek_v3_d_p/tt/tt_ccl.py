@@ -73,6 +73,7 @@ def clear_tt_ccl_cache():
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
         tt_ccl.release_all_to_all_matmul_resources()
+        tt_ccl.indexer_fused_resources = None
         if tt_ccl.sparse_kv_dispatch_planner is not None:
             tt_ccl.sparse_kv_dispatch_planner.release()
     _tt_ccl_cache.clear()
@@ -206,6 +207,8 @@ class TT_CCL:
         # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
         # get_all_to_all_matmul_resources.
         self.all_to_all_matmul_resources = {}
+        # ttnn.experimental.indexer_fused's resources (its counters and port mailboxes); see get_indexer_fused_resources.
+        self.indexer_fused_resources = None
 
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
         """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
@@ -265,6 +268,14 @@ class TT_CCL:
                 x, weight, **kwargs
             )
         return resources
+
+    def get_indexer_fused_resources(self):
+        """ttnn.experimental.indexer_fused_resources for this mesh, made on first use (when the first indexer layer is
+        built) and shared by every layer: their calls run one after another and each returns the counters to zero. In
+        L1, the op's default."""
+        if self.indexer_fused_resources is None:
+            self.indexer_fused_resources = ttnn.experimental.indexer_fused_resources(self.mesh_device)
+        return self.indexer_fused_resources
 
     def release_all_to_all_matmul_resources(self):
         """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""

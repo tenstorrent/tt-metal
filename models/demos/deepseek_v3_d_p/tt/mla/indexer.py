@@ -526,6 +526,31 @@ class TtIndexerBase:
         self._q_hadamard_per_call = self._index_hadamard is not None and self._index_rope_dim != 0
         if self._index_hadamard is not None and self._index_rope_dim == 0 and self._idx_wq_b is not None:
             self._idx_wq_b = self._fold_q_hadamard(self._idx_wq_b)
+        # Fixed per layer: the stem (write_k, the q projection / heads / RoPE / Hadamard, the head weights) runs as
+        # ttnn.experimental.indexer_fused or as the TTNN chain (_chain_stem). The op takes a Blackhole TP group, the
+        # NoPE stem without rotation (Kimi-K3.1) and interleaved RoPE + Hadamard (GLM-5.3); DS-V3.2's half-split RoPE
+        # takes the chain. Same weights as the chain: no extra memory.
+        rope = self._index_rope_dim != 0
+        self._use_fused_stem = (
+            self._is_blackhole
+            and self.tp_factor > 1
+            and not key_only
+            and self._rope_perm is None
+            and rope == (self._index_hadamard is not None)
+        )
+        if self._use_fused_stem:
+            # The resources (the op's counters and mailboxes, kept for the model's life and shared by every layer) are
+            # made here: made on a first call mid-forward they would land in a gap below the live tensors.
+            self._fused_args = dict(
+                resources=tt_ccl.get_indexer_fused_resources(),
+                num_layers=self._index_cache_layers,
+                sp_axis=sp_axis,
+                tp_axis=tp_axis,
+                epsilon=self._index_k_norm_eps,
+                rotation=self._index_hadamard if rope else None,
+                topology=tp_ccl_topology,
+                num_links=ccl_num_links,
+            )
 
     @property
     def tp_shard_kv_axis(self):
@@ -861,18 +886,6 @@ class TtIndexerBase:
             )
         ttnn.deallocate(k)
 
-    def _use_fused_stem(self) -> bool:
-        """DS_INDEXER_FUSED=1 routes write_k + the q stem + the head weights through ttnn.experimental.indexer_fused."""
-        return os.environ.get("DS_INDEXER_FUSED") == "1" and self.tp_factor > 1 and not self.key_only
-
-    def _fused_resources(self, device) -> "ttnn.experimental.IndexerFusedResources":
-        """The mesh's indexer_fused counters and mailboxes, shared by every layer through the CCL state. Created on the
-        first fused call, which runs eagerly: creating them writes the device."""
-        resources = self.tt_ccl.__dict__.setdefault("indexer_fused_resources", {})
-        if device.id() not in resources:
-            resources[device.id()] = ttnn.experimental.indexer_fused_resources(device)
-        return resources[device.id()]
-
     def _fused_position(self, value: int) -> ttnn.Tensor:
         # Memoized by value: an eager call under trace capture must not write the device.
         cache = self.__dict__.setdefault("_fused_positions", {})
@@ -1001,10 +1014,6 @@ class TtIndexerBase:
         metadata,
     ):
         cache_layer_idx = self._cache_slot(cache_layer_idx)
-        assert self._rope_perm is None, "indexer_fused: DS half-split rope needs the permutation folded into wk / wq_b"
-        assert (self._index_rope_dim == 0) == (
-            self._index_hadamard is None
-        ), "indexer_fused runs NoPE without rotation (Kimi-K3.1) or interleaved RoPE + Hadamard (GLM-5.3)"
         if metadata is not None:
             slot, kv, valid = metadata[0], metadata[1], metadata[2]
         else:
@@ -1018,7 +1027,6 @@ class TtIndexerBase:
         q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
         if q_in.memory_config() != dram:
             q_in = ttnn.to_memory_config(q_in, dram)
-        rope = self._index_rope_dim != 0
         q, weights = ttnn.experimental.indexer_fused(
             h,
             q_in,
@@ -1031,16 +1039,9 @@ class TtIndexerBase:
             slot,
             kv,
             valid,
-            resources=self._fused_resources(h.device()),
             layer_idx=cache_layer_idx,
-            num_layers=self._index_cache_layers,
-            sp_axis=self.sp_axis,
-            tp_axis=self.tp_axis,
-            epsilon=self._index_k_norm_eps,
-            rope_tensors=rope_tensors if rope else None,
-            rotation=self._index_hadamard if rope else None,
-            topology=self.tp_ccl_topology,
-            num_links=self.ccl_num_links,
+            rope_tensors=rope_tensors if self._index_rope_dim != 0 else None,
+            **self._fused_args,
         )
         if h is not hidden_states:
             ttnn.deallocate(h)
@@ -1103,14 +1104,7 @@ class TtIndexerBase:
         cache_batch_idx = cache_user_id * self._index_cache_layers + cache_layer_idx
         tpsp = self.tp_factor > 1
         sq_local = seq_len // self.tp_factor
-        stem = self._fused_stem if self._use_fused_stem() else self._chain_stem
-        logged = self.__dict__.setdefault("_logged_stems", set())
-        if stem.__name__ not in logged:
-            logged.add(stem.__name__)
-            logger.info(
-                f"indexer stem: {stem.__name__} (layer slot {cache_layer_idx}, tp {self.tp_factor}, "
-                f"key_only {self.key_only}, DS_INDEXER_FUSED={os.environ.get('DS_INDEXER_FUSED')})"
-            )
+        stem = self._fused_stem if self._use_fused_stem else self._chain_stem
         q_dev, weights = stem(
             hidden_states,
             qr,
