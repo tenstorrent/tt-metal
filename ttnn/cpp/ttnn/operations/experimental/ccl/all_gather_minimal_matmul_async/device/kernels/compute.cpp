@@ -18,9 +18,11 @@
 #ifdef GATHER_IN1
 #include "api/compute/experimental/matmul_custom.h"
 #endif
-#if defined(FUSE_SWIGLU_SITU) && defined(TRISC_MATH)
-#include "ckernel_sfpu_situ_glu.h"
-#include "llk_math_eltwise_binary_sfpu_macros.h"
+#ifdef FUSE_SWIGLU
+// The GLU of a (gate, up) tile pair: the MoE experts' (common/kernels/expert_activation.hpp) - its kind the named
+// compile-time arg "expert_activation" (SiLU, SiTU), its constants the expert_activation_*_bits named args
+#include "api/compute/pack.h"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/expert_activation.hpp"
 #endif
 #include <type_traits>
 
@@ -30,39 +32,32 @@ constexpr bool row_mop = get_named_compile_time_arg_val("row_mop");
 constexpr uint32_t in1_chunk_w = get_named_compile_time_arg_val("in1_chunk_w");
 constexpr bool direct_out = get_named_compile_time_arg_val("direct_out");
 
-#ifdef FUSE_SWIGLU_SITU
-// SiTU-GLU's betas (the program factory's situ_beta_bits / situ_linear_beta_bits, fp32 bit patterns), in the fields
-// ckernel::sfpu::calculate_situ_glu reads; compile-time, so the SFPU function never divides at run time.
-struct AgmmSituGluConfig {
-    static constexpr float beta_gate = __builtin_bit_cast(float, get_named_compile_time_arg_val("situ_beta_bits"));
-    static constexpr float beta_up = __builtin_bit_cast(float, get_named_compile_time_arg_val("situ_linear_beta_bits"));
-};
-#endif
-
 #ifdef FUSE_SWIGLU
-// Fused SwiGLU output stage. The matmul produced an interleaved gate/up block in `in_cb`:
-// within each M row, column tile 2p is the gate projection and 2p+1 the up projection (the
-// weight was tile-pair interleaved on the host). Each pair emits one output tile = silu(gate)*up,
-// so the block shrinks from N_block_tiles to N_block_tiles/2 along N. No extra CB / DRAM
-// round-trip. N_block_tiles must be even (enforced host-side). silu and mul_binary are distinct
-// SFPU programs, so each is re-initialised right before use.
+constexpr expert_activation::Kind glu_activation =
+    static_cast<expert_activation::Kind>(get_named_compile_time_arg_val("expert_activation"));
+
+// Fused GLU output stage. The matmul produced an interleaved gate/up block in `in_cb`: within each M row, column tile
+// 2p is the gate projection and 2p+1 the up projection (the weight was tile-pair interleaved on the host). Each pair
+// emits one output tile = act(gate, up) (expert_activation: silu(gate) * up, or SiTU-GLU), so the block shrinks from
+// N_block_tiles to N_block_tiles/2 along N. No extra CB / DRAM round-trip. N_block_tiles must be even (enforced
+// host-side). The MATH thread moves the pair into DEST; the activation runs on the PACK thread's SFPU, as the MoE
+// experts run it, so the MATH thread goes on to the next pair.
 //
 // With FUSE_BIAS: bias is interleaved identically (tile 2p = gate bias, 2p+1 = up bias)
-// and added via row-broadcast before silu/mul: out = silu(gate + bias_gate) * (up + bias_up).
-//
-// With FUSE_SWIGLU_SITU the pair's activation is SiTU-GLU instead (Kimi-K3's, api/compute/situ_glu.h):
-// out = beta tanh(gate / beta) sigmoid(gate) * linear_beta tanh(up / linear_beta), one binary SFPU call over the pair
-// with this op's betas (AgmmSituGluConfig).
+// and added via row-broadcast before the activation: out = act(gate + bias_gate, up + bias_up).
 void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
 #ifdef FUSE_BIAS
     reconfig_data_format(in_cb, bias_cb);
+    add_bcast_rows_init(in_cb, bias_cb);
 #else
     reconfig_data_format_srca(in_cb);
+    copy_init(in_cb);
 #endif
     pack_reconfig_data_format(out_cb);
+    expert_activation::init<glu_activation>();
 
     constexpr uint32_t GATE_DST = 0;
-    constexpr uint32_t UP_DST = 1;
+    constexpr uint32_t UP_DST = 1;  // expert_activation::tile_pair: up at gate + 1
     const uint32_t out_N_block_tiles = N_block_tiles >> 1;
 
     for (uint32_t m = 0; m < M_block_tiles; m++) {
@@ -75,34 +70,19 @@ void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_
 
             tile_regs_acquire();
 #ifdef FUSE_BIAS
-            add_bcast_rows_init(in_cb, bias_cb);
             add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, gate_tile_id, gate_n, GATE_DST);
             add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, up_tile_id, up_n, UP_DST);
 #else
-            copy_init(in_cb);
             copy_tile(in_cb, gate_tile_id, GATE_DST);
             copy_tile(in_cb, up_tile_id, UP_DST);
-#endif
-#ifdef FUSE_SWIGLU_SITU
-            MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, ::ckernel::sfpu::situ_glu_init)));
-            MATH((SFPU_BINARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_situ_glu,
-                (DST_ACCUM_MODE, 8 /* ITERATIONS */, AgmmSituGluConfig),
-                GATE_DST,
-                UP_DST,
-                GATE_DST,
-                VectorMode::RC)));
-#else
-            silu_tile_init();
-            silu_tile(GATE_DST);
-            mul_binary_tile_init();
-            mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
 #endif
             tile_regs_commit();
 
             tile_regs_wait();
+            // the PACK thread's SFPU on this DEST half: the pair's activation in place, then the pack
+            PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+            expert_activation::tile_pair<glu_activation>(GATE_DST);
+            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
             pack_tile(GATE_DST, out_cb);
             tile_regs_release();
         }

@@ -17,6 +17,7 @@
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
+#include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include <algorithm>
 #include <bit>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -820,11 +821,6 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // kernel containing output-writer or compute code sees FUSE_SWIGLU.
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
-        // SiTU-GLU instead of SwiGLU over the same gate/up tile pairs; the betas are the compute kernel's
-        // situ_beta_bits / situ_linear_beta_bits (below).
-        if (situ_beta.has_value()) {
-            defines["FUSE_SWIGLU_SITU"] = "1";
-        }
     }
     if (gather_in1) {
         defines["GATHER_IN1"] = "1";
@@ -1866,12 +1862,20 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
              {"in1_chain_len", in0_parallel_axis_cores},
              {"in1_chain_increasing", in1_noc == tt::tt_metal::NOC::NOC_0}});
     }
-    if (fuse_swiglu && situ_beta.has_value()) {
-        // SiTU-GLU's betas as fp32 bit patterns: the compute kernel's compile-time constants (FUSE_SWIGLU_SITU)
-        desc.kernels[kComputeKernelIdx].named_compile_time_args.insert(
-            desc.kernels[kComputeKernelIdx].named_compile_time_args.end(),
-            {{"situ_beta_bits", std::bit_cast<uint32_t>(*situ_beta)},
-             {"situ_linear_beta_bits", std::bit_cast<uint32_t>(*situ_linear_beta)}});
+    if (fuse_swiglu) {
+        // The pair's GLU as the MoE experts' kernels take it (moe_block common/kernels/expert_activation.hpp): its kind
+        // and constants as named compile-time args - SiTU-GLU with the caller's betas, else SiLU
+        namespace moe_block = ttnn::operations::experimental::moe_block;
+        const moe_block::ExpertActivation glu =
+            situ_beta.has_value() ? moe_block::ExpertActivation{.kind = moe_block::ExpertActivationKind::Situ,
+                                                                 .beta = situ_beta,
+                                                                 .linear_beta = situ_linear_beta}
+                                  : moe_block::ExpertActivation{.kind = moe_block::ExpertActivationKind::Silu};
+        auto& compute_args = desc.kernels[kComputeKernelIdx].named_compile_time_args;
+        compute_args.emplace_back(moe_block::kExpertActivationArgName, moe_block::expert_activation_code(glu.kind));
+        for (const auto& [name, bits] : moe_block::expert_activation_constant_args(glu)) {
+            compute_args.emplace_back(name, bits);
+        }
     }
 
     // Each block goes from its sender core across its row or column of the grid (in1 down the columns, in0 along the
