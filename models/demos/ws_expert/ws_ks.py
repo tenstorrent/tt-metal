@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 from models.demos.ws_expert.ws_group import GCfg, group_cores, injector_kernels
 
@@ -138,18 +138,13 @@ def build(device, cfg: KCfg, x_t, idx_t, counts_t, wgu_t, wd_t, out_t):
         )
     kernels += injector_kernels(device, cfg, groups, INJ, NT, wgu_t, wd_t, wgu_ring, wd_ring, icred, warr, idefs_all)
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     kernels.append(
         ttnn.KernelDescriptor(
             kernel_source=kpath("ks_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KSL, KTD, DC, DB, cnt_base, cfg.G, cfg.GC, cfg.FL, cfg.TL],
-            named_compile_time_args=[("expert_activation", 0)],
+            named_compile_time_args=activation_named_args(),
             defines=act_defs + [("DN_LAG", str(cfg.dn_lag))] + kdefs,
             runtime_args=cp_rt,
             config=ccfg,

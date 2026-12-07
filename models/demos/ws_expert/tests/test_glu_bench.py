@@ -5,10 +5,10 @@
 
 import pytest
 import torch
-import ttnn
 from loguru import logger
 
-from models.demos.ws_expert.bench_util import aiclk_mhz, cb, crs, kpath, read_stamps, stamps_tensor, to_dev
+import ttnn
+from models.demos.ws_expert.bench_util import activation_named_args, cb, crs, kpath, read_stamps, stamps_tensor, to_dev
 
 NAMES = {
     0: "stock silu pass + multiply pass",
@@ -27,7 +27,7 @@ NAMES = {
 def run_glu(device, v, n, unroll=1):
     grid = crs([(0, 0)])
     torch.manual_seed(0)
-    g = (torch.rand(32, 32) * 20 - 10)
+    g = torch.rand(32, 32) * 20 - 10
     u = torch.randn(32, 32)
     xt = to_dev(torch.cat([g, u], 0), ttnn.float32, device)
     ot = to_dev(torch.zeros(32, 32), ttnn.float32, device)
@@ -60,14 +60,10 @@ def run_glu(device, v, n, unroll=1):
                 kernel_source=kpath("glu_bench.cpp"),
                 core_ranges=grid,
                 compile_time_args=[n],
-                named_compile_time_args=[("expert_activation", 0)],
+                named_compile_time_args=activation_named_args(),
                 defines=[
                     ("GLU_V", str(v)),
                     ("GLU_UNROLL", str(unroll)),
-                    ("EXPERT_ACTIVATION_BETA", "1.0f"),
-                    ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-                    ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-                    ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
                 ],
                 runtime_args=cp,
                 config=cc,

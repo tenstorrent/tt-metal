@@ -25,7 +25,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import interleave_gu, noc, noc_rects, sharded_l1
 
 
@@ -156,12 +156,6 @@ def shared_parts(mesh, cfg: SCfg, x_t, w13_t, w2_t, res_t, fold=None):
     )
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=cfg.fidelity, fp32_dest_acc_en=True)
     cdefs = [("WC_GLU", str(cfg.glu))] + ([("WX_X_FMT_DIFFERS", "1")] if cfg.x_dt != cfg.h_dt else [])
-    cdefs += [  # (expert_activation.hpp, which the GLU builds on)
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
     geo = []  # per cluster: rows, blocks, NOC1 multicast (sub-)rectangles (the hub's first) with their cores, feeders
     for c, (rect, act, fs) in enumerate(cl):
         rows = len(range(c, cfg.R, cfg.NCL))
@@ -186,10 +180,17 @@ def shared_parts(mesh, cfg: SCfg, x_t, w13_t, w2_t, res_t, fold=None):
             h_rt[0][x][y] = [x_t.buffer_address(), c, f, NF, rows, 0, 0, 0, hst.buffer_address()]
             h_rt[1][x][y] = [own, 0, 0, 0, 0, 0, 0, 0, hst.buffer_address()]
             first = not fold and (x, y) == feeders[0]
-            h_rt[2][x][y] = [f, NF, rows] + r1[0] + [hst.buffer_address(), int(f == 0), len(r1)] + sum(r1[1:], []) + [
-                master,
-                int(first),
-            ] + ([len(members)] + members if first else [])
+            h_rt[2][x][y] = (
+                [f, NF, rows]
+                + r1[0]
+                + [hst.buffer_address(), int(f == 0), len(r1)]
+                + sum(r1[1:], [])
+                + [
+                    master,
+                    int(first),
+                ]
+                + ([len(members)] + members if first else [])
+            )
     fset = crs(feeders)
     kernels += [
         ttnn.KernelDescriptor(
@@ -229,9 +230,12 @@ def shared_parts(mesh, cfg: SCfg, x_t, w13_t, w2_t, res_t, fold=None):
                     continue
                 cores.append((x, y))
                 wr_rt[x][y] = [w13_t.buffer_address(), w2_t.buffer_address(), j, c0_of(j)]
-                rd_rt[x][y] = [j, rows, nblk, c0_of(j), c, res_t.buffer_address(), cfg.T, len(fxy)] + fxy + (
-                    [xy(e) for e in fold["ends"][c]] if fold else []
-                ) + [master]
+                rd_rt[x][y] = (
+                    [j, rows, nblk, c0_of(j), c, res_t.buffer_address(), cfg.T, len(fxy)]
+                    + fxy
+                    + ([xy(e) for e in fold["ends"][c]] if fold else [])
+                    + [master]
+                )
                 cp_rt[x][y] = [st.buffer_address(), rows]
         cs = crs(cores)
         kernels += [
@@ -265,7 +269,7 @@ def shared_parts(mesh, cfg: SCfg, x_t, w13_t, w2_t, res_t, fold=None):
                 kernel_source=kpath("wsh_compute.cpp"),
                 core_ranges=cs,
                 compile_time_args=[KT, NPAIR, BK, KTD, DC],
-                named_compile_time_args=[("expert_activation", 0)],
+                named_compile_time_args=activation_named_args(),
                 defines=cdefs,
                 runtime_args=cp_rt,
                 config=ccfg,

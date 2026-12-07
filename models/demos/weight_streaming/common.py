@@ -7,6 +7,7 @@ the fabric's node ids and ring cycles, host-side quantization and checks."""
 
 import os
 import random
+import struct
 import sys
 
 import torch
@@ -24,6 +25,18 @@ TILE_BYTES = {
 
 # (kernels built for the fabric need FABRIC_2D: ttnn ops get it from the op infrastructure, generic_op kernels set it)
 FABRIC_DEFINES = [("FABRIC_2D", "1")]
+
+
+def activation_named_args(kind=0, beta=1.0, linear_beta=1.0, limit=7.0, alpha=1.702):
+    """expert_activation.hpp's named compile-time args: the kind (0 SiLU) and its constants as fp32 bit patterns."""
+    bits = lambda v: struct.unpack("<I", struct.pack("<f", v))[0]
+    return [
+        ("expert_activation", kind),
+        ("expert_activation_beta_bits", bits(beta)),
+        ("expert_activation_linear_beta_bits", bits(linear_beta)),
+        ("expert_activation_limit_bits", bits(limit)),
+        ("expert_activation_alpha_bits", bits(alpha)),
+    ]
 
 
 def kernel(name):

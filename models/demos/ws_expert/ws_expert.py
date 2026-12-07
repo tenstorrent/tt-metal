@@ -17,9 +17,17 @@ Layout (scheme B, see WORKLOG.md):
 from dataclasses import dataclass, field
 
 import torch
-import ttnn
 
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor, zeroed_l1
+import ttnn
+from models.demos.ws_expert.bench_util import (
+    TILE_BYTES,
+    activation_named_args,
+    cb,
+    crs,
+    kpath,
+    stamps_tensor,
+    zeroed_l1,
+)
 
 SEM_CONS, SEM_GRANT, SEM_ARR, SEM_SCR, SEM_CREDIT = range(5)
 
@@ -204,12 +212,7 @@ def build(device, cfg: WsCfg, p: Plan, x_t, w_t, wd_t, out_t):
             gu_wr_rt[x][y] = wr
             has_pre = int(ps[-1][3] & 1)
             gu_rd_rt[x][y] = [x_t.buffer_address(), w_t.buffer_address(), i, has_pre, nxt[0], nxt[1], j]
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     utd[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
     gu_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
@@ -219,7 +222,7 @@ def build(device, cfg: WsCfg, p: Plan, x_t, w_t, wd_t, out_t):
             kernel_source=kpath("gu_compute.cpp"),
             core_ranges=gset,
             compile_time_args=[KT, NPAIR, p.XT, cfg.nexp],
-            named_compile_time_args=[("expert_activation", 0)],
+            named_compile_time_args=activation_named_args(),
             defines=act_defs,
             runtime_args=gu_cp_rt,
             config=gu_cfg,
@@ -291,7 +294,8 @@ def build(device, cfg: WsCfg, p: Plan, x_t, w_t, wd_t, out_t):
         ttnn.KernelDescriptor(
             kernel_source=kpath("dn_writer.cpp"),
             core_ranges=dset,
-            compile_time_args=[CW, cfg.HT, cfg.R, dn_nexp] + list(ttnn.TensorAccessorArgs(out_t).get_compile_time_args()),
+            compile_time_args=[CW, cfg.HT, cfg.R, dn_nexp]
+            + list(ttnn.TensorAccessorArgs(out_t).get_compile_time_args()),
             runtime_args=dn_wr_rt,
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default

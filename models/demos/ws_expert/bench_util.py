@@ -4,8 +4,10 @@
 """Shared helpers for the weight-streaming expert (ws_expert) generic_op programs and benches."""
 
 import os
+import struct
 
 import torch
+
 import ttnn
 
 KDIR = "models/demos/ws_expert/kernels"
@@ -16,6 +18,18 @@ TILE_BYTES = {
     ttnn.float32: 4096,
 }
 PEAK_CYC_PER_TILE_LOFI = 16  # 2 * 32^3 FLOP / 4096 FLOP a cycle
+
+
+def activation_named_args(kind=0, beta=1.0, linear_beta=1.0, limit=7.0, alpha=1.702):
+    """expert_activation.hpp's named compile-time args: the kind (0 SiLU) and its constants as fp32 bit patterns."""
+    bits = lambda v: struct.unpack("<I", struct.pack("<f", v))[0]
+    return [
+        ("expert_activation", kind),
+        ("expert_activation_beta_bits", bits(beta)),
+        ("expert_activation_linear_beta_bits", bits(linear_beta)),
+        ("expert_activation_limit_bits", bits(limit)),
+        ("expert_activation_alpha_bits", bits(alpha)),
+    ]
 
 
 def kpath(name):
@@ -120,9 +134,9 @@ def zero_pending():
     )
     R, Cn = tuple(device.shape)
     mpd = ttnn.MeshProgramDescriptor()
-    mpd[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(R - 1, Cn - 1))] = ttnn.ProgramDescriptor(
-        kernels=[k], semaphores=[], cbs=[]
-    )
+    mpd[
+        ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(R - 1, Cn - 1))
+    ] = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[])
     io = [t for _, _, t in _pending]
     _pending.clear()
     ttnn.generic_op(io if len(io) >= 2 else io * 2, mpd)

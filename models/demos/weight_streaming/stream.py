@@ -33,6 +33,7 @@ import ttnn
 from models.demos.weight_streaming.common import (
     FABRIC_DEFINES,
     TILE_BYTES,
+    activation_named_args,
     cb,
     crs,
     kernel,
@@ -157,12 +158,7 @@ def build_stream(
     utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     ccfg.unpack_to_dest_mode = utd
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     # (the down of row q runs once row q + DN_LAG is folded; the h ring must hold the rows in between - NS 2 with
     # DN_LAG 3 hung on the tray, NS 3 with DN_LAG 3 runs: folded h tiles can wait in CB 16 meanwhile)
     assert NS >= cfg.dn_lag, f"h ring NS {NS} below DN_LAG {cfg.dn_lag} (deadlock)"
@@ -287,7 +283,7 @@ def build_stream(
                         kernel_source=kernel("stream_compute.cpp"),
                         core_ranges=crs(gr),
                         compile_time_args=[KSL, KTD, DC, DB, cnt_base, G, GC, sc.ks_fl, sc.ks_tl, tab_base + 64],
-                        named_compile_time_args=[("expert_activation", 0)],
+                        named_compile_time_args=activation_named_args(),
                         defines=act_defs + [("DN_LAG", str(cfg.dn_lag)), ("KS_XDIRECT", str(sc.ks_nxr))],
                         runtime_args=cp_rt,
                         config=ccfg,

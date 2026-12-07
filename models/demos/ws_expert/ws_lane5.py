@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, sharded_l1
 from models.demos.ws_expert.ws_fab import FAB_DEFS, node
 from models.demos.ws_expert.ws_g5 import NCOL, NR, OWN_ROWS, core_geom, row_geom
@@ -363,10 +363,6 @@ def build_lane5(
     )
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
         ("DN_LAG", str(cfg.dn_lag)),
     ]
     ch0, PKE = chunk_base(cfg, lc.CHT)
@@ -628,7 +624,7 @@ def build_lane5(
                         kernel_source=kpath("l5_compute.cpp"),
                         core_ranges=cs,
                         compile_time_args=[ksl, KTD, dc, DB, cnt_base, K, NW, l5.FL, l5.TL, own, tab_base + 64],
-                        named_compile_time_args=[("expert_activation", 0)],
+                        named_compile_time_args=activation_named_args(),
                         defines=act_defs
                         + ([("WL_Y_RM", "1")] if (l5.cu == 1 or (l5.cu < 0 and l5.yrm and not l5.yt)) else [])
                         + ([("WL5_REMAP_ROW", "1")] if l5.yrm and l5.remap_row else []),

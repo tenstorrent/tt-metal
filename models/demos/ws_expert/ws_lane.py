@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 from models.demos.ws_expert.ws_fab import FAB_DEFS, node
 from models.demos.ws_expert.ws_group import GCfg
@@ -419,12 +419,7 @@ def build_lane(
     utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     ccfg.unpack_to_dest_mode = utd
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     # (the x stream-order gate fixed starving concurrent multicasts; with the x chain it only costs: off)
     xorder = 1 if lc.mc_noc1 or lc.bcast or lc.noc_split else (0 if lc.ucast and lc.xchain else cfg.xorder)
     ydefs = [("WG_XORDER", str(xorder)), ("WG_Y_NCRISC", "1"), ("WL_K", str(K))]
@@ -587,7 +582,7 @@ def build_lane(
                             kernel_source=kpath("kl_compute.cpp"),
                             core_ranges=crs(gr),
                             compile_time_args=[KSL, KTD, DC, DB, cnt_base, G, GC, lc.ks_fl, lc.ks_tl, tab_base + 64],
-                            named_compile_time_args=[("expert_activation", 0)],
+                            named_compile_time_args=activation_named_args(),
                             defines=act_defs
                             + [("DN_LAG", str(cfg.dn_lag)), ("KS_XALT", "1")]
                             + ([("KS_OVL", "1")] if lc.ks_ovl else [])
@@ -605,7 +600,7 @@ def build_lane(
                             kernel_source=kpath("wl_compute.cpp"),
                             core_ranges=crs(gr),
                             compile_time_args=[KT, BK, KTD, DC, DB, NX, cfg.LOOK, cnt_base, G, GC, tab_base + 64],
-                            named_compile_time_args=[("expert_activation", 0)],
+                            named_compile_time_args=activation_named_args(),
                             defines=act_defs
                             + [("DN_LAG", str(cfg.dn_lag)), ("WC_GLU", str(cfg.glu))]
                             + ([("WL_Y_RM", "1")] if lc.y_rm else [])
