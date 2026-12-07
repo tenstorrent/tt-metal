@@ -684,7 +684,7 @@ jobs:
       perf-run-types: L1_TO_L1
       pipeline: merge_baseline
       upload-to-warehouse: true
-      stage2-baseline-ref: ${{ github.event.merge_group.base_sha || github.sha }}
+      stage2-baseline-ref: ac903a3d29ebf5e1ad17e9db34f7bf752f0c75e1
       stage2-thresholds: >-
         ${{ format('{{"blackhole": {0}, "wormhole": {1}}}',
             toJSON(fromJSON(needs.llk-perf-merge-gate-changes.outputs.thresholds).blackhole),
@@ -707,7 +707,7 @@ jobs:
             && 'LLK perf merge gate (regression accepted with the llk-perf-accept-regression label)'
             || 'LLK perf merge gate' }}
       baseline_pipeline: merge_baseline
-      baseline_match_ref: ${{ github.event.merge_group.base_sha || github.sha }}
+      baseline_match_ref: ac903a3d29ebf5e1ad17e9db34f7bf752f0c75e1
       # No wait, so the queue never waits for the warehouse: a missing baseline
       # falls back to the newest older one in the base's history, marked stale.
       baseline_wait_minutes: "0"

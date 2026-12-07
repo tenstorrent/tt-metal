@@ -10,31 +10,41 @@
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
 
 inline void _llk_math_eltwise_unary_datacopy_softmax_k_(const std::uint32_t dst_index)
 {
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    namespace move = hal::move;
+    namespace rwc  = hal::counters::rwc;
+
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
 
     // Copy row 0 from SrcB, then broadcast its first scalar into DEST row 8.
-    TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ZERO_OFFSET, ADDR_MOD_0, p_movb2d::MOV_1_ROW, 0);
-    TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ZERO_OFFSET, ADDR_MOD_0, p_movb2d::MOV_1_ROW_D0_BRCST, 0);
-    TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, 0);
+    hal::fpu::MatrixUnit.transfer<move::Transfer<move::SrcB, move::Dst> {
+        .from_row = hal::move::face(0).row(0), .to_row = 0, .number_of_rows = move::rows::One, .address_modifier = hal::AddressModifier::AddrMod0}>();
+    hal::fpu::MatrixUnit.transfer<move::Transfer<move::SrcB, move::Dst> {
+        .from_row         = hal::move::face(0).row(0),
+        .to_row           = 0,
+        .number_of_rows   = move::rows::One,
+        .broadcast        = move::Broadcast::Column0,
+        .address_modifier = hal::AddressModifier::AddrMod0}>();
+    rwc::set<rwc::MathCounter {.flip = rwc::Src::A | rwc::Src::B}>();
 
-    math::clear_dst_reg_addr();
+    hal_lib::clear_dst_reg_addr();
 }
 
 inline void _llk_math_eltwise_unary_datacopy_softmax_k_init_()
 {
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 8},
-    }
-        .set(ADDR_MOD_0);
+    namespace cfg = hal::cfg;
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    constexpr hal_lib::addr_mod::Math step_dest_rows {.dest = {.incr = 8}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, step_dest_rows>();
+
+    hal_lib::enable_src_dvalid_clear();
+    hal_lib::reset_counters_abd_f();
 }

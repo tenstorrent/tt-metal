@@ -10,9 +10,17 @@
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
+#include "hal_lib/sdpa_common.h"
 #include "llk_assert.h"
+#include "llk_math_common.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -20,70 +28,56 @@ using namespace ckernel::math;
 template <bool transpose>
 inline void sdpa_custom_mm_configure_addrmod()
 {
+    namespace addr_mod                           = hal_lib::addr_mod;
     constexpr std::uint32_t face_r_dim           = 8;
     constexpr std::uint8_t ADDR_MOD_0_SRCA_INCR  = transpose ? 32 : 16;
     constexpr std::uint8_t ADDR_MOD_1_SRCA_INCR  = transpose ? (64 - 16) : 16;
     constexpr std::uint16_t ADDR_MOD_1_DEST_INCR = (1024 - face_r_dim);
     constexpr std::uint8_t ADDR_MOD_2_DEST_INCR  = 2 * face_r_dim;
 
-    addr_mod_t {
-        .srca = {.incr = ADDR_MOD_0_SRCA_INCR, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = face_r_dim, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_0);
-
-    addr_mod_t {
-        .srca = {.incr = ADDR_MOD_1_SRCA_INCR, .clr = 0, .cr = 0},
-        .srcb = {.incr = 16, .clr = 0, .cr = 0},
-        .dest = {.incr = ADDR_MOD_1_DEST_INCR, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_1);
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 1, .cr = 0},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = ADDR_MOD_2_DEST_INCR, .clr = 0, .cr = 1},
-    }
-        .set(ADDR_MOD_2);
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 1, .cr = 0},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = 0, .clr = 1, .cr = 0},
-    }
-        .set(ADDR_MOD_3);
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 1, .clr = 0, .cr = 0},
-        .dest = {.incr = 8, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_4);
+    constexpr addr_mod::Math next_width_face {.srca = {.incr = ADDR_MOD_0_SRCA_INCR}, .dest = {.incr = face_r_dim}};
+    addr_mod::set<hal::AddressModifier::AddrMod0, next_width_face>();
+    constexpr addr_mod::Math next_inner_face {.srca = {.incr = ADDR_MOD_1_SRCA_INCR}, .srcb = {.incr = 16}, .dest = {.incr = ADDR_MOD_1_DEST_INCR}};
+    addr_mod::set<hal::AddressModifier::AddrMod1, next_inner_face>();
+    constexpr addr_mod::Math next_width_tile {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.incr = ADDR_MOD_2_DEST_INCR, .cr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod2, next_width_tile>();
+    constexpr addr_mod::Math next_inner_dim {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.clr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod3, next_inner_dim>();
+    constexpr addr_mod::Math next_srcb_row_step_dest {.srcb = {.incr = 1}, .dest = {.incr = 8}};
+    addr_mod::set<hal::AddressModifier::AddrMod4, next_srcb_row_step_dest>();
 }
+
+namespace hal_lib
+{
+template <hal::fpu::SourceRelease Release, hal::AddressModifier AddrMod>
+inline constexpr hal::fpu::Matmul sdpa_custom_mm_mvmul {
+    .broadcast = hal::fpu::SrcBRowBroadcast::None, .address_modifier = AddrMod, .dest_row_offset = 0, .release = Release};
+
+inline constexpr hal::replay::BufferRange sdpa_custom_mm_replay {ckernel::math::replay_buf_offset, 3};
+} // namespace hal_lib
 
 inline void sdpa_custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
-    constexpr std::uint32_t replay_buf_len = 3;
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        replay_buf_len,
-        [operandB_face_r_dim]
+    namespace fpu = hal::fpu;
+
+    // load_replay_buf(replay_buf_offset, 3, ...): record only.
+    hal::replay::record<hal_lib::sdpa_custom_mm_replay>(
+        []
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
+            fpu::MatrixUnit.matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::None, hal::AddressModifier::AddrMod0>>(); // 0
+            fpu::MatrixUnit.matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::None, hal::AddressModifier::AddrMod1>>(); // 16
+            fpu::MatrixUnit.matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::None, hal::AddressModifier::AddrMod0>>(); // 0
         });
 
-    const std::uint32_t mvmul_base      = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, replay_buf_len, 0, 0);
-    const std::uint32_t mvmul_end_tile  = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
-    const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+    constexpr std::uint32_t mvmul_base = hal::replay::get_operation<hal_lib::sdpa_custom_mm_replay>();
+    constexpr std::uint32_t mvmul_end_tile =
+        fpu::MatrixUnit.operation().matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::SrcA, hal::AddressModifier::AddrMod2>>();
+    constexpr std::uint32_t mvmul_end_block =
+        fpu::MatrixUnit.operation().matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::Both, hal::AddressModifier::AddrMod3>>();
 
-    ckernel_template tmp = ckernel_template(1, ct_dim, mvmul_base, mvmul_end_tile);
-    tmp.set_last_inner_loop_instr(mvmul_end_block);
-    tmp.set_last_outer_loop_instr(mvmul_end_block);
-
-    tmp.program();
+    // With an outer count of 1 the expander never issues the last_inner op, which the HAL therefore does not patch (it
+    // keeps mvmul_end_tile in that unread word).
+    hal::mop::program(hal::mop::loop(1, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 
 /**
@@ -103,26 +97,38 @@ inline void _llk_math_sdpa_custom_mm_init_(const std::uint32_t operandB_face_r_d
     sdpa_custom_mm_configure_addrmod<transpose>();
     sdpa_custom_mm_configure_mop(operandB_face_r_dim, ct_dim);
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy leaves the Src zero flag at keep; MVMUL needs the operand-driven value.
-    math::_configure_default_zero_flag_state_();
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 inline void _llk_math_sdpa_custom_mm_mask_dest_(const std::uint32_t dst_index, const std::uint32_t ct_dim, bool mask_chunk = false)
 {
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+    namespace move = hal::move;
+    namespace rwc  = hal::counters::rwc;
+    namespace tr   = hal::tensix_registers;
+
     // Zero Dest
     std::uint32_t dst_offset = dst_index + get_dest_buffer_base();
-    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, dst_offset);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(dst_offset);
     if (mask_chunk)
     {
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+        sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SrcBValid>();
         // Zero Dest
         for (std::uint32_t i = 0; i < ct_dim * 2; i++)
         {
-            TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET, ADDR_MOD_4, p_movb2d::MOV_8_ROW_BRCST, 0);
+            hal::fpu::MatrixUnit.transfer<move::Transfer<move::SrcB, move::Dst> {
+                .from_row         = hal::move::face(0).row(0),
+                .to_row           = 0,
+                .number_of_rows   = move::rows::Eight,
+                .broadcast        = move::Broadcast::Row,
+                .address_modifier = hal::AddressModifier::AddrMod4}>();
         }
-        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
+        rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
     }
     else
     {
@@ -133,7 +139,7 @@ inline void _llk_math_sdpa_custom_mm_mask_dest_(const std::uint32_t dst_index, c
         // A tile is 2 faces of 8x16, so clearing 16 rows per tile is equivalent to clearing the tile
         for (std::uint32_t i = 0; i < ct_dim; i++)
         {
-            TT_ZEROACC(p_zeroacc::CLR_16, 0, 0, ADDR_MOD_7, dst_face);
+            tr::Dst.mark_invalid(tr::DstMarkInvalid {.scope = tr::ZeroScope::Face, .index = dst_face, .address_modifier = hal::AddressModifier::AddrMod7});
             dst_face++;
         }
     }
@@ -148,6 +154,8 @@ inline void _llk_math_sdpa_custom_mm_(
     const std::uint32_t ct_dim = 1,
     const bool mask_chunk      = false)
 {
+    namespace fpu = hal::fpu;
+
     static_assert(signal_granularity >= 1, "signal_granularity must be >= 1");
     LLK_ASSERT(
         math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
@@ -159,26 +167,26 @@ inline void _llk_math_sdpa_custom_mm_(
 
     for (std::uint32_t i = 0; i < kt_dim - 1; i++)
     {
-        TTI_MOP(1, 0, 0);
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
     }
     if (signal_granularity == ct_dim)
     {
-        TTI_MOP(1, 0, 0);
-        t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        hal_lib::sdpa_post_fpu_sfpu();
     }
     else
     {
         for (std::uint32_t i = 0; i < ct_dim - 1; i++)
         {
-            TTI_REPLAY(ckernel::math::replay_buf_offset, 3, 0, 0);
-            TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+            hal::replay::run<hal_lib::sdpa_custom_mm_replay>();
+            fpu::MatrixUnit.matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::SrcA, hal::AddressModifier::AddrMod2>>();
             if (i % signal_granularity == signal_granularity - 1)
             {
-                t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
+                hal_lib::sdpa_post_fpu_sfpu();
             }
         }
-        TTI_REPLAY(ckernel::math::replay_buf_offset, 3, 0, 0);
-        TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
-        t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
+        hal::replay::run<hal_lib::sdpa_custom_mm_replay>();
+        fpu::MatrixUnit.matmul<hal_lib::sdpa_custom_mm_mvmul<fpu::SourceRelease::Both, hal::AddressModifier::AddrMod3>>();
+        hal_lib::sdpa_post_fpu_sfpu();
     }
 }

@@ -10,14 +10,50 @@
 #include "ckernel_globals.h"
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
 #include "tensor_shape.h"
 #include "tensor_shape_coverage_math.h"
 
 using namespace ckernel;
+
+namespace hal_lib
+{
+
+// A p_setrwc::CLR_* clear mode as an FPU source release; the two share one encoding.
+constexpr hal::fpu::SourceRelease reduce_release(const std::uint32_t clear_mode)
+{
+    return static_cast<hal::fpu::SourceRelease>(clear_mode);
+}
+
+constexpr hal::Operation reduce_mvmul(const std::uint32_t clear_mode, const hal::AddressModifier addr_mod, const std::uint16_t dst)
+{
+    return hal::fpu::MatrixUnit.operation().matmul(
+        hal::fpu::Matmul {.address_modifier = addr_mod, .dest_row_offset = dst, .release = reduce_release(clear_mode)});
+}
+
+constexpr hal::Operation reduce_pool(const PoolType type, const std::uint32_t clear_mode, const hal::AddressModifier addr_mod, const std::uint16_t dst)
+{
+    return hal::fpu::MatrixUnit.operation().pool(hal::fpu::Pool {
+        .function         = type == PoolType::MAX ? hal::fpu::PoolFunction::Maximum : hal::fpu::PoolFunction::Sum,
+        .address_modifier = addr_mod,
+        .dest_row_offset  = dst,
+        .release          = reduce_release(clear_mode)});
+}
+
+inline constexpr std::uint32_t setrwc_clr_ab_abd_f =
+    rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B, .clear_fidelity = true}.operation();
+inline constexpr std::uint32_t setrwc_clr_ab_b = rwc::MathCounter {.src_b = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B}.operation();
+
+} // namespace hal_lib
 
 // local function declarations
 template <PoolType type, ReduceDim dim, MathFidelity math_fidelity>
@@ -40,39 +76,58 @@ inline void reduce_row_perform_transpose()
     // A datum whose low byte is zero (e.g. bf16 0x4400 = 768.0) would be flushed to 0 mid-reduction,
     // corrupting the sum. Disable the flag (via the math state tracker) around the transpose+add, then
     // return it to the operand driven baseline. WH does the same in its fp32 transpose.
-    math::_configure_preserve_zero_flag_state_();
+    namespace cfg  = hal::cfg;
+    namespace move = hal::move;
+    namespace rwc  = hal::counters::rwc;
+    namespace sync = hal::sync;
+
+    ckernel::math::_configure_preserve_zero_flag_state_();
 
     if constexpr (is_int_fpu_en)
     {
-        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+        sync::wait::stall<sync::StallTarget::Sfpu, sync::StallCondition::MathIdle>();
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_0, 0);
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT8, ADDR_MOD_0, 0);
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_0, 2);
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT8, ADDR_MOD_0, 2);
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-        TTI_SETC16(FP16A_FORCE_Enable_ADDR32, 0x1);
+        sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SfpuIdle>();
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::Fp16aForce::Enable, cfg::Sec::S0, 1>();
     }
 
     // Move pooled result to SrcB rows 16–31 and transpose
-    TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 0, 0, 0, p_setrwc::SET_AB);
-    TTI_MOVD2B(0, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 0);
-    TTI_TRNSPSRCB;
-    TTI_MOVD2B(0, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 0);
+    // The CR_D bit has no effect without SET_D, so the HAL leaves it out.
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0)}>();
+    constexpr move::Transfer<move::Dst, move::SrcB> dest_row0_to_srcb_row16 {
+        .from_row         = move::face(0).row(0),
+        .to_row           = move::face(1).row(0),
+        .number_of_rows   = move::rows::One,
+        .address_modifier = hal::AddressModifier::AddrMod0};
+    hal::fpu::MatrixUnit.transfer<dest_row0_to_srcb_row16>();
+    hal::tensix_registers::SrcB.transpose();
+    hal::fpu::MatrixUnit.transfer<dest_row0_to_srcb_row16>();
 
     if constexpr (is_int_fpu_en)
     {
-        TTI_SETC16(FP16A_FORCE_Enable_ADDR32, 0x0);
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::Fp16aForce::Enable, cfg::Sec::S0, 0>();
     }
 
     // Add transposed SrcB into Dest through a zeroed SrcA
-    TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_B, 0, 8, 0, p_setrwc::SET_B);
-    TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_B, 0, 8, 0, p_setrwc::SET_B);
-    TTI_ZEROSRC(0, 1, 0, 1);
-    TTI_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_1, 0);
-    TTI_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_1, 0);
+    rwc::set<rwc::MathCounter {.src_b = rwc::AdvanceAndReset(8)}>();
+    rwc::set<rwc::MathCounter {.src_b = rwc::AdvanceAndReset(8)}>();
+    // Zero the math thread's current SrcA bank
+    hal::tensix_registers::SrcA.zero_out();
+    constexpr hal::fpu::Eltwise add_srcb {
+        .operation        = hal::fpu::EltwiseOperation::Add,
+        .broadcast        = hal::fpu::SrcBBroadcast::None,
+        .dest_write       = hal::fpu::DestWriteMode::Overwrite,
+        .address_modifier = hal::AddressModifier::AddrMod1,
+        .dest_row_offset  = 0,
+        .release          = hal::fpu::SourceRelease::None};
+    hal::fpu::MatrixUnit.eltwise<add_srcb>();
+    hal::fpu::MatrixUnit.eltwise<add_srcb>();
 
     // Restore the operand-driven baseline for the currently configured formats.
-    math::_configure_default_zero_flag_state_();
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
@@ -88,21 +143,24 @@ inline void reduce_row_perform_transpose()
 template <PoolType type, bool high_fidelity, std::uint32_t clear_mode, std::uint32_t index = 0>
 inline void reduce_pool_op()
 {
+    static_assert(clear_mode == p_setrwc::CLR_NONE || clear_mode == p_setrwc::CLR_AB, "reduce pools release no source or both");
     if constexpr (type == PoolType::MAX)
     {
-        TTI_GMPOOL(clear_mode, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, index);
+        constexpr hal::Operation gmpool = hal_lib::reduce_pool(PoolType::MAX, clear_mode, hal::AddressModifier::AddrMod0, index);
+        hal::run(gmpool);
     }
     else if constexpr (high_fidelity)
     {
-        ckernel_template::run();
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         if constexpr (clear_mode != p_setrwc::CLR_NONE)
         {
-            TTI_CLEARDVALID(clear_mode, 0);
+            (hal::tensix_registers::SrcA | hal::tensix_registers::SrcB).release();
         }
     }
     else
     {
-        TTI_GAPOOL(clear_mode, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, index);
+        constexpr hal::Operation gapool = hal_lib::reduce_pool(type, clear_mode, hal::AddressModifier::AddrMod0, index);
+        hal::run(gapool);
     }
 }
 
@@ -130,13 +188,17 @@ inline void reduce_row_pool_all_faces(const std::uint32_t num_faces_c_dim)
  */
 inline void reduce_row_advance_dest(const bool is_narrow_tile)
 {
+    namespace rwc = hal::counters::rwc;
+
+    // Three times for a full tile, once for a narrow one
+    constexpr rwc::MathCounter dest_cr_plus_8 {.dest = rwc::AdvanceAndReset(8)};
     if (!is_narrow_tile)
     {
-        TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
-        TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
+        rwc::set<dest_cr_plus_8>();
+        rwc::set<dest_cr_plus_8>();
     }
-    TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
-    TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_BD);
+    rwc::set<dest_cr_plus_8>();
+    rwc::set<rwc::MathCounter {.src_b = rwc::Set(0), .dest = rwc::AdvanceAndReset(8), .flip = rwc::Src::A | rwc::Src::B}>();
 }
 
 /**
@@ -157,82 +219,79 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
     {
         if (tensor_shape.total_num_faces() == 4)
         {
-            constexpr std::uint32_t replay_buf_len = 8;
-            constexpr std::uint32_t last_clr       = high_fidelity ? p_setrwc::CLR_NONE : p_setrwc::CLR_AB;
-            constexpr std::uint32_t inner_loops    = high_fidelity ? to_underlying(math_fidelity) : 1;
-            const std::uint32_t replay_start       = ckernel::math::replay_buf_offset;
+            constexpr std::uint32_t last_clr    = high_fidelity ? p_setrwc::CLR_NONE : p_setrwc::CLR_AB;
+            constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+            constexpr hal::replay::BufferRange replay_range {ckernel::math::replay_buf_offset /*start*/, 8 /*count*/};
 
-            load_replay_buf(
-                replay_start,
-                replay_buf_len,
+            hal::replay::record<replay_range>(
                 []
                 {
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
-                    TTI_MVMUL(last_clr, 0, ADDR_MOD_3, 0);
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, 0));
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, 0));
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, 0));
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod2, 0));
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, 0));
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, 0));
+                    hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, 0));
+                    hal::run(hal_lib::reduce_mvmul(last_clr, hal::AddressModifier::AddrMod3, 0));
                 });
 
-            ckernel_template tmp(1, inner_loops, TT_OP_REPLAY(replay_start, replay_buf_len, 0, 0));
+            constexpr std::uint32_t replay_op = hal::replay::get_operation<replay_range>();
             if constexpr (high_fidelity)
             {
-                tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD_F));
+                hal::mop::program(hal::mop::loop(1, hal::mop::loop(inner_loops, replay_op), hal_lib::setrwc_clr_ab_abd_f));
             }
-            tmp.program();
+            else
+            {
+                hal::mop::program(hal::mop::loop(1, hal::mop::loop(inner_loops, replay_op)));
+            }
         }
         else
         {
-            constexpr std::uint32_t fid_count  = (math_fidelity == MathFidelity::LoFi) ? 1 : to_underlying(math_fidelity);
-            const std::uint32_t replay_buf_len = tensor_shape.num_faces_c_dim * 2 * fid_count;
-            const std::uint32_t replay_start   = ckernel::math::replay_buf_offset;
+            constexpr std::uint32_t fid_count = (math_fidelity == MathFidelity::LoFi) ? 1 : to_underlying(math_fidelity);
+            const hal::replay::BufferRange replay_range {ckernel::math::replay_buf_offset /*start*/, tensor_shape.num_faces_c_dim * 2 * fid_count};
 
-            load_replay_buf(
-                replay_start,
-                replay_buf_len,
+            hal::replay::record(
+                replay_range,
                 [&tensor_shape]
                 {
                     for (std::uint32_t faces_remaining = tensor_shape.num_faces_c_dim; faces_remaining > 0; faces_remaining--)
                     {
                         for (std::uint32_t p = 0; p < fid_count - 1; p++)
                         {
-                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+                            hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, 0));
                         }
-                        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+                        hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, 0));
 
                         for (std::uint32_t p = 0; p < fid_count - 1; p++)
                         {
-                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 8);
+                            hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, 8));
                         }
                         if (faces_remaining == 1)
                         {
-                            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_3, 8);
+                            hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod3, 8));
                         }
                         else
                         {
-                            TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_2, 8);
+                            hal::run(hal_lib::reduce_mvmul(p_setrwc::CLR_AB, hal::AddressModifier::AddrMod2, 8));
                         }
                     }
                 });
 
-            const std::uint32_t replay_op = TT_OP_REPLAY(replay_start, replay_buf_len, 0, 0);
-            ckernel_template tmp(tensor_shape.num_faces_r_dim, 1, replay_op);
-            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_B));
-            tmp.program();
+            hal::mop::program(
+                hal::mop::loop(tensor_shape.num_faces_r_dim, hal::mop::loop(1, hal::replay::get_operation(replay_range)), hal_lib::setrwc_clr_ab_b));
         }
     }
     else if constexpr (high_fidelity)
     {
-        constexpr int inner_loop_len = to_underlying(math_fidelity);
-        constexpr std::uint32_t dst  = (dim == ReduceDim::REDUCE_SCALAR) ? 4 : 0;
+        constexpr std::uint32_t inner_loop_len = to_underlying(math_fidelity);
+        constexpr std::uint16_t dst            = (dim == ReduceDim::REDUCE_SCALAR) ? 4 : 0;
 
-        ckernel_template tmp(1, inner_loop_len, TT_OP_GAPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, dst));
-        tmp.set_last_inner_loop_instr(TT_OP_GAPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, dst));
-        tmp.set_last_outer_loop_instr(TT_OP_GAPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, dst));
-        tmp.program();
+        // GAPOOL (PoolType::SUM) for every pool type. last_inner is not patched: with an outer count of 1 the expander
+        // never issues it.
+        hal::mop::program(
+            hal::mop::loop(1, hal::mop::loop(inner_loop_len, hal_lib::reduce_pool(PoolType::SUM, p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, dst)))
+                .patch(hal::mop::last_outer, hal_lib::reduce_pool(PoolType::SUM, p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod0, dst)));
     }
 }
 
@@ -264,8 +323,11 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
         !((tensor_shape.num_faces_c_dim < tensor_shape.num_faces_r_dim) /* narrow_tile */ && tensor_shape.total_num_faces() == 4),
         "Reduce narrow tile requires num_faces 1 or 2; num_faces=4 is full-width 32x32");
 
+    namespace rwc  = hal::counters::rwc;
+    namespace move = hal::move;
+
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
 
     if constexpr (dim == ReduceDim::REDUCE_ROW)
     {
@@ -282,12 +344,12 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
                 reduce_row_pool_all_faces<type, high_fidelity>(tensor_shape.num_faces_c_dim);
                 reduce_row_perform_transpose<is_int_fpu_en>();
             }
-            TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_BD);
+            rwc::set<rwc::MathCounter {.src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B}>();
         }
         else
         {
-            ckernel_template::run();
-            TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD);
+            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+            rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0)}>();
         }
     }
     else if constexpr (dim == ReduceDim::REDUCE_COL)
@@ -298,13 +360,13 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
             reduce_pool_op<type, high_fidelity, p_setrwc::CLR_NONE, 0>();
             if (tensor_shape.num_faces_c_dim > 1)
             {
-                TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
-                TTI_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
+                rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(8)}>();
+                rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(8), .flip = rwc::Src::A | rwc::Src::B}>();
 
                 reduce_pool_op<type, high_fidelity, p_setrwc::CLR_NONE, 0>();
             }
             // Reset Dest Counter
-            TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AD);
+            rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B}>();
         }
     }
     else if constexpr (dim == ReduceDim::REDUCE_SCALAR)
@@ -318,39 +380,50 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
         reduce_pool_op<type, high_fidelity, p_setrwc::CLR_NONE, 4>();
 
         // Need row in dest as column in src A
-        TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 0, 0, 0, p_setrwc::SET_AB);
+        // The CR_D bit has no effect without SET_D, so the HAL leaves it out.
+        rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0)}>();
 
         // copy over from dest to B and do transpose
         // use rows 16 - 31 in src B as scratch
-        TTI_MOVD2B(0, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 4);
-        TTI_GATESRCRST(0b1, 0b1);
-        TTI_TRNSPSRCB;
+        hal::fpu::MatrixUnit.transfer<move::Transfer<move::Dst, move::SrcB> {
+            .from_row         = move::face(0).row(4),
+            .to_row           = move::face(1).row(0),
+            .number_of_rows   = move::rows::One,
+            .address_modifier = hal::AddressModifier::AddrMod0}>();
+        (hal::tensix_registers::SrcA | hal::tensix_registers::SrcB).reset_gate_control();
+        hal::tensix_registers::SrcB.transpose();
         // gate math instructions until src B has been updated
-        TTI_GATESRCRST(0b1, 0b1);
+        (hal::tensix_registers::SrcA | hal::tensix_registers::SrcB).reset_gate_control();
         // copy over all 16 rows from B to A
-        TTI_MOVB2A(p_movb2a::SRCA_ZERO_OFFSET + 0, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, p_movb2a::SRCB_ROW16_OFFSET + 0);
-        TTI_MOVB2A(p_movb2a::SRCA_ZERO_OFFSET + 4, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, p_movb2a::SRCB_ROW16_OFFSET + 4);
-        TTI_MOVB2A(p_movb2a::SRCA_ZERO_OFFSET + 8, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, p_movb2a::SRCB_ROW16_OFFSET + 8);
-        TTI_MOVB2A(p_movb2a::SRCA_ZERO_OFFSET + 12, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, p_movb2a::SRCB_ROW16_OFFSET + 12);
+        // SrcB face 1 -> SrcA face 0: four MOVB2A
+        hal_lib::move<move::Span<move::SrcB, move::SrcA> {
+            .from_row = move::face(1).row(0), .to_row = move::face(0).row(0), .rows = move::rows::Face, .address_modifier = hal::AddressModifier::AddrMod0}>();
         // gate math instructions until src A has been updated by MOV instructions
-        TTI_GATESRCRST(0b1, 0b1);
-        // zero out scratch in dest
-        TTI_ZEROACC(p_zeroacc::CLR_SPECIFIC, 0, 0, ADDR_MOD_0, 4);
+        (hal::tensix_registers::SrcA | hal::tensix_registers::SrcB).reset_gate_control();
+        // Zero out scratch in dest
+        hal::tensix_registers::Dst.mark_invalid<hal::tensix_registers::DstMarkInvalid {
+            .scope            = hal::tensix_registers::ZeroScope::SingleRow,
+            .index            = 4,
+            .width            = hal::tensix_registers::DestWidth::Bits16,
+            .address_modifier = hal::AddressModifier::AddrMod0}>();
 
         if constexpr (type == PoolType::MAX)
         {
-            TTI_GMPOOL(p_setrwc::CLR_AB, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0);
+            constexpr hal::Operation gmpool = hal_lib::reduce_pool(PoolType::MAX, p_setrwc::CLR_AB, hal::AddressModifier::AddrMod0, 0);
+            hal::run(gmpool);
         }
         else
         {
             if constexpr (high_fidelity)
             {
+                constexpr hal::Operation gapool_phase = hal_lib::reduce_pool(type, p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, 0);
                 for (std::uint32_t i = 0; i < to_underlying(math_fidelity) - 1; i++)
                 {
-                    TTI_GAPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
+                    hal::run(gapool_phase);
                 }
             }
-            TTI_GAPOOL(p_setrwc::CLR_AB, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0);
+            constexpr hal::Operation gapool_last = hal_lib::reduce_pool(type, p_setrwc::CLR_AB, hal::AddressModifier::AddrMod0, 0);
+            hal::run(gapool_last);
         }
     }
 }
@@ -368,100 +441,61 @@ inline void reduce_configure_addrmod(const ckernel::TensorShape& tensor_shape)
 {
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
 
+    namespace addr_mod = hal_lib::addr_mod;
+
     if constexpr (dim == ReduceDim::REDUCE_ROW && type != PoolType::MAX)
     {
         if (tensor_shape.total_num_faces() == 4)
         {
-            addr_mod_t {
-                .srcb = {.incr = 8},
-                .dest = {.incr = 8},
-            }
-                .set(ADDR_MOD_0);
-
-            addr_mod_t {
-                .srcb = {.incr = 24},
-                .dest = {.incr = 24},
-            }
-                .set(ADDR_MOD_1);
-
-            addr_mod_t {
-                .srca = {.incr = 16},
-                .srcb = {.incr = 16, .cr = 1},
-                .dest = {.cr = 1},
-            }
-                .set(ADDR_MOD_2);
-
-            addr_mod_t {
-                .srca     = {.clr = 1, .cr = 1},
-                .srcb     = {.clr = 1, .cr = 1},
-                .dest     = {.clr = 1, .cr = 1},
-                .fidelity = {.incr = high_fidelity ? 1u : 0u},
-            }
-                .set(ADDR_MOD_3);
+            constexpr addr_mod::Math step_rows {.srcb = {.incr = 8}, .dest = {.incr = 8}};
+            constexpr addr_mod::Math skip_24_rows {.srcb = {.incr = 24}, .dest = {.incr = 24}};
+            constexpr addr_mod::Math next_srca_face_rewind_srcb_dest {.srca = {.incr = 16}, .srcb = {.incr = 16, .cr = 1}, .dest = {.cr = 1}};
+            constexpr addr_mod::Math rewind_all_next_fidelity {
+                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = high_fidelity ? 1u : 0u}};
+            addr_mod::set<hal::AddressModifier::AddrMod0, step_rows>();
+            addr_mod::set<hal::AddressModifier::AddrMod1, skip_24_rows>();
+            addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_rewind_srcb_dest>();
+            addr_mod::set<hal::AddressModifier::AddrMod3, rewind_all_next_fidelity>();
         }
         else
         {
             if constexpr (high_fidelity)
             {
-                addr_mod_t {
-                    .fidelity = {.incr = 1},
-                }
-                    .set(ADDR_MOD_0);
+                constexpr addr_mod::Math next_fidelity_phase {.fidelity = {.incr = 1}};
+                addr_mod::set<hal::AddressModifier::AddrMod0, next_fidelity_phase>();
             }
 
-            addr_mod_t {
-                .srcb     = {.incr = 8},
-                .fidelity = {.clr = 1},
-            }
-                .set(ADDR_MOD_1);
-
-            addr_mod_t {
-                .srcb     = {.cr = 1},
-                .fidelity = {.clr = 1},
-            }
-                .set(ADDR_MOD_2);
+            constexpr addr_mod::Math next_8_srcb_rows_reset_fidelity {.srcb = {.incr = 8}, .fidelity = {.clr = 1}};
+            constexpr addr_mod::Math rewind_srcb_reset_fidelity {.srcb = {.cr = 1}, .fidelity = {.clr = 1}};
+            addr_mod::set<hal::AddressModifier::AddrMod1, next_8_srcb_rows_reset_fidelity>();
+            addr_mod::set<hal::AddressModifier::AddrMod2, rewind_srcb_reset_fidelity>();
 
             if (tensor_shape.num_faces_c_dim == 2)
             {
-                addr_mod_t {
-                    .srcb     = {.cr = 1},
-                    .dest     = {.incr = 32},
-                    .fidelity = {.clr = 1},
-                }
-                    .set(ADDR_MOD_3);
+                constexpr addr_mod::Math rewind_srcb_next_dest_block {.srcb = {.cr = 1}, .dest = {.incr = 32}, .fidelity = {.clr = 1}};
+                addr_mod::set<hal::AddressModifier::AddrMod3, rewind_srcb_next_dest_block>();
             }
             else
             {
-                addr_mod_t {
-                    .srcb     = {.cr = 1},
-                    .dest     = {.incr = 16},
-                    .fidelity = {.clr = 1},
-                }
-                    .set(ADDR_MOD_3);
+                constexpr addr_mod::Math rewind_srcb_next_dest_block {.srcb = {.cr = 1}, .dest = {.incr = 16}, .fidelity = {.clr = 1}};
+                addr_mod::set<hal::AddressModifier::AddrMod3, rewind_srcb_next_dest_block>();
             }
         }
     }
     else
     {
-        addr_mod_t {
-            .fidelity = {.clr = 1},
-        }
-            .set(ADDR_MOD_0);
+        constexpr addr_mod::Math reset_fidelity {.fidelity = {.clr = 1}};
+        addr_mod::set<hal::AddressModifier::AddrMod0, reset_fidelity>();
 
         if constexpr (type == PoolType::MAX)
         {
-            addr_mod_t {
-                .srcb = {.incr = 8},
-                .dest = {.incr = 8},
-            }
-                .set(ADDR_MOD_1);
+            constexpr addr_mod::Math step_rows {.srcb = {.incr = 8}, .dest = {.incr = 8}};
+            addr_mod::set<hal::AddressModifier::AddrMod1, step_rows>();
         }
         else if constexpr (high_fidelity)
         {
-            addr_mod_t {
-                .fidelity = {.incr = 1},
-            }
-                .set(ADDR_MOD_1);
+            constexpr addr_mod::Math next_fidelity_phase {.fidelity = {.incr = 1}};
+            addr_mod::set<hal::AddressModifier::AddrMod1, next_fidelity_phase>();
         }
     }
 }
@@ -489,15 +523,17 @@ inline void _llk_math_reduce_init_(const ckernel::TensorShape& tensor_shape)
     reduce_configure_addrmod<type, dim, math_fidelity>(tensor_shape);
     reduce_configure_mop<type, dim, math_fidelity>(tensor_shape);
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
+    namespace cfg = hal::cfg;
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::enable_src_dvalid_clear();
+
+    hal_lib::reset_counters_abd_f();
 
     // Establish the operand-driven DEFAULT zero-flag state before the reduce's GMPOOLs, mirroring
     // _llk_math_matmul_init_ / _llk_math_eltwise_binary_init_. A preceding copy_init that left
     // PRESERVE (keep denormals) would otherwise leak "keep" into the pool GMPOOL — harmless on HW
     // when fp32 DEST accumulation is enabled (the flag is ignored), but a real invariant violation.
-    math::_configure_default_zero_flag_state_();
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
