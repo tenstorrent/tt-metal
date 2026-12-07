@@ -4,8 +4,11 @@
 // g6_tilize_with_zero_padding compute — block op `tilize_block_op`.
 // One helper call over every piece this core owns: init/uninit once per kernel, one
 // tilize_block per (1 tile row x piece_tiles) piece (piece_tiles = block_width_tiles / sub_blocks,
-// Refinement 1 pipeline grain). CBs are UInt16 so the standard
-// (A2D datacopy) tilize moves the bf16 bits unchanged; fast_tilize is not selected for UInt16.
+// Refinement 1 pipeline grain). Same dtype in/out: the CBs are an unsigned view of the element width
+// (UInt16, or UInt32 with fp32 DEST + UnpackToDestFp32) so the standard (A2D datacopy) tilize moves
+// the bits unchanged; fast_tilize is never selected for them. A dtype change (output_dtype): the CBs
+// carry the real formats and the packer converts; Fp32Mode::Lossless keeps a Float32 input off the
+// tf32-truncating fast path.
 
 #include <cstdint>
 
@@ -21,5 +24,13 @@ void kernel_main() {
     const uint32_t num_pieces = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(cb_rows_in, cb_tiles_out);
-    compute_kernel_lib::tilize<piece_tiles, cb_rows_in, cb_tiles_out>(num_pieces);
+    using namespace compute_kernel_lib::tilize_config;
+    compute_kernel_lib::tilize<
+        piece_tiles,
+        cb_rows_in,
+        cb_tiles_out,
+        InitUninitMode::InitAndUninit,
+        WaitMode::WaitBlock,
+        ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
+        Fp32Mode::Lossless>(num_pieces);
 }

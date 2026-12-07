@@ -40,7 +40,11 @@ void kernel_main() {
     constexpr uint32_t sub_blocks = get_compile_time_arg_val(8);
     constexpr uint32_t read_trids = get_compile_time_arg_val(9);
     constexpr uint32_t stagger = get_compile_time_arg_val(10);
-    constexpr auto input_args = TensorAccessorArgs<11>();
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(11);       // live bytes of one input row (W * elem)
+    constexpr uint32_t rows_per_image = get_compile_time_arg_val(12);  // input page-row stride per image
+    constexpr uint32_t row_pages = get_compile_time_arg_val(13);       // input pages per row (>1: width-sharded)
+    constexpr uint32_t page_bytes = get_compile_time_arg_val(14);
+    constexpr auto input_args = TensorAccessorArgs<15>();
 
     constexpr uint32_t tile_height = 32;
     constexpr uint32_t piece_tiles = block_width_tiles / sub_blocks;
@@ -55,6 +59,25 @@ void kernel_main() {
 
     const auto input = TensorAccessor(input_args, src_addr);
     Noc noc;
+
+    // Read `len` live bytes of input row `row` starting at byte `col` into L1 `dst`. One page per row
+    // (interleaved / height-sharded) is a single read; a row split over pages (width / block sharded)
+    // is read page segment by page segment.
+    auto read_row = [&](uint32_t row, uint32_t col, uint32_t dst, uint32_t len) {
+        if constexpr (row_pages == 1) {
+            noc_async_read(input.get_noc_addr(row, col), dst, len);
+        } else {
+            while (len > 0) {
+                const uint32_t pg = col / page_bytes;
+                const uint32_t off = col - pg * page_bytes;
+                const uint32_t n = (page_bytes - off) < len ? (page_bytes - off) : len;
+                noc_async_read(input.get_noc_addr(row * row_pages + pg, off), dst, n);
+                col += n;
+                dst += n;
+                len -= n;
+            }
+        }
+    };
     CircularBuffer cb(cb_rows_in);
 
     for (uint32_t u = unit_start; u < unit_start + num_units; ++u) {
@@ -69,9 +92,17 @@ void kernel_main() {
         cb.reserve_back(num_pieces * piece_tiles);
         const uint32_t slot = cb.get_write_ptr();
 
-        // Zero fill first: it lands on the write path while the reads are being issued.
+        // Live bytes of each row inside this column block: < chunk_bytes only in the block holding the
+        // W tail (W not a multiple of 32). That unit is zeroed whole (and the zeros retired) before its
+        // reads land on top, so the padding columns are +0 and no read races a zero write.
+        const uint32_t block_live = (row_bytes - col_offset) < chunk_bytes ? (row_bytes - col_offset) : chunk_bytes;
+        const bool w_tail = block_live < chunk_bytes;
         bool zeroed = false;
-        for (uint32_t t = 0; t < tile_rows; ++t) {
+        if (w_tail) {
+            noc.async_write_zeros(cb, num_pieces * piece_bytes, {.offset_bytes = 0});
+            noc.write_zeros_l1_barrier();
+        }
+        for (uint32_t t = 0; t < tile_rows && !w_tail; ++t) {
             const uint32_t tile_row = first_tile_row + t;
             const uint32_t image = tile_row / tile_rows_per_image;
             const uint32_t h0 = (tile_row - image * tile_rows_per_image) * tile_height;
@@ -107,19 +138,26 @@ void kernel_main() {
             const uint32_t image = tile_row / tile_rows_per_image;
             const uint32_t h0 = (tile_row - image * tile_rows_per_image) * tile_height;
             const uint32_t live = (height - h0) < tile_height ? (height - h0) : tile_height;
-            const uint32_t page0 = image * height + h0;
+            const uint32_t page0 = image * rows_per_image + h0;
             const uint32_t src_offset = col_offset + p * piece_chunk;
             const uint32_t dst0 = slot + i * piece_bytes;
+            // Live bytes of this piece's rows (W tail: may be short, or 0 for a piece wholly in the padding).
+            const uint32_t p_lo = p * piece_chunk;
+            const uint32_t piece_live =
+                block_live <= p_lo ? 0 : ((block_live - p_lo) < piece_chunk ? (block_live - p_lo) : piece_chunk);
             dataflow_kernel_lib::set_read_trid(noc, (i % read_trids) + 1);
             // u mod 32 (mask, no software divide); a short tail row restarts at 0 past its live rows.
             uint32_t r0 = stagger ? (u & (tile_height - 1)) : 0;
             r0 = r0 < live ? r0 : 0;
             // Two straight runs [r0, live) then [0, r0): no per-read wrap test.
+            if (piece_live == 0) {
+                continue;
+            }
             for (uint32_t r = r0; r < live; ++r) {
-                noc_async_read(input.get_noc_addr(page0 + r, src_offset), dst0 + r * piece_chunk, piece_chunk);
+                read_row(page0 + r, src_offset, dst0 + r * piece_chunk, piece_live);
             }
             for (uint32_t r = 0; r < r0; ++r) {
-                noc_async_read(input.get_noc_addr(page0 + r, src_offset), dst0 + r * piece_chunk, piece_chunk);
+                read_row(page0 + r, src_offset, dst0 + r * piece_chunk, piece_live);
             }
         }
         while (pushed < num_pieces) {

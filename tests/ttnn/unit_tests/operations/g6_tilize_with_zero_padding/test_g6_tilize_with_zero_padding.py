@@ -130,22 +130,28 @@ def test_repeat_is_deterministic(device):
     assert torch.equal(a, b)
 
 
-def test_validation_rejects_rank(device, expect_error):
+# Refinement 3 (answers every ttnn.tilize_with_zero_padding call): rank != 4 and L1 inputs, refused
+# up to Refinement 2, are accepted now. These two tests pin the accepted results (stock semantics:
+# rank-3 keeps its logical shape; the output follows the input's memory config).
+def test_rank3_accepted(device):
     x = torch.randn((1, 33, 64), dtype=torch.bfloat16)
     tt_in = ttnn.from_torch(
         x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_tilize_with_zero_padding(tt_in)
+    tt_out = g6_tilize_with_zero_padding(tt_in)
+    assert tuple(tt_out.shape) == (1, 33, 64) and tuple(tt_out.padded_shape) == (1, 64, 64)
+    got = tt_out.cpu().to_torch_with_padded_shape()
+    assert torch.equal(_bits(got), _bits(pytorch_reference(x)))
 
 
-def test_validation_rejects_l1(device, expect_error):
+def test_l1_accepted(device):
     x = torch.randn((1, 1, 33, 64), dtype=torch.bfloat16)
     tt_in = ttnn.from_torch(
         x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
     )
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_tilize_with_zero_padding(tt_in)
+    tt_out = g6_tilize_with_zero_padding(tt_in)
+    assert tt_out.memory_config().buffer_type == ttnn.BufferType.L1
+    assert torch.equal(_bits(ttnn.to_torch(tt_out)), _bits(pytorch_reference(x)))
 
 
 def test_validation_rejects_host_tensor(expect_error):

@@ -64,8 +64,8 @@ STAGGER = True
 # --- CB slots -----------------------------------------------------------------------------------
 CB_ROWS_IN = 0
 CB_TILES_OUT = 16
-# Engine view of the bf16 bytes (bit-exact path, probe_002).
-CB_DATA_FORMAT = ttnn.uint16
+# Length of the per-CB unpack_to_dest_mode list the JIT build expects.
+NUM_CB_SLOTS = 64
 
 # RT arg index of the buffer address (reader: src, writer: dst) — patched on a cache hit.
 RT_ADDR = 0
@@ -98,21 +98,36 @@ def select_split(num_row_blocks, width_tiles, num_cores):
     return best[1]
 
 
-def plan(input_shape, grid_size):
-    """Blocking plan (BB-08): exposed for inspection."""
-    d0, d1, h, w = input_shape
-    n_images = d0 * d1
+def geometry(input_tensor):
+    """Fold the input's logical shape into (n_images, height, width); rank 1 is one row (height 1).
+
+    rows_per_image is the input's page stride per image (its padded height; = height for a plain RM tensor).
+    """
+    shape = tuple(input_tensor.shape)
+    padded = tuple(input_tensor.padded_shape)
+    if len(shape) == 1:
+        return 1, 1, shape[0], 1
+    n_images = 1
+    for d in shape[:-2]:
+        n_images *= d
+    return n_images, shape[-2], shape[-1], padded[-2]
+
+
+def plan(geom, num_cores):
+    """Blocking plan (BB-08): exposed for inspection. geom = geometry(input_tensor)."""
+    n_images, h, w, rows_per_image = geom
     tile_rows_per_image = _div_up(h, TILE_HEIGHT)
     tensor_tile_rows = n_images * tile_rows_per_image
     width_tiles = _div_up(w, TILE_WIDTH)
     num_row_blocks = _div_up(tensor_tile_rows, BLOCK_TILE_ROWS)
-    num_cores = grid_size.x * grid_size.y
     num_col_blocks = select_split(num_row_blocks, width_tiles, num_cores)
     block_width_tiles = width_tiles // num_col_blocks
     num_units = num_row_blocks * num_col_blocks
     sub_blocks = max(d for d in range(1, min(SUB_BLOCKS, block_width_tiles) + 1) if block_width_tiles % d == 0)
     return {
         "height": h,
+        "width": w,
+        "rows_per_image": rows_per_image,
         "tile_rows_per_image": tile_rows_per_image,
         "tensor_tile_rows": tensor_tile_rows,
         "width_tiles": width_tiles,
@@ -127,9 +142,14 @@ def plan(input_shape, grid_size):
     }
 
 
-def _work_assignment(grid_size, num_units):
-    num_cores = min(grid_size.x * grid_size.y, num_units)
-    core_grid = ttnn.num_cores_to_corerangeset(num_cores, grid_size, ROW_WISE)
+def _work_assignment(grid_size, sub_core_grids, num_units):
+    if sub_core_grids is None:
+        num_cores = min(grid_size.x * grid_size.y, num_units)
+        core_grid = ttnn.num_cores_to_corerangeset(num_cores, grid_size, ROW_WISE)
+    else:
+        num_cores = min(sub_core_grids.num_cores(), num_units)
+        start = sub_core_grids.ranges()[0].start
+        core_grid = ttnn.num_cores_to_corerangeset_in_subcoregrids(start, num_cores, sub_core_grids, ROW_WISE)
     (_, all_cores, group_1, group_2, units_g1, units_g2) = ttnn.split_work_to_cores(core_grid, num_units, ROW_WISE)
     assignment = []
     start = 0
@@ -153,30 +173,65 @@ def _tile_rows_in_units(p, unit_start, num_units):
     return total
 
 
-def _build(input_tensor, out, grid_size):
-    p = plan(tuple(input_tensor.shape), grid_size)
+def engine_formats(in_dtype, out_dtype):
+    """CB data formats + compute config of the tilize: (in_fmt, out_fmt, fp32_dest_acc_en, unpack_to_dest).
+
+    Same dtype in and out: the bytes move bit-for-bit through an unsigned-integer view of the element
+    width (UInt16, or UInt32 with fp32 DEST + UnpackToDestFp32), so NaN payloads, -0 and subnormals
+    survive. A dtype change (`output_dtype`): the input CB carries the input dtype, the output CB the
+    output dtype, and the unpacker/packer convert. The DEST mode of each conversion is the one whose
+    output is bit-identical to ttnn.tilize_with_zero_padding (measured pair by pair over every
+    input x output dtype, test_g6_tilize_with_zero_padding_ttnn_calls.py): fp32 DEST (+ UnpackToDestFp32)
+    for a Float32 input and for bfloat16 -> bfloat8_b, 16-bit DEST otherwise.
+    """
+    if in_dtype == out_dtype:
+        fmt = _RAW_VIEW[in_dtype]
+        return fmt, fmt, fmt == ttnn.uint32, fmt == ttnn.uint32
+    if in_dtype == ttnn.float32:
+        return in_dtype, out_dtype, True, True
+    return in_dtype, out_dtype, (in_dtype, out_dtype) == (ttnn.bfloat16, ttnn.bfloat8_b), False
+
+
+_RAW_VIEW = {
+    ttnn.bfloat16: ttnn.uint16,
+    ttnn.uint16: ttnn.uint16,
+    ttnn.float32: ttnn.uint32,
+    ttnn.int32: ttnn.uint32,
+    ttnn.uint32: ttnn.uint32,
+}
+
+
+def _build(input_tensor, out, grid_size, sub_core_grids):
+    num_cores = grid_size.x * grid_size.y if sub_core_grids is None else sub_core_grids.num_cores()
+    p = plan(geometry(input_tensor), num_cores)
     bw = p["block_width_tiles"]
-    tile_bytes = ttnn.tile_size(out.dtype)
+    in_fmt, out_fmt, fp32_dest, unpack_to_dest = engine_formats(input_tensor.dtype, out.dtype)
+    in_tile_bytes = ttnn.tile_size(in_fmt)
+    out_tile_bytes = ttnn.tile_size(out_fmt)
     elem_bytes = input_tensor.element_size()
     chunk_bytes = bw * TILE_WIDTH * elem_bytes  # one input row's share of a column block
-    assert chunk_bytes * TILE_HEIGHT == bw * tile_bytes
+    assert chunk_bytes * TILE_HEIGHT == bw * in_tile_bytes
+    row_bytes = p["width"] * elem_bytes  # live bytes of one input row (W tail: the rest of the chunk is zeroed)
+    # Input pages: one per row (interleaved / height-sharded) or row_pages per row (width / block sharded).
+    page_bytes = input_tensor.buffer_page_size()
+    row_pages = _div_up(row_bytes, page_bytes)
 
-    all_cores, assignment = _work_assignment(grid_size, p["num_units"])
+    all_cores, assignment = _work_assignment(grid_size, sub_core_grids, p["num_units"])
     block_pages = BLOCK_TILE_ROWS * bw
 
     cbs = [
         ttnn.CBDescriptor(
-            total_size=IN_DEPTH_BLOCKS * block_pages * tile_bytes,
+            total_size=IN_DEPTH_BLOCKS * block_pages * in_tile_bytes,
             core_ranges=all_cores,
             format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_ROWS_IN, data_format=CB_DATA_FORMAT, page_size=tile_bytes)
+                ttnn.CBFormatDescriptor(buffer_index=CB_ROWS_IN, data_format=in_fmt, page_size=in_tile_bytes)
             ],
         ),
         ttnn.CBDescriptor(
-            total_size=OUT_DEPTH_BLOCKS * block_pages * tile_bytes,
+            total_size=OUT_DEPTH_BLOCKS * block_pages * out_tile_bytes,
             core_ranges=all_cores,
             format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_TILES_OUT, data_format=CB_DATA_FORMAT, page_size=tile_bytes)
+                ttnn.CBFormatDescriptor(buffer_index=CB_TILES_OUT, data_format=out_fmt, page_size=out_tile_bytes)
             ],
         ),
     ]
@@ -193,6 +248,10 @@ def _build(input_tensor, out, grid_size):
         p["sub_blocks"],
         p["read_trids"],
         int(STAGGER),
+        row_bytes,
+        p["rows_per_image"],
+        row_pages,
+        page_bytes,
     ]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
 
@@ -203,7 +262,7 @@ def _build(input_tensor, out, grid_size):
         p["num_col_blocks"],
         p["tensor_tile_rows"],
         p["width_tiles"],
-        tile_bytes,
+        out_tile_bytes,
         p["sub_blocks"],
         int(STAGGER),
     ]
@@ -222,6 +281,13 @@ def _build(input_tensor, out, grid_size):
         writer_rt[core.x][core.y] = [dst_addr, unit_start, num_units]
         compute_rt[core.x][core.y] = [_tile_rows_in_units(p, unit_start, num_units) * p["sub_blocks"]]
         cores.append((core.x, core.y))
+
+    compute_config = ttnn.ComputeConfigDescriptor()
+    compute_config.fp32_dest_acc_en = fp32_dest
+    if unpack_to_dest:
+        modes = [ttnn.UnpackToDestMode.Default] * NUM_CB_SLOTS
+        modes[CB_ROWS_IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute_config.unpack_to_dest_mode = modes
 
     reader = ttnn.KernelDescriptor(
         kernel_source=READER_SOURCE,
@@ -242,13 +308,13 @@ def _build(input_tensor, out, grid_size):
         core_ranges=all_cores,
         compile_time_args=compute_ct,
         runtime_args=compute_rt,
-        config=ttnn.ComputeConfigDescriptor(),
+        config=compute_config,
     )
     descriptor = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
     return descriptor, cores, p
 
 
-def get_program_descriptor(device, input_tensor, out):
+def get_program_descriptor(device, input_tensor, out, sub_core_grids=None):
     """Return the (cached, BB-07) descriptor with src/dst addresses patched to this call's buffers."""
     grid_size = device.compute_with_storage_grid_size()
     key = (
@@ -256,9 +322,13 @@ def get_program_descriptor(device, input_tensor, out):
         grid_size.x,
         grid_size.y,
         tuple(input_tensor.shape),
+        tuple(input_tensor.padded_shape),
         input_tensor.dtype,
         input_tensor.layout,
-        input_tensor.memory_config(),  # output memory config = input's (BB-07: complete key)
+        input_tensor.memory_config(),
+        out.dtype,
+        out.memory_config(),
+        str(sub_core_grids),
         BLOCK_TILE_ROWS,
         MIN_BLOCK_WIDTH_TILES,
         FORCE_NUM_COL_BLOCKS,
@@ -271,7 +341,7 @@ def get_program_descriptor(device, input_tensor, out):
     )
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:
-        entry = _build(input_tensor, out, grid_size)
+        entry = _build(input_tensor, out, grid_size, sub_core_grids)
         _DESCRIPTOR_CACHE[key] = entry
         return entry[0]
 
