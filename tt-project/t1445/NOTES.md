@@ -51,3 +51,27 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
   (5) delete lossless frames (out/<label>/frames/*.yuv) of clips whose rows are written and that no later sheet needs.
 - o569 progress entry due by about 13:35 PST (the chain reports each job with `ttp progress report result`).
 - Port arms S and O wait on task #1444's first-clips note (`ttp task FastH3 show 1444`, narrow read) naming its head.
+
+## State at 12:08 PST 12-07 (run 5265)
+
+- Job 623 (chain flashA1, job 1): accepted 11:15 PST, started 11:46:38 PST, ended 11:55:43 PST, exit 7, no clip. Its own
+  out-of-time stop: `T1205 main stopped: OutOfTime: leaf of 'transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9':
+  330 of 504 tensors still to write; the next job goes on from the files there`. Times (run.last.log, out/flasha1/prep.jsonl):
+  run script start-up 133 s (host load 248), 127 s from test start to the transformer load, in-memory conversion of the
+  Flash transformer 173.6 s, leaf 174 of 504 tensors (13.21 GB) in 101.8 s (0.585 s a tensor).
+- Job 632 = flashA1.2, in line at 12:02 PST behind 630 (task #1442, running) and 631 (sulphur's). It converts in memory
+  again (the part leaf cannot be loaded), writes the other 330 tensors (about 193 s) and renders only if time is left:
+  about 494 s needed after the test starts against about 437 s in job 623. Driver left as it is (leaf first: every later
+  job then loads the leaf). First clip most likely in the chain's third job, about 13:00-13:30 PST.
+- Chain flashA1 has 3 jobs at most, so it may end short of its plan. `seq1445.sh` then runs the post step and stops.
+  `seq1445b.sh` (detached as seq1445b, log tt-project/state/runs/5265/seq1445b.log) takes over without a model run: chain
+  flashA1b (label flasha1, the same plan, 3 jobs), a second post step of flasha1 (rc in seq-post-a1b.rc, output
+  post-a1b.out), then chains flashA2, the twins note, flashA3 and their post step as in seq1445.sh. It ends at once when
+  chain flashA1 ended clean. The second post step runs beside flashA1b's jobs: record host load beside their seconds.
+- Wake probe: `tt-project/t1445/wake1445.sh` (exit 0 when the first Flash clips have rows, a chain stopped for safety,
+  both sequencers ended, or at 15:00 PST).
+- Next wake: (1) `cat tt-project/t1445/flashA1*.results`, seq1445.log, seq1445b.log; a failed job: its last 20 log lines
+  and first error line. (2) post/log/post.log FAILED lines. (3) looks first: post/clips/*-page.mp4 and the sheets, then
+  post/ROWS.txt. (4) note `ROWS flash as-is` with seconds, stage split, gap to 8.0 s, host load, du of the data folder,
+  and the time the first clip was read. (5) guidance and sampler from the first clip's record into CARD.md.
+  (6) o569 progress entry. Port arms S and O: `ttp task FastH3 show 1444` for its head.
