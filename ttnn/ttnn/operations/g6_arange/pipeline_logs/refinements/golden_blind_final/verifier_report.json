@@ -143,27 +143,27 @@
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_trace_capture_replay",
         "test_name": "test_trace_capture_replay",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[empty_result]",
         "test_name": "test_refused_calls[empty_result]",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[step_zero]",
         "test_name": "test_refused_calls[step_zero]",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[bool_start]",
         "test_name": "test_refused_calls[bool_start]",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[uint32_negative]",
         "test_name": "test_refused_calls[uint32_negative]",
-        "status": "failed"
+        "status": "passed"
       }
     ]
   }
