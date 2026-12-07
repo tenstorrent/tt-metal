@@ -483,7 +483,9 @@ class MultiModalityRMSNorm(Module):
     def fused(self, x: ttnn.Tensor, masks=None, *, dtype=ttnn.float32) -> ttnn.Tensor:
         """`forward` rounded to `dtype`; with `lp_fused` below BIG_ROWS rows as one dit_fused_distributed_rmsnorm
         (fp32 internals, FPU multiplies: not bit-exact), else `exact`."""
-        if not (self.lp_fused and x.padded_shape[-2] < BIG_ROWS):
+        # multi-modality rows need the masks' one-hot rows (the row-split residual's local masks have none)
+        one_hot = self.num_modality == 1 or getattr(masks, "onehot", None) is not None
+        if not (self.lp_fused and one_hot and x.padded_shape[-2] < BIG_ROWS):
             return self.exact(x, masks, dtype=dtype)
         return ttnn.experimental.dit_fused_distributed_rmsnorm(
             x, None, self.mesh_device, [], topology=ttnn.Topology.Linear, epsilon=self.eps, num_heads_per_device=1,
