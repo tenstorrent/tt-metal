@@ -217,15 +217,7 @@ int main(int argc, char** argv) {
 
         // The routers of a group are built with the host_rdma channel when the group or the environment asks for it.
         if (test_config.fabric_setup.host_rdma) {
-            const bool has_host_rdma_traffic =
-                (test_config.defaults.has_value() &&
-                 test_config.defaults->source == tt::tt_fabric::fabric_tests::TrafficSource::HostRdma) ||
-                std::any_of(test_config.senders.begin(), test_config.senders.end(), [](const auto& sender) {
-                    return sender.source == tt::tt_fabric::fabric_tests::TrafficSource::HostRdma ||
-                           std::any_of(sender.patterns.begin(), sender.patterns.end(), [](const auto& pattern) {
-                               return pattern.source == tt::tt_fabric::fabric_tests::TrafficSource::HostRdma;
-                           });
-                });
+            const bool has_host_rdma_traffic = tt::tt_fabric::fabric_tests::has_host_rdma_traffic(test_config);
             // A group that takes its fabric config from the mesh graph descriptor has no topology yet: the fabric
             // build decides for it.
             const auto checked_topology =

@@ -11,6 +11,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "kernels/tt_fabric_test_pattern.hpp"
@@ -84,6 +85,10 @@ std::optional<std::string> host_rdma_unsupported_reason(
     }
     if (needs_service && !context.hal().has_programmable_core_type(tt_metal::HalProgrammableCoreType::DRAM)) {
         return "the host_rdma service runs on a DRAM programmable core, and they are off";
+    }
+    // The host drives a flow by reading and writing both of its ends, and every host sees every flow.
+    if (needs_service && *tt_metal::distributed::multihost::DistributedContext::get_current_world()->size() > 1) {
+        return "host_rdma traffic is driven from one host, and this run has several";
     }
     return std::nullopt;
 }

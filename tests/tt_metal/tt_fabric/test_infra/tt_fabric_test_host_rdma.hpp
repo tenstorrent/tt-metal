@@ -25,8 +25,8 @@ class HostRdmaService;
 namespace tt::tt_fabric::fabric_tests {
 
 // Why a test group with `host_rdma: true` cannot run on this system, or nullopt when it can. `needs_service` is true
-// when the group has `source: host_rdma` traffic, which also needs a DRAM core for the service. Callable before the
-// devices are opened.
+// when the group has `source: host_rdma` traffic, which also needs a DRAM core for the service and a single-host run.
+// Callable before the devices are opened.
 std::optional<std::string> host_rdma_unsupported_reason(
     tt::tt_fabric::Topology topology, tt::tt_fabric::FabricTensixConfig fabric_tensix_config, bool needs_service);
 

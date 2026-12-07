@@ -298,6 +298,30 @@ struct ParsedTestConfig {
     ChannelTrimmingMode channel_trimming_mode = ChannelTrimmingMode::NONE;
 };
 
+// Whether any sender of `test` will send through the host_rdma service, by the precedence the builder resolves a
+// sender's source with: the sender's own, else its first pattern's (a pattern without one takes the test defaults').
+// Senders generated from high-level patterns take the defaults'.
+inline bool has_host_rdma_traffic(const ParsedTestConfig& test) {
+    const std::optional<TrafficSource> default_source =
+        test.defaults.has_value() ? test.defaults->source : std::nullopt;
+    if (test.senders.empty()) {
+        return default_source == TrafficSource::HostRdma;
+    }
+    for (const auto& sender : test.senders) {
+        std::optional<TrafficSource> source = sender.source;
+        for (const auto& pattern : sender.patterns) {
+            if (source.has_value()) {
+                break;
+            }
+            source = pattern.source.has_value() ? pattern.source : default_source;
+        }
+        if (source.value_or(default_source.value_or(TrafficSource::Device)) == TrafficSource::HostRdma) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct TestConfig {
     std::string name;               // Original base name for golden lookup
     std::string parametrized_name;  // Enhanced name for debugging and logging

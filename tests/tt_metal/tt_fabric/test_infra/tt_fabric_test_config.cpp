@@ -2065,6 +2065,23 @@ void TestConfigBuilder::validate_host_rdma_pattern(
         test.name);
     TT_FATAL(
         !sender.use_vc2(), "Test '{}': 'source: host_rdma' requests travel on VC0, not 'vc_id: 2'.", test.name);
+    // The service picks the router toward a destination itself, so a flow cannot be put on a chosen link.
+    TT_FATAL(
+        test.fabric_setup.num_links == 1 && sender.link_id == 0,
+        "Test '{}': 'source: host_rdma' supports 'num_links: 1' and link 0 only (got num_links {}, link {}).",
+        test.name,
+        test.fabric_setup.num_links,
+        sender.link_id);
+    // The host counts completed requests in the receiver's 32-bit counter, which every request adds atomic_inc_val
+    // to (1 when unset).
+    const uint32_t atomic_inc_val = pattern.atomic_inc_val.value_or(1);
+    const uint64_t total_increment = static_cast<uint64_t>(pattern.num_packets.value_or(0)) * atomic_inc_val;
+    TT_FATAL(
+        total_increment <= std::numeric_limits<uint32_t>::max(),
+        "Test '{}': {} host_rdma requests with 'atomic_inc_val: {}' overflow the receiver's 32-bit counter.",
+        test.name,
+        pattern.num_packets.value_or(0),
+        atomic_inc_val);
 }
 
 void TestConfigBuilder::validate_chip_unicast(

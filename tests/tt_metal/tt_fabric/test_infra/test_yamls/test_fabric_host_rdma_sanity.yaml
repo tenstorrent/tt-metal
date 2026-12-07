@@ -8,7 +8,7 @@
 # With `source: host_rdma` a stimulus kernel generates each sender's payloads and the host has the host_rdma service
 # send them: one request is `size` bytes (a multiple of 16, not limited to one packet) and `num_packets` counts
 # requests. A flow may be longer than its receiver's ring: the host issues a request only when the receiver has
-# checked the one that was in its slot.
+# checked the one that was in its slot. The service chooses the link itself, so these senders take `num_links: 1`.
 
 Tests:
   # Device traffic with the host_rdma channel built into the routers.
