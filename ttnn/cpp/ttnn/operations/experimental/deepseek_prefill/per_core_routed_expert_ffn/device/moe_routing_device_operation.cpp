@@ -126,6 +126,12 @@ TensorSpec rows_spec(const ttnn::Shape& shape, DataType dtype) {
             dtype, PageConfig(Layout::ROW_MAJOR), MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
 }
 
+TensorSpec tiles_spec(const ttnn::Shape& shape, DataType dtype) {
+    return TensorSpec(
+        shape,
+        TensorLayout(dtype, PageConfig(Layout::TILE), MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+}
+
 }  // namespace
 
 // ---- router scores
@@ -444,11 +450,14 @@ MoeRoutingIndexDeviceOperation::spec_return_value_t MoeRoutingIndexDeviceOperati
         x_row_index_entries(index_rows(t.indices), top_k, t.global_expert_idx_table.logical_shape()[-1]);
     ttnn::Shape cri_shape = t.indices.logical_shape();
     cri_shape[-1] = top_k;
+    // tiled ids (moe_router_packed's routing): combine_row_index is tiled too, written and read a tile face at a time
+    const TensorSpec cri_spec = t.indices.layout() == Layout::TILE ? tiles_spec(cri_shape, DataType::UINT32)
+                                                                   : rows_spec(cri_shape, DataType::UINT32);
     return {
         rows_spec(ttnn::Shape({1, op.num_experts}), DataType::UINT32),
         rows_spec(ttnn::Shape({1, op.num_experts}), DataType::UINT32),
         rows_spec(ttnn::Shape({1, entries}), DataType::UINT32),
-        rows_spec(cri_shape, DataType::UINT32)};
+        cri_spec};
 }
 
 MoeRoutingIndexDeviceOperation::tensor_return_value_t MoeRoutingIndexDeviceOperation::create_output_tensors(
@@ -480,15 +489,17 @@ ProgramDescriptor routing_index_descriptor(
     const uint32_t local = t.global_expert_idx_table.logical_shape()[-1];
     const uint32_t experts = op.num_experts;
     const uint32_t ring = std::max(op.ring_size, 1u);
-    // tiled ids with whole tiles per head: tile-aligned chunks, so the kernel reads each batch as two faces
+    // one chunk of rows per worker (both data-movement RISCs of each core); tiled ids with whole tiles per head:
+    // tile-aligned chunks, so the kernel reads and writes each batch of 32 rows as two faces
+    const uint32_t workers = 2 * grid.num_cores;
     const bool ids_faces = t.indices.layout() == Layout::TILE && t.indices.logical_shape()[-2] % TILE_DIM == 0;
     const uint32_t chunk_rows =
-        ids_faces ? tt::round_up(tt::div_up(rows, grid.num_cores), TILE_DIM) : tt::div_up(rows, grid.num_cores);
+        ids_faces ? tt::round_up(tt::div_up(rows, workers), TILE_DIM) : tt::div_up(rows, workers);
     const uint32_t num_chunks = tt::div_up(rows, chunk_rows);
     TT_FATAL(chunk_rows < 0x10000, "moe_routing_index: {} rows are too many for the scan's uint16 row offsets", rows);
     const uint32_t count_row_words = tt::round_up(local + (ring > 1 ? ring : 0), 4);
 
-    // scratch layout, every region 64-byte aligned
+    // scratch layout per worker, every region 64-byte aligned
     uint32_t bytes = 0;
     const auto region = [&](uint64_t size) {
         const uint32_t at = bytes;
@@ -498,33 +509,44 @@ ProgramDescriptor routing_index_descriptor(
     const uint32_t counts_stride = tt::round_up(experts * 4, 64);
     const uint32_t list_bytes = chunk_rows * top_k * 2 + 64;
     const uint32_t o_counts = region(count_row_words * 4);
+    const uint32_t o_starts = region(tt::round_up(local, 4) * 4);
     const uint32_t o_lists = region(list_bytes);
+    const uint32_t o_before = region(count_row_words * 4);
+    const uint32_t o_total = region(count_row_words * 4);
+    const uint32_t o_pslot = region(chunk_rows * top_k * 2);
     const uint32_t o_map = region(experts * 2);
     const uint32_t o_table = region(local * 4);
-    const uint32_t o_rows = region(INDEX_BATCH_ROWS * ROW_STRIDE);
     const uint32_t o_out_rows = region(INDEX_BATCH_ROWS * ROW_STRIDE);
-    const uint32_t o_all = region(static_cast<uint64_t>(num_chunks) * count_row_words * 4);
+    const uint32_t o_column = region(num_chunks * 32ull + 16);
     const uint32_t o_slots = region(4ull * local * 4);
     const uint32_t o_gather_in = region(list_bytes);
     const uint32_t o_gather_out = region(GATHER_ENTRIES * 4);
     const uint32_t o_experts = region(2ull * counts_stride);
+    // the ids: the whole chunk at once if it fits, else batches of a multiple of 32 rows
+    const uint64_t per_worker = l1_budget(t.indices) / 2;
+    const uint32_t chunk_batch = tt::round_up(chunk_rows, INDEX_BATCH_ROWS);
+    const uint32_t fit = bytes + INDEX_BATCH_ROWS * ROW_STRIDE <= per_worker
+                             ? static_cast<uint32_t>((per_worker - bytes) / (INDEX_BATCH_ROWS * ROW_STRIDE))
+                             : 0;
+    const uint32_t ids_batch_rows = std::min(chunk_batch, fit * INDEX_BATCH_ROWS);
+    const uint32_t o_ids = region(static_cast<uint64_t>(std::max(ids_batch_rows, INDEX_BATCH_ROWS)) * ROW_STRIDE);
     TT_FATAL(
-        bytes <= l1_budget(t.indices),
-        "moe_routing_index: the scan needs {} B of L1 per core ({} rows, {} local experts, {} experts), more than {}",
+        ids_batch_rows > 0 && bytes <= per_worker,
+        "moe_routing_index: the scan needs {} B of L1 per worker ({} rows, {} local experts, {} experts), more than {}",
         bytes,
         rows,
         local,
         experts,
-        l1_budget(t.indices));
+        per_worker);
 
     constexpr uint32_t CB_SCRATCH = 0, SEM_ARRIVE = 0, SEM_GO = 1;
-    add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, bytes);
+    add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, 2 * bytes);
     for (uint32_t id : {SEM_ARRIVE, SEM_GO}) {
         desc.semaphores.push_back(SemaphoreDescriptor{
             .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = grid.cores, .initial_value = 0});
     }
 
-    const KernelDescriptor::NamedCompileTimeArgs named = {
+    KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_scratch", CB_SCRATCH},
         {"num_rows", rows},
         {"top_k", top_k},
@@ -537,17 +559,23 @@ ProgramDescriptor routing_index_descriptor(
         {"chunk_rows", chunk_rows},
         {"num_chunks", num_chunks},
         {"count_row_words", count_row_words},
-        {"batch_rows", INDEX_BATCH_ROWS},
+        {"ids_batch_rows", ids_batch_rows},
         {"row_stride", ROW_STRIDE},
         {"x_row_index_entries", static_cast<uint32_t>(x_row_index.logical_shape()[-1])},
         {"gather_entries", GATHER_ENTRIES},
+        {"gather_in_bytes", list_bytes},
+        {"scratch_bytes", bytes},
         {"o_counts", o_counts},
+        {"o_starts", o_starts},
         {"o_lists", o_lists},
+        {"o_before", o_before},
+        {"o_total", o_total},
+        {"o_pslot", o_pslot},
         {"o_map", o_map},
         {"o_table", o_table},
-        {"o_rows", o_rows},
+        {"o_ids", o_ids},
         {"o_out_rows", o_out_rows},
-        {"o_all", o_all},
+        {"o_column", o_column},
         {"o_slots", o_slots},
         {"o_gather_in", o_gather_in},
         {"o_gather_out", o_gather_out},
@@ -559,9 +587,9 @@ ProgramDescriptor routing_index_descriptor(
         {"ids_tiled", t.indices.layout() == Layout::TILE ? 1u : 0u},
         {"ids_rows", static_cast<uint32_t>(t.indices.logical_shape()[-2])},
         {"cri_page_bytes", static_cast<uint32_t>(combine_row_index.buffer()->aligned_page_size())},
+        {"risc", 0u},
     };
 
-    auto index = kernel("moe_routing_index.cpp", grid, named, ReaderConfigDescriptor{});
     std::vector<Buffer*> buffers = {
         t.indices.buffer(),
         t.global_expert_idx_table.buffer(),
@@ -571,10 +599,9 @@ ProgramDescriptor routing_index_descriptor(
         combine_row_index.buffer()};
     KernelDescriptor::RTArgList args;
     for (auto* b : buffers) {
-        TensorAccessorArgs(b).append_to(index.compile_time_args);
         args.push_back(b);
     }
-    // core c (logical x * grid_y + y): its NoC coordinates, for the barrier and the reads of its L1
+    // core c (logical x * grid_y + y): its NoC coordinates, for the barriers and the reads of its L1
     auto* device = t.indices.device();
     for (uint32_t x = 0; x < grid_size.x; ++x) {
         for (uint32_t y = 0; y < grid_size.y; ++y) {
@@ -582,8 +609,16 @@ ProgramDescriptor routing_index_descriptor(
             args.push_back(static_cast<uint32_t>(core.x | (core.y << 16)));
         }
     }
-    index.emplace_common_runtime_args(args);
-    desc.kernels.push_back(std::move(index));
+    for (uint32_t risc = 0; risc < 2; ++risc) {
+        named.back().second = risc;
+        auto index = risc == 0 ? kernel("moe_routing_index.cpp", grid, named, ReaderConfigDescriptor{})
+                               : kernel("moe_routing_index.cpp", grid, named, WriterConfigDescriptor{});
+        for (auto* b : buffers) {
+            TensorAccessorArgs(b).append_to(index.compile_time_args);
+        }
+        index.emplace_common_runtime_args(args);
+        desc.kernels.push_back(std::move(index));
+    }
     return desc;
 }
 
@@ -605,7 +640,12 @@ void MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(
     const uint32_t d = y0.logical_shape()[-1];
     TT_FATAL(d % TILE_DIM == 0, "d ({}) must be a multiple of {}", d, TILE_DIM);
     TT_FATAL(y0.logical_shape().volume() / d < (1u << 28), "too many expert-output rows");
-    validate_rows("combine_row_index", t.combine_row_index, DataType::UINT32);
+    if (t.combine_row_index.layout() == Layout::TILE) {  // moe_routing_index's output for tiled ids
+        validate_device("combine_row_index", t.combine_row_index);
+        TT_FATAL(t.combine_row_index.dtype() == DataType::UINT32, "combine_row_index must be UINT32");
+    } else {
+        validate_rows("combine_row_index", t.combine_row_index, DataType::UINT32);
+    }
     uint32_t weights_k = t.weights.logical_shape()[-1];
     if (t.weights.layout() == Layout::TILE) {  // moe_router_packed's routing: ids, then the weights' bits
         validate_device("weights", t.weights);
@@ -738,6 +778,8 @@ ProgramDescriptor routed_combine_descriptor(
         {"num_cores", grid.num_cores},
         {"grid_y", grid.grid_y},
         {"route_page_bytes", static_cast<uint32_t>(t.combine_row_index.buffer()->aligned_page_size())},
+        {"index_tiled", t.combine_row_index.layout() == Layout::TILE ? 1u : 0u},
+        {"index_rows", static_cast<uint32_t>(t.combine_row_index.logical_shape()[-2])},
         {"weights_page_bytes", static_cast<uint32_t>(t.weights.buffer()->aligned_page_size())},
         {"weights_tiled", packed_weights ? 1u : 0u},
         {"weights_rows", static_cast<uint32_t>(t.weights.logical_shape()[-2])},

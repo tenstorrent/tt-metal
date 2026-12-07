@@ -3,15 +3,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // moe_routing_index: top-k expert ids [N, top_k] -> the routed experts' counts, region offsets, x_row_index and
-// combine_row_index, on every core of the grid in two phases with a barrier between them.
-//   1. scan: core c < num_chunks reads token rows [c * chunk_rows, ...) and counts the pairs per local slot (and,
-//      with ring balancing, per owner device), then lists each slot's rows (uint16 offsets in the chunk, slot after
-//      slot) in its L1. The counts and lists stay in L1 for the other cores.
-//   2. every core reads all chunks' counts and makes the same plan: per slot its rows here (ring balancing:
+// combine_row_index. Runs on both data-movement RISCs of every core: worker v = 2 * core + risc, each with its own
+// half of the scratch CB. Phases, with a barrier over all workers after 1 and 2:
+//   1. scan: worker v < num_chunks reads token rows [v * chunk_rows, ...) (ids_batch_rows at a time), keeps each
+//      pair's local slot (uint16) and counts the pairs per slot (and, with ring balancing, per owner device); then
+//      lists each slot's rows (uint16 offsets in the chunk, slot after slot) and keeps each slot's first list entry.
+//      Counts, list starts and lists stay in L1 for the other workers.
+//   2. column sums: worker v sums count words [4 g, 4 g + 4) (g = v, v + workers, ...) over the chunks, and writes
+//      each chunk's worker its exclusive prefix (the pairs of the chunks before it) and every worker the totals.
+//   3. every worker makes the same plan from the totals: per slot its rows here (ring balancing:
 //      moe_ring_balance.hpp) and its region (offsets 16-aligned, so every x_row_index write is 64-byte aligned).
-//      Core 0 writes the counts and offsets; slot s's rows are gathered from the chunks' lists by core s % num_cores
-//      into x_row_index; core c writes chunk c's combine_row_index rows (region offset + rank, or 0xFFFFFFFF).
+//      Worker 0 writes the counts and offsets; slot s's rows are gathered from the chunks' lists by worker
+//      s % workers into x_row_index; worker c writes chunk c's combine_row_index rows (region offset + rank, or
+//      0xFFFFFFFF).
 // Rows of a slot stay in token order, and a pair's rank in combine_row_index counts the same order.
+// With tiled ids, combine_row_index is a UINT32 TILE tensor of the ids' shape ([..., T, k]): a batch of 32 rows is
+// written as two 1 KB faces (columns 0-15), or row by row when T is not a multiple of 32.
 
 #include <cstdint>
 
@@ -25,6 +32,7 @@
 namespace {
 
 constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
+constexpr uint32_t RISC = get_named_compile_time_arg_val("risc");
 constexpr uint32_t N = get_named_compile_time_arg_val("num_rows");
 constexpr uint32_t K = get_named_compile_time_arg_val("top_k");
 constexpr uint32_t L = get_named_compile_time_arg_val("num_local");
@@ -32,22 +40,29 @@ constexpr uint32_t G = get_named_compile_time_arg_val("num_experts");
 constexpr uint32_t R = get_named_compile_time_arg_val("ring_size");  // 1: no ring balancing
 constexpr uint32_t D = get_named_compile_time_arg_val("experts_per_device");
 constexpr uint32_t NUM_CORES = get_named_compile_time_arg_val("num_cores");
+constexpr uint32_t NV = 2 * NUM_CORES;  // workers
 constexpr uint32_t GRID_Y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t C = get_named_compile_time_arg_val("chunk_rows");
 constexpr uint32_t P = get_named_compile_time_arg_val("num_chunks");
 constexpr uint32_t W = get_named_compile_time_arg_val("count_row_words");  // >= L + R, a multiple of 4
-constexpr uint32_t B = get_named_compile_time_arg_val("batch_rows");
+constexpr uint32_t IB = get_named_compile_time_arg_val("ids_batch_rows");  // a multiple of 32
 constexpr uint32_t ROW_STRIDE = get_named_compile_time_arg_val("row_stride");
 constexpr uint32_t XRI_ENTRIES = get_named_compile_time_arg_val("x_row_index_entries");
 constexpr uint32_t GATHER_ENTRIES = get_named_compile_time_arg_val("gather_entries");
+constexpr uint32_t GATHER_IN_BYTES = get_named_compile_time_arg_val("gather_in_bytes");
+constexpr uint32_t SCRATCH_BYTES = get_named_compile_time_arg_val("scratch_bytes");  // per worker
 // scratch layout (bytes)
-constexpr uint32_t O_COUNTS = get_named_compile_time_arg_val("o_counts");  // this chunk's counts (read by others)
-constexpr uint32_t O_LISTS = get_named_compile_time_arg_val("o_lists");    // this chunk's lists (read by others)
+constexpr uint32_t O_COUNTS = get_named_compile_time_arg_val("o_counts");  // the chunk's counts [W] (read by others)
+constexpr uint32_t O_STARTS = get_named_compile_time_arg_val("o_starts");  // its slots' first list entries [L] (same)
+constexpr uint32_t O_LISTS = get_named_compile_time_arg_val("o_lists");    // its lists (same)
+constexpr uint32_t O_BEFORE = get_named_compile_time_arg_val("o_before");  // [W] earlier chunks' pairs (from others)
+constexpr uint32_t O_TOTAL = get_named_compile_time_arg_val("o_total");    // [W] all chunks' pairs (from others)
+constexpr uint32_t O_PSLOT = get_named_compile_time_arg_val("o_pslot");    // per pair of the chunk: its slot (uint16)
 constexpr uint32_t O_MAP = get_named_compile_time_arg_val("o_map");        // global expert -> local slot (uint16)
 constexpr uint32_t O_TABLE = get_named_compile_time_arg_val("o_table");
-constexpr uint32_t O_ROWS = get_named_compile_time_arg_val("o_rows");          // B id rows
-constexpr uint32_t O_OUT_ROWS = get_named_compile_time_arg_val("o_out_rows");  // B combine_row_index rows
-constexpr uint32_t O_ALL = get_named_compile_time_arg_val("o_all");            // P count rows
+constexpr uint32_t O_IDS = get_named_compile_time_arg_val("o_ids");            // IB id rows
+constexpr uint32_t O_OUT_ROWS = get_named_compile_time_arg_val("o_out_rows");  // 32 combine_row_index rows
+constexpr uint32_t O_COLUMN = get_named_compile_time_arg_val("o_column");      // per chunk 32 bytes, then 16
 constexpr uint32_t O_SLOTS = get_named_compile_time_arg_val("o_slots");        // 4 x L words
 constexpr uint32_t O_GATHER_IN = get_named_compile_time_arg_val("o_gather_in");
 constexpr uint32_t O_GATHER_OUT = get_named_compile_time_arg_val("o_gather_out");
@@ -86,24 +101,29 @@ void kernel_main() {
     const auto xri_acc = TensorAccessor(xri_args, get_common_arg_val<uint32_t>(4), XRI_ENTRIES * 4);
     const auto cri_acc = TensorAccessor(cri_args, get_common_arg_val<uint32_t>(5), CRI_PAGE);
     constexpr uint32_t CORE_ARGS = 6;  // then each core's NoC x | y << 16
-    const auto core_noc = [](uint32_t c, uint32_t addr) {
-        const uint32_t xy = get_common_arg_val<uint32_t>(CORE_ARGS + c);
-        return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
-    };
 
     Noc noc;
     CircularBuffer scratch(cb_scratch);
-    scratch.reserve_back(1);
-    const uint32_t base = scratch.get_write_ptr();
+    const uint32_t base0 = scratch.get_write_ptr();  // worker 2 c + r: base0 + r * SCRATCH_BYTES on core c
+    const uint32_t base = base0 + RISC * SCRATCH_BYTES;
+    // address `at` (an offset in a worker's scratch) of worker v
+    const auto worker_noc = [&](uint32_t v, uint32_t at) {
+        const uint32_t xy = get_common_arg_val<uint32_t>(CORE_ARGS + v / 2);
+        return get_noc_addr(xy & 0xFFFF, xy >> 16, base0 + (v % 2) * SCRATCH_BYTES + at);
+    };
     uint32_t* counts = reinterpret_cast<uint32_t*>(base + O_COUNTS);
+    uint32_t* starts = reinterpret_cast<uint32_t*>(base + O_STARTS);
     uint16_t* lists = reinterpret_cast<uint16_t*>(base + O_LISTS);
+    uint16_t* pslot = reinterpret_cast<uint16_t*>(base + O_PSLOT);
     uint16_t* slot_of = reinterpret_cast<uint16_t*>(base + O_MAP);
     const uint32_t* table = reinterpret_cast<const uint32_t*>(base + O_TABLE);
-    const uint32_t* all = reinterpret_cast<const uint32_t*>(base + O_ALL);
-    uint32_t* total = reinterpret_cast<uint32_t*>(base + O_SLOTS);  // pairs of the slot, all chunks
-    uint32_t* here = total + L;                                     // ... of them computed on this device
-    uint32_t* offset = here + L;                                    // the slot's region
-    uint32_t* run = offset + L;                                     // a running position per slot
+    const uint32_t* before = reinterpret_cast<const uint32_t*>(base + O_BEFORE);
+    const uint32_t* total = reinterpret_cast<const uint32_t*>(base + O_TOTAL);
+    uint32_t* col = reinterpret_cast<uint32_t*>(base + O_COLUMN);
+    uint32_t* here = reinterpret_cast<uint32_t*>(base + O_SLOTS);  // pairs of the slot computed on this device
+    uint32_t* offset = here + L;                                   // the slot's region
+    uint32_t* run = offset + L;                                    // a running position per slot
+    uint32_t* order = run + L;                                     // the ring plan's experts
     uint32_t* gather_out = reinterpret_cast<uint32_t*>(base + O_GATHER_OUT);
 
     noc.async_read(table_acc, CoreLocalMem<uint32_t>(base + O_TABLE), L * 4, {.page_id = 0}, {});
@@ -118,123 +138,149 @@ void kernel_main() {
         }
     }
 
-    const uint32_t me = get_absolute_logical_x() * GRID_Y + get_absolute_logical_y();
+    const uint32_t me = (get_absolute_logical_x() * GRID_Y + get_absolute_logical_y()) * 2 + RISC;
     const uint32_t row0 = me * C;
     const uint32_t row1 = me < P ? (row0 + C < N ? row0 + C : N) : row0;
+    const uint32_t rows = row1 - row0;
 
-    // calls fn(row offset in the chunk, row's ids) for every row of this core's chunk
-    const auto for_rows = [&](auto&& fn) {
-        for (uint32_t r = row0; r < row1; r += B) {
-            const uint32_t n = row1 - r < B ? row1 - r : B;
-            if constexpr (IDS_FACES) {
-                // columns 0-15 of rows 0-15 (face 0) and 16-31 (face 2): the rows at ROW_STRIDE = 64 bytes
-                static_assert(B == 32 && ROW_STRIDE == 64);
-                const uint32_t page = (r / IDS_T) * IDS_T_TILES + (r % IDS_T) / 32;
-                for (uint32_t f = 0; f < (n + 15) / 16; ++f) {
+    // ---- 1. scan: each pair's slot, the counts
+    for (uint32_t w = 0; w < W; ++w) {
+        counts[w] = 0;
+    }
+    for (uint32_t r = row0; r < row1; r += IB) {
+        const uint32_t n = row1 - r < IB ? row1 - r : IB;
+        if constexpr (IDS_FACES) {
+            // columns 0-15 of rows 0-15 (face 0) and 16-31 (face 2) of each tile: the rows at ROW_STRIDE = 64 bytes
+            static_assert(ROW_STRIDE == 64);
+            for (uint32_t b = 0; b < n; b += 32) {
+                const uint32_t row = r + b;
+                const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
+                for (uint32_t f = 0; f < 2; ++f) {
                     noc.async_read(
                         ids_acc,
-                        CoreLocalMem<uint32_t>(base + O_ROWS + f * 1024),
+                        CoreLocalMem<uint32_t>(base + O_IDS + (b + 16 * f) * ROW_STRIDE),
                         1024,
                         {.page_id = page, .offset_bytes = f * 2048},
                         {});
                 }
             }
-            for (uint32_t i = 0; i < n && !IDS_FACES; ++i) {
+        } else {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t row = r + i;
                 if constexpr (IDS_TILED) {
                     // row t of a tile: face (t / 16) * 2 (columns 0-15), face row t % 16 (64 bytes)
-                    const uint32_t row = r + i, t = row % IDS_T;
+                    const uint32_t t = row % IDS_T;
                     noc.async_read(
                         ids_acc,
-                        CoreLocalMem<uint32_t>(base + O_ROWS + i * ROW_STRIDE),
+                        CoreLocalMem<uint32_t>(base + O_IDS + i * ROW_STRIDE),
                         64,
                         {.page_id = (row / IDS_T) * IDS_T_TILES + t / 32,
                          .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64},
                         {});
                 } else {
                     noc.async_read(
-                        ids_acc, CoreLocalMem<uint32_t>(base + O_ROWS + i * ROW_STRIDE), K * 4, {.page_id = r + i}, {});
+                        ids_acc, CoreLocalMem<uint32_t>(base + O_IDS + i * ROW_STRIDE), K * 4, {.page_id = row}, {});
                 }
             }
-            noc.async_read_barrier();
-            asm volatile("fence" ::: "memory");
-            for (uint32_t i = 0; i < n; ++i) {
-                fn(r - row0 + i, reinterpret_cast<const uint32_t*>(base + O_ROWS + i * ROW_STRIDE));
+        }
+        noc.async_read_barrier();
+        asm volatile("fence" ::: "memory");
+        uint16_t* ps = pslot + (r - row0) * K;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t* ids = reinterpret_cast<const uint32_t*>(base + O_IDS + i * ROW_STRIDE);
+            for (uint32_t j = 0; j < K; ++j) {
+                const uint32_t g = ids[j];
+                uint32_t s = NO_SLOT;
+                if (g < G) {
+                    if constexpr (R > 1) {
+                        counts[L + owner(g)]++;
+                    }
+                    s = slot_of[g];
+                    if (s != NO_SLOT) {
+                        counts[s]++;
+                    }
+                }
+                ps[i * K + j] = s;
             }
         }
-    };
-
-    // ---- 1. scan
-    for (uint32_t w = 0; w < W; ++w) {
-        counts[w] = 0;
     }
-    for_rows([&](uint32_t, const uint32_t* ids) {
-        for (uint32_t j = 0; j < K; ++j) {
-            const uint32_t g = ids[j];
-            if (g >= G) {
-                continue;
-            }
-            if constexpr (R > 1) {
-                counts[L + owner(g)]++;
-            }
-            if (slot_of[g] != NO_SLOT) {
-                counts[slot_of[g]]++;
-            }
-        }
-    });
+    // the lists: slot after slot, each slot's rows in order
     for (uint32_t s = 0, p = 0; s < L; ++s) {
+        starts[s] = p;
         run[s] = p;
         p += counts[s];
     }
-    for_rows([&](uint32_t o, const uint32_t* ids) {
+    for (uint32_t o = 0; o < rows; ++o) {
         for (uint32_t j = 0; j < K; ++j) {
-            const uint32_t g = ids[j];
-            if (g < G && slot_of[g] != NO_SLOT) {
-                lists[run[slot_of[g]]++] = o;
+            const uint32_t s = pslot[o * K + j];
+            if (s != NO_SLOT) {
+                lists[run[s]++] = o;
             }
         }
-    });
+    }
 
-    // ---- barrier: every core's counts and lists are in its L1
-    asm volatile("fence" ::: "memory");
+    // ---- barrier over all workers (round 1, 2, ...): what each wrote before it is in place after it
     const uint32_t arrive_l1 = get_semaphore(SEM_ARRIVE);
     const uint32_t go_l1 = get_semaphore(SEM_GO);
-    noc_semaphore_inc(core_noc(0, arrive_l1), 1);
-    if (me == 0) {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrive_l1), NUM_CORES);
-        for (uint32_t c = 0; c < NUM_CORES; ++c) {
-            noc_semaphore_inc(core_noc(c, go_l1), 1);
+    const auto barrier = [&](uint32_t round) {
+        noc.async_write_barrier();
+        asm volatile("fence" ::: "memory");
+        const uint32_t xy0 = get_common_arg_val<uint32_t>(CORE_ARGS);
+        noc_semaphore_inc(get_noc_addr(xy0 & 0xFFFF, xy0 >> 16, arrive_l1), 1);
+        if (me == 0) {
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrive_l1), NV * round);
+            for (uint32_t c = 0; c < NUM_CORES; ++c) {
+                const uint32_t xy = get_common_arg_val<uint32_t>(CORE_ARGS + c);
+                noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, go_l1), 1);
+            }
         }
-    }
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_l1), 1);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_l1), round);
+        asm volatile("fence" ::: "memory");
+    };
+    barrier(1);
 
-    // ---- 2. plan
-    for (uint32_t c = 0; c < P; ++c) {
-        noc_async_read(core_noc(c, base + O_COUNTS), base + O_ALL + c * W * 4, W * 4);
-    }
-    noc_async_read_barrier();
-    asm volatile("fence" ::: "memory");
-    for (uint32_t s = 0; s < L; ++s) {
-        uint32_t t = 0;
+    // ---- 2. column sums: words [4 g, 4 g + 4) of the chunks' count rows
+    for (uint32_t g = me; g < W / 4; g += NV) {
         for (uint32_t c = 0; c < P; ++c) {
-            t += all[c * W + s];
+            noc_async_read(worker_noc(c, O_COUNTS + g * 16), base + O_COLUMN + c * 16, 16);
         }
-        total[s] = t;
-        here[s] = t;
+        noc_async_read_barrier();
+        asm volatile("fence" ::: "memory");
+        uint32_t sum[4] = {0, 0, 0, 0};
+        for (uint32_t c = 0; c < P; ++c) {  // each chunk's words -> the sums of the chunks before it
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t v = col[c * 4 + i];
+                col[c * 4 + i] = sum[i];
+                sum[i] += v;
+            }
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            col[P * 4 + i] = sum[i];
+        }
+        asm volatile("fence" ::: "memory");
+        for (uint32_t c = 0; c < P; ++c) {
+            noc_async_write(base + O_COLUMN + c * 16, worker_noc(c, O_BEFORE + g * 16), 16);
+        }
+        for (uint32_t v = 0; v < NV; ++v) {
+            noc_async_write(base + O_COLUMN + P * 16, worker_noc(v, O_TOTAL + g * 16), 16);
+        }
+        noc_async_write_barrier();
+    }
+    barrier(2);
+
+    // ---- 3. plan
+    for (uint32_t s = 0; s < L; ++s) {
+        here[s] = total[s];
     }
     if constexpr (R > 1) {
         uint32_t load[R], moves[R];
         for (uint32_t q = 0; q < R; ++q) {
-            uint32_t t = 0;
-            for (uint32_t c = 0; c < P; ++c) {
-                t += all[c * W + L + q];
-            }
-            load[q] = t;
+            load[q] = total[L + q];
         }
         moe_ring::flow<R>(load, moves);
         const uint32_t own = owner(table[0]);
         const uint32_t prev = (own + R - 1) % R;
         // per group: its experts by decreasing pairs (ties: lower global id), the first that still fit move on
-        uint32_t* order = run;
         for (uint32_t half = 0; half < 2; ++half) {
             const uint32_t group = half == 0 ? own : prev;
             uint32_t m = 0;
@@ -291,10 +337,20 @@ void kernel_main() {
     }
 
     // ---- x_row_index: slot s's rows, chunk by chunk
-    for (uint32_t s = me; s < L; s += NUM_CORES) {
+    for (uint32_t s = me; s < L; s += NV) {
         if (here[s] == 0) {
             continue;
         }
+        // per chunk: the 16 bytes holding its count of slot s, and the 16 holding the slot's first list entry
+        for (uint32_t c = 0; c < P; ++c) {
+            noc_async_read(worker_noc(c, O_COUNTS + (s / 4) * 16), base + O_COLUMN + c * 32, 16);
+            noc_async_read(worker_noc(c, O_STARTS + (s / 4) * 16), base + O_COLUMN + c * 32 + 16, 16);
+        }
+        noc_async_read_barrier();
+        asm volatile("fence" ::: "memory");
+        const auto count_of = [&](uint32_t c) { return col[c * 8 + s % 4]; };
+        const auto first_of = [&](uint32_t c) { return col[c * 8 + 4 + s % 4]; };
+
         uint32_t written = 0, buffered = 0;
         const auto flush = [&](uint32_t entries) {
             asm volatile("fence" ::: "memory");
@@ -308,26 +364,40 @@ void kernel_main() {
             written += entries;
             buffered = 0;
         };
-        for (uint32_t c = 0; c < P; ++c) {
-            const uint32_t n = all[c * W + s];
-            if (n == 0) {
-                continue;
+        // the chunks' lists of slot s, a buffer-full at a time
+        for (uint32_t c0 = 0; c0 < P;) {
+            uint32_t c1 = c0, used = 0;
+            for (; c1 < P; ++c1) {
+                const uint32_t n = count_of(c1);
+                const uint32_t start = first_of(c1) * 2, aligned = start & ~15u;
+                const uint32_t bytes = n == 0 ? 0 : round16(start + n * 2) - aligned;
+                if (used + bytes > GATHER_IN_BYTES && c1 > c0) {
+                    break;
+                }
+                if (bytes > 0) {
+                    noc_async_read(worker_noc(c1, O_LISTS + aligned), base + O_GATHER_IN + used, bytes);
+                }
+                used += bytes;
             }
-            uint32_t first = 0;
-            for (uint32_t q = 0; q < s; ++q) {
-                first += all[c * W + q];
-            }
-            const uint32_t start = first * 2, aligned = start & ~15u;
-            noc_async_read(core_noc(c, base + O_LISTS + aligned), base + O_GATHER_IN, round16(start + n * 2) - aligned);
             noc_async_read_barrier();
             asm volatile("fence" ::: "memory");
-            const uint16_t* src = reinterpret_cast<const uint16_t*>(base + O_GATHER_IN + (start - aligned));
-            for (uint32_t i = 0; i < n; ++i) {
-                gather_out[buffered++] = c * C + src[i];
-                if (buffered == GATHER_ENTRIES) {
-                    flush(GATHER_ENTRIES);
+            used = 0;
+            for (uint32_t c = c0; c < c1; ++c) {
+                const uint32_t n = count_of(c);
+                if (n == 0) {
+                    continue;
                 }
+                const uint32_t start = first_of(c) * 2, aligned = start & ~15u;
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(base + O_GATHER_IN + used + (start - aligned));
+                for (uint32_t i = 0; i < n; ++i) {
+                    gather_out[buffered++] = c * C + src[i];
+                    if (buffered == GATHER_ENTRIES) {
+                        flush(GATHER_ENTRIES);
+                    }
+                }
+                used += round16(start + n * 2) - aligned;
             }
+            c0 = c1;
         }
         if (buffered > 0) {
             flush(round16(buffered));
@@ -335,28 +405,52 @@ void kernel_main() {
     }
 
     // ---- combine_row_index: this chunk's pairs, in the same order as the lists
-    if (me < P) {
-        for (uint32_t s = 0; s < L; ++s) {
-            uint32_t before = 0;
-            for (uint32_t c = 0; c < me; ++c) {
-                before += all[c * W + s];
-            }
-            run[s] = offset[s] + before;
+    for (uint32_t s = 0; s < L; ++s) {
+        run[s] = offset[s] + before[s];
+    }
+    const uint32_t staging = base + O_OUT_ROWS;
+    for (uint32_t o = 0; o < rows; ++o) {
+        if (o % 32 == 0) {
+            noc.async_write_barrier();  // the previous batch's rows have left the staging rows
         }
-        for_rows([&](uint32_t o, const uint32_t* ids) {
-            if (o % B == 0) {
-                noc.async_write_barrier();  // the previous batch's rows have left the staging rows
+        const uint32_t staged = staging + (o % 32) * ROW_STRIDE;
+        uint32_t* out = reinterpret_cast<uint32_t*>(staged);
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t s = pslot[o * K + j];
+            out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
+        }
+        const uint32_t row = row0 + o;
+        if constexpr (IDS_FACES) {
+            // whole tile-aligned batches: rows 0-15 to face 0, 16-31 to face 2 (columns K-15: SKIP)
+            for (uint32_t j = K; j < 16; ++j) {
+                out[j] = SKIP;
             }
-            const uint32_t staged = base + O_OUT_ROWS + (o % B) * ROW_STRIDE;
-            uint32_t* out = reinterpret_cast<uint32_t*>(staged);
-            for (uint32_t j = 0; j < K; ++j) {
-                const uint32_t g = ids[j];
-                const uint32_t s = g < G ? slot_of[g] : NO_SLOT;
-                out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
+            if (o % 32 == 31) {
+                asm volatile("fence" ::: "memory");
+                const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(staging + f * 1024),
+                        cri_acc,
+                        1024,
+                        {},
+                        {.page_id = page, .offset_bytes = f * 2048});
+                }
             }
+        } else if constexpr (IDS_TILED) {
             asm volatile("fence" ::: "memory");
-            noc.async_write(CoreLocalMem<uint32_t>(staged), cri_acc, K * 4, {}, {.page_id = row0 + o});
-        });
+            const uint32_t t = row % IDS_T;
+            noc.async_write(
+                CoreLocalMem<uint32_t>(staged),
+                cri_acc,
+                K * 4,
+                {},
+                {.page_id = (row / IDS_T) * IDS_T_TILES + t / 32,
+                 .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64});
+        } else {
+            asm volatile("fence" ::: "memory");
+            noc.async_write(CoreLocalMem<uint32_t>(staged), cri_acc, K * 4, {}, {.page_id = row});
+        }
     }
     noc.async_write_barrier();
     noc_async_atomic_barrier();

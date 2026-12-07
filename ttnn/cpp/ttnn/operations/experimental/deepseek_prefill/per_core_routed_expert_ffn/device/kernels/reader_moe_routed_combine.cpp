@@ -45,6 +45,12 @@ constexpr uint32_t W_STRIDE = 2 * ROW_STRIDE;  // per token: up to 32 words of w
 // whole tiles per head: a token tile's routing is whole faces, read as [column face][32 rows][64 bytes]
 constexpr bool W_FACES = W_TILED && W_T % 32 == 0;
 constexpr uint32_t W_COLUMN_FACES = (2 * K + 15) / 16;
+// index_tiled: combine_row_index is a UINT32 TILE [..., T, K] (moe_routing_index's output for tiled ids); with whole
+// tiles per T a token tile's rows are faces 0 and 2, read as 32 rows of 64 bytes
+constexpr bool I_TILED = get_named_compile_time_arg_val("index_tiled") != 0;
+constexpr uint32_t I_T = get_named_compile_time_arg_val("index_rows");
+constexpr uint32_t I_T_TILES = (I_T + 31) / 32;
+constexpr bool I_FACES = I_TILED && I_T % 32 == 0;
 // scratch layout (bytes)
 constexpr uint32_t O_INDEX = get_named_compile_time_arg_val("o_index");    // 32 combine_row_index rows
 constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");  // 32 weight rows
@@ -101,9 +107,32 @@ void kernel_main() {
                 }
             }
         }
+        if constexpr (I_FACES) {
+            static_assert(ROW_STRIDE == 64);
+            const uint32_t page = (t0 / I_T) * I_T_TILES + (t0 % I_T) / 32;
+            for (uint32_t h = 0; h < 2; ++h) {
+                noc.async_read(
+                    index_acc,
+                    CoreLocalMem<uint32_t>(base + O_INDEX + h * 1024),
+                    1024,
+                    {.page_id = page, .offset_bytes = h * 2048},
+                    {});
+            }
+        }
         for (uint32_t i = 0; i < tokens; ++i) {
-            noc.async_read(
-                index_acc, CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
+            if constexpr (I_TILED && !I_FACES) {
+                const uint32_t row = t0 + i, t = row % I_T;
+                noc.async_read(
+                    index_acc,
+                    CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE),
+                    K * 4,
+                    {.page_id = (row / I_T) * I_T_TILES + t / 32,
+                     .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64},
+                    {});
+            } else if constexpr (!I_TILED) {
+                noc.async_read(
+                    index_acc, CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
+            }
             if constexpr (W_TILED && !W_FACES) {
                 // row t of a tile: columns 0-15 in face (t / 16) * 2, 16-31 in the next face, 64 bytes each
                 const uint32_t row = t0 + i, t = row % W_T;

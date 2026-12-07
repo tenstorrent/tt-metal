@@ -512,8 +512,9 @@ def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
     x_rows = dev(mesh_device, case.x.reshape(-1, case.d), ttnn.bfloat16)
     w = [dev(mesh_device, t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in case.w]
     ys = case.experts_out(mesh_device, x_rows, index, table, w)
+    assert index_packed[3].layout == ttnn.TILE_LAYOUT
     outs = [
-        ttnn.to_torch(ttnn.experimental.deepseek_prefill.moe_routed_combine(ys, index[3], wt, dtype=ttnn.float32))
-        for wt in (weights, routing)
+        ttnn.to_torch(ttnn.experimental.deepseek_prefill.moe_routed_combine(ys, cri_t, wt, dtype=ttnn.float32))
+        for cri_t, wt in ((index[3], weights), (index[3], routing), (index_packed[3], routing))
     ]
-    assert torch.equal(outs[0], outs[1]), "combine"
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2]), "combine"

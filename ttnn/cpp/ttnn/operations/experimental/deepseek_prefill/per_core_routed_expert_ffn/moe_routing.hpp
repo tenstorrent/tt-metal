@@ -69,7 +69,8 @@ ttnn::Tensor moe_router_packed(
 //   expert_token_counts [1, num_experts], expert_region_offsets [1, num_experts]: the rows each local expert computes
 //     here and its first output row (regions packed, 16-row aligned; 0 for the other experts),
 //   x_row_index [1, entries]: per output row, the token row it reads (rows of an expert in token order),
-//   combine_row_index [..., k]: per (row, choice) its output row, or 0xFFFFFFFF if it is not computed here.
+//   combine_row_index [..., k]: per (row, choice) its output row, or 0xFFFFFFFF if it is not computed here (UINT32
+//     TILE when the indices are moe_router_packed's tiled routing).
 // ring_size > 1: ring balancing. Global expert g belongs to device (g / experts_per_device) % ring_size; each device's
 // table lists its own experts first, then its ring predecessor's (whose weights it also holds), and indices hold every
 // row's routing (the same on all devices). Per call a ring flow over the devices' loads moves the largest whole
@@ -106,8 +107,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
 // Combine (Blackhole): out[r] = sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]] over the pairs
 // whose row index is inside the expert outputs (rows past them are not read). expert_outputs: bf16 ROW_MAJOR
 // [rows, d] partial outputs with the same rows (hidden slices of the experts: each pair's partial rows get its
-// weight), or one full output. combine_row_index / weights [..., k] uint32 / fp32 ROW_MAJOR. fp32 accumulation, the
-// weights exact (fp32 fused multiply-adds). Returns [N, d] TILE (N = rows of combine_row_index), bf16 or fp32.
+// weight), or one full output. combine_row_index / weights [..., k] uint32 / fp32 ROW_MAJOR (or moe_routing_index's
+// tiled combine_row_index, moe_router_packed's routing as the weights). fp32 accumulation, the weights exact (fp32
+// fused multiply-adds). Returns [N, d] TILE (N = rows of combine_row_index), bf16 or fp32.
 ttnn::Tensor moe_routed_combine(
     const std::vector<ttnn::Tensor>& expert_outputs,
     const ttnn::Tensor& combine_row_index,
