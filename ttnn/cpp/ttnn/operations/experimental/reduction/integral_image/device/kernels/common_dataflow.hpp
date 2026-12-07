@@ -10,13 +10,12 @@
 
 #include "common.hpp"
 
-template <typename addr_gen_t>
+template <typename DFB, typename addr_gen_t>
 FORCE_INLINE void write_to_dram(
-    uint32_t cb, const addr_gen_t& addr_gtor, uint32_t write_tile_id, uint32_t num_tiles = ONE_TILE) {
-    const ReadCBGuard read_guard{cb, num_tiles};
+    DFB& cb_obj, const addr_gen_t& addr_gtor, uint32_t write_tile_id, uint32_t num_tiles = ONE_TILE) {
+    const ReadCBGuard read_guard{cb_obj, num_tiles};
 
     const Noc noc;
-    const DataflowBuffer cb_obj(static_cast<uint16_t>(cb));
     noc.async_write(
         cb_obj,
         addr_gtor,
@@ -26,13 +25,12 @@ FORCE_INLINE void write_to_dram(
     noc.async_write_barrier();
 }
 
-template <typename addr_gen_type>
+template <typename DFB, typename addr_gen_type>
 FORCE_INLINE void load_from_dram(
-    uint32_t cb, const addr_gen_type& addr_gtor, uint32_t read_tile_id, uint32_t num_tiles = ONE_TILE) {
-    const WriteCBGuard write_guard{cb, num_tiles};
+    DFB& cb_obj, const addr_gen_type& addr_gtor, uint32_t read_tile_id, uint32_t num_tiles = ONE_TILE) {
+    const WriteCBGuard write_guard{cb_obj, num_tiles};
 
     const Noc noc;
-    const DataflowBuffer cb_obj(static_cast<uint16_t>(cb));
     noc.async_read(
         addr_gtor,
         cb_obj,
