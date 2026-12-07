@@ -1922,6 +1922,19 @@ class UNPACK_TRANS_WITHIN_FACE(RuntimeParameter):
 
 
 @dataclass
+class UNPACK_REINIT_PERIOD(RuntimeParameter):
+    """Tiles between unpack_A_init calls inside the unpack loop; 0 inits once, before it."""
+
+    unpack_reinit_period: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t UNPACK_REINIT_PERIOD = {self.unpack_reinit_period};"
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return f"std::uint32_t UNPACK_REINIT_PERIOD;", "I"
+
+
+@dataclass
 class NARROW_TILE(RuntimeParameter):
     narrow_tile: NarrowTile = NarrowTile.No
 

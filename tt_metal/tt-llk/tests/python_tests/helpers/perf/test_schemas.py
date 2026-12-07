@@ -2170,7 +2170,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_tilize": "perf_unpack_tilize"},
     },
     "perf_unpack_transpose": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -2189,6 +2189,7 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "tile_cnt",
+            "unpack_reinit_period",
             "unpack_to_dest",
             "unpack_transpose_faces",
             "unpack_transpose_within_face",

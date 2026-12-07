@@ -227,6 +227,7 @@ DB_SCHEMA = [
     Column("sort_mode", "string", True, "configuration"),
     Column("tail_elements", "int64", True, "configuration"),
     Column("unpack_full_transpose", "bool", True, "configuration"),
+    Column("unpack_reinit_period", "int64", True, "configuration"),
     Column("unpack_transpose_faces", "string", True, "configuration"),
     Column("unpack_transpose_within_face", "string", True, "configuration"),
     Column("up", "string", True, "configuration"),

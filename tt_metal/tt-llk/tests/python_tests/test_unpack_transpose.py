@@ -28,6 +28,7 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_TILES_IN_BLOCK,
     TILE_COUNT,
+    UNPACK_REINIT_PERIOD,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
 )
@@ -102,6 +103,7 @@ def _run_unpack_transpose(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    unpack_reinit_period=0,
 ):
     _skip_unsupported(
         unpack_transpose_faces,
@@ -158,6 +160,7 @@ def _run_unpack_transpose(
             UNPACK_TRANS_FACES(unpack_transpose_faces),
             UNPACK_TRANS_WITHIN_FACE(unpack_transpose_within_face),
             LOOP_FACTOR(loop_factor),
+            UNPACK_REINIT_PERIOD(unpack_reinit_period),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

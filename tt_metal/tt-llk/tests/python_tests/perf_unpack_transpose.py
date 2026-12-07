@@ -12,6 +12,8 @@ from helpers.perf.core import ALL_PERF_RUN_TYPES
     **_func.UNPACK_TRANSPOSE_SWEEP,
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
+    # Tiles between unpack_A_init calls: 0 inits once, 1 before every tile, 2 before every other tile.
+    unpack_reinit_period=[0, 1, 2],
     is_perf=[True],
 )
 def test_perf_unpack_transpose(
@@ -22,6 +24,7 @@ def test_perf_unpack_transpose(
     input_dimensions,
     run_types,
     loop_factor,
+    unpack_reinit_period,
     is_perf,
 ):
     _func._run_unpack_transpose(
@@ -31,6 +34,7 @@ def test_perf_unpack_transpose(
         input_dimensions,
         run_types=run_types,
         loop_factor=loop_factor,
+        unpack_reinit_period=unpack_reinit_period,
         is_perf=is_perf,
         perf_report=perf_report,
     )
