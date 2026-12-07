@@ -327,6 +327,67 @@ TEST_F(MulUnaryPostActivationFixture, UsesFloatKernelOnFp32Dst) {
         "add(int32, int32) with [TYPECAST(INT32->FLOAT32), MUL_UNARY_SFPU 2.5]");
 }
 
+// Where DST holds INT32 or UINT32, a MUL_UNARY_SFPU activation runs the integer kernel and wraps mod 2^32. The scalars
+// are passed as integers, so 16777217 and UINT32_MAX reach the kernel exactly.
+TEST_F(MulUnaryPostActivationFixture, UsesIntegerKernelOnIntegerDst) {
+    const auto a_bits = mul_int::make_input_bits();
+    const std::vector<uint32_t> b_bits(a_bits.rbegin(), a_bits.rend());
+    const std::vector<int32_t> a_int(a_bits.begin(), a_bits.end());
+    const std::vector<int32_t> b_int(b_bits.begin(), b_bits.end());
+    const auto a_int32 = mul_int::make_tensor(device_, a_int, DataType::INT32);
+    const auto b_int32 = mul_int::make_tensor(device_, b_int, DataType::INT32);
+    const auto a_uint32 = mul_int::make_tensor(device_, a_bits, DataType::UINT32);
+    const auto b_uint32 = mul_int::make_tensor(device_, b_bits, DataType::UINT32);
+
+    const auto check = [&](const Tensor& output, DataType dtype, auto expected_fn, const char* name) {
+        ASSERT_EQ(output.dtype(), dtype) << name;
+        std::vector<uint32_t> values;
+        if (dtype == DataType::INT32) {
+            const auto int_values = output.cpu().to_vector<int32_t>();
+            values.assign(int_values.begin(), int_values.end());
+        } else {
+            values = output.cpu().to_vector<uint32_t>();
+        }
+        ASSERT_EQ(values.size(), a_bits.size()) << name;
+        size_t mismatches = 0;
+        for (size_t i = 0; i < a_bits.size(); ++i) {
+            const uint32_t expected = expected_fn(a_bits[i], b_bits[i]);
+            if (values[i] != expected) {
+                if (mismatches < 8) {
+                    ADD_FAILURE() << name << ": got " << values[i] << ", expected " << expected << " for (" << a_bits[i]
+                                  << ", " << b_bits[i] << ")";
+                }
+                ++mismatches;
+            }
+        }
+        EXPECT_EQ(mismatches, 0u) << name;
+    };
+
+    const std::array<EltwiseUnaryWithParam, 1> mul_neg3 = {EltwiseUnaryWithParam{UnaryOpType::MUL_UNARY_SFPU, -3}};
+    check(
+        ttnn::add(a_int32, b_int32, std::nullopt, std::nullopt, std::nullopt, mul_neg3),
+        DataType::INT32,
+        [](uint32_t a, uint32_t b) { return (a + b) * static_cast<uint32_t>(-3); },
+        "add(int32, int32), post MUL_UNARY_SFPU -3");
+
+    const std::array<EltwiseUnaryWithParam, 1> mul_max = {
+        EltwiseUnaryWithParam{UnaryOpType::MUL_UNARY_SFPU, mul_int::kUint32Max}};
+    check(
+        ttnn::add(a_uint32, b_uint32, std::nullopt, std::nullopt, std::nullopt, mul_max),
+        DataType::UINT32,
+        [](uint32_t a, uint32_t b) { return (a + b) * mul_int::kUint32Max; },
+        "add(uint32, uint32), post MUL_UNARY_SFPU UINT32_MAX");
+
+    // Integer multiply in the binary op and in the lhs activation, in one kernel.
+    const std::array<EltwiseUnaryWithParam, 1> mul_big = {
+        EltwiseUnaryWithParam{UnaryOpType::MUL_UNARY_SFPU, int32_t{16777217}}};
+    check(
+        ttnn::multiply(a_int32, b_int32, std::nullopt, std::nullopt, std::nullopt, {}, mul_big),
+        DataType::INT32,
+        [](uint32_t a, uint32_t b) { return a * 16777217u * b; },
+        "multiply(int32, int32), lhs MUL_UNARY_SFPU 16777217");
+}
+
 class AlphaIntegerRejectionFixture : public TTNNFixtureWithSuiteDevice<AlphaIntegerRejectionFixture> {};
 
 // addalpha / subalpha apply alpha through MUL_UNARY_SFPU, which accepts integer inputs, so they reject them themselves.
@@ -364,6 +425,31 @@ TEST_F(AlphaIntegerRejectionFixture, RejectsNonFloatingPointInputs) {
     const auto output = ttnn::addalpha(bf16_tensor, bf16_tensor, 3.0f).cpu().to_vector<bfloat16>();
     for (const auto value : output) {
         ASSERT_EQ(static_cast<float>(value), 28.0f);
+    }
+}
+
+class AngleConversionIntegerRejectionFixture
+    : public TTNNFixtureWithSuiteDevice<AngleConversionIntegerRejectionFixture> {};
+
+// deg2rad / rad2deg multiply by a fractional constant through MUL_UNARY_SFPU, which accepts integer inputs, so they
+// reject them themselves rather than fail on a scalar the caller never passed.
+TEST_F(AngleConversionIntegerRejectionFixture, RejectsNonFloatingPointInputs) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    const auto int32_tensor =
+        mul_int::make_tensor(device_, std::vector<int32_t>(mul_int::kNumElements, 180), DataType::INT32);
+    const auto uint32_tensor =
+        mul_int::make_tensor(device_, std::vector<uint32_t>(mul_int::kNumElements, 180u), DataType::UINT32);
+
+    for (const Tensor* tensor : {&int32_tensor, &uint32_tensor}) {
+        EXPECT_THAT(
+            [&] { ttnn::deg2rad(*tensor); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("deg2rad requires a floating-point input")))
+            << tensor->dtype();
+        EXPECT_THAT(
+            [&] { ttnn::rad2deg(*tensor); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("rad2deg requires a floating-point input")))
+            << tensor->dtype();
     }
 }
 
