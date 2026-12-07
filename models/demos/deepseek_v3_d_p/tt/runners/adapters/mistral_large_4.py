@@ -39,7 +39,6 @@ PENDING_FEATURES = (
     ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
     ("tt_metal_tracker-5nmd.2.8", "SSMax query scaling and LeRoPE"),
     ("tt_metal_tracker-5nmd.2.9", "indexer queries from the hidden state, and the indexer of a NoPE layer"),
-    ("tt_metal_tracker-5nmd.2.10", "softmax top-4 router on the MoE block"),
 )
 
 
