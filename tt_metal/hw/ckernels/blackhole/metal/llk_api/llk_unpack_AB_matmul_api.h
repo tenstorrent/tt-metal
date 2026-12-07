@@ -168,6 +168,17 @@ inline void llk_unpack_AB_matmul_set_in1_column_stride(
     _llk_unpack_AB_matmul_set_in1_column_stride_(tile_size, stride_tiles);
 }
 
+// False when no unpack format of the kernel has 8 bits per datum or less: the 8-bit stream then folds away even in a
+// kernel whose operand ids are run-time values.
+constexpr bool llk_unpack_AB_matmul_kernel_has_narrow_format() {
+    for (const std::uint8_t format : unpack_src_format) {
+        if (_llk_unpack_AB_matmul_narrow_format_(format)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 template <std::uint32_t auto_ttsync = false, std::uint32_t stream_z = 0, std::uint32_t reuse_dir = 0>
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     const std::uint32_t operandA,
@@ -185,6 +196,9 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     [[maybe_unused]] const std::uint32_t unpB_face_r_dim = get_operand_face_r_dim(operandB_id);
 
     const bool reuse_a = ct_dim >= rt_dim;
+    constexpr std::uint32_t dest_max_tiles =
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>();
+    constexpr bool may_stream_narrow = !LLK_SIZE_MODE && dest_max_tiles > 8 && llk_unpack_AB_matmul_kernel_has_narrow_format();
     [[maybe_unused]] const bool partial_face_a = get_operand_partial_face(operandA_id);
     [[maybe_unused]] const bool partial_face_b = get_operand_partial_face(operandB_id);
 
@@ -218,13 +232,33 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         StateVal<Operand<Exu::Unpack>::NumFacesA>(unpA_num_faces),
         StateVal<Operand<Exu::Unpack>::NumFacesB>(unpB_num_faces)));
 
-    llk_unpack_AB_matmul_init_impl<auto_ttsync, false, stream_z, reuse_dir>(
-        transpose,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        get_operand_tensor_shape(operandB_id),   // in0 -> SrcB
-        get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
+    // a forced reuse direction streams on the default body; reuse_dir 3 streams narrow when the init kept ct_dim >= rt_dim
+    if ((reuse_dir == 0 || (reuse_dir == 3 && matmul_runtime_reuse_a == (ct_dim >= rt_dim))) && may_stream_narrow &&
+        _llk_unpack_AB_matmul_stream_narrow_(
+            ct_dim,
+            rt_dim,
+            unpack_src_format[operandA_id],
+            unpack_src_format[operandB_id],
+            dest_max_tiles,
+            unpB_face_r_dim,
+            MATH_FIDELITY == ckernel::MathFidelity::HiFi4,
+            MATH_FIDELITY == ckernel::MathFidelity::LoFi)) {
+        llk_unpack_AB_matmul_init_impl<auto_ttsync, true /*stream_narrow*/, 0 /*stream_z*/, 0 /*reuse_dir*/>(
+            transpose,
+            ct_dim,
+            rt_dim,
+            kt_dim,
+            get_operand_tensor_shape(operandB_id),   // in0 -> SrcB
+            get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
+    } else {
+        llk_unpack_AB_matmul_init_impl<auto_ttsync, false, stream_z, reuse_dir>(
+            transpose,
+            ct_dim,
+            rt_dim,
+            kt_dim,
+            get_operand_tensor_shape(operandB_id),   // in0 -> SrcB
+            get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
+    }
 }
 
 template <

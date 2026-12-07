@@ -39,6 +39,32 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
 }
 
 /**
+ * Whether a source data format holds 8 bits per datum or less (the formats the 8-bit stream body serves).
+ *
+ * @param unpack_src_format: The unpacker source format of a CB (a DataFormat value).
+ * @return true for Bfp8, Bfp4, Bfp2 (and their _b forms), Lf8, Fp8_e4m3, Int8 and UInt8.
+ */
+inline constexpr bool _llk_unpack_AB_matmul_narrow_format_(const std::uint32_t unpack_src_format)
+{
+    switch (unpack_src_format)
+    {
+        case to_underlying(DataFormat::Bfp8):
+        case to_underlying(DataFormat::Bfp8_b):
+        case to_underlying(DataFormat::Bfp4):
+        case to_underlying(DataFormat::Bfp4_b):
+        case to_underlying(DataFormat::Bfp2):
+        case to_underlying(DataFormat::Bfp2_b):
+        case to_underlying(DataFormat::Lf8):
+        case to_underlying(DataFormat::Fp8_e4m3):
+        case to_underlying(DataFormat::Int8):
+        case to_underlying(DataFormat::UInt8):
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
  * @brief Program the matmul's unpack MOP: template 0 without B or halo, every MOP register written as main writes it.
  *
  * @param context_0_instr: The instruction the MOP runs while the config context is 0.
@@ -48,6 +74,135 @@ inline void _llk_unpack_AB_matmul_program_mop_(const std::uint32_t context_0_ins
 {
     ckernel_unpack_template tmp = ckernel_unpack_template(false, false, context_0_instr, 0, 0, 0, context_1_instr, 0, 0);
     tmp.program();
+}
+
+/**
+ * Whether the operand a matmul streams holds 8 bits per datum or less: the stream_narrow template argument of @ref _llk_unpack_AB_matmul_init_.
+ * @param dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles); only
+ *                        a full-sync 16-bit DEST (16 tiles) takes the 8-bit body, since at half sync it delays
+ *                        every DEST section wherever the math thread bounds the matmul.
+ * @param unpB_face_r_dim: Face rows of in0; a tile of 4 rows or fewer with fewer than 8 tiles in a row runs the math thread
+ *                         at its floor on the default body, which the 8-bit body only delays, and a tile of 8 rows keeps the
+ *                         default body, which streams it faster.
+ * @param hifi4: A single tile at HiFi4 is bound by the math thread, which the 8-bit body only delays.
+ * @param lofi: A column of tiles streamed through SrcB at LoFi reads slower on the 8-bit body than on main's.
+ */
+inline constexpr bool _llk_unpack_AB_matmul_stream_narrow_(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t unpA_src_format,
+    const std::uint32_t unpB_src_format,
+    const std::uint32_t dest_max_tiles,
+    const std::uint32_t unpB_face_r_dim = 16,
+    const bool hifi4                    = false,
+    const bool lofi                     = false)
+{
+    return dest_max_tiles > 8 && (unpB_face_r_dim > 8 || (unpB_face_r_dim <= 4 && ct_dim >= 8)) && !(hifi4 && ct_dim == 1 && rt_dim == 1) &&
+           !(lofi && ct_dim == 1 && rt_dim > 1) &&
+           ((ct_dim >= rt_dim) ? _llk_unpack_AB_matmul_narrow_format_(unpA_src_format) : _llk_unpack_AB_matmul_narrow_format_(unpB_src_format));
+}
+
+// The instruction counts of the streamed tile body below; the MOP config sums them for the replay length
+inline constexpr std::uint32_t narrow_group_len_partial = 4; // UNPACR_NOP, two UNPACR, SETADCZW
+inline constexpr std::uint32_t narrow_group_len_full    = 1; // one UNPACR
+inline constexpr std::uint32_t narrow_advance_len       = 3; // STALLWAIT, WRCFG, CFGSHIFTMASK, or three NOPs
+inline constexpr std::uint32_t narrow_nop_len           = 1; // the closing NOP
+
+/**
+ * Record the 8-bit replay body for one streamed tile of a matmul row: the UNPACR group, the address advance and the NOP.
+ *
+ * @tparam SRC: The unpacker source, p_srcs::SrcA or p_srcs::SrcB.
+ * @tparam CFG_REG: The base address config register of the config context the copy of the body serves.
+ * @tparam STRIDE_GPR: The GPR that holds the tile size, copied to SCRATCH_SEC0_val for each tile's address step.
+ * @tparam ADVANCE: true advances the base address (CFGSHIFTMASK); false keeps the length with NOPs (kernel broadcast of 1).
+ * @param partial_face: Unpack the tile face by face (a tile shorter than 32 rows).
+ */
+template <std::uint32_t SRC, std::uint32_t CFG_REG, std::uint32_t STRIDE_GPR, bool ADVANCE>
+inline void _llk_unpack_AB_matmul_narrow_tile_body_(const bool partial_face)
+{
+    if (partial_face)
+    {
+        TTI_UNPACR_NOP(SRC, 0, 0, 0 /*Set Dvalid*/, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+        TTI_UNPACR(SRC, 0b00010001, 0, 0, 0, 1 /*Set OvrdThreadId*/, 0 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0 /* Set ContextIdInc */, 0, 0, 1);
+        TTI_UNPACR(SRC, 0b00010001, 0, 0, 0, 1 /*Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0 /* Set ContextIdInc */, 0, 0, 1);
+        TTI_SETADCZW((SRC == p_srcs::SrcA) ? p_setadc::UNP_A : p_setadc::UNP_B, 0, 0, 0, 0, 0b0101);
+    }
+    else
+    {
+        TTI_UNPACR(SRC, 0, 0, 0, 0, 1 /*Set OvrdThreadId*/, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0 /* Set ContextIdInc */, 0, 0, 1);
+    }
+
+    if constexpr (ADVANCE)
+    {
+        // CFG_REG += SCRATCH_SEC0_val; the stride is copied from the GPR every tile, so it follows a data format reconfig
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(STRIDE_GPR, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
+        TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0, CFG_REG);
+    }
+    else
+    {
+        // keep the length of the address advance
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+    }
+    // The config write takes two cycles and the next UNPACR must see the new base address.
+    TTI_NOP;
+}
+
+/**
+ * The 8-bit form of @ref _llk_unpack_AB_matmul_mop_config_: the streamed operand's address advances with one
+ * CFGSHIFTMASK per tile.
+ *
+ * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled; only 0 or 1 here).
+ * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled; only 0 or 1 here).
+ * @param ct_dim: Number of column tiles in the output block; ct_dim >= rt_dim streams in1 (SrcA), else in0 (SrcB).
+ * @param rt_dim: Number of row tiles in the output block.
+ * @param unpA_partial_face: in1 is unpacked face by face.
+ * @param unpB_partial_face: in0 is unpacked face by face.
+ */
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+inline void _llk_unpack_AB_matmul_narrow_mop_config_(
+    const std::uint32_t ct_dim, const std::uint32_t rt_dim, const bool unpA_partial_face, const bool unpB_partial_face)
+{
+    const bool reuse_a             = ct_dim >= rt_dim;
+    const bool stream_partial_face = reuse_a ? unpA_partial_face : unpB_partial_face;
+    // two copies of the streamed tile body, one per config context: UNPACR group, address advance and NOP
+    const std::uint32_t replay_buf_run_len =
+        (stream_partial_face ? narrow_group_len_partial : narrow_group_len_full) + narrow_advance_len + narrow_nop_len;
+    const std::uint32_t replay_buf_prog_len = 2 * replay_buf_run_len;
+
+    if (reuse_a)
+    {
+        static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
+        constexpr bool advance = (kernel_broadcast_b != 1);
+        load_replay_buf(
+            0,
+            replay_buf_prog_len,
+            [unpA_partial_face]
+            {
+                _llk_unpack_AB_matmul_narrow_tile_body_<p_srcs::SrcA, THCON_SEC0_REG3_Base_address_ADDR32, p_gpr_unpack::TILE_SIZE_A, advance>(
+                    unpA_partial_face);
+                _llk_unpack_AB_matmul_narrow_tile_body_<p_srcs::SrcA, THCON_SEC0_REG3_Base_cntx1_address_ADDR32, p_gpr_unpack::TILE_SIZE_A, advance>(
+                    unpA_partial_face);
+            });
+    }
+    else
+    {
+        static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled");
+        constexpr bool advance = (kernel_broadcast_a != 1);
+        load_replay_buf(
+            0,
+            replay_buf_prog_len,
+            [unpB_partial_face]
+            {
+                _llk_unpack_AB_matmul_narrow_tile_body_<p_srcs::SrcB, THCON_SEC1_REG3_Base_address_ADDR32, p_gpr_unpack::TMP_LO, advance>(unpB_partial_face);
+                _llk_unpack_AB_matmul_narrow_tile_body_<p_srcs::SrcB, THCON_SEC1_REG3_Base_cntx1_address_ADDR32, p_gpr_unpack::TMP_LO, advance>(
+                    unpB_partial_face);
+            });
+    }
+
+    _llk_unpack_AB_matmul_program_mop_(TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), TT_OP_REPLAY(replay_buf_run_len, replay_buf_run_len, 0, 0));
 }
 
 /**
@@ -356,12 +511,14 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @brief Initialize the unpacker for a matmul (A x B) operation.
  *
  * Re-enables within-face transpose if needed, programs per-unpacker datum counts (full-tile or
- * face-by-face for partial faces), stashes kt_dim into a GPR for tile-size scaling, and programs
- * the matmul MOP.
+ * face-by-face for partial faces), stashes kt_dim into a GPR for tile-size scaling, and programs the matmul MOP
+ * with the address advance the streamed operand's format calls for.
  *
  * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
  * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
- * @tparam auto_ttsync, stream_narrow: Reserved, not read yet.
+ * @tparam auto_ttsync: Reserved: only checked by the static asserts; the metal init passes 0. Pass the same value to the execute.
+ * @tparam stream_narrow: The value of @ref _llk_unpack_AB_matmul_stream_narrow_; true advances the streamed operand's
+ *                        address with one CFGSHIFTMASK.
  * @tparam stream_z: As in @ref _llk_unpack_AB_matmul_mop_config_; pass the same value to the execute.
  * @tparam reuse_dir: As in @ref _llk_unpack_AB_matmul_mop_config_; pass the same value to the execute. A forced direction
  *                    needs the per row unpack with the default stream (stream_narrow, stream_z and auto_ttsync off).
@@ -443,7 +600,14 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
 
     static_assert(reuse_dir == 0 || (!stream_narrow && stream_z == 0 && !auto_ttsync), "a forced reuse direction runs on the per-row unpack with the default stream");
     LLK_ASSERT_BLOCK(unpack_matmul_init_reuse_a = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim));
-    _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b, stream_z, reuse_dir>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
+    if constexpr (stream_narrow)
+    {
+        _llk_unpack_AB_matmul_narrow_mop_config_<kernel_broadcast_a, kernel_broadcast_b>(ct_dim, rt_dim, unpA_partial_face, unpB_partial_face);
+    }
+    else
+    {
+        _llk_unpack_AB_matmul_mop_config_<kernel_broadcast_a, kernel_broadcast_b, stream_z, reuse_dir>(ct_dim, rt_dim, in0_tensor_shape, in1_tensor_shape);
+    }
 }
 
 /**
