@@ -1230,6 +1230,21 @@ TABLE = {
         "DS41DeviceState.take_engram_tail / note_tail, model._chain_plan + PendingIds.start; the old path). The same "
         "ids, history, tails and rows either way (host only)",
     ),
+    "HOST_UCLAMP": Setting(
+        "on",
+        ("on", "off"),
+        "UC.1 (HW.2 fix, DS41-535), read per chunk (CALL-TIME: tt/host_clamp.ensure at model load and at every "
+        "begin_chunk / begin_packed; a held model takes the run's value through hooks.batch_call_apply). The host's "
+        "schedutil governor drops a core to 2.30 / 1.50 GHz while a thread blocks (layer 1's engram wait, a sync, the "
+        "mesh mutex), and the thread runs slow for ms after it wakes. on = sched_setattr(SCHED_FLAG_KEEP_POLICY | "
+        "KEEP_PARAMS | UTIL_CLAMP_MIN, util_min 1024) on every thread of the process (dispatch workers, engram pool / "
+        "chain / worker, main, every other; new threads inherit it; the engram C++ pool and chain thread set it at "
+        "their start, tt/csrc/engram_host.cpp): schedutil asks for the top P-state whenever the thread runs. "
+        "Unprivileged; a kernel that refuses costs one warning. off = every thread back to its previous util_min (the "
+        "old path). HW.2 prototype (hw2c, 21 rounds interleaved, 131k): walls -0.7..-3.0 ms a chunk, stall rate "
+        "25.0 -> 17.9 %, lookup_pack 4.69 -> 3.61 ms. Host only: no device input, no program, no per-chunk value. "
+        "Box alternative: the performance cpufreq governor (root; owner)",
+    ),
     "GATHER_ENGINE_ALWAYS": Setting(
         "off",
         ("on", "off"),

@@ -52,6 +52,37 @@ inline void futex_wake(std::atomic<uint32_t>* addr) {
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
 
+// UC.1 (HOST_UCLAMP, tt/host_clamp.py): the util_min a pool worker or the chain thread sets on itself when it starts
+// (they start lazily, after the model load's sweep of /proc/self/task); -1 = keep what the thread inherited.
+std::atomic<int> g_uclamp_min{-1};
+
+struct SchedAttr {  // (struct sched_attr, include/uapi/linux/sched/types.h)
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+    uint32_t sched_util_min;
+    uint32_t sched_util_max;
+};
+
+inline void apply_uclamp_self() {
+#ifdef SYS_sched_setattr
+    const int v = g_uclamp_min.load(std::memory_order_relaxed);
+    if (v < 0) {
+        return;
+    }
+    SchedAttr a{};
+    a.size = sizeof(a);
+    a.sched_flags = 0x08 | 0x10 | 0x20;  // SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN
+    a.sched_util_min = static_cast<uint32_t>(v);
+    syscall(SYS_sched_setattr, 0, &a, 0);  // (best effort: the Python sweep already warned if the kernel refuses)
+#endif
+}
+
 class Pool {
 public:
     std::atomic<int64_t> spin_us{100};
@@ -110,6 +141,7 @@ private:
 
     void loop(int idx, uint32_t seen) {
         std::atomic<uint32_t>& word = slots_[idx].word;
+        apply_uclamp_self();
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
             const auto spin = std::chrono::microseconds(spin_us.load(std::memory_order_relaxed));
@@ -823,6 +855,7 @@ public:
 
 private:
     void loop() {
+        apply_uclamp_self();
         for (;;) {
             ChainJob* j;
             {
@@ -1236,4 +1269,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("chain_free", &chain_free);
     mod.def("steady_us", &steady_us);
     mod.def("set_spin_us", [](int64_t us) { pool().spin_us.store(us); });
+    mod.def("set_uclamp_min", [](int v) { g_uclamp_min.store(v); });  // (UC.1, tt/host_clamp.py)
 }

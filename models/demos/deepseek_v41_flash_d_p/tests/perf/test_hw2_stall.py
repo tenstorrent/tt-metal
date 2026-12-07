@@ -22,6 +22,10 @@ and per variant (HW2_VARIANTS, comma list; every round runs each once in a seede
              runs, instead of the P1 / P2 it decays to while the thread blocks); 0 again after the run;
     uca      uclamp_min 1024 on every thread of the process (dispatch workers, engram pool / chain / worker too);
     ucasmp   uca + the sampler (the per-sample APERF / MPERF shows the clock).
+    hcoff,   UC.1: the shipped switch HOST_UCLAMP (tt/host_clamp.py, call-time) = off / on for the whole run, the
+    hcon     untimed previous chunk included (its begin applies the value, so the timed chunks find it applied); the
+             model's clamp is put to off once before the rounds and back to the process's value after; hc variants
+             do not mix with ucm / uca / ucasmp (those reset every thread behind the model's back).
 Raw: HW2_OUT (json.gz, per cell files) + <out>.<cell>.npz (samples, schedstat per run) + <out>.maps (symbols).
 Analysis: tests/perf/hw2_tables.py <HW2_OUT>.
 
@@ -408,10 +412,25 @@ def test_hw2_stall(mesh_device, monkeypatch):
                 HS.set_uclamp_min(tid, v)
         uclamp.dirty = variant in ("ucm", "uca", "ucasmp")
 
-    uclamp.dirty = True
+    from models.demos.deepseek_v41_flash_d_p.tt import host_clamp as HC
+
+    hc = [v for v in variants if v in ("hcoff", "hcon")]
+    assert not hc or not set(variants) & {"ucm", "uca", "ucasmp"}, "hcoff / hcon do not mix with ucm / uca / ucasmp"
+    HC.apply("off")  # (the load applied the process's HOST_UCLAMP: every thread back to its previous clamp)
+    uclamp.dirty = not hc
     assert HS.set_uclamp_min(main_tid, 0), "sched_setattr(uclamp_min) refused"
 
     def one(cell, variant, level):
+        if variant not in ("hcoff", "hcon"):
+            return _one(cell, variant, level)
+        want = "on" if variant == "hcon" else "off"
+        with _pc.switch("HOST_UCLAMP", want):
+            r = _one(cell, variant, level)
+            got = HC.get_util_min(main_tid)
+            assert HC.applied() == want and got == (1024 if want == "on" else 0), (variant, HC.applied(), got)
+        return r
+
+    def _one(cell, variant, level):
         sampled = variant in ("smp", "ccd", "ucasmp") and smp["s"] is not None
         plan, base = cell.plan()
         cell.run += 1
@@ -592,6 +611,7 @@ def test_hw2_stall(mesh_device, monkeypatch):
     finally:
         affinity(False)
         uclamp("off")
+        HC.ensure()  # (UC.1: the process's own HOST_UCLAMP again)
         if smp["s"] is not None:
             smp["s"].stop()
         gc.callbacks.remove(rec.gc_cb)

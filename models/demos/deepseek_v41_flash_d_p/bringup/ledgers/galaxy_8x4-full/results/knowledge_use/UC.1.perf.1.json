@@ -1,0 +1,84 @@
+{
+ "used": [
+  {
+   "id": "DS41-535",
+   "how": "the change itself: uclamp_min 1024 on every thread (not only the main thread, which hw2c showed is not enough); tt/host_clamp.py",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-534",
+   "how": "a priority / nice change cannot be undone unprivileged, so on / off goes through uclamp, which is reversible, and both sides run interleaved in one load",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-530",
+   "how": "judged interleaved over 21 rounds with paired differences, bootstrap CIs and the stall rate, not ladder medians",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-538",
+   "how": "every probe variant (hcoff / hcon, 12 cells) went into one resident request, because the runner restarts after an IV-style probe",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-527",
+   "how": "the stall-run definition (per-chunk wall > q25 + 5 ms) is used for the stall rate in the probe analysis",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-535",
+   "evidence": "Partly. The shipped HOST_UCLAMP over 12 cells x 21 rounds (results/UC.1_report.md, /scratch/dnijemcevic/uc1) gives walls of only -0.28 % median (143/252 rounds faster; about 0 at 1M, 8x1k steady 1M +0.48 ms) and stall rate 21.0 -> 24.6 %, not hw2c's 25 -> 18 %. The lookup gain does reproduce (4.72 -> 3.67 ms). DS41-539 records it.",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "how HW.2's probe variants interact with a model-level clamp: its uclamp('off') reset after every run silently undoes a model-applied clamp (the hc variants put the model's clamp off first and skip the reset)",
+  "F339 and call-time switches: the gate's isolation units run only the shipped value, so an on / off switch's off side and a fail-soft branch can never be reached; a perf pick needs a unit of its own (ISOLATION_TEST) in the gate, and a native change needs isolation_reach, both set by the overseer (DS41-540)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "host-only change (thread scheduling attributes); no kernel, fork, weight or padding involved"
+  }
+ ],
+ "cited_only": [
+  "DS41-536",
+  "DS41-539",
+  "DS41-540"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "UC.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T02:15:14",
+  "head": "3d5c1399408",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/UC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/UC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/UC.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/UC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hw2_stall.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_uc1_host_clamp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/csrc/engram_host.cpp",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/host_clamp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

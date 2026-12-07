@@ -2044,3 +2044,50 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   - Proposed perf task: Setting HOST_UCLAMP applied at load to every thread. Owner alternative: governor `performance`.
 - Per-chunk values (rule 20): none. Probe-only changes in tests/perf; uclamp / affinity are process thread attributes, set before each run and reset after.
 - Re-run: see results/HW.2_report.md "Re-run".
+
+## UC.1 (perf 1): HOST_UCLAMP, uclamp_min 1024 on every thread (HW.2 fix, DS41-535)
+- Expected saving per chunk (before the probe): host -0.7..-3.0 ms of wall a chunk (hw2c: walls -0.7 / -3.0 / -1.5 / -2.6 ms in
+  4x2k / single, steady / resumed; lookup_pack 4.69 -> 3.61 ms; stall rate 25 -> 18 %); device time per program 0 (no
+  device change; the device's idle wait at layer 1 shrinks, L1 -> L2 8.12 -> 6.73 ms in hw2c). The 1M cells and 8x1k
+  were not in hw2c: expected the same absolute host gain (the host part does not scale with history).
+- Probe plan: (a) tests/perf/test_uc1_host_clamp.py (host only: checks + the engram C++ pack after a blocking sleep,
+  on / off interleaved); (b) tests/perf/test_hw2_stall.py with HW2_VARIANTS=hcoff,hcon (the shipped switch, call-time,
+  one load). Needs the held layers 0-20 because the stall windows land in layer calls 2 / 8 / 14 while layer 14's
+  engram job runs (HW.2); fewer layers would not run the code path the clamp acts on.
+- Done:
+  - Setting HOST_UCLAMP (default on, call-time).
+  - tt/host_clamp.py `ensure()`:
+    - called at model load (TtDS41Model.__init__), at every begin_chunk / begin_packed and in hooks.batch_call_apply;
+    - unchanged value: a compare; changed value: one sweep of /proc/self/task.
+  - on: sched_setattr util_min 1024 (KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN), each thread's previous util_min
+    kept. off: every thread back to that value.
+  - The engram C++ pool workers and the chain thread set the clamp on themselves at start
+    (tt/csrc/engram_host.cpp apply_uclamp_self + set_uclamp_min, pushed by engram_host_cpp.build).
+  - Fail-soft: one RuntimeWarning if the kernel refuses.
+  - HW.2's probe takes variants hcoff / hcon (the shipped switch through packed_common.switch); they do not mix with
+    ucm / uca.
+- Probe result (pays, small):
+  - Op level: the engram C++ pack after a blocking sleep 0.49 -> 0.42 ms (5 ms) and 0.70 -> 0.55 ms (30 ms).
+  - Model level, 12 cells x 21 rounds: on faster 143/252 rounds (p 0.037), median -0.28 %.
+  - Lookups -22 %. Stall rate not reduced (21.0 -> 24.6 %).
+  - Details: results/UC.1_report.md, DS41-539.
+- Decisions:
+  - The Python sweep uses ctypes: it runs once a switch, never per chunk.
+  - Native only where the threads are native (the engram pool / chain thread start lazily).
+  - No /proc rescan per chunk: new threads inherit the clamp from their creator.
+- Gotcha: DS41-538 again. The runner restarted the process before the accuracy request.
+- Per-chunk values (rule 20): none. ensure() reads one setting and compares it; nothing reaches the device.
+- Re-run: see results/UC.1_report.md "Re-run".
+- Accuracy and gate (switch on):
+  - `measure --part test`: 7 / 7 rc 0.
+  - `gate UC.1 --check`: all 11 units rc 0, every threshold ok (determinism_max_abs_diff 0, builds 0).
+  - FAIL only on the F339 isolation reach (DS41-540):
+    - host_clamp._restore / _fail / applied (the off side, fail-soft) are never run by units that run the shipped on;
+    - the native engram_host.cpp change needs `isolation_reach` in tasks.yaml.
+  - Not hidden by restructuring; that would also have voided the 11 passes.
+  - Added tests/perf/test_uc1_host_clamp.py with ISOLATION_TEST = True. It reaches all three and forces the
+    fail-soft path with a value the kernel refuses (EINVAL); passes on the runner.
+  - Needs the overseer:
+    - add `UC.1#test_uc1_host_clamp` to UC.1's gate;
+    - add `isolation_reach: [models.demos.deepseek_v41_flash_d_p.tt.engram_host_cpp:build]` (hit at every engram
+      load; it pushes the value into the C++ pool / chain-thread hook).

@@ -41,6 +41,9 @@ def build(verbose: bool = False):
                     extra_ldflags=["-lpthread"],
                     verbose=verbose,
                 )
+                from .host_clamp import native_value
+
+                _LIB.set_uclamp_min(native_value())  # (UC.1: the clamp a lazily started pool thread sets on itself)
     return _LIB
 
 

@@ -1034,6 +1034,9 @@ class TtDS41Model:
 
             self._engram_pool = ThreadPoolExecutor(1, thread_name_prefix="engram-async")
         self.engram_times = {}
+        from . import host_clamp
+
+        host_clamp.ensure()  # UC.1 (HOST_UCLAMP): uclamp_min on every thread of the process (load; again per chunk)
         # HOST_HIDE=on (P.78; with ENGRAM_ASYNC=on): every engram layer's job hashes in numba and gathers on
         # HOST_HIDE_THREADS threads (the device idles for the first one after layer 0); every later engram layer's job is held
         # (_engram_pending) until the main thread has launched HOST_HIDE_DEFER layers past the first engram layer, so
@@ -1310,8 +1313,10 @@ class TtDS41Model:
         below it are an encoder replay: no history-cache row (compressed KV, index keys, layer 20's caches) below it is
         written, layer 20's KV head does not run on a chunk wholly below it, and the chunk is a replay (every window
         truncated at ``start``, as ``replay``) when it starts below it."""
+        from . import host_clamp
         from .ids_read import PendingIds
 
+        host_clamp.ensure()  # UC.1 (HOST_UCLAMP, call-time): a compare unless the value changed
         plan = None
         if engram and self.engram and isinstance(tokens, PendingIds):
             # HS.3 (IDS_READ_ASYNC=on): the chain starts before the setup below (its plan is host only; the device rows
@@ -1749,10 +1754,12 @@ class TtDS41Model:
         note_tokens; begin_chunk's per-chunk fields, kept per segment), then the engram rows of all lanes in one job a
         layer (_begin_engram_packed). ``model.layer`` then runs the packed layer (layer_packed) until end_packed (or the
         next begin_chunk / begin_packed)."""
+        from . import host_clamp
         from .attention import prefill_end
         from .ids_read import PendingIds
         from .packed_device import FIELDS, PackedChunk, SegRun
 
+        host_clamp.ensure()  # UC.1 (HOST_UCLAMP, call-time): a compare unless the value changed
         assert self.tail_of is None and not self.replay, "PACKED=on: no decoder tail"
         assert int(desc.chunk) == self.chunk, (desc.chunk, self.chunk)
         self.end_packed()
