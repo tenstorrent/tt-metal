@@ -605,12 +605,15 @@ class Qwen4Generator:
         self.ds = self.stacks[bk]
         self.ple = self.ds.ple_handle.ple
 
-    def _capture_one(self):
+    def _warm_one(self):
         self._reset_slot_rows_after_warmup()  # every row idle (POS -1): the warmup step changes no slot's state
         self.ds.run()
         # the per-step output copy (rows -> output ring) is a program too: compile it before the capture
         self.copier.copy(self.state.decode.t, self.out_bufs[0], self.out_tbl, 64, 64, 64)
         ttnn.synchronize_device(self.mesh)
+
+    def _capture_one(self):
+        self._warm_one()
         self.ds.capture()
         ttnn.synchronize_device(self.mesh)
         self.l1_base[self.ds.B] = _alloc_bytes(self.mesh)[1]
@@ -626,6 +629,14 @@ class Qwen4Generator:
         t0 = time.time()
         if os.environ.get("QWEN4_WARM_PREFILL", "1") == "1":
             self._warm_prefill()
+        # every bucket's programs compiled before ANY capture: a program compiled after a capture allocates its binary
+        # buffers while that trace exists (the trace allocation tracker refuses the replay)
+        for bk in self.buckets[:-1]:
+            self._swap_resident(bk)
+            self._warm_one()
+        if len(self.buckets) > 1:
+            self._swap_resident(self.B)
+            self._warm_one()
         for bk in self.buckets[:-1]:
             t1 = time.time()
             self._swap_resident(bk)
@@ -1235,8 +1246,13 @@ class Qwen4Generator:
         reload_inputs the reload writes it again from the host tokens)"""
         t0 = time.time()
         carry = self._switch_begin()
+        t1 = time.time()
         self._swap_resident(bk)
+        self._sw_parts = dict(begin=t1 - t0, park=self.stacks_park_s(), restore=self.ds.restore_s)
         self._switch_end(carry, reload_inputs, t0)
+
+    def stacks_park_s(self):
+        return max((getattr(d, "park_s", 0.0) for d in self.stacks.values() if d is not self.ds), default=0.0)
 
     def _switch_begin(self):
         """before the resident stack is parked: its logical PLE ring and step counter"""
@@ -1267,7 +1283,11 @@ class Qwen4Generator:
         self.timing["bucket_switches"] = self.timing.get("bucket_switches", 0) + 1
         self.timing["bucket_switch_s"] = self.timing.get("bucket_switch_s", 0.0) + dt
         if os.environ.get("QWEN4_BUCKET_LOG", "1") == "1":
-            logger.info(f"Qwen4 decode bucket -> B={bk} in {dt * 1e3:.0f} ms (reload {bool(reload_inputs)})")
+            parts = " ".join(f"{k} {v * 1e3:.0f}" for k, v in (getattr(self, "_sw_parts", None) or {}).items())
+            self._sw_parts = None
+            logger.info(
+                f"Qwen4 decode bucket -> B={bk} in {dt * 1e3:.0f} ms (reload {bool(reload_inputs)}; ms: {parts})"
+            )
 
     def decode(self, tokens, start_pos, page_table, sampling, *, reload_inputs, reload_page_table,
                reload_sampling_params, reset_sampling_state, slot_remap=None):  # fmt: skip
