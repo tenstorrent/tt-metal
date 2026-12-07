@@ -1281,10 +1281,8 @@ def test_eltwise_binary_sfpu_xlogy_denormal(mathop, dest_acc):
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
 )
 def test_eltwise_binary_sfpu_xlogy_y_equals_one(formats, dest_acc, mathop):
-    # log(1) is exactly 0, so xlogy(x, 1) is exactly 0 for every x. Asserted exactly rather
-    # than through the contract, whose atol is wider than the log(1) offset a coarse log
-    # leaves behind: only an exact check sees a regression on Blackhole or in a 32-bit Dest.
-    # Quasar has no xlogy kernel.
+    # log(1) is exactly 0, so this compares exactly: the contract atol is wider than the
+    # offset a coarse log would leave at y = 1.
     if TestConfig.CHIP_ARCH not in (
         ChipArchitecture.WORMHOLE,
         ChipArchitecture.BLACKHOLE,
