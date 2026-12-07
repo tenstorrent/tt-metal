@@ -16,6 +16,7 @@ SEEDS = (44, 42, 43)
 ARMS = {  # key: (title, name pattern with {k} shape key and {s} seed, record folder)
     "M": ("main 87a83b29395d", "main-hf-ex4s-{k}-f8-a-s{s}-raw", "mhf"),
     "P": ("Parshwa f537e97173d1", "pshah-hf-ex4s-{k}-f8-a-s{s}-raw", "phf"),
+    "P sol": ("Parshwa f537e97173d1, MINIMAX_H3_SOL_ATTN=1", "pshahsol-hf-ex4s-{k}-f8-a-s{s}-raw", "phs"),
     "S": ("ltx-rt as served 3170ed33b257", "hfs-ex4s-{k}-f8-a-s{s}-raw", "hfs"),
     "S srv filter": ("S under serving's export filter", "hfs-ex4s-{k}-f8-a-s{s}-srv", "hfs"),
     "O": ("S tree, speed defaults off", "hfo-ex4s-{k}-f8-a-s{s}-raw", "hfo"),

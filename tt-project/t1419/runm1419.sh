@@ -33,7 +33,7 @@ case $LABEL in
     [ "$(cat $D/COMMIT.build 2>/dev/null)" = "$SHA" ] || die "the build is of $(cat $D/COMMIT.build 2>/dev/null), not $SHA"
     [ "$(git -C $W rev-parse HEAD)" = "$SHA" ] || die "$W is not at $SHA"
     [ -z "$(git -C $W status --porcelain --untracked-files=no -- models ttnn tt_metal)" ] || die "$W has edits under models, ttnn or tt_metal" ;;
-  phf) W=$R/tree-${SHA:0:12}; B=$P/worktrees/t1205-main; TREE=pshah; KEY=p
+  phf|phs) W=$R/tree-${SHA:0:12}; B=$P/worktrees/t1205-main; TREE=pshah; KEY=p; [ $LABEL != phs ] || TREE=pshahsol
     [ "$(cat $W/COMMIT 2>/dev/null)" = "$(git -C $G rev-parse "$SHA^{commit}" 2>/dev/null)" ] || die "$W is not a copy of $SHA"
     [ "$(cat $P/t1205/build1205.done 2>/dev/null)" = 0 ] || die "the build of $B is not done clean"
     [ "$(cat $P/t1205/COMMIT.build 2>/dev/null)" = $PBASE ] || die "the build of $B is not of $PBASE"
@@ -52,6 +52,10 @@ unset CI SLURM_JOB_ID LTX_TRACED
 # the tree's own defaults: no switch of ours reaches it
 for v in $(env | grep -oE '^(H3_|MINIMAX_H3_|TT_DIT_|LTX_EXPORT_)[A-Za-z0-9_]*'); do unset "$v"; done
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 TT_DIT_CACHE_DIR=$DC
+# phs: Parshwa's branch with its Sol attention on, the way the message of commit f537e97173d1 names it (line 3:
+# MINIMAX_H3_SOL_ATTN=1); his pipeline then demands the bucketed eager path (MINIMAX_H3_DYNAMIC_LENGTH=0; no trace is
+# the 4x8 default). Every other Sol setting stays at the branch's default.
+[ $LABEL != phs ] || export MINIMAX_H3_SOL_ATTN=1 MINIMAX_H3_DYNAMIC_LENGTH=0
 M=/home/smarton/models/minimax-h3; A=/home/smarton/models/lightx2v-h3-turbo
 NEED="$B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $D/drive_main1419.py $R/frames/ex4-first.png $R/cases.json
   $W/models/tt_dit/tests/models/minimax_h3/common_av.py $W/pytest.ini $W/conftest.py

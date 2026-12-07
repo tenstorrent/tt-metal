@@ -29,6 +29,7 @@ hfs* | hfo* | hfm* | hfv* | hfa* | lxs*) SHA=${T1419_SHA:-$S}; RUN=run1419.sh; T
 h3*) SHA=$S; RUN=runb1419.sh; TREE="ltx-rt as served" ;;
 mhf*) SHA=$(cat $P/t1419/COMMIT.build); RUN=runm1419.sh; TREE="tt-metal main" ;;
 phf*) SHA=f537e97173d1; RUN=runm1419.sh; TREE="pshah/sol-attn-v3" ;;
+phs*) SHA=f537e97173d1; RUN=runm1419.sh; TREE="pshah/sol-attn-v3 with Sol on" ;;
 *) echo "unknown label $LABEL"; exit 2 ;;
 esac
 source $P/harness/templates/chain/chainlib.sh
