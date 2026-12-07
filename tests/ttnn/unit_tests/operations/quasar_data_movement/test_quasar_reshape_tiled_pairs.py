@@ -24,10 +24,13 @@ Further cases use the 32-bit data types and keep the tensors in L1. The last cas
   - the same reshape first with L1 free, which builds three pairs, and then with too little L1 left for their
     buffers, which must build the single pair and not reuse the cached program;
   - one output tile per core, which runs a single pair whatever L1 holds, so the cached program must be reused;
-  - a tensor whose last dimension is 1. Its mapping page is larger than the L1 limit on the pair count assumes,
-    so the program must keep the single pair, which still fits when two or three pairs would not.
+  - four output tiles per core of one element each. A page with one copy segment is too little work for a
+    second pair, so this too runs a single pair whatever L1 holds;
+  - a tensor whose last dimension is 1. Its mapping page is 20 KB, larger than a page with one segment per tile
+    element, and the pair count must follow that real size: three pairs with L1 free, fewer when they no longer
+    fit.
 
-Every case but the last folds a tensor a few tile rows high into one tile row, which changes the last dimension,
+Every case but the last two folds a tensor a few tile rows high into one tile row, which changes the last dimension,
 so the reshape cannot be a view. Shapes follow the device grid, so every case gives the cores the stated number
 of tiles on the 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. Every
 case is skipped on other architectures.
@@ -175,14 +178,24 @@ def test_quasar_reshape_tiled_single_pair_program_ignores_l1(device):
     assert added is None or added == 0
 
 
+def test_quasar_reshape_tiled_few_segments_program_ignores_l1(device):
+    grid = device.compute_with_storage_grid_size()
+    output_tiles = 4 * grid.x * grid.y
+    shape, new_shape = (1, output_tiles, 1), (output_tiles, 1, 1)
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _check_reshape(device, shape, new_shape, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), 10 * 1024
+    )
+    assert added is None or added == 0
+
+
 @pytest.mark.parametrize(
     "bytes_per_core",
     [
-        pytest.param(68 * 1024, id="68_kb_left_three_pairs_would_not_fit"),
-        pytest.param(44 * 1024, id="44_kb_left_two_pairs_would_not_fit"),
+        pytest.param(68 * 1024, id="68_kb_left_fits_two_pairs"),
+        pytest.param(44 * 1024, id="44_kb_left_fits_one_pair"),
     ],
 )
-def test_quasar_reshape_tiled_large_mapping_page_keeps_single_pair(device, bytes_per_core):
+def test_quasar_reshape_tiled_large_mapping_page_follows_free_l1(device, bytes_per_core):
     # Three output tiles per core, each drawing on 40 input tiles: a 20 KB mapping page, 24 KB of buffers per pair.
     grid = device.compute_with_storage_grid_size()
     num_cores = grid.x * grid.y
@@ -190,8 +203,9 @@ def test_quasar_reshape_tiled_large_mapping_page_keeps_single_pair(device, bytes
         pytest.skip(f"{num_cores} cores do not split into three output tiles per core")
     channels = 3 * num_cores // 2
     shape, new_shape = (channels, 40 * TILE, 1), (channels, TILE, 40)
-    _programs_added_under_l1_pressure(
+    added = _programs_added_under_l1_pressure(
         device,
         lambda: _check_reshape(device, shape, new_shape, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG),
         bytes_per_core,
     )
+    assert added is None or added > 0

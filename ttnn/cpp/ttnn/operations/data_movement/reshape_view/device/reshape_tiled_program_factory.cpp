@@ -19,6 +19,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
+#include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_plan.hpp"
 #include "ttnn/operations/data_movement/reshape_view/device/hostdevcommon/common.hpp"
 
 namespace ttnn::prim {
@@ -234,8 +235,49 @@ std::vector<SegmentMapData> reshape_map_output_page(
     return flat_map_data;
 }
 
-// `max_segments_per_page` receives the largest segment count of any output page, before the alignment padding
-// that the returned tensor's page width includes.
+// Width of a mapping page in segments, with the padding that keeps the map data aligned.
+uint32_t aligned_segments(const uint32_t segments, const uint32_t l1_alignment) {
+    return segments + segments % l1_alignment;
+}
+
+// The largest segment count of any output page, before the alignment padding. It depends only on the shapes, and
+// finding it walks every output element, so it is remembered per shape pair: the program hash asks for it on
+// every call.
+uint32_t max_segments_per_output_page(
+    const Shape& input_shape,
+    const Shape& output_shape,
+    const std::array<uint32_t, 2>& tile_shape,
+    const std::array<uint32_t, 2>& face_shape) {
+    using Key = std::array<uint64_t, 10>;
+    constexpr size_t memo_entries = 1024;
+    static ttnn::operations::data_movement::reshape_codegen::PlanMemo<Key, uint32_t> memo(memo_entries);
+    const Key key{
+        input_shape[0],
+        input_shape[1],
+        input_shape[2],
+        output_shape[0],
+        output_shape[1],
+        output_shape[2],
+        tile_shape[0],
+        tile_shape[1],
+        face_shape[0],
+        face_shape[1]};
+    if (const auto hit = memo.find(key)) {
+        return *hit;
+    }
+    const Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
+    uint32_t max_segments = 0;
+    for (uint32_t page = 0; page < tile_dims_output.total; ++page) {
+        const uint32_t segments =
+            reshape_map_output_page(
+                page, input_shape, output_shape, tile_dims_input, tile_dims_output, tile_shape, face_shape)
+                .size();
+        max_segments = std::max(max_segments, segments);
+    }
+    memo.insert(key, max_segments);
+    return max_segments;
+}
+
 Tensor compute_reshape_mapping_host_tensor(
     const uint32_t /*num_input_pages*/,
     const uint32_t num_output_pages,
@@ -243,8 +285,7 @@ Tensor compute_reshape_mapping_host_tensor(
     const Shape& output_shape,
     const std::array<uint32_t, 2>& tile_shape,
     const std::array<uint32_t, 2>& face_shape,
-    const uint32_t l1_alignment,
-    uint32_t& max_segments_per_page) {
+    const uint32_t l1_alignment) {
     Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
 
     std::vector<std::vector<SegmentMapData>> mapping_vector;
@@ -261,10 +302,8 @@ Tensor compute_reshape_mapping_host_tensor(
             return a.size() < b.size();
         })->size();
 
-    max_segments_per_page = max_input_segments;
-
     // Ensure that map data is always aligned
-    max_input_segments += max_input_segments % l1_alignment;
+    max_input_segments = aligned_segments(max_input_segments, l1_alignment);
 
     // initialize to 0 because that will be checked by the kernel as a stopping condition
     std::vector<uint32_t> flat_mapping_vector(SegmentMapData::size * num_output_pages * max_input_segments, 0);
@@ -307,46 +346,49 @@ Tensor compute_reshape_mapping_host_tensor(
 // map, the writer copies the segment from the input page to a scratch page stored in L1. When all segments are written,
 // the scratch page is copied to its output destination.
 
-namespace {
-
-// The mapping page size that the L1 limit on the pair count assumes: one segment for every element of a tile, plus
-// the alignment padding. The real size is known only once the mapping is built, which is too costly for a program
-// hash. It can be larger, because a page stores a segment list of the same length for every input page it reads.
-uint64_t assumed_mapping_page_bytes(const std::array<uint32_t, 2>& tile_shape, const uint32_t l1_alignment) {
-    return (uint64_t{tile_shape[0]} * tile_shape[1] + l1_alignment) * detail::SegmentMapData::size *
-           sizeof(detail::SegmentMapData::value_type);
-}
-
-}  // namespace
-
-uint32_t ReshapeViewTiledProgramFactory::max_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input) {
+uint32_t ReshapeViewTiledProgramFactory::num_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input) {
     auto* device = input.device();
     if (device->arch() != tt::ARCH::QUASAR) {
         return 1;
     }
     // Three pairs fill the six DM harts a program can use: eight per cluster, two kept by the firmware.
     constexpr uint32_t max_pairs_per_cluster = 3;
+    // Every DM kernel a program launches delays the start of all of them, so a pair is added only while each
+    // pair still gets enough pages on the busiest core for this many copy segments. A page's cost follows its
+    // segment count, and every page is counted at the largest one's.
+    constexpr uint32_t min_map_entries_per_pair = 32;
+
     const auto& tile_shape = input.tensor_spec().tile().get_tile_shape();
+    const auto& face_shape = input.tensor_spec().tile().get_face_shape();
     const uint32_t num_output_pages =
         tt::div_up(operation_attributes.padded_output_shape.volume(), tile_shape[0] * tile_shape[1]);
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t num_cores = operation_attributes.sub_core_grid.has_value()
                                    ? operation_attributes.sub_core_grid->num_cores()
                                    : grid.x * grid.y;
-    // A pair needs a page of its own. Applying this limit first keeps the answer, and with it the program hash,
-    // independent of L1 for a program that could not use a second pair anyway.
     const uint32_t pages_on_busiest_core =
         tt::tt_metal::experimental::split_work_to_cores_counts(num_cores, num_output_pages).units_per_leading_core;
-    const uint32_t pairs_with_a_page = std::min(pages_on_busiest_core, max_pairs_per_cluster);
-    if (pairs_with_a_page <= 1) {
+    // The cheap limit comes first: a core with one page cannot use a second pair whatever the mapping is.
+    if (pages_on_busiest_core <= 1) {
+        return 1;
+    }
+    const uint32_t max_segments = detail::max_segments_per_output_page(
+        input.logical_shape(), operation_attributes.logical_output_shape, tile_shape, face_shape);
+    const uint32_t pages_per_pair = tt::div_up(min_map_entries_per_pair, std::max(max_segments, 1u));
+    const uint32_t pairs_with_work = std::min(pages_on_busiest_core / pages_per_pair, max_pairs_per_cluster);
+    // L1 is asked last, so that the answer, and with it the program hash, does not change with L1 for a program
+    // that keeps the single pair anyway.
+    if (pairs_with_work <= 1) {
         return 1;
     }
     // A pair holds one mapping page, one input tile and one scratch tile.
-    const uint64_t tile_bytes = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input.dtype()));
     const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment();
-    const uint64_t pair_bytes = assumed_mapping_page_bytes(tile_shape, l1_alignment) + 2 * tile_bytes;
+    const uint64_t mapping_page_bytes = uint64_t{detail::aligned_segments(max_segments, l1_alignment)} *
+                                        detail::SegmentMapData::size * sizeof(detail::SegmentMapData::value_type);
+    const uint64_t tile_bytes = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input.dtype()));
+    const uint64_t pair_bytes = mapping_page_bytes + 2 * tile_bytes;
     return std::clamp<uint64_t>(
-        ttnn::operations::core::usable_program_l1_capacity(device) / pair_bytes, 1, pairs_with_a_page);
+        ttnn::operations::core::usable_program_l1_capacity(device) / pair_bytes, 1, pairs_with_work);
 }
 
 ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_program_artifacts(
@@ -374,8 +416,6 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
     const uint32_t num_output_pages = tt::div_up(output_tensor.physical_volume(), tile_shape[0] * tile_shape[1]);
 
     // Host-compute and upload the input->output page-mapping tensor.
-    const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment();
-    uint32_t max_segments_per_page = 0;
     Tensor mapping_tensor = detail::compute_reshape_mapping_host_tensor(
                                 num_input_pages,
                                 num_output_pages,
@@ -383,8 +423,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
                                 output_shape,
                                 tile_shape,
                                 face_shape,
-                                l1_alignment,
-                                max_segments_per_page)
+                                tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment())
                                 .to_device(device);
 
     const uint32_t mapping_page_size = mapping_tensor.logical_shape()[-1];
@@ -436,26 +475,11 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
     // Resource names.
     // One reader/writer hart pair runs at its instruction issue rate on this map-driven copy, and the input
     // tiles a page needs are not a fixed stride, so Quasar runs independent pairs per cluster over disjoint page
-    // ranges rather than one multi-threaded pair. Three pairs fill the six DM harts a program can use (eight per
-    // cluster, two kept by the firmware). Every DM kernel a program launches delays the start of all of them, so
-    // pairs are added only while each of them still gets enough pages on the busiest core for
-    // min_map_entries_per_pair copy segments; a page's cost follows its segment count, and every page is counted
-    // at the largest one's. Each pair owns its rings, so max_pairs() also holds the count to what fits the L1 that
-    // tensors leave free. It sizes a pair with assumed_mapping_page_bytes(), so a program whose mapping page is
-    // larger than that keeps the single pair, whose rings are the WH/BH ones. Pairs sync their rings explicitly,
-    // which needs implicit sync off. WH/BH keep the single pair, and a Quasar program with too little work or L1
-    // for a second pair is that same program. On a core with fewer pages than pairs, a pair whose page range is
-    // empty exits at once.
-    constexpr uint32_t min_map_entries_per_pair = 32;
-    const uint32_t pages_on_busiest_core = std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2);
-    const uint32_t pages_per_pair = tt::div_up(min_map_entries_per_pair, std::max(max_segments_per_page, 1u));
-    const uint32_t pairs_with_work = pages_on_busiest_core / pages_per_pair;
-    const bool mapping_page_as_assumed =
-        mapping_page_size_bytes <= assumed_mapping_page_bytes(tile_shape, l1_alignment);
-    const uint32_t num_pairs =
-        mapping_page_as_assumed
-            ? std::clamp(std::min(pairs_with_work, max_pairs(operation_attributes, input_tensor)), 1u, 3u)
-            : 1;
+    // ranges rather than one multi-threaded pair. num_pairs() holds the rule for how many. Each pair owns its
+    // rings, and pairs sync them explicitly, which needs implicit sync off. WH/BH keep the single pair, and a
+    // Quasar program with too little work or L1 for a second pair is that same program. On a core with fewer
+    // pages than pairs, a pair whose page range is empty exits at once.
+    const uint32_t num_pairs = ReshapeViewTiledProgramFactory::num_pairs(operation_attributes, input_tensor);
     const bool split_pairs = num_pairs > 1;
     const TensorParamName INPUT_T{"input"};
     const TensorParamName MAPPING_T{"map"};  // the op-owned page-mapping tensor
