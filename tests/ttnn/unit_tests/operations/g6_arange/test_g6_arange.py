@@ -195,6 +195,10 @@ def test_g6_arange_new_storage(device):
 
 
 # --- refused calls (Validation section) ----------------------------------------------
+# Refinement 2 (g6_arange answers every ttnn.arange call): the op refuses exactly what stock ttnn.arange
+# refuses, with the same kind of error. Forms the Phase-0 contract refused but stock answers (empty range,
+# bool start, wrapping uint32, bfloat16, device=None) moved to test_g6_arange_now_answered below; the full
+# stock comparison is test_g6_arange_ttnn_calls.py.
 
 
 @pytest.mark.parametrize(
@@ -203,22 +207,37 @@ def test_g6_arange_new_storage(device):
         pytest.param((0.0, 64), {"dtype": F32, "layout": TILE}, id="float_start"),
         pytest.param((0, 64.0), {"dtype": F32, "layout": TILE}, id="float_end"),
         pytest.param((0, 64, 1.0), {"dtype": F32, "layout": TILE}, id="float_step"),
-        pytest.param((True, 64), {"dtype": F32, "layout": TILE}, id="bool_start"),
         pytest.param((0, 64, 0), {"dtype": F32, "layout": TILE}, id="step_zero"),
         pytest.param((64, 0, 1), {"dtype": F32, "layout": TILE}, id="wrong_sign"),
         pytest.param((0, 64, -1), {"dtype": F32, "layout": TILE}, id="wrong_sign_negative_step"),
-        pytest.param((5, 5), {"dtype": F32, "layout": TILE}, id="empty_result"),
-        pytest.param((-1, 31), {"dtype": U32}, id="uint32_negative"),
-        pytest.param((2**32 - 1, 2**32 + 1), {"dtype": U32}, id="uint32_overflow"),
-        pytest.param((0, 64), {"dtype": ttnn.bfloat16, "layout": TILE}, id="bad_dtype"),
+        pytest.param((0, 64), {"dtype": ttnn.bfloat8_b, "layout": TILE}, id="bad_dtype"),
         pytest.param((0, 64), {"dtype": F32, "layout": "tile"}, id="bad_layout"),
     ],
 )
 def test_g6_arange_refused(device, expect_error, args, kwargs):
-    with expect_error((ValueError, RuntimeError), ""):
+    with expect_error((ValueError, RuntimeError, TypeError), ""):
         g6_arange(*args, device=device, **kwargs)
 
 
-def test_g6_arange_refused_bad_device(expect_error):
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_arange(0, 64, dtype=F32, layout=TILE, device=None)
+@pytest.mark.parametrize(
+    "args, kwargs",
+    [
+        pytest.param((True, 64), {"dtype": F32, "layout": TILE}, id="bool_start"),
+        pytest.param((5, 5), {"dtype": F32, "layout": TILE}, id="empty_result"),
+        pytest.param((-1, 31), {"dtype": U32}, id="uint32_negative"),
+        pytest.param((2**32 - 1, 2**32 + 1), {"dtype": U32}, id="uint32_overflow"),
+        pytest.param((0, 64), {"dtype": ttnn.bfloat16, "layout": TILE}, id="bfloat16"),
+    ],
+)
+def test_g6_arange_now_answered(device, args, kwargs):
+    out = g6_arange(*args, device=device, **kwargs)
+    ref = ttnn.arange(*args, device=device, **kwargs)
+    assert list(out.shape) == list(ref.shape) and list(out.padded_shape) == list(ref.padded_shape)
+    assert out.dtype == ref.dtype and out.layout == ref.layout
+    assert torch.equal(ttnn.to_torch(ttnn.from_device(out)), ttnn.to_torch(ttnn.from_device(ref)))
+
+
+def test_g6_arange_no_device_is_host_tensor():
+    out = g6_arange(0, 64, dtype=F32, layout=TILE, device=None)
+    assert not ttnn.is_tensor_storage_on_device(out)
+    assert torch.equal(ttnn.to_torch(out), torch.arange(0, 64, dtype=torch.float32))

@@ -29,12 +29,16 @@
 //   slot_flush_wait, make_values, store_issue, drain_writes.
 
 #include <cstdint>
+#include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
 
 constexpr uint32_t STORE_TILE = 0;
 constexpr uint32_t ENCODE_FLOAT32 = 0;
+constexpr uint32_t ENCODE_INT32 = 1;     // uint32 / int32: low 32 bits of the int64 ramp
+constexpr uint32_t ENCODE_BFLOAT16 = 2;  // RNE(RNE_binary32(v)) — what ttnn.arange makes
+constexpr uint32_t ENCODE_UINT16 = 3;    // low 16 bits of the int64 ramp
 
 // One round-to-nearest-even int64 -> binary32 (integer-only; +0.0 for 0).
 inline uint32_t encode_float32(int64_t v) {
@@ -64,6 +68,9 @@ inline uint32_t encode_float32(int64_t v) {
     return (sign << 31) | ((uint32_t)(e + 127) << 23) | (mant & 0x7FFFFFu);
 }
 
+// Round-to-nearest-even of binary32 bits to bfloat16 bits (finite values only: the ramp never makes inf/NaN).
+FORCE_INLINE uint32_t rne_bf16(uint32_t b) { return (b + 0x7FFFu + ((b >> 16) & 1u)) >> 16; }
+
 inline uint32_t clz64(uint64_t m) {
     const uint32_t hi = (uint32_t)(m >> 32);
     return hi ? (uint32_t)__builtin_clz(hi) : 32u + (uint32_t)__builtin_clz((uint32_t)m);
@@ -74,6 +81,8 @@ inline uint32_t clz64(uint64_t m) {
 // exactly representable in binary32; then bits(value k) = bits0 + k * delta (mod 2^32), which is the
 // RNE encode of each value (exact values need no rounding). Otherwise the caller falls back to
 // encode_float32 per element. (va and step both multiples of the ulp 2^(e-23) => all values exact.)
+// MB = mantissa bits of the target format: 23 (binary32) or 7 (bfloat16, bits in the low 16).
+template <uint32_t MB>
 inline bool linear_run(
     int64_t va, int64_t vb, uint64_t astep, uint32_t tz_step, bool step_neg, uint32_t& bits0, uint32_t& delta) {
     if (va == 0 || vb == 0 || ((va ^ vb) < 0)) {
@@ -87,18 +96,18 @@ inline bool linear_run(
         return false;
     }
     uint32_t mant, dm;
-    if (e <= 23) {
-        mant = (uint32_t)ma << (23 - e);
-        dm = (uint32_t)astep << (23 - e);  // run span < 2^e  ->  dm < 2^23
+    if (e <= MB) {
+        mant = (uint32_t)ma << (MB - e);
+        dm = (uint32_t)astep << (MB - e);  // run span < 2^e  ->  dm < 2^MB
     } else {
-        const uint32_t sh = e - 23;
+        const uint32_t sh = e - MB;
         if (tz_step < sh || (ma & ((((uint64_t)1) << sh) - 1)) != 0) {
             return false;  // some value needs rounding -> general path
         }
         mant = (uint32_t)(ma >> sh);
         dm = (uint32_t)(astep >> sh);
     }
-    bits0 = ((uint32_t)neg << 31) | ((e + 127u) << 23) | (mant & 0x7FFFFFu);
+    bits0 = ((uint32_t)neg << (MB + 8)) | ((e + 127u) << MB) | (mant & ((1u << MB) - 1u));
     delta = (neg == step_neg) ? dm : (uint32_t)0 - dm;  // |v| grows iff sign(v) == sign(step)
     return true;
 }
@@ -107,19 +116,19 @@ inline bool linear_run(
 // sw/add chain. Fully unrolled, GCC interleaves sw/add at ~1 IPC (~2 cycles/element); recomputing the
 // base per unit lets GCC strength-reduce into out-of-address-order stores, which stall (measured,
 // perf_experiments/make_loop_tight v3 vs v6).
-template <uint32_t N>
-FORCE_INLINE void fill_linear_unit(uint32_t* w, uint32_t& x, uint32_t d) {
+template <uint32_t N, typename T>
+FORCE_INLINE void fill_linear_unit(T* w, uint32_t& x, uint32_t d) {
 #pragma GCC unroll 32
     for (uint32_t k = 0; k < N; ++k) {
-        w[k] = x;
+        w[k] = (T)x;  // T = uint16_t keeps the low 16 bits (sh)
         x += d;
     }
 }
 
-// n words (a whole number of N-word units) of the 32-bit ramp x, x+d, ...
-template <uint32_t N>
-FORCE_INLINE void fill_linear(uint32_t* w, uint32_t n, uint32_t x, uint32_t d) {
-    uint32_t* const end = w + n;
+// n elements (a whole number of N-element units) of the ramp x, x+d, ... (low sizeof(T) bytes of each)
+template <uint32_t N, typename T>
+FORCE_INLINE void fill_linear(T* w, uint32_t n, uint32_t x, uint32_t d) {
+    T* const end = w + n;
 #pragma GCC unroll 1
     for (; w != end; w += N) {
         fill_linear_unit<N>(w, x, d);
@@ -148,7 +157,11 @@ void kernel_main() {
     constexpr uint32_t elem_bytes = get_compile_time_arg_val(7);
     constexpr uint32_t staging_slot_base = get_compile_time_arg_val(8);  // 0: BRISC, staging_depth: NCRISC
     constexpr auto out_args = TensorAccessorArgs<9>();
-    static_assert(elem_bytes == sizeof(uint32_t), "staging words are 32-bit");
+    using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
+    static_assert(elem_bytes == sizeof(elem_t), "elements are 16- or 32-bit");
+    static_assert(
+        (value_encoding == ENCODE_BFLOAT16 || value_encoding == ENCODE_UINT16) == (elem_bytes == 2),
+        "16-bit encodings use 2-byte elements");
 
     constexpr uint32_t faces_per_tile = 4;  // 32x32 tile = four 16x16 faces
     constexpr uint32_t unit_bytes = unit_elems * elem_bytes;
@@ -159,12 +172,14 @@ void kernel_main() {
     const uint64_t start = ((uint64_t)get_common_arg_val<uint32_t>(2) << 32) | get_common_arg_val<uint32_t>(1);
     const uint64_t step = ((uint64_t)get_common_arg_val<uint32_t>(4) << 32) | get_common_arg_val<uint32_t>(3);
     const uint32_t num_elems = get_common_arg_val<uint32_t>(5);
+    const uint32_t page_elems =
+        get_common_arg_val<uint32_t>(6);  // RM: elements per page (N interleaved, shard width sharded)
 
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t units_this_core = get_arg_val<uint32_t>(1);
 
-    // Output page size: TILE = one tile; RM = the whole row (one page).
-    const uint32_t page_bytes = store_mapping == STORE_TILE ? face_bytes * faces_per_tile : num_elems * elem_bytes;
+    // Output page size: TILE = one tile; RM = one row page (the whole row interleaved, one shard width sharded).
+    const uint32_t page_bytes = store_mapping == STORE_TILE ? face_bytes * faces_per_tile : page_elems * elem_bytes;
     const auto out = TensorAccessor(out_args, out_addr, page_bytes);
 
     const uint32_t staging_base = get_write_ptr(cb_value_staging) + staging_slot_base * slot_bytes;
@@ -214,20 +229,21 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("make_values");
-            uint32_t* words = reinterpret_cast<uint32_t*>(slot_addr);
+            elem_t* words = reinterpret_cast<elem_t*>(slot_addr);
             if constexpr (value_encoding == ENCODE_FLOAT32) {
                 // Incremental encode (perf_experiments/f32_incremental_encode): the whole block, else
                 // each unit, as one exact same-sign same-exponent run (add + store per element);
                 // anything else takes the general int64 RNE encode per element.
                 uint32_t b0, d;
                 const uint64_t v_block_last = v + (uint64_t)(block_elems - 1) * step;
-                if (linear_run((int64_t)v, (int64_t)v_block_last, astep, tz_step, step_neg, b0, d)) {
+                if (linear_run<23>((int64_t)v, (int64_t)v_block_last, astep, tz_step, step_neg, b0, d)) {
                     fill_linear<unit_elems>(words, block_elems, b0, d);
                     v = v_block_last + step;
                 } else {
                     for (uint32_t j = 0; j < this_units; ++j) {
-                        uint32_t* w = words + j * unit_elems;
-                        if (linear_run((int64_t)v, (int64_t)(v + step_unit_last), astep, tz_step, step_neg, b0, d)) {
+                        elem_t* w = words + j * unit_elems;
+                        if (linear_run<23>(
+                                (int64_t)v, (int64_t)(v + step_unit_last), astep, tz_step, step_neg, b0, d)) {
                             fill_linear_unit<unit_elems>(w, b0, d);
                             v += step_unit;
                         } else {
@@ -238,8 +254,40 @@ void kernel_main() {
                         }
                     }
                 }
+            } else if constexpr (value_encoding == ENCODE_BFLOAT16) {
+                // Same shape as float32: the block (else each unit) as one exact bf16 run (add + sh per
+                // element); else a unit exact in binary32 rounds each binary32 word to bf16; else the
+                // general int64 -> binary32 RNE per element, then the bf16 RNE (double rounding = stock).
+                uint32_t b0, d;
+                const uint64_t v_block_last = v + (uint64_t)(block_elems - 1) * step;
+                if (linear_run<7>((int64_t)v, (int64_t)v_block_last, astep, tz_step, step_neg, b0, d)) {
+                    fill_linear<unit_elems>(words, block_elems, b0, d);
+                    v = v_block_last + step;
+                } else {
+                    for (uint32_t j = 0; j < this_units; ++j) {
+                        elem_t* w = words + j * unit_elems;
+                        const int64_t va = (int64_t)v, vb = (int64_t)(v + step_unit_last);
+                        if (linear_run<7>(va, vb, astep, tz_step, step_neg, b0, d)) {
+                            fill_linear_unit<unit_elems>(w, b0, d);
+                            v += step_unit;
+                        } else if (linear_run<23>(va, vb, astep, tz_step, step_neg, b0, d)) {
+#pragma GCC unroll 32
+                            for (uint32_t k = 0; k < unit_elems; ++k) {
+                                w[k] = (elem_t)rne_bf16(b0);
+                                b0 += d;
+                            }
+                            v += step_unit;
+                        } else {
+                            for (uint32_t k = 0; k < unit_elems; ++k) {
+                                w[k] = (elem_t)rne_bf16(encode_float32((int64_t)v));
+                                v += step;
+                            }
+                        }
+                    }
+                }
             } else {
-                // uint32 = low 32 bits of the int64 ramp: a wrapping 32-bit ramp is bit-identical.
+                // uint32 / int32 / uint16 = low bits of the int64 ramp: a wrapping 32-bit ramp, stored at
+                // elem_t width, is bit-identical.
                 fill_linear<unit_elems>(words, block_elems, (uint32_t)v, (uint32_t)step);
                 v += (uint64_t)block_elems * step;  // keep the int64 ramp for the next block
             }
@@ -261,9 +309,21 @@ void kernel_main() {
                 noc_nonposted_writes_num_issued[noc_index] += 2 * this_units;
                 noc_nonposted_writes_acked[noc_index] += 2 * this_units;
             } else {
-                const uint32_t elems_left = num_elems - unit0 * unit_elems;
-                const uint32_t run_elems = block_elems < elems_left ? block_elems : elems_left;
-                noc_async_write(slot_addr, out.get_noc_addr(0, unit0 * unit_bytes), run_elems * elem_bytes);
+                // One contiguous run per block, cut at page boundaries (one page when interleaved).
+                uint32_t e = unit0 * unit_elems;
+                const uint32_t elems_left = num_elems - e;
+                uint32_t left = block_elems < elems_left ? block_elems : elems_left;
+                uint32_t src = slot_addr;
+                while (left > 0) {
+                    const uint32_t page = e / page_elems;
+                    const uint32_t off = e - page * page_elems;
+                    const uint32_t room = page_elems - off;
+                    const uint32_t len = left < room ? left : room;
+                    noc_async_write(src, out.get_noc_addr(page, off * elem_bytes), len * elem_bytes);
+                    src += len * elem_bytes;
+                    e += len;
+                    left -= len;
+                }
             }
         }
         unit0 += this_units;

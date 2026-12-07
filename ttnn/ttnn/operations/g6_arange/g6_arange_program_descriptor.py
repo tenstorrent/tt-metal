@@ -19,11 +19,8 @@ import ttnn
 KERNEL_DIR = Path(__file__).parent / "kernels"
 
 # ---- Fixed geometry (not tuning knobs) ----
-UNIT_ELEMS = 32  # one tile column (TILE) / one 128-B run (ROW_MAJOR)
-ELEM_BYTES = 4  # float32 / uint32
-UNIT_STAGE_BYTES = UNIT_ELEMS * ELEM_BYTES  # 128 B staged unit
+UNIT_ELEMS = 32  # one tile column (TILE) / one 32-element run (ROW_MAJOR)
 FACE_ELEMS = 16 * 16  # one 16x16 face
-FACE_BYTES = FACE_ELEMS * ELEM_BYTES  # face-1 row 0 offset inside a tile page
 
 # ---- Blocking-model knobs (single source of truth) ----
 MAX_BLOCK_UNITS = 16  # block_units clamp; small blocks let writes drain while the next block is made (Perf 1)
@@ -35,7 +32,18 @@ NUM_DM_RISCS = 2  # BRISC + NCRISC share each core's unit range (contiguous halv
 STORE_TILE = 0
 STORE_ROW_MAJOR = 1
 ENCODE_FLOAT32 = 0
-ENCODE_UINT32 = 1
+ENCODE_INT32 = 1  # uint32 and int32: the low 32 bits of the int64 ramp
+ENCODE_BFLOAT16 = 2
+ENCODE_UINT16 = 3
+
+# dtype -> (element bytes, value encoding). Every dtype ttnn.arange takes.
+DTYPE_ENCODING = {
+    ttnn.float32: (4, ENCODE_FLOAT32),
+    ttnn.uint32: (4, ENCODE_INT32),
+    ttnn.int32: (4, ENCODE_INT32),
+    ttnn.bfloat16: (2, ENCODE_BFLOAT16),
+    ttnn.uint16: (2, ENCODE_UINT16),
+}
 
 CB_VALUE_STAGING = 0
 
@@ -67,6 +75,28 @@ def _split_word64(value):
     return bits & 0xFFFFFFFF, bits >> 32
 
 
+def memory_config_key(memory_config):
+    """Hashable identity of a MemoryConfig (part of every program-shape cache key)."""
+    return repr(memory_config)
+
+
+def row_page_elems(spec_or_tensor_mc, n):
+    """ROW_MAJOR elements per page: the whole row when interleaved, one shard width when sharded."""
+    mc = spec_or_tensor_mc
+    if mc.is_sharded():
+        if mc.shard_spec is not None:
+            return mc.shard_spec.shape[1]
+        return mc.nd_shard_spec.shard_shape[-1]
+    return n
+
+
+def common_args(buffer_address, start, step, n, page_elems):
+    """The seven common runtime args every kernel takes (single source for build and memo patch)."""
+    start_lo, start_hi = _split_word64(start)
+    step_lo, step_hi = _split_word64(step)
+    return [buffer_address, start_lo, start_hi, step_lo, step_hi, n, page_elems]
+
+
 def create_program_descriptor(output_tensor, start, step, n, device) -> ttnn.ProgramDescriptor:
     tensor_units = _ceil_div(n, UNIT_ELEMS)
     grid = device.compute_with_storage_grid_size()
@@ -76,6 +106,7 @@ def create_program_descriptor(output_tensor, start, step, n, device) -> ttnn.Pro
         tensor_units,
         output_tensor.dtype,
         output_tensor.layout,
+        memory_config_key(output_tensor.memory_config()),
         (MAX_BLOCK_UNITS, STAGING_DEPTH, MIN_UNITS_PER_CORE, NUM_DM_RISCS),
     )
     cached = _DESCRIPTOR_CACHE.get(key)
@@ -84,9 +115,9 @@ def create_program_descriptor(output_tensor, start, step, n, device) -> ttnn.Pro
         _DESCRIPTOR_CACHE[key] = cached
     kernels, cb = cached
 
-    start_lo, start_hi = _split_word64(start)
-    step_lo, step_hi = _split_word64(step)
-    common = [output_tensor.buffer_address(), start_lo, start_hi, step_lo, step_hi, n]
+    common = common_args(
+        output_tensor.buffer_address(), start, step, n, row_page_elems(output_tensor.memory_config(), n)
+    )
     for kernel in kernels:
         kernel.common_runtime_args = common
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=[cb])
@@ -94,10 +125,13 @@ def create_program_descriptor(output_tensor, start, step, n, device) -> ttnn.Pro
 
 def _build(output_tensor, tensor_units, grid):
     is_tile = output_tensor.layout == ttnn.TILE_LAYOUT
-    expected_pages = tensor_units if is_tile else 1
-    assert (
-        output_tensor.buffer_num_pages() == expected_pages
-    ), f"g6_arange: output has {output_tensor.buffer_num_pages()} pages, expected {expected_pages}"
+    elem_bytes, encoding = DTYPE_ENCODING[output_tensor.dtype]
+    unit_stage_bytes = UNIT_ELEMS * elem_bytes  # one staged unit
+    face_bytes = FACE_ELEMS * elem_bytes  # face-1 row 0 offset inside a tile page
+    if is_tile and not output_tensor.memory_config().is_sharded():
+        assert (
+            output_tensor.buffer_num_pages() == tensor_units
+        ), f"g6_arange: output has {output_tensor.buffer_num_pages()} pages, expected {tensor_units}"
 
     (
         _num_cores,
@@ -131,13 +165,13 @@ def _build(output_tensor, tensor_units, grid):
     staging_depth_eff = min(STAGING_DEPTH, max_blocks_per_risc)
 
     cb = ttnn.CBDescriptor(
-        total_size=NUM_DM_RISCS * staging_depth_eff * block_units * UNIT_STAGE_BYTES,
+        total_size=NUM_DM_RISCS * staging_depth_eff * block_units * unit_stage_bytes,
         core_ranges=all_cores,
         format_descriptors=[
             ttnn.CBFormatDescriptor(
                 buffer_index=CB_VALUE_STAGING,
                 data_format=output_tensor.dtype,
-                page_size=UNIT_STAGE_BYTES,
+                page_size=unit_stage_bytes,
             )
         ],
     )
@@ -152,9 +186,9 @@ def _build(output_tensor, tensor_units, grid):
             block_units,
             staging_depth_eff,
             STORE_TILE if is_tile else STORE_ROW_MAJOR,
-            ENCODE_FLOAT32 if output_tensor.dtype == ttnn.float32 else ENCODE_UINT32,
-            FACE_BYTES,
-            ELEM_BYTES,
+            encoding,
+            face_bytes,
+            elem_bytes,
             r * staging_depth_eff,  # this RISC's first staging slot
         ]
         ct.extend(accessor_ct)
@@ -164,7 +198,7 @@ def _build(output_tensor, tensor_units, grid):
                 core_ranges=all_cores,
                 compile_time_args=ct,
                 runtime_args=per_risc[r],
-                common_runtime_args=[0] * 6,
+                common_runtime_args=[0] * 7,
                 config=configs[r],
             )
         )
