@@ -73,6 +73,8 @@ __cmake_systeminformation/
 *profile_log*.csv
 **/profiler/output/*
 generated
+# Mock board snapshots (tests/plugins/capture_board_snapshot.py) hold a board's identifiers: never commit one.
+*.snapshot.yaml
 
 env/
 tags
