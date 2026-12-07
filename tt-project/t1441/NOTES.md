@@ -3,7 +3,7 @@
 Output folder: /home/smarton/fasth3/private/mystic-chili/control2/ (RULE.txt, RULE-ADDENDUM-EULER.txt, rows/, clips/,
 diff/, look/, log/). Data: /home/smarton/fasth3/data/t1441 (machine change 7827, ends 12-10 07:47 PST).
 
-## State at 08:25 PST 12-07 (run 5220)
+## State at 08:13 PST 12-07 (run 5220)
 
 - rule: RULE.txt sha256 77a2e41193a72bb7618d4f15cb05789f28be1ea66f8257e6e06656331aac9cad, written before any frame.
   RULE-ADDENDUM-EULER.txt sha256 9dc91ea65dc698f7c7dc1a2c0f3fd0a6bdcd2a368df407e578fe6da8b89c07ae: its text says
@@ -20,7 +20,7 @@ diff/, look/, log/). Data: /home/smarton/fasth3/data/t1441 (machine change 7827,
   of this scene is on disk.
 - control-pair: blx04 broker job 573 (chain c2, plan-c2.txt: ex1p then ex1, arm S, seeds 44/42/43), queued since
   07:54 PST, log /var/log/tt-device-broker/2026-12-07_155432_573.log. Job 576 (chain c3, plan-c3.txt, arm E), queued
-  since 08:05 PST, log /var/log/tt-device-broker/2026-12-07_160526_576.log. At 08:15 PST they were 10th and 13th in
+  since 08:05 PST, log /var/log/tt-device-broker/2026-12-07_160526_576.log. At 08:12 PST they were 9th and 10th in
   the broker's queue. Detached drivers: go1441 (c2) and go1441e (c3) in run 5220; each runs post1441.sh after its
   chain and writes post.c2.done / post.c3.done here.
 - rows: post1441.sh measures every clip (raw export, diff video, bgkept, swim, cadence, crisp, sign flicker,
