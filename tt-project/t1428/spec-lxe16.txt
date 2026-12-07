@@ -1,0 +1,7 @@
+ID=t1428-lxe16
+TASK=t1428
+CONFIG=t1428-lxe16
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1428
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1428/run1428.sh 3170ed33b25739852fdc01e2ad2d18bf046d89a6 lxe16 570 ex4s-n243-f4-a-s44,ex4s-n243-f4-a-s42,ex4s-n243-f4-a-s43 -

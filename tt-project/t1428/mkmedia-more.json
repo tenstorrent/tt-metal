@@ -1,0 +1,540 @@
+{
+ "erosmax-soft-s43": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/private/blur-textonly/t10/clips/srv-ex4-10-tree-s43-raw.mp4",
+    "before-tree-s43",
+    "before: picture in the prompt, seed 43"
+   ],
+   [
+    "/home/smarton/fasth3/private/blur-textonly/t10/clips/srv-ex4-10-text-s43-raw.mp4",
+    "after-text-s43",
+    "after: text alone, seed 43"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "sign",
+    [
+     1150,
+     300,
+     192,
+     192
+    ],
+    [
+     120,
+     121,
+     122
+    ],
+    "sign text"
+   ],
+   [
+    "leaves",
+    [
+     0,
+     270,
+     192,
+     192
+    ],
+    [
+     120,
+     121,
+     122
+    ],
+    "leaves"
+   ],
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     120
+    ],
+    "head fur"
+   ]
+  ]
+ },
+ "erosmax-soft-s42": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/private/blur-textonly/t10/clips/srv-ex4-10-tree-s42-raw.mp4",
+    "before-tree-s42",
+    "before: picture in the prompt, seed 42"
+   ],
+   [
+    "/home/smarton/fasth3/private/blur-textonly/t10/clips/srv-ex4-10-text-s42-raw.mp4",
+    "after-text-s42",
+    "after: text alone, seed 42"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "sign",
+    [
+     1150,
+     300,
+     192,
+     192
+    ],
+    [
+     120,
+     121,
+     122
+    ],
+    "sign text"
+   ],
+   [
+    "leaves",
+    [
+     0,
+     270,
+     192,
+     192
+    ],
+    [
+     120,
+     121,
+     122
+    ],
+    "leaves"
+   ],
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     120
+    ],
+    "head fur"
+   ]
+  ]
+ },
+ "mystic-fur-s43": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/private/mystic-twopass/clips/mys-ex4-10-H14-s43-raw.mp4",
+    "before-H14-s43",
+    "before: one pass of 4, picture in the prompt, seed 43"
+   ],
+   [
+    "/home/smarton/fasth3/private/mystic-twopass/clips/mys-ex4-10-H4x-s43-raw.mp4",
+    "after-H4x-s43",
+    "after: 4+3 Euler, text alone, seed 43"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     120
+    ],
+    "head fur"
+   ]
+  ]
+ },
+ "mystic-fur-s42": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/private/mystic-twopass/clips/mys-ex4-10-H14-s42-raw.mp4",
+    "before-H14-s42",
+    "before: one pass of 4, picture in the prompt, seed 42"
+   ],
+   [
+    "/home/smarton/fasth3/private/mystic-twopass/clips/mys-ex4-10-H4x-s42-raw.mp4",
+    "after-H4x-s42",
+    "after: 4+3 Euler, text alone, seed 42"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     120
+    ],
+    "head fur"
+   ]
+  ]
+ },
+ "hyperflow-s44": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/data/t1428/post/clips/hfp-ex4s-n107-f8-a-s44-raw.mp4",
+    "before-sol-s44",
+    "before: H3_SOL_ATTN=1 (pattern dddsssss), seed 44"
+   ],
+   [
+    "/home/smarton/fasth3/data/t1419/post/clips/hfs-ex4s-n107-f8-a-s44-raw.mp4",
+    "after-dense-s44",
+    "after: dense attention (dddddddd), seed 44"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   48,
+   106
+  ],
+  "diffstills": [
+   24,
+   48,
+   96
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     96
+    ],
+    "head fur"
+   ],
+   [
+    "sign",
+    [
+     1150,
+     300,
+     192,
+     192
+    ],
+    [
+     48,
+     49,
+     50
+    ],
+    "sign text"
+   ],
+   [
+    "leaves",
+    [
+     0,
+     270,
+     192,
+     192
+    ],
+    [
+     48,
+     49,
+     50
+    ],
+    "leaves"
+   ]
+  ]
+ },
+ "darkening-r-s44": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/data/t1428/post/clips/lxe16-ex4s-n243-f4-a-s44-raw.mp4",
+    "before-bf16enc-s44",
+    "before: bfloat16 VAE encoder (H3_VAE_ENCODER_BF16=1), seed 44"
+   ],
+   [
+    "/home/smarton/fasth3/data/t1419/post/clips/lxs-ex4s-n243-f4-a-s44-raw.mp4",
+    "after-f32enc-s44",
+    "after: float32 VAE encoder, seed 44"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     0,
+     8,
+     24,
+     120
+    ],
+    "head window"
+   ]
+  ]
+ },
+ "hyperflow-s42": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/data/t1428/post/clips/hfp-ex4s-n107-f8-a-s42-raw.mp4",
+    "before-sol-s42",
+    "before: H3_SOL_ATTN=1 (pattern dddsssss), seed 42"
+   ],
+   [
+    "/home/smarton/fasth3/data/t1419/post/clips/hfs-ex4s-n107-f8-a-s42-raw.mp4",
+    "after-dense-s42",
+    "after: dense attention (dddddddd), seed 42"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   48,
+   106
+  ],
+  "diffstills": [
+   24,
+   48,
+   96
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     96
+    ],
+    "head fur"
+   ],
+   [
+    "sign",
+    [
+     1150,
+     300,
+     192,
+     192
+    ],
+    [
+     48,
+     49,
+     50
+    ],
+    "sign text"
+   ],
+   [
+    "leaves",
+    [
+     0,
+     270,
+     192,
+     192
+    ],
+    [
+     48,
+     49,
+     50
+    ],
+    "leaves"
+   ]
+  ]
+ },
+ "darkening-r-s42": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/data/t1428/post/clips/lxe16-ex4s-n243-f4-a-s42-raw.mp4",
+    "before-bf16enc-s42",
+    "before: bfloat16 VAE encoder (H3_VAE_ENCODER_BF16=1), seed 42"
+   ],
+   [
+    "/home/smarton/fasth3/data/t1419/post/clips/lxs-ex4s-n243-f4-a-s42-raw.mp4",
+    "after-f32enc-s42",
+    "after: float32 VAE encoder, seed 42"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     0,
+     8,
+     24,
+     120
+    ],
+    "head window"
+   ]
+  ]
+ },
+ "hyperflow-s43": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/data/t1428/post/clips/hfp-ex4s-n107-f8-a-s43-raw.mp4",
+    "before-sol-s43",
+    "before: H3_SOL_ATTN=1 (pattern dddsssss), seed 43"
+   ],
+   [
+    "/home/smarton/fasth3/data/t1419/post/clips/hfs-ex4s-n107-f8-a-s43-raw.mp4",
+    "after-dense-s43",
+    "after: dense attention (dddddddd), seed 43"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   48,
+   106
+  ],
+  "diffstills": [
+   24,
+   48,
+   96
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     8,
+     24,
+     96
+    ],
+    "head fur"
+   ],
+   [
+    "sign",
+    [
+     1150,
+     300,
+     192,
+     192
+    ],
+    [
+     48,
+     49,
+     50
+    ],
+    "sign text"
+   ],
+   [
+    "leaves",
+    [
+     0,
+     270,
+     192,
+     192
+    ],
+    [
+     48,
+     49,
+     50
+    ],
+    "leaves"
+   ]
+  ]
+ },
+ "darkening-r-s43": {
+  "clips": [
+   [
+    "/home/smarton/fasth3/data/t1428/post/clips/lxe16-ex4s-n243-f4-a-s43-raw.mp4",
+    "before-bf16enc-s43",
+    "before: bfloat16 VAE encoder (H3_VAE_ENCODER_BF16=1), seed 43"
+   ],
+   [
+    "/home/smarton/fasth3/data/t1419/post/clips/lxs-ex4s-n243-f4-a-s43-raw.mp4",
+    "after-f32enc-s43",
+    "after: float32 VAE encoder, seed 43"
+   ]
+  ],
+  "diff": true,
+  "full": [
+   0,
+   120,
+   242
+  ],
+  "sheets": [
+   [
+    "head",
+    [
+     100,
+     330,
+     320,
+     240
+    ],
+    [
+     0,
+     8,
+     24,
+     120
+    ],
+    "head window"
+   ]
+  ]
+ }
+}

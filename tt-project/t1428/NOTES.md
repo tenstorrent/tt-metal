@@ -1,40 +1,54 @@
-# FastH3 task #1428: fix-evidence page (state at 03:10 PST 12-07, run 5144)
+# FastH3 task #1428: fix-evidence page (final state, 05:20 PST 12-07, run 5181)
 
 Page: /home/smarton/fasth3/private/fix-evidence/index.html with MANIFEST.json and TABLE.txt (ledger entry #7739).
-Built by `python3 tt-project/t1428/build.py` from `tt-project/t1428/faults.py` (the fault list; later updates are
-appended sections at its end). Media made by `tt-project/harness/bin/fasth3-cpu python3 tt-project/t1428/mkmedia.py [fault id]`
-(extra jobs go in `tt-project/t1428/mkmedia-more.json`). 18 blocks at commit 3f84a7c26b84.
+Built by `tt-project/harness/bin/fasth3-cpu python3 tt-project/t1428/build.py` (`--no-copy` skips the media copies,
+`--table-only` writes only TABLE.txt) from `tt-project/t1428/faults.py` (the fault list; each update is an appended
+section at its end, newest last). Media made by `tt-project/harness/bin/fasth3-cpu python3 tt-project/t1428/mkmedia.py
+[fault id]` (extra jobs in `mkmedia-more.json`), the step curve of the chunk-join fix by `stepcurve.py`, the export and
+measures of the two rendered 'before' arms by `post1428.sh`.
 
-## Done
-- Step 1 list note (01:58 PST), page built 02:10 PST, rebuilt 02:48 PST (update of 02:23 PST, user msgs 3613/3618)
-  and 03:07 PST (update of 02:45 PST: status 'cause located' for sign-text shimmer and the new block
-  'darkening-erosmax', old Eros 'encode' and 'R' rows, owner tasks #1431/#1432, Chili locked-camera clips).
-- Obligation o569: progress recorded 01:59, 02:12, 02:50 and 03:10 PST; milestone receipt 'first-page' 03:10 PST.
-  The full receipt is owed once the rendered pairs are on the page.
+## State
+- Last build 05:15 PST 12-07: 21 blocks, 459 file paths in MANIFEST.json, 0 missing.
+- Verdict line: 21 known faults: 5 have a fix on ltx-rt (4 served, 1 partial), 5 of them with a like-for-like
+  before/after pair on disk; 2 have a candidate only; 3 have the cause located but no fix yet; 8 have no fix;
+  3 showed no fault when checked.
+- Nothing of this task runs: chains `hfp4` (blx04 job 503) and `lxe16` (blx04 job 504) ended rc 0; the detached
+  jobs `post1428` and `mk1428b` of run 5171 ended rc 0. No device job is queued.
+- Nothing went to ltx-rt and no serving recipe changed (no_push).
 
-## Waiting: step 2, two blx04 broker jobs (queued since 02:33 PST, behind other tenants)
-- chain `hfp4` (pid in hfp4.pid) -> job 503: HyperFlow 4 s start-picture clip, seeds 44/42/43, 'before' arm
-  (`H3_SOL_ATTN=1`, `MINIMAX_H3_LOWRES_STEPS=0`) on tree 3170ed33b257. Clips: /home/smarton/fasth3/data/t1428/out/hfp/
-  hfp-ex4s-n107-f8-a-s{44,42,43}.*. 'After' = task #1419's /home/smarton/fasth3/data/t1419/out/hfs/hfs-ex4s-n107-f8-a-s*.
-  Check in each .json: noise_sha256 291b63a011ae4d3c (s44), 983304346682b242 (s42), 8507da4331f361f4 (s43);
-  pattern_ran dddsssss; vae_encoder_dtype float32.
-- chain `lxe16` -> job 504: LightX2V 10 s start-picture clip, seeds 44/42/43, 'before' arm (`H3_VAE_ENCODER_BF16=1`).
-  Clips: /home/smarton/fasth3/data/t1428/out/lxe16/lxe16-ex4s-n243-f4-a-s*. 'After' = task #1419's out/lxs/lxs-ex4s-n243-f4-a-s*.
-  Check: noise 3cf73970d8b8d41b (s44), 8373e3a61427c5c3 (s42), 43ac775f2b95f8c3 (s43); vae_encoder_dtype bfloat16.
-- The chain's runtime files (*.log, *.pid, *.state, *.ran, *.done, *.refused) stay untracked on purpose: the chain writes them.
-  After a reboot relaunch the same chain (it adopts the job from its .state file):
-  `ttp detach --idle-ok "waits on the blx04 broker" <name> -- bash tt-project/t1428/chain1428.sh <name> <label> <plan> -`
-  with the arguments in spec-hfp4.txt / spec-lxe16.txt.
-- Wait probe: tt-project/t1428/probe1428.sh (exit 0 when both chains ended or died).
+## What each run did
+- Runs up to 5144 (to 03:10 PST): the list, the pairs that were on disk, the first page (18 blocks), the two broker
+  jobs for the 'before' arms queued.
+- Run 5171 (to about 04:55 PST; it ended without a hand-off or a commit): read jobs 503 and 504, exported both clips
+  of each pair with one encode, made the diff videos, stills and crops (/home/smarton/fasth3/data/t1428/post/), put the
+  two rendered pairs on the page and applied the coordinator's updates of 03:30, 03:47 and 04:30 PST (strongest seed
+  and a seed where the fix misses, 'too small to see' wording, Mystic locked-camera material, block 'still camera
+  against Chili', the held 10 s low-res cell, seed 43 fast against 49 forwards, block 'repeated pose (held frames)').
+- Run 5181 (to 05:20 PST): applied the update of 05:08 PST (HyperFlow: ltx-rt as served 3170ed33b257 against tt-metal
+  main 87a83b29395d, 4 s, same noise, seeds 44/42/43: task #1419's clips, rows and sheets; I opened the fur and
+  difference sheets of seeds 44 and 43), named the chat agent's as-served files of 12-07 (/home/smarton/chat-run/cb/b6)
+  in the top note, rebuilt, committed, posted the ROWS notes and the receipt of obligation o569.
 
-## Next step when the probe passes
-1. Read `tail -n 5` of hfp4.log and lxe16.log and the jobs' logs (/var/log/tt-device-broker/2026-12-07_103252_503.log,
-   ..._103334_504.log); a failed job: quote its last 20 lines and first error line.
-2. Check the .json records against the values above.
-3. Export both clips of each pair from their .yuv frames (yuv420p 1344x768 24 fps) with one encode, through fasth3-cpu:
-   x264 veryfast crf 17 mbtree=0, no filter.
-4. Diff videos, diff stills and 2x crops with mkmedia.py (new ids/short names in mkmedia-more.json; 4 s clips use frames 8, 24, 96).
-5. Numbers: /home/smarton/chat-run/perframe.py (BOX=100,330,320,240, MARGIN=16, `python -I`) and bgkept.py, read only;
-   device seconds from the jobs' own logs. Look at the stills before a number goes on the page.
-6. Notes `ROWS fix-evidence hyperflow` and `ROWS fix-evidence darkening`; append a section to faults.py; rebuild; tp-commit;
-   rebuild note; `ttp obligation receipt o569 "<evidence>"`; hand off done.
+## The two rendered pairs
+- HyperFlow, 4 s start-picture clip, seeds 44/42/43, tree 3170ed33b257: before = `H3_SOL_ATTN=1` (job 503,
+  /home/smarton/fasth3/data/t1428/post/clips/hfp-ex4s-n107-f8-a-s*-raw.mp4), after = task #1419's as-served arm
+  (job 450, /home/smarton/fasth3/data/t1419/post/clips/hfs-ex4s-n107-f8-a-s*-raw.mp4). Head-window flicker
+  3.64 -> 2.76 (s42), 3.16 -> 2.35 (s44), 2.29 -> 2.14 (s43); 6.5-6.6 s against 7.7-8.0 s a clip.
+- LightX2V, 10 s start-picture clip, seeds 44/42/43: before = `H3_VAE_ENCODER_BF16=1` (job 504,
+  .../t1428/post/clips/lxe16-ex4s-n243-f4-a-s*-raw.mp4), after = task #1419's as-served arm (job 453,
+  .../t1419/post/clips/lxs-ex4s-n243-f4-a-s*-raw.mp4). float32 lifts the head window 1.3-1.5 grey levels at frames 8
+  and 24: too small to see; no time difference (11.1-11.4 s against 11.2-11.5 s).
+
+## Limits a later reader should know
+- No video was watched by this task: stills, crops and difference sheets only. Each row says what was opened.
+- The fur-detail number rewards grain; no arm is called sharper on it alone.
+- Task #1419's frame-0 luma row (-1.7 | -2.6, main | served) uses a window I did not find; in the head window I read
+  -2.1 | -1.9. Its difference sheets carry no row labels.
+- Main against served has no timing (host load about 72 while the main clips ran).
+- Blocks owned elsewhere and still open: task #1429 (HyperFlow speed), #1430 (sharpness against Chili),
+  #1431 (head dip), #1432 (17-frame pulse and held frames), #1419 (Parshwa's branch and the authors' code).
+
+## If the page must be rebuilt
+Append a section at the end of faults.py, run the build line above, check `missing files: 0`, commit with
+`tt-project/harness/bin/tp-commit "tt-project: t1428 <what>" tt-project/t1428/faults.py tt-project/t1428/NOTES.md`.
+The chain's runtime files (hfp4.*, lxe16.* except the spec files) stay untracked on purpose.

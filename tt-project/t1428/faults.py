@@ -889,6 +889,506 @@ _f["numbers"] += [
 ]
 _f["numbers_src"] += "; Chili locked: " + CHLK_METHOD + ", " + CHS + "/page/perframe-fur.txt"
 
+# === t1428 run 5171 section: pairs of blx04 jobs 503 and 504; coordinator updates of 03:30, 03:58 and 04:39 PST 12-07 ===
+import json as _json, os as _os, re as _re
+FE = P + "/fix-evidence"; HP = "/home/smarton/fasth3/data/t1428/post"; D19 = "/home/smarton/fasth3/data/t1419/post"
+FV = P + "/fast-vs-full"; LR = P + "/lowres-first2-v1t-10s-look/2026-12-07"; PU = P + "/pulse"
+_BY = {f["id"]: f for f in FAULTS}
+
+
+def _ex(lst):
+    return [(p, l) for p, l in lst if _os.path.exists(p)]
+
+
+def _made(key, tag=""):
+    d = FE + "/made/" + key + "/"
+    try:
+        m = _json.load(open(d + "made.json"))
+    except (OSError, ValueError):
+        return [], []
+    fix = lambda x: [((p if p.startswith("/") else d + p), tag + l) for p, l in x]
+    return _ex(fix(m.get("diffs", []))), _ex(fix(m.get("crops", [])))
+
+
+def _lst(f, k):
+    v = f.get(k)
+    return list(v) if isinstance(v, (list, tuple)) else []
+
+
+def _row(f, *cells):
+    n = len(f["numbers"][0]); c = list(cells)
+    if len(c) > n:
+        c = c[:n - 1] + ["; ".join(x for x in c[n - 1:] if x)]
+    return tuple(c + [""] * (n - len(c)))
+
+
+def _app(f, k, s):
+    f[k] = (f.get(k) or "") + s
+
+
+def _drop(text, *needles):
+    parts = _re.split(r"(?<=[.!?])\s+", text or "")
+    return " ".join(p for p in parts if p and not any(n in p for n in needles))
+
+
+def _rep(x, a, b):
+    if isinstance(x, str):
+        return x.replace(a, b)
+    if isinstance(x, tuple):
+        return tuple(_rep(y, a, b) for y in x)
+    if isinstance(x, list):
+        return [_rep(y, a, b) for y in x]
+    if isinstance(x, dict):
+        return {k: _rep(v, a, b) for k, v in x.items()}
+    return x
+
+
+def _sub(a, b):
+    for f in FAULTS:
+        g = _rep(f, a, b); f.clear(); f.update(g)
+    for d in (WAITS, LOOKED):
+        for k in list(d):
+            d[k] = _rep(d[k], a, b)
+
+
+def _new(src, after_id, **kw):
+    n = dict(_BY[src]); n.pop("pair_is_not_the_fix", None); n.update(kw)
+    FAULTS.insert(FAULTS.index(_BY[after_id]) + 1, n); _BY[n["id"]] = n
+    return n
+
+
+# (a) ErosMax text alone: seed 43 first (fault strongest), then 42; 44 is the seed where the fault never showed
+_f = _BY["erosmax-soft"]; _op = dict(_f["pair"])
+_d43, _c43 = _made("erosmax-soft-s43", "seed 43: "); _d42, _c42 = _made("erosmax-soft-s42", "seed 42: ")
+_f["pair"] = dict(_op, before=TXT + "/t10/clips/srv-ex4-10-tree-s43-raw.mp4", before_label="before, seed 43: picture also in the prompt (8+3)",
+                  after=TXT + "/t10/clips/srv-ex4-10-text-s43-raw.mp4", after_label="after, seed 43: text alone (8+3), as served on f301/f302",
+                  seeds="43 shown (the fault is strongest here before the fix), then 42; 44 is the seed where the fault never showed (media with no seed in the label are seed 44)")
+_f["diffs"] = _d43 + _d42 + _lst(_f, "diffs")
+_f["crops"] = (_c43 + _ex([(TXT + "/t10/crops/head-s43-n4.jpg", "seed 43: head (the fix's own task's crop)"), (TXT + "/t10/crops/chest-s43-n4.jpg", "seed 43: chest"),
+                           (TXT + "/t10/crops/head-s42-n4.jpg", "seed 42: head")]) + _c42 + _lst(_f, "crops"))
+_f["extra"] = _ex([(TXT + "/t10/pairs/tree-vs-text-s43.mp4", "side by side, seed 43"), (TXT + "/t10/pairs/tree-vs-text-s42.mp4", "side by side, seed 42"),
+                   (TXT + "/t10/clips/srv-ex4-10-tree-s42-raw.mp4", "before, seed 42"), (TXT + "/t10/clips/srv-ex4-10-text-s42-raw.mp4", "after, seed 42"),
+                   (_op["before"], "before, seed 44 (the fault never showed on this seed)"), (_op["after"], "after, seed 44")]) + _lst(_f, "extra")
+_app(_f, "status_text", " Shown on seed 43, where the fault is strongest before the fix: sign / leaves flicker 3.45 / 3.73 falls to 0.37 / 0.31 and the wall behind, "
+     "repainted by the end of the 'before' clip, is kept. Seed 42 is next (1.31 / 3.09 to 0.37 / 0.31). On seed 44 the fault never showed (0.38 / 0.29 before, "
+     "0.38 / 0.30 after). The fix does not sharpen fur: the detail line of its rule FAILED (+0.12/+0.18/-0.02 against a bar of +0.3), and the head drop did not "
+     "change (0/13/13 px before, 0/9/15 after, seeds 42/43/44).")
+_f["numbers"] += [
+    _row(_f, "seed 43 before (picture in prompt): the fault is strongest here", "", "", "3.73/3.45/3.73", "", ""),
+    _row(_f, "seed 43 after (text alone)", "head detail change +0.35/+0.16/+0.03", "", "0.58/0.37/0.31", "", ""),
+    _row(_f, "seed 42 before", "", "", "3.37/1.31/3.09", "", ""),
+    _row(_f, "seed 42 after", "head detail change +0.06/-0.08/+0.00", "", "0.62/0.37/0.31", "", ""),
+    _row(_f, "seed 44 before: the fault never showed on this seed", "", "", "1.16/0.38/0.29", "", ""),
+    _row(_f, "seed 44 after", "head detail change -0.06/+0.47/-0.08", "", "1.06/0.38/0.30", "", ""),
+    _row(_f, "TT Console LightX2V per seed (not like for like)", "", "", "s42 2.83/1.41/0.76; s43 2.50/0.88/0.49; s44 0.89/0.18/0.16", "", ""),
+]
+_app(_f, "numbers_src", "; per-seed rows: " + TXT + "/t10/TABLE.txt")
+LOOKED["erosmax-soft"] = LOOKED.get("erosmax-soft", "") + (
+    " Seed 43 (this run): I opened the whole-frame sheet (frames 0, 120, 242), the diff stills (24, 60, 120) and the 2x sign crops. By frame 242 the 'before' clip "
+    "has pushed in and the sign wall is replaced by wood panels, other posters and a plant shelf; 'after' keeps the wall. At frame 120 the 'before' diff row shows "
+    "shelf edges and sign text lit across the background; the 'after' background is dark. The sign crops at frames 120-122 look the same in both rows. So the stills "
+    "confirm the background and flicker rows, not a sharper picture. Seed 42's sheets and all videos were not opened.")
+
+# (b) Mystic fur: seed 43 (the fix works) beside seed 44 (it misses)
+_f = _BY["mystic-fur"]; _op = dict(_f["pair"])
+_d43, _c43 = _made("mystic-fur-s43", "seed 43: "); _d42, _c42 = _made("mystic-fur-s42", "seed 42: ")
+_MT = P + "/mystic-twopass"
+_f["pair"] = dict(_op, before=_MT + "/clips/mys-ex4-10-H14-s43-raw.mp4", before_label="before, seed 43: one pass of 4, picture in the prompt (arm H14)",
+                  after=_MT + "/clips/mys-ex4-10-H4x-s43-raw.mp4", after_label="after, seed 43: 4 small + 3 full, text alone (arm H4x)",
+                  seeds="43 shown (the fix WORKS here: its rule holds), 42 beside it (holds); 44 is the seed where the fix MISSES (media with no seed in the label are seed 44)")
+_f["diffs"] = _d43 + _d42 + _lst(_f, "diffs")
+_f["crops"] = _c43 + _ex([(P + "/blur-textonly/mystic/crops/s43-f8-24-120.jpg", "seed 43: fur at frames 8, 24, 120 (the fix's own task's crop)")]) + _c42 + _lst(_f, "crops")
+_f["extra"] = _ex([(_MT + "/pairs/pair-ex4-10-H14-s43--vs--ex4-10-H4x-s43.mp4", "side by side, seed 43 (the fix works)"),
+                   (_MT + "/pairs/pair-ex4-10-H14-s42--vs--ex4-10-H4x-s42.mp4", "side by side, seed 42"),
+                   (_op["before"], "before, seed 44 (the seed where the fix misses)"), (_op["after"], "after, seed 44 (miss)"),
+                   (_MT + "/clips/mys-ex4-10-H14-s42-raw.mp4", "before, seed 42"), (_MT + "/clips/mys-ex4-10-H4x-s42-raw.mp4", "after, seed 42")]) + _lst(_f, "extra")
+_app(_f, "status_text", " Shown on seed 43, where the fix works (its rule holds: fur detail 0.92/1.24/1.51 to 1.03/1.61/1.96, text flicker 3.10 to 0.82, kept_min 0.193 "
+     "to 0.382), with seed 42 beside it (holds). Seed 44 is the seed where it MISSES: one frame in three stays soft (mod-3 phases 1.12/0.74/1.14), the frame-24 detail "
+     "falls 0.87 to 0.80 and chest fur reads 0.76. Mystic fuse strength 0.75 was tried and is ruled out (worse than the served 0.25 on every row).")
+_f["numbers"] += [
+    _row(_f, "seed 43 before (H14): the fix works on this seed", "0.92/1.24/1.51", "3.24/3.10/1.96", "0.193", "-4.90", ""),
+    _row(_f, "seed 43 after (H4x)", "1.03/1.61/1.96", "1.90/0.82/0.93", "0.382", "-0.70", ""),
+    _row(_f, "seed 42 before (H14): the rule holds", "0.76/1.04/1.39", "3.92/2.19/2.45", "0.294", "-8.00", ""),
+    _row(_f, "seed 42 after (H4x)", "1.07/1.73/1.48", "2.10/2.34/1.55", "0.522", "+1.30", ""),
+    _row(_f, "seed 44 before (H14): the seed where the fix MISSES", "0.76/0.87/1.17", "1.64/0.91/0.67", "0.200", "-12.30", ""),
+    _row(_f, "seed 44 after (H4x): mod-3 phases 1.12/0.74/1.14 miss the bar", "0.95/0.80/1.88", "1.89/0.40/0.36", "0.386", "-4.60", ""),
+    _row(_f, "ruled out: fuse strength 0.75 against the served 0.25", "worse on every row (task #1418's rows; coordinator's update of 04:39 PST 12-07)", "", "", "", ""),
+]
+_app(_f, "numbers_src", "; per-seed rows: " + _MT + "/rows/table.txt; fuse rows: " + MC + "/rows/WAKE.final.txt")
+LOOKED["mystic-fur"] = LOOKED.get("mystic-fur", "") + (
+    " Seed 43 (this run): whole-frame sheet, diff stills and 2x head crops opened. 'Before' (H14) repaints the background by frame 120 and shows another scene by "
+    "frame 242; 'after' (H4x) keeps the wall at 120 and mostly at 242. The 'before' diff row is lit across the whole background, 'after' is much darker. The fur is "
+    "not visibly sharper in 'after', and at frame 8 its eyes are softer. So the stills confirm the background and whole-frame-change rows, not the fur-detail row. "
+    "Seed 42's sheets, the fuse sheets and all videos were not opened.")
+
+# (c) chunk join: too small to see; the step curve is the evidence
+_f = _BY["chunk-join"]
+_sc = FE + "/made/chunk-join/step-curve.png"
+if _sc not in [p for p, _l in _lst(_f, "crops") + _made("chunk-join")[1]]:
+    _f["crops"] = _ex([(_sc, "the measured step at the fade frame, before and after (the evidence for this block)")]) + _lst(_f, "crops")
+_app(_f, "status_text", " The change is too small to see: the step at the fade frame falls from +0.27 to +0.04 of the neighbouring frames' change (about 0.2 grey "
+     "levels over the float join before, 0.05 after). A difference video cannot show that, even at 8 times gain: the two diff videos below show no flash before or "
+     "after. The evidence is the measured step curve. In the served x264 export the fix reads about level with the old join: the gain is in the frames before the encoder.")
+if _f["numbers"]:
+    _f["numbers"] += [_row(_f, "step at the fade frame as a share of the frames around it (leaves / grid / text): float join 0.997 / 1.002 / 0.965; before (job 366) "
+                           "1.264 / 1.307 / 1.091; after (job 707) 1.035 / 1.046 / 0.981", "too small to see at 8 times gain")]
+_app(_f, "numbers_src", "; tt-project/t1299/rows-device.txt, verdict.txt")
+LOOKED["chunk-join"] = LOOKED.get("chunk-join", "") + " This run: I opened the step curve. A difference video cannot show a step this small; no video was watched."
+
+# (d) pulse and head dip: the owner tasks' records
+_f = _BY["pulse"]
+_old = [(r[0] + " [on the sign text, by RULE-PULSE.txt]", "", "; ".join(r[1:])) for r in _f["numbers"][1:]]
+_f["numbers"] = [("clip (hedgehog, seed 44)", "pulse amplitude in grey levels at the 17-frame period", "ratio R"),
+                 ("ErosMax, 4 forwards as served", "+0.333", "2.91"), ("ErosMax fast 3+1", "+0.344", "3.01"), ("ErosMax, 5 full-size steps", "+0.318", "2.87"),
+                 ("ErosMax full-steps file, 49 forwards", "+0.119", "1.99"), ("HyperFlow as served", "+0.103", "2.28"),
+                 ("HyperFlow, every speed switch off", "+0.100", "2.25"), ("base H3, 49 forwards", "+0.055", "1.73"), ("old Eros as served", "+0.254", "2.10"),
+                 ("old Eros, speed switches off", "+0.239", ""), ("Mystic as served", "+0.249", "2.66"), ("Chili", "+0.205", "1.80"),
+                 ("Chili, second set (b5)", "+0.156", "1.89"), ("Chili, locked camera", "+0.160", "1.91"),
+                 ("TT Console LightX2V (not like for like: crf 23 with B-frames)", "+0.017", "1.19"),
+                 ("TT Console LightX2V, second set b5 (not like for like)", "+0.002", "1.01")] + _old
+_f["status_text"] = ("No fix. Every model of ours pulses with a 17-frame period: a step at each chunk start and at each new latent frame. Chili's clips pulse at the "
+                     "same phases. Turning every speed switch off changes nothing. The 50-step arms pulse less but are not free of it (R 1.7-2.0). TT Console's "
+                     "LightX2V export reads nearly flat, but it is not like for like (crf 23 with B-frames). Owner: task #1432.")
+_f["rule"] = PU + "/RULE.txt; " + _f["rule"]
+_app(_f, "numbers_src", "; " + PU + "/TABLE-existing.txt (task #1432, 03:20 PST 12-07)")
+_f["crops"] = _lst(_f, "crops") + _ex([(PU + "/look/" + n + "-s44-diff-f56-67.png", "difference strip, frames 56-67, seed 44: " + l) for n, l in (
+    ("em-S", "ErosMax as served"), ("em-50", "ErosMax, 49 forwards"), ("hf-S", "HyperFlow as served"), ("my-S", "Mystic as served"), ("oe-S", "old Eros as served"),
+    ("h3-50", "base H3, 49 forwards"), ("chili", "Chili"), ("chlk", "Chili, locked camera"), ("ttc", "TT Console LightX2V"))])
+LOOKED["pulse"] = LOOKED.get("pulse", "") + (" This run: I opened one strip (ErosMax as served): one frame in four is nearly black. The other strips were not "
+                                             "opened; the table is task #1432's.")
+_f = _BY["head-dip"]
+_f["status_text"] = ("No fix. Where the dip comes from is known: the 896x512 small pass draws it. Why is not. One pass of 8 at full size removes it (0 of 10 seeds "
+                     "duck with the Euler step) at 16.7 s a clip against 14.3 s as served. Owner: task #1431.")
+_f["numbers"] += [
+    _row(_f, "8+3 with the Euler step, seeds 42 and 44", "18 / 0"),
+    _row(_f, "one pass of 8 at 896x512, 10 seeds", "Euler: 3 of 10 duck; LCM: 5 of 10 (the dip is drawn in the small pass)"),
+    _row(_f, "one pass of 8 at 1344x768, 10 seeds", "Euler: 0 of 10 duck (16.74 s a clip); LCM: 2 of 10 (17.82 s)"),
+    _row(_f, "one pass of 8 at 1120x640, Euler, 10 seeds", "3 of 10 duck by 3-4 px (11.24 s a clip)"),
+    _row(_f, "the card's ComfyUI code on CPU in fp32, seed 44, 22 frames", "0 (the head rises 14 px); our device twin 10; as served 2"),
+    _row(_f, "arms that did not fix it", "Euler step; bicubic upscaler (14 against 18); size; clean start picture (no change); hold in the 3 full forwards (miss, "
+         "14.71 s); hold in every forward (0 of 10 duck, but the clip moves less: miss); text-only request 0/9/15 against 0/13/13; 4+3 LCM 0/12/8"),
+    _row(_f, "arms never rendered", "5/6-size small pass inside 8+3 (est. +4.1 s); the hold under LCM in two passes; hold in the small pass only; a fresh full-size "
+         "encode before the refine; 12 small forwards (+2.5 s); the card's small-pass size 0.54 (needs code)"),
+]
+_app(_f, "numbers_src", "; " + P + "/head-dip/t1431/RECORDS.txt (task #1431, 03:05 PST 12-07)")
+
+# (e) Mystic background repaint: the cause is the request text
+_f = _BY["mystic-bg"]; _op = dict(_f["pair"])
+_f["status"] = "cause"
+_f["status_text"] = ("Cause located; no code fix. The request text asks for 'lush potted green plants on the metal shelving in the softly blurred background' while the "
+                     "start picture shows a sign wall. On seed 44 the wall is swapped for plant shelves in one frame (frame 101 to 102), and the camera pushes in on "
+                     "seeds 42 and 43. Sampler, grid and shift do not change it (arms S, L, KE and KL all show it). Cutting the plant clause and adding a tripod "
+                     "sentence (arm NT), or pinning both pictures (arm Q), keeps wall and camera still on all three seeds; either change alone does not. This is a "
+                     "text finding: serving's request text is unchanged. Mystic fuse strength 0.75 was tried and is ruled out (worse than the served 0.25 on every row).")
+_f["fix"] = "No code fix. A request without the plant clause and with a tripod sentence (arm NT), or with both pictures pinned (arm Q), keeps the wall. Neither is served."
+_f["rule"] = MC + "/RULE-1418.txt; " + MC + "/RULE-1418-ADDENDUM-PROMPTARMS.txt"
+_f["pair"] = dict(_op, before=MC + "/clips/mys-ex4-10-S-s44-raw.mp4", before_label="as-served request text (arm S), seed 44: the wall is swapped at frame 102",
+                  after=MC + "/clips/mys-ex4ncst-10-S-s44-raw.mp4", after_label="a test request, not served: plant clause cut and tripod sentence added (arm NT), seed 44",
+                  seeds="44 shown (the swap is strongest here); 42 and 43 in the rows", like=False,
+                  differs="the request text; same seed and shape; equal start noise was not checked here; blx04 jobs 472, 486 and 493 of task #1418")
+_f["diffs"] = _ex([(MC + "/page/mys-ex4-10-S-s44-stack.mp4", "as-served request text, seed 44: colour over difference times 8"),
+                   (MC + "/page/mys-ex4ncst-10-S-s44-stack.mp4", "plant clause cut + tripod sentence, seed 44: colour over difference times 8")]) + _lst(_f, "diffs")
+_f["crops"] = _ex([(MC + "/look/prompt-s44-f101.png", "prompt arms at frame 101, seed 44"), (MC + "/look/prompt-s44-f102.png", "prompt arms at frame 102, seed 44 (the swap)"),
+                   (MC + "/look/cut-s44-f102.png", "the cut at frame 102, seed 44"),
+                   (MC + "/look/fuse-s44-f102.png", "ruled out: fuse strength 0.75 against 0.25, seed 44, frame 102"),
+                   (MC + "/look/fuse-s44-f200.png", "ruled out: fuse strength, seed 44, frame 200"),
+                   (MC + "/look/fuse-s43-f120.png", "ruled out: fuse strength, seed 43, frame 120")]) + _lst(_f, "crops")
+_f["extra"] = _ex([(_op["after"], (_op.get("after_label") or "the earlier comparison clip") + " (not like for like)"),
+                   (MC + "/page/mys-ex4-10-S-s43-stack.mp4", "as-served request text, seed 43 (the camera pushes in)"),
+                   (MC + "/page/mys-ex4ncst-10-S-s43-stack.mp4", "plant clause cut + tripod sentence, seed 43")]) + _lst(_f, "extra")
+_f["numbers"] += [
+    _row(_f, "plant clause cut + tripod sentence (arm NT)", "0.850/0.852/0.841", "camera path s42/s43/s44 0.16/0.20/0.10 px/s; sign / leaves change 0.52 / 0.37"),
+    _row(_f, "both pictures pinned + still-camera text (arm Q)", "0.753/0.754/0.753", "camera path 0.14-0.16 px/s; sign / leaves change 0.51 / 0.36"),
+    _row(_f, "plant clause cut only (arm N)", "", "camera path s42/s43/s44 1.69/1.38/0.10 px/s: not still on seeds 42 and 43"),
+    _row(_f, "tripod sentence only (arm T)", "", "camera path s42/s43/s44 1.19/0.29/0.10 px/s: not still on seed 42"),
+    _row(_f, "as-served request text (arm S): camera path", "", "s42/s43/s44 2.40/4.08/0.20 px/s; sign / leaves change 1.94 / 1.10 (3-seed mean)"),
+    _row(_f, "Chili, locked camera (not like for like)", "0.625/0.629/0.625", "camera path s42/s43/s44 1.07/0.46/0.51 px/s"),
+    _row(_f, "ruled out: fuse strength 0.75", "", "worse than the served 0.25 on every row (task #1418's rows; sheets below)"),
+]
+_app(_f, "numbers_src", "; " + MC + "/rows/LOCKED.txt, WAKE.p.txt, WAKE.final.txt")
+_f["unknown"] = "Whether serving changes the request text. Thin-line sharpness of the still-camera arms has no number yet."
+WAITS["mystic-bg"] = "No fix clip: the cause is the request text. The second clip is a test request (arm NT), not what serving sends."
+LOOKED["mystic-bg"] = LOOKED.get("mystic-bg", "") + (" This run: the stacks, the prompt-arm stills and the fuse sheets were not opened; the cause and the fuse "
+                                                     "verdict are task #1418's reads, jobs 472 and 486 are read.")
+
+# (f) new block: still camera against Chili
+_n = _new("mystic-shimmer", "mystic-shimmer", id="still-chili",
+          name="Mystic with a still camera against Chili's locked-camera clips (change on sign, leaves and fur)",
+          models="Mystic (8 forwards, 10 s hedgehog clips) against Chili", status="nofault",
+          status_text=("No flicker fault when the camera is still on both sides: our Mystic changes less than Chili's locked-camera clip on sign and leaves (0.51 / 0.36 "
+                       "against 0.59 / 0.43, three-seed means) and on fur (0.98 against 1.62), and keeps more of the background (kept_min 0.753 against 0.626). "
+                       "Sharpness on thin lines has no number yet. Ours sits about 2 grey levels darker at frame 120 (-5.7 against -3.7). The still camera is not what "
+                       "serving sends: it needs the request text changed or both pictures pinned (see 'Mystic background repaint'). Not like for like: another model "
+                       "and service."),
+          fix="None on this measure. The still camera comes from the request (arm Q: both pictures pinned and still-camera text; arm NT: plant clause cut and a tripod sentence).",
+          commits=[], switch="No switch: a request change, not a code path.",
+          served="Not by default: serving sends the as-served request text (arm S), where camera and wall move.",
+          rule=MC + "/RULE-1418-ADDENDUM-LOCKED.txt", rule_verdict="No verdict yet: the rule's own arm (LK) is still owed by task #1418.",
+          pair=dict(before=CHS + "/chlk-s44.mp4", before_label="Chili, locked camera, seed 44", after=MC + "/clips/mys-ex4fs-10-Sk-s44-raw.mp4",
+                    after_label="ours: Mystic, both pictures pinned, still-camera text (arm Q), seed 44", seeds="44 shown; 42 and 43 in the rows and below",
+                    shape="10 s clips; ours 1344x768, 243 frames, 24 fps", tree="ours: task #1418's tree", date="12-06 and 12-07", box="ours: blx04 jobs 472, 486 and 493 of task #1418; Chili's clips from the chat agent's folder",
+                    export="ours raw; Chili's file re-encoded once for the measure ('-re')", noise="not comparable (another model and service)", like=False,
+                    differs="another model and service; only the camera is still on both sides"),
+          diffs=_ex([(MC + "/page/chlk-s44-re-stack.mp4", "Chili, locked camera, seed 44: colour over difference times 8"),
+                     (MC + "/page/mys-ex4fs-10-Sk-s44-stack.mp4", "ours (arm Q), seed 44: colour over difference times 8")]),
+          crops=_ex([(MC + "/look/locked-s%d-f120.png" % s, "still camera, all arms at frame 120, seed %d" % s) for s in (44, 42, 43)]),
+          extra=_ex([(MC + "/page/pair-mys-ex4fs-10-Sk-s%d-vs-chlk-s%d-re.mp4" % (s, s), "side by side: ours (arm Q) against locked Chili, seed %d" % s) for s in (44, 42, 43)]
+                    + [(MC + "/page/pair-mys-ex4ncst-10-S-s44-vs-chlk-s44-re.mp4", "side by side: ours (arm NT) against locked Chili, seed 44")]),
+          numbers=[("clip (3-seed mean)", "sign / leaves change", "flicker on fur", "fur detail f8/24/120", "kept_min", "camera path px/s s42/s43/s44"),
+                   ("Chili, locked camera (re-encoded once)", "0.59 / 0.43", "1.62", "1.28/1.38/1.40", "0.626", "1.07/0.46/0.51"),
+                   ("ours, both pictures pinned + still-camera text (arm Q)", "0.51 / 0.36", "0.98", "1.33/1.46/1.47", "0.753", "0.14-0.16"),
+                   ("ours, plant clause cut + tripod sentence (arm NT)", "0.52 / 0.37", "0.81", "1.03/1.23/1.37", "0.848", "0.16/0.20/0.10"),
+                   ("ours, as-served request text (arm S): camera and wall move", "1.94 / 1.10", "1.92", "", "0.442", "2.40/4.08/0.20"),
+                   ("per seed (s44, s42, s43), sign / leaves", "Chili locked 0.54/0.40, 0.70/0.49, 0.54/0.41; ours arm Q 0.52/0.36, 0.51/0.35, 0.51/0.36", "", "", "", ""),
+                   ("luma against the start picture at f24 / f120", "Chili locked -5.4 / -3.7; ours arm Q -6.1 / -5.7; ours arm NT -6.0 / -5.8", "", "", "", ""),
+                   ("sharpness on thin lines", "no number yet", "", "", "", "")],
+          numbers_src=MC + "/rows/LOCKED.txt (03:38 PST 12-07), WAKE.p.txt", seen="The user asked for it: 'Show me hyperflow and mystic shimmer-free, like chili.' (message id 3552)",
+          seconds="No fix, so no cost. No speed job was run for this block.", unknown="Thin-line sharpness (no number yet). The rule's arm LK.")
+WAITS["still-chili"] = "Not a before/after pair: Chili's locked-camera clip beside ours. The rule's arm LK is still owed by task #1418."
+LOOKED["still-chili"] = ("I opened one sheet (all arms at frame 120, seed 44): all four columns keep the sign wall; thin-line sharpness cannot be judged from it. "
+                         "No video was watched; the numbers are task #1418's.")
+
+# (g) new block: the held 10 s text low-res cell
+_n = _new("stream-blur", "stream-blur", id="lowres-cell", name="ErosMax 10 s text clip: more still-region flicker when the first 2 forwards run small (the held low-res cell)",
+          models="ErosMax (low-step file, 4 forwards), 10 s text clips", status="candidate",
+          status_text=("With the first 2 forwards at 2/3 size (the cell's default) the still regions flicker 12-14 % more than dense on all three hedgehog seeds. The "
+                       "coordinator picked removal of the cell's default; that change is queued and is not on ltx-rt yet. VBench does not catch it: imaging quality "
+                       "+0.022 on the moving scene and -0.004 on the hedgehog, both inside its line. The other arm, 3 small + 1 refine, is a miss on the moving scene "
+                       "(imaging quality -0.035)."),
+          fix="Candidate: remove the cell's default, so a 10 s text clip runs dense. Queued, not landed.", commits=[],
+          switch="The cell's default for 10 s text clips (first 2 forwards small); arms: D dense, L first 2 small, T 3 small + 1 refine.",
+          served="Not read in this task: whether serving's text jobs run this cell.",
+          rule="the rule lines quoted in " + LR + "/table-vb.txt and table-hh.txt (no new rule here)",
+          rule_verdict="By those lines: L holds on VBench imaging quality but flickers 12-14 % more than dense in still regions; T misses on the moving scene (-0.035, if the look shows it softer).",
+          pair=dict(before=LR + "/pairs/hedgehog-L-s42.mp4", before_label="dense beside first 2 forwards small, hedgehog seed 42 (the fresh pair video of 12-07)",
+                    after=None, after_label="", seeds="44, 42, 43 on two scenes (hedgehog, moving)", shape="10 s text clips, 4 forwards", tree="74d30a3909cd",
+                    date="02:55 PST 12-07", box="blx04", export=RAW, noise="equal per seed: s44 756ec1996d, s42 3fde982783, s43 79fed4900c", like=False,
+                    differs="only the size of the first forwards; the clips are side by side in one file, not two files"),
+          diffs=_ex([(LR + "/pairs/hedgehog-L-s42-diff.mp4", "dense beside first 2 small, hedgehog seed 42: difference times 8"),
+                     (LR + "/pairs/hedgehog-T-s42-diff.mp4", "dense beside 3 small + 1 refine, hedgehog seed 42: difference times 8")]),
+          crops=_ex([(LR + "/crops/hedgehog-s%d-crops.png" % s, "crops of D, L and T, hedgehog seed %d" % s) for s in (44, 42, 43)]),
+          extra=_ex([(LR + "/pairs/hedgehog-T-s42.mp4", "dense beside 3 small + 1 refine, hedgehog seed 42"), (LR + "/pairs/motion-L-s44.mp4", "dense beside first 2 small, moving scene, seed 44"),
+                     (LR + "/pairs/motion-T-s44.mp4", "dense beside 3 small + 1 refine, moving scene, seed 44 (the VBench miss)")]),
+          numbers=[("arm (4 forwards, 10 s text clip)", "still-region flicker s44/s42/s43", "VBench imaging quality against dense: moving / hedgehog scene", "device s/clip warm"),
+                   ("D: dense", "0.340/0.335/0.325", "", "9.20"),
+                   ("L: first 2 forwards small (the cell's default)", "0.381/0.382/0.368 (+12 %, +14 %, +13 %)", "+0.022 / -0.004 (holds: the line is -0.005)", "6.88"),
+                   ("T: 3 small + 1 refine", "0.331/0.328/0.309", "-0.035 / +0.005 (moving scene at or under -0.010: a miss if the look shows it softer)", "6.29"),
+                   ("both scenes, 6 pairs", "", "L +0.009 (holds); T -0.015 (at or under -0.010)", ""),
+                   ("VBench subject / background consistency against dense, moving scene", "", "L +0.005 / -0.011; T +0.022 / -0.001", ""),
+                   ("L against D", "PSNR 14.6-16.3 dB (another clip from the same noise); luma +3.4 to +4.9 grey levels", "", "")],
+          numbers_src=LR + "/table-hh.txt, table-vb.txt", seen="Fresh pairs of 12-07 (coordinator's updates of 03:58 and 04:39 PST 12-07).",
+          seconds=("Dense 9.20 s, first 2 small 6.88 s, 3 small + 1 refine 6.29 s a 10 s text clip on the device, warm (the jobs' own logs; no speed job was run for this "
+                   "page). Removing the cell's default costs about 2.3 s a clip. The 8.0 s line is for the stream clip; as a text clip dense is 1.2 s over it."),
+          unknown="Whether a viewer sees 12-14 % more flicker: no video was watched. Whether serving runs this cell.")
+WAITS["lowres-cell"] = "No separate 'after' file: the pair videos hold both arms side by side. The removal of the cell's default is queued, not landed."
+LOOKED["lowres-cell"] = "I opened one crop sheet (hedgehog seed 44): D, L and T look equally sharp in stills. The flicker is a change over time; no video was watched."
+
+# (h) ErosMax fast against 49 forwards: seed 43, and the every-switch-off arm
+_sub("(seeds 44 and 42 only)", "(seeds 44 and 42; seed 43 was added on 12-07 and has rows of its own)")
+_sub("43 was not rendered at 49 forwards", "43 is on disk too since 12-07")
+_sub(" Seed 43 at 49 forwards.", "")
+_f = _BY["stream-blur"]
+_f["numbers"] += [
+    _row(_f, "seed 43 alone (added 12-07): S as served", "1.26/1.29/1.23", "1.06/0.54/0.39", "-6.17/-6.71/-6.39", "", "10.48"),
+    _row(_f, "seed 43: F fast 3+1", "1.32/1.60/1.42", "1.39/0.45/0.38", "-5.78/-6.08/-5.86", "0.757", "6.53"),
+    _row(_f, "seed 43: 5 full-size steps", "1.25/1.36/1.26", "0.92/0.51/0.37", "", "", "11.80"),
+    _row(_f, "seed 43: 49 forwards (full-steps file)", "1.14/1.44/1.15", "0.75/0.14/0.11", "about -1.8", "0.759", "152.21"),
+    _row(_f, "seed 43, F against 49 forwards by task #1422's rule", "detail holds (+0.18/+0.16/+0.27)", "flicker MISSES (+85 % / +221 % / +246 %)",
+         "luma MISSES (+4.0/+4.3/+4.1)", "background MISSES (0.757 against 0.759)", ""),
+    _row(_f, "O: as served with every speed switch off (my mean of the table's three seed blocks)", "1.13/1.30/1.44", "1.05/0.51/0.34", "-5.76/-6.15/-6.05", "",
+         "13.0 against 10.2 as served: 2.9 s slower"),
+    _row(_f, "O against S: not visibly sharper (task #1422's read)", "PSNR 30.5 / 30.8 / 30.1 dB, PCC 0.986 / 0.987 / 0.984 (s44 / s42 / s43)", "", "", "", ""),
+]
+_f["crops"] = _lst(_f, "crops") + _ex([(FV + "/crops/furOS-s44.jpg", "fur: as served against every speed switch off, seed 44"),
+                                       (FV + "/crops/signOS-s44.jpg", "sign: as served against every speed switch off, seed 44"),
+                                       (FV + "/crops/diffmeanOS-s44.jpg", "mean frame-to-frame change: as served against every speed switch off, seed 44"),
+                                       (FV + "/crops/fur-s43.jpg", "fur, the four arms, seed 43 (added 12-07)")])
+_app(_f, "numbers_src", "; seed 43 and arm O: " + FV + "/TABLE.txt; the chat agent's as-served files of 12-07 are in " + CB + "/b6 (byte for byte the 12-06 set)")
+LOOKED["stream-blur"] = LOOKED.get("stream-blur", "") + (" This run: the crops of arm O (every speed switch off) and fur-s43.jpg were not opened; 'not visibly "
+                                                         "sharper' is task #1422's read as the coordinator passed it on.")
+_f = _BY["sign-shimmer"]
+_f["numbers"] += [_row(_f, "stream clip, seed 43 alone (added 12-07), sign / leaves: as served; fast 3+1; 5 full-size steps; 49 forwards",
+                       "0.54 / 0.39; 0.45 / 0.38; 0.51 / 0.37; 0.14 / 0.11")]
+_f["crops"] = _lst(_f, "crops") + _ex([(FV + "/crops/diffmean-50-s43.jpg", "mean frame-to-frame change, seed 43, four panels (49 forwards among them)"),
+                                       (FV + "/crops/sign-s43.jpg", "sign, the four arms, seed 43")])
+LOOKED["sign-shimmer"] = LOOKED.get("sign-shimmer", "") + (" Seed 43 (this run): I opened diffmean-50-s43.jpg: in the 50-steps panel the sign text and block grid are "
+                                                           "dark; in the other three they show faintly, as the rows say. sign-s43.jpg was not opened.")
+_f = _BY["darkening-erosmax"]
+_f["numbers"] += [_row(_f, "seed 43 alone (added 12-07): as served", "-7.02/-6.17/-6.71/-6.39", "0.54 / 0.39"),
+                  _row(_f, "seed 43: fast 3+1", "-6.40/-5.78/-6.08/-5.86", "0.45 / 0.38"),
+                  _row(_f, "seed 43: 49 forwards (full-steps file)", "about -1.8 at all four frames", "0.14 / 0.11")]
+
+# (j) HyperFlow: the fix's own pair (blx04 job 503 against job 450 of task #1419), seed 42 first
+_f = _BY["hyperflow"]; _f.pop("pair_is_not_the_fix", None); _op = dict(_f["pair"])
+_d42, _c42 = _made("hyperflow-s42", "seed 42: "); _d44, _c44 = _made("hyperflow-s44", "seed 44: "); _d43, _c43 = _made("hyperflow-s43", "seed 43 (the fix shows least): ")
+_hb = HP + "/clips/hfp-ex4s-n107-f8-a-s%d-raw.mp4"; _ha = D19 + "/clips/hfs-ex4s-n107-f8-a-s%d-raw.mp4"
+_f["pair"] = dict(before=_hb % 42, before_label="before, seed 42: H3_SOL_ATTN=1 (3 dense forwards, then 5 sparse: the preset before commit 81d383b479ef)",
+                  after=_ha % 42, after_label="after, seed 42: dense attention on every forward, as served",
+                  seeds="42 shown (the flicker is strongest here before the fix), then 44; 43 is the seed where the fix shows least (7 %)",
+                  shape="1344x768, 107 frames, 24 fps (4 s start-picture clip, hedgehog ex4, still camera)", tree="3170ed33b257 (both arms)",
+                  date="04:19 PST 12-07 (before), 12-06 (after)", box="blx04 job 503 (before, this task), blx04 job 450 of task #1419 (after)", export=RAW,
+                  noise="equal per seed: s42 983304346682b242, s44 291b63a011ae4d3c, s43 8507da4331f361f4; prompt f5588a0c87f7", like=True,
+                  differs="only H3_SOL_ATTN (1 before, 0 after)")
+_f["diffs"] = _d42 + _d44 + _d43 + [(p, "earlier 10 s clips, " + l) for p, l in _lst(_f, "diffs")]
+_f["crops"] = (_c42 + _c44 + _c43 + _ex([(D19 + "/crops/switch-diff-n107-s%d.jpg" % s, "task #1419's switch arms, difference sheet, seed %d: no arm visibly steadier than served" % s)
+                                         for s in (43, 44)]) + [(p, "earlier 10 s clips, " + l) for p, l in _lst(_f, "crops")])
+_f["extra"] = _ex([(_hb % 44, "before, seed 44"), (_ha % 44, "after, seed 44"), (_hb % 43, "before, seed 43 (the fix shows least)"), (_ha % 43, "after, seed 43"),
+                   (_op["before"], "earlier 10 s clips: " + (_op.get("before_label") or "")), (_op["after"], "earlier 10 s clips: " + (_op.get("after_label") or ""))]) + _lst(_f, "extra")
+_h = _f["numbers"][0]
+_old = [(r[0] + " [earlier 10 s clips: " + "; ".join(h.replace(GRAIN, "") + " " + v for h, v in zip(_h[1:], r[1:]) if v) + "]", "", "", "", "", "") for r in _f["numbers"][1:]]
+_f["numbers"] = [("clip (4 s, the fix's own pair)", "head still-pixel flicker", "fur detail f8/24/96", "luma f8/24/96 against the picture", "kept_min", "device s/clip"),
+                 ("seed 42 before (H3_SOL_ATTN=1)", "3.64 (44 % of pixels still)", "1.63/1.92/2.65", "-0.6/-0.8/-10.4", "0.852", "6.63"),
+                 ("seed 42 after (dense)", "2.76 (46 % still): -24 %", "1.54/1.91/2.35", "-0.7/-0.7/-9.0", "0.856", "7.69"),
+                 ("seed 44 before", "3.16 (50 % still)", "1.84/1.84/2.63", "-4.5/-4.5/-9.7", "0.844", "first clip of the job, left out"),
+                 ("seed 44 after", "2.35 (56 % still): -26 %", "1.75/1.73/2.61", "-2.8/-2.8/-7.5", "0.839", "first clip of the job, left out"),
+                 ("seed 43 before: the seed where the fix shows least", "2.29 (36 % still)", "1.67/1.97/2.81", "-1.9/-2.1/-10.1", "0.853", "6.49"),
+                 ("seed 43 after", "2.14 (47 % still): -7 %", "1.84/2.03/2.90", "-2.3/-2.5/-10.3", "0.855", "7.97")] + _old
+_f["status_text"] = ("On ltx-rt and served (commit 81d383b479ef): every HyperFlow forward runs dense attention at full size. The fix's own before/after pair is now "
+                     "rendered: a 4 s start-picture clip on today's tree with only H3_SOL_ATTN changed. Dense attention lowers the still-pixel flicker in the head "
+                     "window by 24 % (seed 42), 26 % (seed 44) and 7 % (seed 43), for about 1.1-1.5 s more a 4 s clip. Fur detail and the background measure do not "
+                     "move in one direction. On stills the two arms look alike: the gain is a change over time, and nobody has watched the videos yet. "
+                     + _drop(_f.get("status_text"), "job 503", "device line"))
+_app(_f, "rule_verdict", " The fix landed with no rule verdict; its pair is shown as measured, under no new pass/miss rule.")
+_f["numbers_src"] = ("before: " + HP + "/rows/hfp-ex4s-n107-f8-a-s*-raw.txt and " + HP + "/bgkept/; after: " + D19 + "/pf-fur/hfs-ex4s-n107-f8-a-s*-raw.txt; seconds: "
+                     "render_s of the two jobs' own records (/var/log/tt-device-broker/2026-12-07_103252_503.log); earlier rows: " + (_f.get("numbers_src") or ""))
+_f["seconds"] = ("The fix costs about 1.1-1.5 s a 4 s clip: 6.5-6.6 s before against 7.7-8.0 s after (render_s of the jobs' own records, seeds 42 and 43; the first clip "
+                 "of each job is left out; no speed job was run). This is a 4 s HyperFlow start-picture job, not the stream clip the 8.0 s line is for. " + (_f.get("seconds") or ""))
+_f["unknown"] = (_drop(_f.get("unknown"), "job 503", "not rendered", "own pair") + " Whether a viewer sees the 7-26 % flicker gain: no video was watched.").strip()
+WAITS["hyperflow"] = ("The fix's own pair is rendered (blx04 job 503 against job 450 of task #1419). Open: a person watching the diff videos; the remaining gap to "
+                      "tt-metal main, Parshwa's branch and the authors' code is task #1419's.")
+LOOKED["hyperflow"] = (_drop(LOOKED.get("hyperflow", ""), "job 503", "not rendered") + " The fix's own pair (this run): I opened the seed 42 stills only (diff stills at "
+                       "frames 24, 48, 96 and the 2x head crops at frames 8, 24, 96). The background is black in both diff rows and only the moving characters are "
+                       "lit; at frame 24 the 'before' row has a slightly wider lit outline around the hedgehog; the head crops are equally sharp. So my stills do not "
+                       "confirm the measured flicker gain: it is a change over time. No video was watched; the sheets of seeds 44 and 43 and the switch sheets of "
+                       "task #1419 were not opened.").strip()
+
+# (k) darkening: today's pair (blx04 job 504 against job 453 of task #1419), seed 44 first
+_f = _BY["darkening"]; _op = dict(_f["pair"])
+_d44, _c44 = _made("darkening-r-s44", "seed 44, today's pair: "); _d43, _c43 = _made("darkening-r-s43", "seed 43, today's pair: "); _d42, _c42 = _made("darkening-r-s42", "seed 42, today's pair: ")
+_lb = HP + "/clips/lxe16-ex4s-n243-f4-a-s%d-raw.mp4"; _la = D19 + "/clips/lxs-ex4s-n243-f4-a-s%d-raw.mp4"
+_f["pair"] = dict(before=_lb % 44, before_label="before, seed 44: bf16 VAE encoder (H3_VAE_ENCODER_BF16=1) on today's tree",
+                  after=_la % 44, after_label="after, seed 44: float32 VAE encoder, as served",
+                  seeds="44 shown (the head window is darkest here before the fix), then 43; on 42 the head window is brighter than the picture in both arms "
+                        "(media with no seed in the label are the 12-02 pair, seed 44, jobs 132 and 153)",
+                  shape="1344x768, 243 frames, 24 fps (10 s LightX2V start-picture clip, 4 forwards)", tree="3170ed33b257 (both arms)",
+                  date="04:27 PST 12-07 (before), 12-06 (after)", box="blx04 job 504 (before, this task), blx04 job 453 of task #1419 (after)", export=RAW,
+                  noise="equal per seed: s44 3cf73970d8b8d41b, s42 8373e3a61427c5c3, s43 43ac775f2b95f8c3; prompt f5588a0c87f7", like=True,
+                  differs="only the VAE encoder's number format (bf16 before, float32 after)")
+_f["diffs"] = _d44 + _d43 + _d42 + _lst(_f, "diffs")
+_f["crops"] = _c44 + _c43 + _c42 + _lst(_f, "crops")
+_f["extra"] = _ex([(_lb % 43, "before, seed 43"), (_la % 43, "after, seed 43"), (_lb % 42, "before, seed 42"), (_la % 42, "after, seed 42"),
+                   (_op["before"], "the 12-02 pair: " + (_op.get("before_label") or "")), (_op["after"], "the 12-02 pair: " + (_op.get("after_label") or ""))]) + _lst(_f, "extra")
+_f["numbers"] = [_f["numbers"][0]] + [(("12-02 pair, whole frame: " + r[0],) + tuple(r[1:])) if r[0].startswith(("before", "after")) else r for r in _f["numbers"][1:]]
+_f["numbers"] += [
+    _row(_f, "today's pair, head window, seed 44 before (bf16)", "-2.0/-3.7/-3.7/-2.4"), _row(_f, "seed 44 after (float32)", "-1.7/-2.2/-2.3/-3.2"),
+    _row(_f, "seed 43 before", "-1.8/-2.8/-2.6/-4.4"), _row(_f, "seed 43 after", "-1.6/-1.3/-1.1/-4.4"),
+    _row(_f, "seed 42 before: brighter than the picture in both arms", "-2.2/+2.7/+2.8/-0.2"), _row(_f, "seed 42 after", "-1.8/+4.0/+4.1/+1.9"),
+    _row(_f, "today's pair, other measures before / after (s44; s43; s42)", "head still-pixel flicker 1.42 / 1.18; 1.54 / 1.19; 0.96 / 1.06. kept_min 0.819 / 0.833; "
+         "0.791 / 0.802; 0.646 / 0.602"),
+]
+_app(_f, "status_text", " Today's pair (same tree, only the encoder's number format changed, three seeds): float32 lifts the head window at frames 8 and 24 by 1.3-1.5 "
+     "grey levels on every seed and frame 0 by 0.2-0.4; frame 120 is mixed (-0.8, 0.0, +2.1). That is too small to see on stills or in a difference video: the "
+     "evidence is the measured luma rows. Seed 44 stays 2.2-2.3 under the picture after the fix (partial, as its rule says).")
+_app(_f, "numbers_src", "; today's pair: " + HP + "/rows/lxe16-ex4s-n243-f4-a-s*-raw.txt, " + D19 + "/pf-fur/lxs-ex4s-n243-f4-a-s*-raw.txt")
+_app(_f, "seconds", " Today's pair: 11.1-11.4 s a clip before against 11.2-11.5 s after (render_s of the jobs' own records): no time difference. This is a 10 s "
+     "LightX2V start-picture job, not the stream clip the 8.0 s line is for.")
+_f["unknown"] = (_drop(_f.get("unknown"), "42") + " Whether a viewer sees a lift of 1.5 grey levels: no video was watched.").strip()
+WAITS["darkening"] = "The 'before' arm on today's tree is rendered (blx04 job 504). Open: the shadows stay about 2 grey levels under the picture after the fix."
+LOOKED["darkening"] = LOOKED.get("darkening", "") + (" Today's pair: I opened the seed 44 2x head crops (frames 0, 8, 24, 120): the two rows look the same brightness; "
+                                                     "a lift of about 1.5 grey levels is too small to see. The sheets of seeds 43 and 42 and all videos were not opened.")
+
+# (l) old Eros reference-picture clips: not a fade
+_sub("they darken late: luma", "not a fade: the job paints another, darker scene from frame 0 and stays level (whole-frame mean luma, reference clip against the "
+     "start-picture clip at frames 0/24/96: s44 109.8/110.9/108.1 against 120.9/122.0/123.7; s42 94.8/96.7/101.3 against 121.1/122.2/122.5; s43 113.0/114.9/110.5 "
+     "against 121.3/122.8/123.4). The head-window offsets against the start picture compare another scene: luma")
+_sub("darken late", "show another, darker scene from frame 0")
+_f = _BY["olderos-soft"]
+_f["crops"] = _lst(_f, "crops") + _ex([(P + "/blur-olderos/regress/dark/luma-s44-R-S.png", "reference clips (R) against start-picture clips (S): mean luma per frame"),
+                                       (P + "/blur-olderos/regress/dark/stills-s44-R-S.png", "reference clip against start-picture clip, seed 44: stills")])
+_app(_f, "numbers_src", "; " + P + "/blur-olderos/regress/dark/luma-s44-R-S.csv")
+LOOKED["olderos-soft"] = LOOKED.get("olderos-soft", "") + (" This run: I read the luma csv beside the two sheets (the reference clips are darker from frame 0 and "
+                                                           "stay level); the sheets themselves were not opened.")
+
+# (m) new block: repeated pose (held frames), open
+_n = _new("pulse", "pulse", id="held-frames", name="Repeated pose (held frames): a frame that barely differs from the one before",
+          models="Mystic, LightX2V, HyperFlow and ErosMax first+last clips (hedgehog, seed 44)", status="none",
+          status_text=("Open: no fix, and the cause is not located. On the hedgehog clip of seed 44, 6-14 % of the frame steps are 'held' (the frame changes by under a "
+                       "quarter of its neighbours' change): Mystic as served 13.8 % (whole frame) and 10.3 % (head window) on raw frames, LightX2V 7.8 / 9.1 %, "
+                       "HyperFlow as served 6.9 / 9.1 %, the ErosMax full-steps first+last clip 6.0 / 7.8 %. It is in the raw frames, before the export. Seeds 42 "
+                       "and 43 are free of it (0-0.9 %). TT Console's LightX2V shows it too (8.6 / 9.5 %), and so does tt-metal main's tree, so this branch did not "
+                       "bring it in. Chili's locked-camera clip has none; base H3 at 49 forwards 0.4 / 0.9 %. In LightX2V, HyperFlow, TT Console and the ErosMax "
+                       "first+last clips the held steps sit on one frame in four; in Mystic on one frame in three. Owner: task #1432."),
+          fix="None yet.", commits=[], switch="None known.", served="The fault is in served clips (seed 44 of the hedgehog); there is no fix to serve.",
+          rule=PU + "/RULE-held.txt", rule_verdict=("By line H1 of its rule (present at 5 % or more of the steps on raw frames, free at 2 % or less): present on seed 44; "
+                                                    "free on seeds 42 and 43. Lines H2 and H3 (in the latents or after them; at which forward) are not answered yet."),
+          pair=dict(before=MC + "/clips/mys-ex4-10-S-s44-raw.mp4", before_label="a Mystic as-served clip of seed 44, raw export (the arm of the table's first row)", after=None,
+                    after_label="", seeds="44 (42 and 43 are free of it)", shape="1344x768, 243 frames, 24 fps", tree="see the table's own rows", date="12-06 and 12-07",
+                    box="blx04 (task #1418's and task #1432's jobs)", export=RAW, noise="", like=False, differs="no 'after': there is no fix"),
+          diffs=_ex([(MC + "/page/mys-ex4-10-S-s44-stack.mp4", "Mystic as served, seed 44: colour over difference times 8 (a held step is a near-black difference frame)")]),
+          crops=_ex([(PU + "/look/my-S-s44-diff-f56-67.png", "difference strip, frames 56-67, Mystic as served, seed 44"),
+                     (PU + "/look/em-S-s44-diff-f56-67.png", "difference strip, frames 56-67, ErosMax as served, seed 44")]), extra=[],
+          numbers=[("clip (hedgehog)", "forwards, frames measured", "held steps, whole frame W %", "held steps, head window M %", "count of held steps by frame number mod 4"),
+                   ("Mystic as served, seed 44", "8, raw", "13.8", "10.3", "5/6/6/7 (mod 3: 0/23/1)"), ("Mystic as served, seed 44, x264 export", "8, export", "16.4", "13.4", ""),
+                   ("Mystic as served, seed 42", "8, raw", "0.0", "0.0", ""), ("Mystic as served, seed 43", "8, raw", "0.0", "0.9", ""),
+                   ("Mystic, Chili's grid with the Euler step (arm KE), seed 44", "8, raw", "10.8", "11.6", "7/7/8/5 (mod 3: 0/26/1)"),
+                   ("Mystic, LCM step, seed 44", "8, raw", "5.6", "5.6", "0/6/0/7"), ("Mystic, static-camera request text, seed 44", "8, raw", "10.8", "11.2", "5/7/7/7"),
+                   ("ErosMax first+last as served, seed 44", "4, raw", "0.9", "4.7", "0/0/0/11"), ("ErosMax first+last as served, seeds 42 and 43", "4, raw", "0.0, 0.0", "0.9, 0.9", ""),
+                   ("ErosMax full-steps file, first+last, seed 44", "49, raw", "6.0", "7.8", "1/0/1/16"), ("ErosMax start picture, seed 44", "4, raw", "0.0", "0.0", "0/0/0/0"),
+                   ("LightX2V start picture, seed 44", "4, raw", "7.8", "9.1", "0/1/0/20"), ("HyperFlow as served, seed 44", "8, export", "6.9", "9.1", "0/1/0/20"),
+                   ("base H3 dense, seed 44", "49, export", "0.4", "0.9", "0/0/1/1"), ("TT Console LightX2V, seed 44 (not like for like)", "4, export", "8.6", "9.5", "0/1/0/21"),
+                   ("Chili, locked camera, seed 44", "8, export", "0.0", "0.0", "0/0/0/0"), ("Chili, seed 44", "8, export", "0.4", "1.7", "1/1/0/2")],
+          numbers_src=PU + "/TABLE-held-existing.txt (task #1432, 04:05 PST 12-07)", seen="Task #1432's addendum of 04:05 PST 12-07; coordinator's update of 04:39 PST 12-07.",
+          seconds="No fix, so no cost.", unknown="The cause: in the latents or after them, and at which forward it enters. Why only seed 44 of the hedgehog shows it.")
+WAITS["held-frames"] = "No 'after' clip: no fix exists. Owner: task #1432."
+LOOKED["held-frames"] = ("The numbers are task #1432's table; no video was watched. I opened one difference strip (ErosMax as served, frames 56-67): one frame in "
+                         "four is nearly black, the pattern the table counts. The Mystic strip and stack were not opened.")
+
+# === t1428 run 5181 section: coordinator's update of 05:08 PST 12-07 (HyperFlow: ltx-rt as served against tt-metal main, 4 s, same noise) ===
+_f = _BY["hyperflow"]
+_LM = "tt-metal main 87a83b29395d, blx04 job 505, rendered 04:33 PST 12-07"
+_LS = "ltx-rt as served 3170ed33b257, blx04 job 450, rendered 23:23 PST 12-06 (07:23 UTC 12-07)"
+_mn = D19 + "/clips/main-hf-ex4s-n107-f8-a-s%d-%s.mp4"; _sv = D19 + "/clips/hfs-ex4s-n107-f8-a-s%d-%s.mp4"
+_f["pair"]["date"] = "04:19 PST 12-07 (before), 23:23 PST 12-06 (after)"
+_mx = _ex([(_mn % (s, k), "seed %d, %s: %s; same noise as the served clip of this seed" % (s, kl, _LM))
+           for s in (44, 42, 43) for k, kl in (("raw", "clip"), ("diff", "task #1419's diff video"))]
+          + [(_sv % (s, "diff"), "seed %d, task #1419's diff video: %s" % (s, _LS)) for s in (44, 42, 43)])
+_mc = _ex([(D19 + "/crops/fur-n107-s44.jpg", "seed 44, head at the start picture and at frames 8, 24, 96; rows: tt-metal main (87a83b29395d), ltx-rt as served "
+            "(3170ed33b257), speed defaults off; blx04, 12-07. The three rows look equally sharp"),
+           (D19 + "/crops/main-diff-n107-s44.jpg", "seed 44, task #1419's difference sheet of the main and served clips (two rows, no labels on the sheet): the rows "
+            "look alike, the background is black, only the moving figures are lit"),
+           (D19 + "/crops/fur-n107-s43.jpg", "the same fur sheet, seed 43: the three rows look equally sharp"),
+           (D19 + "/crops/main-diff-n107-s43.jpg", "the same difference sheet, seed 43: no row is darker overall"),
+           (D19 + "/crops/fur-n107-s42.jpg", "the same fur sheet, seed 42 (not opened)")])
+for _k, _add in (("extra", _mx), ("crops", _mc)):
+    _cur = _lst(_f, _k); _i = next((i for i, (p, l) in enumerate(_cur) if l.startswith("earlier 10 s clips")), len(_cur))
+    _f[_k] = _cur[:_i] + _add + _cur[_i:]
+_i = next(i for i, r in enumerate(_f["numbers"]) if r[0].startswith("seed 43 after")) + 1
+_f["numbers"] = _f["numbers"][:_i] + [
+    ("tt-metal main, seed 44 (87a83b29395d, blx04 job 505, 04:33 PST 12-07; same noise as 'seed 44 after', which is ltx-rt as served 3170ed33b257)",
+     "2.35 (55 % still): equal to served", "1.69/1.73/2.90", "-3.0/-3.1/-8.6", "0.840", "first clip of the process, left out"),
+    ("tt-metal main, seed 42", "2.97 (49 % still): served is 7 % lower", "1.48/1.82/2.23", "+0.1/+0.1/-10.2", "0.857", "not a timing: host load about 72"),
+    ("tt-metal main, seed 43", "3.40 (55 % still): served is 37 % lower", "1.78/2.03/2.90", "-0.6/-0.7/-11.6", "0.855", "not a timing: host load about 72"),
+    ("3-seed mean, main | served (task #1419's rows, also: sign-text flicker 0.226 | 0.228, leaves 0.208 | 0.205, frame-0 luma offset -1.7 | -2.6)",
+     "2.91 | 2.42", "1.65/1.86/2.68 | 1.71/1.89/2.62", "-1.2/-1.2/-10.1 | -1.9/-2.0/-8.9", "0.851 | 0.850", "not compared")] + _f["numbers"][_i:]
+_app(_f, "status_text", " Against tt-metal main from the same noise (4 s clip, seeds 44, 42, 43; main 87a83b29395d on blx04 job 505, 04:33 PST 12-07): "
+     "the served tree is not worse than main on any measure. Head-window flicker is equal on seed 44 (2.35 | 2.35) and lower as served on seeds 42 "
+     "(2.97 | 2.76) and 43 (3.40 | 2.14); sign-text flicker (0.226 | 0.228), leaves (0.208 | 0.205), fur detail and the background measure are equal within "
+     "4 %. On the sheets of seeds 44 and 43 the two look alike.")
+_app(_f, "numbers_src", "; main against served: " + D19 + "/pf-fur/main-hf-ex4s-n107-f8-a-s*-raw.txt, " + D19 + "/first/, " + D19 + "/bgkept/ and the records "
+     "/home/smarton/fasth3/data/t1419/out/mhf/main-hf-ex4s-n107-f8-a-s*.json (task #1419; the 3-seed means are the coordinator's rows of 04:58 PST 12-07)")
+_app(_f, "seconds", " Main against served has no timing: the main clips ran with host load about 72 and their records give the whole call, not the render.")
+_app(_f, "unknown", " Which window the frame-0 luma row (-1.7 | -2.6) of task #1419 uses: in the head window I read -2.1 | -1.9 at frame 0. Whether the lower "
+     "head flicker of the served tree on seed 43 (37 %) can be seen: its stills do not show it.")
+WAITS["hyperflow"] += (" Served against tt-metal main at 4 s is on the page (task #1419's clips, blx04 job 505); Parshwa's branch and the authors' code are "
+                       "still task #1419's.")
+LOOKED["hyperflow"] += (" Main against served (about 05:12 PST 12-07): I opened the fur sheets and the difference sheets of seeds 44 and 43. Fur: the rows main, as "
+                        "served and speed defaults off show the same pose and look equally sharp at frames 8, 24 and 96. Difference sheets (two rows without "
+                        "labels): the background is black in both rows and only the hedgehog and the rabbit are lit; on seed 44 the rows look alike, on seed 43 "
+                        "each row is the brighter one in some panels and no row is darker overall. So the stills agree with 'main and served look alike' and do "
+                        "not show the 37 % head-flicker gap of seed 43: that is a number only. The seed 42 sheet was not opened and no video was watched.")
+USER_READ += (" The chat agent's as-served files of 12-07 are in /home/smarton/chat-run/cb/b6 (HyperFlow, LightX2V and ErosMax clips of seeds 42, 43, 44 "
+              "with crops; read only). By the coordinator's note of 03:47 PST they are byte for byte the 12-06 set, so they add no new clip here.")
+
 # every fur-detail header keeps its mark, the new block's too
 for _f in FAULTS:
     if _f["numbers"]:
