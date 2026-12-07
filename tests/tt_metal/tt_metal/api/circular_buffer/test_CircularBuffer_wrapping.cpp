@@ -5,10 +5,15 @@
 #include <vector>
 #include "device_fixture.hpp"
 #include "gtest/gtest.h"
-#include "tt-metalium/workload/legacy/host_api.hpp"
-#include "tt-metalium/execution/slow_dispatch.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <optional>
+#include <string>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 namespace tt::tt_metal {
+namespace test_circular_buffer_wrapping_ns {
 
 /**
  *
@@ -31,7 +36,6 @@ namespace tt::tt_metal {
  *
  */
 
-static constexpr auto CB_ID = tt::CBIndex::c_0;
 static constexpr CoreCoord WORKER_CORE = {0, 0};
 
 using DataT = std::uint32_t;
@@ -95,43 +99,138 @@ static constexpr DataT WRITE_OVER_VALUE = 0xBBBB;
 // Expected result of the test.
 static const std::vector<DataT> EXPECTED_RESULT = {WRAP_WRITE_VALUE, WRAP_WRITE_VALUE, WRITE_OVER_VALUE};
 
-/**
- * This tests blocking reserve back and wait front between Packer at Compute Kernel and BRSIC.
- * Here, cb_reserve_back is implemented in compute kernel API while cb_wait_front is implemented in dataflow API.
- */
-TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToWriter) {
-    auto mesh_device = devices_.at(0);
+// What one of the two kernels of a wrapping test is: a compute kernel, or a data-movement kernel on `processor`
+// (BRISC for a reader, NCRISC for a writer, as the Gen 1 Writer/ReaderDataMovementConfig of these tests were).
+struct WrappingKernel {
+    std::string source;
+    bool is_compute = false;
+    DataMovementProcessor processor = DataMovementProcessor::RISCV_0;
+    // If set, the kernel reports to the result buffer: it gets the named runtime arg "result_addr" and, if a
+    // success token is given, "success_token".
+    bool reports_result = false;
+    std::optional<DataT> success_token;
+    KernelSpec::CompilerOptions::Defines defines;
+};
+
+constexpr const char* kWrappingKernelDir = "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/";
+
+// Runs a writer kernel and a reader kernel on WORKER_CORE with one DataflowBuffer of CB_SIZE / CB_PAGE_SIZE pages
+// between them (bound as "cb" in both), and returns the result buffer the reporting kernel wrote.
+std::vector<DataT> run_wrapping_test(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, WrappingKernel writer, WrappingKernel reader) {
     auto& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
+    const NodeCoord node{WORKER_CORE.x, WORKER_CORE.y};
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_blocking_writer.cpp",
-        WORKER_CORE,
-        ComputeConfig{});
-
-    auto reader_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_blocking_reader.cpp",
-        WORKER_CORE,
-        WriterDataMovementConfig{});
-
-    CreateCircularBuffer(
-        program, WORKER_CORE, CircularBufferConfig{CB_SIZE, {{CB_ID, DATA_FORMAT}}}.set_page_size(CB_ID, CB_PAGE_SIZE));
+    const DFBSpecName DFB{"cb"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName READER{"reader"};
 
     auto result_buffer = create_result_buffer(mesh_device);
-    SetRuntimeArgs(program, reader_kernel, WORKER_CORE, {result_buffer->address()});
 
+    ProgramRunArgs run_args;
+    auto make_kernel_spec = [&](const KernelSpecName& name,
+                                const WrappingKernel& kernel,
+                                const KernelSpec::DFBBinding& dfb_binding) {
+        KernelSpec kernel_spec{
+            .unique_id = name,
+            .source = kWrappingKernelDir + kernel.source,
+            .num_threads = 1,
+            .compiler_options = {.defines = kernel.defines},
+            .dfb_bindings = {dfb_binding},
+        };
+        if (kernel.is_compute) {
+            kernel_spec.hw_config = ComputeHardwareConfig{};
+        } else {
+            kernel_spec.hw_config = DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = kernel.processor,
+                        .noc = kernel.processor == DataMovementProcessor::RISCV_0 ? NOC::RISCV_0_default
+                                                                                  : NOC::RISCV_1_default,
+                    },
+            };
+        }
+        ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = name};
+        if (kernel.reports_result) {
+            kernel_spec.runtime_arg_schema.runtime_arg_names.push_back("result_addr");
+            AddRuntimeArgsForNode(
+                kernel_run_args.runtime_arg_values,
+                node,
+                {{"result_addr", static_cast<uint32_t>(result_buffer->address())}});
+            if (kernel.success_token) {
+                kernel_spec.runtime_arg_schema.runtime_arg_names.push_back("success_token");
+                AddRuntimeArgsForNode(
+                    kernel_run_args.runtime_arg_values, node, {{"success_token", *kernel.success_token}});
+            }
+        }
+        run_args.kernel_run_args.push_back(kernel_run_args);
+        return kernel_spec;
+    };
+
+    ProgramSpec spec{
+        .name = "dfb_wrapping",
+        .kernels =
+            {make_kernel_spec(WRITER, writer, ProducerOf(DFB, "cb")),
+             make_kernel_spec(READER, reader, ConsumerOf(DFB, "cb"))},
+        .dataflow_buffers = {DataflowBufferSpec{
+            .unique_id = DFB,
+            .entry_size = CB_PAGE_SIZE,
+            .num_entries = CB_SIZE / CB_PAGE_SIZE,
+            .data_format_metadata = DATA_FORMAT,
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {WRITER, READER}, .target_nodes = node}},
+    };
+    Program program = Program(*mesh_device, spec);
+    program.set_program_run_args(run_args);
+
+    distributed::MeshWorkload workload;
     workload.add_program(device_range, std::move(program));
-
     distributed::EnqueueMeshWorkload(cq, workload, true);
 
     std::vector<DataT> host_buffer;
     auto expected_result_size = EXPECTED_RESULT.size() * sizeof(DataT);
     slow_dispatch::ReadFromL1(*mesh_device, WORKER_CORE, result_buffer->address(), expected_result_size, host_buffer);
+    return host_buffer;
+}
+
+// These tests wrap the 16-bit received / acked page counters of the circular buffer interface that backs a
+// DataflowBuffer on Wormhole and Blackhole. Their kernels reach those counters, and the raw read / write pointers of
+// the buffer, through that interface (get_cb_tiles_acked_ptr, get_cb_tiles_received_ptr,
+// get_local_cb_interface().fifo_*_ptr). The counters are NOC stream registers, which the Quasar NOC does not have
+// (Hal::has_stream_registers() is false), and a Quasar DataflowBuffer counts its entries in tile counters instead.
+// Counter wrap of a Quasar DataflowBuffer is tested by api/dataflow_buffer/test_dataflow_buffer_edge_cases.cpp
+// (D1_2_0_LongImplicitSync_PostCounterWrap), for a DM-to-DM DataflowBuffer with implicit sync only: compute-side wrap
+// and the non-blocking queries have no Quasar counterpart.
+#define SKIP_WRAPPING_TEST_ON_QUASAR()                                                                                \
+    do {                                                                                                              \
+        if (this->arch_ == tt::ARCH::QUASAR) {                                                                        \
+            GTEST_SKIP() << "Skipped on Quasar: this test wraps the 16-bit received / acked page counters of the "    \
+                            "circular buffer interface that backs a DataflowBuffer on Wormhole and Blackhole, which " \
+                            "its kernels reach through get_cb_tiles_acked_ptr / get_cb_tiles_received_ptr / "         \
+                            "get_local_cb_interface(). Those counters are NOC stream registers, which the Quasar "    \
+                            "NOC does not have; a Quasar DataflowBuffer counts entries in tile counters, whose wrap " \
+                            "is tested by D1_2_0_LongImplicitSync_PostCounterWrap "                                   \
+                            "(api/dataflow_buffer/test_dataflow_buffer_edge_cases.cpp; DM-to-DM, implicit sync "      \
+                            "only; compute-side wrap and the non-blocking queries have no Quasar counterpart).";      \
+        }                                                                                                             \
+    } while (0)
+
+/**
+ * This tests blocking reserve back and wait front between Packer at Compute Kernel and BRSIC.
+ * Here, cb_reserve_back is implemented in compute kernel API while cb_wait_front is implemented in dataflow API.
+ */
+TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToWriter) {
+    SKIP_WRAPPING_TEST_ON_QUASAR();
+    const auto host_buffer = run_wrapping_test(
+        devices_.at(0),
+        WrappingKernel{.source = "cb_wrapping_test_blocking_writer.cpp", .is_compute = true},
+        WrappingKernel{
+            .source = "cb_wrapping_test_blocking_reader.cpp",
+            .processor = DataMovementProcessor::RISCV_0,
+            .reports_result = true,
+        });
 
     EXPECT_EQ(host_buffer, EXPECTED_RESULT) << "Page corruption detected.";
 }
@@ -141,45 +240,15 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToWriter) {
  * Here, cb_reserve_back is implemented in dataflow API while cb_wait_front is implemented in Compute Kernel API.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToCompute) {
-    auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_blocking_writer.cpp",
-        WORKER_CORE,
-        ReaderDataMovementConfig{});
-
-    auto reader_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_blocking_reader.cpp",
-        WORKER_CORE,
-        ComputeConfig{});
-
-    CreateCircularBuffer(
-        program, WORKER_CORE, CircularBufferConfig{CB_SIZE, {{CB_ID, DATA_FORMAT}}}.set_page_size(CB_ID, CB_PAGE_SIZE));
-
-    distributed::DeviceLocalBufferConfig local_config{
-        .page_size = RESULT_BUFFER_PAGE_SIZE,
-        .buffer_type = RESULT_BUFFER_TYPE,
-    };
-    distributed::ReplicatedBufferConfig buffer_config{
-        .size = RESULT_BUFFER_SIZE,
-    };
-    auto result_buffer = distributed::MeshBuffer::create(buffer_config, local_config, mesh_device.get());
-
-    SetRuntimeArgs(program, reader_kernel, WORKER_CORE, {result_buffer->address()});
-
-    workload.add_program(device_range, std::move(program));
-
-    distributed::EnqueueMeshWorkload(cq, workload, true);
-
-    std::vector<DataT> host_buffer;
-    auto expected_result_size = EXPECTED_RESULT.size() * sizeof(DataT);
-    slow_dispatch::ReadFromL1(*mesh_device, WORKER_CORE, result_buffer->address(), expected_result_size, host_buffer);
+    SKIP_WRAPPING_TEST_ON_QUASAR();
+    const auto host_buffer = run_wrapping_test(
+        devices_.at(0),
+        WrappingKernel{.source = "cb_wrapping_test_blocking_writer.cpp", .processor = DataMovementProcessor::RISCV_1},
+        WrappingKernel{
+            .source = "cb_wrapping_test_blocking_reader.cpp",
+            .is_compute = true,
+            .reports_result = true,
+        });
 
     EXPECT_EQ(host_buffer, EXPECTED_RESULT) << "Page corruption detected.";
 }
@@ -202,45 +271,21 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingBlockingToCompute) {
  * 3. Reader asks for available pages, should be false.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingFront) {
+    SKIP_WRAPPING_TEST_ON_QUASAR();
     static constexpr DataT SUCCESS_TOKEN = 0xC0FFEE;
 
-    auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
+    const auto host_buffer = run_wrapping_test(
+        devices_.at(0),
+        WrappingKernel{.source = "cb_wrapping_test_non_blocking_writer.cpp", .is_compute = true},
+        WrappingKernel{
+            .source = "cb_wrapping_test_non_blocking_reader.cpp",
+            .processor = DataMovementProcessor::RISCV_0,
+            .reports_result = true,
+            .success_token = SUCCESS_TOKEN,
+            .defines = {{"CHECK_FRONT", "1"}},
+        });
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_non_blocking_writer.cpp",
-        WORKER_CORE,
-        ComputeConfig{});
-
-    WriterDataMovementConfig reader_config;
-    reader_config.defines["CHECK_FRONT"] = "1";
-
-    auto reader_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_non_blocking_reader.cpp",
-        WORKER_CORE,
-        reader_config);
-
-    CreateCircularBuffer(
-        program, WORKER_CORE, CircularBufferConfig{CB_SIZE, {{CB_ID, DATA_FORMAT}}}.set_page_size(CB_ID, CB_PAGE_SIZE));
-
-    auto result_buffer = create_result_buffer(mesh_device);
-    SetRuntimeArgs(program, reader_kernel, WORKER_CORE, {result_buffer->address(), SUCCESS_TOKEN});
-
-    workload.add_program(device_range, std::move(program));
-
-    distributed::EnqueueMeshWorkload(cq, workload, true);
-
-    std::vector<DataT> host_buffer;
-    auto expected_result_size = EXPECTED_RESULT.size() * sizeof(DataT);
-
-    // distributed::ReadShard(cq, host_buffer, result_buffer, distributed::MeshCoordinate(0, 0));
-    slow_dispatch::ReadFromL1(*mesh_device, WORKER_CORE, result_buffer->address(), expected_result_size, host_buffer);
+    ASSERT_FALSE(host_buffer.empty());
     EXPECT_EQ(host_buffer.front(), SUCCESS_TOKEN) << "Reader should have detected that the CB is full.";
 }
 
@@ -256,45 +301,25 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingFront) {
  * 3. Writer asks if there's any reserable pages, should be false.
  */
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferWrappingNonBlockingBack) {
+    SKIP_WRAPPING_TEST_ON_QUASAR();
     static constexpr DataT SUCCESS_TOKEN = 0xBABE;
 
-    auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
+    const auto host_buffer = run_wrapping_test(
+        devices_.at(0),
+        WrappingKernel{
+            .source = "cb_wrapping_test_non_blocking_writer.cpp",
+            .processor = DataMovementProcessor::RISCV_1,
+            .reports_result = true,
+            .success_token = SUCCESS_TOKEN,
+            .defines = {{"CHECK_BACK", "1"}},
+        },
+        WrappingKernel{.source = "cb_wrapping_test_non_blocking_reader.cpp", .is_compute = true});
 
-    ReaderDataMovementConfig writer_config;
-    writer_config.defines["CHECK_BACK"] = "1";
-
-    auto writer_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_non_blocking_writer.cpp",
-        WORKER_CORE,
-        writer_config);
-
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_wrapping_test_non_blocking_reader.cpp",
-        WORKER_CORE,
-        ComputeConfig{});
-
-    CreateCircularBuffer(
-        program, WORKER_CORE, CircularBufferConfig{CB_SIZE, {{CB_ID, DATA_FORMAT}}}.set_page_size(CB_ID, CB_PAGE_SIZE));
-
-    auto result_buffer = create_result_buffer(mesh_device);
-    SetRuntimeArgs(program, writer_kernel, WORKER_CORE, {result_buffer->address(), SUCCESS_TOKEN});
-
-    workload.add_program(device_range, std::move(program));
-
-    distributed::EnqueueMeshWorkload(cq, workload, true);
-
-    std::vector<DataT> host_buffer;
-    auto expected_result_size = EXPECTED_RESULT.size() * sizeof(DataT);
-
-    slow_dispatch::ReadFromL1(*mesh_device, WORKER_CORE, result_buffer->address(), expected_result_size, host_buffer);
+    ASSERT_FALSE(host_buffer.empty());
     EXPECT_EQ(host_buffer.front(), SUCCESS_TOKEN) << "Writer should have detected that the CB is full.";
 }
 
+#undef SKIP_WRAPPING_TEST_ON_QUASAR
+
+}  // namespace test_circular_buffer_wrapping_ns
 }  // namespace tt::tt_metal

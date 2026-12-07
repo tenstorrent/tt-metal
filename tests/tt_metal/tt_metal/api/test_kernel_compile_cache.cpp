@@ -22,6 +22,9 @@
 #include "jit_build/build_env_manager.hpp"
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <set>
+#include <vector>
 #include "impl/kernels/kernel.hpp"
 // Access to internal API: ProgramImpl::get_kernels, MeshDeviceImpl
 #include "impl/program/program_impl.hpp"
@@ -30,40 +33,76 @@
 
 using namespace tt::tt_metal;
 
+// Two data-movement kernels built from the same source, each on its own data-movement processor, must each get
+// their own ELF.
 TEST_F(MeshDeviceFixture, TensixTestEquivalentDataMovementKernelsWithDifferentProcessors) {
-    const std::string kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_4.cpp";
+    const std::string kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_named_args.cpp";
 
     for (const auto& mesh_device : this->devices_) {
         jit_build_cache_clear();
 
-        DataMovementConfig config_riscv_0 = {.processor = DataMovementProcessor::RISCV_0};
-        DataMovementConfig config_riscv_1 = {.processor = DataMovementProcessor::RISCV_1};
-
-        Program program = CreateProgram(*mesh_device);
-        KernelHandle kernel_handle_riscv_0 = CreateKernel(program, kernel_file, CoreCoord(0, 0), config_riscv_0);
-        KernelHandle kernel_handle_riscv_1 = CreateKernel(program, kernel_file, CoreCoord(0, 0), config_riscv_1);
+        // On Wormhole and Blackhole the two kernels are pinned to RISCV_0 and RISCV_1. Quasar ignores config_1xx
+        // and assigns each kernel a data-movement processor of its own.
+        const std::vector<DataMovementProcessor> processors = {
+            DataMovementProcessor::RISCV_0, DataMovementProcessor::RISCV_1};
+        std::vector<KernelSpec> kernel_specs;
+        std::vector<KernelSpecName> kernel_names;
+        for (size_t i = 0; i < processors.size(); i++) {
+            const KernelSpecName name{"dram_copy_" + std::to_string(i)};
+            kernel_names.push_back(name);
+            kernel_specs.push_back(KernelSpec{
+                .unique_id = name,
+                .source = std::filesystem::path(kernel_file),
+                .num_threads = 1,
+                .runtime_arg_schema =
+                    {.runtime_arg_names =
+                         {"l1_buffer_addr",
+                          "dram_buffer_src_addr",
+                          "dram_src_bank_id",
+                          "dram_buffer_dst_addr",
+                          "dram_dst_bank_id",
+                          "dram_buffer_size"}},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{
+                                // Both kernels on the same NOC, so that they differ in their processor only (as
+                                // the two Gen 1 kernels of this test did). Sharing a dedicated NOC has to be
+                                // requested; the program is only compiled, so the traffic rule does not matter.
+                                .processor = processors[i],
+                                .noc = NOC::RISCV_0_default,
+                                .dedicated_noc_sharing = DedicatedNocSharing::SHARED_DISJOINT_TRAFFIC,
+                            },
+                    },
+            });
+        }
+        ProgramSpec spec{
+            .name = "equivalent_dm_kernels",
+            .kernels = kernel_specs,
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = kernel_names, .target_nodes = NodeCoord{0, 0}}},
+        };
+        Program program = Program(*mesh_device, spec);
         program.impl().compile(mesh_device.get());
 
         const uint32_t tensix_core_type =
             MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
         const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
-        const int riscv_0_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(config_riscv_0.processor);
-        const int riscv_1_id = static_cast<std::underlying_type_t<DataMovementProcessor>>(config_riscv_1.processor);
-        const JitBuildState& build_state_riscv_0 =
-            mesh_device->impl().metal_context().build_env_manager().get_kernel_build_state(
-                mesh_device->build_id(), tensix_core_type, dm_class_idx, riscv_0_id);
-        const JitBuildState& build_state_riscv_1 =
-            mesh_device->impl().metal_context().build_env_manager().get_kernel_build_state(
-                mesh_device->build_id(), tensix_core_type, dm_class_idx, riscv_1_id);
 
-        const auto& kernels = program.impl().get_kernels(static_cast<uint32_t>(HalProgrammableCoreType::TENSIX));
-        const std::string full_kernel_name_riscv_0 = kernels.at(kernel_handle_riscv_0)->get_full_kernel_name();
-        const std::string full_kernel_name_riscv_1 = kernels.at(kernel_handle_riscv_1)->get_full_kernel_name();
-
-        const std::string elf_file_path_riscv_0 = build_state_riscv_0.get_target_out_path(full_kernel_name_riscv_0);
-        const std::string elf_file_path_riscv_1 = build_state_riscv_1.get_target_out_path(full_kernel_name_riscv_1);
-
-        EXPECT_TRUE(std::filesystem::exists(elf_file_path_riscv_0));
-        EXPECT_TRUE(std::filesystem::exists(elf_file_path_riscv_1));
+        std::set<int> processor_ids;
+        for (const auto& kernel_name : kernel_names) {
+            const auto kernel = program.impl().get_kernel_by_spec_name(kernel_name.get());
+            ASSERT_EQ(kernel->get_kernel_processor_class(), HalProcessorClassType::DM);
+            const int processor_id = kernel->get_kernel_processor_type(0);
+            processor_ids.insert(processor_id);
+            const JitBuildState& build_state =
+                mesh_device->impl().metal_context().build_env_manager().get_kernel_build_state(
+                    mesh_device->build_id(), tensix_core_type, dm_class_idx, processor_id);
+            const std::string elf_file_path = build_state.get_target_out_path(kernel->get_full_kernel_name());
+            EXPECT_TRUE(std::filesystem::exists(elf_file_path))
+                << "No ELF for kernel " << kernel_name.get() << " on data-movement processor " << processor_id << ": "
+                << elf_file_path;
+        }
+        EXPECT_EQ(processor_ids.size(), kernel_names.size()) << "The two kernels must be on different processors";
     }
 }

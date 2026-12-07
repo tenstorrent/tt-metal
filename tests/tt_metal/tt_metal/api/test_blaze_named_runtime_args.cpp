@@ -10,6 +10,7 @@
 // 3. Named compile-time args accessible via blaze_ct_args:: namespace
 
 #include <gtest/gtest.h>
+#include "quasar_skip.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -37,7 +38,30 @@ using namespace tt;
 using namespace tt::tt_metal;
 using NamedArgsTest = MeshDevice1x1Fixture;
 
+// Why the tests in this file are skipped on Quasar rather than ported to Metal 2.0.
+//
+// Their subject is the Gen 1 ProgramDescriptor path: KernelDescriptor::blaze_named_args (the Blaze named kernel
+// args, tt_metal/impl/experimental/blaze/named_kernel_args.cpp, and the blaze_rt_args:: / blaze_ct_args:: kernel
+// header generated from them, with dotted "<kernel>.<arg>" names merged after the positional args) and
+// apply_descriptor_runtime_args(), which re-applies a ProgramDescriptor's runtime args on a program-cache hit.
+// A KernelDescriptor only takes a Gen 1 kernel config (DataMovementConfigDescriptor / ComputeConfigDescriptor), and
+// Program{ProgramDescriptor} creates Gen 1 kernels, which Quasar rejects. Metal 2.0 has no ProgramDescriptor and no
+// blaze_named_args: a ProgramSpec declares named args in KernelSpec (runtime_arg_schema, compile_time_args) and
+// updates them with Program::set_program_run_args / update_program_run_args. Those have their own tests, which run on Quasar:
+// api/metal2_host_api/integration_tests/kernel_args_loopbacks.cpp and the ProgramRunArgs unit tests.
+constexpr const char* kBlazeNamedArgsAreGen1Only =
+    "this test checks Blaze named kernel args (KernelDescriptor::blaze_named_args), which exist only in the Gen 1 "
+    "ProgramDescriptor path: a Metal 2.0 ProgramSpec has no blaze_named_args (its named args are declared in "
+    "KernelSpec and tested in api/metal2_host_api/), and Quasar rejects the Gen 1 kernels a ProgramDescriptor "
+    "creates.";
+constexpr const char* kDescriptorRuntimeArgsAreGen1Only =
+    "this test checks apply_descriptor_runtime_args(), which re-applies the positional runtime args of a Gen 1 "
+    "ProgramDescriptor on a program-cache hit: Metal 2.0 has no ProgramDescriptor (a ProgramSpec program is updated "
+    "with Program::update_program_run_args, tested in api/metal2_host_api/), and Quasar rejects the Gen 1 kernels a "
+    "ProgramDescriptor creates.";
+
 TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -82,6 +106,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
 }
 
 TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -133,6 +158,7 @@ TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
 
 // Both header channels must remain usable together on the data-movement path.
 TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -174,6 +200,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
 }
 
 TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -232,6 +259,7 @@ TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
 // Verifies that TRISC kernels can use the force-included legacy CT map together with
 // the Blaze header included by build_trisc_prolog. Both values must reach device L1.
 TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -275,6 +303,7 @@ TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
 // program.cpp appends named values after positional ones. This verifies the index mapping
 // is correct: positional at [0..N-1], named at [N..].
 TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -323,6 +352,7 @@ TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
 
 // Test 2a: The legacy field still accepts repeated names with the same value.
 TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto& cq = mesh_device->mesh_command_queue();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
@@ -365,6 +395,7 @@ TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
 // Test 2b: CT arg redefinition with conflicting values fails.
 // Two entries with the same name but different values should TT_FATAL.
 TEST_F(NamedArgsTest, TensixTestCTArgConflictFails) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
@@ -393,6 +424,7 @@ TEST_F(NamedArgsTest, TensixTestCTArgConflictFails) {
 // Test 3: Invalid named arg identifiers fail during Program construction.
 // Names must be valid C++ identifiers (alpha/underscore start, alphanumeric/underscore rest).
 TEST_F(NamedArgsTest, TensixTestInvalidIdentifierFails) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
@@ -530,6 +562,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_SameSchemaDifferentValuesShareProgramHash)
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_NamedValuesReappliedOnCacheHit) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{1, 0};
     ProgramDescriptor desc_v1{.kernels = {blaze_cache_hit_kernel(core0, core1, 0)}};
@@ -550,6 +583,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_NamedValuesReappliedOnCacheHit) {
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_NamedOnlyValuesReappliedOnCacheHit) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     // No positional args at all: before the fix, apply_descriptor_runtime_args had
     // nothing to copy for this descriptor, so EVERY named value stayed frozen at the
     // first invocation's.  Covers all four named-RT-arg variants in this configuration.
@@ -592,6 +626,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_NamedOnlyValuesReappliedOnCacheHit) {
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_RepeatedCacheHitsKeepReapplyingValues) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     // Repeated same-schema invocations are the production norm.  The patch must be a
     // pure function of the current descriptor on EVERY hit — a works-once or otherwise
     // stateful re-application (e.g. one that corrupts sizes or skips later hits) must
@@ -614,6 +649,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_RepeatedCacheHitsKeepReapplyingValues) {
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_MultipleNamedArgsPerVariantReappliedOnCacheHit) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     // Two entries per variant (arrays of different lengths) pack into adjacent slots
     // in declaration order: positional, then scalars, then arrays.  Every packed
     // offset must be re-applied on a cache hit, not just the first named slot.
@@ -666,6 +702,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_MultipleNamedArgsPerVariantReappliedOnCach
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_PositionalRuntimeArgCountChangeIsRejected) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{1, 0};
     ProgramDescriptor desc{.kernels = {blaze_cache_hit_kernel(core0, core1, 0)}};
@@ -684,6 +721,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_PositionalRuntimeArgCountChangeIsRejected)
 }
 
 TEST(NamedArgsDescriptorCacheHit, CPU_DroppedNamedOnlyCoreIsRejected) {
+    SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{1, 0};
     auto make_kernel = [&](bool both_cores) {
@@ -711,6 +749,7 @@ TEST(NamedArgsDescriptorCacheHit, CPU_DroppedNamedOnlyCoreIsRejected) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_PaddedDispatchCapacityIsNotTheLogicalCount) {
+    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
     ProgramDescriptor desc{
@@ -749,6 +788,7 @@ TEST(RuntimeArgCountCacheHit, CPU_PaddedDispatchCapacityIsNotTheLogicalCount) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_DuplicateCoreEntryCannotExceedCachedCount) {
+    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     // Two equal-length entries for one core are legal; growing only the first must still be rejected.
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
@@ -788,6 +828,7 @@ TEST(RuntimeArgCountCacheHit, CPU_DuplicateCoreEntryCannotExceedCachedCount) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_TrailingEmptyDuplicateReusesCachedCount) {
+    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     // SetRuntimeArgs skips an empty list, so a trailing empty duplicate keeps the earlier count.
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
@@ -829,6 +870,7 @@ TEST(RuntimeArgCountCacheHit, CPU_TrailingEmptyDuplicateReusesCachedCount) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_OmittedCoreIsRejected) {
+    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     const CoreCoord core0{0, 0};
     const CoreCoord core1{0, 1};
     ProgramDescriptor desc{
@@ -849,6 +891,7 @@ TEST(RuntimeArgCountCacheHit, CPU_OmittedCoreIsRejected) {
 }
 
 TEST(RuntimeArgCountCacheHit, CPU_EmptyCommonArgsSurviveCountFinalization) {
+    SKIP_ON_QUASAR(kDescriptorRuntimeArgsAreGen1Only);
     const CoreCoord core{0, 0};
     ProgramDescriptor desc{
         .kernels = {KernelDescriptor{

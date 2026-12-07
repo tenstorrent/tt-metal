@@ -40,6 +40,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "multi_device_fixture.hpp"
+#include "quasar_skip.hpp"
 #include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
@@ -174,8 +175,30 @@ TEST(DescriptorPatching, CPU_ResolvedBindings_EmptyAfterAddingCb_IsFalse) {
 // SECTION 2: Device integration tests
 // ============================================================================
 
+// Why these tests are skipped on Quasar rather than ported to Metal 2.0.
+//
+// Their subject is resolve_bindings() / apply_resolved_bindings() (experimental/program_descriptor_patching.hpp),
+// which re-patch the Buffer addresses a Gen 1 ProgramDescriptor declared (KernelDescriptor::emplace_runtime_args,
+// CBDescriptor::buffer / tensor) on a program-cache hit. Both take a ProgramDescriptor program: a KernelDescriptor
+// only takes a Gen 1 kernel config, and Program{ProgramDescriptor} creates Gen 1 kernels, which Quasar rejects.
+// Metal 2.0 has no ProgramDescriptor and needs no such patching: a ProgramSpec binds tensors by name
+// (TensorParameter, a borrowed-memory DataflowBuffer) and Program::update_tensor_args re-points them. Those have
+// their own tests, named in the reason.
+constexpr const char* kDescriptorPatchingIsGen1Only =
+    "this test checks resolve_bindings() / apply_resolved_bindings(), which re-patch the buffer addresses of a Gen 1 "
+    "ProgramDescriptor program on a program-cache hit and exist only in the Gen 1 API: Metal 2.0 has no "
+    "ProgramDescriptor (a ProgramSpec program binds tensors by name and is re-pointed with "
+    "Program::update_tensor_args, tested in api/metal2_host_api/unit_tests/program_run_args/update_tensor_args.cpp "
+    "and borrowed_dfb_attach.cpp), and Quasar rejects the Gen 1 kernels a ProgramDescriptor creates.";
+
 class DescriptorPatchingDeviceTest : public GenericMeshDeviceFixture {
 protected:
+    // The Quasar skip comes first, so that no mesh device is opened for a test that is then skipped.
+    void SetUp() override {
+        SKIP_ON_QUASAR(kDescriptorPatchingIsGen1Only);
+        GenericMeshDeviceFixture::SetUp();
+    }
+
     auto* device() { return get_mesh_device()->impl().get_devices()[0]; }
 };
 

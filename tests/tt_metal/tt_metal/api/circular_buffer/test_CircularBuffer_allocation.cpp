@@ -22,8 +22,10 @@
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_fixture.hpp"
+#include "quasar_skip.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
@@ -32,8 +34,12 @@
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "gtest/gtest.h"
+#include <gmock/gmock.h>
+#include <stdexcept>
+#include <string>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
@@ -41,6 +47,12 @@
 
 // Access to internal API: ProgramImpl::get_cb_base_addr, circular_buffers_unique_coreranges, etc.
 #include "impl/program/program_impl.hpp"
+// program_dispatch::program_base_addr_on_core
+#include "impl/program/dispatch.hpp"
+#include "impl/dataflow_buffer/dataflow_buffer_impl.hpp"
+#include "impl/context/metal_context.hpp"
+// ::dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM
+#include "tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"
 // Access to CircularBufferImpl::size(), local_buffer_indices(), etc.
 #include "impl/buffers/circular_buffer.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -49,6 +61,47 @@ using std::vector;
 using namespace tt::tt_metal;
 
 namespace basic_tests::circular_buffer {
+// Everything of this file is in a namespace of its own: basic_tests::circular_buffer is shared with
+// test_CircularBuffer_creation.cpp and circular_buffer_test_utils.hpp in the same unity build.
+namespace allocation_tests {
+
+// Why the CircularBuffer tests below are skipped on Quasar rather than ported to Metal 2.0.
+//
+// Their subject is the Gen 1 circular buffer host API: CreateCircularBuffer with a CircularBufferConfig at a buffer
+// index the caller chooses, the CBHandle update calls (UpdateCircularBufferTotalSize, UpdateCircularBufferPageSize,
+// UpdateDynamicCircularBufferAddress), and the per-index local CB config words that dispatch writes to L1. A Metal
+// 2.0 ProgramSpec has no circular buffers (program_spec.hpp declares dataflow_buffers only): it has DataflowBuffers,
+// whose ids the framework assigns, whose config has a different layout, and which are resized / re-pointed through
+// ProgramRunArgs (dfb_run_overrides, a borrowed-memory DFB's tensor argument) instead of a handle. A Gen 1 program
+// with circular buffers also needs Gen 1 kernels to be enqueued (initialize_program), which Quasar rejects. The
+// DataflowBuffer behaviour that corresponds to each group has its own Metal 2.0 tests, named in the reasons.
+// The tests whose subject had no DataflowBuffer test are ported to DataflowBuffers below:
+// TensixTestCircularBuffersSequentiallyPlaced, TensixTestCircularBufferSequentialAcrossAllCores and
+// TensixTestCircularBuffersAndL1BuffersCollision.
+constexpr const char* kGloballyAllocatedCbIsGen1Only =
+    "this test checks that a globally allocated circular buffer (a CircularBufferConfig given an L1 buffer) has the "
+    "buffer's address at both of its caller-chosen CB indices, which exists only in the Gen 1 API. The Metal 2.0 "
+    "counterpart is a borrowed-memory DataflowBuffer and a DataflowBuffer that aliases it, whose addresses are "
+    "tested in api/dataflow_buffer/test_alias_dataflow_buffer.cpp (AliasDFBBorrowedMemoryAddressEquality) and "
+    "test_borrowed_memory_dataflow_buffer.cpp (BorrowedMemoryDMDM1Sx1S).";
+constexpr const char* kCbResizeIsGen1Only =
+    "this test checks UpdateCircularBufferTotalSize / UpdateCircularBufferPageSize on a CBHandle, which exist only "
+    "in the Gen 1 API: a Metal 2.0 DataflowBuffer is resized with ProgramRunArgs::dfb_run_overrides, tested in "
+    "api/dataflow_buffer/test_dataflow_buffer_overrides.cpp (DataflowBufferSizeOverrideReenqueue), "
+    "test_dataflow_buffer_configs.cpp (DFBReentryOverridePreservesTcAndRecomputesTxn) and "
+    "test_alias_dataflow_buffer.cpp (AliasDFBAgreedGroupResize, which checks that the DataflowBuffer after a "
+    "resized one moves).";
+constexpr const char* kCbTotalSizeBelowPageSizeIsGen1Only =
+    "this test checks that a circular buffer whose total size was set below its page size "
+    "(UpdateCircularBufferTotalSize on a CBHandle) is rejected, which exists only in the Gen 1 API and cannot be "
+    "expressed for a Metal 2.0 DataflowBuffer: its size is entry_size * num_entries, so it is never smaller than "
+    "one entry.";
+constexpr const char* kCbAddressUpdateIsGen1Only =
+    "this test checks UpdateDynamicCircularBufferAddress on a CBHandle, which exists only in the Gen 1 API: a Metal "
+    "2.0 DataflowBuffer is re-pointed by giving its borrowed-memory tensor parameter another tensor argument, "
+    "tested in api/dataflow_buffer/test_borrowed_memory_dataflow_buffer.cpp (BorrowedMemoryDMDM1Sx1S_UpdateAddress, "
+    "BorrowedMemoryDMDM1Sx1S_UpdateAddressAndSize) and "
+    "api/metal2_host_api/unit_tests/program_run_args/borrowed_dfb_attach.cpp.";
 
 void validate_cb_address(
     distributed::MeshWorkload& workload,
@@ -80,91 +133,252 @@ void validate_cb_address(
     }
 }
 
-TEST_F(MeshDeviceFixture, TensixTestCircularBuffersSequentiallyPlaced) {
-    for (auto& device : this->devices_) {
-        distributed::MeshWorkload workload;
-        auto zero_coord = distributed::MeshCoordinate(0, 0);
-        auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-        Program program = CreateProgram(*device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
+// One of the two data-movement kernels (a producer and a consumer) the placement tests put on a set of nodes. The
+// kernels are blank: the tests only make the program, which allocates its dataflow buffers, and never run it.
+KernelSpec make_blank_dfb_endpoint_kernel(
+    tt::ARCH arch, const std::string& name, bool is_producer, const std::vector<DFBSpecName>& dfbs) {
+    DataMovementHardwareConfig hw_config;
+    if (arch == tt::ARCH::QUASAR) {
+        // With DFB implicit sync (the Quasar default) every DFB endpoint takes a NOC transaction id from a pool of
+        // 24, fewer than the endpoints of the DFBs a node can have, so the kernels opt out of it.
+        hw_config = DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    } else {
+        hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = is_producer ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
+                    .noc = is_producer ? NOC::RISCV_1_default : NOC::RISCV_0_default,
+                },
+        };
+    }
+    KernelSpec kernel_spec{
+        .unique_id = KernelSpecName{name},
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        .num_threads = 1,
+        .hw_config = hw_config,
+    };
+    for (size_t i = 0; i < dfbs.size(); i++) {
+        const std::string accessor_name = "d" + std::to_string(i);
+        kernel_spec.dfb_bindings.push_back(
+            is_producer ? ProducerOf(dfbs[i], accessor_name)
+                        : ConsumerOf(dfbs[i], accessor_name));
+    }
+    return kernel_spec;
+}
 
-        CBConfig cb_config;
-        CoreCoord core(0, 0);
-        CoreRange cr(core, core);
-        CoreRangeSet cr_set({cr});
+// A DataflowBuffer of one page, as the circular buffers of these tests were.
+DataflowBufferSpec make_one_page_dfb(const DFBSpecName& name) {
+    CBConfig cb_config;
+    return DataflowBufferSpec{
+        .unique_id = name,
+        .entry_size = cb_config.page_size,
+        .num_entries = cb_config.num_pages,
+        .data_format_metadata = cb_config.data_format,
+    };
+}
 
-        std::map<uint8_t, uint32_t> expected_addresses;
-        auto expected_cb_addr = device->allocator()->get_base_allocator_addr(HalMemType::L1);
-        for (uint32_t cb_id = 0; cb_id < max_dfbs_; cb_id++) {
-            CircularBufferConfig config1 = CircularBufferConfig(cb_config.page_size, {{cb_id, cb_config.data_format}})
-                                               .set_page_size(cb_id, cb_config.page_size);
-            CreateCircularBuffer(program_, core, config1);
-            expected_addresses[cb_id] = expected_cb_addr;
-            expected_cb_addr += cb_config.page_size;
+// The L1 address the program allocated for a dataflow buffer (the same on every node the DFB is on).
+uint32_t dfb_address(const Program& program, const DFBSpecName& name) {
+    return program.impl().get_dataflow_buffer(program.impl().get_dfb_handle(name.get()))->uniform_alloc_addr();
+}
+
+// Runs the program (its kernels are blank) and checks that dispatch wrote the address of each of the given
+// dataflow buffers to the DFB config of each of the given nodes in L1, as validate_cb_address checks for circular
+// buffers. Wormhole and Blackhole only: there the DFB config of a node is a table of four words per device slot,
+// [address, total size, number of entries, entry size] (the layout slow dispatch writes at the dfb_offset of the
+// program config; see DFBConfigSerializationPreservesGappedDeviceSlots in
+// api/dataflow_buffer/test_dataflow_buffer_configs.cpp). The Quasar DFB config has a different layout, so on Quasar
+// the tests check the addresses the host allocated only.
+void validate_dfb_address_on_device(
+    std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    Program program,
+    const ProgramSpec& spec,
+    const std::map<CoreCoord, std::vector<DFBSpecName>>& node_to_dfb_names) {
+    if (mesh_device->arch() == tt::ARCH::QUASAR) {
+        return;
+    }
+    constexpr uint32_t words_per_slot = 4;
+
+    ProgramRunArgs run_args;
+    for (const auto& kernel_spec : spec.kernels) {
+        run_args.kernel_run_args.push_back(
+            ProgramRunArgs::KernelRunArgs{.kernel = kernel_spec.unique_id});
+    }
+    program.set_program_run_args(run_args);
+
+    distributed::MeshWorkload workload;
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+    workload.add_program(device_range, std::move(program));
+    auto& program_ = workload.get_programs().at(device_range);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, true);
+
+    const uint32_t tensix_index =
+        MetalContext::instance().hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    const uint32_t dfb_config_addr = program_dispatch::program_base_addr_on_core(
+                                         program_.impl(), mesh_device.get(), HalProgrammableCoreType::TENSIX) +
+                                     program_.impl().get_program_config(tensix_index).dfb_offset;
+
+    for (const auto& [core, dfb_names] : node_to_dfb_names) {
+        for (const auto& dfb_name : dfb_names) {
+            const auto dfb = program_.impl().get_dataflow_buffer(program_.impl().get_dfb_handle(dfb_name.get()));
+            std::vector<uint32_t> address_word;
+            slow_dispatch::ReadFromL1(
+                *mesh_device,
+                core,
+                dfb_config_addr + dfb->device_slot * words_per_slot * sizeof(uint32_t),
+                sizeof(uint32_t),
+                address_word);
+            ASSERT_EQ(address_word.size(), 1u);
+            EXPECT_EQ(address_word.at(0), dfb->uniform_alloc_addr())
+                << "Address of DFB " << dfb_name.get() << " (device slot " << dfb->device_slot
+                << ") in the DFB config of node " << core.str();
         }
-
-        initialize_program(program_, cr_set);
-
-        std::map<CoreCoord, std::map<uint8_t, uint32_t>> golden_addresses = {{core, expected_addresses}};
-
-        validate_cb_address(workload, device, cr_set, golden_addresses);
     }
 }
 
-TEST_F(MeshDeviceFixture, TensixTestCircularBufferSequentialAcrossAllCores) {
+// The dataflow buffers of a node (the Metal 2.0 successor of circular buffers) are placed one after the other,
+// in the order the ProgramSpec declares them, from the base of the L1 allocator region.
+TEST_F(MeshDeviceFixture, TensixTestCircularBuffersSequentiallyPlaced) {
     for (auto& device : this->devices_) {
-        distributed::MeshWorkload workload;
-        auto zero_coord = distributed::MeshCoordinate(0, 0);
-        auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-        Program program = CreateProgram(*device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
         CBConfig cb_config;
+        const NodeCoord node{0, 0};
 
-        CoreCoord core0(0, 0);
-        CoreCoord core1(0, 1);
-        CoreCoord core2(0, 2);
+        // As many DFBs as a node can have between a producer and a consumer data-movement kernel. On Wormhole and
+        // Blackhole that is the number of DFBs of a node. On Quasar each such DFB takes one of the 16 tile counters
+        // of a Tensix engine that data-movement processors can see, and one more is rejected ("Out of DM-visible
+        // tile counters").
+        constexpr uint32_t quasar_num_dm_to_dm_dfbs = ::dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM;
+        const uint32_t num_dfbs = device->arch() == tt::ARCH::QUASAR ? quasar_num_dm_to_dm_dfbs : max_dfbs_;
+        std::vector<DFBSpecName> dfb_names;
+        std::vector<DataflowBufferSpec> dfb_specs;
+        for (uint32_t dfb_id = 0; dfb_id < num_dfbs; dfb_id++) {
+            dfb_names.emplace_back("dfb_" + std::to_string(dfb_id));
+            dfb_specs.push_back(make_one_page_dfb(dfb_names.back()));
+        }
+        const auto producer =
+            make_blank_dfb_endpoint_kernel(device->arch(), "producer", /*is_producer=*/true, dfb_names);
+        const auto consumer =
+            make_blank_dfb_endpoint_kernel(device->arch(), "consumer", /*is_producer=*/false, dfb_names);
+        ProgramSpec spec{
+            .name = "dfbs_sequentially_placed",
+            .kernels = {producer, consumer},
+            .dataflow_buffers = dfb_specs,
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {producer.unique_id, consumer.unique_id}, .target_nodes = node}},
+        };
+        Program program = Program(*device, spec);
 
-        const static std::map<CoreCoord, uint32_t> core_to_num_cbs = {{core0, 3}, {core1, 0}, {core2, 5}};
-        std::map<CoreCoord, std::map<uint8_t, uint32_t>> golden_addresses_per_core;
-
-        uint32_t max_num_cbs = 0;
-        for (const auto& [core, num_cbs] : core_to_num_cbs) {
-            auto expected_cb_addr = device->allocator()->get_base_allocator_addr(HalMemType::L1);
-            max_num_cbs = std::max(max_num_cbs, num_cbs);
-            std::map<uint8_t, uint32_t> expected_addresses;
-            for (uint32_t buffer_id = 0; buffer_id < num_cbs; buffer_id++) {
-                CircularBufferConfig config1 =
-                    CircularBufferConfig(cb_config.page_size, {{buffer_id, cb_config.data_format}})
-                        .set_page_size(buffer_id, cb_config.page_size);
-                CreateCircularBuffer(program_, core, config1);
-                expected_addresses[buffer_id] = expected_cb_addr;
-                expected_cb_addr += cb_config.page_size;
-            }
-            golden_addresses_per_core[core] = expected_addresses;
+        const uint32_t alignment = device->allocator()->get_alignment(BufferType::DRAM);
+        uint32_t expected_dfb_addr = device->allocator()->get_base_allocator_addr(HalMemType::L1);
+        for (uint32_t dfb_id = 0; dfb_id < num_dfbs; dfb_id++) {
+            expected_dfb_addr = tt::align(expected_dfb_addr, alignment);
+            EXPECT_EQ(dfb_address(program, dfb_names[dfb_id]), expected_dfb_addr) << "DFB " << dfb_id;
+            expected_dfb_addr += cb_config.page_size * cb_config.num_pages;
         }
 
-        CoreRange cr(core0, core2);
-        CoreRangeSet cr_set({cr});
+        validate_dfb_address_on_device(device, std::move(program), spec, {{CoreCoord(0, 0), dfb_names}});
+    }
+}
 
-        auto expected_multi_core_address =
-            device->allocator()->get_base_allocator_addr(HalMemType::L1) + (max_num_cbs * cb_config.page_size);
-        uint32_t multicore_buffer_idx = max_dfbs_ - 1;
-        CircularBufferConfig config2 =
-            CircularBufferConfig(cb_config.page_size, {{multicore_buffer_idx, cb_config.data_format}})
-                .set_page_size(multicore_buffer_idx, cb_config.page_size);
-        CreateCircularBuffer(program_, cr_set, config2);
-        golden_addresses_per_core[core0][multicore_buffer_idx] = expected_multi_core_address;
-        golden_addresses_per_core[core1][multicore_buffer_idx] = expected_multi_core_address;
-        golden_addresses_per_core[core2][multicore_buffer_idx] = expected_multi_core_address;
+// Nodes with different numbers of dataflow buffers each place their own from the base of the L1 allocator region,
+// and a dataflow buffer that is on all of them is placed, at the same address on every node, after the buffers
+// of the node that has the most.
+TEST_F(MeshDeviceFixture, TensixTestCircularBufferSequentialAcrossAllCores) {
+    for (auto& device : this->devices_) {
+        CBConfig cb_config;
+        const CoreCoord grid = device->compute_with_storage_grid_size();
 
-        initialize_program(program_, cr_set);
-        validate_cb_address(workload, device, cr_set, golden_addresses_per_core);
+        // The nodes and how many DFBs of its own each has. With three nodes in a line these are the cores and counts
+        // the test has always used (the middle node has only the DFB all of them share). A smaller grid (e.g. the
+        // 2x1 compute grid of the Quasar 2x3_DISPATCH device) has the two nodes that have DFBs of their own.
+        std::vector<std::pair<CoreCoord, uint32_t>> node_to_num_dfbs;
+        if (grid.y >= 3) {
+            node_to_num_dfbs = {{CoreCoord(0, 0), 3}, {CoreCoord(0, 1), 0}, {CoreCoord(0, 2), 5}};
+        } else if (grid.x >= 3) {
+            node_to_num_dfbs = {{CoreCoord(0, 0), 3}, {CoreCoord(1, 0), 0}, {CoreCoord(2, 0), 5}};
+        } else if (grid.x >= 2) {
+            node_to_num_dfbs = {{CoreCoord(0, 0), 3}, {CoreCoord(1, 0), 5}};
+        } else if (grid.y >= 2) {
+            node_to_num_dfbs = {{CoreCoord(0, 0), 3}, {CoreCoord(0, 1), 5}};
+        } else {
+            GTEST_SKIP() << "Needs at least 2 compute cores (nodes with different numbers of dataflow buffers); this "
+                            "device has a "
+                         << grid.x << "x" << grid.y << " compute grid.";
+        }
+
+        // Each node has its own producer and consumer kernel, which bind the node's own DFBs and the shared DFB.
+        const DFBSpecName SHARED_DFB{"shared_dfb"};
+        ProgramSpec spec{.name = "dfbs_sequential_across_all_nodes"};
+        std::map<CoreCoord, std::vector<DFBSpecName>> node_to_dfb_names;
+        uint32_t max_num_dfbs = 0;
+        for (const auto& [core, num_dfbs] : node_to_num_dfbs) {
+            const std::string node_name = std::to_string(core.x) + "_" + std::to_string(core.y);
+            max_num_dfbs = std::max(max_num_dfbs, num_dfbs);
+            auto& dfb_names = node_to_dfb_names[core];
+            for (uint32_t dfb_id = 0; dfb_id < num_dfbs; dfb_id++) {
+                dfb_names.emplace_back("dfb_" + node_name + "_" + std::to_string(dfb_id));
+                spec.dataflow_buffers.push_back(make_one_page_dfb(dfb_names.back()));
+            }
+            auto bound_dfbs = dfb_names;
+            bound_dfbs.push_back(SHARED_DFB);
+            const auto producer = make_blank_dfb_endpoint_kernel(
+                device->arch(), "producer_" + node_name, /*is_producer=*/true, bound_dfbs);
+            const auto consumer = make_blank_dfb_endpoint_kernel(
+                device->arch(), "consumer_" + node_name, /*is_producer=*/false, bound_dfbs);
+            spec.kernels.push_back(producer);
+            spec.kernels.push_back(consumer);
+            spec.work_units.push_back(WorkUnitSpec{
+                .name = "work_unit_" + node_name,
+                .kernels = {producer.unique_id, consumer.unique_id},
+                .target_nodes = NodeCoord{core.x, core.y},
+            });
+        }
+        // Declared last, as the multi-core circular buffer of this test was created last.
+        spec.dataflow_buffers.push_back(make_one_page_dfb(SHARED_DFB));
+
+        Program program = Program(*device, spec);
+
+        const uint32_t alignment = device->allocator()->get_alignment(BufferType::DRAM);
+        const uint32_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
+        const uint32_t dfb_size = cb_config.page_size * cb_config.num_pages;
+        ASSERT_EQ(dfb_size % alignment, 0u) << "Test setup error: the expected addresses assume aligned DFB sizes";
+        ASSERT_EQ(l1_base % alignment, 0u) << "Test setup error: the expected addresses assume an aligned L1 base";
+
+        for (const auto& [core, dfb_names] : node_to_dfb_names) {
+            for (uint32_t dfb_id = 0; dfb_id < dfb_names.size(); dfb_id++) {
+                EXPECT_EQ(dfb_address(program, dfb_names[dfb_id]), l1_base + dfb_id * dfb_size)
+                    << "DFB " << dfb_id << " of node " << core.str();
+            }
+        }
+        EXPECT_EQ(dfb_address(program, SHARED_DFB), l1_base + max_num_dfbs * dfb_size);
+
+        // The shared DFB is at that address on every node.
+        const auto shared_dfb = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle(SHARED_DFB.get()));
+        for (const auto& [core, num_dfbs] : node_to_num_dfbs) {
+            bool on_node = false;
+            for (const auto& dfb : program.impl().dataflow_buffers_on_core(core)) {
+                on_node = on_node || dfb == shared_dfb;
+            }
+            EXPECT_TRUE(on_node) << "The shared DFB is not on node " << core.str();
+        }
+
+        // On the device, every node has the addresses of its own DFBs and of the shared DFB.
+        auto node_to_dfb_names_on_device = node_to_dfb_names;
+        for (auto& [core, dfb_names] : node_to_dfb_names_on_device) {
+            dfb_names.push_back(SHARED_DFB);
+        }
+        validate_dfb_address_on_device(device, std::move(program), spec, node_to_dfb_names_on_device);
     }
 }
 
 TEST_F(MeshDeviceFixture, TensixTestValidCircularBufferAddress) {
+    SKIP_ON_QUASAR(kGloballyAllocatedCbIsGen1Only);
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -211,23 +425,69 @@ TEST_F(MeshDeviceFixture, TensixTestValidCircularBufferAddress) {
     }
 }
 
+// The L1 region of a program's dataflow buffers (the Metal 2.0 successor of circular buffers) must not overlap an
+// allocated L1 buffer: making such a program throws.
 TEST_F(MeshDeviceFixture, TensixTestCircularBuffersAndL1BuffersCollision) {
     for (auto& mesh_device : this->devices_) {
-        auto& cq = mesh_device->mesh_command_queue();
-        distributed::MeshWorkload workload;
-        auto zero_coord = distributed::MeshCoordinate(0, 0);
-        auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-        Program program = CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
         uint32_t page_size = tt::tile_size(tt::DataFormat::Float16_b);
+
+        auto core = mesh_device->allocator()->get_logical_core_from_bank_id(0);
+        const NodeCoord node{core.x, core.y};
+
+        // A reader -> DFB -> writer program on `core`, whose DFB needs four tiles of L1. It is never run.
+        const DFBSpecName DFB{"dfb"};
+        const KernelSpecName READER{"reader"};
+        const KernelSpecName WRITER{"writer"};
+        auto dm_config = [](DataMovementProcessor processor, NOC noc) {
+            return DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = processor,
+                        .noc = noc,
+                    },
+            };
+        };
+        ProgramSpec spec{
+            .name = "dfb_l1_buffer_collision",
+            .kernels =
+                {KernelSpec{
+                     .unique_id = READER,
+                     .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_n_2_0.cpp",
+                     .num_threads = 1,
+                     .dfb_bindings = {ProducerOf(DFB, "out")},
+                     .runtime_arg_schema =
+                         {.runtime_arg_names =
+                              {"src_addr", "src_dram_bank_id", "num_tiles", "ublock_size_tiles", "reader_only"}},
+                     .hw_config = dm_config(DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+                 },
+                 KernelSpec{
+                     .unique_id = WRITER,
+                     .source =
+                         "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary_2_0.cpp",
+                     .num_threads = 1,
+                     .dfb_bindings = {ConsumerOf(DFB, "in")},
+                     .runtime_arg_schema =
+                         {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
+                     .hw_config = dm_config(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+                 }},
+            .dataflow_buffers = {DataflowBufferSpec{
+                .unique_id = DFB,
+                .entry_size = page_size,
+                .num_entries = 4,
+                .data_format_metadata = tt::DataFormat::Float16_b,
+            }},
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {READER, WRITER}, .target_nodes = node}},
+        };
+        // Control: with L1 free, the program is accepted.
+        EXPECT_NO_THROW(Program(*mesh_device, spec));
 
         DeviceAddr l1_unreserved_base = mesh_device->allocator()->get_base_allocator_addr(HalMemType::L1);
         DeviceAddr l1_max_size = mesh_device->l1_size_per_core();
         DeviceAddr l1_bank_size = l1_max_size - l1_unreserved_base;
 
         // Allocate a MeshBuffer that consumes most of L1 bank 0 (top-down), leaving room for
-        // only one tile worth of CBs.
+        // only one tile worth of DFBs.
         uint32_t alignment = mesh_device->allocator()->get_alignment(BufferType::L1);
         DeviceAddr buffer_size = (l1_bank_size - page_size) / alignment * alignment;
         distributed::ReplicatedBufferConfig replicated_config = {
@@ -239,26 +499,16 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBuffersAndL1BuffersCollision) {
         };
         auto l1_mesh_buffer = distributed::MeshBuffer::create(replicated_config, local_config, mesh_device.get());
 
-        auto core = mesh_device->allocator()->get_logical_core_from_bank_id(0);
-        CoreRange cr(core, core);
-        CoreRangeSet cr_set({cr});
-        initialize_program(program_, cr_set);
-
-        // Two CBs of page_size each will push the CB region past the MeshBuffer's lowest
-        // occupied address, triggering the collision.
-        CBConfig cb_config;
-        for (uint32_t buffer_id = 0; buffer_id < 2; buffer_id++) {
-            CircularBufferConfig config1 =
-                CircularBufferConfig(cb_config.page_size, {{buffer_id, cb_config.data_format}})
-                    .set_page_size(buffer_id, cb_config.page_size);
-            CreateCircularBuffer(program_, core, config1);
-        }
-
-        EXPECT_ANY_THROW(distributed::EnqueueMeshWorkload(cq, workload, false));
+        // The four-tile DFB pushes the DFB region past the MeshBuffer's lowest occupied address, triggering the
+        // collision. The Program constructor allocates and validates the L1 regions of the program it makes.
+        EXPECT_THAT(
+            [&] { Program(*mesh_device, spec); },
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("clash with L1 buffers")));
     }
 }
 
 TEST_F(MeshDeviceFixture, TensixTestValidUpdateCircularBufferSize) {
+    SKIP_ON_QUASAR(kCbResizeIsGen1Only);
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -300,6 +550,7 @@ TEST_F(MeshDeviceFixture, TensixTestValidUpdateCircularBufferSize) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestInvalidUpdateCircularBufferSize) {
+    SKIP_ON_QUASAR(kCbTotalSizeBelowPageSizeIsGen1Only);
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue();
         distributed::MeshWorkload workload;
@@ -338,6 +589,7 @@ TEST_F(MeshDeviceFixture, TensixTestInvalidUpdateCircularBufferSize) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddress) {
+    SKIP_ON_QUASAR(kCbAddressUpdateIsGen1Only);
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -381,6 +633,7 @@ TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddress) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferBoundLater) {
+    SKIP_ON_QUASAR(kCbAddressUpdateIsGen1Only);
     for (auto& device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -415,6 +668,7 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferBoundLater) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferAddressFromMeshTensor) {
+    SKIP_ON_QUASAR(kCbAddressUpdateIsGen1Only);
     for (auto& mesh_device : this->devices_) {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -524,6 +778,7 @@ TEST_F(MeshDeviceFixture, TensixTestSetGloballyAllocatedAddressAndTotalSizeFromM
 }
 
 TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferPageSize) {
+    SKIP_ON_QUASAR(kCbResizeIsGen1Only);
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue();
         distributed::MeshWorkload workload;
@@ -615,6 +870,7 @@ TEST_F(MeshDeviceFixture, TensixTestUpdateCircularBufferPageSize) {
 }
 
 TEST_F(MeshDeviceFixture, TensixTestDataCopyWithUpdatedCircularBufferConfig) {
+    SKIP_ON_QUASAR(kCbAddressUpdateIsGen1Only);
     for (auto& device : this->devices_) {
         auto& cq = device->mesh_command_queue();
         distributed::MeshWorkload workload;
@@ -820,4 +1076,5 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferConfigDispatchWithOverlappin
     }
 }
 
+}  // namespace allocation_tests
 }  // end namespace basic_tests::circular_buffer

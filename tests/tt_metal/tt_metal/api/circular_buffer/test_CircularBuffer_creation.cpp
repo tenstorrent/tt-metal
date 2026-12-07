@@ -18,6 +18,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_fixture.hpp"
+#include "quasar_skip.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <gmock/gmock.h>
@@ -40,6 +41,30 @@ using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
 namespace basic_tests::circular_buffer {
+// Everything of this file is in a namespace of its own: basic_tests::circular_buffer is shared with
+// test_CircularBuffer_allocation.cpp and circular_buffer_test_utils.hpp in the same unity build.
+namespace creation_tests {
+
+// The two tests that are skipped on Quasar enqueue a Gen 1 program (CreateCircularBuffer with a CircularBufferConfig,
+// or a ProgramDescriptor with CBDescriptors, plus Gen 1 kernels, which Quasar rejects) and read back the local
+// circular buffer config words [address, size, num_pages] of the CB indices the caller chose. A Metal 2.0
+// ProgramSpec has no circular buffers (program_spec.hpp declares dataflow_buffers only) and no caller-chosen
+// buffer indices, so there is nothing to port them to; the DataflowBuffer behaviour that corresponds to each has its
+// own tests, named in the reasons.
+constexpr const char* kCbConfigWordsAreGen1Only =
+    "this test checks the local circular buffer config words that dispatch writes to L1 for caller-chosen CB "
+    "indices (CircularBufferConfig), which exist only in the Gen 1 API: a Metal 2.0 ProgramSpec has DataflowBuffers, "
+    "with framework-assigned ids and a different config layout. The host-side serialization of that config is "
+    "tested in api/dataflow_buffer/test_dataflow_buffer_configs.cpp "
+    "(DFBConfigSerializationPreservesGappedDeviceSlots, which checks the Wormhole/Blackhole [address, total size, "
+    "num entries, entry size] words; DfbSerializeGlobalHeader1Sx1S for Quasar).";
+constexpr const char* kCbIndexReuseAcrossCoreGroupsIsGen1Only =
+    "this test checks that one caller-chosen CB index (CBDescriptor of a Gen 1 ProgramDescriptor) can have "
+    "different sizes on two disjoint core groups, which exists only in the Gen 1 API. The Metal 2.0 counterpart is "
+    "DataflowBuffer device slots reused across disjoint nodes, tested in "
+    "api/dataflow_buffer/test_dataflow_buffer_disjoint_slots.cpp (HalfGrid3Plus3DFBsOnDevice) and "
+    "test_dataflow_buffer_configs.cpp (DFBDeviceSlotsReusedAcrossDisjointCores). (The test also needs 5 cores in a "
+    "row.)";
 
 bool test_cb_config_written_to_core(
     distributed::MeshWorkload& workload,
@@ -82,6 +107,7 @@ bool test_cb_config_written_to_core(
 }
 
 TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferAtValidIndices) {
+    SKIP_ON_QUASAR(kCbConfigWordsAreGen1Only);
     CBConfig cb_config;
 
     CoreRange cr({0, 0}, {0, 1});
@@ -280,6 +306,7 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorMergesCoreRang
 // CB index 0 has a different size on two adjacent core groups, and the merged range of CB index 1 overlaps both.
 // Each core must still receive its own group's config for index 0.
 TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorWithOverlappingCoreRanges) {
+    SKIP_ON_QUASAR(kCbIndexReuseAcrossCoreGroupsIsGen1Only);
     CoreRangeSet cores0(CoreRange({0, 0}, {2, 0}));
     CoreRangeSet cores1(CoreRange({3, 0}, {4, 0}));
     CoreRangeSet all_cores(std::vector<CoreRange>{CoreRange({0, 0}, {2, 0}), CoreRange({3, 0}, {4, 0})});
@@ -321,4 +348,5 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorWithOverlappin
     }
 }
 
+}  // namespace creation_tests
 }  // end namespace basic_tests::circular_buffer

@@ -28,6 +28,7 @@
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
 #include <tt-umd/types/arch.hpp>
 #include "impl/data_format/bfloat16_utils.hpp"
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt;
 
@@ -52,10 +53,6 @@ bool dram_to_l1_multicast(
     distributed::MeshWorkload workload;
     distributed::MeshCoordinate zero_coord = distributed::MeshCoordinate::zero_coordinate(mesh_device->shape().dims());
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-
-    auto& program_ = workload.get_programs().at(device_range);
 
     CoreCoord core = {0, 0};
     uint32_t single_tile_size = 2 * 1024;
@@ -92,32 +89,60 @@ bool dram_to_l1_multicast(
         auto num_y = cfg.exclude_direction.y == 1 ? grid_size.y - cfg.exclude_start.y : cfg.exclude_start.y + 1;
         num_dests = (grid_size.x * grid_size.y) - num_x * num_y - cfg.target_grid_offset;
     }
-    std::vector<uint32_t> mcast_reader_args = {
-        (std::uint32_t)dram_buffer_addr,
-        0,
-        (std::uint32_t)dram_buffer_size,
-        (std::uint32_t)local_buffer_addr,
-        (std::uint32_t)dest_buffer_addr,
-        (std::uint32_t)core_end_physical.x,
-        (std::uint32_t)core_end_physical.y,
-        (std::uint32_t)core_start_physical.x,
-        (std::uint32_t)core_start_physical.y,
-        (std::uint32_t)num_dests,
-        (std::uint32_t)core_exclude_physical.x,
-        (std::uint32_t)core_exclude_physical.y,
-        (std::uint32_t)cfg.exclude_direction.x,
-        (std::uint32_t)cfg.exclude_direction.y,
-    };  // Note: exclude src from acks, since we are not setting NOC_CMD_BRCST_SRC_INCLUDE
-
+    // Wormhole/Blackhole take the rectangle far-corner first, and a plain multicast may span the sender: the NoC
+    // skips it and num_dests leaves it out.
+    CoreCoord mcast_first_physical = core_end_physical;
+    CoreCoord mcast_second_physical = core_start_physical;
+    // Quasar's NoC tracks one ack per core in the (start, end) rectangle, so the corners must be ordered start <= end
+    // and num_dests must equal the cores in the rectangle. The sender may be inside it only with MCAST_INCL_SRC.
+    const bool is_quasar = mesh_device->arch() == tt::ARCH::QUASAR;
+    const bool sender_in_rectangle = cfg.target_grid_offset == 0;
+    if (is_quasar) {
+        CoreCoord rect_start = core_start;
+        if (!sender_in_rectangle) {
+            // The sender is logical (0, 0): leave its column out of the rectangle.
+            rect_start = {core_start.x + 1, core_start.y};
+            num_dests = (grid_size.x - 1) * grid_size.y;
+        }
+        mcast_first_physical = mesh_device->worker_core_from_logical_core(rect_start);
+        mcast_second_physical = core_end_physical;
+    }
     log_debug(LogTest, "Start = {}, {}", core_start_physical.x, core_start_physical.y);
     log_debug(LogTest, "End = {}, {}", core_end_physical.x, core_end_physical.y);
     log_debug(LogTest, "Exclude = {}, {}", core_exclude_physical.x, core_exclude_physical.y);
-    auto mcast_reader_kernel = tt_metal::CreateKernel(
-        program_,
-        cfg.kernel_file,
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
+    const KernelSpecName kernel_name{"mcast_reader"};
+    KernelSpec mcast_reader_spec{
+        .unique_id = kernel_name,
+        .source = cfg.kernel_file,
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"src_addr",
+                  "bank_id",
+                  "src_buffer_size",
+                  "local_addr",
+                  "dst_addr",
+                  "dst_noc_x_start",
+                  "dst_noc_y_start",
+                  "dst_noc_x_end",
+                  "dst_noc_y_end",
+                  "num_dests"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default}},
+    };
+    WorkUnitSpec work_unit{
+        .name = "mcast_reader_wu",
+        .kernels = {kernel_name},
+        .target_nodes = core,
+    };
+    ProgramSpec spec{
+        .name = "dram_to_l1_multicast",
+        .kernels = {mcast_reader_spec},
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
 
     SHAPE shape = {1, 1, 32, 32};
     tt::deprecated::Tensor<bfloat16> tensor = tt::deprecated::initialize_tensor<bfloat16>(
@@ -125,7 +150,25 @@ bool dram_to_l1_multicast(
     auto activations = pack_bfloat16_vec_into_uint32_vec(tensor.get_values());
     fixture->WriteBuffer(mesh_device, dram_buffer, activations);
 
-    tt_metal::SetRuntimeArgs(program_, mcast_reader_kernel, core, mcast_reader_args);
+    // Note: exclude src from acks, since we are not setting NOC_CMD_BRCST_SRC_INCLUDE
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = kernel_name,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            core,
+            {{"src_addr", dram_buffer_addr},
+             {"bank_id", 0u},
+             {"src_buffer_size", dram_buffer_size},
+             {"local_addr", local_buffer_addr},
+             {"dst_addr", dest_buffer_addr},
+             {"dst_noc_x_start", static_cast<uint32_t>(mcast_first_physical.x)},
+             {"dst_noc_y_start", static_cast<uint32_t>(mcast_first_physical.y)},
+             {"dst_noc_x_end", static_cast<uint32_t>(mcast_second_physical.x)},
+             {"dst_noc_y_end", static_cast<uint32_t>(mcast_second_physical.y)},
+             {"num_dests", static_cast<uint32_t>(num_dests)}}),
+    }};
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
 
     log_debug(LogTest, "Launching kernels");
     fixture->RunProgram(mesh_device, workload);
@@ -141,6 +184,9 @@ bool dram_to_l1_multicast(
                 log_debug(
                     tt::LogTest, "Skipping core {},{}", j, i);  // debug print to verify we don't skip unnecessary cores
                 continue;
+            }
+            if (is_quasar && !sender_in_rectangle && j == 0) {
+                continue;  // the sender's column is not in the Quasar rectangle
             }
             CoreCoord dest_core = {(std::size_t)core_start.x + j, (std::size_t)core_start.y + i};
             std::vector<uint32_t> dest_core_data;
@@ -165,6 +211,10 @@ TEST_F(MeshDispatchFixture, TensixDRAMtoL1Multicast) {
     };
 
     for (const auto& mesh_device : devices_) {
+        if (mesh_device->arch() == tt::ARCH::QUASAR && mesh_device->compute_with_storage_grid_size().x < 2) {
+            GTEST_SKIP() << "On Quasar a multicast without MCAST_INCL_SRC needs a rectangle that excludes the sender; "
+                            "this device has a single worker column.";
+        }
         ASSERT_TRUE(
             unit_tests_common::dram::test_dram_to_l1_multicast::dram_to_l1_multicast(this, mesh_device, test_config));
     }

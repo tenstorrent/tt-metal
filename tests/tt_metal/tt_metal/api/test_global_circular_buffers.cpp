@@ -29,6 +29,11 @@
 namespace tt::tt_metal {
 
 TEST_F(MeshDispatchFixture, TensixCreateGlobalCircularBuffers) {
+    // No kernel is created here, but GlobalCircularBuffer itself is unsupported on Quasar: the tt-2xx firmware never
+    // sets up remote CB interfaces, and Metal 2.0 programs cannot attach one (they reject legacy circular buffers).
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: GlobalCircularBuffer is not supported on Quasar.";
+    }
     CoreRangeSet cores(CoreRange({1, 1}, {1, 1}));
     CoreRangeSet cores2(CoreRange({1, 1}, {2, 2}));
     CoreRangeSet cores3(CoreRange({3, 3}, {3, 3}));
@@ -61,6 +66,11 @@ TEST_F(MeshDispatchFixture, TensixCreateGlobalCircularBuffers) {
 
 // Runs in both fast and slow dispatch.
 TEST_F(MeshDispatchFixture, TensixCreateGlobalCircularBufferWithExplicitQueue) {
+    // No kernel is created here, but GlobalCircularBuffer itself is unsupported on Quasar: the tt-2xx firmware never
+    // sets up remote CB interfaces, and Metal 2.0 programs cannot attach one (they reject legacy circular buffers).
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: GlobalCircularBuffer is not supported on Quasar.";
+    }
     CoreRangeSet receivers(CoreRange({1, 1}, {1, 1}));
     auto mesh_device = devices_[0];
     std::vector<std::pair<CoreCoord, CoreRangeSet>> sender_receiver_core_mapping = {{CoreCoord(0, 0), receivers}};
@@ -71,6 +81,11 @@ TEST_F(MeshDispatchFixture, TensixCreateGlobalCircularBufferWithExplicitQueue) {
 
 // Runs in both fast and slow dispatch: a command queue id the device does not have is rejected in either mode.
 TEST_F(MeshDispatchFixture, TensixGlobalCircularBufferRejectsOutOfRangeCqId) {
+    // No kernel is created here, but GlobalCircularBuffer itself is unsupported on Quasar: the tt-2xx firmware never
+    // sets up remote CB interfaces, and Metal 2.0 programs cannot attach one (they reject legacy circular buffers).
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: GlobalCircularBuffer is not supported on Quasar.";
+    }
     CoreRangeSet receivers(CoreRange({1, 1}, {1, 1}));
     auto mesh_device = devices_[0];
     std::vector<std::pair<CoreCoord, CoreRangeSet>> sender_receiver_core_mapping = {{CoreCoord(0, 0), receivers}};
@@ -82,6 +97,12 @@ TEST_F(MeshDispatchFixture, TensixGlobalCircularBufferRejectsOutOfRangeCqId) {
 }
 
 TEST_F(MeshDispatchFixture, TensixProgramGlobalCircularBuffersAPI) {
+    // This test attaches a GlobalCircularBuffer to a program's (Gen 1) circular buffer config, and
+    // GlobalCircularBuffer itself is unsupported on Quasar: the tt-2xx firmware never sets up remote CB interfaces,
+    // and Metal 2.0 programs cannot attach one (a ProgramSpec has dataflow buffers and no circular buffers).
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: GlobalCircularBuffer is not supported on Quasar.";
+    }
     CoreCoord sender_core = CoreCoord(0, 0);
     CoreRangeSet sender_cores = CoreRangeSet(CoreRange(sender_core));
     CoreRangeSet receiver_cores(CoreRange({1, 1}, {2, 2}));

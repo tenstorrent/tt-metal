@@ -18,17 +18,20 @@
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <string>
 #include "device_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include "gtest/gtest.h"
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 
 using namespace tt::tt_metal;
+
+namespace test_circular_buffer_non_blocking_ns {
 
 constexpr CoreCoord worker_core = {0, 0};
 constexpr size_t cb_n_pages = 32;
@@ -59,65 +62,121 @@ std::vector<std::shared_ptr<distributed::MeshBuffer>> create_output_buffers(
     return output_buffers;
 }
 
-std::vector<uint32_t> generate_rt_args(
-    uint32_t master_semaphore,
-    uint32_t subordinate_semaphore,
-    const std::vector<std::shared_ptr<distributed::MeshBuffer>>& data_buffers) {
+std::vector<uint32_t> generate_rt_args(const std::vector<std::shared_ptr<distributed::MeshBuffer>>& data_buffers) {
     std::vector<uint32_t> rt_args;
-    rt_args.reserve(2 + n_cbs);
-    rt_args.push_back(master_semaphore);
-    rt_args.push_back(subordinate_semaphore);
-    std::transform(data_buffers.begin(), data_buffers.end(), std::back_inserter(rt_args), [](auto const& buffer) {
+    rt_args.reserve(n_cbs);
+    std::transform(data_buffers.begin(), data_buffers.end(), std::back_inserter(rt_args), [](const auto& buffer) {
         return buffer->address();
     });
     return rt_args;
 }
 
+// The non-blocking DataflowBuffer calls pages_reservable_at_back / pages_available_at_front (the Metal 2.0
+// counterparts of cb_pages_reservable_at_back / cb_pages_available_at_front), checked on n_cbs DFBs between two
+// data-movement kernels that step each other with two semaphores.
 TEST_F(MeshDeviceFixture, TensixTestCircularBufferNonBlockingAPIs) {
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: DataflowBuffer::pages_reservable_at_back and pages_available_at_front "
+                        "exist only for Wormhole/Blackhole (declared under #ifndef ARCH_QUASAR in "
+                        "api/dataflow/dataflow_buffer.h, defined in internal/tt-1xx/dataflow_buffer.inl), so the "
+                        "kernels of this test cannot be built for Quasar.";
+    }
     for (const auto& mesh_device : this->devices_) {
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
-        Program program = CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
 
-        const auto master_semaphore = CreateSemaphore(program_, worker_core, 0);
-        const auto subordinate_semaphore = CreateSemaphore(program_, worker_core, 0);
+        const NodeCoord node{worker_core.x, worker_core.y};
+        const KernelSpecName MASTER{"master"};
+        const KernelSpecName SUBORDINATE{"subordinate"};
+        const SemaphoreSpecName MASTER_SEM{"master_sem"};
+        const SemaphoreSpecName SUBORDINATE_SEM{"subordinate_sem"};
 
-        std::vector<CBHandle> cbs;
-        cbs.reserve(n_cbs);
+        // n_cbs DFBs of cb_n_pages entries, each produced by the master kernel and consumed by the subordinate
+        // kernel. Both kernels bind DFB i as "d<i>".
+        std::vector<DataflowBufferSpec> dfb_specs;
+        std::vector<KernelSpec::DFBBinding> master_dfb_bindings;
+        std::vector<KernelSpec::DFBBinding> subordinate_dfb_bindings;
         for (size_t i = 0; i < n_cbs; i++) {
-            CircularBufferConfig cb_config =
-                CircularBufferConfig(cb_n_pages * cb_page_size, {{i, tt::DataFormat::Float16_b}})
-                    .set_page_size(i, cb_page_size);
-            cbs.push_back(CreateCircularBuffer(program_, worker_core, cb_config));
+            const DFBSpecName dfb_name{"dfb_" + std::to_string(i)};
+            dfb_specs.push_back(DataflowBufferSpec{
+                .unique_id = dfb_name,
+                .entry_size = cb_page_size,
+                .num_entries = cb_n_pages,
+                .data_format_metadata = tt::DataFormat::Float16_b,
+            });
+            master_dfb_bindings.push_back(ProducerOf(dfb_name, "d" + std::to_string(i)));
+            subordinate_dfb_bindings.push_back(ConsumerOf(dfb_name, "d" + std::to_string(i)));
         }
+
+        auto make_kernel_spec = [&](const KernelSpecName& name,
+                                    const std::string& source,
+                                    const std::vector<KernelSpec::DFBBinding>& dfb_bindings,
+                                    DataMovementProcessor processor,
+                                    NOC noc) {
+            KernelSpec kernel_spec{
+                .unique_id = name,
+                .source = source,
+                .num_threads = 1,
+                .dfb_bindings = dfb_bindings,
+                .semaphore_bindings =
+                    {{.semaphore_spec_name = MASTER_SEM, .accessor_name = "master_sem"},
+                     {.semaphore_spec_name = SUBORDINATE_SEM, .accessor_name = "subordinate_sem"}},
+                .compile_time_args =
+                    {{"n_dfbs", static_cast<uint32_t>(n_cbs)}, {"n_pages", static_cast<uint32_t>(cb_n_pages)}},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{
+                                .processor = processor,
+                                .noc = noc,
+                            },
+                    },
+            };
+            // One positional runtime arg per DFB: the address of its output buffer.
+            kernel_spec.advanced_options.num_runtime_varargs = n_cbs;
+            return kernel_spec;
+        };
+
+        ProgramSpec spec{
+            .name = "dfb_non_blocking_apis",
+            .kernels =
+                {make_kernel_spec(
+                     MASTER,
+                     "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/"
+                     "cb_non_blocking_master_test_kernel.cpp",
+                     master_dfb_bindings,
+                     DataMovementProcessor::RISCV_1,
+                     NOC::RISCV_1_default),
+                 make_kernel_spec(
+                     SUBORDINATE,
+                     "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/"
+                     "cb_non_blocking_subordinate_test_kernel.cpp",
+                     subordinate_dfb_bindings,
+                     DataMovementProcessor::RISCV_0,
+                     NOC::RISCV_0_default)},
+            .dataflow_buffers = dfb_specs,
+            .semaphores =
+                {SemaphoreSpec{.unique_id = MASTER_SEM, .target_nodes = node},
+                 SemaphoreSpec{.unique_id = SUBORDINATE_SEM, .target_nodes = node}},
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {MASTER, SUBORDINATE}, .target_nodes = node}},
+        };
+        Program program = Program(*mesh_device, spec);
 
         auto master_data_buffers = create_output_buffers(workload, mesh_device);
         const auto& subordinate_data_buffers = create_output_buffers(workload, mesh_device);
 
-        const std::vector<uint32_t>& kernel_ct_args{n_cbs, cb_n_pages};
+        ProgramRunArgs run_args;
+        ProgramRunArgs::KernelRunArgs master_run_args{.kernel = MASTER};
+        master_run_args.advanced_options.runtime_varargs[node] = generate_rt_args(master_data_buffers);
+        ProgramRunArgs::KernelRunArgs subordinate_run_args{.kernel = SUBORDINATE};
+        subordinate_run_args.advanced_options.runtime_varargs[node] = generate_rt_args(subordinate_data_buffers);
+        run_args.kernel_run_args = {master_run_args, subordinate_run_args};
+        program.set_program_run_args(run_args);
 
-        const auto master_kernel_id = tt::tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_non_blocking_master_test_kernel.cpp",
-            worker_core,
-            tt::tt_metal::ReaderDataMovementConfig{kernel_ct_args});
-        const auto subordinate_kernel_id = tt::tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/misc/circular_buffer/cb_non_blocking_subordinate_test_kernel.cpp",
-            worker_core,
-            tt::tt_metal::WriterDataMovementConfig{kernel_ct_args});
-
-        const auto& master_rt_args = generate_rt_args(master_semaphore, subordinate_semaphore, master_data_buffers);
-        const auto& subordinate_rt_args =
-            generate_rt_args(master_semaphore, subordinate_semaphore, subordinate_data_buffers);
-
-        tt::tt_metal::SetRuntimeArgs(program_, master_kernel_id, worker_core, master_rt_args);
-        tt::tt_metal::SetRuntimeArgs(program_, subordinate_kernel_id, worker_core, subordinate_rt_args);
-
+        workload.add_program(device_range, std::move(program));
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
 
@@ -136,3 +195,5 @@ TEST_F(MeshDeviceFixture, TensixTestCircularBufferNonBlockingAPIs) {
         }
     }
 }
+
+}  // namespace test_circular_buffer_non_blocking_ns

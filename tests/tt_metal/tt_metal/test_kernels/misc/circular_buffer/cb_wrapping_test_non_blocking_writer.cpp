@@ -13,6 +13,9 @@
  *
  */
 
+// Metal 2.0 kernel: the buffer is the DataflowBuffer bound as "cb". Wormhole/Blackhole only: there a DataflowBuffer
+// is backed by the circular buffer interface, whose 16-bit page counters (in NOC stream registers) this test wraps.
+
 void core_agnostic_main();
 
 #ifdef COMPILE_FOR_TRISC
@@ -21,18 +24,18 @@ void core_agnostic_main();
 #include "api/dataflow/dataflow_api.h"
 #endif
 
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 using namespace tt;
 
-static constexpr auto CB_ID = CBIndex::c_0;
 static constexpr std::size_t CB_STEP_SIZE = 32;
 
 static constexpr std::size_t CHURN_TARGET = (0x10000 - 2 * CB_STEP_SIZE);
 static constexpr std::size_t CHURN_LOOP_COUNT = CHURN_TARGET / CB_STEP_SIZE;
 
 void core_agnostic_main() {
-    CircularBuffer cb(CB_ID);
+    DataflowBuffer cb(dfb::cb);
 
     for (auto i = 0ul; i < CHURN_LOOP_COUNT; i++) {
         cb.reserve_back(CB_STEP_SIZE);
@@ -46,8 +49,8 @@ void core_agnostic_main() {
     cb.reserve_back(CB_STEP_SIZE);
     cb.push_back(CB_STEP_SIZE);
 
-    auto result_ptr = get_arg_val<uint32_t*>(0);
-    auto success_token = get_arg_val<uint32_t>(1);
+    auto result_ptr = reinterpret_cast<uint32_t*>(get_arg(args::result_addr));
+    uint32_t success_token = get_arg(args::success_token);
 
     if (!cb.pages_reservable_at_back(CB_STEP_SIZE)) {
         *result_ptr = success_token;

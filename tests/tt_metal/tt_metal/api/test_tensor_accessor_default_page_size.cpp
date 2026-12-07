@@ -2,45 +2,53 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Verifies that TensorAccessor defaults to aligned_page_size when page_size is
-// omitted from the constructor. The test kernel constructs a TensorAccessor from
-// TensorAccessorArgs without providing page_size, then writes accessor.page_size
-// to a DRAM output buffer. The host compares this with buffer->aligned_page_size().
+// Verifies the page size a TensorAccessor works with.
+//
+// Default page size: a TensorAccessor built from a Metal 2.0 tensor binding, without a page size, reports the
+// aligned page size of the bound tensor's buffer. The test kernel constructs a TensorAccessor from each of its two
+// tensor bindings and writes each accessor's aligned page size to L1. The host compares them with
+// buffer->aligned_page_size().
+//
+// Runtime and explicit page size: these are about TensorAccessorArgs and the TensorAccessor constructors that take
+// them, which a tensor binding does not reach. Their programs are Metal 2.0 programs whose kernels get the
+// compile-time and common runtime args of the host's TensorAccessorArgs as positional varargs.
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
 #include <cstdint>
-#include <string>
-#include <map>
-#include <set>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>  // tensor_accessor::ArgConfig (RuntimePageSize / IsDram)
-#include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "device_fixture.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
 
-namespace {
+namespace test_tensor_accessor_default_page_size_ns {
 
 constexpr const char* KERNEL_PATH =
     "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/tensor_accessor/report_page_size.cpp";
@@ -67,70 +75,201 @@ constexpr uint32_t RM_PAGE_SIZE = RM_NUM_COLS * RM_ELEMENT_SIZE;
 constexpr uint32_t RM_NUM_PAGES = RM_NUM_ROWS;
 constexpr uint32_t RM_TOTAL_SIZE = RM_NUM_PAGES * RM_PAGE_SIZE;
 
+// Row major tensor argument of the dynamic_tensor_shape test: its rows, and so its pages, are a different size from
+// those of the tensor the program is made for.
+constexpr uint32_t RUNTIME_RM_NUM_COLS = 60;
+
 // Tilized: 1 tile of bfloat16 → 2048 bytes per page
 constexpr uint32_t TILE_H = 32;
 constexpr uint32_t TILE_W = 32;
-constexpr uint32_t TILE_ELEMENT_SIZE = 2;
-constexpr uint32_t TILE_PAGE_SIZE = TILE_H * TILE_W * TILE_ELEMENT_SIZE;
-constexpr uint32_t TILE_NUM_PAGES = 1;
-constexpr uint32_t TILE_TOTAL_SIZE = TILE_NUM_PAGES * TILE_PAGE_SIZE;
+
+// The second tensor of the default page size kernel: one 32-byte page.
+constexpr uint32_t SECOND_TENSOR_NUM_COLS = 8;
+
+enum class PageLayout { ROW_MAJOR, TILIZED };
+
+DataType data_type(PageLayout page_layout) {
+    return page_layout == PageLayout::ROW_MAJOR ? DataType::UINT16 : DataType::BFLOAT16;
+}
+
+PageConfig page_config(PageLayout page_layout) {
+    return PageConfig(page_layout == PageLayout::ROW_MAJOR ? Layout::ROW_MAJOR : Layout::TILE);
+}
+
+// The whole tensor (which is also its single shard): 4 one-row pages, or one tile.
+Shape tensor_shape(PageLayout page_layout) {
+    return page_layout == PageLayout::ROW_MAJOR ? Shape{RM_NUM_ROWS, RM_NUM_COLS} : Shape{TILE_H, TILE_W};
+}
+
+TensorSpec make_interleaved_spec(PageLayout page_layout, BufferType buffer_type, const Shape& shape) {
+    return TensorSpec(
+        shape,
+        TensorLayout(
+            data_type(page_layout),
+            page_config(page_layout),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, buffer_type}));
+}
+
+TensorSpec make_interleaved_spec(PageLayout page_layout, BufferType buffer_type) {
+    return make_interleaved_spec(page_layout, buffer_type, tensor_shape(page_layout));
+}
+
+// Legacy (2D ShardSpec) height-sharded tensor with a single shard on core (0, 0).
+TensorSpec make_legacy_sharded_spec(PageLayout page_layout, BufferType buffer_type) {
+    const Shape shape = tensor_shape(page_layout);
+    MemoryConfig memory_config{
+        TensorMemoryLayout::HEIGHT_SHARDED,
+        buffer_type,
+        ShardSpec{CoreRangeSet(CoreRange(CoreCoord(0, 0))), {shape[0], shape[1]}, ShardOrientation::ROW_MAJOR}};
+    return TensorSpec(shape, TensorLayout(data_type(page_layout), page_config(page_layout), memory_config));
+}
+
+// ND-sharded (NdShardSpec) tensor with a single shard on core (0, 0).
+TensorSpec make_nd_sharded_spec(PageLayout page_layout, BufferType buffer_type) {
+    const Shape shape = tensor_shape(page_layout);
+    // CONTIGUOUS_1D has no legacy 2D equivalent, so the TensorSpec stays ND-sharded only (it does not also get a
+    // legacy ShardSpec, which would make this the same case as make_legacy_sharded_spec).
+    NdShardSpec nd_shard_spec{
+        .shard_shape = shape,
+        .grid = CoreRangeSet(CoreRange(CoreCoord(0, 0))),
+        .orientation = ShardOrientation::ROW_MAJOR,
+        .shard_distribution_strategy = ShardDistributionStrategy::CONTIGUOUS_1D,
+    };
+    MemoryConfig memory_config{buffer_type, nd_shard_spec};
+    return TensorSpec(shape, TensorLayout(data_type(page_layout), page_config(page_layout), memory_config));
+}
+
+// The default page size kernel's second tensor: an interleaved DRAM tensor of one 32-byte page.
+TensorSpec make_second_tensor_spec() {
+    return TensorSpec(
+        Shape{1, SECOND_TENSOR_NUM_COLS},
+        TensorLayout(
+            DataType::UINT32,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+}
+
+uint32_t aligned_page_size(const MeshTensor& tensor) {
+    return static_cast<uint32_t>(tensor.mesh_buffer().get_reference_buffer()->aligned_page_size());
+}
+
+// The processor and NOC are Wormhole/Blackhole settings; Quasar ignores them.
+DataMovementHardwareConfig data_movement_config() {
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+            },
+    };
+}
+
+// The kernels that report two page sizes write them at the start of the L1 allocator region of their core. Their
+// programs have no dataflow buffers or scratchpads there, and the buffers are not read or written.
+uint32_t report_address(const distributed::MeshDevice& mesh_device) {
+    return mesh_device.allocator()->get_base_allocator_addr(HalMemType::L1);
+}
+
+// Every reporting test reports at the same address: clear it, so that only what this run's kernel wrote can pass.
+void clear_report(distributed::MeshDevice& mesh_device, uint32_t result_addr) {
+    std::vector<uint32_t> cleared_result{0, 0};
+    slow_dispatch::WriteToL1(mesh_device, KERNEL_CORE, result_addr, cleared_result);
+}
+
+void run_program(distributed::MeshDevice& mesh_device, Program program) {
+    auto& cq = mesh_device.mesh_command_queue();
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+    distributed::MeshWorkload workload;
+    workload.add_program(device_range, std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
+}
+
+std::vector<uint32_t> read_report(distributed::MeshDevice& mesh_device, uint32_t result_addr) {
+    std::vector<uint32_t> result;
+    slow_dispatch::ReadFromL1(mesh_device, KERNEL_CORE, result_addr, 2 * sizeof(uint32_t), result);
+    return result;
+}
+
+// Runs the kernel with two tensor bindings: "input_tensor", declared with input_parameter_spec (and
+// input_relaxations) and given a tensor of input_argument_spec, and "second_tensor". Checks that the TensorAccessor
+// of each binding reports the aligned page size of the buffer of the tensor it was given.
+void verify_page_sizes(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const TensorSpec& input_parameter_spec,
+    const TensorSpec& input_argument_spec,
+    const TensorSpecRelaxations& input_relaxations) {
+    const TensorSpec second_tensor_spec = make_second_tensor_spec();
+    MeshTensor input_tensor = MeshTensor::allocate_on_device(*mesh_device, input_argument_spec);
+    MeshTensor second_tensor = MeshTensor::allocate_on_device(*mesh_device, second_tensor_spec);
+
+    const KernelSpecName KERNEL{"report_page_size"};
+    const TensorParamName INPUT_TENSOR{"input_tensor"};
+    const TensorParamName SECOND_TENSOR{"second_tensor"};
+    const NodeCoord node{KERNEL_CORE.x, KERNEL_CORE.y};
+
+    KernelSpec kernel_spec{
+        .unique_id = KERNEL,
+        .source = KERNEL_PATH,
+        .num_threads = 1,
+        .tensor_bindings =
+            {{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input_tensor"},
+             {.tensor_parameter_name = SECOND_TENSOR, .accessor_name = "second_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"result_addr"}},
+        .hw_config = data_movement_config(),
+    };
+    ProgramSpec spec{
+        .name = "tensor_accessor_page_size",
+        .kernels = {kernel_spec},
+        .tensor_parameters =
+            {TensorParameter{.unique_id = INPUT_TENSOR, .spec = input_parameter_spec, .relaxations = input_relaxations},
+             TensorParameter{.unique_id = SECOND_TENSOR, .spec = second_tensor_spec}},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {KERNEL}, .target_nodes = node}},
+    };
+    Program program = Program(*mesh_device, spec);
+
+    const uint32_t result_addr = report_address(*mesh_device);
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = KERNEL,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"result_addr", result_addr}}),
+    }};
+    run_args.tensor_args = {
+        {INPUT_TENSOR, TensorArgument{input_tensor}},
+        {SECOND_TENSOR, TensorArgument{second_tensor}},
+    };
+    program.set_program_run_args(run_args);
+
+    clear_report(*mesh_device, result_addr);
+    run_program(*mesh_device, std::move(program));
+    const std::vector<uint32_t> result = read_report(*mesh_device, result_addr);
+    ASSERT_EQ(result.size(), 2u);
+
+    const uint32_t expected_input = aligned_page_size(input_tensor);
+    EXPECT_EQ(result[0], expected_input)
+        << "Input TensorAccessor page size should be the aligned page size of the bound tensor's buffer. "
+        << "Expected: " << expected_input << ", Got: " << result[0]
+        << ", Buffer page_size: " << input_tensor.mesh_buffer().get_reference_buffer()->page_size();
+
+    const uint32_t expected_second = aligned_page_size(second_tensor);
+    EXPECT_EQ(result[1], expected_second)
+        << "Second TensorAccessor page size should be the aligned page size of the bound tensor's buffer. "
+        << "Expected: " << expected_second << ", Got: " << result[1]
+        << ", Buffer page_size: " << second_tensor.mesh_buffer().get_reference_buffer()->page_size();
+}
+
+void verify_default_page_size(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const TensorSpec& input_spec) {
+    verify_page_sizes(mesh_device, input_spec, input_spec, TensorSpecRelaxations{});
+}
 
 std::shared_ptr<distributed::MeshBuffer> create_output_dram_buffer(distributed::MeshDevice& mesh_device) {
     return distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = OUTPUT_PAGE_SIZE},
         {.page_size = OUTPUT_PAGE_SIZE, .buffer_type = BufferType::DRAM},
         &mesh_device);
-}
-
-void verify_default_page_size(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const distributed::MeshBuffer& input_buffer) {
-    auto& cq = mesh_device->mesh_command_queue();
-
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& prog = workload.get_programs().at(device_range);
-
-    auto output_buffer = create_output_dram_buffer(*mesh_device);
-
-    CircularBufferConfig cb_config =
-        CircularBufferConfig(OUTPUT_PAGE_SIZE, {{0, tt::DataFormat::RawUInt32}}).set_page_size(0, OUTPUT_PAGE_SIZE);
-    CreateCircularBuffer(prog, KERNEL_CORE, cb_config);
-
-    std::vector<uint32_t> compile_time_args;
-    TensorAccessorArgs(input_buffer).append_to(compile_time_args);
-    TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
-
-    auto kernel = CreateKernel(
-        prog,
-        KERNEL_PATH,
-        KERNEL_CORE,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = compile_time_args});
-
-    SetRuntimeArgs(prog, kernel, KERNEL_CORE, {input_buffer.address(), output_buffer->address()});
-
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
-
-    std::vector<uint32_t> result;
-    distributed::EnqueueReadMeshBuffer(cq, result, output_buffer, true);
-
-    const Buffer* input_device_buffer = input_buffer.get_reference_buffer();
-    uint32_t expected_input = static_cast<uint32_t>(input_device_buffer->aligned_page_size());
-    EXPECT_EQ(result[0], expected_input) << "Input TensorAccessor.page_size should default to aligned_page_size. "
-                                         << "Expected: " << expected_input << ", Got: " << result[0]
-                                         << ", Buffer page_size: " << input_device_buffer->page_size();
-
-    const Buffer* output_device_buffer = output_buffer->get_reference_buffer();
-    uint32_t expected_output = static_cast<uint32_t>(output_device_buffer->aligned_page_size());
-    EXPECT_EQ(result[1], expected_output) << "Output TensorAccessor.page_size should default to aligned_page_size. "
-                                          << "Expected: " << expected_output << ", Got: " << result[1]
-                                          << ", Buffer page_size: " << output_device_buffer->page_size();
 }
 
 // With a nonzero crta_offset, the input's common runtime args come after that many decoys, the kernel gives its
@@ -140,20 +279,7 @@ void verify_runtime_page_size(
     const distributed::MeshBuffer& input_buffer,
     uint32_t sentinel_page_size,
     uint32_t crta_offset = 0) {
-    auto& cq = mesh_device->mesh_command_queue();
-
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& prog = workload.get_programs().at(device_range);
-
     auto output_buffer = create_output_dram_buffer(*mesh_device);
-
-    CircularBufferConfig cb_config =
-        CircularBufferConfig(OUTPUT_PAGE_SIZE, {{0, tt::DataFormat::RawUInt32}}).set_page_size(0, OUTPUT_PAGE_SIZE);
-    CreateCircularBuffer(prog, KERNEL_CORE, cb_config);
 
     // Under RuntimePageSize, the input accessor's compile-time args are only the args_config word, with
     // NO aligned-page-size word (A-collapse); the page size is its only common runtime arg.
@@ -169,34 +295,63 @@ void verify_runtime_page_size(
     EXPECT_EQ(common_runtime_args, std::vector<uint32_t>{static_cast<uint32_t>(input_buffer.aligned_page_size())});
     TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
 
-    std::map<std::string, std::string> defines;
-    if (crta_offset != 0) {
-        defines["RUNTIME_CRTA_OFFSET"] = std::to_string(crta_offset);
-    }
-    auto kernel = CreateKernel(
-        prog,
-        RUNTIME_PAGE_SIZE_KERNEL_PATH,
-        KERNEL_CORE,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = compile_time_args,
-            .defines = defines});
-
-    SetRuntimeArgs(prog, kernel, KERNEL_CORE, {input_buffer.address(), output_buffer->address()});
     // The input's dynamic page size rides common runtime arg 0 -- the channel the device accessor
     // reads via get_aligned_page_size() when the RuntimePageSize bit is set. Replace it with the
     // sentinel, so a passing check can only mean the kernel read the runtime value.
     common_runtime_args[0] = sentinel_page_size;
     // Decoys in front of the page size: an accessor that ignores the runtime offset reads one of them.
     common_runtime_args.insert(common_runtime_args.begin(), crta_offset, 0xDEAD);
-    SetCommonRuntimeArgs(prog, kernel, common_runtime_args);
 
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
+    KernelSpec::CompilerOptions::Defines defines;
+    if (crta_offset != 0) {
+        defines.emplace("RUNTIME_CRTA_OFFSET", std::to_string(crta_offset));
+    }
 
-    std::vector<uint32_t> result;
-    distributed::EnqueueReadMeshBuffer(cq, result, output_buffer, true);
+    const KernelSpecName KERNEL{"report_runtime_page_size"};
+    const NodeCoord node{KERNEL_CORE.x, KERNEL_CORE.y};
+
+    // The accessor args are positional, as TensorAccessorArgs produces them: they are the kernel's compile-time
+    // varargs and common runtime varargs. The kernel has no named common runtime args and no tensor bindings, so
+    // its common runtime varargs start at common runtime arg 0, which is where its TensorAccessorArgs look.
+    KernelSpec kernel_spec{
+        .unique_id = KERNEL,
+        .source = RUNTIME_PAGE_SIZE_KERNEL_PATH,
+        .num_threads = 1,
+        .compiler_options = {.defines = defines},
+        .runtime_arg_schema = {.runtime_arg_names = {"input_addr", "output_addr", "result_addr"}},
+        .hw_config = data_movement_config(),
+        .advanced_options =
+            experimental::KernelAdvancedOptions{
+                .num_common_runtime_varargs = static_cast<uint32_t>(common_runtime_args.size()),
+                .compile_time_varargs = compile_time_args,
+            },
+    };
+    ProgramSpec spec{
+        .name = "tensor_accessor_runtime_page_size",
+        .kernels = {kernel_spec},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {KERNEL}, .target_nodes = node}},
+    };
+    Program program = Program(*mesh_device, spec);
+
+    const uint32_t result_addr = report_address(*mesh_device);
+
+    ProgramRunArgs::KernelRunArgs kernel_run_args{
+        .kernel = KERNEL,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            node,
+            {{"input_addr", static_cast<uint32_t>(input_buffer.address())},
+             {"output_addr", static_cast<uint32_t>(output_buffer->address())},
+             {"result_addr", result_addr}}),
+    };
+    kernel_run_args.advanced_options.common_runtime_varargs = common_runtime_args;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {kernel_run_args};
+    program.set_program_run_args(run_args);
+
+    clear_report(*mesh_device, result_addr);
+    run_program(*mesh_device, std::move(program));
+    const std::vector<uint32_t> result = read_report(*mesh_device, result_addr);
+    ASSERT_EQ(result.size(), 2u);
 
     EXPECT_EQ(result[0], sentinel_page_size)
         << "RuntimePageSize input accessor must report the runtime (common-arg) page size, not a "
@@ -226,49 +381,61 @@ void verify_explicit_page_size(
     }
     distributed::EnqueueWriteMeshBuffer(cq, input_buffer, input, true);
 
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    distributed::MeshWorkload workload;
-    Program program = CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& prog = workload.get_programs().at(device_range);
-
     constexpr uint32_t output_size = RM_NUM_PAGES * slot_size;
     auto output_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = output_size},
         {.page_size = output_size, .buffer_type = BufferType::DRAM},
         mesh_device.get());
 
-    CircularBufferConfig cb_config =
-        CircularBufferConfig(output_size, {{0, tt::DataFormat::RawUInt32}}).set_page_size(0, output_size);
-    CreateCircularBuffer(prog, KERNEL_CORE, cb_config);
-
+    // The accessor args are positional, as TensorAccessorArgs produces them: they are the kernel's compile-time
+    // varargs. A tensor binding would not do: the kernel could not give its accessor a page size.
     std::vector<uint32_t> compile_time_args;
     TensorAccessorArgs(*input_buffer).append_to(compile_time_args);
     TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
 
-    auto kernel = CreateKernel(
-        prog,
-        EXPLICIT_PAGE_SIZE_KERNEL_PATH,
-        KERNEL_CORE,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = compile_time_args});
+    const KernelSpecName KERNEL{"read_pages_explicit_page_size"};
+    const ScratchpadSpecName SLOTS{"slots"};
+    const NodeCoord node{KERNEL_CORE.x, KERNEL_CORE.y};
 
-    SetRuntimeArgs(
-        prog,
-        kernel,
-        KERNEL_CORE,
-        {input_buffer->address(), output_buffer->address(), RM_PAGE_SIZE, RM_NUM_PAGES, slot_size});
+    KernelSpec kernel_spec{
+        .unique_id = KERNEL,
+        .source = EXPLICIT_PAGE_SIZE_KERNEL_PATH,
+        .num_threads = 1,
+        .scratchpad_bindings = {{.scratchpad_spec_name = SLOTS, .accessor_name = "slots"}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"input_addr", "output_addr", "input_page_size", "num_pages", "slot_size"}},
+        .hw_config = data_movement_config(),
+        .advanced_options = experimental::KernelAdvancedOptions{.compile_time_varargs = compile_time_args},
+    };
+    // The slots take the place of the Gen 1 kernel's circular buffer page: L1 the kernel reads the pages into.
+    ProgramSpec spec{
+        .name = "tensor_accessor_explicit_page_size",
+        .kernels = {kernel_spec},
+        .scratchpads = {ScratchpadSpec{.unique_id = SLOTS, .size_per_node = output_size}},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {KERNEL}, .target_nodes = node}},
+    };
+    Program program = Program(*mesh_device, spec);
 
-    distributed::EnqueueMeshWorkload(cq, workload, false);
-    distributed::Finish(cq);
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = KERNEL,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            node,
+            {{"input_addr", static_cast<uint32_t>(input_buffer->address())},
+             {"output_addr", static_cast<uint32_t>(output_buffer->address())},
+             {"input_page_size", RM_PAGE_SIZE},
+             {"num_pages", RM_NUM_PAGES},
+             {"slot_size", slot_size}}),
+    }};
+    program.set_program_run_args(run_args);
+
+    run_program(*mesh_device, std::move(program));
 
     std::vector<uint16_t> result;
     distributed::EnqueueReadMeshBuffer(cq, result, output_buffer, true);
 
     constexpr uint32_t slot_elements = slot_size / RM_ELEMENT_SIZE;
+    ASSERT_EQ(result.size(), RM_NUM_ROWS * slot_elements);
     for (uint32_t row = 0; row < RM_NUM_ROWS; row++) {
         for (uint32_t col = 0; col < slot_elements; col++) {
             const uint16_t expected = col < RM_NUM_COLS ? input[row * RM_NUM_COLS + col] : 0xFFFF;
@@ -282,26 +449,6 @@ std::shared_ptr<distributed::MeshBuffer> create_interleaved_buffer(
     return distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = num_pages * page_size},
         {.page_size = page_size, .buffer_type = buffer_type},
-        &mesh_device);
-}
-
-std::shared_ptr<distributed::MeshBuffer> create_legacy_sharded_buffer(
-    distributed::MeshDevice& mesh_device,
-    uint32_t page_size,
-    uint32_t num_pages,
-    BufferType buffer_type,
-    std::array<uint32_t, 2> shard_shape,
-    std::array<uint32_t, 2> page_shape,
-    std::array<uint32_t, 2> tensor2d_shape_in_pages) {
-    CoreRangeSet shard_grid(std::set<CoreRange>({CoreRange(CoreCoord(0, 0), CoreCoord(0, 0))}));
-    ShardSpecBuffer shard_spec(
-        shard_grid, shard_shape, ShardOrientation::ROW_MAJOR, page_shape, tensor2d_shape_in_pages);
-
-    return distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = num_pages * page_size},
-        {.page_size = page_size,
-         .buffer_type = buffer_type,
-         .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED)},
         &mesh_device);
 }
 
@@ -328,37 +475,29 @@ std::shared_ptr<distributed::MeshBuffer> create_nd_sharded_buffer(
         &mesh_device);
 }
 
-}  // namespace
-
-namespace tt::tt_metal {
-
 // --- Interleaved ---
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeInterleavedDramRowMajor) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_interleaved_buffer(*mesh_device, RM_PAGE_SIZE, RM_NUM_PAGES, BufferType::DRAM);
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_interleaved_spec(PageLayout::ROW_MAJOR, BufferType::DRAM));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeInterleavedDramTilized) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_interleaved_buffer(*mesh_device, TILE_PAGE_SIZE, TILE_NUM_PAGES, BufferType::DRAM);
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_interleaved_spec(PageLayout::TILIZED, BufferType::DRAM));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeInterleavedL1RowMajor) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_interleaved_buffer(*mesh_device, RM_PAGE_SIZE, RM_NUM_PAGES, BufferType::L1);
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_interleaved_spec(PageLayout::ROW_MAJOR, BufferType::L1));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeInterleavedL1Tilized) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_interleaved_buffer(*mesh_device, TILE_PAGE_SIZE, TILE_NUM_PAGES, BufferType::L1);
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_interleaved_spec(PageLayout::TILIZED, BufferType::L1));
     }
 }
 
@@ -381,55 +520,57 @@ TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeInterleavedDramAt
     }
 }
 
+// --- Runtime page size of a tensor binding (the dynamic_tensor_shape relaxation of a tensor parameter) ---
+
+// The program is made for an interleaved row-major tensor of RM_NUM_COLS columns, with dynamic_tensor_shape, and
+// is given one of RUNTIME_RM_NUM_COLS columns. With that relaxation the page size of an interleaved row-major
+// tensor is not compiled into the kernel but delivered at run time (this is how Metal 2.0 sets RuntimePageSize), so
+// the accessor must report the page size of the tensor it was given, and the second accessor's page size must be
+// intact.
+TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeDynamicTensorShapeInterleavedDram) {
+    for (auto& mesh_device : devices_) {
+        const TensorSpec parameter_spec = make_interleaved_spec(PageLayout::ROW_MAJOR, BufferType::DRAM);
+        const TensorSpec argument_spec =
+            make_interleaved_spec(PageLayout::ROW_MAJOR, BufferType::DRAM, Shape{RM_NUM_ROWS, RUNTIME_RM_NUM_COLS});
+        ASSERT_NE(
+            aligned_page_size(MeshTensor::allocate_on_device(*mesh_device, parameter_spec)),
+            aligned_page_size(MeshTensor::allocate_on_device(*mesh_device, argument_spec)))
+            << "Test setup error: the two tensors must have different aligned page sizes";
+        verify_page_sizes(
+            mesh_device, parameter_spec, argument_spec, TensorSpecRelaxations{.dynamic_tensor_shape = true});
+    }
+}
+
 // --- Legacy Sharded ---
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeLegacyShardedDramRowMajor) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_legacy_sharded_buffer(
-            *mesh_device,
-            RM_PAGE_SIZE,
-            RM_NUM_PAGES,
-            BufferType::DRAM,
-            {RM_NUM_ROWS, RM_NUM_COLS},
-            {1, RM_NUM_COLS},
-            {RM_NUM_PAGES, 1});
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_legacy_sharded_spec(PageLayout::ROW_MAJOR, BufferType::DRAM));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeLegacyShardedDramTilized) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_legacy_sharded_buffer(
-            *mesh_device, TILE_PAGE_SIZE, TILE_NUM_PAGES, BufferType::DRAM, {TILE_H, TILE_W}, {TILE_H, TILE_W}, {1, 1});
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_legacy_sharded_spec(PageLayout::TILIZED, BufferType::DRAM));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeLegacyShardedL1RowMajor) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_legacy_sharded_buffer(
-            *mesh_device,
-            RM_PAGE_SIZE,
-            RM_NUM_PAGES,
-            BufferType::L1,
-            {RM_NUM_ROWS, RM_NUM_COLS},
-            {1, RM_NUM_COLS},
-            {RM_NUM_PAGES, 1});
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_legacy_sharded_spec(PageLayout::ROW_MAJOR, BufferType::L1));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeLegacyShardedL1Tilized) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_legacy_sharded_buffer(
-            *mesh_device, TILE_PAGE_SIZE, TILE_NUM_PAGES, BufferType::L1, {TILE_H, TILE_W}, {TILE_H, TILE_W}, {1, 1});
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_legacy_sharded_spec(PageLayout::TILIZED, BufferType::L1));
     }
 }
 
 // --- ND Sharded ---
 
 // A sharded accessor reads its page size at compile time; the host rejects RuntimePageSize for it.
+// (Host-only: no program is made.)
 TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeRejectedForShardedBuffer) {
     for (auto& mesh_device : devices_) {
         auto buffer = create_nd_sharded_buffer(
@@ -479,58 +620,26 @@ TEST_F(MeshDispatchFixture, TensixTensorAccessorExplicitPageSizeNdShardedL1RowMa
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeNdShardedDramRowMajor) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_nd_sharded_buffer(
-            *mesh_device,
-            RM_PAGE_SIZE,
-            RM_TOTAL_SIZE,
-            BufferType::DRAM,
-            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
-            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
-            Shape2D(1, RM_NUM_COLS));
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_nd_sharded_spec(PageLayout::ROW_MAJOR, BufferType::DRAM));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeNdShardedDramTilized) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_nd_sharded_buffer(
-            *mesh_device,
-            TILE_PAGE_SIZE,
-            TILE_TOTAL_SIZE,
-            BufferType::DRAM,
-            Shape({TILE_H, TILE_W}),
-            Shape({TILE_H, TILE_W}),
-            Shape2D(TILE_H, TILE_W));
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_nd_sharded_spec(PageLayout::TILIZED, BufferType::DRAM));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeNdShardedL1RowMajor) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_nd_sharded_buffer(
-            *mesh_device,
-            RM_PAGE_SIZE,
-            RM_TOTAL_SIZE,
-            BufferType::L1,
-            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
-            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
-            Shape2D(1, RM_NUM_COLS));
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_nd_sharded_spec(PageLayout::ROW_MAJOR, BufferType::L1));
     }
 }
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeNdShardedL1Tilized) {
     for (auto& mesh_device : devices_) {
-        auto buffer = create_nd_sharded_buffer(
-            *mesh_device,
-            TILE_PAGE_SIZE,
-            TILE_TOTAL_SIZE,
-            BufferType::L1,
-            Shape({TILE_H, TILE_W}),
-            Shape({TILE_H, TILE_W}),
-            Shape2D(TILE_H, TILE_W));
-        verify_default_page_size(mesh_device, *buffer);
+        verify_default_page_size(mesh_device, make_nd_sharded_spec(PageLayout::TILIZED, BufferType::L1));
     }
 }
 
-}  // namespace tt::tt_metal
+}  // namespace test_tensor_accessor_default_page_size_ns

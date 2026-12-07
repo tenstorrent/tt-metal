@@ -2,12 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Metal 2.0 kernel (named compile-time args). Wormhole/Blackhole only: it times its L1 reads with
+// c_tensix_core::read_wall_clock(), which only the tt-1xx headers have.
+
 #include <cstdint>
 
-#include "api/compile_time_args.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
 #include "internal/tt-1xx/risc_common.h"
 
 template <bool use_legacy_api>
@@ -42,13 +45,13 @@ void access_memory(uint32_t src_addr, uint32_t end_addr, uint32_t num_iterations
 }
 
 void kernel_main() {
-    constexpr uint32_t cycles_addr = get_compile_time_arg_val(0);
-    constexpr uint32_t src_addr = get_compile_time_arg_val(1);
-    constexpr uint32_t num_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t num_iterations = get_compile_time_arg_val(3);
-    constexpr uint32_t neighbor_worker_core_x = get_compile_time_arg_val(4);
-    constexpr uint32_t neighbor_worker_core_y = get_compile_time_arg_val(5);
-    constexpr uint32_t pattern = get_compile_time_arg_val(6);
+    constexpr uint32_t cycles_addr = get_arg(args::cycles_addr);
+    constexpr uint32_t src_addr = get_arg(args::src_addr);
+    constexpr uint32_t num_bytes = get_arg(args::num_bytes);
+    constexpr uint32_t num_iterations = get_arg(args::num_iterations);
+    constexpr uint32_t neighbor_worker_core_x = get_arg(args::neighbor_worker_core_x);
+    constexpr uint32_t neighbor_worker_core_y = get_arg(args::neighbor_worker_core_y);
+    constexpr uint32_t pattern = get_arg(args::pattern);
 
     uint32_t end_addr = src_addr + num_bytes;
 
