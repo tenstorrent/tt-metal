@@ -103,12 +103,221 @@ class THROTTLE_LEVEL(TemplateParameter):
         return f"constexpr int THROTTLE_LEVEL = {self.throttle_level};"
 
 
+def matmul_two_row_off(
+    formats,
+    dest_sync,
+    kt_dim: int,
+    throttle: int = 0,
+    tiles=(32, 32, 32, 32),
+    k_loop=False,
+) -> bool:
+    """two_row_off of llk_matmul_forms.h matmul_reuse_dir: the two-row scheme runs on 32x32 tiles (in0 r, c, in1 r, c) without a static
+    throttle, where the k loop does not take the block, and not at half sync with a Float32 output on one k step (pack bound).
+    """
+    return (
+        throttle != 0
+        or tuple(tiles) != (32, 32, 32, 32)
+        or bool(k_loop)
+        or (
+            dest_sync == DestSync.Half
+            and formats.output_format == DataFormat.Float32
+            and kt_dim == 1
+        )
+    )
+
+
+def matmul_reuse_dir_for(
+    formats,
+    math_fidelity,
+    ct_dim: int,
+    rt_dim: int,
+    dest_sync=None,
+    two_row_off=True,
+    throttle: int = 0,
+) -> int:
+    """The reuse direction llk_matmul_forms.h matmul_reuse_dir picks (0 default, 1 hold in0, 2 hold in1, 4 two rows of in0, 6 two columns of in1): at LoFi a block of 4 or more
+    tiles with one 32-bit and one 16-bit, Bfp8_b or Bfp4_b operand holds the 32-bit one when it is reused (input_format feeds SrcA = in1, input_format_B SrcB = in0);
+    a Float32 x Float32 block of 2 or more rows and columns holds two columns of in1 when it is narrower than tall with an even ct_dim, else
+    two rows of in0 with an even rt_dim (see matmul_two_row_off).
+    """
+    if (
+        get_chip_architecture() != ChipArchitecture.BLACKHOLE
+        or math_fidelity != MathFidelity.LoFi
+        or ct_dim * rt_dim < 4
+    ):
+        return 0
+    if (
+        not two_row_off
+        and formats.input_format == formats.input_format_B == DataFormat.Float32
+        and ct_dim >= 2
+        and rt_dim >= 2
+    ):
+        if ct_dim < rt_dim and ct_dim % 2 == 0:
+            return 6
+        if rt_dim % 2 == 0:
+            return 4
+    # half sync with a Float32 output is pack bound and measured up to 1.7 percent slower
+    if dest_sync == DestSync.Half and formats.output_format == DataFormat.Float32:
+        return 0
+    wide = (DataFormat.Float32, DataFormat.Tf32)
+    # llk_matmul_forms.h matmul_format_streams_fast: 16-bit and Bfp8_b / Bfp4_b tiles unpack at twice the rate of 32-bit ones; under a static
+    # throttle the block float pairs keep the default direction
+    fast = (DataFormat.Float16, DataFormat.Float16_b) + (
+        () if throttle else (DataFormat.Bfp8_b, DataFormat.Bfp4_b)
+    )
+    in0, in1 = formats.input_format_B, formats.input_format
+    if in1 in wide and in0 in fast and ct_dim >= rt_dim and rt_dim >= 2:
+        return 2
+    if in0 in wide and in1 in fast and ct_dim < rt_dim and ct_dim >= 2:
+        return 1
+    return 0
+
+
+@dataclass(init=False, repr=False, eq=False)
+class MATMUL_REUSE_DIR(TemplateParameter):
+    """Blackhole matmul that holds the 32-bit operand and streams the 16-bit one (reuse_dir of the LLK matmul); runs main's tile form.
+
+    The direction is kept out of the dataclass fields (a field would add a report column and split the CSV schema); the repr still
+    holds it, as the variant hash reads it."""
+
+    def __init__(self, reuse_dir: int = 0):
+        self.reuse_dir = reuse_dir
+
+    def __repr__(self) -> str:
+        return f"MATMUL_REUSE_DIR({self.reuse_dir})"
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_REUSE_DIR {self.reuse_dir}"
+
+    @staticmethod
+    def for_block(
+        formats,
+        math_fidelity,
+        ct_dim: int,
+        rt_dim: int,
+        dest_sync=None,
+        two_row_off=True,
+        throttle: int = 0,
+    ) -> list:
+        """[MATMUL_REUSE_DIR(n)] where matmul_reuse_dir is not 0, else []."""
+        d = matmul_reuse_dir_for(
+            formats, math_fidelity, ct_dim, rt_dim, dest_sync, two_row_off, throttle
+        )
+        return [MATMUL_REUSE_DIR(d)] if d else []
+
+
 @dataclass
 class MATMUL_FUNC_BLOCKS(TemplateParameter):
     """Blackhole matmul functional run of several output blocks (LOOP_FACTOR of them) on the real buffers, each block packed to the next result tiles."""
 
     def convert_to_cpp(self) -> str:
         return "#define MATMUL_FUNC_BLOCKS 1"
+
+
+@dataclass
+class MATMUL_ROW_MOP(TemplateParameter):
+    """Blackhole matmul math with one MOP per reuse row (row_mop False: none)."""
+
+    row_mop: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_ROW_MOP" if self.row_mop else ""
+
+    @staticmethod
+    def for_block(
+        formats,
+        dest_acc,
+        math_fidelity,
+        dest_sync,
+        ct_dim: int,
+        rt_dim: int,
+        kt_dim: int,
+        sections: int = 1,
+        several_blocks: bool = False,
+        two_row_off=True,
+        throttle: int = 0,
+    ) -> list:
+        """[MATMUL_ROW_MOP()] where the ttnn matmul kernels run the opt-in row MOP for a half-sync block of the sweep (one inner block, so
+        the section packs to the output format): helpers/matmul_prod_keys.py m2_row_mop, less the cells that keep main's form.
+        """
+        from helpers.matmul_prod_keys import (
+            m2_row_mop,
+            main_form_cell,
+            row_mop_form,
+            row_mop_off,
+        )
+
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE or (
+            dest_sync != DestSync.Half and math_fidelity != MathFidelity.LoFi
+        ):
+            return []
+        if matmul_reuse_dir_for(
+            formats, math_fidelity, ct_dim, rt_dim, dest_sync, two_row_off, throttle
+        ):
+            return []
+        fp32_dest = dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats)
+        out_format = formats.output_format
+        # matmul_row_mop_off of llk_matmul_forms.h
+        if row_mop_off(
+            math_fidelity,
+            dest_sync == DestSync.Half,
+            fp32_dest,
+            formats.input_format,
+            formats.input_format_B,
+            out_format,
+            rt_dim,
+            ct_dim,
+            kt_dim,
+            throttle,
+        ):
+            return []
+        # Float16_b against Bfp8_b at LoFi, full sync and a 32-bit DEST: the row MOP reads slower than the tile MOP on the 7 tile row at K 32 (+188 cycles)
+        if (
+            math_fidelity == MathFidelity.LoFi
+            and dest_sync == DestSync.Full
+            and fp32_dest
+            and {formats.input_format, formats.input_format_B}
+            == {DataFormat.Float16_b, DataFormat.Bfp8_b}
+        ):
+            return []
+        if main_form_cell(
+            math_fidelity,
+            kt_dim,
+            fp32_dest,
+            formats.input_format,
+            out_format,
+            out_format,
+            several_blocks,
+            max(ct_dim, rt_dim),
+            dest_sync == DestSync.Full,
+            min(ct_dim, rt_dim),
+            in_format_b=formats.input_format_B,
+            ct=ct_dim,
+            rt=rt_dim,
+        ):
+            return []
+        # matmul_row_mop_form of llk_matmul_forms.h: the cells that take a forced form in place of the opt-in row MOP
+        if row_mop_form(
+            math_fidelity,
+            kt_dim,
+            fp32_dest,
+            formats.input_format,
+            out_format,
+            dest_sync == DestSync.Full,
+            rt_dim,
+            ct_dim,
+            several_blocks,
+            sections,
+            in_format_b=formats.input_format_B,
+        ):
+            return []
+        return (
+            [MATMUL_ROW_MOP()]
+            if m2_row_mop(
+                math_fidelity, rt_dim, ct_dim, kt_dim, fp32_dest, out_format, out_format
+            )
+            else []
+        )
 
 
 # Operand formats of 8 bits per datum or less (_llk_unpack_AB_matmul_narrow_format_).
@@ -400,16 +609,6 @@ class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
             f"// pack_untilize benchmark: {self.pack_untilize_benchmark.value}\n"
             f"constexpr bool PACK_UNTILIZE_IS_PERF = {str(is_perf).lower()};"
         )
-
-
-@dataclass
-class MATMUL_ROW_MOP(TemplateParameter):
-    """Blackhole matmul: run each reuse row of the block as one MOP instead of one MOP per tile."""
-
-    row_mop: bool = False
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr bool MATMUL_ROW_MOP = {str(self.row_mop).lower()};"
 
 
 @dataclass
