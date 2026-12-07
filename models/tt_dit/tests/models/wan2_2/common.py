@@ -34,6 +34,14 @@ TIMING_LIMITS = {
         "vae": (2.0, 4.0),
         "total": (270.0, 530.0),
     },
+    # I2V defaults to DBCache step skipping on single-host meshes (WanPipelineConfig.default), so it
+    # denoises in about half the T2V time and needs its own window: measured 190s denoising, 198s total.
+    ("i2v", (2, 2), 480, "bh"): {
+        "encoder": (0.01, 0.16),
+        "denoising": (135.0, 270.0),
+        "vae": (2.0, 4.0),
+        "total": (140.0, 280.0),
+    },
     ("t2v", (4, 8), 480, "bh"): {
         "encoder": (0.04, 0.19),
         "denoising": (27.0, 51.0),
