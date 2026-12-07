@@ -1332,7 +1332,12 @@ class Qwen4Generator:
             self._down_n = 0
         elif want < cur:
             self._down_n += 1
-            if self._down_n >= self.hyst:
+            # QWEN4_BUCKET_DOWN_ON_RELOAD=1 (default): a batch change (the plugin reloads the inputs) that fits a smaller
+            # bucket switches at once; the hysteresis only holds steady steps. The prefill-time down switch cannot see
+            # finished requests (their slots keep a position until reused): served speed_b1 at max 16 ran its first
+            # 32 steps on a larger stack (134.6 tok/s)
+            now = reload_inputs and os.environ.get("QWEN4_BUCKET_DOWN_ON_RELOAD", "1") == "1"
+            if now or self._down_n >= self.hyst:
                 self._switch(want, reload_inputs)
                 self._down_n = 0
         else:
