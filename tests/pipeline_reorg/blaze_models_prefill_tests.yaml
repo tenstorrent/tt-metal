@@ -566,7 +566,7 @@
       }
       gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
       gated python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-sp1-2560 or (kimi_k3-xy4-sp1-5120-packed and not 1800) or (kimi_k3-xy4-sp1-10240-packed and not 1600)" || exit $?
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || exit $?
       echo K3_MOE_PERF_OK
     ' 2>&1 | tee /tmp/k3_moe_job.out
     # mpirun exits 0 when it loses its remote daemon (a test killed on the device host): pass only on the marker.

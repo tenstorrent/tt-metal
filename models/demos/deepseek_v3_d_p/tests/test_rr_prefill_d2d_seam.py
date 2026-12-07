@@ -183,6 +183,6 @@ def test_d2d_across_one_host_to_two_host_seams(mesh):
     if senders:
         logger.info(f"rank {rank}: SEAM_FORWARD_OK")
         return
-    got = torch.cat(parts, dim=3)
+    got = torch.cat(parts, dim=2)
     assert torch.equal(got, chunk), "reassembled chunk differs from what the first stage sent"
     logger.info(f"rank {rank}: D2D_SEAM_OK {tuple(got.shape)} bit-exact over {len(parts)} services")

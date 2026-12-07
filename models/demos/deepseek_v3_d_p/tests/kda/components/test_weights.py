@@ -40,8 +40,8 @@ def _fabric_2d() -> dict:
     "mesh_device,tensor_parallel_axis,device_params",
     [
         pytest.param((1, 8), 1, _fabric_2d(), id="tp8-fabric2d"),
-        pytest.param((2, 4), 0, _fabric_2d(), id="tp2-axis0"),
-        pytest.param((2, 4), 1, _fabric_2d(), id="tp4-axis1"),
+        pytest.param((4, 2), 1, _fabric_2d(), id="tp2-4x2"),
+        pytest.param((2, 4), 1, _fabric_2d(), id="tp4-2x4"),
         pytest.param(
             (8, 4),
             1,
