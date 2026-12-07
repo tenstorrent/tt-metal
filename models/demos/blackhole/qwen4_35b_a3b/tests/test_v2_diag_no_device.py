@@ -18,10 +18,14 @@ class _Mesh:
 def _fake_ttnn(monkeypatch, copies=2):
     box = {}
 
+    box["cans"] = []
+
     def from_torch(t, **kw):
         assert kw["memory_config"] is ttnn.L1_MEMORY_CONFIG  # an L1 canary
         box["can"] = t.clone()
-        return box
+        b = dict(can=box["can"])  # one handle per allocation (the pre- and the post-capture canary are two tensors)
+        box["cans"].append(b)
+        return b
 
     monkeypatch.setattr(ttnn, "from_torch", from_torch)
     monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda mesh: None)
@@ -64,9 +68,101 @@ def test_canary_is_skipped_without_captured_traces(monkeypatch):
     assert "skipped" in v2_diag.v2_canary(_Mesh(), m) and "can" not in box
 
 
-def test_report_emits_the_tracker_and_canary_rows_and_tracking_off_is_not_an_error(monkeypatch):
+def test_report_emits_the_tracker_and_the_post_canary_rows_and_tracking_off_is_not_an_error(monkeypatch):
     box = _fake_ttnn(monkeypatch)
     rows = []
     v2_diag.report(lambda **kw: rows.append(kw), _Mesh(), _model(box, False), "g1_B4")
-    assert [r["ev"] for r in rows] == ["v2_tracker", "v2_canary"]
+    assert [r["ev"] for r in rows] == ["v2_tracker", "v2_canary_post"]  # no pre-capture canary armed: no v2_canary row
     assert rows[0]["tracking"] is False and rows[1]["label"] == "g1_B4" and rows[1]["intact"] is True
+
+
+def test_pre_capture_canary_is_the_informative_one(monkeypatch):
+    """armed BEFORE the replays: a replay that writes into it is a finding; one that leaves it alone is intact. The post canary of the same report is separate."""
+    for corrupt in (False, True):
+        box = _fake_ttnn(monkeypatch)
+        armed = v2_diag.arm(_Mesh())
+        assert armed["banks"] == 6 and armed["lowest_before"] == 1000
+        m = _model(box, corrupt)
+        if corrupt:
+            m.round_us = lambda reps, windows: box["cans"][0]["can"].__setitem__(
+                (..., 5), box["cans"][0]["can"][..., 5] + 1
+            )  # the replays write into the PRE-armed page
+        m.round_us(2, 1)  # the cell's replays (they run in generate_mtp, before report)
+        rows = []
+        v2_diag.report(lambda **kw: rows.append(kw), _Mesh(), m, "g1_B2", armed)
+        pre = next(r for r in rows if r["ev"] == "v2_canary")
+        assert pre["kind"] == "pre-capture" and pre["intact"] is (not corrupt)
+        assert [r["ev"] for r in rows] == ["v2_tracker", "v2_canary", "v2_canary_post"]
+
+
+def _fake_alloc_ttnn(monkeypatch):
+    import torch
+
+    box = dict(n=0)
+
+    class T:
+        def __init__(self, uid):
+            self.uid, self.shape, self.dtype, self.layout = uid, (1, 1, 32, 64), "bf16", "TILE"
+
+        def buffer_unique_id(self):
+            return self.uid
+
+        def memory_config(self):
+            return "L1 height-sharded grid 2x2"
+
+    def alloc(*a, **k):
+        box["n"] += 1
+        return T(100 + box["n"])
+
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", alloc)
+    monkeypatch.setattr(ttnn, "begin_trace_capture", lambda *a, **k: 1)
+    monkeypatch.setattr(ttnn, "end_trace_capture", lambda *a, **k: None)
+    return box, torch
+
+
+def test_alloc_log_records_only_allocations_after_a_capture_began(monkeypatch):
+    _fake_alloc_ttnn(monkeypatch)
+    log = v2_diag.AllocLog()
+    ttnn.allocate_tensor_on_device()  # before any capture: not recorded
+    ttnn.begin_trace_capture()
+    ttnn.allocate_tensor_on_device()
+    ttnn.end_trace_capture()
+    ttnn.allocate_tensor_on_device()
+    assert [(i, d["phase"]) for i, d in sorted(log.info.items())] == [(102, "during"), (103, "after")]
+    d = log.info[103]
+    assert (
+        d["shape"] == [1, 1, 32, 64]
+        and d["memory_config"].startswith("L1")
+        and d["dtype"] == "bf16"
+        and len(d["stack"]) <= 6
+    )
+    assert "test_alloc_log_records" in d["stack"][-1]  # the allocating Python frame is the last entry
+
+
+def test_tracker_detail_hook_keeps_the_flagged_buffers_and_reraises(monkeypatch, expect_error):
+    from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker as TAT
+
+    _fake_alloc_ttnn(monkeypatch)
+    log = v2_diag.AllocLog()
+    ttnn.begin_trace_capture()
+    ttnn.allocate_tensor_on_device()
+    ttnn.end_trace_capture()
+
+    def fake(cls, mesh, tid):
+        raise RuntimeError(
+            "Found 2 device buffer(s) still alive before trace replay.\nBuffer 101 [op: ttnn.allocate_tensor_on_device]\nBuffer 999 [op: ttnn.from_torch]\n"
+        )
+
+    monkeypatch.setattr(TAT, "verify_before_replay", classmethod(fake))
+    monkeypatch.setattr(v2_diag, "_TRACKER", [type("Tr", (), {"cur": "g1_B4"})()])
+    monkeypatch.setattr(v2_diag, "_DETAIL", {})
+    v2_diag._detail_hook(log)
+    with expect_error(RuntimeError, match="Found 2"):
+        TAT.verify_before_replay(None, 0)
+    got = v2_diag._DETAIL["g1_B4"]
+    assert (
+        got[101]["op"] == "ttnn.allocate_tensor_on_device"
+        and got[101]["phase"] == "during"
+        and got[101]["shape"] == [1, 1, 32, 64]
+    )
+    assert "note" in got[999]  # an allocation the log did not see (from_torch) is reported as such, not dropped

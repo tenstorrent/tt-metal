@@ -151,6 +151,9 @@ def run_g1(mesh, a, builder=None):
         if tr is not None:
             tr.cur = f"g1_B{B}"
     m = builder(True) if builder else build(mesh, a, lanes=True, use_trace=a.trace)
+    armed = (
+        v2_diag.arm(mesh) if canary and a.trace else None
+    )  # the informative canary: after the build, BEFORE the first capture (generate_mtp)
     if a.mutate == "ple":
         m.ple_lane.slot_offset = 1
     elif a.mutate == "qsa":
@@ -226,7 +229,7 @@ def run_g1(mesh, a, builder=None):
     emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()),
          feed_full=os.environ.get("QWEN4_FEED_FULL") == "1", qsa_shards_on_fast_feed=f"{sum(fast)}/{len(fast)}")  # fmt: skip
     if canary:
-        v2_diag.report(emit, mesh, m, f"g1_B{B}")
+        v2_diag.report(emit, mesh, m, f"g1_B{B}", armed)
     m.close()
     return all(r["equal"] for r in res_all.values())
 
