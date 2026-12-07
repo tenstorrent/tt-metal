@@ -49,7 +49,20 @@ class PleTable:
         self.sizes, self.offsets, self.rmax = self.meta["sizes"], self.meta["offsets"], self.meta["rmax"]
         self.slots = []
         self.upload_s = []
+        # test only (timing at 1M context without 8-bit KV): QMK_PLE_DUMMY_ROWS=N keeps a zero table of N rows per head
+        # on the device (wrong n-gram embeddings, the same one-row-per-head reads): frees ~10 GB per chip
+        dummy = int(os.environ.get("QMK_PLE_DUMMY_ROWS", "0"))
+        if dummy:
+            print(f"[ple] QMK_PLE_DUMMY_ROWS={dummy}: zero n-gram table (timing only, output invalid)", flush=True)
+            self.sizes = [dummy] * len(self.sizes)
         for j in range(HPC):
+            if dummy:
+                self.slots.append(ttnn.from_torch(torch.zeros(4, dummy, DIM, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                                                  layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                                  memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                                  mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)))  # fmt: skip
+                self.upload_s.append(0.0)
+                continue
             t0 = time.time()
             a = np.load(os.path.join(cache, f"slot{j}.bin"), mmap_mode="r")  # [4, RMAX, 128] uint16
             host = torch.from_numpy(np.ascontiguousarray(a)).view(torch.bfloat16)

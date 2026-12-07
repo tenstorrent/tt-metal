@@ -462,6 +462,8 @@ def main():
     ap.add_argument(
         "--same", action="store_true", help="identical users (inputs, caches, positions): rows bitwise equal"
     )
+    ap.add_argument("--tie-ctx", type=int, nargs="+", default=[3000], help="--tie: contexts")
+    ap.add_argument("--tie-B", type=int, nargs="+", default=[1, 8], help="--tie: batch sizes")
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--time-only", action="store_true")
     ap.add_argument("--time-ctx", type=int, nargs="+", default=[4096, 32768, 1 << 20])
@@ -520,8 +522,9 @@ def main():
                 for B in args.B:
                     ok &= run_case(ttnn, mesh, QsaStage, args, B, ctx)
             if args.tie:
-                ok &= run_case(ttnn, mesh, QsaStage, args, 1, 3000, tie=True)
-                ok &= run_case(ttnn, mesh, QsaStage, args, 8, 3000, tie=True)
+                for tctx in args.tie_ctx:
+                    for tb in args.tie_B:
+                        ok &= run_case(ttnn, mesh, QsaStage, args, tb, tctx, tie=True)
         if args.time or args.time_only:
             for B in args.time_B:
                 for ctx in args.time_ctx:

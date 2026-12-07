@@ -423,17 +423,6 @@ class Qwen4Generator:
         nvb, _heads, block, _dim = (int(x) for x in attn[0][1][0])
         assert block == GC.VB, f"attention block {block} != {GC.VB}"
         self.num_vblocks = nvb
-        # QSA batch-sum limit (qsa_common.hpp Plan::make): the active users' compressed-key tile rows, sum of
-        # ceil(floor(n / 4) / 32), must fit 256 per score core (min NS over the active count); beyond it the top-k pages
-        # are silently wrong. The running context is bounded by min(KV pool, B x max_seq_len): refuse to start when
-        # that bound can exceed the limit. min NS per B from the QSA agent (2026-12-05, until qsa_stage exposes it)
-        min_ns = {1: 21, 8: 45, 16: 33, 32: 32}.get(self.B)
-        ctx_bound = min(nvb * GC.VB, self.B * self.max_seq_len)
-        if min_ns is None:
-            logger.warning(f"QSA batch-sum limit unknown at B={self.B}: not checked")
-        elif -(-ctx_bound // 128) + self.B > 256 * min_ns:
-            raise ValueError(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={self.B} need "
-                             f"{-(-ctx_bound // 128) + self.B} tile rows > {256 * min_ns} (lower max_model_len or the pool)")  # fmt: skip
         self.tidx_qsa = {int(e[2]): L for L, e in attn}
         self.gdn_qsa = {L: self.tidx_qsa[int(e[2])] for L, e in enumerate(per_layer_specs) if is_mamba(e)}
         st = DeviceState(self.mesh, B=self.B, max_ctx=self.max_seq_len, num_blocks=GC.DEV_PER_VB * nvb,
@@ -461,9 +450,23 @@ class Qwen4Generator:
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.abl import assert_off
 
         assert_off("generator")  # QMK_ABL_* / QMK_GR_ABL timing ablations give invalid output: never serve them
+        if os.environ.get("QMK_PLE_DUMMY_ROWS"):
+            raise RuntimeError("QMK_PLE_DUMMY_ROWS is test-only (zero n-gram table): never serve it")
         self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=dl, tiny=True,
                               probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
+        # QSA batch-sum limit (qsa_common.hpp Plan::make): the active users' compressed-key tile rows, sum of
+        # ceil(floor(n / 4) / 32), must fit MAXTR per score core (min NS over the active count); beyond it the step's
+        # QSA outputs are NaN. The running context is bounded by min(KV pool, B x max_seq_len): refuse to start when
+        # that bound can exceed the limit on the QSA cores the layers got (layer.py: 64 when the context needs them)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import qsa_ctx_fits, qsa_max_tile_rows
+
+        ctx_bound = min(nvb * GC.VB, self.B * self.max_seq_len)
+        qnc = [len(h.qsa.cores) for L, h in self.ds.handles.items() if L in QSA_LAYERS]
+        if qnc and not qsa_ctx_fits(self.B, min(qnc), ctx_bound):
+            raise ValueError(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={self.B} on "
+                             f"{min(qnc)} QSA cores need {-(-ctx_bound // 128) + self.B} tile rows > "
+                             f"{qsa_max_tile_rows(self.B, min(qnc))} (lower max_model_len or the pool)")  # fmt: skip
         t2 = time.time()
         self.dram_gb["decode"] = _dram_gb(self.mesh)
         xp = None

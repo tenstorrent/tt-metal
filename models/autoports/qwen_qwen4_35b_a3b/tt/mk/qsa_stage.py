@@ -507,6 +507,17 @@ def qsa_max_tile_rows(B: int, NC: int) -> int:
     return MAXTR * min(qsa_score_cores(bh, B, NC) for bh in range(1, B + 1))
 
 
+def qsa_ctx_fits(B: int, NC: int, ctx_tokens: int) -> bool:
+    """Every step fits when at most ctx_tokens are in flight over B slots (each active user adds <= 1 partial row)."""
+    return -(-ctx_tokens // BLOCK_TOK) + B <= qsa_max_tile_rows(B, NC)
+
+
+def qsa_cores_for(B: int, ctx_tokens: int, nmin: int) -> int:
+    """QSA cores a layer asks for: nmin, raised to 64 (every core there is) when ctx_tokens in flight would exceed the
+    tile-row limit on nmin cores (B=1 on 23 cores: ~688K tokens; on 64: ~2M)."""
+    return nmin if qsa_ctx_fits(B, nmin, ctx_tokens) else max(nmin, 64)
+
+
 def qsa_step_fits(pos, B: int, NC: int) -> bool:
     """Exact check of one step (pos[i] < 0: inactive), as Plan::make does it."""
     pos = [int(p) for p in pos][:B]
