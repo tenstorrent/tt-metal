@@ -160,7 +160,9 @@ Theano
 TileSize
 TileSlice
 Tilizing
+TrackTensor
 UnaryOpType
+UntrackTensor
 UpdateCircularBufferPageSize
 UpdateCircularBufferTotalSize
 UpdateDynamicCircularBufferAddress
@@ -237,6 +239,7 @@ dataflow
 datamovement
 datatypes
 deallocate
+deallocated
 deallocation
 debiases
 dec
@@ -520,6 +523,8 @@ unsqueeze
 untilize
 untilized
 untilizing
+untrack
+untracking
 upsample
 downsample
 vBool

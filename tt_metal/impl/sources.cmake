@@ -177,6 +177,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/debug/inspector/inspector.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/debug/inspector/logger.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/debug/inspector/rpc_server_controller.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/debug/inspector/tracked_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/debug/noc_logging.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/debug/noc_debugging.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/debug/l1_ecc_halt.cpp

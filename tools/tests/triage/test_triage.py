@@ -9,6 +9,7 @@
 from collections import Counter, deque
 from dataclasses import fields
 from datetime import timedelta
+import math
 import os
 import re
 import signal
@@ -34,7 +35,7 @@ import triage
 from triage import CheckType, run_script, ScriptArguments
 from triage_hw_utils import device_has_firmware
 from serializers import strip_rich_markup
-from ttexalens.context import Context
+from ttexalens.context import Context, NocId
 from ttexalens.tt_exalens_init import init_ttexalens
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.tt_exalens_lib import parse_elf
@@ -43,9 +44,41 @@ from ttexalens.tt_exalens_lib import parse_elf
 triage.progress_disabled = True  # Disable progress bars for tests
 
 
+def operation_tensor_addresses(parameters: str) -> dict[str, list[int]]:
+    """Role -> addresses of an operation's tensors, in order, from dump_running_operations' Op Params."""
+    addresses: dict[str, list[int]] = {"input": [], "output": []}
+    role = None
+    for line in parameters.splitlines():
+        key, _, value = line.strip().partition(": ")
+        if key == "role":
+            role = value
+        elif key == "address" and role is not None:
+            addresses[role].append(int(value, 16))
+    return addresses
+
+
 def logged_errors() -> list[str]:
     """The failed checks reported so far, formatted the way triage prints them."""
     return [check.formatted_message for check in triage.CHECKS if check.type is CheckType.ERROR]
+
+
+def preview(values: list) -> list:
+    """The Values column: the first 8 values, then "..." if there are more."""
+    return values[:8] + (["..."] if len(values) > 8 else [])
+
+
+def assert_same_values(actual, expected, where: str) -> None:
+    """Fails with the first difference. A plain assert makes pytest diff the sequences, which takes minutes with -v."""
+    if actual is None:
+        pytest.fail(f"{where}: no values", pytrace=False)
+    if actual == expected:
+        return
+    index = next((i for i, (a, e) in enumerate(zip(actual, expected)) if a != e), min(len(actual), len(expected)))
+    pytest.fail(
+        f"{where}: {len(actual)} values, expected {len(expected)}; first difference at index {index}: "
+        f"got {list(actual[index : index + 4])}, expected {list(expected[index : index + 4])}",
+        pytrace=False,
+    )
 
 
 # Mapping of hang application paths to their expected test results
@@ -55,6 +88,11 @@ HANG_APP_TTNN_ADD_INTEGERS = (
     "tools/tests/triage/hang_apps/ttnn_add_integers_hang/triage_hang_app_ttnn_add_integers_hang"
 )
 HANG_APP_MESH_SOCKET = "tools/tests/triage/hang_apps/mesh_socket_hang/mesh_socket_hang.py"
+HANG_APP_TRACKED_TENSORS = "tools/tests/triage/hang_apps/tracked_tensors/tracked_tensors.py"
+
+# The tensors the tracked tensors app plants
+sys.path.insert(0, os.path.join(metal_home, os.path.dirname(HANG_APP_TRACKED_TENSORS)))
+import tracked_tensor_cases
 
 MESH_SOCKET_FIFO_SIZE = 1024
 
@@ -281,7 +319,9 @@ def cause_hang_with_app(request):
         env={**env, **app_configuration.get("env", {})},
     )
 
-    output = AppOutput(proc, "Device timeout detected as expected.")
+    # An app that hangs nothing names the line it prints once its state is ready.
+    ready_line = app_configuration.get("ready_line")
+    output = AppOutput(proc, ready_line or "Device timeout detected as expected.")
     try:
         expected_results = app_configuration.get("expected_results", {})
         if on_simulator:
@@ -291,14 +331,16 @@ def cause_hang_with_app(request):
             # auto_timeout apps print a line once they detect their own hang and then stay alive; expect_running ones
             # stay wedged.
             expect_running = app_configuration.get("expect_running", False)
-            if auto_timeout:
-                # Sleep until the application reports its own hang, exits, or the timeout runs out
+            if auto_timeout or ready_line:
+                # Sleep until the application reports its own hang (or that it is ready), exits, or the timeout runs out
                 output.stop_waiting.wait(timeout)
                 if not output.ready_line_seen:
+                    failure = f"The application did not {'get ready' if ready_line else 'hang as expected'}"
+                    failure += "." if proc.poll() is None else f" (exit code {proc.returncode})."
                     # Print process output for debugging
-                    print("The application did not hang as expected.")
+                    print(failure)
                     output.print()
-                    raise RuntimeError("The application did not hang as expected.")
+                    raise RuntimeError(failure)
             elif expect_running:
                 # Wait for the application to hang itself
                 try:
@@ -724,6 +766,20 @@ class TestTriage:
                 for line in op.common_runtime_args
             ), f"Writer common runtime args missing. Got: {[op.common_runtime_args for op in matching]}"
 
+            # Op Params gives each tensor's address: the inputs must be where the reader reads, the output where the
+            # writer writes, as the kernels' own tensor arguments say.
+            for op in matching:
+                kernel_addresses = {
+                    name: int(address, 16)
+                    for line in op.common_runtime_args
+                    for name, address in re.findall(r"tensor::(\w+)=(0x[0-9a-f]+)", line)
+                }
+                params_addresses = operation_tensor_addresses(op.operation_parameters)
+                assert params_addresses == {
+                    "input": [kernel_addresses["in0"], kernel_addresses["in1"]],
+                    "output": [kernel_addresses["out"]],
+                }, f"Op Params addresses {params_addresses} do not match the kernels' tensor arguments {kernel_addresses}"
+
     def test_dump_semaphores(self):
         result = self.run_triage_script("dump_semaphores.py")
         assert result is not None, "Expected semaphore rows for the hung core"
@@ -1043,3 +1099,262 @@ class TestMeshSocketTriage:
             for rcv in matched:
                 assert rcv.peer == core_label(snd), f"Receiver peer {rcv.peer} is not its sender"
         assert len(receivers_by_config_addr[fanout_senders[0].downstream_config_addr]) == 2
+
+
+@pytest.mark.parametrize(
+    "cause_hang_with_app",
+    [
+        (
+            HANG_APP_TRACKED_TENSORS,
+            [],
+            {
+                "ready_line": tracked_tensor_cases.READY_LINE,
+                # For the per-core allocated tensor.
+                "env": {"TT_METAL_ALLOCATOR_MODE_HYBRID": "1"},
+            },
+            60,
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.skipif(bool(os.environ.get("TT_METAL_SIMULATOR")), reason="Not supported on a simulator yet")
+@pytest.mark.usefixtures("cause_hang_with_app")
+class TestTrackedTensorsTriage:
+    exalens_context: Context
+
+    def dump(self, *argv: str) -> dict:
+        """Rows of dump_tracked_tensors, keyed by (tensor name, logical Loc, shard) and then by device."""
+        global triage_home
+
+        triage.CHECKS.clear()
+        result = run_script(
+            script_path=os.path.join(triage_home, "dump_tracked_tensors.py"),
+            context=self.exalens_context,
+            argv=list(argv),
+            return_result=True,
+        )
+        failures = logged_errors()
+        assert not failures, f"dump_tracked_tensors.py failed with: {failures}"
+        assert result is not None, "Expected the tensors the app tracks"
+
+        rows: dict = {}
+        for check in result:
+            row = check.result
+            assert row.name.startswith(tracked_tensor_cases.NAME_PREFIX), f"Unexpected tensor {row.name}"
+            name = row.name.removeprefix(tracked_tensor_cases.NAME_PREFIX)
+            core = None if row.location is None else row.location.to_str("logical")
+            by_device = rows.setdefault((name, core, row.shard), {})
+            device = check.device_description.device.id
+            assert device not in by_device, f"Two rows for {name}, core {core}, shard {row.shard}, device {device}"
+            by_device[device] = row
+        # The app tracks the same tensors on every chip, except those it puts on one chip only.
+        single_device = {case.name for case in tracked_tensor_cases.SHARDED if case.single_device}
+        single_device.add(tracked_tensor_cases.PER_CORE_VIEW)
+        for (name, _, _), by_device in rows.items():
+            if name in single_device:
+                assert len(by_device) == 1, f"{name} must be dumped on its one device, not {sorted(by_device)}"
+            else:
+                assert set(by_device) == set(self.exalens_context.devices), f"{name} is not dumped on every device"
+        return rows
+
+    def dram_banks(self) -> dict[str, str]:
+        """DRAM bank "b,0" -> the logical location of its endpoint for NOC0, which Loc shows, from the Inspector."""
+        global triage_home
+
+        inspector_data = run_script(
+            script_path=os.path.join(triage_home, "inspector_data.py"),
+            context=self.exalens_context,
+            argv=[],
+            return_result=True,
+        )
+        device = next(iter(self.exalens_context.devices.values()))
+        banks = {}
+        for record in inspector_data.getTrackedTensors().tensors:
+            for region in record.regions or record.chipRegions[0].regions:
+                if region.isDram and region.hasShardCore:
+                    location = OnChipCoordinate(region.coreX, region.coreY, "noc0", device, "dram")
+                    banks[f"{region.shardCore.x},{region.shardCore.y}"] = location.to_str("logical")
+        return banks
+
+    def expected_shards(self, case) -> dict:
+        """tracked_tensor_cases.shards(case), with the cores as Loc shows them."""
+        shards = tracked_tensor_cases.shards(case)
+        if case.buffer != "DRAM":
+            return shards
+        banks = self.dram_banks()
+        return {(banks[core], shard): shard_values for (core, shard), shard_values in shards.items()}
+
+    def expected_rows(self, buffer: str | None = None) -> list:
+        """(case, core, shard, shape, values) of each row: a whole interleaved tensor, or one shard."""
+        cases = tracked_tensor_cases
+        rows = [(case, None, None, list(case.shape), cases.values(case)) for case in cases.INTERLEAVED]
+        rows += [
+            (case, core, shard, shape, values)
+            for case in cases.SHARDED
+            for (core, shard), (shape, values) in self.expected_shards(case).items()
+        ]
+        return [row for row in rows if buffer is None or row[0].buffer == buffer]
+
+    def test_interleaved_tensors(self):
+        rows = self.dump("--max-tensor-values=100000")
+        for case in tracked_tensor_cases.INTERLEAVED:
+            expected = tracked_tensor_cases.values(case)
+            # A whole tensor is one row, with its padding removed.
+            for device, row in rows[(case.name, None, None)].items():
+                where = f"{case.name} on device {device}"
+                assert (row.data_type, row.shape, row.count, row.padded, row.file) == (
+                    case.data_type,
+                    list(case.shape),
+                    len(expected),
+                    False,
+                    None,
+                ), where
+                assert_same_values(row.all_values, expected, where)
+                assert row.values == preview(expected), where
+
+    def test_sharded_tensors(self):
+        rows = self.dump("--max-tensor-values=100000")
+        for case in tracked_tensor_cases.SHARDED:
+            expected = self.expected_shards(case)
+            shards = {(core, shard) for name, core, shard in rows if name == case.name}
+            assert shards == set(expected), f"Shards of {case.name}: {sorted(shards)}"
+            # One row per shard, holding what the shard holds of the tensor.
+            for (core, shard), (shape, values) in expected.items():
+                for device, row in rows[(case.name, core, shard)].items():
+                    where = f"{case.name}, core {core}, shard {shard}, device {device}"
+                    assert (row.data_type, row.shape, row.count, row.padded) == (
+                        case.data_type,
+                        shape,
+                        len(values),
+                        True,
+                    ), where
+                    assert_same_values(row.all_values, values, where)
+            if case.buffer == "L1":
+                # Per-core allocation gives a core its own address; the other tensors have one on every core.
+                first_shards = [rows[(case.name, core, 0)] for core, shard in expected if shard == 0]
+                for device in first_shards[0]:
+                    addresses = {by_device[device].address for by_device in first_shards}
+                    assert (len(addresses) > 1) == case.per_core, f"Addresses of {case.name} on device {device}"
+
+    def test_loc_keeps_the_shards_on_those_cores(self):
+        rows = self.dump("--loc=1,0")
+        assert {core for _, core, _ in rows} == {None, "1,0"}, "Only whole tensors and the shards on core 1,0"
+        assert {name for name, core, _ in rows if core is None} == {
+            case.name for case in [*tracked_tensor_cases.INTERLEAVED, tracked_tensor_cases.UNDECODED]
+        } | {tracked_tensor_cases.RENAMED, tracked_tensor_cases.COPIED, tracked_tensor_cases.SHORT_LIVED_VIEW}
+
+    def test_dram_over_each_noc(self):
+        # A DRAM bank has an endpoint for each NOC, and on Blackhole they are different cores.
+        expected_rows = self.expected_rows(buffer="DRAM")
+        original_noc = self.exalens_context.noc_id
+        try:
+            for noc in (NocId.NOC0, NocId.NOC1):
+                self.exalens_context.noc_id = noc
+                rows = self.dump("--max-tensor-values=100000")
+                for case, core, shard, _, expected in expected_rows:
+                    for device, row in rows[(case.name, core, shard)].items():
+                        where = f"{case.name}, core {core}, shard {shard}, device {device}, over {noc.name}"
+                        assert_same_values(row.all_values, expected, where)
+        finally:
+            self.exalens_context.noc_id = original_noc
+
+    def test_large_and_undecoded_tensors_go_to_files(self, tmp_path):
+        rows = self.dump(f"--tensor-dump-directory={tmp_path}")
+        expected_rows = self.expected_rows()
+        files = []
+        for case, core, shard, _, expected in expected_rows:
+            for row in rows[(case.name, core, shard)].values():
+                where = f"{case.name}, core {core}, shard {shard}"
+                if len(expected) <= 1024:
+                    assert row.file is None, f"{where} fits in the table"
+                    assert_same_values(row.all_values, expected, where)
+                    continue
+                # The values, nothing else; a bfloat16 is written as a float32.
+                assert row.all_values is None and row.values == preview(expected), where
+                with open(row.file, "rb") as f:
+                    written = f.read()
+                file_format = f"<{len(expected)}{tracked_tensor_cases.FILE_FORMAT[case.data_type]}"
+                assert_same_values(written, struct.pack(file_format, *expected), f"{row.file} of {where}")
+                files.append(row.file)
+        assert any(core is not None and len(expected) > 1024 for _, core, _, _, expected in expected_rows)
+
+        # A type that is not decoded has no values, only its raw pages in a file.
+        undecoded = tracked_tensor_cases.UNDECODED
+        for row in rows[(undecoded.name, None, None)].values():
+            assert (row.data_type, row.shape, row.count, row.values, row.all_values, row.num_bytes) == (
+                undecoded.data_type,
+                list(undecoded.shape),
+                math.prod(undecoded.shape),
+                None,
+                None,
+                len(tracked_tensor_cases.UNDECODED_PAGES),
+            )
+            with open(row.file, "rb") as f:
+                assert_same_values(f.read(), tracked_tensor_cases.UNDECODED_PAGES, f"Raw pages in {row.file}")
+            files.append(row.file)
+
+        assert len(set(files)) == len(files), "Every row needs its own file"
+        assert all(os.path.dirname(file) == str(tmp_path) for file in files)
+        assert sorted(os.listdir(tmp_path)) == sorted(os.path.basename(file) for file in files)
+
+        # No files without --tensor-dump-directory.
+        rows = self.dump()
+        assert all(row.file is None for by_device in rows.values() for row in by_device.values())
+
+        # A dump folder that cannot be made gives a warning, no files, and every row.
+        not_a_folder = tmp_path / "not_a_folder"
+        not_a_folder.write_text("")
+        unwritable = self.dump(f"--tensor-dump-directory={not_a_folder}")
+        warnings = [check.formatted_message for check in triage.CHECKS if check.type is CheckType.WARNING]
+        assert any(
+            "Cannot write to --tensor-dump-directory" in warning for warning in warnings
+        ), f"No warning: {warnings}"
+        assert unwritable.keys() == rows.keys()
+        assert all(row.file is None for by_device in unwritable.values() for row in by_device.values())
+
+    def test_preview_shows_the_same_values(self):
+        # With no room in the table, a row reads only the pages that hold its first values: they must be the same.
+        full = self.dump("--max-tensor-values=100000")
+        preview = self.dump("--max-tensor-values=0")
+        assert preview.keys() == full.keys()
+        for key, by_device in full.items():
+            for device, row in by_device.items():
+                short = preview[key][device]
+                where = f"{key} on device {device}"
+                assert (short.values, short.count, short.shape, short.num_bytes) == (
+                    row.values,
+                    row.count,
+                    row.shape,
+                    row.num_bytes,
+                ), where
+                assert short.all_values is None or not row.count, where
+
+    def test_tracking_lifetime(self):
+        cases = tracked_tensor_cases
+        rows = self.dump()
+        # The app saw each of them tracked before it freed, untracked, renamed, rewrote or viewed it, or closed its
+        # submesh.
+        assert {name for name, _, _ in rows} == {
+            case.name for case in [*cases.INTERLEAVED, *cases.SHARDED, cases.UNDECODED]
+        } | {
+            cases.RENAMED,
+            cases.COPIED,
+            cases.SHORT_LIVED_VIEW,
+            cases.PER_CORE_VIEW,
+        }, "Only tracked, allocated tensors, by their last name"
+        expected = {
+            cases.RENAMED: (cases.SMALL.shape, cases.values(cases.SMALL)),
+            cases.COPIED: (cases.SMALL.shape, cases.copied_values()),
+            cases.SHORT_LIVED_VIEW: (cases.VIEW_SHAPE, cases.values(cases.SMALL)),
+        }
+        for name, (shape, values) in expected.items():
+            for device, row in rows[(name, None, None)].items():
+                assert row.shape == list(shape), f"{name} on device {device}"
+                assert_same_values(row.all_values, values, f"{name} on device {device}")
+        # The view's spare core holds no data and has no row.
+        view_shards = cases.per_core_view_shards()
+        assert {(core, shard) for name, core, shard in rows if name == cases.PER_CORE_VIEW} == set(view_shards)
+        for (core, shard), (shape, values) in view_shards.items():
+            for device, row in rows[(cases.PER_CORE_VIEW, core, shard)].items():
+                assert row.shape == shape, f"{cases.PER_CORE_VIEW}, core {core}, device {device}"
+                assert_same_values(row.all_values, values, f"{cases.PER_CORE_VIEW}, core {core}, device {device}")

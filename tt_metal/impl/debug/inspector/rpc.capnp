@@ -89,6 +89,51 @@ struct GlobalSemaphoreRecord {
     resetValue @3 :Int64;  # last value the host wrote (initial value or reset), -1 if none
 }
 
+# Pages of a tracked tensor that are contiguous on one core.
+# Page i is at address + i * alignedPageSize and is tensor page hostPageStart + i * hostPageStride.
+struct TrackedTensorRegion {
+    coreX @0 :UInt32;  # logical for L1; DRAM: the bank's endpoint for NOC0, in NOC0 coordinates
+    coreY @1 :UInt32;
+    isDram @2 :Bool;
+    address @3 :UInt64;  # of the first page, bank offset included
+    hostPageStart @4 :UInt32;
+    numPages @5 :UInt32;
+    hostPageStride @6 :UInt32;
+    hasShardCore @7 :Bool;
+    shardCore @8 :LogicalCoord;  # core that owns the shard; for DRAM, (bank, 0)
+    noc1CoreX @9 :UInt32;  # DRAM: the bank's endpoint for NOC1, in NOC0 coordinates
+    noc1CoreY @10 :UInt32;
+    devicePage @11 :UInt32;  # sharded: position of the first page among its core's pages
+}
+
+struct TrackedTensorChipRegions {
+    chipId @0 :UInt32;
+    regions @1 :List(TrackedTensorRegion);
+}
+
+struct TrackedTensorRecord {
+    name @0 :Text;
+    address @1 :UInt64;  # MeshBuffer address; 0 for a per-core allocated tensor (each core's is in the regions)
+    dataType @2 :Text;  # e.g. BFLOAT16
+    layout @3 :Text;  # ROW_MAJOR or TILE
+    bufferType @4 :Text;  # DRAM or L1
+    memoryLayout @5 :Text;  # e.g. HEIGHT_SHARDED
+    logicalShape @6 :List(UInt32);
+    paddedShape @7 :List(UInt32);
+    physicalShape @8 :List(UInt32);  # [height, width] the pages cover
+    tileShape @9 :List(UInt32);
+    faceShape @10 :List(UInt32);
+    transposeWithinFace @18 :Bool;  # tile flags; false for ROW_MAJOR
+    transposeOfFaces @19 :Bool;
+    pageSize @11 :UInt64;  # bytes of data in a page
+    alignedPageSize @12 :UInt64;  # bytes between pages
+    numPages @13 :UInt32;  # per device
+    shardShapeInPages @14 :List(UInt32);  # N-D, not squeezed; empty if not sharded or not known
+    chipIds @15 :List(UInt32);  # metal device ids this rank owns
+    regions @16 :List(TrackedTensorRegion);  # when the same on every device
+    chipRegions @17 :List(TrackedTensorChipRegions);  # otherwise, one entry per device
+}
+
 struct MeshDeviceData {
     meshId @0 :Int64;
     devices @1 :List(UInt32);
@@ -297,4 +342,7 @@ interface Inspector {
 
     # Get GlobalSemaphores currently alive.
     getGlobalSemaphores @12 () -> (semaphores :List(GlobalSemaphoreRecord));
+
+    # Get tracked tensors currently allocated.
+    getTrackedTensors @13 () -> (tensors :List(TrackedTensorRecord));
 }

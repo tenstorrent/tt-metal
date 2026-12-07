@@ -258,7 +258,7 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
 void enqueue_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
-    [[maybe_unused]] typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
+    typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     distributed::MeshDevice* mesh_device,
     tt::tt_metal::distributed::MeshWorkload& workload,
     const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_variables,
@@ -272,17 +272,25 @@ void enqueue_mesh_workload(
 
     const auto cq_id = ttnn::core::get_current_command_queue_id_for_thread();
 
-    // Inspector: emit debug entry with tensor parameters
+    // Inspector: emit debug entry with the operation's tensors, inputs then outputs, and where each one is
     if (tt::tt_metal::experimental::inspector::IsEnabled()) {
         auto operation_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
 
-        std::vector<tt::tt_metal::TensorSpec> spec_copies;
+        std::vector<tt::tt_metal::experimental::inspector::OperationTensor> tensors;
         if (tt::tt_metal::experimental::inspector::ShouldCaptureTensorSpecs()) {
-            size_t specs_count = ttsl::reflection::count_object_of_type<Tensor>(tensor_args);
-            spec_copies.reserve(specs_count);
-
+            tensors.reserve(
+                ttsl::reflection::count_object_of_type<Tensor>(tensor_args) +
+                ttsl::reflection::count_object_of_type<Tensor>(tensor_return_value));
+            const auto capture = [&](const Tensor& t, bool is_output) {
+                const bool on_device = t.storage_type() == StorageType::DEVICE && t.is_allocated();
+                tensors.push_back(
+                    {.spec = t.tensor_spec(),
+                     .is_output = is_output,
+                     .mesh_buffer = on_device ? &t.mesh_buffer() : nullptr});
+            };
+            ttsl::reflection::visit_object_of_type<Tensor>([&](const Tensor& t) { capture(t, false); }, tensor_args);
             ttsl::reflection::visit_object_of_type<Tensor>(
-                [&](const Tensor& t) { spec_copies.emplace_back(t.tensor_spec()); }, tensor_args);
+                [&](const Tensor& t) { capture(t, true); }, tensor_return_value);
         }
 
         // A NO_DISPATCH graph capture enqueues nothing, so there is no trace to report. Skipping the lookup also
@@ -293,7 +301,7 @@ void enqueue_mesh_workload(
                 ttnn::core::current_mesh_command_queue(*mesh_device, cq_id));
         }
         tt::tt_metal::experimental::inspector::EmitMeshWorkloadDebugEntry(
-            workload, runtime_id, operation_name, std::move(spec_copies), trace_id);
+            workload, runtime_id, operation_name, std::move(tensors), trace_id);
     }
 
     if (mesh_device_operation_utils::track_workload(workload, mesh_device)) {

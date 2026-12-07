@@ -32,6 +32,7 @@ private:
     void rpc_get_mesh_devices(rpc::Inspector::GetMeshDevicesResults::Builder& results);
     void rpc_get_sockets(rpc::Inspector::GetSocketsResults::Builder& results);
     void rpc_get_global_semaphores(rpc::Inspector::GetGlobalSemaphoresResults::Builder& results);
+    void rpc_get_tracked_tensors(rpc::Inspector::GetTrackedTensorsResults::Builder& results);
     void rpc_get_mesh_workload_runtime_entries(rpc::Inspector::GetMeshWorkloadRuntimeEntriesResults::Builder& results);
     void rpc_get_devices_in_use(rpc::Inspector::GetDevicesInUseResults::Builder& results);
     void rpc_get_kernel(
@@ -80,6 +81,13 @@ private:
     std::unordered_map<int, inspector::MeshDeviceData> mesh_devices_data;
     std::unordered_map<const distributed::MeshBuffer*, inspector::MeshSocketData> mesh_sockets_data;
     std::unordered_map<const distributed::MeshBuffer*, inspector::GlobalSemaphoreData> global_semaphores_data;
+    // Live MeshBuffers that own an allocation, and how many own each allocation id. A move takes the count to 2 and
+    // back to 1: the new MeshBuffer is reported allocated before the old one is reported deallocated.
+    std::unordered_map<const distributed::MeshBuffer*, uint64_t> mesh_buffer_allocation_ids;
+    std::unordered_map<uint64_t, uint32_t> live_allocations;
+    std::vector<inspector::TrackedTensorData> tracked_tensors_data;
+    // Meshes that have closed, so a tensor on one cannot be tracked anymore. Mesh ids are never reused.
+    std::unordered_set<int> closed_mesh_ids;
     static constexpr size_t kRuntimeEntriesCapacity = 8192;
     std::array<inspector::MeshWorkloadRuntimeEntry, kRuntimeEntriesCapacity> runtime_entries{};
     size_t runtime_entries_write_pos{0};

@@ -8,6 +8,7 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/debug/inspector/data.hpp"
 #include "impl/debug/inspector/rpc_server_generated.hpp"
+#include "impl/debug/inspector/tracked_tensor.hpp"
 #include "impl/program/program_impl.hpp"
 #include "jit_build/jit_build_options.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -16,9 +17,12 @@
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include "distributed/mesh_socket_utils.hpp"
 #include "tt-metalium/workload/program.hpp"
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -287,6 +291,27 @@ void Inspector::mesh_device_destroyed(const distributed::MeshDeviceImpl* mesh_de
     }
 }
 
+void Inspector::mesh_device_closed(const distributed::MeshDeviceImpl* mesh_device) noexcept {
+    if (!is_enabled()) {
+        return;
+    }
+    auto* data = get_inspector_data();
+    if (!data) {
+        // Inspector failed to initialize, no need to print failure message again.
+        return;
+    }
+    const int mesh_id = mesh_device->id();
+    try {
+        // Tracked tensors are guarded by mesh_buffers_mutex, like the MeshBuffers they follow.
+        std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
+        data->closed_mesh_ids.insert(mesh_id);
+        std::erase_if(
+            data->tracked_tensors_data, [&](const inspector::TrackedTensorData& t) { return t.mesh_id == mesh_id; });
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG("Failed to untrack the tensors of closed mesh device {}: {}", mesh_id, e.what());
+    }
+}
+
 void Inspector::mesh_device_initialized(const distributed::MeshDeviceImpl* mesh_device) noexcept {
     if (!is_enabled()) {
         return;
@@ -321,6 +346,10 @@ void Inspector::mesh_buffer_allocated(const distributed::MeshBuffer* mesh_buffer
         }
         std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
         data->mesh_buffers_data.insert(mesh_buffer);
+        if (const auto id = mesh_buffer->unique_id();
+            id && data->mesh_buffer_allocation_ids.emplace(mesh_buffer, *id).second) {
+            ++data->live_allocations[*id];
+        }
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG("Failed to log mesh buffer allocated: {}", e.what());
     }
@@ -343,6 +372,17 @@ void Inspector::mesh_buffer_deallocated(const distributed::MeshBuffer* mesh_buff
             std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
             data->mesh_buffers_data.erase(mesh_buffer);
             data->global_semaphores_data.erase(mesh_buffer);
+            if (auto it = data->mesh_buffer_allocation_ids.find(mesh_buffer);
+                it != data->mesh_buffer_allocation_ids.end()) {
+                if (--data->live_allocations[it->second] == 0) {
+                    data->live_allocations.erase(it->second);
+                }
+                data->mesh_buffer_allocation_ids.erase(it);
+            }
+            // Tensors that follow an allocation are hidden once it is gone, and dropped in tensor_tracked.
+            std::erase_if(data->tracked_tensors_data, [&](const inspector::TrackedTensorData& tensor) {
+                return tensor.key.mesh_buffer == mesh_buffer;
+            });
             if (auto it = data->mesh_sockets_data.find(mesh_buffer); it != data->mesh_sockets_data.end()) {
                 destroyed_socket = std::move(it->second);
                 data->mesh_sockets_data.erase(it);
@@ -530,11 +570,85 @@ void Inspector::global_semaphore_reset(const distributed::MeshBuffer* buffer, ui
     }
 }
 
+bool Inspector::tensor_tracked(
+    const MeshTensor& tensor,
+    std::string_view name,
+    std::optional<uint64_t> allocation_id,
+    std::span<const distributed::MeshCoordinate> device_coords) noexcept {
+    if (!is_enabled()) {
+        return false;
+    }
+    auto* data = get_inspector_data();
+    if (!data) {
+        return false;
+    }
+    try {
+        // Built outside the lock: it walks the buffer's page mapping.
+        auto tracked_tensor_data = inspector::build_tracked_tensor_data(tensor, name, allocation_id, device_coords);
+        if (!tracked_tensor_data) {
+            return true;  // none of its devices is on this host: the ranks that have them record it
+        }
+        std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
+        auto& tracked = data->tracked_tensors_data;
+        // Its mesh may have closed since build_tracked_tensor_data checked, on another thread: the close frees its
+        // memory, and mesh_device_closed has already dropped that mesh's tensors.
+        if (data->closed_mesh_ids.contains(tracked_tensor_data->mesh_id)) {
+            TT_INSPECTOR_LOG("Cannot track tensor '{}': its device is closed", name);
+            return false;
+        }
+        // Its memory is still allocated: its allocation lives or, without a known allocation, its MeshBuffer does.
+        // mesh_device_closed drops the tensors of a closed mesh.
+        const auto is_live = [&](const inspector::TrackedTensorData& t) {
+            return t.key.allocation_id ? data->live_allocations.contains(*t.key.allocation_id)
+                                       : data->mesh_buffers_data.contains(t.key.mesh_buffer);
+        };
+        if (!is_live(*tracked_tensor_data)) {
+            TT_INSPECTOR_LOG("Cannot track tensor '{}': its memory has been deallocated", name);
+            return false;
+        }
+        std::erase_if(tracked, [&](const inspector::TrackedTensorData& t) { return !is_live(t); });
+        // Tracking a tensor again replaces its entry.
+        if (auto it = std::ranges::find(tracked, tracked_tensor_data->key, &inspector::TrackedTensorData::key);
+            it != tracked.end()) {
+            *it = std::move(*tracked_tensor_data);
+        } else {
+            tracked.push_back(std::move(*tracked_tensor_data));
+        }
+        return true;
+    } catch (const std::invalid_argument& e) {
+        TT_INSPECTOR_LOG("Cannot track tensor '{}': {}", name, e.what());
+        return false;
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG("Failed to track tensor '{}': {}", name, e.what());
+        return false;
+    }
+}
+
+void Inspector::tensor_untracked(
+    const MeshTensor& tensor,
+    std::optional<uint64_t> allocation_id,
+    std::span<const distributed::MeshCoordinate> device_coords) noexcept {
+    if (!is_enabled()) {
+        return;
+    }
+    auto* data = get_inspector_data();
+    if (!data) {
+        return;
+    }
+    try {
+        const auto key = inspector::tracked_tensor_key(tensor, allocation_id, device_coords);
+        std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
+        std::erase_if(data->tracked_tensors_data, [&](const inspector::TrackedTensorData& t) { return t.key == key; });
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG("Failed to untrack tensor: {}", e.what());
+    }
+}
+
 void Inspector::emit_debug_entry(
     const distributed::MeshWorkloadImpl* mesh_workload,
     uint64_t runtime_id,
     std::string_view operation_name,
-    std::vector<TensorSpec> tensor_specs,
+    std::vector<inspector::OperationTensorData> tensors,
     std::optional<distributed::MeshTraceId> trace_id) noexcept {
     if (!is_enabled()) {
         return;
@@ -553,7 +667,7 @@ void Inspector::emit_debug_entry(
             slot.workload_id = mesh_workload->get_id();
             slot.runtime_id = runtime_id;
             slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
+            slot.tensors = std::move(tensors);
             slot.trace_id = trace_id;
             if (data->runtime_entries_logging_enabled) {
                 data->logger.log_runtime_entry(slot);
@@ -565,7 +679,7 @@ void Inspector::emit_debug_entry(
             slot.workload_id = mesh_workload->get_id();
             slot.runtime_id = runtime_id;
             slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
+            slot.tensors = std::move(tensors);
             slot.trace_id.reset();
             if (pos == 2 * inspector::Data::kRuntimeEntriesCapacity) {
                 data->runtime_entries_write_pos = inspector::Data::kRuntimeEntriesCapacity + 1;
@@ -792,14 +906,56 @@ void EmitMeshWorkloadDebugEntry(
     tt::tt_metal::distributed::MeshWorkload& workload,
     uint64_t runtime_id,
     std::string_view operation_name,
-    std::vector<TensorSpec> tensor_specs,
+    std::vector<OperationTensor> tensors,
     std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id) {
+    // An op's arguments can hold the output it returns (a preallocated output, or generic_op's io_tensors).
+    // That buffer is listed once, as an output.
+    std::vector<const tt::tt_metal::distributed::MeshBuffer*> output_buffers;
+    for (const auto& tensor : tensors) {
+        if (tensor.is_output && tensor.mesh_buffer != nullptr) {
+            output_buffers.push_back(tensor.mesh_buffer);
+        }
+    }
+    std::vector<tt::tt_metal::inspector::OperationTensorData> tensor_data;
+    tensor_data.reserve(tensors.size());
+    for (auto& tensor : tensors) {
+        if (!tensor.is_output && tensor.mesh_buffer != nullptr &&
+            std::ranges::find(output_buffers, tensor.mesh_buffer) != output_buffers.end()) {
+            continue;
+        }
+        auto& data = tensor_data.emplace_back(tt::tt_metal::inspector::OperationTensorData{
+            .spec = std::move(tensor.spec), .is_output = tensor.is_output});
+        if (tensor.mesh_buffer != nullptr && tensor.mesh_buffer->is_allocated()) {
+            // A per-core allocated buffer has no one address: each core has its own.
+            data.per_core = tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(
+                tensor.mesh_buffer->device_local_config().sharding_args);
+            if (!data.per_core) {
+                data.address = tensor.mesh_buffer->address();
+            }
+            data.size = tensor.mesh_buffer->device_local_size();
+        }
+    }
     tt::tt_metal::Inspector::emit_debug_entry(
-        &workload.impl(), runtime_id, operation_name, std::move(tensor_specs), trace_id);
+        &workload.impl(), runtime_id, operation_name, std::move(tensor_data), trace_id);
 }
 
 void ReleaseTraceDebugEntries(tt::tt_metal::distributed::MeshTraceId trace_id) {
     tt::tt_metal::Inspector::release_trace(trace_id);
+}
+
+bool TrackTensor(
+    const tt::tt_metal::MeshTensor& tensor,
+    std::string_view name,
+    std::optional<std::uint64_t> allocation_id,
+    std::span<const tt::tt_metal::distributed::MeshCoordinate> device_coords) {
+    return tt::tt_metal::Inspector::tensor_tracked(tensor, name, allocation_id, device_coords);
+}
+
+void UntrackTensor(
+    const tt::tt_metal::MeshTensor& tensor,
+    std::optional<std::uint64_t> allocation_id,
+    std::span<const tt::tt_metal::distributed::MeshCoordinate> device_coords) {
+    tt::tt_metal::Inspector::tensor_untracked(tensor, allocation_id, device_coords);
 }
 
 }  // namespace experimental::inspector

@@ -20,6 +20,7 @@
 #include "ttnn-nanobind/global_semaphore.hpp"
 #include "ttnn-nanobind/prefetcher_pipe.hpp"
 #include "ttnn-nanobind/hd_socket.hpp"
+#include "ttnn-nanobind/inspector.hpp"
 #include "ttnn-nanobind/d2d_stream_service.hpp"
 #include "ttnn-nanobind/h2d_stream_service.hpp"
 #include "ttnn-nanobind/d2h_stream_service.hpp"
@@ -202,6 +203,9 @@ void py_module(nb::module_& mod) {
     auto m_disaggregation =
         m_experimental.def_submodule("disaggregation", "Disaggregation APIs for KV cache management");
     disaggregation::bind_disaggregation_api(m_disaggregation);
+
+    auto m_inspector = m_experimental.def_submodule("inspector", "Inspector APIs for tt-triage");
+    inspector::bind_inspector_api(m_inspector);
 
     auto m_moreh = mod.def_submodule("moreh", "moreh operations");
     moreh::bind_moreh_operations(m_moreh);

@@ -1247,6 +1247,10 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // user's invariant is to destroy them before close).
     drisc_l1_arena_.reset();
 
+    // The reset below frees this mesh's allocations, which its MeshBuffers can outlive. Tell the Inspector first,
+    // so it never lists freed memory.
+    Inspector::mesh_device_closed(this);
+
     if (is_initialized()) {
         // Do not clear the program cache here. Destroying cached programs while the devices are
         // still initialized runs mesh-buffer deallocation during teardown, which hangs on multihost
