@@ -96,6 +96,13 @@ def _transient_over(Sp, Tc):
     return qsa_transient(Sp, Tc) > QSA_TRANSIENT_MAX
 
 
+def _past_512(Tc):
+    """every chunk of context bucket Tc (> 8192: ends in (Tc - 8192, Tc]) ends past prefill.PF_512_ABOVE"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import PF_512_ABOVE
+
+    return bool(PF_512_ABOVE) and Tc > 8192 and Tc - 8192 >= PF_512_ABOVE
+
+
 # QSA_PF_LONG auto: the in-L1 selection scratch (12 gmax + 88 KB per RISC, 2 RISCs < 1200 KB) holds score rows up to
 # 43008 groups (172032 tokens); longer rows take the streamed path
 LONG_AUTO_GMAX = 43008
@@ -149,6 +156,11 @@ class QsaPrefill:
         #                     QSA_PF_KVTILE_CHECK=1 also runs the unfused path and asserts the same bytes
         self.kvtile = os.environ.get("QSA_PF_KVTILE", "1") == "1"
         self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
+        #   QSA_PF_SDPA_PRESCALE=1 (opt-in until gated) q * SCALE and SDPA scale 1: no mask copy inside ttnn SDPA;
+        #                     QSA_PF_SDPA_PRESCALE_CHECK=1 also runs the scaled SDPA and asserts the same output bits
+        # default since l1m_serve1m: SDPA output bitwise equal at 32768 / 262144 / 100003 (permuted block table)
+        self.sdpa_prescale = os.environ.get("QSA_PF_SDPA_PRESCALE", "1") == "1"
+        self.sdpa_prescale_check = os.environ.get("QSA_PF_SDPA_PRESCALE_CHECK", "0") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
@@ -562,6 +574,7 @@ class QsaPrefill:
         pair (ctx_bucket), so afterwards no QSA prefill call compiles a program. Overwrites `slot`'s QSA caches of
         layer L (positions < max_ctx); frees everything it allocated."""
         n = 0
+        memlog = os.environ.get("QWEN4_WARM_MEMLOG", "0") == "1"
         for Sp in sorted(buckets):
             x = self._zeros((1, 1, Sp, 2048), BF16, ttnn.TILE_LAYOUT)
             for Tc in ctx_buckets(Sp, max_ctx):
@@ -572,6 +585,12 @@ class QsaPrefill:
                     continue
                 if Sp > 1024 and _transient_over(Sp, Tc):  # prefill.chunk_at never runs Sp rows at this context
                     continue
+                if Sp == 1024 and _past_512(Tc):  # nor 1024 rows past QSA_PF_512_ABOVE
+                    continue
+                if memlog:  # QWEN4_WARM_MEMLOG=1: DRAM allocated per chip before each pair (the 1M warm-up's budget)
+                    v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+                    print(f"QSA_WARM_MEM Sp {Sp} Tc {Tc}: DRAM {int(v.num_banks) * int(v.total_bytes_allocated_per_bank) / 1e9:.3f} GB",
+                          flush=True)  # fmt: skip
                 y = self(L, x, slot=slot, pos0=pos0, S=S)
                 ttnn.deallocate(y)
                 n += 1
@@ -778,27 +797,37 @@ class QsaPrefill:
             kct = ttnn.to_layout(kcb, ttnn.TILE_LAYOUT)
             self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
         self._mark("cache writes (kv, kc, tail)")
+
         # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
-        if self.kvtile:
-            K, V = self._kvtile(st["kv"], P["bt_t"], P["T"], Tp)
-        if not self.kvtile or self.kvtile_check:
-            kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
-            self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
-            kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
-            ttnn.deallocate(kvr)
-            K0 = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
-            V0 = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
-            ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
+        def gather_kv():
+            K = V = None
             if self.kvtile:
-                for a, b, nm in ((K, K0, "K"), (V, V0, "V")):
-                    ta = ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
-                    tb = ttnn.to_torch(b, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
-                    nd = int((ta != tb).sum())
-                    print(f"QSA_PF_KVTILE_CHECK L{L} T {P['T']} Tp {Tp} {nm}: {nd} differing values")
-                    assert nd == 0, f"QSA_PF_KVTILE: {nm} differs from the unfused gather in {nd} values"
-                    ttnn.deallocate(b)
-            else:
-                K, V = K0, V0
+                K, V = self._kvtile(st["kv"], P["bt_t"], P["T"], Tp)
+            if not self.kvtile or self.kvtile_check:
+                kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+                self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
+                kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(kvr)
+                K0 = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
+                V0 = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+                ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
+                if self.kvtile:
+                    for a, b, nm in ((K, K0, "K"), (V, V0, "V")):
+                        ta = ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                        tb = ttnn.to_torch(b, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                        nd = int((ta != tb).sum())
+                        print(f"QSA_PF_KVTILE_CHECK L{L} T {P['T']} Tp {Tp} {nm}: {nd} differing values")
+                        assert nd == 0, f"QSA_PF_KVTILE: {nm} differs from the unfused gather in {nd} values"
+                        ttnn.deallocate(b)
+                else:
+                    K, V = K0, V0
+            return K, V
+
+        # QSA_PF_KV_LATE=1: the dense K / V (1.07 GB per chip at a 1M bucket) gathered after the selection, the scores
+        # freed first: the peak is max(scores + mask, mask + K / V) instead of scores + mask + K / V (l1m_serve1m:
+        # warm-up out of DRAM at Sp 1024 x 794624). Same ops, same bytes
+        kv_late = os.environ.get("QSA_PF_KV_LATE", "0") == "1"
+        K, V = (None, None) if kv_late else gather_kv()
         any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
@@ -855,6 +884,11 @@ class QsaPrefill:
                     split
                 )  # split: row i's debug words / scores on chip (i // 32) % ndev
             self._mark("select + mask")
+            if K is None:
+                if scores is not None and dbg is None:
+                    ttnn.deallocate(scores)
+                K, V = gather_kv()
+                self._mark("gathers (K/V) late")
             Kc, Vc, Tk = K, V, Tp
             if self.kslice:
                 Tk = min(Tp, ctx_bucket(pos0 + c0 + n, 0))
@@ -879,10 +913,33 @@ class QsaPrefill:
                     qq, Kc, Vc, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
                     compute_kernel_config=self.ck_sdpa)  # fmt: skip
             else:
-                o = ttnn.transformer.scaled_dot_product_attention(
-                    qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
-                    compute_kernel_config=self.ck_sdpa,
-                    attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+                bmd = self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                if self.sdpa_prescale:
+                    # ttnn SDPA multiplies the mask by 1 / scale into a COPY when scale != 1 (sdpa.cpp: n x Tp bfp8,
+                    # 1.13 GB per chip at a 1M bucket: the 1M warm-up's OOM). SCALE = 1/16 is a power of two: q * SCALE
+                    # and scale 1 give the same softmax arguments exactly, with no mask copy
+                    assert R.SCALE == 1 / 16
+                    o = ttnn.transformer.scaled_dot_product_attention(
+                        ttnn.multiply(qq, R.SCALE), Kc, Vc, is_causal=False, attn_mask=mask, scale=1.0,
+                        program_config=pc, compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
+                    if self.sdpa_prescale_check:
+                        o0 = ttnn.transformer.scaled_dot_product_attention(
+                            qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                            compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
+                        ta = ttnn.to_torch(o, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                        tb = ttnn.to_torch(o0, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(
+                            torch.int16
+                        )
+                        nd = int((ta != tb).sum())
+                        print(
+                            f"QSA_PF_SDPA_PRESCALE_CHECK L{L} T {P['T']} Tp {Tp} n {n}: {nd} differing values of {ta.numel()}"
+                        )
+                        assert nd == 0, f"QSA_PF_SDPA_PRESCALE: {nd} output values differ"
+                        ttnn.deallocate(o0)
+                else:
+                    o = ttnn.transformer.scaled_dot_product_attention(
+                        qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                        compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
             self._mark("sdpa")
             if dbg is not None:
                 dbg.setdefault("attn", []).append(o)
