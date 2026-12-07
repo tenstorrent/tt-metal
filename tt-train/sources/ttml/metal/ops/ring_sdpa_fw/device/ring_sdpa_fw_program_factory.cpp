@@ -18,15 +18,9 @@ namespace ttml::metal::ops::ring_sdpa_fw {
 
 TTML_ASSERT_DESCRIPTOR_OVERRIDE(RingSDPAFwDeviceOperation, RingSDPAFwProgramFactory);
 
-// Ring SDPA keeps the chunking main ran: one query tile-row per item and, as main's pick_sk_chunk_t, the
-// largest of four, two or one K/V tiles per step that divides the per-device sequence (a ring shard can be
-// a tile or two long). With that, the causal pairs land on the cores exactly as on main. The kernels it
-// runs are the shared sdpa_fw ones, so sdpa_fw_op_test drives this config through the ring steps on one
-// device; the multi-device coverage is GalaxyRingSDPATest (Galaxy) and Mesh1x2RingSDPATest (two chips), both
-// in ring_sdpa_test.cpp. The chunk knobs for ring come with the cost-based scheduler
-// (https://github.com/tenstorrent/tt-metal/pull/62646) and its own ring CI run.
-SDPAForwardProgramConfig ring_chunking(uint32_t seq_len) {
-    const uint32_t St = seq_len / tt::constants::TILE_HEIGHT;
+// See the header for what this config pins and why. Giving the ring its own chunking (and a ring CI run
+// for it) is https://github.com/tenstorrent/tt-metal/issues/66072.
+SDPAForwardProgramConfig ring_program_config(uint32_t St) {
     uint32_t Sk_chunk_t = 4U;
     while (Sk_chunk_t > 1U && St % Sk_chunk_t != 0U) {
         Sk_chunk_t /= 2U;
@@ -34,10 +28,16 @@ SDPAForwardProgramConfig ring_chunking(uint32_t seq_len) {
     return SDPAForwardProgramConfig{
         .q_chunk_size = tt::constants::TILE_HEIGHT,
         .k_chunk_size = Sk_chunk_t * tt::constants::TILE_HEIGHT,
-        .heads_per_item = 1U};
+        .heads_per_item = 1U,
+        .max_pieces = 1U,
+        .causal_pairs = true};
 }
 
 namespace {
+
+SDPAForwardProgramConfig ring_program_config_of(const ttnn::Tensor& query) {
+    return ring_program_config(query.padded_shape()[-2] / tt::constants::TILE_HEIGHT);
+}
 
 namespace sdpa_fw = ttml::metal::ops::sdpa_fw::device;
 
@@ -56,7 +56,7 @@ decltype(auto) with_sdpa_fw_args(
         .return_intermediates = true,
         .mask_type = mask_type,
         .dropout_probability = 0.0F,
-        .program_config = ring_chunking(tensor_args.query.padded_shape()[-2])};
+        .program_config = ring_program_config_of(tensor_args.query)};
     const sdpa_fw::tensor_args_t sdpa_tensor_args{
         .query = tensor_args.query,
         .key = tensor_args.key,

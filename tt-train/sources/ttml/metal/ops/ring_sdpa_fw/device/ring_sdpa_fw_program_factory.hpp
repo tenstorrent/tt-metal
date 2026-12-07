@@ -14,8 +14,16 @@
 
 namespace ttml::metal::ops::ring_sdpa_fw {
 
-// The SDPA forward chunking every ring step runs with, for a per-device shard of seq_len rows.
-SDPAForwardProgramConfig ring_chunking(uint32_t seq_len);
+// The program main ran for a ring shard of St sequence tiles, so ring SDPA is unchanged by the chunk knobs
+// and the cost-based scheduler: one query tile-row per item, the largest of four, two or one K/V tiles per
+// step that divides St (main's pick_sk_chunk_t; a shard can be a tile or two long), no head stacking, and
+// the causal items placed as heavy/light pairs, never cut. The kernels it runs are the shared sdpa_fw ones,
+// so sdpa_fw_op_test drives this config through the ring steps on one device; the multi-device coverage is
+// GalaxyRingSDPATest (Galaxy) and Mesh1x2RingSDPATest (two chips), both in ring_sdpa_test.cpp. So every
+// context-parallel ring step still runs main's chunking: letting the ring resolve its own (a shard can be a
+// tile or two long, so the pick's shape rule does not obviously transfer) and adding a ring CI run is
+// https://github.com/tenstorrent/tt-metal/issues/66072.
+SDPAForwardProgramConfig ring_program_config(uint32_t St);
 
 // Builds one sdpa_fw program per device for this ring step, with the mask that device uses at this step. A device that
 // sits the step out gets an empty descriptor, which the framework skips.
