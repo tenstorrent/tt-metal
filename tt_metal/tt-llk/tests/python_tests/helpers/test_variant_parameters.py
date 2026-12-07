@@ -2726,6 +2726,27 @@ class TILIZE(TemplateParameter):
 
 
 @dataclass
+class DATACOPY_Z_STRIDE_PER_TILE(TemplateParameter):
+    """Unpack to dest keeps main's per-tile srcA Z stride rewrite (_llk_unpack_A_ z_stride_per_tile).
+
+    A macro, so a kernel can default it to 0 when a driver does not pass it.
+    """
+
+    z_stride_per_tile: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define DATACOPY_Z_STRIDE_PER_TILE {int(self.z_stride_per_tile)}"
+
+
+@dataclass
+class DATACOPY_RECONFIG_FROM_16B(TemplateParameter):
+    """The unpacker is configured for a Float16_b srcA and reconfigured to the operand's format before the datacopy init."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define DATACOPY_RECONFIG_FROM_16B 1"
+
+
+@dataclass
 class PACK_BLOCK(TemplateParameter):
     """Pack every dest block with one _llk_pack_block_ run (Blackhole)."""
 
