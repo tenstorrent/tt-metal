@@ -33,7 +33,7 @@ float32, 26 threads on cpus 6-31 (weka keeps cpus 1, 2; cpus 0, 3, 4, 5 stay fre
   `/home/smarton/fasth3/data/t1436/bf/<KEY>/` and runs `post1436.sh`, which leaves the rows' inputs in
   `/home/smarton/fasth3/data/t1436/post/<NAME>/` (DONE there) and the clips, crops, stack and difference videos in
   `/home/smarton/fasth3/private/blur-olderos/ref2/<NAME>/`.
-- Wake probe: `bash tt-project/t1436/probe1436.sh` (read-only, no ssh). It passes when a clip's rows' inputs are ready or given
+- Wake probe: `bash tt-project/t1436/probe1436b.sh` since run 5225 (the pause checks, then `probe1436.sh`; read-only, no ssh). `probe1436.sh` passes when a clip's rows' inputs are ready or given
   up, a box reports FAILED or YIELD, a RATE note or a progress record was missed, the watcher ended early, or a render is late.
 
 ## Next step, by the probe's line
@@ -57,6 +57,41 @@ float32, 26 threads on cpus 6-31 (weka keeps cpus 1, 2; cpus 0, 3, 4, 5 stay fre
 - `the post watcher ended with clips left`: read its log, restart it detached under a new name and set that rc file in the probe.
 - `<NAME> is 45 minutes past its estimated end` or `no RATE row by 08:45`: `bfstat1436.sh`; post the new estimate; then
   `touch probe/<NAME>.late`.
+
+## Run 5225 (08:05-08:30 PST 12-07): render A paused for Quad's tray-test smoke on yyz2-d35u08
+
+- RATE notes were posted by the watcher: A 07:41 (first full-size forward 4161 s, piece 4213 s; clip about 11:30 before the
+  pause), B 07:48 (4492 s, piece 4587 s; forward 4 about 11:35, clip about 11:55). `post1436.sh` was already committed (d14aa5807b8e).
+- Coordinator update: Quad starts a tray-test smoke on yyz2-d35u08 at about 08:20-08:35 (30-40 min). Render A was paused at
+  08:09:25 (16:09:25Z) with SIGSTOP on the pids our own launcher recorded: driver 2670104 (`job/driver.pid`) and its child,
+  render 2793261. Both in state T, 0 CPU ticks in 3 s. Forward 1 is kept; piece 2 had run 1801 s. Memory stays held (Quad did
+  not ask for it; if it does: end the render by these pids, the driver restarts at the next forward from the kept state).
+  Quad was told (reply note 17d1667b440dba32). Change entry 7828 (undo `ssh yyz2-d35u08 kill -CONT 2793261 2670104`).
+  Render B on yyz2-b20u20 was not touched.
+- New scripts: `bfpause1436.sh show|stop|cont` (on the box, through `bfrun1436.sh yyz2-d35u08 bfpause1436.sh <verb>`; signals
+  only the recorded driver pid and its children whose command line is in our folder; `cont` also moves aside a `job/stop` the
+  guard wrote during the pause), `bflook1436.sh` (on the box, read-only: BUSY, CHIP and LIKE lines for work that is not ours,
+  OURS, LOAD), `bfresume1436.sh` (on blx04, detached as `resume1436`, log and rc in `tt-project/state/runs/5225/`),
+  `probe1436b.sh` (the wake probe from now on: the pause checks first, then `probe1436.sh`).
+- `bfresume1436.sh` looks once a minute (`/home/smarton/fasth3/data/t1436/pause/looks.log`, `events.log`, `state`). Rule:
+  continue when no BUSY, CHIP or LIKE line was seen for 10 minutes, the window starting at 09:00 PST at the earliest (so
+  09:10 at the earliest). After the continue it moves `watch/cpu-served4-s43.eta` by the pause, posts the `RATE:` note with
+  the new estimate, closes the change entry and records progress on o569. For 90 minutes after it, a CHIP or LIKE line in two
+  looks in a row pauses the render again (a new change entry, an `update:` note, marker `pause/repaused`). Still paused at
+  11:30 PST: it ends with rc 3.
+- If the coordinator passes on Quad's word that the smoke has ended before the watcher continued:
+  `bash tt-project/t1436/bfrun1436.sh yyz2-d35u08 bfpause1436.sh cont`; the watcher sees the render running and does the rest.
+- Probe lines of `probe1436b.sh` (mark a handled one with `touch /home/smarton/fasth3/data/t1436/probe/pause-<what>.seen`):
+  `repaused`: tell Quad the render is paused again (`ttp note --reply e050c3a39695681c`), check the new change entry exists;
+  `rate2.fail`: post the note in that file by hand; `ledger.fail`: close or add the change entry by hand
+  (`ttp machines change list yyz2-d35u08`); `cont.fail`, `gone`, `the resume watcher ended`, `took no look in 15 minutes`,
+  `still paused at 09:50 PST`: read `pause/looks.log` and `events.log`, look once with
+  `bfrun1436.sh yyz2-d35u08 bfpause1436.sh show`, then continue by hand when no tray test runs, restart the watcher under a
+  new detach name (set `PROBE1436_RRC` or the rc path in `probe1436b.sh`), or, if the render is gone, restart it with
+  `bfgo1436.sh` (it resumes at the next forward).
+- For the ROWS reconcile line of A: forward 2's seconds and piece 2's seconds include the pause; the pause times are in
+  `/home/smarton/fasth3-ref1436/job/pause.log` on the box and in `pause/events.log` (`paused.total` seconds) on blx04.
+  Copy `job/pause.log` before the box is cleaned.
 
 ## Rows of the device twin A from the same tools (test run of post1436.sh, 06:15)
 
