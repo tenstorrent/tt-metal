@@ -3030,6 +3030,14 @@
   "ladder_lanes8x1k_tok_s_p786432": 74812.8,
   "ladder_lanes8x1k_tok_s_p786432_tagentic_cc": 74812.8
  },
+ "PL.14": {
+  "resumed_b2b_tok_s_p1024000_tagentic_cc": 76654.0,
+  "resumed_b2b_tok_s_p131072_tagentic_cc": 92903.2,
+  "resumed_b2b_tok_s_p262144_tagentic_cc": 89500.6,
+  "resumed_b2b_tok_s_p51200_tagentic_cc": 91845.1,
+  "resumed_b2b_tok_s_p524288_tagentic_cc": 85243.1,
+  "resumed_b2b_tok_s_p786432_tagentic_cc": 79370.1
+ },
  "PL.9S": {
   "resumed_tok_s_p131072_private_tagentic_cc": 89006.6,
   "resumed_tok_s_p131072_tagentic_cc": 90403.6,

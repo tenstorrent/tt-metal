@@ -2130,6 +2130,32 @@
    "PL.13": "PASS"
   }
  },
+ "PL.14": {
+  "attempts": 0,
+  "duration_s": 561.3,
+  "history": [
+   {
+    "s": 561.3,
+    "status": "PASS",
+    "t": "2026-12-07T23:39:48"
+   }
+  ],
+  "last_run": "2026-12-07T23:39:44",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.14.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "PL.14": "a84445e171b576f0"
+   }
+  },
+  "started": "2026-12-07T23:30:22",
+  "status": "PASS",
+  "units": {
+   "PL.14": "PASS"
+  }
+ },
  "PL.7": {
   "attempts": 0,
   "duration_s": 1374.1,
