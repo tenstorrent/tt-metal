@@ -311,3 +311,16 @@ exports (detached `l3rule1442`, started 15:00 PST, log `log/l3rule.log`, marker 
 writes `ROWS-L3-rule.txt` (L3 and L against S; its S rows reproduce VERDICT.txt's). After reading it: `touch
 log/judged-l3rule`. R6 by the export: the sink row above (D 0 on three seeds; S 0.67). R6 on lossless frames: not possible,
 L3's lossless frames were deleted after its rows (message id 3804).
+
+### 15:05 PST 12-07 (run 5332): arm L3, verdict by RULE.txt (part 3 posted)
+
+`l3rule1442.sh` ended 15:02:35 PST (no FAILED line); table `eros-adapters/ROWS-L3-rule.txt`; `log/judged-l3rule` touched.
+Arm L3 MISSES R3 and holds R1, R2, R4, R5, R6 (by the export), R7; R8 7.85-7.96 s.
+- R3 misses (means of seeds 44/42/43 against S): eyes band c f24 1.45 / 1.50 (-3.4 %), eyes f120 1.24 / 1.35 (-8.0 %;
+  per seed 0.96/1.39/1.36 against 1.39/1.62/1.03), quills f120 0.76 / 0.84 (-9.8 %). Six rows hold: eyes f8 +16.5 %,
+  quills f8 -1.0 %, f24 +3.8 %, fur detail f8 +4.5 %, f24 -0.5 %, f120 +2.8 %.
+- R1: sign 0.25 / 0.55, leaves 0.20 / 0.40. R4: luma -3.67 / -4.80 / -5.00 / -4.30 against S -6.70 / -7.87 / -8.13 / -6.90.
+  R5: kept_min 0.76 / 0.75. R2 (ROWS-L3.txt): 0.57 of S. R6: sink -7/-5/-7 px (D 0 inferred from the export; lossless
+  frames deleted). Arm L in the same table misses R3 on eyes f120 only.
+- The rule is not loosened; the coordinator decides. 3 forwards is not handed to sulphur.
+- Left: one-switch arms (job 682 = Ls+Lf, then cC2 = La+Lv), arm H once (cH2), sulphur's twin clips, exabox job 262538.
