@@ -157,7 +157,7 @@ def main():
 
             import ttnn
 
-            cnt, saved = collections.Counter(), {}
+            cnt, tms, saved = collections.Counter(), collections.Counter(), {}
             for mod, pre in (
                 (ttnn, "ttnn."),
                 (ttnn.transformer, "ttnn.transformer."),
@@ -170,7 +170,11 @@ def main():
 
                     def wr(*args, _f=f, _n=pre + nm, **kw):
                         cnt[_n] += 1
-                        return _f(*args, **kw)
+                        t0_ = time.perf_counter()
+                        try:
+                            return _f(*args, **kw)
+                        finally:
+                            tms[_n] += time.perf_counter() - t0_
 
                     saved[(mod, nm)] = f
                     try:
@@ -182,7 +186,10 @@ def main():
             finally:
                 for (mod, nm), f in saved.items():
                     setattr(mod, nm, f)
-            print(f"opcount total {sum(cnt.values())}: " + ", ".join(f"{k} {v}" for k, v in cnt.most_common(40)))
+            # host time per op name (wall around the call, nested calls counted in both; the device runs async)
+            print(f"opcount total {sum(cnt.values())} calls")
+            for k, v in tms.most_common(40):
+                print(f"opcount {k} n {cnt[k]} ms {v * 1e3:.1f} us/call {v * 1e6 / cnt[k]:.1f}")
         if a.cprofile:
             import cProfile
             import pstats
