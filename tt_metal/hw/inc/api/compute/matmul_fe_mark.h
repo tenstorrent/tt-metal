@@ -20,6 +20,11 @@ namespace ckernel::matmul_fe_mark {
 inline constexpr int tag_self_test_direct = 1;
 inline constexpr int tag_self_test_dependent = 2;
 inline constexpr int tag_fast_tilize = 3;
+// Read by the section end probe (llk_math_common_api.h): a plain matmul call whose ct and rt are not (7) or are (8) constant expressions;
+// a matmul_block call in a LoFi fp32 half-sync bmm cell that keeps main's section end (21)
+inline constexpr int tag_matmul_block_runtime = 7;
+inline constexpr int tag_matmul_block_constant = 8;
+inline constexpr int tag_lofi_fp32_flip_cell = 21;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnon-template-friend"
 // tag 21: a matmul_block call in a LoFi fp32 half-sync bmm cell that keeps main's section end (22 unread).
