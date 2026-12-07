@@ -16,6 +16,12 @@
 #include "xs_route.h"
 #endif
 
+#ifndef NBLK
+#define NBLK \
+    1  // K2a-2: row blocks of ROWS rows each (ROWS = 8, NBLK = 2: 16 live rows); one block = the original single short
+       // tile
+#endif
+
 void kernel_main() {
     const uint32_t w_addr = get_arg_val<uint32_t>(0);
     const uint32_t idx_addr = get_arg_val<uint32_t>(1);
@@ -42,10 +48,10 @@ void kernel_main() {
     const uint32_t idx_l1 = get_write_ptr(cb_idx);
 #ifdef XS_ROUTE_DEV  // K2a R-A1: decode the active ids on device from moe_front's idx / scores shards (xs_route.h);
                      // extra runtime args [drain_x, drain_y, local_lo, scores_addr] after the 5 above
-    xs_route::issue<ROWS>(
+    xs_route::issue<ROWS * NBLK>(
         idx_l1, get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), idx_addr, get_arg_val<uint32_t>(8));
     noc_async_read_barrier();
-    xs_route::decode<ROWS, XS_E_LOCAL>(idx_l1, get_arg_val<uint32_t>(7));
+    xs_route::decode<ROWS * NBLK, XS_E_LOCAL>(idx_l1, get_arg_val<uint32_t>(7));
 #else
     const auto s_idx = TensorAccessor(idx_args, idx_addr, idx_page_bytes);
     noc_async_read(s_idx.get_noc_addr(0), idx_l1, idx_page_bytes);

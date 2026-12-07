@@ -34,6 +34,7 @@ ROWS_OK = (
     2,
     4,
     8,
+    16,
 )  # rows = 1: the x gather's second face piece (32 B) is not 64 B aligned to its L1 slot (sim UndefinedBehavior in noc_cmd_ctrl: read alignment)
 
 
@@ -42,11 +43,52 @@ ROUTE_PAGE_BYTES = (
 )
 
 
-def _defines(rows: int, experts: int, route: "Route | None" = None):
+def _geom(rows: int):
+    """live rows -> (tile height ROWS, row blocks NBLK): 16 rows = 2 blocks of the 8-row short tile (K2a-2)."""
+    return (rows, 1) if rows <= 8 else (8, rows // 8)
+
+
+def _check_route_page():
+    """audit F2: the scratch page the kernels assume (xs_route.h kPageBytes) is the CB page size here: one source (the define XS_ROUTE_PAGE_BYTES), checked once at import."""
+    import re
+
+    m = re.search(r"kPageBytes\s*=\s*(\d+)", (KERNEL_DIR / "xs_route.h").read_text())
+    assert (
+        m and int(m.group(1)) == ROUTE_PAGE_BYTES
+    ), f"xs_route.h kPageBytes {m and m.group(1)} != cmm.py ROUTE_PAGE_BYTES {ROUTE_PAGE_BYTES}"
+
+
+_check_route_page()
+
+
+def _defines(
+    rows: int, experts: int, route: "Route | None" = None, trim_k: int = 0, shared: bool = False, nblk: int = 1, bufs=0
+):
     """ROWS, the active-count clamp and the expert-id clamp (audit 2 E4: an id >= XS_E_LOCAL reads expert 0 with a zero scale);
-    XS_ROUTE_DEV with a ``route`` (the ids / scale rows are decoded on device from moe_front's idx / scores shards)."""
+    XS_ROUTE_DEV with a ``route`` (the ids / scale rows are decoded on device from moe_front's idx / scores shards), XS_TRIM_K (the tail's
+    trim of the kept scores, route only), XD_SHARED (the down program adds the shared partial and writes the full [1,1,32,H] tile).
+    """
     d = [("ROWS", str(rows)), ("XS_MAX_ACTIVE", str(MAX_ACTIVE)), ("XS_E_LOCAL", str(experts))]
-    return d + [("XS_ROUTE_DEV", "1")] if route else d
+    if nblk > 1:
+        d.append(("NBLK", str(nblk)))
+    if bufs:
+        d.append(("XG_BUFS", str(bufs)))
+    if route:
+        d.append(("XS_ROUTE_DEV", "1"))
+        d.append(("XS_ROUTE_PAGE_BYTES", str(ROUTE_PAGE_BYTES)))
+        if trim_k:
+            d.append(("XS_TRIM_K", str(trim_k)))
+    if shared:
+        d.append(("XD_SHARED", "1"))
+    return d
+
+
+def _check_route(route: "Route", rows: int, experts: int):
+    """audit F4 / F5: the kernels read the first ``rows`` rows of both shards (a shard with fewer rows would be read past its end) and the active set is
+    bounded by the local experts, which must fit the clamp / the scale rows."""
+    for n, t in (("idx", route.idx), ("scores", route.scores)):
+        assert t.shape[-2] >= rows, f"route.{n}: {t.shape[-2]} rows < the {rows} live rows the kernels read"
+    assert experts <= MAX_ACTIVE, f"local experts {experts} > MAX_ACTIVE {MAX_ACTIVE} (the clamp would fire)"
 
 
 @dataclass(frozen=True)
@@ -69,6 +111,11 @@ class Route:
 
 def make_route(mesh, idx_l1, scores_l1, local_lo: int) -> Route:
     """Check the two shards (dtype, layout, one common core, 16 B rows) and take the drain core's NoC coordinates from the host API."""
+    # audit F3: local_lo and the drain coordinates are scalars baked into every core's runtime args: on a mesh of more than one device 3 of 4 chips would
+    # decode the wrong experts (silently): a Route is for ONE device
+    assert (
+        mesh.get_num_devices() == 1
+    ), f"Route is single-device (local_lo is one scalar); mesh has {mesh.get_num_devices()} devices"
     assert idx_l1.dtype == ttnn.uint16 and scores_l1.dtype == ttnn.bfloat16, (idx_l1.dtype, scores_l1.dtype)
     cores = []
     for name, t in (("idx", idx_l1), ("scores", scores_l1)):
@@ -110,11 +157,32 @@ def _rm_tensor(mesh, pages: int, rows: int):
 
 
 def act_tensor(mesh, inter: int, rows: int):
-    return _rm_tensor(mesh, MAX_ACTIVE * (inter // TILE), rows)
+    tile, nblk = _geom(rows)
+    return _rm_tensor(mesh, MAX_ACTIVE * nblk * (inter // TILE), tile)
+
+
+def act_to_rows(pages: torch.Tensor, slot: int, it: int, rows: int) -> torch.Tensor:
+    """[MAX_ACTIVE * NBLK * it, ROWS * 32] act pages -> the [rows, I] activations of expert slot ``slot`` (block m = rows 8m ..)."""
+    tile, nblk = _geom(rows)
+    return torch.cat(
+        [short_pages_to_rows(pages[(slot * nblk + m) * it : (slot * nblk + m + 1) * it], tile) for m in range(nblk)]
+    )
 
 
 def out_tensor(mesh, hidden: int, rows: int):
     return _rm_tensor(mesh, hidden // TILE, rows)
+
+
+def block_out_tensor(mesh, hidden: int):
+    """The down program's output with a shared partial: bf16 TILE [1, 1, 32, H], DRAM interleaved (the RoutedTail.out contract)."""
+    return ttnn.from_torch(
+        torch.zeros(1, 1, TILE, hidden),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
 
 
 def short_pages_to_rows(pages: torch.Tensor, rows: int) -> torch.Tensor:
@@ -153,10 +221,14 @@ class GateUpStreamCmm(_BankStreamOp):
         readers: int = 2,
         score_depth: int = 4,
         fidelity=ttnn.MathFidelity.LoFi,
+        trim: float = 1.0,
     ):
         super().__init__(mesh, readers)
         _check_rows(rows, fidelity)
+        # the tail's trim_constant; the device-side routing (route=...) applies it, a host-built scores tensor must already carry it
+        self.trim_k = int(round((trim - 1.0) * (1 << 20)))
         self.rows, self.hidden, self.experts = rows, hidden, experts
+        self.tile, self.nblk = _geom(rows)
         self.kt, self.it = hidden // TILE, inter // TILE
         assert hidden % TILE == 0 and inter % TILE == 0
         assert self.kt <= 255, "custom_mm: kt above 255 needs the in0 page to be exactly the two faces"
@@ -182,12 +254,18 @@ class GateUpStreamCmm(_BankStreamOp):
         _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
         _need(scores, "scores", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.experts, TILE))
         _need(ident, "identity", ttnn.bfloat4_b, ttnn.TILE_LAYOUT, (TILE, TILE))
-        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.it, R * TILE))
+        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.nblk * self.it, self.tile * TILE))
         assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
 
     def __call__(self, x, ids, scores, weights, ident, act, route: Route | None = None):
         self.check_tensors(x, ids, scores, weights, ident, act)
-        R, tiny = self.rows, self.rows * 64
+        if route:
+            _check_route(route, self.rows, self.experts)
+        R, NB = self.tile, self.nblk  # R = the short tile height, NB row blocks (live rows = R * NB)
+        tiny = R * 64
+        bufs = (
+            3 if NB == 1 else 4
+        )  # NB > 1: the (gate, up) pair (2 blocks) stays resident: the ring holds a multiple of 2 blocks
         ids_page = ROUTE_PAGE_BYTES if route else IDS_PAGE_BYTES
         cb_x, cb_w, cb_idx, cb_meta, cb_ids, cb_scr, cb_sc, cb_id, cb_act = 0, 1, 2, 3, 4, 5, 6, 7, 16
         short = [R, TILE]
@@ -196,13 +274,13 @@ class GateUpStreamCmm(_BankStreamOp):
         x_fmt = (ttnn.bfloat16, tiny)  # cb_x and cb_sc (short bf16 tiles)
         w_fmt = (ttnn.bfloat4_b, BFP4_TILE_BYTES)  # cb_w and cb_id (bfp4 32 x 32 tiles)
         cbs = [
-            self._cb(cb_x, *x_fmt, self.kt, tile=short),
-            self._cb(cb_w, *w_fmt, 3 * self.kt),
+            self._cb(cb_x, *x_fmt, NB * self.kt, tile=short),
+            self._cb(cb_w, *w_fmt, bufs * self.kt),
             self._cb(cb_idx, ttnn.uint16, ids_page, 1),
             self._cb(cb_meta, ttnn.bfloat16, 64, 1, tile=[1, TILE]),
             self._cb(cb_ids, ttnn.uint16, ids_page, 1),
             self._cb(cb_scr, ttnn.bfloat16, 64 * MAX_ACTIVE, 1),
-            self._cb(cb_sc, *x_fmt, self.score_depth, tile=short),
+            self._cb(cb_sc, *x_fmt, self.score_depth * NB, tile=short),
             self._cb(cb_id, *w_fmt, 1),
             self._cb(cb_act, ttnn.bfloat16, tiny, 2, tile=short),
         ]
@@ -259,7 +337,7 @@ class GateUpStreamCmm(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_x, cb_w, cb_meta, cb_sc, cb_id, cb_act, self.kt, self.pairs]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R, self.experts, route)
+        defs = _defines(R, self.experts, route, self.trim_k, nblk=NB, bufs=bufs if NB > 1 else 0)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xg_reader.cpp"),
@@ -311,6 +389,7 @@ class DownStreamCmm(_BankStreamOp):
         super().__init__(mesh, readers)
         _check_rows(rows, fidelity)
         self.rows, self.experts = rows, experts
+        self.tile, self.nblk = _geom(rows)
         assert hidden % TILE == 0 and inter % TILE == 0
         self.kt = inter // TILE  # K tiles of a column = act tiles of an expert
         self.ht = hidden // TILE
@@ -320,7 +399,9 @@ class DownStreamCmm(_BankStreamOp):
         assert (
             self.cols * len(self.assignments) == self.ht
         ), f"down geometry: cols {self.cols} x cores {len(self.assignments)} != output tiles {self.ht} (some out pages would stay unwritten)"
-        assert self.cols <= 4, "the output tiles of a core stay in DEST (4 FP32 tiles)"
+        assert (
+            self.nblk * self.cols <= 8
+        ), "the output tiles of a core stay in DEST (4 FP32 tiles, 8 with SyncFull: nblk * cols tiles)"
         self.col_bytes = self.kt * BFP4_TILE_BYTES
         self.expert_stride = (self.ht // self.banks) * self.col_bytes
         self.num_buffers = num_buffers
@@ -328,27 +409,45 @@ class DownStreamCmm(_BankStreamOp):
     def weight_rows(self, experts: int) -> int:
         return experts * self.ht * self.kt * TILE
 
-    def check_tensors(self, act, ids, weights, out):
-        R = self.rows
-        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.kt, R * TILE))
+    def check_tensors(self, act, ids, weights, out, shared=None):
+        R = self.tile
+        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.nblk * self.kt, R * TILE))
         _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
-        _need(out, "out", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.ht, R * TILE))
+        assert shared is not None or self.nblk == 1, "rows > 8 write the full [1,1,32,H] tile: shared= is required"
+        if shared is None:
+            _need(out, "out", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.ht, R * TILE))
+        else:  # the block partial: the shared partial's shape, whole tiles
+            for n, t in (("out", out), ("shared", shared)):
+                _need(t, n, ttnn.bfloat16, ttnn.TILE_LAYOUT, (TILE, self.ht * TILE))
+                assert t.memory_config().buffer_type == ttnn.BufferType.DRAM, f"{n}: not DRAM interleaved"
+            assert shared.buffer_address() != out.buffer_address(), "shared and out must be different buffers"
         assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
 
-    def __call__(self, act, ids, weights, out, route: Route | None = None):
-        self.check_tensors(act, ids, weights, out)
-        R, tiny = self.rows, self.rows * 64
+    def __call__(self, act, ids, weights, out, route: Route | None = None, shared=None):
+        """``shared`` (K2a-2): the shared partial [1,1,32,H] bf16 TILE; ``out`` is then the block partial [1,1,32,H] TILE: rows < rows =
+        routed + shared (added in DEST), every other row = the shared row (the tail's contract), every page written in full each call.
+        """
+        self.check_tensors(act, ids, weights, out, shared)
+        if route:
+            _check_route(route, self.rows, self.experts)
+        R, NB = self.tile, self.nblk
+        tiny = R * 64
         ids_page = ROUTE_PAGE_BYTES if route else IDS_PAGE_BYTES
-        cb_act, cb_w, cb_idx, cb_meta, cb_ids, cb_out = 0, 1, 2, 3, 4, 16
+        cb_act, cb_w, cb_idx, cb_meta, cb_ids, cb_sh, cb_stage, cb_out = 0, 1, 2, 3, 4, 5, 6, 16
         short = [R, TILE]
         cbs = [
-            self._cb(cb_act, ttnn.bfloat16, tiny, 2 * self.kt, tile=short),
+            self._cb(cb_act, ttnn.bfloat16, tiny, 2 * NB * self.kt, tile=short),
             self._cb(cb_w, ttnn.bfloat4_b, BFP4_TILE_BYTES, self.num_buffers * self.kt),
             self._cb(cb_idx, ttnn.uint16, ids_page, 1),
             self._cb(cb_meta, ttnn.bfloat16, 64, 1, tile=[1, TILE]),
             self._cb(cb_ids, ttnn.uint16, ids_page, 1),
-            self._cb(cb_out, ttnn.bfloat16, tiny, self.cols, tile=short),
+            self._cb(cb_out, ttnn.bfloat16, tiny, NB * self.cols, tile=short),
         ]
+        if shared is not None:
+            cbs += [
+                self._cb(cb_sh, ttnn.bfloat16, tiny, NB * self.cols, tile=short),
+                self._cb(cb_stage, ttnn.bfloat16, 2048, self.cols),
+            ]
         for i, cb in ((cb_act, cbs[0]), (cb_out, cbs[5])):
             f = cb.format_descriptors[0]
             assert (
@@ -367,12 +466,16 @@ class DownStreamCmm(_BankStreamOp):
                 vc,
                 r * self.cols * self.col_bytes,
             ] + x_args
-            writer_rt[core.x][core.y] = [
-                act.buffer_address(),
-                out.buffer_address(),
-                idx_a,
-                (self.ht // self.banks) * bank + r * self.cols,
-            ] + x_args
+            writer_rt[core.x][core.y] = (
+                [
+                    act.buffer_address(),
+                    out.buffer_address(),
+                    idx_a,
+                    (self.ht // self.banks) * bank + r * self.cols,
+                ]
+                + x_args
+                + ([shared.buffer_address()] if shared is not None else [])
+            )
         reader_ct = [
             cb_w,
             cb_idx,
@@ -390,8 +493,11 @@ class DownStreamCmm(_BankStreamOp):
         for t in (act, out, ids):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_act, cb_w, cb_meta, cb_out, self.kt, self.cols]
+        if shared is not None:
+            writer_ct += [cb_sh, cb_stage] + ttnn.TensorAccessorArgs(shared).get_compile_time_args()
+            compute_ct += [cb_sh]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R, self.experts, route)
+        defs = _defines(R, self.experts, route, shared=shared is not None, nblk=NB)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xd_reader.cpp"),
@@ -416,9 +522,16 @@ class DownStreamCmm(_BankStreamOp):
                 runtime_args=[],
                 defines=defs,
                 config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
+                    math_fidelity=ttnn.MathFidelity.LoFi,
+                    fp32_dest_acc_en=True,
+                    math_approx_mode=False,
+                    dst_full_sync_en=NB * self.cols
+                    > 4,  # 8 FP32 DEST tiles when both row blocks' output columns stay in DEST
                 ),
             ),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return ttnn.generic_op([weights, act, ids, *(route.tensors if route else []), out], program)
+        return ttnn.generic_op(
+            [weights, act, ids, *(route.tensors if route else []), *([shared] if shared is not None else []), out],
+            program,
+        )
