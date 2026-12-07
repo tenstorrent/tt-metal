@@ -10,7 +10,7 @@ R=${T1431_R:-/home/smarton/fasth3/data/t1431}
 T=${T1431_X:-/home/smarton/fasth3/private/head-dip/t1431}
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 O=$R/out/$L
-case "$L" in v1t | v1tb | v1tc) M=ErosMax ;; mys | mysb) M=Mystic ;; *) echo "POST1431 unknown label $L"; exit 3 ;; esac
+case "$L" in v1td) echo "POST1431 $L: motion-scene clips (ex2), measured by motion1431.py at the worker's wake"; exit 0 ;; v1t | v1tb | v1tc) M=ErosMax ;; mys | mysb) M=Mystic ;; *) echo "POST1431 unknown label $L"; exit 3 ;; esac
 [ -d "$O" ] || { echo "POST1431 no folder $O"; exit 3; }
 # while a job of this task is on the device this waits (at most 20 minutes): its load is kept out of that job's
 # seconds per clip (R8 reads them)
