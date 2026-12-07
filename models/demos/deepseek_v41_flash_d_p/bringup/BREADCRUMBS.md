@@ -2536,3 +2536,20 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   (likewise test_p17_x_pieces.py, test_p17_moe_plan.py with P17_PLAN_DUMP=<json>); model probe: WD.3's re-run command with
   `WD1_ENTRY=harness WD1_PROF=2 WD1_FINE=0 WD1_RTL=0`, tables /tmp/mo1_sync/cmp2.py logic (per-op device from recs);
   gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MO.1 --spec $BRINGUP_SPEC --check`.
+
+## WD.4 (fix 1, 2026-12-07, measurement only): WD.3's split and non-MoE op rows on the head with MO.1
+
+- Report: ledgers/galaxy_8x4-full/results/WD.4_report.md. 4x2k steady at 131072 and 1024000, harness + serving entry,
+  head aae21931bb4 (MO.1 MoE port in). Raw: /scratch/dnijemcevic/wd4/wd4.json.gz; tables /scratch/dnijemcevic/wd4/
+  tables.md (vs WD.1), tables_vs_wd3.md; host rows /scratch/dnijemcevic/wd4/host_rows.py (mark durations and engram
+  job times; reproduces WD.3's host rows from wd3.json.gz).
+- Needs the full 21-layer model (host / device interplay over the layers, as WD.1-WD.3). The runner was stopped: one
+  request, 0 device opens, 1 load (130 s), 128 s of cells. No code or test change.
+- Results: walls 88.0 / 90.0 (131k harness / serving), 105.4 / 105.6 (1M); device 79.6 / 79.7 and 95.8 (1M serving
+  101.1 median: 3 of 4 runs booked mesh_partition, K-83 / DS41-506; clean run 95.7). The device drop at 131k (-1.1 ms)
+  is the experts section (MO.1: -0.6..-1.0 ms); no non-MoE row moved by code.
+- Gotchas: (1) wd2_tables.py labels the new record's column "WD.2" whatever run it is. (2) Its serving rows compare
+  against the reference record's harness cell (WD.1 has no serving cell). (3) `resident start` may print "dead after
+  0 s" while the supervisor is still opening the mesh; `resident status` then says "starting".
+- Per-chunk values (rule 20): none touched (measurement only).
+- Re-run: the report's "Re-run" block.

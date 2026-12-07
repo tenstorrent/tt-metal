@@ -1,0 +1,58 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "attributed the 1M serving device median (101.1) and its 2.35 ms mesh_partition to profiler booking, reported the clean run 95.7",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-506",
+   "how": "took medians of 4 profiled runs and flagged the booked runs instead of trusting one",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-553",
+   "how": "started the resident runner with TT_METAL_SHM_TRACKING_DISABLED=1 exported, not inline in --cmd",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-505",
+   "how": "reported the clock deficit and per-chip effective GHz as WD.1-WD.3 did",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "wd2_tables.py prints the new record's column as 'WD.2' regardless of the run, and compares serving cells with the reference's harness cell"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement only; no model, kernel or test change (git status: only the report, BREADCRUMBS, knowledge_use)"
+  }
+ ],
+ "cited_only": [
+  "DS41-527"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WD.4",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T22:33:26",
+  "head": "aae21931bb4",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.4.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.4_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WD.4.fix.1.json"
+  ]
+ }
+}
