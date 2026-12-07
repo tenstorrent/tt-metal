@@ -576,8 +576,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         add_input_dtype_defines(input.dtype(), unary_defines);
     }
     // Quasar: a lone op with an SFPU op tag, not sharded, goes from L1 to L1 on SrcS when the formats and width allow.
+    // Not with the DRAM read work queue: the SrcS loop takes a fixed tile count, so such a program runs on Dest.
     const bool sfpu_route_srcs =
-        quasar_sfpu_op_types && ops_chain.size() == 1 &&
+        quasar_sfpu_op_types && ops_chain.size() == 1 && !work_queue &&
         get_quasar_sfpu_op_tag(ops_chain[0], input.dtype()).has_value() && !has_sharding &&
         (dfb_data_format == DataFormat::Float32
              ? (dfb_data_format_output == DataFormat::Float32 || dfb_data_format_output == DataFormat::Float16_b) &&
