@@ -1,0 +1,41 @@
+# Decode hang (qwen4-ab, "hang" agent)
+
+Defect (run A, REPORT "Open defect: traced decode hangs"): ~1 hang per 227-250K uninterrupted B=8 decode steps; two
+complete dumps, both chip 0 core 5-2 BRISC in the GR S7 x-feed leader's multicast write barrier, NOC0: one multicast to
+30 cores never left the NIU (SW issued 1 more non-posted write than HW sent).
+
+## Fix candidate: QMK_MCAST_SAFE (opt-in, default off)
+The pattern of tt-metal's own dispatcher for its "mcast path reservation hangs" (cq_dispatch.cpp, write_packed /
+write_packed_large: "always wait for a write barrier before doing an mcast that isn't linked to a previous mcast"):
+`qmk::mcast_write_safe` / `qmk::mcast_sem_set_safe` (kernels/mk/qmk_common.hpp) wait until every earlier write of the
+RISC's NoC is acked, then issue the multicast's packets as one linked chain (every packet but the last linked).
+Plain `noc_async_write_multicast` of more than NOC_MAX_BURST_SIZE (16 KB) issues back-to-back UNLINKED packets with path
+reservation, and the GR leader issued one multicast per rectangle with no barrier between: exactly the pattern the
+dispatcher avoids. Sites: every GR feed multicast (gr.hpp rect_write / rect_sem_set: x / n / h feeds and epoch sets,
+incl. the XL path) and the XFeed broadcast (bcast.hpp). Not covered (no hang localized there): far_mk consumer
+deliveries, fabric_ar lane_recv (already linked data + sem set), qsa_dm mcast_all.
+
+Checks (tools/mcast_safe_check.sh):
+- Bitwise (msafe_smoke, snapshot fa4df9c7ad4, 12-07 10:23Z): test_mk_layer L2 / L3, B 1 / 8, row 0 and every
+  intermediate, 4 steps: bitwise equal to the plain multicast path. In-program layer program (plain -> safe, us):
+  L2 B1 120.5 -> 120.6, B8 198.8 -> 197.5; L3 B1 161.2 -> 162.3, B8 238.6 -> 239.8 (within noise, <= +0.7 %).
+  Kernel cache confirms both variants compiled (MSAFE = 0u / 1u).
+- Traced cost (msafe_cost, snapshot de9db6bef9e, 12-07 12:13Z; test_decode_stack 40 layers + head, --fill, ctx 4096,
+  --distinct for B > 1, 20 iters, one run per cell): B1 6037 -> 6049 us/step (+0.2 %), B8 12366 -> 12340 (-0.2 %);
+  both within run-to-run noise (1.1-1.5 %). B32 plain 29769 us/step; the job hit its 2400 s timeout before the B32
+  safe cell (rerun msafe_cost32).
+
+## Watchdog (survivability): serve_run.sh SERVE_WATCHDOG_S (opt-in)
+See the comment above watchdog() in tools/serve_run.sh. Progress = new lines in the adapter step log
+(QWEN4_STEP_LOG); the adapter now also logs prefill_start (before each prefill chunk) and read (a decode output on the
+host). Work in flight comes from the last line (prefill_start: prefill limit; decode: a dispatched step not yet read);
+after a finished step (read / prefill) from /metrics running + waiting. On a stall: kill the server's process group,
+tt-smi -r, 60 s, restart with the same args, wait healthy, append a watchdog_restart line.
+- wd_test (12-07 13:04Z, de9db6bef9e): FAIL. The serve probe passed; the engine was SIGSTOPped right after a
+  prefill_start line and the watchdog never fired: the first version took "work" from /metrics only, and vLLM's
+  running / waiting gauges are published after a step finishes, so during the stuck step (its request newly added)
+  they read 0 = idle. Fixed in c8e33398de1 (work in flight from the step lines; read lines; restart marker, without
+  which the dead server's last unread decode line would restart an idle new server every SERVE_WATCHDOG_S).
+  Checked off-board with a harness (fake server / metrics / tt-smi): idle after a read with metrics 0 -> no restart;
+  prefill_start -> no restart at 12 s, restart at 20 s (prefill limit 20, stall 6); unread decode -> restart at 6 s;
+  idle after a restart -> no restart; read + metrics running 2 -> restart.
