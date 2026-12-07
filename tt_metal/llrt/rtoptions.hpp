@@ -238,6 +238,7 @@ class RunTimeOptions {
 
     bool profiler_enabled = false;
     bool profile_dispatch_cores = false;
+    bool profile_idle_eth_cores = false;
     bool profiler_sync_enabled = false;
     bool profiler_mid_run_dump = false;
     bool profiler_trace_profiler = false;
@@ -802,6 +803,7 @@ public:
 
     bool get_profiler_enabled() const { return profiler_enabled; }
     bool get_profiler_do_dispatch_cores() const { return profile_dispatch_cores; }
+    bool get_profiler_do_idle_eth_cores() const { return profile_idle_eth_cores; }
     bool get_profiler_sync_enabled() const { return profiler_sync_enabled; }
     bool get_profiler_trace_only() const { return profiler_trace_profiler; }
     bool get_profiler_trace_tracking() const { return profiler_trace_tracking; }

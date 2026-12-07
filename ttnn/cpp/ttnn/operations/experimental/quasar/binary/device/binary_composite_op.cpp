@@ -12,7 +12,7 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/types.hpp"
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/operations/experimental/quasar/binary/binary_composite.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -34,10 +34,12 @@ namespace q = ttnn::operations::experimental::quasar::binary;
 
 // nextafter
 Tensor nextafter(const Tensor& input_a, const Tensor& input_b, const std::optional<MemoryConfig>& output_mem_config) {
-    // This chain is wrong in every element: it steps away from b, by a fixed hal::get_eps() that is not one ULP of each
+    auto* device = input_a.device();
+    TT_FATAL(device != nullptr, "nextafter input A must be allocated on device");
+    // This chain is wrong in every element: it steps away from b, by a fixed sfpu_eps() that is not one ULP of each
     // value. In bf16 the step rounds away, and the result is a. Quasar refuses it.
-    TT_FATAL(input_a.device()->arch() != tt::ARCH::QUASAR, "nextafter is not supported on Quasar");
-    const float eps = tt::tt_metal::hal::get_eps();
+    TT_FATAL(device->arch() != tt::ARCH::QUASAR, "nextafter is not supported on Quasar");
+    const float eps = tt::tt_metal::experimental::get_device_properties(*device).sfpu_eps();
     Tensor result(input_a);
     {
         Tensor eps_gt(input_a);

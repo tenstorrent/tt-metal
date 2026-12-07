@@ -7,13 +7,15 @@ Reference for the performance monitor inside the RISC-V cores of a Tensix tile a
 | Architecture | Core | Counters present | Captured by `TT_METAL_PROFILE_RISCV_PMC` | Window the deltas cover |
 |---|---|---|---|---|
 | Blackhole | BRISC, NCRISC, TRISC0, TRISC1, TRISC2 | yes: `mcycle`, `minstret`, `mhpmcounter3/4` | yes | `kernel_main()` / `run_kernel()` |
-| Blackhole | active ethernet tile ERISC0 | yes: same core and CSRs as the baby cores | yes | `kernel_main()` |
+| Blackhole | active ethernet tile ERISC0 | yes: the same CSRs respond as on the baby cores (measured) | yes | `kernel_main()` |
+| Blackhole | idle ethernet tile ERISC0 | yes: the same CSRs respond as on the baby cores (measured) | yes, see below | `kernel_main()` |
 | Quasar | TRISC0..3 of each Neo | yes: same CSR set, two extra events (section 6) | yes | `run_kernel()` |
 | Quasar | DM2..DM7 (the DMs that run a kernel) | yes: `mcycle`, `minstret`, `mhpmcounter3..6` (section 7) | yes | `kernel_main()` |
 | Quasar | DM0 | yes, as above | yes | the launch: TRISC release to the end of the dataflow-buffer drain. DM0 runs no kernel |
 | Quasar | DM1 | yes, as above | no | none |
 | Wormhole | all RISC-V cores | no: the cores implement no performance counter CSRs | no | none |
-| Blackhole | idle ethernet tile, subordinate ERISC1, DRAM tile RISC | same core design | not captured | none |
+| Blackhole | subordinate ERISC1 of an ethernet tile | same core design | no, see below | none |
+| Blackhole | DRAM tile RISC (DRISC) | same core design | no, see below | none |
 
 Every window is entered after the CRT init and the go message, so rows of different cores are comparable except DM0, whose rows carry `window` = `launch` on the host.
 
@@ -23,9 +25,19 @@ contains `mcycle`, `minstret`, `mhpmcounter3/4`, `mhpmevent3/4` and `mcountinhib
 
 Wormhole RISC-V cores have no `mcycle`, `minstret` or `mhpm*` CSRs, so the option fails the JIT build on Wormhole instead of producing empty data.
 
+The ISA page of the Blackhole ethernet baby cores lists no CSRs ([tt-isa-documentation#92](https://github.com/tenstorrent/tt-isa-documentation/issues/92)), so the ethernet counters rest on a measurement against the kernel wall-clock zone. The device profiler reads the idle ethernet cores with the option set, or with `TT_METAL_DEVICE_PROFILER_IDLE_ETH=1` alone, and their `ERISC-IDLE-FW` and kernel zones then appear in the device log. A card without cabling has all its ethernet tiles idle. The counts cover everything the core runs during the kernel, including base-firmware work when an active ethernet kernel hands the core to it. Two cores have the counters and are not captured: the subordinate ERISC1 needs a Tracy `ERISC1` lane ([#67735](https://github.com/tenstorrent/tt-metal/issues/67735)), and the DRAM tile RISC needs device profiler support for DRISC ([#67736](https://github.com/tenstorrent/tt-metal/issues/67736)).
+
 ## 2. Where the definitions live
 
 The headers are in tt-llk next to the Tensix counter headers (`tools/include/perf_counters/riscv_pmc_*.h`, namespace `llk::perf::riscv`) and the host side is `tools/python/tt_llk_perf/`. [The perf_counters README](../../tools/include/perf_counters/README.md) says how a record names its events and how to add one. The metal side is `tt_metal/hw/inc/internal/profiler/riscv_pmc.hpp`: marker ids, payload layout and emission.
+
+There are two consumers, the metal profiler and the LLK perf harness; both run the capture steps of `riscv_pmc_hw.h`: `arm(event3, event4)` selects and zeroes, `reference()` takes the `mcycle` and `minstret` a window starts from and `sample(...)` reads the window (`arm_upper` and `sample_upper` for counters 5 and 6).
+
+The second consumer is the LLK perf harness (`tests/helpers/include/counters.h`), described in [The LLK perf harness](#the-llk-perf-harness) below. Both call `arm`, `reference` and `sample`, so the capture sequence exists once.
+
+### The LLK perf harness
+
+The LLK perf harness captures the monitor of each TRISC per zone with `--perf-riscv-pmc=EV3[,EV4]` (Blackhole and Quasar; on Wormhole the option is refused with a message, and the device header has an `#error` for it). It uses the same tables, so an event is named as in section 6, `--perf-riscv-pmc=BP_PC_STALL_ANY,0xA0000000`, or `+` joins names that one counter ORs. Each TRISC opens a window when it leaves a zone's entry rendezvous (`arm`, `reference`) and closes it before the exit rendezvous (`sample`), and stores the `mcycle` and `minstret` deltas and the two counters in its own block of the zone in L1 once the zone's Tensix counters are frozen, so the capture adds no L1 data access to them; the select it armed is stored with the counts. In an isolate run type only the measured thread is captured. The host decodes the names with `tt_llk_perf.riscv_pmc` and writes `cycles`, `instructions` and one column per event for each of `RISCV_UNPACK`, `RISCV_MATH`, `RISCV_PACK` (and `RISCV_SFPU` on Quasar) into the counters CSV. The cores the harness runs are the TRISCs: BRISC runs no zone and is not captured, and the Quasar harness starts no data-movement core, so the four-counter data-movement variant is metal only. Details and the L1 layout: [performance_counters.md](performance_counters.md#other-counter-families).
 
 ## 3. Using it in tt-metal
 
@@ -149,6 +161,6 @@ Worth arming: `MEM_INS_BUF_WRITE` and `MEM_STALL_ANY` on TRISCs, the stall union
 ## 11. Known limitations
 
 - Quasar capture on silicon is not covered. The validation evidence is in the pull request description.
-- Idle ethernet and ERISC1 capture need the host profiler to read those cores first.
+- ERISC1 capture needs an `ERISC1` lane in the tracy submodule ([#67735](https://github.com/tenstorrent/tt-metal/issues/67735)). DRISC capture needs a DRISC device profiler first ([#67736](https://github.com/tenstorrent/tt-metal/issues/67736)).
 - The capture relies on counters 5 and 6 reading zero on the baby cores and on `mcountinhibit` leaving the counters running at reset, neither of which the public ISA states.
 - The MEM L1 read request and local cache hit events do not follow the core's own L1 reads while the L0 data cache is disabled, which is the firmware default.

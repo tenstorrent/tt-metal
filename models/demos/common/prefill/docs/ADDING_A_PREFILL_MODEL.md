@@ -296,7 +296,8 @@ forward then carries every chunk's MTP lookahead, chunk by chunk:
 
 A multimodal prompt holds one placeholder token per media token (an image's patches); an encoder service stores
 each item's embedding rows in the media embedding store (`models/common/multimedia_store/`) under a 32-byte media
-key. With `PREFILL_MEDIA_MAX_REFS > 0` (the engine must use the same value; adapters get it as `PrefillRunParams.media_max_refs`) the first rank's H2D metadata continues
+key. With `PREFILL_MEDIA_MAX_REFS > 0` (every rank and the engine must use the same value; adapters get it as
+`PrefillRunParams.media_max_refs`) the first rank's H2D metadata continues
 after the chunk records with up to that many `prefill_chunk.MediaRef(chunk_index, start_pos, end_pos, media_key)`
 records (layout in `prefill_chunk.py`). The runner decodes and validates them (`validate_media_refs`: chunk order,
 then position order, no overlaps) and passes them to the first rank's runtime as `media_refs=`: the forward's refs
