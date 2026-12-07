@@ -240,6 +240,10 @@ experts path 1.14 | 0.054 (21x; host plan 0.33), GR + inject 0.94 | 0.019 (49x),
 0.005), CCL 0.48, router + shared 0.25 | 0.008, PLE 0.08. Being built: MoE on-device plan + per-expert grouping +
 folded combine (bound -0.6 s, est 5-7 h), then GR + inject as one program (bound -0.6 s, est 5-6 h).
 
+Short-prompt TTFT, served 8 seats 262K release config (doc/PREFILL.md "Short-prompt TTFT"): 128 / 150 / 699 tokens
+0.466 / 0.484 / 0.494 s -> 0.243 / 0.256 / 0.282 s with lazy CB rebind + moe_dev_plan + gr_inj + descriptor cache (all
+default on; served_check ALL PASS), under the 340 ms functional line.
+
 ## 3. Served speed (vLLM)
 B=1 (serve_q4r_b1, before the park_l1 fix): 152 tok/s per user, TTFT 1.70 s (35-token prompt, park / restore and
 recapture included). Release config (MoE id dealing IDDEAL 08b0a65801c for B > 1, QSA tail remap on device QWEN4_TAIL_REMAP_DEV default on
