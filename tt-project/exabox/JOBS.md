@@ -324,3 +324,8 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 259845 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 08:05:57 PST | 12-06 08:31:37 PST | COMPLETED rc=0 | t1409 scoring 18 clips |
 | 260611 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 23:41:14 PST | 12-06 23:41:21 PST | COMPLETED rc=0 | task 1417 CPU pre-check: cores, memory, python, Hugging Face reach |
 | 260694 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-07 00:58:33 PST | 12-07 01:11:58 PST | COMPLETED rc=0 | t1422 scoring 18 clips |
+| 260790 | bh-glx-120-b04u02 | bh_wan_machines | cpu | 12-07 02:22:55 PST | 12-07 02:23:04 PST | COMPLETED rc=0 | task 1417 pre-check of bh-glx-120-b04u02 for a CPU render: cores, memory, free hugepages, network (seconds, no device) |
+| 260796 | bh-glx-120-b04u02 | bh_wan_machines | cpu | 12-07 02:23:04 PST | 12-07 02:23:12 PST | COMPLETED exit=0:0 | t1424 |
+| 260819 | bh-glx-120-b04u02 | bh_wan_machines | cpu | 12-07 02:32:23 PST | 12-07 02:32:32 PST | FAILED rc=8 | task 1420 seconds-long CPU-only pre-check: the node answers, CPUs, memory, hugepages |
+| 261090 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-07 03:58:40 PST | 12-07 04:09:45 PST | COMPLETED rc=0 | t1422 scoring 4 clips |
+| 261097 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-07 04:09:46 PST | - | RUNNING exit=0:0 | t1427 scoring 16 clips |
