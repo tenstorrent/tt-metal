@@ -28,7 +28,7 @@
 #include <thread>
 
 namespace tt::tt_metal::detail {
-// TT_METAL_EXECUTOR_THREADS caps the pool, e.g. for several device processes on one host (each compiles on it).
+// TT_METAL_EXECUTOR_THREADS sets the pool size, e.g. for several device processes on one host (each compiles on it).
 // Defined in rtoptions.cpp (RunTimeOptions::get_executor_threads).
 size_t executor_threads();
 

@@ -66,6 +66,15 @@ TEST(ExecutorTest, ThreadsEnvVar) {
         testing::ExitedWithCode(0),
         "");
     EXPECT_EXIT(exit_with_threads("8", 8), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(exit_with_threads("1", 1), testing::ExitedWithCode(0), "");
+
+    // With one worker, a task that waits on a nested task runs the nested one inline instead of deadlocking.
+    const auto exit_after_nested_on_one_worker = [] {
+        setenv("TT_METAL_EXECUTOR_THREADS", "1", 1);
+        detail::async([] { detail::async([] {}).get(); }).get();
+        std::exit(detail::GetExecutor().num_workers() == 1 ? 0 : 1);
+    };
+    EXPECT_EXIT(exit_after_nested_on_one_worker(), testing::ExitedWithCode(0), "");
 
     // TT_ASSERT_ABORT would turn the TT_FATAL into abort().
     const auto exit_on_rejected = [](const char* value) {
@@ -78,7 +87,7 @@ TEST(ExecutorTest, ThreadsEnvVar) {
         }
         std::exit(0);
     };
-    for (const char* value : {"0", "8x", "", "-1"}) {
+    for (const char* value : {"0", "8x", "", "-1", "99999999999999999999"}) {
         EXPECT_EXIT(exit_on_rejected(value), testing::ExitedWithCode(3), "") << "value \"" << value << "\"";
     }
 

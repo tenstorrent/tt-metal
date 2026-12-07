@@ -537,7 +537,8 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
 
 size_t RunTimeOptions::get_executor_threads() {
     // Like the trace allocation options, read before a MetalContext exists (the executor also serves host-only tensor
-    // conversion), so parsed once into a process-wide snapshot.
+    // conversion), so parsed once into a process-wide snapshot. A rejected value throws out of the initializer, which
+    // leaves `threads` (and GetExecutor's `exec`, built from it) uninitialized, so the next call parses it again.
     static const size_t threads = [] {
         const char* value = std::getenv("TT_METAL_EXECUTOR_THREADS");
         if (value == nullptr) {
@@ -782,9 +783,9 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Size of one process's host executor thread pool, e.g. for several device processes on one host.
         // Default: hardware_concurrency()
         // Usage: export TT_METAL_EXECUTOR_THREADS=8
-        // Parsed by get_executor_threads(), a process-wide snapshot; a value that is not a whole positive integer
-        // raises.
-        case EnvVarID::TT_METAL_EXECUTOR_THREADS: (void)get_executor_threads(); break;
+        // Parsed by get_executor_threads() at the executor's first use, a process-wide snapshot; a value that is not
+        // a whole positive integer raises there.
+        case EnvVarID::TT_METAL_EXECUTOR_THREADS: break;
 
         // TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
         // Maximum host memory bytes held by the pinned memory cache.
