@@ -224,4 +224,3 @@ jobs:
         shell:
           run:
             - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh
-

@@ -143,4 +143,3 @@ jobs:
             - >-
               TT_METAL_RESET_DEVICE_AFTER_HANG=1 pytest -v -s ./tools/tests/triage/
               --ignore=./tools/tests/triage/test_hang_report.py
-
