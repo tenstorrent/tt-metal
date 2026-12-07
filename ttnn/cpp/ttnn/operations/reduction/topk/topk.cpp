@@ -10,6 +10,7 @@
 #include "tt_stl/assert.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
@@ -609,6 +610,51 @@ std::vector<Tensor> topk(
         // If the output tensors were preallocated, they should already have
         // the correct shapes (validated above), so just return them as is.
         auto& [values, indices] = preallocated_output_tensors.value();
+        return {values, indices};
+    }
+
+    // A BFLOAT8_B row shares one exponent per 16 values, so the +/-inf pad fill cannot sit in a block next to real
+    // values: encoding zeroes it, and zeros then beat the real values. Select on a BFLOAT16 copy, whose reader fills
+    // the padding, and encode the selected values back once.
+    if (input_tensor.dtype() == DataType::BFLOAT8_B &&
+        input_tensor.logical_shape()[adjusted_dim] % tt::constants::FACE_WIDTH != 0) {
+        const Tensor decoded =
+            ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        if (!preallocated_output_tensors.has_value()) {
+            auto results = topk(
+                decoded,
+                k,
+                dim,
+                largest,
+                sorted,
+                memory_config,
+                sub_core_grids,
+                indices_tensor,
+                std::nullopt,
+                stable,
+                prefetcher_signal_id);
+            results[0] = ttnn::typecast(results[0], DataType::BFLOAT8_B, std::nullopt, std::nullopt, sub_core_grids);
+            return results;
+        }
+        auto& [values, indices] = *preallocated_output_tensors;
+        Tensor decoded_values = create_device_tensor(
+            TensorSpec(
+                values.logical_shape(),
+                TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), values.memory_config())),
+            values.device());
+        auto results = topk(
+            decoded,
+            k,
+            dim,
+            largest,
+            sorted,
+            memory_config,
+            sub_core_grids,
+            indices_tensor,
+            std::tuple<Tensor&, Tensor&>{decoded_values, indices},
+            stable,
+            prefetcher_signal_id);
+        ttnn::typecast(results[0], DataType::BFLOAT8_B, values.memory_config(), values, sub_core_grids);
         return {values, indices};
     }
 
