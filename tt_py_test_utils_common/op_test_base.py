@@ -380,8 +380,8 @@ class OpTestBase:
         return self.nd_core_translated[key]
 
     # Physical location of each device id, e.g. "UBB3 ASIC2 /dev/tenstorrent/17 0000:c2:00.0 board=0x47331831011
-    # tray T38S7TBA0080614002K ASIC ID 4CAFFE663B97A01C", read from the cluster descriptor metal is already using
-    # (same source as tt-triage's T<tray>:N<asic> labels); the tray serial from the BMC FRU (bmc_fru.read_fru).
+    # tray_serial=T38S7TBA0080614002K asic_id=0x4caffe663b97a01c", read from the cluster descriptor metal is already
+    # using (same source as tt-triage's T<tray>:N<asic> labels); the tray serial from the BMC FRU (bmc_fru.read_fru).
     # Never a "]": the ND summary line brackets it and the didt runner parses up to the first "]".
     def chip_locations(self):
         if self._chip_locations is None:
@@ -407,8 +407,8 @@ class OpTestBase:
             ids, host_line = chip_identities(list(self._chip_locations), cluster_yaml)
             logger.info(f"asic map: host {host_line}")
             for chip, ident in ids.items():
-                extra = [f"tray {ident['tray_serial']}" if ident.get("tray_serial") else None]
-                extra += [f"ASIC ID {ident['asic_id']}" if ident.get("asic_id") else None]
+                extra = [f"tray_serial={ident['tray_serial']}" if ident.get("tray_serial") else None]
+                extra += [f"asic_id={ident['asic_id']}" if ident.get("asic_id") else None]
                 self._chip_locations[chip] = " ".join([self._chip_locations[chip]] + [e for e in extra if e])
         return self._chip_locations
 

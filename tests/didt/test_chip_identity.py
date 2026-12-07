@@ -180,7 +180,7 @@ def test_chip_identities(fru_present):
         "asic_pos": 6,
         "tray_serial": "T38S7TBA0080614002K",
         "bdf": "0000:06:00.0",
-        "asic_id": "4CAFFE663B97A01C",
+        "asic_id": "0x4caffe663b97a01c",
     }
     assert ids[17]["ubb"] == 3 and ids[17]["tray_serial"] == "T38S7TBA0080614001V"
     # No asic_locations entry: the position is the bus low nibble.
@@ -189,12 +189,12 @@ def test_chip_identities(fru_present):
         "asic_pos": 1,
         "tray_serial": None,
         "bdf": "0000:81:00.0",
-        "asic_id": "00000000000000FF",
+        "asic_id": "0x00000000000000ff",
     }
     assert ids[99] == {"ubb": None, "asic_pos": None, "tray_serial": None, "bdf": None, "asic_id": None}
     assert host_line.endswith("system serial QTWS7TKC260200001 (FRU from ipmitool fru print)")
-    assert (
-        chip_identity.ident_str(ids[5]) == "UBB1 ASIC6 tray T38S7TBA0080614002K 0000:06:00.0 ASIC ID 4CAFFE663B97A01C"
+    assert chip_identity.ident_str(ids[5]) == (
+        "UBB1 ASIC6 tray_serial=T38S7TBA0080614002K 0000:06:00.0 asic_id=0x4caffe663b97a01c"
     )
     assert chip_identity.ident_str(ids[99]) == "asic unknown"
 
@@ -202,7 +202,7 @@ def test_chip_identities(fru_present):
 def test_chip_identities_without_fru(monkeypatch):
     monkeypatch.setattr(chip_identity, "read_fru", lambda: ("", "none (rc=1: sudo: a password is required)"))
     ids, host_line = chip_identity.chip_identities([5], CLUSTER_YAML)
-    assert ids[5]["tray_serial"] is None and ids[5]["asic_id"] == "4CAFFE663B97A01C"
+    assert ids[5]["tray_serial"] is None and ids[5]["asic_id"] == "0x4caffe663b97a01c"
     assert "system serial unknown (FRU from none (rc=1: sudo: a password is required))" in host_line
 
 

@@ -57,7 +57,7 @@ def chip_identities(chips, cluster_yaml=None):
                 "asic_pos": int(pos) if pos is not None else (bus & 0x0F if bus is not None else None),
                 "tray_serial": tray_serial(frus, ubb) if ubb else None,
                 "bdf": (desc.get("chip_pci_bdfs") or {}).get(k),
-                "asic_id": f"{int(uid, 0):016X}" if uid is not None else None,
+                "asic_id": f"0x{int(uid, 0):016x}" if uid is not None else None,
             }
         host_line = f"{host} system serial {system_serial(frus) or 'unknown'} (FRU from {source})"
     except Exception as e:
@@ -67,12 +67,12 @@ def chip_identities(chips, cluster_yaml=None):
 
 
 def ident_str(ident):
-    """One line for logs, e.g. UBB4 ASIC8 tray T38S7TBA... 0000:c6:00.0 ASIC ID 09D1..."""
+    """One line for logs, e.g. UBB4 ASIC8 tray_serial=T38S7TBA... 0000:c6:00.0 asic_id=0x09d1..."""
     if not ident:
         return "asic unknown"
     parts = [f"UBB{ident['ubb']} ASIC{ident['asic_pos']}" if ident.get("ubb") else None]
-    parts += [f"tray {ident['tray_serial']}" if ident.get("tray_serial") else None, ident.get("bdf")]
-    parts += [f"ASIC ID {ident['asic_id']}" if ident.get("asic_id") else None]
+    parts += [f"tray_serial={ident['tray_serial']}" if ident.get("tray_serial") else None, ident.get("bdf")]
+    parts += [f"asic_id={ident['asic_id']}" if ident.get("asic_id") else None]
     return " ".join(p for p in parts if p) or "asic unknown"
 
 
