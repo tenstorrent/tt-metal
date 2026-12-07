@@ -22,8 +22,14 @@ Checks (tools/mcast_safe_check.sh):
   Kernel cache confirms both variants compiled (MSAFE = 0u / 1u).
 - Traced cost (msafe_cost, snapshot de9db6bef9e, 12-07 12:13Z; test_decode_stack 40 layers + head, --fill, ctx 4096,
   --distinct for B > 1, 20 iters, one run per cell): B1 6037 -> 6049 us/step (+0.2 %), B8 12366 -> 12340 (-0.2 %);
-  both within run-to-run noise (1.1-1.5 %). B32 plain 29769 us/step; the job hit its 2400 s timeout before the B32
-  safe cell (rerun msafe_cost32).
+  both within run-to-run noise (1.1-1.5 %). B32 (msafe_cost32, snapshot 1a4d0cf3622, 14:22Z): 29776 -> 29134 us/step
+  (-2.2 %; the plain cell matches msafe_cost's 29769). No cost at B 1 / 8 / 32.
+- Default on: 1a4d0cf3622 (QMK_MCAST_SAFE=0 restores the plain multicasts).
+- CI GPQA-198 hang (agentic-models run 47818208647, B=16, image before the flip): triage check_cb_inactive shows core
+  5-2 NOC0 write cmd buf active (the GR S7 leader, same as A's dumps), 15-7 / 11-10 NOC0 read cmd buf active. The
+  hung step is a plain decode (16 x 1 token); the last prefill was ~7 s (~350 decode steps) before the stuck wait, so
+  the hang is not at the prefill -> decode handoff. CI sets TT_METAL_OPERATION_TIMEOUT_SECONDS=5: any device wait
+  > 5 s is declared a hang (a risk for long-context prefill chunks).
 
 ## Watchdog (survivability): serve_run.sh SERVE_WATCHDOG_S (opt-in)
 See the comment above watchdog() in tools/serve_run.sh. Progress = new lines in the adapter step log
