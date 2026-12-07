@@ -35,6 +35,7 @@ from ttml.common.utils import (
     resolve_pad_token_id,
     resolve_stop_token_ids,
     round_up_to_tile,
+    run_mode,
     validate_clip_grad_norm,
 )
 from ttml.modules import RunMode
@@ -110,14 +111,24 @@ class RolloutBackend:
     sampler: str
     in_process: bool
     weight_push_before_training: bool
+    # The sampler's log-probs differ from the trainer's at the same weights (another engine).
+    trainer_inference_mismatch: bool
     num_command_queues: int = 1
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(sampler="ttml", in_process=True, weight_push_before_training=False),
-    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True),
+    "ttml_in_process_sync": RolloutBackend(
+        sampler="ttml", in_process=True, weight_push_before_training=False, trainer_inference_mismatch=False
+    ),
+    "ttt_remote_sync": RolloutBackend(
+        sampler="ttt", in_process=False, weight_push_before_training=True, trainer_inference_mismatch=True
+    ),
     "ttt_remote_async": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
+        sampler="ttt",
+        in_process=False,
+        weight_push_before_training=True,
+        trainer_inference_mismatch=True,
+        num_command_queues=2,
     ),
 }
 
@@ -233,8 +244,8 @@ class GRPOConfig:
     gradient_accumulation_steps: int
     # Metrics are accumulated every step and emitted every ``logging_steps``
     # steps as an interval-mean (except ``min_completion_len``,
-    # ``max_completion_len``, ``logprob_mismatch_max`` and ``rollout_staleness_max``, ``lr`` where minimum,
-    # maximum, last value is emitted respectively).
+    # ``max_completion_len``, ``logprob_mismatch_max``, ``rollout_staleness_max`` and ``tis_weight_max``, ``lr`` where
+    # minimum, maximum, last value is emitted respectively).
     logging_steps: int
     output_dir: str
     checkpointing: bool
@@ -256,6 +267,12 @@ class GRPOConfig:
     # As TRL's ``mask_truncated_completions``: a completion that does not end with a stop token gets
     # no loss. Its reward still counts in the group mean of the advantages.
     mask_truncated_completions: bool = False
+    # How the loss corrects the gap between the rollout log-probs and the trainer's (see GRPO_TRAINER.md):
+    #   "ppo-is"        -> the PPO ratio is pi / pi_rollout.
+    #   "decoupled-tis" -> the trainer recomputes pi_prox once per generation batch; the PPO ratio is pi / pi_prox,
+    #                      and each token's loss is multiplied by min(pi_prox / pi_rollout, tis_cap).
+    importance_sampling: str = "ppo-is"
+    tis_cap: float = 2.0
     # LR schedule; values follow TRL's ``lr_scheduler_type``:
     #   "constant"             -> flat at base_lr; ``warmup_steps`` is ignored.
     #   "constant_with_warmup" -> linear warmup, then flat at base_lr.
@@ -367,6 +384,19 @@ class GRPOConfig:
                 f"grpo_config: 'rollout_backend' must be one of {list(ROLLOUT_BACKENDS)} "
                 f"(got {self.rollout_backend!r})."
             )
+        if self.importance_sampling not in ("ppo-is", "decoupled-tis"):
+            raise ValueError(
+                "grpo_config: 'importance_sampling' must be one of ['decoupled-tis', 'ppo-is'] "
+                f"(got {self.importance_sampling!r})."
+            )
+        if self.importance_sampling == "decoupled-tis":
+            if not self.backend.trainer_inference_mismatch:
+                raise ValueError(
+                    f"grpo_config: importance_sampling='decoupled-tis' needs a rollout_backend whose sampler is not "
+                    f"the trainer's model (got {self.rollout_backend!r})."
+                )
+            if not (math.isfinite(self.tis_cap) and self.tis_cap > 0.0):
+                raise ValueError(f"grpo_config: 'tis_cap' must be a finite number > 0 (got {self.tis_cap}).")
         if self.weight_sync_every < 1:
             raise ValueError(f"grpo_config: 'weight_sync_every' must be >= 1 (got {self.weight_sync_every}).")
         if self.backend.in_process and self.weight_sync_every != 1:
@@ -562,6 +592,7 @@ _AGG_POLICY: dict[str, str] = {
     "lr": "last",
     "logprob_mismatch_max": "max",
     "rollout_staleness_max": "max",
+    "tis_weight_max": "max",
 }
 
 
@@ -1093,6 +1124,11 @@ def clipping_stats(
     return np.abs(log_ratio[tokens]), clipped[tokens]
 
 
+def compute_tis_weights(old_np: np.ndarray, prox_np: np.ndarray, mask_np: np.ndarray, cap: float) -> np.ndarray:
+    """Per token ``min(pi_prox / pi_rollout, cap)`` from ``[B, Tp]`` negative log-probs; 0 where ``mask_np`` is 0."""
+    return np.minimum(np.exp(np.clip(old_np - prox_np, -20.0, 20.0)), cap) * mask_np
+
+
 def save_checkpoint(
     model: Any,
     step: int,
@@ -1442,6 +1478,7 @@ class GRPOTrainer:
         ddp_world_size: int = 1,
         loss_type: str = "grpo",
         max_completion_length: Optional[int] = None,
+        tis_weights: Optional[ttml.autograd.Tensor] = None,
     ) -> ttml.autograd.Tensor:
         """Compute the clipped GRPO surrogate loss.
 
@@ -1453,7 +1490,8 @@ class GRPOTrainer:
         normalise by the *per-device* completion count instead
         (``completions_batch_len / ddp_world_size``); the gradient averaging then
         restores the intended global-mean gradient. ``ddp_world_size`` is 1 when
-        DDP is disabled, leaving the single-device path unchanged.
+        DDP is disabled, leaving the single-device path unchanged. ``tis_weights``, when given, multiplies the term of
+        each token (decoupled TIS).
         """
         B_local, Tp = nlog_probs_old.shape()
         ratio = ttml.ops.unary.exp(nlog_probs_old - nlog_probs_new)
@@ -1471,6 +1509,8 @@ class GRPOTrainer:
             # Per-completion normalised weight: w[i,t] = mask[i,t] / max(sum_t(mask[i,t]), 1)
             tokens_per_completion = ttnn.maximum(ttnn.sum(mask_val, dim=1, keepdim=True), 1.0)
             weight_val = ttnn.div(mask_val, tokens_per_completion)
+        if tis_weights is not None:
+            weight_val = ttnn.multiply(weight_val, tis_weights.get_value())
         weight_tt = ttml.autograd.create_tensor(weight_val, requires_grad=False)
 
         weighted_surr = surr * weight_tt
@@ -1632,30 +1672,42 @@ class GRPOTrainer:
             ]
             self.metrics["rewards"] = rewards[:k].tolist()
 
-    def _record_clipping_stats(
-        self, micro_batch_logprobs: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
-    ) -> None:
-        """Write ``logprob_mismatch_{mean,max}`` and ``clip_frac`` over every completion token of the step.
+    def _record_clipping_stats(self, micro_batch_logprobs: List[Tuple[np.ndarray, ...]]) -> None:
+        """Write ``logprob_mismatch_{mean,max}``, ``clip_frac``, ``ppo_kl`` and the decoupled TIS metrics over every
+        completion token of the step.
 
-        Each entry is one micro-batch's ``(old_np, new_np, mask_np, adv_np)``, as :func:`clipping_stats` takes them.
+        Each entry is one micro-batch's ``(old_np, ppo_old_np, new_np, mask_np, adv_np, tis_np)``; ``ppo_old_np`` is
+        the PPO ratio's ``pi_old`` and ``tis_np`` is ``None`` with ``"ppo-is"``.
         """
-        stats = [clipping_stats(*mb, self.config.epsilon) for mb in micro_batch_logprobs]
-        mismatch = np.concatenate([m for m, _ in stats])
-        clipped = np.concatenate([c for _, c in stats])
+        eps = self.config.epsilon
+        mismatch = np.concatenate([clipping_stats(o, n, m, a, eps)[0] for o, _, n, m, a, _ in micro_batch_logprobs])
+        clipped = np.concatenate([clipping_stats(p, n, m, a, eps)[1] for _, p, n, m, a, _ in micro_batch_logprobs])
+        ppo_kl = np.concatenate([(n - p)[m > 0] for _, p, n, m, _, _ in micro_batch_logprobs])
         self.metrics["logprob_mismatch_mean"] = float(mismatch.mean()) if mismatch.size else 0.0
         self.metrics["logprob_mismatch_max"] = float(mismatch.max()) if mismatch.size else 0.0
         self.metrics["clip_frac"] = float(clipped.mean()) if clipped.size else 0.0
+        self.metrics["ppo_kl"] = float(ppo_kl.mean()) if ppo_kl.size else 0.0
+        if self.config.importance_sampling == "decoupled-tis":
+            gap = np.concatenate([np.abs(o - p)[m > 0] for o, p, _, m, _, _ in micro_batch_logprobs])
+            w = np.concatenate([t[m > 0] for _, _, _, m, _, t in micro_batch_logprobs])
+            self.metrics["prox_mismatch_mean"] = float(gap.mean()) if gap.size else 0.0
+            self.metrics["tis_weight_mean"] = float(w.mean()) if w.size else 1.0
+            self.metrics["tis_weight_max"] = float(w.max()) if w.size else 1.0
+            self.metrics["tis_truncated_frac"] = float((w >= self.config.tis_cap).mean()) if w.size else 0.0
 
     def _compute_advantages(self, rewards_np: np.ndarray) -> np.ndarray:
         """Group-relative advantages on host (per-prompt mean subtracted)."""
         return compute_advantages_host(rewards_np, self.config.num_generations)
 
-    def _optimize(self, batch: RolloutBatch, advantages_np: np.ndarray) -> None:
+    def _optimize(
+        self, batch: RolloutBatch, advantages_np: np.ndarray, prox_nlogs: Optional[List[np.ndarray]] = None
+    ) -> None:
         """Per-micro-batch forward-with-grad + GRPO loss + backward.
 
         ``pi_old`` comes from ``batch.logprobs`` (the sampler's per-token
         ``log pi_old``) and stays on the host until its micro-batch runs, so it
-        is fixed across ``num_iterations`` passes. Accumulates gradients across
+        is fixed across ``num_iterations`` passes. With ``prox_nlogs`` (decoupled TIS), ``pi_old`` is
+        ``prox_nlogs[i]`` and each token gets the weight of :func:`compute_tis_weights`. Accumulates gradients across
         the whole generation batch; does NOT call ``optimizer.step()`` — that is
         ``_apply_gradients``.
         """
@@ -1676,11 +1728,17 @@ class GRPOTrainer:
             loss_mask_rows = None if loss_mask is None else loss_mask[rows]
             inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
+            ppo_old_np, tis_np = old_np, None
+            if prox_nlogs is not None:
+                ppo_old_np = prox_nlogs[i]
+                tis_np = compute_tis_weights(old_np, ppo_old_np, mask_np, self.config.tis_cap)
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
-            self._compute_loss_and_backward(nlog_new, mask_np, old_np, advantages_np[rows], global_len)
+            self._compute_loss_and_backward(
+                nlog_new, mask_np, ppo_old_np, advantages_np[rows], global_len, tis_np=tis_np
+            )
             new_np = nlog_new.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer)
             deallocate_tensors([nlog_new])
-            micro_batch_logprobs.append((old_np, new_np, mask_np, advantages_np[rows]))
+            micro_batch_logprobs.append((old_np, ppo_old_np, new_np, mask_np, advantages_np[rows], tis_np))
         self._record_clipping_stats(micro_batch_logprobs)
 
     def _compute_policy_nlog_probs(self, inputs: np.ndarray, targets: np.ndarray) -> ttml.autograd.Tensor:
@@ -1691,6 +1749,18 @@ class GRPOTrainer:
             self.model, inputs, targets, mapper=self._batch_layout.mapper, temperature=self.config.temperature
         )
 
+    def _compute_prox_nlog_probs(self, batch: RolloutBatch) -> List[np.ndarray]:
+        """``-log pi`` of each micro-batch at the current weights, with no gradient: ``pi_prox`` of decoupled TIS."""
+        prox_nlogs = []
+        with run_mode(self.model, RunMode.EVAL), no_grad():
+            for p, c in iter_micro_batch(batch.prompts, batch.completions, self._completions_per_microbatch):
+                inputs, targets, _, _ = layout_microbatch(p, c, self._pad_token)
+                nlog = self._compute_policy_nlog_probs(inputs, targets)
+                prox_nlogs.append(nlog.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer))
+                deallocate_tensors([nlog])
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+        return prox_nlogs
+
     def _compute_loss_and_backward(
         self,
         nlog_new: ttml.autograd.Tensor,
@@ -1698,6 +1768,7 @@ class GRPOTrainer:
         old_np: np.ndarray,
         adv_slice: np.ndarray,
         global_len: int,
+        tis_np: Optional[np.ndarray] = None,
     ) -> None:
         """One autograd transaction: upload advantages, ``pi_old`` and the
         completion mask, build the clipped GRPO surrogate on ``nlog_new``,
@@ -1717,6 +1788,12 @@ class GRPOTrainer:
             mask_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16, self._batch_layout.mapper
         )
         mask.set_requires_grad(False)
+        tis = None
+        if tis_np is not None:
+            tis = ttml.autograd.Tensor.from_numpy(
+                tis_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.BFLOAT16, self._batch_layout.mapper
+            )
+            tis.set_requires_grad(False)
 
         new_val = nlog_new.get_value()
         nlog_old = ttml.autograd.Tensor.from_numpy(old_np, new_val.layout, new_val.dtype, self._batch_layout.mapper)
@@ -1735,10 +1812,11 @@ class GRPOTrainer:
             ddp_world_size=self._batch_layout.grad_sync_world_size,
             loss_type=self.config.loss_type,
             max_completion_length=self.config.max_completion_length,
+            tis_weights=tis,
         )
         loss.backward(retain_graph=False)
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        deallocate_tensors([nlog_old, mask, adv_ttml, loss])
+        deallocate_tensors([nlog_old, mask, adv_ttml, loss, tis])
 
     def _apply_gradients(self) -> None:
         """Grad sync + ``on_before_optimizer_step`` + optional grad clip +
@@ -1866,6 +1944,11 @@ class GRPOTrainer:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
                 advantages_np = self._compute_advantages(scored.rewards)
+                prox_start = time.perf_counter()
+                prox_nlogs = None
+                if self.config.importance_sampling == "decoupled-tis":
+                    prox_nlogs = self._compute_prox_nlog_probs(scored.rollout)
+                self.metrics["prox_time_s"] = time.perf_counter() - prox_start
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:
@@ -1877,11 +1960,12 @@ class GRPOTrainer:
                             "rollout_wait_s": 0.0,
                             "weight_sync_time_s": 0.0,
                             "rollouts_dropped": 0,
+                            "prox_time_s": 0.0,
                         }
                         self._step_start_time = time.perf_counter()
                     staleness = self.global_step - scored.rollout.weight_version
                     self.metrics["rollout_staleness_mean"] = self.metrics["rollout_staleness_max"] = staleness
-                    self._optimize(scored.rollout, advantages_np)
+                    self._optimize(scored.rollout, advantages_np, prox_nlogs)
                     self._apply_gradients()
                     self.global_step += 1
                     self._publish_step_metrics()

@@ -229,11 +229,13 @@ def patch_llama_weight_loading(monkeypatch, tmp_path_factory):
 
 @pytest.mark.requires_device
 @pytest.mark.parametrize(
-    "lr_scheduler_type, warmup_steps, use_clip_grad_norm, gradient_accumulation_steps, expected_first_lr_scale",
+    "lr_scheduler_type, warmup_steps, use_clip_grad_norm, gradient_accumulation_steps, expected_first_lr_scale, "
+    "importance_sampling",
     [
-        ("constant", 0, False, 1, 1.0),
-        ("cosine", 0, True, 2, 1.0),
-        ("constant_with_warmup", 2, False, 1, 0.5),
+        ("constant", 0, False, 1, 1.0, "ppo-is"),
+        ("cosine", 0, True, 2, 1.0, "ppo-is"),
+        ("constant_with_warmup", 2, False, 1, 0.5, "ppo-is"),
+        ("constant", 0, False, 2, 1.0, "decoupled-tis"),
     ],
 )
 def test_grpo_trainer_one_step_smoke(
@@ -244,6 +246,7 @@ def test_grpo_trainer_one_step_smoke(
     use_clip_grad_norm,
     gradient_accumulation_steps,
     expected_first_lr_scale,
+    importance_sampling,
 ):
     """Two GRPO optimizer steps on a tiny random-init Llama.
 
@@ -270,6 +273,8 @@ def test_grpo_trainer_one_step_smoke(
         lr_scheduler_type=lr_scheduler_type,
         use_clip_grad_norm=use_clip_grad_norm,
     )
+    # GRPOConfig rejects decoupled-tis for the in-process backend; set it after the check to run the real recompute.
+    grpo_cfg.importance_sampling = importance_sampling
 
     tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
     user_prompts = ["What is 1+1?", "Name a color.", "Name a fruit.", "What is 2+2?"]
@@ -367,6 +372,11 @@ def test_grpo_trainer_one_step_smoke(
     ):
         assert key in metrics, f"missing metric {key}"
         assert np.isfinite(metrics[key]), f"metric {key} is not finite: {metrics[key]}"
+    if importance_sampling == "decoupled-tis":
+        assert recorder.first_step_metrics["clip_frac"] == 0.0
+        assert abs(recorder.first_step_metrics["ppo_kl"]) < 1e-2
+        assert 0.0 < metrics["tis_weight_mean"] <= grpo_cfg.tis_cap
+        assert metrics["prox_time_s"] > 0.0
 
     step_time_s = recorder.final_step_time_s
     assert step_time_s is not None, "missing metric step_time_s"
@@ -773,7 +783,7 @@ def test_layout_microbatch_applies_loss_mask():
 def test_optimize_gives_loss_mask_to_the_loss(monkeypatch):
     masks = []
     monkeypatch.setattr(
-        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n: masks.append(m)
+        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n, **kwargs: masks.append(m)
     )
     monkeypatch.setattr(
         GRPOTrainer,
@@ -799,6 +809,47 @@ def test_optimize_gives_loss_mask_to_the_loss(monkeypatch):
     )
     trainer._optimize(batch, np.zeros(2, dtype=np.float32))
     np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 0.0, 1.0, 0.0]] * 2)
+
+
+def test_optimize_decoupled_tis_uses_prox_as_pi_old(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        GRPOTrainer,
+        "_compute_loss_and_backward",
+        lambda self, nlog_new, m, old, adv, n, tis_np=None: calls.append((old, tis_np)),
+    )
+    prox = [np.zeros((2, 32), np.float32)]
+    prox[0][:, 1:4] = [0.4, 1.2, 3.0]
+    monkeypatch.setattr(
+        GRPOTrainer,
+        "_compute_policy_nlog_probs",
+        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: prox[0].copy()),
+    )
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = _remote_grpo_config(importance_sampling="decoupled-tis")
+    trainer.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
+    trainer._optimizer = SimpleNamespace(zero_grad=lambda: None)
+    trainer._batch_layout = SimpleNamespace(composer=None)
+    trainer._completions_per_microbatch = 2
+    trainer._pad_token = 0
+    trainer.metrics = {}
+    batch = RolloutBatch(
+        weight_version=0,
+        prompts=[[1, 2], [1, 2]],
+        completions=[[3, 4, 5], [3, 4, 5]],
+        logprobs=np.full((2, 4), -1.5, dtype=np.float32),
+    )
+    trainer._optimize(batch, np.array([1.0, -1.0], dtype=np.float32), prox)
+
+    old, tis_np = calls[0]
+    np.testing.assert_array_equal(old, prox[0])
+    expected_w = np.minimum(np.exp(1.5 - prox[0][:, 1:4]), 2.0)
+    np.testing.assert_allclose(tis_np[:, 1:4], expected_w, rtol=1e-6)
+    assert trainer.metrics["clip_frac"] == 0.0 and trainer.metrics["ppo_kl"] == 0.0
+    assert trainer.metrics["tis_weight_max"] == pytest.approx(2.0)
+    assert trainer.metrics["tis_weight_mean"] == pytest.approx(expected_w.mean(), rel=1e-6)
+    assert trainer.metrics["tis_truncated_frac"] == pytest.approx(2 / 6)
+    assert trainer.metrics["prox_mismatch_mean"] == pytest.approx(np.abs(1.5 - prox[0][:, 1:4]).mean(), rel=1e-6)
 
 
 def test_mask_truncated_zeroes_completions_without_a_stop_token():
@@ -952,6 +1003,8 @@ def test_grpo_config_rejects_invalid_lr_and_clip(expect_error, override, message
     [
         ({"loss_type": "dapo"}, "'loss_type' must be one of"),
         ({"max_completion_length": 0}, "'max_completion_length' must be > 0"),
+        ({"importance_sampling": "tis"}, "'importance_sampling' must be one of"),
+        ({"importance_sampling": "decoupled-tis"}, "needs a rollout_backend whose sampler is not the trainer's model"),
     ],
 )
 def test_grpo_config_rejects_invalid_loss_settings(expect_error, override, message):
@@ -1016,6 +1069,21 @@ def test_grpo_config_accepts_remote_weight_sync_schedule(
     assert cfg.weight_sync_every == weight_sync_every
 
 
+@pytest.mark.parametrize("tis_cap", [0.0, -1.0, float("nan"), float("inf")])
+def test_grpo_config_rejects_bad_tis_cap(expect_error, tis_cap):
+    with expect_error(ValueError, "'tis_cap' must be a finite number > 0"):
+        _remote_grpo_config(importance_sampling="decoupled-tis", tis_cap=tis_cap)
+
+
+@pytest.mark.parametrize("rollout_backend, max_staleness", [("ttt_remote_sync", 0), ("ttt_remote_async", 1)])
+def test_grpo_config_checks_tis_cap_only_for_decoupled_tis(rollout_backend, max_staleness):
+    assert GRPOConfig(**_HOST_GRPO_CONFIG, tis_cap=0.0).importance_sampling == "ppo-is"
+    cfg = _remote_grpo_config(
+        rollout_backend=rollout_backend, max_staleness=max_staleness, importance_sampling="decoupled-tis"
+    )
+    assert cfg.tis_cap == 2.0
+
+
 def test_validate_clip_grad_norm_rejects_sharded_params(monkeypatch, expect_error):
     from ttml.common.utils import validate_clip_grad_norm
 
@@ -1077,14 +1145,35 @@ _BEHAVIOR_LOGPROB = -0.5
 _BASE_LR = 1.0
 
 
-def _run_train_loop_on_host(monkeypatch, num_batches=1):
+class _FakeModel:
+    def __init__(self):
+        self.mode = RunMode.TRAIN
+
+    def get_run_mode(self):
+        return self.mode
+
+    def set_run_mode(self, mode):
+        self.mode = mode
+
+    def modules(self):
+        return [self]
+
+
+def _run_train_loop_on_host(monkeypatch, num_batches=1, **config):
     """Run ``GRPOTrainer.train()`` on host fakes: ``num_batches`` scored batches of 2 prompts x 2 generations,
     ``num_iterations=2``, a checkpoint every step. The fake scheduler halves the LR each step."""
     from ttml.trainers import GRPOMonitor
     from ttml.trainers.grpo_trainer.rollout_batch_source import ScoredRolloutBatch
 
     run = SimpleNamespace(
-        clock=0.0, batches_drawn=0, events=[], pi_old=[], saved_lrs=[], metrics_by_step={}, update_weights_steps=[]
+        clock=0.0,
+        batches_drawn=0,
+        events=[],
+        pi_old=[],
+        saved_lrs=[],
+        metrics_by_step={},
+        update_weights_steps=[],
+        forward_modes=[],
     )
     monkeypatch.setattr(grpo_trainer_module, "time", SimpleNamespace(perf_counter=lambda: run.clock))
 
@@ -1142,11 +1231,13 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1):
         run.saved_lrs.append(kwargs["learning_rate"])
         run.clock += _SAVE_CHECKPOINT_TIME_S
 
-    cfg = GRPOConfig(**{**_HOST_GRPO_CONFIG, "num_iterations": 2, "checkpointing": True, "checkpoint_interval": 1})
+    cfg = GRPOConfig(
+        **{**_HOST_GRPO_CONFIG, "num_iterations": 2, "checkpointing": True, "checkpoint_interval": 1, **config}
+    )
     optimizer, monitor = _Optimizer(), _Monitor(cfg)
 
     def fake_build_policy(self, transformer_config, device_config, dataset_func):
-        self.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
+        self.model = _FakeModel()
         self.tokenizer = _IdsTokenizer()
         self._batch_layout = SimpleNamespace(
             fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None
@@ -1162,13 +1253,17 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1):
     monkeypatch.setattr(grpo_trainer_module, "is_rollout_rank", lambda config: False)
     monkeypatch.setattr(GRPOTrainer, "_build_policy", fake_build_policy)
     monkeypatch.setattr(
-        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n: run.pi_old.append(old)
-    )
-    monkeypatch.setattr(
         GRPOTrainer,
-        "_compute_policy_nlog_probs",
-        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
+        "_compute_loss_and_backward",
+        lambda self, nlog_new, m, old, adv, n, tis_np=None: run.pi_old.append((old, tis_np)),
     )
+
+    def fake_policy_nlog_probs(self, inputs, targets):
+        grad_mode = ttml.autograd.AutoContext.get_instance().get_gradient_mode()
+        run.forward_modes.append((self.model.get_run_mode(), grad_mode))
+        return SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32))
+
+    monkeypatch.setattr(GRPOTrainer, "_compute_policy_nlog_probs", fake_policy_nlog_probs)
     monkeypatch.setattr(grpo_trainer_module, "save_checkpoint", fake_save_checkpoint)
 
     GRPOTrainer(
@@ -1187,9 +1282,26 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1):
 def test_train_loop_reuses_pi_old_across_mini_epochs(monkeypatch):
     run = _run_train_loop_on_host(monkeypatch)
     assert run.batches_drawn == 1
-    mini_epoch_1_pi_old, mini_epoch_2_pi_old = run.pi_old
+    (mini_epoch_1_pi_old, _), (mini_epoch_2_pi_old, _) = run.pi_old
     # With num_iterations > 1, pi_old must not be recomputed between mini-epochs.
     np.testing.assert_array_equal(mini_epoch_1_pi_old, mini_epoch_2_pi_old)
+
+
+def test_train_loop_decoupled_tis_recomputes_prox_once_per_batch(monkeypatch):
+    run = _run_train_loop_on_host(
+        monkeypatch,
+        num_batches=2,
+        rollout_backend="ttt_remote_sync",
+        remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=1, max_seq_len=64),
+        importance_sampling="decoupled-tis",
+    )
+    eval_forwards = [mode for mode in run.forward_modes if mode != (RunMode.TRAIN, ttml.autograd.GradMode.ENABLED)]
+    assert eval_forwards == [(RunMode.EVAL, ttml.autograd.GradMode.DISABLED)] * 2
+    assert run.forward_modes[0] == eval_forwards[0]
+    (old_1, w_1), (old_2, w_2) = run.pi_old[:2]
+    np.testing.assert_array_equal(old_1, old_2)
+    np.testing.assert_array_equal(w_1, w_2)
+    assert [m["prox_time_s"] for m in run.metrics_by_step.values()][1::2] == [0.0, 0.0]
 
 
 def test_train_loop_updates_weights_once_per_batch_except_the_last(monkeypatch):
@@ -1239,6 +1351,17 @@ def test_clipping_stats_counts_tokens_whose_clipped_term_is_the_min():
     np.testing.assert_array_equal(clipped, [True, False, True, False])
 
 
+def test_compute_tis_weights_identity_and_cap():
+    from ttml.trainers.grpo_trainer.grpo_trainer import compute_tis_weights
+
+    mask = np.array([[1, 1, 0], [1, 0, 0]], dtype=np.float32)
+    old = np.array([[0.5, 2.0, 9.0], [1.0, 3.0, 0.0]], dtype=np.float32)
+    np.testing.assert_array_equal(compute_tis_weights(old, old, mask, 2.0), mask)
+    np.testing.assert_allclose(compute_tis_weights(old, old - np.log(5.0), mask, 2.0), 2.0 * mask)
+    w = compute_tis_weights(old, old + 40.0, mask, 2.0)
+    assert np.all(np.isfinite(w)) and np.all(w[mask > 0] > 0.0)
+
+
 def test_train_loop_step_time_includes_checkpoint(monkeypatch):
     step_1, step_2 = _run_train_loop_on_host(monkeypatch).metrics_by_step.values()
     assert step_1["step_time_s"] == _GENERATE_TIME_S + _SAVE_CHECKPOINT_TIME_S + _ON_SAVE_TIME_S
@@ -1282,8 +1405,9 @@ def test_compute_policy_nlog_probs_divides_logits_by_temperature(temperature):
 
 
 @pytest.mark.requires_device
+@pytest.mark.parametrize("with_tis", [False, True])
 @pytest.mark.parametrize("loss_type", ["grpo", "dr_grpo"])
-def test_compute_grpo_loss_matches_numpy(loss_type):
+def test_compute_grpo_loss_matches_numpy(loss_type, with_tis):
     B, Tp, max_completion_length, global_len, eps = 2, 32, 16, 4, 0.2
     rng = np.random.default_rng(0)
     bf16 = lambda x: torch.from_numpy(x.astype(np.float32)).bfloat16().float().numpy()
@@ -1293,6 +1417,7 @@ def test_compute_grpo_loss_matches_numpy(loss_type):
     mask[0, 3:8] = 1.0
     mask[1, 3:15] = 1.0
     adv = np.array([1.0, 0.5], dtype=np.float32)
+    tis = bf16(rng.uniform(0.0, 2.0, size=(B, Tp))) * mask if with_tis else np.ones((B, Tp), np.float32)
 
     def constant(x, layout):
         tensor = ttml.autograd.Tensor.from_numpy(x, layout, ttnn.DataType.BFLOAT16)
@@ -1310,10 +1435,11 @@ def test_compute_grpo_loss_matches_numpy(loss_type):
         eps,
         loss_type=loss_type,
         max_completion_length=max_completion_length,
+        tis_weights=constant(tis, ttnn.Layout.ROW_MAJOR) if with_tis else None,
     )
 
     ratio = np.exp(old - new)
-    surr = np.minimum(ratio * adv[:, None], np.clip(ratio, 1 - eps, 1 + eps) * adv[:, None]) * mask
+    surr = np.minimum(ratio * adv[:, None], np.clip(ratio, 1 - eps, 1 + eps) * adv[:, None]) * mask * tis
     if loss_type == "grpo":
         expected = -(surr.sum(axis=1) / mask.sum(axis=1)).sum() / global_len
     else:
