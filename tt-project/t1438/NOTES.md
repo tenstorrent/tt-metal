@@ -51,3 +51,24 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
 - prep1438 (the small dry run on blx04) still runs from run 5207: its first forward took 22.8 min at 4 threads and all four
   noise draws were equal; `post1438.sh` on the twin waits behind it for the task's one fasth3-cpu place.
 - prog1438 ended with go1438b; the o569 progress line for the start is recorded by hand in run 5238.
+
+## Added 10:20 PST (run 5259, the spec's update qwait-1438-own)
+- Checked at 10:10-10:15 PST: chain go1438c alive (pid 4122070, child bash 4122072, `ttp detach --check` says running); on
+  yyz2-c28u08 the render (python pid 286898) is alive, 150 GB in use, 370 GB available, load 29; forward 1 block 36 of 50
+  at 10:10:51 PST. Rate: 93.2 s a block, about 78 min a forward.
+- Estimates: forward 1 ends about 10:33 PST (the watcher posts `RATE:` within 4 min of it); 4 forwards about 14:26 PST; the
+  final decode about 46 min more; CLIP-POSTED about 15:40 PST; the three other decodes about 17:30 PST on the box; chain
+  end about 18:15-18:30 PST. An early rate note and an o569 progress line were posted at 10:16 PST.
+- The chain log's "Broken pipe" and "Connection refused" (port 2246) lines were one short ssh drop; the watcher read the box
+  again afterwards.
+- New wait probe `tt-project/t1438/probe1438.sh clip|all [CAP_EPOCH] [RATE_BY_EPOCH]` (read-only, local files, under a
+  second). Besides CLIP-POSTED, DRY-FAILED, the chain's rc file and `ttp detach --check` (0 or 4) it wakes when the
+  watcher's last read shows the render's process gone before DONE (a reboot or a kill leaves no rc file on the box, which the
+  watcher alone would read as running for ever), when no transformer block was logged for 45 min, when the watcher has not
+  read the box for 60 min, when no RATE was posted by RATE_BY, and at CAP. After a DRY-FAILED wake: `touch
+  /home/smarton/fasth3/data/t1438/DRY-FAILED.seen` so the probe stops passing on it.
+  Wake after CLIP-POSTED hands off on `probe1438.sh all <cap>` (cap about 19:30 PST = 1796700600).
+- Small dry run on blx04 (256x448, 124 frames): its 4 forwards ended 10:11:58 PST (22.8, 26.4, 27.6, 43.8 min), final
+  latents written; its decode, held row and the decode after the last forward were starting. No prep.ok or DRY-FAILED yet.
+  It proves the tail of ref1438.py before the box reaches it (about 14:26 PST). If it fails: forwards saved on the box stay
+  valid; fix the tool, copy it to the box, rerun the tail with `--replay-only`.
