@@ -617,8 +617,8 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t weights_k_down,
     tt::tt_metal::DataType weights_dtype,
     const std::optional<tt::tt_metal::Tile>& weights_tile) {
-    using OperationType = ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::
-        UnifiedRoutedExpertFfnDeviceOperation;
+    using OperationType =
+        ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::UnifiedRoutedExpertFfnDeviceOperation;
     // Checked here, not in validate_on_program_cache_miss, so it also runs on cache hits: the reader uses
     // x_row_index's DRAM address on x's chips, so an index tensor on another mesh device reads unrelated memory.
     if (x_row_index.has_value()) {
@@ -637,8 +637,8 @@ ttnn::Tensor unified_routed_expert_moe(
         }
     }
     // Weights stored in transposed tiles (ttnn.Tile(..., transpose_tile=True)): the matmuls transpose each weight tile
-    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Table-addressed weights are byte buffers, so
-    // weights_tile describes them. The program hash holds only the setting, so every weight tensor's tile is checked
+    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. Table-addressed weights are byte buffers,
+    // so weights_tile describes them. The program hash holds only the setting, so every weight tensor's tile is checked
     // here, on cache hits too: a cached program would otherwise transpose a weight stored in normal tiles (or the
     // reverse). All or nothing, and the whole tile (faces and within them).
     const bool weights_tile_transposed =
@@ -651,6 +651,20 @@ ttnn::Tensor unified_routed_expert_moe(
                  {"gate_proj", gate_projs}, {"up_proj", up_projs}, {"down_proj", down_projs}}) {
             for (size_t e = 0; e < weights.size(); ++e) {
                 const auto& tile = weights[e].tensor_spec().tile();
+                // The factory sizes the weight CB pages with tt::tile_size, i.e. a 32x32 tile of 16x16 faces: a weight
+                // in any other tile shape would not match those pages. Checked here so cache hits are covered too.
+                TT_FATAL(
+                    tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
+                        tile.get_face_shape()[0] == tt::constants::FACE_HEIGHT &&
+                        tile.get_face_shape()[1] == tt::constants::FACE_WIDTH,
+                    "{}[{}] tile ({}) must be {}x{} with {}x{} faces",
+                    name,
+                    e,
+                    tile,
+                    tt::constants::TILE_HEIGHT,
+                    tt::constants::TILE_WIDTH,
+                    tt::constants::FACE_HEIGHT,
+                    tt::constants::FACE_WIDTH);
                 TT_FATAL(
                     tile.get_transpose_within_face() == weights_tile_transposed &&
                         tile.get_transpose_of_faces() == weights_tile_transposed,

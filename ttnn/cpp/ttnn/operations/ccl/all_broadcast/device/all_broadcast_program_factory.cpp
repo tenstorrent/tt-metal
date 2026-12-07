@@ -57,7 +57,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         input_tensor, sender_device_coord, -1, operation_attributes.topology, operation_attributes.cluster_axis);
     TT_FATAL(forward_coord.has_value() || backward_coord.has_value(), "DEBUG: forward_coord or backward_coord is null");
 
-    bool sharded = input_tensor.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED;
     bool tilized = input_tensor.layout() == ttnn::TILE_LAYOUT;
 
     uint32_t num_width_shards = 1;
@@ -188,11 +187,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     writer_compile_args.insert(writer_compile_args.end(), mcast_forward_args.begin(), mcast_forward_args.end());
     writer_compile_args.insert(writer_compile_args.end(), mcast_backward_args.begin(), mcast_backward_args.end());
     const auto& output_tensor = output_tensors[ring_index];
-    // The kernels address interleaved and sharded tensors through TensorAccessor. A sharded writer
-    // addresses the output with the input's shard layout, as the legacy ShardedAddrGen path did.
+    // The kernels address interleaved and sharded tensors through TensorAccessor.
     tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(sharded ? input_tensor.buffer() : output_tensor.buffer())
-        .append_to(writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
 
     // Build kernel descriptors.  Push them onto desc.kernels NOW (before the
     // per-link runtime-args loop) so we can refer to them by stable index for

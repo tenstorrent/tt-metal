@@ -27,3 +27,9 @@ dashboards:
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-doc
+      - job: check-metal-kernel-count
+      - job: check-forbidden-imports
+      - job: check-symlinks-valid
+      - job: check-sweeps-workflow
+      - job: check-interleaved-addr-gen-usage
+      - job: check-docker-bake-ci

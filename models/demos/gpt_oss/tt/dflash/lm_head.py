@@ -17,8 +17,8 @@ import ttnn
 
 from ..fused_decode.config import LM_HEAD_DECODE_WEIGHT_DTYPE
 from ..fused_decode.stream import as_stream_tensor, linear_stream_rows, mark_cache_built, stream_linear_layout
-from ..weight_source import dense_rounded_tag, env_path
 from ..fused_decode.terminal import MASK
+from ..weight_source import dense_rounded_tag, env_path
 
 TILE = ttnn.TILE_SIZE
 

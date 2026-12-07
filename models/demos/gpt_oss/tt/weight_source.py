@@ -9,8 +9,9 @@ a local path or a Hugging Face Hub location at a pinned revision:
     hf://<owner>/<repo>@<revision>[/<path in the repo>]
 
 A Hub location is downloaded once into the Hub cache (huggingface_hub; HF_TOKEN for private repos) and its local path
-returned: the directory's files for a directory, the file for a path ending in a file suffix. The revision is required,
-so a later upload cannot change what a run loads.
+returned: the directory's files for a directory, the file for a path ending in a file suffix. The revision is required
+and must be a full commit hash (40 hex digits), not a branch or tag: the weight caches are named by the location as
+given, so a revision that can move would leave caches built from other weights under the same name.
 
 With HF_HUB_OFFLINE=1 (as a tt-model container serves) a location not yet in the cache is downloaded by a child process
 with HF_HUB_OFFLINE cleared, into the same cache; huggingface_hub reads that switch once at import, so this process
@@ -20,6 +21,7 @@ cannot clear it for itself. Later runs find the files in the cache and download 
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -33,6 +35,8 @@ def _parse(value):
     name, at, revision = name_rev.partition("@")
     if not (owner and name and at and revision):
         raise ValueError(f"{value!r}: expected hf://<owner>/<repo>@<revision>[/<path>]")
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError(f"{value!r}: the revision must be a full commit hash (40 hex digits), not a branch or tag")
     return f"{owner}/{name}", revision, path.strip("/")
 
 

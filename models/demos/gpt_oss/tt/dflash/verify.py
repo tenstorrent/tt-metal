@@ -86,6 +86,13 @@ def _exact_split_stream(dtype):
     return is_split and ranks is not None and ranks > 0
 
 
+def _split_ranks(dtype):
+    """The exact routed ranks of a "split_r<k>" decode expert stream (k), else None."""
+    from ..fused_decode import mxfp4_split as ms
+
+    return ms.split_spec(dtype)[1]
+
+
 class FusedVerify:
     def __init__(self, model, page_table, kv_cache, rows=8, capture_layers=(1, 6, 11, 16, 21)):
         """model: the fused-decode gpt-oss Model (one user); page_table: its [1, blocks] INT32 page table (torch);
@@ -201,8 +208,9 @@ class FusedVerify:
         #   transposed: the GPTQ-rounded native streams (GPT_OSS_DECODE_SPLIT_NATIVE: plain BFP4 bytes in transposed
         #               tiles; the union kernels read them with W_TRANSPOSED);
         #   split:      the exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS, "split_r<k>", k > 0): exact MXFP4
-        #               split parts + a GPTQ-rounded part; the union experts that are some row's top-1 read the exact
-        #               parts (fused_decode/union.py split=True), the others the rounded part.
+        #               split parts + a GPTQ-rounded part; as one-user decode, each row reads its top-1 expert
+        #               exactly and its other experts rounded (fused_decode/union.py split=True: an exact and a
+        #               rounded union entry for an expert that is both).
         self.w_transposed, self.w_split = {}, {}
         for li, L in enumerate(self.layers):
             e = L.mlp.experts
@@ -219,6 +227,13 @@ class FusedVerify:
                     f"other streams (gate|up {dw.gate_up_dtype}, down {dw.down_dtype})"
                 )
             assert native[0] == native[1] and split[0] == split[1], f"layer {li}: gate|up / down of different layouts"
+            if split[0] and any(_split_ranks(d) != 1 for d in dts):
+                # the router marks only each row's top-1 expert exact (MOE_EXACT_TOP1, stream_linear_writer.cpp),
+                # while decode reads k ranks exactly
+                raise NotImplementedError(
+                    f"DFlash verify reads the exact parts of each row's top-1 expert only, but layer {li} holds exact "
+                    f"top-k streams with k > 1 (gate|up {dw.gate_up_dtype}, down {dw.down_dtype})"
+                )
             self.w_transposed[li], self.w_split[li] = native[0], split[0]
             if split[0]:
                 self.down_bal[li], plan = load_decode_down_bal_split(

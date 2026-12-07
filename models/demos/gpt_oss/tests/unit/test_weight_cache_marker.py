@@ -366,3 +366,14 @@ def test_routed_checkpoint_marker_without_layout_is_ep(tmp_path):
     ep = _args(tmp_path, routed="1", tp_stream_layers=[])
     assert ep._routed_prefill_weights_version() == "1:ep"
     assert ep.weight_cache_is_complete("bf8")
+
+
+@pytest.mark.parametrize("revision", ["main", "v1.0", "110a7d8d"])
+def test_hub_location_needs_commit_hash(revision, expect_error):
+    # the caches are named by the location as given: a branch, tag or short hash could move under the same name
+    from models.demos.gpt_oss.tt import weight_source
+
+    with expect_error(ValueError, "full commit hash"):
+        weight_source.resolve(f"hf://o/r@{revision}/experts")
+    sha = "110a7d8d43e2a0ec9ac12bea3f6b681e2c2d0961"
+    assert weight_source._parse(f"hf://o/r@{sha}/experts") == ("o/r", sha, "experts")
