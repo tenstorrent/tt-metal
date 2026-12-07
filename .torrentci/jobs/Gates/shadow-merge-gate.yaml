@@ -91,6 +91,16 @@ dashboards:
       - job: llk-perf-merge-gate-p150b-g4
         when:
           changed: [llk-perf]
+      # llk-perf-merge-gate-measure, wormhole legs.
+      - job: llk-perf-merge-gate-n150-g1
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-n150-g2
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-n150-g3
+        when:
+          changed: [llk-perf]
       - job: check-symlinks-valid
       - job: check-sweeps-workflow
       - job: check-interleaved-addr-gen-usage
