@@ -67,7 +67,7 @@ match byte for byte; otherwise the accuracy check is named.
 |---|---|---|---|---|---|
 | 0 | production baseline | - | - | 170.6 ms | - |
 | 1 | fused mHC mix + collapse kernels (generic_op) | `V41_MHC_FUSED_MIX=1 V41_MHC_FUSED_COLLAPSE=1` | `jw_mhc_mix.py`, `jw_mhc_bf.py`, `jw_mhc_wsum.py`, `block.py` | 159.9 ms | PCC-checked (`test_jw_mhc_*`) |
-| 2 | GPTQ-rounded bfp4 routed experts (encoder) | `V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=<store>` | `moe.py`, `jw_gptq_store.py`, `tools/jw_prefill_opt/jw_gptq_run.py` | 149.5 ms | MMLU 90.13 = bfp8's 90.13 |
+| 2 | GPTQ-rounded bfp4 routed experts (encoder) | `V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=hf` (section 3f) | `moe.py`, `jw_gptq_store.py`, `tools/jw_prefill_opt/jw_gptq_run.py` | 149.5 ms | MMLU 90.13 = bfp8's 90.13 |
 | 3 | tuned attention matmul program configs (on your serving runtime: 32K prompt 2.68 -> 2.64 s mean, -1.6%) | `JW_MM_TUNED=1` | `jw_mm_tuned.py` (installed by `prefill.py`), sweep in `test_jw_attn_mm_tune.py` | 144.0 ms | default fidelity (HiFi2) |
 | 4 | native sliding-window SDPA | `V41_SWA_NATIVE=1` | `heavily_compressed_attention.py` | 142.6 ms | PCC-checked |
 | 5 | ND-sharded routed-expert weights (the interleaved bfp4 stream was request-issue-bound) | `V41_EXPERT_ND_SHARDED=1` | `moe.py`, `tt_routed_expert.py` | 139.2 ms | bit-identical |
@@ -168,12 +168,19 @@ next-token distribution from the exact (MXFP4 checkpoint) model:
 
 Where it is: Hugging Face, public repo [`jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts`](https://huggingface.co/jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts).
 `layers_00-19/` (143 GB) is what this runner uses; `layers_20-39/` (143 GB) is the same fit for the decoder layers
-(for a bfp4 decoder or the decode ring). Download the encoder half and point the flag at it:
+(for a bfp4 decoder or the decode ring). The runner can fetch it itself:
 
 ```bash
+# downloads layers_00-19/ into the Hugging Face cache (HF_HOME) on the first build that converts the routed experts
+V41_PREFILL_GPTQ_STORE=hf
+# or download it yourself and point the flag at the folder
 hf download jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts --include "layers_00-19/*" --local-dir <dir>
 V41_PREFILL_GPTQ_STORE=<dir>/layers_00-19
 ```
+
+`hf` means `hf:jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts/layers_00-19` (`_JW_GPTQ_HF` in `tt/v41/moe.py`);
+`hf:<org>/<repo>/<folder>` picks another store. Once the ttnn weight cache is complete, later launches load the cache
+and never touch the store.
 
 Rebuild (tools in this folder; CPU steps at `nice 19`):
 
@@ -196,8 +203,9 @@ PREFILL_FABRIC_MODE=2d_torus_xy V41_MOE_ROW_RING=1 V41_MOE_COL_RING=1
 V41_MHC_FUSED_MIX=1 V41_MHC_FUSED_COLLAPSE=1 V41_MHC_BF16_STACK=1 V41_MHC_TAIL_CHAIN=1 V41_SWA_NATIVE=1
 V41_EXPERT_ND_SHARDED=1 V41_MOE_RS_ASYNC=1 V41_PARTIAL_ROPE=1 V41_HYBRID_T=128 JW_BC_CORES=auto V41_COMPRESS_FAST=1
 JW_MM_TUNED=1   # tuned attention matmul configs (tt/v41/jw_mm_tuned.py, installed when prefill.py is imported)
-# GPTQ-bfp4 encoder experts (the ttnn weight cache is built from the store on first launch)
-V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=<GPTQ store dir> V41_WEIGHT_CACHE=<writable cache dir>
+# GPTQ-bfp4 encoder experts: the Dec 7 store from Hugging Face (section 3f); the ttnn weight cache is built from it on
+# first launch, so use a fresh cache dir (an older GPTQ cache holds the Dec 4 codes)
+V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=hf V41_WEIGHT_CACHE=<fresh writable cache dir>
 # every attention layer traced, including a sparse chunk 0
 PREFILL_V41_A3=1 PREFILL_V41_A3_SWA=1 JW_A3_RATE1=1 JW_A3_REINDEX=1 PREFILL_V41_A3_CHUNK0=1 JW_C0_ALT_TRACE=1
 # static-replica EPLB
@@ -209,8 +217,8 @@ Keep OFF: `V41_ENGRAM_FP8UP` (prefill about 2 x slower on KMD 2.11.0), `JW_PCR_C
 `JW_SCORE_CLAMP` and the `JW_C0_SINGLE_MAXL` guard (both superseded by `JW_PRECREATE_WQB`).
 
 Artifacts:
-- GPTQ store (routed experts on the bfp4 grid, 143 GB): use the Dec 7 store (section 3f), on Hugging Face and at
-  `/mnt/nvme0/jerrywang/jwq/gptq/dec_dev0` on tt-galaxy-42. The Dec 4 store is still at
+- GPTQ store (routed experts on the bfp4 grid, 143 GB): use the Dec 7 store (section 3f), on Hugging Face at
+  [`jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts`](https://huggingface.co/jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts) (`layers_00-19/`) and at `/mnt/nvme0/jerrywang/jwq/gptq/dec_dev0` on tt-galaxy-42. The Dec 4 store is still at
   `/mnt/nvme0/jerrywang/jwq/gptq/ttnn_bfp4_1017` on tt-galaxy-40 and tt-galaxy-42.
 - The ttnn caches I used (also on .40 / .42 under `/mnt/nvme0/jerrywang/sd/`): `v41p_gptq/8x4` (encoder, GPTQ-bfp4),
   `v41p_local/8x4` (a local copy of your `v41p_1017_weight_cache/8x4`, decoder), `v41p_eplb1a` (EPLB slots).

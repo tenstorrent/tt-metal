@@ -28,16 +28,34 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 
 
 _JW_STORE = [None, False]
+# JW: the Dec 7 chip-calibrated GPTQ store (tools/jw_prefill_opt/README.md section 3f); the encoder layers 0-19 are in
+# layers_00-19/, the decoder layers 20-39 in layers_20-39/.
+_JW_GPTQ_HF = "jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts/layers_00-19"
+
+
+def _jw_gptq_hf(spec: str) -> str:
+    """``hf`` -> the Dec 7 store's encoder half; ``hf:<org>/<repo>/<subdir>`` -> that folder of a Hugging Face model repo.
+    Downloads only that folder (143 GB for the default) into the Hugging Face cache (``HF_HOME``) and returns its path."""
+    from huggingface_hub import snapshot_download
+
+    parts = (_JW_GPTQ_HF if spec == "hf" else spec[3:]).strip("/").split("/")
+    repo, sub = "/".join(parts[:2]), "/".join(parts[2:])
+    root = Path(snapshot_download(repo, allow_patterns=[f"{sub}/*"] if sub else None))
+    return str(root / sub) if sub else str(root)
 
 
 def _jw_gptq_store():
-    """JW: V41_PREFILL_GPTQ_STORE=<dir> (jw_gptq_store format, layer_L.pt) -> routed experts from GPTQ-rounded weights."""
+    """JW: V41_PREFILL_GPTQ_STORE=<dir> (jw_gptq_store format, layer_L.pt) -> routed experts from GPTQ-rounded weights.
+    ``hf`` (or ``hf:<org>/<repo>/<subdir>``) fetches the store from Hugging Face first (``_jw_gptq_hf``); only the first
+    build that converts the routed experts reads it, later launches load the ttnn weight cache."""
     d = os.environ.get("V41_PREFILL_GPTQ_STORE")
     if not d:
         return None
     if not _JW_STORE[1]:
         from . import jw_gptq_store as gs
 
+        if d == "hf" or d.startswith("hf:"):
+            d = _jw_gptq_hf(d)
         st = gs.Store(d)
         st.layers = lambda _d=d: {int(f.stem.split("_")[1]) for f in Path(_d).glob("layer_*.pt")}
         _JW_STORE[0], _JW_STORE[1] = st, True
