@@ -276,7 +276,10 @@ opens, naming every field that differs:
 Everything else may change on resume: the run's length, the validation and checkpoint cadence, the LR schedule, the
 optimizer's hyperparameters, the loss, accumulation, clipping, the runner, the mesh. A state at or past the run's last
 step is reported: the run has nothing left to train. `keep_last` and `keep_best` rotate the checkpoints after each save;
-the newest is always kept, so a run can resume.
+the newest is always kept, so a run can resume. A checkpoint ranks only by a metric measured at its own step, so
+`keep_best` by `val_loss` is refused before a device opens when no step the run saves is one it validates, and a
+`best_metric` the trainer doesn't record (`train_loss`, `val_loss`, or one a callback has set) is logged as a warning at
+the first save: without either, `keep_best` would keep only the newest and delete the rest.
 
 ## Callbacks
 

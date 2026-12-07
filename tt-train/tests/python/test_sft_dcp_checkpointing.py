@@ -11,6 +11,7 @@ parallel over two devices resumes on one, its state resharded.
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import partial
 from types import SimpleNamespace
@@ -213,6 +214,15 @@ def test_keep_best_ranks_by_a_metric_a_callback_sets(tmp_path):
     _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[Score()]).train()
     assert sorted(os.listdir(tmp_path)) == ["step_0000002", "step_0000004"]
     assert dcp.read_header(str(tmp_path / "step_0000002"))["metrics"]["score"] == 9.0
+
+
+def test_keep_best_by_a_metric_the_trainer_does_not_record_is_warned_about_once(tmp_path, caplog):
+    io = DcpCheckpointing(keep_best=1, best_metric="val_los")
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        _trainer(_model(seed=0), tmp_path, io, save_interval=1, eval_interval=2).train()
+    warned = [r.getMessage() for r in caplog.records if "best_metric 'val_los' is not a metric" in r.getMessage()]
+    assert len(warned) == 1, warned
+    assert os.listdir(tmp_path) == [dcp.step_dir_name(STEPS)], "nothing ranks: only the newest stays"
 
 
 def test_the_pickle_default_is_deprecated(tmp_path):

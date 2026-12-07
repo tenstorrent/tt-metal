@@ -16,13 +16,15 @@ A checkpoint with the dcp state (``state/``: every ``tt`` one, and a ``peft`` or
 one a run resumes from. Its header records what the run that saved it must share with a run that resumes it
 (``resume_identity``): a run resumes from the newest such checkpoint in its ``checkpoint_dir`` only when that record
 matches its config, which it checks from the header alone, before a device opens. ``keep_last`` and ``keep_best``
-rotate the checkpoints after each save.
+rotate the checkpoints after each save. ``keep_best`` by ``val_loss`` is refused before a device opens when no step
+the run saves is one it validates: no checkpoint would rank.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 from dataclasses import dataclass
@@ -33,6 +35,7 @@ import ttml.distributed_checkpointing as dcp
 from ttml.trainers import DcpCheckpointing
 
 if TYPE_CHECKING:
+    from .config import RunSettings
     from .data import DatasetProvider
     from .model import BuiltModel, ModelProvider
     from .sft import SFTSettings
@@ -115,6 +118,19 @@ def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
     return [] if saved == now else [f"{field}: {saved!r} when it was saved, {now!r} now"]
 
 
+def validated_save(
+    eval_interval: int, eval_on_end: bool, save_every: Optional[int], save_last: bool, total_steps: int
+) -> bool:
+    """Whether a run of *total_steps* validates a step it saves, which is where a ``val_loss`` ranks a checkpoint: a
+    step on both intervals, or the last step when it is both validated (at the end, or on the interval) and saved."""
+    every = save_every or 0
+    if eval_interval and every and math.lcm(eval_interval, every) <= total_steps:
+        return True
+    last_validated = eval_on_end or bool(eval_interval and total_steps % eval_interval == 0)
+    last_saved = save_last or bool(every and total_steps % every == 0)
+    return last_validated and last_saved
+
+
 class Checkpoints:
     """A run's checkpoints: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader`` (``load``), and
     the state to resume from (``find_resume``). Made with no device open: it refuses a format the model can't be
@@ -129,6 +145,7 @@ class Checkpoints:
         self.base_model = self.settings.base_model_name_or_path or model.base_model
         self.built: Optional["BuiltModel"] = None
         self.dataset: Optional["DatasetProvider"] = None
+        self._metric_checked = False  # whether best_metric was checked against the trainer's metrics (first save)
         fmt = self.settings.format
         if fmt in ("peft", "hf") and not getattr(model, "exports_hf", False):
             raise ValueError(
@@ -175,6 +192,28 @@ class Checkpoints:
             )
         return latest
 
+    def check_ranking(self, run: "RunSettings", validates: bool, total_steps: int) -> None:
+        """Refuse ``keep_best`` by ``val_loss`` when no checkpoint the run saves is validated (*validates*: the data
+        has validation examples): none would rank, and each rotation would keep only the newest (and ``keep_last``'s),
+        deleting the rest. Runs with no device open."""
+        settings = self.settings
+        if settings.keep_best is None or settings.best_metric != "val_loss":
+            return
+        if not validates:
+            why = "the data has no validation examples"
+        elif not (run.eval_interval or run.eval_on_end):
+            why = "it never validates: training_config.eval_every is 0 and sft_config.eval_on_end is false"
+        elif not validated_save(run.eval_interval, run.eval_on_end, settings.every, settings.save_last, total_steps):
+            why = f"none of the steps it saves in its {total_steps} steps is one it validates"
+        else:
+            return
+        raise ValueError(
+            "training_config.sft_config.checkpoint.keep_best ranks checkpoints by val_loss, but no checkpoint this run "
+            f"saves is validated ({why}): none would rank, and keep_best would keep only the newest, deleting the rest. "
+            "Validate a step the run saves (training_config.eval_every, sft_config.eval_on_end), or rank by another "
+            "best_metric."
+        )
+
     def _state_io(self, trainer: Any) -> DcpCheckpointing:
         """Saves and restores the dcp state: what the run trains (a LoRA run's adapters, or every weight), the
         optimizer state, the data position and the generators, with ``resume_identity`` in the header."""
@@ -185,7 +224,7 @@ class Checkpoints:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
         from ttml.export import export_hf
         from ttml.models.peft import export_peft
-        from ttml.trainers.dcp_checkpointing import measured_at, recorded_metrics, tt_metal_version
+        from ttml.trainers.dcp_checkpointing import measured_at, recorded_metrics, tt_metal_version, unrecorded_metric
 
         settings, built = self.settings, self.built
         step = int(trainer.step)
@@ -221,6 +260,10 @@ class Checkpoints:
         metadata = getattr(self.dataset, "metadata", None)
         if callable(metadata) and (metadata := metadata()):
             (directory / DATASET_METADATA).write_text(json.dumps(metadata, indent=2) + "\n")
+        if settings.keep_best is not None and not self._metric_checked:
+            self._metric_checked = True  # at the run's first save
+            if (problem := unrecorded_metric(trainer, settings.best_metric)) is not None:
+                logger.warning("training_config.sft_config.checkpoint.%s", problem)
         if settings.keep_last is not None or settings.keep_best is not None:
             self._rotate()
         return str(directory)
