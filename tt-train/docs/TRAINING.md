@@ -214,6 +214,53 @@ transformer_config: {max_sequence_length: 512}
 
 `ttml.training.registered_components()` lists what a config can name once the plug-ins are loaded.
 
+## Presets
+
+A preset is how to train a model on a kind of hardware with a method: the part of the config that depends on those
+and not on the job (the mesh and its parallelism, the implementation and runner, the precision), and the limits it was
+run at. A job (the data, the hyperparameters, the run length, validation and checkpoints) is laid over it:
+
+```yaml
+# tt-train/configs/training_presets/llama_3_2_1b/p150_lora.yaml
+preset:
+  name: llama-3.2-1b/p150-lora
+  models: [meta-llama/Llama-3.2-1B, meta-llama/Llama-3.2-1B-Instruct]
+  device_type: p150
+  method: lora                      # lora: sft_config.lora is set; full: every weight trains
+  limits:                           # the largest job it was run at
+    max_sequence_length: 2048       # transformer_config.max_sequence_length
+    max_tokens_per_device: 4096     # training_config.batch_size per data-parallel device, times that length
+device_config:
+  mesh_shape: [1, 1]
+transformer_config:
+  runner_type: memory_efficient
+```
+
+```bash
+python -m ttml.training --list-presets
+python -m ttml.training --preset llama-3.2-1b/p150-lora job.yaml
+```
+
+A preset sets `device_config`, `transformer_config.model_type` and `runner_type`, and `training_config.precision`,
+and nothing else. `ttml.training.apply_preset(name, job)` lays a job over it with no device, before anything is
+downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset doesn't cover, whose
+method isn't the preset's, or that is longer or wider than its limits. `find_presets(model, device_type, method)` finds
+the presets for a deployment, which is how a training server picks one.
+
+The built-in presets are the files under `tt-train/configs/training_presets`; a plug-in registers its own with
+`ttml.training.register_preset(path_or_mapping)`. `tests/e2e/test_training_presets.py` runs every built-in preset of
+the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls:
+what a preset's limits claim is what it ran.
+
+| Preset | Mesh | Limits (sequence, tokens a device) |
+|---|---|---|
+| `llama-3.2-1b/p150-lora`, `p300-lora`, `p300x2-lora` | one chip | 2048, 4096 |
+| `llama-3.2-1b/p150-full`, `p300-full`, `p300x2-full` | one chip | 2048, 2048 |
+| `llama-3.1-8b/p150-lora`, `p300-lora`, `p300x2-lora` | one chip | 1024, 2048 |
+| `llama-3.1-8b/p300x2-full` | 4 chips, FSDP | 1024, 1024 |
+
+All of them run `memory_efficient` (gradient checkpointing).
+
 ## Bringing up a model
 
 A HuggingFace model of a type ttml doesn't build yet:
@@ -227,6 +274,8 @@ A HuggingFace model of a type ttml doesn't build yet:
 4. `ttml.models.from_hf(directory, ...)` builds and loads it; compare its logits with `transformers`'.
 5. Fine-tune it: `python -m ttml.training recipe.yaml --plugin <your plug-in>`. The checks, the checkpoints (PEFT
    adapters and HF models from the same layout), resume and the training server come with it.
+6. Register a preset for each kind of hardware and method it trains on, from the plug-in, with the limits it was run
+   at: a training server deployed on that hardware offers it.
 
 ## The run
 
