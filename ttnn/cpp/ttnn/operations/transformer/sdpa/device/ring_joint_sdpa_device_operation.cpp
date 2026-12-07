@@ -666,6 +666,28 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             args.ccl_core_grid_offset.y >= args.program_config.value().compute_with_storage_grid_size.y,
             "SDPA coregrid overlaps with AllGather coregrid (row-major)");
     }
+    // sub_core_grids: the grid rectangle plus extra worker cores. The all-gather takes 2 cores per link (one per ring
+    // direction) from ccl_core_grid_offset, along the allocation order.
+    if (const auto& sub_core_grids = args.program_config->sub_core_grids; sub_core_grids.has_value()) {
+        const CoreCoord grid = args.program_config->compute_with_storage_grid_size;
+        const CoreCoord device_grid = input_tensor_q.device()->compute_with_storage_grid_size();
+        TT_FATAL(
+            sub_core_grids->contains(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})),
+            "program_config.sub_core_grids must contain the compute_with_storage_grid_size rectangle {}",
+            grid);
+        const uint32_t ccl_cores = 2 * args.all_gather_operation_attributes.num_links;
+        const CoreCoord offset = args.ccl_core_grid_offset;
+        for (const auto& c : tt::tt_metal::corerange_to_cores(*sub_core_grids, std::nullopt, true)) {
+            if (c.x < grid.x && c.y < grid.y) {
+                continue;
+            }
+            TT_FATAL(c.x < device_grid.x && c.y < device_grid.y, "SDPA worker core {} is not on the device", c);
+            const bool in_ccl = strategy == ttnn::ccl::CoreAllocationStrategy::COL_MAJOR
+                                    ? (c.x == offset.x && c.y >= offset.y && c.y < offset.y + ccl_cores)
+                                    : (c.y == offset.y && c.x >= offset.x && c.x < offset.x + ccl_cores);
+            TT_FATAL(!in_ccl, "SDPA worker core {} overlaps the all-gather's cores", c);
+        }
+    }
 
     // Validate joint strategy is 'rear'
     TT_FATAL(args.joint_strategy == "rear", "Joint strategy must be 'rear'. Got: {}", args.joint_strategy);
