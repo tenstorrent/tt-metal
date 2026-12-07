@@ -5,10 +5,9 @@
 """
 Program-cache hits of the ternary ops (where, addcmul, lerp).
 
-On a hit, TernaryProgramFactory::override_runtime_arguments rebuilds the per-core runtime args and re-applies them
-only when they differ from the ones the cached program holds; otherwise it returns only the tensor arguments.
-These tests reuse one cache entry across calls that must change the args (a new scalar, the same volume in another
-shape) and calls that must not (in-place vs out-of-place, moved buffers), and compare every call with torch.
+On a hit, TernaryProgramFactory::override_runtime_arguments rebuilds every per-core runtime arg and the tensor
+arguments. These tests reuse one cache entry across calls that must change the args (a new scalar, the same volume in
+another shape) and calls that must not (in-place vs out-of-place, moved buffers), and compare every call with torch.
 
 Fields excluded from the hash and carried in runtime args:
 - scalar_input_a / scalar_input_b: the compute kernel's scalar_arg (where TTS/TST, addcmul value, lerp weight)
@@ -139,8 +138,7 @@ def test_ternary_cache_hit_same_volume_other_shape(device, isolate_program_cache
 @pytest.mark.parametrize("op", OPS)
 @pytest.mark.parametrize("sharded", [False, True], ids=["dram", "l1_height_sharded"])
 def test_ternary_cache_hit_moved_buffers(device, isolate_program_cache, op, sharded):
-    """Equal per-core args at new addresses: a hit that skips the args must still re-bind every tensor, and a
-    preallocated output too."""
+    """Equal per-core args at new addresses: a hit must re-bind every tensor, and a preallocated output too."""
     # A preallocated sharded output takes its own program for where and addcmul: see the test below.
     preallocate = not sharded or op == "lerp"
     shape = (1, 1, 256, 256)

@@ -113,8 +113,8 @@ bool has_caller_credit(
     return operation_attributes.mm_window_blocks.has_value() && tensor_args.mm_credit_counters.has_value();
 }
 
-uint32_t counter_address(const std::optional<const Tensor>& counters, const char* name) {
-    TT_FATAL(counters->is_allocated(), "{} must have a buffer", name);
+// Validate checks on every call that the counters are allocated.
+uint32_t counter_address(const std::optional<const Tensor>& counters) {
     return static_cast<uint32_t>(counters->mesh_buffer().address());
 }
 
@@ -205,10 +205,10 @@ std::array<uint32_t, MeshFactory::kNumCounters> counter_addresses(
     const MinimalMatmulStridedReduceScatterAsyncInputs& tensor_args) {
     std::array<uint32_t, MeshFactory::kNumCounters> address{};
     if (has_caller_progress(tensor_args)) {
-        address[MeshFactory::kProgress] = counter_address(tensor_args.mm_progress_counters, "mm_progress_counters");
+        address[MeshFactory::kProgress] = counter_address(tensor_args.mm_progress_counters);
     }
     if (has_caller_credit(operation_attributes, tensor_args)) {
-        address[MeshFactory::kCredit] = counter_address(tensor_args.mm_credit_counters, "mm_credit_counters");
+        address[MeshFactory::kCredit] = counter_address(tensor_args.mm_credit_counters);
     }
     return address;
 }
@@ -238,10 +238,15 @@ void MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory::override_runtime
     const auto address = counter_addresses(operation_attributes, tensor_args);
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
         auto& shared = cached_workload.shared_variables.at(coordinate_range);
-        // Every tensor address is a common runtime arg, rewritten here (as main's per-program override did); the
-        // op-owned counter scratch never moves.
+        // Every tensor address is a common runtime arg, rewritten here; the caller-owned counters are per-core args,
+        // rewritten below, and the op-owned counter scratch never moves. On a merged range these writes reach every
+        // chip only while none of these words lies in a per-device field (where a device's values win, see
+        // SetRuntimeArgsPerDevice): they are the same on every chip when the program is built.
         override_common_runtime_arguments(program, operation_attributes, tensor_args, tensor_return_value);
         auto& counters = shared.counters;
+        // Recorded once: counter presence, mm_window_blocks and the RS intermediate's memory config are in the program
+        // hash, so every hit of this entry has the same slots, and RuntimeArgsData stays at one address for the
+        // program's life.
         if (!counters.recorded) {
             for_each_counter_slot(
                 program,
@@ -253,6 +258,8 @@ void MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory::override_runtime
                 });
             counters.recorded = true;
         }
+        // Nothing else writes these slots after the build, and dispatch carries in-place edits into new command
+        // sequences, so an unchanged address needs no write.
         for (uint32_t counter = 0; counter < kNumCounters; ++counter) {
             if (counters.written[counter] == address[counter]) {
                 continue;

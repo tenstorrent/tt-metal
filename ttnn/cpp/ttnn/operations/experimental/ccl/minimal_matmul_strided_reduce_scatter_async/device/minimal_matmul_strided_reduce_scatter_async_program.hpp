@@ -54,6 +54,9 @@ struct MinimalMatmulStridedReduceScatterAsyncAdapterOperation {
 // The descriptor workload plus, per cached program, the slots of the caller-owned progress and credit counters: a cache
 // hit rewrites a counter slot only when its address changes, instead of walking every reader and matmul core of every
 // program. The common runtime args and these values are the same on every chip, so one patch serves a merged range.
+// A hit re-applies none of the adapter's buffer bindings: every tensor address is a common runtime arg rewritten by
+// override_runtime_arguments, and the counters are the per-core slots recorded here, so a Buffer* added to any
+// kernel's args must be patched there too.
 struct MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory {
     using descriptor_adapter_t = ttnn::device_operation::MeshDeviceOperationAdapter<
         detail::MinimalMatmulStridedReduceScatterAsyncAdapterOperation>::
@@ -83,5 +86,8 @@ struct MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory {
         const MinimalMatmulStridedReduceScatterAsyncInputs& tensor_args,
         std::vector<Tensor>& tensor_return_value);
 };
+
+static_assert(
+    ttnn::device_operation::MeshWorkloadFactoryConcept<MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory>);
 
 }  // namespace ttnn::experimental::prim

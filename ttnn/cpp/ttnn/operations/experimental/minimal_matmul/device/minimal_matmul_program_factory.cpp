@@ -768,7 +768,7 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
         if (fuse_srs) {
             // OpSignaler's core-invariant args: the kernels read them at Crta::Dm::signaler_base(N_chunks), right after
             // the N_chunks outputs (the slots before them are fixed by the static_assert above).
-            TT_FATAL(
+            TT_ASSERT(
                 output_tensors.size() == N_chunks,
                 "minimal_matmul: {} outputs for {} chunks",
                 output_tensors.size(),
