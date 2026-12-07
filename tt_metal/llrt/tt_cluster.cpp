@@ -413,9 +413,10 @@ void Cluster::assign_mem_channels_to_devices(
 }
 
 void Cluster::get_metal_desc_from_tt_desc() {
-    // UMD uses arch-default soc descriptors on silicon, and on a ttsim image that ships no soc_descriptor.yaml, so
-    // device_descriptor_file_path is empty until we set it on a copy (public field on tt::umd::SocDescriptor) for
-    // metal_SocDescriptor's dram_views YAML load.
+    // UMD leaves device_descriptor_file_path empty when it uses an arch-default soc descriptor (silicon, or a ttsim
+    // image that ships no soc_descriptor.yaml); only then is it set, on a copy (public field on tt::umd::SocDescriptor),
+    // for metal_SocDescriptor's dram_views YAML load. A descriptor UMD loaded from a YAML, as for IP clients'
+    // silicon, keeps its own path.
     std::string default_dram_metadata_yaml;
     if (this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) {
         default_dram_metadata_yaml = get_soc_description_file(this->arch_, this->target_type_, rtoptions_);
@@ -439,8 +440,8 @@ void Cluster::get_metal_desc_from_tt_desc() {
     }
     for (const auto& id : this->driver_->get_target_device_ids()) {
         tt::umd::SocDescriptor umd_soc = this->driver_->get_soc_descriptor(id);
-        if (this->target_type_ == TargetDevice::Silicon ||
-            (this->target_type_ == TargetDevice::Simulator && umd_soc.device_descriptor_file_path.empty())) {
+        if ((this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) &&
+            umd_soc.device_descriptor_file_path.empty()) {
             umd_soc.device_descriptor_file_path = default_dram_metadata_yaml;
         }
         std::optional<uint64_t> dram_view_size_limit;
