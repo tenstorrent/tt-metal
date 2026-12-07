@@ -96,6 +96,8 @@ class FuserConfig(TestConfig):
         self.global_config = global_config
         self.operand_registry = operand_registry
         self._kernel_sources = None
+        # the pack thread's LLK_UNPACK_TO_DEST_ANY (TestConfig.build_elfs) follows the FPU nodes' unpack_to_dest, on every arch
+        self.unpack_to_dest = self._pipeline_unpack_to_dest(self.pipeline)
 
         if self.global_config.architecture is None:
             self.global_config.architecture = self.CHIP_ARCH
@@ -109,6 +111,14 @@ class FuserConfig(TestConfig):
             for operation in self.pipeline
         ]
         self._validate_pack_sfpu_formats()
+
+    @staticmethod
+    def _pipeline_unpack_to_dest(pipeline: List[L1Operation]) -> bool:
+        return any(
+            isinstance(node, FpuNode) and bool(node.unpack_to_dest.value)
+            for operation in pipeline
+            for node in operation.math_nodes
+        )
 
     def _configure_unpack_to_dest_sync(self) -> None:
         config = self.global_config

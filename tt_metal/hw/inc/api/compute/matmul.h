@@ -12,7 +12,6 @@
 #ifdef ARCH_BLACKHOLE
 #include "llk_size_mode.h"
 #include "llk_math_matmul_phases.h"
-#include "llk_matmul_forms.h"
 #endif
 #include "llk_assert.h"
 #include "sanitizer/api.h"

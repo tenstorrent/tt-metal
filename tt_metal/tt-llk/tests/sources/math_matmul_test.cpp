@@ -59,6 +59,35 @@ constexpr bool matmul_bias_write = false;
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+#if defined(ARCH_BLACKHOLE) && (defined(MATMUL_ROW_LE_8) || defined(MATMUL_TRUE_MAIN))
+// main's mask of 8 tiles (the DEST capacity when it holds fewer)
+constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() < 8 ? get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() : 8;
+#elif defined(ARCH_BLACKHOLE)
+constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_PACK_KEYS)
+// the cells that unpack per row, matmul_block's rule (matmul.h llk_matmul_unhoist_cell)
+constexpr bool matmul_unhoist_k = ckernel::matmul_unhoist_cell(
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf,
+    is_fp32_dest_acc_en,
+    MATMUL_KEY_IN1,
+    MATMUL_KEY_IN0,
+    MATMUL_OUT_FORMAT,
+    MATMUL_PK_RT,
+    MATMUL_PK_CT,
+    MATMUL_PK_KT);
+#else
+constexpr bool matmul_unhoist_k = false;
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORCE_FORM_CHAR)
+constexpr bool matmul_hoist_rows = MATMUL_FORCE_FORM_CHAR == 'h' || MATMUL_FORCE_FORM_CHAR == 'R';
+#elif defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_hoist_rows =
+    unpack_AB_matmul_hoist_rows<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() && !matmul_unhoist_k;
+#elif defined(ARCH_BLACKHOLE)
+constexpr bool matmul_hoist_rows = unpack_AB_matmul_hoist_rows<MATH_FIDELITY, dest_sync>();
+#endif
 #include "llk_unpack_common.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -88,13 +117,40 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B           = params.buffer_B;
 #endif
 
+#ifdef ARCH_BLACKHOLE
+    // the test chooses the 8-bit stream at compile time, as a kernel's compile-time formats do
+#ifdef MATMUL_STREAM_NARROW
+    [[maybe_unused]] constexpr bool stream_narrow = !is_fp32_dest_acc_en;
+#else
+    [[maybe_unused]] constexpr bool stream_narrow = false;
+#endif
+#ifdef MATMUL_STREAM_Z
+    [[maybe_unused]] constexpr std::uint32_t stream_z = 4;
+#else
+    [[maybe_unused]] constexpr std::uint32_t stream_z = 0;
+#endif
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS 0, 0, false, stream_narrow, stream_z, matmul_reuse_dir_k
+#define MATMUL_UNPACK_TEMPLATE_ARGS \
+    0, 0, false, get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>(), matmul_hoist_rows, matmul_max_row_tiles, stream_z, matmul_reuse_dir_k
+#if defined(MATMUL_MAIN_ROW_MOP) && MATMUL_MAIN_ROW_MOP
+// main's row MOP consumes main's unpack sequence, as in the opt-in kernels: no keyed unpack form
+#undef MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#undef MATMUL_UNPACK_TEMPLATE_ARGS
+#define MATMUL_UNPACK_TEMPLATE_ARGS 0, 0, false, DEST_NUM_TILES_FP16, !matmul_unhoist_k
+#endif
+#else
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#define MATMUL_UNPACK_TEMPLATE_ARGS
+#endif
+
     const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
     const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(in1_tile_r_dim, in1_tile_c_dim);
 
     {
 #line 58
         START_PERF_MEASURE("INIT")
-#line 98
+#line 153
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src,
             formats.unpack_B_src,
@@ -104,15 +160,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
             in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
             num_faces_B, // in1
             num_faces_A, // in0
+#ifdef MATMUL_OPERAND_SIZES
+            TILE_SIZE_UNPACK_A,
+            TILE_SIZE_UNPACK_B);
+#else
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_B); // in0 tiles sit in full-size L1 slots too (a tiny in0 is r rows at the start of its slot): the unpack steps rt tiles of in0 by this size
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
+#endif
+        _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_INIT_TEMPLATE_ARGS>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, in0_tensor_shape, in1_tensor_shape);
         PROFILER_SYNC();
     }
     {
 #line 74
         START_PERF_MEASURE("TILE_LOOP")
-#line 116
+#line 176
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             return;
@@ -130,7 +191,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        _llk_unpack_AB_matmul_<>(
+                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_TEMPLATE_ARGS>(
                             L1_ADDRESS(buffer_A[0]),
                             L1_ADDRESS(buffer_B[0]),
                             j,
@@ -221,7 +282,11 @@ constexpr bool matmul_tile_mop = !matmul_math_row_form<MATH_FIDELITY, dest_sync,
 constexpr bool matmul_tile_mop = false;
 #endif
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && !defined(MATMUL_FORCE_FORM_CHAR)
+#ifdef MATMUL_PACK_KEYS
+constexpr bool matmul_half_end_fold_k = matmul_tile_mop && matmul_half_end_fold_block<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT, MATMUL_KEY_IN0, MATMUL_KEY_IN1, MATMUL_PK_RT, MATMUL_PK_CT, MATMUL_PK_KT>();
+#else
 constexpr bool matmul_half_end_fold_k = matmul_tile_mop && matmul_half_end_fold<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT, MATMUL_KEY_IN0, MATMUL_KEY_IN1>();
+#endif
 #else
 constexpr bool matmul_half_end_fold_k = false;
 #endif
@@ -265,7 +330,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 146
         START_PERF_MEASURE("INIT")
-#line 277
+#line 337
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 #ifdef MATMUL_SFPU_AFTER
@@ -282,7 +347,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 153
         START_PERF_MEASURE("TILE_LOOP")
-#line 294
+#line 354
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -397,7 +462,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #if defined(ARCH_BLACKHOLE)
 #include "matmul_harness_forms.h"
+#ifdef MATMUL_PACK_KEYS
+// the pack form of the block: the LLK decision, which the python mirror (the MATMUL_PACK_FORM define) must equal
+constexpr int matmul_pack_form_key = ckernel::matmul_pack_form_k(
+    MATMUL_PK_FID, MATMUL_PK_HALF, MATMUL_PK_THROTTLE, MATMUL_PK_KT, MATMUL_PK_RT, MATMUL_PK_CT, MATMUL_PK_IN_A, MATMUL_PK_IN_B, MATMUL_PK_OUT, MATMUL_PK_R0, MATMUL_PK_C1, MATMUL_PK_DENSE,
+    MATMUL_PK_L1ACC);
+static_assert(matmul_pack_form_key == MATMUL_PACK_FORM, "the python matmul_pack_form differs from matmul_pack_form_k");
+#else
 constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
+#endif
 #else
 constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
 #endif
@@ -409,7 +482,11 @@ constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
 
 #if MATMUL_PACK_SHIM
 constexpr std::uint32_t matmul_pack_out = PACK_API_SHIM_OUT;
+#if defined(MATMUL_PACK_KEYS) && !(defined(MATMUL_PACK_NOK) && MATMUL_PACK_NOK)
+constexpr std::uint32_t matmul_pack_kt = MATMUL_PK_KT;
+#else
 constexpr std::uint32_t matmul_pack_kt = 0;
+#endif
 #if defined(PACK_API_SHIM_PARTIAL_FACE) && PACK_API_SHIM_PARTIAL_FACE
 // the shim sets pack_partial_face when it has the knob
 constexpr bool matmul_pack_by_block = pack_partial_face[PACK_API_SHIM_OUT] != 0;
@@ -481,6 +558,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // ttnn's matmul kernels pass pack_block a compile-time tile count (out_subblock_num_tiles)
     [[maybe_unused]] constexpr std::uint32_t CT_DIM = MATMUL_CONST_CT;
     [[maybe_unused]] constexpr std::uint32_t RT_DIM = MATMUL_CONST_RT;
+#ifdef MATMUL_PACK_KEYS
+    static_assert(CT_DIM == MATMUL_PK_CT && RT_DIM == MATMUL_PK_RT, "pack keys and tile dims disagree");
+#endif
 #else
     [[maybe_unused]] const std::uint32_t CT_DIM = params.CT_DIM;
     [[maybe_unused]] const std::uint32_t RT_DIM = params.RT_DIM;
@@ -508,7 +588,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 242
         START_PERF_MEASURE("INIT")
-#line 540
+#line 600
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -538,7 +618,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 257
         START_PERF_MEASURE("TILE_LOOP")
-#line 570
+#line 630
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             return;
@@ -549,6 +629,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
+#if defined(MATMUL_PACK_STATE) && MATMUL_PACK_STATE == 1
+                    // every block the first of its output behind a pack reconfigure: production's reconfigure sets the state
+                    _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
+                        formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, num_faces, PARTIAL_FACE_PACK);
+#elif defined(MATMUL_PACK_STATE) && MATMUL_PACK_STATE == 2 && MATMUL_PACK_SHIM && MATMUL_PR_LLK
+                    // every block the first of its output behind a pack init: the state a set_packer_strides leaves (one store the harness adds)
+                    ckernel::packer::llk_pack_state_set_half(0);
+#endif
                     if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
                     {
                         _llk_packer_wait_for_math_done_();
