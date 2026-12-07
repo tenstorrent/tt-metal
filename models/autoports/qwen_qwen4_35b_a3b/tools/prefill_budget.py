@@ -24,6 +24,7 @@ ap.add_argument("--stall-len", type=int, default=32768)
 ap.add_argument("--steps", default=None)
 ap.add_argument("--out", default="prefill_budget.jsonl")
 ap.add_argument("--tag", default="")
+ap.add_argument("--no-stall", action="store_true")
 a = ap.parse_args()
 rng = random.Random(1234)
 fo = open(a.out, "a")
@@ -90,6 +91,9 @@ for n, r in zip(lens, reps):
             d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s["ms"], 1), s.get("ends")) for s in w][:40]
         emit(d)
 
+if a.no_stall:
+    emit(dict(kind="summary", ttft_median_s={n: round(statistics.median(v), 3) for n, v in ttfts.items()}))
+    raise SystemExit(0)
 # stall: dec users decoding, then one long prompt
 reset_cache()
 times = [[] for _ in range(a.dec)]
