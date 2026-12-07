@@ -484,3 +484,4 @@ Framework open items: killing the orchestrator's tmux does not kill its claude -
 tasks.yaml duplicate-id check before start (CL.1 / ST.1 clashes with the archive).
 After the reset: box check (chip locks, recover-hosts --skip-mpi-stress-test --skip-reset --skip-sys-triage, test_box with BRINGUP_SPEC),
 RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_HOST_MEM_RESERVE_GB back to default 40 after the reset).
+- 14:0x Pages updated from PL.11 + WD.3: perf v1796650125-7bf3, mainlining v1796649842-53df, provenance v1796650129-b03a (every ladder cell filled, stall-free headline, runner timing, new op breakdown; indexer 5.24 ms a call at 1M). Ready for the reset.
