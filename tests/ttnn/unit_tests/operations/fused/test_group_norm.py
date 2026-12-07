@@ -2762,8 +2762,11 @@ def test_group_norm_user_fp32_dest_acc_en_honored_for_bf16_input(device, use_wel
     def run(fp32_dest_acc_en):
         compute_kernel_config = None
         if fp32_dest_acc_en is not None:
-            # The op's default config with only fp32_dest_acc_en changed (HiFi4 on Wormhole too; see the helper).
-            compute_kernel_config = group_norm_default_kernel_config(device, fp32_dest_acc_en)
+            # The op's default config for this input with only fp32_dest_acc_en changed, so the fidelity stays fixed.
+            compute_kernel_config = group_norm_default_kernel_config(
+                device, group_norm_default_fp32_dest_acc_en(ttnn.bfloat16, use_welford)
+            )
+            compute_kernel_config.fp32_dest_acc_en = fp32_dest_acc_en
         return _run_group_norm_user_kernel_config(device, x, G, path, ttnn.bfloat16, compute_kernel_config, use_welford)
 
     out_default = run(None)
