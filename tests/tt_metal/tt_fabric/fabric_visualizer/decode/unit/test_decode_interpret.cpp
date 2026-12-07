@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Interpreters that need more than their value, and the analyses beside them: each reads what it needs from the
-// value's context, or the slot's location, built as the walk builds it, against the manifest's hand-built facts. No
-// device.
+// The primary interpreter's walk, interpreters that need more than their value, and the analyses beside them: each
+// reads what it needs from the value's context, or the slot's location, built as the walk builds it, against the
+// manifest's hand-built facts. No device.
 
 #include <gtest/gtest.h>
 
@@ -28,6 +28,32 @@
 
 namespace tt::tt_fabric::decode {
 namespace {
+
+// Types for the walk's cases, so each test names the case it covers rather than a kernel struct's members.
+enum class WalkColor : uint8_t { RED = 1, GREEN = 2 };
+
+struct WalkStruct {
+    uint32_t word;
+    WalkColor color;
+    std::array<std::array<uint8_t, 2>, 2> nested_array;
+    // WorkerXY has its own interpreter.
+    WorkerXY xy;
+};
+
+struct WalkWithConstructor {
+    WalkWithConstructor() : word(0) {}
+    uint32_t word;
+};
+
+union WalkUnion {
+    uint64_t full;
+    uint32_t halves[2];
+};
+
+struct WalkWithFloat {
+    uint32_t word;
+    float ratio;
+};
 
 // make_facts' rank: router E0 on M0/C0, a 1D run whose header is LowLatencyPacketHeaderT<0>.
 class DecodeInterpretTest : public ::testing::Test {
@@ -134,6 +160,25 @@ TEST_F(DecodeInterpretTest, TelemetryShowsEveryStatisticAsRead) {
     EXPECT_FALSE(out.at("dynamic_info").at("tx_bandwidth").is_null());
 }
 
+TEST_F(DecodeInterpretTest, TelemetryShowsItsMaskAndPostcodeNamed) {
+    FabricTelemetry value{};
+    value.static_info.version = facts_.arch.fabric_telemetry_version;
+    value.static_info.supported_stats = static_cast<DynamicStatistics>(ROUTER_STATE | BANDWIDTH | 0x40);
+    value.dynamic_info.tx_bandwidth.elapsed_cycles.full = uint64_t{1} << 40;
+    value.postcode = 3;
+
+    const json out = Interpreter<FabricTelemetry>::make_json(value, make_context("l1_areas/fabric_telemetry"));
+
+    // supported_stats is a mask: each statistic set in it by name, and the bit none names.
+    const json& supported_stats = out.at("static_info").at("supported_stats");
+    EXPECT_EQ(supported_stats.at("names"), json::array({"router_state", "bandwidth"}));
+    EXPECT_EQ(supported_stats.at("unnamed_bits"), 0x40);
+    // A timestamp is its whole 64-bit word.
+    EXPECT_EQ(out.at("dynamic_info").at("tx_bandwidth").at("elapsed_cycles"), uint64_t{1} << 40);
+    // postcode is the kernel's EDMStatus.
+    EXPECT_EQ(out.at("postcode").at("value"), 3);
+}
+
 TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
     const std::string path =
         manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
@@ -170,6 +215,48 @@ TEST_F(DecodeInterpretTest, UnwrittenSlotIsShownAndNotWritten) {
     EXPECT_FALSE(is_slot_written(header));
     EXPECT_TRUE(is_slot_written(make_write_here_header()));
 }
+
+TEST_F(DecodeInterpretTest, WalkShowsAStructAsEachMemberByItsName) {
+    WalkStruct value{};
+    value.word = 7;
+    value.color = WalkColor::GREEN;
+    value.nested_array[1][0] = 4;
+    value.xy = WorkerXY(5, 6);
+
+    const json out = Interpreter<WalkStruct>::make_json(value, make_context("x"));
+
+    // Every member, in declaration order.
+    std::vector<std::string> keys;
+    for (const auto& [key, member] : out.items()) {
+        keys.push_back(key);
+    }
+    EXPECT_EQ(keys, (std::vector<std::string>{"word", "color", "nested_array", "xy"}));
+    EXPECT_EQ(out.at("word"), 7);
+    EXPECT_EQ(out.at("color"), (json{{"value", 2}, {"name", "green"}}));
+    // A std::array is a list, an array of arrays a list of lists.
+    EXPECT_EQ(out.at("nested_array"), json::array({json::array({0, 0}), json::array({4, 0})}));
+    // A member whose type has its own interpreter is shown by it.
+    EXPECT_EQ(out.at("xy"), (json{{"x", 5}, {"y", 6}}));
+}
+
+TEST_F(DecodeInterpretTest, WalkShowsACArrayAsAList) {
+    const uint16_t value[2] = {0, 3};
+
+    EXPECT_EQ(Interpreter<uint16_t[2]>::make_json(value, make_context("x")), json::array({0, 3}));
+}
+
+TEST_F(DecodeInterpretTest, WalkShowsAnEnumValueNoEnumeratorHasWithANullName) {
+    const json out = Interpreter<WalkColor>::make_json(static_cast<WalkColor>(9), make_context("x"));
+
+    EXPECT_EQ(out, (json{{"value", 9}, {"name", nullptr}}));
+}
+
+// The walk refuses what it can't show, so the registry check fails the build for it.
+static_assert(Walkable<WalkStruct>);
+static_assert(!Walkable<WalkUnion>);
+static_assert(!Walkable<WalkWithConstructor>);
+static_assert(!Walkable<float>);
+static_assert(!Walkable<WalkWithFloat>, "A struct is walkable only when every member is");
 
 TEST_F(DecodeInterpretTest, RouterMeshIsFoundByItsRef) {
     EXPECT_EQ(&get_router_mesh(facts_, router_ref_), &facts_.meshes.at(0));
