@@ -143,39 +143,20 @@ class ML4Dims:
         ``rope_theta``, and states the dense prefix as ``first_k_dense_replace``.
         """
         rope = config.rope_scaling
-        if rope["type"] != "yarn" or not config.mla_disable_yarn_mscale:
-            raise ValueError("the oracle supports YaRN frequencies without a softmax mscale only")
-        if config.n_group != 1 or config.topk_group != 1 or config.n_shared_experts != 1:
-            raise ValueError("the oracle supports a single expert group and one shared expert only")
         if config.index_k_norm_eps != INDEX_NORM_EPS:
             raise ValueError(f"indexer norm eps {config.index_k_norm_eps} differs from HF's {INDEX_NORM_EPS}")
-        num_layers = config.num_hidden_layers
-        return cls(
-            hidden_size=config.hidden_size,
-            num_layers=num_layers,
-            vocab_size=config.vocab_size,
-            num_heads=config.num_attention_heads,
-            qk_nope_head_dim=config.qk_nope_head_dim,
-            qk_rope_head_dim=config.qk_rope_head_dim,
-            v_head_dim=config.v_head_dim,
-            kv_lora_rank=config.kv_lora_rank,
-            rms_norm_eps=config.rms_norm_eps,
-            rope_theta=float(config.rope_theta),
-            yarn_factor=float(rope["factor"]),
-            yarn_original_max_position_embeddings=rope["original_max_position_embeddings"],
-            yarn_beta_fast=float(rope["beta_fast"]),
-            yarn_beta_slow=float(rope["beta_slow"]),
-            index_n_heads=config.index_n_heads,
-            index_head_dim=config.index_head_dim,
-            index_topk=config.index_topk,
-            intermediate_size=config.intermediate_size,
-            moe_intermediate_size=config.moe_intermediate_size,
-            n_routed_experts=config.n_routed_experts,
-            num_experts_per_tok=config.num_experts_per_tok,
-            routed_scaling_factor=config.routed_scaling_factor,
-            final_logit_softcapping=config.final_logit_softcapping,
-            uses_rope=tuple(bool(flag) for flag in config.no_rope_layers),
-            kv_source_layers=tuple(config.kv_source_layers),
-            runs_indexer=tuple(mode == "full" for mode in config.indexer_types),
-            is_moe=tuple(layer >= config.first_k_dense_replace for layer in range(num_layers)),
-        )
+        text_config = dict(vars(config))
+        text_config["rope_parameters"] = {
+            "rope_type": rope["type"],
+            "rope_theta": config.rope_theta,
+            "factor": rope["factor"],
+            "original_max_position_embeddings": rope["original_max_position_embeddings"],
+            "beta_fast": rope["beta_fast"],
+            "beta_slow": rope["beta_slow"],
+            # A softmax mscale is the DeepSeek reading of YaRN; HF states its absence as factor 1.0.
+            "attention_factor": 1.0 if config.mla_disable_yarn_mscale else None,
+        }
+        text_config["mlp_layer_types"] = [
+            "sparse" if layer >= config.first_k_dense_replace else "dense" for layer in range(config.num_hidden_layers)
+        ]
+        return cls.from_text_config(text_config)

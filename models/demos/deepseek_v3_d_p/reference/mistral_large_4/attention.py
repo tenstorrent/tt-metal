@@ -15,8 +15,9 @@ are the same, so long caches fit in memory.
 
 Cross-chunk state is explicit: a layer's latent KV and indexer keys are returned and passed back in,
 and a KV-sharing layer receives its source layer's latent. Tensors are ``[1, tokens, width]`` for
-activations and unbatched for state. Everything is computed in the dtype of ``hidden_states``
-(float32, as HF does where it matters, or float64).
+activations and unbatched for state. Arithmetic runs in the dtype of ``hidden_states`` (float32 or
+float64), except the RoPE tables, which are always formed in float32 as HF forms them, so the
+float64 oracle is the same model with less rounding noise, not one with different rotations.
 """
 
 from __future__ import annotations
@@ -96,9 +97,13 @@ def rope_frequencies(dims: ML4Dims, lerope_alpha: torch.Tensor) -> torch.Tensor:
 
 
 def rope_cos_sin(frequencies: torch.Tensor, positions: torch.Tensor, dtype: torch.dtype) -> tuple:
-    """``cos`` and ``sin`` of ``position * frequency``, ``[tokens, pairs]``, with the angle formed in ``dtype``."""
-    angles = positions.to(dtype)[:, None] * frequencies.to(dtype)
-    return angles.cos(), angles.sin()
+    """``cos`` and ``sin`` of ``position * frequency``, ``[tokens, pairs]``, cast to ``dtype``.
+
+    The angle, cos and sin are evaluated in float32 for every ``dtype``, as HF does: near position
+    2^20 the float32 angle is rounded by up to 0.03 rad, and that rounding is part of the model.
+    """
+    angles = positions.to(torch.float32)[:, None] * frequencies
+    return angles.cos().to(dtype), angles.sin().to(dtype)
 
 
 def rotate_interleaved(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:

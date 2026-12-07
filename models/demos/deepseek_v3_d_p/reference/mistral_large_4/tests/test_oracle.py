@@ -24,7 +24,11 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import (
     ml4_layer_streamed_forward,
     ml4_route,
 )
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import rotate_interleaved, ssmax_scale
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import (
+    rope_cos_sin,
+    rotate_interleaved,
+    ssmax_scale,
+)
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.reduced import (
     KV_SHARING_LAYER,
     KV_SOURCE_LAYER,
@@ -146,6 +150,22 @@ def test_stack_is_deterministic_and_finite():
     second = _run_stack(dims, _hidden(dims))
     assert torch.isfinite(first).all()
     assert torch.equal(first, second)
+
+
+def test_float64_rope_tables_are_the_float32_tables_at_long_positions():
+    """The float64 oracle rotates by the float32-rounded angles (the model's), not by exact ones.
+
+    At position 2^20 - 1 a frequency of 0.3 rad per position gives an angle near 3e5, where float32
+    spacing is 1/32 rad, so tables from a float64 angle would differ visibly.
+    """
+    frequencies = torch.tensor([0.3, 0.0123], dtype=torch.float32)
+    positions = torch.arange(2**20 - 64, 2**20)
+    cos32, sin32 = rope_cos_sin(frequencies, positions, torch.float32)
+    cos64, sin64 = rope_cos_sin(frequencies, positions, torch.float64)
+    assert cos64.dtype == sin64.dtype == torch.float64
+    assert torch.equal(cos64, cos32.double()) and torch.equal(sin64, sin32.double())
+    exact = (positions.double()[:, None] * frequencies.double()).cos()
+    assert (cos64 - exact).abs().max() > 1e-3, "the case does not distinguish float32 from float64 angles"
 
 
 def test_float64_agrees_with_float32():
