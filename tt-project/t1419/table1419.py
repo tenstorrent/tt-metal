@@ -81,7 +81,7 @@ def clip(name, folder, last):
             row["pulse"], row["held"] = float(g.group(1)), int(g.group(2))
     rec = record(folder, name)
     if rec:
-        row["s"] = rec.get("render_s")
+        row["s"] = rec.get("render_s") or rec.get("call_s")  # the main driver names it call_s
         n = rec.get("noise_sha256")
         if isinstance(n, list) and n:
             n = n[0]
@@ -95,6 +95,18 @@ COLS = [("sign", "sign"), ("leaves", "leaves"), ("still", "still"), ("fur", "fur
         ("dlast", "detL"), ("f8", "fur8"), ("f24", "fur24"), ("flast", "furL"), ("a0", "gain0"), ("b0", "off0"),
         ("a24", "gain24"), ("b24", "off24"), ("m24", "luma24"), ("mlast", "lumaL"), ("kept", "kept"), ("pulse", "pulse"),
         ("held", "held%"), ("s", "s/clip")]
+
+
+NOISE = {}  # (shape, seed) -> {arm: first 16 hex of the sha256 of the start noise's video rows}
+
+
+def noise_lines(k):
+    out = []
+    for (kk, seed), d in sorted(NOISE.items()):
+        if kk == k:
+            v = set(d.values())
+            out.append(f"start noise seed {seed}: " + (f"{v.pop()} in every arm in ({', '.join(d)})" if len(v) == 1 else f"DIFFERS {d}"))
+    return "\n".join(out)
 
 
 def fmt(v):
@@ -122,6 +134,8 @@ def table(k, md):
             if not r or (k == "n243") != (r["frames"] > 121):
                 continue
             rows.append(r)
+            if r.get("noise"):
+                NOISE.setdefault((k, s), {})[arm] = r["noise"]
             lines.append([arm, str(s)] + [fmt(r.get(c)) for c, _ in COLS] + [r.get("noise", "-")])
         if rows:
             m = {}
@@ -169,12 +183,31 @@ def verdict(k, means):
     return "\n".join(out)
 
 
+def note(k, means):
+    """Compact rows for a progress note: three-seed means per arm."""
+    last = 96 if k == "n107" else 120
+
+    def g(m, c, f="{:.2f}"):
+        return f.format(m[c]) if m.get(c) is not None else "-"
+
+    out = [f"means over the seeds in; flicker sign / leaves / fur window (grey levels) | fur detail f8 / f24 / f{last} (x start picture) | "
+           f"luma offset f0 / f24, mean at last | kept_min | near-copy frames | warm s per clip"]
+    for arm, m in means.items():
+        out.append(f"{arm} ({ARMS[arm][0]}): {g(m, 'sign')} / {g(m, 'leaves')} / {g(m, 'fur')} | {g(m, 'f8')} / {g(m, 'f24')} / {g(m, 'flast')} | "
+                   f"{g(m, 'b0', '{:+.1f}')} / {g(m, 'b24', '{:+.1f}')}, {g(m, 'mlast', '{:+.1f}')} | {g(m, 'kept')} | {g(m, 'held', '{:.0f}')}% | {g(m, 's', '{:.1f}')}")
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else "all"
     md = "--md" in sys.argv
     for k in ("n107", "n243"):
         if which in (k, "all"):
             t, means = table(k, md)
-            print(t)
+            if "--note" in sys.argv:
+                print(note(k, means))
+            else:
+                print(t)
             print(verdict(k, means))
+            print(noise_lines(k))
             print()
