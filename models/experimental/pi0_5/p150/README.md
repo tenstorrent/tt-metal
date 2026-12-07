@@ -146,7 +146,7 @@ pi0_5/p150/
 Build tt-metal from this branch and set up the Python env:
 
 ```bash
-git clone -b tt_bh_glx_pi05_1_chip_pi05_base_model https://github.com/tenstorrent/tt-metal.git --recurse-submodules
+git clone -b sdawle/pi05_p150_pi05_base_model https://github.com/tenstorrent/tt-metal.git --recurse-submodules
 cd tt-metal
 ./install_dependencies.sh
 ./build_metal.sh
@@ -200,8 +200,15 @@ Pin one device with `TT_VISIBLE_DEVICES=0`. Two knobs vary the workload
 
 ```bash
 source models/experimental/pi0_5/p150/common/pi05_production.env   # perf flags (tests auto-apply too)
+# the env file sets PI05_CHECKPOINT_DIR to the author's machine -- re-export yours after sourcing it
+export PI05_CHECKPOINT_DIR=$PWD/models/experimental/pi0_5/p150/weights/pi05_base
 
+# 3 cameras (env-file default PI0_VLM_CHUNK_SIZE=1024)
 TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=3 PI05_NUM_DENOISE_STEPS=5 \
+  python_env/bin/pytest -sq models/experimental/pi0_5/p150/tests/perf/test_perf_ttnn_full_e2e_trace_2cq.py
+
+# 2 cameras: also set PI0_VLM_CHUNK_SIZE=768, or the numbers will not match the tables below
+TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 PI05_NUM_DENOISE_STEPS=5 \
   python_env/bin/pytest -sq models/experimental/pi0_5/p150/tests/perf/test_perf_ttnn_full_e2e_trace_2cq.py
 ```
 
@@ -213,6 +220,7 @@ Prefix the LIBERO env vars (`PI0_TOKENIZER_PATH`, `LIBERO_REPO_PATH`, `MUJOCO_GL
 and run on one chip with `--backend ttnn` (`TT_VISIBLE_DEVICES=0`):
 
 ```bash
+export PI05_CHECKPOINT_DIR=$PI05_SIM/pi05_libero_finetuned   # fine-tuned checkpoint (setup below), not pi05_base
 ROLL="models/experimental/pi0_5/p150/libero_sim/libero_rollout.py --checkpoint $PI05_CHECKPOINT_DIR \
   --backend ttnn --steps-sweep 5 --replan-steps 5 \
   --suites libero_spatial libero_object libero_goal libero_10 --task-range 0 9"
@@ -253,8 +261,11 @@ export PI05_CHECKPOINT_DIR=$PWD/models/experimental/pi0_5/p150/weights/pi05_base
 **Perf — e2e trace + 2CQ (device 0).** Two workload knobs (`PI0_NUM_CAMERAS` 2/3, `PI05_NUM_DENOISE_STEPS` 5/10):
 
 ```bash
+source models/experimental/pi0_5/p150/common/pi05_production.env
+export PI05_CHECKPOINT_DIR=$PWD/models/experimental/pi0_5/p150/weights/pi05_base   # env file hardcodes another path
 TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=3 PI05_NUM_DENOISE_STEPS=5 \
   python_env/bin/pytest -sq models/experimental/pi0_5/p150/tests/perf/test_perf_ttnn_full_e2e_trace_2cq.py
+# 2 cameras: PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768
 ```
 
 #### Single Chip BH, e2e trace + 2CQ (pi05_base, horizon 50)
@@ -428,14 +439,21 @@ sudo apt install -y libosmesa6 libegl1-mesa xvfb ffmpeg
 # 5. Python deps into python_env (uv-managed). robosuite 1.4.0 is REQUIRED
 #    (1.5.x breaks libero 0.1.0's import path); do NOT pin numpy (<2 downgrades ttnn).
 export VIRTUAL_ENV=$PWD/python_env
-uv pip install "robosuite==1.4.0" mujoco bddl easydict cloudpickle gym imageio-ffmpeg
+#    mujoco must be pinned: an unpinned install pulls 3.17+, which fails robosuite 1.4.0's
+#    joint-type assert (AssertionError in get_joint_qpos_addr) when an env is built.
+uv pip install "robosuite==1.4.0" "mujoco==3.2.3" bddl easydict cloudpickle gym imageio-ffmpeg
 uv pip install --no-deps -e $PI05_SIM/libero_repo
+
+# 6. LIBERO's first import asks "custom dataset path? (Y/N)" on stdin and hangs a
+#    non-interactive run. Answer it once; it writes ~/.libero/config.yaml.
+echo n | python_env/bin/python -c "import libero.libero"
 ```
 
 ### Run
 
 ```bash
-source models/experimental/pi0_5/p150/common/pi05_production.env      # perf flags + checkpoint path
+source models/experimental/pi0_5/p150/common/pi05_production.env      # perf flags
+export PI05_CHECKPOINT_DIR=$PI05_SIM/pi05_libero_finetuned           # re-export: the env file sets the author's path
 
 PI0_TOKENIZER_PATH=$PI05_SIM/paligemma_tokenizer.model \
 LIBERO_REPO_PATH=$PI05_SIM/libero_repo \
