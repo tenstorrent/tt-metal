@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Task 1438, blx04: the start of the reference render and its watch, as one detached chain:
 #   tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
-#     go1438c -- bash /home/smarton/fasth3/tt-metal/tt-project/t1438/bean/go1438.sh
+#     go1438d -- bash /home/smarton/fasth3/tt-metal/tt-project/t1438/bean/go1438.sh
 # 1. waits for the small dry run's first forward (its end is checked in the background); 2. tries post1438.sh on the twin as a stand-in reference (in the
 # background); 3. waits for yyz2-c31u02 or yyz2-c28u02 to be left by task 1417, looks at the box read-only, tells Quad,
 # records the machine change, stages and starts the render; 4. watches it: clip (marker CLIP-POSTED), then all.
@@ -39,13 +39,16 @@ drycheck() {
     put dry ok; say "small dry run as expected: $nf forwards, $ne noise draws equal, the last x0's decode equals the clip's frames"
   fi
 }
-has dry || [ -e "$D/DRY-FAILED" ] || drycheck &
+# a relaunch does not start a second copy of a background step that an earlier launch still runs
+bgalive() { p=$(head -c 12 "$D/$1.pid" 2> /dev/null | tr -d ' \n'); [ -n "$p" ] && grep -q go1438.sh "/proc/$p/cmdline" 2> /dev/null; }
+has dry || [ -e "$D/DRY-FAILED" ] || bgalive drycheck || { drycheck & echo $! > "$D/drycheck.pid"; }
 
 # 2. post1438.sh on the twin as a stand-in reference (its result is for the next reader; it holds nothing up)
-if ! has posttest; then
+if ! has posttest && ! bgalive posttest; then
   ( mkdir -p "$D/fake-fetch"; ln -sfn "$TWIN" "$D/fake-fetch/ref.yuv"
     OUT=$D/post-test bash "$E/post1438.sh" "$D/fake-fetch" > "$D/post-test.log" 2>&1; put posttest $?
     say "post1438.sh on the twin as a stand-in: rc $(get posttest): $(tail -n 2 "$D/post-test.log" | cut -c1-300 | tr '\n' ' ')" ) &
+  echo $! > "$D/posttest.pid"
 fi
 
 # 3. the box
@@ -94,9 +97,10 @@ if ! has staged; then
   [ $rc = 0 ] || exit 5
   put staged 1
 fi
+JOB=$(get job); JOB=${JOB:-bean1438}  # a restart by hand after a stop adds job=<new name> to go.state
 if ! has started; then
   rsh $b "rm -f $T/LEAVE; mkdir -p $T/detach"
-  "$TTP" detach --remote $b --dir $T/detach bean1438 -- env CPUS=4-31 THREADS=28 bash $T/bin/job1438.sh > "$D/start-$b.log" 2>&1; rc=$?
+  "$TTP" detach --remote $b --dir $T/detach $JOB -- env CPUS=4-31 THREADS=28 bash $T/bin/job1438.sh > "$D/start-$b.log" 2>&1; rc=$?
   say "render start: rc $rc: $(tail -n 3 "$D/start-$b.log" | cut -c1-300 | tr '\n' ' ')"
   [ $rc = 0 ] || exit 5
   put started "$(TZ=America/Los_Angeles date +'%m-%d %H:%M PST')"
@@ -104,26 +108,35 @@ if ! has started; then
 fi
 
 # 4. the guard and the watch
-guard() {  # asks the render to leave when the box is wanted; on the reserve serving box a process not ours stops it at once
+guard() {  # asks the render to leave when the box is wanted; on a reserve serving box a serving-size process stops it at once
   while sleep 120; do
     if timeout 60 "$TTP" occupancy $b --should-stop bean1438 > /dev/null 2>&1 && [ ! -e "$D/LEAVE-REQUEST" ]; then
       echo "ttp occupancy $b --should-stop bean1438 said stop" > "$D/LEAVE-REQUEST"; say "guard: should-stop, leave asked"
     fi
     [ $b = yyz2-c28u02 ] || [ $b = yyz2-c28u08 ] || continue  # both are reserve serving boxes
     look=$(look_at $b) || continue
+    tray=$(echo "$look" | grep "^tray test sign" | head -n 1)
+    if [ -n "$tray" ] && [ ! -e "$D/LEAVE-REQUEST" ]; then  # a tray test: leave at the next saved forward (the watcher passes it on)
+      echo "$tray" > "$D/LEAVE-REQUEST"; say "guard: $tray on $b: leave asked at the next saved forward"
+    fi
     hit=$(echo "$look" | grep "^process not ours" | head -n 1); [ -n "$hit" ] || continue
+    # a second look 30 s later at the same pid: a short-lived tool (12-07 10:39 PST: Quad's log archive, gzip) is no serving worker
+    hp=$(echo "$hit" | sed -n 's/^process not ours: pid \([0-9]*\),.*/\1/p'); sleep 30
+    look=$(look_at $b) || continue
+    hit=$(echo "$look" | grep "^process not ours: pid $hp," | head -n 1)
+    [ -n "$hit" ] || { say "guard: pid $hp on $b was gone or small 30 s later: no stop"; continue; }
     rsh $b "echo 'serving guard' > $T/LEAVE; p=\$(head -1 $T/ref-s44/pid 2> /dev/null); [ -n \"\$p\" ] && grep -q ref1438.py /proc/\$p/cmdline 2> /dev/null && kill \$p"
-    say "guard: $hit on $b: the render was stopped at once, its state is kept per forward"
-    "$TTP" note "task 1438: a process that is not ours appeared on the reserve serving box $b ($hit); the reference render was stopped at once and its saved forwards stay in $T/ref-s44"
+    say "guard: $hit on $b (seen twice, 30 s apart): the render was stopped at once, its state is kept per forward"
+    "$TTP" note "task 1438: a process that is not ours appeared on the reserve serving box $b ($hit; seen twice, 30 s apart); the reference render was stopped at once and its saved forwards stay in $T/ref-s44"
     return
   done
 }
 guard & gp=$!
 rc=0
 if [ ! -e "$D/CLIP-POSTED" ]; then
-  bash "$E/bean/watch1438.sh" $b clip; rc=$?
+  JOB=$JOB bash "$E/bean/watch1438.sh" $b clip; rc=$?
   [ $rc = 0 ] && { touch "$D/CLIP-POSTED"; say "clip posted; watching on for the decodes after each forward"; }
 fi
-[ $rc = 0 ] && { bash "$E/bean/watch1438.sh" $b all; rc=$?; }
+[ $rc = 0 ] && { JOB=$JOB bash "$E/bean/watch1438.sh" $b all; rc=$?; }
 kill $gp 2> /dev/null
 say "watch ended: rc $rc"; exit $rc

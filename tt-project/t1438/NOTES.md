@@ -72,3 +72,27 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
   latents written; its decode, held row and the decode after the last forward were starting. No prep.ok or DRY-FAILED yet.
   It proves the tail of ref1438.py before the box reaches it (about 14:26 PST). If it fails: forwards saved on the box stay
   valid; fix the tool, copy it to the box, rerun the tail with `--replay-only`.
+
+## Added 11:00 PST (run 5272: the guard's false alarm, the restart)
+- 10:39:41 PST: the guard of go1438.sh stopped the render at once (kill, rc 143; `LEAVE` = "serving guard") 6 min into
+  forward 2, on `process not ours: pid 775589, 101 % cpu, 0 GB, user smarton, gzip`. That was Quad's task t13250 writing
+  `/home/smarton/leftover-logs/quad-t13250.tar.gz` (78.7 MB, 18:39:41 UTC): a log archive, about a second long. No
+  serving worker, no tray test; `ttp occupancy yyz2-c28u08 --step test` said free; Quad sent no ask. The watcher posted
+  "ended with rc 143 before DONE, 1 of 4 forwards saved", chain go1438c ended rc 1, the probe passed on that rc.
+- Fix: `bean/busy1438.sh` no longer flags an archive or copy tool on cpu alone (gzip, tar, rsync, scp, sshd, find ...);
+  over 4 GB of memory, or over 100 % cpu of anything else, is `process not ours`; tt-smi, pytest, burnin, stress-ng are
+  `tray test sign`. Guard in `bean/go1438.sh`: `process not ours` must be seen twice 30 s apart at the same pid before
+  the stop at once; `tray test sign` writes LEAVE-REQUEST (leave at the next saved forward). Tested on made-up ps lines.
+- Restart 10:54 PST: `LEAVE` removed, `ttp detach --remote yyz2-c28u08 --dir /home/smarton/fasth3-ref1438/detach
+  bean1438b -- env CPUS=4-31 THREADS=28 bash /home/smarton/fasth3-ref1438/bin/job1438.sh` (python pid 850944, cores
+  4-31). run.log: "forward 1: read back from forward00.pt (its input equals the loop's)", noise draws equal. go.state got
+  `job=bean1438b` (go1438.sh and watch1438.sh read the job name from it) and `restarted=`.
+- Chain relaunched from run 5272 as go1438d (log and rc: `tt-project/state/runs/5272/go1438d.{log,rc}`); probe1438.sh
+  now reads that chain. The stale `watch-yyz2-c28u08.last` and `.dead` were moved to `*.stop1`.
+- The two background steps of go1438c still run and were kept (no second copy: `drycheck.pid` 4122075,
+  `posttest.pid` 4122077): the dry-run check waits for prep.ok (the small dry run decodes x0 after each forward until
+  about 12:10 PST), the stand-in post test waits for the task's one fasth3-cpu place, which the dry run holds.
+- Estimates now: forwards 2-4 end about 14:50 PST; final decode (46 min assumed, not measured at this size), fetch and
+  post1438.sh: CLIP-POSTED about 15:40 PST; the decodes after each forward and the chain's end about 18:45-19:00 PST.
+  Cap for the `clip` wait 17:30 PST (1796693400); for the `all` wait about 20:00 PST (1796702400).
+- Notes posted: the false alarm and restart, `RATE:` with these estimates, Quad (ded058e5d3e2ec59), o569 progress.

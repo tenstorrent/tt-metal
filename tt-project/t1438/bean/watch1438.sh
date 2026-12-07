@@ -10,7 +10,7 @@
 set -uo pipefail
 A=${1:?alias}; PHASE=${2:-clip}
 R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp; E=$R/tt-project/t1438
-D=/home/smarton/fasth3/data/t1438; T=/home/smarton/fasth3-ref1438; RO=$T/ref-s44; JOB=bean1438
+D=/home/smarton/fasth3/data/t1438; T=/home/smarton/fasth3-ref1438; RO=$T/ref-s44; JOB=${JOB:-bean1438}
 F=$D/ref-fetch; LOG=$D/watch-$A.log; ST=$D/watch-$A.state; PO=/home/smarton/fasth3/private/pulse/held-ref
 TWINROW=/home/smarton/fasth3/private/pulse/held-by-request.jsonl; TWINNAME=lx-e-n175-s44
 DEC=${DEC:-46}  # minutes a decode is taken to last at 175 frames: 28.15 min at 107 frames in task 1420's log, by frames

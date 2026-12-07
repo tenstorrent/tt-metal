@@ -3,15 +3,15 @@
 #   probe1438.sh clip|all [CAP_EPOCH] [RATE_BY_EPOCH]
 # Exit 0: the wait is over, the reason is printed (the clip is posted, the chain ended or failed, the render's process
 # is gone, no block or no read of the box for too long, a time cap). Exit 1: not yet (one fixed line).
-D=/home/smarton/fasth3/data/t1438; RUN=/home/smarton/fasth3/tt-metal/tt-project/state/runs/5238
+D=/home/smarton/fasth3/data/t1438; RUN=/home/smarton/fasth3/tt-metal/tt-project/state/runs/5272; CH=go1438d
 TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp; A=yyz2-c28u08; L=$D/watch-$A.last
 MODE=${1:-clip}; CAP=${2:-0}; RATEBY=${3:-0}; now=$(date +%s)
 pass() { echo "task 1438 wait is over: $*"; exit 0; }
 [ "$MODE" = clip ] && [ -e $D/CLIP-POSTED ] && pass "the reference clip is fetched and measured (CLIP-POSTED)"
 [ -e $D/DRY-FAILED ] && [ ! -e $D/DRY-FAILED.seen ] && pass "the small dry run on blx04 failed (DRY-FAILED)"
-[ -s $RUN/go1438c.rc ] && pass "chain go1438c ended with rc $(head -c 20 $RUN/go1438c.rc | tr -d '\n')"
-timeout 30 "$TTP" detach --check $RUN/go1438c.rc > /dev/null 2>&1; c=$?
-{ [ $c = 0 ] || [ $c = 4 ]; } && pass "chain go1438c ended or is gone (detach check $c)"
+[ -s $RUN/$CH.rc ] && pass "chain $CH ended with rc $(head -c 20 $RUN/$CH.rc | tr -d '\n')"
+timeout 30 "$TTP" detach --check $RUN/$CH.rc > /dev/null 2>&1; c=$?
+{ [ $c = 0 ] || [ $c = 4 ]; } && pass "chain $CH ended or is gone (detach check $c)"
 if [ -f $L ]; then
   age=$((now - $(stat -c %Y $L)))
   f() { grep -m1 '^sig:' $L | grep -o "$1=[0-9]*" | cut -d= -f2; }
@@ -31,5 +31,5 @@ fi
 [ "$RATEBY" -gt 0 ] && [ $now -ge "$RATEBY" ] && ! grep -q '^rate=1' $D/watch-$A.state 2> /dev/null \
   && pass "no RATE from the watcher by $(TZ=America/Los_Angeles date -d @$RATEBY +'%H:%M PST')"
 [ "$CAP" -gt 0 ] && [ $now -ge "$CAP" ] && pass "the time cap $(TZ=America/Los_Angeles date -d @$CAP +'%H:%M PST') passed"
-echo "waits on the reference render of task 1438 (chain go1438c, render on $A), phase $MODE"
+echo "waits on the reference render of task 1438 (chain $CH, render on $A), phase $MODE"
 exit 1
