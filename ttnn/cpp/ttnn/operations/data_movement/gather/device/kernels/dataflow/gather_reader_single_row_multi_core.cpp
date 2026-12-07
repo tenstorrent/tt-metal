@@ -10,6 +10,7 @@
 #include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include <cstdint>
 /*
 This kernel implements a parallel gather operation along the last dimension (Wt_index) of the tensor, enabling support
@@ -70,8 +71,6 @@ void kernel_main() {
     const uint32_t tile_width_shift = __builtin_ctz(tile_width);
 
     // Index tensor config
-    constexpr uint32_t input_index_tensor_tile_size_bytes =
-        input_index_tensor_data_format_size * get_tile_hw(dfb::input_tensor);
     const auto input_index_tensor_dram = TensorAccessor(tensor::input_index_tensor);
 
     // Dataformats size
@@ -81,9 +80,9 @@ void kernel_main() {
         get_tile_size(dfb::output_tensor) / get_tile_hw(dfb::input_tensor);
 
     Noc noc;
-    // Holds one index tile. Only this kernel touches the index tile, so the index tile needs no dataflow buffer.
-    Scratchpad<volatile type_from_data_format_size_t<input_index_tensor_data_format_size>> input_index_scratch(
-        scratch::input_index_tensor);
+    // Holds one index tile.
+    Scratchpad<volatile tt::data_movement::common::ByteSizeAddressType<input_index_tensor_data_format_size>::type>
+        input_index_scratch(scratch::input_index_tensor);
     DataflowBuffer input_dfb(dfb::input_tensor);
     DataflowBuffer output_dfb(dfb::output_tensor);
 
@@ -109,7 +108,7 @@ void kernel_main() {
             noc.async_read(
                 input_index_tensor_dram,
                 input_index_scratch,
-                input_index_tensor_tile_size_bytes,
+                input_index_scratch.size_in_bytes(),
                 {.page_id = h * Wt_index + current_index_tile_id},
                 {.offset_bytes = 0});
             noc.async_read_barrier();
@@ -118,9 +117,9 @@ void kernel_main() {
 
             const uint32_t output_tensor_l1_write_addr = output_dfb.get_write_ptr();
 
-            // On Quasar the NoC wrote the index tile without going through the cache of this core. The lock makes
-            // the reads of the index tile see the data that the NoC wrote. The lock does nothing on Wormhole and
-            // Blackhole.
+            // On Quasar, the NoC writes the new index tile to SRAM, but the cache of this core can still hold the
+            // previous index tile. scoped_lock invalidates the cached index tile, so the reads below get the new index
+            // tile.
             const auto input_index_lock = input_index_scratch.scoped_lock(0, input_index_scratch.size());
 
             if constexpr (use_bitmap) {

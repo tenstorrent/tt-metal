@@ -63,13 +63,13 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
     const GatherParams& attributes, const GatherInputs& tensor_args, Tensor& output_tensor) {
     const tt::DataFormat input_tensor_dfb_data_format =
         get_gather_dfb_data_format(tensor_args.input_tensor.dtype(), tensor_args.input_tensor.device()->arch());
-    const tt::DataFormat input_index_tensor_dfb_data_format =
+    const tt::DataFormat input_index_tensor_data_format =
         tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_index_tensor.dtype());
     const tt::DataFormat output_tensor_dfb_data_format =
         get_gather_dfb_data_format(output_tensor.dtype(), tensor_args.input_tensor.device()->arch());
 
     const uint32_t input_tensor_tile_size = tile_size(input_tensor_dfb_data_format);
-    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_dfb_data_format);
+    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_data_format);
     const uint32_t output_tensor_tile_size = tile_size(output_tensor_dfb_data_format);
 
     const uint32_t input_index_elem_size = tensor_args.input_index_tensor.element_size();
@@ -151,7 +151,6 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
         .data_format_metadata = output_tensor_dfb_data_format,
     });
 
-    // The index scratchpad holds one index tile.
     spec.scratchpads.push_back(ScratchpadSpec{
         .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
         .size_per_node = input_index_tensor_tile_size,
@@ -170,8 +169,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowSingleC
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index data: the reader fills the index scratchpad from memory and
-    // then reads the index scratchpad. So the index data is held in a scratchpad and not in a DFB.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderSingle,
@@ -304,13 +302,13 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
     const GatherParams& attributes, const GatherInputs& tensor_args, Tensor& output_tensor) {
     const tt::DataFormat input_tensor_dfb_data_format =
         get_gather_dfb_data_format(tensor_args.input_tensor.dtype(), tensor_args.input_tensor.device()->arch());
-    const tt::DataFormat input_index_tensor_dfb_data_format =
+    const tt::DataFormat input_index_tensor_data_format =
         tt::tt_metal::datatype_to_dataformat_converter(tensor_args.input_index_tensor.dtype());
     const tt::DataFormat output_tensor_dfb_data_format =
         get_gather_dfb_data_format(output_tensor.dtype(), tensor_args.input_tensor.device()->arch());
 
     const uint32_t input_tensor_tile_size = tile_size(input_tensor_dfb_data_format);
-    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_dfb_data_format);
+    const uint32_t input_index_tensor_tile_size = tile_size(input_index_tensor_data_format);
     const uint32_t output_tensor_tile_size = tile_size(output_tensor_dfb_data_format);
 
     const uint32_t input_index_elem_size = tensor_args.input_index_tensor.element_size();
@@ -393,7 +391,6 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
         .data_format_metadata = output_tensor_dfb_data_format,
     });
 
-    // The index scratchpad holds one index tile.
     spec.scratchpads.push_back(ScratchpadSpec{
         .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
         .size_per_node = input_index_tensor_tile_size,
@@ -412,8 +409,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::SingleRowMultiCo
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index data: the reader fills the index scratchpad from memory and
-    // then reads the index scratchpad. So the index data is held in a scratchpad and not in a DFB.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderMulti,
@@ -612,7 +608,6 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
         .data_format_metadata = output_tensor_dfb_data_format,
     });
 
-    // The index scratchpad holds one index stick.
     spec.scratchpads.push_back(ScratchpadSpec{
         .unique_id = INPUT_INDEX_TENSOR_SCRATCH,
         .size_per_node = input_index_stick_size_bytes,
@@ -631,8 +626,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index data: the reader fills the index scratchpad from memory and
-    // then reads the index scratchpad. So the index data is held in a scratchpad and not in a DFB.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderRmSingle,
@@ -861,8 +855,7 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
         .spec = output_mesh_tensor.tensor_spec(),
     });
 
-    // Only the reader touches the index data: the reader fills the index scratchpad from memory and
-    // then reads the index scratchpad. So the index data is held in a scratchpad and not in a DFB.
+    // Only the reader touches the index data, so the index data is held in a scratchpad and not in a DFB.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = kReaderRmMulti,

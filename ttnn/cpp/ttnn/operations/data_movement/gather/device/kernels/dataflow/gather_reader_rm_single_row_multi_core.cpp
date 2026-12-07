@@ -43,10 +43,9 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer input_dfb(dfb::input_tensor);
-    // Holds this core's slice of one index stick. Only this kernel touches the index slice, so the index slice
-    // needs no dataflow buffer.
-    Scratchpad<volatile type_from_data_format_size_t<input_index_tensor_data_format_size>> input_index_scratch(
-        scratch::input_index_tensor);
+    // Holds this core's slice of one index stick.
+    Scratchpad<volatile tt::data_movement::common::ByteSizeAddressType<input_index_tensor_data_format_size>::type>
+        input_index_scratch(scratch::input_index_tensor);
     DataflowBuffer output_dfb(dfb::output_tensor);
 
     for (uint32_t h = 0; h < H; h++) {
@@ -65,9 +64,8 @@ void kernel_main() {
         const uint32_t input_l1_read_addr = input_dfb.get_read_ptr();
         const uint32_t output_l1_write_addr = output_dfb.get_write_ptr();
 
-        // On Quasar the NoC wrote the index slice without going through the cache of this core. The lock makes
-        // the reads of the index slice see the data that the NoC wrote. The lock does nothing on Wormhole and
-        // Blackhole.
+        // On Quasar, the NoC writes the new index slice to SRAM, but the cache of this core can still hold the previous
+        // index slice. scoped_lock invalidates the cached index slice, so the reads below get the new index slice.
         const auto input_index_lock = input_index_scratch.scoped_lock(0, w_per_core);
 
         // Linear gather over this core's slice: output[w] = input[index[w]] for
