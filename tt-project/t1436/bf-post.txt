@@ -1,0 +1,2 @@
+yyz2-d35u08 ex4-s43-f107-served4-olderos 43 cpu-served4-s43 /home/smarton/fasth3/private/blur-olderos/regress/clips/S-ex4-4-srv-s43.mp4
+yyz2-b20u20 ex4-s44-f107-r2v4-olderos 44 cpu-q7r-s44 /home/smarton/fasth3/private/blur-olderos/regress/clips/R-ex4-4-ref-s44.mp4

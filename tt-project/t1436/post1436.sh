@@ -11,6 +11,8 @@
 #      start picture's same window
 #   4. the measures over all clips of the call: perframe1420.py (BOX=100,330,320,240 MARGIN=16), first1420.py,
 #      dark1420.py (copies of /home/smarton/chat-run's with frame 96 in place of 120) and pub1420.py (whole frame)
+# Added by task 1436: 3b. 2x crops of the sign window; 4b. bgkept.py and swim.py rows (bgkept.txt, swim.txt);
+#   5. a copy of each clip, its crops and its difference videos in PUB/<reference name>/ (PUB: .../private/blur-olderos/ref2)
 # Output folder: OUT, else /home/smarton/fasth3/data/t1420/post-s<SEED>. DONE is written there when every step ended well.
 # The chain calls it between renders, when the task's fasth3-cpu place is free. By hand while a render holds that place:
 # DIRECT=1 (nice 19, 2 threads, no fasth3-cpu: a quick script on our cores).
@@ -99,6 +101,19 @@ for i in "${!NAMES[@]}"; do
 [p][c8][c24][c96]hstack=inputs=4" -frames:v 1 "$O/crops-$name.tmp.png" \
       && mv "$O/crops-$name.tmp.png" "$O/crops-$name.png" || fail "crops of $name"
   fi
+  # 3b. (task 1436) 2x crops of the sign window 1150,300,192,192 (first1420.py's): start picture | frame 8 | frame 24 | frame 96
+  if [ ! -s "$O/crops-sign-$name.png" ]; then
+    cs="crop=192:192:1150:300,scale=384:384:flags=neighbor,format=rgb24,pad=384:412:0:28:black"
+    ls_() { echo "drawtext=fontfile=$FONT:text='$1':x=4:y=6:fontsize=13:fontcolor=white"; }
+    run /usr/bin/ffmpeg -v error -y -threads "$TH" -i "$IMAGE" -i "$clip" -filter_complex "
+[0:v]scale=1344:768:flags=lanczos,$cs,$(ls_ "start picture, sign")[p];
+[1:v]scale=1344:768:flags=lanczos,split=3[x][y][z];
+[x]select=eq(n\,8),setpts=PTS-STARTPTS,$cs,$(ls_ "$name frame 8")[c8];
+[y]select=eq(n\,24),setpts=PTS-STARTPTS,$cs,$(ls_ "$name frame 24")[c24];
+[z]select=eq(n\,96),setpts=PTS-STARTPTS,$cs,$(ls_ "$name frame 96")[c96];
+[p][c8][c24][c96]hstack=inputs=4" -frames:v 1 "$O/crops-sign-$name.tmp.png" \
+      && mv "$O/crops-sign-$name.tmp.png" "$O/crops-sign-$name.png" || fail "sign crops of $name"
+  fi
 done
 
 # 4. the measures (python -I; the clips are only decoded by ffmpeg)
@@ -110,12 +125,31 @@ run "$PY" -I "$T/dark1420.py" "$IMAGE" "${CLIPS[@]}" > "$O/dark.tmp" 2> "$O/dark
   && mv "$O/dark.tmp" "$O/dark.txt" || fail "dark1420.py (see $O/dark.err)"
 run "$PY" -I "$T/pub1420.py" "$O/pub.tmp.json" "${CLIPS[@]}" > "$O/pub.tmp" 2> "$O/pub.err" \
   && mv "$O/pub.tmp.json" "$O/pub.json" && mv "$O/pub.tmp" "$O/pub.txt" || fail "pub1420.py (see $O/pub.err)"
+# 4b. (task 1436) the background rows: /home/smarton/chat-run's bgkept.py (kept_min) and swim.py (cam_px_s), read-only, one JSON line a clip
+CHAT=/home/smarton/chat-run
+for tool in bgkept swim; do
+  : > "$O/$tool.tmp"
+  for i in "${!NAMES[@]}"; do
+    r=$(run "$PY" -I "$CHAT/$tool.py" "${CLIPS[$i]}" < /dev/null 2>> "$O/$tool.err" | tail -1)
+    case "$r" in \{*) echo "${NAMES[$i]} $r" >> "$O/$tool.tmp" ;; *) fail "$tool.py on ${NAMES[$i]} (see $O/$tool.err)" ;; esac
+  done
+  mv "$O/$tool.tmp" "$O/$tool.txt"
+done
+
+# 5. (task 1436) the clips, crops and difference videos for the chat: PUB/<reference name>/
+PUB=${PUB:-/home/smarton/fasth3/private/blur-olderos/ref2}
+P=$PUB/${NAMES[0]}
+mkdir -p "$P" && for i in "${!NAMES[@]}"; do
+  n=${NAMES[$i]}
+  cp -f "${CLIPS[$i]}" "$P/$n.mp4" && cp -f "$O/crops-$n.png" "$O/crops-sign-$n.png" "$O/stack-$n.mp4" "$O/diff-$n.mp4" "$P/" || fail "copy of $n to $P"
+done
 
 {
   echo "post1420.sh seed $SEED, $(TZ=America/Los_Angeles date +'%Y-%m-%d %H:%M PST'), blx04, $(/usr/bin/ffmpeg -version | head -1 | cut -c1-40)"
   echo "export: libx264 veryfast crf 17 mbtree=0 yuv420p 24 fps, no sharpen (reference: from the lossless frames)"
   for i in "${!NAMES[@]}"; do echo "${NAMES[$i]} ${CLIPS[$i]} sha256 $(sha256sum "${CLIPS[$i]}" 2>/dev/null | cut -d' ' -f1)"; done
 } > "$O/FILES.txt"
+cp -f "$O/FILES.txt" "$P/FILES.txt" 2> /dev/null
 if [ "$bad" = 0 ]; then
   date -u +"%F %T UTC" > "$O/DONE"
   say "done: $O"
