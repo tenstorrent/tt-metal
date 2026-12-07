@@ -6,6 +6,13 @@
 # one `VB {json}` line. One run at a time (flock).
 #   ttp detach score1445 --idle-ok "waits on exabox Slurm jobs" -- bash tt-project/t1445/score1445.sh
 set -u
+# Order o591 (14:49 PST 12-07): no VBench scoring starts on blx04. `fasth3-score --list` sends a long list to exabox,
+# but while that Slurm job waits in its queue the driver scores the list's clips on blx04, one at a time, and no switch
+# turns that off: run 5297's list (exabox job 262544, never started) put 12 rows on blx04 that way. So this script runs
+# only with T1445_SCORE_OFFBOX=1, set by a run that has checked one of: fasth3-score has a route that keeps a list off
+# blx04 (the Beanfield route, once task 1461 posts `ROWS scoring route beanfield`), or the list's exabox job has
+# started or ended (then no row is scored here; a row claimed `local` and never scored is left without a score).
+[ "${T1445_SCORE_OFFBOX:-0}" = 1 ] || { echo "SCORE1445: refused: no VBench scoring starts on blx04 (order o591); see this script's head"; exit 2; }
 P=/home/smarton/fasth3/tt-metal/tt-project
 R=/home/smarton/fasth3/data/t1445/post
 S=/home/smarton/fasth3/data/t1429/post/clips
