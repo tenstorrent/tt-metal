@@ -101,6 +101,11 @@ ARMS1429 = {
     # 2 small forwards down to 0.297, then 2 full ones (0.297 -> 0.068 -> 0); E22 runs both full ones with Sol.
     "C22": {"nodes": [0, 3, 5, 7, 8], "low": 2},
     "E22": {"nodes": [0, 3, 5, 7, 8], "low": 2, "env": {"H3_SOL_ATTN": "1", "H3_SOL_COUNT_LOWRES": "1", "H3_SOL_DENSE_STEPS": "2"}},
+    # wave 3 (06:40 PST 12-07), after B4 and C31 showed that one last step from 0.161 flickers 4x: the small stage runs
+    # down to 0.068 and one dense full-size forward ends the clip (0.068 -> 0). C51 above has 5 small forwards, F41 4,
+    # F31 3; K41 is F41 with a bicubic upscale.
+    "F41": {"nodes": [0, 2, 4, 6, 7, 8], "low": 4}, "F31": {"nodes": [0, 2, 4, 7, 8], "low": 3},
+    "K41": {"nodes": [0, 2, 4, 6, 7, 8], "low": 4, "env": {"MINIMAX_H3_LOWRES_UPSCALE": "bicubic"}},
 }
 ARM_KEYS = ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES")
 M601 = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
