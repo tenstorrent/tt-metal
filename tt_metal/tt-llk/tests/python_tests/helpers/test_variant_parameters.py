@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
-from .format_config import DataFormat
+from .format_config import DataFormat, is_dest_acc_needed
 from .golden_generators import TILE_DIMENSIONS
 from .llk_params import (
     FPU_BINARY_OPERATIONS,
@@ -23,6 +23,7 @@ from .llk_params import (
     BroadcastType,
     CustomMmDestLayout,
     DataCopyType,
+    DestAccumulation,
     DestSync,
     DstRoundingMode,
     EltwiseBinaryReuseDestType,
@@ -100,6 +101,285 @@ class THROTTLE_LEVEL(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr int THROTTLE_LEVEL = {self.throttle_level};"
+
+
+@dataclass
+class MATMUL_FUNC_BLOCKS(TemplateParameter):
+    """Blackhole matmul functional run of several output blocks (LOOP_FACTOR of them) on the real buffers, each block packed to the next result tiles."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_FUNC_BLOCKS 1"
+
+
+# Operand formats of 8 bits per datum or less (_llk_unpack_AB_matmul_narrow_format_).
+MATMUL_NARROW_STREAM_FORMATS = (
+    DataFormat.Bfp8,
+    DataFormat.Bfp8_b,
+    DataFormat.Bfp4_b,
+    DataFormat.Bfp2_b,
+    DataFormat.Fp8_e4m3,
+    DataFormat.Int8,
+    DataFormat.UInt8,
+)
+
+
+@dataclass
+class MATMUL_STREAM_NARROW(TemplateParameter):
+    """Blackhole matmul unpack that streams an operand of 8 bits per datum or less into a 16-bit DEST."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_STREAM_NARROW"
+
+    @staticmethod
+    def for_block(
+        formats,
+        dest_acc,
+        dest_sync,
+        ct_dim: int,
+        rt_dim: int,
+        in0_r_dim: int = 32,
+        math_fidelity=None,
+    ) -> list:
+        """[MATMUL_STREAM_NARROW()] where _llk_unpack_AB_matmul_stream_narrow_ is true (full sync, 16-bit DEST, not an 8-row in0 tile, nor a 4-row or shorter one with ct_dim below 8, nor a 1x1 block at HiFi4, nor a column of tiles at LoFi), else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        if dest_sync != DestSync.Full:
+            return []
+        if dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats):
+            return []
+        if in0_r_dim == 8 or (in0_r_dim <= 4 and ct_dim < 8):
+            return []
+        if math_fidelity == MathFidelity.HiFi4 and ct_dim == 1 and rt_dim == 1:
+            return []
+        if math_fidelity == MathFidelity.LoFi and ct_dim == 1 and rt_dim > 1:
+            return []
+        streamed = formats.input_format_B if ct_dim >= rt_dim else formats.input_format
+        return (
+            [MATMUL_STREAM_NARROW()] if streamed in MATMUL_NARROW_STREAM_FORMATS else []
+        )
+
+
+# Operand formats whose tile is its faces back to back in L1 (the Z counter steps a tile at a time).
+MATMUL_DENSE_STREAM_FORMATS = (
+    DataFormat.Float16,
+    DataFormat.Float16_b,
+    DataFormat.Float32,
+)
+
+
+# (dest sync, rt, ct, kt, static throttle, input format, output format) of blocks where the Z step read slower than main or more than 0.3 cycles
+# slower than the config write and read (tt-llk sweep, A B B A on one card); the rest of the keyed blocks gain
+MATMUL_STREAM_Z_LOSES = frozenset(
+    {
+        ("Full", 1, 6, 1, 0, "Float32", "Float16_b"),
+        ("Full", 1, 7, 1, 0, "Float32", "Bfp8_b"),
+        ("Full", 1, 7, 4, 0, "Float16_b", "Bfp8_b"),
+        ("Full", 1, 7, 4, 0, "Float16_b", "Float16_b"),
+        ("Full", 1, 7, 4, 0, "Float16_b", "Float32"),
+        ("Full", 1, 7, 4, 0, "Float32", "Float32"),
+        ("Full", 1, 7, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Full", 1, 7, 32, 0, "Float16_b", "Float32"),
+        ("Half", 1, 4, 1, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 1, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 4, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 5, 1, 0, "Float16_b", "Float32"),
+        ("Half", 1, 6, 1, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Float32"),
+        ("Half", 1, 8, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 2, 4, 5, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 2, 4, 5, "Float16_b", "Float32"),
+        ("Half", 2, 3, 1, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 3, 4, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 3, 4, 0, "Float16_b", "Float16_b"),
+        ("Half", 2, 4, 4, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 1, 1, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 3, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 4, 8, 0, "Float16", "Bfp8"),
+        ("Half", 1, 4, 8, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 8, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 4, 8, 3, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 32, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 5, 1, 0, "Float16", "Bfp8"),
+        ("Half", 1, 6, 8, 0, "Float16", "Bfp8"),
+        ("Half", 1, 7, 3, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 7, 3, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 7, 3, 0, "Float16_b", "Float32"),
+        ("Half", 1, 7, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 7, 8, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 7, 8, 0, "Float16_b", "Float32"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 3, 0, "Float16", "Bfp8"),
+        ("Half", 1, 8, 3, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 8, 0, "Float16", "Bfp8"),
+        ("Half", 1, 8, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 8, 0, "Float16_b", "Float32"),
+        ("Half", 1, 8, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 32, 0, "Float16_b", "Float32"),
+        ("Half", 2, 2, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 2, 8, 0, "Float16_b", "Float32"),
+        ("Half", 2, 2, 8, 2, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 2, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 2, 32, 0, "Float16_b", "Float32"),
+        ("Half", 2, 4, 3, 0, "Float16_b", "Bfp2_b"),
+        ("Half", 2, 4, 3, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 4, 8, 0, "Float16_b", "Bfp2_b"),
+        ("Half", 2, 4, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 4, 8, 0, "Float16_b", "Float32"),
+        ("Half", 2, 4, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 4, 32, 0, "Float16_b", "Float32"),
+        ("Half", 2, 2, 8, 0, "Float16_b", "Tf32"),
+    }
+)
+
+
+def _matmul_unfused_post_cell(
+    formats,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    ct_dim: int,
+    rt_dim: int,
+    kt_dim: int,
+    in0_r_dim: int = 32,
+    cov_only: bool = False,
+) -> bool:
+    """Half sync cells where the fused post and DEST flip of the harness reads slower than main's separate stalls (ABBA with pure-shift arms, 0.1 to 0.25 cycles); every cell is ct x rt:
+    Bfp8_b to Float16_b at HiFi2 on a row of 3x1 or 6x1 tiles, Float32 to Float32 at HiFi2 with a 16-bit DEST on 2x4 (and with a 32-bit one on 4x1 of an 8 row in0 tile),
+    and at LoFi with a 32-bit DEST on 4x1 over four k steps."""
+    if dest_sync != DestSync.Half:
+        return False
+    in_f, out_f = formats.input_format, formats.output_format
+    if math_fidelity == MathFidelity.HiFi2 and kt_dim == 1:
+        if (
+            in_f == out_f == DataFormat.Float32
+            and dest_acc == DestAccumulation.Yes
+            and (ct_dim, rt_dim) == (4, 1)
+            and in0_r_dim == 8
+        ):
+            return True
+        if cov_only:
+            return False
+        if (
+            in_f == DataFormat.Bfp8_b
+            and out_f == DataFormat.Float16_b
+            and dest_acc == DestAccumulation.No
+            and rt_dim == 1
+            and ct_dim in (3, 6)
+        ):
+            return True
+        if (
+            in_f == out_f == DataFormat.Float32
+            and dest_acc == DestAccumulation.No
+            and (ct_dim, rt_dim) == (2, 4)
+        ):
+            return True
+    return (
+        not cov_only
+        and math_fidelity == MathFidelity.LoFi
+        and kt_dim == 4
+        and in_f == out_f == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+        and (ct_dim, rt_dim) == (4, 1)
+    )
+
+
+def _matmul_throttled_h2_cell(
+    formats,
+    math_fidelity,
+    dest_sync,
+    ct_dim: int,
+    rt_dim: int,
+    kt_dim: int,
+    throttle: int,
+) -> bool:
+    """One Float16_b tile row of four k steps at HiFi2, full sync and a static throttle of 5: the k loop and the keyed forms read a cycle slower than main's, so it keeps main's."""
+    return (
+        throttle >= 5
+        and math_fidelity == MathFidelity.HiFi2
+        and dest_sync == DestSync.Full
+        and formats.input_format == formats.output_format == DataFormat.Float16_b
+        and (ct_dim, rt_dim, kt_dim) == (1, 1, 4)
+    )
+
+
+@dataclass
+class MATMUL_ROW_END_FOLD(TemplateParameter):
+    """Blackhole math: the default row form of a block that walks down the held operand (rt_dim > ct_dim) ends each row on a MVMUL that frees both sources and clears the counters, no SETRWC per row."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_ROW_END_FOLD"
+
+    @staticmethod
+    def for_block(ct_dim: int, rt_dim: int) -> list:
+        """[MATMUL_ROW_END_FOLD()] for blocks with rt_dim > ct_dim (the harness shapes never run SFPU ops between init and call), else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        return [MATMUL_ROW_END_FOLD()] if rt_dim > ct_dim else []
+
+
+class MATMUL_UNPACK_TTSYNC_EXCL(TemplateParameter):
+    """Blackhole matmul ttsync unpack of a kernel whose only unpack calls are ttsync matmul rows: no context-count post and get."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_UNPACK_TTSYNC_EXCL"
+
+
+@dataclass
+class MATMUL_IN1_ALT(TemplateParameter):
+    """Blackhole matmul with in1 32x16 tiles whose body alternates the DEST row groups (in1_order 1)."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_IN1_ALT"
+
+    @staticmethod
+    def for_tiles(
+        formats,
+        dest_acc,
+        math_fidelity,
+        in0_r_dim: int,
+        in0_c_dim: int,
+        in1_r_dim: int,
+        in1_c_dim: int,
+    ) -> list:
+        """[MATMUL_IN1_ALT()] for in1 32x16 with in0 other than 16x32, except LoFi with 32-bit DEST, else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        if not (in1_r_dim > 16 and in1_c_dim <= 16):
+            return []
+        if in0_r_dim <= 16 and in0_c_dim > 16:
+            return []
+        fp32_dest = dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats)
+        if math_fidelity == MathFidelity.LoFi and fp32_dest:
+            return []
+        return [MATMUL_IN1_ALT()]
+
+
+@dataclass
+class MATMUL_FORCE_FORM(TemplateParameter):
+    """The math MOP kind (0 tile MOP, 1 rows MOP of the default form, 2 row MOP: also pass MATMUL_ROW_MOP) and the hoisted unpack
+    of a cell, whatever the forms table says. Measures every form of a cell so any key can be judged without another run.
+
+    Both fields are report columns: the forms of a cell share every other sweep parameter, so without them the rows of the forms
+    would collide on one key."""
+
+    form_kind: int = 0
+    form_hoist: int = 0
+
+    def __post_init__(self):
+        self.form_hoist = int(self.form_hoist)
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_FORCE_FORM {2 * self.form_kind + self.form_hoist}"
+
+
+@dataclass
+class MATMUL_MIXED_STRIDE(TemplateParameter):
+    """Blackhole matmul functional test with operands of different formats: operand A (in0) is strided by the tile size of unpacker 1."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_MIXED_STRIDE"
 
 
 @dataclass
