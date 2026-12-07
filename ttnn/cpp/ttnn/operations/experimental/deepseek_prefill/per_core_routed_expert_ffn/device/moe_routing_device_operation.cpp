@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,8 +43,9 @@ struct Grid {
     uint32_t grid_y;
 };
 
-Grid compute_grid(const Tensor& t) {
-    const auto grid = t.device()->compute_with_storage_grid_size();
+// The cores [0, size.x) x [0, size.y) (default: the whole compute grid); kernels number them x * size.y + y.
+Grid compute_grid(const Tensor& t, std::optional<CoreCoord> size = std::nullopt) {
+    const auto grid = size.value_or(t.device()->compute_with_storage_grid_size());
     return {
         CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1))),
         static_cast<uint32_t>(grid.x * grid.y),
@@ -421,8 +423,16 @@ MoeRoutingIndexDeviceOperation::tensor_return_value_t MoeRoutingIndexDeviceOpera
 
 ProgramDescriptor MoeRoutingIndexDeviceOperation::create_descriptor(
     const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& out) {
+    return routing_index_descriptor(op, t, out, t.indices.device()->compute_with_storage_grid_size());
+}
+
+ProgramDescriptor routing_index_descriptor(
+    const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
+    MoeRoutingIndexDeviceOperation::tensor_return_value_t& out,
+    CoreCoord grid_size) {
     ProgramDescriptor desc;
-    const Grid grid = compute_grid(t.indices);
+    const Grid grid = compute_grid(t.indices, grid_size);
     auto& [counts, offsets, x_row_index, combine_row_index] = out;
     const uint32_t top_k = t.indices.logical_shape()[-1];
     const uint32_t rows = index_rows(t.indices);
@@ -520,9 +530,8 @@ ProgramDescriptor MoeRoutingIndexDeviceOperation::create_descriptor(
     }
     // core c (logical x * grid_y + y): its NoC coordinates, for the barrier and the reads of its L1
     auto* device = t.indices.device();
-    const auto size = device->compute_with_storage_grid_size();
-    for (uint32_t x = 0; x < size.x; ++x) {
-        for (uint32_t y = 0; y < size.y; ++y) {
+    for (uint32_t x = 0; x < grid_size.x; ++x) {
+        for (uint32_t y = 0; y < grid_size.y; ++y) {
             const auto core = device->worker_core_from_logical_core(CoreCoord{x, y});
             args.push_back(static_cast<uint32_t>(core.x | (core.y << 16)));
         }

@@ -94,6 +94,13 @@ struct MoeRoutingIndexDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
+// The routing index's program on the cores [0, grid_size.x) x [0, grid_size.y) (the rest stay free, e.g. for a CCL).
+tt::tt_metal::ProgramDescriptor routing_index_descriptor(
+    const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
+    MoeRoutingIndexDeviceOperation::tensor_return_value_t& out,
+    CoreCoord grid_size);
+
 // expert_outputs: S partial outputs [rows, d] bf16 ROW_MAJOR (same shape and memory config), combine_row_index /
 // weights [..., top_k] uint32 / fp32 ROW_MAJOR -> [N, d] TILE (bf16 or fp32).
 struct MoeRoutedCombineDeviceOperation {

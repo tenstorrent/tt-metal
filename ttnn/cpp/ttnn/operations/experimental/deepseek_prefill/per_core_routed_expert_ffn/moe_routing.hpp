@@ -10,6 +10,8 @@
 #include <tuple>
 #include <vector>
 
+#include "ttnn/global_semaphore.hpp"
+#include "ttnn/operations/ccl/ccl_host_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 // The routing around per_core_routed_expert_moe, all on device (no host sync), transport kept out:
@@ -68,6 +70,28 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_i
     uint32_t ring_size = 1,
     uint32_t experts_per_device = 0);
 
+// moe_routing_index and an all-gather of x in one program (Blackhole): the all-gather (all_gather_async's minimal
+// default, on its worker and mux cores in the last rows of the grid) moves x while the routing index runs on the
+// other cores; neither waits for the other. The same arguments as moe_routing_index, then x and the all-gather's
+// (dim, cluster_axis, semaphores, link and worker settings, as all_gather_async takes them). Returns the routing
+// index's four tensors and the gathered x.
+std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index_all_gather(
+    const ttnn::Tensor& indices,
+    const ttnn::Tensor& global_expert_idx_table,
+    uint32_t num_experts,
+    const ttnn::Tensor& x,
+    int32_t dim,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const std::optional<GlobalSemaphore>& barrier_semaphore = std::nullopt,
+    uint32_t num_links = 1,
+    ttnn::ccl::Topology topology = ttnn::ccl::Topology::Ring,
+    uint32_t ring_size = 1,
+    uint32_t experts_per_device = 0,
+    std::optional<uint32_t> chunks_per_sync = std::nullopt,
+    std::optional<uint32_t> num_workers_per_link = std::nullopt,
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+
 // Combine (Blackhole): out[r] = sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]] over the pairs
 // whose row index is inside the expert outputs (rows past them are not read). expert_outputs: bf16 ROW_MAJOR
 // [rows, d] partial outputs with the same rows (hidden slices of the experts: each pair's partial rows get its
@@ -87,5 +111,6 @@ using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::mo
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routed_combine;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index;
+using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index_all_gather;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::prepare_moe_router_gate;
 }  // namespace ttnn

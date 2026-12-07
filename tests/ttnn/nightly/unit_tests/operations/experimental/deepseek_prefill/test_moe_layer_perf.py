@@ -161,23 +161,37 @@ class Layer:
             ttnn.reshape(combined, [1, HEADS_PER_DEVICE, self.n, D]), dim=2, mesh_axis=RING_AXIS
         )
 
-    def base(self, x):
-        weights, ids = self.route(x)
-        x_all = self.gather_rows(x)
-        ids_all, w_all = self.gather_routing(ids), self.gather_routing(weights)
-        index = self.index(ids_all)
-        x_rows = self.untilize(x_all)
-        y = self.experts(x_rows, index)
-        return self.reduce_scatter(self.combine(y, index, w_all))
+    def index_gather_rows(self, ids_all, x):
+        """The routing index while x is all-gathered over the ring (one program)."""
+        *index, x_all = ops.moe_routing_index_all_gather(
+            ids_all,
+            self.table,
+            self.num_experts,
+            x,
+            2,
+            RING_AXIS,
+            self.ccl.get_ag_ping_pong_semaphore(RING_AXIS),
+            barrier_semaphore=self.ccl.get_barrier_semaphore(RING_AXIS),
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
+            ring_size=self.ring,
+            experts_per_device=EXPERTS // self.ring,
+            **self.ccl.get_ag_hyperparams(x.shape),
+        )
+        return index, x_all
 
-    def packed(self, x):
-        """x's rows packed row-major into tile pages before the all-gather: the experts read them directly."""
-        x_packed = ops.moe_pack_rows(x)
+    def layer(self, x, pack_x=False, overlap=False):
+        """pack_x: x's rows packed into tile pages before the all-gather (the experts read them, no untilize);
+        overlap: the routing index while x travels."""
+        x_moved = ops.moe_pack_rows(x) if pack_x else x
         weights, ids = self.route(x)
-        x_all = self.gather_rows(x_packed)
         ids_all, w_all = self.gather_routing(ids), self.gather_routing(weights)
-        index = self.index(ids_all)
-        y = self.experts(x_all, index)
+        if overlap:
+            index, x_all = self.index_gather_rows(ids_all, x_moved)
+        else:
+            x_all = self.gather_rows(x_moved)
+            index = self.index(ids_all)
+        y = self.experts(x_all if pack_x else self.untilize(x_all), index)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
     def stage_times(self):
@@ -206,6 +220,21 @@ class Layer:
         times["pairs per device (max / mean)"] = f"{loads.max().item()} / {loads.float().mean().item():.0f}"
         return times
 
+    def opt_stage_times(self):
+        """The stages the optimised layer changes, each alone, traced."""
+        x = self.x
+        x_packed = ops.moe_pack_rows(x)
+        weights, ids = self.route(x)
+        ids_all = self.gather_routing(ids)
+        index, x_all = self.index_gather_rows(ids_all, x_packed)
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        return {
+            "pack x": t(lambda: ops.moe_pack_rows(x)),
+            "packed x all-gather": t(lambda: self.gather_rows(x_packed)),
+            "index + x all-gather": t(lambda: self.index_gather_rows(ids_all, x_packed)),
+            "experts (packed x)": t(lambda: self.experts(x_all, index)),
+        }
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -214,7 +243,11 @@ class Layer:
         )
 
 
-VARIANTS = {"base": Layer.base, "packed": Layer.packed}
+VARIANTS = {
+    "base": lambda layer, x: layer.layer(x),
+    "pack_x": lambda layer, x: layer.layer(x, pack_x=True),
+    "overlap": lambda layer, x: layer.layer(x, pack_x=True, overlap=True),
+}
 
 
 def pcc_rmse(got, want):
@@ -224,7 +257,7 @@ def pcc_rmse(got, want):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
-@pytest.mark.parametrize("variants", ["base", "base,packed"])
+@pytest.mark.parametrize("variants", ["base", "base,pack_x,overlap"])
 @pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
@@ -248,6 +281,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
             msg = f"vs {names[0]}: PCC {pcc:.7f}, RMSE/std {rmse:.4%}, bit-identical {exact}"
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
-    if variants == "base":
-        for k, v in layer.stage_times().items():
+    stages = layer.stage_times() if variants == "base" else layer.opt_stage_times()
+    if stages:
+        for k, v in stages.items():
             logger.info(f"MOE STAGE {k}: {v if isinstance(v, str) else f'{v:.3f} ms'}")

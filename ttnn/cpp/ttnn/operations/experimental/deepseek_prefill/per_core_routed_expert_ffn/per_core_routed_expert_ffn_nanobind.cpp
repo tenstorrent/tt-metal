@@ -181,6 +181,46 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("ring_size") = 1,
         nb::arg("experts_per_device") = 0);
 
+    ttnn::bind_function<"moe_routing_index_all_gather", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        moe_routing_index and an all-gather of x in one program (Blackhole): the all-gather (all_gather_async's
+        minimal default, on its worker and mux cores in the last rows of the grid) moves x while the routing
+        index runs on the other cores, so the index is hidden behind the transfer (or the other way round).
+
+        Args:
+            indices, global_expert_idx_table, num_experts: as moe_routing_index.
+            x (ttnn.Tensor): the rows to gather (e.g. moe_pack_rows's packed rows), interleaved.
+            dim (int): the gather dim.
+            cluster_axis (int): the mesh axis to gather over.
+            multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): as all_gather_async.
+
+        Keyword Args:
+            barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel:
+                as all_gather_async.
+            ring_size, experts_per_device: as moe_routing_index.
+
+        Returns:
+            Tuple: moe_routing_index's four tensors, then the gathered x.
+        )doc",
+        &per_core_routed_expert_ffn::moe_routing_index_all_gather,
+        nb::arg("indices").noconvert(),
+        nb::arg("global_expert_idx_table").noconvert(),
+        nb::arg("num_experts"),
+        nb::arg("x").noconvert(),
+        nb::arg("dim"),
+        nb::arg("cluster_axis"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::kw_only(),
+        nb::arg("barrier_semaphore") = nb::none(),
+        nb::arg("num_links") = 1,
+        nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
+        nb::arg("ring_size") = 1,
+        nb::arg("experts_per_device") = 0,
+        nb::arg("chunks_per_sync") = nb::none(),
+        nb::arg("num_workers_per_link") = nb::none(),
+        nb::arg("num_buffers_per_channel") = nb::none());
+
     ttnn::bind_function<"moe_routed_combine", "ttnn.experimental.deepseek_prefill.">(
         mod,
         R"doc(
