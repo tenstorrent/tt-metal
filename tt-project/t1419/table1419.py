@@ -22,6 +22,7 @@ ARMS = {  # key: (title, name pattern with {k} shape key and {s} seed, record fo
     "O": ("S tree, speed defaults off", "hfo-ex4s-{k}-f8-a-s{s}-raw", "hfo"),
     "S+vae4": ("bisect: S with VAE decoder matmuls HiFi4", "hfv-ex4s-{k}-f8-a-s{s}-raw", "hfv"),
     "S+mm4": ("bisect: S with QKV, FF-up, SDPA matmuls HiFi4", "hfm-ex4s-{k}-f8-a-s{s}-raw", "hfm"),
+    "S+both": ("S with VAE decoder and QKV, FF-up, SDPA matmuls HiFi4", "hfvm-ex4s-{k}-f8-a-s{s}-raw", "hfvm"),
     "S+rest": ("bisect: S with all-gather accurate, no step cache, AdaLN precompute or prompt reuse", "hfa-ex4s-{k}-f8-a-s{s}-raw", "hfa"),
     "LX4": ("LightX2V 4 forwards as served", "lxs-ex4s-{k}-f4-a-s{s}-raw", "lxs"),
     "FULL": ("base H3 50 steps, dense", "h3-ex4s-10-f49-d-s{s}-raw", "h3*"),
