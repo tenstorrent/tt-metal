@@ -61,12 +61,55 @@ class ttMLA:
         "kv_a_proj_with_mqa": "_dtype_BFLOAT8_B_layout_TILE",
     }
 
+    # The q_lora query path's weights. A direct-Q model (q_lora_rank None) has one ``q_proj`` in their place.
+    Q_LORA_WEIGHT_NAMES = ("q_a_layernorm", "q_a_proj", "q_b_proj")
+
     @staticmethod
-    def weight_names(has_output_gate: bool = False) -> list[str]:
+    def weight_names(has_output_gate: bool = False, direct_q: bool = False) -> list[str]:
         """Cache-file stems for this MLA flavour. ``g_proj`` is appended only for gated MLA (Kimi-K3):
         adding it to ``MLA_WEIGHT_NAMES`` unconditionally would make every existing non-gated cache
-        report itself incomplete via ``check_cache_complete`` and get rebuilt."""
-        return ttMLA.MLA_WEIGHT_NAMES + (["g_proj"] if has_output_gate else [])
+        report itself incomplete via ``check_cache_complete`` and get rebuilt. ``direct_q`` (Mistral Large 4)
+        names ``q_proj`` instead of the q_lora weights."""
+        names = ttMLA.MLA_WEIGHT_NAMES
+        if direct_q:
+            names = [name for name in names if name not in ttMLA.Q_LORA_WEIGHT_NAMES] + ["q_proj"]
+        return names + (["g_proj"] if has_output_gate else [])
+
+    @staticmethod
+    def check_supported(config, layer_idx: int, has_indexer: bool, tp_factor: int) -> None:
+        """Refuse a layer whose config asks for something this class does not compute, so it cannot run as a
+        different layer without an error. Each refusal of a pending feature names the work item that adds it;
+        that item removes its refusal."""
+
+        def pending(item: str, feature: str):
+            return NotImplementedError(
+                f"ttMLA layer {layer_idx}: {feature} is not implemented yet (tt_metal_tracker-5nmd.{item})"
+            )
+
+        uses_rope = getattr(config, "no_rope_layers", None)
+        if uses_rope is not None and not uses_rope[layer_idx]:
+            raise pending("2.6", "a per-layer NoPE layer (no_rope_layers)")
+        kv_source = getattr(config, "kv_source_layers", None)
+        if kv_source is not None and kv_source[layer_idx] != layer_idx:
+            raise pending("2.7", f"attending to layer {kv_source[layer_idx]}'s KV (kv_source_layers)")
+        if getattr(config, "ssmax_scaling", False):
+            raise pending("2.8", "SSMax query scaling (ssmax_scaling)")
+        if getattr(config, "lerope", False):
+            raise pending("2.8", "LeRoPE (lerope)")
+        if config.q_lora_rank is not None:
+            return
+        # Direct Q: q_proj maps the hidden state straight to the heads, so there is no q latent.
+        if has_indexer:
+            raise pending("2.9", "direct Q (q_lora_rank None) with a DSA indexer, whose queries come from the q latent")
+        rope_scaling = getattr(config, "rope_scaling", None) or {}
+        for flag, set_ in (
+            ("mla_merge_qkv_a", bool(getattr(config, "mla_merge_qkv_a", False))),
+            ("rope_scaling.llama_4_scaling_beta", rope_scaling.get("llama_4_scaling_beta") is not None),
+        ):
+            if set_:
+                raise ValueError(f"ttMLA layer {layer_idx}: {flag} acts on the q latent, which direct Q does not have")
+        if tp_factor == 1:
+            raise ValueError(f"ttMLA layer {layer_idx}: direct Q (q_lora_rank None) needs tp_factor > 1")
 
     @staticmethod
     def reshards_heads_to_seq(tp_factor: int) -> bool:
@@ -106,6 +149,7 @@ class ttMLA:
         rope_scaling = getattr(config, "rope_scaling", None) or {}
         return (
             tp_factor > 1
+            and config.q_lora_rank is not None  # direct Q has no q_a slice
             and not kv_only
             and not has_indexer
             and not ttMLA.merges_qkv_a(config, tp_factor, kv_only, has_indexer)
@@ -121,6 +165,7 @@ class ttMLA:
         has_output_gate: bool = False,
         kv_only: bool = False,
         indexer_key_only: bool = False,
+        direct_q: bool = False,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
 
@@ -129,13 +174,14 @@ class ttMLA:
         names, so the dense loop here never matches indexer files and vice versa
         (see ``TtIndexer.check_cache_complete``). ``has_output_gate=True`` additionally requires
         ``g_proj`` (Kimi-K3). ``kv_only`` checks only the KV branch a kv_only build loads; ``indexer_key_only`` checks
-        only the indexer's key side (a layer built with ``indexer_key_only``)."""
+        only the indexer's key side (a layer built with ``indexer_key_only``). ``direct_q`` (config.q_lora_rank is
+        None) requires ``q_proj`` in place of the q_lora weights."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
         globs = (
             {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
             if kv_only
-            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate)}
+            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q)}
         )
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
@@ -190,16 +236,22 @@ class ttMLA:
         hidden_size = config.hidden_size
         qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
         use_gate = bool(getattr(config, "mla_use_output_gate", False))
+        # Direct Q (Mistral Large 4): q_proj [hidden, heads * qk_head_dim] instead of q_a_proj / q_a_layernorm / q_b_proj.
+        direct_q = q_lora_rank is None
+        has_host_weights = bool(state_dict) and ("q_proj.weight" if direct_q else "q_a_layernorm.weight") in state_dict
 
         def _cache_name(name, prefix="mla"):
             return str(cache_path / f"layer_{layer_idx}.{prefix}.{name}") if cache_path else None
 
         # Prepare tensors — real weights or placeholders
-        if state_dict and "q_a_layernorm.weight" in state_dict:
-            q_a_ln = state_dict["q_a_layernorm.weight"].reshape(1, 1, -1, ttnn.TILE_SIZE)
+        if has_host_weights:
+            if direct_q:
+                q_proj = state_dict["q_proj.weight"].transpose(-2, -1)
+            else:
+                q_a_ln = state_dict["q_a_layernorm.weight"].reshape(1, 1, -1, ttnn.TILE_SIZE)
+                q_a_proj = state_dict["q_a_proj.weight"].transpose(-2, -1)
+                q_b_proj = state_dict["q_b_proj.weight"].transpose(-2, -1)
             kv_a_ln = state_dict["kv_a_layernorm.weight"].reshape(1, 1, -1, ttnn.TILE_SIZE)
-            q_a_proj = state_dict["q_a_proj.weight"].transpose(-2, -1)
-            q_b_proj = state_dict["q_b_proj.weight"].transpose(-2, -1)
             kv_a_proj = state_dict["kv_a_proj_with_mqa.weight"].transpose(-2, -1)
             kv_b = state_dict["kv_b_proj.weight"].reshape(1, num_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank)
             wkv_b1 = kv_b[..., :qk_nope_head_dim, :].transpose(-2, -1).transpose(-2, -1)
@@ -208,10 +260,13 @@ class ttMLA:
             # Kimi-K3 output gate: [hidden, num_heads * v_head_dim], same size as o_proj transposed.
             g_proj = state_dict["g_proj.weight"].transpose(-2, -1) if use_gate else None
         else:
-            q_a_ln = torch.empty(1, 1, q_lora_rank // ttnn.TILE_SIZE, ttnn.TILE_SIZE)
+            if direct_q:
+                q_proj = torch.empty(hidden_size, num_heads * qk_head_dim)
+            else:
+                q_a_ln = torch.empty(1, 1, q_lora_rank // ttnn.TILE_SIZE, ttnn.TILE_SIZE)
+                q_a_proj = torch.empty(hidden_size, q_lora_rank)
+                q_b_proj = torch.empty(q_lora_rank, num_heads * qk_head_dim)
             kv_a_ln = torch.empty(1, 1, kv_lora_rank // ttnn.TILE_SIZE, ttnn.TILE_SIZE)
-            q_a_proj = torch.empty(hidden_size, q_lora_rank)
-            q_b_proj = torch.empty(q_lora_rank, num_heads * qk_head_dim)
             kv_a_proj = torch.empty(hidden_size, kv_lora_rank + qk_rope_head_dim)
             wkv_b1 = torch.empty(1, num_heads, qk_nope_head_dim, kv_lora_rank)
             wkv_b2 = torch.empty(1, num_heads, kv_lora_rank, v_head_dim)
@@ -231,7 +286,6 @@ class ttMLA:
         mapper_tp3 = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims_tp3)
 
         mem = ttnn.DRAM_MEMORY_CONFIG if device else None
-        has_host_weights = bool(state_dict) and "q_a_layernorm.weight" in state_dict
 
         def _head_weight_as(weight, mapper, name, on_device=True):
             return ttnn.as_tensor(
@@ -317,7 +371,19 @@ class ttMLA:
                 cache_dump_mode=weight_cache_dump_mode(),
             ),
         }
-        if not kv_only:
+        if not kv_only and direct_q:
+            # K-sharded over TP like q_a_proj: _q_direct reduce-scatters the partial products over the head columns.
+            result["q_proj"] = ttnn.as_tensor(
+                q_proj,
+                device=device,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=mem,
+                mesh_mapper=mapper_tp0,
+                cache_file_name=_cache_name("q_proj"),
+                cache_dump_mode=weight_cache_dump_mode(),
+            )
+        elif not kv_only:
             result.update(
                 {
                     "q_a_layernorm": ttnn.as_tensor(
@@ -350,6 +416,11 @@ class ttMLA:
                         cache_file_name=_cache_name("q_b_proj"),
                         cache_dump_mode=weight_cache_dump_mode(),
                     ),
+                }
+            )
+        if not kv_only:
+            result.update(
+                {
                     "wkv_b1": _head_weight(wkv_b1, "wkv_b1", replicate_wkv_b1),
                     "wkv_b2": _head_weight(wkv_b2, "wkv_b2", replicate_wkv_b2),
                     "o_proj": ttnn.as_tensor(
@@ -404,6 +475,7 @@ class ttMLA:
         variants also writes the indexer tensorbins. Fails fast if sparse mode is resolved but the
         host indexer weights are missing — never silently builds a dense-only cache for a sparse layer."""
         resolved_has_indexer = resolve_has_indexer(config, state_dict=state_dict, explicit=has_indexer)
+        ttMLA.check_supported(config, layer_idx, resolved_has_indexer, mesh_device.shape[tp_axis])
         ttMLA._convert_and_cache_weights(
             state_dict,
             mesh_device,
@@ -510,6 +582,7 @@ class ttMLA:
             weight_cache_path=self.weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.mla",
         )
+        ttMLA.check_supported(config, layer_idx, self._has_indexer, mesh_device.shape[tp_axis])
 
         # The RoPE op is fixed by the configured mode. It is bound AFTER self._has_indexer is resolved
         # (below), because sparse always runs the block-cyclic path (single-shot is one full-seq chunk at
@@ -539,6 +612,9 @@ class ttMLA:
         self.num_heads = config.num_attention_heads
         self.kv_lora_rank = config.kv_lora_rank
         self.q_lora_rank = config.q_lora_rank
+        # Direct Q (Mistral Large 4): q_proj maps the hidden state straight to the heads (_q_direct); there is no
+        # q latent, so none of the q_a / q_b weights, buffers or steps below exist for this layer.
+        self._direct_q = self.q_lora_rank is None
         self.qk_nope_head_dim = config.qk_nope_head_dim
         self.qk_rope_head_dim = config.qk_rope_head_dim
         self.v_head_dim = config.v_head_dim
@@ -657,7 +733,7 @@ class ttMLA:
             self._tp_gather_semaphores = dict(
                 ready_semaphore=ready_semaphore, data_valid_semaphore=data_valid_semaphore
             )
-            if not self.kv_only and not self._merge_qkv_a:
+            if not self.kv_only and not self._merge_qkv_a and not self._direct_q:
                 self._q_a_latent_gather_output = self.tt_ccl.get_mla_high_bw_all_gather_buffer(
                     name="q_a_latent",
                     shape=[1, 1, self.active_seq_len_local, self.q_lora_rank],
@@ -750,9 +826,12 @@ class ttMLA:
         self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
         self.kv_a_proj_with_mqa_weight = weights["kv_a_proj_with_mqa"]
         if not kv_only:
-            self.q_a_layernorm_weight = weights["q_a_layernorm"]
-            self.q_a_proj_weight = weights["q_a_proj"]
-            self.q_b_proj_weight = weights["q_b_proj"]
+            if self._direct_q:
+                self.q_proj_weight = weights["q_proj"]
+            else:
+                self.q_a_layernorm_weight = weights["q_a_layernorm"]
+                self.q_a_proj_weight = weights["q_a_proj"]
+                self.q_b_proj_weight = weights["q_b_proj"]
             self.wkv_b1_weight = weights["wkv_b1"]
             self.wkv_b2_weight = weights["wkv_b2"]
             self.o_proj_weight = weights["o_proj"]
@@ -1000,12 +1079,19 @@ class ttMLA:
             "kv_a_proj_with_mqa.weight": tuple(self.kv_a_proj_with_mqa_weight.shape),
             "kv_a_layernorm.weight": tuple(self.kv_a_layernorm_weight.shape),
         }
-        if not self.kv_only:
+        if not self.kv_only and self._direct_q:
+            shapes["q_proj.weight"] = tuple(self.q_proj_weight.shape)
+        elif not self.kv_only:
             shapes.update(
                 {
                     "q_a_proj.weight": tuple(self.q_a_proj_weight.shape),
                     "q_a_layernorm.weight": tuple(self.q_a_layernorm_weight.shape),
                     "q_b_proj.weight": tuple(self.q_b_proj_weight.shape),
+                }
+            )
+        if not self.kv_only:
+            shapes.update(
+                {
                     "wkv_b1_weight": tuple(self.wkv_b1_weight.shape),
                     "wkv_b2_weight": tuple(self.wkv_b2_weight.shape),
                     "o_proj.weight": tuple(self.o_proj_weight.shape),
@@ -1638,10 +1724,9 @@ class ttMLA:
         metadata: Optional[ttnn.Tensor] = None,
         qr_borrowed: bool = False,
     ) -> ttnn.Tensor:
-        """Absorbed-Q stem from the q_a latent: q_b_proj → heads → split → wkv_b1(nope) → RoPE(rope)
-        → query assembly. Consumes qr (the indexer, if any, has already read it by this point) unless it is borrowed:
-        the persistent q_a gather buffer, which must stay allocated."""
-        num_heads_local = self.num_heads // self.tp_factor
+        """Absorbed-Q stem from the q_a latent: q_b_proj, then _q_heads. Consumes qr (the indexer, if any, has
+        already read it by this point) unless it is borrowed: the persistent q_a gather buffer, which must stay
+        allocated."""
         if self._llama4_beta is not None:
             # Mistral's per-position query temperature, applied to the normed q_a latent rather than to
             # Q: every step from here to Q (q_b_proj, head split, wkv_b1, RoPE) is linear or a per-row
@@ -1660,7 +1745,32 @@ class ttMLA:
         )
         if not qr_borrowed:
             ttnn.deallocate(qr)
+        return self._q_heads(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata)
 
+    def _q_direct(self, hidden_states: ttnn.Tensor) -> ttnn.Tensor:
+        """Direct Q (q_lora_rank None): q_proj + TP reduce-scatter over the head columns in one op. hidden_states and
+        q_proj are K-sharded over TP, so each rank's partial product is summed and rank j keeps the columns of its
+        own heads: [1, 1, S/sp, H/tp * qk_head_dim], what q_b_proj returns on the q_lora path."""
+        return ttnn.experimental.matmul_reduce_scatter_prefill(
+            hidden_states,
+            self.q_proj_weight,
+            cluster_axis=self.tp_axis,
+            scatter_dim=-1,
+            topology=self.tp_ccl_topology,
+            num_links=self.ccl_num_links,
+        )
+
+    def _q_heads(
+        self,
+        tt_q: ttnn.Tensor,
+        rope_tensors: dict,
+        kv_actual_isl: Optional[int],
+        seq_len_local: int,
+        metadata: Optional[ttnn.Tensor] = None,
+    ) -> ttnn.Tensor:
+        """The Q stem from the projected rows [1, 1, S/sp, H/tp * qk_head_dim] (q_b_proj's output, or _q_direct's):
+        heads → split → wkv_b1(nope) → RoPE(rope) → query assembly. Consumes tt_q."""
+        num_heads_local = self.num_heads // self.tp_factor
         if self._early_q_reshard:
             return self._q_stem_seq_sharded(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata)
 
@@ -2310,7 +2420,9 @@ class ttMLA:
         # Compute the q_a latent once and share it: the DSA indexer reads it (or, on the row path, its TP rank's
         # rows) for its queries, then _q_stem consumes it for q_b_proj — so the sparse path does not recompute it.
         qr_rows = qr_local = None
-        if self._merge_qkv_a:
+        if self._direct_q:
+            qr, kv_a = None, None  # no q latent: _q_direct projects hidden_states below
+        elif self._merge_qkv_a:
             qr, kv_a = self._qkv_a_latent(hidden_states, seq_len_local, q_norm_mem_config)
         elif self._q_a_rows_for_indexer():
             qr_rows, kv_a = self._q_a_latent_tp_rows(hidden_states), None
@@ -2378,9 +2490,17 @@ class ttMLA:
         if qr_local is not None:
             qr = self._gather_tp_rows(qr_local, seq_len_local)
             ttnn.deallocate(qr_local)
-        tt_q = self._q_stem(
-            qr, rope_tensors, kv_actual_isl, seq_len_local, metadata=metadata, qr_borrowed=self._is_q_gather_buffer(qr)
-        )
+        if self._direct_q:
+            tt_q = self._q_heads(self._q_direct(hidden_states), rope_tensors, kv_actual_isl, seq_len_local, metadata)
+        else:
+            tt_q = self._q_stem(
+                qr,
+                rope_tensors,
+                kv_actual_isl,
+                seq_len_local,
+                metadata=metadata,
+                qr_borrowed=self._is_q_gather_buffer(qr),
+            )
         tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
             hidden_states,
             rope_tensors,
