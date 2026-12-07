@@ -31,7 +31,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, gdn_wy, host_feed
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
@@ -431,6 +431,8 @@ class GdnShard:
     def mixer_v2(self, block):
         """Two rows per user (x row lane u, d row lane B + u): the V1 2-row GDN on the role-keyed ring.  After the call the state is S2 and the roles are
         un-committed (``commit`` after the accept flags are known)."""
+        if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for both rows
+            return self.mixer_wy(block, 2)
         a, b, c, w1 = self.ring
         proj = self.project(block)
         if gs.rowbase_enabled():
@@ -453,6 +455,32 @@ class GdnShard:
         if not self.out_direct:
             ttnn.deallocate(both)
         return res
+
+    def mixer_wy(self, block, r: int):
+        """K1 (``QWEN4_GDN_WY=1``, ``ttnn/gdn_wy.py``): ``r = k + 1`` rows per user in ONE ``gdn_step`` launch. The projection already has row s * B + u = user u, slot s
+        (the V2 / Vk layout); the kernel writes the gated rows to lane s * B + u of ``self.out`` (no shift / add), updates the state in place to S_r and fills the snapshots
+        S_1 .. S_{r-1} the commit rolls back to. Roles: history [A, B, C], writes W1 .. W_r (``self.ring[3]``, then ``self.w2`` or ``self.wk``).
+        """
+        if gs.rowbase_enabled():
+            raise ValueError("QWEN4_GDN_WY replaces QWEN4_GDN_ROWBASE (the kernel moves the rows itself): unset one")
+        gdn_wy.require(gs, self.rows, r)
+        a, b, c, w1 = self.ring
+        extra = [self.w2] if r == 2 and not hasattr(self, "wk") else self.wk
+        snaps = getattr(self, "snaps", [self.snap])
+        if len(extra) != r - 1 or len(snaps) != r - 1:
+            raise ValueError(
+                f"mixer_wy at r = {r} needs {r - 1} extra write roles and snapshots, this shard has {len(extra)} / {len(snaps)}"
+            )
+        proj = self.project(block)
+        view = ttnn.reshape(
+            proj, ttnn.Shape([1, 1, self.rows * r, proj.shape[-1]]), ttnn.Shape([1, 1, ROWS, proj.shape[-1]])
+        )
+        kw = dict(rows=self.rows, rpu=r, wextra=extra, snaps=snaps)
+        if self.packed_taps is not None:  # E1 (QWEN4_GDN_TAPS_PACKED)
+            kw["packed_taps"] = self.packed_taps
+        gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
+        ttnn.deallocate(proj)
+        return self.out_project()
 
     # ---- WP6 (MTP k >= 2): k + 1 rows per user, roles seq = [A, B, C, W1 .. W(k+1)], snapshots S1 .. Sk (``ttnn/mtp_k.py`` documents the semantics) -----------------
     def enable_vk(self, vk):
@@ -485,6 +513,8 @@ class GdnShard:
         """k + 1 rows per user (row j of user u in lane j B + u): step j reads ``seq[j .. j+2]``, writes ``seq[j+3]``; the state after row j is copied to S_{j+1} (j < k); the d rows
         of group j are moved to lanes 0..B-1 (``up_j``) and the outputs merged back (``down_j``).  After the call the state is S_{k+1}, the roles are un-committed.
         """
+        if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for all k + 1 rows
+            return self.mixer_wy(block, self.k + 1)
         seq = self._seq()
         k, rs = self.k, self.vk.rs
         proj = self.project(block)
