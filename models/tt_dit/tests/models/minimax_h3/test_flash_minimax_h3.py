@@ -17,6 +17,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     densify_lowrank,
     flash_state_to_base,
     pad_time_embed_dim,
+    resolve_flash_dir,
 )
 
 FL2VA_CONFIG = {
@@ -219,6 +220,33 @@ def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_pa
     with expect_error(FileNotFoundError, "holds no Flash partition"):
         MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=tmp_path)
     assert type(pipeline) is MiniMaxH3Pipeline
+
+
+def test_a_file_model_that_adopts_flash_drops_its_file(tmp_path):
+    """A server swapping from a single-file model (10Eros-Max): Flash must build from its folder, with no time table."""
+    pipeline = _built_base_pipeline()
+    pipeline.transformer_file, pipeline.transformer_layout = tmp_path / "eros.safetensors", "comfy_pruned"
+    pipeline._adaln_t_table, pipeline._pdd, pipeline._pdd_active = torch.zeros(2), object(), object()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+
+    assert (pipeline.transformer_file, pipeline.transformer_layout) == (None, "diffusers")
+    assert pipeline._adaln_t_table is None and pipeline._pdd is None and pipeline._pdd_active is None
+
+
+def test_flash_refuses_a_single_transformer_file(tmp_path, monkeypatch, expect_error):
+    monkeypatch.setenv("H3_TRANSFORMER_FILE", str(tmp_path / "eros.safetensors"))
+    with expect_error(ValueError, "unset H3_TRANSFORMER_FILE"):
+        MiniMaxH3FlashPipeline(flash_path=_toy_flash_folder(tmp_path), task="t2va")
+
+
+def test_a_cache_without_the_partition_is_not_taken_for_flash(tmp_path, monkeypatch, expect_error):
+    """A Hugging Face cache that holds only the other partition must not pass for this one."""
+    import huggingface_hub
+
+    monkeypatch.delenv("MINIMAX_H3_FLASH_PATH", raising=False)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kwargs: str(tmp_path))
+    with expect_error(FileNotFoundError, "fl2va_bf16/ not found"):
+        resolve_flash_dir("fl2va_bf16", allow_download=False)
 
 
 @pytest.mark.parametrize("num_forwards", sorted(FLASH_SIGMA_GRIDS))
