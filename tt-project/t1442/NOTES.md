@@ -281,3 +281,33 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   Fur under motion at 3 forwards is at the level of 4 forwards.
 - Still to come from the post step: seed 43's diff mean, the head-turn eye series (`headturn/series3.txt`,
   `dip3.txt`) and `ROWS-L3.txt`; the verdict on 3 forwards waits for them.
+
+### 15:01 PST 12-07 (run 5332): arm L3 on three seeds (ROWS-L3.txt), part 2
+
+Post step of chain cC3 ended 14:54:54 PST (`log/post-cC3.done`). Table: `/home/smarton/fasth3/private/eros-adapters/ROWS-L3.txt`
+(t1334's rows, colour, pulse tool, head-turn eye series, seconds). Seeds 44 / 42 / 43, 3 forwards (L3) beside 4 forwards (L)
+and served (S):
+
+- seconds: 7.85 / 7.93 / 7.96 s a warm clip (steady forward 1.87-1.89 s, no stalled forward at load about 102); -0.15 to
+  -0.04 s against 8.0 s; -1.88 s against L (9.74 s); -2.33 s against S (10.18 s).
+- sign flicker 0.245 / 0.253 / 0.258 (mean 0.252; S 0.541, L 0.291): 53 % under S. Leaves 0.205 / 0.207 / 0.204
+  (0.205; S 0.395, L 0.189): 48 % under S.
+- pulse amp +0.173 / +0.191 / +0.182 (0.182; S 0.320, L 0.144): 0.57 of S on the mean (0.54 / 0.61 / 0.56); L 0.45.
+- luma against the picture at frames 8 / 24 / 120, seed 44: -4.21 / -4.46 / -4.37 (S -6.92 / -6.30 / -6.97, L -3.64 / -3.60 /
+  -3.73): 0.6 to 1.2 grey levels darker than L, 2 to 3 lighter than S, on all three seeds.
+- colour: saturation and chroma stay within 1.5 % of the clip's own frame 0 over frames 4-120 (no ramp), like L.
+- eyes while the head moves (task 1448's line H, limit -14.4 % mean): -21.3 / -10.2 / -6.0, mean -12.5 %: within
+  (L mean -13.8 %, S -11.4 %, 50 -9.7 %).
+- fur by t1334's hair measure: frame 8 0.874 (S 0.937, L 0.956), frame 24 0.704 (S 0.902, L 0.754), frame 120 1.218
+  (S 1.037, L 1.235): 7-9 % under L at frames 8 and 24, level at 120. Not the rule's R3 measure.
+- head shift frames 1-8: 24.1 / 24.7 / 21.0 px (L 24.2 / 24.5 / 20.0); sink -7 / -5 / -7 px (L -8 / -5 / -6; S 2 / -3 / -3):
+  no head dip. Last frame against the last picture 32.1 / 31.5 / 31.9 dB (S 29.2, L 32.3-32.7).
+- by eye (2x crops of sign, leaves, fur, eyes at frames 8, 24, 120, eyes at frames 48-64, diff-mean panels, three seeds):
+  3 forwards read like 4 forwards; no new artifact; one faint colour fringe on an eye rim at frame 120 of seed 42 only.
+
+RULE.txt's own measures for R1, R3, R4, R5 (first.py, perframe.py fur box, bgkept.py, crisp.py v2 band c) were not made for
+L3 by the post step (post1442.sh and table1442.py know S, 50, L, Lo, H). `l3rule1442.sh` makes them from the three raw
+exports (detached `l3rule1442`, started 15:00 PST, log `log/l3rule.log`, marker `log/l3rule.done`) and `l3rule1442.py`
+writes `ROWS-L3-rule.txt` (L3 and L against S; its S rows reproduce VERDICT.txt's). After reading it: `touch
+log/judged-l3rule`. R6 by the export: the sink row above (D 0 on three seeds; S 0.67). R6 on lossless frames: not possible,
+L3's lossless frames were deleted after its rows (message id 3804).
