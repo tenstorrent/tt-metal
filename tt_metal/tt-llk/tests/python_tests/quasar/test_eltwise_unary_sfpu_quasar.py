@@ -78,6 +78,7 @@ from helpers.test_variant_parameters import (
     SFPU_POWER_ITERATIVE_EXPONENT,
     SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
+    SFPU_TEST_ITERATIONS,
     SFPU_UNARY_MAX_MIN_SCALAR,
     SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE,
     TEST_FACE_DIMS,
@@ -1922,6 +1923,7 @@ def run_eltwise_unary_sfpu_quasar(
     power_iterative_runtime=False,
     zero_comp_edges=False,
     int32_case=None,
+    sfpu_iterations=None,
 ):
     """Shared unary SFPU runner for the functional and perf tests.
 
@@ -1933,6 +1935,7 @@ def run_eltwise_unary_sfpu_quasar(
     *zero_comp_edges* swaps it for prepare_zero_comp_edge_inputs and the golden for zero_comp_expected.
     *int32_case* (an :class:`Int32TwosComplementCase`) supplies the stimuli, kernel parameters
     and exact integer reference of a two's-complement Int32 run.
+    *sfpu_iterations* runs that many SFPU iterations per face; the elements past them must come back unchanged.
     """
     if format_variant is None:
         format_variant = resolve_quasar_sfpu_variant(mathop, formats, dest_acc)
@@ -2059,6 +2062,15 @@ def run_eltwise_unary_sfpu_quasar(
                     op_res, dtype=format_dict[formats.output_format]
                 )
 
+    if sfpu_iterations is not None:
+        untouched = _untouched_by_iterations(src_A.numel(), sfpu_iterations)
+        if not is_perf:
+            golden_tensor = torch.where(
+                untouched.reshape(golden_tensor.shape),
+                src_A.reshape(golden_tensor.shape).to(golden_tensor.dtype),
+                golden_tensor,
+            )
+
     is_layout_sensitive = mathop in LAYOUT_SENSITIVE_OPS
     device_src_A = (
         get_golden_generator(TilizeGolden)(
@@ -2119,6 +2131,11 @@ def run_eltwise_unary_sfpu_quasar(
             ),
             *([INP_FLOAT32()] if _erf_fp32_table(mathop, formats) else []),
             *(int32_case.templates if int32_case is not None else []),
+            *(
+                [SFPU_TEST_ITERATIONS(sfpu_iterations)]
+                if sfpu_iterations is not None
+                else []
+            ),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -2179,6 +2196,12 @@ def run_eltwise_unary_sfpu_quasar(
         res_tensor,
         formats.output_format,
     ), "Assert against golden failed"
+
+    if sfpu_iterations is not None:
+        kept = res_tensor.flatten()[untouched]
+        assert torch.equal(
+            kept, src_A.flatten()[untouched].to(kept.dtype)
+        ), f"elements past {sfpu_iterations} SFPU iterations changed"
 
     if mathop in INVERSE_TRIG_OPS:
         assert_inverse_trig_result(
@@ -2298,6 +2321,15 @@ def run_eltwise_unary_sfpu_quasar(
         ), "softplus flushed the negative tail to 0"
 
 
+def _untouched_by_iterations(numel: int, sfpu_iterations: int) -> torch.Tensor:
+    """Elements that *sfpu_iterations* SFPU steps per face leave alone. Step t covers face rows
+    4 * (t // 2) to 4 * (t // 2) + 3, the even columns for even t and the odd ones for odd t.
+    """
+    face_offset = torch.arange(numel) % FACE_ELEMS
+    row, col = face_offset // FACE_C_DIM, face_offset % FACE_C_DIM
+    return 2 * (row // 4) + col % 2 >= sfpu_iterations
+
+
 def _dest_depth_variants(mathop) -> List[QuasarSfpuVariant]:
     """Same-format routes of *mathop*: the resolved Unpack-to-Dest ones plus the FPU datacopy ones."""
     same_formats = [
@@ -2366,6 +2398,36 @@ def test_eltwise_unary_sfpu_quasar(
         approx_mode,
         input_dimensions,
         dest_sync,
+    )
+
+
+# Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group.
+SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.Sigmoid],
+    formats=_float_formats_for_mathop,
+    dest_acc=_dest_acc_for_mathop_formats,
+    sfpu_iterations=SFPU_TAIL_ITERATIONS,
+    input_dimensions=runtime([[32, 32]]),
+)
+def test_eltwise_unary_sfpu_tail_iterations_quasar(
+    mathop,
+    formats,
+    dest_acc,
+    sfpu_iterations,
+    input_dimensions,
+):
+    """Fewer SFPU iterations than a face holds: only the elements of the first *sfpu_iterations* steps change."""
+    run_eltwise_unary_sfpu_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        ApproximationMode.No,
+        input_dimensions,
+        sfpu_iterations=sfpu_iterations,
     )
 
 
