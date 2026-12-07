@@ -15,19 +15,19 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
   copies of task 1432's tools (tt-project/worktrees/t1432/tt-project/t1432/). bean/: job1438.sh (on the box), stage1438.sh,
   status1438.sh, watch1438.sh, busy1438.sh, go1438.sh, SHA256SUMS.lightx2v.
 - Detached jobs of run 5207: `prep1438` (text state, small noise, small dry run; ends with `prep.ok` in the data folder) and
-  `go1438` (bean/go1438.sh: waits for prep and for a box task 1417 has left, yyz2-c31u02 first, then yyz2-c28u02; tells Quad,
+  `go1438b` (bean/go1438.sh: waits for the dry run's first forward, its end checked in the background, marker DRY-FAILED, and for a box task 1417 has left, yyz2-c31u02 first, then yyz2-c28u02; tells Quad,
   records the machine change, stages, starts `bean1438` on the box, then watch1438.sh clip, marker CLIP-POSTED, then all).
-  Logs: `tt-project/state/runs/5207/go1438.log`, `/home/smarton/fasth3/data/t1438/watch-<box>.log`, state `go.state`.
+  Logs: `tt-project/state/runs/5207/go1438b.log`, `/home/smarton/fasth3/data/t1438/watch-<box>.log`, state `go.state`.
   The box it took: `grep ^box= /home/smarton/fasth3/data/t1438/go.state`.
 - To make the render leave at its next saved forward: `touch /home/smarton/fasth3/data/t1438/LEAVE-REQUEST` on blx04.
   A relaunch: remove `/home/smarton/fasth3-ref1438/LEAVE` on the box, then the `ttp detach --remote` line of go1438.sh.
 
 ## Next step at the wake after CLIP-POSTED (the watcher has posted RATE and FIRST PASS)
-1. One call: `tail -n 15 tt-project/state/runs/5207/go1438.log`; `cat /home/smarton/fasth3/data/t1438/post-test.log | tail`;
+1. One call: `tail -n 15 tt-project/state/runs/5207/go1438b.log`; `cat /home/smarton/fasth3/data/t1438/post-test.log | tail`;
    `cat /home/smarton/fasth3/private/pulse/held-ref/ROWS.txt`; then look at 2-3 of `sheet-A-B.jpg` and `difftile-ref-A-B.jpg`,
    `difftile-twin-A-B.jpg` there (Read tool) at the ranges with most held frames (RANGES.txt.best).
 2. Judge R1 and R2 of RULE.txt; `ttp note "ROWS held-ref (1/2): ..."` (under 1,100 characters, table path in the note);
-   `ttp obligation progress o569 ...`; hand off `waiting` on `ttp detach --check tt-project/state/runs/5207/go1438.rc`.
+   `ttp obligation progress o569 ...`; hand off `waiting` on `ttp detach --check tt-project/state/runs/5207/go1438b.rc`.
 ## Next step at the wake after go1438 ended (rc file)
 1. ROWS.txt again (R3 lines), `sheet-forwards-A-B.jpg`; note `ROWS held-ref (2/2)`; per-forward latents are kept in
    `/home/smarton/fasth3/data/t1438/ref-fetch/` (x0-fK.pt, forwardNN.pt, final-latents.pt).

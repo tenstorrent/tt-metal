@@ -9,7 +9,7 @@ R=/home/smarton/fasth3/tt-metal; E=$R/tt-project/t1438; D=/home/smarton/fasth3/d
 A=${1:?ssh alias}; S=$D/stage-bean/$A/fasth3-ref1438; SRC=/home/smarton/fasth3/data/t1124/src-gh-hyperflow/repo
 T=/home/smarton/fasth3-ref1438; SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 PULSE=$E/pulse1432.py
-[ -s "$D/ref-s44/text-state.pt" ] && [ -e "$D/prep.ok" ] || { echo "stage1438: the blx04 preparation (prep1438.sh) has not ended" >&2; exit 4; }
+[ -s "$D/ref-s44/text-state.pt" ] || { echo "stage1438: the blx04 preparation (prep1438.sh) has not ended" >&2; exit 4; }
 rm -rf "$D/stage-bean/$A"; mkdir -p "$S"/{bin,in,src-hyperflow,noise-s44,ref-s44}
 rsync -a --exclude .git "$SRC" "$S/src-hyperflow/"
 git -C "$SRC" rev-parse HEAD > "$S/src-hyperflow.commit"

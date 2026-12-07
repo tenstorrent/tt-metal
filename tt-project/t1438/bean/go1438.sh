@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Task 1438, blx04: the start of the reference render and its watch, as one detached chain:
 #   tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
-#     go1438 -- bash /home/smarton/fasth3/tt-metal/tt-project/t1438/bean/go1438.sh
-# 1. waits for the prep chain and checks the small dry run; 2. tries post1438.sh on the twin as a stand-in reference (in the
+#     go1438b -- bash /home/smarton/fasth3/tt-metal/tt-project/t1438/bean/go1438.sh
+# 1. waits for the small dry run's first forward (its end is checked in the background); 2. tries post1438.sh on the twin as a stand-in reference (in the
 # background); 3. waits for yyz2-c31u02 or yyz2-c28u02 to be left by task 1417, looks at the box read-only, tells Quad,
 # records the machine change, stages and starts the render; 4. watches it: clip (marker CLIP-POSTED), then all.
 # Steps done are kept in go.state, so a relaunch goes on where it stopped. Exit 3 prep failed, 4 dry run not as expected,
@@ -18,21 +18,28 @@ has() { grep -q "^$1=" "$ST" 2> /dev/null; }
 get() { sed -n "s/^$1=//p" "$ST" 2> /dev/null | tail -n 1; }
 put() { echo "$1=$2" >> "$ST"; }
 
-# 1. the prep chain and the small dry run
-until [ -e "$D/prep.ok" ]; do
-  rc=$(head -c 8 "$RUN/prep1438.rc" 2> /dev/null | tr -d ' \n')
-  [ -n "$rc" ] && [ "$rc" != 0 ] && [ ! -e "$D/prep.ok" ] && { say "the prep chain failed (rc $rc): $(tail -n 5 "$RUN/prep1438.log" | cut -c1-300)"; exit 3; }
-  sleep 30
-done
-L=$D/dry-small/run.log
-if ! has dry; then
-  nf=$(grep -c -E "forward [0-9]+: [0-9.]+ min" "$L"); ne=$(grep -c -E "^.{0,30}noise [a-z-]+: .*, equal\)" "$L")
-  grep -E "forward [0-9]+:|x0 after|decode check|decoded in|LightX2V adapter" "$L" | cut -c1-420
+# 1. the small dry run on blx04 (at 4 threads it lasts hours): a box is taken once its first forward is through, or
+#    after 09:05 PST without it; its end (x0 after each forward, the decodes, the decode check) is checked in the
+#    background, and a miss leaves the marker DRY-FAILED, which the wait probe reads.
+L=$D/dry-small/run.log; GATE_UNTIL=$(date -d "2026-12-07 17:05 UTC" +%s)
+prep_rc() { head -c 8 "$RUN/prep1438.rc" 2> /dev/null | tr -d ' \n'; }
+drycheck() {
+  until [ -e "$D/prep.ok" ]; do
+    rc=$(prep_rc)
+    if [ -n "$rc" ] && [ "$rc" != 0 ]; then
+      echo "prep chain rc $rc: $(tail -n 3 "$RUN/prep1438.log" | cut -c1-300)" > "$D/DRY-FAILED"; say "the prep chain failed (rc $rc)"; return
+    fi
+    sleep 60
+  done
+  nf=$(grep -c -E "forward [0-9]+: [0-9.]+ min" "$L"); ne=$(grep -c -E "noise [a-z-]+: .*, equal\)" "$L")
+  grep -E "forward [0-9]+:|x0 after|decode check|decoded in" "$L" | cut -c1-420
   if [ "$nf" -lt 4 ] || [ "$ne" -lt 4 ] || ! grep -q "decode check: .*equals" "$L" || grep -q -E "DIFFERS|, differs" "$L"; then
-    say "the small dry run is not as expected (forwards $nf, equal noise draws $ne): not starting"; exit 4
+    echo "forwards $nf, equal noise draws $ne, see $L" > "$D/DRY-FAILED"; say "the small dry run is NOT as expected (forwards $nf, equal noise draws $ne)"
+  else
+    put dry ok; say "small dry run as expected: $nf forwards, $ne noise draws equal, the last x0's decode equals the clip's frames"
   fi
-  put dry ok; say "small dry run as expected: $nf forwards, $ne noise draws equal, the last x0's decode equals the clip's frames"
-fi
+}
+has dry || [ -e "$D/DRY-FAILED" ] || drycheck &
 
 # 2. post1438.sh on the twin as a stand-in reference (its result is for the next reader; it holds nothing up)
 if ! has posttest; then
@@ -45,6 +52,11 @@ fi
 if ! has box; then
   say "waiting for a box that task 1417 has left"; refused=0
   while :; do
+    if ! grep -q -E "forward 1: [0-9.]+ min" "$L" 2> /dev/null && [ ! -e "$D/prep.ok" ] && [ "$(date +%s)" -lt "$GATE_UNTIL" ]; then
+      rc=$(prep_rc); [ -n "$rc" ] && [ "$rc" != 0 ] && { say "the prep chain failed (rc $rc) before the dry run's first forward: not starting"; exit 3; }
+      sleep 60; continue
+    fi
+    [ -e "$D/DRY-FAILED" ] && { say "the small dry run failed ($(head -c 200 "$D/DRY-FAILED")): not starting"; exit 4; }
     for b in yyz2-c31u02 yyz2-c28u02; do
       rsh $b "test ! -d /home/smarton/fasth3-ref1417 && test ! -e $T/setup.ok" || continue
       why=
