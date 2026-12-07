@@ -1,0 +1,17 @@
+ROWS landing-done (task #1421, against origin/ltx-rt https://github.com/tenstorrent/tt-metal/commit/74d30a3909cd; table: scratch/INVENTORY.md on branch ttp/t1421-land-every-finished-reviewed-fix-still-o)
+Landed: none. No finished fix with a passed review is off ltx-rt (class b is empty), so no rebase, no blx04 job and no push ran.
+Records fixed (15; each now reads "is on origin/ltx-rt" in ttp landed --task):
+- the four ordered: task #647 -> https://github.com/tenstorrent/tt-metal/commit/48aa8e0d444d (landed reworked); task #769 -> https://github.com/tenstorrent/tt-metal/commit/006e48b30d37 (its code minus what review task #852 cut); task #1104 -> https://github.com/tenstorrent/tt-metal/commit/1e65a37d3ef8 (landed through task #1106); task #1327 -> https://github.com/tenstorrent/tt-metal/commit/97b1dfc1ca (its real change; the =full switch on top stays off, see below).
+- also: task #1022 -> https://github.com/tenstorrent/tt-metal/commit/4dd5215c522c; task #932 -> https://github.com/tenstorrent/tt-metal/commit/cc5324750d; task #706 -> https://github.com/tenstorrent/tt-metal/commit/5da8a9af63ee; task #701 -> https://github.com/tenstorrent/tt-metal/commit/284b9abc0a3c; task #702 -> https://github.com/tenstorrent/tt-metal/commit/3fc308b8b8e4; task #708 -> https://github.com/tenstorrent/tt-metal/commit/62b9774ca86f; task #720 -> https://github.com/tenstorrent/tt-metal/commit/837397d5d01e (abandon record cleared); task #722 -> https://github.com/tenstorrent/tt-metal/commit/6d1c59388101; task #822 -> https://github.com/tenstorrent/tt-metal/commit/6c2990900b6; task #858 -> https://github.com/tenstorrent/tt-metal/commit/006e48b30d37; task #1071 -> https://github.com/tenstorrent/tt-metal/commit/9e567e88e474 (task #1070's version of the same change).
+None of the four was the fault of upstream note c08ffca8c3ae5794 (acked): each needed a superseded record.
+Stays off ltx-rt, held (class d): task #1022's Sol on the last forward for the 10Eros-Max v1.0 low-step 10 s text cell (bd77b126e2a7; message id 1701); every LTX branch (LTX stop, message id 978; not touched).
+Stays off ltx-rt, for the coordinator's decision (class c; nothing has a passed review):
+- task #1405 part B f1bfedcc79a4, 14 lines: ErosMax 8+3 text-only default narrowed to 5, 10, 15 s; held 05:15 PST 12-06, never reviewed. The only one that is a fix of what is served.
+- task #1327 switch MINIMAX_H3_FIRST_LATENT_HOLD=full (08197d982817, 58 lines) and task #1369 arm A (73 lines): fail R1 on 5 seeds.
+- task #1356 MINIMAX_H3_LOWRES_KEYFRAME_CLEAN, 49 lines: 3 of 10 seeds duck.
+- task #1355 upscaler as a trace, 177 lines: no gain (6.81 to 6.87 s), rejected by its task.
+- task #1189 proposal, 390 lines: rule part (a) missed. task #1039 held v1t 8-forward default, 193 lines: no pass. task #1013, 19 lines: no cell holds on 20 seeds.
+- task #932 10 s text default, 60 lines: failed the camera VBench gate. task #916 LightX2V LoFi ring default, 88 lines: text cells fail the background verdict. task #913, 70 lines: not bit-identical (57.8 dB).
+- task #791 and task #809 row-parallel to_out, 827 lines: review failed. task #767 and task #840, 113 lines: 2.4% gain, under its minimum. task #865, 102 lines, and task #900 sparse-ring candidate, 317 lines: never reviewed.
+- task #901, task #924, task #925, task #926: studies stopped by message id 1371. task #977, 198 lines: the user dropped the cell (message id 1532).
+Not for ltx-rt: the branches of draft PRs to main (tenstorrent/tt-metal PR 66680, PR 66703, PR 66861; not changed) and 16 notes-only branches.

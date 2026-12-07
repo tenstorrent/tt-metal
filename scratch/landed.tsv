@@ -1,0 +1,182 @@
+647	#647 dropped: its detached push landing (48aa8e0d44) does not hold its own head c06bef2268, which is on no push branch tip
+666	#666 (its branch ttp/t666-pr-3-65293-readiness-cut-the-experiment-) is not on origin/ltx-rt yet
+667	#667 (its branch ttp/ltx23-main-pr) is not on origin/ltx-rt yet
+670	#670 has no landing recorded and no branch
+672	#672 has no landing recorded and no branch
+673	#673 has no landing recorded and no branch
+674	#674 has no landing recorded and no branch
+675	#675 has no landing recorded and no branch
+676	#676 (its branch ttp/t630-draft-pr-2c-to-main-port-the-export-work) is not on origin/ltx-rt yet
+680	#680 has no landing recorded and no branch
+683	#683 has no landing recorded and no branch
+686	#686 has no landing recorded and no branch
+688	#688 has no landing recorded and no branch
+689	#689 (its branch ttp/t689-pr-2b-d2s-own-draft-pr-from-main-for-ltx) is not on origin/ltx-rt yet
+692	#692 (its branch ttp/t692-pr-2b-d2s-own-draft-pr-from-main-for-ltx) is not on origin/ltx-rt yet
+694	#694 (its branch ttp/t694-publish-reviewed-head-21a218435514-onto-) is not on origin/ltx-rt yet
+701	#701 has no landing recorded and no branch
+702	#702 has no landing recorded and no branch
+706	#706 has no landing recorded and no branch
+708	#708 has no landing recorded and no branch
+711	#711 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+712	#712 has no landing recorded and no branch
+714	#714 has no landing recorded and no branch
+717	#717 (its branch ttp/t717-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+719	#719 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+720	#720 was abandoned, its work will never land (superseded before landing by #731's f7838db0744 (same change plus review #725's two cuts); #744 reviews and lands that commit): re-point what waits on it
+721	#721 has no landing recorded and no branch
+722	#722 has no landing recorded and no branch
+726	#726 (its branch ttp/t726-draft-pr-to-tt-metal-main-minimax-h3-cap) is not on origin/ltx-rt yet
+729	#729 has no landing recorded and no branch
+731	#731 (its detached push landing) is on origin/ltx-rt
+732	#732 has no landing recorded and no branch
+735	#735 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+737	#737 was abandoned, its work will never land (notes-only branch (three t729 notes commits), kept as tag archive/t737-notes; nothing to land): re-point what waits on it
+752	#752 has no landing recorded and no commits on its branch ttp/t752-continue-745-confirm-the-minimax-h3-sdpa
+754	#754 (its branch ttp/t754-continue-745-confirm-the-minimax-h3-sdpa) is not on origin/ltx-rt yet
+756	#756 (its branch ttp/t756-pr-66861-fast-forward-its-branch-to-fix-) is not on origin/ltx-rt yet
+757	#757 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+768	#768 has no landing recorded and no branch
+769	#769 dropped: the commit recorded as superseding it (006e48b30d) does not hold its own head c4fd100bf5, which is on no push branch tip
+773	#773 (its branch ttp/t773-sol-mask-reuse-across-calls-and-steps-or) is not on origin/ltx-rt yet
+774	#774 (the commit recorded as superseding it through #919) is on origin/ltx-rt
+789	#789 (the commit recorded as superseding it through #835) is on origin/ltx-rt
+790	#790 (its detached push landing through #861) is on origin/ltx-rt
+791	#791 (its branch ttp/t791-h3-non-attention-step-time-beyond-769-o9) is not on origin/ltx-rt yet
+792	#792 (its detached push landing through #824) is on origin/ltx-rt
+794	#794 (its detached push landing) is on origin/ltx-rt
+797	#797 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+798	#798 (its branch ttp/t726-draft-pr-to-tt-metal-main-minimax-h3-cap) is not on origin/ltx-rt yet
+806	#806 has no landing recorded and no branch
+808	#808 has no landing recorded and no branch
+820	#820 has no landing recorded and no branch
+821	#821 (its detached push landing) is on origin/ltx-rt
+822	#822 has no landing recorded and no branch
+823	#823 (its detached push landing) is on origin/ltx-rt
+833	#833 (its branch ttp/t833-babysit-draft-pr-66703-review-825-s-two-) is not on origin/ltx-rt yet
+834	#834 has no landing recorded and no commits on its branch ttp/t834-babysit-draft-pr-66680-current-title-and
+835	#835 (the commit recorded as superseding it) is on origin/ltx-rt
+837	#837 has no landing recorded and no branch
+840	#840 was abandoned, its work will never land (landing record only: task 840 was a device profile and sizing study with no code of its own to land. Its recorded head 43c58ec3068 is the top of task 767's main-based row-max branch; the code commit d149eaae9a9 is on ltx-rt as 5cb1f0c2f2e; the comments-only commit 43c58ec3068 is dropped. The attention kernel line stays open (held on the study pause, user msg #1371).): re-point what waits on it
+842	#842 (its branch ttp/t726-draft-pr-to-tt-metal-main-minimax-h3-cap) is not on origin/ltx-rt yet
+847	#847 was abandoned, its work will never land (settled area sa1: notes accepted as documented, no fix rounds; 17 local commits kept as tag archive/t847-sa1-notes): re-point what waits on it
+848	#848 (its detached push landing) is on origin/ltx-rt
+857	#857 (its detached push landing) is on origin/ltx-rt
+858	#858 (its branch ttp/t858-10eros-max-non-attention-matmuls-user-97) is not on origin/ltx-rt yet
+860	#860 (its detached push landing) is on origin/ltx-rt
+864	#864 (its detached push landing through #898) is on origin/ltx-rt
+865	#865 (its detached push landing) is on origin/ltx-rt
+871	#871 (its detached push landing) is on origin/ltx-rt
+880	#880 (its detached push landing through #929) is on origin/ltx-rt
+884	#884 (its detached push landing) is on origin/ltx-rt
+891	#891 has no landing recorded and no branch
+892	#892 has no landing recorded and no commits on its branch ttp/t892-sparse-ring-attention-start-each-core-on
+895	#895 has no landing recorded and no branch
+897	#897 (its detached push landing) is on origin/ltx-rt
+900	#900 (its detached push landing through #946) is on origin/ltx-rt
+903	#903 (its detached push landing through #957) is on origin/ltx-rt
+906	#906 (its detached push landing through #966) is on origin/ltx-rt
+908	#908 (its detached push landing through #971) is on origin/ltx-rt
+912	#912 (its branch ttp/t912-continue-per-step-marks-for-the-k-q-wait) is not on origin/ltx-rt yet
+913	#913 (its branch ttp/t913-h3-vae-decode-same-output-cuts-matmul-bl) is not on origin/ltx-rt yet
+914	#914 (its detached push landing) is on origin/ltx-rt
+916	#916 (its detached push landing through #1003) is on origin/ltx-rt
+917	#917 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+919	#919 (the commit recorded as superseding it) is on origin/ltx-rt
+927	#927 (its detached push landing) is on origin/ltx-rt
+929	#929 (its detached push landing) is on origin/ltx-rt
+932	#932 dropped: its detached push landing (cc5324750d) does not hold its own head 0df39c0fb7, which is on no push branch tip
+933	#933 (its detached push landing) is on origin/ltx-rt
+934	#934 (its branch ttp/t934-draft-pr-66703-one-last-tier-1-minimax-h) is not on origin/ltx-rt yet
+939	#939 (its detached push landing) is on origin/ltx-rt
+940	#940 (its detached push landing) is on origin/ltx-rt
+941	#941 (its detached push landing) is on origin/ltx-rt
+946	#946 (its detached push landing) is on origin/ltx-rt
+959	#959 (its detached push landing) is on origin/ltx-rt
+960	#960 (its detached push landing) is on origin/ltx-rt
+962	#962 (its detached push landing through #973) is on origin/ltx-rt
+963	#963 has no landing recorded and no branch
+966	#966 (its detached push landing) is on origin/ltx-rt
+970	#970 (its detached push landing) is on origin/ltx-rt
+972	#972 (its detached push landing) is on origin/ltx-rt
+973	#973 (its detached push landing) is on origin/ltx-rt
+974	#974 (its detached push landing) is on origin/ltx-rt
+977	#977 was abandoned, its work will never land (user msg 1532 (11:01 PST 11-28): the user dropped the 10Eros-Max 10 s text tau 1.97 cell; head ad4804c33efe stays unlanded): re-point what waits on it
+979	#979 (its detached push landing) is on origin/ltx-rt
+983	#983 (its detached push landing) is on origin/ltx-rt
+985	#985 (its detached push landing) is on origin/ltx-rt
+993	#993 has no landing recorded and no branch
+994	#994 has no landing recorded and no branch
+997	#997 (its detached push landing) is on origin/ltx-rt
+998	#998 (its detached push landing) is on origin/ltx-rt
+999	#999 (its detached push landing) is on origin/ltx-rt
+1001	#1001 (its detached push landing) is on origin/ltx-rt
+1003	#1003 (its detached push landing) is on origin/ltx-rt
+1005	#1005 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+1006	#1006 (its detached push landing) is on origin/ltx-rt
+1007	#1007 (its detached push landing) is on origin/ltx-rt
+1008	#1008 has no landing recorded and no branch
+1013	#1013 has no landing recorded and no branch
+1014	#1014 has no landing recorded and no branch
+1018	#1018 has no landing recorded and no branch
+1020	#1020 (its detached push landing) is on origin/ltx-rt
+1022	#1022 dropped: its detached push landing (4dd5215c52) does not hold its own head bd77b126e2, which is on no push branch tip
+1025	#1025 (its detached push landing) is on origin/ltx-rt
+1039	#1039 (its detached push landing) is on origin/ltx-rt
+1044	#1044 was abandoned, its work will never land (notes only under tt-project/ (the throughput check's own notes); its results are upstream notes bf3aa38f35ff8952 and bb684f3ff1021294 and run 3781's result; nothing for ltx-rt): re-point what waits on it
+1046	#1046 (its branch ttp/t1046-base-50-step-h3-step-cache-the-6-s-start-land) is not on origin/ltx-rt yet
+1051	#1051 (its detached push landing) is on origin/ltx-rt
+1057	#1057 (its detached push landing) is on origin/ltx-rt
+1070	#1070 (its detached push landing) is on origin/ltx-rt
+1071	#1071 has no landing recorded and no branch
+1072	#1072 (its detached push landing) is on origin/ltx-rt
+1091	#1091 has no landing recorded and no branch
+1102	#1102 (its detached push landing) is on origin/ltx-rt
+1104	#1104 dropped: the commit recorded as superseding it (1e65a37d3e) does not hold its own head 3158c263a2, which is on no push branch tip
+1106	#1106 (its detached push landing) is on origin/ltx-rt
+1115	#1115 (its detached push landing) is on origin/ltx-rt
+1124	#1124 (its branch ttp/t1124-hyperflow-at-8-forwards-rendered-correct) is not on origin/ltx-rt yet
+1125	#1125 (its detached push landing) is on origin/ltx-rt
+1129	#1129 (its detached push landing) is on origin/ltx-rt
+1131	#1131 (its detached push landing) is on origin/ltx-rt
+1135	#1135 (its branch ttp/t1135-hyperflow-and-lightx2v-on-base-h3-does-o) is not on origin/ltx-rt yet
+1136	#1136 (its detached push landing) is on origin/ltx-rt
+1140	#1140 (its detached push landing) is on origin/ltx-rt
+1143	#1143 (its detached push landing) is on origin/ltx-rt
+1151	#1151 (its detached push landing) is on origin/ltx-rt
+1155	#1155 (its detached push landing) is on origin/ltx-rt
+1159	#1159 has no landing recorded and no branch
+1161	#1161 has no landing recorded and no branch
+1165	#1165 (its detached push landing) is on origin/ltx-rt
+1180	#1180 (its detached push landing) is on origin/ltx-rt
+1181	#1181 has no landing recorded and no branch
+1187	#1187 (its detached push landing) is on origin/ltx-rt
+1189	#1189 has no landing recorded and no branch
+1196	#1196 has no landing recorded and no branch
+1202	#1202 has no landing recorded and no branch
+1204	#1204 has no landing recorded and no branch
+1221	#1221 (its branch ttp/t745-continue-730-draft-pr-to-main-h3-ring-ma) is not on origin/ltx-rt yet
+1224	#1224 was abandoned, its work will never land (notes-only branch (NOTES.md), no code to land; findings are in the run records): re-point what waits on it
+1227	#1227 has no landing recorded and no branch
+1237	#1237 (its branch ttp/t1237-pr-66680-finish-bringing-main-into-its-b) is not on origin/ltx-rt yet
+1242	#1242 (its branch ttp/t711-draft-pr-to-tt-metal-main-h3-denoise-pre) is not on origin/ltx-rt yet
+1246	#1246 has no landing recorded and no commits on its branch ttp/t1246-pr-66680-once-main-s-bh-quietbox-2-tt-di
+1253	#1253 (its detached push landing) is on origin/ltx-rt
+1257	#1257 was abandoned, its work will never land (branch holds only the root NOTES.md outside tt-project/ (task 1336, run 4837)): re-point what waits on it
+1278	#1278 (the commit recorded as superseding it) is on origin/ltx-rt
+1284	#1284 (its branch ttp/t1284-land-on-ltx-rt-the-8-bit-chunk-join-fade) is on origin/ltx-rt
+1290	#1290 (its detached push landing) is on origin/ltx-rt
+1297	#1297 (its detached push landing) is on origin/ltx-rt
+1299	#1299 (its detached push landing) is on origin/ltx-rt
+1302	#1302 (its detached push landing) is on origin/ltx-rt
+1322	#1322 (its detached push landing) is on origin/ltx-rt
+1327	#1327 dropped: its detached push landing (91179de6a1, 97b1dfc1ca) does not hold its own head 08197d9828, which is on no push branch tip
+1329	#1329 (its detached push landing) is on origin/ltx-rt
+1355	#1355 (its detached push landing) is on origin/ltx-rt
+1356	#1356 was abandoned, its work will never land (the clean-input switch is not the head-dip fix (3 of 10 seeds still duck); kept as local tag archive/t1356-lowres-keyframe-clean): re-point what waits on it
+1369	#1369 was abandoned, its work will never land (variant A (MINIMAX_H3_FIRST_LATENT_HOLD=full) does not remove the head dip: line R1 of RULE-HOLD fails on 5 seeds in both sampler blocks (blx04 jobs 069, 070); kept as local tag archive/t1369-hold-full-forwards; never to land): re-point what waits on it
+1385	#1385 (its detached push landing) is on origin/ltx-rt
+1388	#1388 (its detached push landing) is on origin/ltx-rt
+1405	#1405 (its detached push landing) is on origin/ltx-rt
+1408	#1408 (its branch ttp/t1408-speed-up-the-landing-checks-under-5-0-mi) is not on origin/ltx-rt yet
+1409	#1409 (its detached push landing) is on origin/ltx-rt

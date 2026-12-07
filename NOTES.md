@@ -1,0 +1,31 @@
+# Task #1421: land every finished, reviewed fix still off ltx-rt; judge the dropped records
+
+State at 23:15 PST 12-06, against origin/ltx-rt 74d30a3909cd. Finished; nothing is left running.
+
+## Result
+- Inventory: `scratch/INVENTORY.md` (117 refs of the last 21 days off ltx-rt, 97 finished code tasks
+  whose landing record did not read as on ltx-rt). Built by `scratch/classify_refs.py`,
+  `scratch/classify2.py` and `scratch/inventory.py`; its last section and seven rows were edited by
+  hand after the build (a rerun of `inventory.py` keeps the corrected rows, not the last section).
+- Class b (reviewed pass, code not on ltx-rt): none. Nothing was landed; no device job, no push.
+- Records fixed with `ttp task FastH3 superseded` (15): #647, #769, #1104, #1327, #1022, #932, #706,
+  #701, #702, #708, #720, #722, #822, #858, #1071. Table with heads and shas: last section of
+  `scratch/INVENTORY.md`. Each reads "is on origin/ltx-rt" in `ttp landed --task <id>`.
+- Upstream note c08ffca8c3ae5794: acked. None of the four ordered records was that fault.
+- Notes posted: `scratch/note-inventory.txt` (22:47 PST), `scratch/note-done.txt` (23:12 PST).
+
+## How the records were fixed
+- `superseded` needs `refs/heads/<the task's recorded branch>`. For 11 tasks whose branch was archived,
+  a local branch of that name was made at the recorded head, the record written, the branch deleted.
+  No such branch is left.
+- With `--ref origin/ltx-rt` a sha that is an ancestor of the branch head is refused; for a task
+  whose own push landed part of its head (#1327, #1022, #932) the call without `--ref` records it.
+- `scratch/holds.py <head> <sha>...` is a read-only copy of the harness's half-the-lines rule.
+
+## Corrections to the first inventory note (22:47 PST)
+- f7838db0744 and 2aa2c934a83 are not on ltx-rt. The landed forms are 3fc308b8b8e4 (#702),
+  62b9774ca86f (#708), 837397d5d01e (#720) and 6d1c59388101 (#722).
+- The LTX draft PRs the inventory's refs belong to are 60209, 65293, 65294, 65295, 65339 and 66518.
+
+## Left for the coordinator (class c, nothing with a passed review) and held (class d)
+See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`.
