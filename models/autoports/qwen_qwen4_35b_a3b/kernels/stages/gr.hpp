@@ -101,8 +101,8 @@ constexpr uint32_t MY_RISC = 0;
 #endif
 // QMK_GR_MCAST_UNICAST (C::UNI, hang discriminator, opt-in): every rectangle multicast of the feeds becomes one unicast
 // write per core of the rectangle (same address, same barrier). Corners are NoC (translated) coordinates, either order.
-// QMK_MCAST_SAFE (C::MSAFE, decode-hang fix candidate, opt-in): each multicast waits for this RISC's earlier writes'
-// acks and issues its packets as one linked chain (qmk::mcast_write_safe)
+// QMK_MCAST_SAFE (C::MSAFE, decode-hang fix, default on; QMK_MCAST_SAFE=0: plain multicasts): each multicast waits for
+// this RISC's earlier writes' acks and issues its packets as one linked chain (qmk::mcast_write_safe)
 template <class F>
 FORCE_INLINE void rect_each(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, F&& f) {
     const uint32_t xa = x0 < x1 ? x0 : x1, xb = x0 < x1 ? x1 : x0, ya = y0 < y1 ? y0 : y1, yb = y0 < y1 ? y1 : y0;
