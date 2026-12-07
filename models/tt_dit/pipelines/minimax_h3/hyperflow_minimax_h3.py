@@ -3,15 +3,16 @@
 
 """The sampling contract a HyperFlow adapter publishes in its safetensors header.
 
-A fixed raw sigma grid (9 points, 8 forwards; any other step count is refused), interval conditioning
-on ``(t, r)`` with ``r_i = 1 - sigma_{i+1}`` via a second adapted ``time_embedder``, and a blend gate
-``emb_t + gate * (emb_r - emb_t)``. The shifts are asserted against the pipeline's, never applied.
+A fixed raw sigma grid (9 points, 8 forwards; a shorter request runs a :data:`SUBGRIDS` entry of its
+nodes, any other step count is refused), interval conditioning on ``(t, r)`` with ``r_i = 1 - sigma_{i+1}``
+via a second adapted ``time_embedder``, and a blend gate ``emb_t + gate * (emb_r - emb_t)``. The shifts
+are asserted against the pipeline's, never applied.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,6 +26,11 @@ if TYPE_CHECKING:
 MARKER_KEY = "hyperflow"
 
 _REQUIRED_KEYS = ("hyperflow_version", "hyperflow_gate", "hyperflow_sigmas")
+
+#: Shorter grids a request may ask for: the adapter's grid points -> ``num_inference_steps`` -> the nodes kept.
+#: An entry is listed once its clips held against the full grid on the device. 9 -> 7 is six forwards: the
+#: adapter's last four, and its first four merged in pairs (a grid that drops a late node flickers).
+SUBGRIDS: dict[int, dict[int, tuple[int, ...]]] = {9: {7: (0, 2, 4, 5, 6, 7, 8)}}
 
 
 def validate_sigmas(sigmas: Sequence[float] | torch.Tensor) -> torch.Tensor:
@@ -126,14 +132,19 @@ class MiniMaxH3HyperFlow:
             msg = f"adapter is compatible with {list(self.subfolders)}, not {subfolder!r}"
             raise ValueError(msg)
 
-    def assert_forwards(self, num_inference_steps: int | None) -> None:
-        """Refuse a caller-supplied step count that is not the adapter's own; ``None`` defers to it."""
-        if num_inference_steps is not None and int(num_inference_steps) != self.num_grid_points:
+    def at_steps(self, num_inference_steps: int | None) -> MiniMaxH3HyperFlow:
+        """The contract a request samples: the adapter's own at ``None`` or its own step count, a
+        :data:`SUBGRIDS` entry of its nodes at a listed shorter one. Any other count is refused."""
+        if num_inference_steps is None or int(num_inference_steps) == self.num_grid_points:
+            return self
+        nodes = SUBGRIDS.get(self.num_grid_points, {}).get(int(num_inference_steps))
+        if nodes is None:
             msg = (
                 f"this adapter samples a fixed {self.num_grid_points}-point grid "
                 f"({self.num_forwards} forwards); num_inference_steps={num_inference_steps} cannot be honoured"
             )
             raise ValueError(msg)
+        return replace(self, sigmas=tuple(self.sigmas[node] for node in nodes))
 
     def modality_sigmas(self, shift: float) -> torch.Tensor:
         """The grid under one modality's shift, for ``set_timesteps(sigmas=...)``.
@@ -147,4 +158,4 @@ class MiniMaxH3HyperFlow:
         return 1.0 - sigmas[1:].to(torch.float32)
 
 
-__all__ = ["MARKER_KEY", "MiniMaxH3HyperFlow", "validate_sigmas"]
+__all__ = ["MARKER_KEY", "SUBGRIDS", "MiniMaxH3HyperFlow", "validate_sigmas"]

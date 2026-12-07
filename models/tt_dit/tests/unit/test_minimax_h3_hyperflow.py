@@ -85,12 +85,32 @@ def test_a_pipeline_at_other_shifts_is_refused(expect_error):
         MiniMaxH3HyperFlow.from_adapter_metadata(_metadata(), video_shift=6.0, audio_shift=AUDIO_SHIFT)
 
 
-def test_only_the_adapters_own_step_count_is_honoured(expect_error):
+def test_only_the_adapters_own_step_count_or_a_listed_sub_grid_is_honoured(expect_error):
     contract = _contract()
-    contract.assert_forwards(None)
-    contract.assert_forwards(9)
-    with expect_error(ValueError, "cannot be honoured"):
-        contract.assert_forwards(50)
+    assert contract.at_steps(None) is contract
+    assert contract.at_steps(9) is contract
+    for steps in (50, 8, 6, 5):
+        with expect_error(ValueError, "cannot be honoured"):
+            contract.at_steps(steps)
+
+
+def test_seven_steps_sample_six_forwards_on_the_adapters_own_nodes():
+    """The last four forwards are the adapter's own; the first four are merged in pairs."""
+    contract = _contract()
+    short = contract.at_steps(7)
+    assert short.sigmas == (1.0, 0.839236, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
+    assert set(short.sigmas) <= set(contract.sigmas)
+    assert short.sigmas[-5:] == contract.sigmas[-5:]
+    assert (short.num_grid_points, short.num_forwards) == (7, 6)
+    assert (short.version, short.gate, short.video_shift, short.audio_shift, short.tasks, short.subfolders) == (
+        contract.version,
+        contract.gate,
+        contract.video_shift,
+        contract.audio_shift,
+        contract.tasks,
+        contract.subfolders,
+    )
+    assert contract.num_grid_points == 9
 
 
 def test_task_and_partition_gates(expect_error):
@@ -135,6 +155,23 @@ def test_a_request_runs_the_adapters_grid_on_both_modalities():
     assert torch.equal(video.sigmas, contract.modality_sigmas(VIDEO_SHIFT))
     assert torch.equal(audio.sigmas, contract.modality_sigmas(AUDIO_SHIFT))
     assert video.num_inference_steps == audio.num_inference_steps == 8
+
+
+def test_a_seven_step_request_runs_the_sub_grid_on_both_modalities():
+    contract = _contract()
+    pipeline = _pipeline(warming=False, contract=contract)
+    video, audio = pipeline._build_schedulers(7)
+    short = contract.at_steps(7)
+    assert torch.equal(video.sigmas, short.modality_sigmas(VIDEO_SHIFT))
+    assert torch.equal(audio.sigmas, short.modality_sigmas(AUDIO_SHIFT))
+    assert video.num_inference_steps == audio.num_inference_steps == 6
+    # Each endpoint is the sub-grid's next node, and the adapter's own grid is back for the next request.
+    endpoints = pipeline._step_endpoints(video, audio)
+    for scheduler, endpoint in zip((video, audio), endpoints):
+        assert torch.equal(endpoint[:-1], scheduler.timesteps[1:])
+        assert float(endpoint[-1]) == 1.0
+    assert pipeline.hyperflow is contract
+    assert torch.equal(pipeline._build_schedulers(9)[0].sigmas, contract.modality_sigmas(VIDEO_SHIFT))
 
 
 def test_a_request_at_another_step_count_is_refused(expect_error):

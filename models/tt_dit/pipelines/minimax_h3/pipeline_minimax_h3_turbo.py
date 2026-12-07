@@ -326,7 +326,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             scheduler.set_timesteps(sigmas=bundle_sigmas(rungs, self.video_shift))
             audio_scheduler.set_timesteps(sigmas=bundle_sigmas(rungs, self.audio_shift))
             return scheduler, audio_scheduler
-        contract.assert_forwards(num_inference_steps)
+        contract = contract.at_steps(num_inference_steps)
         scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.video_shift))
         audio_scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.audio_shift))
         return scheduler, audio_scheduler
