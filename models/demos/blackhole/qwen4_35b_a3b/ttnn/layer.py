@@ -31,9 +31,9 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, gdn_wy, host_feed
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
@@ -65,7 +65,12 @@ class Unit:
     def host(self, name: str, chip: int = 0):
         """The HOST ttnn tensor of the file (no device needed)."""
         e = self.entry(name)
-        return ttnn.load_tensor(str(self.dir / name / e["files"][str(chip)]["file"]))
+        path = self.dir / name / e["files"][str(chip)]["file"]
+        host = ttnn.load_tensor(str(path))
+        page_cache.note(
+            path
+        )  # QWEN4_DROP_WEIGHT_CACHE: dropped from the page cache by the model build once the host tensor is gone
+        return host
 
     def torch(self, name: str, chip: int = 0) -> torch.Tensor:
         """Dequantized torch view of the file (what the device holds)."""
@@ -434,6 +439,8 @@ class GdnShard:
     def mixer_v2(self, block):
         """Two rows per user (x row lane u, d row lane B + u): the V1 2-row GDN on the role-keyed ring.  After the call the state is S2 and the roles are
         un-committed (``commit`` after the accept flags are known)."""
+        if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for both rows
+            return self.mixer_wy(block, 2)
         a, b, c, w1 = self.ring
         proj = self.project(block)
         if gs.rowbase_enabled():
@@ -456,6 +463,32 @@ class GdnShard:
         if not self.out_direct:
             ttnn.deallocate(both)
         return res
+
+    def mixer_wy(self, block, r: int):
+        """K1 (``QWEN4_GDN_WY=1``, ``ttnn/gdn_wy.py``): ``r = k + 1`` rows per user in ONE ``gdn_step`` launch. The projection already has row s * B + u = user u, slot s
+        (the V2 / Vk layout); the kernel writes the gated rows to lane s * B + u of ``self.out`` (no shift / add), updates the state in place to S_r and fills the snapshots
+        S_1 .. S_{r-1} the commit rolls back to. Roles: history [A, B, C], writes W1 .. W_r (``self.ring[3]``, then ``self.w2`` or ``self.wk``).
+        """
+        if gs.rowbase_enabled():
+            raise ValueError("QWEN4_GDN_WY replaces QWEN4_GDN_ROWBASE (the kernel moves the rows itself): unset one")
+        gdn_wy.require(gs, self.rows, r)
+        a, b, c, w1 = self.ring
+        extra = [self.w2] if r == 2 and not hasattr(self, "wk") else self.wk
+        snaps = getattr(self, "snaps", [self.snap])
+        if len(extra) != r - 1 or len(snaps) != r - 1:
+            raise ValueError(
+                f"mixer_wy at r = {r} needs {r - 1} extra write roles and snapshots, this shard has {len(extra)} / {len(snaps)}"
+            )
+        proj = self.project(block)
+        view = ttnn.reshape(
+            proj, ttnn.Shape([1, 1, self.rows * r, proj.shape[-1]]), ttnn.Shape([1, 1, ROWS, proj.shape[-1]])
+        )
+        kw = dict(rows=self.rows, rpu=r, wextra=extra, snaps=snaps)
+        if self.packed_taps is not None:  # E1 (QWEN4_GDN_TAPS_PACKED)
+            kw["packed_taps"] = self.packed_taps
+        gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
+        ttnn.deallocate(proj)
+        return self.out_project()
 
     # ---- WP6 (MTP k >= 2): k + 1 rows per user, roles seq = [A, B, C, W1 .. W(k+1)], snapshots S1 .. Sk (``ttnn/mtp_k.py`` documents the semantics) -----------------
     def enable_vk(self, vk):
@@ -488,6 +521,8 @@ class GdnShard:
         """k + 1 rows per user (row j of user u in lane j B + u): step j reads ``seq[j .. j+2]``, writes ``seq[j+3]``; the state after row j is copied to S_{j+1} (j < k); the d rows
         of group j are moved to lanes 0..B-1 (``up_j``) and the outputs merged back (``down_j``).  After the call the state is S_{k+1}, the roles are un-committed.
         """
+        if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for all k + 1 rows
+            return self.mixer_wy(block, self.k + 1)
         seq = self._seq()
         k, rs = self.k, self.vk.rs
         proj = self.project(block)
@@ -551,7 +586,19 @@ class FileExperts(es.StockExperts):
     ``from_torch`` weight uploads for ``to_device``).  The converter packs with ring 8: asserted against the live chip.
     """
 
-    def __init__(self, mesh, geo, unit: Unit, chip: int, *, math_fidelity=ttnn.MathFidelity.HiFi4, ohsd: int = 8):
+    def __init__(
+        self,
+        mesh,
+        geo,
+        unit: Unit,
+        chip: int,
+        *,
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        ohsd: int = 8,
+        stream_only: bool = False,
+    ):
+        """``stream_only`` (K2 ``QWEN4_MOE_STREAM_ONLY``): the moe_compute weights are NOT uploaded (the stream path holds the only copy of the routed experts: no
+        second 4.2 GB / chip); ``block_fused`` / ``block`` of this object must not run."""
         from ttnn.experimental.moe_compute_utils import (
             auto_output_width_shard_dim,
             get_weight_core_shard_maps,
@@ -570,8 +617,11 @@ class FileExperts(es.StockExperts):
         meta = unit.entry("experts_w0_w1")["meta"]
         assert self.ring == meta["ring"] == 8, f"live ring {self.ring} != converter ring {meta['ring']}"
         w01_cfg, w2_cfg, _, _ = get_weight_mem_configs(1, e, h, n, w01_map, w2_map, dram_crs, has_bias=False)
-        self.tt_w01 = ttnn.to_device(unit.host("experts_w0_w1", chip), mesh, memory_config=w01_cfg)
-        self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
+        if stream_only:
+            self.tt_w01 = self.tt_w2 = None
+        else:
+            self.tt_w01 = ttnn.to_device(unit.host("experts_w0_w1", chip), mesh, memory_config=w01_cfg)
+            self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
         mapping = torch.ones(1, geo.global_experts, dtype=torch.int32)
         mapping[0, geo.local_lo : geo.local_lo + e] = 0
         if (
@@ -638,6 +688,39 @@ def block_weights_from_files(cfg, unit: Unit, chip: int) -> mb.BlockWeights:
     return mb.BlockWeights(bf(unit.torch("router", chip).float().t()), bf(gate), bf(up), bf(down), bf(sg))
 
 
+def stream_weights_from_files(unit: Unit, chip: int, geo) -> tuple:
+    """The chip's routed experts for the K2 stream path as (w0, w1 ``[E, H, I]``, w2 ``[E, I, H]``) bf16: the converter's moe_compute-packed bfp4 files, unpacked
+    (``convert.check.unpack_experts``: lossless, the values are bfp4-representable) so that ``StreamExperts`` re-lays them out for the DRAM stream.  Host work per
+    layer at build time (a converter recipe emitting the stream layout directly would remove it)."""
+    from models.demos.blackhole.qwen4_35b_a3b.convert.check import unpack_experts
+
+    ring = unit.entry("experts_w0_w1")["meta"]["ring"]
+    w0, w1, w2 = unpack_experts(
+        unit.torch("experts_w0_w1", chip), unit.torch("experts_w2", chip), geo.hidden, geo.inter, ring
+    )
+    return w0.to(torch.bfloat16), w1.to(torch.bfloat16), w2.to(torch.bfloat16)
+
+
+def stream_weights_source(unit: Unit, chip: int, geo):
+    """The chip's stream weights as a ``StreamWeights`` (``experts_stream/cache.py``): the bfp4 tensorbin build cache keyed by the converter files' identity (manifest
+    sha256 + ckpt id + recipe), the layout / unpack code and the geometry; ``stream_weights_from_files`` runs only on a miss.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.experts_stream import cache
+
+    src = {}
+    for name in ("experts_w0_w1", "experts_w2"):
+        e = unit.entry(name)
+        f = e["files"][str(chip)]
+        src[name] = dict(
+            sha256=f["sha256"], bytes=f["bytes"], shape=e["shape"], dtype=e["dtype"], ckpt_id=e["ckpt_id"],
+            config_sha256=e["config_sha256"], recipe=e["recipe"], recipe_version=e["recipe_version"], flags=e["flags"],
+        )  # fmt: skip
+    return cache.StreamWeights(
+        unit.dir.name, chip, geo, src, lambda: stream_weights_from_files(unit, chip, geo),
+        cache_dir=cache.default_dir(unit.dir.parent), code=(stream_weights_from_files,),
+    )  # fmt: skip
+
+
 class MoeShard:
     """One chip-slice of the MoE sub-block: router (replicated) + the chip's 64 experts + its 128-column shared expert."""
 
@@ -651,19 +734,30 @@ class MoeShard:
         experts_fidelity="HiFi4",
         experts_chip: int | None = None,
         live: int | None = None,
+        stream_rows: int | None = None,
     ):
-        """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices). ``live``: the model's live users B
+        """``stream_rows`` (``QWEN4_MOE_STREAM``): the live rows (k + 1) B of the stream experts (default: the env override). ``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices). ``live``: the model's live users B
         (``QWEN4_R1_FOLD``: the R1 reader builds its act tiles from the B live rows)."""
         self.chip = chip
         self.geo = es.Geo.from_config(
             cfg, ep=4, chip=chip if experts_chip is None else experts_chip
         )  # (the expert id range follows the expert files: slice-0 timing investigation)
         self.bw = block_weights_from_files(cfg, unit, chip)
+        opts = moe_front_flag.block_opts(live, stream_rows)
         self.se = FileExperts(
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
             math_fidelity=getattr(ttnn.MathFidelity, moe_front_flag.experts_fidelity(experts_fidelity)),
+            stream_only=opts.stream and opts.stream_only,
         )  # fmt: skip
-        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, moe_front_flag.block_opts(live))
+        self.blk = mb.MoeBlock(
+            mesh,
+            self.se,
+            self.bw,
+            chip,
+            opts,
+            routed_weights=stream_weights_source(unit, chip, self.geo) if opts.stream else None,
+        )
+        moe_front_flag.report_effective(self.blk)
 
     def partial(self, x, keep_routing=False):
         """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""
@@ -875,12 +969,13 @@ class QsaShard:
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
         self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
 
-    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None):
+    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None, hosts=None):
         """Per-lane positions (MTP k=1 and diverging users): ``lane_pos[row]`` = position of tile row ``row`` of the FULL tile (>= ``16 * pair + live lanes``
         entries; this pair's live lanes are rows ``16 p + 2 u + r`` of user u row r; entries of other pairs are ignored, so all chips may get the same list).
         ``cos`` / ``sin``: the rope tables [positions, 64]. In place, outside a trace, same device tensors as ``set_pos``.
         1x4 mesh (``pd`` = ``mesh_slices.PerDevice``, ``pairs`` = the QSA pair of every device): the two pairs hold different positions, so device d gets the inputs of ITS pair
-        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.
+        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.  ``hosts`` = ``lane_pos_hosts`` of the same arguments, built earlier
+        by a worker thread (``QWEN4_V2_FEED_THREAD``): the same bytes, only the ttnn feed runs here.
         """
         n = self.live * self.rpu
         lane_pos = [int(x) for x in lane_pos]
@@ -894,11 +989,24 @@ class QsaShard:
             return
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
+        if hosts is None:
+            hosts = self._lane_hosts(lane_pos, cos, sin, pairs)
+        self._feed_devices(hosts, pd)
+        self._tables_created = True
+
+    def _lane_hosts(self, lane_pos, cos, sin, pairs):
+        """The host half of the per-device ``set_lane_pos`` (numpy / torch only, no ttnn call): the ``StepInputs`` dict of every device (devices of one pair share the dict)."""
+        n = self.live * self.rpu
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
         build = self._lane_tables(si, cos)
         by_pair = {p: build(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
-        self._feed_devices([by_pair[p] for p in pairs], pd)
-        self._tables_created = True
+        return [by_pair[p] for p in pairs]
+
+    def lane_pos_hosts(self, lane_pos, cos, sin, pairs):
+        """``_lane_hosts`` for a worker thread: None until the first feed created the device tensors, or off the canonical-rows chain (``set_lane_pos`` then builds inline)."""
+        if self.perm_in is None or not self._tables_created:
+            return None
+        return self._lane_hosts([int(x) for x in lane_pos], cos, sin, pairs)
 
     _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
     _fast_tables = None  # (id of the cos table, LaneTables | None)
@@ -909,14 +1017,29 @@ class QsaShard:
             return si.host_lanes
         if self._fast_tables is None or self._fast_tables[0] != id(cos):
             names = host_feed.used_inputs(self.chain)
-            self._fast_tables = (id(cos), None if names is None else host_feed.LaneTables(si, names))
+            ks = getattr(
+                self.chain, "ks", None
+            )  # K-split chain: the virtual-row selection tables are built straight from the templates (stage C / K4)
+            fast = None
+            if names is not None:
+                try:
+                    fast = host_feed.LaneTables(si, names, ks=ks)
+                except (
+                    ValueError
+                ):  # K-split geometry the vectorised builder does not cover (dead pool lanes, pad != 2112): the reference path + ``ksplit_host``
+                    fast = None
+            self._fast_tables = (id(cos), fast)
         return self._fast_tables[1] or si.host_lanes
 
     def _feed_devices(self, hosts, pd):
         """``hosts[d]`` = ``StepInputs`` dict of device d (name -> (torch, dtype, layout)): in place (created on the first call, like ``QsaChipStock.set_inputs``)."""
         inp = self.chain.inp
+        split: dict = {}  # one ``ksplit_host`` per distinct host dict (the 1x4 mesh feeds 2 pairs to 4 devices)
+        for h in hosts:
+            if id(h) not in split:
+                split[id(h)] = self.chain.ksplit_host(h)
         hosts = [
-            self.chain.ksplit_host(h) for h in hosts
+            split[id(h)] for h in hosts
         ]  # K-split chain: selection tables of the virtual rows (identity otherwise)
         for name in hosts[0]:
             items = [h[name] for h in hosts]

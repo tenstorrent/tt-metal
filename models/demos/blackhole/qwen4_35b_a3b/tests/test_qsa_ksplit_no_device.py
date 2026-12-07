@@ -356,6 +356,13 @@ def test_d81_gain_event_and_program_counts():
         ksp.programs_per_layer(1, 2) == 28 and ksp.programs_per_layer(1, 2, tail_fused=True) == 27
     )  # plain B=4 before the key-less pairs
     assert ksp.programs_per_layer(2, 8, tail_fused=True) == 14
+    assert (
+        ksp.programs_per_layer(2, 8, one_index=True) == 14
+        and ksp.programs_per_layer(2, 8, tail_fused=True, one_index=True) == 13
+    )
+    assert (
+        ksp.programs_per_layer(3, 8, one_index=True) == 14 and ksp.programs_per_layer(1, 8, one_index=True) == 14
+    )  # K1 folds the rows into one program
 
 
 def test_d85_expected_saved_us():
@@ -432,6 +439,58 @@ def test_live_lanes_pool_keeps_the_lane_tables(full, live, rpu, row0):
         assert torch.equal(a, b), name
 
 
+@pytest.mark.parametrize("full,live,rpu", [(8, 1, 2), (8, 2, 2), (8, 4, 2), (16, 4, 1), (16, 8, 1)])
+@pytest.mark.parametrize("row0", [0, 16])
+def test_live_lanes_pool_keeps_the_fast_lane_tables(full, live, rpu, row0):
+    """Stage C / K4 (LIVE_LANES alone, K-split off): the vectorised feed (``host_feed.LaneTables``, what the V2 round feeds after the first round) gives the live lanes of the shrunk pool
+    EXACTLY the rows of the full 16-lane pool: B = 1 / 4 / 8 MTP (users 8 -> 1 / 2 / 4 per pair) and plain B = 4 / 8; every table the chain reads, bit for bit.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.host_feed import SUPPORTED, LaneTables
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import StepInputs
+
+    sf, sl = _real_shape(full), _real_shape(live)
+    g = torch.Generator().manual_seed(full + live + 1)
+    cos, sin = torch.randn(sf.ctx, sf.rope, generator=g), torch.randn(sf.ctx, sf.rope, generator=g)
+    nl = live * rpu
+    a_t, b_t = LaneTables(StepInputs(sf, row0, cos, sin, live, rpu), SUPPORTED), LaneTables(
+        StepInputs(sl, row0, cos, sin, live, rpu), SUPPORTED
+    )
+    for lp in (
+        [100 + 7 * k for k in range(nl)],
+        [2044 + k for k in range(nl)],
+        [3] + [4000 + 5 * k for k in range(nl - 1)],
+    ):
+        ha, hb = a_t(lp), b_t(lp)
+        assert set(ha) == set(hb)
+        for name in ha:
+            a, b = ha[name][0], hb[name][0]
+            assert a.shape == b.shape and ha[name][1:] == hb[name][1:], name
+            rows = [i for i, d in enumerate(a.shape) if d == ksp.TILE]
+            if rows:
+                d = rows[-2] if len(rows) > 1 and a.shape[-1] != ksp.TILE else rows[0]
+                a, b = a.narrow(d, row0, nl), b.narrow(d, row0, nl)
+            assert torch.equal(a, b), name
+
+
+def test_live_lanes_pool_at_b1_b4_b8_mtp():
+    """The V2 round builds ``QsaShard(users = users // 4, rows_per_user = 2, live_users = B // 2)`` (``model_build.py``): B = 1 / 4 / 8 -> pools of 1 / 2 / 4 users = 2 / 4 / 8 lanes per
+    pair with LIVE_LANES, the full 8 users x 2 = 16 lanes without it; a pair without live users (B = 1 on the ring before K7's pair_users plumb) keeps the full pool.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import QsaShard
+
+    cu = QsaShard.chain_users
+    for B, lanes in (
+        (2, 2),
+        (4, 4),
+        (8, 8),
+        (16, 16),
+    ):  # B = 1 is B = 2's pool until the pair_users plumb: ``live // 2`` is 0 there
+        assert cu(0, 8, None, B // 2, True) * 2 == lanes
+        assert cu(1, 8, None, B // 2, True) * 2 == lanes  # canonical rows: every pair the same live users
+        assert cu(0, 8, None, B // 2, False) == 8
+    assert cu(1, 8, None, 0, True) == 8  # idle pair (live_users 0, the B = 1 default today): unchanged
+
+
 def test_flag_off_is_unchanged(monkeypatch):
     """Default OFF: no K-split chain option, no pool shrink (``chain_users`` identity), the probe gating is inert."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
@@ -445,6 +504,17 @@ def test_flag_off_is_unchanged(monkeypatch):
         assert QsaShard.chain_users(0, users, live_total, live_users, qsa_flag.live_lanes_on()) == users
     monkeypatch.setenv(qsa_flag.ENV_LIVE, "1")  # LIVE_LANES alone shrinks the pool but does not turn the K-split on
     assert qsa_flag.live_lanes_on() and not qsa_flag.ksplit_on() and "ksplit" not in qsa_flag.chain_options()
+
+
+def test_one_index_flag_default_off(monkeypatch):
+    """K1 (``QWEN4_QSA_ONE_INDEX``): default OFF, no chain option; on = ``one_index`` in the chain options and nothing else changes."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+
+    monkeypatch.delenv(qsa_flag.ENV_ONE_INDEX, raising=False)
+    off = qsa_flag.chain_options()
+    assert not qsa_flag.one_index_on() and "one_index" not in off
+    monkeypatch.setenv(qsa_flag.ENV_ONE_INDEX, "1")
+    assert qsa_flag.one_index_on() and qsa_flag.chain_options() == dict(off, one_index=True)
 
 
 # ---- audit 2 (D-99): F2-1 tripwire / zero-norm pcc, F2-2 dummy-row guards ---------------------------------------------------------------------------------------

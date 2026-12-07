@@ -475,6 +475,7 @@ class QsaChipStock:
         ksplit=False,
         sink_x=None,
         tail_fuse=False,
+        one_index=False,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -517,6 +518,10 @@ class QsaChipStock:
         # becomes a no-op). Only where both fit the compute grid (<= 16 lanes per chip, or 16 pairs per row program); otherwise the two programs stay separate.
         self.tail_fuse = bool(tail_fuse) and fused and idx_tail and self.mt_live
         self.tail_fused_runs = 0  # chain runs whose two tails were merged (tests / harness read it)
+        # K1 (default OFF, QWEN4_QSA_ONE_INDEX=1): the MTP index pass is ONE index_tail4 program for all rows of a user (rows_per_user lanes per pair, qsa_q4 K1) instead of
+        # one program per row; rows_per_user 1 is unchanged
+        self.one_index = bool(one_index) and fused and idx_tail and rows_per_user > 1
+        self.index_programs = 0  # index_tail4 launches issued by the chain (tests / harness read it)
         # F-QSA (a) K-split (default OFF, QWEN4_QSA_KSPLIT=1): every lane = k virtual query tokens on 1/k of its selection (ksplit.py); the pool row is 544 wide
         # [V | ones | K], the sparse query [1, 32, lanes * k, 544], sparse_sdpa runs with the sink and v_dim 288, post_attention merges. k = 1 (e.g. 16 users
         # per chip: no gain) = the plain chain.
@@ -677,7 +682,9 @@ class QsaChipStock:
         """The step inputs of ``StepInputs.host`` / ``host_lanes`` for the K-split chain: the selection tables ``keep_bits`` / ``fill`` become the
         [1,1,rows,2048/k+64] tables of the virtual rows (identity when the chain is not K-split). Every lane must be live (the pool has no dead lanes).
         """
-        if self.ks is None:
+        if self.ks is None or getattr(
+            host, "ks_ready", False
+        ):  # ``host_feed.Ready``: the virtual-row tables were built directly
             return host
         out = dict(host)
         keep, fill = (host[n][0].reshape(TILE, -1).to(torch.int64) for n in ("keep_bits", "fill"))
@@ -1056,17 +1063,22 @@ class QsaChipStock:
                 kw = dict(eps=self.eps, index_q_first=o_iq // TILE, index_k_first=o_ik // TILE)
                 fuse = self.tail_fuse
 
-                def launch(lanes, *, user_of=None, query=True, heads=ih):
+                def launch(lanes, *, user_of=None, query=True, heads=ih, rpu=1):
                     nonlocal fuse
+                    self.index_programs += 1
                     if fuse and qsa_q4.tails_fit(self.dev, self.nl, qsa_q4.index_pairs(len(lanes), heads, query)):
                         fuse = False  # main_tail joins the first index program only
                         out, _ = qsa_q4.tails_fused(
-                            args, dict(lanes=lanes, user_of=user_of, heads=heads, query=query, **kw), *main_live_call()
+                            args,
+                            dict(lanes=lanes, user_of=user_of, heads=heads, query=query, rows_per_user=rpu, **kw),
+                            *main_live_call(),
                         )
                         T["sq"] = self.sq_buf
                         self.tail_fused_runs += 1
                         return out
-                    return qsa_q4.index_tail4(*args, lanes=lanes, user_of=user_of, heads=heads, query=query, **kw)
+                    return qsa_q4.index_tail4(
+                        *args, lanes=lanes, user_of=user_of, heads=heads, query=query, rows_per_user=rpu, **kw
+                    )
 
                 if (
                     self.draft and not self.draft_index_state
@@ -1080,6 +1092,11 @@ class QsaChipStock:
                 # lanes): row r completes its block before row r + 1's key enters the ring, row r + 1 pools a ring that holds row r's key (block edge: up to
                 # 2 blocks per round at ratio 4)
                 users = range(s.users)
+                if self.one_index and not self.row_order:  # K1: one program, the pair of user u runs its rows in order
+                    T["iqr"] = launch(
+                        [self.row0 + self.rpu * u for u in users], user_of=users, query=True, rpu=self.rpu
+                    )
+                    return
                 for row in self.row_order or range(self.rpu):
                     lanes = [self.row0 + self.rpu * u + row for u in users]
                     out = launch(lanes, user_of=users, query=row == 0)

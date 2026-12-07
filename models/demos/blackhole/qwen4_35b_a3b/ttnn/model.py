@@ -49,7 +49,9 @@ from typing import Any, Callable, Generator, Sequence
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 
 USERS = 32  # one tile row of decode users
 
@@ -61,7 +63,7 @@ def _live_default() -> int:
 
 
 # D-148: the levers whose ring window (v2_0645, S1) was bit-identical to the plain-ring reference are ON by default through ``ModelOptions.best()`` and the demo (the demo / server path); the raw class
-# defaults, every test and every other script stay OFF.  Each is overridable to 0 by its env var.  K-split (``QWEN4_QSA_KSPLIT``) is NOT in the set: it is not bit-identical.
+# defaults, every test and every other script stay OFF.  Each is overridable to 0 by its env var.  K-split (``QWEN4_QSA_KSPLIT``) is NOT in the set: it is not bit-identical (it is a separate D-274 default at B = 4 in the V2 ring round, ``STACK_LEVERS``).
 LEVER_DEFAULTS = (
     ("QWEN4_GDN_SNAPOUT", "1"),
     ("QWEN4_GDN_COMMIT", "1"),
@@ -83,13 +85,31 @@ K1_LEVERS = frozenset(
 HC_LEVERS = (("QWEN4_HC_ABSORB", "1"), ("QWEN4_HC_R_L1", "1"))
 HC_LEVER_NAMES = tuple(n for n, _ in HC_LEVERS)
 HC_MAX_LIVE = 16
+# D-226: the V2 round's absorbed HC chain (``QWEN4_V2_ABSORB``: the HC writes ride on the next HC read, ``hc_chain.HcChain``) is ON by default for 2 <= B <= 16 at k = 1 only: D-85 M4 / M8 +299 / +291 us (gate 230),
+# G1' bit-equal at B = 4 / 8 / 16 (traced L40, four draft variants), pre-capture canary intact, L1 margin 231,424 B (need 8,192).  B = 1 (no V2 round) and B = 32 (the HC pair is off there) stay as they were.
+V2_ABSORB_LEVER = ("QWEN4_V2_ABSORB", "1")
+V2_ABSORB_LIVE = (2, HC_MAX_LIVE)
+# D-245: the QSA chain's pool / lanes = the LIVE users of the pair (``QWEN4_QSA_LIVE_LANES``, ``QsaShard.chain_users``; bit-identical, tokens equal in every ABBA cell) is ON by default for the V2 round only (``v2=True``),
+# 2 <= B <= 16 at k = 1: D-85 ABBA B = 4 +168 us (estimate 105, gate 52), B = 8 +111 us (estimate 70, gate 35), tokens equal; at B = 16 every lane is live so the flag changes no program (host test), plain decode has no silicon evidence.
+QSA_LL_LEVER = ("QWEN4_QSA_LIVE_LANES", "1")
+QSA_LL_LIVE = (2, HC_MAX_LIVE)
+# D-274: K-split (K = 8 from the lane table, sink X = 50) + the K2a stream pair (rows <= 8) are ON by default for B = 4 in the V2 ring round at k = 1, the configuration the GSM8K relative gate (D-254; 1319 questions, both arms
+# the same 381 batches) covered: strict +1.14 pt CI [-1.29, +3.57], flexible -0.45 pt CI [-2.58, +1.67], McNemar p 0.39 / 0.72, OFF repeat bit-equal.  Not bit-identical to the old default (the tokens diverge from the stock ones), so the
+# reverse switches are ``QWEN4_QSA_KSPLIT=0`` / ``QWEN4_MOE_STREAM=0`` (an explicit value, 0 included, always wins).  Every other B keeps K-split and the stream OFF (opt-in: B = 8 / 16 need their own relative gate; the stream
+# path runs rows <= 8 only), the slice mode (no ring) and plain decode are untouched, K1 (``QWEN4_QSA_ONE_INDEX``) stays opt-in.  ``QWEN4_STREAM_CACHE`` (default on) is the stream weights' build cache, 0 = the legacy conversion.
+STACK_LEVERS = (("QWEN4_QSA_KSPLIT", "1"), ("QWEN4_QSA_KSPLIT_X", "50"), ("QWEN4_MOE_STREAM", "1"))
+STACK_LIVE = 4
+STACK_NOTE = (
+    "  [D-274: K-split (K = 8, X = 50) + K2a stream experts are ON by default at B = 4 in the V2 ring round (D-254 gate PASS); "
+    "QWEN4_QSA_KSPLIT=0 / QWEN4_MOE_STREAM=0 turn them off, QWEN4_STREAM_CACHE=0 = the legacy stream-weight conversion]"
+)
 _PRINTED: set = set()
 
 
-def apply_lever_defaults(live: int | None = None) -> tuple:
+def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool = False) -> tuple:
     """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
-    ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
-    (``QWEN4_GDN_P3=0``: packed taps need it).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
+    ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  ``v2`` (the MTP V2 round: the demo's ``--mtp`` ring, ``best(mtp_lanes=True)``) also sets ``QWEN4_QSA_LIVE_LANES`` for 2 <= B <= 16 at k = 1 (D-245).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
+    (``QWEN4_GDN_P3=0``: packed taps need it).  ``v2`` + ``ring`` (the demo's ``--mtp --ring`` / ``ModelOptions(ring_devices > 1)``) at B = 4, k = 1 also set ``STACK_LEVERS`` (K-split X = 50 + the K2a stream, D-274).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
     """
     env = os.environ
     live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
@@ -98,18 +118,31 @@ def apply_lever_defaults(live: int | None = None) -> tuple:
         if (name in K1_LEVERS and not k1) or (name == "QWEN4_GDN_TAPS_PACKED" and env.get("QWEN4_GDN_P3", "1") != "1"):
             continue
         env.setdefault(name, value)
-    if live <= HC_MAX_LIVE and env.get("QWEN4_GDN_DEPTH_IN_ITEMS") == "1":
+    depth = env.get("QWEN4_GDN_DEPTH_IN_ITEMS") == "1"
+    if live <= HC_MAX_LIVE and depth:
         for name, value in HC_LEVERS:
             env.setdefault(name, value)
-    on = tuple(f"{n}={env[n]}" for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS) if env.get(n, "0") != "0")
-    key = (live, on)
+    if k1 and depth and V2_ABSORB_LIVE[0] <= live <= V2_ABSORB_LIVE[1]:
+        env.setdefault(*V2_ABSORB_LEVER)
+    if v2 and k1 and QSA_LL_LIVE[0] <= live <= QSA_LL_LIVE[1]:
+        env.setdefault(*QSA_LL_LEVER)
+    stack = v2 and ring and k1 and live == STACK_LIVE  # D-274: the gated configuration only
+    if stack:
+        for name, value in STACK_LEVERS:
+            env.setdefault(name, value)
+    on = tuple(
+        f"{n}={env[n]}"
+        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER, *STACK_LEVERS)
+        if env.get(n, "0") != "0"
+    )
+    key = (live, on, stack)
     if key not in _PRINTED:
         _PRINTED.add(key)
         note = (
-            "  [HC_ABSORB / HC_R_L1: plain decode only; on the MTP V2 round they stay inert until QWEN4_V2_ABSORB=1 (ported into MtpV2Model._stage_body, ring G1' + A/B pending)]"
+            "  [HC_ABSORB / HC_R_L1: plain decode; on the MTP V2 round they act through QWEN4_V2_ABSORB (default on for 2 <= B <= 16 at k = 1, D-226)]"
             if any(n.startswith("QWEN4_HC_") and n.split("=")[0] in HC_LEVER_NAMES for n in on)
             else ""
-        )
+        ) + (STACK_NOTE if stack else "")
         print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}{note}", flush=True)
     return on
 
@@ -162,6 +195,10 @@ class ModelOptions:
             raise ValueError(f"mtp_k (QWEN4_MTP_K) must be 1, 2 or 3, got {self.mtp_k!r}")
         if not 1 <= self.live <= self.users:
             raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
+        if self.mtp_lanes:
+            pair_users(
+                self.live, self.mtp_pair_users
+            )  # B = 1 / odd B without mtp_pair_users: ValueError here, not a silently dropped user later
 
     def pack_users(self) -> int | None:
         """B when the packed all-reduce payload applies (``ar_pack``, B | 16, plain decode), else None."""
@@ -171,7 +208,7 @@ class ModelOptions:
 
     @property
     def bconfig(self):
-        """b2-tinytile's :class:`BConfig` for the live users (``rows_tile`` / ``dead_rows`` / ``stock_mm_tile``); B in {4, 8, 16, 32} only."""
+        """b2-tinytile's :class:`BConfig` for the live users (``rows_tile`` / ``dead_rows`` / ``stock_mm_tile``); B in {1, 2, 4, 8, 16, 32} only."""
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import BConfig
 
         return BConfig(users=self.live)
@@ -186,7 +223,7 @@ class ModelOptions:
         import os
 
         apply_lever_defaults(
-            kw.get("live")
+            kw.get("live"), v2=bool(kw.get("mtp_lanes")), ring=(kw.get("ring_devices") or 1) > 1
         )  # D-148 / D-151: the bit-identical levers (``LEVER_DEFAULTS``; the HC pair for B <= 16) are on unless their env var says 0
         env = os.environ.get
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
@@ -432,8 +469,11 @@ class Qwen4Model:
         for i in self.layer_ids:
             t1 = time.perf_counter()
             self.layers.append(layer_factory(LayerSpec(i, cfg.layer_types[i], build)))
+            page_cache.drop_noted()  # QWEN4_DROP_WEIGHT_CACHE=1: this layer's (and the parts') weight files leave the page cache, the PLE table stays
             self.log(f"layer {i} ({cfg.layer_types[i]}) built in {time.perf_counter() - t1:.2f}s")
         self.build_s = time.perf_counter() - t0
+        if page_cache.enabled():
+            self.log(f"weight page-cache drop-behind: {page_cache.stats}")
         self.stages = plan_stages(cfg, self.layer_ids, split=self.opts.split_trace, has_ple=self.parts.ple is not None)
         # persistent buffers (before any capture)
         self.uses_ple = any(st.ple for st in self.stages)  # the PLE layer is among the built layers
@@ -483,45 +523,24 @@ class Qwen4Model:
         pk = (
             {"pack": pack} if pack else {}
         )  # the mixers hand the all-reduce the packed payload (the consumers detect it by its width)
-        pend = None  # (layer, which, reduced, coef): a write deferred into the next read (``hc_absorb``); R is the residual BEFORE it
-        priv = [
-            None
-        ]  # the R the last absorbed read of this chain returned: private to the chain, only THAT object may be updated in place by the next absorbed read (R in L1)
-
-        def read(layer, which, R, pend):  # -> block, coef, R (the residual the read saw: R' when a write was absorbed)
-            if pend is None:
-                block, coef = layer.hc_read(which, R)
-                return block, coef, R
-            out = layer.hc_read_absorbed(which, R, pend[2], pend[3], **({"inplace": True} if R is priv[0] else {}))
-            priv[0] = out[2]
-            return out
-
-        def flush(R, pend):  # a pending write must be a program before anything else touches the residual
-            priv[0] = None
-            return R if pend is None else pend[0].hc_write(pend[1], pend[2], R, pend[3])
-
+        chain = HcChain(
+            absorb
+        )  # ONE implementation of the absorb / in-place privacy rule (also the V2 round body, ``mtp_v2``)
         for i in ids:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
-                R, pend = flush(R, pend), None
+                R = chain.flush(R)
                 R, _ = p.ple.step(self.ple_rows, R, phase=ctx.ple_phase)
             layer = self.layers[self.layer_ids.index(i)]
             lc = StepCtx(ctx.pos, ctx.gdn_phase, ctx.ple_phase, i)
-            block, coef, R = read(layer, "attn", R, pend)
+            block, coef, R = chain.read(layer, "attn", R)
             partial = layer.mixer(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "attn", partial)
-            if absorb:
-                pend = (layer, "attn", reduced, coef)
-            else:
-                R = layer.hc_write("attn", reduced, R, coef)
-            block, coef, R = read(layer, "mlp", R, pend)
+            R = chain.write(layer, "attn", reduced, R, coef)
+            block, coef, R = chain.read(layer, "mlp", R)
             partial = layer.moe(block, lc, **pk)
             reduced = yield Seam("allreduce", i, "mlp", partial)
-            if absorb:
-                pend = (layer, "mlp", reduced, coef)
-            else:
-                pend = None
-                R = layer.hc_write("mlp", reduced, R, coef)
-        R, pend = flush(R, pend), None
+            R = chain.write(layer, "mlp", reduced, R, coef)
+        R = chain.flush(R)
         if st.head:
             self.R_head = (
                 R  # the 4H residual after the last layer, BEFORE the final mixer (the MTP draft's hidden input)

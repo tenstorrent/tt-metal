@@ -10,6 +10,12 @@
 * ``keep_bits`` / ``fill`` (266 KB each) are rows of two constant templates (``done_tok`` = ``ratio * min(blocks, topk)`` selects the row) plus at most ``ratio - 1`` tail entries per lane.
 
 ``LaneTables(si, names)(lane_pos)`` returns the same ``name -> (torch tensor, ttnn dtype, layout)`` dict as ``si.host_lanes(lane_pos)`` for ``names`` (bit-exact: tests/test_host_feed.py).
+
+K-split chain (``LaneTables(si, names, ks=KSplit)``, stage C / K4): ``QsaChipStock.ksplit_host`` turns the [32, 2112] ``keep_bits`` / ``fill`` into the [rows, 2048 / k + 64] tables of the virtual rows with python loops
+over lanes x k and int64 round trips, ~215 us per call at B = 4 (K = 8) and once per DEVICE (4 per round): the +0.90 ms host lane_pos of D-160 that made the K-split wall-negative.  The virtual-row tables
+are as position-only as the rest: virtual row (lane, s) holds ``lead = clip(done - s * bc, 0, bc)`` leading SENT / zero entries (a row of two constant templates) plus at most ``ratio - 1`` tail tokens, so
+they are built directly from the templates (a gather + a few scatters, ~15-25 us per pair, 2 pairs per round).  The result is a ``Ready`` dict that ``ksplit_host`` passes through; bit-exact with
+``ksplit_host(host_lanes(lane_pos))`` (tests/test_host_feed_no_device.py::test_ksplit_tables_bit_exact).
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import NEG, SENT, TILE, StepInputs
 
 # every name ``LaneTables`` can build (all of them are bit-exact with ``StepInputs.host_lanes``)
@@ -38,15 +45,43 @@ def used_inputs(chain) -> frozenset | None:
     return frozenset(names)
 
 
-class LaneTables:
-    """Vectorised ``StepInputs.host_lanes`` restricted to ``names`` (a subset of ``SUPPORTED``)."""
+class Ready(dict):
+    """A step-input dict whose ``keep_bits`` / ``fill`` are ALREADY the K-split virtual-row tables: ``QsaChipStock.ksplit_host`` returns it unchanged."""
 
-    def __init__(self, si: StepInputs, names):
+    ks_ready = True
+
+
+_SPLIT_TEMPLATES: dict = {}
+
+
+def _split_templates(bc: int):
+    """(keep, fill) [bc + 1, bc] uint32: row j = j leading SENT (keep) / 0 (fill) entries, then 0 (keep) / SENT (fill): the body of a virtual row with ``lead`` = j."""
+    t = _SPLIT_TEMPLATES.get(bc)
+    if t is None:
+        below = np.arange(bc)[None, :] < np.arange(bc + 1)[:, None]
+        t = _SPLIT_TEMPLATES[bc] = (
+            np.where(below, SENT, 0).astype(np.uint32),
+            np.where(below, 0, SENT).astype(np.uint32),
+        )
+    return t
+
+
+class LaneTables:
+    """Vectorised ``StepInputs.host_lanes`` restricted to ``names`` (a subset of ``SUPPORTED``); ``ks`` (a ``KSplit`` over exactly the live lanes) makes ``keep_bits`` / ``fill`` the K-split tables."""
+
+    def __init__(self, si: StepInputs, names, ks=None):
         names = frozenset(names)
         if not names <= SUPPORTED:
             raise ValueError(f"unsupported step inputs {sorted(names - SUPPORTED)}")
         s = si.s
         self.si, self.names, self.s = si, names, s
+        if ks is not None and not (
+            ks.lanes == si.live * si.rpu and s.sel_width == ksp.BODY + ksp.TAIL and (names & {"keep_bits", "fill"})
+        ):
+            raise ValueError(
+                f"K-split tables need ks.lanes == live lanes ({si.live * si.rpu}), selection width {ksp.BODY + ksp.TAIL} (pad 2112) and keep_bits / fill: {ks}, {s.sel_width}"
+            )
+        self.ks = ks
         self.r0, self.rpu = si.row0, si.rpu
         self.nl, self.nlive = s.users * si.rpu, si.live * si.rpu
         self.ratio, self.topk, self.ctx, self.width = s.ratio, s.topk, s.ctx, s.sel_width
@@ -56,7 +91,7 @@ class LaneTables:
         self.pool_user = (
             np.arange(self.nl) // self.rpu
         )  # ... of every pool lane (dead pool lanes write their own private slots)
-        if names & {"keep_bits", "fill"}:
+        if names & {"keep_bits", "fill"} and ks is None:
             cols = np.arange(self.width)
             done = self.ratio * np.arange(self.topk + 1)  # done_tok of 0 .. topk complete blocks
             below = cols[None, :] < done[:, None]
@@ -97,7 +132,11 @@ class LaneTables:
                 out["sinb32"] = (self.sin16[Pb].reshape(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT)
         if "it_pos" in names:
             out["it_pos"] = (torch.from_numpy(P.astype(np.uint32)).reshape(1, 1, 1, TILE), u32, ttnn.ROW_MAJOR_LAYOUT)
-        if names & {"keep_bits", "fill"}:
+        if self.ks is not None:  # K-split chain: the virtual-row tables, straight from the templates
+            keep_v, fill_v = self._split_tables(cb, length)
+            out["keep_bits"] = (torch.from_numpy(keep_v).reshape(1, 1, self.ks.rows, -1), u32, ttnn.ROW_MAJOR_LAYOUT)
+            out["fill"] = (torch.from_numpy(fill_v).reshape(1, 1, self.ks.rows, -1), u32, ttnn.ROW_MAJOR_LAYOUT)
+        elif names & {"keep_bits", "fill"}:
             nb = self.topk + 1
             blocks = np.minimum(cb, self.topk)
             if "keep_bits" in names:
@@ -135,4 +174,32 @@ class LaneTables:
             rowmask = np.zeros(TILE, dtype=np.float32)
             rowmask[r0 : r0 + nlive] = 1
             out["row_mask"] = (torch.from_numpy(rowmask).reshape(1, 1, TILE, 1).bfloat16(), bf, ttnn.TILE_LAYOUT)
-        return out
+        return out if self.ks is None else Ready(out)
+
+    def _split_tables(self, cb, length):
+        """``ksp.split_tables`` of the K=1 tables ``host_lanes`` would build, without building them: ``cb`` / ``length`` = complete blocks / context length of every live lane (the lane l = virtual
+        rows l * k .. l * k + k - 1).  Row (l, s): body = ``lead`` leading SENT / 0 entries (templates), the tail tokens of the incomplete block (<= ratio - 1, at columns done + j: the split holding
+        that column, or the tail columns of the last split when done == 2048), the F-1 dummy key (ctx - 1) in every EMPTY row.
+        """
+        ks, ratio, ctx = self.ks, self.ratio, self.ctx
+        k, bc, lanes, rows, cols = ks.k, ks.body_cols, ks.lanes, ks.rows, ks.cols
+        kt, ft = _split_templates(bc)
+        done = ratio * np.minimum(cb, self.topk)  # tokens taken from the top-k blocks, per lane
+        lane = np.arange(lanes)
+        lead = np.clip(done[:, None] - np.arange(k)[None, :] * bc, 0, bc).reshape(rows)
+        keep_v = np.zeros((rows, cols), dtype=np.uint32)
+        fill_v = np.full((rows, cols), SENT, dtype=np.uint32)
+        keep_v[:, :bc] = kt[lead]
+        fill_v[:, :bc] = ft[lead]
+        tail, tail_start = length - ratio * cb, ratio * cb
+        for j in range(ratio - 1):
+            m = tail > j
+            g = done[m] + j  # column of the K = 1 row
+            body = g < ksp.BODY
+            v = lane[m] * k + np.where(body, g // bc, k - 1)
+            c = np.where(body, g % bc, bc + g - ksp.BODY)
+            fill_v[v, c] = tail_start[m] + j + self.user[m] * ctx
+        empty = (fill_v == SENT).all(axis=1)
+        keep_v[empty, 0] = 0
+        fill_v[empty, 0] = ctx - 1
+        return keep_v, fill_v

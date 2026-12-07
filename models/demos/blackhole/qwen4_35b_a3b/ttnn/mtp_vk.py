@@ -26,6 +26,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_k as K
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS, RowShift
@@ -212,6 +213,22 @@ class VkResult:
     rounds_s: float
 
 
+def advance_committer(layers, mesh, k: int):
+    """The one-program commit for k >= 2 (b2-gdn ``gdn_commit`` advance index, COMMIT_ADVANCE_DESIGN.md section 4), or None for the per-layer where-chain.
+
+    ``QWEN4_GDN_COMMIT`` unset: None. Set: the build must carry ``gdn_commit.advance_api()`` with ``max_k >= k``; an older build keeps the loud k = 1-only error. Built AFTER
+    ``enable_vk`` (the shards need their ``wk`` / ``snaps``)."""
+    if not gdn_commit.enabled():
+        return None
+    api = getattr(gdn_commit, "advance_api", None)
+    if api is None or int(api().get("max_k", 0)) < k:
+        raise ValueError(
+            "QWEN4_GDN_COMMIT is k = 1 only for now (b2-gdn generalises the program to an advance index): this build has no gdn_commit.advance_api() for k = %d"
+            % k
+        )
+    return gdn_commit.GdnCommit([layer.mix for layer in layers if layer.kind == "gdn"], mesh, k=k)
+
+
 class MtpVkModel(MtpV2Model):
     """``Qwen4Model`` whose step is the k + 1 row verify round (needs ``opts.mtp_lanes``, ``opts.mtp_k`` >= 2).  See the module docstring for what is missing."""
 
@@ -224,23 +241,25 @@ class MtpVkModel(MtpV2Model):
             raise ValueError("MtpVkModel needs ModelOptions(mtp_lanes=True)")
         if o.device_feed or o.early_positions:
             raise ValueError("the MTP round feeds its ids from the host (device_feed / early_positions off)")
-        if gdn_commit.enabled():
+        if (
+            gdn_commit.enabled() and getattr(gdn_commit, "advance_api", None) is None
+        ):  # fail before the build, as before
             raise ValueError(
                 "QWEN4_GDN_COMMIT is k = 1 only for now (b2-gdn generalises the program to an advance index)"
             )
         k, B = o.mtp_k, o.live
         K.check_users(k, B)
-        self.K, self.B, self.h = k, B, o.mtp_pair_users or B // 2
+        self.K, self.B, self.h = k, B, pair_users(B, o.mtp_pair_users)
         self.pairs = None
         if getattr(self.parts, "multi", False):
             raise NotImplementedError("MTP k >= 2 on the ring waits for the QSA lanes chain (rows_per_user = k + 1)")
         self.feed_pairs, self.lane_mutation = None, 0
         self.check_chips = False
         self.async_read = False
-        self.committer = None
         self.v2 = self.vk = VkCtx(self.mesh, k, B, self.build.shared, dead_rows=o.v2_dead_rows)
         for layer in self.layers:
             layer.enable_vk(self.vk)
+        self.committer = advance_committer(self.layers, self.mesh, k)  # None = the where-chain commit
         self.no_draft = no_draft()
         self.draft = None
         if not self.no_draft:
@@ -360,8 +379,13 @@ class MtpVkModel(MtpV2Model):
     # ---- commit -------------------------------------------------------------------------------------------------------------------------
     def _commit_body(self):
         self.vk.derive_masks()
-        for layer in self.layers:
-            layer.commit_vk()
+        if (
+            self.committer is not None
+        ):  # ONE program for every GDN layer (ring roles + state by the per-lane advance); the layers carry nothing else to commit
+            self.committer.run()
+        else:
+            for layer in self.layers:
+                layer.commit_vk()
         if self.ple_lane is not None:
             self.ple_lane.commit()
 
@@ -373,6 +397,10 @@ class MtpVkModel(MtpV2Model):
         self._pending = False
         adv = np.asarray(adv, dtype=np.int64)
         self.vk.set_adv(adv)
+        if self.committer is not None:
+            self.committer.set_advance(
+                adv
+            )  # n = adv in 1..k+1 per lane (table word n - 1); host -> device copy, not traced
         if self.ple_lane is not None:
             if self._write0_pos is None or not np.array_equal(self._write0_pos, np.asarray(pos)):
                 self.ple_lane.set_write0(pos)

@@ -243,12 +243,13 @@ class GdnCommit:
         self._checked = True
 
     # ---- per round --------------------------------------------------------------------------------------------------------------------
-    def set_accept(self, acc):
-        """Flags of the round: ``acc`` [rows] (nonzero / True = the lane advanced 2).  Host to device copy; not traced.  Re-verifies the buffer addresses."""
+    def set_accept(self, acc, check=True):
+        """Flags of the round: ``acc`` [rows] (nonzero / True = the lane advanced 2).  Host to device copy; not traced.  Re-verifies the buffer addresses (``check=False``: the caller already ran ``check_addresses`` this round)."""
         acc = np.asarray(acc)
         if acc.shape != (self.rows,):
             raise ValueError(f"accept flags must be [{self.rows}], got {acc.shape}")
-        self.check_addresses()  # audit M2: every round, not only the first launch (about 210 host calls)
+        if check:
+            self.check_addresses()  # audit M2: every round, not only the first launch (about 210 host calls)
         self._host[: self.rows] = (acc != 0).astype(np.int32)
         self._upload()
 

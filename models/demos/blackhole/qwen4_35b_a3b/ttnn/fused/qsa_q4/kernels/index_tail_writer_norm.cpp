@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // PROVENANCE: copy of qsa_block/kernels/index_tail_writer_norm.cpp (main 4ce3c493b43) with two extra runtime args (12
-// cache_base: ring page / cache tile row of lane L use L - cache_base; 13 out_first: first output page of the query
-// head). Everything else is unchanged. POSITIONS: kv_block_start is the full position vector P (uint32 [1,1,1,32]);
+// ring_user: the ring page / cache tile row set of EVERY lane of this core (K1: the consecutive rows of one user share
+// them; the lanes' writes land in order, each barriered); 13 out_first: first output page of the query head).
+// Everything else is unchanged. POSITIONS: kv_block_start is the full position vector P (uint32 [1,1,1,32]);
 // kv_row_hit is no longer read (its accessor args / address stay in the lists).
 // models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/index_tail_writer_norm.cpp at main 4ce3c493b43
 //
@@ -12,7 +13,7 @@
 // over once the rope core has room, and writes row 0 of the pooled key's tiles 2, 3 into compressed cache row P // 4.
 // Compile-time args: TensorAccessorArgs index_query, ring, cache, kv_block_start, kv_row_hit.
 // Runtime args: 0 index_query, 1 ring, 2 cache, 3 kv_block_start, 4 kv_row_hit addresses, 5 rows, 6 lane tile rows, 7
-// peer x, 8 peer y, 9 lane_first, 10 lane_count, 11 do_query, 12 cache_base, 13 out_first (Qwen4).
+// peer x, 8 peer y, 9 lane_first, 10 lane_count, 11 do_query, 12 ring_user, 13 out_first (Qwen4).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -66,8 +67,8 @@ void kernel_main() {
     const uint32_t lane_first = get_arg_val<uint32_t>(9);
     const uint32_t lane_count = get_arg_val<uint32_t>(10);
     const uint32_t do_query = get_arg_val<uint32_t>(11);
-    const uint32_t cache_base =
-        get_arg_val<uint32_t>(12);  // Qwen4: first tile row of the chip's users; ring / cache lane = lane - cache_base
+    const uint32_t ring_user =
+        get_arg_val<uint32_t>(12);  // Qwen4: the user of this core's lanes (ring page / cache row set)
     const uint32_t out_first =
         get_arg_val<uint32_t>(13);  // Qwen4: first page of this core's query head in the index query output
     constexpr auto out_args = TensorAccessorArgs<0>();
@@ -120,7 +121,7 @@ void kernel_main() {
                     ring,
                     ring.get_aligned_page_size(),
                     {.offset_bytes = c * tile_bytes},
-                    {.page_id = (lane - cache_base) * head_tiles + c});
+                    {.page_id = ring_user * head_tiles + c});
             }
             noc.async_write_barrier();
         }
@@ -133,7 +134,7 @@ void kernel_main() {
             noc.async_write_barrier();
             key_handoff.up(noc, peer_x, peer_y, 1);
             const uint32_t row = positions[lane] >> 2;
-            const uint32_t tile_row = (lane - cache_base) * lane_tile_rows + (row >> 5);
+            const uint32_t tile_row = ring_user * lane_tile_rows + (row >> 5);
             for (uint32_t c = rope_tiles; c < head_tiles; ++c) {
                 for (uint32_t half = 0; half < 2; ++half) {
                     noc.async_write(

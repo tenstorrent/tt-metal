@@ -473,8 +473,8 @@ def main():
 
     gdn_p3.configure()  # before the layer module imports gdn_step (same as the default layer factory)
     M.apply_lever_defaults(
-        a.live
-    )  # D-148 / D-151 (HC_ABSORB + HC_R_L1 for B <= 16): the bit-identical levers (SNAPOUT, COMMIT, DEPTH_IN_ITEMS, OUTLINE=2, TAPS_PACKED, TAILFUSE, GATE_ROWS, DEAD_FOLD) are on unless env NAME=0; K-split stays off
+        a.live, v2=bool(a.mtp and not a.mtp_v1), ring=a.ring
+    )  # D-148 / D-151 (HC_ABSORB + HC_R_L1 for B <= 16): the bit-identical levers (SNAPOUT, COMMIT, DEPTH_IN_ITEMS, OUTLINE=2, TAPS_PACKED, TAILFUSE, GATE_ROWS, DEAD_FOLD) are on unless env NAME=0; K-split + the K2a stream are on at B = 4 in the V2 ring round (D-274, ``QWEN4_QSA_KSPLIT=0`` / ``QWEN4_MOE_STREAM=0`` opt out), off elsewhere
     print("layer impl:", _mb.layer_impl().__file__, flush=True)
     layer_ids = list(range(a.layers))
     ms = None

@@ -12,6 +12,15 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef XS_ROUTE_DEV
+#include "xs_route.h"
+#endif
+
+#ifndef NBLK
+#define NBLK \
+    1  // K2a-2: row blocks of ROWS rows each (ROWS = 8, NBLK = 2: 16 live rows); one block = the original single short
+       // tile
+#endif
 
 void kernel_main() {
     const uint32_t w_addr = get_arg_val<uint32_t>(0);
@@ -37,9 +46,17 @@ void kernel_main() {
 
     cb_reserve_back(cb_idx, 1);
     const uint32_t idx_l1 = get_write_ptr(cb_idx);
+#ifdef XS_ROUTE_DEV  // K2a R-A1: decode the active ids on device from moe_front's idx / scores shards (xs_route.h);
+                     // extra runtime args [drain_x, drain_y, local_lo, scores_addr] after the 5 above
+    xs_route::issue<ROWS * NBLK>(
+        idx_l1, get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), idx_addr, get_arg_val<uint32_t>(8));
+    noc_async_read_barrier();
+    xs_route::decode<ROWS * NBLK, XS_E_LOCAL>(idx_l1, get_arg_val<uint32_t>(7));
+#else
     const auto s_idx = TensorAccessor(idx_args, idx_addr, idx_page_bytes);
     noc_async_read(s_idx.get_noc_addr(0), idx_l1, idx_page_bytes);
     noc_async_read_barrier();
+#endif
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_l1);
 #ifdef XS_MAX_ACTIVE  // audit E5: the readers, writers and (through cb_meta) compute all see the same clamped count
     const uint32_t num_sel = ids[0] > XS_MAX_ACTIVE ? XS_MAX_ACTIVE : ids[0];
@@ -51,7 +68,11 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = num_sel;
     cb_push_back(cb_meta, 1);
 
-    constexpr uint32_t num_buffers = 3;
+#ifndef XG_BUFS
+#define XG_BUFS \
+    3  // NBLK > 1: 4 (the compute keeps a (gate, up) column pair, 2 blocks, resident for all NBLK row blocks)
+#endif
+    constexpr uint32_t num_buffers = XG_BUFS;
     constexpr uint32_t extra_in_flight = 1;
 #ifdef COMPUTE_ONLY
     for (uint32_t i = 0; i < num_sel * cols; ++i) {

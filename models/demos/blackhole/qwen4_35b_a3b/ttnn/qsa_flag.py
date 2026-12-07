@@ -6,12 +6,14 @@
 ``post_tiles=2`` (post_attention on 32 cores), ``seg_mask`` (length mask applied by segment_rows, no separate add) and ``mt_live`` (main_tail writes only
 the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_SDPA_FID=HiFi2`` (default HiFi4): sparse_sdpa math fidelity (-3 us per layer, attn PCC -2e-5).
-``QWEN4_QSA_KSPLIT=1`` (default OFF; F-QSA a): sparse_sdpa K-split (ksplit.py: 544-wide KV row with a ones column, sink merge folded into post_attention);
+``QWEN4_QSA_KSPLIT=1`` (default OFF, except B = 4 in the V2 ring round where ``model.apply_lever_defaults`` sets it with X = 50, D-274; =0 opts out; F-QSA a): sparse_sdpa K-split (ksplit.py: 544-wide KV row with a ones column, sink merge folded into post_attention);
 ``QWEN4_QSA_KSPLIT_K`` overrides the per-lane-count K table.  Off = the chain options and every plain token are unchanged.
 ``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3) in ``QsaShard`` / ``QsaChipStock`` / ``StepInputs``.
 ``QWEN4_QSA_DRAFT_SCRATCH=1`` (default OFF; D-69 fix S): draft passes 2 .. k on the same caches without clobbering pass 1's KV / ring / compressed index rows.
 ``QWEN4_QSA_TAILFUSE=1`` (default OFF; D-116 item c): ``index_tail4`` and ``main_tail_live`` (+ kv_row_stage) in ONE program (qsa_q4.tails_fused: disjoint core rows) where both fit the
 compute grid (<= 16 lanes per chip); off, or 32 lanes = the two programs.
+``QWEN4_QSA_ONE_INDEX=1`` (default OFF; Stage C / K1): the MTP index pass is ONE ``index_tail4`` program for all rows of a user (``rows_per_user`` lanes per pair, qsa_q4 K1)
+instead of one program per row; off, or ``rows_per_user`` 1 = unchanged.
 """
 
 import os
@@ -21,6 +23,7 @@ ENV_LIVE = "QWEN4_QSA_LIVE_LANES"
 ENV_ROWS34 = "QWEN4_QSA_ROWS34"
 ENV_DRAFT = "QWEN4_QSA_DRAFT_SCRATCH"
 ENV_TAILFUSE = "QWEN4_QSA_TAILFUSE"
+ENV_ONE_INDEX = "QWEN4_QSA_ONE_INDEX"
 
 
 def ksplit_on() -> bool:
@@ -50,6 +53,10 @@ def tailfuse_on() -> bool:
     return os.environ.get(ENV_TAILFUSE, "0") == "1"
 
 
+def one_index_on() -> bool:
+    return os.environ.get(ENV_ONE_INDEX, "0") == "1"
+
+
 def check_rows_per_user(rpu: int, users: int, lane_cap: int) -> None:
     if rpu not in range(1, max_rows_per_user() + 1) or users * rpu > lane_cap:
         raise ValueError(
@@ -67,6 +74,8 @@ def chain_options() -> dict:
         opts["ksplit"] = True
     if tailfuse_on():
         opts["tail_fuse"] = True
+    if one_index_on():
+        opts["one_index"] = True
     if os.environ.get(ENV_FID):
         opts["fid_sdpa"] = os.environ[ENV_FID]
     return opts

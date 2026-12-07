@@ -35,10 +35,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 import run_mtp_v2 as H  # noqa: E402  (single-chip WP2b harness: batch_prompts, spreads, run_plain, run_g1; SIGTERM -> exit 143)
 import torch  # noqa: E402
+from cells_util import parse_cells  # noqa: E402
 
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import ExpertLog, MtpV2Model  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase  # noqa: E402
@@ -77,6 +79,7 @@ def make_builder(mesh, a, use_trace=None):
             context=a.context, live=a.live, split_trace=True, ple_mode=a.ple_mode, ple_warm=a.ple_warm, mtp_lanes=lanes, ring_devices=len(CHIPS),
             mesh_chips=CHIPS, warm_calls=1, use_trace=(a.trace if use_trace is None else use_trace) if lanes else False,
             **(dict(v2_dead_rows=a.dead_rows) if lanes and a.dead_rows else {}),
+            **(dict(mtp_pair_users=a.pair_users) if lanes and a.pair_users else {}),
         )  # fmt: skip
         ms = msl.MeshSlices(mesh, CHIPS)
         ms.install()
@@ -312,7 +315,8 @@ def run_dup(mesh, a):
 
 def run_dupv2(mesh, a):
     """V2 on the ring: user h + u gets the SAME prompt as user u (pair 0 serves users 0..h-1, pair 1 users h..2h-1): do the two pairs give the same tokens?"""
-    B, h = a.live, a.live // 2
+    B = a.live
+    h = pair_users(B, a.pair_users or None)
     m = make_builder(mesh, a)(True)
     m.opts.use_trace = False
     for batch in a.batches.split(","):
@@ -352,9 +356,14 @@ def run_loop(mesh, a):
         resident = (
             round(table.resident_fraction(), 4) if table is not None else None
         )  # PLE table pages in the page cache before this batch
+        t_gen = time.time()
         res = m.generate_mtp(
             prompts, a.new_tokens, on_round=lambda r, ro: (stamps.append(time.perf_counter()), walls.append(ro.wall_s))
         )
+        loop_t = [
+            round(t_gen + res.prefill_s, 1),
+            round(time.time(), 1),
+        ]  # epoch s of the timed loop (after the prefill): the PLE residency samples inside it are looked up by these
         acc = np.array([r["acc"] for r in res.rounds])
         alpha_u = acc.mean(0)
         tpr = float(1 + acc.mean())
@@ -373,7 +382,9 @@ def run_loop(mesh, a):
             k: round(sorted(v[8:])[int(0.9 * len(v[8:]))] * 1e3, 3) for k, v in m.phase_s.items() if len(v) > 8
         }
         row["ple_resident"] = resident
+        row["loop_epoch_s"] = loop_t
         if steady:
+            row["wall_per_round_ms_min"] = round(min(steady) * 1e3, 3)
             row["wall_per_round_ms_p90_max"] = [
                 round(sorted(steady)[int(0.9 * len(steady))] * 1e3, 3),
                 round(max(steady) * 1e3, 3),
@@ -381,11 +392,51 @@ def run_loop(mesh, a):
         out.append(row)
         emit(**row)
     m.phase_s = None
-    rnd, com = m.round_us(reps=a.reps, windows=a.windows)
+    rnd, com, rnd_min, com_min = m.round_us(reps=a.reps, windows=a.windows, with_min=True)
     tot = (rnd + com) / 1e3
     emit(ev="loop_replay_only", dead_rows=m.v2.dead_rows, live=B, layers=a.layers, round_us=round(rnd, 1), commit_us=round(com, 1), total_ms=round(tot, 3),
+         total_ms_min=round((rnd_min + com_min) / 1e3, 3),
          tok_s_user_at_batch_acceptance={r["batch"]: round(r["tokens_per_round_per_user"] / tot * 1e3, 2) for r in out})  # fmt: skip
     m.close()
+
+
+# ------------------------------------------------------------------------------------------------ cells
+def run_cells(mesh, a):
+    """ONE device open, several cells (a device open costs host memory: D-190): each cell rebuilds the model at its own B / pair users and closes it, then the next starts.
+    ``g1`` = ``H.run_g1`` (G1' against ``--ref``), ``loop`` = ``run_loop`` ([wall] rows and the [replay-only] round of one process).
+    """
+    for mode, B, pu in parse_cells(a.cells, a.live, a.pair_users):
+        a.live, a.pair_users = B, pu
+        emit(
+            ev="cell_start",
+            cell=mode,
+            live=B,
+            pair_users=pu,
+            dup_prompt=bool(a.dup_prompt),
+            t=time.strftime("%FT%TZ", time.gmtime()),
+        )
+        ok = True
+        if mode == "g1":
+            nt, a.new_tokens = (
+                a.new_tokens,
+                a.g1_new_tokens,
+            )  # G1' compares against a 96-token reference; the loop cells run long (--new-tokens)
+            try:
+                ok = H.run_g1(mesh, a, builder=make_builder(mesh, a))
+            finally:
+                a.new_tokens = nt
+        else:
+            run_loop(mesh, a)
+        emit(ev="cell_done", cell=mode, live=B, ok=ok, t=time.strftime("%FT%TZ", time.gmtime()))
+        ttnn.synchronize_device(mesh)
+        if not ok and a.stop_on_fail:
+            emit(
+                ev="cells_stop",
+                cell=mode,
+                live=B,
+                why="G1' not bit-equal: the remaining cells of this process are not run",
+            )
+            raise SystemExit(7)
 
 
 # ------------------------------------------------------------------------------------------------ experts
@@ -435,7 +486,7 @@ def run_hostbench(mesh, a):
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import lane_positions
 
     B = a.live
-    h, n, ctx = B // 2, B, a.context + 128
+    h, n, ctx = pair_users(B, a.pair_users or None), B, a.context + 128
     pd = msl.PerDevice(mesh)
     pairs = [int(c) // 2 for c in CHIPS]
     g = torch.Generator().manual_seed(0)
@@ -603,7 +654,8 @@ def run_hostbench(mesh, a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "mode", choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench"]
+        "mode",
+        choices=["probe", "smoke", "plain", "g1", "loop", "experts", "dup", "dupv2", "arprobe", "hostbench", "cells"],
     )
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument(
@@ -620,6 +672,22 @@ def main():
     )
     ap.add_argument("--layer-ids", default=None)
     ap.add_argument("--live", type=int, default=4)
+    ap.add_argument(
+        "--pair-users",
+        type=int,
+        default=0,
+        help="V2 only: users per QSA pair (default B // 2). B = 1 or odd B needs ceil(B / 2) (B = 1: --pair-users 1, pair 1 runs dead lanes); B = 1 or odd B without it is a ValueError",
+    )
+    ap.add_argument(
+        "--dup-prompt",
+        action="store_true",
+        help="g1 / loop: every user gets prompt 0 and its reference is dup32 row 16 * pair (B = 2 dup prompt = the B = 1 cost proxy: the SPMD programs and the routed experts are those of B = 1)",
+    )
+    ap.add_argument(
+        "--cells",
+        default="",
+        help="mode 'cells': several cells in ONE device open, e.g. g1@2,g1@4 or g1@2,loop@2 (mode@B, optionally mode@B/users-per-pair); each cell builds its own model and closes it",
+    )
     ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--prompt-len", type=int, default=32)
     ap.add_argument("--new-tokens", type=int, default=48)
@@ -640,6 +708,22 @@ def main():
         default=None,
         help="WP5 lever (default: env QWEN4_V2_DEAD_ROWS, else moe)",
     )
+    ap.add_argument(
+        "--canary",
+        action="store_true",
+        help="g1 / cells g1: audit-2 F2 diagnostic (report only): the trace-allocation tracker counts (start the process with TT_METAL_TRACE_ALLOC_TRACKING=1) + an L1 canary replayed over the V2 round after the cell; needs --trace",
+    )
+    ap.add_argument(
+        "--g1-new-tokens",
+        type=int,
+        default=48,
+        help="cells: --new-tokens of the g1 cells (the loop cells use --new-tokens)",
+    )
+    ap.add_argument(
+        "--stop-on-fail",
+        action="store_true",
+        help="cells: a g1 cell that is not bit-equal ends the process (exit 7) before the next cell",
+    )
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--windows", type=int, default=5)
@@ -652,7 +736,7 @@ def main():
     a = ap.parse_args()
     if a.k != 1:
         raise SystemExit("--k > 1 on the ring needs the WP6 ring side (branch ssinghal/qwen4-model-wp6q)")
-    a.chip, a.pair_users = 0, 0
+    a.chip = 0
     torch.set_num_threads(1)
     mesh = open_ring(a)
     try:
@@ -674,6 +758,8 @@ def main():
             run_dupv2(mesh, a)
         elif a.mode == "loop":
             run_loop(mesh, a)
+        elif a.mode == "cells":
+            run_cells(mesh, a)
         else:
             run_experts(mesh, a)
     finally:

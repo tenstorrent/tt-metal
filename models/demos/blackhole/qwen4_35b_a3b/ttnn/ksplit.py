@@ -41,7 +41,11 @@ SINK_X = 40.0  # sink logit (the op multiplies the sink value by scale: the tens
 MARGIN = 10.0  # required X - l_max
 MAX_ROWS = 2 * TILE
 VALID_K = (2, 4, 8, 16, 32)
-ENV, ENV_K, ENV_X = "QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_K", "QWEN4_QSA_KSPLIT_X"  # default OFF
+ENV, ENV_K, ENV_X = (
+    "QWEN4_QSA_KSPLIT",
+    "QWEN4_QSA_KSPLIT_K",
+    "QWEN4_QSA_KSPLIT_X",
+)  # default OFF, except B = 4 in the V2 ring round (D-274: model.STACK_LEVERS; =0 opts out)
 ENV_TRIPWIRE = (
     "QWEN4_QSA_KSPLIT_TRIPWIRE"  # N: eager K-split merge tripwire every N-th QsaShard.mixer call (default 0 = off)
 )
@@ -126,11 +130,14 @@ EST_US_PER_LAYER = {
 }  # K-split estimate per QSA layer by lanes per chip (b2-tinytile bench: U = 2 / 4 / 8); absent = 0
 
 
-def programs_per_layer(rows_per_user: int = 1, users: int = 8, tail_fused: bool = False) -> int:
+def programs_per_layer(
+    rows_per_user: int = 1, users: int = 8, tail_fused: bool = False, one_index: bool = False
+) -> int:
     """Programs of one QSA layer of the FAST chain (RESULT.md census): 14; MTP (rows_per_user 2) runs the second index_tail program (+1); the plain
     chain with fewer than 4 users per chip used the 28-program stock tail before the key-less query pairs; (c) index_tail || main_tail_live: -1.
-    K-split changes no count (the merge lives in post_attention)."""
-    n = 14 + (rows_per_user - 1) + (14 if rows_per_user == 1 and users < 4 else 0)
+    K-split changes no count (the merge lives in post_attention). K1 (``one_index``): the rows of a user share one index_tail program: -(rows_per_user - 1).
+    """
+    n = 14 + (rows_per_user - 1) * (1 - int(one_index)) + (14 if rows_per_user == 1 and users < 4 else 0)
     return n - int(tail_fused)
 
 

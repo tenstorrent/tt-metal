@@ -338,6 +338,18 @@ def test_moved_buffer_is_refused(faked):
     assert not faked["runs"]
 
 
+def test_set_accept_check_false_skips_only_the_address_check(faked):
+    shards = [Shard(4) for _ in range(2)]
+    c = gc.GdnCommit(shards, Mesh())
+    shards[1].snap.addr += 0x40
+    c.set_accept(
+        np.array([1, 0, 1, 0]), check=False
+    )  # the caller ran check_addresses this round (QWEN4_V2_FEED_THREAD=c1)
+    assert list(c.table.host.reshape(-1).numpy()[:4]) == [1, 0, 1, 0]  # the flags are uploaded all the same
+    with pytest.raises(RuntimeError, match="moved"):  # allow-pytest.raises: run with --noconftest
+        c.set_accept(np.array([1, 0, 1, 0]))  # the default is still the audit-M2 re-check
+
+
 def test_validation(faked):
     bad = Shard(4)
     bad.state.shape = (gc.HEADS, 8, gc.HEAD_DIM, gc.HEAD_DIM)

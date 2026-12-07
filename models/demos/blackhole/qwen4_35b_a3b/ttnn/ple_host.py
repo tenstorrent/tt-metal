@@ -181,9 +181,10 @@ class PleTable:
         for fd, _, _ in self._files.values():
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
 
-    def _page_scan(self, advise: bool = False) -> tuple[int, int]:
+    def _page_scan(self, advise: bool = False, runs: list | None = None) -> tuple[int, int]:
         """``(pages, resident)`` of the table's byte ranges in the page cache (``mincore`` over a temporary mapping of every table part; nothing is touched).
         ``advise``: queue WILLNEED for the missing runs (neighbouring runs closer than 16 pages are merged: the gap is cheaper than a second request).
+        ``runs``: a list that receives ``(fd, file offset, bytes)`` of every merged missing run (``warm``'s blocking read).
         """
         import ctypes
 
@@ -207,15 +208,17 @@ class PleTable:
             pages += vec.size
             hit = (vec & 1).astype(bool)
             resident += int(hit.sum())
-            if advise and not hit.all():
+            if (advise or runs is not None) and not hit.all():
                 miss = np.flatnonzero(~hit)
                 cut = (
                     np.flatnonzero(np.diff(miss) > 16) + 1
                 )  # runs of missing pages separated by < 16 resident ones are one request
                 for run in np.split(miss, cut):
-                    os.posix_fadvise(
-                        fd, lo + int(run[0]) * page, (int(run[-1]) - int(run[0]) + 1) * page, os.POSIX_FADV_WILLNEED
-                    )
+                    off, nbytes = lo + int(run[0]) * page, (int(run[-1]) - int(run[0]) + 1) * page
+                    if advise:
+                        os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_WILLNEED)
+                    if runs is not None:
+                        runs.append((fd, off, nbytes))
         return pages, resident
 
     def resident_fraction(self) -> float:
@@ -223,18 +226,49 @@ class PleTable:
         pages, resident = self._page_scan()
         return resident / max(pages, 1)
 
-    def warm(self, timeout_s: float = 300.0, poll_s: float = 0.5) -> dict:
-        """Make every page of the table resident (asynchronous WILLNEED of the missing runs, then wait until ``mincore`` shows them all): a decode round then never waits for
-        the disk (the B = 4 / 8 ring rounds of WP4 / WP5 gather 128 / 256 rows per round; a 5 % cold table costs ~2 ms per round with ``mmap``, ~0.4 ms with ``pread`` + advise).
-        Returns ``{"before": fraction, "after": fraction, "secs": waited}``; a timeout is not an error (the gather still works, it only may wait).
+    READ_CHUNK = 64 << 20  # warm()'s blocking fallback reads the missing runs in chunks of this many bytes
+
+    def _read_runs(self, runs: list, deadline: float) -> int:
+        """Blocking sequential ``preadv`` of every ``(fd, offset, bytes)`` run into a scratch buffer (the read puts the pages into the page cache); stops at ``deadline`` (perf_counter).  Returns the bytes read."""
+        buf = memoryview(bytearray(min(self.READ_CHUNK, max((n for _, _, n in runs), default=1))))
+        total = 0
+        for fd, off, nbytes in runs:
+            while nbytes > 0 and time.perf_counter() < deadline:
+                got = os.preadv(fd, [buf[: min(nbytes, len(buf))]], off)
+                if got <= 0:  # past the end of the file: nothing more to read here
+                    break
+                off, nbytes, total = off + got, nbytes - got, total + got
+        return total
+
+    def warm(self, timeout_s: float = 300.0, poll_s: float = 0.5, stall_s: float = 30.0) -> dict:
+        """Make every page of the table resident: a decode round then never waits for the disk (the B = 4 / 8 ring rounds of WP4 / WP5 gather 128 / 256 rows per round; a 5 % cold table
+        costs ~2 ms per round with ``mmap``, ~0.4 ms with ``pread`` + advise).  Every poll re-issues WILLNEED for the missing runs (under memory pressure the kernel declines or drops the
+        readahead: asked once it never finishes, D-179); after ``stall_s`` without progress the missing runs are read with blocking sequential ``preadv`` (``READ_CHUNK`` at a time) until
+        every page is resident or ``timeout_s`` is over.  Returns ``{"before", "after", "secs", "pread_bytes", "pread_passes"}``: ``after`` is the last measured residency (a timeout is not
+        an error, the gather still works, it only may wait; the caller decides what residency it accepts and says so).
         """
         t0 = time.perf_counter()
         pages, resident = self._page_scan(advise=True)
         before = resident / max(pages, 1)
-        last = t0
+        last = best_t = t0
+        best, pread_bytes, passes = resident, 0, 0
         while resident < pages and time.perf_counter() - t0 < timeout_s:
             time.sleep(poll_s)
-            pages, resident = self._page_scan()
+            if (
+                time.perf_counter() - best_t >= stall_s
+            ):  # no page became resident for stall_s: the asynchronous request is not being served
+                runs: list = []
+                self._page_scan(runs=runs)
+                logger.warning(
+                    "PLE table warm: no progress for %.0f s at %.4f resident, blocking read of %d missing runs (%.0f MB)",
+                    stall_s, resident / max(pages, 1), len(runs), sum(n for _, _, n in runs) / 1e6,
+                )  # fmt: skip
+                pread_bytes += self._read_runs(runs, t0 + timeout_s)
+                passes += 1
+                best_t = time.perf_counter()
+            pages, resident = self._page_scan(advise=True)
+            if resident > best:
+                best, best_t = resident, time.perf_counter()
             if (
                 time.perf_counter() - last >= 10
             ):  # a cold table (evicted by other jobs) makes this loop run for minutes: say so
@@ -246,6 +280,8 @@ class PleTable:
             "before": round(before, 4),
             "after": round(resident / max(pages, 1), 4),
             "secs": round(time.perf_counter() - t0, 2),
+            "pread_bytes": pread_bytes,
+            "pread_passes": passes,
         }
 
     def lookup_tokens_lanes(self, tokens: np.ndarray, contexts: np.ndarray, out: np.ndarray | None = None):

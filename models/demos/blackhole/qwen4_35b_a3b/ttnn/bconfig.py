@@ -22,6 +22,11 @@ from dataclasses import dataclass
 
 TILE = 32
 TILE_HEIGHTS = (4, 8, 16, 32)
+USERS_OK = (
+    1,
+    2,
+    *TILE_HEIGHTS,
+)  # decode batches B the geometry is defined for (K7: B = 1 / 2 use the 4-row tile of B = 4 and run the second QSA pair on dead lanes)
 STOCK_MM_HEIGHTS = (16, 32)  # DRAM-sharded decode matmul (matmul_device_operation.cpp:1681-1690)
 CUSTOM_MM_HEIGHTS = (1, 2, 4, 8)  # tt_metal/hw/inc/api/compute/experimental/custom_mm.h
 # T1 (b2-tinytile, chip 2, stock sparse_sdpa, sink 40 + ones column merge, PCC 0.99974): sdpa us by live users per chip U and K virtual tokens per user.
@@ -37,8 +42,8 @@ class BConfig:
     tile_override: int = 0  # 0 = smallest tile that holds the rows
 
     def __post_init__(self):
-        if self.users not in TILE_HEIGHTS or self.users % 2:  # B in {4, 8, 16, 32}; QSA DP2 needs an even split
-            raise ValueError(f"users must be one of {TILE_HEIGHTS}, got {self.users}")
+        if self.users not in USERS_OK:  # B in {1, 2, 4, 8, 16, 32}
+            raise ValueError(f"users must be one of {USERS_OK}, got {self.users}")
         if self.rows_per_user not in (1, 2) or self.rows > 2 * TILE:
             raise ValueError(f"rows_per_user 1|2 and rows <= 64, got {self.rows_per_user} x {self.users}")
         if self.tile_override and self.tile_override not in TILE_HEIGHTS:
@@ -111,11 +116,12 @@ class BConfig:
 
     @property
     def qsa_users_per_pair(self) -> int:
-        return self.users // 2
+        """Users of one QSA pair (the 1x4 mesh runs ONE program, both pairs keep the same lane slots): B / 2, B = 1 -> 1 (pair 1 runs dead lanes; ``pair_users(B, override)``)."""
+        return -(-self.users // 2)
 
     @property
     def qsa_lanes_per_pair(self) -> int:
-        return self.rows // 2
+        return -(-self.rows // 2)
 
     @property
     def ids_rows(self) -> int:  # stock embedding needs a multiple of 32 ids; token row is one 32-lane tile
@@ -129,3 +135,24 @@ class BConfig:
         import ttnn  # lazy: the host derivation above needs no ttnn
 
         return ttnn.Tile((self.rows_tile, TILE))
+
+
+def pair_users(live: int, override: int | None = None) -> int:
+    """Users each of the two QSA pairs serves in the MTP lanes layout (pair p serves users ``[p h, min((p + 1) h, B))``, ``mtp_v2.users_of_pair``): the ONE place of the rule.
+
+    Default ``h = B // 2`` (balanced).  B = 1 and odd B have no balanced split: ``B // 2`` would leave user B - 1 on NO pair (B = 1: h = 0, nobody) and nothing downstream raises, the
+    users just get zero attention output.  They need an explicit ``mtp_pair_users = ceil(B / 2)`` (pair 1 then runs dead lanes: the 1x4 mesh runs one program on every chip, so both
+    pairs keep the same lane slots).  An explicit value must cover every user (``B <= 2 h``).  The chain's own bound (``live_users <= users per pair``) is checked by ``QsaShard``.
+    """
+    if override:
+        if override < 1 or live > 2 * override:
+            raise ValueError(
+                f"mtp_pair_users = {override} serves at most {2 * override} users, B = {live} live: users would be dropped"
+            )
+        return int(override)
+    if live < 2 or live % 2:
+        raise ValueError(
+            f"MTP lanes mode splits B live users evenly over the 2 QSA pairs: B = {live} has no balanced split (B // 2 = {live // 2} would leave a user on no pair); "
+            f"pass mtp_pair_users = {-(-live // 2)} (--pair-users in the ring harness)"
+        )
+    return live // 2

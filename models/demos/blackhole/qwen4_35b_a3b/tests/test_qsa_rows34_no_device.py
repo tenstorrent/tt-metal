@@ -144,6 +144,9 @@ def test_set_lane_pos_geometry(on, users, rpu, pair):
         live=live, rpu=rpu, global_row0=block * pair, row0=block * pair, block=block, shape=s, perm_in=None,
         chain=SimpleNamespace(set_inputs=lambda h: got.append(h)), _lane_tables=lambda si, cos: si.host_lanes,
     )  # fmt: skip
+    fake._lane_hosts = lambda lp, c, s_, pairs: QsaShard._lane_hosts(
+        fake, lp, c, s_, pairs
+    )  # the canonical path builds its per-device tables through it (FEED_THREAD split)
     QsaShard.set_lane_pos(fake, full, cos, sin)
     P = got[0]["it_pos"][0].reshape(32).tolist()
     for u in range(users):

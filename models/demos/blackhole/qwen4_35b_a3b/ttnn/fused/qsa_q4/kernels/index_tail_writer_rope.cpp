@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // PROVENANCE: copy of qsa_block/kernels/index_tail_writer_rope.cpp (main 4ce3c493b43) with two extra runtime args (9
-// cache_base: cache tile row of lane L uses L - cache_base; 10 out_first: first output page of the query head).
+// ring_user: the cache tile row set of EVERY lane of this core (K1: the consecutive rows of one user share it);
+// 10 out_first: first output page of the query head).
 // Everything else is unchanged. POSITIONS: kv_block_start is the full position vector P (uint32 [1,1,1,32]); kv_row_hit
 // is no longer read (its accessor args / address stay in the lists).
 // models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/index_tail_writer_rope.cpp at main 4ce3c493b43
@@ -11,7 +12,7 @@
 // the rotated key tiles into the lane's compressed cache row (P // 4), columns 0..63.
 // Compile-time args: TensorAccessorArgs index_query, cache, kv_block_start, kv_row_hit.
 // Runtime args: 0 index_query, 1 cache, 2 kv_block_start, 3 kv_row_hit addresses, 4 rows, 5 lane tile rows,
-// 6 lane_first, 7 lane_count, 8 do_query, 9 cache_base, 10 out_first (Qwen4).
+// 6 lane_first, 7 lane_count, 8 do_query, 9 ring_user, 10 out_first (Qwen4).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -33,8 +34,7 @@ void kernel_main() {
     const uint32_t lane_first = get_arg_val<uint32_t>(6);
     const uint32_t lane_count = get_arg_val<uint32_t>(7);
     const uint32_t do_query = get_arg_val<uint32_t>(8);
-    const uint32_t cache_base =
-        get_arg_val<uint32_t>(9);  // Qwen4: first tile row of the chip's users; cache lane = lane - cache_base
+    const uint32_t ring_user = get_arg_val<uint32_t>(9);  // Qwen4: the user of this core's lanes (cache row set)
     const uint32_t out_first =
         get_arg_val<uint32_t>(10);  // Qwen4: first page of this core's query head in the index query output
     constexpr auto out_args = TensorAccessorArgs<0>();
@@ -70,7 +70,7 @@ void kernel_main() {
         const uint32_t lane = lane_first + i;
         CircularBuffer(cb_out_k).wait_front(rope_tiles);
         const uint32_t row = positions[lane] >> 2;
-        const uint32_t tile_row = (lane - cache_base) * lane_tile_rows + (row >> 5);
+        const uint32_t tile_row = ring_user * lane_tile_rows + (row >> 5);
         for (uint32_t t = 0; t < rope_tiles; ++t) {
             for (uint32_t half = 0; half < 2; ++half) {
                 noc.async_write(
