@@ -55,7 +55,7 @@ inline void llk_math_matmul_init_impl(
     const std::uint32_t rt_dim) {
     // an unkeyed caller (no block keys) gets main's init exactly: tile MOP, no end fold, the bias word written; the keyed forms keep their opt-ins
     constexpr bool bias_write = llk_math_matmul_bias_write<math_fidelity, key_ct, key_rt>();
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, in1_order, !(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE), false, reuse_dir, row_end_fold, key_ct, key_rt, bias_write, LLK_SIZE_MODE>(
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, in1_order, !(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE), (DST_SYNC_MODE == DstSync::SyncFull && key_ct != 0 && key_rt != 0) || half_end_fold, reuse_dir, row_end_fold, key_ct, key_rt, bias_write, LLK_SIZE_MODE>(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 

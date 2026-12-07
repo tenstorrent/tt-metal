@@ -163,7 +163,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
+#ifdef MATMUL_ROW_END_FOLD
+constexpr bool matmul_row_end_fold_k = true;
+#else
 constexpr bool matmul_row_end_fold_k = false;
+#endif
 #define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
 #ifdef ARCH_BLACKHOLE
 #define MATMUL_MATH_DEFAULT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, matmul_reuse_dir_k, matmul_row_end_fold_k
