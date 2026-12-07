@@ -296,6 +296,7 @@ TIERS: dict[str, Tier] = {
         post_test_resets=("-glx_reset",),
         triage=("host_side", "device_side"),
         qsfp_tests=True,
+        aer_diff=True,
         load_mode="daily",
         links=True,
         firmware_reads=True,

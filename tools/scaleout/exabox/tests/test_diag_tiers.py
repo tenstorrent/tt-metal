@@ -667,6 +667,12 @@ class TestStageOrder(unittest.TestCase):
         )
 
 
+class TestAerTiers(unittest.TestCase):
+    def test_every_tier_with_the_galaxy_load_judges_the_aer_errors(self):
+        self.assertEqual([n for n, t in TIERS.items() if t.aer_diff], ["daily", "weekly", "full"])
+        self.assertTrue(all(TIERS[n].load_mode for n in ("daily", "weekly", "full")))
+
+
 class TestFirmwareReads(unittest.TestCase):
     def test_every_tier_from_daily_up_reads_the_firmware_once(self):
         self.assertEqual([n for n, t in TIERS.items() if t.firmware_reads], ["daily", "weekly", "full"])
