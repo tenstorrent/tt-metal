@@ -19,8 +19,8 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.experts import cache_complete, slot_weight
+from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.settings import settings
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 
