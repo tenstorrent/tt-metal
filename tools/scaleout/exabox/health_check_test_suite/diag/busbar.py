@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import sensors
-from .captures import SEL_POWER_RE, _read, _sel_since, capture_events, poll_hsc, sel_lines
+from .captures import SEL_POWER_RE, _sel_since, capture_events, poll_hsc, sel_lines
 from .common import SUITE_DIR, call_hook, capture, kill_process_group, log, run_group
 from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE

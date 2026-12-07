@@ -72,7 +72,7 @@ class BusbarCase(SensorCase):
             ),
             mock.patch.object(busbar, "LEG_FILE", self.dir / "leg.json"),
             mock.patch.object(busbar, "LOADS", {**busbar.LOADS, **{k: self._load(k) for k in ("didt", "max_util")}}),
-            mock.patch.object(busbar, "_read", lambda cmd, _dry: ("\n".join(self.sel), "")),
+            mock.patch.object(captures, "_read", lambda cmd, _dry: ("\n".join(self.sel), "")),
             mock.patch.object(busbar, "capture_events", lambda *a: None),
             mock.patch.object(busbar, "boot_id", lambda: "boot-a"),
             mock.patch.object(busbar, "QUIET_CAP_S", 0.2),
