@@ -40,6 +40,43 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 
+def _padding_masks(
+    ctx: VaeContext, real_hw: tuple[int, int], padded_hw: tuple[int, int], levels: int
+) -> tuple[ttnn.Tensor, ...]:
+    """Return the masks of the real pixels of latents of size `real_hw`
+    extended to `padded_hw`, at `levels` resolutions doubling from the
+    latent's (see Flux2VaeDecoder.padding_masks)."""
+    (height, width), (padded_h, padded_w) = real_hw, padded_hw
+    # Only the latent's mask is uploaded, [1, local H, local W, 32] per
+    # device in row major, the 32 channels alike. Each resolution's mask is
+    # the previous one's nearest upsample, as each local block of the image
+    # doubles, so the larger ones are built on the device; host-built tiled
+    # masks of [H * W, 1] move 32 times their size per device, about 2 s at
+    # 3600x4640 on a 4x8 mesh. Every op serves every size with one program.
+    image = torch.arange(padded_h)[:, None] < height
+    image = image & (torch.arange(padded_w)[None, :] < width)
+    mask = tensor.from_torch(
+        image[None, :, :, None].expand(1, padded_h, padded_w, ttnn.TILE_SIZE).to(torch.bfloat16),
+        device=ctx.device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_axes=(None, ctx.h_mesh_axis, ctx.w_mesh_axis, None),
+    )
+    masks = []
+    for level in range(levels):
+        if level > 0:
+            previous = mask
+            mask = ttnn.upsample(previous, scale_factor=2, runtime_shapes=True)
+            ttnn.deallocate(previous)
+        n, local_h, local_w, c = mask.shape
+        flat = ttnn.reshape(mask, (n, 1, local_h * local_w, c))
+        flat = ttnn.to_layout(flat, ttnn.TILE_LAYOUT, runtime_shapes=True)
+        # [1, 1, H * W, 1] over the same tiles: where broadcasts its first
+        # column, which the other 31 equal.
+        masks.append(ttnn.reshape(flat, (n, 1, local_h * local_w, 1), flat.padded_shape))
+    ttnn.deallocate(mask)
+    return tuple(masks)
+
+
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L271
 class Flux2VaeDecoder(Module):
     _PATCH_SIZE = 2
@@ -255,34 +292,7 @@ class Flux2VaeDecoder(Module):
         padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
         if (padded_h, padded_w) == (height, width):
             return None
-        # Only the latent's mask is uploaded, [1, local H, local W, 32] per
-        # device in row major, the 32 channels alike. Each resolution's mask is
-        # the previous one's nearest upsample, as each local block of the image
-        # doubles, so the larger ones are built on the device; host-built tiled
-        # masks of [H * W, 1] move 32 times their size per device, about 2 s at
-        # 3600x4640 on a 4x8 mesh. Every op serves every size with one program.
-        image = torch.arange(padded_h)[:, None] < height
-        image = image & (torch.arange(padded_w)[None, :] < width)
-        mask = tensor.from_torch(
-            image[None, :, :, None].expand(1, padded_h, padded_w, ttnn.TILE_SIZE).to(torch.bfloat16),
-            device=self._ctx.device,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_axes=(None, self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None),
-        )
-        masks = []
-        for level in range(len(self.up_blocks)):
-            if level > 0:
-                previous = mask
-                mask = ttnn.upsample(previous, scale_factor=2, runtime_shapes=True)
-                ttnn.deallocate(previous)
-            n, local_h, local_w, c = mask.shape
-            flat = ttnn.reshape(mask, (n, 1, local_h * local_w, c))
-            flat = ttnn.to_layout(flat, ttnn.TILE_LAYOUT, runtime_shapes=True)
-            # [1, 1, H * W, 1] over the same tiles: where broadcasts its first
-            # column, which the other 31 equal.
-            masks.append(ttnn.reshape(flat, (n, 1, local_h * local_w, 1), flat.padded_shape))
-        ttnn.deallocate(mask)
-        return tuple(masks)
+        return _padding_masks(self._ctx, (height, width), (padded_h, padded_w), len(self.up_blocks))
 
     def padded_to_real_ratio(self, *, height: int, width: int) -> float:
         """Return the pixel count of latents of size `height` x `width` as
@@ -447,6 +457,52 @@ class Flux2VaeEncoder(Module):
                     configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
             warm_fixed_slice_flatten(ctx.device, fixed_slice_output_channels(self))
         warm_token_gather(ctx, channel_counts[-1])
+        warm_zero_padding(ctx)
+        # And padding_masks' programs, as in Flux2VaeDecoder.__init__.
+        if ctx.h_factor > 1 or ctx.w_factor > 1:
+            grid = ctx.device.compute_with_storage_grid_size()
+            scale = self._downsampling()
+            height, width = (ctx.h_factor + 1) * scale, (ctx.w_factor * grid.x * grid.y + 1) * scale
+            for mask in self.padding_masks(height=height, width=width):
+                ttnn.deallocate(mask)
+
+    def _downsampling(self) -> int:
+        """Return the factor by which the encoder shrinks each side of the image."""
+        return 2 ** sum(block.downsampler is not None for block in self.down_blocks)
+
+    def input_multiples(self) -> tuple[int, int]:
+        """Return the multiples (height, width) that an image's size must be
+        to split over the devices at every resolution. Extend an image with
+        zero rows and columns to them, pass `padding_masks` and
+        `padded_to_real_ratio` to `forward`, and crop the latents back."""
+        scale = self._downsampling()
+        return self._ctx.h_factor * scale, self._ctx.w_factor * scale
+
+    def _padded_size(self, height: int, width: int) -> tuple[int, int]:
+        multiple_h, multiple_w = self.input_multiples()
+        return -(-height // multiple_h) * multiple_h, -(-width // multiple_w) * multiple_w
+
+    def padding_masks(self, *, height: int, width: int) -> tuple[ttnn.Tensor, ...] | None:
+        """Return the masks of the real pixels at each resolution, from the
+        image's to the latent's, for an image of size `height` x `width`
+        extended to `input_multiples`, as in Flux2VaeDecoder.padding_masks.
+        Return None where nothing is extended."""
+        padded_h, padded_w = self._padded_size(height, width)
+        if (padded_h, padded_w) == (height, width):
+            return None
+        scale = self._downsampling()
+        assert height % scale == 0 and width % scale == 0, f"{height}x{width} is not whole latent pixels"
+        masks = _padding_masks(
+            self._ctx, (height // scale, width // scale), (padded_h // scale, padded_w // scale), len(self.down_blocks)
+        )
+        return masks[::-1]
+
+    def padded_to_real_ratio(self, *, height: int, width: int) -> float:
+        """Return the pixel count of an image of size `height` x `width`
+        extended to `input_multiples`, over the real one. It is the same at
+        every resolution, and 1 where nothing is extended."""
+        padded_h, padded_w = self._padded_size(height, width)
+        return (padded_h * padded_w) / (height * width)
 
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given
@@ -485,12 +541,16 @@ class Flux2VaeEncoder(Module):
             state, conv_out_prefix="conv_out.", quant_conv_prefix="quant_conv.", latent_channels=self._z_channels
         )
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(
+        self, x: ttnn.Tensor, /, masks: tuple[ttnn.Tensor, ...] | None = None, padded_to_real_ratio: float = 1.0
+    ) -> ttnn.Tensor:
         """Encode an image into the mean of its latent distribution.
 
         Args:
             x: Image of shape (B, H, W, C) with values in [-1, 1], spatially sharded, in row-major
-                layout.
+                layout, extended with zeros to `input_multiples` where it does not split.
+            masks: `padding_masks` of the image, where it is extended.
+            padded_to_real_ratio: `padded_to_real_ratio` of the image.
 
         Returns:
             The latent mean, flat and tiled as (B, 1, H / 8 * W / 8, z_channels),
@@ -500,15 +560,22 @@ class Flux2VaeEncoder(Module):
         # The tiled activations stay flat, as in Flux2VaeDecoder.forward.
         _, h, w, _ = x.shape
         hw = (h, w)
+
+        def padding(level: int) -> ImagePadding | None:
+            return ImagePadding(masks[level], padded_to_real_ratio) if masks is not None else None
+
+        # The input's padding is zero from the host.
         x = self.conv_in.forward(x, hw)
 
-        for block in self.down_blocks:
-            x = block.forward(x, hw)
+        for level, block in enumerate(self.down_blocks):
+            x = block.forward(x, hw, padding(level))
             hw = block.output_hw(hw)
 
-        x = self.mid_block.forward(x, hw)
+        last = padding(len(self.down_blocks) - 1)
+        x = self.mid_block.forward(x, hw, last)
 
-        x = self.conv_norm_out.forward(x)
+        x = _norm_forward(self.conv_norm_out, zero_padding(x, last), last)
+        x = zero_padding(x, last)
 
         if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
             x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)

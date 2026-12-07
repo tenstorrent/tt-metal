@@ -94,8 +94,8 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
 
 @dataclass(frozen=True)
 class ImagePadding:
-    """The padding a decoder adds where an image does not split over its
-    devices (see Flux2VaeDecoder.padding_masks), at one resolution. `mask`,
+    """The padding a decoder or encoder adds where an image does not split over
+    its devices (see Flux2VaeDecoder.padding_masks), at one resolution. `mask`,
     [1, 1, H * W, 1] per device with the local (H, W), is one at the image's
     pixels and zero in the padding. `padded_to_real_ratio` is the padded image's
     pixel count over the real image's, the same at every resolution."""
@@ -1000,8 +1000,13 @@ class VaeDownsampler(Module):
         super().__init__()
         self.conv = VaeConv2d(num_channels, num_channels, kernel_size=3, stride=2, padding=(0, 1, 0, 1), ctx=ctx)
 
-    def forward(self, x: ttnn.Tensor, hw: tuple[int, int] | None = None) -> ttnn.Tensor:
-        return self.conv.forward(x, hw)
+    def forward(
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
+    ) -> ttnn.Tensor:
+        """`hw` is as in VaeConv2d.forward, and `padding` is the input's. The
+        conv's bottom and right padding past the image's edge reads the zeroed
+        padding rows."""
+        return self.conv.forward(zero_padding(x, padding), hw)
 
 
 class VaeDownBlock(Module):
@@ -1034,13 +1039,15 @@ class VaeDownBlock(Module):
         size `hw`."""
         return self.downsampler.conv.output_hw(hw) if self.downsampler is not None else hw
 
-    def forward(self, x: ttnn.Tensor, hw: tuple[int, int] | None = None) -> ttnn.Tensor:
-        """`hw` is as in VaeResnetBlock.forward."""
+    def forward(
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
+    ) -> ttnn.Tensor:
+        """`hw` and `padding` are as in VaeResnetBlock.forward."""
         for block in self.resnets:
-            x = block.forward(x, hw)
+            x = block.forward(x, hw, padding)
 
         if self.downsampler is not None:
-            x = self.downsampler.forward(x, hw)
+            x = self.downsampler.forward(x, hw, padding)
 
         return x
 
