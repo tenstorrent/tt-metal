@@ -251,7 +251,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
                     // One block: its tiles from Dest into the result buffer, then the Dest section done. Without the math wait
-                    // (PACK_ISOLATE) no math thread hands Dest over.
+                    // (PACK_ISOLATE) no math thread hands Dest over, and the section is released only where
+                    // PERF_PACK_SECTION_RELEASE says production's release is needed (Wormhole).
                     if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
                     {
                         _llk_packer_wait_for_math_done_();
@@ -261,7 +262,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                             DST_INDEX + tile, L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK + tile]));
                     }
-                    _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE || PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }

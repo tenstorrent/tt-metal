@@ -231,7 +231,7 @@ block and production calls it once, separately from the tile call, move it to
 | `L1_TO_L1` | real loop | wait for Dest → block helper → section done | wait for math → block helper → section done |
 | `UNPACK_ISOLATE` | real loop | stand-in: clear the source dvalids unpack posts | empty |
 | `MATH_ISOLATE` | stand-in: post the source dvalids math consumes | block helper, no Dest sync | empty |
-| `PACK_ISOLATE` | empty | empty | block helper, no math wait (section done kept) |
+| `PACK_ISOLATE` | empty | empty | block helper, no math wait, no section done |
 
 Adapt the table to the real pipeline: an unpack-to-dest kernel may bypass
 math, and a 4-TRISC Quasar kernel adds an SFPU column.
