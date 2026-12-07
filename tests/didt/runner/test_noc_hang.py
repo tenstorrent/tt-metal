@@ -6,7 +6,7 @@ from tests.didt.runner import test_steps
 from tests.didt.runner.chips import by_dev
 from tests.didt.runner.noc_hang import noc_hang_devices
 from tests.didt.runner.test_steps import CHIPS, TESTDATA
-from tests.didt.runner.test_vf_sweep import _run
+from tests.didt.runner.test_vf_sweep import FREQS, _name, _run, hung_sweep_log, mesh_sweep_log
 
 ETH = "nd:noc-integrity-eth"
 WHERE = "tests.didt.test_noc_integrity"
@@ -99,3 +99,53 @@ def test_each_chip_noc_hang_is_hang_on_that_chip(tmp_path, monkeypatch):
     assert (s["status"], s["reason"]) == ("HANG", "hung on 1/32 chips")
     assert s["devices"] == [{**CHIPS[5].as_dict(), "hung": True}]
     assert "chip 5 HANG NOC hang on chip 5 (0000:06:00.0)" in (run_dir / "nd/mcast-ack-duty/log").read_text()
+
+
+def test_a_noc_hang_in_a_sweep_pass_is_that_passes_hang_at_its_point(tmp_path):
+    # ND on chip 25 in the screen; its sweep wedges chip 25 in the second step (1000 MHz): the test names the chip in
+    # its own lines and exits 3, with no triage CSV. Without these lines the pass looked like one with no summary.
+    first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
+    sweep = (hung_sweep_log(FREQS, 2) + HANG_LINES, 3)
+    out = {"nd/noc-integrity-eth": first, "nd/noc-integrity-eth_vf_sweep/sweep": sweep}
+    _, steps, shell = _run(tmp_path, [ETH], outcomes=out)
+    sw = steps[ETH]["fallbacks"][0]
+    hung_at = {"mhz": 1000, "offset": 0, "pass": "sweep", "devices": [25], "chips": [_name(25)], "this_chip": True}
+    assert (sw["name"], sw["status"], sw["verdict"], sw["hung_at"]) == ("vf_sweep", "HANG", "HANG", hung_at)
+    assert sw["reason"] == f"hang in the sweep pass at 1000 MHz VDD +0 mV (triage: {_name(25)})"
+    assert sw["devices"] == [{**CHIPS[25].as_dict(), "hung": True}]
+    assert not shell.workload_calls("nd/noc-integrity-eth_vf_sweep/margin")
+
+
+def test_a_noc_fail_runs_the_sweep_then_the_diagnostic_reruns(tmp_path):
+    first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
+    clean_sweep = (mesh_sweep_log(FREQS, (0,), [25], failed=False), 0)
+    out = {"nd/noc-integrity-eth": first, "nd/noc-integrity-eth_vf_sweep/sweep": clean_sweep}
+    _, steps, shell = _run(tmp_path, [ETH], outcomes=out)
+    s = steps[ETH]
+    assert s["status"] == "FAIL"  # the first attempt's: the diagnostic reruns never change it
+    assert [(f["name"], f["status"]) for f in s["fallbacks"]] == [
+        ("vf_sweep", "WARN"),  # no ND at any clock in the sweep: not reproduced
+        ("noc_all_txns", "PASS"),
+        ("noc_every_tensix", "PASS"),
+    ]
+    (txns,) = shell.workload_calls("nd/noc-integrity-eth_noc_all_txns")
+    (every,) = shell.workload_calls("nd/noc-integrity-eth_noc_every_tensix")
+    assert txns["env"]["NOC_TEST_TXN_MASK"] == "0xffff" and every["env"]["NOC_TEST_EVERY_TENSIX"] == "1"
+    assert "NOC_TEST_EVERY_TENSIX" not in txns["env"] and "NOC_TEST_TXN_MASK" not in every["env"]
+
+
+def test_the_hung_points_early_summary_is_no_measurement(tmp_path):
+    # The test logs the steps that ran before it exits: the hung one (1000 MHz) with 0 checks, in the real line format
+    summary = (
+        "  AICLK   800 MHz VDD +  0 mV dev 25 | ND 0/20 [0%-16%] | VCORE set 713 mV | during step VCORE 712/713/713 mV, "
+        "temp 38.4/39.2/39.6 C, TDC 37/39/40 A, TDP 26/27/28 W | 143 updates, clock held in 143\n"
+        "  AICLK  1000 MHz VDD +  0 mV dev 25 | ND 0/0 [0%-100%] | VCORE set 772 mV | during step VCORE 772/772/772 mV, "
+        "temp 39.4/39.6/39.6 C, TDC 54/55/57 A, TDP 41/42/44 W | 3 updates, clock held in 3\n"
+    )
+    first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
+    sweep = (hung_sweep_log(FREQS, 2) + HANG_LINES + summary, 3)
+    _, steps, _ = _run(
+        tmp_path, [ETH], outcomes={"nd/noc-integrity-eth": first, "nd/noc-integrity-eth_vf_sweep/sweep": sweep}
+    )
+    sw = steps[ETH]["fallbacks"][0]
+    assert [(p["mhz"], p["result"], p.get("n")) for p in sw["points"]] == [(800, "PASS", 20), (1000, "HANG", None)]

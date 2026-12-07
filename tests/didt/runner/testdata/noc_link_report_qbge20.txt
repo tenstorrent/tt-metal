@@ -1,0 +1,69 @@
+2026-12-07 14:06:37.839 | ERROR    | tests.didt.test_noc_integrity:_log_failure_summary:1047 - NOC FAILURE SUMMARY (pass 20):
+chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 0: 12 failing pair(s), 12 source(s), 1 destination(s)
+  Recurring destinations (many sources -> one destination: suspect the destination's path):
+    dst dram bank 3 <- 12 sources
+        src eth ch 0 [idle, logical 0-0]
+        src eth ch 1 [idle, logical 0-1]
+        src eth ch 2 [active, logical 0-2]
+        src eth ch 3 [idle, logical 0-3]
+        src eth ch 4 [active, logical 0-4]
+        src eth ch 5 [idle, logical 0-5]
+        src eth ch 6 [idle, logical 0-6]
+        src eth ch 7 [idle, logical 0-7]
+        src eth ch 8 [active, logical 0-8]
+        src eth ch 9 [active, logical 0-9]
+        src eth ch 10 [idle, logical 0-10]
+        src eth ch 11 [idle, logical 0-11]
+chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 1: 12 failing pair(s), 12 source(s), 1 destination(s)
+  Recurring destinations (many sources -> one destination: suspect the destination's path):
+    dst dram bank 3 <- 12 sources
+        src eth ch 0 [idle, logical 0-0]
+        src eth ch 1 [idle, logical 0-1]
+        src eth ch 2 [active, logical 0-2]
+        src eth ch 3 [idle, logical 0-3]
+        src eth ch 4 [active, logical 0-4]
+        src eth ch 5 [idle, logical 0-5]
+        src eth ch 6 [idle, logical 0-6]
+        src eth ch 7 [idle, logical 0-7]
+        src eth ch 8 [active, logical 0-8]
+        src eth ch 9 [active, logical 0-9]
+        src eth ch 10 [idle, logical 0-10]
+        src eth ch 11 [idle, logical 0-11]
+2026-12-07 14:06:37.839 | WARNING  | tt_py_test_utils_common.op_test_base:_run_op_test:875 - Device 0 output failed its own check
+2026-12-07 14:06:37.839 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:907 - Switching activation tensor for new determinism iterations...
+2026-12-07 14:06:37.839 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:914 - Iteration = 19, done!
+2026-12-07 14:06:37.839 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:421 - Chip map device 0: non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d
+2026-12-07 14:06:37.839 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:423 - ND report: 1 of 1 devices non-deterministic (5 checks)
+2026-12-07 14:06:37.839 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:443 - ND summary device 0 [non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d]: 5/5 checks; pattern no core mapping for this test; failing checks per core:
+2026-12-07 14:06:37.839 | WARNING  | tt_py_test_utils_common.op_test_base:_run_op_test:939 - Number of non-deterministic outputs on device 0 is 5
+2026-12-07 14:06:37.842 | ERROR    | tests.didt.test_noc_integrity:_log_link_report:1102 - NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 all: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst gddr-endpoint: 12/96 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 src eth: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 endpoint dst dram bank 3: 12/12 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 all: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst gddr-endpoint: 12/96 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 src eth: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 endpoint dst dram bank 3: 12/12 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+FAILED2026-12-07 14:06:37.886 | INFO     | conftest:pytest_runtest_teardown:1339 - In custom teardown, open device ids: {0}
+
+
+=================================== FAILURES ===================================
+________________ test_noc_integrity[blackhole-1chips-eth_txns] _________________
+tests/didt/test_noc_integrity.py:1128: in test_noc_integrity
+    test.run_op_test()
+tests/didt/test_noc_integrity.py:1051: in run_op_test
+    super().run_op_test()
+tt_py_test_utils_common/op_test_base.py:536: in run_op_test
+    self._run_op_test(clock)
+tt_py_test_utils_common/op_test_base.py:947: in _run_op_test
+    assert catch_nd_on_fail
+E   AssertionError
+- generated xml file: /home/user/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+19.24s call     tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns]
+0.14s setup    tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns]
+
+(1 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+FAILED tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns]
+======================= 1 failed, 7 deselected in 19.44s =======================

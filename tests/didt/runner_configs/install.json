@@ -53,6 +53,24 @@
         "MAX_UTIL_FPU_UTILIZATION_PCT": "50"
       },
       "opts": []
+    },
+    "noc_all_txns": {
+      "env": {
+        "NOC_TEST_TXN_MASK": "0xffff"
+      },
+      "opts": [],
+      "on": [
+        "FAIL"
+      ]
+    },
+    "noc_every_tensix": {
+      "env": {
+        "NOC_TEST_EVERY_TENSIX": "1"
+      },
+      "opts": [],
+      "on": [
+        "FAIL"
+      ]
     }
   },
   "steps": [
@@ -235,9 +253,11 @@
       "timeout": 2400,
       "check": "nd_report",
       "fallbacks": [
-        "vf_sweep"
+        "vf_sweep",
+        "noc_all_txns",
+        "noc_every_tensix"
       ],
-      "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test), every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+      "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test), every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_all_txns reruns it with all 16 transaction types at its own burst, to name the failing types and noc_every_tensix reruns it with every Tensix core as a source to every destination, for more routes into each tile"
     },
     {
       "key": "nd:noc-integrity-tensix",
@@ -256,9 +276,11 @@
       "timeout": 2400,
       "check": "nd_report",
       "fallbacks": [
-        "vf_sweep"
+        "vf_sweep",
+        "noc_all_txns",
+        "noc_every_tensix"
       ],
-      "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test), the four corner Tensix cores as sources, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+      "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test), the four corner Tensix cores as sources, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; one transaction type (VC 2, unlinked, 2048 B), burst 8, as before #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_all_txns reruns it with all 16 transaction types at its own burst, to name the failing types and noc_every_tensix reruns it with every Tensix core as a source to every destination, for more routes into each tile"
     },
     {
       "key": "nd:noc-integrity-eth-txns",
@@ -277,9 +299,10 @@
       "timeout": 2400,
       "check": "nd_report",
       "fallbacks": [
-        "vf_sweep"
+        "vf_sweep",
+        "noc_every_tensix"
       ],
-      "note": "NOC data integrity, every Ethernet core as a source to every destination, all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), burst 1: the C++ test's Noc00 since #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+      "note": "NOC data integrity, every Ethernet core as a source to every destination, all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), burst 1: the C++ test's Noc00 since #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it with every Tensix core as a source to every destination, for more routes into each tile"
     },
     {
       "key": "nd:noc-integrity-tensix-all",
@@ -298,9 +321,10 @@
       "timeout": 2400,
       "check": "nd_report",
       "fallbacks": [
-        "vf_sweep"
+        "vf_sweep",
+        "noc_every_tensix"
       ],
-      "note": "NOC data integrity, every Tensix core to every Ethernet core and the four corners to every destination, all 16 transaction types, burst 1, sources in waves: the C++ test's Noc01 since #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+      "note": "NOC data integrity, every Tensix core to every Ethernet core and the four corners to every destination, all 16 transaction types, burst 1, sources in waves: the C++ test's Noc01 since #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it with every Tensix core as a source to every destination, for more routes into each tile"
     }
   ]
 }

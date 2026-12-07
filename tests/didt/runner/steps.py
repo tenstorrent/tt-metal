@@ -48,6 +48,7 @@ from .devices import (
     triage_hang_devices,
 )
 from .noc_hang import noc_hang_devices, noc_hang_reason
+from .noc_report import add_noc_links
 from .status import Attempt, StepState, write
 
 REPO = Path(__file__).resolve().parents[3]
@@ -637,6 +638,7 @@ class Runner:
             return r, [], [], {}
         if step.check == "nd_report":
             devices, warnings = nd_report_devices(text, chips)
+            add_noc_links(devices, text)  # the NOC integrity test's link report, where it logged one
             return r, devices, warnings, {}
         if step.check == "run_to_run":
             return r, run_to_run_devices(text, chips), [], {}
@@ -988,7 +990,10 @@ class Runner:
         if csv.is_file() and csv.stat().st_size > 0:
             hung, warn = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return SweepRun(Status.HANG, f"triage {csv}", text, log, hung, warnings + warn, dev_now, devs, opts)
-        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV)
+        hung, warn = noc_hang_devices(text, chips)
+        if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
+            return SweepRun(Status.HANG, noc_hang_reason(hung), text, log, hung, warnings + warn, dev_now, devs, opts)
+        if rc == TIMEOUT_RC:  # no triage: a slow run, not a hang (HANG only from a triage CSV or NOC hang lines)
             why = f"timeout after {timeout:g} s" if timeout is not None else "timeout"
             return SweepRun(Status.FAIL, why, text, log, [], warnings, dev_now, devs, opts)
         nd, warn = nd_report_devices(text, chips)
@@ -1017,7 +1022,11 @@ class Runner:
             if others:
                 what = "hung" if run.status == Status.HANG else "ND"
                 a.details.append(f"also {what} in this run: {', '.join(others)}")
-        points = [{**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev)]
+        # A point with no check is no measurement (missing data is omitted): the step a test cut short before its
+        # first check, listed in the summary it logs on the way out (a NOC hang releases the forces and exits)
+        points = [
+            {**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev) if p["n"]
+        ]
         if run.status == Status.HANG:
             # The killed process never logs its summary: the hang point is the last step it started.
             steps = [(m, o) for m in clocks for o in offsets]
