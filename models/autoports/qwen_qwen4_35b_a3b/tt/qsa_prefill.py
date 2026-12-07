@@ -725,11 +725,13 @@ class QsaPrefill:
             self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
         self._mark("cache writes (kv, kc, tail)")
         # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
-        kvd = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
-        self._copy(st["kv"], kvd, P["kv_g"], 1024, 4096, 1024)
-        kvd = ttnn.to_layout(kvd, ttnn.TILE_LAYOUT)
+        kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
+        kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(kvr)
         K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
         V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+        ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
         any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)

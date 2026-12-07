@@ -84,6 +84,7 @@ class DeviceState:
         self.pos = torch.full((1, 32), -1, dtype=torch.int32)
         self.qsa = {}
         shared = None
+        self.shared_rope = None
         for L in self.layers:
             if L not in QSA_LAYERS:
                 continue
@@ -91,8 +92,10 @@ class DeviceState:
             ts = bool(os.environ.get("QMK_QSA_TS")) and L == max(
                 x for x in self.layers if x in QSA_LAYERS
             )  # last QSA layer
+            # one rope table for every QSA layer (2.4 GB per chip saved at 1M context)
             t = self.qsa_stage.alloc(w, bt=[self.bt] * self.ndev, pos=[self.pos] * self.ndev, debug_sel=False,
-                                     debug_ts=ts)  # fmt: skip
+                                     debug_ts=ts, rope_t=self.shared_rope)  # fmt: skip
+            self.shared_rope = t["rope"]
             if shared is None:
                 shared = (t["bt"], t["pos"])
             else:

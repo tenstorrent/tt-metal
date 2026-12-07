@@ -308,9 +308,21 @@ class QsaStage:
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
 
     def alloc(
-        self, w: R.Weights, kv=None, kc=None, tail=None, bt=None, pos=None, x=None, debug_sel=True, debug_ts=False
+        self,
+        w: R.Weights,
+        kv=None,
+        kc=None,
+        tail=None,
+        bt=None,
+        pos=None,
+        x=None,
+        debug_sel=True,
+        debug_ts=False,
+        rope_t=None,
     ):
-        """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device)."""
+        """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device). rope_t: an
+        existing rope table device tensor to share (the table is the same for every layer: [max_pos, 64] fp32, 268 MB
+        per chip at 1M context)"""
         n = self.ndev
         t = {}
         put = lambda v, shape, dt, lay: (
@@ -323,7 +335,8 @@ class QsaStage:
                             ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         t["pos"] = self._put(pos or [torch.full((1, 32), -1, dtype=torch.int32)] * n, ttnn.int32,
                              ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
-        t["rope"] = self._put([R.rope_table(self.max_pos)] * n, FP32, ttnn.ROW_MAJOR_LAYOUT)
+        t["rope"] = rope_t if rope_t is not None else self._put([R.rope_table(self.max_pos)] * n, FP32,
+                                                                ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         t["cst"] = self._put([const_tiles(w)] * n, FP32, ttnn.TILE_LAYOUT)
         t["x"] = put(x, (32, R.XW), FP32, ttnn.TILE_LAYOUT)
         t["out"] = self._zeros((32, 1024), BF16, ttnn.ROW_MAJOR_LAYOUT)
