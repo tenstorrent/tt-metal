@@ -28,9 +28,7 @@ same calls is test_moe_block_models.py::test_moe_block_perf (BLOCK_US).
 (Several cases in one process share one seeded weight build: block_cases.BlockModel.state_dict.)
 """
 
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
 import torch
@@ -39,12 +37,10 @@ import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
 
 MODES = ("untraced", "traced")
 
@@ -81,20 +77,20 @@ CASES = [
 ]
 # Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
 # fastest run, traced the mean of the runs. A case without targets only reports. Re-centred on the moe_block
-# CI legs where a case moved 1% or more: the mean of two runs (GLM-5.3 carve: one).
+# CI legs where a case moved 1% or more: the mean of two runs.
 # Where main and the core placement (down banks, port spread, credit batch) both moved a case: main's target plus
-# the placement's own change.
+# the placement's own change (the same for the flat expert kernels' re-centre).
 TARGETS_MS = {
-    "kimi_k3-8x4-5120": (2.21, 2.06),
+    "kimi_k3-8x4-5120": (2.11, 2.03),
     # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
     # gather, port polls once a packet group, mixed gate / up passes: -167 / -396 us)
-    "kimi_k3_1-xy4-sp1-2560": (3.09, 2.99),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.77, 3.69),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.53, 5.30),
-    "glm53-8x4-5120": (1.31, 1.20),
-    "glm53-xy4-sp1-2560": (1.50, 1.41),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.93, 1.85),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.86, 2.82),
+    "kimi_k3_1-xy4-sp1-2560": (3.08, 3.02),
+    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.74, 3.64),
+    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.38, 5.20),
+    "glm53-8x4-5120": (1.26, 1.20),
+    "glm53-xy4-sp1-2560": (1.38, 1.31),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.81, 1.71),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.91, 2.81),
 }
 
 

@@ -15,35 +15,71 @@
 namespace ckernel {
 namespace sfpu {
 
-// Calculates SILU for number of rows of output SFPU ops (Quasar = 2 rows)
-inline void _calculate_silu_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
-
-    // Calculate sigmoid using lreg[0] as src, lreg[1] as work register, and lreg[2] as dest (since we need the original
-    // value for the final multiply)
-    _calculate_sigmoid_regs_(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2);
-    TTI_SFPMUL(
-        p_sfpu::LREG0,
-        p_sfpu::LREG2,
-        p_sfpu::LCONST_0,
-        p_sfpu::LREG1,
-        0);  // Multiply lreg[0] * lreg[2], store result in lreg[1]
-
-    TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_7, 0, 0);  // store from lreg[1] into dest register
+// Issues N independent silu row pairs stage by stage. Pair j uses LREG(3j) as x, LREG(3j+1) as work and LREG(3j+2) as
+// the sigmoid result, so a group of N clobbers LREG0 to LREG(3N-1) (LREG0-5 for N = 2). Row offsets sit in the
+// SFPLOAD/SFPSTORE immediate, one counter advance per group. The per-element op sequence is _calculate_sigmoid_group_'s
+// plus SFPMUL, hence bit-identical; keep the two in sync.
+template <int N>
+inline void _calculate_silu_group_() {
+    constexpr int REGS_PER_PAIR = 3;
+    static_assert(N >= 1 && N * REGS_PER_PAIR <= 8, "group size limited by the 8 general LREGs");
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPLOAD(
+            p_sfpu::LREG0 + REGS_PER_PAIR * j,
+            p_sfpu::sfpmem::DEFAULT,
+            ADDR_MOD_7,
+            0 /*done*/,
+            j * ckernel::math::SFP_ROWS);
+    }
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPMOV(p_sfpu::LREG0 + REGS_PER_PAIR * j, p_sfpu::LREG1 + REGS_PER_PAIR * j, 1 /*instr_mod1*/);
+    }
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(p_sfpu::LREG1 + REGS_PER_PAIR * j, p_sfpu::LREG2 + REGS_PER_PAIR * j, p_sfpnonlinear::EXP_MODE);
+    }
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPADD(
+            p_sfpu::LCONST_1,
+            p_sfpu::LREG2 + REGS_PER_PAIR * j,
+            p_sfpu::LCONST_1,
+            p_sfpu::LREG1 + REGS_PER_PAIR * j,
+            0 /*instr_mod1*/);
+    }
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(
+            p_sfpu::LREG1 + REGS_PER_PAIR * j, p_sfpu::LREG2 + REGS_PER_PAIR * j, p_sfpnonlinear::RECIP_MODE);
+    }
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPMUL(
+            p_sfpu::LREG0 + REGS_PER_PAIR * j,
+            p_sfpu::LREG2 + REGS_PER_PAIR * j,
+            p_sfpu::LCONST_0,
+            p_sfpu::LREG1 + REGS_PER_PAIR * j,
+            0 /*instr_mod1*/);
+    }
+#pragma GCC unroll 2
+    for (int j = 0; j < N; j++) {
+        TT_SFPSTORE(
+            p_sfpu::LREG1 + REGS_PER_PAIR * j, 0 /*instr_mod0*/, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
+    }
+    ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 }
 
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_silu_() {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_silu_sfp_rows_();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+    constexpr int GROUP = 2;
+#pragma GCC unroll 4
+    for (int d = 0; d < ITERATIONS / GROUP; d++) {
+        _calculate_silu_group_<GROUP>();
+    }
+    if constexpr (ITERATIONS % GROUP != 0) {
+        _calculate_silu_group_<1>();
     }
 }
 

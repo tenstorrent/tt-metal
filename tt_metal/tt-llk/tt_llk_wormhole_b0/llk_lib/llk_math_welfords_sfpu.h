@@ -71,7 +71,7 @@ template <bool is_fp32_dest_acc_en>
 inline void _llk_math_welfords_sfpu_reinit_(const std::uint32_t num_faces, const std::uint32_t dst_format)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    eltwise_unary_configure_addrmod<DataCopyType::A2D>(dst_format);
+    eltwise_unary_configure_addrmod<DataCopyType::A2D, BroadcastType::NONE, is_fp32_dest_acc_en, false /*acc_to_dest*/>(dst_format);
     eltwise_unary_configure_mop<DataCopyType::A2D, is_fp32_dest_acc_en>(
         p_mova2d::MOV_8_ROWS, 16, ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, num_faces), dst_format);
     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);

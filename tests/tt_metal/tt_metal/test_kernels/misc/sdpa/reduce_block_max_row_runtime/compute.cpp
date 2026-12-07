@@ -7,7 +7,6 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
@@ -34,7 +33,6 @@ void kernel_main() {
 
     // Init compute
     compute_kernel_hw_startup<SrcOrder::Reverse>(qk_im_cb, qk_im_cb, qk_im_cb);
-    matmul_init(qk_im_cb, qk_im_cb);
 
     cb_push_back(qk_im_cb, Sq_chunk_t * Sk_chunk_t);
     cb_push_back(scale_cb, 1);

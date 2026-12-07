@@ -22,6 +22,19 @@ constexpr uint32_t STANDARD_GRID_ELEMENTS_PER_POINT = 2;
 constexpr uint32_t DTYPE_BFLOAT16 = 0;
 constexpr uint32_t DTYPE_FLOAT32 = 1;
 
+// Zero every byte of the input and scalar DFB rings once, before the first reserve_back. The readers write only
+// the REDUCTION_SIZE corner rows of each input page and the REDUCTION_SIZE weights of each scalar page, so the
+// rest of both must already be zero: on Quasar the reduce reads each input page as a full 32x32 tile (a page can
+// hold several tiles, one per 32 channels) and each scalar page as a full 1x16 row. Leftover L1 from an earlier
+// program can hold NaN or Inf bit patterns, and NaN times a zero input row is still NaN.
+template <typename InputDFB, typename ScalarDFB>
+ALWI void zero_out_input_and_scalar_dfbs(Noc noc, InputDFB& input_dfb, ScalarDFB& scalar_dfb) {
+    noc.async_write_zeros(input_dfb, input_dfb.get_total_size_bytes());
+    noc.write_zeros_l1_barrier();
+    noc.async_write_zeros(scalar_dfb, scalar_dfb.get_total_size_bytes());
+    noc.write_zeros_l1_barrier();
+}
+
 // Utility functions
 ALWI bool is_coordinate_valid(int32_t coord, uint32_t max_size) {
     return (coord >= 0) && (coord < static_cast<int32_t>(max_size));
@@ -207,7 +220,8 @@ ALWI void read_four_corner_inputs(
     }
 }
 
-template <typename TensorAccessorT, typename DFB>
+// fill is the NoC source for out-of-range corners (rotate passes its private fill-stick Scratchpad).
+template <typename TensorAccessorT, typename DFB, typename FillSrc>
 ALWI void read_four_corner_inputs_with_fill(
     Noc noc,
     const TensorAccessorT& input_tensor_accessor,
@@ -220,14 +234,12 @@ ALWI void read_four_corner_inputs_with_fill(
     int32_t w1,
     uint32_t input_height,
     DFB input_dfb,
-    uint32_t fill_stick_addr) {
+    const FillSrc& fill) {
     const bool h0_valid = is_coordinate_valid(h0, input_height);
     const bool h1_valid = is_coordinate_valid(h1, input_height);
     const bool w0_valid = is_coordinate_valid(w0, input_width);
     const bool w1_valid = is_coordinate_valid(w1, input_width);
 
-    UnicastEndpoint self_ep;
-    const auto fill_src = experimental::local_addr(fill_stick_addr, noc.get_noc_id());
     uint32_t write_offset = 0;
 
     if (h0_valid && w0_valid) {
@@ -239,7 +251,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = north_west_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
     write_offset += input_stick_nbytes;
 
@@ -252,7 +264,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = north_east_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
     write_offset += input_stick_nbytes;
 
@@ -265,7 +277,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = south_west_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
     write_offset += input_stick_nbytes;
 
@@ -278,7 +290,7 @@ ALWI void read_four_corner_inputs_with_fill(
             {.page_id = south_east_stick_index},
             {.offset_bytes = write_offset});
     } else {
-        noc.async_read(self_ep, input_dfb, input_stick_nbytes, fill_src, {.offset_bytes = write_offset});
+        noc.async_read(fill, input_dfb, input_stick_nbytes, {}, {.offset_bytes = write_offset});
     }
 }
 

@@ -373,7 +373,12 @@ def run_diag(
     elif not plan.tests:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
-        _guarded(test_phase, "tests", FAIL, lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir))
+        _guarded(
+            test_phase,
+            "tests",
+            FAIL,
+            lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset),
+        )
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
 
