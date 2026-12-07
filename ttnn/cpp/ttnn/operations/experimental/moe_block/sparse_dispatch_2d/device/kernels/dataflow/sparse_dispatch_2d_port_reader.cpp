@@ -168,7 +168,7 @@ struct RowBatch {
     template <typename OUT>
     FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1) {
         open_group();
-        noc_async_read(out.get_noc_addr(slot), rows_w + filled * row_bytes, row_bytes);
+        noc_async_read(out.get_noc_addr(ROW_OFF + slot), rows_w + filled * row_bytes, row_bytes);
         volatile tt_l1_ptr uint32_t* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w) + filled * META_WORDS;
         mp[0] = w0;
         mp[1] = w1;
@@ -237,7 +237,7 @@ void read(const ReaderArgs& args) {
                 if (word0 & END) {
                     end_in[k] = static_cast<int32_t>(lay::kGeneration.get(word0));
                 } else {
-                    batch.put(out, lay::kSlot.get(word0), word0, word1);
+                    batch.put(out, lay::slot_of(word0), word0, word1);
                 }
                 did = true;
             }

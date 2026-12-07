@@ -173,7 +173,7 @@ struct ManifestStager {
 // axis with one hop less; on a first leg, turn into the other axis where its line needs it).
 template <typename STAGER>
 FORCE_INLINE void follow(STAGER& stager, const Neighbour& nb, uint32_t w0, uint32_t m) {
-    const uint32_t slot = lay::kSlot.get(w0), h = lay::kHops.get(w0), g = lay::kGeneration.get(w0),
+    const uint32_t slot = lay::slot_of(w0), h = lay::kHops.get(w0), g = lay::kGeneration.get(w0),
                    order = lay::kOrder.get(w0);
     if (h > 1) {
         stager.stage(0, lay::entry_word0(slot, h - 1, g + 1, order), m);
@@ -270,7 +270,7 @@ void send(const SenderArgs& args, CONN& conn) {
                 if ((next_w0 & (END | SKIP)) == 0) {
                     const uint32_t next_mask = meta[(i + 1) * META_WORDS + 1];
                     linear::to_noc_unicast_scatter_write(
-                        row_bytes, hdr, lay::kSlot.get(w0), lay::kSlot.get(next_w0), out);
+                        row_bytes, hdr, ROW_OFF + lay::slot_of(w0), ROW_OFF + lay::slot_of(next_w0), out);
                     fabric_mesh::fabric_unicast_noc_scatter_write_with_state(&conn, hdr, rows_l1 + i * row_bytes);
                     follow(stager, neighbour, w0, m);
                     follow(stager, neighbour, next_w0, next_mask);
@@ -287,12 +287,12 @@ void send(const SenderArgs& args, CONN& conn) {
                         used = 0;
                     }
                     hdr = hdrs[used++];
-                    linear::to_noc_unicast_write(piece_bytes, hdr, lay::kSlot.get(w0), out, p * piece_bytes);
+                    linear::to_noc_unicast_write(piece_bytes, hdr, ROW_OFF + lay::slot_of(w0), out, p * piece_bytes);
                     fabric_mesh::fabric_unicast_noc_unicast_write_with_state(
                         &conn, hdr, rows_l1 + i * row_bytes + p * piece_bytes);
                 }
             } else {
-                linear::to_noc_unicast_write(row_bytes, hdr, lay::kSlot.get(w0), out);
+                linear::to_noc_unicast_write(row_bytes, hdr, ROW_OFF + lay::slot_of(w0), out);
                 fabric_mesh::fabric_unicast_noc_unicast_write_with_state(&conn, hdr, rows_l1 + i * row_bytes);
             }
             follow(stager, neighbour, w0, m);

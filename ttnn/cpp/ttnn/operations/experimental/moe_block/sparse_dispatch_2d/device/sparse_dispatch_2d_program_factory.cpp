@@ -38,7 +38,7 @@ constexpr const char* KERNEL_DIR =
     "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/dataflow/";
 
 // The mesh constants the kernels' common header reads (sparse_dispatch_2d_common.hpp), as named compile-time args.
-KernelDescriptor::NamedCompileTimeArgs mesh_named_args(const MeshTopology& topo, uint32_t S) {
+KernelDescriptor::NamedCompileTimeArgs mesh_named_args(const MeshTopology& topo, uint32_t S, uint32_t row_offset) {
     namespace names = sparse_dispatch_2d_names;
     const auto span = span_subs(topo.R, topo.C, topo.wrap_x, topo.wrap_y);
     return {
@@ -49,6 +49,7 @@ KernelDescriptor::NamedCompileTimeArgs mesh_named_args(const MeshTopology& topo,
         {names::kRouteWords, route_words(topo.num_chips())},
         {names::kWrapX, span.wrap_x ? 1u : 0u},
         {names::kWrapY, span.wrap_y ? 1u : 0u},
+        {names::kRowOffset, row_offset},
     };
 }
 
@@ -129,7 +130,7 @@ tt::tt_metal::WorkloadDescriptor build_workload(const SparseDispatch2dParams& ar
         return c;
     };
     const auto defines = ring_defines(topo);
-    const auto mesh_args = mesh_named_args(topo, S);
+    const auto mesh_args = mesh_named_args(topo, S, args.row_offset);
     const tt::DataFormat row_fmt = tt::tt_metal::datatype_to_dataformat_converter(t.xbuf.dtype());
 
     // compile-time args: the named ones (sparse_dispatch_2d_names.hpp), then the TensorAccessorArgs chains, the only

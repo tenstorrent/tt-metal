@@ -10,6 +10,7 @@
 //   route_words                route words per own row (1: mask | order << 16 | link << 17;
 //                              2: mask, order | link << 1)
 //   wrap_x, wrap_y             0 / 1: the axis is a ring
+//   row_offset                 xbuf row of slot 0
 // and the two ring span tables as defines (comma lists, which initialise the arrays below):
 //   SPARSE_DISPATCH_XRING, SPARSE_DISPATCH_YRING   ring_table(C, wrap_x), ring_table(R, wrap_y)
 //
@@ -38,6 +39,7 @@ constexpr uint32_t S = get_named_compile_time_arg_val(sparse_dispatch_2d_names::
 constexpr uint32_t GMAX = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kLastGeneration);
 constexpr bool WRAP_X = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapX) != 0;
 constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapY) != 0;
+constexpr uint32_t ROW_OFF = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowOffset);
 // ring spans by the destination mask rotated to the position (a ring looks the same from every chip: 2^n x 2 bytes, not
 // n x 2^n x 2, which an 8-ring would put at 4 KB of the RISC's local memory); a line's span needs no table
 constexpr uint8_t XRING[WRAP_X ? (1u << C) * 2 : 1] = {SPARSE_DISPATCH_XRING};

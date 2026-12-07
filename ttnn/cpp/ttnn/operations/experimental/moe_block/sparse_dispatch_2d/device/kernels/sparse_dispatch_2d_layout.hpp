@@ -32,16 +32,24 @@ inline constexpr uint32_t kEntryBytes = kEntryWords * 4;
 // forwards it with one less), the END generation count of the hops taken (a row's entry travels one generation a hop)
 // and the dimension order of its tree (0: X first). Word 1 is the destination mask.
 inline constexpr Field kSlot{0, 16}, kHops{kSlot.end(), 4}, kGeneration{kHops.end(), 4}, kOrder{kGeneration.end(), 1};
+// A slot past 16 bits keeps bits 16-20 above the order (a call on a piece of a larger xbuf: slot_of / pack_slot).
+inline constexpr Field kSlotHigh{kOrder.end(), 5};
+constexpr uint32_t slot_of(uint32_t word0) { return kSlot.get(word0) | kSlotHigh.get(word0) << kSlot.bits; }
+constexpr uint32_t pack_slot(uint32_t slot) {
+    return kSlot.pack(slot & kSlot.mask()) | kSlotHigh.pack(slot >> kSlot.bits);
+}
 // An END entry (no row) has word 0 = END | generation << kGeneration.shift; a metadata page of SKIP is filler.
 inline constexpr uint32_t kEndBit = 1u << 31, kSkipBit = 1u << 30;
 
 constexpr uint32_t entry_word0(uint32_t slot, uint32_t hops, uint32_t generation, uint32_t order) {
-    return kSlot.pack(slot) | kHops.pack(hops) | kGeneration.pack(generation) | kOrder.pack(order);
+    return pack_slot(slot) | kHops.pack(hops) | kGeneration.pack(generation) | kOrder.pack(order);
 }
 constexpr uint32_t end_word0(uint32_t generation) { return kEndBit | kGeneration.pack(generation); }
+static_assert(kSlotHigh.end() <= 30, "the slot's high bits must stay below SKIP / END");
 
 // What the entry fields can hold: the host checks a mesh against these.
-inline constexpr uint32_t kMaxSlots = kSlot.limit();            // N * S slots
+inline constexpr uint32_t kSlotBits = kSlot.bits + kSlotHigh.bits;
+inline constexpr uint32_t kMaxSlots = 1u << kSlotBits;          // N * S slots
 inline constexpr uint32_t kMaxGeneration = kGeneration.mask();  // GMAX
 inline constexpr uint32_t kMaxAxisHops = kHops.mask();          // hops along one line (an axis of at most 16 chips)
 
