@@ -20,7 +20,7 @@ using namespace ckernel::packer;
 /**
  * @brief Configure the packer address-modification (ADDR_MOD) slots for the selected pack mode.
  *
- * Programs ADDR_MOD_0/1/2 with the src Y and Z increment/clear patterns the pack MOP relies
+ * Programs ADDR_MOD_0/1/2 (and ADDR_MOD_3 for the tilize layout) with the src Y and Z increment/clear patterns the pack MOP relies
  * on to traverse the destination register and step through faces for the given layout.
  * The dest (channel-1) counters are left alone: output placement comes from L1_Dest_addr and
  * the packer's own write pointer, and channel-1 strides are zero outside fast-untilize.
@@ -52,6 +52,9 @@ inline void _llk_pack_configure_addrmod_()
 
         // Increment faces by 2 (jump 2 dest address 32)
         addr_mod_pack_t {.y_src = {.incr = 0, .clr = 1}, .z_src = {.incr = 1}}.set(ADDR_MOD_2);
+
+        // The tile's last PACR: the per-tile byte-wise pack leaves Z to it.
+        addr_mod_pack_t {.y_src = {.incr = 0, .clr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ADDR_MOD_3);
     }
     else
     {
@@ -172,12 +175,12 @@ inline void _llk_pack_mop_config_(
             ckernel::ckernel_template tmp(
                 MOP_OUTER_LOOP,
                 MOP_INNER_LOOP,
-                // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_2, close the tile.
+                // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_3, close the tile.
                 TT_OP_PACR(
                     p_pacr::CFG_CTXT_0,
                     p_pacr::NO_ROW_PAD_ZERO,
                     p_pacr::DST_ACCESS_NORMAL_MODE,
-                    ADDR_MOD_2,
+                    ADDR_MOD_3,
                     p_pacr::ADDR_CNT_CTXT_0,
                     ZERO_OUTPUT_FLAG,
                     p_pacr::TWO_INTFS_ACTIVE,
@@ -284,7 +287,7 @@ inline void _llk_pack_mop_config_(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
             p_pacr::DST_ACCESS_NORMAL_MODE,
-            ADDR_MOD_2,
+            ADDR_MOD_3,
             p_pacr::ADDR_CNT_CTXT_0,
             ZERO_OUTPUT_FLAG,
             PACK_INTF_SEL_1,
@@ -698,6 +701,9 @@ inline void _llk_pack_close_fast_untilize_(const std::uint32_t pack_src_format)
  * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address; false programs it from GPRs.
  * @tparam w_invalidate: True marks the W offset state stale (program_packer_destination, LLK_PACK_W_INVALIDATE); false leaves that
  *         to the caller, which must store pack_state itself (llk_pack_block's own packs); both emit the same hardware sequence.
+ * @note The byte-wise form (rmw_dest, PackMode::Default) writes the destination ahead of the DEST write address and does not reset
+ *       the Z counters: it needs Z at 0 on entry and relies on the last PACR of the default MOP (ADDR_MOD_1) or of the tilize MOP
+ *       (ADDR_MOD_3) leaving Z at 0. It is off by default: production per tile packs program the destination from GPRs.
  * @param tile_index: Index of the source tile in the destination register.
  * @param address: L1 destination address for the packed tile.
  * @note Call @ref _llk_pack_init_ with matching template/runtime args before this function, and
@@ -710,7 +716,7 @@ template <
     bool is_fp32_dest_acc_en,
     PackMode pack_mode = PackMode::Default,
     bool mutex_ADC     = false,
-    bool rmw_dest      = (Dst == DstSync::SyncFull && pack_mode == PackMode::Default),
+    bool rmw_dest      = false,
     bool w_invalidate  = true>
 inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t address)
 {
@@ -721,19 +727,30 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
 
+    if constexpr (rmw_dest)
+    {
+        program_packer_destination_t<false, w_invalidate>(address);
+    }
+
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    if constexpr (w_invalidate)
+    if constexpr (!rmw_dest)
     {
-        program_packer_destination(address); // main's call, which a kernel may wrap
-    }
-    else
-    {
-        program_packer_destination_t<true, false>(address);
+        if constexpr (w_invalidate)
+        {
+            program_packer_destination(address); // main's call, which a kernel may wrap
+        }
+        else
+        {
+            program_packer_destination_t<true, false>(address);
+        }
     }
 
     ckernel::ckernel_template::run();
 
+    // Every pack program leaves Z at 0 (the last PACR of the default and tilize MOPs clears it; the others reset it) and the
+    // pack dest init resets it at kernel start, so the byte-wise form leaves the reset out.
+    if constexpr (!(rmw_dest && pack_mode == PackMode::Default))
     {
         T6MutexLockGuard<mutex_ADC> guard(mutex::THREAD2_ADC);
         TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101); // reset z counters
