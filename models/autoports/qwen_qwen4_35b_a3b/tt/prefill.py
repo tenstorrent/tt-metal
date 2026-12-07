@@ -141,8 +141,10 @@ class Opts:
         self.moe_overlap = False
         # MoE routing plan on device (kernels/prefill/pf_plan_dm.cpp, PfPlan): the top-8 ids all-gathered on device, the
         # experts table and item lists built there (bit-identical to the host's); the host only reads back the 8 top
-        # values for the routing weights (softmax, as before) and uploads them; implies moe_overlap (opt-in)
-        self.moe_dev_plan = False
+        # values for the routing weights (softmax, as before) and uploads them; implies moe_overlap. Default on: rel_dplan
+        # (TTFT -45 ms at 128-699 tokens, served_check ALL PASS) and dlong_on vs dlong_off (4K 0.875 -> 0.817 s, 32K
+        # 4.411 -> 4.302 s, 32K prefix + 1K suffix x12 0.433 -> 0.394 s median, flat per rep); QWEN4_PF_OPTS=moe_dev_plan=0
+        self.moe_dev_plan = True
         # moe_dev_plan gates (0 = off): only chunks of <= moe_dev_plan_max_sp rows; moe_dev_plan_first: only chunks at
         # position 0 (a fresh prompt's first chunk, not a cached-prefix suffix)
         self.moe_dev_plan_max_sp = 0
