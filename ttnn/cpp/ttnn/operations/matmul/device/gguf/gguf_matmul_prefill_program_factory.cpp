@@ -51,6 +51,7 @@ bool prefill_format_supported(DataType dtype) {
         case DataType::GGUF_IQ4_XS:
         case DataType::GGUF_Q1_0:
         case DataType::GGUF_Q2_0:
+        case DataType::GGUF_PQ2_0:
         case DataType::GGUF_TQ1_0:
         case DataType::GGUF_IQ2_XXS:
         case DataType::GGUF_IQ2_XS:

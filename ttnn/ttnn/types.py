@@ -55,6 +55,7 @@ gguf_q4_1 = DataType.GGUF_Q4_1
 gguf_q5_0 = DataType.GGUF_Q5_0
 gguf_q5_1 = DataType.GGUF_Q5_1
 gguf_tq1_0 = DataType.GGUF_TQ1_0
+gguf_pq2_0 = DataType.GGUF_PQ2_0
 # Expanded layouts of some GGUF formats: ttnn.experimental.from_gguf takes the format's blocks and
 # ttnn.experimental.to_gguf returns them, exactly; the pages are larger and the matmul is faster. Opt-in, for when the
 # memory is there.
@@ -92,6 +93,7 @@ GGUF_DTYPES = (
     gguf_q5_0,
     gguf_q5_1,
     gguf_tq1_0,
+    gguf_pq2_0,
 )
 # GGUF format -> its expanded layout.
 GGUF_EXPANDED = {

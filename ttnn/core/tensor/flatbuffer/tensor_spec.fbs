@@ -97,6 +97,7 @@ enum DataType : ubyte {
     MxInt4 = 16,
     MxInt2 = 17,
     // One per GGUF format, then the expanded GGUF layouts.
+    GgufPQ2_0 = 18,
     GgufQ8_0 = 19,
     GgufQ4_0 = 20,
     GgufIQ4_NL = 21,

@@ -14,7 +14,7 @@ namespace tt::tt_metal {
 
 namespace {
 
-constexpr int kFirstGguf = static_cast<int>(DataType::GGUF_Q8_0);
+constexpr int kFirstGguf = static_cast<int>(DataType::GGUF_PQ2_0);
 
 struct GgufFormat {
     std::string_view name;
@@ -40,7 +40,8 @@ constexpr GgufFormat make_format(std::string_view name, uint32_t id, uint32_t bl
 
 // In DataType order.
 // clang-format off
-constexpr std::array<GgufFormat, 33> kGgufFormats{{
+constexpr std::array<GgufFormat, 34> kGgufFormats{{
+    make_format("DataType::GGUF_PQ2_0", 26, 128, 34),
     make_format("DataType::GGUF_Q8_0", 1, 32, 34),
     make_format("DataType::GGUF_Q4_0", 2, 32, 18),
     make_format("DataType::GGUF_IQ4_NL", 3, 32, 18),
