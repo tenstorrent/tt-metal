@@ -47,8 +47,8 @@ if ! "${RUN[@]}" "$PY" -I "$E/hitch1446.py" "$OUT/rows.json" "${CL[@]}" > "$OUT/
   exit 1
 fi
 cmp=$(python3 -I "$E/noisecmp1446.py" "$TAG" 2>&1 | head -c 300)
-body=$(grep '^NOTE ' "$OUT/rows.txt" | cut -c6- | cut -c1-240 | tr '\n' ' ' | cut -c1-700)
-"$TTP" note "ROWS flash-cpu hitch ($RT; authors' code on host CPU $A, float32, 124 frames $SIZE, seed 44, 6 forwards, tracking shot from text): frame step over the clip's median at frames 28, 52, 76, 100 (in brackets) beside two neighbours each side; task 1445's hitch limit is 1.61.$NLL $body" > /dev/null 2>&1
+body=$(grep '^NOTE ' "$OUT/rows.txt" | cut -c6- | cut -c1-300 | tr '\n' ' ' | cut -c1-760)
+"$TTP" note "ROWS flash-cpu hitch ($RT; authors' code on host CPU $A, float32, 124 frames $SIZE, seed 44, 6 forwards, tracking shot from text): frame step over the clip's median at frames 52, 60, 76, 84, 108 (in brackets) beside two neighbours each side. Task 1445's 124-frame device clip jumps at 60, 84 and 108 (1.50 1.44 1.38) and not at 52 and 76; its hitch limit is 1.61.$NLL $body" > /dev/null 2>&1
 del=$(timeout 120 $SSH "$A" "rm -rf $T/ref-s$TAG/frames && echo deleted; du -sh $T | cut -f1" < /dev/null 2>&1 | tr '\n' ' ' | head -c 80)
 "$TTP" note "ROWS flash-cpu hitch ($RT) files: exports: $(echo "$how" | cut -c1-330). Difference video under the colour video: $OUT/stack-<name>.mp4. Table: $OUT/rows.txt (rows.json has every frame). Start noise beside task 1445's record: $(echo "$cmp" | cut -c1-160). Lossless frames: kept on blx04 in $REFDIR/frames; on $A: $del (du -sh of $T after it). The read of these rows follows in task 1446's next run." > /dev/null 2>&1
 "$TTP" note --to Quad "FYI, no action needed: FastH3 task 1446's host-CPU render on $A (HyperFlow Flash reference, 124 frames $SIZE) ended at $(pst) and its frames are on blx04. Nothing of that render runs on $A now; its files stay under $T until the rows are checked, then the folder is removed. [Authored by AI]" > /dev/null 2>&1

@@ -10,7 +10,7 @@ import sys
 
 import numpy as np
 
-FR = (28, 52, 76, 100)
+FR = (52, 60, 76, 84, 108)  # task 1445: the device clip jumps at 60, 84 and 108 (1.50 1.44 1.38) and not at 52 and 76
 LIMIT = 1.61  # task 1445's limit for a hitch
 
 
@@ -36,12 +36,12 @@ def rows(name, path):
     for f in FR:
         if f + 2 <= len(y) - 1:
             at[f] = [round(float(r[k - 1]), 3) for k in range(f - 2, f + 3)]
-    comb = [float(r[f - 1]) for f in range(28, len(y), 24)]
+    comb = [float(r[f - 1]) for f in range(36, len(y), 24)]
     over = [int(i) + 1 for i in np.nonzero(r > LIMIT)[0]]
     return {"name": name, "clip": path, "frames": int(len(y)), "size": f"{w}x{h}", "halved": halved, "step_median": round(med, 4),
             "step_over_median_at": at, "max_over_median": round(float(r.max()), 3), "max_at_frame": int(r.argmax()) + 1,
             "min_over_median": round(float(r.min()), 3), "frames_over_limit": over, "limit": LIMIT,
-            "mean_at_28_plus_24k": round(float(np.mean(comb)), 3) if comb else None, "frames_28_plus_24k": list(range(28, len(y), 24)),
+            "mean_at_36_plus_24k": round(float(np.mean(comb)), 3) if comb else None, "frames_36_plus_24k": list(range(36, len(y), 24)),
             "mean_y": {str(i): round(float(y[i].mean()), 2) for i in (0, 8, 24) if i < len(y)},
             "step_over_median": [round(float(v), 3) for v in r]}
 
@@ -54,9 +54,9 @@ for c in clips:
     res.append(a)
     blocks = " | ".join("%d: %s" % (f, " ".join(("[%.2f]" if j == 2 else "%.2f") % v for j, v in enumerate(vs))) for f, vs in a["step_over_median_at"].items())
     ov = a["frames_over_limit"]
-    print("NOTE %s (%d frames %s): %s; max %.2f at frame %d; over %.2f: %s; mean at 28+24k %s" % (
+    print("NOTE %s (%d frames %s): %s; max %.2f at frame %d; over %.2f: %s; mean at 36+24k %s" % (
         name, a["frames"], a["size"], blocks, a["max_over_median"], a["max_at_frame"], LIMIT,
-        (",".join(map(str, ov[:14])) + ("..." if len(ov) > 14 else "")) if ov else "none", a["mean_at_28_plus_24k"]))
+        (",".join(map(str, ov[:14])) + ("..." if len(ov) > 14 else "")) if ov else "none", a["mean_at_36_plus_24k"]))
     print("   %s: step median %.4f (%s), min/median %.2f, mean Y at frames 0/8/24: %s; clip %s" % (
         name, a["step_median"], "half size, 2x2 mean" if a["halved"] else "own size", a["min_over_median"],
         "/".join("%.1f" % a["mean_y"][k] for k in a["mean_y"]), path))
