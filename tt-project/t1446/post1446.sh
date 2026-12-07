@@ -57,6 +57,8 @@ if [ ! -s "$REFCLIP" ]; then
     "$REFCLIP.tmp.mp4" && mv "$REFCLIP.tmp.mp4" "$REFCLIP" || fail "encode of the reference"
 fi
 [ -s "$REFCLIP" ] || { say "no reference clip"; exit 1; }
+# the update of 12:10 PST 12-07: the box-free note goes out at once, when the clip is safe on blx04 (posted once per box)
+"$ROOT/tt-project/t1446/boxfree1446.sh" "$REFDIR" "$REFCLIP" || true
 
 NAMES=("ref-s$SEED")
 CLIPS=("$REFCLIP")
