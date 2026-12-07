@@ -973,7 +973,7 @@ def parse_args(argv=None):
         "--burst-gap-ms",
         type=float,
         default=BURST_GAP_MS,
-        help=f"pause (not a quiet: no clock check) after every --burst-steps heavy ops (default {BURST_GAP_MS:g})",
+        help=f"pause (not a quiet: no clock check) after every --burst-steps heavy ops (default {BURST_GAP_MS:g}; 0 = back to back)",
     )
     ap.add_argument("--burst-steps", type=int, default=BURST_STEPS, help=f"heavy ops per burst (default {BURST_STEPS})")
     ap.add_argument(
@@ -1674,9 +1674,9 @@ def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, cq_why=None):
 def traffic_plan(a):
     """What the run puts on the device, in words (logged, kept in the result)."""
     fab = f"fabric {FABRIC_CONFIG} set before the open (routers start on the ethernet cores, up all run)"
-    gap = f"in bursts of {a.burst_steps} with {a.burst_gap_ms:g} ms pause after each"
+    gap = BurstGap(None, None, a.burst_steps, a.burst_gap_ms).desc()
     ccl = "all_gather on in-box links in each step"
-    return f"{fab}; burst {a.burst_s}s on all chips of the {a.mesh} mesh: --heavy {a.heavy} {gap}, {ccl}"
+    return f"{fab}; burst {a.burst_s}s on all chips of the {a.mesh} mesh: --heavy {a.heavy}, {gap}, {ccl}"
 
 
 def body(run):
