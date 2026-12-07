@@ -420,21 +420,36 @@ inline void moments_math_program() {
 // The walk's FPU format state: a tf32 SrcA style, so MOVD2B keeps d's 10 mantissa bits (a bf16-style SrcA truncates
 // them to 7, MOVD2B.md) and ELWMUL / ELWADD decode both banks as tf32. The unpacked bf16 x and pilot read the same
 // either way (their low mantissa bits are zero). Blackhole otherwise infers the style from the unpacked bank
-// (ImpliedSrcAFmt), so it is disabled for the walk. Set once per window, with the FPU drained on both sides; the next
-// stock init's data-format reconfig clears the override too.
+// (ImpliedSrcAFmt), so it is disabled for the walk. Wormhole also drops the low three tf32 mantissa bits of d in srcB
+// unless the SrcB format is tf32 as well (the same pair of overrides as _llk_math_sub_bcast_cols_compensated_); the
+// SrcB override also retargets SFPLOAD / SFPSTORE's default format, and the walk runs no SFPU. Set once per window,
+// with the FPU drained on both sides; the next stock init's data-format reconfig clears the overrides too.
+#if defined(ARCH_WORMHOLE)
+constexpr uint32_t MOM_SRC_FMT_MASK = ALU_FORMAT_SPEC_REG_SrcA_val_MASK | ALU_FORMAT_SPEC_REG_SrcA_override_MASK |
+                                      ALU_FORMAT_SPEC_REG_SrcB_val_MASK | ALU_FORMAT_SPEC_REG_SrcB_override_MASK;
+constexpr uint32_t MOM_SRC_FMT_TF32 = (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcA_val_SHAMT) |
+                                      (1u << ALU_FORMAT_SPEC_REG_SrcA_override_SHAMT) |
+                                      (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcB_val_SHAMT) |
+                                      (1u << ALU_FORMAT_SPEC_REG_SrcB_override_SHAMT);
+#endif
+
 inline void moments_fmt_begin() {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-#if !defined(ARCH_WORMHOLE)
+#if defined(ARCH_WORMHOLE)
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, MOM_SRC_FMT_MASK>(MOM_SRC_FMT_TF32);
+#else
     TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
-#endif
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(1);
+#endif
 }
 
 inline void moments_fmt_end() {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+#if defined(ARCH_WORMHOLE)
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, MOM_SRC_FMT_MASK>(0);
+#else
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
-#if !defined(ARCH_WORMHOLE)
     TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
 #endif
 }
