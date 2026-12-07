@@ -4,59 +4,53 @@ Times are PST (host clock is UTC: always `TZ=America/Los_Angeles date '+%H:%M %Z
 Read caps (spec of 12:21 PST 12-07): never print a whole table, log or json; at most 2 images a run, each at most
 1600 px wide; one step per run; once a run's context has been compacted, hand off `waiting` naming the next step.
 
-## State at 12:29 PST 12-07 (run 5285)
+## State at 12:45 PST 12-07 (run 5300)
 
-Spec was replaced at 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, chained, sulphur-note). Done so far:
-- `ROWS stream-recipe serving`, `ROWS stream-recipe table` 1/3-3/3 (run 5274, 11:25-11:46 PST); table
+Spec of 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, chained, sulphur-note). Done so far:
+- `ROWS stream-recipe serving`, `ROWS stream-recipe table` 1/3-3/3 (run 5274); table
   /home/smarton/fasth3/private/fast-vs-full/headturn/b/ROWS-stream-recipe.txt. Do not redo.
-- Step 1 (rule-face): 'FACE SCENE' lines appended to /home/smarton/fasth3/private/fast-vs-full/RULE-headturn.txt
-  at 12:23 PST (sha256 f2fc495fd42559cc..., in RULE-headturn.face.sha256). Lines F1 cheek, F2 mouth (arm/S >= 0.95
-  at each of frames 8/24/48/120, two-seed means), FG grain <= 1.10 of S in the cheek window, FC saturation
-  0.99-1.01 of S, T <= 8.0 s. The cheek and mouth windows are still to be appended as 'FACE WINDOWS' once the
-  start picture exists and before any rendered face clip is opened.
-- blx04 job 634 (chain `split`, detached as split1448, submitted 12:17 PST, before the spec changed): the hedgehog
-  (ex4 first+last, 10 s, seeds 44/42/43, same noise as 1422's S and F) with A = 3+2 (`f3r2-2e`), B = 4+1
-  (`f4r1-2e`), L = 3+1 at refine denoise 0.2 (`f3r1-al`), X = 2+2 (`f2r2-2e`), R = one pass of 3 (`f3-eu`), then
-  if time is left a 3+1 control and Y = 1+2. It covers step 3's "hedgehog for the new arms" on three seeds.
-  Clips: /home/smarton/fasth3/data/t1448/out/srv/srv-<token>.{json,yuv} (0.376 G per yuv).
-  Slip to report in the hand-off: 634 was admitted at 12:17 PST while flash job 632 was still queued (the rule
-  then said to submit none while a flash job waits; the broker is first-in first-out, 632 ran first; the wait for
-  flash jobs was lifted at 12:21 PST). The guard added for it in blx04-submit.sh was removed at 12:30 PST.
-- `seq1448.sh` runs after the chain: `post1448.sh split` (CPU read step) and writes `seq-split.done`.
-  Results: /home/smarton/fasth3/private/fast-vs-full/headturn/j1/ (ROWS.txt, rows.json, dip.txt, grain.txt,
-  crops/eyes-s<seed>.jpg, crops/fur-s<seed>.jpg, diff/<clip>-diff.mp4, log/post.log, log/err.log).
-  `probe1448.sh` exits 0 once `seq-split.done` exists.
-- post1448.sh was tested at 12:28 PST on 1422's S and F clips of seed 44 (about 30 s a clip plus 30 s for the
-  series, grain and crops): it gave S -5.9 %, F -20.8 % on the eye dip and F's flicker 1.17/0.46/0.39, as on
-  record. The test folder is removed.
+- Step 1 (rule-face): 'FACE SCENE' lines in /home/smarton/fasth3/private/fast-vs-full/RULE-headturn.txt since 12:23 PST
+  (sha256 f2fc495fd42559cc...). F1 cheek, F2 mouth (arm/S >= 0.95 at each of frames 8/24/48/120, two-seed means),
+  FG grain <= 1.10 of S in the cheek window, FC saturation 0.99-1.01 of S, T <= 8.0 s. 'FACE WINDOWS' (cheek, mouth,
+  eyes; x,y,w,h on 1344x768) is still to be appended, from the start picture, before any arm's face clip is opened.
+- Hedgehog half: blx04 job 634 ended clean at 12:37 PST (350 s, 19 clips under
+  /home/smarton/fasth3/data/t1448/out/srv/srv-ex4fl-10-<token>.{json,yuv}). Device seconds (first clip of an arm
+  left out): 3+2 `f3r2-2e` 8.55; 4+1 `f4r1-2e` 7.33; 3+1 at denoise 0.2 `f3r1-al` 6.75; 2+2 `f2r2-2e` 7.86 (its first
+  8.08); one pass of 3 `f3-eu` 7.88; 1+2 `f1r2-2e` 7.25; 3+1 control 6.64. The read step (post1448.sh split) writes
+  /home/smarton/fasth3/private/fast-vs-full/headturn/j1/ (ROWS.txt, rows.json, dip.txt, grain.txt,
+  crops/eyes-s<seed>.jpg, crops/fur-s<seed>.jpg, diff/, log/post.log) and then `seq-split.done`.
+- Step 2 (scene), note `SCENE fast-stream face` posted 12:44 PST: no close-up face clip of our own is on disk, so the
+  face job renders one text clip first, `fat-10-f8r3-2p-s44` (web recipe 8+3 LCM; prompt `fa` in
+  /home/smarton/fasth3/data/t1448/cases.json), and the driver (`face_pictures`) makes
+  /home/smarton/fasth3/data/t1448/out/srv/fa-first.png (least blurred of frames 24-120) and fa-last.png (of the last
+  25), with fa-pictures.json naming the frames. Driver case `fa`; run1448.sh reads the task's own cases file.
+- Step 3 (job): chain `face` (detached as face1448 in run 5300 with SEQ_POST=0: no read step after it), blx04 job 641
+  submitted 12:42 PST behind 5 jobs. Plan tt-project/t1448/plan-face.txt (text clip, then S `f4-eu`, F `f3r1-2e`,
+  2+2, 3+2, 4+1, `f3r1-al`, each seed 44 then 42), optional opt-face.txt (one pass of 3 on 44/42, then seed 43 of
+  S, F, 4+1, al, 2+2, 3+2). Marker `seq-face.done`; probe `probe1448.sh face`. chain1448.sh: at most 2 jobs for the
+  chain, CAP=3 for the task (1 used by split): raise CAP before the chained test of step 5.
+- Update of 12:28 PST answered in the note of 12:40 PST: run 5274's redirect of sulphur's h3.py went to
+  /tmp/h3_1448.txt (removed at 12:38 PST); nothing was written under /home/smarton/sulphur.
+- Slip already reported: job 634 was admitted at 12:17 PST while flash job 632 was still queued.
 
 ## Next steps, in order
 
-1. Step 2, the face scene (prepare while job 634 runs; nothing here needs the device):
-   - Start + last picture from a FastH3 render of our own: a close-up face, visible skin texture, lines around the
-     mouth, talking to the camera. Either two frames of a clip on disk (ffmpeg, CPU) or one text clip in the job.
-     Never a user's or a stranger's picture (so nothing from /home/smarton/chat-run/chili or sharp-chili).
-   - Driver: `clip_of` in drive_t1448.py takes cases `ex4|ex1|ex6|mo`, shapes `s|fl|t`; pictures are
-     `$T1448_FRAMES/<case>-first.png` and `-last.png`, the prompt is `cases.json[<case>]["video_prompt"]`
-     (run1448.sh line 78 sets both, line 84 checks the files). A face case needs: a case name in the regex, an
-     entry in a cases file of our own, the two pictures in a frames folder of our own (copy ex4's beside them).
-   - Append 'FACE WINDOWS' (cheek, mouth, eyes; x,y,w,h on 1344x768) to the rule file before a face clip is opened.
-2. Step 3, the face job (submit as soon as job 634 has ended: one job of ours in line at a time; 600 s, one load,
-   about 420 s of device work): plan in arm blocks, seeds 44 then 42: S `f4-eu`, F `f3r1-2e`, 2+2 `f2r2-2e`,
-   3+2 `f3r2-2e`, 4+1 `f4r1-2e`, F at denoise 0.2 `f3r1-al` = 12 clips (about 95 s of renders + 84 s load +
-   60 s cold + 4 s a clip). Launch: `tt-project/harness/bin/ttp detach face1448 --idle-ok "waits on the blx04
-   broker" -- bash tt-project/t1448/seq1448.sh face srv <plan file> -` after putting the face settings of
-   post1448.sh in the environment (see its header: PAT, R, FIRST, PIC, WINS, EYES, HEDGE=0, FLABEL=F, GB, REF=-,
-   EZOOM=3). chain1448.sh caps this task at 3 jobs over all `*.ran`.
-   grain1448.py has the hedgehog's windows fixed (FUR, SIGN, LEAVES, EYES): give it the cheek window for the face.
-3. Hedgehog rows of job 634: look at crops/eyes-s44.jpg (at most 1600 px wide; downscale) before a number, then
-   `head -c 1500` of headturn/j1/ROWS.txt. table1448.py takes an arm's first clip as its cold one (dropped from
-   the warm seconds): check against `renders.jsonl` order. Then delete the measured lossless frames
-   (`rm /home/smarton/fasth3/data/t1448/out/srv/srv-ex4fl-10-<...>.yuv`, each path literal).
-4. Step 4: note `ROWS fast-stream face` (at most 3 parts under 1,100 characters; table path in the note; `du -sh
-   /home/smarton/fasth3/data/t1448`; the gap, reconcile and model-card lines; saturation rows for task 1449).
-5. Step 5: an arm that holds on both scenes gets the chained test (driver tokens `...-c1` to `-c4`, each made from
-   the previous clip's last frame) beside F and S, then its keys to sulphur (`ttp note --to sulphur`, ends with
+1. Step 4 (one run, at most 2 pictures looked at):
+   a. `head -c 1500 /home/smarton/fasth3/private/fast-vs-full/headturn/j1/ROWS.txt` (hedgehog rows of job 634).
+      table1448.py takes an arm's first clip as its cold one: check against the seconds above.
+   b. Face: check `cat tt-project/t1448/seq-face.done`, `tail -3 tt-project/t1448/face.results`, and the list of
+      face records (`ls /home/smarton/fasth3/data/t1448/out/srv/srv-fafl-*.json`). Look at fa-first.png (1344 px wide:
+      picture 1 of 2). If it is no close-up face with skin texture and mouth lines, say so in the note and change the
+      prompt; else append 'FACE WINDOWS' (cheek, mouth, eyes) to the rule file and record its sha256.
+   c. Run the read step for the face: post1448.sh with the face settings in the environment (see its header: PAT, R,
+      FIRST, PIC, WINS, EYES, HEDGE=0, FLABEL=F, GB, REF=-, EZOOM=3); grain1448.py has the hedgehog's windows fixed
+      (FUR, SIGN, LEAVES, EYES): give it the cheek window. Detached (`ttp detach`), about 35 s a clip.
+   d. Look at one 3x crops picture (eyes and mouth beside the start picture; picture 2 of 2), then the note
+      `ROWS fast-stream face` (at most 3 parts under 1,100 characters; table path; `du -sh
+      /home/smarton/fasth3/data/t1448`; the gap, reconcile and model-card lines; saturation rows for task 1449).
+   e. Delete the measured lossless frames (each path literal, after looking at the list).
+2. Step 5: an arm that holds on both scenes gets the chained test (driver tokens `...-c1` to `-c4`; for the face the
+   last picture stays fa-last.png) beside F and S, then its keys to sulphur (`ttp note --to sulphur`, ends with
    [Authored by AI]). None holds: rows only, the coordinator decides.
 
 ## Facts worth keeping
@@ -65,6 +59,7 @@ Spec was replaced at 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, c
   `srv`, weights v1t; same as 1422's, so its S and F hedgehog clips stand.
 - Reference rows (1422, hedgehog): S dip -11.4 % at 10.2 s; F -21.0 % at 6.7 s, flicker fur/sign/leaves
   1.170/0.453/0.387, kept background 0.757, grain 1.083 of S, saturation 3-5 % over S.
+- Job 634 timing: 350 s for load + 19 clips; the first two-pass first+last clip cold 89.5 s.
 - Timing (1422 job 454): full forward 1.885 s, small 0.635 s, the refine's first forward 2.31 s, fixed stages
   2.41 s, load 84 s, first cold clip about 70 s. Estimates: 3+2 8.6 s (over 8.0), 4+1 7.3 s, 2+2 7.9-8.05 s,
   3+1 at 0.2 6.7 s, one pass of 3 7.9-8.0 s.
