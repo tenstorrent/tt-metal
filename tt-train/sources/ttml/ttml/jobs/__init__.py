@@ -28,6 +28,10 @@ by name:
 
 Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.jobs.plugins``).
 
+A preset (``ttml.jobs.presets``) is how to train a model on a kind of hardware with a method: the config's mesh,
+runner and precision, and the limits it was run at. ``apply_preset(name, job)`` lays a job over one; a plug-in
+registers its own with ``register_preset``.
+
 Note: The component and strategy registries exported here are provisional while the layer-level registries (#71311,
 #71312, #71313) and trainer-registration contract (#71316) are finalized.
 """
@@ -53,6 +57,7 @@ from .model import (
     register_model_provider,
 )
 from .plugins import PluginError, load_plugins, registered_components
+from .presets import Preset, apply_preset, find_presets, get_preset, presets, register_preset
 from .strategies import JobStrategy, PreparedRun, register_strategy
 from .strategies.sft import LossSettings, SFTSettings, register_loss
 
@@ -72,16 +77,22 @@ __all__ = [
     "ModelSettings",
     "PluginError",
     "PreparedRun",
+    "Preset",
     "RunSettings",
     "SFTSettings",
     "TrainingJob",
+    "apply_preset",
     "dataset_provider_names",
     "export_training_checkpoint",
+    "find_presets",
+    "get_preset",
     "load_plugins",
+    "presets",
     "read_config",
     "register_dataset_provider",
     "register_loss",
     "register_model_provider",
+    "register_preset",
     "register_strategy",
     "registered_components",
 ]

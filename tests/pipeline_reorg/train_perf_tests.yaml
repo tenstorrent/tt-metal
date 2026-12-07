@@ -122,3 +122,13 @@
   owner_id: U097SNVC49E # mmilosevic
   team: train
   budget_type: perf
+
+- name: "Training presets at their limits (p150)"
+  cmd: TT_TRAINING_DEVICE_TYPE=p150 python -m pytest tt-train/tests/e2e/test_training_presets.py
+  skus:
+    bh_p150b_civ2:
+      timeout: 45
+  category: finetuning
+  owner_id: U097SNVC49E # mmilosevic
+  team: train
+  budget_type: perf
