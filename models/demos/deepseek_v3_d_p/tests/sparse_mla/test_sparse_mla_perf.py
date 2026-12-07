@@ -64,8 +64,8 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 MODES = ("untraced", "traced")
 # Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
-# untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, TT_METAL_SHM_TRACKING_DISABLED=1, one pytest
-# process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
+# untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, one pytest process per
+# model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
 # traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
 # subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
