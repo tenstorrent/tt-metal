@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
     constexpr uint32_t weight_tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
     constexpr uint32_t routing_stride = get_named_compile_time_arg_val("routing_stride");  // bytes per table
+    constexpr uint32_t weight_cost = get_named_compile_time_arg_val("weight_cost");        // expert_plan.hpp
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto counts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -102,7 +103,7 @@ void kernel_main() {
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     cbplan.reserve_back(1);
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
-    const uint32_t units = expert_plan::make_plan<unit_tiles>(experts, num_cores, me, plan + 1);
+    const uint32_t units = expert_plan::make_plan<unit_tiles>(experts, weight_cost, num_cores, me, plan + 1);
     ASSERT(units <= plan_capacity);
     plan[0] = units;
     asm volatile("fence" ::: "memory");  // the plan's stores reach L1 before the page is handed on

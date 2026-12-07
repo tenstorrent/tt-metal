@@ -45,17 +45,20 @@ constexpr uint32_t CB_ROW_IDS = tt::CBIndex::c_8;
 constexpr uint32_t CB_OUT = tt::CBIndex::c_16;
 
 constexpr uint32_t PLAN_UNIT_WORDS = 4;  // expert_plan::kUnitWords
-constexpr uint32_t PLAN_WEIGHT_COST = 6;  // expert_plan::kWeightCost
+// The deal's cost of one weight pass (a unit), in row tiles (expert_plan.hpp): the per-unit time beyond its row tiles'
+// matmuls (the first weight block's latency, x's tilize, the output's untilize), measured on Blackhole at HiFi2.
+constexpr uint32_t PLAN_WEIGHT_COST = 3;
 
-// Units one core can get, at most (the plan page's capacity). With budget B a core runs at most min(E, B) pieces and
-// B row tiles, so at most min(E, B) + B / unit_tiles units. The greedy deal leaves a core only with less than half
-// its budget left, so any B >= 2 * cost / (ncores - 1) + 1 fits, and the smallest fitting budget is no larger.
+// Units one core can get, at most (the plan page's capacity). The deal's budget B is at most the cost of all row tiles
+// and weight passes (one more per split, ncores at most) over the cores plus one piece's cost; a core holds at most
+// min(E, B / (w + 1)) pieces and B row tiles, so at most min(E, B / (w + 1)) + B / unit_tiles + 1 units.
 uint32_t plan_capacity(uint32_t experts, uint32_t max_tiles_per_expert, uint32_t unit_tiles, uint32_t ncores) {
+    const uint64_t w = PLAN_WEIGHT_COST;
     const uint64_t tiles = static_cast<uint64_t>(experts) * max_tiles_per_expert;
-    const uint64_t pieces = experts + (tiles + unit_tiles - 1) / unit_tiles;
-    const uint64_t cost = tiles + PLAN_WEIGHT_COST * pieces;
-    const uint64_t budget = ncores > 1 ? 2 * cost / (ncores - 1) + 1 : cost + PLAN_WEIGHT_COST + 1;
-    return static_cast<uint32_t>(std::min<uint64_t>(experts, budget) + (budget + unit_tiles - 1) / unit_tiles + 1);
+    const uint64_t passes = experts + (tiles + unit_tiles - 1) / unit_tiles + ncores;
+    const uint64_t budget = (tiles + w * passes + ncores - 1) / ncores + 2 * (w + 1) + unit_tiles;
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(experts, budget / (w + 1)) + (budget + unit_tiles - 1) / unit_tiles + 1);
 }
 
 uint32_t plan_page_bytes(uint32_t capacity) { return tt::round_up(4 * (1 + PLAN_UNIT_WORDS * capacity), 64); }
@@ -180,6 +183,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"row_index_bytes", row_index_bytes},
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
+        {"weight_cost", PLAN_WEIGHT_COST},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
     };
 

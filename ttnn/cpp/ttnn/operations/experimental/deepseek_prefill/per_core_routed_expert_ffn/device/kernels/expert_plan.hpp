@@ -5,15 +5,11 @@
 // The deal of the routed rows over the cores, run on device from the token counts (every core runs the same deal and
 // keeps its own share, so the host never reads the counts).
 //
-// Expert e has t_e = ceil(rows_e / 32) row tiles. A core's cost is its row tiles plus wcost per expert piece it runs
-// (the piece's weights are read once per unit of at most unit_tiles row tiles: the DRAM traffic). The experts are
-// walked in order and dealt greedily to cores of budget B: an expert that fits in the current core's remainder goes
-// there whole; one that does not is split (the current core filled up) only if at least half the budget is left,
-// else it starts on the next core. B is the smallest budget for which the deal needs at most ncores cores. Each core
-// thus runs whole experts or a few large slices of one.
-//
-// Two weight costs are tried: 0 (row tiles balanced, more weight reads) and kWeightCost (whole experts, fewer
-// reads); the deal with the lower kBalanceWeight * (most row tiles on a core) + (units: weight passes) is kept.
+// Expert e has t_e = ceil(rows_e / 32) row tiles. A piece of k row tiles of one expert on one core costs
+// k + w * ceil(k / unit_tiles): its row tiles plus w per weight pass (a unit of at most unit_tiles row tiles). The
+// experts are walked in order and cores are filled to a budget B, an expert split wherever a core is full; B is the
+// smallest budget for which the deal needs at most ncores cores. So every core's cost is within about one weight pass
+// of the others'.
 
 #pragma once
 
@@ -21,9 +17,7 @@
 
 namespace expert_plan {
 
-constexpr uint32_t kUnitWords = 4;     // local expert, first output row, row tiles, valid rows
-constexpr uint32_t kWeightCost = 6;    // deal cost of one weight pass, in row tiles
-constexpr uint32_t kBalanceWeight = 20;
+constexpr uint32_t kUnitWords = 4;  // local expert, first output row, row tiles, valid rows
 
 // Tables in this RISC's L1, written by it (not by the NoC), so plain loads.
 struct Experts {
@@ -33,46 +27,41 @@ struct Experts {
     uint32_t count;
 };
 
-// Cores the deal with budget B needs. With record, core me's units go to out (*nunits: their count). Without, stats
-// (if given) gets [most row tiles on a core, total units].
+template <uint32_t unit_tiles>
+FORCE_INLINE uint32_t piece_cost(uint32_t k, uint32_t w) {
+    return k + w * ((k + unit_tiles - 1) / unit_tiles);
+}
+
+// Cores the deal with budget B needs (B >= piece_cost(1)). With record, core me's units go to out (*nunits: their
+// count).
 template <bool record, uint32_t unit_tiles>
 uint32_t deal(
     const Experts& ex,
-    uint32_t wcost,
+    uint32_t w,
     uint32_t budget,
     uint32_t ncores,
     uint32_t me,
     volatile tt_l1_ptr uint32_t* out,
-    uint32_t* nunits,
-    uint32_t* stats = nullptr) {
+    uint32_t* nunits) {
     uint32_t core = 0, rem = budget, units = 0;
-    uint32_t core_tiles = 0, tiles_max = 0, units_all = 0;
-    const auto cost = [&](uint32_t k) { return k + wcost * ((k + unit_tiles - 1) / unit_tiles); };
     for (uint32_t e = 0; e < ex.count; ++e) {
-        uint32_t t = ex.tiles[e];
-        uint32_t off = 0;
+        uint32_t t = ex.tiles[e], off = 0;
         while (t > 0) {
-            uint32_t take;
-            if (cost(t) <= rem) {
-                take = t;
-            } else if (rem >= wcost + 1 && 2 * rem >= budget) {
-                take = rem - wcost;
-                while (take > 1 && cost(take) > rem) {
-                    --take;
-                }
-            } else {
+            if (piece_cost<unit_tiles>(1, w) > rem) {
                 ++core;
                 rem = budget;
-                core_tiles = 0;
-                if (budget < wcost + 1) {
-                    return 0xFFFFFFFFu;  // a budget below one piece's cost never fits
-                }
-                if constexpr (!record) {
-                    if (core >= ncores) {
-                        return ncores + 1;
+                if constexpr (record) {
+                    if (core > me) {
+                        *nunits = units;
+                        return core;
                     }
+                } else if (core >= ncores) {
+                    return ncores + 1;
                 }
-                continue;
+            }
+            uint32_t take = t < rem ? t : rem;
+            while (piece_cost<unit_tiles>(take, w) > rem) {
+                --take;
             }
             if constexpr (record) {
                 if (core == me) {
@@ -88,84 +77,51 @@ uint32_t deal(
                         u[3] = left < mt * 32 ? left : mt * 32;
                         ++units;
                     }
-                } else if (core > me) {
-                    *nunits = units;
-                    return core;
                 }
-            } else {
-                core_tiles += take;
-                tiles_max = core_tiles > tiles_max ? core_tiles : tiles_max;
-                units_all += (take + unit_tiles - 1) / unit_tiles;
             }
             off += take;
             t -= take;
-            rem -= cost(take);
-            if (rem <= wcost) {
-                ++core;
-                rem = budget;
-                core_tiles = 0;
-            }
+            rem -= piece_cost<unit_tiles>(take, w);
         }
     }
     if constexpr (record) {
         *nunits = units;
-    } else if (stats != nullptr) {
-        stats[0] = tiles_max;
-        stats[1] = units_all;
     }
     return core + (rem < budget ? 1 : 0);
 }
 
-// Smallest budget whose deal fits on ncores cores for weight cost w (gallop up from the lower bound, then bisect).
+// This core's units into out (weight cost w per weight pass); returns their count.
 template <uint32_t unit_tiles>
-uint32_t smallest_budget(const Experts& ex, uint32_t total, uint32_t w, uint32_t ncores, uint32_t* stats) {
-    uint32_t pieces = 0;
+uint32_t make_plan(const Experts& ex, uint32_t w, uint32_t ncores, uint32_t me, volatile tt_l1_ptr uint32_t* out) {
+    uint32_t total = 0;
     for (uint32_t e = 0; e < ex.count; ++e) {
-        pieces += (ex.tiles[e] + unit_tiles - 1) / unit_tiles;
+        total += piece_cost<unit_tiles>(ex.tiles[e], w);
+    }
+    if (total == 0) {
+        return 0;
     }
     uint32_t unused = 0;
-    const auto fits = [&](uint32_t b, uint32_t* s) {
-        return deal<false, unit_tiles>(ex, w, b, ncores, 0, nullptr, &unused, s) <= ncores;
+    const auto fits = [&](uint32_t b) {
+        return deal<false, unit_tiles>(ex, w, b, ncores, 0, nullptr, &unused) <= ncores;
     };
-    uint32_t lo = (total + pieces * w + ncores - 1) / ncores, hi = total + pieces * w + w + 1;
-    for (uint32_t step = 1; lo + step < hi; step = 2 * step + 1) {
-        if (fits(lo + step - 1, nullptr)) {
-            hi = lo + step - 1;
-            break;
-        }
-        lo = lo + step;
+    // smallest fitting budget: gallop up from the lower bound, then bisect
+    uint32_t lo = (total + ncores - 1) / ncores;
+    lo = lo > piece_cost<unit_tiles>(1, w) ? lo : piece_cost<unit_tiles>(1, w);
+    uint32_t hi = lo;
+    for (uint32_t step = 1; !fits(hi); step *= 2) {
+        lo = hi + 1;
+        hi += step;
     }
     while (lo < hi) {
         const uint32_t mid = (lo + hi) / 2;
-        if (fits(mid, nullptr)) {
+        if (fits(mid)) {
             hi = mid;
         } else {
             lo = mid + 1;
         }
     }
-    // the deal is not strictly monotonic in the budget: never return one that needs more cores than there are
-    while (!fits(lo, stats)) {
-        ++lo;
-    }
-    return lo;
-}
-
-// This core's units into out; returns their count.
-template <uint32_t unit_tiles>
-uint32_t make_plan(const Experts& ex, uint32_t ncores, uint32_t me, volatile tt_l1_ptr uint32_t* out) {
-    uint32_t total = 0;
-    for (uint32_t e = 0; e < ex.count; ++e) {
-        total += ex.tiles[e];
-    }
-    if (total == 0) {
-        return 0;
-    }
-    uint32_t s0[2], s1[2];
-    const uint32_t b0 = smallest_budget<unit_tiles>(ex, total, 0, ncores, s0);
-    const uint32_t b1 = smallest_budget<unit_tiles>(ex, total, kWeightCost, ncores, s1);
-    const bool pick0 = kBalanceWeight * s0[0] + s0[1] <= kBalanceWeight * s1[0] + s1[1];
     uint32_t units = 0;
-    deal<true, unit_tiles>(ex, pick0 ? 0 : kWeightCost, pick0 ? b0 : b1, ncores, me, out, &units);
+    deal<true, unit_tiles>(ex, w, hi, ncores, me, out, &units);
     return units;
 }
 
