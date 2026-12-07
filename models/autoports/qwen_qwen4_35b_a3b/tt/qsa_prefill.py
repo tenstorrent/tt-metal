@@ -143,10 +143,11 @@ class QsaPrefill:
         self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
         # _bits_shape; default since l1m_serve262k_b (262K rand: selection exact 32/32, pcc 0.999596 = unpadded)
         self.bits_pad = os.environ.get("QSA_PF_BITS_PAD", "1") == "1"
-        #   QSA_PF_KVTILE=1   (opt-in until gated) the dense K / V gather as one kernel (qsa_pf_kvtile.cpp: paged rows ->
+        #   QSA_PF_KVTILE     (default 1 since l1m_kvtile: bytes equal to the unfused gather at 32K / 100003 / 262K / 1M
+        #                     with a permuted block table; 262K rand selection unchanged) the dense K / V gather as one kernel (qsa_pf_kvtile.cpp: paged rows ->
         #                     K, V TILE) instead of zeros + row gather + to_layout + 2 slices (~1 s per call at 1M);
         #                     QSA_PF_KVTILE_CHECK=1 also runs the unfused path and asserts the same bytes
-        self.kvtile = os.environ.get("QSA_PF_KVTILE", "0") == "1"
+        self.kvtile = os.environ.get("QSA_PF_KVTILE", "1") == "1"
         self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
