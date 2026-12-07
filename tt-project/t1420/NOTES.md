@@ -121,7 +121,7 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   sha256 over the tree's rows (condition, video, audio) 09bc2db757381a3d87dfaed6949fffd7afaa0e25f3fd2a3bcd2fac520aa523ba;
   video (1,24,32,48,84) 5c0f495aef4534ba43084516eae0835f3971303b4fa1f2ae04589e673cae6cb5;
   audio 52374fc7a3026b0ccdf24dca1e5064cdeaf40316ad010baef510e1a0d472b49f.
-- seeds 42, 43: made 00:38 PST 12-07 (same script, one thread; `scratch-tmp/noise4243.sh` in the data folder), the chain
+- seeds 42, 43: made 00:31 PST 12-07 (same script, one thread; `scratch-tmp/noise4243.sh` in the data folder), the chain
   finds them on disk. Rows sha256 (video / audio / condition):
   seed 42 983304346682b242d05f32eb45aea64fd0d0208f5c305ac8470df7d7cad0ffe3 /
   bb0049736757635b6fd6f67f958c2cceda992f136480159570327cddb92784c0 /
@@ -136,7 +136,7 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   three seeds (the json keeps the first 16 hex). The condition (keyframe) noise is not in the twins' json: not compared
   directly; it is drawn first from the same generator and the video draw after it matches, so it is very likely equal.
 - Run 5119's scratch files in /tmp (`/tmp/t1420-*`, 12 files) were moved to `/home/smarton/fasth3/data/t1420/scratch-tmp/`
-  at 00:35 PST 12-07; nothing of this task is left in /tmp.
+  at 00:30 PST 12-07; nothing of this task is left in /tmp.
 
 ## Known so far
 - gpu-check: blx04 has no NVIDIA GPU (note 22:22 PST 12-06).
