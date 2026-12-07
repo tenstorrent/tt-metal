@@ -632,14 +632,22 @@ constexpr bool matmul_fe_main_math() {
 #endif
 
 #ifdef TRISC_MATH
-// Pinned to 0 here: the LoFi threshold (kt 3) lands in #68583.
 // The smallest kt_dim from which a plain call that runs main's math because the front end sees no constant block takes
 // the row form (0: never), outside size mode: LoFi half sync from kt 3 (kt <= 2 loses to the row path's per-call
 // cost), and never in a kernel whose plain calls can take direction 3 (matmul_kernel_lofi_mix: those run the tile executor).
 // The init and the calls receive the same kt_dim.
 template <std::uint32_t llk_dir, bool row_mop_on, std::uint32_t kt_key>
 constexpr std::uint32_t matmul_fe_rowform_min_kt() {
-    return 0;
+    if constexpr (
+        llk_dir != 0 || row_mop_on || kt_key != 0 || DST_SYNC_MODE != DstSync::SyncHalf || LLK_SIZE_MODE ||
+        matmul_fe_mark::is_used_d<8, std::integral_constant<std::uint32_t, kt_key>>(0) ||
+        matmul_kernel_lofi_mix(unpack_src_format, MM_THROTTLE != 0)) {
+        return 0;
+    } else if constexpr (MATH_FIDELITY == MathFidelity::LoFi) {
+        return 3;
+    } else {
+        return 0;
+    }
 }
 #endif
 
@@ -1143,7 +1151,10 @@ ALWI void matmul_block_init(
     constexpr std::uint32_t kt_key = 0;
     constexpr char row_mop_form =
         keyed ? llk_matmul_row_mop_form<row_mop, kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
-    constexpr bool row_mop_on = false;
+    constexpr bool row_mop_on =
+        keyed && row_mop && row_mop_form == 0 &&
+        !llk_matmul_main_cell<block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() &&
+        !llk_matmul_row_mop_off<block_rt, block_ct, block_kt, in0_format, in1_format, out_format>();
     constexpr std::uint32_t unpack_ttsync =
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
@@ -1265,7 +1276,10 @@ ALWI void matmul_block(
     constexpr std::uint32_t kt_key = 0;
     constexpr char row_mop_form =
         keyed ? llk_matmul_row_mop_form<row_mop, kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
-    constexpr bool row_mop_on = false;
+    constexpr bool row_mop_on =
+        keyed && row_mop && row_mop_form == 0 &&
+        !llk_matmul_main_cell<block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() &&
+        !llk_matmul_row_mop_off<block_rt, block_ct, block_kt, in0_format, in1_format, out_format>();
     constexpr std::uint32_t unpack_ttsync =
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
@@ -1306,8 +1320,9 @@ ALWI void matmul_block(
  *   for (k = 0; k < k_steps; k++) matmul_block(in0, in1, i0 + k, i1 + k * in1_k_stride, idst, transpose, ct, rt, kt);
  *
  * which is the inner-dimension loop of a block matmul whose in0 block is row-major with kt_dim tiles per row and
- * whose in1 block is row-major with in1_k_stride tiles per row. The unpacker unpacks the k_steps in0/in1 sets and the
- * math thread runs them in one LLK call. With row_mop (Blackhole) and a single reuse row (rt_dim == 1, or
+ * whose in1 block is row-major with in1_k_stride tiles per row. Without row_mop (Blackhole) it runs those k_steps
+ * matmul_block calls, one unpack and one math call each, with the forms the init selected; with row_mop the unpacker
+ * unpacks the k_steps in0/in1 sets and the math thread runs them in one LLK call; with a single reuse row (rt_dim == 1, or
  * ct_dim == 1) it writes the DEST offset once for all steps and runs one MOP per step with nothing between the runs.
  *
  * Template parameter row_mop: as at matmul_block_init (default false).
@@ -1343,7 +1358,7 @@ ALWI void matmul_block_k(
     std::uint32_t k_steps,
     std::uint32_t in1_k_stride,
     std::uint32_t call_line = __builtin_LINE()) {
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE)
     if constexpr (row_mop) {
         matmul_block_main_row_mop(
             in0_cb_id,
@@ -1358,10 +1373,23 @@ ALWI void matmul_block_k(
             k_steps,
             in1_k_stride,
             call_line);
-        return;
+    } else {
+        // the plain init ran this layer's form: its block, one step at a time
+        for (std::uint32_t k = 0; k < k_steps; k++) {
+            matmul_block<false>(
+                in0_cb_id,
+                in1_cb_id,
+                in0_tile_index + k,
+                in1_tile_index + k * in1_k_stride,
+                idst,
+                transpose,
+                ct_dim,
+                rt_dim,
+                kt_dim,
+                call_line);
+        }
     }
-#endif
-#ifndef ARCH_QUASAR
+#elif !defined(ARCH_QUASAR)
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
     UNPACK(({
@@ -1370,12 +1398,7 @@ ALWI void matmul_block_k(
                 in0_cb_id, in1_cb_id, in0_tile_index + k, in1_tile_index + k * in1_k_stride, ct_dim, rt_dim, kt_dim);
         }
     }));
-#ifdef ARCH_BLACKHOLE
-    // Dynamic throttling is only available on Blackhole architecture
-    MATH((matmul_block_math_dynamic_throttle<row_mop>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, k_steps)));
-#else
     MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim, k_steps)));
-#endif
 #else
     // Quasar's block matmul has no K steps: the matmul_block loop
     for (std::uint32_t k = 0; k < k_steps; k++) {
