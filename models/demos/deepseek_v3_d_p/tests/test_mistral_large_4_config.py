@@ -23,7 +23,9 @@ from models.demos.common.prefill.adapter import (
     get_adapter,
 )
 from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
@@ -296,3 +298,70 @@ def test_allocate_kv_cache_refuses_until_kv_sharing_has_a_layout(expect_error):
     adapter = get_adapter("mistral_large_4")
     with expect_error(NotImplementedError, "tt_metal_tracker-5nmd.2.7"):
         adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=None, params=_params())
+
+
+# ---------------------------------------------------------------------------------------------------
+# ttMLA itself refuses what it does not compute, so a layer built straight from the config (not through
+# adapter.build_runtime) cannot run as a different layer.
+# ---------------------------------------------------------------------------------------------------
+def _direct_q_only_config():
+    """The model's config with the features ttMLA lacks switched off: what is left is direct Q."""
+    config = mistral_large_4_hf_config()
+    config.ssmax_scaling = False
+    config.lerope = False
+    return config
+
+
+@pytest.mark.parametrize(
+    "layer_idx, edit, item",
+    [
+        (0, lambda c: setattr(c, "ssmax_scaling", True), "5nmd.2.8"),
+        (0, lambda c: setattr(c, "lerope", True), "5nmd.2.8"),
+        (3, lambda c: None, "5nmd.2.6"),  # a NoPE layer
+        # Layer 39 reads layer 35's KV; marked as a RoPE layer here so only that refusal is left.
+        (39, lambda c: setattr(c, "no_rope_layers", [1] * MistralLarge4Config.NUM_LAYERS), "5nmd.2.7"),
+    ],
+    ids=["ssmax", "lerope", "nope_layer", "kv_shared_layer"],
+)
+def test_tt_mla_refuses_each_pending_feature(expect_error, layer_idx, edit, item):
+    config = _direct_q_only_config()
+    edit(config)
+    with expect_error(NotImplementedError, item):
+        ttMLA.check_supported(config, layer_idx, has_indexer=False, tp_factor=4)
+
+
+def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
+    config = _direct_q_only_config()
+    ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
+    with expect_error(NotImplementedError, "5nmd.2.9"):
+        ttMLA.check_supported(config, 0, has_indexer=True, tp_factor=4)
+    with expect_error(ValueError, "tp_factor > 1"):
+        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=1)
+    config.mla_merge_qkv_a = True
+    with expect_error(ValueError, "mla_merge_qkv_a"):
+        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
+
+
+def test_tt_mla_constructor_refuses_the_model_config(expect_error):
+    """The check is in the constructor and the cache build, before either touches a device: the full model config
+    (SSMax and LeRoPE on) builds no layer."""
+    mesh = types.SimpleNamespace(shape=(4, 4), arch=lambda: None)
+    with expect_error(NotImplementedError, "5nmd.2.8"):
+        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=0, has_indexer=False)
+    with expect_error(NotImplementedError, "5nmd.2.8"):
+        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 0, 2560, has_indexer=False)
+
+
+def test_tt_mla_check_leaves_q_lora_models_alone():
+    """GLM-5.3 (q_lora_rank set, none of the Mistral-only fields) passes dense and sparse, at any TP."""
+    config = glm_5_3_hf_config()
+    for has_indexer in (False, True):
+        for tp_factor in (1, 4):
+            ttMLA.check_supported(config, 0, has_indexer=has_indexer, tp_factor=tp_factor)
+
+
+def test_direct_q_weight_names():
+    assert ttMLA.weight_names() == ttMLA.MLA_WEIGHT_NAMES
+    direct = ttMLA.weight_names(direct_q=True)
+    assert "q_proj" in direct and not set(direct) & set(ttMLA.Q_LORA_WEIGHT_NAMES)
+    assert set(direct) - {"q_proj"} == set(ttMLA.MLA_WEIGHT_NAMES) - set(ttMLA.Q_LORA_WEIGHT_NAMES)

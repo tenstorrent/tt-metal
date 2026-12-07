@@ -36,7 +36,6 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 # lands a feature removes its entry; build_runtime builds once the tuple is empty.
 PENDING_FEATURES = (
     ("tt_metal_tracker-5nmd.2.4", "checkpoint loader for the consolidated fp8 files and their weight cache"),
-    ("tt_metal_tracker-5nmd.2.5", "direct-Q attention (q_lora_rank is None)"),
     ("tt_metal_tracker-5nmd.2.6", "per-layer NoPE (no_rope_layers)"),
     ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
     ("tt_metal_tracker-5nmd.2.8", "SSMax query scaling and LeRoPE"),

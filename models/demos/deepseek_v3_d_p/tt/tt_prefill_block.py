@@ -118,6 +118,8 @@ class TtPrefillBlock(LightweightModule):
             # every non-gated model's existing cache valid, since only Kimi-K3 sets USE_OUTPUT_GATE.
             has_output_gate=bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)),
             kv_only=kv_only,
+            # Mistral Large 4 states no q_lora (Q_LORA_RANK None); a config without the constant is a q_lora model.
+            direct_q=getattr(model_cfg, "Q_LORA_RANK", 0) is None,
         ):
             return False
         if kv_only:  # a kv_only block loads no FFN norm and no FFN/MoE

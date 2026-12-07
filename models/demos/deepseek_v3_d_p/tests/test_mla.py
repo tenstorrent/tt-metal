@@ -19,9 +19,11 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.common.utility_functions import hf_cache_layer_kv
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_reference
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
+    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
     torus_y_device_params,
@@ -46,6 +48,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     reverse_reorder_tensor_chunks,
     rotated_chip_positions,
 )
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.chunked_prefill_utils import (
@@ -547,8 +550,15 @@ def _run_chunked_prefill(
     tight_cache=False,
     tp_shard_kv=False,
     sp_axis=0,
+    config_weights=None,
+    has_indexer=None,
+    check_chunk=None,
 ):
     """Unified chunked-prefill scenario, decoupled from the reference.
+
+    `config_weights` is a (config, weights) pair that replaces the variant fixtures', for a model with no
+    registered variant weights; `has_indexer` is ttMLA's (None resolves it from the config); `check_chunk`
+    is called as check_chunk(mla_tt, tt_h, chunk_in) before each forward, for a check on one step of it.
 
     `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
     4x4-stage layout, where SP's ring is mesh axis 1.
@@ -637,7 +647,9 @@ def _run_chunked_prefill(
             f"{len(overruns)} iteration(s) pad past it, worst {max(overruns) + chunk_size_global}"
         )
 
-    if use_pretrained:
+    if config_weights is not None:
+        config, weights = config_weights
+    elif use_pretrained:
         # MLA-only fixture: this driver uses nothing but the attention weights, and the full-layer one
         # cannot load Kimi-K3's MXFP4 MoE side.
         config, weights = request.getfixturevalue("pretrained_mla_layer_weights")
@@ -702,6 +714,7 @@ def _run_chunked_prefill(
         layer_num=1,
         # None, not False: False would turn off a sparse variant's dedup.
         tp_shard_kv=True if tp_shard_kv else None,
+        has_indexer=has_indexer,
     )
     rope_setup = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
     indexed_rope = rope_setup.get_rope_tensors_indexed(
@@ -854,6 +867,8 @@ def _run_chunked_prefill(
                     metadata=kv_pad_metadata,
                 )
 
+            if check_chunk is not None:
+                check_chunk(mla_tt, tt_h, chunk_in)
             if determinism_check:
                 # On device (tests/measure/determinism.py): RUNS eager forwards and RUNS replays of a captured one,
                 # each against the first, and the first replay against the first eager run. Collect rather than
@@ -1440,6 +1455,128 @@ def test_mla_chunked_prefill(
         sp_axis=sp_axis,
         **kwargs,
     )
+
+
+# ---------------------------------------------------------------------------------------------------
+# Direct Q (config.q_lora_rank None, Mistral Large 4): q = q_proj(hidden), with no q latent.
+#
+# The layer under test is Mistral Large 4's attention with ONLY its direct-Q difference: dense (no
+# indexer), RoPE on, own KV, no SSMax, no LeRoPE. The other differences are separate features that
+# ttMLA refuses until they exist (ttMLA.check_supported), so the full model config cannot build a
+# layer yet. The CPU side is MLAReference, whose q_lora_rank-None branch is the same q_proj -> heads
+# -> [nope | rope] split as transformers' MistralLarge4TextAttention.
+#
+# Weights are synthetic (the checkpoint's reader is another work item), so this catches a wrong
+# projection, head order or shard order, not numeric sensitivity to the real weights.
+_ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, moe_fabric_payload(MistralLarge4Config))
+# (hidden_size, num_attention_heads, chunk, valid tokens per chunk). "reduced" runs a full and a
+# half-padded chunk; "ml4" is the model's width, head count and 4x4-stage chunk (640 rows per chip
+# group), with a second chunk that attends to the first through the cache.
+_DIRECT_Q_CASES = {
+    "reduced": (1536, 16, 640, [640, 320]),
+    "ml4": (MistralLarge4Config.EMB_SIZE, MistralLarge4Config.NUM_ATTENTION_HEADS, 2560, [2560, 2560]),
+}
+
+
+# Relative error norm allowed between _q_direct and hidden @ q_proj^T on the host's bf16 weights. Measured 0.0087
+# at both cases (the device holds q_proj as bfloat8_b), so a scale error of 2% or more fails.
+DIRECT_Q_PROJECTION_MAX_REL_ERROR = 0.02
+
+
+def direct_q_config_weights(case):
+    """(config, weights) for a direct-Q case: Mistral Large 4's attention config reduced to its direct-Q
+    difference, and seeded random weights in the HF attention's key names."""
+    hidden_size, num_heads, _, _ = _DIRECT_Q_CASES[case]
+    config = mistral_large_4_hf_config()
+    config.hidden_size = hidden_size
+    config.num_attention_heads = num_heads
+    config.ssmax_scaling = False
+    config.lerope = False
+    config.attention_dropout = 0.0  # read by the reference attention only
+    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    generator = torch.Generator().manual_seed(4)
+
+    def linear(out_features, in_features):
+        return (torch.randn(out_features, in_features, generator=generator) * 0.02).to(torch.bfloat16)
+
+    weights = {
+        "q_proj.weight": linear(num_heads * qk_head_dim, hidden_size),
+        "kv_a_proj_with_mqa.weight": linear(config.kv_lora_rank + config.qk_rope_head_dim, hidden_size),
+        "kv_a_layernorm.weight": torch.ones(config.kv_lora_rank, dtype=torch.bfloat16),
+        "kv_b_proj.weight": linear(num_heads * (config.qk_nope_head_dim + config.v_head_dim), config.kv_lora_rank),
+        "o_proj.weight": linear(hidden_size, num_heads * config.v_head_dim),
+    }
+    return config, weights
+
+
+def _check_direct_q_projection(mla_tt, tt_h, chunk_in, q_proj_weight):
+    """_q_direct against hidden @ q_proj^T on the host: each TP rank must hold its own heads' columns, summed over
+    every rank's slice of the hidden state. PCC alone would pass a scaled result, so the error norm is bounded too."""
+    mesh_device = mla_tt.mesh_device
+    concat_dims = [None, None]
+    concat_dims[mla_tt.tp_axis] = -1
+    concat_dims[mla_tt.sp_axis] = -2
+    tt_q = mla_tt._q_direct(tt_h)
+    q = ttnn.to_torch(
+        tt_q, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=concat_dims, mesh_shape=mesh_device.shape)
+    ).to(torch.float32)[0, 0]
+    ttnn.deallocate(tt_q)
+    expected = chunk_in.to(torch.float32) @ q_proj_weight.to(torch.float32).T
+    assert q.shape == expected.shape, f"q {tuple(q.shape)} vs hidden @ q_proj^T {tuple(expected.shape)}"
+    _, msg = assert_with_pcc(expected, q, 0.9999)
+    rel = ((q - expected).norm() / expected.norm()).item()
+    logger.info(f"  direct-Q projection: PCC {msg}, relative error {rel:.5f}")
+    assert rel < DIRECT_Q_PROJECTION_MAX_REL_ERROR, f"direct-Q projection relative error {rel:.5f}"
+
+
+# One 4x4 prefill stage (a Galaxy tray half) as Mistral Large 4 lays it out: SP=4 on the axis-0 line,
+# TP=4 on the axis-1 ring, the fabric opened at the model's packet size.
+@pytest.mark.parametrize(
+    "mesh_device,device_params",
+    [
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=_ML4_FABRIC_PAYLOAD, **_CHUNKED_DEVICE_PARAMS),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4-sp0",
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "case,check",
+    [("reduced", "accuracy"), ("ml4", "accuracy"), ("ml4", "determinism")],
+    ids=["reduced-accuracy", "ml4-accuracy", "ml4-determinism"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_direct_q_chunked_prefill(request, mesh_device, device_params, case, check):
+    """Direct-Q ttMLA on device against the CPU MLA reference: the q_proj projection itself (first chunk), the
+    attention output of every chunk and the KV cache; or, for `determinism`, repeated eager and replayed forwards."""
+    _, _, chunk, iters_isl = _DIRECT_Q_CASES[case]
+    config, weights = direct_q_config_weights(case)
+    checked = []
+
+    def check_first_chunk(mla_tt, tt_h, chunk_in):
+        if not checked:
+            _check_direct_q_projection(mla_tt, tt_h, chunk_in, weights["q_proj.weight"])
+            checked.append(True)
+
+    accuracy = check == "accuracy"
+    _run_chunked_prefill(
+        request,
+        mesh_device,
+        iters_isl=iters_isl,
+        reference="cpu" if accuracy else None,
+        chunk_size_global=chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        determinism_check=not accuracy,
+        sp_axis=0,
+        config_weights=(config, weights),
+        has_indexer=False,
+        check_chunk=check_first_chunk if accuracy else None,
+    )
+    assert checked or not accuracy, "the direct-Q projection check did not run"
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 1)], ids=["8x1"], indirect=True)
