@@ -64,6 +64,9 @@ def _pf_opts():
 
 PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
+# QWEN4_DECODE_ASYNC_READ=1: decode() queues a non-blocking read of its output right behind the step (read_tokens waits
+# on its event), so the read of step N does not queue behind step N + 1 (served 1 user: the host gap)
+ASYNC_READ = os.environ.get("QWEN4_DECODE_ASYNC_READ", "0") == "1"
 
 
 def _l1_allocated(mesh) -> int:
@@ -1453,11 +1456,17 @@ class Qwen4Generator:
         k = self.out_i % NOUT
         self.out_i += 1
         self.copier.copy(st.decode.t, self.out_bufs[k], self.out_tbl, 64, 64, 64)  # rows -> step N's output buffer
+        rd = None
+        if sampling is not None and ASYNC_READ:
+            # the read of step N's output is queued right behind step N (before step N + 1's replay): read_tokens waits
+            # on its event while step N + 1 runs. A blocking read in read_tokens would queue behind N + 1, and the device
+            # would idle through the read plus the host's work between the read and step N + 2's submit
+            rd = (self.out_bufs[k].cpu(blocking=False), ttnn.record_event(self.mesh, 0))
         active = [i for i in range(nb) if self.pos[i] >= 0]
         for i in active:
             self.pos[i] += 1
         self.timing["decode_steps"] += 1
-        return dict(k=k, nb=nb, active=active, logits=None if sampling is not None else self._logits(nb))
+        return dict(k=k, nb=nb, active=active, rd=rd, logits=None if sampling is not None else self._logits(nb))
 
     def _logits(self, nb):
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
@@ -1470,5 +1479,10 @@ class Qwen4Generator:
         """sampled tokens [nb] of the step `h` (blocking read of its output buffer)"""
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 
-        rows = ttnn.to_torch(ttnn.get_device_tensors(self.out_bufs[h["k"]])[0]).to(torch.int64) & 0xFFFFFFFF
+        rd = h.get("rd")
+        if rd is not None:  # the non-blocking read decode() queued behind this step
+            ttnn.event_synchronize(rd[1])
+            rows = ttnn.to_torch(ttnn.get_device_tensors(rd[0])[0]).to(torch.int64) & 0xFFFFFFFF
+        else:
+            rows = ttnn.to_torch(ttnn.get_device_tensors(self.out_bufs[h["k"]])[0]).to(torch.int64) & 0xFFFFFFFF
         return rows[: h["nb"], HS.S_TOK].clone()
