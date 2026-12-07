@@ -50,6 +50,7 @@
 #include "device/device_manager.hpp"
 #include <experimental/fabric/control_plane.hpp>
 #include <experimental/fabric/topology_mapper.hpp>
+#include <experimental/fabric/physical_system_descriptor.hpp>
 #include <experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
@@ -168,38 +169,28 @@ MeshCoordinate compute_system_mesh_offset(const MeshDeviceView& view, const Syst
 }
 
 int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fabric::FabricNodeId& fabric_node_id) {
-    // Resolve through the topology mapper, whose (mesh id, host rank) -> MPI rank lookup is what the control plane
-    // fills get_global_logical_bindings() from.
+    // The chip's own owner: the physical node the topology mapper placed this chip on, then the MPI rank that the
+    // mapper's physical system descriptor records for the ASIC at that node, which is where the mapper takes each
+    // chip's rank from. Not the mapper's (mesh id, host rank) lookup, which the control plane fills
+    // get_global_logical_bindings() from: for a host rank no process declared, that lookup falls back to the rank of
+    // another chip of the mesh, and the bindings it fills cannot tell the difference.
     //
-    // For a host rank that no process declared, that lookup does not throw: it falls back to the rank of the first
-    // chip of the host rank's range, then to the rank of any mapped chip of the same mesh, which on a mesh spanning
-    // several hosts can be another host's. So the answer is checked against the control plane's bindings, which hold
-    // one (mesh id, host rank) per MPI rank: a rank bound to another host rank throws. That accepts and rejects the
-    // same cases as inverting the bindings would. It cannot catch every fallback: the control plane fills the bindings
-    // from this same lookup, so when two host ranks resolve to one MPI rank, the one written last keeps it.
+    // The ASIC is found by physical node rather than with get_asic_id_from_fabric_node_id: on the factory-descriptor
+    // path the mapper keeps the live ASIC id, which is not the descriptor's own label.
     //
-    // Note the chip id, not a coordinate: get_host_rank_for_chip converts to a parent-mesh
-    // coordinate internally, while a caller's coordinate may be submesh-local. Callers resolve
-    // their coordinate through their own mesh's get_fabric_node_id first, which is what makes the
-    // lookup valid.
+    // Note the fabric node, not a coordinate: a caller's coordinate may be submesh-local, so callers resolve it
+    // through their own mesh's get_fabric_node_id first, which is what makes the lookup valid.
     const auto& topology_mapper = control_plane.get_topology_mapper();
-    const auto host_rank = topology_mapper.get_host_rank_for_chip(fabric_node_id.mesh_id, fabric_node_id.chip_id);
+    const auto& descriptor = topology_mapper.get_physical_system_descriptor();
+    const auto node_id = topology_mapper.find_physical_node_id_from_fabric_node_id(fabric_node_id);
+    const auto asic_id = node_id.has_value() ? descriptor.find_asic_id(*node_id) : std::nullopt;
     TT_FATAL(
-        host_rank.has_value(),
-        "Cannot determine the rank owning chip {} of mesh {}: it has no host rank.",
+        asic_id.has_value(),
+        "Cannot determine the rank owning chip {} of mesh {}: the topology mapper has not mapped it to a chip of the "
+        "physical system.",
         fabric_node_id.chip_id,
         *fabric_node_id.mesh_id);
-    const int mpi_rank = topology_mapper.get_mpi_rank_for_mesh_host_rank(fabric_node_id.mesh_id, *host_rank);
-    const auto& bindings = control_plane.get_global_logical_bindings();
-    const auto binding = bindings.find(distributed::multihost::Rank{mpi_rank});
-    TT_FATAL(
-        binding != bindings.end() && *binding->second.first == *fabric_node_id.mesh_id &&
-            *binding->second.second == **host_rank,
-        "Cannot determine the rank owning chip {} of mesh {}: its host rank {} is not bound to any MPI rank.",
-        fabric_node_id.chip_id,
-        *fabric_node_id.mesh_id,
-        **host_rank);
-    return mpi_rank;
+    return static_cast<int>(descriptor.get_mpi_rank_for_asic(*asic_id));
 }
 
 }  // namespace

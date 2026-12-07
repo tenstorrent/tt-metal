@@ -20,8 +20,8 @@ namespace experimental {
 /// @return The MPI rank that drives the device at `coord`. Coordinates are local to `mesh_device`, so a submesh is
 /// addressed from its own origin. Every rank can ask about every coordinate, including devices other ranks drive and
 /// meshes this rank drives no device of: the answer comes from this process's control plane, with no communication.
-/// Throws if `coord` has the wrong number of dimensions or lies outside the mesh shape, or if the control plane binds
-/// no MPI rank to the coordinate's host rank.
+/// Throws if `coord` has the wrong number of dimensions or lies outside the mesh shape, or if the topology mapper has
+/// not mapped the coordinate's chip to a chip of the physical system.
 ///
 /// The rank is in the world communicator that the mesh's MetalEnv retained when the MetalEnv was constructed: the
 /// current world (DistributedContext::get_current_world()) at that time. It is not a rank in a per-mesh or compute-only
