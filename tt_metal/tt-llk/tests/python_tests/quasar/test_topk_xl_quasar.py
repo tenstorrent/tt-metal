@@ -21,16 +21,18 @@ from helpers.golden_generators import TopKXLGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
+    PerfRunType,
     TopKSortDirection,
     TopKXLChunkBaseMode,
     TopKXLIndexOp,
     TopKXLSortMode,
 )
 from helpers.param_config import parametrize
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
+    LOOP_FACTOR,
     TILE_COUNT,
     TOPK_XL,
     TOPK_XL_QUASAR,
@@ -270,6 +272,7 @@ def _variant_kwargs(
     reinit_after_copy=False,
     move_segment=False,
     presorted=False,
+    loop_factor=1,
 ):
     """Stimulus and TestConfig kwargs for one variant. Returns (kwargs, rows)."""
     tail_elements = K if tail_elements is None else tail_elements
@@ -322,6 +325,7 @@ def _variant_kwargs(
         ],
         runtimes=[
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
+            LOOP_FACTOR(loop_factor),
         ],
         variant_stimuli=StimuliConfig(
             src_A,
@@ -343,13 +347,30 @@ def _variant_kwargs(
 
 def _variant(K, **kwargs):
     config_kwargs, rows = _variant_kwargs(K, **kwargs)
-    return TestConfig(**config_kwargs), rows
+    # Through create_test_or_perf_config, not TestConfig directly: the kernel branches on PERF_RUN_TYPE
+    # in every build, and this is what adds PERF_RUN_TYPE(L1_TO_L1) to the functional templates.
+    config = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs=config_kwargs,
+    )
+    return config, rows
 
 
 def _run(K, **kwargs):
     """Build and run one variant. Returns (words, rows)."""
     config, rows = _variant(K, **kwargs)
     return _words(config.run().result), rows
+
+
+def _run_perf(K, perf_report, run_types, loop_factor, **kwargs):
+    """Time one variant. The config comes from _variant_kwargs, so perf measures what functional checks."""
+    if perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    config_kwargs, _ = _variant_kwargs(K, loop_factor=loop_factor, **kwargs)
+    create_test_or_perf_config(
+        is_perf=True, run_types=list(run_types), test_config_kwargs=config_kwargs
+    ).run(perf_report)
 
 
 def _run_test_topk(
@@ -563,18 +584,30 @@ def _check_mark_neginf(words, K, rows, tail_elements):
     partial_tail=[False, True],
     presorted=PRESORTED,
 )
-def test_topk_xl_classic(K, num_chunks, partial_tail, presorted):
+def test_topk_xl_classic(
+    K,
+    num_chunks,
+    partial_tail,
+    presorted,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
     tail = (K // 2) if partial_tail else K
+    variant = dict(
+        num_chunks=num_chunks, tail_elements=tail, num_rows=2, presorted=presorted
+    )
+    if is_perf:
+        _run_perf(K, perf_report, run_types, loop_factor, **variant)
+        return
     if num_chunks == 1 and partial_tail:
         # Fewer than K valid elements: the survivor keeps -inf lanes, which mark_neginf_indices must invalidate.
-        words, rows = _run(
-            K, num_chunks=1, tail_elements=tail, num_rows=2, presorted=presorted
-        )
+        words, rows = _run(K, **variant)
         _check_mark_neginf(words, K, rows, tail)
         return
-    _run_test_topk(
-        K, num_chunks=num_chunks, tail_elements=tail, num_rows=2, presorted=presorted
-    )
+    _run_test_topk(K, **variant)
 
 
 # signed: distinct values spanning both signs (negative fused keys and fp32 values); random: ties, so only K
@@ -761,15 +794,28 @@ def test_topk_xl_fused_reduce(K, num_chunks, presorted):
 
 @pytest.mark.quasar
 @parametrize(K=[512, 1024, 2048], num_chunks=[2, 4, 32], presorted=PRESORTED)
-def test_topk_xl_fused_e2e(K, num_chunks, presorted):
+def test_topk_xl_fused_e2e(
+    K,
+    num_chunks,
+    presorted,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
     """
     Fused end to end: runtime chunk-id stamp (ids 0 .. num_chunks-1 into bits [15:11]), fused merge/rebuild, one
     row-major global split. num_chunks=32 covers the full 5-bit id range.
     """
     mode = f"planted:{K}" if num_chunks * K > 16384 else "positive"
-    _run_test_topk(
-        K, num_chunks=num_chunks, fused_e2e=True, mode=mode, presorted=presorted
+    variant = dict(
+        num_chunks=num_chunks, fused_e2e=True, mode=mode, presorted=presorted
     )
+    if is_perf:
+        _run_perf(K, perf_report, run_types, loop_factor, **variant)
+        return
+    _run_test_topk(K, **variant)
 
 
 @pytest.mark.quasar
@@ -927,11 +973,36 @@ def _sorted_sequence(K, **kwargs):
     move_segment=lambda K: [False, True] if K == 2048 else [False],
     presorted=PRESORTED,
 )
-def test_topk_xl_local_sort_order(K, sort_direction, move_segment, presorted):
+def test_topk_xl_local_sort_order(
+    K,
+    sort_direction,
+    move_segment,
+    presorted,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
     """
     local_sort leaves the whole sequence sorted in Dest (presorted: the stamp and split keep a sorted run intact).
     move_segment (K = 2048) moves the sorted tiles 0-3 to 4-7 (MoveSegmentResult, rows 256-511) before the split.
     """
+    if is_perf:
+        # The same single-chunk Separate variant _sorted_sequence builds.
+        _run_perf(
+            K,
+            perf_report,
+            run_types,
+            loop_factor,
+            index_op=TopKXLIndexOp.Separate,
+            group_id=GROUP_ID,
+            group_shift=GROUP_SHIFT,
+            sort_direction=sort_direction,
+            move_segment=move_segment,
+            presorted=presorted,
+        )
+        return
     values = [
         hi16
         for hi16, _ in _sorted_sequence(

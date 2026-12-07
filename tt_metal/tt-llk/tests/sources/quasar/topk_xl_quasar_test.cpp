@@ -21,9 +21,12 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "counters.h"
 #include "llk_defs.h"
 #include "llk_memory_checks.h"
 #include "params.h"
+#include "perf.h"
+#include "profiler.h"
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
 
@@ -134,29 +137,58 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const Operand& buffer_A = params.buffer_A;
+    const Operand& buffer_A         = params.buffer_A;
+    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
-    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
-    constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
-    // The 32-bit Dest A2D datacopy is an ELWADD, so SrcA and SrcB are configured and made valid together.
-    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
-    set_up_zero_dest_dvalid_handshake_for_unpack();
-
-    for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
     {
-        for (std::uint32_t chunk = 0; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+        START_PERF_MEASURE("INIT")
+
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
+        // The 32-bit Dest A2D datacopy is an ELWADD, so SrcA and SrcB are configured and made valid together.
+        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
+        // Unpack is never a Dest dvalid client here: the FPU hands Dest to pack (see the math thread).
+        set_up_zero_dest_dvalid_handshake_for_unpack();
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        // PACK_ISOLATE packs whatever Dest already holds, so unpack stays out of it.
+        if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
         {
-            for (std::uint32_t t = 0; t < TILES_PER_SEQ; ++t)
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                _llk_unpack_unary_operand_<p_unpacr::UNP_A>((row * TOPK_XL_NUM_CHUNKS + chunk) * TILES_PER_SEQ + t, ckernel::DEFAULT_TENSOR_SHAPE);
-            }
-            for (std::uint32_t v = 0; v < chunk_srcb_valids(chunk); ++v)
-            {
-                _llk_unpack_set_srcB_dummy_valid_();
+                for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+                {
+                    for (std::uint32_t chunk = 0; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+                    {
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+                        {
+                            // Stand-in for the real copy: the A2D datacopy is an ELWADD, and the unary unpack MOP
+                            // sets SrcB dvalid through nop_insn_for_unused_unpacker_engine, so math consumes one
+                            // SrcA and one SrcB per tile. Post those without the L1 reads.
+                            _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILES_PER_SEQ);
+                        }
+                        else
+                        {
+                            for (std::uint32_t t = 0; t < TILES_PER_SEQ; ++t)
+                            {
+                                _llk_unpack_unary_operand_<p_unpacr::UNP_A>(
+                                    (row * TOPK_XL_NUM_CHUNKS + chunk) * TILES_PER_SEQ + t, ckernel::DEFAULT_TENSOR_SHAPE);
+                            }
+                        }
+                        // Dummy SrcB valids the SFPU phases consume: no L1 traffic, so they are the same in every run type.
+                        for (std::uint32_t v = 0; v < chunk_srcb_valids(chunk); ++v)
+                        {
+                            _llk_unpack_set_srcB_dummy_valid_();
+                        }
+                    }
+                }
             }
         }
+        PROFILER_SYNC();
     }
 }
 
@@ -442,25 +474,70 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-    math_format = static_cast<DataFormat>(formats.math);
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-    _llk_math_eltwise_sfpu_init_();
-
-    // The SFPU phases interleave with the datacopies and face transposes of one Dest section, so only the FPU is a
-    // dvalid client; the SFPU orders behind the FPU through the SFPU start stall.
-    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-    set_up_zero_dest_dvalid_handshake_for_sfpu();
-
-    for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
+#endif
     {
-        run_row<K>();
+        START_PERF_MEASURE("INIT")
 
-        wait_sfpu_idle();
-        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+        math_format = static_cast<DataFormat>(formats.math);
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        _llk_math_eltwise_sfpu_init_();
+
+        // The SFPU phases interleave with the datacopies and face transposes of one Dest section, so only the FPU is a
+        // dvalid client; the SFPU orders behind the FPU through the SFPU start stall.
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+        }
+        else
+        {
+            // No pack to hand Dest to: run the FPU without its half of the chain.
+            set_up_zero_dest_dvalid_handshake_for_math();
+        }
+        set_up_zero_dest_dvalid_handshake_for_sfpu();
+        PROFILER_SYNC();
     }
-    wait_sfpu_idle();
-    wait_fpu_idle();
-    wait_mop_idle();
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+            {
+                for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+                {
+                    run_row<K>();
+
+                    wait_sfpu_idle();
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        // Hand Dest to pack.
+                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                    }
+                }
+            }
+            // Let every queue drain before this thread returns, so TILE_LOOP spans the real work.
+            wait_sfpu_idle();
+            wait_fpu_idle();
+            wait_mop_idle();
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
+        {
+            // Stand-in for the real copy: consume exactly what the unpack thread posts per chunk.
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+            {
+                for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+                {
+                    for (std::uint32_t chunk = 0; chunk < TOPK_XL_NUM_CHUNKS; ++chunk)
+                    {
+                        _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILES_PER_SEQ);
+                        _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(chunk_srcb_valids(chunk));
+                    }
+                }
+            }
+        }
+        PROFILER_SYNC();
+    }
 }
 
 #endif // LLK_TRISC_MATH
@@ -476,21 +553,48 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const Operand& buffer_Res = params.buffer_Res;
+    const Operand& buffer_Res       = params.buffer_Res;
+    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
-    // Fused keys, values and indices leave Dest as raw 32-bit words: the packer moves Int32 unconverted.
-    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
-        ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(buffer_Res[0]), static_cast<std::uint32_t>(DataFormat::Int32));
-    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Int32, ckernel::ReluConfig::none());
-    _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, OUTPUT_TILES_PER_ROW);
-    set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-
-    for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
     {
-        _llk_pack_(PACK_BASE, row * OUTPUT_TILES_PER_ROW /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
-        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
-        ckernel::wait_pack_idle();
+        START_PERF_MEASURE("INIT")
+
+        // Fused keys, values and indices leave Dest as raw 32-bit words: the packer moves Int32 unconverted.
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+            ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(buffer_Res[0]), static_cast<std::uint32_t>(DataFormat::Int32));
+        constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Int32, ckernel::ReluConfig::none());
+        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, OUTPUT_TILES_PER_ROW);
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+        }
+        else
+        {
+            // No math to wait for: pack whatever Dest holds.
+            set_up_zero_dest_dvalid_handshake_for_pack();
+        }
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+        {
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+            {
+                for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
+                {
+                    _llk_pack_(PACK_BASE, row * OUTPUT_TILES_PER_ROW /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
+                    // Per-row wait_pack_idle is the functional program's own serialization, not perf scaffolding.
+                    ckernel::wait_pack_idle();
+                }
+            }
+        }
+        PROFILER_SYNC();
     }
 }
 
