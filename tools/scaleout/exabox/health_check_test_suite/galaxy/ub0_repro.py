@@ -964,7 +964,7 @@ def parse_args(argv=None):
     )
     ap.add_argument(
         "--heavy",
-        choices=sorted(HEAVY),
+        choices=sorted(HEAVY_TFLOPS),
         default=HEAVY_DEFAULT,
         help=f"matmul loads: the burst op (default {HEAVY_DEFAULT}; lofi_all = 16k_bf8_lofi + PCIe "
         "write + all_gather + DRAM add per step)",
