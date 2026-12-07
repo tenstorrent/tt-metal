@@ -87,6 +87,9 @@ def serve(conn: socket.socket, ring: Ring, stats: dict, lock: threading.Lock) ->
         assert hdr[0] == FRAME_MAGIC, f"bad frame magic {hdr[0]!r}"
         total_bytes = hdr[8] + hdr[9] + hdr[10]
         assert total_bytes <= ring.slot_bytes, f"frame of {total_bytes} B > slot of {ring.slot_bytes} B"
+        admit = getattr(ring, "admit", None)
+        if admit is not None:  # the consumer may hold this sender back (blocks this connection only)
+            admit(hdr)
         k = ring.acquire()
         try:
             if not _recv_exact(conn, ring.view(k, total_bytes)):

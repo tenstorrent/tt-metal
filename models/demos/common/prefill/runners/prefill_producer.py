@@ -563,6 +563,7 @@ class ProducerConfig:
     slot_lengths: dict = None
     multi_turn_prob: float = 0.0
     forward_chunks: int = 1
+    sequences: object = None  # _Sequences: request m prefills training sequence m (PREFILL_PRODUCER_SEQUENCES)
 
 
 def _config_from_env() -> ProducerConfig:
@@ -583,11 +584,15 @@ def _config_from_env() -> ProducerConfig:
         )
 
     num_users = int(os.environ.get("PREFILL_NUM_USERS", "1"))
-    return ProducerConfig(
+    sequences = _sequences_from_env(max_chunks)
+    max_requests = int(os.environ.get("PREFILL_PRODUCER_MAX_REQUESTS", "1"))
+    if sequences is not None:
+        max_requests = min(int(os.environ.get("PREFILL_PRODUCER_MAX_REQUESTS", len(sequences))), len(sequences))
+    cfg = ProducerConfig(
         num_users=num_users,
         chunks_min=chunks_min,
         chunks_max=chunks_max,
-        max_requests=int(os.environ.get("PREFILL_PRODUCER_MAX_REQUESTS", "1")),
+        max_requests=max_requests,
         duration_s=float(os.environ.get("PREFILL_PRODUCER_DURATION_S", "inf")),
         p_gap=float(os.environ.get("PREFILL_PRODUCER_P_GAP", "0.0")),
         p_burst=p_burst,
@@ -600,7 +605,70 @@ def _config_from_env() -> ProducerConfig:
         multi_turn_prob=float(os.environ.get("PREFILL_PRODUCER_MULTI_TURN_PROB", "0.0")),
         slot_lengths=_slot_lengths_from_env(num_users, max_chunks),
         forward_chunks=FORWARD_CHUNKS,
+        sequences=sequences,
     )
+    if sequences is not None and (cfg.verify or cfg.multi_turn_prob > 0 or cfg.slot_lengths is not None):
+        raise ValueError(
+            "PREFILL_PRODUCER_SEQUENCES sets every request's tokens and length: it can't be combined with "
+            "PREFILL_PRODUCER_CHECK_PCC=1, PREFILL_PRODUCER_MULTI_TURN_PROB>0 or PREFILL_PRODUCER_SLOT_LENGTHS"
+        )
+    return cfg
+
+
+class _Sequences:
+    """PREFILL_PRODUCER_SEQUENCES=<dir>: request m prefills training sequence m, ``<dir>/seqs.json``
+    (``[{"seq_id", "length"}, ...]``) with its tokens, row m of ``<dir>/tokens.npy`` (int32, zeros past its length;
+    written by tt-train's ``dflash_taps.schedule --shards``). Every request started, and the warm-up, is appended to
+    PREFILL_PRODUCER_SEQUENCE_LOG as ``{"slot", "req", "seq_id", "length"}`` (``seq_id`` null for the warm-up) before
+    its first chunk is pushed: the tap reader stamps the slot's taps with it."""
+
+    def __init__(self, directory: str, log_path: str):
+        with open(os.path.join(directory, "seqs.json")) as f:
+            self.seqs = json.load(f)
+        self.tokens = np.load(os.path.join(directory, "tokens.npy"), mmap_mode="r")
+        if len(self.tokens) < len(self.seqs):
+            raise ValueError(f"{directory}: {len(self.seqs)} sequences but {len(self.tokens)} token rows")
+        self.log = open(log_path, "a") if log_path else None
+        self.current = {}  # slot -> its request's tokens
+
+    def __len__(self) -> int:
+        return len(self.seqs)
+
+    def _write(self, entry: dict) -> None:
+        if self.log is not None:
+            self.log.write(json.dumps(entry) + "\n")
+            self.log.flush()
+
+    def start(self, slot_id: int, req_id: int) -> int:
+        """Log request ``req_id`` on ``slot_id`` and return its length."""
+        seq = self.seqs[req_id]
+        n = int(seq["length"])
+        self.current[slot_id] = self.tokens[req_id, :n].tolist()
+        self._write({"slot": slot_id, "req": req_id, "seq_id": int(seq["seq_id"]), "length": n})
+        return n
+
+    def warmup(self, slot_id: int, length: int) -> None:
+        self.current[slot_id] = []
+        self._write({"slot": slot_id, "req": -1, "seq_id": None, "length": length})
+
+    def pool(self, slot_id: int) -> list:
+        return self.current.get(slot_id, [])
+
+
+def _sequences_from_env(max_chunks: int):
+    directory = os.environ.get("PREFILL_PRODUCER_SEQUENCES", "").strip()
+    if not directory:
+        return None
+    seqs = _Sequences(directory, os.environ.get("PREFILL_PRODUCER_SEQUENCE_LOG", "").strip())
+    # The last chunk is padded to CHUNK_SIZE: every request needs whole chunks within MAX_SEQ_LEN.
+    too_long = [s for s in seqs.seqs if not 0 < int(s["length"]) <= max_chunks * CHUNK_SIZE]
+    if too_long:
+        raise ValueError(
+            f"PREFILL_PRODUCER_SEQUENCES: {len(too_long)} sequences outside [1, {max_chunks * CHUNK_SIZE}] tokens, "
+            f"e.g. {too_long[0]}"
+        )
+    logger.info(f"[producer] {len(seqs)} training sequences from {directory}")
+    return seqs
 
 
 def _slot_lengths_from_env(num_users: int, max_chunks: int):
@@ -651,6 +719,13 @@ def _new_request(
     slot.next_chunk = 0
     slot.prefix_len = prefix_len
     slot.turn_idx = turn_idx
+    if cfg.sequences is not None:
+        if req_id >= cfg.max_requests:  # more slots than requests: this one stays idle
+            slot.target_chunks = 0
+            return
+        slot.actual_isl = cfg.sequences.start(slot.slot_id, req_id)
+        slot.target_chunks = (slot.actual_isl + CHUNK_SIZE - 1) // CHUNK_SIZE
+        return
     if cfg.slot_lengths is not None and slot.slot_id in cfg.slot_lengths:
         real_len = cfg.slot_lengths[slot.slot_id]
         slot.target_chunks = (real_len + CHUNK_SIZE - 1) // CHUNK_SIZE
@@ -2030,8 +2105,18 @@ def main() -> None:
 
     chunk_layers = _completion_layers_per_chunk(kv_table)
     layer_bound = _completion_layer_bound(chunk_layers)
-    slot_traces, slot_lengths, pools_by_trace = _resolve_slot_prompts(cfg)
-    cfg.slot_lengths = slot_lengths
+    if cfg.sequences is not None:
+        slot_traces = {}
+
+        def pool_of(slot_id):
+            return cfg.sequences.pool(slot_id)
+
+    else:
+        slot_traces, slot_lengths, pools_by_trace = _resolve_slot_prompts(cfg)
+        cfg.slot_lengths = slot_lengths
+
+        def pool_of(slot_id):
+            return pools_by_trace[slot_traces[slot_id]]
 
     retire_clock = _ChunkRetireClock()
 
@@ -2043,7 +2128,7 @@ def main() -> None:
         for p in pushes:
             retire_clock.on_push((p.slot_id, p.actual_start, p.actual_end))
         push_start = time.perf_counter()
-        _push(service, payload_bytes, *_forward_payload(pushes, lambda slot_id: pools_by_trace[slot_traces[slot_id]]))
+        _push(service, payload_bytes, *_forward_payload(pushes, pool_of))
         return (time.perf_counter() - push_start) * 1000.0
 
     # Drains from the first push to the last barrier: the completion rings are bounded, so a drain that waited
@@ -2060,6 +2145,8 @@ def main() -> None:
         if warmup_chunks > 0:
             logger.info(f"[producer] warmup: {warmup_chunks} throwaway chunk(s) on slot 0 (not timed, not verified)")
             retire_clock.warmup = True
+            if cfg.sequences is not None:
+                cfg.sequences.warmup(0, warmup_chunks * CHUNK_SIZE)
             warmup = [
                 ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
                 for cidx in range(warmup_chunks)
