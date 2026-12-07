@@ -1,0 +1,581 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The qmk decode stack: one fused program per layer (tt/mk/layer.py), run back to back over the persistent residual
+stream (GrStream, L1 of the glue cores), weights from the on-disk weight cache (tt/weight_cache.py), state on device
+(tt/device_state.py). Traced: the 40 programs are captured once and replayed per step.
+
+    st = DeviceState(mesh, B=B, max_ctx=4096, layers=layers, cache_dir=cache_dir)
+    st.load_prefilled(golden_dir, range(B))
+    ds = DecodeStack(mesh, B, st, cache_dir=cache_dir, layers=layers)
+    ds.stream.set(x)            # [B, 8192] fp32 x 4 branches (the embedding / previous step's stream)
+    ds.run()                    # every layer program once (host dispatch)
+    ds.capture(); ds.replay()   # the same as one trace
+
+Layer programs share their L1 scratch tensors (layer.use_l1_pool, one pool per layer kind: they never run at the same
+time); the stream and the device state are the only data carried between programs. Programs are built in two passes
+(layer.build_programs: weights are loaded twice; load_s / build_s count both).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import time
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnStage
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gr_stage import GrStream, Layout
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.layer import (
+    PRODUCER,
+    GdnLayerState,
+    L1Arena,
+    build_gdn_layer,
+    build_head_program,
+    build_ple_program,
+    build_pos_program,
+    build_programs,
+    build_qsa_layer,
+    free_cores,
+)
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ple_stage import PleTable, set_ring
+from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import PLE_LAYER, load_layer
+
+
+def glue_cores(mesh, B: int, tiny: bool = False):
+    """the GR glue cores every layer program uses (the first free cores outside the producer and the AR lanes)"""
+    probe = MkBuilder(mesh, batch=B, tiny=tiny)
+    cores = free_cores(probe, [PRODUCER] + [tuple(c) for c in DEFAULT_LANES])[: Layout(B).NG]
+    if len(cores) != Layout(B).NG:
+        raise ValueError(f"B={B}: {len(cores)} free cores for {Layout(B).NG} GR glue cores")
+    return cores
+
+
+class _NoPool(dict):
+    """pools stand-in: every lookup / assignment is None (use_l1_pool(None): no sharing)"""
+
+    def __getitem__(self, k):
+        return None
+
+    def __setitem__(self, k, v):
+        pass
+
+
+class DecodeStack:
+    def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
+                 moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None):  # fmt: skip
+        self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
+        # gdn_pos: GDN layers read the shared position tensor (idle slots, pos -1, keep their state); needs QSA layers'
+        # DeviceState pos (state.shared_pos) and the PosSync program; default: on when the state has it
+        self.gdn_pos = (getattr(state, "shared_pos", None) is not None) if gdn_pos is None else gdn_pos
+        if self.gdn_pos and getattr(state, "shared_pos", None) is None:
+            raise ValueError("gdn_pos needs the state's shared position tensor (a QSA layer in DeviceState(layers=))")
+        self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
+        self.shared_pool = {}
+        self.pools = {"gdn": {}, "qsa": {}}
+        if os.environ.get("QMK_NO_POOL"):  # debug: no L1 sharing between layer programs (each its own scratch)
+            self.pools = _NoPool()
+        self.layers, self.handles, self.weights = list(layers), {}, {}
+        self.load_s = self.build_s = 0.0
+        self.tid = None
+        self.programs = []  # in run order (layer 1: PLE, then the layer)
+        self.ple_table = None
+        self.cache_dir, self.probe, self.moe_ids, self.verbose = cache_dir, probe, moe_ids, verbose
+        self.pools["ple"] = {}
+        fns, keys = [], []
+        self.pools["pos"] = {}
+        if any(L in QSA_LAYERS for L in self.layers):  # the step's first program: QSA positions from the decode rows
+            fns.append(lambda ex: build_pos_program(mesh, B, state.decode.t, state.shared_pos, probe=probe, tiny=tiny,
+                                                    l1_pool=self.pools["pos"], l1_extra=ex))  # fmt: skip
+            keys.append(("pos", None))
+        for L in self.layers:
+            if L == PLE_LAYER:  # layer 1: the PLE program first
+                fns.append(lambda ex, L=L: self._build(L, ex, ple=True))
+                keys.append(("ple", L))
+            fns.append(lambda ex, L=L: self._build(L, ex))
+            keys.append(("layer", L))
+        self.pools["head"] = {}
+        self.head = None
+        if head:  # the head program last (mixer -> LM head -> sample -> next embedding into the stream)
+            fns.append(lambda ex: self._build("head", ex))
+            keys.append(("head", None))
+        # two passes (layer.build_programs): every program's static CBs fit below every live L1 tensor
+        # pass 2 of build_programs shows each program only the L1 tensors of the programs built before it, but the pools
+        # of later program kinds (QSA, head) were allocated lower in pass 1: every program also sees every pool
+        fns = [lambda ex, f=f: f(lambda: ex() + self._pool_tensors()) for f in fns]
+        if not isinstance(self.pools, _NoPool) and not os.environ.get("QMK_KIND_POOLS"):
+            for pool in self.pools.values():  # large scratch shared by every program kind (use_l1_pool)
+                pool["__shared__"] = self.shared_pool
+        # QMK_ARENA=1: that scratch as byte slices of one L1 arena (layer.L1Arena: max over programs, not the sum over
+        # distinct shapes); default on from B 16 (B 16 / 32 fit only with it; B 1 / 16 tie gates PASS, t70)
+        self.arena = None
+        if not isinstance(self.pools, _NoPool) and os.environ.get("QMK_ARENA", "1" if B >= 16 else "0") == "1":
+            self.arena = L1Arena(mesh)
+            for pool in self.pools.values():
+                pool["__arena__"] = self.arena
+        hs = build_programs(fns, between=self.arena.allocate if self.arena is not None else None)
+        if self.arena is not None and verbose:
+            print(f"[arena] {self.arena.size} B per core at {self.arena.address()}", flush=True)
+            if os.environ.get("QMK_ARENA_MAP"):  # the largest programs' slices
+                print("[arena] kept out (> 4 KB, QMK_ARENA_INCLUDE=dtype:RxC to put in): " + ", ".join(
+                    f"{d}:{rc} x{sorted(n)}" for (d, rc), n in sorted(self.arena.small.items())), flush=True)  # fmt: skip
+                big = sorted(self.arena.progs.values(), key=lambda v: -(v[-1][0] + v[-1][1]))
+                seen = set()
+                for v in big:
+                    k = tuple((x[1], x[4]) for x in v)
+                    if k in seen or len(seen) >= 4:
+                        continue
+                    seen.add(k)
+                    print(
+                        f"[arena] program {v[-1][0] + v[-1][1]} B: "
+                        + ", ".join(f"{n}B {sh} {dt} x{nc}" for _, n, nc, sh, dt in v),
+                        flush=True,
+                    )
+        self.keys = keys  # (kind, L) per program, in run order
+        if os.environ.get("QMK_CB_MAP"):  # per program: the core with the highest static CB end and its largest CBs
+            seen = set()
+            for (kind, L), h in zip(keys, hs):
+                b = getattr(h, "b", None) or h.prog.b
+                cores = set().union(*(set(r["cores"]) for r in b.cb_reqs.values()))
+                c = max(cores, key=b.cb_bytes)
+                sig = (kind, b.cb_bytes(c))
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                top = sorted(((b._cb_page(r) * r["pages"], k) for k, r in b.cb_reqs.items()
+                              if r["tensor"] is None and tuple(c) in r["cores"]), key=lambda x: x[0], reverse=True)[:8]  # fmt: skip
+                print(f"[cbmap] {kind}{'' if L is None else L} core {c}: end {b._l1_base() + b.cb_bytes(c)} "
+                      f"(base {b._l1_base()}); " + ", ".join(f"{k} {n}" for n, k in top), flush=True)  # fmt: skip
+        if os.environ.get("QMK_L1_MAP"):
+            for (kind, L), h in zip(keys, hs):
+                for t in h.prog.io:
+                    try:
+                        mc = t.memory_config()
+                        if mc.buffer_type != ttnn.BufferType.L1:
+                            continue
+                        sh = mc.shard_spec
+                        print(f"[l1map] {kind}{'' if L is None else L} addr {int(t.buffer_address())} "
+                              f"shard {list(sh.shape) if sh else None} {t.dtype} cores {sh.grid if sh else None}",
+                              flush=True)  # fmt: skip
+                    except Exception:  # noqa: BLE001  (not a device tensor)
+                        pass
+        for (kind, L), h in zip(keys, hs):
+            self.programs.append(h.prog)
+            if kind == "pos":
+                self.pos_handle = h
+            elif kind == "head":
+                self.head = h
+            elif kind == "ple":
+                self.ple_handle = h
+                # the prefilled conv ring; pos: each slot's next-token position (the sfpu glue rotates the rings onto
+                # its step counter)
+                set_ring(h.ple, state.ple_rings, pos=[int(p) for p in state.pos[0, : len(state.ple_rings)]])
+            else:
+                self.handles[L] = h
+
+    def _pool_tensors(self) -> list:
+        """the pooled L1 tensors of every program kind"""
+        if isinstance(self.pools, _NoPool):
+            return []
+        out = [t for pool in self.pools.values() for k, t in pool.items() if k not in ("__shared__", "__arena__")]
+        if self.arena is not None:
+            out.append(self.arena.base())
+        return out + list(self.shared_pool.values())
+
+    def _build(self, L, l1_extra, ple=False):
+        mesh, B, state, tiny, probe = self.mesh, self.B, self.state, self.tiny, self.probe
+        t0 = time.time()
+        lw = load_layer(mesh, self.cache_dir, L, batch=B)
+        t1 = time.time()
+        W = lw.weights.layer_weights() if L != "head" else None
+        with lw.inject():
+            if L == "head":
+                h = build_head_program(mesh, B, self.stream, state.decode, lw, probe=probe, tiny=tiny,
+                                       l1_pool=self.pools["head"], l1_extra=l1_extra)  # fmt: skip
+            elif ple:
+                if self.ple_table is None:
+                    self.ple_table = PleTable(mesh)
+                pd = dict(
+                    table=self.ple_table,
+                    state=state.decode,
+                    w=lw.weights.ple,
+                    ring_tiles=int(os.environ.get("QMK_PLE_RING", 0)) or None,
+                )  # deeper PLE weight ring (experiment)
+                h = build_ple_program(mesh, B, self.stream, pd, probe=probe, tiny=tiny, l1_pool=self.pools["ple"],
+                                      l1_extra=l1_extra)  # fmt: skip
+            elif L in QSA_LAYERS:
+                h = build_qsa_layer(mesh, W, B, self.stream, state.qsa[L], num_blocks=state.num_blocks,
+                                    max_blocks=state.max_blocks, max_pos=state.max_pos, probe=probe, tiny=tiny,
+                                    moe_ids=self.moe_ids, l1_pool=self.pools["qsa"], l1_extra=l1_extra)  # fmt: skip
+            else:
+                gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
+                h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=self.moe_ids,
+                                    l1_pool=self.pools["gdn"], l1_extra=l1_extra,
+                                    pos_t=state.shared_pos if self.gdn_pos else None)  # fmt: skip
+        h.weights = lw  # keeps the layer's device weights alive with the program
+        self.load_s += t1 - t0
+        self.build_s += time.time() - t1
+        if self.verbose:
+            print(f"[decode] {'PLE' if ple else 'layer'} {L}: weights {t1 - t0:.1f} s, build {time.time() - t1:.1f} s",
+                  flush=True)  # fmt: skip
+        return h
+
+    def set_input(self, tokens, embed):
+        """the step's input stream from host tokens (after a host reload of TOK; in a running loop the head's _Embed
+        writes it): r = embed[tok] repeated over the 4 branches (reference/model.py embed_stream). embed: [VOCAB, 2048]
+        host table (bf16 / fp32); tokens: B ids"""
+        import torch
+
+        x = embed[torch.as_tensor(list(tokens), dtype=torch.long)].float()
+        self.stream.set(x.repeat(1, 4))
+
+    def reset_ple(self):
+        """re-apply the state's PLE rings (after DeviceState.load_prefilled again): ring rows + step counter"""
+        h = getattr(self, "ple_handle", None)
+        if h is not None:
+            st = self.state
+            set_ring(h.ple, st.ple_rings, pos=[int(p) for p in st.pos[0, : len(st.ple_rings)]])
+
+    # ---------------------------------------------------------------------------------------------- L1 park / restore
+    def l1_tensors(self) -> list:
+        """every L1 tensor the stack's programs use (programs' io, deduplicated; the pools are shared between programs)"""
+        out, seen = [], set()
+        for p in self.programs:
+            for t in p.io:
+                try:
+                    if t.memory_config().buffer_type != ttnn.BufferType.L1 or id(t) in seen:
+                        continue
+                except Exception:  # noqa: BLE001  (not a device tensor)
+                    continue
+                seen.add(id(t))
+                out.append(t)
+        return out
+
+    def park_l1(self, save: bool = True):
+        """free every L1 tensor of the stack (prefill needs the L1). save: keep the contents that persist across steps
+        on the host (the stream r / mm, every small tensor <= 4 KB per shard: counters such as the PLE ring step, and
+        every tensor that is not pooled scratch, any size; the large pooled ones are per-step scratch). restore_l1() re-allocates them at the same addresses (the captured trace
+        and the programs' runtime args stay valid)."""
+        import time as _t
+
+        assert getattr(self, "_parked", None) is None, "already parked"
+        t0 = _t.time()
+        ts = self.l1_tensors()
+        keep_ids = {id(self.stream.r)} | (
+            {id(self.stream.mm)} if getattr(self.stream, "mm", None) is not None else set()
+        )
+        # every L1 tensor that is not pooled scratch (layer.use_l1_pool: per-step, rewritten before it is read) is
+        # persistent and saved whatever its size: L1-resident weights (PLE glue weights below TR 8), the all-reduce
+        # lanes' buffers, rings / state kept across steps. QWEN4_PARK_SAVE_ALL=1: save every tensor (test switch)
+        pooled = {id(t) for t in self._pool_tensors()}
+        save_all = os.environ.get("QWEN4_PARK_SAVE_ALL") == "1"
+        recs = []
+        for t in ts:
+            mc = t.memory_config()
+            shard = mc.shard_spec.shape if mc.shard_spec is not None else None
+            try:
+                sb = int(shard[0]) * int(shard[1]) * int(t.element_size()) if shard is not None else 1 << 30
+            except Exception:  # noqa: BLE001  (block-float: no element size; never small state)
+                sb = 1 << 30
+            persist = id(t) in keep_ids or sb <= 4096 or id(t) not in pooled or save_all
+            if os.environ.get("QMK_PARK_OLD"):  # test only: the pre-556291403ab rule (r / mm and <= 4 KB), to show
+                persist = id(t) in keep_ids or sb <= 4096  # the park test catches a lost persistent tensor
+            host = ttnn.from_device(t) if save and persist else None
+            if save and persist and sb > 4096 and os.environ.get("QMK_PARK_LIST"):
+                print(f"[park] saved {list(t.shape)} {t.dtype} shard {list(shard) if shard else None}"
+                      f"{' (pooled)' if id(t) in pooled else ''}", flush=True)  # fmt: skip
+            recs.append(dict(old=t, addr=int(t.buffer_address()), spec=(t.shape, t.dtype, t.layout, mc, t.tile),
+                             host=host))  # fmt: skip
+        ttnn.synchronize_device(self.mesh)
+        for r in recs:
+            ttnn.deallocate(r["old"], force=True)
+        self._parked = recs
+        self.park_s = _t.time() - t0
+        return self.park_s
+
+    def restore_l1(self):
+        """re-allocate the parked tensors at their old addresses (highest first, fillers where the allocator would
+        place one higher; asserts every address), copy the saved contents back and point every reference of the stack
+        (programs' io, stages, handles, the stream) at the new tensors"""
+        import time as _t
+
+        recs = self._parked
+        assert recs is not None, "not parked"
+        t0 = _t.time()
+        fillers, new = [], {}
+        core0 = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+
+        def filler(nbytes):
+            spec = ttnn.ShardSpec(core0, [1, nbytes // 4], ttnn.ShardOrientation.ROW_MAJOR)
+            mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+            return ttnn.allocate_tensor_on_device(ttnn.Shape([1, nbytes // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
+                                                  self.mesh, mc)  # fmt: skip
+
+        prof = os.environ.get("QWEN4_RESTORE_PROF", "0") == "1"
+        zcache = os.environ.get("QWEN4_RESTORE_ZERO_CACHE", "0") == "1"
+        pt = dict(
+            zeros=0.0,
+            place=0.0,
+            place_sync=0.0,
+            retries=0,
+            fillers=0,
+            n=len(recs),
+            zero_hits=0,
+            scratch_n=sum(1 for r in recs if r["host"] is None),
+        )
+        if prof:  # bytes per chip of scratch (zeros) vs persistent (saved contents) uploads
+
+            def _nb(r):
+                try:
+                    return int(math.prod(r["spec"][0])) * (
+                        4 if r["spec"][1] in (ttnn.float32, ttnn.uint32, ttnn.int32) else 2
+                    )
+                except Exception:  # noqa: BLE001
+                    return 0
+
+            pt["scratch_kb"] = sum(_nb(r) for r in recs if r["host"] is None) // 1024
+            pt["persist_kb"] = sum(_nb(r) for r in recs if r["host"] is not None) // 1024
+        for r in sorted(recs, key=lambda r: -r["addr"]):
+            shape, dt, lay, mc, tile = r["spec"]
+            t1 = _t.time()
+            if r["host"] is None:  # scratch: zeros with the same tile / dtype
+                # QWEN4_RESTORE_ZERO_CACHE=1: the same host zeros across park / restore cycles (same contents uploaded)
+                zkey = (
+                    id(self.mesh),
+                    tuple(int(x) for x in shape),
+                    str(dt),
+                    str(lay),
+                    str(tile) if tile is not None else None,
+                )
+                if zcache and zkey in _ZERO_HOST:
+                    r["host"] = _ZERO_HOST[zkey]
+                    pt["zero_hits"] += 1
+                else:
+                    tdt = torch.int32 if dt in (ttnn.uint32, ttnn.int32) else torch.float32
+                    kw = dict(tile=tile) if lay == ttnn.TILE_LAYOUT and tile is not None else {}
+                    r["host"] = ttnn.from_torch(torch.zeros(list(shape), dtype=tdt), dtype=dt, layout=lay,
+                                                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), **kw)  # fmt: skip
+                    if zcache:
+                        _ZERO_HOST[zkey] = r["host"]
+            t2 = _t.time()
+            pt["zeros"] += t2 - t1
+            for _ in range(64):
+                t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
+                a = int(t.buffer_address())
+                if a == r["addr"]:
+                    break
+                ttnn.deallocate(t, force=True)
+                if a < r["addr"]:
+                    raise RuntimeError(f"restore_l1: L1 at {r['addr']:#x} is taken (got {a:#x}): free every L1 buffer "
+                                       "allocated after park_l1() first")  # fmt: skip
+                pt["retries"] += 1
+                fillers.append(filler(a - r["addr"]))
+            else:
+                raise RuntimeError(f"restore_l1: could not place a tensor at {r['addr']:#x}")
+            new[id(r["old"])] = t
+            pt["place"] += _t.time() - t2
+        pt["fillers"] = len(fillers)
+        if prof:  # separate the async uploads from the rest
+            t2s = _t.time()
+            ttnn.synchronize_device(self.mesh)
+            pt["place_sync"] = _t.time() - t2s
+        t3 = _t.time()
+        for f in fillers:
+            ttnn.deallocate(f, force=True)
+        # the trace-allocation tracker flags buffers allocated while a trace exists; these ARE the trace's own buffers
+        # (every address asserted equal to the one captured above), so they are deregistered from its accounting
+        from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
+
+        for t in new.values():
+            acknowledge_corruptible(t)
+        t4 = _t.time()
+        # QWEN4_RESTORE_FAST=1: swap only the references found by the last full walk (each checked by identity and by
+        # refcount, else a full walk) and rebuild the CB descriptors once per program, only for programs with a CB bound
+        # to a restored tensor. QWEN4_RESTORE_FAST_CHECK=1: then also run the full walk and the full rebind check
+        fast = os.environ.get("QWEN4_RESTORE_FAST", "1") == "1"  # default on: restore_park4 + b32_served
+        if fast:
+            self._parked = None  # not a place: the next park's recs are new dicts
+            pt["ref_walk"] = self._swap_refs_fast(recs, new)
+        else:
+            _swap_refs(self, new)
+        t5 = _t.time()
+        if fast:
+            pt["rebound"] = self._rebind_cbs(only=new)
+        else:
+            self._rebind_cbs()
+        t5c = _t.time()
+        if fast and os.environ.get("QWEN4_RESTORE_FAST_CHECK", "0") == "1":
+            left = _swap_refs(self, new, record=True)
+            assert (
+                not left
+            ), f"restore_l1 fast: {len(left)} references to parked tensors left by the ref map: {left[:4]}"
+            nid = {id(t) for t in new.values()}
+            for p in self.programs:
+                if not getattr(p, "_rebound", False):
+                    bad = [k for k, r in p.b.cb_reqs.items() if r["tensor"] is not None
+                           and not isinstance(r["tensor"], str) and id(r["tensor"]) in nid]  # fmt: skip
+                    assert not bad, f"restore_l1 fast: program skipped by rebind has CBs on restored tensors: {bad}"
+            pt["fast_check"] = "ok"
+        t6 = _t.time()
+        self._parked = None
+        ttnn.synchronize_device(self.mesh)
+        self.restore_s = _t.time() - t0
+        if prof:
+            pt.update(
+                dealloc_ack=t4 - t3,
+                swap_refs=t5 - t4,
+                rebind_cbs=t5c - t5,
+                fast_check_s=t6 - t5c,
+                sync=_t.time() - t6,
+                total=self.restore_s,
+            )
+            print("[restore_l1] " + " ".join(f"{k} {v * 1e3:.1f}ms" if isinstance(v, float) else f"{k} {v}"
+                                             for k, v in pt.items()), flush=True)  # fmt: skip
+        return self.restore_s
+
+    def _rebind_cbs(self, only=None):
+        """the CBs bound to sharded tensors (ttnn.cb_descriptor_from_sharded_tensor) hold the tensor's buffer: after a
+        park the descriptors point at the freed buffers; rebuild every program's CB descriptors from its builder (whose
+        cb_reqs now hold the restored tensors, same addresses) into a fresh MeshProgramDescriptor.
+        only (dict old id -> restored tensor): rebuild only the programs with a CB (any role: every cb_reqs entry)
+        bound to a restored tensor, the descriptors built once per program; returns the number rebuilt"""
+        nid = {id(t) for t in only.values()} if only is not None else None
+        n = 0
+        for p in self.programs:
+            b = p.b
+            if nid is not None:
+                p._rebound = any(r["tensor"] is not None and not isinstance(r["tensor"], str) and id(r["tensor"]) in nid
+                                 for r in b.cb_reqs.values())  # fmt: skip
+                if not p._rebound:
+                    continue
+            cbs = b._cb_descriptors() if nid is not None else None
+            mpd = ttnn.MeshProgramDescriptor()
+            for chip in range(b.chips):
+                m = ttnn.MeshCoordinate(chip // int(b.mesh.shape[1]), chip % int(b.mesh.shape[1]))
+                rng = ttnn.MeshCoordinateRange(m, m)
+                pd = p.mpd[rng]
+                pd.cbs = cbs if cbs is not None else b._cb_descriptors()
+                mpd[rng] = pd
+            p.mpd = mpd
+            n += 1
+        return n
+
+    def _swap_refs_fast(self, recs, new):
+        """swap the references of each parked tensor at the places the last full walk found them. Used only when every
+        place still holds that tensor and the tensor has no other reference than at the last walk (refcount), else a
+        full walk (which records the places for the next restore): a rebuilt program, a new bucket or any new holder
+        changes the refcount. Not caught: between two restores one recorded holder dropped and a new one added (same
+        refcount): that holder keeps the freed tensor. QWEN4_RESTORE_FAST_CHECK=1 catches it (served checks run with it
+        once). Returns 1 if a full walk ran, else 0"""
+        import sys
+
+        # the refcount of r["old"] here: the rec dict, getrefcount's argument, the places (self._parked is cleared by
+        # the caller first, so the recs are not a place); other = the rest, which must not change between restores
+        assert getattr(self, "_parked", None) is None
+        rmap = getattr(self, "_ref_map", None)
+        ok = rmap is not None and len(rmap) == len(recs)
+        if ok:
+            for r, (locs, other) in zip(recs, rmap):
+                if sys.getrefcount(r["old"]) - len(locs) != other or not all(
+                    _ref_get(c, k) is r["old"] for c, k in locs
+                ):
+                    ok = False
+                    break
+        if ok:
+            for r, (locs, _) in zip(recs, rmap):
+                t = new[id(r["old"])]
+                for c, k in locs:
+                    _ref_set(c, k, t)
+            return 0
+        before = [sys.getrefcount(r["old"]) for r in recs]
+        found = _swap_refs(self, new, record=True)
+        by = {}
+        for c, k, oid in found:
+            by.setdefault(oid, []).append((c, k))
+        self._ref_map = [(by.get(id(r["old"]), []), rc - len(by.get(id(r["old"]), []))) for r, rc in zip(recs, before)]
+        return 1
+
+    def run(self):
+        """every layer program once (host dispatch, no sync)"""
+        for p in self.programs:
+            p.run()
+
+    def capture(self):
+        """capture the layer programs as one trace (the programs must have run once: compiled, cached)"""
+        if self.tid is not None:
+            ttnn.release_trace(self.mesh, self.tid)
+        self.tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            self.run()
+        finally:
+            ttnn.end_trace_capture(self.mesh, self.tid, cq_id=0)
+
+    def replay(self, blocking=False):
+        ttnn.execute_trace(self.mesh, self.tid, cq_id=0, blocking=blocking)
+
+    def release(self):
+        if self.tid is not None:
+            ttnn.release_trace(self.mesh, self.tid)
+            self.tid = None
+
+
+_ZERO_HOST = {}  # QWEN4_RESTORE_ZERO_CACHE: host zero tensors of parked scratch, by (shape, dtype, layout, tile)
+
+
+def _ref_get(c, k):
+    return getattr(c, k) if isinstance(k, _Attr) else c[k]
+
+
+def _ref_set(c, k, v):
+    if isinstance(k, _Attr):
+        setattr(c, k, v)
+    else:
+        c[k] = v
+
+
+class _Attr(str):
+    """an attribute name in a ref map (vs a dict key)"""
+
+
+def _swap_refs(root, new: dict, record: bool = False):
+    """replace every reference to an old tensor (by id) with its new one, in the objects reachable from root: lists,
+    dicts and the attributes of this package's objects (programs, builders, stages, handles, the stream).
+    record: return the places replaced, [(container, key, old id)]"""
+    found = []
+    seen = set()
+    stack = [root]
+    while stack:
+        o = stack.pop()
+        if id(o) in seen:
+            continue
+        seen.add(id(o))
+        if isinstance(o, list):
+            for i, v in enumerate(o):
+                if id(v) in new:
+                    found.append((o, i, id(v)))
+                    o[i] = new[id(v)]
+                else:
+                    stack.append(v)
+        elif isinstance(o, dict):
+            for k, v in list(o.items()):
+                if id(v) in new:
+                    found.append((o, k, id(v)))
+                    o[k] = new[id(v)]
+                else:
+                    stack.append(v)
+        elif isinstance(o, tuple):
+            stack.extend(o)
+        elif hasattr(o, "__dict__") and type(o).__module__.startswith(
+            ("models.autoports.qwen_qwen4_35b_a3b", "__main__")
+        ):
+            for k, v in list(vars(o).items()):
+                if id(v) in new:
+                    found.append((o, _Attr(k), id(v)))
+                    setattr(o, k, new[id(v)])
+                else:
+                    stack.append(v)
+    return found if record else None

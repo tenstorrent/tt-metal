@@ -1,0 +1,146 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill speed: seconds and FPU utilization (tools/roofline.py floor) of a whole-model prefill of --len tokens in
+chunks of --chunk, optionally starting at an existing context (--ctx: a first prefill of ctx tokens, then the timed
+suffix), plus a per-stage breakdown (--prof: device sync at stage boundaries, so its total is above the plain run).
+
+  tools/devjob.sh pf_speed 1800 python models/autoports/qwen_qwen4_35b_a3b/tests/test_prefill_speed.py --len 4096
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")))
+
+from models.autoports.qwen_qwen4_35b_a3b.tools.roofline import prefill_tiles  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh  # noqa: E402
+
+GOLD = "/home/ubuntu/bringup/ref/goldens/prefill_S4096"
+
+
+def floor_s(n, fid_cycles=32):
+    return prefill_tiles(n) * fid_cycles / (110 * 1350e6)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--len", type=int, default=4096)
+    ap.add_argument("--chunk", type=int, default=4096)
+    ap.add_argument("--ctx", type=int, default=0)
+    ap.add_argument("--layers", type=int, default=40)
+    ap.add_argument("--prof", action="store_true")
+    ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
+                    "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--out", default="")
+    ap.add_argument("--qsa", default="device", choices=["torch", "device"])
+    ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
+    ap.add_argument("--gr-tail", action="store_true", help="(default now)")
+    ap.add_argument("--gr-norm-w", action="store_true", help="GR norms with the scale as the rms_norm weight")
+    ap.add_argument("--route-host", action="store_true", help="top-8 routing on host (default: device ttnn.topk fp32)")
+    ap.add_argument(
+        "--no-inject-kernel", action="store_true", help="inject as ttnn slices + mul + add (default: pf_inj kernel)"
+    )
+    ap.add_argument("--items-dram", action="store_true", help="experts kernel item lists from a DRAM table")
+    ap.add_argument("--ple", default="host", choices=["host", "dev"], help="n-gram lookup: host memmap or device table")
+    a = ap.parse_args()
+    base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
+    n = a.ctx + a.len
+    ids = torch.tensor((base * (n // len(base) + 1))[:n])
+    mesh = open_mesh()
+    res = dict(len=a.len, chunk=a.chunk, ctx=a.ctx, layers=a.layers)
+    try:
+        t0 = time.time()
+        qsa = None
+        if a.qsa == "device":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
+            from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill
+
+            qls = [L for L in range(a.layers) if L in PF.QSA_LAYERS]
+            st = DeviceState(mesh, B=1, max_ctx=n + 128, layers=qls)
+            qsa = QsaPrefill(mesh, st, layers=qls) if qls else None
+        ple_dev = None
+        if a.ple == "dev" and a.layers > PF.PLE_LAYER:
+            from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ple import CompactPleTable
+            from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_ref import model
+
+            M = model()
+            cfg = M.Cfg()
+            ck = Checkpoint()
+            lw = ck.layer(PF.PLE_LAYER)
+            eos = torch.full((2,), cfg.eos, dtype=torch.long)
+            rows = torch.cat([M.ngram_ids(cfg, ids, eos, lw), M.ngram_ids(cfg, ids[a.ctx :], eos, lw)])
+            ple_dev = CompactPleTable(mesh, ck.ngram_table(), rows)
+        res["ple"] = a.ple
+        pf = PF.Prefill(
+            mesh,
+            layers=range(a.layers),
+            head=a.layers == 40,
+            qsa=qsa,
+            ple_dev=ple_dev,
+            opts=PF.Opts(
+                xp_xrm=not a.no_xrm,
+                inject_kernel=not a.no_inject_kernel,
+                route_dev=not a.route_host,
+                gr_norm_w=a.gr_norm_w,
+            ),
+        )
+        res["load_s"] = time.time() - t0
+        for rep in range(a.reps + 1):  # rep 0 compiles
+            carry = None
+            if a.ctx:
+                carry, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
+            pf.timing = {}
+            t0 = time.time()
+            carry, lg = pf.run(ids[a.ctx :], carry=carry, chunk=a.chunk)
+            dt = time.time() - t0
+            print(f"rep {rep}: {dt:.3f} s  chunks {pf.timing['chunks']}")
+        res["s"] = dt
+        fl = floor_s(a.len) * a.layers / 40
+        res["floor_s"] = fl
+        res["util"] = fl / dt
+        res["tok_s"] = a.len / dt
+        print(f"len {a.len} ctx {a.ctx} chunk {a.chunk}: {dt:.3f} s, {a.len / dt:.0f} tok/s, floor {fl:.4f} s, "
+              f"FPU util {fl / dt:.4f}")  # fmt: skip
+        if a.cmp_opt:
+            k, v = a.cmp_opt.split("=")
+            old = getattr(pf.o, k)
+            setattr(pf.o, k, bool(int(v)) if isinstance(old, bool) else type(old)(v))
+            carry2 = None
+            if a.ctx:
+                carry2, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
+            carry2, lg2 = pf.run(ids[a.ctx :], carry=carry2, chunk=a.chunk)
+            setattr(pf.o, k, old)
+            same = torch.equal(lg.float(), lg2.float())
+            res["cmp_opt"] = dict(opt=a.cmp_opt, equal=same)
+            print(f"cmp-opt {a.cmp_opt} vs {k}={old}: last-token logits bitwise equal {same} "
+                  f"(max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
+            print("PASS" if same else "FAIL", flush=True)
+        if a.prof:
+            pf.prof = True
+            pf.prof_t = {}
+            pf._t_last = time.perf_counter()
+            t0 = time.time()
+            carry, _ = pf.run(ids[a.ctx :] if not a.ctx else ids[a.ctx :], chunk=a.chunk)
+            pt = time.time() - t0
+            res["prof"] = pf.prof_t
+            res["prof_total"] = pt
+            print(f"profiled run {pt:.3f} s: " + ", ".join(f"{k} {v:.3f}" for k, v in sorted(pf.prof_t.items(),
+                                                                                           key=lambda kv: -kv[1])))  # fmt: skip
+    finally:
+        close_mesh(mesh)
+    if a.out:
+        json.dump(res, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

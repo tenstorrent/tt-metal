@@ -1,0 +1,526 @@
+# SPDX-License-Identifier: Apache-2.0
+"""vLLM / vllm-tt-plugin adapter for Qwen4-35B-A3B on QB2 (P300x2, mesh 1x4): SKELETON over a host-only stub model.
+
+Interface source of truth: vllm-tt-plugin docs/MODEL_INTERFACE.md, MODEL_SETUP.md, MODEL_EXECUTION.md,
+MODEL_LIFECYCLE.md, MODEL_CAPABILITIES.md, DECODE_RELOAD_CONTRACT.md at the commit pinned in doc/SERVING.md.
+
+Registration (own architecture name, so vLLM's built-in Qwen4Exp* classes are never used):
+    TT_MODEL_CLASS_OVERRIDES="Qwen4TTForCausalLM=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4TTForCausalLM"
+    vllm serve ... --hf-overrides '{"architectures":["Qwen4TTForCausalLM"]}'
+(key WITHOUT the "TT" prefix: the plugin then registers both "Qwen4TTForCausalLM" (vLLM validates this name) and
+"TTQwen4TTForCausalLM" (what the platform resolves); the checkpoint architecture "Qwen4MoeForConditionalGeneration" is unused).
+Also needed in every vLLM process: tools/qwen4_vllm_shim (registers the qwen4_moe HF config type, see doc/SERVING.md).
+
+PLUG-IN POINTS for the real model are marked `# >>> REAL MODEL:`.  Everything else (capabilities, KV spec with the
+GDN state in vLLM blocks (MambaSpec), call signatures, the decode reload contract, slot remap, mrope tuple, sampling
+rules, warmup hooks) is the part that must stay as is.  `Qwen4StubModel` (tt/stub_model.py) is a deterministic toy with
+the same interface and state shape, so this file serves end to end today (tools/serve_run.sh --profile qwen4).
+
+Design choices for the hybrid model (40 layers: 30 GDN + 10 full attention, QSA), from the plugin docs:
+  * GDN/conv state lives in vLLM state blocks (`MambaSpec`), not in model-owned slots: the model reads the start state
+    from `mamba_state.groups[g].start_blocks[row]` and writes the end state to `windows[row, 0]` (docs MODEL_EXECUTION
+    "Recurrent state blocks").  Row moves then need no state gather and preemption/resume just re-prefills.
+  * prefix caching (`supports_prefix_caching`, vLLM `mamba_cache_mode=align`) works through those blocks: a hit arrives as
+    `start_pos` = cached length (a multiple of the attention block size) and `start_blocks` naming the kept state block.
+    Needs `supports_chunked_prefill`, prefix_cache_retention_interval 0, prefix_match_unit == block size.
+  * reference implementation of the same pattern on device: models/demos/blackhole/qwen36 (tt/kv_cache_spec.py,
+    tt/gdn_block_state.py, tt/qwen36_vllm.py).
+"""
+
+import json
+import os
+import time
+
+import torch
+from loguru import logger
+
+from models.autoports.qwen_qwen4_35b_a3b.tt.stub_model import (  # >>> REAL MODEL: import the TT model
+    Qwen4StubModel,
+    StubCache,
+)
+
+try:  # the plugin applies fabric_config before opening the mesh; importing ttnn does not open the device
+    import ttnn
+
+    _FABRIC = {
+        "config": ttnn.FabricConfig.FABRIC_2D_TORUS_X  # tt/mk/mesh.py: the fused decode programs' fabric
+        if os.environ.get("QWEN4_BACKEND", "real") == "real"
+        else ttnn.FabricConfig.FABRIC_1D_RING
+    }
+except Exception:  # host-only unit tests
+    _FABRIC = None
+
+_BACKEND = os.environ.get("QWEN4_BACKEND", "real")  # real: tt/generator.py (the TT model); stub: tt/stub_model.py
+_PREFIX_CACHING = os.environ.get("QWEN4_PREFIX_CACHING", "1") == "1"  # skeleton default off; flip once the model's
+# prefill resumes from a state block (see "prefix caching" in doc/SERVING.md)
+_MAX_CONTEXT = 1048576
+_TP = 4  # QB2 mesh (1, 4)
+
+
+def _mesh_tp():
+    mesh = os.environ.get("MESH_DEVICE", "P300x2")
+    return {"P300x2": 4, "P150x4": 4, "T3K": 8, "N300": 2, "P300": 2}.get(mesh, _TP)
+
+
+def _text_cfg(cfg):
+    return cfg.get_text_config() if hasattr(cfg, "get_text_config") else getattr(cfg, "text_config", cfg)
+
+
+def _is_mamba_entry(entry):
+    """per_layer_specs entry: (shape, dtype, tensor_idx) for attention, (shapes, dtypes, tensor_idx) for MambaSpec."""
+    return isinstance(entry[0][0], (tuple, list))
+
+
+class _Handle:
+    """Opaque decode output (the real model returns ttnn tensors / events here)."""
+
+    def __init__(self, data, is_tokens):
+        self.data, self.is_tokens = data, is_tokens
+
+
+class Qwen4TTForCausalLM:
+    # ---- declarations the plugin reads BEFORE the model is constructed (class level) ------------------------------
+    model_capabilities = {
+        "supports_chunked_prefill": True,  # prefill_forward resumes at any start_pos (needed for align + prefix cache)
+        # >>> REAL MODEL: set False if prefill cannot continue from inside an attention KV block; the scheduler then
+        # aligns every non-final chunk to the attention block size.
+        # real: QSA prefill never resumes inside an indexer group (non-final chunks end on 1024-token blocks)
+        "supports_prefill_resume_inside_kv_block": _BACKEND == "stub",
+        "supports_prefix_caching": _PREFIX_CACHING,
+        "supports_async_decode": True,  # split decode_forward(read_from_device=False)/read_decode_output/process_*
+        "supports_sample_on_device": True,
+        "max_device_top_k": 32,  # the device sampler's real candidate bound; greedy rows are unaffected
+        "supports_device_penalties": False,  # penalties -> host sampling for the whole batch
+        **({"fabric_config": _FABRIC} if _FABRIC else {}),
+    }
+    decode_input_update_contract = (
+        1  # plugin sends reload_inputs / reload_page_table / reload_sampling_params / reset_sampling_state
+    )
+
+    # vLLM inspects this protocol before it selects the TT loader; execution never goes through it.
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("TT plugin calls prefill_forward/decode_forward")
+
+    def forward(self, input_ids, positions):
+        raise NotImplementedError("TT plugin calls prefill_forward/decode_forward")
+
+    def compute_logits(self, hidden_states):
+        raise NotImplementedError("the TT model owns the LM head and sampling")
+
+    # ---- KV budget and specs (class callables, called before the model exists) --------------------------------------
+    @classmethod
+    def get_max_tokens_all_users(
+        cls, model_name="", num_devices=4, tt_data_parallel=1, max_model_len=None, max_num_seqs=None, **kw
+    ):
+        """KV token pool shared by all requests.  The plugin does NOT measure free DRAM: set this from the DRAM measured
+        free after the weights load (>>> REAL MODEL), or QWEN4_KV_POOL_TOKENS.  Must admit one max_model_len request."""
+        env = os.environ.get("QWEN4_KV_POOL_TOKENS")
+        if env:
+            return int(env)
+        if _BACKEND != "real":
+            return max(262144, int(max_model_len or 0))
+        from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+
+        seqs = int(max_num_seqs or 32)
+        if os.environ.get("QWEN4_DRAM_MEASURED", "1") == "1":
+            # measured headroom (QWEN4_DRAM_PEAK=1 served init, tools/dram_measured.json): the warm-up's prefill
+            # workspace (qsa_prefill.warm ~250 MB buffers) is in the measurement, not a guessed reserve
+            m = GC.dram_plan_measured(
+                seqs, max_ctx=int(max_model_len or 65536)
+            )  # raises when there is no measurement: never the static plan (OOMs)
+            if _PREFIX_CACHING:
+                # mamba_cache_mode align: vLLM's MambaSpec sizing gives each running request 2 state blocks per GDN
+                # group instead of 1 (pfx_val 14:00Z: 715 blocks for pool 616448 = 602 + 16 x 7 + 1, vs 705 = 640 +
+                # 16 x 4 + 1 in mode none, where the measurement was taken). The measurement holds for its total block
+                # count, so the pool gives up the extra blocks: same total for the same headroom
+                extra = seqs * (GC.N_GDN // GC.N_QSA) * GC.VB
+                m["align_extra_tokens"] = extra
+                m["pool_tokens"] = max(0, (m["pool_tokens"] - extra) // GC.VB * GC.VB)
+            logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
+            if max_model_len and m["pool_tokens"] < int(max_model_len):
+                raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
+            return m["pool_tokens"]
+        plan = GC.dram_plan(slots=seqs)
+        pool = plan["pool_tokens"]
+        if os.environ.get("QWEN4_POOL_SEQ_BLOCKS", "0") == "1":
+            # the plugin's MambaSpec sizing (_mamba_hybrid_num_blocks) adds blocks the token budget does not count,
+            # each one VB tokens of the same per-layer device pool: per running request one output-reservation block
+            # per attention group (1) and one state block per GDN group (N_GDN / N_QSA = 3), plus the null block.
+            # serve_b16: pool 798720 = 780 blocks, vLLM allocated 845 = 780 + 16 x 4 + 1 (+0.72 GB/chip, DRAM OOM)
+            extra = (seqs * (1 + GC.N_GDN // GC.N_QSA) + 1) * GC.VB
+            plan["seq_blocks_tokens"] = extra
+            pool = max(0, (pool - extra) // GC.VB * GC.VB)
+            plan["pool_tokens"] = pool
+        logger.info(f"Qwen4 DRAM plan (per chip): {plan}")
+        if max_model_len and pool < int(max_model_len):
+            raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {max_num_seqs} seqs ({plan})")
+        return pool
+
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config):
+        """One FullAttentionSpec per full-attention layer, one MambaSpec per GDN layer (names `model.layers.<i>.*` with
+        the decoder layer index, GDN layers included).  Page of every layer = one unified page: the attention page is
+        2 (K,V) * block * kv_heads_per_device * head_dim * 2 B; the GDN state page (fp32 [Nv/tp,128,128] + bf16 conv
+        history) must fit in it, which picks the attention block size (1024 for TP4: 512 would be 0.5 MiB < 0.54 MiB).
+        """
+        from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+
+        tc = _text_cfg(vllm_config.model_config.hf_config)
+        cc = vllm_config.cache_config
+        tp = _mesh_tp()
+        n_kv, head_dim = int(tc.num_key_value_heads), int(tc.head_dim)
+        local_kv = max(1, n_kv // tp)
+        nv, dk, dv = int(tc.linear_num_value_heads) // tp, int(tc.linear_key_head_dim), int(tc.linear_value_head_dim)
+        conv_ch = (2 * int(tc.linear_num_key_heads) * dk + int(tc.linear_num_value_heads) * dv) // tp
+        shapes = ((nv, dk, dv), (int(tc.linear_conv_kernel_dim) - 1, conv_ch))
+        dtypes = (torch.float32, torch.bfloat16)
+        state_bytes = nv * dk * dv * 4 + (shapes[1][0] * shapes[1][1]) * 2
+        block = max(32, int(cc.block_size or 32))
+        while 2 * block * local_kv * head_dim * 2 < state_bytes:
+            block *= 2
+        attn = FullAttentionSpec(
+            block_size=block, num_kv_heads=n_kv, num_head_slots=local_kv, head_size=head_dim, dtype=torch.bfloat16
+        )
+        mode = getattr(cc, "mamba_cache_mode", None) or "none"
+        mamba_len = getattr(cc, "mamba_block_size", None) or vllm_config.model_config.max_model_len
+        gdn = MambaSpec(
+            shapes=shapes,
+            dtypes=dtypes,
+            page_size_padded=attn.page_size_bytes,
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            mamba_cache_mode=mode,
+            num_speculative_blocks=0,
+            # none: one state block per request for its whole life (a multiple of the attention block);
+            # align: state blocks have the attention block size.  0 prefill checkpoint blocks: vLLM ends a chunk at the
+            # last cacheable position instead (>>> REAL MODEL may set num_prefill_checkpoint_blocks=1 and write them).
+            block_size=block if mode == "align" else -(-int(mamba_len) // block) * block,
+        )
+        specs = {}
+        for i, kind in enumerate(tc.layer_types):
+            specs[f"model.layers.{i}.self_attn" if kind == "full_attention" else f"model.layers.{i}.linear_attn"] = (
+                attn if kind == "full_attention" else gdn
+            )
+        logger.info(f"Qwen4 KV spec: attention block {block}, page {attn.page_size_bytes} B, mamba mode {mode}")
+        return specs
+
+    # ---- construction ------------------------------------------------------------------------------------------------
+    @classmethod
+    def initialize_vllm_model(
+        cls, hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel=1, optimizations=None, **kw
+    ):
+        """Called once, after the plugin opened the mesh.  max_batch_size = max_num_seqs (all lanes)."""
+        from vllm.transformers_utils.config import uses_mrope
+
+        if tt_data_parallel != 1:
+            raise ValueError("Qwen4 QB2 serves DP=1 (TP4 over the 1x4 mesh)")
+        if not 1 <= max_batch_size <= 32 or not 1 <= max_seq_len <= _MAX_CONTEXT:
+            raise ValueError(
+                f"serving dimensions outside the model contract: batch {max_batch_size}, context {max_seq_len}"
+            )
+        t0 = time.time()
+        if _BACKEND == "real":
+            from models.autoports.qwen_qwen4_35b_a3b.tt.generator import Qwen4Generator
+
+            gen = Qwen4Generator(mesh_device, max_batch_size=max_batch_size, max_seq_len=max_seq_len)
+            assert isinstance(gen, Qwen4Generator), type(gen)
+            # served_check / serve_run.sh parse this line: no PASS unless the server reports the backend it was asked for
+            logger.info(f"QWEN4_BACKEND_CLASS={type(gen).__name__} backend=real")
+            logger.info(f"Qwen4 generator (real) constructed in {time.time() - t0:.1f}s")
+            return cls(gen, max_batch_size, max_seq_len, request_specific_rope=bool(uses_mrope(hf_config)), real=True)
+        if _BACKEND != "stub":
+            raise ValueError(f"QWEN4_BACKEND={_BACKEND!r}: expected real or stub")
+        model = Qwen4StubModel(max_batch_size, vocab_size=int(_text_cfg(hf_config).vocab_size))
+        logger.info(f"QWEN4_BACKEND_CLASS={type(model).__name__} backend=stub")
+        logger.info(f"Qwen4 stub model constructed in {time.time() - t0:.1f}s (mesh shape {tuple(mesh_device.shape)})")
+        return cls(model, max_batch_size, max_seq_len, request_specific_rope=bool(uses_mrope(hf_config)))
+
+    def __init__(self, model, max_batch_size, max_seq_len, request_specific_rope=False, *, vllm_config=None, prefix="",
+                 real=False):  # fmt: skip
+        # `vllm_config` in the signature is REQUIRED: vLLM's is_vllm_model() checks for it, and without it
+        # `--runner generate` fails ("This model does not support --runner generate").
+        self.model = model
+        self.real = real  # model is a tt/generator.py Qwen4Generator
+        self.captured = False
+        self.max_batch_size, self.max_seq_len = max_batch_size, max_seq_len
+        self.request_specific_rope = request_specific_rope  # prefill must then return (out, rope_deltas)
+        # Decode batch buckets the model has traces for; decode pads to the nearest one that fits (else max_num_seqs).
+        self.tt_supported_decode_batch_sizes = sorted(
+            {b for b in (1, 2, 4, 8, 16, 32) if b < max_batch_size} | {max_batch_size}
+        )
+        if real:  # one traced bucket (= max_num_seqs) until decode stacks of several B share one PLE ring
+            self.tt_supported_decode_batch_sizes = [max_batch_size]
+        self.model_capabilities = dict(type(self).model_capabilities)  # instance copy: runtime reads it directly
+        self.cache = None
+        self._step_log = os.environ.get(
+            "QWEN4_STEP_LOG"
+        )  # jsonl, one line per prefill/decode step (host-sampled steps are not logged by the plugin)
+        self.stats = dict(prefill=0, decode=0, host_sampled=0, device_sampled=0)
+
+    def _log_step(self, **kw):
+        if self._step_log:
+            with open(self._step_log, "a") as f:
+                f.write(json.dumps(dict(t=time.time(), **kw)) + "\n")
+
+    # ---- KV allocation -----------------------------------------------------------------------------------------------
+    def allocate_kv_cache_per_layer(self, per_layer_specs):
+        """per_layer_specs: one entry per decoder layer, in layer order.  Attention entries are (shape, dtype, tensor_idx)
+        with shape (num_blocks, heads_per_device, block_size, head_dim); MambaSpec entries are (shapes, dtypes, tensor_idx).
+        Layers with the same tensor_idx share one buffer (the GDN layer at position j of each state group lives inside the
+        K/V buffers of attention layer slot j, at its own block ids).  The return value is passed back as `kv_cache`.
+        >>> REAL MODEL: allocate ttnn K/V per tensor_idx (bfp8, TILE, DRAM), alias the GDN state pages inside them; allocate
+        only after the weights are loaded and warm up/capture traces over THIS cache."""
+        if self.real:
+            self.model.allocate(list(per_layer_specs), _is_mamba_entry)
+            self.cache = self.model.state
+            return self.cache
+        attn = [e for e in per_layer_specs if not _is_mamba_entry(e)]
+        mamba = [e for e in per_layer_specs if _is_mamba_entry(e)]
+        shape = tuple(int(x) for x in attn[0][0])
+        num_blocks, _heads, block, _dim = shape
+        groups = max(1, len(mamba) // max(1, len(attn)))
+        self.cache = StubCache(num_blocks, block, groups)
+        self.num_state_groups = groups
+        logger.info(
+            f"Qwen4 KV: {len(attn)} attention layers x {shape}, {len(mamba)} GDN layers in {groups} state groups"
+        )
+        return self.cache
+
+    def zero_kv_cache_blocks(self, kv_cache=None, block_ids=()):
+        """vLLM lists blocks newly given to attention groups: zero them in every K/V buffer, ordered before the step's
+        forward (a reused block can hold fp32 state bytes that read as NaN/Inf in bf16)."""
+        if self.real:
+            self.model.zero_blocks(block_ids)
+            return
+        (kv_cache or self.cache).zero_blocks(block_ids)
+
+    # ---- prefill ----------------------------------------------------------------------------------------------------
+    def prefill_forward(
+        self,
+        tokens,
+        start_pos,
+        prompt_lens,
+        page_table,
+        kv_cache,
+        empty_slots=None,
+        sampling_params=None,
+        enable_trace=False,
+        mamba_state=None,
+        page_tables_per_layer=None,
+        **kw,
+    ):
+        """tokens [B, T] holds each row's token history from position 0 to the largest chunk end; row i computes
+        tokens[i, start_pos[i]:prompt_lens[i]] at ABSOLUTE positions (prompt_lens = exclusive chunk end).  start_pos > 0 for
+        a prefix-cache hit, a chunked continuation or a preemption resume.  empty_slots[i] = state slot of row i (need not
+        be i).  Returns last-token logits [B,1,V] for host sampling, or sampled ids [B,1] when sampling_params is given
+        (the plugin only gives it when no row is an intermediate chunk).  With M-RoPE configs (this checkpoint) the return
+        is (out, rope_deltas[B]).
+        >>> REAL MODEL: read back ONLY the last-token logits tile; batch rows of equal padded length in one program."""
+        t0 = time.time()
+        ends = torch.as_tensor(prompt_lens).reshape(-1).tolist()
+        starts = [0] * len(ends) if start_pos is None else torch.as_tensor(start_pos).reshape(-1).tolist()
+        slots = list(range(len(ends))) if empty_slots is None else [int(s) for s in empty_slots]
+        if self.real:
+            return self._prefill_real(tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0)
+        groups = mamba_state.groups if mamba_state is not None else []
+        rows = [(tokens[i], int(starts[i]), int(ends[i]), slots[i]) for i in range(len(ends))]
+        # >>> REAL MODEL: self.model.prefill(...) over the real caches
+        logits = self.model.prefill(kv_cache, rows, page_table, groups, None)  # [B, V]
+        self.stats["prefill"] += 1
+        if sampling_params is not None:
+            self.model.set_sampling(
+                slots,
+                list(sampling_params.temperature),
+                list(sampling_params.top_k),
+                list(sampling_params.top_p),
+                list(sampling_params.seed),
+            )
+            out = self.model.sample(logits, slots, ends).reshape(-1, 1)  # token index drawn = prompt end
+            self.stats["device_sampled"] += 1
+        else:
+            out = logits.reshape(len(ends), 1, -1)
+            self.stats["host_sampled"] += 1
+        self._log_step(
+            kind="prefill",
+            rows=len(ends),
+            starts=starts,
+            ends=ends,
+            device_sampling=sampling_params is not None,
+            ms=(time.time() - t0) * 1e3,
+        )
+        return (out, torch.zeros(len(ends), dtype=torch.int64)) if self.request_specific_rope else out
+
+    def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0):
+        n = len(ends)
+        mask = getattr(mamba_state, "intermediate_prefill_mask", None) if mamba_state is not None else None
+        inter = [bool(mask[i]) for i in range(n)] if mask is not None else [False] * n
+        if sampling_params is not None and any(inter):
+            raise ValueError("device sampling requested for an intermediate prefill chunk")
+        pt = torch.as_tensor(page_table)
+        outs = self.model.prefill(tokens, starts, ends, pt, slots, mamba_state, sampling_params, inter)
+        self.stats["prefill"] += 1
+        if sampling_params is not None:
+            out = torch.tensor([int(o) for o in outs], dtype=torch.int64).reshape(n, 1)
+            self.stats["device_sampled"] += 1
+        else:
+            V = next((int(o.numel()) for o in outs if o is not None), 248320)
+            out = torch.stack([o.reshape(-1).float() if o is not None else torch.zeros(V) for o in outs]).reshape(
+                n, 1, V
+            )
+            self.stats["host_sampled"] += 1
+        self._log_step(kind="prefill", rows=n, starts=starts, ends=ends, intermediate=inter,
+                       device_sampling=sampling_params is not None, ms=(time.time() - t0) * 1e3)  # fmt: skip
+        return (out, torch.zeros(n, dtype=torch.int64)) if self.request_specific_rope else out
+
+    # ---- decode -----------------------------------------------------------------------------------------------------
+    def decode_forward(
+        self,
+        tokens,
+        start_pos,
+        page_table,
+        kv_cache,
+        enable_trace=True,
+        read_from_device=True,
+        sampling_params=None,
+        reload_inputs=True,
+        reload_page_table=False,
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+        slot_remap=None,
+        mamba_state=None,
+        page_tables_per_layer=None,
+        **kw,
+    ):
+        """One decode step for B rows (B = the bucket the plugin chose).  start_pos[i] = absolute position of the token
+        being fed, -1 = inactive row (touch nothing).  With reload_inputs=False (steady async device-sampled decode) the host
+        `tokens`/`start_pos` are ONE STEP STALE: use only the device-resident token/position the previous step left,
+        and refresh only the page tables (reload_page_table) / sampling params (reload_sampling_params).  slot_remap[i]=j:
+        slot i takes the resident state of old slot j (apply once, absolute permutation over ALL slots).  Returns sampled ids
+        [B,1] (sampling_params given) or logits [B,1,V]; with read_from_device=False an opaque handle that
+        read_decode_output / process_decode_output_host convert.
+        >>> REAL MODEL: trace replay; sampler writes the next token into the persistent input, positions advance on device,
+        page table re-uploaded only when reload_* says so, no host work between steps beyond the token the caller reads.
+        """
+        if "reset_batch" in kw:
+            raise TypeError("decode_input_update_contract=1 uses reload_inputs, not reset_batch")
+        if reset_sampling_state and not reload_inputs:
+            raise ValueError("reset_sampling_state requires reload_inputs (host positions authoritative)")
+        if self.real:
+            if not self.captured:
+                raise RuntimeError("decode before warmup_model_decode(enable_trace=True) captured the decode trace")
+            t0 = time.time()
+            h = self.model.decode(tokens, start_pos, torch.as_tensor(page_table), sampling_params,
+                                  reload_inputs=bool(reload_inputs), reload_page_table=bool(reload_page_table),
+                                  reload_sampling_params=bool(reload_sampling_params),
+                                  reset_sampling_state=bool(reset_sampling_state), slot_remap=slot_remap)  # fmt: skip
+            device_sampling = sampling_params is not None
+            self.stats["decode"] += 1
+            self.stats["device_sampled" if device_sampling else "host_sampled"] += 1
+            self._log_step(kind="decode", rows=h["nb"], active=len(h["active"]), device_sampling=device_sampling,
+                           reload_inputs=bool(reload_inputs), reload_page_table=bool(reload_page_table),
+                           remap=slot_remap is not None, ms=(time.time() - t0) * 1e3)  # fmt: skip
+            result = _Handle(h, device_sampling)
+            return self.process_decode_output_host(result, is_tokens=device_sampling) if read_from_device else result
+        m = self.model
+        B = tokens.shape[0]
+        if (
+            slot_remap is not None
+        ):  # >>> REAL MODEL: device gather of every slot-owned buffer (token, pos, sampler state)
+            r = torch.as_tensor(slot_remap, dtype=torch.int64)
+            for name in ("res_tok", "res_pos", "temp", "top_k", "top_p"):
+                setattr(m, name, getattr(m, name)[r].clone())
+            m.seed = [m.seed[int(j)] for j in r]
+        if reload_inputs:
+            m.res_tok[:B] = torch.as_tensor(tokens).reshape(B, -1)[:, 0].to(torch.int64)
+            m.res_pos[:B] = torch.as_tensor(start_pos).reshape(-1)[:B].to(torch.int64)
+            m.counters["reloads"] += 1
+        else:
+            m.counters["steady"] += 1
+        device_sampling = sampling_params is not None
+        if device_sampling and (reload_sampling_params or reset_sampling_state):
+            m.set_sampling(
+                range(B),
+                list(sampling_params.temperature)[:B],
+                list(sampling_params.top_k)[:B],
+                list(sampling_params.top_p)[:B],
+                list(sampling_params.seed)[:B],
+            )
+        tok, pos = m.res_tok[:B].clone(), m.res_pos[:B].clone()
+        active = pos >= 0
+        groups = mamba_state.groups if mamba_state is not None else []
+        t0 = time.time()
+        logits = m.decode_step(kv_cache, tok, pos, active, page_table, groups)  # [B, V]
+        if device_sampling:
+            rows = active.nonzero().reshape(-1).tolist()
+            out = torch.zeros(B, dtype=torch.int64)
+            if rows:
+                out[rows] = m.sample(logits[rows], rows, (pos[rows] + 1).tolist())
+            m.res_tok[:B] = torch.where(active, out, m.res_tok[:B])  # sampler feeds the next step on device
+            m.res_pos[:B] = torch.where(active, pos + 1, pos)  # position advances on device
+            result = _Handle(out.reshape(B, 1), True)
+            self.stats["device_sampled"] += 1
+        else:
+            result = _Handle(logits.reshape(B, 1, -1), False)
+            self.stats["host_sampled"] += 1
+        self.stats["decode"] += 1
+        self._log_step(
+            kind="decode",
+            rows=B,
+            active=int(active.sum()),
+            device_sampling=device_sampling,
+            reload_inputs=bool(reload_inputs),
+            reload_page_table=bool(reload_page_table),
+            remap=slot_remap is not None,
+            ms=(time.time() - t0) * 1e3,
+        )
+        return self.process_decode_output_host(result, is_tokens=device_sampling) if read_from_device else result
+
+    def read_decode_output(self, tt_out, async_read=False, **kw):
+        """Start the device->host read; async: return (handle, [events]) and keep the buffers valid until consumed."""
+        return (tt_out, []) if async_read else tt_out  # >>> REAL MODEL: tensor.cpu(blocking=False) + ttnn.record_event
+
+    def process_decode_output_host(self, tt_out, is_tokens=False, **kw):
+        """Handle -> host torch: tokens [B,1] int64, or logits [B,1,V]."""
+        d = tt_out.data if isinstance(tt_out, _Handle) else tt_out
+        if self.real:
+            if is_tokens:
+                return self.model.read_tokens(d).reshape(-1, 1).to(torch.int64)
+            return d["logits"].reshape(d["nb"], 1, -1)
+        return d.reshape(-1, 1).to(torch.int64) if is_tokens else d
+
+    # ---- warmup, lifecycle ------------------------------------------------------------------------------------------
+    def warmup_model_prefill(self, kv_cache=None, can_sample_on_device=False, enable_trace=False, **kw):
+        """Compile every prefill program/length the server will use (eager warmup must cover traced ops)."""
+        logger.info(f"Qwen4 warmup_model_prefill(sample_on_device={can_sample_on_device}, trace={enable_trace})")
+
+    def warmup_model_decode(
+        self, kv_cache=None, max_batch_size=None, num_blocks=None, can_sample_on_device=False, enable_trace=False, **kw
+    ):
+        """Compile + (enable_trace) capture decode for every bucket in tt_supported_decode_batch_sizes, over `kv_cache`,
+        with the allocation tracker on (TT_METAL_TRACE_ALLOC_TRACKING=1); nothing may allocate after capture."""
+        logger.info(
+            f"Qwen4 warmup_model_decode(batch={max_batch_size}, blocks={num_blocks}, trace={enable_trace}); buckets "
+            f"{self.tt_supported_decode_batch_sizes}"
+        )
+        # the plugin warms up eagerly (enable_trace=False) and then captures (enable_trace=True): the real decode is
+        # one traced step (capture() runs every program once before capturing), so the eager pass is a no-op
+        if self.real and enable_trace and not self.captured:
+            self.model.capture()
+            self.captured = True
+
+    def release_request(
+        self, slot
+    ):  # slot-owned state of a finished/preempted request; GDN state is in vLLM blocks: none
+        pass
+
+    def note_state_slots_moved(
+        self, moves
+    ):  # {old: new}; the decode that carries slot_remap already gathered the state
+        pass
+
+    def release_persistent_capture(self):  # release traces while the mesh is still open (called at shutdown)
+        if self.real:
+            logger.info(f"Qwen4 stats: {self.stats} generator timing: {self.model.timing}")
+            self.model.release()
+            return
+        logger.info(f"Qwen4 stats: {self.stats} stub counters: {self.model.counters}")

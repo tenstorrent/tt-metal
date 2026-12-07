@@ -1,0 +1,828 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""QSA (Qwen sparse attention) PREFILL of one user's chunk, per chip (TP=4), on the 1x4 mesh.
+
+Owner: QSA prefill agent. Caller: tt/prefill.py (prefill pipeline), one call per QSA layer per chunk.
+
+API
+  qp = QsaPrefill(mesh, state)                    # state: tt/device_state.DeviceState (caches, block table)
+  y  = qp(L, x, slot=u, pos0=p0, S=S)             # x [1, 1, Sp, 2048] bf16 TILE replicated (attn GR output of
+                                                  # tokens p0 .. p0 + S - 1; Sp = S rounded up to 32)
+  -> y [1, 1, Sp, 2048] bf16 TILE per chip = this chip's o_proj partial (heads 4c..4c+3, gate applied); the caller
+     all-reduces. Rows >= S are padding (finite, ignore).
+  Side effect: user `slot`'s caches of layer L (state.qsa[L]: kv, kc, tail; decode layouts of tt/mk/qsa_stage.py) hold
+  tokens 0 .. p0 + S - 1 afterwards (qsa_ref.prefill_user contract); tokens < p0 must already be there (earlier chunks
+  / prefix reuse: the tail group of the previous chunk completes inside this one).
+
+Math (qsa_ref.py / reference/model.py qsa): per chip x @ W [2048, 3200] -> q (4 x 256) | gate (4 x 256) | k | v |
+q_idx (4 x 128) | k_idx (128) (columns of this file's weight layout); q, k, q_idx RMSNorm(1 + w) + partial RoPE (dims
+0..63, theta 1e7); kv rows = k | v (bf16); compressed keys = RoPE_{4g}(RMSNorm(1 + w)(mean of the 4 raw k_idx)) of the
+groups completed in this chunk (the previous chunk's tail rows are read back); new tail = the incomplete group's raw
+k_idx (fp32). Per query p: cg = (p + 1) // 4; cg > 512: scores s_g = sum_h relu(q_idx_h . kc_g) / sqrt(128) (fp32),
+top-512 groups (ties -> lower index) + the tail tokens 4 cg .. p; else causal. Attention (scale 1/16, GQA 4 q heads on
+the chip's KV head), * sigmoid(gate), o_proj slice.
+
+Device program per call (version 1, "ttnn + 2 custom DM kernels"):
+  projections (ttnn.linear) -> norms / RoPE (ttnn eltwise fp32) -> kv / kc / tail cache writes (kernels/prefill/
+  qsa_pf_copy.cpp, list-driven page copies through the block table) -> gather of the user's K/V (0 .. T-1) and kc rows
+  from the paged caches (same kernel) -> per query chunk: indexer scores (ttnn.matmul fp32, relu, head sum) ->
+  qsa_pf_sel.cpp (exact top-512 per row, writes the row's additive mask) -> ttnn SDPA with the mask (+ a block map
+  that skips causally invisible blocks) -> * sigmoid(gate) -> o_proj.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import torch
+
+import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill_weights import (  # noqa: F401
+    C_END,
+    C_G,
+    C_IK,
+    C_IQ,
+    C_K,
+    C_Q,
+    C_V,
+    DEFAULT_CACHE,
+    NCHIP,
+    host_weights,
+    random_host_weights,
+)
+
+MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc  # noqa: E402
+
+KDIR = os.path.join(ksrc.MODEL_DIR, "kernels", "prefill")
+QSA_LAYERS = tuple(range(3, 40, 4))
+BLOCK_TOK = 128
+FP32, BF16 = ttnn.float32, ttnn.bfloat16
+COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp)
+
+
+CTX_POW2_MAX = 8192  # context buckets: powers of two 128 .. 8192, then multiples of 8192
+
+
+def ctx_bucket(T, Sp):
+    """the context length every attention shape of a chunk uses (K / V rows, mask columns, score row stride, CB sizes):
+    the smallest bucket >= max(T, Sp). Positions >= T are zero K / V rows, always masked: one program set per
+    (Sp, bucket), so no program compiles after QsaPrefill.warm"""
+    n = max(T, Sp, 128)
+    if n <= CTX_POW2_MAX:
+        return 1 << (n - 1).bit_length()
+    return (n + CTX_POW2_MAX - 1) // CTX_POW2_MAX * CTX_POW2_MAX
+
+
+def ctx_buckets(Sp, max_ctx):
+    """every context bucket a chunk of Sp rows can use with contexts <= max_ctx"""
+    out, b = [], ctx_bucket(Sp, Sp)
+    while True:
+        out.append(b)
+        if b >= max_ctx:
+            return out
+        b = ctx_bucket(b + 1, Sp)
+
+
+def rup(a, b):
+    return (a + b - 1) // b * b
+
+
+# ------------------------------------------------------------------------------------------------------- module
+class QsaPrefill:
+    def __init__(self, mesh, state, layers=QSA_LAYERS, host_w: dict | None = None, cache_dir: str = DEFAULT_CACHE,
+                 q_chunk: int | None = None, debug: bool = False, score_kernel: bool = True,
+                 mask_tiles: bool = True, prologue_kernel: bool = True, wdtype: str = "bf16",
+                 mask_bf8: bool = True, sdpa_chunks: tuple = (128, 256), dense_src: dict | None = None,
+                 bound: dict | None = None):  # fmt: skip
+        """host_w: {L: host_weights dict} (default: from the checkpoint via the cache files).
+        dense_src: {L: {"qsa_in": decode qkv Matvec (h.mv_in), "qsa_out": decode o_proj Matvec (h.mv_out)}}: the
+        projection / o_proj weights are then gathered per call from the decode copy (tt/prefill_gather.py) into one
+        shared one-layer scratch (no prefill copy; only the norm weights come from host_w)"""
+        self.mesh, self.state = mesh, state
+        # bisect switches (environment, read once here):
+        #   QSA_PF_OWN_W=1    own projection / o_proj weights even when dense_src is given (no decode-copy gather)
+        #   QSA_PF_NOBUCKET=1 the pre-477a679f240 geometry: context Tp = T rounded to 128, indexer rows rup(r + S, 128),
+        #                     score stride rup(G, 32), scores by position, kc pooling by slice / concat / pad (shapes
+        #                     then depend on pos0 / S: programs compile after warm-up)
+        if os.environ.get("QSA_PF_OWN_W", "0") == "1":
+            dense_src = None
+        self.nobucket = os.environ.get("QSA_PF_NOBUCKET", "0") == "1"
+        #   QSA_PF_SPLIT=0    every chip scores and selects every row (the indexer is replicated: 4x the work); default
+        #                     (validated qsa_pf_split2): each chip scores / selects its quarter of the tile-rows, the
+        #                     selection bits all-gathered, every chip the whole mask from them
+        self.split = os.environ.get("QSA_PF_SPLIT", "1") == "1"
+        #   QSA_PF_FIXED_MM=0 ttnn.linear's own program config (depends on M: chunked != one-shot, pad count changes real
+        #                     rows by 1 ulp); default (validated qsa_pf_split2): one program config whose K blocking does
+        #                     not depend on the row count (every row's result the same for any chunking / bucket)
+        self.fixed_mm = os.environ.get("QSA_PF_FIXED_MM", "1") == "1"
+        #   QSA_PF_FINE=0     the split's selection with one tile-row per work unit; default (validated qsa_pf_fine, 32K:
+        #                     41.6 -> 15.4 ms): one row per unit (qsa_pf_selt2.cpp mode 1; a chip has only ntr / 4
+        #                     tile-rows). The mask from the bits stays qsa_pf_selt.cpp mode 2 (selt2's key-tile quarters
+        #                     measured 32.1 vs 30.1 ms)
+        self.fine = os.environ.get("QSA_PF_FINE", "1") == "1"
+        #   QSA_PF_FASTMASK   (default 1, validated qsa_pf_fm) the split's mask from bits with the bf8 fast paths
+        #                     (qsa_pf_selt2.cpp mode 2); 0: selt mode 2
+        self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
+        #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
+        #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
+        #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
+        #                     (2 x scratch < 1200 KB; uint16 histogram counters at Gp >= 65536). Needs the split path
+        #                     (mode 0 and the row-major _select keep the cap: asserted)
+        self.long = os.environ.get("QSA_PF_LONG", "0") == "1"
+        #   QSA_PF_KSLICE=1   (opt-in, timing: warm does not cover every pos0 yet) SDPA's K / V / mask columns cut to
+        #                     the chunk's last key rounded up to a context bucket (keys past it are all masked)
+        self.kslice = os.environ.get("QSA_PF_KSLICE", "0") == "1"
+        # timing bounds only (wrong outputs): {"selt_phase": bit 0 no selection, bit 1 no mask tiles; "sdpa": "causal"
+        # (is_causal, no mask) | "nomask_full" (no mask, not causal)}
+        self.bound = bound or {}
+        self.ndev = int(mesh.get_num_devices())
+        self.q_chunk = q_chunk
+        self.score_kernel = score_kernel
+        self.mask_tiles = mask_tiles
+        # SDPA (q, k) chunk rows when the query chunk / context are multiples (32K: 128 / 256 65.7 ms, 128 / 128 69.8,
+        # 64 / 256 71.7, 256 / 128 85.5, 256 / 256 does not fit L1)
+        self.sdpa_chunks = sdpa_chunks
+        self.mask_dtype = ttnn.bfloat8_b if mask_bf8 else BF16  # tile mask format (0 / -2^99 exact in bfp8_b)
+        self.prologue_kernel = prologue_kernel
+        self.debug = debug
+        self.dbg = {}
+        g = mesh.compute_with_storage_grid_size()
+        self.gx, self.gy = int(g.x), int(g.y)
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(self.gy) for x in range(self.gx)]
+        self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
+        self.wdt = {"bf16": BF16, "bf8": ttnn.bfloat8_b}[wdtype]  # projection / o_proj weights
+        self.w = {}
+        self.dsrc = {}
+        for L in layers:
+            hw = host_w[L] if host_w is not None else host_weights(L, cache_dir=cache_dir)
+            src = (dense_src or {}).get(L)
+            self.w[L] = self._upload_weights(hw, own=src is None)
+            if src is not None:
+                self._decode_tables(L, src["qsa_in"], src["qsa_out"])
+        self.ck_mm = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                            math_approx_mode=False, fp32_dest_acc_en=True,
+                                                            packer_l1_acc=True)  # fmt: skip
+        # SDPA accuracy-for-speed switches (32K bounds qsa_pf_sdpa2: SDPA 57.5 ms -> 36.4 with a bf16 DEST,
+        # 36.7 with exp approx; the fp32 DEST runs the op's legacy compute-bound kernel):
+        #   QSA_PF_SDPA_FP32ACC=0    bf16 DEST (the op's streaming kernel; opt-in)
+        #   QSA_PF_SDPA_EXPAPPROX    approximate exp in the softmax; default 1 (strict A/B reasoning + agentic and
+        #                            prefill-built long2 at v1, long + long2 pooled within the long rule); 0 restores
+        self.sdpa_exp_approx = os.environ.get("QSA_PF_SDPA_EXPAPPROX", "1") == "1"
+        self.ck_sdpa = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+            fp32_dest_acc_en=os.environ.get("QSA_PF_SDPA_FP32ACC", "1") == "1", packer_l1_acc=False)  # fmt: skip
+        self._plan_key = None
+        # allocated here (before any decode trace capture), not lazily inside a call: persistent tensors only
+        self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self.prof = None  # {} -> per-section device time (synchronizes between sections: timing runs only)
+
+    def _mm_cfg(self, M, N):
+        """matmul program config with a row-count independent K order (in0_block_w 2 tiles, l1 accumulation)"""
+        Mt, Nt = M // 32, N // 32
+        pcn = -(-Nt // self.gx)
+        pcm = -(-Mt // self.gy)
+        obh = max(d for d in (1, 2, 4) if pcm % d == 0) if pcm < 4 else 4
+        pcm = rup(pcm, obh)
+        sbw = max(d for d in (1, 2, 3, 4) if pcn % d == 0)
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy), in0_block_w=2, out_subblock_h=1,
+            out_subblock_w=sbw, out_block_h=obh, out_block_w=pcn, per_core_M=pcm, per_core_N=pcn,
+            transpose_mcast=False, fused_activation=None)  # fmt: skip
+
+    def _mark(self, name):
+        if self.prof is None:
+            return
+        import time
+
+        ttnn.synchronize_device(self.mesh)
+        now = time.time()
+        if name is not None:
+            self.prof[name] = self.prof.get(name, 0.0) + now - self._t
+        self._t = now
+
+    # -------------------------------------------------------------------------------------------- uploads
+    def _rep(self, t, dtype, layout=ttnn.TILE_LAYOUT):
+        h = ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        return ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _shard(self, t, dtype, layout=ttnn.TILE_LAYOUT):
+        """t [ndev, ...] -> per-chip t[c]"""
+        h = ttnn.from_torch(t.reshape(-1, *t.shape[2:]), dtype=dtype, layout=layout,
+                            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))  # fmt: skip
+        return ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _decode_tables(self, L, mv_in, mv_out):
+        """gather tables decode Matvec -> standard TILE scratch. qkv: the decode columns are per head q | gate (16
+        tiles per head), k, v, indexer; ours are q heads | gates | k | v | indexer: whole-tile column moves only"""
+        import numpy as np
+
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import Gather, upload_table, word
+
+        assert (mv_in.kt, mv_in.nt, mv_out.kt, mv_out.nt) == (64, 100, 32, 64), (mv_in.kt, mv_in.nt, mv_out.kt)
+        if not hasattr(self, "gather"):
+            self.gather = Gather(self.mesh)
+            dt = {"bf8": ttnn.bfloat8_b, "bf16": BF16}
+            self.scr_in = ttnn.empty([1, 1, 2048, C_END], dt[mv_in.wdtype], ttnn.TILE_LAYOUT, self.mesh,
+                                     ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            self.scr_out = ttnn.empty([1, 1, 1024, 2048], dt[mv_out.wdtype], ttnn.TILE_LAYOUT, self.mesh,
+                                      ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+
+        def col(n):  # decode tile column -> ours
+            h, r = n // 16, n % 16
+            return np.where(n >= 64, n, np.where(r < 8, 8 * h + r, 32 + 8 * h + r - 8))
+
+        tabs = []
+        for mv, remap in ((mv_in, col), (mv_out, lambda n: n)):
+            ts = np.asarray(mv.tile_src, dtype=np.int64)
+            flat = np.nonzero(ts >= 0)[0]
+            k, n = flat // mv.nt, flat % mv.nt
+            s, d = word(0, ts[flat]), word(1, k * mv.nt + remap(n))
+            tabs.append((upload_table(self.mesh, s, d), len(s), {"bf8": 1088, "bf16": 2048}[mv.wdtype], mv))
+        self.dsrc[L] = tabs
+
+    def _fill_from_decode(self, L):
+        (ti, ni, pi, mvi), (to, no, po, mvo) = self.dsrc[L]
+        self.gather.run(ti, ni, pi, [(mvi.wt, 1, mvi.shard_tiles), (self.scr_in, 0, 1)])
+        self.gather.run(to, no, po, [(mvo.wt, 1, mvo.shard_tiles), (self.scr_out, 0, 1)])
+        return self.scr_in, self.scr_out
+
+    def _upload_weights(self, hw, own=True):
+        n = lambda v: self._rep((1.0 + v.float()).reshape(1, 1, 1, -1), FP32)  # noqa: E731
+        return dict(
+            proj=self._shard(hw["proj"], self.wdt) if own else None,
+            o=self._shard(hw["o"], self.wdt) if own else None,
+            qn=n(hw["q_norm"]),
+            kn=n(hw["k_norm"]),
+            iqn=n(hw["iq_norm"]),
+            ikn=n(hw["ik_norm"]),
+            wt=self._rep(
+                torch.cat([1.0 + hw[k].float() for k in ("q_norm", "k_norm", "iq_norm")])[None]
+                .expand(32, 640)
+                .contiguous(),
+                FP32,
+            ),  # norm weight tiles of the prologue kernel  # fmt: skip
+        )
+
+    def _dummy(self):
+        """a small device tensor (generic_op wants >= 1 input besides the output)"""
+        return self._dummy_t
+
+    def _table(self, ent: torch.Tensor):
+        """entries [n, 4] int -> DRAM u32 [npages, 256] (64 entries per 1 KiB page), replicated"""
+        n = ent.shape[0]
+        npg = max(1, (n + 63) // 64)
+        t = torch.zeros(npg * 64, 4, dtype=torch.int64)
+        t[:n] = ent
+        return self._rep(t.reshape(npg, 256).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), n
+
+    # -------------------------------------------------------------------------------------------- kernels
+    def _mesh(self, prog_fn):
+        """per-chip programs: prog_fn(chip) -> ProgramDescriptor, chip c at mesh coordinate (0, c)"""
+        mpd = ttnn.MeshProgramDescriptor()
+        for c in range(self.ndev):
+            m = ttnn.MeshCoordinate(0, c)
+            mpd[ttnn.MeshCoordinateRange(m, m)] = prog_fn(c)
+        return mpd
+
+    def _dm_program(self, src, args_fn, scr_bytes, defines=()):
+        """one DM kernel source on BRISC and NCRISC of every core; args_fn(core_index, risc) -> runtime args;
+        CB 0 = scratch of 2 x scr_bytes (one half per RISC)"""
+        rts = []
+        for risc in range(2):
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(self.cores):
+                rt[c.x][c.y] = args_fn(i, risc)
+            rts.append(rt)
+        cb = ttnn.CBDescriptor(total_size=2 * scr_bytes, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=2 * scr_bytes)])  # fmt: skip
+        kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defines), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        return ttnn.ProgramDescriptor(
+            kernels=[
+                kd(rts[0], dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
+                kd(rts[1], dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+            ],
+            semaphores=[],
+            cbs=[cb],
+        )
+
+    def _copy(self, src, dst, tbl, unit, src_page, dst_page):
+        """dst pages <- src pages per the table (tbl = (device table, n entries))"""
+        tdev, n = tbl  # n == 0 still launches (a no-op): the program set does not depend on the chunk geometry
+        if n == 0 and self.nobucket:
+            return
+        assert unit <= 4096 and unit % 16 == 0
+        nr = 2 * len(self.cores)
+        per = (n + nr - 1) // nr
+
+        def args(i, risc):
+            r = 2 * i + risc
+            e0, e1 = min(n, r * per), min(n, (r + 1) * per)
+            return [src.buffer_address(), src_page, dst.buffer_address(), dst_page, unit, tdev.buffer_address(),
+                    e0, e1, risc * COPY_SCR]  # fmt: skip
+
+        ttnn.generic_op([src, tdev, dst], self._dm_program("qsa_pf_copy.cpp", args, COPY_SCR))
+
+    def _select(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax):
+        nr = 2 * len(self.cores)
+        assert gmax < 65536
+        scr = 2 * gmax * 4 + 65536 + 2048 + Tp * 2 + 64
+        scr = rup(scr, 64)
+        assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC: context too long for the mask path"
+        sca = scores.buffer_address() if scores is not None else 0
+
+        def args(i, risc):
+            return [sca, gmax * 4, mask.buffer_address(), Tp * 2, dbg.buffer_address() if dbg is not None else 0,
+                    p0, nvalid, nrows, Tp, 2 * i + risc, nr, risc * scr, gmax]  # fmt: skip
+
+        io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
+        ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr))
+
+    def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, split=False):
+        if split:  # chip c: tile-rows k = c (mod ndev)
+            mpd = self._mesh(
+                lambda c: self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, c, self.ndev)
+            )
+            ttnn.generic_op([iq, kc, btd, scores], mpd)
+        else:
+            ttnn.generic_op([iq, kc, btd, scores], self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp,
+                                                                     0, 1))  # fmt: skip
+
+    def _score_prog(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, chip, nchip):
+        """fused indexer scores of the chunk's sparse tile-rows -> scores [n, Gp] fp32 ROW_MAJOR (qsa_pf_score*)"""
+        NC = len(self.cores)
+        ntr = n // 32
+        base = [NC, ntr, c0, pos0, S, G, iq.buffer_address(), Sp // 32, kc.buffer_address(), btd.buffer_address(),
+                nbt, scores.buffer_address(), Gp, chip, nchip]  # fmt: skip
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            rt[c.x][c.y] = [i] + base
+        cbs = [
+            ttnn.CBDescriptor(total_size=16 * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=FP32, page_size=4096)]),
+            ttnn.CBDescriptor(total_size=8 * 2048, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=1, data_format=BF16, page_size=2048)]),
+            ttnn.CBDescriptor(total_size=2 * 4096, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=2, data_format=FP32, page_size=4096)]),
+            ttnn.CBDescriptor(total_size=rup(nbt * 4, 64), core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.uint32, page_size=rup(nbt * 4, 64))]),
+        ]  # fmt: skip
+        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True)  # fmt: skip
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd(
+                    "qsa_pf_score_dm.cpp",
+                    dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
+                    [("QPF_READER", "1")],
+                ),  # fmt: skip
+                kd("qsa_pf_score_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("qsa_pf_score_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        return prog
+
+    def _select_tiles(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, qc, kc, split=False):
+        """selection + the additive mask as bf16 / bfp8_b TILES (qsa_pf_selt.cpp). split: each chip selects its
+        tile-rows (mode 1) -> bit rows all-gathered -> every chip the whole mask from them (mode 2)"""
+        if split:
+            bw = gmax // 32
+            loc = ttnn.empty([1, 1, nrows // self.ndev, bw], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+                             ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            io = [scores] + ([dbg] if dbg is not None else []) + [loc]
+            self._mark(None)  # (timing runs: the split's three steps as their own sections)
+            ttnn.generic_op(io, self._mesh(lambda c: self._selt_prog(scores, loc, dbg, p0, nvalid, nrows, Tp, gmax, 1,
+                                                                     loc, c)))  # fmt: skip
+            self._mark("  split: select own rows")
+            allb = ttnn.all_gather(loc, 2, cluster_axis=1, topology=ttnn.Topology.Linear,
+                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            ttnn.deallocate(loc)
+            self._mark("  split: all-gather bits")
+            ttnn.generic_op([allb, mask], self._selt_prog(None, mask, None, p0, nvalid, nrows, Tp, gmax, 2, allb, 0))
+            self._mark("  split: mask from bits")
+            ttnn.deallocate(allb)
+            return
+        io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
+        ttnn.generic_op(io, self._selt_prog(scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, 0, None, 0))
+
+    def _selt_prog(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, mode, bits, chip):
+        """qsa_pf_selt.cpp program; mode 0 select + mask, 1 select this chip's tile-rows -> bits, 2 mask from bits;
+        `mask` = the output tensor (mode 1: the bits; its address is not read)"""
+        nr = 2 * len(self.cores)
+        sel2 = (self.fine and mode == 1) or (self.fastmask and mode == 2)
+        if self.long:
+            # qsa_pf_selt2.cpp QSA_PF_LONG layout: 2 score chunks + uint32 histogram + h8 + candidates (g, key) + one
+            # chunk's bit words + the 32 rows' bit window + tile ring + dbg + constant tile (no gmax term)
+            assert sel2 and mode in (
+                1,
+                2,
+            ), "QSA_PF_LONG: the split selection (mode 1, QSA_PF_FINE) and the mask from bits (mode 2, QSA_PF_FASTMASK) only"
+            assert gmax % 32 == 0
+            scr = rup(
+                2 * 8192 * 4 + 32768 * 4 + 2048 + 2 * 8192 * 4 + 8192 // 32 * 4 + 32 * 256 * 4 + 8 * 2048 + 2048 + 2048,
+                64,
+            )
+        else:
+            assert gmax < 65536 and gmax % 32 == 0
+            scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
+        assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
+        sca = scores.buffer_address() if scores is not None else 0
+
+        def args(i, risc):
+            return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
+                    nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b),
+                    self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
+                    self.ndev]  # fmt: skip
+
+        return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
+                                [("QSA_PF_LONG", "1")] if self.long else [])  # fmt: skip
+
+    def _prologue(self, xw, rope, wt, Sp):
+        """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
+        (k normed + roped | v), iq [1,4,Sp,128] fp32 (TILE)"""
+        q16 = ttnn.empty([1, 4, Sp, 256], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        kv = ttnn.empty([1, 1, Sp, 512], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        iq = ttnn.empty([1, 4, Sp, 128], FP32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        rk = None
+        if self.debug:  # the k unit's 1 / rms per row (column 0): lets the test reproduce the device's arithmetic
+            rk = ttnn.empty([1, 1, Sp, 32], FP32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+            self.dbg["rk"] = rk
+        NC = len(self.cores)
+        base = [NC, Sp // 32, xw.buffer_address(), rope.buffer_address(), wt.buffer_address(), q16.buffer_address(),
+                kv.buffer_address(), iq.buffer_address(), Sp // 32, rk.buffer_address() if rk is not None else 0]  # fmt: skip
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(self.cores):
+            rt[c.x][c.y] = [i] + base
+        cbd = lambda idx, dt, page, n: ttnn.CBDescriptor(
+            total_size=page * n,
+            core_ranges=self.crs,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)],
+        )  # noqa: E731 # fmt: skip
+        cbs = [cbd(0, FP32, 4096, 16), cbd(1, FP32, 4096, 20), cbd(2, FP32, 4096, 4), cbd(3, FP32, 4096, 8),
+               cbd(4, FP32, 4096, 1), cbd(5, BF16, 2048, 16), cbd(6, FP32, 4096, 8), cbd(7, FP32, 4096, 1)]  # fmt: skip
+        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                          fp32_dest_acc_en=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for k in (0, 1, 2, 3, 4):
+            modes[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        prog = ttnn.ProgramDescriptor(
+            kernels=[
+                kd(
+                    "qsa_pf_pro_dm.cpp",
+                    dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
+                    [("QPRO_READER", "1")],
+                ),  # fmt: skip
+                kd("qsa_pf_pro_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                kd("qsa_pf_pro_compute.cpp", cc),
+            ],
+            semaphores=[],
+            cbs=cbs,
+        )
+        ttnn.generic_op([xw, rope, wt, q16, kv, iq] + ([rk] if rk is not None else []), prog)
+        return q16, kv, iq
+
+    # -------------------------------------------------------------------------------------------- warm-up
+    def warm(self, L, slot, buckets, max_ctx):
+        """compile every program a QSA prefill call can use (outside a trace): one call of layer L per (row bucket Sp,
+        context bucket) pair with contexts <= max_ctx, zero activations. Every shape of a call is a function of that
+        pair (ctx_bucket), so afterwards no QSA prefill call compiles a program. Overwrites `slot`'s QSA caches of
+        layer L (positions < max_ctx); frees everything it allocated."""
+        n = 0
+        for Sp in sorted(buckets):
+            x = self._zeros((1, 1, Sp, 2048), BF16, ttnn.TILE_LAYOUT)
+            for Tc in ctx_buckets(Sp, max_ctx):
+                T = min(Tc, max_ctx)
+                S = min(Sp, T)
+                pos0 = T - S
+                if ctx_bucket(T, Sp) != Tc:  # max_ctx inside a lower bucket's range: covered already
+                    continue
+                y = self(L, x, slot=slot, pos0=pos0, S=S)
+                ttnn.deallocate(y)
+                n += 1
+            ttnn.deallocate(x)
+        self.release()
+        return n
+
+    # -------------------------------------------------------------------------------------------- plan
+    def release(self):
+        """free every per-chunk device tensor held between calls (the chunk plan: rope / copy tables; debug outputs).
+        Call after the chunk's last QSA layer (before a decode trace replay): nothing per-call stays allocated."""
+        self._plan_key, self._planv = None, None
+        self.dbg = {}
+
+    def _plan(self, slot, pos0, S, Sp):
+        """host-side geometry of one chunk (shared by the QSA layers of the chunk, kept until release() or the next
+        chunk): rope tables, copy tables. Sp = rows of x (a bucket length >= S; rows >= S are padding: never written
+        to the caches, never selected, their outputs are don't-care)"""
+        bt = self.state.bt[slot].long()
+        key = (slot, pos0, S, Sp, hash(bt.numpy().tobytes()))
+        if self._plan_key == key:
+            return self._planv
+        self.release()
+        T = pos0 + S
+        P = {}
+        P["Sp"], P["T"] = Sp, T
+        P["Tp"] = Tp = (
+            rup(T, 128) if self.nobucket else ctx_bucket(T, Sp)
+        )  # attention shapes: the context bucket (rows >= T: zero K / V, masked)
+        # rope of the chunk's positions
+        c, s = R.rope_cos_sin(torch.arange(pos0, pos0 + Sp))
+        P["cos"] = self._rep(c.reshape(1, 1, Sp, 32), FP32)
+        P["sin"] = self._rep(s.reshape(1, 1, Sp, 32), FP32)
+        P["rope"] = self._rep(torch.cat([c, s], -1).reshape(1, 1, Sp, 64), FP32)
+        # kv writes: chunk row i (token pos0 + i) -> page bt[t // 128] * 32 + (t % 128) // 4, offset (t % 4) * 1024
+        t = torch.arange(pos0, T)
+        assert T <= bt.numel() * BLOCK_TOK, (
+            f"QSA prefill: context {T} (pos0 {pos0} + S {S}) beyond slot {slot}'s block table "
+            f"({bt.numel()} blocks = {bt.numel() * BLOCK_TOK} tokens: the state's max_ctx / max_seq_len)"
+        )
+        kvpage = bt[t // BLOCK_TOK] * 32 + (t % BLOCK_TOK) // 4
+        P["kv_w"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), kvpage,
+                                             (t % 4) * 1024], 1))  # fmt: skip
+        # kv gather: tokens 0 .. T-1 -> dense rows
+        ta = torch.arange(T)
+        pa = bt[ta // BLOCK_TOK] * 32 + (ta % BLOCK_TOK) // 4
+        P["kv_g"] = self._table(torch.stack([pa, (ta % 4) * 1024, ta, torch.zeros(T, dtype=torch.long)], 1))
+        # indexer raw rows: r = pos0 % 4 tail rows (from the tail slot), then the chunk's S rows
+        r = pos0 % 4
+        P["r"] = r
+        P["Rp"] = Rp = rup(r + S, 128) if self.nobucket else Sp + 128  # >= r + S (r <= 3): fixed by the bucket
+        P["tail_r"] = self._table(
+            torch.tensor([[slot, 512 * j, j, 0] for j in range(r)], dtype=torch.long).reshape(-1, 4)
+        )
+        P["ik_r"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), torch.arange(S) + r,
+                                             torch.zeros(S, dtype=torch.long)], 1))  # fmt: skip
+        ng = (r + S) // 4  # groups completed in this chunk
+        g0 = (pos0 - r) // 4  # first of them
+        P["ng"], P["g0"] = ng, g0
+        nt = (r + S) % 4  # new tail rows
+        P["tail_w"] = self._table(torch.tensor([[4 * ng + j, 0, slot, 512 * j] for j in range(nt)],
+                                               dtype=torch.long).reshape(-1, 4))  # fmt: skip
+        e0 = g0 % 32
+        P["e0"] = e0
+        # kc tile rows of the chunk, built row-major in kcb [Rp // 4 + 32, 128] bf16: rows < e0 keep the cache's first
+        # tile row, rows e0 .. e0 + ng - 1 the new groups (row copies: no shape depends on e0 / ng)
+        P["kcb_old"] = self._table(torch.tensor([[j, 0, j, 0] for j in range(e0)], dtype=torch.long).reshape(-1, 4))
+        P["kcb_new"] = self._table(torch.tensor([[j, 0, e0 + j, 0] for j in range(ng)],
+                                                dtype=torch.long).reshape(-1, 4))  # fmt: skip
+        if ng:
+            gc, gs = R.rope_cos_sin(torch.arange(g0, g0 + Rp // 4) * 4)
+            P["gcos"] = self._rep(gc.reshape(1, 1, Rp // 4, 32), FP32)
+            P["gsin"] = self._rep(gs.reshape(1, 1, Rp // 4, 32), FP32)
+            e0 = g0 % 32
+            P["e0"] = e0
+            tr0 = g0 // 32
+            ntr = (e0 + ng + 31) // 32
+            P["kc_ntr"] = ntr
+            # existing first tile row (rows < e0 keep their values) -> temp tiles 0..3
+            P["kc_old"] = self._table(torch.tensor([[4 * int(bt[tr0]) + d, 0, d, 0] for d in range(4)],
+                                                   dtype=torch.long))  # fmt: skip
+            P["kc_w"] = self._table(torch.tensor([[4 * j + d, 0, 4 * int(bt[tr0 + j]) + d, 0] for j in range(ntr)
+                                                  for d in range(4)], dtype=torch.long))  # fmt: skip
+        # kc gather for scoring: complete groups 0 .. T//4 - 1, tile rows
+        G = T // 4
+        P["G"] = G
+        P["Gp"] = Gp = (
+            max(32, rup(G, 32)) if self.nobucket else Tp // 4
+        )  # score row stride / selection CB sizes: fixed by the context bucket
+        P["kc_g"] = self._table(torch.tensor([[4 * int(bt[j]) + d, 0, 4 * j + d, 0]
+                                              for j in range(min(Gp // 32, bt.numel())) for d in range(4)],
+                                             dtype=torch.long).reshape(-1, 4))  # fmt: skip
+        nbt = rup(max(1, Gp // 32), 16)
+        btrow = torch.zeros(1, nbt, dtype=torch.int32)
+        btrow[0, : min(nbt, bt.numel())] = bt[:nbt].int()
+        P["btd"], P["nbt"] = self._rep(btrow, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), nbt
+        self._plan_key, self._planv = key, P
+        return P
+
+    # -------------------------------------------------------------------------------------------- math helpers
+    @staticmethod
+    def _rms(x, w):
+        ms = ttnn.mean(ttnn.mul(x, x), dim=-1, keepdim=True)
+        return ttnn.mul(ttnn.mul(x, ttnn.rsqrt(ttnn.add(ms, R.EPS))), w)
+
+    @staticmethod
+    def _rope(x, c, s):
+        D = x.shape[-1]
+        b, h, n = x.shape[0], x.shape[1], x.shape[2]
+        x1 = ttnn.slice(x, (0, 0, 0, 0), (b, h, n, 32))
+        x2 = ttnn.slice(x, (0, 0, 0, 32), (b, h, n, 64))
+        o1 = ttnn.sub(ttnn.mul(x1, c), ttnn.mul(x2, s))
+        o2 = ttnn.add(ttnn.mul(x2, c), ttnn.mul(x1, s))
+        parts = [o1, o2]
+        if D > 64:
+            parts.append(ttnn.slice(x, (0, 0, 0, 64), (b, h, n, D)))
+        return ttnn.concat(parts, dim=3)
+
+    @staticmethod
+    def _heads(xw, c0, nh, d, Sp):
+        return ttnn.concat([ttnn.slice(xw, (0, 0, 0, c0 + d * h), (1, 1, Sp, c0 + d * h + d)) for h in range(nh)],
+                           dim=1)  # fmt: skip
+
+    def _zeros(self, shape, dtype, layout):
+        return ttnn.zeros(list(shape), dtype=dtype, layout=layout, device=self.mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+
+    # -------------------------------------------------------------------------------------------- call
+    def __call__(self, L, x, *, slot: int, pos0: int, S: int):
+        Sx = int(tuple(x.shape)[-2])
+        assert Sx % 32 == 0 and Sx >= S > 0, (x.shape, S)
+        P = self._plan(slot, pos0, S, Sx)
+        W = self.w[L]
+        st = self.state.qsa[L]
+        Sp, T, Tp, G, Gp = P["Sp"], P["T"], P["Tp"], P["G"], P["Gp"]
+        assert tuple(x.shape)[-2:] == (Sp, 2048), (x.shape, Sp)
+        dbg = self.dbg if self.debug else None
+        self._mark(None)
+        # ---- projections, norms, RoPE (fp32)
+        w_proj, w_o = self._fill_from_decode(L) if L in self.dsrc else (W["proj"], W["o"])
+        if L in self.dsrc:
+            self._mark("weight gather (decode copy)")
+        xw = ttnn.linear(
+            x,
+            w_proj,
+            dtype=FP32,
+            compute_kernel_config=self.ck_mm,
+            program_config=self._mm_cfg(Sp, C_END) if self.fixed_mm else None,
+        )  # [1, 1, Sp, 3200]
+        if dbg is not None:
+            dbg["xw"] = xw
+        ik = ttnn.slice(xw, (0, 0, 0, C_IK), (1, 1, Sp, C_END))
+        if self.prologue_kernel:
+            q16, kvt, iq = self._prologue(xw, P["rope"], W["wt"], Sp)
+            self._mark("proj+norm+rope")
+            kvrow = ttnn.to_layout(kvt, ttnn.ROW_MAJOR_LAYOUT)
+        else:
+            q = self._rope(self._rms(self._heads(xw, C_Q, 4, 256, Sp), W["qn"]), P["cos"], P["sin"])
+            k = self._rope(self._rms(ttnn.slice(xw, (0, 0, 0, C_K), (1, 1, Sp, C_V)), W["kn"]), P["cos"], P["sin"])
+            v = ttnn.slice(xw, (0, 0, 0, C_V), (1, 1, Sp, C_IQ))
+            iq = self._rope(self._rms(self._heads(xw, C_IQ, 4, 128, Sp), W["iqn"]), P["cos"], P["sin"])
+            q16 = ttnn.typecast(q, BF16)
+            self._mark("proj+norm+rope")
+            # ---- kv cache rows (k | v bf16)
+            kvrow = ttnn.to_layout(ttnn.typecast(ttnn.concat([k, v], dim=3), BF16), ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(kvrow, st["kv"], P["kv_w"], 1024, 1024, 4096)
+        # ---- indexer raw rows -> compressed keys of the completed groups, new tail
+        raw = self._zeros((1, 1, P["Rp"], 128), FP32, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(st["tail"], raw, P["tail_r"], 512, 2048, 512)
+        ik_rm = ttnn.to_layout(ik, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(ik_rm, raw, P["ik_r"], 512, 512, 512)
+        self._copy(raw, st["tail"], P["tail_w"], 512, 512, 2048)
+        if P["ng"]:
+            Rq = P["Rp"] // 4
+            raw4 = ttnn.to_layout(ttnn.reshape(raw, (1, 1, Rq, 512)), ttnn.TILE_LAYOUT)
+            sl = [ttnn.slice(raw4, (0, 0, 0, 128 * j), (1, 1, Rq, 128 * j + 128)) for j in range(4)]
+            mean = ttnn.mul(ttnn.add(ttnn.add(ttnn.add(sl[0], sl[1]), sl[2]), sl[3]), 0.25)
+            kcn = self._rope(self._rms(mean, W["ikn"]), P["gcos"], P["gsin"])  # [1, 1, Rq, 128] fp32
+            kcn = ttnn.to_layout(ttnn.typecast(kcn, BF16), ttnn.ROW_MAJOR_LAYOUT)  # [1, 1, Rq, 128]
+        if P["ng"] and self.nobucket:  # pre-477a679f240 kc pooling (bisect)
+            kcn = ttnn.slice(kcn, (0, 0, 0, 0), (1, 1, P["ng"], 128))
+            e0 = P["e0"]
+            if e0:
+                old = self._zeros((1, 1, 32, 128), BF16, ttnn.TILE_LAYOUT)
+                self._copy(st["kc"], old, P["kc_old"], 2048, 2048, 2048)
+                old = ttnn.slice(ttnn.to_layout(old, ttnn.ROW_MAJOR_LAYOUT), (0, 0, 0, 0), (1, 1, e0, 128))
+                kcn = ttnn.concat([old, kcn], dim=2)
+            n = e0 + P["ng"]
+            if n % 32:
+                kcn = ttnn.pad(kcn, [(0, 0), (0, 0), (0, rup(n, 32) - n), (0, 0)], 0.0)
+            self._copy(ttnn.to_layout(kcn, ttnn.TILE_LAYOUT), st["kc"], P["kc_w"], 2048, 2048, 2048)
+        elif P["ng"]:
+            old = self._zeros((1, 1, 32, 128), BF16, ttnn.TILE_LAYOUT)
+            self._copy(st["kc"], old, P["kc_old"], 2048, 2048, 2048)
+            old = ttnn.to_layout(old, ttnn.ROW_MAJOR_LAYOUT)
+            kcb = self._zeros((1, 1, Rq + 32, 128), BF16, ttnn.ROW_MAJOR_LAYOUT)  # rows past e0 + ng stay 0
+            self._copy(old, kcb, P["kcb_old"], 256, 256, 256)
+            self._copy(kcn, kcb, P["kcb_new"], 256, 256, 256)
+            kct = ttnn.to_layout(kcb, ttnn.TILE_LAYOUT)
+            self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
+        self._mark("cache writes (kv, kc, tail)")
+        # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
+        kvd = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(st["kv"], kvd, P["kv_g"], 1024, 4096, 1024)
+        kvd = ttnn.to_layout(kvd, ttnn.TILE_LAYOUT)
+        K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
+        V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+        any_sparse = (Tp // 4) > R.TOPK_G
+        if any_sparse and not self.score_kernel:
+            kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
+            self._copy(st["kc"], kcd, P["kc_g"], 2048, 2048, 2048)
+            kcT = ttnn.transpose(kcd, 2, 3)  # [1, 1, 128, Gp]
+        self._mark("gathers (K/V, kc)")
+        if dbg is not None:
+            dbg["q16"] = q16
+        # ---- attention per query chunk
+        gate = ttnn.sigmoid(self._heads(xw, C_G, 4, 256, Sp))
+        outs = []
+        # query chunk: as many rows as keep the additive mask <= 512 MB (SDPA parallelises over heads x q-chunks of
+        # 128 rows: 2048-row chunks used only 64 of the 110 cores)
+        Cq = self.q_chunk or max(2048, (1 << 28) // Tp // 128 * 128)
+        Cq = min(Cq, Sp)
+        for c0 in range(0, Sp, Cq):
+            n = min(Cq, Sp - c0)
+            sparse = (
+                (pos0 + c0 + n) // 4 if self.nobucket else Tp // 4
+            ) > R.TOPK_G  # by the bucket, not the position: one program set per bucket
+            scores = None
+            # rows split across the chips (by tile-row mod ndev) for the scores and the selection
+            split = (self.split and sparse and self.score_kernel and self.mask_tiles and self.ndev > 1
+                     and n % (32 * self.ndev) == 0)  # fmt: skip
+            self.last_split = split
+            if sparse and self.score_kernel:
+                # every column the selection reads is written by the kernel (no zero fill: 64 MB / chunk at 32K)
+                scores = ttnn.empty([1, 1, n, Gp], FP32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+                self._score(iq, st["kc"], P["btd"], P["nbt"], scores, c0, n, pos0, S, G, Gp, Sp, split=split)
+            elif sparse:
+                iqc = ttnn.slice(iq, (0, 0, c0, 0), (1, 4, c0 + n, 128))
+                sc = ttnn.relu(ttnn.matmul(iqc, kcT, dtype=FP32, compute_kernel_config=self.ck_mm))  # [1,4,n,Gp]
+                hs = [ttnn.slice(sc, (0, h, 0, 0), (1, h + 1, n, Gp)) for h in range(4)]
+                ssum = ttnn.mul(ttnn.add(ttnn.add(ttnn.add(hs[0], hs[1]), hs[2]), hs[3]), 1.0 / math.sqrt(R.IXD))
+                scores = ttnn.to_layout(ssum, ttnn.ROW_MAJOR_LAYOUT)
+            self._mark("indexer scores")
+            seld = self._zeros((1, 1, n, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if dbg is not None else None
+            qc, kc_ = self.sdpa_chunks
+            if n % qc or Tp % kc_:
+                qc, kc_ = (128 if n % 128 == 0 else 32), 128
+            if self.mask_tiles:
+                mask = ttnn.empty([1, 1, n, Tp], self.mask_dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+                self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_,
+                                   split=split)  # fmt: skip
+            else:
+                mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
+                self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
+                mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
+            if dbg is not None:
+                dbg.setdefault("mask", []).append(mask)
+                dbg.setdefault("sel", []).append(seld)
+                dbg.setdefault("scores", []).append(scores)
+                dbg.setdefault("split", []).append(
+                    split
+                )  # split: row i's debug words / scores on chip (i // 32) % ndev
+            self._mark("select + mask")
+            Kc, Vc, Tk = K, V, Tp
+            if self.kslice:
+                Tk = min(Tp, ctx_bucket(pos0 + c0 + n, 0))
+                if Tk < Tp and Tk % kc_ == 0:
+                    Kc = ttnn.slice(K, (0, 0, 0, 0), (1, 1, Tk, 256))
+                    Vc = ttnn.slice(V, (0, 0, 0, 0), (1, 1, Tk, 256))
+                    mask = ttnn.slice(mask, (0, 0, 0, 0), (1, 1, n, Tk))
+                else:
+                    Tk = Tp
+            nq, nk = n // qc, Tk // kc_
+            bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
+            for i in range(nq):
+                pm = pos0 + c0 + min((i + 1) * qc, S - c0 if S > c0 else 1) - 1
+                bm[0, 0, i, : pm // kc_ + 1] = 1
+            pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
+                                        q_chunk_size=qc, k_chunk_size=kc_,
+                                        exp_approx_mode=self.sdpa_exp_approx
+                                        or bool(self.bound.get("sdpa_exp_approx")))  # fmt: skip
+            qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
+            if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
+                o = ttnn.transformer.scaled_dot_product_attention(
+                    qq, Kc, Vc, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
+                    compute_kernel_config=self.ck_sdpa)  # fmt: skip
+            else:
+                o = ttnn.transformer.scaled_dot_product_attention(
+                    qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                    compute_kernel_config=self.ck_sdpa,
+                    attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            self._mark("sdpa")
+            if dbg is not None:
+                dbg.setdefault("attn", []).append(o)
+            o = ttnn.mul(ttnn.typecast(o, FP32), ttnn.slice(gate, (0, 0, c0, 0), (1, 4, c0 + n, 256)))
+            o = ttnn.typecast(o, BF16)
+            o = ttnn.concat([ttnn.slice(o, (0, h, 0, 0), (1, h + 1, n, 256)) for h in range(4)], dim=3)  # [1,1,n,1024]
+            outs.append(
+                ttnn.linear(
+                    o,
+                    w_o,
+                    dtype=BF16,
+                    compute_kernel_config=self.ck_mm,
+                    program_config=self._mm_cfg(n, 2048) if self.fixed_mm else None,
+                )
+            )
+            self._mark("gate + o_proj")
+        return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+
+
+def qsa_prefill(L, x, *, slot, pos0, S, state, weights: QsaPrefill):
+    """the prefill pipeline's call signature (weights = the QsaPrefill object)"""
+    assert weights.state is state
+    return weights(L, x, slot=slot, pos0=pos0, S=S)
