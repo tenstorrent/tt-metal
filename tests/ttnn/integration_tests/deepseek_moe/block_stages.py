@@ -68,6 +68,8 @@ CASES = [
     Case("minimax_m3", "2x4", 5120),
     Case("minimax_m3", "2x4", 4096),
     Case("minimax_m3", "2x4", 2048),
+    # rows narrower than a tile (512 wide: 2 tokens a combine sums tile)
+    Case("narrow512", "8x4", 5120),
 ]
 
 

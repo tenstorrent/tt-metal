@@ -448,7 +448,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->state = state_layout(N, A, plan->shared_landing ? kGrants : 0, plan->row_headers);
     const uint32_t slot_bytes = plan->row_slot.slot_bytes;
     plan->row_depth = landing_on_flat_expert_cores ? kPoolRows : 2u;
-    uint32_t accumulator_cb_bytes = acc_cb_bytes(in.home_tokens, A, plan->row_slot.row_tiles, plan->row_depth);
+    uint32_t accumulator_cb_bytes = acc_cb_bytes(in.home_tokens, A, plan->row_slot, plan->row_depth);
     const uint32_t injection_ring_slots_wanted = au.best->injection_ring_slots,
                    local_ring_slots_reserved = au.best->local_ring_slots_reserved;
     const int64_t kept =
@@ -472,7 +472,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->landing_slots_per_accumulator = static_cast<uint32_t>(landing_slots);
     plan->accumulator_table_cb_bytes = acc_tab_bytes(plan->shared_landing, plan->landing_slots_per_accumulator);
     accumulator_cb_bytes =
-        acc_cb_bytes(in.home_tokens, A, plan->row_slot.row_tiles, plan->row_depth, plan->accumulator_table_cb_bytes);
+        acc_cb_bytes(in.home_tokens, A, plan->row_slot, plan->row_depth, plan->accumulator_table_cb_bytes);
     plan->landing_slots_per_source = N > 1 ? plan->landing_slots_per_accumulator / (N - 1) : 0;
     plan->credit_policy = credit_policy(N, plan->landing_slots_per_source, plan->shared_landing, in.credit_batch);
     const uint32_t accumulator_area =
@@ -523,7 +523,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->accumulator_table_cb_offset = take(plan->accumulator_table_cb_bytes);
     plan->row_cb_offset = take(plan->row_depth * row_tiles * kTile);
     plan->meta_cb_offset = take(plan->row_depth * 32);
-    plan->accumulator_fp32_offset = take(plan->max_tokens_per_accumulator * row_tiles * 4096);
+    plan->accumulator_fp32_offset = take(plan->row_slot.sums_tiles(plan->max_tokens_per_accumulator) * 4096);
     plan->output_cb_offset = take(2 * row_tiles * kTile);
     plan->weight_cb_offset = take(plan->row_depth * kTile);
     plan->finished_cb_offset = take(kFinishedCbPages * 32);
@@ -674,7 +674,7 @@ CombineHandles add_combine_program(
         kCbAcc,
         aset,
         plan.accumulator_fp32_offset,
-        plan.max_tokens_per_accumulator * NT * 4096,
+        pc.sums_tiles(plan.max_tokens_per_accumulator) * 4096,
         plan.snap_step_bits ? tt::DataFormat::Int32 : tt::DataFormat::Float32,
         4096);
     arena_cb(kCbOut, aset, plan.output_cb_offset, 2 * NT * kTile, tt::DataFormat::Float16_b, kTile);
@@ -805,7 +805,8 @@ CombineHandles add_combine_program(
             {names::kAccumulatorTableBytes, plan.accumulator_table_bytes},
             {names::kOutputCb, kCbOut},
             {names::kFinishedCb, kCbFinished},
-            {names::kRowTiles, NT}};
+            {names::kRowTiles, NT},
+            {names::kRowsPerTile, pc.rows_per_tile}};
         // (positional compile-time args: the accessor args - the output's, the device plan's, the routed-header
         // cache's and the per-chip accumulator table's; without per_chip_accumulator_table the plan's stands in,
         // unread)
@@ -942,6 +943,7 @@ CombineHandles add_combine_program(
             {names::kLandingSlotsPerAccumulator, plan.landing_slots_per_accumulator},
             {names::kAccumulatorCount, A},
             {names::kRowTiles, NT},
+            {names::kRowsPerTile, pc.rows_per_tile},
             {names::kChipCount, N},
             {names::kFabricLinks, L},
             {names::kCreditsToReturnOffset, st.credits_to_return_offset},
@@ -979,6 +981,7 @@ CombineHandles add_combine_program(
             {names::kAccumulatorCb, kCbAcc},
             {names::kOutputCb, kCbOut},
             {names::kRowTiles, NT},
+            {names::kRowsPerTile, pc.rows_per_tile},
             {names::kMaxTokensPerAccumulator, plan.max_tokens_per_accumulator},
             {names::kWeightCb, kCbW},
             {names::kSnapStepBits, plan.snap_step_bits},
@@ -996,6 +999,7 @@ CombineHandles add_combine_program(
             {names::kFinishedCb, kCbFinished},
             {names::kRowBytes, pc.row_bytes},
             {names::kRowTiles, NT},
+            {names::kRowsPerTile, pc.rows_per_tile},
             {names::kAccumulatorCount, A}};
         append_accessor(
             aw_ct,

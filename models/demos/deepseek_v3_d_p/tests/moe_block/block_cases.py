@@ -60,6 +60,18 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
     ROUTED_EXPERT_ACTIVATION = "swigluoai"
 
 
+class Narrow512BlockConfig(MiniMaxM3BlockConfig):
+    """A synthetic MoE with rows narrower than a tile (the combine's narrow rows: 512-wide rows, 2 tokens a sums tile):
+    MiniMax-M3's router and activation, 512 -> 1280 -> 512 experts (the small experts of a multi-head MoE such as
+    MAGI-2's, at the narrowest width the flat expert takes). Synthetic weights only."""
+
+    EMB_SIZE = 512
+    FABRIC_PAYLOAD_SIZE = EMB_SIZE
+    MOE_INTERMEDIATE_SIZE = 1280
+    SHARED_INTERMEDIATE_SIZE = 512
+    SHARED_EXPERT_INTERMEDIATE_SIZE = 512
+
+
 def _bf16_experts(n, hidden, inter, g):
     """n experts, bf16, 1/sqrt(fan-in) (test_prefill_block's random MoE weights)."""
     hs, ds = hidden**-0.5, inter**-0.5
@@ -191,9 +203,8 @@ def _dsv41_reference(x, sd):
     return acc + glu(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
 
 
-def _m3_weights(chips):
+def _m3_weights(chips, K=MiniMaxM3BlockConfig):
     """128 distinct experts (bf16 ~14 GB on the host, less than GLM-5.3's 256)."""
-    K = MiniMaxM3BlockConfig
     g = torch.Generator().manual_seed(13)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
     routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
@@ -201,11 +212,10 @@ def _m3_weights(chips):
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
 
-def _m3_reference(x, sd):
+def _m3_reference(x, sd, K=MiniMaxM3BlockConfig):
     """MiniMax-M3's MoE in fp32 (minimax_m3/reference/model.py's sparse MoE): scores sigmoid(logits), top-4 of scores +
     bias, the scores renormalized x 2.0; experts down(swiglu_oai(gate, up)), swiglu_oai(g, u) = (clamp(u, +-7) + 1) *
     g' sigmoid(1.702 g'), g' = min(g, 7); plus the shared expert the same."""
-    K = MiniMaxM3BlockConfig
     a, L = K.SWIGLU_ALPHA, K.SWIGLU_LIMIT
 
     def glu(g, u):
@@ -277,6 +287,15 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
+    # (the combine's narrow rows: M3's MoE at 512 wide)
+    "narrow512": BlockModel(
+        "narrow512",
+        Narrow512BlockConfig,
+        lambda chips: _m3_weights(chips, Narrow512BlockConfig),
+        lambda x, sd: _m3_reference(x, sd, Narrow512BlockConfig),
+        pcc=0.98,
+        layer=3,
+    ),
 }
 
 
