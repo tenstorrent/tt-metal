@@ -31,3 +31,23 @@ with the real-union expert count; l1m_dec262k, a33d5a2ddf7, 2026-12-07 10:27-10:
 B=8 x 262144 = 2.1M tokens does not fit any pool (bf16 ~0.65M, bfp8 ~1.17M), so B=8 was timed at the largest
 per-row context whose sum (1.05M) a pool holds. More QSA cores help B=1 at 262K by 0.61 ms (-7.5%): the score pass
 over 2048 tile rows runs on 57 instead of 21 cores.
+
+l1m_dec1m (76443b1fda4, 2026-12-07 10:57-11:35Z, logs wt/long1m-logs/dec1m/; QMK_PLE_DUMMY_ROWS=4096 for the 1M runs:
+bf16 KV of 1M plus the 10 GB n-gram table do not fit until kv8):
+| B | ctx | QSA cores | ms/step | tok/s | floor ms (roofline, indexer split /4) | util |
+|---|---|---|---|---|---|---|
+| 1 | 1048000 | 59 | 9.656 | 104 | 2.289 | 0.24 |
+| 1 | 1048000, QMK_ABL_QSA=1 (no kc reads) | 59 | 10.304 | | | (confounded) |
+| 1 | 32000 | 23 | 6.481 | 154 | 1.972 | 0.30 |
+| 1 | 32000 | 59 | 6.521 | 153 | 1.972 | 0.30 |
+- 59 cores at B=1: -7.5% at 262K, +0.6% at 32K (noise is 1.1-1.5%). Default flipped: B=1 asks 64 QSA cores from
+  max_ctx 131072 and whenever the context exceeds the 23-core limit (QMK_QSA_LONG_CORES=1 default; =0 restores).
+- Where the 1M time goes (9.66 vs 6.52 ms at 32K on the same cores: +3.1 ms = ~310 us per QSA layer). The kc-read
+  ablation does not bound it: with no key reads the scores are all equal and the top-k tie path runs longer (10.30 ms).
+  By arithmetic: 262144 compressed keys per layer on every chip (indexer replicated), 8192 tile rows / 57 score cores
+  = 144 rows (4600 keys) per core: the score matmuls plus three radix passes over 4600 keys per core. A's B=32 32K
+  phases (the same 8192 tile rows on 32 cores: score ~220 us, top-k ~140 us) scale to ~200 us per layer here, ~2 ms
+  of the 3.1. DRAM for the keys is 64 MB per layer per chip (0.13 ms at 512 GB/s): not the limit.
+- Per-chip sequence split of the indexer (each chip scores 1/4 of the keys, partial top-k merged over the fabric):
+  bound ~ -1.5 ms/step at 1M (score + top-k per chip / 4, plus one 512-candidate exchange per QSA layer ~10-20 us),
+  9.7 -> ~8.2 ms; A's estimate 10-16 h. Not built (not asked; 1M decode is already 104 tok/s, 0.7x B=1 at 32K).

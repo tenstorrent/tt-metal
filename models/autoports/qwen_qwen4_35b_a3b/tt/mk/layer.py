@@ -691,8 +691,9 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
     # default 64 at 8 <= B <= 16 (mc64 / mc64_gate: rows bitwise, tie gate PASS, -6..-12% ms/step), 23 otherwise
     nmin = max(B, int(os.environ.get("QMK_QSA_MIN_CORES", 64 if 8 <= B <= 16 else 23)))  # QsaMk: >= 1 core per row
     # long context: more score cores when the tokens in flight (min(pool, B x max_pos)) exceed the compressed-key
-    # tile-row limit on nmin cores (MAXTR per score core; B=1 on 23 cores ~688K tokens, 1M needs 64)
-    if qsa_cores is None and os.environ.get("QMK_QSA_LONG_CORES", "0") == "1":
+    # tile-row limit on nmin cores (MAXTR per score core; B=1 on 23 cores ~688K tokens, 1M needs 64); B=1 >= 131072
+    # always (faster). Default since the 1M gates (l1m_qsa64, l1m_dec1m); QMK_QSA_LONG_CORES=0 restores nmin
+    if qsa_cores is None and os.environ.get("QMK_QSA_LONG_CORES", "1") == "1":
         from .qsa_stage import qsa_cores_for
 
         nmin = qsa_cores_for(B, min(num_blocks * 128, B * max_pos), nmin)
