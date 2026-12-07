@@ -291,7 +291,7 @@ ALWI void skip_chunk(uint32_t cb) {
 // 32 rows of each accumulator are collapsed once (SFPU column sum, fp32) at the end of the block:
 //   D   = x + (-k)        ELWADD, srcB = the pilot row (-k) broadcast, into a DEST scratch tile (AddDst = 0)
 //   S  += x + (-k)        same operands, AddDst = 1                                  (exact: bf16 operands)
-//   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH), all four fidelity phases. srcA = x, the same
+//   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at the user's fidelity. srcA = x, the same
 //                         unpacked bank. srcB = d, moved DEST -> srcB as tf32 (moments_fmt_begin).
 // S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k); the last window's finish step turns Q into
 // Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 (shift_correct_vector), the moment the finalize consumes.
@@ -314,11 +314,11 @@ ALWI void skip_chunk(uint32_t cb) {
 //
 // Why x*x stays out of the FPU: x*x at HiFi3 drops the srcA_lo x srcB_lo partial product. That is a ~1e-4 relative,
 // one-sided bias, which at |mean| >> std cancels catastrophically in T2 - mean'(mean' + k).
-// Why d crosses as tf32 at four phases: Q2 / n ~ var + mean'^2, so any relative error in x*d is amplified by
-// (var + mean'^2) / var, ~1300 for a pilot 36 std from its group mean. d = x - k needs up to 11 significant bits
-// when x and k sit in different binades: a bf16-style srcB truncates it to 8 (measured: variance tens of percent
-// off, or negative, for a non-zero-mean group), HiFi3 drops srcA_lo x srcB_lo (~2^-12 of x*d, one-sided). tf32 d at
-// four phases makes x*d exact whenever d fits 11 bits (|x - k| < ~8 |x|), and within 2^-10 of |x * d| otherwise.
+// Why d crosses as tf32: Q2 / n ~ var + mean'^2, and T2 = Sigma x*d weighs each d's error by |x| ~ |mean|, so a
+// one-sided error in d reaches the variance multiplied by ~|mean| / std. d = x - k needs up to 11 significant bits
+// when x and k sit in different binades; a bf16-style srcB truncates it to 8 (measured: 2% variance error at
+// |mean| = 5 std even with the median pilot). HiFi3's dropped srcA_lo x srcB_lo (~2^-12 of x*d) stays well under
+// that once the median pilot keeps |mean'| within a few std.
 //
 // Why no helper or stock op expresses it: each stock binary op unpacks its own operands per call and owns its MOP,
 // so no API keeps one unpacked srcA / srcB bank across ELWADD + MOVD2B + ELWMUL. The stock dest-reuse multiply
@@ -360,8 +360,8 @@ inline void load_replay_buf(uint32_t start, uint32_t len, Callable&& callable) {
 }
 #endif
 #ifdef TRISC_MATH
-// Every phase of x * d, whatever the op's fidelity (see "Why d crosses as tf32" above).
-constexpr uint32_t MOM_PHASES = 4;
+constexpr uint32_t MOM_PHASES =
+    ckernel::math::is_high_fidelity(MATH_FIDELITY) ? ckernel::to_underlying(MATH_FIDELITY) : 1;
 
 inline void moments_math_program() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(AM_MOM_NONE);
