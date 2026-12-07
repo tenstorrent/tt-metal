@@ -460,3 +460,27 @@ Open framework items: the A/B 'off' reuse (F-entry + selftest); the resident-run
 - 12:3x LS.1 PASS -> 796eccd1ffa: ladder now times chunks behind the runner's blocking metadata read (real D2H read of a runner-sized metadata tensor before every forward), steady and resumed; TT_METAL_SHM_TRACKING_DISABLED=1 as the runner (no effect above run-to-run spread). Repeatability at 131k: steady q25 within 0.1-0.3 %, resumed pair q25 within 0.3-0.6 %; new numbers within ~1 ms of the old b2b. Next PL.11 (full ladder).
 - 12:4x PL.11 model load: 32 GB available with the model held.
 - 13:0x PL.11 PASS -> 5722a6cfbb2 (33 min): full ladder 51k-1M every packing + single, runner timing. Stall-free steady k tok/s 51k / 128k / 256k / 512k / 768k / 1M: 1x8k 95.0 / 94.1 / 89.4 / 85.3 / 80.1 / 77.5; 4x2k 90.7 / 91.5 / 86.0 / 81.9 / 77.4 / 73.9; 4x1792s 89.1 / 90.4 / 85.4 / 82.0 / 76.6 / 73.3; 8x1k 88.1 / 89.5 / 84.7 / 80.6 / 74.7 / 71.4; single 94.7 / 92.9 / 88.3 / 85.4 / 80.5 / 77.6. Next WD.3 (op breakdown) then the pages.
+
+## HAND-OFF 2026-12-07 ~13:45 UTC (host RAM: owner resets the node)
+State: everything committed and pushed (both branch names). Orchestrator stopped after WD.3 (op breakdown). Host RAM ~30 GB available
+with the model held (driver leak ~91 GB, swap full): the reset clears it.
+Done since 12-06: IL.0 plain LoFi (checkpoint), IL.1 exact LoFi (q in srcA, keys in srcB; scores bit-identical to HiFi2) for the plain
+indexers L2/8/14; UC.1 CPU clock floor (uclamp_min) and WR.1 dispatch threads off busy-polled CPUs (both host-only, byte-identical);
+LC.1 cleanup (qk_bf16 + plain-LoFi path removed); MS.1 ladder = 21 runs + lower quartile + stall rate; LS.1 ladder timing = tt-d-gen's
+pattern (blocking chunk-metadata read before every forward) + TT_METAL_SHM_TRACKING_DISABLED=1 as the runner; PL.11 full ladder of the
+current build (results/PL.11.json); WD.3 op breakdown (results/WD.3_report.md). Investigations: IV.1 / HW.2 / HW.3 / SB.1 (stalls: ~10 %
+of chunks, present since at least 11-22, visible since b2b medians; not LoFi, not the clock, not memory pressure; causes found: CPU
+P-state drops (fixed UC.1), Weka pollers on CPUs 1/2 (fixed WR.1), engram upload holding the mesh api mutex + all 32 dispatch workers
+(needs a tt-metal write path; open), L2/L8/L14 slow calls unexplained). Framework: F345 (perf pick's off side reused, never re-measured),
+F346 (test files need no isolation reach), reject fix; skill: clear wins accepted (the < 1 ms rule is for starting only), gates sized to
+the change, every non-model change reported, pages current facts only.
+Pages: an agent is updating perf / mainlining / provenance from PL.11 + WD.3 (versions in the next line of this file when it reports).
+Queue (ledger, in order): MT.1 (self-contained model PR maintenance: events binding into the ds41 module + fork-local copies of the
+5 kernel_lib headers that differ from main; bytes identical; short gate) -> IL.2 (exact LoFi for L20 candidate source + re-index 24-36,
+after the ladder and pages per owner). Not queued, owner decisions pending: #59149 (BH pack untilize cherry-pick, speed only; owner asks
+its author), port of main's #68418 MoE combine/dispatch (touches the MoE: needs the owner's word), the fabric-writer fix as its own
+upstream PR (Marko's), PR 67273 (real-time profiler host rewrite; check its receiver thread vs our stalls first).
+Framework open items: killing the orchestrator's tmux does not kill its claude -p agent (stop runs with overseer abort + pause);
+tasks.yaml duplicate-id check before start (CL.1 / ST.1 clashes with the archive).
+After the reset: box check (chip locks, recover-hosts --skip-mpi-stress-test --skip-reset --skip-sys-triage, test_box with BRINGUP_SPEC),
+RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_HOST_MEM_RESERVE_GB back to default 40 after the reset).
