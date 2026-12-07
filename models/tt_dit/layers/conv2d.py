@@ -537,6 +537,7 @@ class Conv2d(Module):
             - Output: sharded on channel dimension along out_mesh_axis
         """
         b, h, w, c = x.shape
+        fixed = self.fixed_slice_hw is not None
 
         # allow sharded input for output parallelism
         if (
@@ -544,18 +545,29 @@ class Conv2d(Module):
             and self.out_mesh_axis_size != 1
             and c == self.in_channels // self.out_mesh_axis_size
         ):
-            x = vae_all_gather(self.ccl_manager, x, cluster_axis=self.out_mesh_axis, use_barrier=self.use_barrier)
+            if fixed:
+                # Gather flat and make the result 4D in row major, where the
+                # reshape is a view. A tiled reshape to (b, h, w, c) moves data,
+                # at a program per size, whenever w is not whole tiles.
+                if x.layout != ttnn.ROW_MAJOR_LAYOUT:
+                    x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
+                x = ttnn.reshape(x, (b, 1, h * w, c))
+                x = vae_all_gather(
+                    self.ccl_manager, x, cluster_axis=self.out_mesh_axis, reshape=False, use_barrier=self.use_barrier
+                )
+                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
+                x = ttnn.reshape(x, (b, h, w, -1))
+            else:
+                x = vae_all_gather(self.ccl_manager, x, cluster_axis=self.out_mesh_axis, use_barrier=self.use_barrier)
         else:
             expected_c = self.in_channels // self.in_mesh_axis_size
             if c != expected_c:
                 msg = f"expected input channel dimension to be {expected_c}, but got {c}"
                 raise ValueError(msg)
 
-        fixed = self.fixed_slice_hw is not None
         if fixed:
-            # Fixed slices read a row-major input; the channel gather above
-            # leaves it tiled. Fixed slices are size-free, so the untilize is
-            # too.
+            # Fixed slices read a row-major input. Fixed slices are size-free,
+            # so the untilize is too.
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
                 x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
             num_slices = None
