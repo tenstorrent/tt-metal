@@ -481,9 +481,9 @@ inline void _llk_unpack_tilizeA_B_(
         tensor_shape_a.total_num_faces() == 1 || tensor_shape_a.total_num_faces() == 2 || tensor_shape_a.total_num_faces() == 4,
         "num_faces must be 1, 2, or 4");
     // Read the face grid directly, as in @ref _llk_unpack_tilize_; the face count is needed only for zero_srcA.
-    const std::uint32_t face_r_dim      = tensor_shape_a.face_r_dim;
-    const std::uint32_t num_faces_c_dim = tensor_shape_a.num_faces_c_dim;
-    const bool four_faces               = zero_srcA && (tensor_shape_a.total_num_faces() == MAX_NUM_FACES);
+    const std::uint32_t face_r_dim        = tensor_shape_a.face_r_dim;
+    const std::uint32_t num_faces_c_dim   = tensor_shape_a.num_faces_c_dim;
+    const bool four_faces                 = zero_srcA && (tensor_shape_a.total_num_faces() == MAX_NUM_FACES);
     std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpA_src_format, tile_index_a) << (num_faces_c_dim - 1);
 
     // Each iteration unpacks one face row (1 or 2 faces). Offset address is in 16B words.
