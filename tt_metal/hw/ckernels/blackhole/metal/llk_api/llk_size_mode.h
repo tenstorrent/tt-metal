@@ -78,6 +78,14 @@ constexpr bool llk_gdn_kernel(const T (&formats)[n], const MathFidelity fidelity
     (::ckernel::llk_configured_cbs(unpack_src_format) >= ::ckernel::llk_size_mode_min_cbs || LLK_SIZE_MODE_GDN)
 #endif
 
+// SDPA kernels whose program factory defines DHT_GRANULARITY (sdpa, joint, ring_distributed, ring_joint, exp_ring_joint, sliding_ring,
+// sparse_ring, decode) keep main's per tile srcA Z stride rewrite; the others (sparse_sdpa, sparse_sdpa_msa) skip it.
+#if defined(DHT_GRANULARITY)
+#define LLK_DATACOPY_SIZE_MODE true
+#else
+#define LLK_DATACOPY_SIZE_MODE LLK_SIZE_MODE
+#endif
+
 // A kernel with a 32-bit DEST and an Int32 or UInt32 CB. unpack_src_format lists every CB, and the control CBs of the
 // unary work queue are UInt32, so a Float32 kernel on that path reads true: it keeps main's unpack, losing only the early poll.
 #define LLK_U2D_INT_KERNEL (DST_ACCUM_MODE && ::ckernel::llk_int32_cbs(unpack_src_format))
