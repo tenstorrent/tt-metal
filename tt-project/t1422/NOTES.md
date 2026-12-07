@@ -221,3 +221,45 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
    nothing.
 2. Then page clips F, S, 5, 50 with diff videos, the final table and answer (where F misses a line, the cheapest arm
    that holds it), `ttp obligation progress o569` every 2 h and the receipt once the whole table is checked.
+
+### State of run 5191 (06:20 PST 12-07)
+
+- Ladder (blx04 job 514) judged on seeds 44, 42, 43; `R/log/judged-lad` set; note `ROWS fast-vs-full erosmax ladder`
+  posted 06:15 PST. Verdict: 8 LCM, 8 Euler and 12 LCM forwards of the low-step file do not buy back the 50-step
+  file's flicker, luma or pulse (L1, L2, L3 missed on every seed) and cost 18.5 / 17.4 / 26.8 s a warm clip against
+  the 8.0 s line. Three-seed means S / K8 / E8 / K12 / 50: sign flicker 0.55 / 0.48 / 0.57 / 0.47 / 0.15, leaves
+  0.40 / 0.33 / 0.39 / 0.32 / 0.11, fur 1.07 / 1.18 / 0.98 / 0.81 / 0.69, luma at frame 24 -6.6 / -5.1 / -5.8 /
+  -5.0 / -1.7, pulse 0.33 / 0.28 / 0.27 / 0.23 / 0.12. Head dip is not removed: K8 16 px (s44) and 3 px (s43), E8
+  6 px (s44), K12 4 px (s42), S 2/0/0; `R/ladder/dip-s44.jpg` (rows S, K8, E8, frames 0-10) shows K8's face lower
+  by frame 10, a nod under LCM rather than a duck in frames 0-8.
+- Thin-line measure (05:30 PST update): `crisp1422.sh OUT.jsonl LABEL...` runs sharp-chili `crisp.py` version 2 on
+  `R/clips/<label>-raw.mp4` (about 40 s a clip, through fasth3-cpu); `crispsum1422.py JSONL...` prints band c rows
+  (eyes, quill: f0, all, still, f8, f24, f120), the seed means and 'all' against S in percent. Rows of S, F, 5, K8,
+  E8, K12, 50, O on three seeds: `R/ladder/crisp.jsonl`, `R/ladder/crisp.txt`. Means eyes / quill 'all': S 1.26 /
+  0.87, F 1.24 / 0.92, 5 1.34 / 0.90, K8 1.39 / 0.95, E8 1.44 / 0.96, K12 1.42 / 0.99, 50 1.33 / 0.95, O 1.36 /
+  0.90; frame 0: S 0.79 / 0.77, F 0.80 / 0.75, 5 0.81 / 0.78, E8 0.85 / 0.85, K12 0.89 / 0.88, 50 0.88 / 0.85, O
+  0.86 / 0.77. 3x crops of both windows (`tmp/look_crisp.sh` -> `R/ladder/eyes3-s*.jpg`, `quill3-s*.jpg`, rows S,
+  F, 5, K8, E8, K12, 50, O) do not show these differences; K8, K12 and 50 move the head out of the fixed eye
+  window after frame 0 and the arms blink at different frames, so 'all' on the eyes follows pose and blinks: only
+  frame 0 and the quill window are like for like, and no sharpness verdict rests on the figure alone. The frame-0
+  arm belongs to the sharpness task (#1430), not repeated here.
+- One-switch arms: bs (job 529) and bv (job 535) rendered; `post1422.sh` was exporting them from 06:13 PST
+  (`R/log/post-bis1.out`), then `R/log/post-bis1.done`. bf (job 548) and ba (job 549) were 10th and 11th in line at
+  06:18 PST: likely done 07:40-08:10 PST, rows about 20 min later (`R/log/post-bis2.done`).
+- The 06:02 PST order (msg 3693, CPU reference renders may leave blx04) changes nothing here: this task runs none.
+- Page clips with diff videos exist for S, F, 5, 50, O, K8, E8, K12 on the three seeds (`R/clips/*-page.mp4`,
+  `*-diff.mp4`).
+
+### Next step for a wake (after run 5191)
+
+1. `bash tt-project/t1422/probe1422.sh` names the stage. `post-bis1.done` (bv, bs) / `post-bis2.done` (ba, bf):
+   read the one-switch lines in the block 'speed defaults' of `R/TABLE.txt` (leaves, sign, fur flicker against S and
+   O; warm seconds from seeds 42 and 43); run `tt-project/t1422/crisp1422.sh R/ladder/crisp-bis.jsonl <labels>` on
+   `bv-|bs-|ba-|bf-ex4fl-10-f4-eu-s{44,42,43}` and `crispsum1422.py R/ladder/crisp.jsonl R/ladder/crisp-bis.jsonl`;
+   sheets like `tmp/look_off.sh` (rows S, arm, O; diff-mean stills of leaves and sign); post rows as
+   `ROWS fast-vs-full erosmax switch-bisect`; `touch R/log/judged-bis1` / `judged-bis2`. The 04:30 PST update: name
+   the switch that carries most of the leaves gap (-14.4% for O) with its seconds a clip; under 0.3 s a clip it is a
+   landing candidate, the coordinator decides, nothing lands from this task. The seed-44-only saving no longer
+   applies: all four arms were submitted on three seeds.
+2. Then the final table and answer (where F misses a line, the cheapest arm that holds it, as a follow-up),
+   `ttp obligation progress o569` every 2 h (last 06:10 PST) and the receipt once the whole table is checked.
