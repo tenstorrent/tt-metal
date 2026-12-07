@@ -1,6 +1,7 @@
 # DeepSeek V4.1-Flash-1017 prefill: TTFT optimisations (handoff)
 
-Author: Jerry Wang (jerrywang@tenstorrent.com), Nov 30 - Dec 4 2026. For: Saurabh Dawle.
+Author: Jerry Wang (jerrywang@tenstorrent.com), Nov 30 - Dec 7 2026. For: Saurabh Dawle.
+Dec 7 update: a more accurate GPTQ store for the bfp4 encoder experts (section 3f), a drop-in replacement.
 
 This work speeds up the ttnn prefill runner (one Blackhole Galaxy, 8 x 4 mesh, SP 8 x TP 4) with no measurable
 accuracy loss. Every change sits behind an environment flag that is **off by default**, so your served runner behaves
@@ -129,6 +130,61 @@ costs more; 32K chunks run out of L1.
 The same "built after capture, then overwritten" failure mode (your DS4F-0262) caused both runtime bugs. Anything
 created lazily on first use is exposed to it if its first use can come after the captures.
 
+### 3f. Dec 7: a more accurate GPTQ store (drop-in replacement)
+
+The Dec 4 store (`ttnn_bfp4_1017`) had two problems:
+
+- Its gate/up Hessian applied the `ffn_norm` weight (gamma) twice, so GPTQ weighted the wrong input channels. Fixed in
+  `jw_gptq_run.py` (the unfolded layout this runner uses takes the Hessian as is).
+- It was calibrated on the CPU reference model's activations. The new store uses the chip's own MoE inputs: 20 eager
+  4K-token prefill runs (59K tokens of prose plus 24K of MMLU text, none of it in the held-out text).
+
+Same BFP4 grid, same `jw_gptq_store` format, same unfolded layout: `V41_PREFILL_GPTQ_STORE` loads it unchanged.
+
+Held-out error (text neither fit saw), mean per-expert relative squared output error. New store: 19 of the 20 encoder
+layers (all but 18), 1,367 experts. The Dec 4 store was scored on layers 0, 5, 10, 15 and 19 only.
+
+| Projection | plain bfp4 rounding | Dec 4 store | new store |
+|---|---|---|---|
+| gate (w1) | 0.0083 | 44% less | 0.0021 (74% less) |
+| up (w3) | 0.0098 | 45% less | 0.0025 (74% less) |
+| down (w2) | 0.0111 | 39% less | 0.0019 (83% less) |
+
+Per layer the new store removes 63-91% (gate/up) and 78-88% (down), and beats plain rounding on every expert scored.
+For scale, bfp8 removes about 69%.
+
+Generation, on the CPU reference model, teacher-forced on 2 held-out passages. Drift is the KL divergence of the
+next-token distribution from the exact (MXFP4 checkpoint) model:
+
+| Routed experts | mean drift | 99th-percentile drift | same top-1 token as exact |
+|---|---|---|---|
+| plain bfp4 rounding, all 40 layers | 0.068 | 0.85 | 94.6% |
+| Dec 4 store on 0-19, new fit on 20-39 | 0.046 | 0.62 | 95.0% |
+| new fit on all 40 layers | 0.042 | 0.57 | 95.05% |
+
+**Not yet run on chip in this runner.** Before adopting it: build a fresh ttnn weight cache from it (point
+`V41_WEIGHT_CACHE` at an empty directory; an existing GPTQ cache holds the Dec 4 codes), then check NLL and timing once
+(section 10).
+
+Where it is: Hugging Face, private repo `jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts`.
+`layers_00-19/` (143 GB) is what this runner uses; `layers_20-39/` (143 GB) is the same fit for the decoder layers
+(for a bfp4 decoder or the decode ring). Download the encoder half and point the flag at it:
+
+```bash
+hf download jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts --include "layers_00-19/*" --local-dir <dir>
+V41_PREFILL_GPTQ_STORE=<dir>/layers_00-19
+```
+
+Rebuild (tools in this folder; CPU steps at `nice 19`):
+
+1. Device dump: eager prefill (`JW_ISLANDS=0`) of the calibration sets with `PREFILL_DUMP_ROUTING_DIR=<dump dir>
+   PREFILL_DUMP_MOE_X=1`, one `set*/` subdirectory per run.
+2. Hessians: `dev_hess.py <dump dir> <hess dir> 0-39` (CPU, about 24 min for 20 layers).
+3. Fit: `JW_HESS=<hess dir> JW_NOFOLD=1 jw_gptq_run.py quant <store dir> '{"default": "bfp4"}' 0-19` (CPU, 3 h 14 min
+   for 20 layers as 4 workers x 12 threads; `JW_GPTQ_CHUNK` sets experts per batch).
+4. Check: `decode_gptq_eval.py <held-out hess dir> <store dir> 0-19 4` for the held-out table, and
+   `gen_check.py exact|rtn|gptq <out.pt> [store dir]` + `gen_compare.py exact.pt <others>` for the generation table.
+
 ## 4. Recommended configuration
 
 On top of your adopted runner flags (stack_up.sh DECMG + LEVERS + row ring):
@@ -153,15 +209,16 @@ Keep OFF: `V41_ENGRAM_FP8UP` (prefill about 2 x slower on KMD 2.11.0), `JW_PCR_C
 `JW_SCORE_CLAMP` and the `JW_C0_SINGLE_MAXL` guard (both superseded by `JW_PRECREATE_WQB`).
 
 Artifacts:
-- GPTQ store (routed experts on the bfp4 grid, 143 GB): `/mnt/nvme0/jerrywang/jwq/gptq/ttnn_bfp4_1017` on
-  tt-galaxy-40 and tt-galaxy-42 (NFS is full). Rebuild: `tools/jw_prefill_opt/jw_gptq_run.py calib`, then `quant`
-  with spec `{"default": "bfp4"}`.
+- GPTQ store (routed experts on the bfp4 grid, 143 GB): use the Dec 7 store (section 3f), on Hugging Face and at
+  `/mnt/nvme0/jerrywang/jwq/gptq/dec_dev0` on tt-galaxy-42. The Dec 4 store is still at
+  `/mnt/nvme0/jerrywang/jwq/gptq/ttnn_bfp4_1017` on tt-galaxy-40 and tt-galaxy-42.
 - The ttnn caches I used (also on .40 / .42 under `/mnt/nvme0/jerrywang/sd/`): `v41p_gptq/8x4` (encoder, GPTQ-bfp4),
   `v41p_local/8x4` (a local copy of your `v41p_1017_weight_cache/8x4`, decoder), `v41p_eplb1a` (EPLB slots).
 - The offline tools still carry my paths: `jw_gptq_run.py` reads its Hessians and calibration text from
   `/mnt/nvme0/jerrywang/jwq/{hess,runs/data.pt}`, and `jw_gptq_run.py` / `nll_seg.py` import my CPU reference model
-  (`model_cpu.py`, `dsv41_cpu.py`) from `/mnt/nvme0/jerrywang/cpuref` (copies on .40 and .42). Edit the `sys.path`
-  lines and `HESS` before running them elsewhere. The runner itself has no machine-specific paths.
+  (`model_cpu.py`, `dsv41_cpu.py`) from `/mnt/nvme0/jerrywang/cpuref` (copies on .40 and .42). The Dec 7 tools
+  (`dev_hess.py`, `decode_gptq_eval.py`, `gen_check.py`) do the same, and `gen_check.py` reads its held-out text from
+  `/mnt/nvme0/jerrywang/jwq/runs/data_decodetest.pt`. Edit the `sys.path` lines and `HESS` before running them elsewhere. The runner itself has no machine-specific paths.
 
 ## 5. Measured on your serving runtime
 

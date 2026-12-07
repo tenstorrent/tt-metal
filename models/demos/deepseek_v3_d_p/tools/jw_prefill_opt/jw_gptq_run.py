@@ -27,7 +27,7 @@ import jw_gptq as g  # noqa: E402
 import jw_gptq_store as gs  # noqa: E402
 import jw_quant as q  # noqa: E402
 
-HESS = Path("/mnt/nvme0/jerrywang/jwq/hess")
+HESS = Path(os.environ.get("JW_HESS", "/mnt/nvme0/jerrywang/jwq/hess"))
 CODE = {"bfp4": q.BS_BFP4, "bfp2": q.BS_BFP2}
 
 
@@ -36,8 +36,8 @@ def cmd_calib(n_seqs, batch="1"):
 
     n_seqs, batch = int(n_seqs), int(batch)
     HESS.mkdir(parents=True, exist_ok=True)
-    d = torch.load("/mnt/nvme0/jerrywang/jwq/runs/data.pt")
-    seqs = d["calib"][:n_seqs]
+    d = torch.load(os.environ.get("JW_CALIB_DATA", "/mnt/nvme0/jerrywang/jwq/runs/data.pt"))
+    seqs = d["calib"][int(os.environ.get("JW_CALIB_SKIP", "0")):][:n_seqs]
     ref = DSV41CPU(threads=int(os.environ.get("JW_THREADS", "28")), min_mem_available_gb=60.0, max_batch_size=batch)
     h13 = {}
     cnt = {}
@@ -111,11 +111,14 @@ def cmd_quant(out_dir, spec, layers=None):
         gam = q.ffn_gamma(L)
         fe = layer_fmt(spec, L)  # per expert BitSculpt code
         h13 = hh["h13"][L].float()
+        # jw fix: the calib Hessians are over the gamma-SCALED normalized input (DSV41CPU feeds the MoE ffn_norm(x),
+        # weight included; diag(H)/n == gamma^2 to 0.1%). Unfolded layout multiplies exactly that input -> H as is.
+        # Folded layout (gamma in W_dev) multiplies the gamma-free input -> D^-1 H D^-1. (Was: D H D unfolded, H folded.)
         if os.environ.get("JW_NOFOLD") == "1":
-            # ttnn prefill layout: W^T unfolded, input = normalized * gamma -> H' = D H D
-            g_ = gam.float()
-            h13 = h13 * g_[:, None] * g_[None, :]
             gam = None
+        else:
+            gi = 1.0 / gam.float().clamp_min(1e-6)
+            h13 = h13 * gi[:, None] * gi[None, :]
         h2 = torch.load(HESS / f"h2_L{L}.pt")["h2"].float()
         h2m = h2.mean(0)
         res = {}
@@ -142,12 +145,11 @@ def cmd_quant(out_dir, spec, layers=None):
                 Qr = g.rtn(W, fmt)
                 er_r.append(g.output_error(W, Qr, H))
                 er_g.append(g.output_error(W, Qg, H))
-                Qs.append(Qg)
-                del W, Qr
-            Qall = torch.cat(Qs)
-            res[p] = gs.pack(Qall, fe)
+                Qs.append(gs.pack(Qg, fe[list(es)]))  # jw: pack per chunk (memory)
+                del W, Qr, Qg
+            res[p] = {k: torch.cat([d[k] for d in Qs]) for k in Qs[0]}
             errs[p] = (torch.cat(er_r).mean().item(), torch.cat(er_g).mean().item())
-            del Qall, Qs
+            del Qs
         torch.save(res, out / f"layer_{L}.pt")
         print(f"L{L} {time.time() - t:.0f}s rel out err rtn->gptq: " +
               " ".join(f"{p} {a:.4f}->{b:.4f}" for p, (a, b) in errs.items()), flush=True)
