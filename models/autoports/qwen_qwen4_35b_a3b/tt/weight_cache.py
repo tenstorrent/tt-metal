@@ -203,7 +203,7 @@ def _probe_records(ctx, mesh, rpb, r):
         capture_matvec(ctx, mesh, rpb, "p_bf16", r(2048, 257), "bf16")
         capture_matvec(ctx, mesh, rpb, "p_odd", [r(1024, 2048) for _ in range(4)], "bf8")
         w = GrWeights(r(8192), r(256, 8192), r(8192, 256), r(4, 8192))
-        for bt in (1, 8, 16):
+        for bt in (1, 8, 16) if rpb < 4 else (1, 8):  # rpb 4: GR NG 32 (batch 16) does not fit (29 free cores)
             capture_gr(ctx, mesh, rpb, "pg", w, "bf16", bt)
             ctx.records[f"pg_up.b{bt}"] = ctx.records.pop("pg_up")
             ctx.records[f"pg_down.b{bt}"] = ctx.records.pop("pg_down")
@@ -915,12 +915,14 @@ def main():
     p.add_argument("--no-head", action="store_true")
     p.add_argument("--head-only", action="store_true")
     p.add_argument("--rpb", type=int, default=3)
+    p.add_argument("--variants", default=None, help="batch variants, e.g. 1,8 (default: all; rpb 4: 1,8)")
     p.add_argument("--strict", action="store_true")
     a = p.parse_args()
     out = a.out or default_dir(a.precision)
     if a.cmd == "build":
         layers = [] if a.head_only else _parse_layers(a.layers)
-        gm = build_cache(out, layers, a.precision, head=not a.no_head, rpb=a.rpb)
+        var = tuple(int(v) for v in a.variants.split(",")) if a.variants else (VARIANTS if a.rpb < 4 else (1, 8))
+        gm = build_cache(out, layers, a.precision, head=not a.no_head, rpb=a.rpb, variants=var)
         print("built", out, {k: v for k, v in gm.get("layers", {}).items()})
     else:
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh

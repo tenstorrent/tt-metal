@@ -55,6 +55,20 @@ def glue_cores(mesh, B: int, tiny: bool = False):
     return cores
 
 
+def _check_rpb(cache_dir, B):
+    """the stack's builders place readers at builder.DEFAULT_RPB (QMK_RPB): the weight cache must be built at that rpb"""
+    import json
+
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import builder, matvec
+
+    p = os.path.join(cache_dir, "manifest.json")
+    crpb = json.load(open(p)).get("rpb") if os.path.exists(p) else None
+    if crpb is not None and crpb != builder.DEFAULT_RPB:
+        raise ValueError(f"QMK_RPB={builder.DEFAULT_RPB} but the weight cache {cache_dir} was built at rpb {crpb}")
+    if builder.DEFAULT_RPB >= 4 and (B > 8 or not matvec.OUT_ALIGN):
+        raise ValueError(f"rpb {builder.DEFAULT_RPB} needs B <= 8 (got {B}) and QMK_MV_OUT_ALIGN=1")
+
+
 class _NoPool(dict):
     """pools stand-in: every lookup / assignment is None (use_l1_pool(None): no sharing)"""
 
@@ -150,6 +164,7 @@ class DecodeStack:
         self.gdn_pos = (getattr(state, "shared_pos", None) is not None) if gdn_pos is None else gdn_pos
         if self.gdn_pos and getattr(state, "shared_pos", None) is None:
             raise ValueError("gdn_pos needs the state's shared position tensor (a QSA layer in DeviceState(layers=))")
+        _check_rpb(cache_dir, B)
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.shared_pool = {}
         self.pools = {"gdn": {}, "qsa": {}}
