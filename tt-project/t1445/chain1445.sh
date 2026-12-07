@@ -25,6 +25,8 @@ echo $$ > $PIDF
 CAP=${T1445_CAP:-24}
 case $LABEL in
 flasha*) SHA=4bf18ea1f1538661292cdb6167b1870b8fb50eb4; RUN=runa1445.sh; TREE="pshah/hyperflow-flash as is" ;;
+# the ltx-rt port (arms S and O): the head comes in PORT_SHA, its tree copy from prepp1445.sh
+flashs* | flasho*) SHA=${PORT_SHA:?the port head}; RUN=runp1445.sh; TREE="the ltx-rt port at ${SHA:0:12}" ;;
 *) echo "unknown label $LABEL"; exit 2 ;;
 esac
 source $P/harness/templates/chain/chainlib.sh
