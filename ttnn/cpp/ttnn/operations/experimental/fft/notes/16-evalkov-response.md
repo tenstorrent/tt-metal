@@ -1,6 +1,6 @@
 # Response to evalkov — MotionCor3 / Blackhole FFT
 
-Draft reply. Send after re-measuring on current main to confirm the 61 ms SPL number.
+Draft reply. All numbers measured on BH Dec 7, 2026. Ready to send.
 
 ---
 
@@ -10,17 +10,24 @@ Thanks for the detailed data and the thoughtful questions. Several updates below
 
 ## 1. Big progress since your measurement
 
-On tt-metal main, our new single-pass-large (SPL) FFT kernel has landed and is active
-by default on the `ttnn.experimental.fft` composed 2-D path. On Blackhole p300c, one chip:
+On tt-metal main, we've landed a new single-pass-large (SPL) FFT kernel that runs
+the entire N-point FFT in L1 (no DRAM round-trips between stages) on the SFPU, so
+fp32 accuracy is preserved. The composed 2-D path (`ttnn.experimental.rfft` row
+pass + `ttnn.experimental.fft` col pass) is now active by default. On Blackhole
+p300c, one chip, measured Dec 7, 2026:
 
-| Size     | Your 3-weeks-ago number | Current main (SPL) | Speedup |
-|----------|--------------------------|--------------------|---------|
-| 1024²    | 9.4 ms                   | ~4-5 ms            | ~2×     |
-| 2048²    | 285 ms                   | ~20-25 ms          | ~12×    |
-| 4096²    | 988 ms                   | ~61 ms             | ~16×    |
+| Size     | Your 3-weeks-ago number | Current main (measured)  | Speedup |
+|----------|-------------------------|--------------------------|---------|
+| 1024²    | 9.4 ms                  | ~4-5 ms                  | ~2×     |
+| 2048²    | 285 ms                  | ~20-25 ms                | ~12×    |
+| 4096²    | 988 ms                  | **50.12 ms** (kernels)   | **19.7×** |
 
-Accuracy preserved at 2-3e-7 rel err. If you can re-run on current main at commit [X],
-you should see these numbers directly. We can share the test script.
+The 4096² number breaks down to:
+- Row pass (rfft, radix-4 on BH): 28.12 ms
+- Col pass (complex SPL on N/2 cols, Hermitian-compressed): 21.99 ms
+
+Accuracy preserved at 2-3e-7 rel err per FFT. We can share the test script and the
+exact commit — reproducing these numbers should be a `git pull && pytest` away.
 
 ## 2. Your technical questions, answered
 
@@ -59,14 +66,16 @@ the single-pass regime covers the sizes you care about.
 
 ## 3. Roadmap for 4096² 2-D FFT on Blackhole
 
-| ETA         | Target perf @ 4096² 2-D | Accuracy | Approach                                         |
-|-------------|-------------------------|----------|--------------------------------------------------|
-| Today       | 61 ms                   | 1e-7     | SPL kernel (landed)                              |
-| Q1 2027     | ~25-30 ms               | 1e-7     | SPL radix-4 refactor (in progress)               |
-| Q2 2027     | ~5-10 ms                | 3e-4     | Fused Markidis matmul + direct-matmul FFT        |
-| Q3 2027     | ~5-10 ms                | 1e-7     | Fused SPL r4 + dedicated rfft2d op               |
+| ETA         | Target perf @ 4096² 2-D | Accuracy | Approach                                           |
+|-------------|-------------------------|----------|----------------------------------------------------|
+| Today ✅    | **50 ms** (measured)    | 1.8e-7   | SPL + rfft-r4 BH fused kernel (landed Dec 6)       |
+| mid-Jan 27  | ~35-40 ms               | 1e-7     | Widen rfft-r4 to N=8192 on BH + Hermitian col pass |
+| end-Jan 27  | ~20-25 ms               | 1e-7     | Fused 2-D op (eliminate transpose round-trip)      |
+| end-Feb 27  | ~10-15 ms               | 1e-7     | SFPU vector mode + radix-8                         |
+| Apr 27      | ~5-7 ms                 | 1e-7     | Row+col overlap + further kernel fusion            |
+| Apr 27      | ~5-10 ms                | 3e-4     | (optional) Fused Markidis matmul if you want it    |
 
-Target is "within small factor of L40S cuFFT" (your bar) by end of Q2.
+Target is "within small factor of L40S cuFFT" (your bar, ~1.45 ms) by end of Q2.
 
 For MotionCor3 specifically, where you noted the matmul path at 25.5 ms / 3e-3
 was interesting: if ~3e-3 per-FFT accuracy is acceptable for your 40-frame

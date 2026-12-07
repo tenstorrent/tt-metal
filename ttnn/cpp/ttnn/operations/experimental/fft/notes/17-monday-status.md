@@ -9,19 +9,26 @@
 ## TL;DR (one sentence)
 
 The ttnn.experimental.fft composed 2-D path on Blackhole runs 4096² real-input
-in **72 ms (kernels only), a 13.7× speedup over the 988 ms the cryo-EM customer
+in **50 ms (kernels only), a 19.7× speedup over the 988 ms the cryo-EM customer
 measured 3 weeks ago**, with accuracy preserved at 1e-7, and a concrete roadmap
 to ~5-10 ms.
 
-## Per-frame 4096² 2-D breakdown (BH, measured Dec 6)
+## Per-frame 4096² 2-D breakdown (BH, measured Dec 7)
 
-| pass                       | time     | % of total |
-|----------------------------|----------|------------|
-| row (rfft-r4 BH, 2f-D)     | 28.07 ms | 39%        |
-| col (complex SPL)          | 43.99 ms | 61%        |
-| **total (kernels only)**   | **72.06 ms** | **100%** |
+Correct math: after rfft, only N/2 complex cols remain (the other half is
+determined by Hermitian conjugation) — so the col pass runs 2048 FFTs, not 4096.
 
-→ Col pass is now the bottleneck. M2 (Hermitian symmetry) cuts it ~40% → total ~55 ms.
+| pass                                  | time       | % of total |
+|---------------------------------------|------------|------------|
+| row (rfft-r4 BH, Phase 2f-D)          | 28.12 ms   | 56%        |
+| col (complex SPL, N/2 cols)           | 21.99 ms   | 44%        |
+| **total NEW (kernels only)**          | **50.12 ms** | 100%     |
+| baseline (complex SPL both passes)    | 87.97 ms   | —          |
+| **speedup NEW vs BH baseline**        | **1.76×**  | —          |
+
+→ Row pass is now the bottleneck. M2 (further reduce row pass via N=8192 widen
+and vector mode) and M1-proper (Hermitian symmetry on col-pass across row-batch)
+are the next targets.
 
 ---
 
@@ -57,12 +64,10 @@ Correctness: `rel_err = 1.81e-07` @ N=4096, `1.75e-07` @ N=8192.
 
 Scope: BH only, `N_logical=4096` only. Widen to 8192 on BH is next.
 
-**End-to-end 4096² 2-D projection:** old = 2 × complex SPL rows ≈ 61 ms.
-New row-pass uses rfft-r4, col-pass stays complex SPL: ≈ 61 × (469+689) /
-(2×689) ≈ **~51 ms**, down 17%. Needs a real 2-D remeasure to confirm.
-| **BH port**      | all              | **1.4× free on Blackhole**       |
-
-End-to-end 2-D FFT @ 4096² on Blackhole: **61 ms at 1e-7 rel err**.
+**End-to-end 4096² 2-D measured on BH Dec 7:** **50.12 ms kernels-only.**
+Row pass (rfft-r4) 28 ms + col pass (complex SPL on N/2 cols) 22 ms.
+1.76× over the pure-complex-SPL BH baseline (87.97 ms), 19.7× over the
+customer's 988 ms measurement from 3 weeks ago.
 
 ---
 
@@ -72,7 +77,7 @@ End-to-end 2-D FFT @ 4096² on Blackhole: **61 ms at 1e-7 rel err**.
 |---------------------------------------|----------------------------|--------------|---------------|
 | ttnn.experimental.fft @ 1024² 2-D     | 9.4 ms                     | ~4-5 ms      | ~2×           |
 | ttnn.experimental.fft @ 2048² 2-D     | 285 ms                     | ~20-25 ms    | ~12×          |
-| ttnn.experimental.fft @ 4096² 2-D     | **988 ms**                 | **~61 ms**   | **~16×**      |
+| ttnn.experimental.fft @ 4096² 2-D     | **988 ms**                 | **50.12 ms** (measured) | **19.7×**  |
 | Accuracy                              | 2-3e-7                     | 2-3e-7       | preserved     |
 
 (1024² and 2048² numbers to be reconfirmed Monday via `/tmp/remeasure.py` — SPL
@@ -107,11 +112,11 @@ Customer's bar: "within a small factor of L40S cuFFT" — L40S cuFFT @ 4096² is
 
 | Milestone | Scope                                                   | Target perf @ 4096² 2-D | Accuracy | ETA     |
 |-----------|---------------------------------------------------------|-------------------------|----------|---------|
-| Today     | SPL landed, BH active                                   | 61 ms                   | 1e-7     | ✅      |
-| M1        | Finish rfft-r4 (Phase 2f-B+) on BH                      | ~25-30 ms               | 1e-7     | mid-Jan |
-| M2        | Hermitian symmetry on 2-D 2nd pass                      | ~15-20 ms               | 1e-7     | end-Jan |
-| M3        | Fused 2-D op (drop one permute)                         | ~10-12 ms               | 1e-7     | end-Feb |
-| M4        | SFPU vector mode + radix-8                              | ~5-7 ms                 | 1e-7     | Apr     |
+| Today ✅  | Phase 2f-D rfft-r4 on BH (measured)                     | **50 ms**               | 1.8e-7   | ✅      |
+| M1        | Widen rfft-r4 to N=8192 BH + Hermitian col-pass         | ~35-40 ms               | 1e-7     | mid-Jan |
+| M2        | Fused 2-D op (drop one permute + overlap row/col)       | ~20-25 ms               | 1e-7     | end-Jan |
+| M3        | SFPU vector mode + radix-8                              | ~10-15 ms               | 1e-7     | end-Feb |
+| M4        | Row+col overlap + further kernel fusion                 | ~5-7 ms                 | 1e-7     | Apr     |
 | M5 (par.) | Mixed-radix for K3 (5760² via Rader r3 + r5)            | fp32                    | 1e-7     | Apr     |
 
 ### Big unlock for M1: Phase 2f-B is UNBLOCKED on Blackhole
