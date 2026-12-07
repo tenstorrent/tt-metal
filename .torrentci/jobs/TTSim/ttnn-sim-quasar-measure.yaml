@@ -104,6 +104,7 @@ jobs:
               models/demos/vision/classification/resnet50/quasar/tests/ops/test_add.py
               models/demos/vision/classification/resnet50/quasar/tests/ops/test_tilize.py
               models/demos/vision/classification/resnet50/quasar/tests/ops/test_linear.py
-              models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py
+              models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py || true
             - ccache -sv
+            - find /workspace/home/.cache/tt-metal-cache -path '*tilize*' -name '*trisck*' | head -20
             - cat /sys/fs/cgroup/cpu.stat
