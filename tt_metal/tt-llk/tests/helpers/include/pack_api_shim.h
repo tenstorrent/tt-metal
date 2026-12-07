@@ -345,7 +345,7 @@ inline void pack_hw_configure(const std::uint32_t pack_output, const std::uint32
     const std::uint32_t num_faces  = get_output_num_faces(output_id);
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(
         pack_src_format[output_id], pack_dst_format[output_id], tile_size, face_r_dim, tile_c_dim, num_faces, get_output_partial_face(output_id), 0);
-    llk_pack_hw_configure_live<is_fp32_dest_acc_en>();
+    llk_pack_hw_configure_live<is_fp32_dest_acc_en>(face_r_dim, tile_c_dim, num_faces);
 }
 #endif
 

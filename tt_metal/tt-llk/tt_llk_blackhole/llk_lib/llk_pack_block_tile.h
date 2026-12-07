@@ -96,7 +96,8 @@ constexpr bool llk_pack_init_live_kernel()
 }
 
 // The compute API's default init of an output (metal llk_pack_init, the tt-llk pack API shim). counted: the call passed a
-// tile count.
+// tile count, so it may write a MOP other than hw_configure's one-tile MOP (pack_mop_dirty); a kernel whose inits pass neither a
+// count above one, zero output nor another pack mode never writes the flag, which then folds.
 template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted, bool is_fp32_dest_acc_en, bool absent_geom = false>
 __attribute__((always_inline)) inline void llk_pack_init_of_output_inl(
     const std::uint32_t output_id, const std::uint32_t num_tiles, const bool is_input_8bit_format, const std::uint32_t geom_id = 0)
@@ -106,12 +107,28 @@ __attribute__((always_inline)) inline void llk_pack_init_of_output_inl(
     const std::uint32_t face_r_dim = pack_tile_face_r_dim[g];
     const std::uint32_t tile_c_dim = pack_tile_c_dim[g];
     const std::uint32_t num_faces  = pack_tile_num_faces[g];
+    LLK_ASSERT(counted || num_tiles == 1, "an uncounted init packs one tile");
+    if constexpr (zero_output || pack_mode != PackMode::Default)
+    {
+        ckernel::packer::pack_mop_dirty = true;
+    }
+    else if constexpr (counted)
+    {
+        if (num_tiles != 1)
+        {
+            ckernel::packer::pack_mop_dirty = true;
+        }
+    }
     if constexpr (pack_mode == PackMode::Default && llk_pack_init_live_kernel<pack_mode, is_fp32_dest_acc_en>())
     {
         if (!LLK_PACK_OTHER_PROGRAM_ACTIVE())
         {
-            constexpr std::uint32_t live = ckernel::packer::LLK_PACK_INIT_LIVE |
-                                           (ckernel::packer::llk_pack_width_single(pack_src_format, pack_dst_format) ? 0 : ckernel::packer::LLK_PACK_INIT_LIVE_WIDTHS);
+            constexpr std::uint32_t live =
+                ckernel::packer::LLK_PACK_INIT_LIVE |
+                (ckernel::packer::llk_pack_mop_live<pack_mode, DST_SYNC_MODE>(pack_src_format, pack_dst_format, pack_tile_face_r_dim, pack_tile_num_faces)
+                     ? ckernel::packer::LLK_PACK_INIT_LIVE_MOP
+                     : 0) |
+                (ckernel::packer::llk_pack_width_single(pack_src_format, pack_dst_format) ? 0 : ckernel::packer::LLK_PACK_INIT_LIVE_WIDTHS);
             llk_pack_init_impl<pack_mode, zero_output, true /*skip_addrmod_config*/, skip_packer_strides, live>(
                 pack_src_format[output_id], face_r_dim, tile_c_dim, num_faces, num_tiles, is_input_8bit_format);
             return;
@@ -129,15 +146,21 @@ inline void llk_pack_init_of_output(const std::uint32_t output_id, const std::ui
         output_id, num_tiles, is_input_8bit_format);
 }
 
-// After the compute API's hw_configure: where the kernel's default inits keep its program, its address modes and X counter.
+// After the compute API's hw_configure: where the kernel's default inits keep its program, its address modes, X counter and,
+// with llk_pack_mop_live, one-tile MOP.
 template <bool is_fp32_dest_acc_en>
-inline void llk_pack_hw_configure_live()
+inline void llk_pack_hw_configure_live(const std::uint32_t face_r_dim, const std::uint32_t tile_c_dim, const std::uint32_t num_faces)
 {
     if constexpr (llk_pack_init_live_kernel<is_fp32_dest_acc_en, is_fp32_dest_acc_en>())
     {
         if (!LLK_PACK_OTHER_PROGRAM_ACTIVE())
         {
             _llk_pack_configure_addrmod_<PackMode::Default>();
+            if constexpr (ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(
+                              pack_src_format, pack_dst_format, pack_tile_face_r_dim, pack_tile_num_faces))
+            {
+                _llk_pack_mop_config_<PackMode::Default, false /*zero_output*/>(face_r_dim, tile_c_dim, num_faces, 1 /*num_tiles*/);
+            }
             TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
         }
     }
