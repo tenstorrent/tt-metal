@@ -14,8 +14,8 @@ experts over SP (32 per device, plus a copy of the previous SP device's 32 for r
   2. all-gathers the routing over SP, then builds the routing index of the experts that run on it this call while x is
      all-gathered (moe_routing_index_all_gather);
   3. runs those experts on their rows (per_core_routed_expert_moe);
-  4. sums each (head, row)'s expert outputs times its routing weights and reduce-scatters over SP
-     (moe_routed_combine_reduce_scatter).
+  4. sums each (head, row)'s expert outputs times its routing weights (moe_routed_combine) and reduce-scatters over
+     SP.
 The layer output is one matmul over [MoE heads | shared hidden | modality-masked hidden] (K-concatenated) and the
 stacked merge / shared fc2 / modality fc2 weights, summed over TP.
 """
@@ -35,6 +35,7 @@ from .layers_magi2 import (
     MultiModalityRMSNorm,
     all_gather,
     deinterleave_perm,
+    reduce_scatter,
     swiglu7_halves,
     to_bf16,
 )
@@ -226,14 +227,10 @@ class CoreMultiHeadMoE(Module):
         )  # fmt: skip
         for t in (x_all, counts, offsets, x_row_index):
             ttnn.deallocate(t)
-        out = moe_ops.moe_routed_combine_reduce_scatter(
-            [y], combine_row_index, routing_all, sa, ccl.get_rs_ping_pong_semaphore(sa),
-            barrier_semaphore=ccl.get_barrier_semaphore(sa), num_links=ccl.num_links,
-            topology=ccl.reduce_scatter_topology, num_batches=hl, **ccl.get_rs_hyperparams(None),
-        )  # fmt: skip
+        combined = moe_ops.moe_routed_combine([y], combine_row_index, routing_all, dtype=ttnn.bfloat16)
         for t in (y, combine_row_index, routing_all):
             ttnn.deallocate(t)
-        return ttnn.reshape(out, [1, hl, r, d])
+        return reduce_scatter(ccl, ttnn.reshape(combined, [1, hl, r * lay.sp, d]), dim=2, mesh_axis=sa)
 
 
 class MultiHeadMoELayer(Module):
