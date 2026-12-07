@@ -9,15 +9,15 @@ chunk per SP chip after a warm cache (perf_cases' scaling, rounded up to whole c
 by perf_cases.build_sparse_perf_case. Main's full-mesh KVPE gather
 (ring_attention_all_gather_async) needs both mesh dimensions > 1, so test_indexer_layer runs 2x2 and 8x4 only.
 
-test_indexer_stem, at every ROWS size per SP chip (640 is production; on a TP group of 4 also each model's
-indexer_fused L1 limit): TtIndexerBase._chain_stem (write_k + q stem + head weights, main's ops and program configs) and
+test_indexer_stem, at every ROWS size per SP chip (640 is production): TtIndexerBase._chain_stem (write_k + q stem + head weights, main's ops and program configs) and
 _fused_stem (indexer_fused) on the same layer and inputs. Checks q, weights and the written index-cache rows agree,
 then times each the same way: a trace of [spin, 5 calls] replayed back to back; per call and chip the window from the
 first program's start to the last program's end (dispatch gaps between the chain's programs included). Report medians:
 a few near-zero profiler records per run pull the means down.
 
-test_indexer_layer, at 640 rows per SP chip: the whole MLA layer forward with DS_INDEXER_FUSED off and on: host ms, untraced (fastest of 10)
-and traced (median of 20 replays), and the output PCC between the two.
+test_indexer_layer, at 640 rows per SP chip: the whole MLA layer forward on the chain stem and on indexer_fused (the
+layer's choice, overridden on its indexer): host ms, untraced (fastest of 10) and traced (median of 20 replays), and the
+output PCC between the two.
 
 Every test holds the host CPU at full clock (hold_full_cpu_clock, after the mesh opens) and records the hold in its
 JSON as "host_clock".
@@ -71,12 +71,6 @@ DURATION_KEY = "DEVICE KERNEL DURATION [ns]"
 SPIN_KERNEL = Path(__file__).with_name("indexer_bench_spin.cpp")
 SPIN_CYCLES = 1_350_000
 ROWS = (128, 256, 640, 1280, 2560)
-# indexer_fused's largest rows per SP chip on a TP group of 4 (test_indexer_fused.py ROWS_LIMIT).
-ROWS_LIMIT_TP4 = {"kimi_k3_1": 5120, "glm_5_3": 4224}
-
-
-def _rows(mesh, variant):
-    return ROWS + ((ROWS_LIMIT_TP4[variant],) if MESHES[mesh][0][1] == 4 else ())
 
 
 def _params(meshes, sweep):
@@ -95,7 +89,7 @@ def _params(meshes, sweep):
         for m in meshes
         if MESHES[m][0][0] * MESHES[m][0][1] == detect_num_devices()
         for v in ("kimi_k3_1", "glm_5_3")
-        for rows in (_rows(m, v) if sweep else (640,))
+        for rows in (ROWS if sweep else (640,))
     ]
 
 
@@ -382,8 +376,10 @@ def test_indexer_layer(request, mesh_device, device_params, variant, rows, confi
     mesh = "x".join(map(str, mesh_device.shape))
     result = {"variant": variant.name, "mesh": mesh, "chunk": chunk, "cache": cache, "host_clock": clock.status}
     outs = {}
+    indexer = case.mla._indexer
+    assert indexer._use_fused_stem, "the layer does not run indexer_fused"
     for mode in ("chain", "fused"):
-        os.environ["DS_INDEXER_FUSED"] = "1" if mode == "fused" else "0"
+        indexer._use_fused_stem = mode == "fused"
         untraced, out = time_untraced(lambda: case.forward(cache), lambda: ttnn.synchronize_device(mesh_device))
         outs[mode] = _per_device(out)
         ttnn.deallocate(out)
@@ -408,7 +404,7 @@ def test_indexer_layer(request, mesh_device, device_params, variant, rows, confi
             "traced_vs_untraced_pcc": traced_pcc,
         }
         print(f"\n{variant.name} layer {mode}: {result[mode]}")
-    os.environ.pop("DS_INDEXER_FUSED", None)
+    indexer._use_fused_stem = True
     result["output_pcc_fused_vs_chain"] = _min_pcc(outs["chain"], outs["fused"])
     print(f"{variant.name} layer output PCC fused vs chain: {result['output_pcc_fused_vs_chain']}")
     OUT.mkdir(parents=True, exist_ok=True)

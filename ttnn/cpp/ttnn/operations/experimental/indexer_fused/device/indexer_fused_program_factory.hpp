@@ -23,9 +23,10 @@ tt::tt_metal::CoreRangeSet resources_port_row(const tt::tt_metal::distributed::M
 tt::tt_metal::TensorSpec resources_mailbox_spec(
     const tt::tt_metal::distributed::MeshDevice& mesh, tt::tt_metal::BufferType buffer_type);
 
-// Creates the zeroed resources of `mesh` and waits until they are on device (writes the device: not during trace
-// capture).
-IndexerFusedResources create_resources(tt::tt_metal::distributed::MeshDevice& mesh);
+// Creates the zeroed resources of `mesh` in `buffer_type` (L1 or L1_SMALL) and waits until they are on device (writes
+// the device: not during trace capture).
+IndexerFusedResources create_resources(
+    tt::tt_metal::distributed::MeshDevice& mesh, tt::tt_metal::BufferType buffer_type);
 
 // The program of one mesh coordinate (ports, peers, fabric connections and (s, t) differ per chip). The mesh
 // workload merges a range's into one program.

@@ -23,7 +23,7 @@ golden holds) is one more case from the model's case factory. A new kind touches
 2. A scorer, ``<kind>/scorer.py`` beside this file (``BlockScorer``; the smallest is ``FakeScorer`` in
    ``tests/test_run_case.py``). The case passes it the golden's product names and its window as constructor
    arguments. Windows are aligned to row 0 (``WindowedErrors.windows``); the per-row NRMSE floor is
-   ``windowed_errors.golden_floor`` of the scored rows' reference norms (KDA's predates this: its producer's
+   ``windowed_errors.nrmse_floor`` of the scored rows' reference norms (KDA's predates this: its producer's
    ``token_floor``); a whole-run metric whose name a window also uses is ``run_<name>`` (one tier per name).
    ``score_chunk`` returns the chunk's broken Block contracts and, only if a chunk is a fair sample for a bar, a
    measurement. Helpers stay in the scorer module unless large (``dsa/fp64_attention.py``).

@@ -19,6 +19,7 @@ import ttnn
 from models.common.multimedia_store.reader import FetchRequest, Missing
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media.plan import plan_media_splice, table_height
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.multimodal import format as media_format
@@ -327,6 +328,68 @@ def test_full_size_tables_refill_in_place(mesh_device, device_params):
                 got[sp_row, slot : slot + len(want)], torch.from_numpy(want.view(np.int16)).view(torch.bfloat16)
             )
     assert shapes[0] == shapes[1], "the two forwards must share one table height to reuse its host table"
+
+
+@parametrize_mesh_with_fabric(mesh_shapes=[(1, 1), (2, 4), (8, 4)], linear_fabric=True)
+@pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])
+def test_fixed_height_buffers_stay_put(mesh_device, device_params, shard_vocab_on_sp):
+    """With fixed_height, the table's row 0 is zero once constructed, even over freed NaNs. No image, a whole-chunk
+    image, a small one and none (twice) refill the same table, lookup and is_img between replays of one captured
+    embedding and splice, and each replay gets only its own image rows. release_tables keeps the fixed table."""
+    mesh_shape = tuple(mesh_device.shape)
+    sp = mesh_shape[0]
+    torch.manual_seed(0)
+    table = torch.randn(VOCAB, HIDDEN, dtype=torch.bfloat16)
+    emb = embedding(mesh_device, table, shard_vocab_on_sp)
+    chunks = [PrefillChunk(0, 0, CHUNK)]
+    nans = torch.full((1, 2 * CHUNK, HIDDEN), float("nan"), dtype=torch.bfloat16)
+    mapper = ttnn.ReplicateTensorToMesh(mesh_device)
+    ttnn.deallocate(
+        ttnn.from_torch(nans, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper)
+    )
+    buffers = MediaSpliceBuffers(
+        mesh_device,
+        sp=sp,
+        hidden=HIDDEN,
+        s_total=CHUNK,
+        mesh_shape=mesh_shape,
+        sp_axis=0,
+        tp_axis=1,
+        by_position=not shard_vocab_on_sp,
+        fixed_height=True,
+    )
+    for chip_table in ttnn.get_device_tensors(buffers.table):
+        assert not ttnn.to_torch(chip_table)[..., 0, :].any(), "the fixed table's row 0 is not zero before any refill"
+    addresses = lambda: [t.buffer_address() for t in (buffers.table, buffers.lookup, buffers.is_img)]
+    before = addresses()
+    tokens_dev = device_tokens(mesh_device, torch.zeros(CHUNK, dtype=torch.int32))
+    forward = lambda: ttnn.unsqueeze_to_4D(emb.forward(tokens_dev, media_fn=lambda: buffers))
+    ttnn.deallocate(forward())
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    x = forward()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    programs = mesh_device.num_program_cache_entries()
+    for images in ([], [(0, CHUNK)], [(10, 5)], [], []):
+        refs = [MediaRef(0, s, s + n, bytes([i + 1]) * 32) for i, (s, n) in enumerate(images)]
+        embs = {r.media_key: torch.randn(r.num_tokens, HIDDEN).to(torch.bfloat16) for r in refs}
+        rows_of = lambda r: embs[r.media_key].view(torch.int16).numpy()
+        buffers.release_tables()
+        buffers.refill(plan_media_splice(refs, chunks, rows_of, sp, CHUNK // sp, by_position=not shard_vocab_on_sp))
+        tokens = torch.randint(0, VOCAB, (CHUNK,), dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_device(device_tokens(mesh_device, tokens)), tokens_dev)
+        want = F.embedding(tokens.long(), table)
+        for r in refs:
+            want[r.start_pos : r.end_pos] = embs[r.media_key]
+
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        got = ttnn.to_torch(
+            x, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
+        ).reshape(CHUNK, -1)[:, :HIDDEN]
+        assert torch.equal(got, want), f"images {images}"
+        assert addresses() == before, "a refill or release_tables moved a buffer the captured splice reads"
+    assert mesh_device.num_program_cache_entries() == programs, "a refill or replay compiled a program"
+    ttnn.release_trace(mesh_device, trace_id)
 
 
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])

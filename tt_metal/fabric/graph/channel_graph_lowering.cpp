@@ -132,13 +132,14 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         const auto facing = builder::routing_direction_to_eth_direction(*port.direction);
         const bool express = options.express_axis.contains(port.node.mesh_id);
         const auto queries = express ? ring_queries(port.node) : ProtectedRingQueries{};
-        const NonExpressInjectionPolicy non_express_policy(options.topology, facing);
+        const NonExpressInjectionPolicy non_express_policy(options.topology, facing, options.vc_config.inter_domain);
         const ExpressInjectionPolicy express_policy(queries, caps, z_role_of(caps), *port.direction, port.capability);
         const InjectionPolicy& policy = express ? static_cast<const InjectionPolicy&>(express_policy)
                                                 : static_cast<const InjectionPolicy&>(non_express_policy);
         // no producer: the worker
         const auto enters_ring = [&](uint32_t vc, std::optional<eth_chan_directions> producer) {
-            if (!builder_config::bubble_flow_control_enabled_on_vc(vc) || !policy.participates(vc)) {
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, options.vc_config.inter_domain) ||
+                !policy.participates(vc)) {
                 return false;
             }
             return producer ? policy.producer_is_injection(vc, *producer) : policy.worker_is_injection(vc);

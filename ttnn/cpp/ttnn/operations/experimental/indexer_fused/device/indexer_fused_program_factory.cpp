@@ -22,7 +22,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -36,7 +36,6 @@
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/global_semaphore.hpp"
-#include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused {
@@ -132,20 +131,7 @@ TensorSpec resources_mailbox_spec(const distributed::MeshDevice& mesh, BufferTyp
     return TensorSpec(ttnn::Shape({gx, words}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), mb_mc));
 }
 
-IndexerFusedResources create_resources(distributed::MeshDevice& mesh) {
-    // The counters and mailboxes live as long as the resources: in L1_SMALL, out of the L1 that circular buffers and
-    // other ops use, when the mesh has an L1_SMALL region with room for them; else in L1.
-    constexpr uint32_t kCounters = 5;
-    BufferType type = ttnn::ccl::prefer_l1_small_buffer_type(mesh);
-    if (type == BufferType::L1_SMALL) {
-        const uint64_t align = hal::get_l1_alignment();
-        const uint64_t page = resources_mailbox_spec(mesh, type).compute_page_size_bytes();
-        const uint64_t need = ((page + align - 1) / align * align) + (kCounters * align);
-        if (mesh.allocator()->get_statistics(BufferType::L1_SMALL).largest_free_block_bytes < need) {
-            type = BufferType::L1;
-        }
-    }
-    ttnn::ccl::warn_if_semaphores_fall_back_to_l1(type);
+IndexerFusedResources create_resources(distributed::MeshDevice& mesh, BufferType type) {
     const TensorSpec spec = resources_mailbox_spec(mesh, type);
     Tensor mailbox = Tensor::from_vector(std::vector<uint32_t>(spec.logical_shape().volume(), 0u), spec, &mesh);
     const CoreRangeSet a_region = resources_a_region(mesh);
@@ -155,7 +141,6 @@ IndexerFusedResources create_resources(distributed::MeshDevice& mesh) {
         ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
         ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type)};
     GlobalSemaphore ready = ttnn::global_semaphore::create_global_semaphore(&mesh, resources_port_row(mesh), 0, type);
-    static_assert(std::tuple_size_v<decltype(arrive)> + 1 == kCounters);
     // Every counter is zero before any chip's first call increments a neighbour's.
     tt::tt_metal::distributed::Synchronize(&mesh, std::nullopt);
     return IndexerFusedResources{.mailbox = std::move(mailbox), .arrive = std::move(arrive), .ready = std::move(ready)};
@@ -166,11 +151,13 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const IndexerFusedInputs& tensors,
     IndexerFusedOutputs& outputs,
     const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
+    const uint32_t num_dataflow_buffers =
+        tt::tt_metal::experimental::get_device_properties(*tensors.hidden_states.device()).num_dataflow_buffers();
     TT_FATAL(
-        ifa::cb::MAX_ID < hal::get_num_dataflow_buffers(),
+        ifa::cb::MAX_ID < num_dataflow_buffers,
         "indexer_fused: circular-buffer id {} exceeds the {} circular buffers of this architecture",
         ifa::cb::MAX_ID,
-        hal::get_num_dataflow_buffers());
+        num_dataflow_buffers);
     TT_FATAL(mesh_dispatch_coordinate.has_value(), "indexer_fused: one program per mesh coordinate");
     const ttnn::MeshCoordinate& coord = *mesh_dispatch_coordinate;
 

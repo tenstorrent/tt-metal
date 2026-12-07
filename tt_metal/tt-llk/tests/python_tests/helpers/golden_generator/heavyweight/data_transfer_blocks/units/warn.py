@@ -25,22 +25,24 @@ class UnmodelledHardwareWarning(RuntimeWarning):
     """A hardware behaviour this golden knowingly does not reproduce."""
 
 
-#: Frames inside this package are internal plumbing. A warning raised in one of
-#: them is about something the caller outside the package asked for.
-_PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+#: Frames inside the golden are plumbing, so a warning raised in one belongs to
+#: the first caller outside it. Public because the tests and the warn-site lint
+#: use the same boundary.
+HEAVYWEIGHT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+)
 
 
 def caller_stacklevel() -> int:
-    """The ``stacklevel`` that blames the first frame outside this package.
+    """The ``stacklevel`` that blames the first frame outside the golden.
 
     Call it from the function that calls :func:`warnings.warn`::
 
         warnings.warn(..., UnmodelledHardwareWarning, stacklevel=caller_stacklevel())
 
-    The level is counted rather than hard-coded. A constant assumes a fixed
-    number of wrappers between a unit and the caller, and if that number is
-    wrong nothing fails, the warning just points at the wrong file. See
-    `README.md`, "Who a warning blames".
+    Counted, not hard-coded. A wrong constant does not fail, it just blames the
+    wrong file. The boundary is the whole golden, since stopping at the blocks
+    blamed ``operations/`` frames. See `README.md`, "Who a warning blames".
     """
     frame = inspect.currentframe()
     if frame is None:
@@ -49,7 +51,7 @@ def caller_stacklevel() -> int:
     # f_back is the frame that will call warnings.warn, which is level 1.
     frame, level = frame.f_back, 1
     while frame is not None:
-        if not os.path.realpath(frame.f_code.co_filename).startswith(_PACKAGE_ROOT):
+        if not os.path.realpath(frame.f_code.co_filename).startswith(HEAVYWEIGHT_ROOT):
             return level
         frame, level = frame.f_back, level + 1
     return level
@@ -65,7 +67,7 @@ def warn_dest_ties_unmodelled(
 
     ``ties_away=None`` is the deliberate "unknown". Both writers of Dest, the
     FPU and the packer, gate on it here rather than each deciding for itself.
-    It stays quiet until it matters, because the two modes agree except on a
+    It stays quiet until it matters, since the two modes agree except on a
     datum landing half an ULP from both neighbours.
     """
     if ties_away is not None:

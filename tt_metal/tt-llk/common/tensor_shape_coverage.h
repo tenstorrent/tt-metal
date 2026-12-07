@@ -48,8 +48,7 @@ constexpr TensorShape TENSOR_SHAPE_FR16_NF2x2 = DEFAULT_TENSOR_SHAPE;       ///<
 
 constexpr bool tensor_shape_eq(const TensorShape& lhs, const TensorShape& rhs)
 {
-    return lhs.face_r_dim == rhs.face_r_dim && lhs.face_c_dim == rhs.face_c_dim && lhs.num_faces_r_dim == rhs.num_faces_r_dim &&
-           lhs.num_faces_c_dim == rhs.num_faces_c_dim;
+    return lhs == rhs;
 }
 
 __attribute__((noinline, cold)) inline void assert_tensor_shape_coverage_unobserved_()
