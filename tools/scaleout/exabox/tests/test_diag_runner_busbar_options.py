@@ -40,6 +40,10 @@ class RunnerOptionTests(unittest.TestCase):
         self.assertEqual(steps[1]["argv"], ["fabric_repro.py", "--x", "--trays", "1,2"])
         self.assertNotIn("argv", steps[0])
 
+    def test_the_option_reaches_the_extra_part_steps_too(self):
+        cfg = _with_trays({"busbar_extra": STEPS}, "--trays", "3")
+        self.assertEqual(cfg["busbar_extra"][1]["argv"], ["fabric_repro.py", "--x", "--trays", "3"])
+
     def test_no_option_leaves_the_config_alone(self):
         self.assertEqual(_with_trays({"busbar_steps": STEPS}), {"busbar_steps": STEPS})
 

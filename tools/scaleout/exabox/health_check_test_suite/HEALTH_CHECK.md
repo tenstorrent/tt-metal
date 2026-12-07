@@ -230,7 +230,7 @@ the other tiers).
 
 `--skip-tests` skips the load with the other tests. `--trays` (see
 [Flags](#flags)) passes `--trays V` to each `part` step of the stage config's
-`busbar_steps`; with no `part` step, or on a tier without the load, it is an
+`busbar_steps` and `busbar_extra`; with no `part` step, or on a tier without the load, it is an
 error. Each step prints its plan line to stderr as it starts and
 writes its log to `logs/galaxy/busbar/<step>/busbar_<step>.log`, the pair
 tests theirs under `logs/galaxy/links/`. The steps `daily` runs:
@@ -1012,7 +1012,7 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | Flag | Default | Purpose |
 |---|---|---|
 | `--tier {flash,daily,weekly,full,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
-| `--trays LIST` | every tray | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): trays 1-4, comma-separated, passed as `--trays LIST` to each `part` step of the stage config's `busbar_steps`; an error with no `part` step. |
+| `--trays LIST` | every tray | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): trays 1-4, comma-separated, passed as `--trays LIST` to each `part` step of the stage config's `busbar_steps` and `busbar_extra`; an error with no `part` step. |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
 | `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself and the end open (`end_fabric`) still run, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
 | `--skip-tests` | off | Skip the tests (the gtests, the pytests and the galaxy load) and the retest |

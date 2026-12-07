@@ -480,8 +480,11 @@ def stage_config(text: str) -> dict:
     for key in ("busbar_steps", "busbar_extra"):
         if key in cfg:
             bad += _busbar_steps(cfg, key, gdir, num)
-    names = [st.name for st in busbar_plan("weekly", cfg, False)]
-    bad += [f"busbar_steps/busbar_extra names repeat: {names}"] if len(set(map(str, names))) < len(names) else []
+    for mode in BUSBAR_STEPS:  # full has names weekly lacks
+        names = [str(st.name) for st in busbar_plan(mode, cfg, False)]
+        if len(set(names)) < len(names):
+            bad.append(f"busbar_steps/busbar_extra names repeat in {mode}: {names}")
+            break
     bad += [] if cfg.get("known_dropped_tray") in (None, 1, 2, 3, 4) else ["known_dropped_tray (1-4)"]
     for k in ("pair_s", "sweep_s"):
         bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]

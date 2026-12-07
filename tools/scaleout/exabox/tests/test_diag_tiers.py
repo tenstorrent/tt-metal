@@ -771,6 +771,7 @@ class TestBusbarPlan(unittest.TestCase):
             '{"busbar_extra": [{"name": "x", "quiet_s": 0, "load": "nope", "load_s": 0}]}',
             '{"busbar_extra": [{"name": "x", "quiet_s": -1, "load": "pcie_bw", "load_s": 0}]}',
             '{"busbar_extra": [{"name": "part_qb", "quiet_s": 0, "load": "pcie_bw", "load_s": 0}]}',  # a default name
+            '{"busbar_extra": [{"name": "chunk25m", "quiet_s": 0, "load": "pcie_bw", "load_s": 0}]}',  # full's only
         ):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)

@@ -100,14 +100,16 @@ from tiers import (  # noqa: E402
 
 def _with_trays(args) -> str:
     """The stage config text with --trays added to the argv of each of the caller's "part" steps (a part program that
-    loads chosen trays takes --trays). It needs busbar_steps with a part step; the in-tree loads use every tray."""
+    loads chosen trays takes --trays). It needs busbar_steps or busbar_extra with a part step; the in-tree loads use
+    every tray."""
     cfg = json.loads(args.stage_config.read_text()) if args.stage_config else {}
     if args.trays is not None:
         if not all(t in ("1", "2", "3", "4") for t in args.trays.split(",")):
             raise ValueError(f"--trays: tray numbers 1-4, comma-separated (got {args.trays!r})")
-        parts = [s for s in cfg.get("busbar_steps") or () if isinstance(s, dict) and s.get("load") == "part"]
+        steps = [*(cfg.get("busbar_steps") or ()), *(cfg.get("busbar_extra") or ())]
+        parts = [s for s in steps if isinstance(s, dict) and s.get("load") == "part"]
         if not parts:
-            raise ValueError("--trays: need a stage config whose busbar_steps has a part step")
+            raise ValueError("--trays: need a stage config whose busbar_steps or busbar_extra has a part step")
         for s in parts:
             s["argv"] = [*(s.get("argv") or ()), "--trays", args.trays]
     return json.dumps(cfg)
@@ -1063,10 +1065,10 @@ def main() -> int:
             chosen = select_stages(chosen, args.stage_order)
         except ValueError as e:
             ap.error(str(e))
-    if cfg and "busbar_steps" in cfg and not chosen.load_mode:  # a load that would silently not run
+    if cfg and {"busbar_steps", "busbar_extra"} & cfg.keys() and not chosen.load_mode:  # would silently not run
         loaded = ", ".join(n for n, t in TIERS.items() if t.load_mode)
         ap.error(
-            f"--stage-config busbar_steps: tier {args.tier}"
+            f"--stage-config busbar_steps/busbar_extra: tier {args.tier}"
             f"{' with --stage-order ' + args.stage_order if args.stage_order is not None else ''} "
             f"does not run the bus-bar stage (tiers: {loaded})"
         )

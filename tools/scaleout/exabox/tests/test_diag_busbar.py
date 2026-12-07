@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import fcntl
+import importlib.util
 import json
 import os
 import signal
@@ -141,6 +142,18 @@ class TestSteps(unittest.TestCase):
             self.assertEqual(len(hot), 1)
             (nodes[3] / "tt_aiclk").write_text("700\n")
             self.assertEqual(busbar.wait_quiet(threading.Event(), sys_root, cap_s=0), [])
+
+
+class TestGlueCopies(unittest.TestCase):
+    def test_busbar_and_galaxy_glue_read_part_logs_alike(self):
+        """galaxy/glue.py keeps its own copy so a caller's galaxy_dir runs alone; the two must not drift apart."""
+        spec = importlib.util.spec_from_file_location("glue", SUITE_DIR / "galaxy" / "glue.py")
+        glue = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(glue)
+        for name in ("TAIL_LINES", "ETH_TIMEOUT", "CCL_ERR", "HANG_ERR", "HARDWARE_ERR", "SETUP_ERR", "LOG_LEVEL"):
+            mine, theirs = getattr(busbar, name), getattr(glue, name)
+            with self.subTest(name):
+                self.assertEqual(getattr(mine, "pattern", mine), getattr(theirs, "pattern", theirs))
 
 
 class TestHashVote(unittest.TestCase):
