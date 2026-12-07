@@ -1241,7 +1241,8 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
 // clang-format off
 /**
  * Pull publish (Yukon): stamps the pull fields and publishes an already-filled Yukon header. Every op goes through
- * here -- header-only atomic and inline included -- because the router's ordering gate keys on src_noc_x/y.
+ * here -- header-only atomic and inline included. The router orders by request queue (one per sender DM); src_noc_x/y
+ * is used as the DMA source address of the payload, not as an ordering key.
  * Header-only ops pass src_l1_address = 0 and transaction_id = 0 (they consume no transaction id).
  *
  * Return value: None
