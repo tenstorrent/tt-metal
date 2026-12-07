@@ -119,6 +119,6 @@
     bh_p150b_civ2:
       timeout: 15
   category: finetuning
-  owner_id: U07K00A281X # Kevin Wu
+  owner_id: U097SNVC49E # mmilosevic
   team: train
   budget_type: perf
