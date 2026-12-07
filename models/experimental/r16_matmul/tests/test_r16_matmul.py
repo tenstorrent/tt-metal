@@ -305,6 +305,30 @@ def test_plan_choice(m, n, k, sharded, regions):
 
 
 @pytest.mark.parametrize(
+    "m, n, k, fidelity, regions",
+    [
+        # Only the wider plan fits; its read cost is that of the narrow one.
+        (512, 4096, 256, ttnn.MathFidelity.LoFi, (64, 1)),
+        (512, 4096, 256, ttnn.MathFidelity.HiFi2, (64, 1)),
+        (512, 4096, 256, ttnn.MathFidelity.HiFi3, (8, 8)),
+        (512, 4096, 512, ttnn.MathFidelity.HiFi2, (8, 8)),
+        (512, 3072, 64, ttnn.MathFidelity.LoFi, (8, 8)),  # read cost 0.84 of the narrow plan's
+        (320, 4096, 256, ttnn.MathFidelity.LoFi, (8, 5)),  # 40 cores against 16
+        # Both fit, 64 cores against 48.
+        (1024, 1536, 256, ttnn.MathFidelity.LoFi, (8, 8)),  # regions 4 tiles tall
+        (2048, 1536, 512, ttnn.MathFidelity.HiFi3, (6, 8)),
+        (2048, 1536, 512, ttnn.MathFidelity.HiFi4, (8, 8)),
+        (2048, 1536, 1024, ttnn.MathFidelity.HiFi2, (8, 8)),
+        (2048, 1536, 1024, ttnn.MathFidelity.LoFi, (6, 8)),
+    ],
+    ids=lambda value: getattr(value, "name", None),
+)
+def test_unsharded_plan_follows_k_and_fidelity(m, n, k, fidelity, regions):
+    plan = make_plan(m, n, k, 64, math_fidelity=fidelity)
+    assert (plan.regions_x, plan.regions_y) == regions
+
+
+@pytest.mark.parametrize(
     "m, n, k",
     [
         (1536, 1536, 256),  # the plan for sharded operands differs from the one for unsharded ones

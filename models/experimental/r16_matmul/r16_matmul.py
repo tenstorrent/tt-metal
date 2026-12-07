@@ -69,6 +69,16 @@ OWNED_CHUNK_TILES = 4
 # together read about 170 B/cycle. So a tile of the largest strip costs as much time as reading
 # 12 tiles.
 STRIP_COST_TILES = 12
+# Unsharded operands, a plan that fits the grid against a narrow one that does not: the plan that
+# fits is taken while its read cost is at most this share of the other's, at K up to 256 and one
+# or two fidelity phases. The narrow plan reads on more cores at once, which counts less the
+# more FPU work a tile brings: the share grows by half of itself for each such amount of work
+# more (twice the K, or three and more fidelity phases). Measured on DRAM, 117 cases.
+FITTING_PLAN_COST_SHARE = 0.87
+# Unsharded operands, two plans that fit: K times fidelity phases from which the one with more
+# cores is faster whatever its region height. Below it the FPUs wait for DRAM either way.
+# Measured on DRAM with N of 1536 (64 against 48 cores), 56 cases.
+MORE_CORES_FPU_WORK = 2048
 # Share of the tiles read from DRAM that NoC 1 carries at its best: its replies all pass through
 # the two DRAM columns. Measured: about 70 of 200 B/cycle.
 DRAM_NOC1_READ_SHARE = 0.35
@@ -190,16 +200,25 @@ def _chunk_kt(kt, tiles_per_kt, max_tiles):
     return max(d for d in range(1, max(1, max_tiles // tiles_per_kt) + 1) if kt % d == 0)
 
 
-def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8, sharded=False):
+def make_plan(
+    m,
+    n,
+    k,
+    max_cores,
+    grid_x=8,
+    fp32_dest_acc_en=False,
+    grid_y=8,
+    sharded=False,
+    math_fidelity=ttnn.MathFidelity.HiFi4,
+):
     """The plan for C = A @ B with A of M x K and B of K x N.
 
     sharded: the plan is for operands sharded onto their senders (see input_memory_configs).
     Regions of any width are then used, so that N of 1536 or of 2560 and more still gets 8
     region columns, and the plan always fits the grid if any does.
-    For unsharded operands regions are 2, 4 or 8 tiles wide. Wider ones, or 6 tiles, are taken
-    only when no such plan fits the grid and the wider plan costs no more to feed: from and to
-    DRAM they otherwise gain nothing on the whole (measured: N of 1536, 10% slower to 15% faster;
-    M of 256, up to 20% slower).
+    For unsharded operands regions are 2, 4 or 8 tiles wide, unless a plan with wider ones, or
+    with 6 tiles, was measured to be faster from and to DRAM. That depends on K and on
+    math_fidelity, which the sharded plan ignores: see the end of the function.
     """
     for name, dim, multiple in (("M", m, ROW_PAIR_TILES), ("N", n, COMBO_COL_TILES), ("K", k, 1)):
         if dim % (TILE_DIM * multiple):
@@ -263,9 +282,18 @@ def make_plan(m, n, k, max_cores, grid_x=8, fp32_dest_acc_en=False, grid_y=8, sh
     narrow = choose([p for p in plans if p.p_dim in NARROW_P_DIMS], must_fit=False)
     if narrow is None:
         return plan
-    only_wide_fits = _in_grid(plan, grid_x, grid_y) and not _in_grid(narrow, grid_x, grid_y)
-    if only_wide_fits and _read_cost(plan, grid_x, grid_y) <= _read_cost(narrow, grid_x, grid_y):
-        return plan
+    phases = FIDELITY_PHASES[math_fidelity]
+    if not _in_grid(plan, grid_x, grid_y):
+        return narrow
+    if not _in_grid(narrow, grid_x, grid_y):
+        work = max(1.0, k / 256 * (2 if phases >= 3 else 1))
+        cost_share = FITTING_PLAN_COST_SHARE * (1 + work) / 2
+        cheap = _read_cost(plan, grid_x, grid_y) <= cost_share * _read_cost(narrow, grid_x, grid_y)
+        return plan if cheap or plan.num_cores > 2 * narrow.num_cores else narrow
+    if plan.num_cores > narrow.num_cores:
+        # Regions up to 4 tiles tall: the plan with more cores is no slower at any K or fidelity.
+        if plan.r_dim <= 2 or k * phases >= MORE_CORES_FPU_WORK:
+            return plan
     return narrow
 
 
@@ -804,7 +832,7 @@ def r16_matmul(
     asked = [*(_input_configs(plan, grid) or ()), *(_input_configs(plan, grid, relay=True) or ())]
     asked.append(_output_config(plan, grid))
     if not any(config == wanted for config in placed for wanted in asked if wanted is not None):
-        plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y)
+        plan = make_plan(m, n, k, max_cores, grid.x, fp32_dest_acc_en, grid.y, math_fidelity=math_fidelity)
 
     out_shape = list(a.shape)[:-2] + [m, n]
     c = ttnn.allocate_tensor_on_device(

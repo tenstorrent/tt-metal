@@ -81,9 +81,13 @@ Two schedules:
   - Sharded operands: regions of any width, and always a plan that fits the grid.
     - N of 1536, 2560, 3072 or 4096 gets 8 region columns.
     - Thin shapes (2048x128) run on fewer cores, with no reads.
-  - Unsharded operands: regions 2, 4 or 8 tiles wide.
-    - A wider plan only if no such plan fits and the wider one costs no more to feed.
-    - Otherwise wider regions gain nothing from and to DRAM on the whole.
+  - Unsharded operands: regions 2, 4 or 8 tiles wide, unless a wider plan was measured faster.
+    - That depends on K and on the fidelity, so the plan does too.
+    - Only the wider plan fits the grid (N of 2560 to 4096): taken while its read cost is
+      low enough. The limit rises with K, and at HiFi3 and HiFi4.
+    - Both fit (N of 1536, 64 against 48 cores): the 64 cores with regions up to 4 tiles tall,
+      or once K times the fidelity phases reaches 2048.
+    - Measured on DRAM, 173 cases: within 0.2% of the better plan on average, 4.7% at worst.
   - `r16_matmul` takes the sharded plan when a tensor is placed as the config helpers ask.
 - Each strip has one sender. It multicasts the strip once: A on NoC 0, B on NoC 1.
 - Strips go out row block by row block (A) and column block by column block (B).
@@ -211,7 +215,7 @@ float32 Dst (`--fp32`), L1:
 | 1024x256x1024 | 32 | 22.5 | 47.1 |
 | 384x384x1024 | 36 | 19.6 | 45.5 |
 | 1536x1536x256 | 48 / 64 | 26.4 | 88.9 |
-| 512x1536x1024 | 48 / 64 | 37.4 | 96.4 |
+| 512x1536x1024 | 64 | 37.7 | 96.4 |
 | 1024x2560x256 | 64 | 25.8 | 90.0 |
 | 3072x3072x256 | 64 | 32.4 | 114.2 |
 | 1024x4096x256 | 64 | 29.7 | 110.2 |
@@ -422,9 +426,8 @@ run; `test_no_operand_read_before_arrival` does.
 - Output writes start only when the writer's kernel has moved its whole strip.
   - Wide regions with several column blocks would gain from writing earlier.
 - Unsharded plans that do not fit the grid (very thin shapes) run unevenly: 2048x128x512.
-- Unsharded operands, N of 1536: the 64-core plan would win from K of 512 up, and lose at 256.
-  - Measured on DRAM against the 48-core plan in use: +3% to +15%, and -3% to -10%.
-- Unsharded operands, 512x4096x256 and 640x4096x256: -5% to -8% at HiFi2, +13% to +17% at HiFi4.
+- N of 1536 on DRAM, 64 cores, K of 512: HiFi3 is slower than HiFi4 (39.0 against 41.8).
+  - The planner avoids that plan there; the cause is not known.
 - DRAM output in turns for small blocks too, where regions have many: 4096x512x256 HiFi4 lost 9%.
 - DRAM inputs: start-up. The larger NCRISC kernel costs about 450 cycles (see hardware facts).
 - Several Dst blocks, HiFi2 and up: half-Dst blocks so pack overlaps the next block's math.
