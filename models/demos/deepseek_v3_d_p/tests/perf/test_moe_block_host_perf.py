@@ -81,7 +81,7 @@ CASES = [
 ]
 # Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
 # fastest run, traced the mean of the runs. A case without targets only reports. Re-centred on the moe_block
-# CI legs where a case moved 1% or more: the mean of two runs (GLM-5.3 carve: one).
+# CI legs where a case moved 1% or more: the mean of two runs.
 # Where main and the core placement (down banks, port spread, credit batch) both moved a case: main's target plus
 # the placement's own change (the same for the flat expert kernels' re-centre).
 TARGETS_MS = {
@@ -92,9 +92,9 @@ TARGETS_MS = {
     "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.74, 3.64),
     "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.38, 5.20),
     "glm53-8x4-5120": (1.26, 1.20),
-    "glm53-xy4-sp1-2560": (1.36, 1.28),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.77, 1.67),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.78, 2.63),
+    "glm53-xy4-sp1-2560": (1.38, 1.31),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.81, 1.71),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.91, 2.81),
 }
 
 
