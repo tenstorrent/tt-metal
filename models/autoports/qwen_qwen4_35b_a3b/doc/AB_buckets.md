@@ -71,6 +71,8 @@ Served (tools/served_check.py via serve_run.sh, QWEN4_DECODE_BUCKETS=auto, defau
 | bk_flip8 16:13 (e2fff8648ea, adapter defaults: buckets auto at max 8, async read) | 8: 1, 2, 4, 8 | ALL PASS (served_check before cross at max 8) | 151.4, 0.46 s | 84.0 / 336, 3.06 s | |
 | bk_agentic8 16:23 (461d26f04ec): max 8, max_model_len 262144, prefix caching on, QWEN4_DRAM_PEAK=1, pool 573440 | 8: 1, 2, 4, 8 | ALL PASS (cross 4 -> 8: 8 / 8 equal); 4 users 111.7 / 157, TTFT 4.25 s | 148.1, 1.18 s | 83.6 / 187, 7.90 s | |
 | bk_agentic8c 16:42 (7d8b9555870 without the QMK_GR_NG test commit): same config, pool 587776 (QSA cap) | 8: 1, 2, 4, 8 | ALL PASS (cross 8 / 8 equal); 4 users 111.6 / 156, TTFT 4.28 s | 148.3, 1.15 s | 83.5 / 181, 8.28 s | |
+| bk_final leg 1 17:11 (558e941669f: buckets auto up to 16, plain B 1 / 2, async read; pins tree) | 16: 1, 2, 4, 8, 16 | ALL PASS; KNOWN-LIMIT: batched_equals_solo (5 / 6 differ, plain B 1), cross strict 9 / 12 differ, near-tie 7 equal; batched_equals_batched_reordered PASS | 169.3, 0.45 s | 84.0 / 325, 3.26 s | 71.5 / 413, 6.34 s |
+| bk_final leg 2 (same commit): agentic 8 seats, 262144, prefix caching, pool 587776 | 8: 1, 2, 4, 8 | ALL PASS; KNOWN-LIMIT batched_equals_solo (5 / 6); cross 4 -> 8 8 / 8 equal; 4 users 111.6 / 157, 4.24 s | 165.4, 1.17 s | 83.5 / 183, 8.16 s | |
 
 DRAM at the 8-seat agentic config (bk_agentic8): pool 573440 tokens (sized from 16@262144 less the align blocks and the
 buckets' 0.06 GB), peak 32.054 of 33.949 GB per chip, lowest largest-free 1.806 GB -> tools/dram_measured.json
@@ -103,6 +105,12 @@ bk_acc8 15:32 and bk_acc16 15:38 at e9d69d52b15+1fb83d88331, p05t02 19.11; outpu
 Equal within noise: KL differences are below 1.1 se in every case, the top-1 discordances go opposite ways (pooled 43 /
 35, z +0.9). Not a defect of the B 16 stack. The long bucket stays under the long rule at both B (the known prefill-built
 long defect, REPORT.md / PRECISION.md); buckets do not change it.
+
+Plain B 1 / B 2 (bk_plain 16:55, B 8 generator, one active row, ms/step invariant -> plain): B 1 6.68 -> 5.98, B 2
+7.42 -> 7.03, B 4 / 8 unchanged (IDDEAL is their default). QWEN4_BUCKET_INVARIANT_MIN default 4 (afe43a504d8): B 1 / 2
+plain, not bitwise to B >= 4 (plain B 1 vs B 8: first divergence at step 17, gap 0.57 / 2.83, not a near-tie); a
+known limit by the same user rule. served_check: batched_equals_solo is KNOWN-LIMIT when the server logs
+QWEN4_BUCKET_PLAIN_BELOW > 1; batched_equals_batched_reordered (prompts at once, then reversed: one stack) is the gate.
 
 User decision (2026-12-07, via the coordinator): evals passing is the hard limit; everything else may change for
 speed. Buckets auto up to max_num_seqs 16 are the served default (9606d82fdbb); the 8 <-> 16 non-reproducibility below is

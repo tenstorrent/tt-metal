@@ -761,6 +761,10 @@ fixed 03:35Z so run_cost.py can attribute items).
   the release evals re-validate it. served_check keeps both lines every run: cross_bucket_repeat_equal and
   cross_bucket_repeat_near_tie, KNOWN-LIMIT at max > 8 (a gate at max <= 8). The RB 16 fix (bitwise 8 <-> 16, est.
   3-5 h, B 16 step +0.5-1.5 ms) is dropped.
+- Plain B 1 / B 2 bucket stacks (served default, same user rule): they sum rows in their own fastest order (B 1 5.98
+  vs 6.68 ms invariant, served 1 user 169 vs 151 tok/s), so a request's tokens depend on whether it ran alone or
+  with 1 vs >= 3 others: batched_equals_solo differs (bk_final: 5 / 6), reported as KNOWN-LIMIT; rows within one
+  stack stay equal (batched_equals_batched_reordered PASS). QWEN4_BUCKET_INVARIANT_MIN=1 restores bitwise B <= 8.
 - Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
   DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
   outlier-driven: every served interval contains its bound, and no paired served - v1 difference is
