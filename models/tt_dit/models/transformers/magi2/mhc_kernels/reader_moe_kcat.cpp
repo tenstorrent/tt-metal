@@ -23,12 +23,6 @@ FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
 constexpr uint32_t FP = 4096, BP = 2048;
 // scratch: masks (fp32) at 0 .. 2, then c (bf16) and a zero bf16 tile
 constexpr uint32_t OFF_X = 3 * FP, OFF_ZERO = 3 * FP + BP, RAW_TILES = 5;  // in fp32 pages (rounded up)
-// a52 (A52_REMAP): output row-tile r from source row-tile D0 + r (r < N0) or D1 + r - N0 of a, b, c and the masks
-#ifdef A52_REMAP
-FORCE_INLINE uint32_t src_row(uint32_t r) { return r < A52_N0 ? A52_D0 + r : A52_D1 + (r - A52_N0); }
-#else
-FORCE_INLINE uint32_t src_row(uint32_t r) { return r; }
-#endif
 }  // namespace
 
 void kernel_main() {
@@ -80,7 +74,7 @@ void kernel_main() {
 
     uint8_t code[32] = {0};
     for (uint32_t ro = start_row; ro < start_row + num_rows; ++ro) {
-        const uint32_t r = src_row(ro);  // source row-tile (ro: the output's)
+        const uint32_t r = ro;
         const uint32_t rm = r % RTM;
         noc.async_read(s_m0, cbraw, FP, {.page_id = rm}, {.offset_bytes = 0});
         if constexpr (M > 1) {

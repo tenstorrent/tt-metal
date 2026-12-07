@@ -47,13 +47,8 @@ void kernel_main() {
     noc.async_read_barrier();
     cbk.push_back(2);
 
-#if SK_LOGITS
     const auto s_mm = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
-#else
-    const auto& s_mm = s_m;
-#endif
 
-#if SK_HALF
     constexpr uint32_t FACE = 1024;  // fp32 face bytes
     cbmm.reserve_back(2);
     cbcp.reserve_back(2);
@@ -75,15 +70,4 @@ void kernel_main() {
         cbmm.push_back(1);
         cbcp.push_back(1);
     }
-#else
-    for (uint32_t r = start; r < start + count; ++r) {
-        cbmm.reserve_back(1);
-        cbcp.reserve_back(1);
-        noc.async_read(s_mm, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
-        noc.async_read(s_m, cbcp, page, {.page_id = r}, {.offset_bytes = 0});
-        noc.async_read_barrier();
-        cbmm.push_back(1);
-        cbcp.push_back(1);
-    }
-#endif
 }

@@ -2,44 +2,23 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 operations that ttnn does not provide as one op, built from existing ttnn ops (stage 1b: correct, not
-fast). CPU references: `reference_magi2.py`.
+"""MAGI-2 operations built from ttnn ops. CPU references: `reference_magi2.py`.
 
-- `mhc_sinkhorn`: MAGI's mHC Sinkhorn-Knopp (exp(h - max), column then row normalisation, eps 1e-12). DeepSeek's
-  fused `mhc_split_sinkhorn` starts from a row softmax and normalises row-then-column with eps 1e-6, so it is not
-  used. 4x4 per token, kept flat as [T, 16] (padded to one tile wide); each normalisation is a matmul with a 0/1
-  matrix that sums a column (or row) and broadcasts it back.
-- `ring_attention_with_sink`: attention sinks for non-causal ring attention. `ring_joint_scaled_dot_product_attention`
-  applies the sink once, at the final normalization, whatever the mask; its validation allowed it only for causal
-  attention, and this branch lifts that check (ring_joint_sdpa_device_operation.cpp). The op's third output is not
-  a log-sum-exp (it is a [max; sum] scratch buffer twice the sequence long), so correcting afterwards with
-  sigmoid(lse - sink) is not possible.
-- `swiglu7`: the GPT-OSS clamped SwiGLU on separate gate / up tensors.
-- `MultiHeadMoEDense`: the preview's multi-head MoE (12 heads x 256 experts, top-6, 256 -> 1280 -> 256). Router
-  logits as an fp32 multiply-accumulate on the vector unit (ttnn.matmul's ~2^-12 rounding changes the top-6 against
-  the model's fp32 router), dense routing weights, then every expert on
-  every token in chunks of `experts_per_chunk`: one gate and one up matmul over the chunk's concatenated weights,
-  swiglu7, the routing weight broadcast over each expert's 1280 columns, and one down matmul that sums the chunk's
-  experts. About 40x the FLOPs of routed dispatch; the routed path (gpt-oss `RoutedPrefillExperts`) is a stage 4
-  optimization.
-- `RefinerWindowLayout` / `refiner_window_attention`: the refiner's 3D block-window attention on
-  `sparse_ring_sdpa`. Each 8x4x4 window (<= 128 tokens) takes two 64-token blocks, the tail (text) its own blocks;
-  a static block mask built on host, `block_counts` for ragged windows, KV heads repeated for GQA.
+- `MHCSinkhorn`: MAGI's mHC Sinkhorn-Knopp (exp(h - max), column then row normalisation, eps 1e-12), 4x4 per token
+  kept flat as [T, 16] (padded to one tile wide); each normalisation is a matmul with a 0/1 matrix that sums a column
+  (or row) and broadcasts it back. DeepSeek's `mhc_split_sinkhorn` starts from a row softmax and normalises
+  row-then-column with eps 1e-6, so it is not used. The preview layer runs the same steps in its pre-mix op
+  (mhc_mix.mhc_mix_sk) with this object's constants.
+- `ring_attention_with_sink`: non-causal ring attention with per-head attention sinks.
 """
 
 from __future__ import annotations
-
-import math
-import os
 
 import torch
 
 import ttnn
 
-from .reference_magi2 import RefinerWindowGeometry
-
 TILE = 32
-SPARSE_BLOCK = 64
 
 
 def _hifi4(device) -> ttnn.DeviceComputeKernelConfig:
@@ -72,8 +51,9 @@ class MHCSinkhorn:
         self.device, self.n, self.num_iters, self.eps = device, n, num_iters, eps
         self.scale = float(alpha) * matmul_scale
         nn_ = n * n
+        self.bias_host = bias.float().reshape(-1)[:nn_].clone()
         bias_row = torch.zeros(1, 1, 1, TILE)
-        bias_row[..., :nn_] = bias.float().reshape(-1)
+        bias_row[..., :nn_] = self.bias_host
         self.bias = _replicated(bias_row, device, ttnn.float32)
         idx = torch.arange(nn_)
         # Pad entries map to themselves, so their (meaningless) values stay finite through the divisions.
@@ -88,51 +68,17 @@ class MHCSinkhorn:
         s = ttnn.matmul(m, sums, dtype=ttnn.float32, compute_kernel_config=self.compute)
         return ttnn.divide(m, ttnn.add(s, self.eps))
 
-    def __call__(self, x: ttnn.Tensor, fused: bool = False) -> ttnn.Tensor:
-        """fused: the 2 * num_iters normalisations as one generic_op (mhc_mix.mhc_sinkhorn_steps, the same tile
-        sequence) instead of 3 ttnn ops each."""
+    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
         nn_ = self.n * self.n
         shape = list(x.shape)
         if shape[-1] != TILE:
             x = ttnn.pad(x, [(0, 0)] * (len(shape) - 1) + [(0, TILE - shape[-1])], 0.0)
         h = ttnn.add(ttnn.multiply(x, self.scale), self.bias)
         m = ttnn.exp(ttnn.subtract(h, ttnn.max(h, dim=-1, keepdim=True)))
-        if fused:
-            from .mhc_mix import mhc_sinkhorn_steps
-
-            m = mhc_sinkhorn_steps(m, self.col_sum, self.row_sum, self.num_iters, self.eps)
-        else:
-            for _ in range(self.num_iters):
-                m = self._normalize(m, self.col_sum)
-                m = self._normalize(m, self.row_sum)
+        for _ in range(self.num_iters):
+            m = self._normalize(m, self.col_sum)
+            m = self._normalize(m, self.row_sum)
         return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
-
-    def from_affine(self, h: ttnn.Tensor) -> ttnn.Tensor:
-        """`__call__(x, fused=True)` from its logits h = pad(x) * scale + bias ([..., T, 32] fp32, made by
-        mhc_stats.mhc_coef(res=True)): the same ops after the affine."""
-        nn_ = self.n * self.n
-        shape = list(h.shape)
-        from .mhc_mix import mhc_sinkhorn_steps
-
-        m = ttnn.exp(ttnn.subtract(h, ttnn.max(h, dim=-1, keepdim=True)))
-        m = mhc_sinkhorn_steps(m, self.col_sum, self.row_sum, self.num_iters, self.eps)
-        return ttnn.slice(m, [0] * len(shape), shape[:-1] + [nn_])
-
-    def call_bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """bf16(`__call__(x, fused=True)`) with a36 "hsk": pad, affine, then from_affine_bf16 (no subtract, exp,
-        slice, typecast ops)."""
-        shape = list(x.shape)
-        if shape[-1] != TILE:
-            x = ttnn.pad(x, [(0, 0)] * (len(shape) - 1) + [(0, TILE - shape[-1])], 0.0)
-        return self.from_affine_bf16(ttnn.add(ttnn.multiply(x, self.scale), self.bias))
-
-    def from_affine_bf16(self, h: ttnn.Tensor) -> ttnn.Tensor:
-        """bf16(`from_affine(h)`) in two ops (a36 "hsk"): the row max, then subtract, exp, the steps, the column
-        slice and the bf16 rounding in the Sinkhorn kernel."""
-        from .mhc_mix import mhc_sinkhorn_steps
-
-        mx = ttnn.max(h, dim=-1, keepdim=True)
-        return mhc_sinkhorn_steps(h, self.col_sum, self.row_sum, self.num_iters, self.eps, mx=mx, nn=self.n * self.n)
 
 
 # ---------------------------------------------------------------- attention sink
@@ -169,7 +115,8 @@ def ring_attention_with_sink(
     ccl_core_grid_offset: tuple[int, int],
 ) -> ttnn.Tensor:
     """Non-causal ring attention over the sequence-parallel axis, no joint tokens, with a per-head sink from
-    `sink_tensor` (None: no sink). q / k / v [B, H, N/sp, D]. Needs fp32_dest_acc_en=False (streaming compute)."""
+    `sink_tensor` (None: no sink). q [B, H, N/sp, D] bf16, k / v bf16 or bf8. Needs fp32_dest_acc_en=False
+    (streaming compute)."""
     mesh_device = q.device()
     out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         q,
@@ -196,126 +143,6 @@ def ring_attention_with_sink(
         attention_sink=sink,
     )
     return out
-
-
-# ---------------------------------------------------------------- activation
-
-
-def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: float = 7.0) -> ttnn.Tensor:
-    """clamp(gate, max=limit) * sigmoid(alpha * clamp(gate)) * (clamp(up, +-limit) + 1), in the inputs' dtype."""
-    g = ttnn.clamp(gate, min=-3.0e38, max=limit)
-    u = ttnn.clamp(up, min=-limit, max=limit)
-    return ttnn.multiply(ttnn.multiply(g, ttnn.sigmoid(ttnn.multiply(g, alpha))), ttnn.add(u, 1.0))
-
-
-# ---------------------------------------------------------------- multi-head MoE
-
-
-
-class MultiHeadMoEDense:
-    """MAGI-2 CoreMultiHeadMoE forward on one device (or one device's experts: pass `heads`).
-
-    gate [H, E, d] fp32, expert_bias [H, E], w_gate / w_up [H*E, d, I], w_down [H*E, I, d]. Input [1, 1, S, H*d]
-    bf16, output [1, 1, S, H*d] bf16. `experts_per_chunk` sets the dense chunk width (a multiple of 32)."""
-
-    def __init__(self, device, gate, expert_bias, w_gate, w_up, w_down, *, top_k: int = 6, route_scale: float = 4.9,
-                 experts_per_chunk: int = 32, weight_dtype=ttnn.bfloat16):  # fmt: skip
-        self.device = device
-        self.num_heads, self.num_experts, self.d = gate.shape
-        self.inter = w_gate.shape[-1]
-        self.top_k, self.route_scale, self.ec = top_k, route_scale, experts_per_chunk
-        assert self.num_experts % self.ec == 0 and self.ec % TILE == 0
-        h, e, d, inter, ec = self.num_heads, self.num_experts, self.d, self.inter, self.ec
-        self.router_compute = _hifi4(device)
-        # stage 1b: HiFi2 left the bf16 bar under 5 % margin (RMSE/std 0.95 %); a74: the lossless linear fidelity
-        # (HiFi2 default since session 22, MAGI2_HIFI4=1 HiFi4), as the model's routed experts
-        from .layers_magi2 import linear_compute
-
-        self.expert_compute = linear_compute(device, experts=True)
-
-        # Router logits as an fp32 multiply-accumulate on the vector unit, one head-dim column at a time. ttnn.matmul
-        # rounds its fp32 result to ~2^-12 relative even for exact bf16 operands (mean logit error 2.5e-4, measured
-        # with a plain bf16 x bf16 product, a bf16 hi + lo split, one-tile-K matmuls and 4-bit mantissa pieces alike),
-        # which flipped the top-6 for 0.26 % of (token, head) against the model's fp32 router.
-        g_t = gate.float().transpose(1, 2).unsqueeze(0)  # [1, H, d, E]
-        self.gate_rows = [_replicated(g_t[:, :, j : j + 1], device, ttnn.float32) for j in range(d)]
-        self.bias = _replicated(expert_bias.float().view(1, h, 1, e), device, ttnn.float32)
-        self.iota = _replicated(torch.arange(e, dtype=torch.float32).view(1, 1, 1, e), device, ttnn.float32)
-
-        # Chunk c of head h: experts h*E + c*ec ... + ec, concatenated along N (gate, up) and K (down).
-        self.w_gate, self.w_up, self.w_down = [], [], []
-        for hh in range(h):
-            rows_g, rows_u, rows_d = [], [], []
-            for c in range(e // ec):
-                sl = slice(hh * e + c * ec, hh * e + (c + 1) * ec)
-                cat_n = lambda w: w[sl].permute(1, 0, 2).reshape(1, 1, d, ec * inter)
-                rows_g.append(_replicated(cat_n(w_gate), device, weight_dtype))
-                rows_u.append(_replicated(cat_n(w_up), device, weight_dtype))
-                rows_d.append(_replicated(w_down[sl].reshape(1, 1, ec * inter, d), device, weight_dtype))
-            self.w_gate.append(rows_g)
-            self.w_up.append(rows_u)
-            self.w_down.append(rows_d)
-        # [ec, ec*I] 0/1: broadcasts each expert's routing weight over its I hidden columns.
-        expand = torch.zeros(TILE * math.ceil(ec / TILE), ec * inter)
-        for j in range(ec):
-            expand[j, j * inter : (j + 1) * inter] = 1.0
-        self.expand = _replicated(expand.view(1, 1, *expand.shape), device, ttnn.float32)
-
-    def route(self, x_heads: ttnn.Tensor, debug: dict | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """x_heads [1, H, S, d] bf16 -> (dense routing weights [1, H, S, E] fp32, top-k indices [1, H, S, K]).
-        `debug`, if given, receives the logits, scores and selection scores."""
-        h, s = x_heads.shape[1], x_heads.shape[2]
-        x32 = ttnn.typecast(x_heads, ttnn.float32)
-        logits = None
-        for j, g_row in enumerate(self.gate_rows):
-            term = ttnn.multiply(ttnn.slice(x32, [0, 0, 0, j], [1, h, s, j + 1]), g_row)
-            logits = term if logits is None else ttnn.add(logits, term)
-        scores = ttnn.sigmoid(logits)
-        selection = ttnn.add(scores, self.bias)
-        _, indices = ttnn.topk(selection, k=self.top_k, dim=-1, sorted=True)
-        if debug is not None:
-            debug.update(logits=logits, scores=scores, selection=selection)
-        try:
-            idx_f = ttnn.typecast(indices, ttnn.float32)
-        except RuntimeError:
-            idx_f = ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32)
-        shape = list(idx_f.shape)
-        mask = None
-        for j in range(self.top_k):
-            col = ttnn.slice(idx_f, [0, 0, 0, j], shape[:-1] + [j + 1])
-            hit = ttnn.eq(col, self.iota)
-            mask = hit if mask is None else ttnn.add(mask, hit)
-        probs = ttnn.multiply(scores, mask)
-        denom = ttnn.clamp(ttnn.sum(probs, dim=-1, keepdim=True), min=1e-12)  # F.normalize(eps=1e-12) as the reference
-        weights = ttnn.multiply(ttnn.divide(probs, denom), self.route_scale)
-        return weights, indices
-
-    def experts(self, x_h: ttnn.Tensor, w_h: ttnn.Tensor, head: int) -> ttnn.Tensor:
-        """x_h [1, 1, S, d] bf16, w_h [1, 1, S, E] fp32 -> [1, 1, S, d] fp32."""
-        s = x_h.shape[2]
-        acc = None
-        for c in range(self.num_experts // self.ec):
-            w_c = ttnn.slice(w_h, [0, 0, 0, c * self.ec], [1, 1, s, (c + 1) * self.ec])
-            mm = lambda a, b, dt: ttnn.matmul(a, b, dtype=dt, compute_kernel_config=self.expert_compute)
-            g = mm(x_h, self.w_gate[head][c], ttnn.float32)
-            u = mm(x_h, self.w_up[head][c], ttnn.float32)
-            weight = ttnn.matmul(w_c, self.expand, dtype=ttnn.float32, compute_kernel_config=self.router_compute)
-            hidden = ttnn.typecast(ttnn.multiply(swiglu7(g, u), weight), ttnn.bfloat16)
-            y = mm(hidden, self.w_down[head][c], ttnn.float32)
-            acc = y if acc is None else ttnn.add(acc, y)
-        return acc
-
-    def __call__(self, x: ttnn.Tensor, return_indices: bool = False, debug: dict | None = None):
-        s = x.shape[2]
-        x_heads = ttnn.permute(ttnn.reshape(x, [1, s, self.num_heads, self.d]), (0, 2, 1, 3))
-        weights, indices = self.route(x_heads, debug)
-        outs = []
-        for h in range(self.num_heads):
-            x_h = ttnn.slice(x_heads, [0, h, 0, 0], [1, h + 1, s, self.d])
-            w_h = ttnn.slice(weights, [0, h, 0, 0], [1, h + 1, s, self.num_experts])
-            outs.append(self.experts(x_h, w_h, h))
-        out = ttnn.typecast(ttnn.concat(outs, dim=-1), ttnn.bfloat16)
-        return (out, indices) if return_indices else out
 
 
 # ---------------------------------------------------------------- refiner block-window attention

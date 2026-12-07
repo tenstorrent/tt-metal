@@ -49,7 +49,6 @@ void kernel_main() {
         cbi.reserve_back(4);
         noc.async_read(s_x, cbi, FP, {.page_id = p}, {.offset_bytes = 0});
         noc.async_read(s_cos, cbi, FP, {.page_id = tp}, {.offset_bytes = FP});
-#if RP_ROT
         const uint32_t rot_base = get_write_ptr(cb_in) + 2 * FP;
         for (uint32_t w = 0; w < 2; ++w) {
             const uint32_t f = 2 * c + w;  // destination face column
@@ -70,9 +69,6 @@ void kernel_main() {
                 }
             }
         }
-#else
-        noc.async_read(s_rot, cbi, FP, {.page_id = p}, {.offset_bytes = 2 * FP});
-#endif
         noc.async_read(s_sin, cbi, FP, {.page_id = tp}, {.offset_bytes = 3 * FP});
         noc.async_read_barrier();
         cbi.push_back(4);

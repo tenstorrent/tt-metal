@@ -16,8 +16,8 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
-#if A46_RUNS
-#include "a46_runs.hpp"
+#if MIX_ROW_RUNS
+#include "row_runs.hpp"
 #endif
 
 namespace {
@@ -66,10 +66,8 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbx(cb_x), cbrb(cb_rb), cbw(cb_w), cbraw(cb_raw);
-#if NA_WROW
     constexpr uint32_t cb_flag = NA_CB_FLAG;
     CircularBuffer cbflag(cb_flag);
-#endif
 
     // private scratch: reserved once, never pushed
     cbraw.reserve_back(S_COUNT);
@@ -83,7 +81,7 @@ void kernel_main() {
     uint8_t code[32] = {0};
     uint32_t ucode = 0;  // < M: every row modality ucode; M: no row has a modality; 0xFF: mixed
     uint32_t cur_r = 0xFFFFFFFFu;
-#if A46_RUNS
+#if MIX_ROW_RUNS
     A46RowRuns rr;
     rr.n = 0;
 #endif
@@ -111,15 +109,7 @@ void kernel_main() {
         const uint32_t c = p - r * Ct;
 
         if (r != cur_r) {
-#if NA_PART
-            // a36 "pmss": the NA_PART partial square-sum tiles of row-tile r (pages r * NA_PART + q) to the compute
-            cbrb.reserve_back(NA_PART);
-            for (uint32_t q = 0; q < NA_PART; ++q) {
-                noc.async_read(s_rs, cbrb, FP, {.page_id = r * NA_PART + q}, {.offset_bytes = q * FP});
-            }
-#else
             noc.async_read(s_rs, cbraw, FP, {.page_id = r}, {.offset_bytes = S_RS * FP});
-#endif
             if constexpr (has_masks) {
                 const uint32_t rm = r % RTM;
                 noc.async_read(s_m0, cbraw, FP, {.page_id = rm}, {.offset_bytes = (S_MASK + 0) * FP});
@@ -149,7 +139,7 @@ void kernel_main() {
                         ucode = 0xFF;
                     }
                 }
-#if A46_RUNS
+#if MIX_ROW_RUNS
                 if (ucode == 0xFF) {
                     a46_make_runs(code, rr);
                 }
@@ -157,9 +147,6 @@ void kernel_main() {
             } else {
                 ucode = 0;
             }
-#if NA_PART
-            cbrb.push_back(NA_PART);
-#else
             // rs broadcast over the columns
             cbrb.reserve_back(1);
             volatile tt_l1_ptr uint32_t* rs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw + S_RS * FP);
@@ -173,12 +160,9 @@ void kernel_main() {
                 }
             }
             cbrb.push_back(1);
-#endif
-#if NA_WROW
             cbflag.reserve_back(1);
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_flag)) = ucode == 0xFF ? 1 : 0;
             cbflag.push_back(1);
-#endif
             cur_r = r;
         }
 
@@ -186,7 +170,6 @@ void kernel_main() {
             cbw.reserve_back(nb);
         }
         const uint32_t w_dst = get_write_ptr(cb_w) + bi * FP;
-#if NA_WROW
         // one modality (or none): only the weight row, row 0 of faces 0 and 1 (64 bytes each); compute broadcasts it
         if (ucode < M) {
             const uint32_t page = ucode * Ct + c;
@@ -196,19 +179,12 @@ void kernel_main() {
             noc_async_read(zero_noc, w_dst, 64);
             noc_async_read(zero_noc, w_dst + 1024, 64);
         } else
-#else
-        if (ucode < M) {
-            noc.async_read(s_wb, cbw, FP, {.page_id = ucode * Ct + c}, {.offset_bytes = bi * FP});
-        } else if (ucode == M) {
-            noc_async_read(zero_noc, w_dst, FP);
-        } else
-#endif
         {
             for (uint32_t k = 0; k < M; ++k) {
                 noc.async_read(s_wb, cbraw, FP, {.page_id = k * Ct + c}, {.offset_bytes = (S_W + k) * FP});
             }
             noc.async_read_barrier();
-#if A46_RUNS
+#if MIX_ROW_RUNS
             for (uint32_t i = 0; i < rr.n; ++i) {
                 const uint32_t k = rr.code[i];
                 a46_copy_run<64>(k < M ? raw + (S_W + k) * FP : raw + S_ZERO * FP, w_dst, rr.start[i], rr.end[i]);

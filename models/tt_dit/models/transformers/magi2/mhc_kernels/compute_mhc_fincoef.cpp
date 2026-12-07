@@ -34,10 +34,8 @@ constexpr uint32_t NQ = get_compile_time_arg_val(6);
 constexpr uint32_t NC = get_compile_time_arg_val(7);
 constexpr uint32_t U = 2;
 constexpr uint32_t C_INV = 0, C_EPS = 1, C_SCALE = 2, C_BIAS = 3, C_FACTOR = 4;
-#if COEF_RES
 constexpr uint32_t C_SRES = 5, C_BRES = 6;
 constexpr uint32_t CB_HR = get_compile_time_arg_val(8);
-#endif
 constexpr uint32_t D_ACC = 0, D_T = U;
 
 FORCE_INLINE void copy_c(uint32_t cb, uint32_t i, uint32_t d) {
@@ -133,14 +131,12 @@ void kernel_main() {
         unary_bcast_uninit<BroadcastType::COL>(CB_RS);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
-#if COEF_RES
         copy_c(CB_C, C_SRES, 2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 3);
         copy_c(CB_C, C_BRES, 2);
         add_binary_tile_init();
         add_binary_tile(3, 2, 3);
-#endif
         copy_c(CB_C, C_SCALE, 2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 1);
@@ -164,13 +160,11 @@ void kernel_main() {
         pack_reconfig_data_format(CB_HP);
         pack_tile(1, CB_HP);
         cbhp.push_back(1);
-#if COEF_RES
         CircularBuffer cbhr(CB_HR);
         cbhr.reserve_back(1);
         pack_reconfig_data_format(CB_HR);
         pack_tile(3, CB_HR);
         cbhr.push_back(1);
-#endif
         tile_regs_release();
         cbrs.pop_front(1);
         cbin.pop_front(2);
