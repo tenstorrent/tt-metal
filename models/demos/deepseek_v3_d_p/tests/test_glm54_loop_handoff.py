@@ -9,9 +9,11 @@ G1 (rows 0-3) writes 28 loop layers of scaled-FP8 KVPE per chunk with the produc
 chip stored and the sets, and sends them as extra segments of the activation's one D2D service. G2 (rows 4-7) writes
 the rows into its copy of the cache. A multi-chunk schedule covers chunk-aligned starts, a 32-aligned start that is
 not chunk-aligned (rotated per-chip offsets) and partial ends. Asserted bit for bit: every received top-k set and
-KVPE segment against what G1 sent, and G2's whole cache against G1's. ``traced`` replays a captured G1 collect+send
-and a captured G2 drain+write for every chunk after the first. The read op's own contract (offsets, FP8 as bytes,
-program-cache hits) is op_unit_tests/test_deepseek_prefill_read_padded_kv_cache.py's.
+KVPE segment against what G1 sent, and G2's whole cache against G1's. The first chunk runs eagerly (compiling every
+program); a captured G1 collect+send and a captured G2 drain+write then replay every later chunk, as a traced rank
+does. The eager collect + write on their own are test_glm54_stage_device's (KVPE rows G1 sends rebuild its cache).
+The read op's own contract (offsets, FP8 as bytes, program-cache hits) is
+op_unit_tests/test_deepseek_prefill_read_padded_kv_cache.py's.
 """
 
 from types import SimpleNamespace
@@ -145,7 +147,6 @@ def _host_index_sets(handoff, end, generator):
     return sets
 
 
-@pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -159,7 +160,7 @@ def _host_index_sets(handoff, end, generator):
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(1800)
-def test_glm54_loop_handoff(mesh_device, traced):
+def test_glm54_loop_handoff(mesh_device):
     if not is_blackhole():
         pytest.skip("D2DStreamService and FP8_E4M3 need Blackhole")
     half = mesh_device.shape[0] // 2
@@ -290,7 +291,7 @@ def test_glm54_loop_handoff(mesh_device, traced):
             ttnn.copy(act, activation)
             ttnn.deallocate(act)
 
-            if traced and n == 1:
+            if n == 1:
                 # Chunk 0 compiled every program eagerly; capture the same calls once and replay them from here on.
                 ttnn.synchronize_device(g1)
                 ttnn.synchronize_device(g2)

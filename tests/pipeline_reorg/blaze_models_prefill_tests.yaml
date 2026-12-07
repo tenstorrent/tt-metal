@@ -1122,16 +1122,17 @@
 # ===== GLM-5.4-744B ====================================================================================
 
 # GLM-5.4's device tests on one 8x4 Galaxy (tier-1 random weights, so no checkpoint): the damp gates, the two-bank
-# pass-2 attention with its window ring, the looped stack (accuracy teacher-forced per step, then determinism and
-# trace replay over chunks of two slots, then free-running against the CPU stack reference), the perf-only leg's
-# output check, the four-stage placement chained in process, and the G1 -> G2 loop
+# pass-2 attention with its window ring, the looped stack's accuracy in one test (step checks teacher-forced on the
+# first chunk, then free-running against the CPU stack reference; its determinism and trace replay are the stage
+# placement's), the perf-only leg's output check, the four-stage placement chained in process, and the G1 -> G2 loop
 # handoff over D2D, with the device-time gate of its KV read (read_padded_kv_cache, real-time profiler: this pool runs
 # with host IOMMU, the op leg's bh_galaxy pool does not). Plus the synthetic gates' beta range on GLM-5.3 activations,
 # which reads the GLM-5.3 golden trace on Weka (read only; under CI it fails without it), and the tier-1 weights run
 # through the CPU reference stack (~2 min CPU, ~23 GB host RAM; here because the LB op job has no time left). Its other
 # host tests run in the LB leg of ops_unit_tests.yaml, and the SC4 perf leg is the GLM-5.4 entry of the disaggregated
 # prefill section.
-# Measured on one BH Galaxy at this leg's environment (CI=true, torus_xy profile), one pytest process, warm JIT:
+# Measured at the PR head before the review trim, on one BH Galaxy at this leg's environment (CI=true, torus_xy
+# profile), one pytest process, warm JIT:
 # 21 items in 1531 s (25.5 min; free-running stack 7.2 with its two CPU reference stacks, stage 4.3, loop 4.7, two-bank
 # 7.6, damp gate + handoff + output checks 1.2 min of it); the tier-1 reference stack adds ~2 min of CPU. The 40 min
 # bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
@@ -1139,6 +1140,10 @@
   fabric_profile: torus_xy
   cmd: |
     export MESH_DEVICE=TG
+    # The free-running test reads its CPU reference stack (~3 min to compute) from this pre-filled cache, keyed by
+    # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
+    # directory computes the reference and writes nothing.
+    export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
     timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
@@ -1146,18 +1151,13 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-per_channel]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_list[blackhole-8x4-torus-xy]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-short]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-bf16-two_slots]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-bf16-short]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-bf16]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_loop_on_device[blackhole-torus-xy-8x4]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_loop_chunks_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
-          "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4-eager]" \
-          "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4-traced]" \
+          "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache_perf.py::test_read_padded_kv_cache_handoff_performance[blackhole-fabric2d-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_gate_beta_on_glm53_activations" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_tier1_weights_run_the_reference_stack" \
