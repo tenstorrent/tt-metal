@@ -37,6 +37,7 @@ from jobs_test_helpers import (
 from ttml.jobs import (
     BuiltModel,
     CheckpointSettings,
+    JobCallback,
     PreparedRun,
     TrainingJob,
     read_config,
@@ -255,12 +256,12 @@ def test_trainer_metrics_freshness_nan_sanitization_and_umask_permissions(tmp_pa
     marker4 = tmp_path / "ckpt-step-4" / "trainer_state.json"
     assert stat.S_IMODE(marker4.stat().st_mode) == 0o644
     state4 = json.loads(marker4.read_text())
-    assert state4["train_loss"] == 0.5 and state4["val_loss"] == 1.25
+    assert state4["train_loss"] == 0.5 and state4["val_loss"] == 1.25 and state4["metrics"]["val_loss"] == 1.25
 
     # Stale val_step and non-finite losses serialize as null.
     ckpts.save(SimpleNamespace(step=5, epoch=1, metrics={"train_loss": 0.4, "val_loss": 1.25, "val_step": 4}))
     state5 = json.loads((tmp_path / "ckpt-step-5" / "trainer_state.json").read_text())
-    assert state5["train_loss"] == 0.4 and state5["val_loss"] is None
+    assert state5["train_loss"] == 0.4 and state5["val_loss"] is None and state5["metrics"]["val_loss"] == 1.25
     ckpts.save(
         SimpleNamespace(step=6, epoch=1, metrics={"train_loss": float("nan"), "val_loss": float("inf"), "val_step": 6})
     )
@@ -1349,3 +1350,27 @@ def test_a_non_hf_model_saves_and_resumes_tt_checkpoints(tmp_path, registries):
         job.cleanup()
     state3 = json.loads((tmp_path / "ckpt-step-3" / "trainer_state.json").read_text())
     assert state3["step"] == 3 and math.isfinite(state3["train_loss"]) and state3["train_loss"] > 0
+
+
+@pytest.mark.requires_device
+def test_checkpoints_record_the_trainer_metrics_and_keep_the_best(hf_dir, tmp_path):
+    scores = {1: 9.0, 2: 1.0, 3: 2.0, 4: 3.0}
+
+    class Score(JobCallback):
+        def on_step_end(self, trainer, step, loss, lr):
+            trainer.metrics["score"] = scores[step]
+
+    record = Record()
+    cfg = job_config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
+    sft_block(cfg)["checkpoint"].update(resume_state=True, keep_last=1, keep_best=1, best_metric="score", best_mode="max")
+    run_job(TrainingJob([Score(), record], dataset=provider()), cfg)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-1", "ckpt-step-4"], "the best and the newest"
+    evals = dict(record.of("eval"))
+    first = json.loads((tmp_path / "ckpt-step-1" / "trainer_state.json").read_text())
+    assert first["val_loss"] is None, "step 1 wasn't validated"
+    assert first["metrics"]["score"] == 9.0 and first["metrics"]["val_step"] == 0
+    last = json.loads((tmp_path / "ckpt-step-4" / "trainer_state.json").read_text())
+    assert last["val_loss"] == pytest.approx(evals[4]) and last["metrics"]["val_step"] == 4
+    assert last["metrics"]["train_loss"] == last["train_loss"]
+    assert dcp.read_header(str(tmp_path / "ckpt-step-4" / "state"))["metrics"] == last["metrics"]

@@ -106,6 +106,7 @@ if latest is not None:
 | `SaveResult` | `path`, `bytes_written`, `files`, `keys` (tensors saved), `stats` (timings in seconds, `total_s` among them). |
 | `LoadResult` | `path`, `header` (the `header=` dict passed to `save`), `scalars` (optimizer steps, learning rates, ...), `missing` and `unexpected` (with `strict=False`), `fast_path_keys` (keys loaded with the same layout they were saved with), `train_state`, `restored` (the names restored: `scheduler`, `dataloader`, `rng.*`), `stats`. |
 | `step_dir_name(step, prefix="")` | The directory name for a step: `step_0001000`, or `<prefix>_step_0001000`. |
+| `parse_dir_name(name)` | Inverse of `step_dir_name`: returns `(prefix, step)` for a step directory name, or `None`. |
 | `find_latest(root, prefix="", include_replaced=False)` | The complete checkpoint under `root` with the highest step, or `None`. Warns about the `.partial-` and `.replaced-` directories it skips. |
 | `is_complete(path)` | Whether `path` is a final (not staging) checkpoint directory holding an `index.json`. |
 | `check_json(name, value)` | Validate and normalize *value* into plain JSON types (tuples to lists, `int`/`float` subclasses coerced), raising `CheckpointError` on non-string keys, non-finite floats, or non-JSON values. |

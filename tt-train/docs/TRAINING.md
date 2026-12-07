@@ -62,6 +62,9 @@ training_config:
       save_last: true
       resume_state: false           # also save the dcp state a run resumes from (a tt checkpoint is that state)
       keep_last: null               # keep the newest N
+      keep_best: null               # and the N best by best_metric, measured at their own step
+      best_metric: val_loss         # or a metric a callback sets in trainer.metrics
+      best_mode: min                # max when higher is better
       fresh: false                  # true: clear prior checkpoints in checkpoint_dir instead of resuming or refusing
 transformer_config:
   model_type: null                  # built-in architecture override (llama, qwen3); null: config.json's own
@@ -286,8 +289,8 @@ a HuggingFace directory with
 |---|---|
 | `adapter_config.json`, `adapter_model.safetensors` | `peft`: the adapter. |
 | `model.safetensors` (or shards + index), `config.json`, tokenizer files | `hf`: the model, with the config and tokenizer files of the checkpoint it started from. |
-| `state/` | `tt`, or `peft`/`hf` with `resume_state`: the dcp state a run resumes from. |
-| `trainer_state.json` | The step, its epoch, its train loss, its validation loss (null when the step wasn't validated), the format, the base model, the tt-metal build. |
+| `state/` | `tt`, or `peft`/`hf` with `resume_state`: the dcp state a run resumes from; its header holds the same `metrics`. |
+| `trainer_state.json` | The step, its epoch, its train loss, its validation loss (null when the step wasn't validated), the trainer's `metrics`, the format, the base model, the tt-metal build. |
 | `dataset_metadata.json` | `{"dataset_loader": "SST2" \| "Alpaca"}`: the prompt template the data was rendered with, which a server applies at inference. |
 
 Each run owns its `checkpoint_dir`. A run that saves resume state (`format: tt`, or `peft`/`hf` with
@@ -308,7 +311,8 @@ identity under canonical component keys (`schema_version: 1`, `strategy`, `model
 Everything else may change on resume (and changed settings are logged on load): the run's length, the validation and
 checkpoint cadence, the LR schedule, mutable optimizer hyperparameters (such as `lr` or `weight_decay`), the loss,
 clipping, the runner, the mesh. A state at or past the run's last step is reported: the run has nothing left to train
-(set `checkpoint.fresh: true` to start over). `keep_last` deletes all but the newest checkpoints after each save.
+(set `checkpoint.fresh: true` to start over). `keep_last` and `keep_best` rotate the checkpoints after each save; the
+newest is always kept, so a run can resume.
 
 ## Callbacks
 
