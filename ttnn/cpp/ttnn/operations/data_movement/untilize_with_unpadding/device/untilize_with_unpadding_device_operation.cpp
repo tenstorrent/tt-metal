@@ -59,6 +59,22 @@ uint32_t shard_extent_or(uint32_t derived, uint32_t base, bool input_is_empty) {
     return (input_is_empty && derived == 0) ? base : derived;
 }
 
+// Legacy 2D HEIGHT_SHARDED and WIDTH_SHARDED writers index input slabs linearly across all batch
+// slices without remapping cropped leading dimensions, so leading dims must stay unchanged.
+void validate_leading_dims_unchanged(const Tensor& input_tensor_a, const Shape& output_shape) {
+    // Batch dims only, so nothing to check below rank 3. The rank is unsigned, so
+    // i + 2 < rank rather than i < rank - 2, which underflows at rank 1.
+    for (uint32_t i = 0; i + 2 < output_shape.rank(); i++) {
+        TT_FATAL(
+            input_tensor_a.padded_shape()[i] == output_shape[i],
+            "Input tensor padded shape[{}] ({}) must equal output shape[{}] ({})",
+            i,
+            input_tensor_a.padded_shape()[i],
+            i,
+            output_shape[i]);
+    }
+}
+
 }  // namespace
 
 UntilizeWithUnpaddingDeviceOperation::program_factory_t UntilizeWithUnpaddingDeviceOperation::select_program_factory(
@@ -271,20 +287,11 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                         input_tensor_a.shard_spec().value().shape[1],
                         input_tensor_a.padded_shape()[-1]);
                 }
-                // What else?
+                validate_leading_dims_unchanged(
+                    input_tensor_a, compute_output_specs(operation_attributes, input).padded_shape());
             } else if (input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
                 auto output_shape = compute_output_specs(operation_attributes, input).padded_shape();
-                // Batch dims only, so nothing to check below rank 3. The rank is unsigned, so
-                // i + 2 < rank rather than i < rank - 2, which underflows at rank 1.
-                for (uint32_t i = 0; i + 2 < output_shape.rank(); i++) {
-                    TT_FATAL(
-                        input_tensor_a.padded_shape()[i] == output_shape[i],
-                        "Input tensor padded shape[{}] ({}) must equal output shape[{}] ({})",
-                        i,
-                        input_tensor_a.padded_shape()[i],
-                        i,
-                        output_shape[i]);
-                }
+                validate_leading_dims_unchanged(input_tensor_a, output_shape);
                 if (operation_attributes.output_mem_config.is_sharded()) {
                     // WIDTH_SHARDED -> BLOCK_SHARDED (matching column shard width) is supported via
                     // the same TensorAccessor page-id-routed writer as the BLOCK_SHARDED -> WIDTH_SHARDED
