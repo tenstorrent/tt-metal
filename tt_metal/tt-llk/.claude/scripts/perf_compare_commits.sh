@@ -21,11 +21,16 @@
 #   --dry-run            resolve the refs, say what would be measured, measure nothing
 #
 # Examples:
-#   perf_compare_commits.sh blackhole perf_math_matmul                      # branch vs branch point
-#   perf_compare_commits.sh blackhole perf_math_matmul --baseline v0.60.0   # any two refs
-#   perf_compare_commits.sh wormhole perf_math_matmul --baseline 1a2b3c4 --current 9f8e7d6
+#   perf_compare_commits.sh blackhole perf_matmul                      # branch vs branch point
+#   perf_compare_commits.sh blackhole perf_matmul --baseline v0.60.0   # any two refs
+#   perf_compare_commits.sh wormhole perf_matmul --baseline 1a2b3c4 --current 9f8e7d6
 #
 # Any ref git understands works on either side: a hash, a tag, origin/main, HEAD~5.
+#
+# A test renamed or merged into another keeps its old names in test_name_aliases
+# (helpers/perf/test_schemas.py of your checkout). <test> may be any of them; at each
+# commit every one of those modules that exists there is measured, so a baseline
+# from before a rename or merge still covers the whole test.
 #
 # Your checkout is never touched. Each commit is materialized as its own sparse
 # git worktree (see SPARSE_PATHS) with its own build tree, so no branch is checked
@@ -106,9 +111,11 @@ Usage: perf_compare_commits.sh <arch> <test> [options]
   --out-dir <dir>      where the report goes
   --dry-run            resolve the refs, say what would be measured, measure nothing
 
-  perf_compare_commits.sh blackhole perf_math_matmul                     # branch vs branch point
-  perf_compare_commits.sh blackhole perf_math_matmul --baseline v0.60.0  # any two refs
-  perf_compare_commits.sh wormhole perf_math_matmul --baseline 1a2b3c4 --current 9f8e7d6
+  perf_compare_commits.sh blackhole perf_matmul                     # branch vs branch point
+  perf_compare_commits.sh blackhole perf_matmul --baseline v0.60.0  # any two refs
+  perf_compare_commits.sh wormhole perf_matmul --baseline 1a2b3c4 --current 9f8e7d6
+
+  <test> may be an old name of a renamed or merged test (test_name_aliases).
 EOF
     exit 2
 }
@@ -190,6 +197,34 @@ esac
 TEST="${TEST%.py}"
 TEST="$(basename "$TEST")"
 
+# The current name of $TEST, then every module name it has had, from the schema
+# catalog of this checkout: older commits may still have the test under an old name,
+# or split across modules that have since been merged.
+SCHEMA_CATALOG="$LLK_PRIMARY/tests/python_tests/helpers/perf/test_schemas.py"
+[ -f "$SCHEMA_CATALOG" ] || die "$SCHEMA_CATALOG not found: it records renamed and merged tests"
+mapfile -t TEST_MODULES < <(python3 - "$SCHEMA_CATALOG" "$TEST" <<'PY'
+import runpy, sys
+
+catalog = runpy.run_path(sys.argv[1])
+aliases = {}
+for name in ("PERF_TEST_SCHEMAS", "PERF_TEST_SCHEMAS_QSR"):
+    for current, entry in catalog[name].items():
+        aliases.update(entry.get("test_name_aliases", {}))
+        aliases.setdefault(current, current)
+test = aliases.get(sys.argv[2], sys.argv[2])
+print(test)
+print(test)
+for old in sorted(old for old, new in aliases.items() if new == test and old != test):
+    print(old)
+PY
+)
+[ ${#TEST_MODULES[@]} -ge 2 ] || die "could not read $SCHEMA_CATALOG"
+if [ "${TEST_MODULES[0]}" != "$TEST" ]; then
+    echo "note: $TEST is now ${TEST_MODULES[0]}; comparing ${TEST_MODULES[0]}"
+fi
+TEST="${TEST_MODULES[0]}"
+TEST_MODULES=("${TEST_MODULES[@]:1}")
+
 VARIANT=runtime
 PYTEST_VARIANT_ARGS=()
 if [ "$SPEED_OF_LIGHT" = 1 ]; then
@@ -227,6 +262,24 @@ CURRENT_SHORT="${CURRENT_SHA:0:12}"
 [ "$BASELINE_SHA" != "$CURRENT_SHA" ] ||
     die "both sides resolve to $BASELINE_SHORT -- nothing to compare"
 
+modules_at() {
+    # The names in TEST_MODULES that are a test module at commit $1.
+    local m
+    for m in "${TEST_MODULES[@]}"; do
+        if git cat-file -e "$1:$LLK_RELPATH/tests/python_tests/$m.py" 2>/dev/null; then
+            echo "$m"
+        fi
+    done
+}
+BASELINE_MODULES="$(modules_at "$BASELINE_SHA" | xargs)"
+CURRENT_MODULES="$(modules_at "$CURRENT_SHA" | xargs)"
+for side in BASELINE CURRENT; do
+    modules_var="${side}_MODULES" sha_var="${side}_SHA"
+    [ -n "${!modules_var}" ] ||
+        die "${TEST_MODULES[*]} not found at ${!sha_var:0:12} ($(echo "$side" | tr 'A-Z' 'a-z')). If the
+       test was ADDED after that commit there is nothing to compare against; pick a ref that has it."
+done
+
 # A test_config.py older than TT_LLK_DISABLE_ASSERTS always builds LLK_ASSERT,
 # so an asserts-off comparison would charge assert overhead to that side only.
 if [ "$TT_LLK_DISABLE_ASSERTS" = 1 ]; then
@@ -263,7 +316,9 @@ cat <<BANNER
   iterations    $ITERATIONS per side, interleaved; median vs median
 
   baseline      $BASELINE_SHORT  $BASELINE_LABEL
+                measures $BASELINE_MODULES
   current       $CURRENT_SHORT  $CURRENT_LABEL
+                measures $CURRENT_MODULES
 
   verdict rule  slower by more than $(awk -v t="$THRESHOLD" 'BEGIN{printf "%g", t*100}')% AND more than $MIN_CYCLES cycles
                 Both must hold. The percentage alone fires on small markers such
@@ -406,17 +461,17 @@ write_meta() {
 }
 
 measure_iteration() {
-    # One producer+consumer sweep of $TEST at commit $1, snapshotted to $4.
-    local sha="$1" wt="$2" side="$3" out_csv="$4"
+    # One producer+consumer sweep of modules $5 at commit $1, one CSV per module in $4.
+    # $4 appears only once every module reported, so a cached iteration is never partial.
+    local sha="$1" wt="$2" side="$3" out_dir="$4" modules="$5"
     local llk="$wt/$LLK_RELPATH"
     local perf_data="$llk/perf_data"
     local build_root="$WORK_ROOT/build-${sha:0:12}"
-    local test_file="$llk/tests/python_tests/$TEST.py"
-
-    if [ ! -f "$test_file" ]; then
-        die "$TEST.py does not exist at ${sha:0:12} (${side}). If the test was ADDED after
-       that commit there is nothing to compare against; pick a ref that has it."
-    fi
+    local m csv
+    local -a test_files=()
+    for m in $modules; do
+        test_files+=("./$m.py")
+    done
     mkdir -p "$build_root"
 
     # A stale perf_data would let the previous iteration's CSV stand in for a
@@ -430,27 +485,35 @@ measure_iteration() {
         # No -x: it aborts mid-sweep and the combined CSV is silently partial.
         pytest -q --override-ini=log_cli=false --compile-producer \
             -n "$PRODUCER_JOBS" -m perf \
-            ${PYTEST_VARIANT_ARGS+"${PYTEST_VARIANT_ARGS[@]}"} "./$TEST.py"
+            ${PYTEST_VARIANT_ARGS+"${PYTEST_VARIANT_ARGS[@]}"} "${test_files[@]}"
         pytest -q --override-ini=log_cli=false --compile-consumer \
             -n "$CONSUMER_JOBS" -m perf \
-            ${PYTEST_VARIANT_ARGS+"${PYTEST_VARIANT_ARGS[@]}"} "./$TEST.py"
+            ${PYTEST_VARIANT_ARGS+"${PYTEST_VARIANT_ARGS[@]}"} "${test_files[@]}"
     )
 
-    # Where a sweep lands depends on the commit being measured, and a compare
-    # normally straddles the change: newer trees write perf_data/runs/<tag>/ and
-    # point perf_data/latest at it, older ones write perf_data/<test>/ directly.
-    local csv="$perf_data/latest/$TEST/$TEST.csv"
-    if [ ! -f "$csv" ]; then
-        csv="$perf_data/$TEST/$TEST.csv"
-    fi
-    if [ ! -f "$csv" ]; then
-        csv="$(find "$llk" -path "*/perf_data/*$TEST/$TEST.csv" | head -1)"
-    fi
-    if [ -z "$csv" ] || [ ! -f "$csv" ]; then
-        die "no perf CSV from ${sha:0:12} (${side}). Was every case deselected -- does
-       $TEST carry the 'perf' marker?"
-    fi
-    cp "$csv" "$out_csv"
+    local staging="${out_dir%/*}/partial_${out_dir##*/}"
+    rm -rf "$staging"
+    mkdir -p "$staging"
+    for m in $modules; do
+        # Where a sweep lands depends on the commit being measured, and a compare
+        # normally straddles the change: newer trees write perf_data/runs/<tag>/ and
+        # point perf_data/latest at it, older ones write perf_data/<test>/ directly.
+        csv="$perf_data/latest/$m/$m.csv"
+        if [ ! -f "$csv" ]; then
+            csv="$perf_data/$m/$m.csv"
+        fi
+        if [ ! -f "$csv" ]; then
+            csv="$(find "$llk" -path "*/perf_data/*$m/$m.csv" | head -1)"
+        fi
+        if [ -z "$csv" ] || [ ! -f "$csv" ]; then
+            die "no perf CSV for $m from ${sha:0:12} (${side}). Was every case deselected --
+       does $m carry the 'perf' marker?"
+        fi
+        # The file name is the module name: the CSV has no module column.
+        cp "$csv" "$staging/$m.csv"
+    done
+    rm -rf "$out_dir"
+    mv "$staging" "$out_dir"
 }
 
 # --- plan: which iterations are missing per side (cache hit = nothing to run)
@@ -463,16 +526,26 @@ mkdir -p "$BASELINE_CACHE" "$CURRENT_CACHE"
 check_cache_provenance "$BASELINE_CACHE"
 check_cache_provenance "$CURRENT_CACHE"
 
-missing_for() {
-    local dir="$1" i
-    for i in $(seq 1 "$ITERATIONS"); do
-        [ -f "$dir/run_$i.csv" ] || echo "$i"
+# One directory per iteration, run_<i>/<module>.csv. A flat run_<i>.csv is the old
+# layout, which named every iteration as its own module; it is not reused.
+# An iteration missing one of the commit's modules (an alias added since) is re-measured.
+iteration_cached() {
+    local run="$1" modules="$2" m
+    [ -d "$run" ] || return 1
+    for m in $modules; do
+        [ -f "$run/$m.csv" ] || return 1
     done
 }
-BASELINE_MISSING=($(missing_for "$BASELINE_CACHE"))
-CURRENT_MISSING=($(missing_for "$CURRENT_CACHE"))
+missing_for() {
+    local dir="$1" modules="$2" i
+    for i in $(seq 1 "$ITERATIONS"); do
+        iteration_cached "$dir/run_$i" "$modules" || echo "$i"
+    done
+}
+BASELINE_MISSING=($(missing_for "$BASELINE_CACHE" "$BASELINE_MODULES"))
+CURRENT_MISSING=($(missing_for "$CURRENT_CACHE" "$CURRENT_MODULES"))
 
-cached_count() { find "$1" -name 'run_*.csv' | wc -l | tr -d ' '; }
+cached_count() { find "$1" -mindepth 1 -maxdepth 1 -type d -name 'run_*' | wc -l | tr -d ' '; }
 echo "   cached: baseline $(cached_count "$BASELINE_CACHE") run(s), current $(cached_count "$CURRENT_CACHE") run(s)"
 echo "   to run: baseline ${#BASELINE_MISSING[@]} sweep(s), current ${#CURRENT_MISSING[@]} sweep(s)"
 
@@ -502,19 +575,16 @@ DONE=0
 for i in $(seq 1 "$ITERATIONS"); do
     for side in baseline current; do
         if [ "$side" = baseline ]; then
-            if [ -f "$BASELINE_CACHE/run_$i.csv" ]; then
-                continue
-            fi
-            sha="$BASELINE_SHA" wt="$BASELINE_WT" cache="$BASELINE_CACHE"
+            sha="$BASELINE_SHA" wt="${BASELINE_WT:-}" cache="$BASELINE_CACHE" modules="$BASELINE_MODULES"
         else
-            if [ -f "$CURRENT_CACHE/run_$i.csv" ]; then
-                continue
-            fi
-            sha="$CURRENT_SHA" wt="$CURRENT_WT" cache="$CURRENT_CACHE"
+            sha="$CURRENT_SHA" wt="${CURRENT_WT:-}" cache="$CURRENT_CACHE" modules="$CURRENT_MODULES"
+        fi
+        if iteration_cached "$cache/run_$i" "$modules"; then
+            continue
         fi
         DONE=$((DONE + 1))
         echo "== [$DONE/$TOTAL] $side ${sha:0:12}, iteration $i ($(date -u +%H:%M:%SZ))"
-        measure_iteration "$sha" "$wt" "$side" "$cache/run_$i.csv"
+        measure_iteration "$sha" "$wt" "$side" "$cache/run_$i" "$modules"
         if [ -n "${RESET_BETWEEN_RUNS:-}" ] && [ "$DONE" -lt "$TOTAL" ]; then
             tt-smi -r
         fi
@@ -526,8 +596,8 @@ done
 echo "== comparing"
 set +e
 python3 "$COMPARE_PY" \
-    --baseline "$BASELINE_CACHE/run_*.csv" \
-    --current "$CURRENT_CACHE/run_*.csv" \
+    --baseline "$BASELINE_CACHE/run_[0-9]*/*.csv" \
+    --current "$CURRENT_CACHE/run_[0-9]*/*.csv" \
     --threshold "$THRESHOLD" \
     --min-cycles "$MIN_CYCLES" \
     --report "$REPORT_DIR/regression_report.md" \

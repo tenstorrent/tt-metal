@@ -422,6 +422,12 @@ paired-plus-phases example.
   when a new reader of the catalog is added.
 - Prove the rename changed nothing else: collected pytest ids per architecture
   before and after are identical except for the renamed token.
+- Merging one module into another (`perf_math_matmul` into `perf_matmul`): keep the
+  function names, delete the merged module's catalog entry, map both old names to
+  the survivor in its `test_name_aliases`, and add the two split costs under the
+  survivor. `perf_compare_commits.sh` measures every old module that exists at a
+  commit. Prove it with the collected ids of each function, which must be
+  identical apart from the module prefix.
 
 ### Canonical axis names
 

@@ -141,6 +141,36 @@ def test_unchanged_run_still_compares_every_point(tmp_path):
     assert len(result["records"]) == 2
 
 
+def test_merged_module_matches_the_baseline_of_the_old_module(tmp_path):
+    # perf_math_matmul was merged into perf_matmul: its baseline points match the merged module.
+    extra = {"dst_index": 0, "num_blocks": 1}
+    baseline = [
+        _csv(
+            tmp_path,
+            "baseline.csv",
+            _INIT,
+            _TILE_LOOP,
+            module="perf_math_matmul",
+            extra=extra,
+        )
+    ]
+    current = [
+        _csv(
+            tmp_path,
+            "current.csv",
+            _INIT,
+            _TILE_LOOP,
+            module="perf_matmul",
+            extra=extra,
+        )
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert len(result["records"]) == 2
+    assert not result["new_points"] and not result["missing_points"]
+
+
 # a baseline under either old module name compares as perf_eltwise_unary_sfpu.
 @pytest.mark.parametrize("old_module", ["perf_vif_targets", "perf_vif_equiv_sweep"])
 def test_renamed_module_compares_through_schema_alias(tmp_path, old_module):

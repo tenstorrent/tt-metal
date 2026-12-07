@@ -187,7 +187,7 @@ def reuse_exception(monkeypatch):
 
 def test_only_the_tiny_matmul_exception_is_registered():
     assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {
-        ("matmul", "matmul_tiny"): ("math_matmul", "math_matmul")
+        ("matmul", "matmul_tiny"): ("matmul", "math_matmul")
     }
 
 
@@ -538,19 +538,37 @@ def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypat
     assert "Q-only values: [64, 64] x1" in out
 
 
-def test_tiny_matmul_pairs_with_wh_bh_math_matmul():
-    left = {
-        "matmul": Path("perf_matmul.py"),
-        "math_matmul": Path("perf_math_matmul.py"),
+@pytest.mark.parametrize("quasar_on_right", [True, False])
+def test_tiny_matmul_pairs_with_wh_bh_math_matmul_in_the_same_module(quasar_on_right):
+    wh_bh = {
+        "test_perf_matmul": [],
+        "test_perf_math_matmul": [],
     }
+    quasar = {"test_perf_matmul": [], "test_perf_matmul_tiny": []}
+    left, right = (wh_bh, quasar) if quasar_on_right else (quasar, wh_bh)
+
+    pairs = cmp.pair_same_module_exceptions(cmp.pair_functions(left, right), "matmul")
+
+    tiny = ("test_perf_math_matmul", "test_perf_matmul_tiny")
+    assert sorted(pairs) == sorted(
+        [
+            ("test_perf_matmul", "test_perf_matmul", "name"),
+            (*(tiny if quasar_on_right else tiny[::-1]), "exception"),
+        ]
+    )
+
+
+def test_a_same_module_exception_needs_no_extra_module():
+    left = {"matmul": Path("perf_matmul.py")}
     right = {"matmul": Path("quasar/perf_matmul_quasar.py")}
 
-    extras, consumed = cmp.apply_cross_arch_exceptions(left, right)
+    assert cmp.apply_cross_arch_exceptions(left, right) == ({}, set())
 
-    assert consumed == {"math_matmul"}
-    path, home_function, extra_function, extra_on_right = extras["matmul"][0]
-    assert path == left["math_matmul"]
-    assert home_function == "matmul_tiny"
-    assert cmp.normalize("test_perf_matmul_tiny_quasar") == home_function
-    assert extra_function == cmp.normalize("test_perf_math_matmul")
-    assert extra_on_right is False
+
+def test_a_cross_module_exception_does_not_pair_within_the_module(reuse_exception):
+    pairs = [
+        ("test_perf_eltwise_binary_dest_reuse", None, None),
+        (None, "test_perf_eltwise_binary_reuse_dest", None),
+    ]
+
+    assert cmp.pair_same_module_exceptions(pairs, "eltwise_binary") == pairs
