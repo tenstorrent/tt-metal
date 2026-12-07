@@ -307,7 +307,7 @@ def test_allocate_kv_cache_refuses_until_kv_sharing_has_a_layout(expect_error):
 # adapter.build_runtime) cannot run as a different layer.
 # ---------------------------------------------------------------------------------------------------
 def _direct_q_only_config():
-    """The model's config with the features ttMLA lacks switched off: what is left is direct Q."""
+    """The model's config with SSMax and LeRoPE switched off: what is left is direct Q with the per-layer schedules."""
     config = mistral_large_4_hf_config()
     config.ssmax_scaling = False
     config.lerope = False
@@ -317,12 +317,10 @@ def _direct_q_only_config():
 @pytest.mark.parametrize(
     "layer_idx, edit, item",
     [
-        (0, lambda c: setattr(c, "ssmax_scaling", True), "5nmd.2.8"),
-        (0, lambda c: setattr(c, "lerope", True), "5nmd.2.8"),
         # Layer 39 reads layer 35's KV; marked as a RoPE layer here so only that refusal is left.
         (39, lambda c: setattr(c, "no_rope_layers", [1] * MistralLarge4Config.NUM_LAYERS), "5nmd.2.7"),
     ],
-    ids=["ssmax", "lerope", "kv_shared_layer"],
+    ids=["kv_shared_layer"],
 )
 def test_tt_mla_refuses_each_pending_feature(expect_error, layer_idx, edit, item):
     config = _direct_q_only_config()
@@ -396,14 +394,26 @@ def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_
         ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
 
 
-def test_tt_mla_constructor_refuses_the_model_config(expect_error):
-    """The check is in the constructor and the cache build, before either touches a device: the full model config
-    (SSMax and LeRoPE on) builds no layer."""
+def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(expect_error):
+    """The check is in the constructor and the cache build, before either touches a device: the model config
+    builds no KV-sharing layer (layer 39 reads layer 35's KV)."""
     mesh = types.SimpleNamespace(shape=(4, 4), arch=lambda: None)
-    with expect_error(NotImplementedError, "5nmd.2.8"):
-        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=0, has_indexer=False)
-    with expect_error(NotImplementedError, "5nmd.2.8"):
-        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 0, 2560, has_indexer=False)
+    with expect_error(NotImplementedError, "5nmd.2.7"):
+        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=39, has_indexer=False)
+    with expect_error(NotImplementedError, "5nmd.2.7"):
+        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 39, 2560, has_indexer=False)
+
+
+def test_tt_mla_accepts_the_model_config_dense_layers_and_keeps_ssmax_on_direct_q(expect_error):
+    """With SSMax and LeRoPE on (the model's own config), a dense RoPE layer and a dense NoPE layer pass; SSMax
+    on a model with a q latent is refused, since it is applied to the rows of a direct Q."""
+    config = mistral_large_4_hf_config()
+    assert (config.ssmax_scaling, config.lerope) == (True, True)
+    for layer_idx in (0, 3):
+        ttMLA.check_supported(config, layer_idx, has_indexer=False, tp_factor=4)
+    config.q_lora_rank = 2048
+    with expect_error(ValueError, "ssmax_scaling"):
+        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
 
 
 def test_tt_mla_check_leaves_q_lora_models_alone():
@@ -412,6 +422,11 @@ def test_tt_mla_check_leaves_q_lora_models_alone():
     for has_indexer in (False, True):
         for tp_factor in (1, 4):
             ttMLA.check_supported(config, 0, has_indexer=has_indexer, tp_factor=tp_factor)
+
+
+def test_ssmax_weight_name():
+    assert ttMLA.weight_names(ssmax=False) == ttMLA.MLA_WEIGHT_NAMES
+    assert ttMLA.weight_names(direct_q=True, ssmax=True) == ttMLA.weight_names(direct_q=True) + ["ssmax"]
 
 
 def test_direct_q_weight_names():

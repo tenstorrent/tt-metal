@@ -120,6 +120,7 @@ class TtPrefillBlock(LightweightModule):
             kv_only=kv_only,
             # Mistral Large 4 states no q_lora (Q_LORA_RANK None); a config without the constant is a q_lora model.
             direct_q=getattr(model_cfg, "Q_LORA_RANK", 0) is None,
+            ssmax=bool(getattr(model_cfg, "SSMAX_SCALING", False)),
         ):
             return False
         if kv_only:  # a kv_only block loads no FFN norm and no FFN/MoE

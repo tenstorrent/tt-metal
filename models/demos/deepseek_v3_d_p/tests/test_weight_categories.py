@@ -53,6 +53,8 @@ def test_mla_cache_complete_wants_q_proj_only_from_a_direct_q_model(tmp_path):
 
     for name in ttMLA.weight_names(direct_q=True):
         (tmp_path / f"layer_0.mla.{name}_dtype_x.tensorbin").touch()
+    assert not complete(MistralLarge4Config)  # the model has SSMax (SSMAX_SCALING): its weight is part of the cache
+    (tmp_path / "layer_0.mla.ssmax_dtype_x.tensorbin").touch()
     assert complete(MistralLarge4Config)
     assert not complete(MistralSmall4Config)
 

@@ -175,7 +175,7 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         # The softmax scale is a plain qk_head_dim ** -0.5 - see the module docstring.
         mla_disable_yarn_mscale=True,
         # rope_parameters renamed to rope_scaling. The checkpoint states no mscale (its
-        # attention_factor is 1.0); the 1.0 entries are the keys the shared rope table builder
+        # attention_factor is 1.0); the 1.0 entries are the keys the reference attention
         # subscripts, and mla_disable_yarn_mscale keeps them out of the softmax scale.
         rope_scaling={
             "type": "yarn",
@@ -188,6 +188,10 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         },
         ssmax_scaling=C.SSMAX_SCALING,
         lerope=C.LEROPE,
+        # LeRoPE's learned tensor (checkpoint `lerope.alpha`, [qk_rope_head_dim / 2]): a weight, but one for the
+        # whole model and read where the rope tables are built, so it rides the config. Whoever loads the
+        # checkpoint sets it; the table builder refuses to run without it.
+        lerope_alpha=None,
         # DSA indexer; its RoPE, where a layer has one, rotates interleaved pairs.
         index_n_heads=C.INDEX_N_HEADS,
         index_head_dim=C.INDEX_HEAD_DIM,

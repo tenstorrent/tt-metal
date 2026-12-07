@@ -71,6 +71,11 @@ def _ref_cache_key(config, weights, hidden_2d, layer_idx=0) -> str:
     uses_rope = getattr(config, "no_rope_layers", None)
     if uses_rope is not None:
         h.update(f"layer_uses_rope={bool(uses_rope[layer_idx])!r}".encode())
+    # Mistral Large 4's SSMax and LeRoPE (its alpha is on the config, not in `weights`). Hashed only when set, as above.
+    if getattr(config, "ssmax_scaling", False):
+        h.update(b"ssmax_scaling")
+    if getattr(config, "lerope", False):
+        _hash_tensor(h, "lerope_alpha", torch.as_tensor(config.lerope_alpha).to(torch.float32))
     _hash_tensor(h, "hidden", hidden_2d)
     for name in sorted(weights):
         _hash_tensor(h, name, weights[name])
