@@ -1008,9 +1008,7 @@ def _frame(**extra):
 
 def test_catalog_check_ignores_accounting_version(monkeypatch):
     _register(monkeypatch, ["dest_acc", "tile_cnt", MARKER])
-    _assert_matches_catalog(
-        _frame(accounting_version=2), _EXAMPLE, "perf_example.csv"
-    )
+    _assert_matches_catalog(_frame(accounting_version=2), _EXAMPLE, "perf_example.csv")
 
 
 def test_catalog_check_passes_and_ignores_speed_of_light(monkeypatch):

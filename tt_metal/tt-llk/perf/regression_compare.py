@@ -242,11 +242,7 @@ def _one_sided_constants(mine, theirs):
     theirs_values = _module_values(theirs)
     drop = {}
     for (module, col), values in _module_values(mine).items():
-        if (
-            col == ACCOUNTING_COL
-            or len(values) > 1
-            or (module, col) in theirs_values
-        ):
+        if col == ACCOUNTING_COL or len(values) > 1 or (module, col) in theirs_values:
             continue
         drop.setdefault(module, set()).add(col)
     return drop
