@@ -21,6 +21,15 @@ using namespace ckernel;
 // local function declarations
 inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format);
 
+// The unpack to dest handshake of the math datacopy, one per kernel: true is main's (this RISC takes its MATH_DONE post back), false
+// posts the DEST slot for the unpack thread to take. An API specializes it to match its unpack calls; a template parameter of
+// _llk_math_eltwise_unary_datacopy_ instead moved register allocation in kernels that keep main's handshake.
+template <bool is_fp32_dest_acc_en>
+struct u2d_math_risc_ack
+{
+    static constexpr bool value = false;
+};
+
 /**
  * @brief Copy a tile into the destination register, optionally broadcasting source B.
  *
@@ -67,7 +76,14 @@ inline void _llk_math_eltwise_unary_datacopy_(
     // adjust it to offset in faces for 32bit data.
     if (unpack_to_dest && is_32bit_input(src_format, dst_format))
     {
-        math_unpack_to_dest_math_ready();
+        if constexpr (u2d_math_risc_ack<is_fp32_dest_acc_en>::value)
+        {
+            math_unpack_to_dest_math_ready_risc_ack();
+        }
+        else
+        {
+            math_unpack_to_dest_math_ready();
+        }
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_index);
         math::math_unpack_to_dest_tile_ready();
 
@@ -344,6 +360,37 @@ inline void _llk_math_eltwise_unary_datacopy_(
         }
 
         math::clear_dst_reg_addr();
+    }
+}
+
+/**
+ * @brief Math side of @ref _llk_unpack_A_block_: copy num_tiles tiles from start_dst_index.
+ * @note On unpack to dest each tile takes its own DEST handshake (the loop below); the unpack thread loops per tile too.
+ * @tparam type, Dst, is_fp32_dest_acc_en, src_b_bcast_type, unpack_to_dest: As @ref _llk_math_eltwise_unary_datacopy_.
+ * @param start_dst_index: First DEST tile of the block.
+ * @param num_tiles: Number of tiles of the block.
+ * @param src_format: Source data format of the operand in L1.
+ * @param dst_format: Destination data format the operand is converted to.
+ * @param num_faces: Faces per tile, 1, 2 or 4.
+ */
+template <DataCopyType type, DstSync Dst, bool is_fp32_dest_acc_en, BroadcastType src_b_bcast_type = BroadcastType::NONE, bool unpack_to_dest = false>
+inline void _llk_math_eltwise_unary_datacopy_block_(
+    const std::uint32_t start_dst_index,
+    const std::uint32_t num_tiles,
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t num_faces = 4)
+{
+    static_assert(
+        !unpack_to_dest || (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE), "_llk_unpack_A_block_ pairs with the plain A2D copy only");
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(
+        (start_dst_index + num_tiles <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+    for (std::uint32_t tile = 0; tile < num_tiles; tile++)
+    {
+        _llk_math_eltwise_unary_datacopy_<type, Dst, is_fp32_dest_acc_en, src_b_bcast_type, unpack_to_dest>(
+            start_dst_index + tile, src_format, dst_format, ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, num_faces));
     }
 }
 
