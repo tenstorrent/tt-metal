@@ -780,6 +780,7 @@ def test_model_various_configs(n_layer, n_head):
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
+@pytest.mark.requires_device
 def test_factory_gpt2_loads_every_parameter_from_safetensors(tmp_path):
     """gsm8k_finetune.py builds GPT-2 through TransformerModelFactory and loads HuggingFace weights into it.
 
