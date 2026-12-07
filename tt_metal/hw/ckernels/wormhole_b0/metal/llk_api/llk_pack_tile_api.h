@@ -83,10 +83,10 @@ inline void llk_pack(std::uint32_t tile_index, std::uint32_t output, std::uint32
         StateVal<Operand<Exu::Pack>::DestWidth32>(is_fp32_dest_acc_en),
         StateVal<Operand<Exu::Pack>::InputFormat>(pack_src_format[output_id]),
         StateVal<Operand<Exu::Pack>::OutputFormat>(pack_dst_format[output_id]),
-        StateVal<Operand<Exu::Pack>::FaceHeight>(get_output_face_r_dim(output_id)),
-        StateVal<Operand<Exu::Pack>::NumFaces>(get_output_num_faces(output_id)),
+        StateVal<Operand<Exu::Pack>::FaceHeight>(get_output_tensor_shape(output_id).face_r_dim),
+        StateVal<Operand<Exu::Pack>::NumFaces>(get_output_tensor_shape(output_id).total_num_faces()),
         StateVal<Operand<Exu::Pack>::PartialFace>(get_output_partial_face(output_id)),
-        StateVal<Operand<Exu::Pack>::NarrowTile>(get_output_narrow_tile(output_id)),
+        StateVal<Operand<Exu::Pack>::NarrowTile>(get_output_tensor_shape(output_id).num_faces_c_dim == 1),
         StateDiscard<std::uint32_t>(tile_index),
         StateDiscard<std::uint32_t>(output_tile_index)));
 
@@ -109,10 +109,10 @@ inline void llk_matmul_pack(
         StateVal<Operand<Exu::Pack>::DestWidth32>(is_fp32_dest_acc_en),
         StateVal<Operand<Exu::Pack>::InputFormat>(pack_src_format[output_id]),
         StateVal<Operand<Exu::Pack>::OutputFormat>(pack_dst_format[output_id]),
-        StateVal<Operand<Exu::Pack>::FaceHeight>(get_output_face_r_dim(output_id)),
-        StateVal<Operand<Exu::Pack>::NumFaces>(get_output_num_faces(output_id)),
+        StateVal<Operand<Exu::Pack>::FaceHeight>(get_output_tensor_shape(output_id).face_r_dim),
+        StateVal<Operand<Exu::Pack>::NumFaces>(get_output_tensor_shape(output_id).total_num_faces()),
         StateVal<Operand<Exu::Pack>::PartialFace>(get_output_partial_face(output_id)),
-        StateVal<Operand<Exu::Pack>::NarrowTile>(get_output_narrow_tile(output_id)),
+        StateVal<Operand<Exu::Pack>::NarrowTile>(get_output_tensor_shape(output_id).num_faces_c_dim == 1),
         StateDiscard<std::uint32_t>(start_tile_index),
         StateDiscard<std::uint32_t>(ntiles),
         StateDiscard<std::uint32_t>(output_tile_index)));

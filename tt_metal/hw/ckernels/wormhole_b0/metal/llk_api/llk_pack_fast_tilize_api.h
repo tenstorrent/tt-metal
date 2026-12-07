@@ -35,10 +35,11 @@ inline void llk_pack_fast_tilize_init(
 template <bool is_fp32_dest_acc_en>
 inline void llk_pack_fast_tilize_uninit(const std::uint32_t pack_output) {
     const std::uint32_t output_id = get_output_id(pack_output);
-    const std::uint32_t face_r_dim = get_output_face_r_dim(output_id);
-    const std::uint32_t num_faces = get_output_num_faces(output_id);
+    const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
+    const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool partial_face = get_output_partial_face(output_id);
-    const bool narrow_tile = get_output_narrow_tile(output_id);
+    const bool narrow_tile = (tensor_shape.num_faces_c_dim == 1);
 
     SAN_HOOK(uninit<OperationPackFastTilizeWh>(
         StateVal<Operand<Exu::Pack>::OutputFormat>(pack_dst_format[output_id]),
@@ -47,8 +48,7 @@ inline void llk_pack_fast_tilize_uninit(const std::uint32_t pack_output) {
         StateVal<Operand<Exu::Pack>::PartialFace>(partial_face),
         StateVal<Operand<Exu::Pack>::NarrowTile>(narrow_tile)));
 
-    _llk_pack_fast_tilize_uninit_<DST_SYNC_MODE, is_fp32_dest_acc_en>(
-        pack_dst_format[output_id], face_r_dim, num_faces, partial_face, narrow_tile);
+    _llk_pack_fast_tilize_uninit_<DST_SYNC_MODE, is_fp32_dest_acc_en>(pack_dst_format[output_id], tensor_shape, partial_face);
 
     // The uninit tail-calls _llk_pack_init_, so seat OperationPack on llk_pack_init's num_tiles == 1 path.
     if (partial_face) {
