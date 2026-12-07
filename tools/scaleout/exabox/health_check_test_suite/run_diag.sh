@@ -15,8 +15,8 @@
 #                   No resets, no tests
 #   daily           snapshot validate + 2 resets (-glx_reset) + GDDR fast-pattern stress
 #                   + eth link_up + eth bandwidth + DIDT runner daily config (minimal matmul)
-#                   + the galaxy load at smoke length (bus-bar steps, then the pair link test
-#                   with a sweep on a fault and a fabric open/close)
+#                   + the galaxy load's four parts at plain length, no bursts (bus-bar steps, then the
+#                   pair link test with a sweep on a fault and a fabric open/close)
 #                   + tray HSC input-voltage and chip recount around the tests
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
@@ -60,8 +60,8 @@ Tiers:
                   no tests.
   daily           2 resets + GDDR fast-pattern stress + eth link_up + eth bandwidth
                   + DIDT runner (minimal matmul)
-                  + the galaxy load at smoke length (bus-bar steps, pair link test, sweep
-                  on a fault, fabric open/close) + HSC and chip recount around the tests
+                  + the galaxy load's four parts at plain length, no bursts (bus-bar steps, pair
+                  link test, sweep on a fault, fabric open/close) + HSC and chip recount around the tests
                   + post-test reset + triage + QSFP tests
   weekly          3 resets + full GDDR pattern set + eth link_up + eth bandwidth
                   + fabric all-gather under matmul (pytest) + DIDT runner (weekly screens)

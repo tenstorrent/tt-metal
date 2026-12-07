@@ -665,6 +665,12 @@ class TestStage(BusbarCase):
         events = (self.dir / "hook.log").read_text().splitlines()
         self.assertEqual(events, ["before burst1 -", "after burst1 skip", "before chunk1m -", "after chunk1m pass"])
 
+    def test_a_load_that_is_not_the_hooks_says_when_it_starts_to_the_captures(self):
+        seen = []
+        with mock.patch.object(common, "CAPTURE", lambda *a: seen.append(a)):
+            self.run_stage(STEPS[:1])
+        self.assertEqual([e for e in seen if e[0] == "load"], [("load", "burst1", "1")])
+
     def test_after_says_fail_for_a_failed_step(self):
         self.loads["didt"] = "raise SystemExit(3)"
         hook = self.dir / "hook.sh"

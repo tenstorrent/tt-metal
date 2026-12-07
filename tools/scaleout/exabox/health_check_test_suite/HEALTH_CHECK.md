@@ -460,6 +460,12 @@ the name, plus the step's `env`; exit 0 passes, else it fails; no `--hook`: a SK
 still follow it), `after` each step
 (status pass, fail, skip or stopped) and after a `tt-smi -glx_reset` that leaves chips missing.
 
+The `load` event also fires, with the step's seconds, for a step whose load is a part, at the moment its load starts
+(after its quiet). The power capture judges the load from it: a passed step's tray whose chips drew, at the 75th
+percentile of their samples after the first 5 s, under 80% of the sum of their own power limits (read, never written) gets a
+`LOAD LOW WARN tray N (BDFs)`: the planned load was not reached there, so that tray's result is not a clean pass (a WARN,
+never a FAIL). A tray with a chip whose limit cannot be read, or with fewer than 3 samples a chip, is not judged and the log says so.
+
 ## Triage phase
 
 `daily`, `weekly` and `full` end with a post-test `tt-smi -glx_reset` followed by

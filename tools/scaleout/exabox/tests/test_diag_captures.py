@@ -473,6 +473,90 @@ class TestEvidence(unittest.TestCase):
         self.assertEqual(captures.load_line(d, 200, "mix"), "")
 
 
+class TestLoadLow(unittest.TestCase):
+    """LOAD LOW: a tray whose chips stayed under 80% of their own limits in the load window (WARN only)."""
+
+    def setUp(self):
+        self.f = Fake(self)
+        self.d = self.f.d / "out" / "captures"
+        self.d.mkdir(parents=True)
+        self.chips = [captures.expected_bdf(1, a) for a in range(1, 9)]
+        for b in self.chips:
+            self.f.chip(b)
+
+    def limit(self, bdf, watts):
+        h = self.f.pci / bdf / "hwmon" / "hwmon0"
+        h.mkdir(parents=True, exist_ok=True)
+        (h / "power1_max").write_text(f"{int(watts * 1e6)}\n")
+
+    def poll(self, watts, n=10, t0=100, early=None):
+        """chips.tsv: *early* W for the first 4 s (the ramp), *watts* after, one row per chip every 2 s."""
+        rows = [
+            f"{t0 + 2 * i}\t{b}\t{early if early and 2 * i < 4 else watts}\t50.0" for i in range(n) for b in self.chips
+        ]
+        (self.d / "chips.tsv").write_text("\n".join(rows) + "\n")
+
+    def judge(self, t0=100):
+        with mock.patch.object(captures, "PCI", self.f.pci), mock.patch.object(captures, "log") as log:
+            return captures.load_low(self.d, t0, "mix"), [c.args[0] for c in log.call_args_list]
+
+    def test_low_load_warns_and_names_the_tray(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(100, early=190)  # the ramp is high, the load never gets there
+        out, _ = self.judge()
+        self.assertEqual(len(out), 1)
+        self.assertIn("LOAD LOW WARN tray 1 (", out[0])
+        self.assertIn("800 W (50%) of their own power limits' sum 1600 W", out[0])
+        self.assertIn(captures.tray_bdfs(1), out[0])
+
+    def test_planned_load_is_quiet(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(170, early=20)  # a slow ramp does not count against the load
+        self.assertEqual(self.judge(), ([], []))
+
+    def test_samples_before_the_load_are_ignored(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(20, n=3, t0=0)  # the quiet before the load: not the load's samples
+        self.assertEqual(self.judge(t0=100), ([], []))
+
+    def test_unread_limit_or_few_samples_is_not_judged_and_said(self):
+        for b in self.chips[:-1]:  # one chip's limit unreadable
+            self.limit(b, 200)
+        self.poll(100)
+        out, said = self.judge()
+        self.assertEqual(out, [])
+        self.assertIn("LOAD LOW not judged, tray 1", said[0])
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(100, n=4)  # 4 rows, the first 5 s the ramp: one sample left, under LOAD_MIN_N
+        out, said = self.judge()
+        self.assertEqual((out, len(said)), ([], 1))
+
+    def test_after_event_judges_only_a_passed_part_load(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(100, t0=0)
+        (self.d / "state.json").write_text(
+            json.dumps(
+                {
+                    "run": {},
+                    "dropped": [],
+                    "stage": {"t0": 0, "part": ["mix", 0], "last": {}, "since": "x", "pset": {}, "chips": self.chips},
+                }
+            )
+        )
+        for status, n in (("pass", 1), ("fail", 0), ("skip", 0)):
+            self.assertEqual(len(self.f.run("after", "mix", status)), n, status)
+
+    def test_load_event_moves_the_part_start_past_the_quiet(self):
+        (self.d / "state.json").write_text(json.dumps({"run": {}, "stage": {"t0": 0, "part": ["mix", 1.0]}}))
+        self.f.run("load", "mix", "60")
+        self.assertGreater(json.loads((self.d / "state.json").read_text())["stage"]["part"][1], 1.0)
+
+
 class TestWrites(unittest.TestCase):
     """No write happens without its flag."""
 

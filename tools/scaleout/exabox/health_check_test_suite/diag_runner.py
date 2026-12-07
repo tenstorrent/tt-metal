@@ -398,7 +398,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
     bmc = CaptureBmc(args.ipmitool, args.i2c_lock)
 
     def capture(event: str, step: str, status: str) -> None:
-        if event in (*EVENTS, "run-start"):
+        if event in (*EVENTS, "load", "run-start"):
             try:
                 new = run_event(event, step, status, output_dir, args, bmc)
             except Exception as e:  # a capture never ends the run it watches

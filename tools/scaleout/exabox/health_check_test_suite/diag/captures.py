@@ -305,6 +305,11 @@ FEED_GAP_V = 0.25  # a feed's loaded VIN median this far under the other feeds' 
 PEAK_PCT = 20  # a feed's peak this far over the median of the others: WARN
 OC_LIMIT_A = (50, 1000)  # a plausible IOUT_OC limit; outside: not read
 POWER_S = 2  # power poll period
+LOAD_LOW, LOAD_SKIP_S, LOAD_MIN_N = (
+    0.80,
+    5,
+    3,
+)  # a tray under this share of its chips' own limits: LOW; ramp seconds left out; samples a chip needs
 AER_S = 60  # corrected AER rate poll period
 RESET_MASK_S = 40  # VR power-good falls this near a reset are the reset's
 COLLAPSE_W, HOLD_W = 50, 600  # one tray at or under COLLAPSE_W while every other holds HOLD_W: its 12 V collapsed
@@ -692,6 +697,13 @@ def _hwmon(bdf: str) -> tuple[float | None, float | None]:
     return tuple(out)
 
 
+def _own_limit(bdf: str) -> float | None:
+    """The chip's own power limit in W (hwmon power1_max, read only), None when it cannot be read."""
+    with suppress(OSError, StopIteration, ValueError):
+        return int(next((PCI / bdf / "hwmon").glob("hwmon*/power1_max")).read_text()) * 1e-6
+    return None
+
+
 class _AerRate:
     """Each root port's corrected AER errors a minute, the larger of sysfs and the kernel log: aer_min.tsv rows."""
 
@@ -926,6 +938,36 @@ def load_line(d: Path, t0: float, step: str) -> str:
     return line
 
 
+def load_low(d: Path, t0: float, step: str) -> list[str]:
+    """One 'LOAD LOW WARN' per tray whose chips drew, at the 75th percentile of their own samples since *t0* (the first
+    LOAD_SKIP_S s, the ramp, left out), under LOAD_LOW of the sum of their own power limits: the planned load was not
+    reached there, so the tray's result is not a clean pass (WARN only). A tray with a chip whose limit or LOAD_MIN_N
+    samples are missing is not judged, and the log says so."""
+    seen: dict[str, list[float]] = {}
+    for ln in _lines(d / "chips.tsv"):
+        with suppress(ValueError):
+            ts, b, w, _ = ln.split("\t")
+            if float(ts) >= t0 + LOAD_SKIP_S:
+                seen.setdefault(b, []).append(float(w))
+    out = []
+    for t in sorted({_tray(b) for b in seen} - {None}):
+        chips = sorted(b for b in seen if _tray(b) == t)
+        lims = [_own_limit(b) for b in chips]
+        if None in lims or min(len(seen[b]) for b in chips) < LOAD_MIN_N:
+            log(
+                f"LOAD LOW not judged, tray {t} ({tray_bdfs(t)}) during {step}: a chip's power limit or samples not read"
+            )
+            continue
+        p75 = sum(sorted(seen[b])[int(0.75 * (len(seen[b]) - 1))] for b in chips)
+        if p75 < LOAD_LOW * (lim := sum(lims)):
+            out.append(
+                f"LOAD LOW WARN tray {t} ({tray_bdfs(t)}): its {len(chips)} chips drew {p75:.0f} W ({p75 / lim:.0%}) of "
+                f"their own power limits' sum {lim:.0f} W (75th percentile of the samples) during {step}, under "
+                f"{LOAD_LOW:.0%}: the planned load was not reached, so the tray's result is not a clean pass; WARN only"
+            )
+    return out
+
+
 # ── events ───────────────────────────────────────────────────────────────────
 
 
@@ -972,7 +1014,7 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
         log(ln)
     _drops(bmc, st, d, step, status)
     _guard(st, d, step)
-    return []
+    return load_low(d, s["part"][1], step) if s and s.get("part") and status == "pass" else []
 
 
 def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:
@@ -1023,7 +1065,7 @@ def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None 
     bmc = bmc or Bmc(args.ipmitool, args.i2c_lock)
     first = "run" not in st
     out = _run_start(bmc, st, args) if first else []
-    if event == "before" and "stage" in st:
+    if event in ("before", "load") and "stage" in st:  # a part's load starts after its quiet: the later event wins
         st["stage"]["part"] = [step, time.time()]
     if fn := dict(zip(EVENTS, (_stage_start, None, _after, _stage_end, _reset))).get(event):
         out += fn(bmc, st, d, step, status, args)

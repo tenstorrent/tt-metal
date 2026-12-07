@@ -390,14 +390,20 @@ class TestStageConfig(unittest.TestCase):
             (out / "captures" / "state.json").write_text('{"run": "the last run"}')
             capture = diag_runner.stage_captures(out, {"i2c_lock": "/run/lock/i2c", "start_clear_faults": True}, lines)
             self.assertFalse((out / "captures" / "state.json").exists(), "a new run starts from no state")
-            for event in ("run-start", "stage-start", "load", "reset"):
+            for event in ("run-start", "stage-start", "load", "other", "reset"):
                 capture(event, "busbar", "-")
             with mock.patch.object(diag_runner, "run_event", side_effect=OSError("bus")):
                 capture("stage-end", "busbar", "PASS")
-        self.assertEqual(seen, [(e, out, True, "/run/lock/i2c") for e in ("run-start", "stage-start", "reset")])
+        self.assertEqual(seen, [(e, out, True, "/run/lock/i2c") for e in ("run-start", "stage-start", "load", "reset")])
         self.assertEqual(
             lines,
-            ["WARN run-start", "WARN stage-start", "WARN reset", "capture stage-end busbar failed: OSError('bus')"],
+            [
+                "WARN run-start",
+                "WARN stage-start",
+                "WARN load",
+                "WARN reset",
+                "capture stage-end busbar failed: OSError('bus')",
+            ],
         )
         self.assertEqual((route.call_count, routes), (1, {route.return_value}), "one capture route for the run")
         with mock.patch.object(diag_runner, "stage_captures") as stage_captures:
@@ -500,7 +506,7 @@ class TestStageConfig(unittest.TestCase):
                 common.CAPTURE = diag_runner.stage_captures(Path(tempfile.mkdtemp()), {}, [])
                 for event in common.HOOK_EVENTS:
                     common.call_hook(hook, event, "busbar", "-", Path(tempfile.mkdtemp()), False)
-                self.assertEqual(seen, [e for e in common.HOOK_EVENTS if e in EVENTS])
+                self.assertEqual(seen, [e for e in common.HOOK_EVENTS if e in (*EVENTS, "load")])
 
     def test_runner_runs_the_configured_busbar_steps(self):
         import diag_runner
