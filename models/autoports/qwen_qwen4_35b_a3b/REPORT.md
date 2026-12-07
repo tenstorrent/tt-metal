@@ -45,6 +45,15 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
   tt-inference-server spec / benchmark matrix / GPQA / DeepSWE-4 tasks, CI runs, the draft PR; doc/AB_ci.md), pins
   (doc/AB_pins.md).
 
+## Eval results on the way (newest first)
+- DeepSWE 4-task set (MiMo's CI nightly tasks), A's release (3021c6a2eea) served on p05t01 (max_model_len 172032,
+  max_num_seqs 8, prefix caching), Pier 0.3.1 + mini-swe-agent 2.4.6, effort high, card sampling, no network in task
+  containers (deepswe agent, 12-07 ~12:10Z, p05t01:/home/ubuntu/bringup/evals_ab/jobs/ci4-arel1): **3/4 = 75 % (95 % CI
+  30-95)**, audited 3/4; run B 2/4 on the same tasks; card 61.8 (full set). abs-module-cache-flags, httpx-streaming-json-
+  iteration, ts-pattern-match-each solved; wasmi-trap-coredumps failed by ContextWindowExceededError at 172032 (B peaked
+  at 220K on it): needs a >= 256K server. Wall 25 min; ~190-216 tok/s total at 4 running, median 52.7 tok/s per user;
+  97.1 % of prompt tokens from the prefix cache; 0 preemptions, 0 server hangs.
+
 ## Workstreams (agents in detached worktrees /home/ubuntu/bringup/wt/<name>; commits cherry-picked onto qwen4-ab)
 | name | goal | estimate (agent h / board h) | deadline (UTC) | notes |
 |---|---|---|---|---|
