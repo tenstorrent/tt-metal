@@ -20,11 +20,10 @@ struct ReshapeViewTiledProgramFactory {
         const ReshapeViewInputs& tensor_args,
         Tensor& tensor_return_value);
 
-    // The most reader/writer pairs (1 to 3) the program may run: one per output page of the busiest core, and on
-    // Quasar no more than fit the L1 that is free for program buffers right now. The L1 limit changes with what
-    // lives in L1 while the tensor specs stay the same, so the program hash includes the answer. Other
-    // architectures always get 1.
-    static uint32_t max_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input);
+    // How many reader/writer pairs (1 to 3) the program runs. On Quasar that follows the work of the busiest core
+    // and the L1 that is free for program buffers right now; other architectures always get 1. The L1 limit
+    // changes with what lives in L1 while the tensor specs stay the same, so the program hash includes the answer.
+    static uint32_t num_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input);
 };
 
 }  // namespace ttnn::prim
