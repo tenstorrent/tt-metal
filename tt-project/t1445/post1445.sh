@@ -88,10 +88,19 @@ for label in "$@"; do
             # steps1429.py reads the sound from <name>.aud.npy beside the frames; the driver here writes <name>.audio.npy
             [ -e "$O/frames/$n.aud.npy" ] || ln -s "$n.audio.npy" "$O/frames/$n.aud.npy"
             sy=$y; sv=$(served "$n") && sy=${sv%% *}      # no served clip of this request and seed: the clip itself
+            ty=
+            if [ ! -s "$sy" ]; then
+                # task 1429's lossless frames are deleted: its crf-17 export decoded back into tmp, its sound record
+                # linked beside it; the rows of such a clip are marked (steps/<name>.served-from-export)
+                sm=${sv##* }; ty=$R/tmp/$(basename "$sy")
+                "$CPU" ffmpeg -v error -y -threads 4 -i "$sm" -pix_fmt yuv420p -f rawvideo "$ty" </dev/null 2>> "$R/log/ffmpeg.err" \
+                    && ln -sf "${sy%.yuv}.aud.npy" "${ty%.yuv}.aud.npy" && sy=$ty || log "FAILED served frames of $n from $sm"
+            fi
             first=$FR/ex4-first.png; last=-
             case $n in *-t-s*) first=- ;; *-e-s*) last=$FR/ex4-last.png ;; esac
             "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows "$R/tmp/$n.steps.json" "$sy" "$y" "$first" "$last" >> "$R/log/steps.log" 2>&1 </dev/null \
                 && mv "$R/tmp/$n.steps.json" "$s" || log "FAILED steps $n"
+            [ -z "$ty" ] || { [ ! -s "$s" ] || : > "$R/steps/$n.served-from-export"; rm -f "$ty" "${ty%.yuv}.aud.npy"; }
         fi
         log "measured $n"
     done
