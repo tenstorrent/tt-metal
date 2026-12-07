@@ -41,6 +41,9 @@ struct ChannelState {
     bool packetizing;
     uint32_t bytes_packetized;
     abi::Request req;
+    // The request's header with its route, built once when the request loads; each packet copies it and
+    // sets only its command.
+    alignas(16) uint32_t header_template[HEADER_BYTES / sizeof(uint32_t)];
 };
 
 struct Packet {
@@ -115,13 +118,21 @@ FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
     return q;
 }
 
-FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t payload, bool last) {
-    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
+FORCE_INLINE void build_header_template(ChannelState& s) {
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(s.header_template);
 #ifdef COMPILE_FOR_DRISC
     fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id, routing_table);
 #else
     fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id);
 #endif
+}
+
+FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t payload, bool last) {
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    for (uint32_t i = 0; i < HEADER_BYTES / sizeof(uint32_t); i++) {
+        words[i] = s.header_template[i];
+    }
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
     const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
     if (last && s.req.completion_inc != 0) {
         hdr->to_noc_fused_unicast_write_atomic_inc(
@@ -193,6 +204,7 @@ void start_packets_round_robin() {
                     break;
                 }
                 s.req = load_request(ch.queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
+                build_header_template(s);
                 s.loaded++;
                 s.bytes_packetized = 0;
                 s.packetizing = true;
