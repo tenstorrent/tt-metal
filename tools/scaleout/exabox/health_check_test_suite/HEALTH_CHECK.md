@@ -869,8 +869,10 @@ any tier on a host that has the package.
 ## Captures phase
 
 Every tier saves the BMC SEL and the kernel log since the run began (`logs/sel.log`, `logs/kernel_events.log`, `sudo
--n` when not root). Power, FRB, watchdog, AER, pciehp and link-down lines WARN as evidence; the phase does not gate,
-and a read that cannot run SKIPs with one line.
+-n` when not root). Power, FRB, watchdog, AER, pciehp, link-down and machine-check lines WARN as evidence; the phase
+does not gate, and a read that cannot run SKIPs with one line. The SEL is also read as the run begins: only records not in
+that snapshot count, each named by the tray its sensor names (`UBB0`-`UBB3` are trays 1-4) or `host`; a kernel line
+names its chip by BDF and tray.
 
 ## Tray power phase
 

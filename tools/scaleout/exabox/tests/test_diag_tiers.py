@@ -429,14 +429,14 @@ class TestStageConfig(unittest.TestCase):
         hook = lambda h, event, step, *a, **k: events.append(f"{event} {step}") or 0  # noqa: E731
         with mock.patch.object(diag_runner, "call_hook", hook), mock.patch.multiple(
             diag_runner,
-            sel_power_lines=slow("sel_power_lines"),
+            sel_lines=slow("sel_lines"),
             read_power=slow("read_power"),
             collect_fru_info=slow("collect_fru_info"),
         ):
             run_weekly()
         first = events.index("stage-start reset")
-        self.assertEqual(sorted(events[:3]), ["collect_fru_info start", "read_power start", "sel_power_lines start"])
-        for name in ("sel_power_lines", "read_power", "collect_fru_info"):
+        self.assertEqual(sorted(events[:3]), ["collect_fru_info start", "read_power start", "sel_lines start"])
+        for name in ("sel_lines", "read_power", "collect_fru_info"):
             self.assertLess(events.index(f"{name} end"), first, name)
 
     def test_captures_append_each_line_to_findings_live_as_it_is_found(self):
@@ -688,8 +688,10 @@ class TestFirmwareReads(unittest.TestCase):
         seen = []
         fw = Check(name="firmware_reads", status="WARN", details="x", ip="fw")
         with mock.patch.object(diag_runner, "firmware_check", lambda d: seen.append(d) or fw), mock.patch.object(
-            diag_runner, "sel_power_lines", lambda *_: []
-        ), mock.patch.object(diag_runner, "collect_fru_info", lambda *_: None), mock.patch.object(
+            diag_runner, "sel_lines", lambda *_: []
+        ), mock.patch.object(diag_runner, "sel_power_lines", lambda *_: []), mock.patch.object(
+            diag_runner, "collect_fru_info", lambda *_: None
+        ), mock.patch.object(
             diag_runner, "read_power", lambda *_a, **_k: {}
         ), mock.patch.object(
             diag_runner.common, "capture", lambda *_: None

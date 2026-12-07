@@ -60,8 +60,13 @@ AC_LOST_RE = re.compile(r"AC lost", re.IGNORECASE)
 THERMAL_RE = re.compile(r"(Temperature|Thermal).*(going high|trip).*\bAsserted", re.IGNORECASE)
 THERMAL_PARTS = {"PWRBRK": "power brick", "PCIe_RT": "PCIe retimer", "PSU": "PSU", "inlet": "inlet air"}
 
-# Kernel lines for a misbehaving PCIe link or driver.
-KERNEL_EVENT_RE = re.compile(r"AER|pciehp|Link Down|tenstorrent.*(error|fail|timeout)", re.IGNORECASE)
+# Kernel lines for a misbehaving PCIe link or driver, and for a machine check.
+KERNEL_EVENT_RE = re.compile(
+    r"AER|pciehp|Link Down|tenstorrent.*(error|fail|timeout)|mce:|Machine check|Hardware Error", re.IGNORECASE
+)
+
+# A SEL record's sensor names the tray whose board raised it: UBB0-3 are trays 1-4.
+SEL_UBB_RE = re.compile(r"\bUBB(\d)\b")
 
 # `ipmitool sel elist` dates: "   7 | 11/20/2026 | 10:00:01 | ...".
 SEL_DATE_RE = re.compile(r"^\s*\w+\s*\|\s*(\d\d/\d\d/\d{4})\s*\|")
@@ -97,8 +102,19 @@ def _sel_since(line: str, since: datetime) -> bool:
         return True
 
 
-def capture_events(phase: Phase, dry_run: bool, logs_dir: Path, since: datetime) -> None:
-    """Add ``bmc_sel_events`` and ``kernel_events``: SKIP when the read cannot run, WARN on lines of note, else PASS."""
+def _sel_where(line: str) -> str:
+    """The tray a SEL record names ('tray 2 (81:00.0-88:00.0)'), else 'host'."""
+    m = SEL_UBB_RE.search(line)
+    return f"tray {int(m.group(1)) + 1} ({tray_bdfs(int(m.group(1)) + 1)})" if m else "host"
+
+
+def capture_events(
+    phase: Phase, dry_run: bool, logs_dir: Path, since: datetime, sel_before: list[str] | None = None
+) -> None:
+    """Add ``bmc_sel_events`` and ``kernel_events``: SKIP when the read cannot run, WARN on lines of note, else PASS.
+    SEL records are named by tray; those in *sel_before* (the SEL as the run began) are not the run's, and without it the
+    record's date decides. Kernel lines name their chips by BDF and tray; a machine check names none, so it reads 'host'.
+    """
     reads = (
         ("bmc_sel_events", ["ipmitool", "sel", "elist"], SEL_EVENT_RE, "sel.log"),
         (
@@ -117,11 +133,17 @@ def capture_events(phase: Phase, dry_run: bool, logs_dir: Path, since: datetime)
         log_path = logs_dir / log_name
         if not write_command_log(log_path, shlex.join(cmd), 0, time.time() - t0, out, ""):
             log_path = "(log not written)"
+        old = set(sel_before or ())
         lines = [
             ln.strip()
             for ln in out.splitlines()
-            if pattern.search(ln) and (name != "bmc_sel_events" or _sel_since(ln, since))
+            if pattern.search(ln)
+            and (
+                name != "bmc_sel_events" or (ln.strip() not in old if sel_before is not None else _sel_since(ln, since))
+            )
         ]
+        if name == "bmc_sel_events":
+            lines = [f"{_sel_where(ln)}: {ln}" for ln in lines]
         details = f"{len(lines)} line(s) of note; full output in {log_path}"
         if lines:
             details = f"{lines[-1][:160]} ({details})"

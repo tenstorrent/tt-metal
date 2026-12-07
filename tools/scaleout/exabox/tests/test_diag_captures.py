@@ -55,10 +55,10 @@ def fake_run(outputs: dict[str, tuple[int, str]]):
 
 
 class TestCaptureEvents(unittest.TestCase):
-    def capture(self, run, now=None) -> Phase:
+    def capture(self, run, now=None, before=None) -> Phase:
         phase = Phase(name="captures", gates=False)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(captures, "run", run):
-            captures.capture_events(phase, False, Path(d), now or datetime(2026, 11, 20, tzinfo=timezone.utc))
+            captures.capture_events(phase, False, Path(d), now or datetime(2026, 11, 20, tzinfo=timezone.utc), before)
             self.logs = sorted(p.name for p in Path(d).iterdir())
         return phase
 
@@ -74,6 +74,34 @@ class TestCaptureEvents(unittest.TestCase):
         # The chip is named; the root ports are not chips.
         self.assertEqual(kernel.parts, ["0000:46:00.0 (UBB2/U6)"])
         self.assertEqual(self.logs, ["kernel_events.log", "sel.log"])
+
+    def test_sel_records_are_named_by_tray_or_host(self):
+        sel = "   3 | 11/20/2026 | 10:05:00 | Voltage UBB2 | Upper Critical going high | Asserted\n" + SEL
+        lines = self.capture(fake_run({"ipmitool": (0, sel), "journalctl": (0, "")})).checks[0].data["lines"]
+        self.assertTrue(lines[0].startswith("tray 3 (c1:00.0-c8:00.0): "), lines)
+        self.assertTrue(lines[1].startswith("host: "), lines)
+
+    def test_records_in_the_start_snapshot_are_old_even_when_dated_today(self):
+        old = "4 | 11/20/2026 | 09:00:00 | Voltage UBB0 | Lower Critical going low | Asserted"
+        new = "5 | 11/20/2026 | 10:30:00 | Voltage UBB0 | Lower Critical going low | Asserted"
+        run = fake_run({"ipmitool": (0, old + "\n" + new + "\n"), "journalctl": (0, "")})
+        sel = self.capture(run, before=[old]).checks[0]
+        self.assertEqual(sel.data["lines"], ["tray 1 (01:00.0-08:00.0): " + new])
+        clean = self.capture(run, before=[old, new]).checks[0]
+        self.assertEqual((clean.status, clean.data["lines"]), (PASS, []))
+
+    def test_a_machine_check_in_the_kernel_log_warns(self):
+        kern = "2026-11-20T10:02:00 h kernel: mce: [Hardware Error]: Machine check events logged\n" + KERNEL
+        kernel = self.capture(fake_run({"ipmitool": (0, ""), "journalctl": (0, kern)})).checks[1]
+        self.assertEqual((kernel.status, len(kernel.data["lines"])), (WARN, 3))
+        self.assertIn("Machine check", kernel.data["lines"][0])
+
+    def test_without_root_or_sudo_both_scans_skip_and_say_why(self):
+        run = fake_run({"sudo": (1, "sudo: a password is required")})
+        with mock.patch.object(captures.os, "geteuid", lambda: 1000):
+            phase = self.capture(run)
+        self.assertEqual([c.status for c in phase.checks], [SKIP, SKIP])
+        self.assertTrue(all("password is required" in c.details for c in phase.checks))
 
     def test_a_read_that_cannot_run_skips(self):
         def raising(cmd, dry_run=False, **kw):
