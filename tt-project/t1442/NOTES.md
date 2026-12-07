@@ -156,3 +156,35 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   folder load; `DD/h3-layout/v1n` is named in the note, so it stays until the task ends.
 - VBench of L and Lo: `score1442` (detached) had no rc file at 13:12 PST; rows with `vbtable1442.py`.
 - The hand-off message draft is `state/runs/5296/message.md` (copy it into the next run's folder).
+
+## State at 14:00 PST 12-07 (run 5315)
+
+- Job 645 (chain cB1, Ls+Lf) ended in 0.3 s, exit 3: `T1442_INPUT build worktree sources differ ...` /
+  `fatal: cannot change to '.../worktrees/t1140-land'`. The daemon's stray-worktree sweep removed
+  `worktrees/t1140-land` at 13:23:11 PST (daemon.log line 7555) though this task's job scripts used its build.
+  The markers `R/log/post-cB1.done` and `post-b.done` of 13:26 PST were written with no clips: ignore them and
+  the cB1/cB2 state files.
+- Own build: `build1442.sh` (detached as build1442, log and rc in `state/runs/5315/`) builds 74d30a3909cd in
+  `worktrees/t1442-build` (ledger entry 7947) and writes `build1442.done` (rc) and `COMMIT.build`.
+  `run1442.sh` runs on it and refuses until `build1442.done` holds 0.
+- Kernel cache: `DD/jit` was built under the old path. Each kernel's build hash holds the compiler and `-I`
+  paths under the root, and each `.dephash` the absolute source paths. It stays warm only when the old path
+  exists with the same contents and the run passes it as `TT_METAL_RUNTIME_ROOT`. So `seqc1442.sh` links
+  `worktrees/t1140-land -> t1442-build` (ledger entry, 3 days) and `run1442.sh` exports the old path when the
+  link is there. If the first job's load takes far over 97 s, the cache was cold after all.
+- Chains (one job in line at a time; `seqc1442.sh`, detached as seqc1442, rc `state/runs/5315/seqc1442.rc`):
+  cC3 = L3 (label L at 3 forwards; plan warm + s44, s42, s43), cC1 = Ls+Lf, cC2 = La+Lv (plan warm + s44 +
+  s42), cH2 = one arm H job (8 forwards, warm + s44, s42, s43). Task job cap 17.
+- Post steps (`watchc1442.sh`, detached as watchc1442): `postc1442.sh` after cC3 (marker
+  `R/log/post-cC3.done`): rows, pulse `R/pulse/c3-s<seed>`, crops `R/crops/c3-s<seed>-{sign,leaves,fur,eyes}.jpg`
+  and `c3-eyes-move-s<seed>.jpg`, `R/look/c3-s<seed>-diffmean.jpg`, colour `R/colour3.jsonl`, head turn
+  `R/headturn/series3.txt` and `dip3.txt`, table `R/ROWS-L3.txt` (`table3_1442.py`). `postb1442.sh` after cC1 and
+  at the end (`R/ROWS-b.txt`), `post1442.sh` at the end when arm H left a clip. End marker `R/log/post-c.done`.
+- Wake probe: `bash tt-project/t1442/probec1442.sh`. A wake: looks first (crops, diff mean), then
+  `ROWS eros-adapters L3` (seconds with the reconcile line and the gap to 8.0 s, sign, leaves, pulse, eyes, fur,
+  colour, head dip), `touch R/log/judged-cC3`; at the end `ROWS eros-adapters one-switch` and
+  `ROWS eros-adapters H`, `du -sh` of the data folder, `touch R/log/judged-c`.
+- Still open beside the jobs: sulphur's serving twin (its note 900f156d4c5691ea: it renders the 50-step +
+  LightX2V twin on its own box and sends clip paths; read them by RULE.txt against arm L, say whether the noise
+  is the same, post `ROWS eros-adapters serving twin`); VBench rows of `score1442` (`vbtable1442.py`).
+- The hand-off message draft is `state/runs/5296/message.md`; `mk_result.py` beside it.
