@@ -87,9 +87,11 @@ from .target_config import TestTargetConfig
 from .test_variant_parameters import (
     IN_TILE_DIMS,
     NUM_FACES,
+    PACK_API_GEOMETRY,
     RuntimeParameter,
     TemplateParameter,
 )
+from .tile_constants import MAX_FACE_R_DIM
 from .utils import create_directories, run_shell_command
 
 TEMP_DIR = Path(tempfile.gettempdir())
@@ -1144,6 +1146,27 @@ class TestConfig:
             templates = templates + runtimes
             runtimes = []
             compile_time_formats = True
+        # Blackhole math_matmul_test's output geometry is a run-time parameter: the shim's descriptor values as a template, so variants split per geometry as production's descriptors do
+        if (
+            compile_time_formats
+            and TestConfig.CHIP_ARCH == ChipArchitecture.BLACKHOLE
+            and os.path.basename(str(test_name)) == "math_matmul_test.cpp"
+        ):
+            geo = {type(p).__name__: p for p in templates + runtimes}
+            faces, dims, partial = (
+                geo.get("NUM_FACES"),
+                geo.get("IN_TILE_DIMS"),
+                geo.get("PARTIAL_FACE"),
+            )
+            geometry = PACK_API_GEOMETRY(
+                faces.num_faces if faces else 4,
+                min(dims.in0_r_dim, MAX_FACE_R_DIM) if dims else MAX_FACE_R_DIM,
+                bool(partial and partial.partial_face_pack),
+            )
+            templates.append(geometry)
+            # a PerfConfig builds each run type from its run_configs
+            for run_templates, _, _ in getattr(self, "run_configs", []):
+                run_templates.append(geometry)
 
         # Artefact directory is always relative to ARTEFACTS_DIR. An absolute
         # test_name is the C++ driver path; keep a sources/<basename> artefact
