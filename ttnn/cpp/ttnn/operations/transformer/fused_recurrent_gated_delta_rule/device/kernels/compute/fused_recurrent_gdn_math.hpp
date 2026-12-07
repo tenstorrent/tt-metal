@@ -94,7 +94,7 @@ using StateCb = gdn_decode_cb::StateCb;
 // Points the read pointer of a format view (a second id over a CB's allocation that is never pushed or popped) at the
 // CB's current read position, on the unpack thread, so a read through the view reads the tiles the CB's wait_front
 // made visible. Needed for a CB that holds more than one set of its data: the double-buffered token CBs, and S, which
-// holds two states. The ring CBs s2 and s3 hold exactly one and need no sync.
+// holds two states when a core runs several units. The ring CBs s2 and s3 hold exactly one and need no sync.
 inline void sync_cb_view(uint32_t view, uint32_t cb) {
     UNPACK((get_local_cb_interface(view).fifo_rd_ptr = get_local_cb_interface(cb).fifo_rd_ptr));
 }
@@ -307,8 +307,8 @@ void vector_pass(uint32_t cb_r16, uint32_t cb_v16, uint32_t cb_ebc16, uint32_t c
 // mm view, column by column: (j + 1) * Kt tiles before column j, since the reader pushes the t = 0 state in column
 // groups of Kt as the columns land (its tiles sit at slot i*Vt + j throughout; the count is the number of landed
 // columns times Kt) and every other producer has pushed the whole state before the pass starts. With sync_view the mm
-// view's read pointer is first set to the utd id's (S, which holds two states); otherwise the two are asserted equal.
-// Waits qk16 (Kt), S_cur (as above), v16 (Vt), ebc16 (1); pushes u16 (Vt) and out16 (Vt).
+// view's read pointer is first set to the utd id's (S, which can hold two states); otherwise the two are asserted
+// equal. Waits qk16 (Kt), S_cur (as above), v16 (Vt), ebc16 (1); pushes u16 (Vt) and out16 (Vt).
 template <uint32_t Kt, uint32_t Vt>
 void read_vector_pass(
     uint32_t cb_qk16,

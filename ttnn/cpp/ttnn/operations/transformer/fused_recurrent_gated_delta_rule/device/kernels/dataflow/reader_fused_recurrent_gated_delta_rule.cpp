@@ -7,9 +7,9 @@
 //
 // The core runs its units one after the other (../fused_recurrent_gdn_units.hpp). A unit is V-slice s of head
 // (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt. For a unit the reader reads the head's whole q and
-// k rows, the slice's part of the v row, g, beta, and the slice's columns of the state. The S CB holds two states and
-// the token CBs two tokens, so the reader lands the next unit's state and first token while the compute runs this
-// unit.
+// k rows, the slice's part of the v row, g, beta, and the slice's columns of the state. When a core runs several
+// units, the S CB holds two states and the token CBs two tokens, so the reader lands the next unit's state and first
+// token while the compute runs this unit.
 //
 // Source layout: the layer's own tensors, TILE, interleaved, 32x32 tiles of bf16 or fp32.
 //   q, k [B, T, H, K]: head kh's row of token (b, t) is row kh % 32 of tile row kh / 32; the page of its ki-th K

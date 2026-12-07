@@ -77,7 +77,7 @@ void kernel_main() {
             // decode_token pops the token's inputs and S_cur (pop_inputs = true); S_next is intentionally left in its
             // CB: the next iteration reads it as S_cur. The ring (S, then s2 / s3 alternating) is the CB header's.
             // The update pass runs four state tiles per acquire, and one K row per acquire on the last token, so the
-            // writer starts on the final state a row earlier. S holds two states, so its matmul view is synced.
+            // writer starts on the final state a row earlier. S can hold two states, so its matmul view is synced.
             gdn_decode::decode_token<Kt, Vs, /*FuseReadVector=*/true, norm>(
                 tcb,
                 cb::state_cur(t),
