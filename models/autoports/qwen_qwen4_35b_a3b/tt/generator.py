@@ -562,6 +562,7 @@ class Qwen4Generator:
         rings = st.ple_rings
         xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
         top = self.ds
+        top.keep_shared = True  # the lanes' sync block stays resident: every stack's programs use it
         top.park_l1()
         try:
             for bk in self.buckets[:-1]:
@@ -579,6 +580,7 @@ class Qwen4Generator:
                         os.environ.pop("QMK_GR_XL", None)
                     else:
                         os.environ["QMK_GR_XL"] = env_old
+                ds.keep_shared = True
                 ds.park_l1()
                 self.stacks[bk] = ds
                 self.dram_gb[f"decode_b{bk}"] = _dram_gb(self.mesh)

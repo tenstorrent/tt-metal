@@ -244,8 +244,14 @@ class DecodeStack:
 
     # ---------------------------------------------------------------------------------------------- L1 park / restore
     def l1_tensors(self) -> list:
-        """every L1 tensor the stack's programs use (programs' io, deduplicated; the pools are shared between programs)"""
+        """every L1 tensor the stack's programs use (programs' io, deduplicated; the pools are shared between programs).
+        keep_shared (set by the generator with several decode buckets): not the all-reduce lanes' sync block
+        (far_stage._SYNC), which every program of every stack shares (monotonic counters): it stays resident"""
         out, seen = [], set()
+        if getattr(self, "keep_shared", False):
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage
+
+            seen |= {id(t) for t in far_stage._SYNC.values()}
         for p in self.programs:
             for t in p.io:
                 try:
