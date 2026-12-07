@@ -188,3 +188,6 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   LightX2V twin on its own box and sends clip paths; read them by RULE.txt against arm L, say whether the noise
   is the same, post `ROWS eros-adapters serving twin`); VBench rows of `score1442` (`vbtable1442.py`).
 - The hand-off message draft is `state/runs/5296/message.md`; `mk_result.py` beside it.
+- 14:08 PST: the build ended rc 0 (`COMMIT.build` 74d30a3909cd); the sequencer made the link (ledger entry
+  7963, ends 12-10 14:08 PST) and chain cC3 submitted broker job 673 (arm L3). The hand-off of run 5315 is
+  `state/runs/5315/result.json`, built by `mk_result.py` there from `message.md` (copy both forward).
