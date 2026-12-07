@@ -70,6 +70,11 @@ ap.add_argument(
     "--routings", type=int, default=44, help="with --real_routing: this many real routings, then 4 synthetic edge cases"
 )
 ap.add_argument(
+    "--edges_first",
+    action="store_true",
+    help="with --real_routing: run the 4 synthetic edge cases (A = 1 first) before the real routings (a silicon smoke starts with the smallest case)",
+)
+ap.add_argument(
     "--time",
     type=int,
     default=0,
@@ -293,6 +298,8 @@ try:
     )  # routing of the R live rows only: exactly n distinct local experts (n <= 8 R)
     if a.real_routing:
         cases = real_cases(a.real_routing, R, a.routings, geo)
+        if a.edges_first:
+            cases = cases[-4:] + cases[:-4]
     else:
         cases = [
             (f"active{n}",) + es.route_active(g, geo_r, n) + (geo.local_lo,)
