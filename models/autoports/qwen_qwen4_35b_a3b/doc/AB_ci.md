@@ -138,6 +138,68 @@ Agentic-profile dry run alone (single leg, no new wiring needed):
 ## min_ram_gb (to be measured)
 min_ram_gb 96 (tti 6fa4d4eb / 91263657) was set from a host (p03t02 offers 109 GB), not from the model: UNMEASURED. The host-RAM sampler (am 7bdb4d3f: MemTotal - MemAvailable every 10 s, peak and start value printed when Run tests ends) first runs in the DeepSWE-113 shards (am 8a60630c; server + 8 agent/verifier containers, the heaviest load). Rule: min_ram_gb = ceil(1.15 x max over the shards of (peak - start)); above 109 GB p03t02 drops out until rebooted. Runs before 7bdb4d3f (#14, #19, benchmarks 47847381192) logged no RAM reading beyond setup_host's free RAM at start.
 
+## Running in Shield (tt-shield "On dispatch")
+
+Prepared, not run: we may not dispatch tt-shield; the user does. tti branch mvasiljevic/qwen4-ab-profiles 902e2aed.
+
+What our side now provides (tti 902e2aed):
+- Three serving profiles of the same code_path with distinct impl names, the pattern of qwen36_blackhole /
+  qwen36_blackhole_vlm in tti workflows/model_spec.py (~line 373-390: same tt-metal code, distinct impl_id only so the
+  profiles of one (model, device) do not collide): qwen4-35b-a3b-qb2 (default_impl, 16 seats, 262K),
+  qwen4-35b-a3b-qb2-agentic (8 seats, 262K), qwen4-35b-a3b-qb2-1m (1 seat, 1M).
+- Each carries only its part of the evals (spec metadata eval_config_variant -> EVAL_CONFIG_VARIANTS): 16-seat GPQA-198,
+  agentic DeepSWE, 1M none. So no profile repeats GPQA; tests/workflows/test_eval_config_variants.py covers the split.
+- .github/workflows/models-ci-config.json: Qwen/Qwen4-35B-A3B with three implementations (vLLM, P300X2, schedule
+  release only; nightly would cost ~3 QB2 runner-hours x 3 every night, too much for 7 shared hosts). Valid against the
+  schema (the "Validate Models CI Config" check, run locally). tt-shield's generate_ci_matrix.py (run locally on this
+  config, schedule release) makes three leaves on P300X2 / bh-qb-ge, one job each (leaf_slug keeps impls apart).
+- The specs are dev-catalog only; Shield runs run.py with --dev-mode (dev catalog) and determine_server_type.py with
+  MODEL_SPECS_ENV=dev, so no prod spec is needed. models-ci-config is read only by scheduled runs (dynamic-workflow.yml),
+  not by On dispatch.
+
+On dispatch inputs (one dispatch = one impl; the user dispatches):
+| input | value |
+|---|---|
+| custom-model | Qwen/Qwen4-35B-A3B |
+| runner-label | bh-qb-ge |
+| device-type | p300x2 |
+| docker-image | the agentic-models vllm-server image of the release (ghcr.io/tenstorrent/agentic-models/vllm-server:<tag>; NEW IMAGE TBD). Required: it skips Shield's build (resolve-shas and build-tt-inference-server are skipped), and Shield's own build has no agentic-models package (qwen4_vllm_shim) nor our tt-metal model code |
+| tt-metal-git-ref | the image's tt-metal commit (TBD; informational when docker-image is set) |
+| vllm-git-ref | the image's vllm-tt-plugin / vLLM commit (TBD; informational when docker-image is set) |
+| inference-server-git-ref | mvasiljevic/qwen4-ab-profiles at a fixed SHA (TBD, >= 902e2aed); --dev-mode mounts this checkout's server code over the image's |
+| workflow | release |
+| impl-of-model | default (= qwen4-35b-a3b-qb2, the spec's default_impl). The agentic and 1m impls are not in tt-shield's impl-of-model choice list: adding qwen4-35b-a3b-qb2-agentic and qwen4-35b-a3b-qb2-1m there is a tt-shield change only the user can make |
+| run-full-evals | false = GPQA-198 (no CI limit) and, on the agentic impl, DeepSWE CI-4; true on the agentic impl = all 113 DeepSWE tasks at 4 trials at once (the shard env is not settable from Shield) |
+
+What a default-impl Shield release covers: the 16-seat 262K benchmark sweep (128..131072 in, 1 and max-fitting users,
+the 4K/32K x 1024 rows, 256K at 1 and 2 users) and GPQA-198. It does not cover DeepSWE (agentic impl), the 512K / 1M
+rows (1m impl), and its 1-user rows run on the 16-seat server (~83 tok/s/user on 19dab245412); the ~150 tok/s 1-user
+rows show in the 1m impl's report. Shield reports per impl: the best-per-row merge over profiles exists only in our CI.
+- Agentic impl release: its benchmark sweep (release always runs benchmarks; no per-spec switch), then DeepSWE.
+- 1m impl release: benchmarks only (evals no-op). Needs the long1m / 8-bit table merge before its server starts.
+- A scheduled release would list all three as separate jobs, but scheduled runs build Shield's own image from the
+  scheduled tt-metal / vLLM refs, which lacks our package and model code, so they fail for this model until the model
+  is in tt-metal main and the image carries the agentic-models package. Until then: one manual On dispatch per profile,
+  with docker-image set.
+
+Expected wall time per dispatch (cold host: checkpoint 114 GB download + ~29 min cache build, ~45-60 min before the
+first request; warm ~10 min):
+- default: start + benchmarks ~90 min + GPQA-198 ~75 min = ~3.5-4 h cold.
+- agentic: start + 8-seat sweep ~75 min + DeepSWE-4 ~45 min = ~3 h cold; with run-full-evals all 113 tasks ~6-7 h more.
+- 1m: start + sweep at 1 user + 256K / 512K / 1M rows = ~2-3 h (estimate, 1M prefill not yet measured served).
+All within On dispatch's 1080-min test timeout.
+
+Gaps we cannot close:
+- impl-of-model choice list (tt-shield): agentic and 1m impls not selectable by On dispatch until the user adds them.
+- Image pull: the agentic-models vllm-server package is not public (anonymous token 401). Shield logs in to ghcr with
+  tt-shield's GITHUB_TOKEN; it can pull only if the package grants tt-shield read access (package settings, an admin) or
+  the runner already has the image cached (Shield then uses the local copy). Unverified.
+- Disk: Shield uses /localdev/persistent-volume (no /mnt/MLPerf on the QB2 hosts, judged from 67 job logs) on the
+  root disk, ~230 GB for checkpoint + caches; hosts with ~220 GB free (p02t02, p04t05) can fail. Shield has no host
+  precheck or retry, so a dispatch can land on a wedged or full host.
+- Scheduled release: see above (Shield's own image).
+- workflow=agentic is not a Shield workflow option; DeepSWE runs only inside release.
+
 ## QB2 CI runners (bh-qb-ge), from job logs
 
 From every readable manual-qb2-vllm-test job log, 2026-11-30 .. 12-07 (57 test jobs, all actors; the runner list API
