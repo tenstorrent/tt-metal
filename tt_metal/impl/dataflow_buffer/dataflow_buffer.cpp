@@ -612,7 +612,7 @@ static uint32_t dfb_packets_per_txn(const DataflowBufferImpl& dfb, bool is_produ
 struct DfbSideTensors {
     // Every tensor is DRAM-interleaved with one entry per page, so the ring can be bank-major.
     bool dram_entry_pages = false;
-    // Some tensor's pages are not consecutive in memory, so one transaction cannot move a whole block.
+    // Some interleaved tensor has one entry of more than 32 bytes per page and its pages are not back to back.
     bool spread_pages = false;
 };
 static DfbSideTensors dfb_dm_side_tensors(
@@ -620,10 +620,12 @@ static DfbSideTensors dfb_dm_side_tensors(
     const tt::tt_metal::detail::ProgramImpl& program,
     const DataflowBufferImpl& dfb,
     bool is_producer,
-    uint32_t num_dram_banks) {
+    uint32_t num_dram_banks,
+    uint32_t entry_size) {
     const auto& hal = MetalContext::instance(dfb.get_context_id()).hal();
     const uint16_t side_mask = is_producer ? dfb.config.producer_risc_mask : dfb.config.consumer_risc_mask;
-    const bool entry_fills_page = 2u * dfb.config.entry_size > hal.get_alignment(HalMemType::DRAM);
+    // Entries of 32 bytes or less never move one per transaction
+    const bool entry_fills_page = 2u * entry_size > hal.get_alignment(HalMemType::DRAM);
     DfbSideTensors side{};
     bool any_kernel = false;
     bool all_dram_entry_pages = true;
@@ -665,9 +667,9 @@ static DfbSideTensors dfb_dm_side_tensors(
                 const bool dram = spec != nullptr && spec->memory_config().buffer_type() == BufferType::DRAM;
                 const bool interleaved = spec == nullptr || !spec->memory_config().is_sharded();
                 const uint32_t alignment = hal.get_alignment(dram ? HalMemType::DRAM : HalMemType::L1);
-                const bool entry_page = page_known && spec->compute_page_size_bytes() <= dfb.config.entry_size &&
-                                        tt::align(spec->compute_page_size_bytes(), alignment) ==
-                                            tt::align(dfb.config.entry_size, alignment);
+                const bool entry_page =
+                    page_known && spec->compute_page_size_bytes() <= entry_size &&
+                    tt::align(spec->compute_page_size_bytes(), alignment) == tt::align(entry_size, alignment);
                 all_dram_entry_pages &= dram && interleaved && entry_page;
                 const bool consecutive =
                     dram && num_dram_banks <= 1u && (!page_known || spec->compute_page_size_bytes() % alignment == 0u);
@@ -685,22 +687,23 @@ static constexpr const char* DFB_PAGE_ORDER_ONLY_DEFINE = "DFB_PAGE_ORDER_ONLY";
 // Picks the ring order and how each implicit-sync BLOCKED DM side moves a block. Bank-major (a block stored one DRAM
 // bank chunk after the other, one NoC transaction per bank) only when the host is sure every such side moves
 // DRAM-interleaved tensors with one entry per page, on a device with more than one DRAM bank. Anything else keeps
-// page order. A side whose tensor's pages are not consecutive in memory moves one entry per transaction, every other
-// side one transaction per block.
+// page order. A side whose kernel binds an interleaved tensor with one entry of more than 32 bytes per page moves one
+// entry per transaction, unless its pages sit back to back. Every other side moves a block in one transaction.
 static void dfb_choose_block_layout(
     const std::vector<std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>>& kernels,
     const tt::tt_metal::detail::ProgramImpl& program,
     DataflowBufferImpl& dfb,
-    uint32_t num_dram_banks) {
+    uint32_t num_dram_banks,
+    uint32_t entry_size) {
     const auto& hal = MetalContext::instance(dfb.get_context_id()).hal();
     const DataflowBufferConfig& config = dfb.config;
     const bool producer_blocked = dfb_dm_side_implicit_blocked(dfb, /*is_producer=*/true);
     const bool consumer_blocked = dfb_dm_side_implicit_blocked(dfb, /*is_producer=*/false);
     const DfbSideTensors producer_tensors =
-        producer_blocked ? dfb_dm_side_tensors(kernels, program, dfb, /*is_producer=*/true, num_dram_banks)
+        producer_blocked ? dfb_dm_side_tensors(kernels, program, dfb, /*is_producer=*/true, num_dram_banks, entry_size)
                          : DfbSideTensors{};
     const DfbSideTensors consumer_tensors =
-        consumer_blocked ? dfb_dm_side_tensors(kernels, program, dfb, /*is_producer=*/false, num_dram_banks)
+        consumer_blocked ? dfb_dm_side_tensors(kernels, program, dfb, /*is_producer=*/false, num_dram_banks, entry_size)
                          : DfbSideTensors{};
     // The other end of such a side may be a Tensix side that looks tiles up (not trisc3), or a STRIDED DM side that
     // also moves through implicit sync.
@@ -719,7 +722,7 @@ static void dfb_choose_block_layout(
     // A ring that borrows a tensor's memory, shares its memory with another DFB or relays a pipe keeps page order.
     const bool bank_major = ends_supported && num_dram_banks > 1u && num_dram_banks <= 0xFFu && !dfb.borrows_memory() &&
                             !dfb.alias_primary_id.has_value() && dfb.alias_secondary_ids.empty() && !config.is_relay &&
-                            config.entry_size % hal.get_alignment(HalMemType::DRAM) == 0u &&
+                            entry_size % hal.get_alignment(HalMemType::DRAM) == 0u &&
                             (!producer_blocked || producer_tensors.dram_entry_pages) &&
                             (!consumer_blocked || consumer_tensors.dram_entry_pages);
     dfb.block_banks = static_cast<uint8_t>(bank_major ? num_dram_banks : 1u);
@@ -2664,7 +2667,7 @@ void ProgramImpl::finalize_single_dfb_config(
     std::shared_ptr<DataflowBufferImpl>& dfb, const CoreCoord& core, bool core_has_remapper) {
     const auto& config = dfb->config;
     std::vector<DFBRiscConfig> new_hw_risc_configs;
-    dfb_choose_block_layout(kernels_, *this, *dfb, dfb_num_dram_banks(context_id_));
+    dfb_choose_block_layout(kernels_, *this, *dfb, dfb_num_dram_banks(context_id_), config.entry_size);
 
     // Finds the DfbGroup whose hw_risc_configs match new_hw_risc_configs (creating one
     // if none exists), extends its core_ranges to include `core`, and appends an
@@ -3408,12 +3411,13 @@ void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& o
 
     for (const auto& o : overrides) {
         auto dfb = get_dataflow_buffer(o.dfb_id);
-        dfb->update_size(o.entry_size, o.num_entries);
         if (dfb->configs_finalized) {
-            // The block layout depends on entry_size: choose it again and recompute the txn descriptors with it.
-            dfb_choose_block_layout(kernels_, *this, *dfb, dfb_num_dram_banks(context_id_));
-            dfb->update_size(o.entry_size, o.num_entries);
+            // The block layout depends on entry_size: choose it for the new size before update_size checks the size
+            // and recomputes the txn descriptors with it.
+            dfb_choose_block_layout(
+                kernels_, *this, *dfb, dfb_num_dram_banks(context_id_), o.entry_size.value_or(dfb->config.entry_size));
         }
+        dfb->update_size(o.entry_size, o.num_entries);
     }
 
     invalidate_dataflow_buffer_allocation();
