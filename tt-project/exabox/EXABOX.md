@@ -551,3 +551,11 @@ size of the gap to blx04 (9-13% per step) and in line with the step time rising 
 over six clips). An earlier version of this page said the clocks stayed at 1350 MHz while job 240095 ran: that
 came from the samples before its timed clips. Not measured: what lowers the clock (temperature, power or a
 firmware limit) and whether blx04's chips do the same under this load.
+
+## CPU-only reference renders of the authors' code (`--ref-render`, tasks #1417 and #1420, 2026-12-06)
+
+- `fh-submit.sh --mode cpu --ref-render --time MIN` takes up to 480 minutes (never 20) for one clip's CPU-only render with
+  the authors' code: FastH3's own setting of 23:35 PST 12-06 in the charter's exabox line, which the user can set back.
+  Every other job keeps the 30-minute limit. The job name gets the prefix `ref-`; a third node for such jobs is refused.
+- The job saves its state after each forward, so a requeued or cut job resumes; a partition's own limit still binds
+  (bh_110a_sc16: 6 h). Test: `tt-project/exabox/test_refrender_time.sh` (CPU-only).

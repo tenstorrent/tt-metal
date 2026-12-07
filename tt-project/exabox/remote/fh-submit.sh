@@ -29,21 +29,25 @@
 #     never runs beside a timed device job. No --cpus-per-task or --mem: this cluster's nodes are configured as
 #     cpu=1,mem=1M and it refuses both ("Requested node configuration is not available", sbatch --test-only 11-27)
 # usage: fh-submit.sh --mode build|device|cpu --dir <job dir> --trees A[,B] [--node N|auto] [--time MIN] [--name S]
-#                     [--part P] [--prewarm] [--purpose "text"]      (--trees: not for a cpu job)
+#                     [--part P] [--prewarm] [--purpose "text"] [--ref-render]     (--trees: not for a cpu job)
 #        fh-submit.sh --check --mode device [--node N,N|auto]     read-only: which candidates take a job now
 # prints "job=<id> node=<node>" as soon as the job is queued; exit 3 = our jobs already use 4 other nodes,
 # 4 = no usable node, 5 = bad call, 2 = sbatch failed. Every submit, cancel and end is a line in $F/alloc.log.
 set -o pipefail
 . "$(dirname "$(readlink -f "$0")")/fh-lib.sh"
-CHECK=0; MODE=; DIR=; TREES=; NODE=auto; MIN=; NAME=job; PART=$FH_PART; PREWARM=0; PURPOSE=
+CHECK=0; MODE=; DIR=; TREES=; NODE=auto; MIN=; NAME=job; PART=$FH_PART; PREWARM=0; PURPOSE=; REF=0
 while [ $# -gt 0 ]; do case $1 in
   --mode) MODE=$2; shift 2;; --dir) DIR=$2; shift 2;; --trees) TREES=$2; shift 2;; --node) NODE=$2; shift 2;;
   --time) MIN=$2; shift 2;; --name) NAME=$2; shift 2;; --part) PART=$2; shift 2;; --prewarm) PREWARM=1; shift;;
-  --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
+  --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; --ref-render) REF=1; shift;; *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
 # device jobs: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources); never 20
 # for any job (R-378b, user msg #945: no 1200 s setting); builds at most 30
 case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=30; MIN=${MIN:-30};; cpu) MAX=30; MIN=${MIN:-10}; TREES=${TREES:-none};;
   *) echo "[fh-submit] --mode build|device|cpu"; exit 5;; esac
+# --ref-render (cpu jobs only): a CPU-only reference render of the authors' code may last up to 480 min per clip, its
+# state saved after each forward, on at most 2 of the nodes (charter Resources, FastH3's own setting of 23:35 PST
+# 12-06, tasks #1417 and #1420); its job name starts with ref-, which is how the 2 nodes are counted
+if [ $REF = 1 ]; then [ "$MODE" = cpu ] || { echo "[fh-submit] --ref-render is for a cpu job"; exit 5; }; MAX=480; NAME=ref-${NAME#ref-}; fi
 case $MIN in ''|*[!0-9]*) echo "[fh-submit] --time takes whole minutes"; exit 5;; esac
 [ "$MIN" -ge 1 ] && [ "$MIN" -le $MAX ] && [ "$MIN" != 20 ] || { echo "[fh-submit] refused: --time $MIN (a $MODE job gets 1-$MAX min, never 20; split a longer run into jobs)"; exit 5; }
 [ "$PART" != bh_sc36_2 ] || { echo "[fh-submit] refused: bh_sc36_2 is not ours to use"; exit 5; }
@@ -154,6 +158,10 @@ if [ $MODE = device ] && [ "$MIN" -lt 30 ] && { [ -e $F/long-repeat.on ] || [ -e
   if [ -n "$last" ] && grep -q '^JOB_RC=75 ' $last && [ -e ${last%.rc}.out ]; then
     echo "[fh-submit] this run's last job was cut by its $MIN min limit (exit 75): this one gets 30 min"; MIN=30
   fi
+fi
+if [ $REF = 1 ]; then  # reference renders of ours on other nodes, running (%N) or pending (%n, the node asked for)
+  refn=$(squeue -h -u $USER -o '%j|%N|%n' | awk -F'|' -v p="$pick" '$1 ~ /^smarton-fasth3-ref-/ { n = ($2 != "" ? $2 : $3); if (n != p) print n }' | sort -u | grep -c .)
+  [ "$refn" -lt 2 ] || { echo "[fh-submit] refused: our reference renders already use 2 other nodes (at most 2, charter Resources)"; exit 3; }
 fi
 export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAME FH_PREWARM=$PREWARM
 # no --propagate=NONE here: this cluster refuses such a submit ("Unspecified error"); fh-job.sbatch raises its own limits
