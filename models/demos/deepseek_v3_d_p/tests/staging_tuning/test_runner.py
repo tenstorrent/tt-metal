@@ -91,7 +91,8 @@ def test_compare_flags_each_mismatch():
 
 def test_parse_modes(expect_error):
     assert C.parse_modes("off, auto,0,12") == ["off", "auto", "0", "12"]
-    for bad in ("off,off", "-1", "max"):
+    assert C.parse_modes(str(R.MAX_STAGED_BLOCKS)) == [str(R.MAX_STAGED_BLOCKS)]
+    for bad in ("off,off", "-1", "max", str(R.MAX_STAGED_BLOCKS + 1)):
         with expect_error(AssertionError, "mode|repeated"):
             C.parse_modes(bad)
 

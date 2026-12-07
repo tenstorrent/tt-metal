@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from models.demos.deepseek_v3_d_p.tests.staging_tuning.replica import OpShape
+from models.demos.deepseek_v3_d_p.tests.staging_tuning.replica import MAX_STAGED_BLOCKS, OpShape
 
 TOPK = 2048
 K_CHUNK = 256  # the model's scaled-FP8 k_chunk (mla.py: 256 when it divides TOPK)
@@ -62,6 +62,7 @@ def parse_modes(modes: str) -> list[str]:
     out = [m.strip() for m in modes.split(",") if m.strip()]
     for m in out:
         assert m in ("off", "auto") or m.isdigit(), f"mode {m!r}: off, auto or a block count"
+        assert not m.isdigit() or int(m) <= MAX_STAGED_BLOCKS, f"mode {m!r}: at most {MAX_STAGED_BLOCKS} blocks"
     assert len(set(out)) == len(out), f"repeated modes in {modes!r}"
     return out
 

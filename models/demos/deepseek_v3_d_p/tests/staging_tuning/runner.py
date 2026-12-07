@@ -31,11 +31,11 @@ def _git(*args: str) -> str:
 class Revision:
     head: str
     dirty: bool
-    diff_sha256: str  # of `git diff HEAD` plus untracked file names under the op and this tool ("" when clean)
+    diff_sha256: str  # of `git diff HEAD` plus the porcelain status ("" when clean)
 
     @staticmethod
     def of_checkout() -> "Revision":
-        status = _git("status", "--porcelain", "--", "ttnn/cpp/ttnn/operations/transformer/sdpa", "models", "tt_metal")
+        status = _git("status", "--porcelain")  # the whole tree: the kernels include headers from all over it
         diff = _git("diff", "HEAD") + status if status else ""
         return Revision(
             head=_git("rev-parse", "HEAD").strip(),
