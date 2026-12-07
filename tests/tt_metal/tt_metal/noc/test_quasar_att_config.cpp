@@ -18,6 +18,7 @@
 #include "internal/tt-2xx/quasar/noc/att/configs/horizon_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h"
+#include "internal/tt-2xx/quasar/noc/att/configs/quasar_ttsim_8x4_att_config.h"
 
 namespace {
 
@@ -363,6 +364,89 @@ TEST(QuasarAttHorizonConfig, AddressesCarryTheSelectorAtBit26) {
     // A worker's own coordinate resolves to its selector (my_x/my_y from NOC_NODE_ID).
     EXPECT_EQ(noc_att::resolve_current(horizon_2x3_att_config::MAP, 1, 0).selector, 1u);
     EXPECT_EQ(noc_att::resolve_current(horizon_2x3_att_config::MAP, 1, 2).selector, 5u);
+}
+
+// ---------------------------------------------------------------------------
+// ttsim 8x4 map: the uncapped aether geometry over quasar_32_arch.yaml's tiles
+// ---------------------------------------------------------------------------
+
+TEST(QuasarAttTtsim8x4Config, WindowsHaveTheAetherUncappedGeometry) {
+    using noc_att::same_window;
+    constexpr const Window& dram = quasar_ttsim_8x4_att_config::DRAM_WINDOW;
+    constexpr const Window& aether_dram = quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW;
+    EXPECT_TRUE(
+        same_window(quasar_ttsim_8x4_att_config::LOCAL_WINDOW, quasar_aether_2x3_uncapped_att_config::LOCAL_WINDOW));
+    EXPECT_TRUE(
+        same_window(quasar_ttsim_8x4_att_config::REMOTE_WINDOW, quasar_aether_2x3_uncapped_att_config::REMOTE_WINDOW));
+    // The DRAM window differs only in where its rows start: after 35 remote rows, not 6.
+    EXPECT_EQ(dram.compare, aether_dram.compare);
+    EXPECT_EQ(dram.mask_bits, aether_dram.mask_bits);
+    EXPECT_EQ(dram.endpoint_shift, aether_dram.endpoint_shift);
+    EXPECT_EQ(dram.endpoint_size, aether_dram.endpoint_size);
+    EXPECT_EQ(dram.endpoint_table_offset, 36);
+    EXPECT_TRUE(dram.translate_address);
+    EXPECT_EQ(dram.local_address_limit(), 1ull << 30);
+
+    EXPECT_TRUE(
+        windows_disjoint(quasar_ttsim_8x4_att_config::LOCAL_WINDOW, quasar_ttsim_8x4_att_config::REMOTE_WINDOW));
+    EXPECT_TRUE(windows_disjoint(quasar_ttsim_8x4_att_config::LOCAL_WINDOW, dram));
+    EXPECT_TRUE(windows_disjoint(quasar_ttsim_8x4_att_config::REMOTE_WINDOW, dram));
+}
+
+TEST(QuasarAttTtsim8x4Config, EndpointWordsAreTheDescriptorsTiles) {
+    EXPECT_TRUE(all_unique(quasar_ttsim_8x4_att_config::ATT_WORKER_SELECTORS));
+    EXPECT_TRUE(all_unique(quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS));
+    // functional_workers 2-2..9-5, row-major: selector s is tile (2 + s % 8, 2 + s / 8).
+    for (std::uint32_t selector = 0; selector < 32; ++selector) {
+        const std::uint32_t word = ((2 + selector / 8) << 6) | (2 + selector % 8);
+        EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_WORKER_SELECTORS[selector], selector);
+        EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_WORKER_ENDPOINT_WORDS[selector], word) << "selector " << selector;
+        EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[selector], word) << "selector " << selector;
+    }
+    // dispatch: 10-1, 10-6, 1-6.
+    EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[32], (1 << 6) | 10);
+    EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[33], (6 << 6) | 10);
+    EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[34], (6 << 6) | 1);
+    // dram: 2-7, 4-0.
+    EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_DRAM_ENDPOINT_WORDS[0], (7 << 6) | 2);
+    EXPECT_EQ(quasar_ttsim_8x4_att_config::ATT_DRAM_ENDPOINT_WORDS[1], (0 << 6) | 4);
+}
+
+TEST(QuasarAttTtsim8x4Config, AddressesResolveInTheDescriptorsFrame) {
+    constexpr const noc_att::MapData& map = quasar_ttsim_8x4_att_config::MAP;
+    constexpr std::uint64_t remote = 0x1000000000ull;
+    using noc_att::Address;
+    using noc_att::WindowClass;
+    EXPECT_EQ(*Address::worker(2, 2, 0x1000).encode<quasar_ttsim_8x4_att_config::MAP>(), remote | 0x1000);
+    EXPECT_EQ(
+        *Address::worker(9, 5, 0x1000).encode<quasar_ttsim_8x4_att_config::MAP>(), remote | (31ull << 26) | 0x1000);
+    EXPECT_EQ(
+        *Address::dispatch(10, 1, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>(), remote | (32ull << 26) | 0x20);
+    EXPECT_EQ(*Address::dispatch(1, 6, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>(), remote | (34ull << 26) | 0x20);
+    // The interim Tensix dispatch tiles (TT_METAL_TENSIX_DISPATCH_CORES=1) are workers, at their worker selectors.
+    EXPECT_EQ(*Address::dispatch(9, 5, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>(), remote | (31ull << 26) | 0x20);
+    EXPECT_EQ(*Address::dispatch(9, 2, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>(), remote | (7ull << 26) | 0x20);
+    EXPECT_FALSE(Address::dispatch(2, 2, 0x20).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
+    EXPECT_EQ(*Address::dram(0, 0x16fe880).encode<quasar_ttsim_8x4_att_config::MAP>(), 0x14016fe880ull);
+    EXPECT_EQ(*Address::dram(1, 0x100).encode<quasar_ttsim_8x4_att_config::MAP>(), 0x1440000100ull);
+    EXPECT_EQ(*Address::local(0x523c0).encode<quasar_ttsim_8x4_att_config::MAP>(), 0x18000523c0ull);
+    // Out of the map: a tile outside the worker grid, a third DRAM channel, a transfer past a bank's 1 GiB.
+    EXPECT_FALSE(Address::worker(1, 2, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
+    EXPECT_FALSE(Address::worker(10, 5, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
+    EXPECT_FALSE(Address::dram(2, 0).encode<quasar_ttsim_8x4_att_config::MAP>().has_value());
+    EXPECT_FALSE(Address::dram(0, (1ull << 30) - 4).encode<quasar_ttsim_8x4_att_config::MAP>(8).has_value());
+
+    // The frames coincide, so a tile finds itself from NOC_NODE_ID with no offset.
+    EXPECT_EQ(map.node_id_offset_x, 0u);
+    EXPECT_EQ(map.node_id_offset_y, 0u);
+    EXPECT_EQ(noc_att::resolve_current(map, 2, 2).selector, 0u);
+    EXPECT_EQ(noc_att::resolve_current(map, 9, 5).selector, 31u);
+    EXPECT_EQ(noc_att::resolve_current(map, 9, 5).window, WindowClass::Worker);
+    EXPECT_EQ(noc_att::resolve_current(map, 10, 6).selector, 33u);
+    EXPECT_EQ(noc_att::resolve_current(map, 10, 6).window, WindowClass::FullTile);
+    EXPECT_EQ(noc_att::resolve_current(map, 4, 0).selector, 1u);
+    EXPECT_EQ(noc_att::resolve_current(map, 4, 0).window, WindowClass::Dram);
+    EXPECT_FALSE(noc_att::resolve_current(map, 1, 1).valid);
 }
 
 }  // namespace

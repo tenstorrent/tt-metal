@@ -23,6 +23,7 @@
 #include "internal/tt-2xx/quasar/noc/att/configs/horizon_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h"
+#include "internal/tt-2xx/quasar/noc/att/configs/quasar_ttsim_8x4_att_config.h"
 
 namespace tt::tt_metal::quasar_att {
 
@@ -39,11 +40,12 @@ inline constexpr MapInfo MAPS[] = {
      "NOC_ATT_CONFIG_QUASAR_AETHER_2X3_UNCAPPED",
      quasar_aether_2x3_uncapped_att_config::MAP},
     {"horizon_2x3", "NOC_ATT_CONFIG_HORIZON_2X3", horizon_2x3_att_config::MAP},
+    {"quasar_ttsim_8x4", "NOC_ATT_CONFIG_QUASAR_TTSIM_8X4", quasar_ttsim_8x4_att_config::MAP},
 };
 
 /// Names accepted by TT_METAL_NOC_ATT, for diagnostics (keep in step with MAPS).
 inline constexpr std::string_view KNOWN_MAP_NAMES =
-    "grendel_qsr1, quasar_aether_2x3, quasar_aether_2x3_uncapped or horizon_2x3";
+    "grendel_qsr1, quasar_aether_2x3, quasar_aether_2x3_uncapped, horizon_2x3 or quasar_ttsim_8x4";
 
 /// @brief The registry row for @p name, or nullptr for an unknown map.
 constexpr const MapInfo* find_map(std::string_view name) {
@@ -65,6 +67,7 @@ constexpr const MapInfo* find_map(std::string_view name) {
 ///   (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1).
 /// - horizon_2x3: 64 MiB.
 /// - grendel_qsr1: 8 GiB, larger than the descriptor's DRAM view.
+/// - quasar_ttsim_8x4: 1 GiB, the DRAM the soc descriptor declares.
 constexpr std::uint64_t dram_window_local_address_limit(const MapInfo& info) {
     return noc_att::map_window(info.map, noc_att::WindowClass::Dram).local_address_limit();
 }
@@ -140,6 +143,10 @@ static_assert(worker_banks_form_selector_run(
 static_assert(!worker_banks_form_selector_run(
     find_map("grendel_qsr1")->map, detail::row_major_workers<28>(/*x0=*/2, /*x1=*/8, /*y0=*/2)));
 
+// quasar_ttsim_8x4 numbers the same workers the same way, in the descriptor's frame.
+static_assert(worker_banks_form_selector_run(
+    find_map("quasar_ttsim_8x4")->map, detail::row_major_workers<32>(/*x0=*/2, /*x1=*/9, /*y0=*/2)));
+
 constexpr bool every_map_dram_banks_form_selector_run() {
     for (const MapInfo& info : MAPS) {
         if (!dram_banks_form_selector_run(info.map, static_cast<std::uint32_t>(info.map.dram_selectors.size()))) {
@@ -164,5 +171,8 @@ static_assert(
 static_assert(
     dram_window_local_address_limit(*find_map("grendel_qsr1")) == (std::uint64_t{8} << 30),
     "grendel_qsr1 DRAM window expected to carry 8 GiB of local address");
+static_assert(
+    dram_window_local_address_limit(*find_map("quasar_ttsim_8x4")) == (std::uint64_t{1} << 30),
+    "quasar_ttsim_8x4 DRAM window must carry the 1 GiB of local address the soc descriptor declares");
 
 }  // namespace tt::tt_metal::quasar_att

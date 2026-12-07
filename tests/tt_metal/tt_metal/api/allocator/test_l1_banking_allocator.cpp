@@ -28,6 +28,7 @@
 #include "internal/tt-2xx/quasar/noc/att/configs/grendel_qsr1_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h"
+#include "internal/tt-2xx/quasar/noc/att/configs/quasar_ttsim_8x4_att_config.h"
 
 using namespace tt::tt_metal;
 namespace unit_tests::test_l1_banking_allocator {
@@ -115,6 +116,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, L1BanksAreInRowMajorOrderWithAtt) {
         map = &quasar_aether_2x3_att_config::MAP;
     } else if (map_name == "quasar_aether_2x3_uncapped") {
         map = &quasar_aether_2x3_uncapped_att_config::MAP;
+    } else if (map_name == "quasar_ttsim_8x4") {
+        map = &quasar_ttsim_8x4_att_config::MAP;
     }
     ASSERT_NE(map, nullptr) << "unknown ATT map " << map_name;
     std::vector<uint32_t> selectors;

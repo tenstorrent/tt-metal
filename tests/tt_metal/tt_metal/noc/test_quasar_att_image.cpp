@@ -20,6 +20,7 @@
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/grendel_qsr1_att_data.h"
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_aether_2x3_att_data.h"
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_aether_2x3_uncapped_att_data.h"
+#include "internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_ttsim_8x4_att_data.h"
 
 namespace {
 
@@ -248,6 +249,60 @@ TEST(QuasarAttImageAetherUncapped, EndpointEntriesMatchTheConfigTables) {
     }
     EXPECT_EQ(seen_full_tile, full_tile_count);
     EXPECT_EQ(seen_dram, dram_count);
+}
+
+// ---------------------------------------------------------------------------
+// ttsim 8x4 compact program vs its configuration
+// ---------------------------------------------------------------------------
+
+TEST(QuasarAttImageTtsim8x4, MaskEntriesMatchTheConfigWindows) {
+    const noc_att::Program& program = quasar_ttsim_8x4_att_program::PROGRAM_IMAGE;
+    const Window* const windows[] = {
+        &quasar_ttsim_8x4_att_config::LOCAL_WINDOW,
+        &quasar_ttsim_8x4_att_config::REMOTE_WINDOW,
+        &quasar_ttsim_8x4_att_config::DRAM_WINDOW,
+    };
+    ASSERT_EQ(program.mask_count, 3u);
+    for (std::uint32_t slot = 0; slot < program.mask_count; ++slot) {
+        SCOPED_TRACE(slot);
+        const Window& window = *windows[slot];
+        EXPECT_EQ(program.masks[slot].slot, slot);
+        EXPECT_EQ(program.masks[slot].window.compare, window.compare);
+        EXPECT_EQ(program.masks[slot].bar, 0u);
+        NOC_ADDRESS_TRANSLATION_TABLE_MASK_TABLE_ENTRY_reg_u decoded;
+        decoded.val = noc_att::mask_entry_control_word(program.masks[slot].window);
+        EXPECT_EQ(decoded.f.mask, window.mask_bits);
+        EXPECT_EQ(decoded.f.ep_id_idx, window.endpoint_shift);
+        EXPECT_EQ(decoded.f.ep_id_size, window.endpoint_size);
+        EXPECT_EQ(decoded.f.table_offset, window.endpoint_table_offset);
+        EXPECT_EQ(decoded.f.translate_addr, 1u);
+    }
+    EXPECT_EQ(program.local_endpoint_index, quasar_ttsim_8x4_att_config::LOCAL_WINDOW.endpoint_table_offset);
+}
+
+// Rows 1..37, each once: 32 workers, 3 dispatch engines, 2 DRAM channels. Row 0 is the replay's.
+TEST(QuasarAttImageTtsim8x4, EndpointEntriesAreTheMapsTilesAtConsecutiveRows) {
+    const noc_att::Program& program = quasar_ttsim_8x4_att_program::PROGRAM_IMAGE;
+    ASSERT_EQ(program.endpoint_count, 37u);
+    for (std::uint32_t i = 0; i < program.endpoint_count; ++i) {
+        const noc_att::EndpointEntry& entry = program.endpoints[i];
+        EXPECT_EQ(entry.index, i + 1);
+        const std::uint32_t word = (std::uint32_t{entry.y} << 6) | entry.x;
+        if (i < 35) {
+            EXPECT_EQ(word, quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[i]) << "remote selector " << i;
+        } else {
+            EXPECT_EQ(word, quasar_ttsim_8x4_att_config::ATT_DRAM_ENDPOINT_WORDS[i - 35]) << "dram selector " << i - 35;
+        }
+    }
+    // Spot checks against quasar_32_arch.yaml, independent of the configuration's tables.
+    EXPECT_EQ(program.endpoints[0].x, 2);  // worker 2-2
+    EXPECT_EQ(program.endpoints[0].y, 2);
+    EXPECT_EQ(program.endpoints[31].x, 9);  // worker 9-5
+    EXPECT_EQ(program.endpoints[31].y, 5);
+    EXPECT_EQ(program.endpoints[34].x, 1);  // dispatch 1-6
+    EXPECT_EQ(program.endpoints[34].y, 6);
+    EXPECT_EQ(program.endpoints[35].x, 2);  // dram 2-7
+    EXPECT_EQ(program.endpoints[35].y, 7);
 }
 
 }  // namespace
