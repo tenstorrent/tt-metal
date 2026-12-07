@@ -419,6 +419,34 @@ def _plant_mish_large_negatives(src_A: torch.Tensor) -> torch.Tensor:
     return flat.view(src_A.shape)
 
 
+# Largest ULP error of tanhshrink against the golden (measured 1 and 13 over every bf16 input and
+# 65536 fp32 inputs).
+TANHSHRINK_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 13}
+
+# Tanhshrink inputs at the |x| = 1 path switch, around the fp32 clamp at |x| = 9, huge and infinite.
+TANHSHRINK_SPECIAL_VALUES = (
+    1.0,
+    -1.0,
+    9.0,
+    -9.0,
+    9.0625,
+    -9.0625,
+    1.0e5,
+    -1.0e5,
+    math.inf,
+    -math.inf,
+)
+
+
+def _plant_tanhshrink_special_values(src_A: torch.Tensor) -> torch.Tensor:
+    flat = src_A.flatten().clone()
+    n = len(TANHSHRINK_SPECIAL_VALUES)
+    flat[:n] = torch.tensor(TANHSHRINK_SPECIAL_VALUES, dtype=torch.float32).to(
+        flat.dtype
+    )
+    return flat.view(src_A.shape)
+
+
 def prepare_inputs_for_operation(
     src_A: torch.Tensor,
     mathop: MathOperation,
@@ -599,9 +627,10 @@ def prepare_inputs_for_operation(
         MathOperation.I0,
         MathOperation.Erf,
         MathOperation.Erfc,
+        MathOperation.Tanhshrink,
     ):
         # for_op spans softplus' t < -5 tail and linear threshold, softsign's [-5, 5], i0's
-        # |x| <= 3.75 fit and erf / erfc's [-3, 3].
+        # |x| <= 3.75 fit, erf / erfc's [-3, 3] and tanhshrink's [-5, 5].
         spec = for_op(mathop, input_format).spec_A
         min_val = spec.low
         max_val = spec.high
@@ -609,6 +638,8 @@ def prepare_inputs_for_operation(
         src_A = src_A.to(torch_format)
         if mathop == MathOperation.Erf:
             src_A = _plant_erf_special_values(src_A)
+        if mathop == MathOperation.Tanhshrink:
+            src_A = _plant_tanhshrink_special_values(src_A)
     elif mathop in ROUNDING_OPS:
         # [-10, 10] spans both signs so floor/ceil differ from trunc. Overlay op_edge_points()
         # so ties and integer knees are exact; a uniform draw does not hit them.
@@ -1685,6 +1716,7 @@ OP_CONFIGS = [
     # Reaches hardmish through SFPU_UNARY_INIT(hardmish), the Compute API's hardmish_tile_init.
     OpConfig(MathOperation.Hardmish, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Mish, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
+    OpConfig(MathOperation.Tanhshrink, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Clamp, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Neg, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     # p = 0 only (golden x * 2.0); seeding is test_dropout_reseed_quasar, p = 1 the fuser YAMLs.
@@ -2308,6 +2340,14 @@ def run_eltwise_unary_sfpu_quasar(
             assert (
                 worst <= budget
             ), f"accurate mish is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Tanhshrink:
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        budget = TANHSHRINK_MAX_ULP[formats.output_format]
+        assert (
+            worst <= budget
+        ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
