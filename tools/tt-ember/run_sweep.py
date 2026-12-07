@@ -84,6 +84,14 @@ from common import (  # noqa: E402
 AICLK_SETTLE_S = 5
 # long_matmul's kDestTileBudget: a block's M*N output tiles are held in DEST at once.
 DEST_BLOCK_TILES = 8
+# The blocked run naive_vs_blocked compares against when the sweep has none (the paper's Fig. 2).
+DEFAULT_BLOCK = (2, 4)
+
+
+def block_suffix(block: Tuple[int, int]) -> str:
+    """The run subdirectory suffix of a block size: "" for 1x1 (unblocked), else _b<M>x<N>."""
+    return "" if tuple(block) == (1, 1) else f"_b{block[0]}x{block[1]}"
+
 
 WORKLOADS = ("long_matmul", "ttnn_ops")
 MODES = ("updated", "legacy")
@@ -158,6 +166,12 @@ def _positive_int(path: Path, key: str, value) -> int:
     return int(value)
 
 
+def _non_negative_int(path: Path, key: str, value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value) or value < 0:
+        raise SystemExit(f"{path}: {key} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
 def _non_negative(path: Path, key: str, value: float) -> float:
     if not value >= 0:
         raise SystemExit(f"{path}: {key} must not be negative, got {value}")
@@ -199,7 +213,8 @@ def load_sweep(path: Path) -> Sweep:
             m, n, _k, _iters, _fixed = long_matmul_args(app_args)
         except ValueError as e:
             raise SystemExit(f"{path}: app_args: {e}")
-        power_cases = [int(c) for c in runs_cfg.get("power_cases", [0])]
+        # POWER_CASE 0 is a valid case, so only negatives and fractions are rejected here.
+        power_cases = [_non_negative_int(path, "runs.power_cases", c) for c in runs_cfg.get("power_cases", [0])]
         for c in power_cases:
             if c not in pc.POWER_CASE_SPECS:
                 raise SystemExit(f"{path}: unknown POWER_CASE {c}")
@@ -207,9 +222,13 @@ def load_sweep(path: Path) -> Sweep:
         for o in ops:
             if o not in pc.ALL_OPS:
                 raise SystemExit(f"{path}: unknown op {o!r}, expected one of {pc.ALL_OPS}")
-        blocks = [tuple(int(v) for v in b) for b in runs_cfg.get("blocks", [[1, 1]])]
+        blocks = []
+        for b in runs_cfg.get("blocks", [[1, 1]]):
+            if not isinstance(b, list):
+                raise SystemExit(f"{path}: runs.blocks entries must be [M, N] lists, got {b!r}")
+            blocks.append(tuple(_positive_int(path, "runs.blocks", v) for v in b))
         for b in blocks:
-            if len(b) != 2 or b[0] < 1 or b[1] < 1 or b[0] * b[1] > DEST_BLOCK_TILES:
+            if len(b) != 2 or b[0] * b[1] > DEST_BLOCK_TILES:
                 raise SystemExit(f"{path}: block must be [M, N] with 1 <= M*N <= {DEST_BLOCK_TILES}, got {b}")
             if (m // TILE) % b[0] or (n // TILE) % b[1]:
                 raise SystemExit(f"{path}: block {b} must divide the output tiles ({m // TILE} x {n // TILE})")
@@ -226,8 +245,9 @@ def load_sweep(path: Path) -> Sweep:
                     # Empty for 1x1, so a block size exported in the shell cannot leak in.
                     env["LONG_MATMUL_BLOCK_M"] = str(bm) if blocked else ""
                     env["LONG_MATMUL_BLOCK_N"] = str(bn) if blocked else ""
-                    suffix = f"_b{bm}x{bn}" if blocked else ""
-                    runs.append(RunSpec(f"{op}/{case_name}{suffix}", app_args, env, (bm, bn), case_name))
+                    runs.append(
+                        RunSpec(f"{op}/{case_name}{block_suffix((bm, bn))}", app_args, env, (bm, bn), case_name)
+                    )
     else:
         try:
             subdir = subdir_name(str(runs_cfg.get("subdir", "decoder_block")))
@@ -416,7 +436,11 @@ def run_sweep(args: argparse.Namespace, sweep: Sweep, output_root: Path, log: Lo
         return 1
 
     # A resume keeps the record of what measured the earlier runs and adds a section for this one.
-    resumed = not args.force and any(status == "done" for status in statuses)
+    # A root that already holds another sweep's PROVENANCE.md counts too, even when none of its
+    # runs overlap with this config's, so that sweep's record and sweep.yaml are not overwritten.
+    resumed = not args.force and (
+        any(status == "done" for status in statuses) or (output_root / "PROVENANCE.md").exists()
+    )
     pin_state = {"pinned": False}
     try:
         return _run_pending(args, sweep, output_root, log, statuses, resumed, pin_state)
@@ -700,12 +724,15 @@ def an_naive_vs_blocked(ctx: Context, opts: dict) -> int:
     blocked = str(
         opts.get(
             "blocked",
-            next((r.subdir for r in sweep.runs if r.block != (1, 1) and r.case == case), f"{op}/{case}_b2x4"),
+            next(
+                (r.subdir for r in sweep.runs if r.block != (1, 1) and r.case == case),
+                f"{op}/{case}{block_suffix(DEFAULT_BLOCK)}",
+            ),
         )
     )
     # The labels come from the run that is plotted as blocked, whatever chose it.
     blocked_spec = next((r for r in sweep.runs if r.subdir == blocked), None)
-    block, case = (blocked_spec.block, blocked_spec.case) if blocked_spec else ((2, 4), case)
+    block, case = (blocked_spec.block, blocked_spec.case) if blocked_spec else (DEFAULT_BLOCK, case)
     if not ctx.args.dry_run:
         for rel in (naive, blocked):
             if not ctx.runs.complete_run(rel):
@@ -729,16 +756,35 @@ def an_naive_vs_blocked(ctx: Context, opts: dict) -> int:
     return _script(ctx, "make_pj_per_flop_naive_vs_blocked.py", argv)
 
 
+def _has_program_csvs(root: Path, filters: List[str]) -> bool:
+    """Whether compare_runs.py would find a run under root: a subdirectory (whose name starts with
+    one of filters, if any) holding a program_intervals.csv."""
+    if not root.is_dir():
+        return False
+    return any(
+        (d / "program_intervals.csv").is_file()
+        for d in root.iterdir()
+        if d.is_dir() and (not filters or any(d.name.startswith(f) for f in filters))
+    )
+
+
 def an_compare_runs(ctx: Context, opts: dict) -> int:
     # compare_runs.py overlays every run directly under its --out-root as line plots (what the
     # former run_all.py used for its prefill / fixed-tpc comparisons), without checking their
     # settings. Runs here sit under <op>/, so it runs once per op, into <op>/comparison.
     for root in [ctx.output_root / op for op in ctx.sweep.ops] or [ctx.output_root]:
+        raw_filter = opts.get("filter", [])
+        filters = [str(f) for f in (raw_filter if isinstance(raw_filter, list) else [raw_filter])]
+        # compare_runs.py fails when there is nothing to overlay, which would stop every later
+        # analysis; an op an interrupted sweep never reached, or a filter that matches nothing
+        # under it, is skipped with a note like the other steps.
+        if not ctx.args.dry_run and not _has_program_csvs(root, filters):
+            ctx.log(f"[ANALYSIS] compare_runs: no runs to compare under {root}, skipping")
+            continue
         cmd = [ctx.args.python_exe, str(HERE / "compare_runs.py"), "--out-root", str(root)]
         cmd += ["--output-dir", str(root / "comparison"), "--dpi", str(ctx.args.dpi)]
-        if "filter" in opts:
-            filters = opts["filter"] if isinstance(opts["filter"], list) else [opts["filter"]]
-            cmd += ["--filter", *[str(f) for f in filters]]
+        if filters:
+            cmd += ["--filter", *filters]
         # The overcompute charts assume total work grows with the core count (fixed mode).
         if opts.get("no_overcompute", not ctx.fixed_mode()):
             cmd += ["--no-overcompute"]

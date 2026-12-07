@@ -175,8 +175,9 @@ Stops immediately if any reset or run fails.
   the sweep.
 - Every command, the resets and the environment go to `<output-root>/sweep.log`. The first run
   that actually executes writes the config, the tt-metal commit and the board list to
-  `<output-root>/PROVENANCE.md`. A resume adds a dated section instead of replacing it, and
-  `--analyses-only` leaves it alone. A resume with another config makes that config
+  `<output-root>/PROVENANCE.md`. A resume, or any sweep into a root that already has a
+  `PROVENANCE.md`, adds a dated section instead of replacing it (only `--force` starts it over),
+  and `--analyses-only` leaves it alone. A sweep with another config makes that config
   `sweep.yaml` and keeps the old one as `sweep.<date-time>.yaml`.
 
 A config is a YAML mapping:
