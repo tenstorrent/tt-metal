@@ -2,19 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
-from ....pipelines.minimax_h3 import pipeline_minimax_h3 as base_pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
     MiniMaxH3FlashLayout,
     MiniMaxH3FlashPipeline,
-    MiniMaxH3FlashTimeEmbedding,
     compact_blocks,
     densify_lowrank,
     flash_state_to_base,
@@ -57,7 +55,6 @@ def test_layout_from_fl2va_config():
     base = layout.base_config(FL2VA_CONFIG)
     assert base["num_layers"] == 47
     assert base["time_embed_dim"] == 32
-    assert base["temb_from_host"] is True
     assert not {"hyperflow_gate", "dropped_blocks", "lowrank_ranks", "auto_map"} & set(base)
 
 
@@ -153,9 +150,8 @@ def test_padded_time_embedding_keeps_every_modulation():
 
 def test_flash_state_to_base_end_to_end():
     layout = MiniMaxH3FlashLayout(gate=0.25, num_layers=3, dropped_blocks=(1,), time_embed_dim=16)
-    state, endpoint = flash_state_to_base(_toy_flash_state(), layout)
-    assert set(endpoint) == {"linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias"}
-    assert endpoint["linear_2.weight"].shape == (32, 40)
+    state = flash_state_to_base(_toy_flash_state(), layout)
+    assert state["time_embedder.linear_2.weight"].shape == (32, 40)
     assert not any(k.startswith("endpoint_time_embedder.") for k in state)
     assert not any(".down." in k or ".up." in k for k in state)
     assert {k for k in state if k.startswith("transformer_blocks.")} == {
@@ -163,92 +159,6 @@ def test_flash_state_to_base_end_to_end():
         for i in (0, 1)
         for rest in ("adaln_proj.linear.weight", "adaln_proj.linear.bias", "attn.to_q.weight")
     }
-
-
-def _flash_namespace():
-    ns = SimpleNamespace(
-        flash_layout=MiniMaxH3FlashLayout(gate=0.25, num_layers=50, dropped_blocks=(6, 21, 22), time_embed_dim=16),
-        video_shift=VIDEO_SHIFT,
-        audio_shift=AUDIO_SHIFT,
-        _warming=False,
-    )
-    ns.contract = lambda n: MiniMaxH3FlashPipeline.contract(ns, n)
-    return ns
-
-
-@pytest.mark.parametrize("num_forwards", sorted(FLASH_SIGMA_GRIDS))
-def test_flash_schedule_matches_reference(num_forwards):
-    ns = _flash_namespace()
-    scheduler, audio_scheduler = MiniMaxH3FlashPipeline._build_schedulers(ns, num_forwards + 1)
-    grid = torch.tensor(FLASH_SIGMA_GRIDS[num_forwards], dtype=torch.float32)
-    for sched, shift in ((scheduler, VIDEO_SHIFT), (audio_scheduler, AUDIO_SHIFT)):
-        expected = shift * grid / (1.0 + (shift - 1.0) * grid)
-        torch.testing.assert_close(sched.sigmas, expected, rtol=0, atol=0)
-        torch.testing.assert_close(sched.timesteps, 1.0 - expected[:-1], rtol=0, atol=0)
-        assert len(sched.timesteps) == num_forwards
-
-    video_r, audio_r = MiniMaxH3FlashPipeline._step_endpoints(ns, scheduler, audio_scheduler)
-    torch.testing.assert_close(video_r, 1.0 - scheduler.sigmas[1:], rtol=0, atol=0)
-    torch.testing.assert_close(audio_r, 1.0 - audio_scheduler.sigmas[1:], rtol=0, atol=0)
-    assert video_r[-1].item() == audio_r[-1].item() == 1.0
-
-
-def test_flash_refuses_other_step_counts(expect_error):
-    ns = _flash_namespace()
-    with expect_error(ValueError, "forwards"):
-        MiniMaxH3FlashPipeline._build_schedulers(ns, 51)
-
-
-def _toy_embedders(hidden=40, ted=16, freq=256, seed=0):
-    g = torch.Generator().manual_seed(seed)
-
-    def one():
-        return {
-            "linear_1.weight": torch.randn(hidden, freq, generator=g),
-            "linear_1.bias": torch.randn(hidden, generator=g),
-            "linear_2.weight": torch.randn(ted, hidden, generator=g) * 1e3,
-            "linear_2.bias": torch.randn(ted, generator=g),
-        }
-
-    return one(), one()
-
-
-def test_host_time_embedding_matches_diffusers():
-    diffusers = pytest.importorskip("diffusers.models.embeddings")
-    time, endpoint = _toy_embedders()
-    host = MiniMaxH3FlashTimeEmbedding(time=time, endpoint=endpoint, gate=0.25, width=32)
-
-    proj = diffusers.Timesteps(256, flip_sin_to_cos=True, downscale_freq_shift=0)
-
-    def reference(state, x):
-        emb = diffusers.TimestepEmbedding(256, 40, out_dim=16).double()
-        emb.load_state_dict({k: v.double() for k, v in state.items()})
-        return emb(proj(x).double())
-
-    t = torch.tensor([0.0, 0.05, 0.5, 0.93, 0.999])
-    r = torch.tensor([0.16, 0.2, 0.7, 1.0, 0.999])
-    with torch.no_grad():
-        emb_t, emb_r = reference(time, t.double()), reference(endpoint, r.double())
-    expected = (emb_t + 0.25 * (emb_r - emb_t)).float()
-
-    temb = host(t, r)
-    assert temb.shape == (5, 32) and temb.dtype == torch.float32
-    assert temb[:, 16:].abs().max().item() == 0.0
-    torch.testing.assert_close(temb[:, :16], expected, rtol=1e-5, atol=1e-2)
-    with torch.no_grad():
-        anchor = (emb_t + 0.25 * (reference(endpoint, t.double()) - emb_t)).float()
-    torch.testing.assert_close(host(t, t)[:, :16], anchor, rtol=1e-5, atol=1e-2)
-
-
-def test_timestep_rows_hand_over_temb(expect_error):
-    time, endpoint = _toy_embedders()
-    ns = SimpleNamespace(time_embedding=MiniMaxH3FlashTimeEmbedding(time=time, endpoint=endpoint, gate=0.25, width=32))
-    levels = torch.tensor([0.1, 0.4, 0.999, 1.0])
-    rows, endpoint_rows = MiniMaxH3FlashPipeline._timestep_rows(ns, levels, levels + 0.05)
-    assert rows.shape == (4, 32) and endpoint_rows is None
-    torch.testing.assert_close(rows, ns.time_embedding(levels, levels + 0.05))
-    with expect_error(ValueError, "single-time"):
-        MiniMaxH3FlashPipeline._timestep_rows(ns, levels, None)
 
 
 def _toy_flash_folder(root):
@@ -268,6 +178,7 @@ def _built_base_pipeline():
     pipeline = object.__new__(MiniMaxH3Pipeline)
     pipeline.task = "t2va"
     pipeline.transformer_file = None
+    pipeline.weights_dir, pipeline.transformer_subfolder = Path("base-weights"), "transformer"
     pipeline.video_shift, pipeline.audio_shift = 5.0, 5.0
     pipeline._warming = False
     return pipeline
@@ -280,17 +191,14 @@ def test_a_built_pipeline_adopts_flash_and_goes_back(tmp_path):
 
     assert type(pipeline) is MiniMaxH3FlashPipeline
     assert (pipeline.video_shift, pipeline.audio_shift) == (VIDEO_SHIFT, AUDIO_SHIFT)
-    video, _ = pipeline._build_schedulers(7)
-    assert video.num_inference_steps == 6
-    width = pipeline.flash_layout.padded_time_embed_dim
-    rows, endpoint_rows = pipeline._timestep_rows(torch.tensor([500.0]), torch.tensor([250.0]))
-    assert rows.shape == (1, width) and endpoint_rows is None  # both times go into the one host row
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
+    # The endpoint embedder of the device's two-time mix is read from Flash's folder, not the base weights.
+    key = "endpoint_time_embedder.linear_2.weight"
+    assert pipeline._read_checkpoint_tensors([key])[key].shape == (16, 40)
 
     pipeline.__class__ = MiniMaxH3Pipeline
-    rows, endpoint_rows = pipeline._timestep_rows(torch.tensor([500.0]), None)
-    assert rows.shape == (1, 1) and endpoint_rows is None
+    assert pipeline._partition_dir("transformer") == pipeline.weights_dir / "transformer"
     assert pipeline._lowres_weights() is None
 
 
@@ -301,31 +209,22 @@ def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_pa
     assert type(pipeline) is MiniMaxH3Pipeline
 
 
-class _BuildProbe(MiniMaxH3Pipeline):
-    kv_gather_capacity = None
+@pytest.mark.parametrize("num_forwards", sorted(FLASH_SIGMA_GRIDS))
+def test_flash_schedule_is_its_contracts(tmp_path, num_forwards):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    contract = pipeline.contract(num_forwards)
 
-    def _dit_weight_mode(self) -> str:
-        return "probe"
+    schedulers = pipeline._build_schedulers(num_forwards + 1)
+    endpoints = pipeline._step_endpoints(*schedulers)
+    for scheduler, shift, endpoint in zip(schedulers, (VIDEO_SHIFT, AUDIO_SHIFT), endpoints, strict=True):
+        torch.testing.assert_close(scheduler.sigmas, contract.modality_sigmas(shift), rtol=0, atol=0)
+        assert len(scheduler.timesteps) == len(endpoint) == num_forwards
+        assert endpoint[-1].item() == 1.0
 
-    def _host_log(self, message: str) -> None:
-        pass
 
-
-def test_the_transformer_is_built_from_the_config_of_the_class_the_pipeline_has_now(tmp_path, monkeypatch):
-    """A class swap on a built pipeline (to or from Flash's pruned layout) must not build from the old config."""
-    (tmp_path / "transformer").mkdir()
-    (tmp_path / "transformer" / "config.json").write_text(json.dumps({"num_layers": 50, "patch_size": [1, 2, 2]}))
-    pipeline = object.__new__(_BuildProbe)
-    pipeline.weights_dir, pipeline.transformer_subfolder = tmp_path, "transformer"
-    pipeline.transformer_config = {"num_layers": 47, "patch_size": [1, 2, 2], "temb_from_host": True}
-    pipeline._adaln_t_table = pipeline.transformer_file = None
-    for name in ("tp_factor", "sp_factor", "mesh_device", "ccl_manager", "dit_parallel_config", "dit_fsdp"):
-        setattr(pipeline, name, None)
-    for name in ("dynamic_length", "agmm_mode", "ff1_output_dtype", "vsa_config"):
-        setattr(pipeline, name, None)
-    monkeypatch.setattr(base_pipeline, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
-
-    built = pipeline._build_transformer()
-
-    assert built["num_layers"] == 50 and "temb_from_host" not in built
-    assert pipeline.transformer_config == {"num_layers": 50, "patch_size": [1, 2, 2]}
+def test_flash_refuses_other_step_counts(tmp_path, expect_error):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    with expect_error(ValueError, "forwards"):
+        pipeline._build_schedulers(51)

@@ -12,10 +12,10 @@ from pathlib import Path
 
 import torch
 from loguru import logger
-from safetensors import safe_open
 
 import ttnn
 
+from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
@@ -77,35 +77,7 @@ class MiniMaxH3FlashLayout:
         base = {k: v for k, v in config.items() if k not in _FLASH_CONFIG_KEYS}
         base["num_layers"] = len(self.kept_blocks)
         base["time_embed_dim"] = self.padded_time_embed_dim
-        base["temb_from_host"] = True
         return base
-
-
-@dataclass(frozen=True)
-class MiniMaxH3FlashTimeEmbedding:
-    time: dict[str, torch.Tensor]
-    endpoint: dict[str, torch.Tensor]
-    gate: float
-    width: int
-    freq_dim: int = 256
-    max_period: float = 10000.0
-
-    def project(self, t: torch.Tensor) -> torch.Tensor:
-        half = self.freq_dim // 2
-        freqs = torch.exp(-torch.log(torch.tensor(self.max_period, dtype=torch.float64)) * torch.arange(half) / half)
-        arg = t.double().reshape(-1, 1) * freqs
-        return torch.cat([torch.cos(arg), torch.sin(arg)], dim=-1)
-
-    @staticmethod
-    def _embed(state: dict[str, torch.Tensor], freq: torch.Tensor) -> torch.Tensor:
-        hidden = torch.nn.functional.silu(freq @ state["linear_1.weight"].double().T + state["linear_1.bias"].double())
-        return hidden @ state["linear_2.weight"].double().T + state["linear_2.bias"].double()
-
-    def __call__(self, t: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
-        emb_t = self._embed(self.time, self.project(t))
-        emb_r = self._embed(self.endpoint, self.project(r))
-        temb = emb_t + self.gate * (emb_r - emb_t)
-        return torch.nn.functional.pad(temb, (0, self.width - temb.shape[1])).float()
 
 
 def densify_lowrank(state: dict[str, torch.Tensor]) -> int:
@@ -151,16 +123,14 @@ def pad_time_embed_dim(state: dict[str, torch.Tensor], width: int) -> None:
         state[key] = torch.nn.functional.pad(tensor, pad)
 
 
-def flash_state_to_base(
-    state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+def flash_state_to_base(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout) -> dict[str, torch.Tensor]:
+    """The base module's state. The endpoint embedder is no child of it: `_prepare_transformer` reads that itself."""
     pad_time_embed_dim(state, layout.padded_time_embed_dim)
-    endpoint = {key[len(_ENDPOINT_PREFIX) :]: state.pop(key) for key in list(state) if key.startswith(_ENDPOINT_PREFIX)}
-    if set(endpoint) != set(_TIME_EMBEDDER_KEYS):
-        raise KeyError(f"endpoint_time_embedder holds {sorted(endpoint)}, expected {sorted(_TIME_EMBEDDER_KEYS)}")
+    for key in [key for key in state if key.startswith(_ENDPOINT_PREFIX)]:
+        del state[key]
     densify_lowrank(state)
     compact_blocks(state, layout)
-    return state, endpoint
+    return state
 
 
 def resolve_flash_dir(
@@ -174,11 +144,12 @@ def resolve_flash_dir(
         return directory
 
     from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
 
     patterns = [f"{subfolder}/*"]
     try:
         return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pass
     if allow_download is None:
         allow_download = os.environ.get(ALLOW_DOWNLOAD_ENV) == "1"
@@ -217,7 +188,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         pipeline.video_shift, pipeline.audio_shift = VIDEO_SHIFT, AUDIO_SHIFT
 
     def _load_flash(self, task: str, flash_path: str | os.PathLike | None) -> None:
-        """What a Flash pipeline holds beside the base's state: its folder, layout and host time embedding."""
+        """What a Flash pipeline holds beside the base's state: its folder and layout."""
         if task not in FLASH_SUBFOLDERS:
             raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")
         self.flash_subfolder = FLASH_SUBFOLDERS[task]
@@ -232,34 +203,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                 if (directory / name).is_file()
             )
         ).hexdigest()
-        self.densified_linears: int | None = None
-        stored = self.read_flash_tensors(
-            [f"{p}{k}" for p in ("time_embedder.", _ENDPOINT_PREFIX) for k in _TIME_EMBEDDER_KEYS]
-        )
-        self.time_embedding = MiniMaxH3FlashTimeEmbedding(
-            time={k: stored[f"time_embedder.{k}"] for k in _TIME_EMBEDDER_KEYS},
-            endpoint={k: stored[_ENDPOINT_PREFIX + k] for k in _TIME_EMBEDDER_KEYS},
-            gate=self.flash_layout.gate,
-            width=self.flash_layout.padded_time_embed_dim,
-            freq_dim=int(self._flash_config["freq_dim"]),
-        )
 
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
-
-    @classmethod
-    def create_pipeline(
-        cls,
-        *,
-        mesh_device: ttnn.MeshDevice,
-        weights_dir: str | os.PathLike | None = None,
-        flash_path: str | os.PathLike | None = None,
-        **kwargs,
-    ) -> MiniMaxH3FlashPipeline:
-        return super().create_pipeline(
-            mesh_device=mesh_device, weights_dir=weights_dir, flash_path=flash_path, **kwargs
-        )
 
     def contract(self, num_forwards: int) -> MiniMaxH3HyperFlow:
         if num_forwards not in FLASH_SIGMA_GRIDS:
@@ -283,25 +230,21 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         config = {k: v for k, v in self._flash_config.items() if not k.startswith("_")}
         return self.flash_layout.base_config(config)
 
-    def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
-        if subfolder != self.transformer_subfolder:
-            return super()._read_safetensors(subfolder)
-        from safetensors.torch import load_file
+    def _partition_dir(self, subfolder: str) -> Path:
+        if subfolder == self.transformer_subfolder:
+            return self.flash_dir / self.flash_subfolder
+        return super()._partition_dir(subfolder)
 
-        directory = self.flash_dir / self.flash_subfolder
-        index = json.loads((directory / "diffusion_pytorch_model.safetensors.index.json").read_text())
-        state: dict[str, torch.Tensor] = {}
-        for shard in sorted(set(index["weight_map"].values())):
-            state.update(load_file(str(directory / shard)))
-        factored = sum(key.endswith(".down.weight") for key in state)
-        state, _ = flash_state_to_base(state, self.flash_layout)
-        self.densified_linears = factored
+    def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
+        state = super()._read_safetensors(subfolder)
+        if subfolder != self.transformer_subfolder:
+            return state
         logger.info(
-            f"flash {self.flash_subfolder}: {factored} factored linears densified, blocks "
+            f"flash {self.flash_subfolder}: factored linears densified, blocks "
             f"{list(self.flash_layout.dropped_blocks)} dropped ({len(self.flash_layout.kept_blocks)} kept), "
             f"time_embed_dim {self.flash_layout.time_embed_dim} -> {self.flash_layout.padded_time_embed_dim}"
         )
-        return state
+        return flash_state_to_base(state, self.flash_layout)
 
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_flash_{self.flash_subfolder}_{self._flash_digest[:12]}"
@@ -310,22 +253,23 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         """Flash's own name in the tables of per-weights defaults: the plain model's rows are not Flash's."""
         return self._flash_digest
 
-    def read_flash_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
-        directory = self.flash_dir / self.flash_subfolder
-        index = directory / "diffusion_pytorch_model.safetensors.index.json"
-        weight_map = json.loads(index.read_text())["weight_map"]
-        tensors = {}
-        for key in keys:
-            with safe_open(str(directory / weight_map[key]), framework="pt", device="cpu") as handle:
-                tensors[key] = handle.get_tensor(key)
-        return tensors
-
-    def _timestep_rows(
-        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if endpoint is None:
-            raise ValueError("Flash has no single-time mode: every step needs its endpoints")
-        return self.time_embedding(timestep, endpoint), None
+    def _prepare_transformer(self):
+        transformer = super()._prepare_transformer()
+        if transformer.two_time is None:
+            # The device mixes both times, as for the 8-step HyperFlow. The endpoint embedder is read from the
+            # checkpoint and not from the converted cache, so it is there on a cache hit too.
+            state = self._read_checkpoint_tensors([_ENDPOINT_PREFIX + key for key in _TIME_EMBEDDER_KEYS])
+            pad_time_embed_dim(state, self.flash_layout.padded_time_embed_dim)
+            time = transformer.time_embedder
+            endpoint = MiniMaxH3TimestepEmbedding(
+                in_channels=time.linear_1.in_features,
+                hidden_dim=time.linear_1.out_features,
+                out_dim=time.linear_2.out_features,
+                mesh_device=self.mesh_device,
+            )
+            endpoint.load_torch_state_dict({key[len(_ENDPOINT_PREFIX) :]: w.float() for key, w in state.items()})
+            transformer.two_time = MiniMaxH3TwoTime(embedder=endpoint, gate=self.flash_layout.gate)
+        return transformer
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         if self._warming:
@@ -340,7 +284,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _step_endpoints(
         self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return 1.0 - scheduler.sigmas[1:].float(), 1.0 - audio_scheduler.sigmas[1:].float()
+        hyperflow = self.contract(FLASH_DEFAULT_FORWARDS)  # the endpoint rule is the same on every grid
+        return hyperflow.endpoints(scheduler.sigmas), hyperflow.endpoints(audio_scheduler.sigmas)
 
 
 __all__ = [
@@ -350,7 +295,6 @@ __all__ = [
     "FLASH_SUBFOLDERS",
     "MiniMaxH3FlashLayout",
     "MiniMaxH3FlashPipeline",
-    "MiniMaxH3FlashTimeEmbedding",
     "compact_blocks",
     "densify_lowrank",
     "flash_state_to_base",
