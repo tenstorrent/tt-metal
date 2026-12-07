@@ -9,6 +9,7 @@ and names their chips, a read that cannot run SKIPs, nothing votes; and the capt
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -1039,7 +1040,7 @@ class TestOnceAndFlags(unittest.TestCase):
         (f.d / "hung.tsv").unlink(missing_ok=True)
         with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log, mock.patch.object(
             captures.os, "geteuid", lambda: 0 if root else 1000
-        ):
+        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0):
             captures._guard({"stage": {"chips": ["0000:03:00.0"]}}, f.d, "mix", _args(**kw))
         return " ".join(c.args[0] for c in log.call_args_list)
 
@@ -1062,8 +1063,20 @@ class TestOnceAndFlags(unittest.TestCase):
                 said = self.guard(f, root, **kw)
                 self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
                 self.assertEqual(list(f.d.glob("hung_*")), [])
-                self.assertIn(f"hang guard: 0000:03:00.0 (tray ", said)
+                self.assertIn("hang guard: 0000:03:00.0 (tray ", said)
                 self.assertIn(why, said)
+
+    def test_a_chip_that_answers_again_during_the_confirm_wait_is_not_removed(self):
+        f = Fake(self)
+        f.chip("0000:03:00.0")
+        cfg = f.pci / "0000:03:00.0" / "config"
+        cfg.write_bytes(b"\xff" * 8)
+        wake = lambda _s: cfg.write_bytes(b"\x52\x1e\x00\x00\x00\x00")  # noqa: E731
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures.os, "geteuid", lambda: 0):
+            with mock.patch.object(captures.time, "sleep", wake):
+                how = captures._remove("0000:03:00.0", f.d, _args(hang_guard=True))
+        self.assertEqual(how, "not removed: answers again")
+        self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
 
     def test_the_poller_removes_a_hung_chip_only_with_the_flag(self):
         f = Fake(self)
@@ -1077,7 +1090,7 @@ class TestOnceAndFlags(unittest.TestCase):
         self.addCleanup(stopper.cancel)
         with mock.patch.object(captures, "PCI", f.pci), f.raw_patch(), mock.patch.object(
             captures.signal, "signal"
-        ), mock.patch.object(captures.os, "geteuid", lambda: 0):
+        ), mock.patch.object(captures.os, "geteuid", lambda: 0), mock.patch.object(captures, "HANG_CONFIRM_S", 0):
             captures.poll(d, os.getpgrp(), a, "mix")
         self.assertEqual((bad / "remove").read_text(), "1")
         self.assertIn("removed from PCIe", (d / "hung.tsv").read_text())
@@ -1148,6 +1161,16 @@ class TestCpldDump(unittest.TestCase):
         self.assertIn("not run (same event", self.dump([2]))  # the same drop: not again
         self.assertEqual(self.runs, ["DIAG", "PSU"])
         self.dump([3])  # another tray's drop: again
+        self.assertEqual(self.runs, ["DIAG", "PSU", "DIAG", "PSU"])
+
+    def test_a_busy_lock_does_not_use_up_the_event_and_a_new_stage_is_a_new_one(self):
+        with mock.patch.object(captures.Bmc, "locked", lambda b, **kw: contextlib.nullcontext(False)):
+            self.assertIn("was not free", self.dump([2]))
+        self.assertEqual(self.st, {})
+        self.dump([2])
+        self.assertEqual(self.runs, ["DIAG", "PSU"])
+        self.st.pop("cpld_open")  # what the next stage's start does
+        self.dump([2])
         self.assertEqual(self.runs, ["DIAG", "PSU", "DIAG", "PSU"])
 
     def test_no_sudo_rule_says_so_and_runs_nothing(self):

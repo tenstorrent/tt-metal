@@ -35,6 +35,7 @@ from .sensors import (
     HSC_BUS,
     INPUT_BITS,
     IOUT_LSB,
+    LOCK_WAIT_S,
     POLL_S,
     READ_TIMEOUT_S,
     TRAY_CPLD,
@@ -65,8 +66,8 @@ KERNEL_EVENT_RE = re.compile(
     r"AER|pciehp|Link Down|tenstorrent.*(error|fail|timeout)|mce:|Machine check|Hardware Error", re.IGNORECASE
 )
 
-# A SEL record's sensor names the tray whose board raised it: UBB0-3 are trays 1-4.
-SEL_UBB_RE = re.compile(r"\bUBB(\d)\b")
+# The board number in a SEL sensor name (UBB0 to UBB3) is the tray, 1 to 4.
+SEL_UBB_RE = re.compile(r"\bUBB([0-3])\b")
 
 # `ipmitool sel elist` dates: "   7 | 11/20/2026 | 10:00:01 | ...".
 SEL_DATE_RE = re.compile(r"^\s*\w+\s*\|\s*(\d\d/\d\d/\d{4})\s*\|")
@@ -108,6 +109,12 @@ def _sel_where(line: str) -> str:
     return f"tray {int(m.group(1)) + 1} ({tray_bdfs(int(m.group(1)) + 1)})" if m else "host"
 
 
+def sel_lines(dry_run: bool) -> list[str] | None:
+    """Every SEL record, stripped; None when the read cannot run."""
+    out, _ = _read(["ipmitool", "sel", "elist"], dry_run)
+    return None if out is None else [ln.strip() for ln in out.splitlines()]
+
+
 def capture_events(
     phase: Phase, dry_run: bool, logs_dir: Path, since: datetime, sel_before: list[str] | None = None
 ) -> None:
@@ -124,6 +131,7 @@ def capture_events(
             "kernel_events.log",
         ),
     )
+    old = set(sel_before or ())
     for name, cmd, pattern, log_name in reads:
         t0 = time.time()
         out, why_not = _read(cmd, dry_run)
@@ -133,7 +141,6 @@ def capture_events(
         log_path = logs_dir / log_name
         if not write_command_log(log_path, shlex.join(cmd), 0, time.time() - t0, out, ""):
             log_path = "(log not written)"
-        old = set(sel_before or ())
         lines = [
             ln.strip()
             for ln in out.splitlines()
@@ -425,6 +432,7 @@ def _alive(pid: int, group: bool = False) -> bool:  # a process group: alive als
     return True
 
 
+HANG_CONFIRM_S = 5
 CPLD_DUMP_MAX = 4
 CPLD_DUMP_ACTIONS = ("DIAG", "PSU")  # the script's read actions; it is given one at a time
 
@@ -678,7 +686,6 @@ def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args) -> str:
         return f"CPLD dump: not installed ({tool} missing)"
     if trays == st.get("cpld_open") or st.get("cpld_n", 0) >= CPLD_DUMP_MAX:
         return f"CPLD dump of tray(s) {trays}: not run (same event, or {CPLD_DUMP_MAX} dumps this run)"
-    st["cpld_open"], st["cpld_n"] = trays, st.get("cpld_n", 0) + 1
     runs = {m: root_cmd(["timeout", "-s", "KILL", "90", "bash", str(tool), m])[0] for m in CPLD_DUMP_ACTIONS}
     if not bmc.cmd:
         return f"CPLD dump not run: {bmc.why}"
@@ -694,6 +701,7 @@ def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args) -> str:
     with bmc.locked() as held:
         if not held:
             return f"CPLD dump not run: the I2C lock {bmc.lock} was not free in {LOCK_WAIT_S} s; {snap}"
+        st["cpld_open"], st["cpld_n"] = trays, st.get("cpld_n", 0) + 1
         idx = {t: bmc.read(HSC_BUS[t], TRAY_CPLD, (0x50, 1), lock=False) for t in HSC_BUS}
         text = "".join(f"=== {m}\n" + "".join(run_with_timeout(argv, 100, cwd=d)[1:3]) for m, argv in runs.items())
         for t, v in idx.items():
@@ -734,6 +742,9 @@ def _remove(bdf: str, d: Path, args) -> str:
         return "not removed (--hang-guard off)"
     if os.geteuid() != 0:
         return "not removed: needs root"
+    time.sleep(HANG_CONFIRM_S)  # a chip mid-reset reads all ones for a moment: only one that still does is hung
+    if not hung(bdf):
+        return "not removed: answers again"
     dev = (PCI / bdf).resolve()
     with suppress(OSError), open(
         d / f"hung_{bdf}.txt", "w"
@@ -1081,6 +1092,7 @@ def _stage_start(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> l
             f"HSC idle box before {step}: VIN median {statistics.median(vin.values()):.3f} V, min {vin[lo]:.3f} V ({lo}), max {vin[hi]:.3f} V ({hi})"
         )
     st["dropped"] = []
+    st.pop("cpld_open", None)  # a tray that drops in this stage is a new drop event
     st["stage"] = {"t0": time.time(), "before": before, "last": before, "since": "the stage's before read", "pset": {}}
     st["stage"].update(chips=chips(), aer=aer.read_aer(PCI.parents[2]))
     _poll_start(st, d, args, step=step)

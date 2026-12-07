@@ -298,14 +298,9 @@ def hung_chip(text: str, bdfs: dict[int, str]) -> str:
     return format_bdf(bdfs.get(open_ids[-1], f"device {open_ids[-1]}")) if open_ids else ""
 
 
-def sel_lines(dry_run: bool) -> list[str] | None:
-    out, _ = _read(["ipmitool", "sel", "elist"], dry_run)
-    return None if out is None else [ln.strip() for ln in out.splitlines()]
-
-
 def sel_power_lines(dry_run: bool) -> list[str] | None:
-    lines = sel_lines(dry_run)
-    return None if lines is None else [ln for ln in lines if SEL_POWER_RE.search(ln)]
+    out, _ = _read(["ipmitool", "sel", "elist"], dry_run)
+    return None if out is None else [ln.strip() for ln in out.splitlines() if SEL_POWER_RE.search(ln)]
 
 
 def boot_time() -> float:

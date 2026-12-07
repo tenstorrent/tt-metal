@@ -42,7 +42,7 @@ if _SUITE_DIR not in sys.path:
     sys.path.insert(0, _SUITE_DIR)
 
 from diag.aer import AerWindow, check_aer, read_aer  # noqa: E402
-from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_lines, sel_power_lines  # noqa: E402
+from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_power_lines  # noqa: E402
 from diag.captures import (  # noqa: E402
     CAPTURE_FINDING,
     EVENTS,
@@ -55,6 +55,7 @@ from diag.captures import (  # noqa: E402
     check_psu_ac,
     check_sel_thermal,
     run_event,
+    sel_lines,
 )
 from diag.common import call_hook, default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.device_tests import DIDT_RUNNERS, run_tests  # noqa: E402
