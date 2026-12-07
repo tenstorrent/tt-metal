@@ -5,18 +5,21 @@
 #SBATCH --exclusive
 #SBATCH --time=08:00:00
 # The two-host campaign (fabric_rerun_campaign.yaml) on the allocated cabled pair, in ring order as allocated.
-# No reset is issued, before or after. FABRIC_CAMPAIGN_ARGS adds driver flags (--cells ..., --include-failures).
+# No reset is issued, before or after. FABRIC_CAMPAIGN_ARGS adds driver flags (--cells ..., --include-failures);
+# set it in the shell before `sbatch --export=ALL,...`, not inside --export, whose list splits on the commas.
 set -uo pipefail
 cd "${TT_METAL_HOME:-$SLURM_SUBMIT_DIR}"
 export TT_METAL_HOME="$PWD"
 export PATH="${TT_METAL_HOME}/build/tools/scaleout:${MPI_HOME:-/opt/openmpi-v5.0.7-ulfm}/bin:$PATH"
 source "${PYTHON_ENV_DIR:?set PYTHON_ENV_DIR to a venv with ttnn deps and tt-exalens}/bin/activate"
 export PYTHONPATH="$PWD/ttnn:$PWD/tools:$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export TT_METAL_CACHE="${TT_METAL_CACHE:-/data/rsong/jobs/kernel-cache-fabric-rerun}"; mkdir -p "$TT_METAL_CACHE"
 # PRRTE/PMIx session directories must not be on NFS (PMIx's shared-memory backing file fails to open there and
 # MPI_Init segfaults): node-local /tmp, or /dev/shm when /tmp is short of space.
 if [[ $(df -Pk /tmp | awk 'NR==2{print $4}') -gt 2000000 ]]; then export TMPDIR=/tmp/rsong-fabric-rerun; else export TMPDIR=/dev/shm/rsong-fabric-rerun; fi
 mkdir -p "$TMPDIR"; echo "TMPDIR=$TMPDIR ($(df -Ph "$TMPDIR" | awk 'NR==2{print $4}') free)"
+# The kernel cache is node-local too: both ranks build the same kernel directories, and on a shared NFS cache one
+# host's rebuild leaves the other with a stale file handle on a generated header (job 260583).
+export TT_METAL_CACHE="${TT_METAL_CACHE:-$TMPDIR/kernel-cache}"; mkdir -p "$TT_METAL_CACHE"
 for v in $(env | grep -o "^\(OMPI_MCA\|PRTE_MCA\|PMIX_MCA\)[A-Za-z0-9_]*" | sort -u); do unset "$v"; done
 mapfile -t nodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
 [[ ${#nodes[@]} == 2 ]] || { echo "Expected a two-node allocation" >&2; exit 1; }

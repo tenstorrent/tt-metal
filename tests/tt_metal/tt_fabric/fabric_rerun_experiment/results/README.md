@@ -43,17 +43,105 @@ Two simulated Blackhole Galaxy ranks also passed the control-plane test in both 
 The [per-pair measurements](measurements.json) include timings, rank-to-device assignments, router status words for the native router test, and checkpoint counter deltas summed over the active endpoints. The [experiment instructions](../README.md#single-host-testing-first) reproduce the runs. The tested checkout was `2a2c0211d3d` with the local harness subsequently committed as `093ddb88912`.
 
 
-## Two-host campaign: the attempts so far (2026-12-07)
+## Two-host campaign (2026-12-07): two cabled Blackhole galaxies
 
-Three submissions on the Exabox Slurm cluster, none reached a workload; each failed inside the cluster validation
-that the protocol runs before the first group (`recover-hosts`: reset plus validation of both hosts). The findings
-are operational, and they fix the job script:
+Pair `bh-glx-120-c06u02, bh-glx-120-c06u08` (Exabox 120c pod 5), tt-metal `480bbc4872b` (this branch on main),
+the campaign driver of this directory under Slurm (`fabric_rerun_campaign.sbatch`). Every job starts with the
+pre-check (no foreign device holder, no inference container on either node), then cluster validation
+(`recover-hosts`: reset plus validation of both hosts; "All Detected Links are healthy"), then W0
+(`Cluster.ReportIntermeshLinks`: two inter-mesh links on each of the eight exit chips per host). Inside a job the
+driver validates again before each group of cells and never between a run and its rerun.
 
-| job | pair | failed at | cause | fix |
+### What the clean close does on two hosts
+
+Every clean cell that ran meets **R5**: the immediate rerun, with no reset, no retrain and no validation
+between, opens both meshes, runs its workload and closes. That holds for the CI dual-galaxy fabric sanity
+(W1), eleven minutes of cross-host `test_tt_fabric` traffic (W2), the ttnn open/all-gather/close probe (W3)
+idle, in single-ERISC mode, under a 30 s operation timeout, under slow dispatch, and under slow dispatch with a
+120 s router sync window. Nothing is left on either host after any run (no device holder, no UMD lock owner, no
+leftover process); the close itself takes 0.02 to 0.14 s per rank and the two hosts' closes start within 0.1 s
+of each other (4 s once, S5-idle#1's first run, where one rank's open was 4 s slower).
+
+**R6 failed twice, both times on the same side of the same cables.** The sixteen cross-host channels of
+c06u02 (chips 0, 1, 4, 5, 24, 25, 28, 29, channels 8 and 9) moved while their c06u08 ends stayed flat:
+
+- S0-W2: after the rerun (the second 5.7 min of traffic), Uncorr CW +12 to +29 on fourteen of them and +606 /
+  +402 on chip 29; no retrain, links up; the run itself (the first 11 min) was flat.
+- S5-idle#2: after one idle open/close (open 14 s, close 0.14 s, no traffic), all sixteen read Link Down,
+  RX Link Down, Heartbeat Down with Retrain Count +1 and Uncorr CW +8; after the rerun (which passed) they
+  were Up again with TXQ Resends ~10 k and RXQ Drops ~254 k each. S5-idle#1, two minutes earlier, was flat.
+
+The same channels were flat through S0-W1, S5-idle#1, S7, S8 and both slow-dispatch cells, and every validation
+between groups passed. So the drop is intermittent and one-sided (either c06u02's receivers or c06u08's
+transmitters on those eight cables); a drop caused by c06u02's close would be seen at both ends, and it hit once
+under traffic and once with none. The next open found the links trained again with no retrain requested by
+software. It is
+exactly the kind of event cluster validation is for and the campaign's between-group validation absorbed it.
+
+### The counters are not flat, as on the single host
+
+Corrected FEC codewords climb by 10^5 to 10^7 per cell on both hosts, and `RXQ Drops` and `TXQ Resends` move
+by 10^6 to 10^8 on the idle cells, in round steps (13743616, 27486976, 41230464: the counter wraps or is
+reset by the firmware at open), without any retrain, CRC error or uncorrectable codeword. R6 reads Retrain
+Count, CRC Errors and Uncorr CW only, as the single-host report concluded.
+
+### The tooling errors, fixed in this PR
+
+| job | cell | what happened | cause | fix |
 |---|---|---|---|---|
-| 260377 | bh-glx-110-a08u02, a08u08 | recover-hosts' MPI stress test, `MPI_Init` segfault (`PMIX_ERR_FILE_OPEN_FAILURE` in `pmix_shmem.c`) | the job's `TMPDIR` was on NFS (copied from an older job script); PMIx's shared-memory backing file cannot live there | node-local `/tmp` (or `/dev/shm` when short) |
-| 260386 | same pair | the cross-host port-down before the reset, 300 s timeout, then the cleanup reset: `ttop-ipmi-reset: command not found` | on a08u08 a process in another namespace held the KMD lock on `/dev/tenstorrent/0`; the helper's default reset command is not on a batch job's PATH | `--glx-reset-cmd 'tt-smi -glx_reset_auto'`; a different pair |
-| 260396 | bh-glx-110-a08u02, a08u20 | the same port-down timeout on a08u20, before and after a successful `tt-smi -glx_reset_auto` of both hosts | a `tt-media-inference-server` docker container up for 11 h on a08u20 (and on a08u08) holds the devices from its own namespace; Slurm shows the node idle | a pre-check in the job script that refuses a node with a foreign device holder or such a container; queued on another pair |
+| 260412 | S8-slow-dispatch | both ranks: `Fabric Router Sync: Timeout after 10000 ms` on the first cross-host router pair (channels 8/9 at STARTED, the rest past the remote handshake), 4.5 min into the open; links flat before and after | the cold kernel compile under slow dispatch, with both hosts building into one NFS kernel cache, put the two hosts minutes apart at the cross-host routers; H4 on the clean open | node-local `TT_METAL_CACHE`; the driver also stopped aborting the campaign on a failed clean run (it ends the group) |
+| 260583 | S8-slow-dispatch | rank 1: `defines_generated.h: Stale file handle`, trisc0 build failed | the shared NFS kernel cache: rank 0 regenerated the directory rank 1 was reading | node-local `TT_METAL_CACHE` (job 260586: open 308 s on both ranks within 1 ms, rerun 37 s, pass) |
+| 260583 | the rest | only one cell ran | `sbatch --export=ALL,"FABRIC_CAMPAIGN_ARGS=--cells a,b,c"` splits on the commas | the variable goes through the shell environment |
+| 260586 | S9-1d | `TT_FATAL: A 1D FabricConfig cannot be used with more than one mesh` | a plan error: 1D is single-mesh only, the dual-galaxy descriptor has two | the cell is dropped from the two-host matrix (the single-host run covers 1D) |
+| 260586 | S6-soak | `Failed to open file ...test_infra/test_yamls/soak_multi_mesh.yaml` | `test_tt_fabric` resolves a relative `--test_config` under its own `test_yamls` | the campaign passes the absolute path |
 
-What the three say about the protocol: cluster validation before a group is the right gate, and it found two
-nodes that Slurm would have handed to any job. The campaign is queued on `bh-glx-120-c06u02, c06u08`.
+Before those, three submissions on the 110a pod never reached a workload (`TMPDIR` on NFS: PMIx segfault in
+the validation's MPI test; nodes that Slurm showed idle but whose devices a leftover `tt-media-inference-server`
+container held, with the validation's port-down waiting out 300 s on them). The job script now refuses such a
+node before validating.
+
+### The cells
+
+#### Job 260412: S0, S5, S7, S8
+
+Hosts: `bh-glx-120-c06u02, bh-glx-120-c06u08`; launcher `bh-glx-120-c06u02`; commit `480bbc4872b`.
+
+| validation before | result |
+|---|---|
+| S0 | skipped: validated before the job |
+| S5 | healthy (rc 0, 69 s) |
+| S7 | healthy (rc 0, 70 s) |
+| S8 | healthy (rc 0, 70 s) |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S0-W1 | W1 | none | exit 0 in 12.1s, ranks [0, 1] | exit 0 in 11.9s, ranks [0, 1] | bh-glx-120-c06u02: shm +33; bh-glx-120-c06u08: shm +33 | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | ✅ | ✅ | pass |
+| S0-W2 | W2 | none | exit 0 in 680.3s, ranks [0, 1] | exit 0 in 341.3s, ranks [0, 1] | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | bh-glx-120-c06u02: 16 ch uncorr FEC; bh-glx-120-c06u08: flat | ✅ | ❌ | link counters moved |
+| S0-W3 | W3 | none | not run | not run | · | · | · | · | skipped: earlier cell of the group failed |
+| S5-idle#1 | W3 | none | exit 0 in 39.7s, ranks [0, 1]; open r0 23.4s, r1 19.9s, close skew 4.16s | exit 0 in 35.4s, ranks [0, 1]; open r0 23.8s, r1 19.1s, close skew 0.08s | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | ✅ | ✅ | pass |
+| S5-idle#2 | W3 | none | exit 0 in 33.1s, ranks [0, 1]; open r0 21.3s, r1 18.6s, close skew 0.09s | exit 0 in 30.1s, ranks [0, 1]; open r0 18.5s, r1 15.9s, close skew 0.00s | bh-glx-120-c06u02: 16 ch down (0/e0,8, 0/e0,9, 1/e0,8, 1/e0,9…), 16 ch retrained, 16 ch uncorr FEC; bh-glx-120-c06u08: flat | bh-glx-120-c06u02: 16 ch down (0/e0,8, 0/e0,9, 1/e0,8, 1/e0,9…); bh-glx-120-c06u08: flat | ✅ | ❌ | link counters moved |
+| S7-single-erisc | W3 | none | exit 0 in 234.3s, ranks [0, 1]; open r0 212.0s, r1 208.7s, close skew 0.24s | exit 0 in 43.9s, ranks [0, 1]; open r0 20.3s, r1 10.8s, close skew 5.25s | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | ✅ | ✅ | pass |
+| S8-optimeout | W1 | none | exit 0 in 14.7s, ranks [0, 1] | exit 0 in 13.4s, ranks [0, 1] | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | ✅ | ✅ | pass |
+| S8-slow-dispatch | W3 | none | exit 1 in 298.1s, ranks []; **Fabric Router Sync: Timeout** | not run | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | · | · | · | clean run did not pass on both ranks |
+
+#### Job 260586: S8 again, S8b, S9, S6
+
+Hosts: `bh-glx-120-c06u02, bh-glx-120-c06u08`; launcher `bh-glx-120-c06u02`; commit `480bbc4872b`.
+
+| validation before | result |
+|---|---|
+| S8 | skipped: validated before the job |
+| S8b | healthy (rc 0, 94 s) |
+| S9 | healthy (rc 0, 70 s) |
+| S6 | healthy (rc 0, 71 s) |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S8-slow-dispatch | W3 | none | exit 0 in 330.6s, ranks [0, 1]; open r0 308.0s, r1 305.5s, close skew 0.36s | exit 0 in 37.5s, ranks [0, 1]; open r0 16.5s, r1 9.3s, close skew 4.70s | bh-glx-120-c06u02: shm +33; bh-glx-120-c06u08: shm +33 | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | ✅ | ✅ | pass |
+| S8-slow-dispatch-sync120 | W3 | none | exit 0 in 32.9s, ranks [0, 1]; open r0 11.9s, r1 9.4s, close skew 0.00s | exit 0 in 34.6s, ranks [0, 1]; open r0 15.6s, r1 13.8s, close skew 0.03s | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | ✅ | ✅ | pass |
+| S9-1d | W3 | none | exit 1 in 18.8s, ranks [] | not run | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | · | · | · | clean run failed |
+| S9-2d-mux | W3 | none | not run | not run | · | · | · | · | skipped: earlier cell of the group failed |
+| S6-soak | W2soak | none | exit 137 in 21.8s, ranks [] | not run | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | · | · | · | clean run failed |
+
+Per-cell logs and censuses: `/data/rsong/jobs/fabric_rerun/job-<id>/campaign/<cell>/` (`run.log`, `rerun.log`,
+`C0/ C1/ C2/` censuses per host), `campaign-summary.json` per job; `build_campaign_report.py` renders the tables.

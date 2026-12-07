@@ -16,8 +16,8 @@ workloads:
     rank_success: "All tests completed successfully"
     require_traffic_count: true
     pattern: test_tt_fabric
-  W2soak:  # the same traffic for longer (S6)
-    command: [./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric, --test_config, tests/tt_metal/tt_fabric/fabric_rerun_experiment/soak_multi_mesh.yaml]
+  W2soak:  # the same traffic for longer (S6); test_tt_fabric resolves a relative --test_config under test_infra/test_yamls, hence {root}
+    command: [./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric, --test_config, "{root}/tests/tt_metal/tt_fabric/fabric_rerun_experiment/soak_multi_mesh.yaml"]
     rank_success: "All tests completed successfully"
     require_traffic_count: true
     pattern: test_tt_fabric
@@ -38,8 +38,11 @@ cells:
   # S8: bounded dispatch waits; slow dispatch
   - {id: S8-optimeout, group: S8, workload: W1, env: {TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}}
   - {id: S8-slow-dispatch, group: S8, workload: W3, env: {TT_METAL_SLOW_DISPATCH_MODE: "1"}}
-  # S9: 1D, and 2D with the mux
-  - {id: S9-1d, group: S9, workload: W3, env: {TT_PROBE_FABRIC: FABRIC_1D}}
+  # slow dispatch brings the devices up one at a time over minutes, so the two hosts reach a cross-host router
+  # pair far apart; the 10 s sync window then times out (H4). The same cell with the window at 120 s.
+  - {id: S8-slow-dispatch-sync120, group: S8b, workload: W3, env: {TT_METAL_SLOW_DISPATCH_MODE: "1", TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS: "120000"}}
+  # S9: 2D with the mux. 1D is single-mesh only (mesh_graph.cpp: "1D fabric is single-mesh only"), so it has no
+  # two-host cell; the single-host run covers it.
   - {id: S9-2d-mux, group: S9, workload: W3, env: {TT_PROBE_MUX: "1"}}
   # S6: the soak, then close
   - {id: S6-soak, group: S6, workload: W2soak, wall_s: 2700, job_timeout: 2400}

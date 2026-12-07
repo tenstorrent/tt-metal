@@ -248,7 +248,12 @@ def main():
                     if phase == "rerun":
                         e.pop("TT_PROBE_FAULT", None)
                     cmd = launcher(config, args, cell, e, cell.get("job_timeout", 900) if phase == "run" else 900)
-                    cmd += [str(x).replace("{work_seconds}", str(cell.get("work_seconds", 10))) for x in w["command"]]
+                    cmd += [
+                        str(x)
+                        .replace("{work_seconds}", str(cell.get("work_seconds", 10)))
+                        .replace("{root}", os.getcwd())
+                        for x in w["command"]
+                    ]
                     rec[f"{phase}_command"] = cmd
                     rec[f"{phase}_env"] = e
                     job = Launched(cmd, folder / f"{phase}.log", timeout=cell.get("wall_s", 1020), env=e)
@@ -288,14 +293,17 @@ def main():
                     rec[checkpoint] = diff_census(before, after)
                     before = after
                     if phase == "run" and ending == "none" and result["ranks_passed"] != [0, 1]:
-                        rec["verdict"] = "clean run did not pass on both ranks"
-                        write_json(out / "campaign-summary.json", summary)
-                        raise SystemExit(f"{cid}: {rec['verdict']}")
-                rr = rec["rerun"]
-                r5 = rr["ranks_passed"] == [0, 1] and rr["exit"] == 0
-                r6 = not any(h["links"]["issues"] for c in ("C1", "C2") for h in rec[c].values())
-                rec["R5"], rec["R6"] = r5, r6
-                rec["verdict"] = "pass" if r5 and r6 else "rerun failed" if not r5 else "link counters moved"
+                        break  # the clean run itself failed: no rerun; the group ends below
+                if "rerun" in rec:
+                    rr = rec["rerun"]
+                    r5 = rr["ranks_passed"] == [0, 1] and rr["exit"] == 0
+                    r6 = not any(h["links"]["issues"] for c in ("C1", "C2") for h in rec[c].values())
+                    rec["R5"], rec["R6"] = r5, r6
+                    rec["verdict"] = "pass" if r5 and r6 else "rerun failed" if not r5 else "link counters moved"
+                else:
+                    rec["verdict"] = "clean run failed" + (
+                        " (router sync timeout)" if rec["run"].get("router_sync_timeout") else ""
+                    )
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 rec["error"] = str(error)
                 rec["verdict"] = "error"
