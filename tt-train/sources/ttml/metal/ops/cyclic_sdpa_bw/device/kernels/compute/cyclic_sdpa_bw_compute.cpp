@@ -1023,7 +1023,7 @@ void kernel_main() {
                 // key index exceeds the query index. The exponential then
                 // makes exact zeros there.
                 reconfig_data_format(cb_attn_mask, cb_zero_tile);
-                add_tiles_init(cb_attn_mask, cb_zero_tile, /* acc_to_dest */ true);
+                add_init(cb_attn_mask, cb_zero_tile, /* acc_to_dest */ true);
                 add_tiles(cb_attn_mask, cb_zero_tile, kMaskTriangle, 0, score_reg(a - b0));
             }
 
