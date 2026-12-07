@@ -792,6 +792,21 @@ def test_io_batched_dram_sharded_io(device, B, M, K, N):
     check(f"batched_dsio:B{B}:M{M}:K{K}:N{N}", w, y, a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
 
 
+def test_io_die_columns(device):
+    """HRV: a weight wrapped on a live die carries the die's probed physical columns (WeightLayout.phys_x, from tt-metal's
+    harvest-aware NoC hop distances): one per logical column, ascending, all Tensix columns (1-7, 10-16), and as many west
+    of the DRAM column (x < 9) as tt-metal's east DRAM anchor says. An empty list is the silent fallback to the anchor
+    rule: a failure on a live device."""
+    W = ttnn.from_torch(torch.randn(K0, N0), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    lay = amm._raw_weight(W, "HiFi2").layout
+    px = list(lay.phys_x)
+    assert len(px) == lay.gx, px
+    assert all(a < b for a, b in zip(px, px[1:])), px
+    assert all(1 <= c <= 7 or 10 <= c <= 16 for c in px), px
+    east = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[4].x
+    assert sum(1 for c in px if c < 9) == east, (px, east)
+
+
 # ---------------------------------------------------------------------------------------------- refusals
 def test_io_refusals(device):
     """what stays refused, each with a ValueError before anything runs"""
