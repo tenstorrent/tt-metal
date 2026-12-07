@@ -35,6 +35,37 @@ def test_checkpoint_available_needs_a_safetensors_index(tmp_path):
     assert wc.checkpoint_available(tmp_path)
 
 
+def test_mla_cache_complete_wants_q_proj_only_from_a_direct_q_model(tmp_path):
+    """A model whose config states no q_lora (Q_LORA_RANK None) is complete with `q_proj` and without the q_lora
+    weights; a q_lora model is the reverse. Either cache must read as incomplete for the other kind of model."""
+    pytest.importorskip("ttnn")
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
+    from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
+    from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
+    from models.demos.deepseek_v3_d_p.utils import fast_cache_checker
+
+    def complete(model_cfg):
+        fast_cache_checker.init_checker(tmp_path)
+        try:
+            return wc._mla_cache_complete(tmp_path, "layer_0", 0, model_cfg, None, 4)
+        finally:
+            fast_cache_checker.report_and_clear()
+
+    for name in ttMLA.weight_names(direct_q=True):
+        (tmp_path / f"layer_0.mla.{name}_dtype_x.tensorbin").touch()
+    assert complete(MistralLarge4Config)
+    assert not complete(MistralSmall4Config)
+
+    q_proj = tmp_path / "layer_0.mla.q_proj_dtype_x.tensorbin"
+    q_proj.unlink()
+    assert not complete(MistralLarge4Config)
+
+    for name in ttMLA.weight_names():
+        (tmp_path / f"layer_0.mla.{name}_dtype_x.tensorbin").touch()
+    assert complete(MistralSmall4Config)
+    assert not complete(MistralLarge4Config)  # a q_lora cache holds no q_proj
+
+
 _OPT_OUT = ("deepseek_v4_pro", "deepseek_v4_flash", "kimi_k3", "kimi_k3_1", "mistral_large_4", "mistral_small_4")
 
 
