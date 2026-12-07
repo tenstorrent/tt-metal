@@ -33,41 +33,74 @@ _JW_STORE = [None, False]
 _JW_GPTQ_HF = "jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts/layers_00-19"
 
 
+def _jw_hf_split(spec: str):
+    """``hf`` -> (repo, folder) of ``_JW_GPTQ_HF``; ``hf:<org>/<repo>/<folder>`` -> that repo and folder ("" = repo root)."""
+    parts = (_JW_GPTQ_HF if spec == "hf" else spec[3:]).strip("/").split("/")
+    return "/".join(parts[:2]), "/".join(parts[2:])
+
+
 def _jw_gptq_hf(spec: str) -> str:
-    """``hf`` -> the Dec 7 store's encoder half; ``hf:<org>/<repo>/<subdir>`` -> that folder of a Hugging Face model repo.
-    Downloads only that folder (143 GB for the default) into the Hugging Face cache (``HF_HOME``) and returns its path."""
+    """Downloads only the store's folder (143 GB for the default) into the Hugging Face cache (``HF_HOME``; a later call
+    finds it there) and returns its local path."""
     from huggingface_hub import snapshot_download
 
-    parts = (_JW_GPTQ_HF if spec == "hf" else spec[3:]).strip("/").split("/")
-    repo, sub = "/".join(parts[:2]), "/".join(parts[2:])
+    repo, sub = _jw_hf_split(spec)
     root = Path(snapshot_download(repo, allow_patterns=[f"{sub}/*"] if sub else None))
     return str(root / sub) if sub else str(root)
 
 
+def _jw_hf_store(gs, spec: str):
+    """A Hugging Face store that knows its layers from the repo's file list and downloads on the first layer read, so a
+    build that only needs layers the store does not hold (e.g. BFP4 decoder layers) downloads nothing."""
+    from huggingface_hub import list_repo_files
+
+    repo, sub = _jw_hf_split(spec)
+    held = set()
+    for f in list_repo_files(repo):
+        p = Path(f)
+        if p.parent.as_posix() == (sub or ".") and p.name.startswith("layer_") and p.suffix == ".pt":
+            held.add(int(p.stem.split("_")[1]))
+    st = gs.Store(".")
+    load = st.layer
+
+    def layer(L, _st=st, _load=load):
+        if not getattr(_st, "_jw_fetched", False):
+            _st.root, _st._jw_fetched = Path(_jw_gptq_hf(spec)), True
+        return _load(L)
+
+    st.layer = layer
+    st.layers = lambda _h=frozenset(held): _h
+    return st
+
+
 def _jw_gptq_store():
-    """JW: V41_PREFILL_GPTQ_STORE=<dir> (jw_gptq_store format, layer_L.pt) -> routed experts from GPTQ-rounded weights.
-    ``hf`` (or ``hf:<org>/<repo>/<subdir>``) fetches the store from Hugging Face first (``_jw_gptq_hf``); only the first
-    build that converts the routed experts reads it, later launches load the ttnn weight cache."""
-    d = os.environ.get("V41_PREFILL_GPTQ_STORE")
-    if not d:
+    """JW: GPTQ-rounded routed experts for the layers whose routed experts are BFP4 (``LazyExperts(gptq=True)``).
+    V41_PREFILL_GPTQ_STORE: unset or ``hf`` = the Dec 7 store from Hugging Face (``_JW_GPTQ_HF``, see
+    ``_jw_hf_store``); ``hf:<org>/<repo>/<subdir>`` = another Hugging Face store; ``<dir>`` = a local store
+    (jw_gptq_store format, layer_L.pt); ``none`` = off (plain rounding of the checkpoint). Only a build that converts the
+    routed experts reads it; once the ttnn weight cache is complete, launches load the cache and never touch the store."""
+    d = os.environ.get("V41_PREFILL_GPTQ_STORE", "hf").strip()
+    if d.lower() in ("", "0", "none", "off"):
         return None
     if not _JW_STORE[1]:
         from . import jw_gptq_store as gs
 
         if d == "hf" or d.startswith("hf:"):
-            d = _jw_gptq_hf(d)
-        st = gs.Store(d)
-        st.layers = lambda _d=d: {int(f.stem.split("_")[1]) for f in Path(_d).glob("layer_*.pt")}
+            st = _jw_hf_store(gs, d)
+        else:
+            st = gs.Store(d)
+            st.layers = lambda _d=d: {int(f.stem.split("_")[1]) for f in Path(_d).glob("layer_*.pt")}
         _JW_STORE[0], _JW_STORE[1] = st, True
     return _JW_STORE[0]
 
 
 class LazyExperts(Sequence):
     """``[expert e] -> {"gate_proj": w1, "up_proj": w3, "down_proj": w2}`` (bf16, ``[out, in]``), read from the checkpoint
-    on access."""
+    on access. ``gptq``: take the layer's experts from the GPTQ store when it holds the layer (BFP4 builds only: the
+    store's values sit on the BFP4 grid, so a BFP8 build would lose the checkpoint's extra precision)."""
 
-    def __init__(self, ck, layer: int, n_experts: int):
-        self.ck, self.layer, self.n = ck, int(layer), int(n_experts)
+    def __init__(self, ck, layer: int, n_experts: int, gptq: bool = False):
+        self.ck, self.layer, self.n, self.gptq = ck, int(layer), int(n_experts), bool(gptq)
         self._last = (None, None)  # the gather reads [e]["gate_proj"], [e]["up_proj"], [e]["down_proj"] back to back
 
     def __len__(self) -> int:
@@ -78,7 +111,7 @@ class LazyExperts(Sequence):
             return [self[i] for i in range(*e.indices(self.n))]
         e = int(e)
         if self._last[0] != e:
-            store = _jw_gptq_store()
+            store = _jw_gptq_store() if self.gptq else None
             if store is not None and self.layer in store.layers():
                 # JW: GPTQ-rounded weights already on the BFP4 grid (16 outputs share an exponent, no gamma fold)
                 w = {pp: store.logical(self.layer, e, pp).t().contiguous() for pp in ("w1", "w2", "w3")}
@@ -175,7 +208,11 @@ def build_v41_moe(
         load_routed_from_cache = _routed_cache_complete(
             Path(weight_cache_path), layer, experts_per_chip, routed_expert_weights_dtype
         )
-    routed = None if load_routed_from_cache else LazyExperts(ck, layer, n_gate)
+    routed = (
+        None
+        if load_routed_from_cache
+        else LazyExperts(ck, layer, n_gate, gptq=routed_expert_weights_dtype == ttnn.bfloat4_b)
+    )
     if _jw_eplb_on and routed is not None:
         routed = _eplb.ReplicaExperts(routed, layer, mesh_device.get_num_devices())
     shared = {

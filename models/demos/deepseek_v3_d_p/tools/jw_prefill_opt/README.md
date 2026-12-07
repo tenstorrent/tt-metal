@@ -5,7 +5,8 @@ Dec 7 update: a more accurate GPTQ store for the bfp4 encoder experts (section 3
 
 This work speeds up the ttnn prefill runner (one Blackhole Galaxy, 8 x 4 mesh, SP 8 x TP 4) with no measurable
 accuracy loss. Every change sits behind an environment flag that is **off by default**, so your served runner behaves
-exactly as before until you set a flag. The one exception is `JW_PRECREATE_WQB`, a correctness fix that is on.
+exactly as before until you set a flag. Two exceptions: `JW_PRECREATE_WQB`, a correctness fix that is on, and the GPTQ
+store, which BFP4 routed experts now use by default (section 3f; your default BFP8 experts are unaffected).
 
 ## 1. Summary
 
@@ -67,7 +68,7 @@ match byte for byte; otherwise the accuracy check is named.
 |---|---|---|---|---|---|
 | 0 | production baseline | - | - | 170.6 ms | - |
 | 1 | fused mHC mix + collapse kernels (generic_op) | `V41_MHC_FUSED_MIX=1 V41_MHC_FUSED_COLLAPSE=1` | `jw_mhc_mix.py`, `jw_mhc_bf.py`, `jw_mhc_wsum.py`, `block.py` | 159.9 ms | PCC-checked (`test_jw_mhc_*`) |
-| 2 | GPTQ-rounded bfp4 routed experts (encoder) | `V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=hf` (section 3f) | `moe.py`, `jw_gptq_store.py`, `tools/jw_prefill_opt/jw_gptq_run.py` | 149.5 ms | MMLU 90.13 = bfp8's 90.13 |
+| 2 | GPTQ-rounded bfp4 routed experts (encoder) | `V41_PREFILL_EXPERT_DTYPE=bfp4` (uses the GPTQ store by default, section 3f) | `moe.py`, `jw_gptq_store.py`, `tools/jw_prefill_opt/jw_gptq_run.py` | 149.5 ms | MMLU 90.13 = bfp8's 90.13 |
 | 3 | tuned attention matmul program configs (on your serving runtime: 32K prompt 2.68 -> 2.64 s mean, -1.6%) | `JW_MM_TUNED=1` | `jw_mm_tuned.py` (installed by `prefill.py`), sweep in `test_jw_attn_mm_tune.py` | 144.0 ms | default fidelity (HiFi2) |
 | 4 | native sliding-window SDPA | `V41_SWA_NATIVE=1` | `heavily_compressed_attention.py` | 142.6 ms | PCC-checked |
 | 5 | ND-sharded routed-expert weights (the interleaved bfp4 stream was request-issue-bound) | `V41_EXPERT_ND_SHARDED=1` | `moe.py`, `tt_routed_expert.py` | 139.2 ms | bit-identical |
@@ -168,19 +169,23 @@ next-token distribution from the exact (MXFP4 checkpoint) model:
 
 Where it is: Hugging Face, public repo [`jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts`](https://huggingface.co/jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts).
 `layers_00-19/` (143 GB) is what this runner uses; `layers_20-39/` (143 GB) is the same fit for the decoder layers
-(for a bfp4 decoder or the decode ring). The runner can fetch it itself:
+(for a bfp4 decoder or the decode ring).
 
-```bash
-# downloads layers_00-19/ into the Hugging Face cache (HF_HOME) on the first build that converts the routed experts
-V41_PREFILL_GPTQ_STORE=hf
-# or download it yourself and point the flag at the folder
-hf download jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts --include "layers_00-19/*" --local-dir <dir>
-V41_PREFILL_GPTQ_STORE=<dir>/layers_00-19
-```
+**It is the default.** Any build that converts BFP4 routed experts (`V41_PREFILL_EXPERT_DTYPE=bfp4`) takes the layers
+the store holds (0-19) from it. The first such build downloads `layers_00-19/` (143 GB) into the Hugging Face cache
+(`HF_HOME`); later builds find it there. Once the ttnn weight cache is complete, launches load the cache and never touch
+the store. BFP8 layers (the default dtype, and `V41_PREFILL_EXPERT_BFP8_LAYERS`) always use the checkpoint: the
+store's values sit on the BFP4 grid. A build that only converts layers the store does not hold (BFP4 decoder layers)
+reads the repo's file list and downloads nothing.
 
-`hf` means `hf:jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts/layers_00-19` (`_JW_GPTQ_HF` in `tt/v41/moe.py`);
-`hf:<org>/<repo>/<folder>` picks another store. Once the ttnn weight cache is complete, later launches load the cache
-and never touch the store.
+`V41_PREFILL_GPTQ_STORE` overrides the default:
+
+| Value | Store |
+|---|---|
+| unset or `hf` | `hf:jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts/layers_00-19` (`_JW_GPTQ_HF` in `tt/v41/moe.py`) |
+| `hf:<org>/<repo>/<folder>` | another store on Hugging Face |
+| `<dir>` | a local store, e.g. one you downloaded with `hf download jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts --include "layers_00-19/*" --local-dir <d>` then `<d>/layers_00-19` |
+| `none` | off: plain BFP4 rounding of the checkpoint |
 
 Rebuild (tools in this folder; CPU steps at `nice 19`):
 
@@ -203,9 +208,9 @@ PREFILL_FABRIC_MODE=2d_torus_xy V41_MOE_ROW_RING=1 V41_MOE_COL_RING=1
 V41_MHC_FUSED_MIX=1 V41_MHC_FUSED_COLLAPSE=1 V41_MHC_BF16_STACK=1 V41_MHC_TAIL_CHAIN=1 V41_SWA_NATIVE=1
 V41_EXPERT_ND_SHARDED=1 V41_MOE_RS_ASYNC=1 V41_PARTIAL_ROPE=1 V41_HYBRID_T=128 JW_BC_CORES=auto V41_COMPRESS_FAST=1
 JW_MM_TUNED=1   # tuned attention matmul configs (tt/v41/jw_mm_tuned.py, installed when prefill.py is imported)
-# GPTQ-bfp4 encoder experts: the Dec 7 store from Hugging Face (section 3f); the ttnn weight cache is built from it on
-# first launch, so use a fresh cache dir (an older GPTQ cache holds the Dec 4 codes)
-V41_PREFILL_EXPERT_DTYPE=bfp4 V41_PREFILL_GPTQ_STORE=hf V41_WEIGHT_CACHE=<fresh writable cache dir>
+# GPTQ-bfp4 encoder experts: BFP4 takes the Dec 7 GPTQ store from Hugging Face by default (section 3f); the ttnn weight
+# cache is built from it on first launch, so use a fresh cache dir (an older GPTQ cache holds the Dec 4 codes)
+V41_PREFILL_EXPERT_DTYPE=bfp4 V41_WEIGHT_CACHE=<fresh writable cache dir>
 # every attention layer traced, including a sparse chunk 0
 PREFILL_V41_A3=1 PREFILL_V41_A3_SWA=1 JW_A3_RATE1=1 JW_A3_REINDEX=1 PREFILL_V41_A3_CHUNK0=1 JW_C0_ALT_TRACE=1
 # static-replica EPLB
