@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+from pathlib import Path
+
 import pytest
 import ttnn
 
@@ -10,6 +13,29 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     placement_of,
     shard_memory_config,
 )
+from tests.ttnn.unit_tests.operations.fused.group_norm.slow_cells import NIGHTLY_ONLY, PER_PR_ONLY
+
+_HERE = Path(__file__).parent
+
+
+def _is_nightly_only(item):
+    """True for a cell slow_cells.py lists as nightly-only. Never for a merge_gate test."""
+    if "merge_gate" in item.keywords or not hasattr(item, "callspec"):
+        return False
+    key, param_id = (item.path.stem, item.originalname), item.callspec.id
+    if key in PER_PR_ONLY:
+        return param_id not in PER_PR_ONLY[key]
+    return any(re.search(rx, param_id) for rx in NIGHTLY_ONLY.get(key, ()))
+
+
+# tryfirst: tests/ttnn/conftest.py skips whatever is marked slow without --runslow, and must see this mark.
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    """Marks the nightly-only cells slow. They stay in the collection (a skipped test still counts for pytest-split, so
+    no other test changes fused group) and run in the nightly job with --runslow -m slow."""
+    for item in items:
+        if item.path.parent == _HERE and _is_nightly_only(item):
+            item.add_marker(pytest.mark.slow)
 
 
 @pytest.fixture(autouse=True)
