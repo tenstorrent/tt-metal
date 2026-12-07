@@ -113,14 +113,18 @@ FORCE_INLINE void write_row_indices(
 // Stage 2 of a row: the selected blocks, in any order, become the ascending block table the reader gathers by,
 // sentinels last; stage 3's remap reads it too. The table goes out a chunk's page at a time, so the reader gathers each
 // chunk as soon as its blocks are known. On the second core of a split pair (second_half) only the table's second half
-// is built, into the half-table CB, its pages counted on half_sem.
-FORCE_INLINE void two_level_table(CircularBuffer& indices_cb, uint32_t search_len, bool second_half) {
+// is built, into the half-table CB, its pages counted on half_sem. Returns the table's address. `poll` runs while
+// waiting and between flag words, for work that must not wait behind the build.
+template <typename Poll>
+FORCE_INLINE uint32_t two_level_table(CircularBuffer& indices_cb, uint32_t search_len, bool second_half, Poll&& poll) {
     using namespace topk_two_level;
     CircularBuffer table_cb(tl_args::cb_table);
     const uint32_t num_blocks = div_up(search_len, block_keys);
     // A byte per block: setting one is a single store, with no read-modify-write to wait on.
     auto* flags = reinterpret_cast<uint8_t*>(CircularBuffer(tl_args::cb_block_flags).get_write_ptr());
-    indices_cb.wait_front(1);
+    while (!indices_cb.pages_available_at_front(1)) {
+        poll();
+    }
     const auto* selected = reinterpret_cast<const uint32_t*>(indices_cb.get_read_ptr());
     constexpr uint32_t batch = 8;
     for (uint32_t i = 0; i < selected_blocks; i += batch) {
@@ -199,6 +203,7 @@ FORCE_INLINE void two_level_table(CircularBuffer& indices_cb, uint32_t search_le
             }
         }
         publish(count);
+        poll();
     }
     for (; count < selected_blocks; ++count) {
         if (count >= first_entry) {
@@ -206,10 +211,12 @@ FORCE_INLINE void two_level_table(CircularBuffer& indices_cb, uint32_t search_le
         }
     }
     publish(selected_blocks);
+    return table_addr;
 }
 
 // Stage 3's output for one of this core's rows: candidate positions in rank order, mapped through the table to key
-// indices. Out of line: it has a call site per schedule.
+// indices, straight from the compute's untilized row into the scratch CB. On a core's last row (shared) the reader maps
+// the second half. Out of line: it has a call site per schedule.
 template <uint32_t source_slices_per_row, uint32_t output_slices_per_row, uint32_t slice_bytes, typename IndicesT>
 __attribute__((noinline)) void two_level_output(
     const Noc& noc,
@@ -218,40 +225,35 @@ __attribute__((noinline)) void two_level_output(
     const IndicesT& indices,
     uint32_t row_bytes,
     uint32_t row,
-    uint32_t table_addr) {
+    uint32_t table_addr,
+    bool shared) {
     using namespace topk_two_level;
-    const auto* table = reinterpret_cast<const uint32_t*>(table_addr);
     indices_cb.wait_front(1);
     indices_scratch_cb.reserve_back(1);
-    copy_row_to_scratch<source_slices_per_row, output_slices_per_row, slice_bytes>(indices_cb, indices_scratch_cb, noc);
-    indices_cb.pop_front(1);
-    auto* ranked = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(indices_scratch_cb.get_write_ptr());
-    constexpr uint32_t ranks = output_slices_per_row * slice_bytes / sizeof(uint32_t);
-    constexpr uint32_t batch = 8;
-    static_assert(ranks % batch == 0);
-    uint32_t last_stored = 0;
-    for (uint32_t i = 0; i < ranks; i += batch) {
-        // Loads first, so their latencies overlap: the positions, then their blocks.
-        uint32_t position[batch];
-        uint32_t block[batch];
-#pragma GCC unroll 8
-        for (uint32_t j = 0; j < batch; ++j) {
-            position[j] = ranked[i + j];
-        }
-#pragma GCC unroll 8
-        for (uint32_t j = 0; j < batch; ++j) {
-            block[j] = position[j] != sentinel ? table[position[j] / block_keys] : 0;
-        }
-#pragma GCC unroll 8
-        for (uint32_t j = 0; j < batch; ++j) {
-            if (position[j] != sentinel) {
-                ranked[i + j] = block[j] * block_keys + position[j] % block_keys;
-                last_stored = i + j;
-            }
-        }
+    const uint32_t src = indices_cb.get_read_ptr();
+    const uint32_t dst = indices_scratch_cb.get_write_ptr();
+    Semaphore<> output_sem(tl_args::output_sem);
+    uint32_t own_slices = output_slices_per_row;
+    if (shared) {
+        own_slices = output_slices_per_row / 2;
+        auto* job =
+            reinterpret_cast<volatile tt_l1_ptr OutputJob*>(CircularBuffer(tl_args::cb_staging).get_write_ptr());
+        job->src = src;
+        job->dst = dst;
+        job->table_addr = table_addr;
+        job->first_slice = own_slices;
+        job->end_slice = output_slices_per_row;
+        job->source_slices_per_row = source_slices_per_row;
+        job->slice_bytes = slice_bytes;
+        wait_l1_store(reinterpret_cast<uint32_t>(&job->slice_bytes));
+        output_sem.set(1);
     }
-    // The stores land before the NoC reads the row.
-    wait_l1_store(reinterpret_cast<uint32_t>(&ranked[last_stored]));
+    const uint32_t last_stored =
+        two_level_map_slices(src, dst, table_addr, 0, own_slices, source_slices_per_row, slice_bytes);
+    // The stores land before the NoC reads the row; the reader's, before it clears output_sem.
+    wait_l1_store(last_stored);
+    output_sem.wait(0);
+    indices_cb.pop_front(1);
     indices_scratch_cb.push_back(1);
     indices_scratch_cb.wait_front(1);
     noc.async_write(indices_scratch_cb, indices, row_bytes, {.offset_bytes = 0}, {.page_id = row, .offset_bytes = 0});
@@ -348,23 +350,38 @@ void kernel_main() {
             for (uint32_t word = 0; word < flag_words(search_len); ++word) {
                 packed[word] = 0;
             }
+            // The whole rows' tables, oldest first: a row's table is built one item before the previous row's
+            // output (see the reader's two_level_run), so two are pending at most.
+            uint32_t whole_tables[2];
+            uint32_t tables_built = 0;
+            uint32_t tables_output = 0;
+            // The partner's candidate-half survivor, for the split row's join: handed to the compute as soon as it
+            // lands, even mid-way through the next row's table build, so the join never waits for that build.
+            bool join_survivor_taken = !receives_survivor;
+            const auto poll_join_survivor = [&]() {
+                if (!join_survivor_taken && data_sem.value() >= 2) {
+                    landing_cb.push_back(survivor_tiles);
+                    join_survivor_taken = true;
+                }
+            };
             // The reader announces each item (see topk_two_level::item_maxima).
             while (true) {
                 mailbox_cb.wait_front(1);
                 const auto* header = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_cb.get_read_ptr());
                 const uint32_t item = header[writer_header_code_word];
                 const uint32_t row = header[writer_header_row_word];
+                const bool shared = header[writer_header_shared_word] != 0;
                 mailbox_cb.pop_front(1);
                 if (item == item_end) {
                     break;
                 }
-                const uint32_t table_addr = CircularBuffer(tl_args::cb_table).get_write_ptr();
                 if (item == item_maxima_half) {
                     send_survivor(1, fused_survivor_bytes);
                     take_survivor(1);
-                    two_level_table(indices_cb, search_len, second_half);
+                    const uint32_t table_addr = two_level_table(indices_cb, search_len, second_half, [] {});
                     if (receives_survivor) {
-                        // Kept for the row's output at its join: the table CB holds a whole row's table by then.
+                        // Kept for the row's output at its join: the reader frees the table CB's copy after its
+                        // gather.
                         noc.async_read(
                             UnicastEndpoint{},
                             CircularBuffer(tl_args::cb_split_table),
@@ -385,7 +402,10 @@ void kernel_main() {
                     continue;
                 }
                 if (item == item_join) {
-                    take_survivor(2);
+                    if (!join_survivor_taken) {
+                        take_survivor(2);
+                        join_survivor_taken = true;
+                    }
                     two_level_output<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
                         noc,
                         indices_cb,
@@ -393,17 +413,26 @@ void kernel_main() {
                         indices,
                         indices_page_bytes,
                         row,
-                        CircularBuffer(tl_args::cb_split_table).get_write_ptr());
+                        CircularBuffer(tl_args::cb_split_table).get_write_ptr(),
+                        shared);
                     continue;
                 }
                 if (item == item_maxima) {
-                    two_level_table(indices_cb, search_len, false);
+                    whole_tables[tables_built++ % 2] =
+                        two_level_table(indices_cb, search_len, false, poll_join_survivor);
                     continue;
                 }
-                // The row's block table: the table CB cycles a whole table at a time, so it starts at the CB's
-                // base, and the next table is built only after this output.
+                // The row's table: freed in the table CB by the reader's gather, but the table that reuses its slot
+                // is built only after this output.
                 two_level_output<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
-                    noc, indices_cb, indices_scratch_cb, indices, indices_page_bytes, row, table_addr);
+                    noc,
+                    indices_cb,
+                    indices_scratch_cb,
+                    indices,
+                    indices_page_bytes,
+                    row,
+                    whole_tables[tables_output++ % 2],
+                    shared);
             }
             noc.async_write_barrier();
             noc.async_atomic_barrier();
