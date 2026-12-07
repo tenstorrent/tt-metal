@@ -390,7 +390,7 @@ ttnn-generate-sweeps (hardware runner, no DB access)
 | Run type | Schedule | Scope | Results pushed to DB |
 |---|---|---|---|
 | `lead_models` | 2 AM UTC daily | `lead_models` targets only | Yes |
-| `model_traced` | 3 AM UTC daily | All targets | No |
+| `model_traced` | 3 AM UTC daily | `model_traced` targets only | No |
 
 **To add a model to a CI run:**
 1. Trace the model and load into DB
