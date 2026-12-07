@@ -42,8 +42,9 @@ These values are shared with ARC firmware and change only together with it.
 | Tile record | The first 24 bytes, which ARC reads: magic `0x54455654` ("TEVT"), type in the low half of word 1, cause, 3 data words. A record can be longer; the host reads the rest from L1. 512-byte aligned and below 128 KB. |
 | PMM message | **NOC0 (physical)** x in 31:26 and y in 25:20, flag0 at bit 12, record address >> 9 in bits 7:0. The core reads its NOC0 x, y from `NOC_NODE_ID` on NOC0. Its translated coordinates would name another tile's word (Tensix past a harvested column) or fall outside the 17 x 12 grid and be dropped (Ethernet, DRAM). Build it with `arc_pmm_record_message()`, which sets nothing else. |
 
-A tile has one PMM mailbox word, shared by all its RISCs, so it can have one record in flight: a second message replaces
-the first until ARC takes it.
+A tile has one PMM mailbox word, shared by all its RISCs, so it can have one record in flight: a second message from
+the same tile replaces the first until ARC takes it. Each tile has its own word, so different tiles can have records in
+flight at the same time, and ARC takes every flagged word. If ARC's ring fills, though, it drops events (see below).
 
 Source kinds, as ARC firmware defines them:
 
