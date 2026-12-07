@@ -11,5 +11,5 @@ export OUT=/home/ubuntu/bringup/serve_logs/pfb_${N}_$(date -u +%Y%m%dT%H%M%S); m
 export MAXSEQS_REAL=16 MAX_BATCHED=$N EXTRA_SERVER_ARGS="--max-num-batched-tokens $N"
 [ "$CHK" = check ] && export SERVED_CHECK=1
 export EVAL_CMD="python $HERE/prefill_budget.py --url http://127.0.0.1:8000 --model Qwen/Qwen4-35B-A3B --tag b$N \
-  --steps $OUT/steps.jsonl --out $OUT/prefill_budget.jsonl --reps ${PFB_REPS:-3,2,2}"
+  --steps $OUT/steps.jsonl --out $OUT/prefill_budget.jsonl --reps ${PFB_REPS:-5,3,2,2}"
 bash $HERE/serve_run.sh --profile qwen4

@@ -17,8 +17,8 @@ import httpx
 ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://localhost:8000")
 ap.add_argument("--model", required=True)
-ap.add_argument("--lens", default="4096,32768,131072")
-ap.add_argument("--reps", default="3,2,2")
+ap.add_argument("--lens", default="128,4096,32768,131072")
+ap.add_argument("--reps", default="5,3,2,2")
 ap.add_argument("--dec", type=int, default=4)
 ap.add_argument("--stall-len", type=int, default=32768)
 ap.add_argument("--steps", default=None)
@@ -73,13 +73,22 @@ for n in (512, 4096):
     stream(prompt(n), 2)
 lens = [int(x) for x in a.lens.split(",")]
 reps = [int(x) for x in a.reps.split(",")]
+reps += [reps[-1]] * (len(lens) - len(reps))  # fewer reps than lens: the last count repeats
 ttfts = {}
 for n, r in zip(lens, reps):
     for i in range(r):
         reset_cache()
+        time.sleep(0.5)
+        q0 = time.time()
         t, _ = stream(prompt(n), 1)
         ttfts.setdefault(n, []).append(t)
-        emit(dict(kind="ttft", len=n, rep=i, ttft_s=round(t, 3)))
+        d = dict(kind="ttft", len=n, rep=i, ttft_s=round(t, 3))
+        if a.steps:  # the adapter's steps in the request's window (host ms per step; t = step end)
+            time.sleep(0.3)
+            st = [json.loads(x) for x in open(a.steps)]
+            w = [s for s in st if q0 < s["t"] < q0 + t + 0.2]
+            d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s["ms"], 1), s.get("ends")) for s in w][:40]
+        emit(d)
 
 # stall: dec users decoding, then one long prompt
 reset_cache()
