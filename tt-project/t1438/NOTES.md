@@ -35,3 +35,8 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
    `ttp machines change close <id>` (id in `/home/smarton/fasth3/data/t1438/change-<box>.txt`), `ttp note --to Quad` that we left.
 3. `ttp obligation receipt o569 "<evidence>"`, `tp-commit --check`, result.json with `message` = the conclusion per RULE.txt
    (hardware AMD EPYC 9354P 28 threads, seed 44, 175 frames, 1344x768; what is not known: RULE.txt's list).
+
+## Added 08:40 PST
+- `prog1438` (prog1438.sh, detached): records one o569 progress line when the render has started; ends with the chain.
+- Marker `/home/smarton/fasth3/data/t1438/DRY-FAILED`: the small dry run on blx04 did not end as expected. Read its text, `/home/smarton/fasth3/data/t1438/dry-small.log` and `tt-project/state/runs/5207/prep1438.log`. Forwards saved on the box stay valid: fix the tool, copy it to the box, rerun the tail with `--replay-only`.
+- The wait probe passes on CLIP-POSTED, on DRY-FAILED or when go1438b has ended; after a DRY-FAILED wake leave that marker out of the next probe.
