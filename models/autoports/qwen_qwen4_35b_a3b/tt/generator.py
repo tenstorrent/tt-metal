@@ -420,6 +420,8 @@ class Qwen4Generator:
         self.fresh = {}  # slot -> (end, (ctx0, ctx1)) of a final prefill not yet reloaded into a decode row
         self.idle_at = {}  # slot -> PLE ring counter when the slot's (continuing) request went idle
         self.ple_store = {}  # vLLM block id -> (ple_ctx [2] long, ple_conv [8192, 9] fp32)
+        self.ple_slot = {}  # state in the model: slot -> the PLE carry after the slot's last prefill chunk
+        self.state_in_model = False  # set by allocate (no MambaSpec entries)
         self.out_bufs, self.out_i = [], 0
         self.timing = dict(prefill_rows=0, prefill_s=0.0, state_copy_s=0.0, decode_steps=0, remaps=0)
         self.load_s = time.time() - t0
@@ -437,13 +439,28 @@ class Qwen4Generator:
         t0 = time.time()
         self.dram_peak = DramPeak(self.mesh) if os.environ.get("QWEN4_DRAM_PEAK", "0") == "1" else None
         self.dram_gb = dict(start=_dram_gb(self.mesh))  # allocated per chip after each part (calibrates dram_plan)
-        attn = [(L, e) for L, e in enumerate(per_layer_specs) if not is_mamba(e)]
+        per_layer_specs = list(per_layer_specs)
+        # state in the model (a plugin without MambaSpec support, e.g. the agentic-models pin f6fe76b): the plugin
+        # passes the attention layers only, in attention order; the GDN state lives in the DeviceState slot rows for the
+        # whole request (no state blocks, so no prefix caching through vLLM)
+        self.state_in_model = not any(is_mamba(e) for e in per_layer_specs)
+        if self.state_in_model:
+            assert len(per_layer_specs) == len(QSA_LAYERS), f"{len(per_layer_specs)} attention specs"
+            attn = list(zip(QSA_LAYERS, per_layer_specs))
+        else:
+            attn = [(L, e) for L, e in enumerate(per_layer_specs) if not is_mamba(e)]
         assert [L for L, _ in attn] == list(QSA_LAYERS), f"attention layers {[L for L, _ in attn]}"
         nvb, _heads, block, _dim = (int(x) for x in attn[0][1][0])
         assert block == GC.VB, f"attention block {block} != {GC.VB}"
         self.num_vblocks = nvb
         self.tidx_qsa = {int(e[2]): L for L, e in attn}
-        self.gdn_qsa = {L: self.tidx_qsa[int(e[2])] for L, e in enumerate(per_layer_specs) if is_mamba(e)}
+        if self.state_in_model:
+            # no GDN state blocks; the slot-remap cycle temporary (vLLM's null block 0) still needs one QSA kv tensor per
+            # GDN layer of a copy set: the k-th GDN layer goes to the (k mod 10)-th QSA layer, as vLLM's grouping does
+            gdn = [L for L in range(40) if L not in QSA_LAYERS]
+            self.gdn_qsa = {L: QSA_LAYERS[k % len(QSA_LAYERS)] for k, L in enumerate(gdn)}
+        else:
+            self.gdn_qsa = {L: self.tidx_qsa[int(e[2])] for L, e in enumerate(per_layer_specs) if is_mamba(e)}
         st = DeviceState(self.mesh, B=self.B, max_ctx=self.max_seq_len, num_blocks=GC.DEV_PER_VB * nvb,
                          qsa_weights=qsa_norm_weights(self.cache_dir))  # fmt: skip
         st.bt.zero_()
@@ -920,6 +937,11 @@ class Qwen4Generator:
                             raise RuntimeError(f"prefill row {i}: no PLE state kept for start block {sb}")
                         ctx, conv = self.ple_store[sb]
                         carry.ple_ctx, carry.ple_conv = ctx.clone(), conv.clone()
+                if self.state_in_model:  # a continuing chunk: the slot rows hold its GDN state, ple_slot its PLE carry
+                    if slot not in self.ple_slot:
+                        raise RuntimeError(f"prefill row {i}: start_pos {s0} in slot {slot} with no earlier chunk")
+                    ctx, conv = self.ple_slot[slot]
+                    carry.ple_ctx, carry.ple_conv = ctx.clone(), conv.clone()
                 mk("gdn_xfer_in")
                 self.import_gdn_state(slot, carry)
                 mk("import_gdn_state")
@@ -945,6 +967,12 @@ class Qwen4Generator:
                                 self._keep_ple(cb, carry)
             self.write_gdn_state(slot, carry)
             mk("write_gdn_state")
+            if self.state_in_model:
+                if final:
+                    self.ple_slot.pop(slot, None)
+                elif carry.ple_conv is not None:
+                    ctx = carry.ple_ctx if carry.ple_ctx is not None else torch.full((2,), GC.EOS_CTX, dtype=torch.long)
+                    self.ple_slot[slot] = (ctx.clone(), carry.ple_conv.clone())
             for layers, grp in groups:
                 wb = int(grp.windows[i, 0])
                 if wb == 0:
@@ -1204,6 +1232,9 @@ class Qwen4Generator:
         self.pos = [self.pos[j] for j in remap] + self.pos[n:]
         self.fresh = {i: self.fresh[j] for i, j in enumerate(remap) if j in self.fresh}
         self.idle_at = {i: self.idle_at[j] for i, j in enumerate(remap) if j in self.idle_at}
+        if self.ple_slot:
+            self.ple_slot = {i: self.ple_slot[j] for i, j in enumerate(remap) if j in self.ple_slot} | {
+                s_: v for s_, v in self.ple_slot.items() if s_ >= n}
         self.timing["remaps"] += 1
         self.timing["state_copy_s"] += time.time() - t0
 
