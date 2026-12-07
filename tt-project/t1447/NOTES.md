@@ -33,12 +33,12 @@ Nothing was rendered, read or measured. There is no row and no verdict.
 
 - Detached driver `all1447` stopped with `ttp detach --stop all1447` (11:13 PST), before the job was withdrawn, so
   no further job could be submitted.
-- `/home/smarton/fasth3/data/t1447` (12 G shown, reflink copies of task 1419's caches, no clip): the delete started
-  at 11:16 PST as detached job `rm1447` of run 5270 (`rm -rf` of that literal path). It is slow: the host load was 122
-  and about 2,000 files went per minute, with 32,700 left at 11:25 PST.
-- Machine change 7903 (that folder) is closed by `close1447.sh`, detached as `close1447` at 11:27 PST: it waits for the
-  delete to end, checks the folder is gone and then runs `ttp machines change close 7903`. Its record is `close.log` in
-  this folder. Check: `ls -d /home/smarton/fasth3/data/t1447` says no such file, and `close.log` ends `close: rc 0`.
+- `/home/smarton/fasth3/data/t1447` (12 G shown, reflink copies of task 1419's caches, no clip) is deleted: the
+  delete ran as detached job `rm1447` of run 5270 (`rm -rf` of that literal path) from 11:16 to 11:28 PST; it was
+  slow because the host load was 122.
+- Machine change 7903 (that folder) was closed at 11:28 PST by `close1447.sh` (detached as `close1447` at 11:25 PST:
+  it waited for the delete, checked the folder was gone, then ran `ttp machines change close 7903`). Its record is
+  `close.log` in this folder (not committed): 'closed machine change #7903 on blx04', rc 0.
 - Nothing of task 1419's or 1420's was changed (their folders were only read).
 
 ## If the check is ever wanted again
