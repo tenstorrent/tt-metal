@@ -12,9 +12,9 @@
 Eager runs check every phase against torch and report per-phase device times; traced runs replay the whole layer and
 compare it bit for bit with the eager one; soaks replay it WS_SOAK_ITERS times. Environment: WS_WARM / WS_MEAS (layers
 or replays), WS_TOKENS (tokens a chip checked), WS_CHIPS (chips checked), WS_T (tokens a chip), WS_HASH=1 (the outputs'
-hashes logged), WS_CAPTURE=<path> (every kernel's build and every program's runtime args, CBs and semaphores appended
-to <path>.kernels / <path>.programs as JSON lines: the cleanup's no-change check). On this repo's device tests use
-./scripts/run_safe_pytest.sh."""
+hashes logged), WS_CHECK=0 (eager runs: timing only, no torch checks), WS_CAPTURE=<path> (every kernel's build and
+every program's runtime args, CBs and semaphores appended to <path>.kernels / <path>.programs as JSON lines: the
+cleanup's no-change check). On this repo's device tests use ./scripts/run_safe_pytest.sh."""
 
 import json
 import os
@@ -30,6 +30,7 @@ WARM = int(os.environ.get("WS_WARM", "20"))
 MEAS = int(os.environ.get("WS_MEAS", "5"))
 TOKENS = int(os.environ.get("WS_TOKENS", "64"))
 HASH = os.environ.get("WS_HASH", "0") == "1"
+CHECK = os.environ.get("WS_CHECK", "1") != "0"  # (WS_CHECK=0: timing only, no torch checks - eager layers)
 TRACE_REGION = 64 << 20
 
 
@@ -45,7 +46,14 @@ QB_RING = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X, "fabric_router_
 
 
 def _chips(default):
-    return [int(c) for c in os.environ.get("WS_CHIPS", default).split(",")]
+    """The checked chips (none with WS_CHECK=0)."""
+    return [int(c) for c in os.environ.get("WS_CHIPS", default).split(",")] if CHECK else []
+
+
+def _assert_ok(res):
+    """Every checked chip's head exact and its routed rows and y against torch (nothing with WS_CHECK=0)."""
+    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
+    assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
 
 
 def _layer(G=4):
@@ -141,9 +149,10 @@ def test_schedule(shape):
 @pytest.mark.parametrize("device_params", [{}], indirect=True)
 def test_layer_chip(mesh_device):
     lc = _layer(int(os.environ.get("WS_G", "4")))
-    res = run_layer(mesh_device, lc, proxy_stream(lc.G), f"chip e{lc.nexp} T {lc.T}", [0], TOKENS, WARM, MEAS, HASH)
-    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+    res = run_layer(
+        mesh_device, lc, proxy_stream(lc.G), f"chip e{lc.nexp} T {lc.T}", _chips("0"), TOKENS, WARM, MEAS, HASH
+    )
+    _assert_ok(res)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
@@ -161,8 +170,7 @@ def test_layer_trace_chip(mesh_device):
 def test_layer_qb(mesh_device):
     lc, sc = _qb()
     res = run_layer(mesh_device, lc, sc, f"qb G {lc.G} e{lc.nexp} T {lc.T}", _chips("0,3"), TOKENS, WARM, MEAS, HASH)
-    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+    _assert_ok(res)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
@@ -182,8 +190,7 @@ def test_layer_galaxy(mesh_device):
     res = run_layer(
         mesh_device, lc, torus_stream((8, 4)), f"galaxy e{lc.nexp} T {lc.T}", _chips("0,31"), TOKENS, WARM, MEAS, HASH
     )
-    assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+    _assert_ok(res)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)

@@ -50,11 +50,19 @@ def launch(mesh, flows, PB, NPKT, mode, risc):
     cnt = words(1)
     st = words(4)
     want = NPKT if mode & 4 else 2
-    chips = sorted({f[0] for f in flows} | {f[1] for f in flows})
+    # (mode bit 16: packets land in DRAM pages of PB bytes, round-robin over the banks - FX_DRAM_PAGES pages)
+    npages = int(os.environ.get("FX_DRAM_PAGES", "512"))
+    dram = (
+        ttnn.empty([npages, PB // 2], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
+        if mode & 16
+        else None
+    )
+    dsts = lambda f: f[1] if isinstance(f[1], list) else [f[1]]  # (a multicast flow: its destination chips)
+    chips = sorted({f[0] for f in flows} | {d for f in flows for d in dsts(f)})
     mpd = ttnn.MeshProgramDescriptor()
     for ch in chips:
         sends = [f for f in flows if f[0] == ch]
-        recvs = [f for f in flows if f[1] == ch]
+        recvs = [f for f in flows if ch in dsts(f)]
         kernels = []
         for rk in (0, 1):
             grp = [f for f in sends if (f[4] if len(f) > 4 else risc) == rk]
@@ -64,8 +72,11 @@ def launch(mesh, flows, PB, NPKT, mode, risc):
                     src, dst, link = f[:3]
                     x, y = sc(f)
                     xy = noc(mesh, *rc_(f))
-                    rt[x][y] = [int(node(mesh, src).mesh_id), int(node(mesh, dst).chip_id), xy[0] | xy[1] << 8]
+                    anchor = src if mode & 32 else dsts(f)[0]  # (multicast: the route's anchor is the source)
+                    rt[x][y] = [int(node(mesh, src).mesh_id), int(node(mesh, anchor).chip_id), xy[0] | xy[1] << 8]
                     rt[x][y].append(st.buffer_address())
+                    if mode & 32:  # (multicast: E | W << 8 hops, the flow's f[5])
+                        rt[x][y].append(f[5][0] | f[5][1] << 8)
                 kernels.append(
                     ttnn.KernelDescriptor(
                         kernel_source=kpath("fx_send.cpp"),
@@ -77,6 +88,8 @@ def launch(mesh, flows, PB, NPKT, mode, risc):
                             buf.buffer_address(),
                             cnt.buffer_address(),
                             mode,
+                            dram.buffer_address() if dram is not None else 0,
+                            npages,
                         ],
                         runtime_args=rt,
                         defines=FAB_DEFS,
@@ -108,7 +121,7 @@ def launch(mesh, flows, PB, NPKT, mode, risc):
                 ttnn.setup_fabric_connection(
                     mesh_device=mesh,
                     src_fabric_node_id=node(mesh, src),
-                    dst_fabric_node_id=node(mesh, dst),
+                    dst_fabric_node_id=node(mesh, dsts(f)[0]),
                     link_idx=link,
                     program_descriptor=p,
                     worker_core=ttnn.CoreCoord(x, y),
@@ -123,15 +136,16 @@ def launch(mesh, flows, PB, NPKT, mode, risc):
     W = mesh.shape[1]
     out = []
     for f in flows:
-        src, dst, link = f[:3]
-        r = (ttnn.to_torch(sts[dst[0] * W + dst[1]]).to(torch.int64) & 0xFFFFFFFF).reshape(len(cores), 16)[
-            cores.index(rc_(f))
-        ]
+        src, link = f[0], f[2]
         s = (ttnn.to_torch(sts[src[0] * W + src[1]]).to(torch.int64) & 0xFFFFFFFF).reshape(len(cores), 16)[
             cores.index(sc(f))
         ]
-        out.append((int(r[3] - r[2]), int(s[1] - s[0])))
-    del buf, cnt, st, sts
+        for dst in dsts(f):  # (one entry a destination: a multicast flow is measured at each)
+            r = (ttnn.to_torch(sts[dst[0] * W + dst[1]]).to(torch.int64) & 0xFFFFFFFF).reshape(len(cores), 16)[
+                cores.index(rc_(f))
+            ]
+            out.append((int(r[3] - r[2]), int(s[1] - s[0])))
+    del buf, cnt, st, sts, dram
     return out
 
 
@@ -140,8 +154,9 @@ def run(mesh, scen, PB, mode=1, risc=1, tag=""):
     NPKT = max(64, BYTES // PB)
     clk = aiclk_mhz(0)
     rows = [launch(mesh, flows, PB, NPKT, mode, risc) for _ in range(WARM + MEAS)][WARM:]
-    gbs = [[(NPKT - 1) * PB / (r[k][0] / clk * 1e3) for k in range(len(flows))] for r in rows]
-    per_flow = [statistics.median(g[k] for g in gbs) for k in range(len(flows))]
+    ne = len(rows[0])  # (entries: a flow's destinations)
+    gbs = [[(NPKT - 1) * PB / (r[k][0] / clk * 1e3) for k in range(ne)] for r in rows]
+    per_flow = [statistics.median(g[k] for g in gbs) for k in range(ne)]
     send_gbs = statistics.median(NPKT * PB / (r[0][1] / clk * 1e3) for r in rows)
     logger.info(
         f"FX {tag} {scen} PB {PB} mode {mode} risc {risc}: GB/s per flow {[round(v, 1) for v in per_flow]} "

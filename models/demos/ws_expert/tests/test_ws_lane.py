@@ -608,6 +608,31 @@ def test_ws_lane_chip(mesh_device, G, nexp, T, M):
     assert min(pcs.values()) > 0.999
 
 
+QB_RING = dict(TORUS, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_X)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
+@pytest.mark.parametrize("M", [586, 0], ids=["m586", "mzero"])
+def test_ws_lane_qb(mesh_device, M):
+    """The QuietBox ring (4 x p300c, a 1 x 4 X torus: TT_MESH_GRAPH_DESC_PATH a 1 x 4 RING descriptor, 2 links a pair)
+    with the layer's K-split lane (ws_layer.gcfg / glx_lcfg with ks, as test_ws_layer_qb with WSY_KS=1): 640 experts
+    (WS_NEXP), T 31250, every expert M rows; WS_QB_LANES oneway (G 4, default) or bidir (G 2). M 0: weights only -
+    the SUMMARY's NCRISC end per group is the weight stream's time."""
+    from models.demos.ws_expert.ws_layer import gcfg as layer_gcfg
+    from models.demos.ws_expert.ws_layer import glx_lcfg
+
+    bidir = os.environ.get("WS_QB_LANES", "oneway") == "bidir"
+    G = 2 if bidir else 4
+    cfg = layer_gcfg(int(os.environ.get("WS_NEXP", "640")), G, 31250, ks=True)
+    # (y_rm off: no destination lists here; with M 0 nothing is written either way)
+    lc = glx_lcfg([[(0, c) for c in range(4)]], ks=True, oneway=not bidir, y_rm=False)
+    Ms = [M] * cfg.nexp
+    warm = int(os.environ.get("WS_LANE_WARM", WARM))
+    rows, pcs = run(mesh_device, cfg, lc, Ms, f"qb {'bidir G 2' if bidir else 'one-way G 4'} M {M}", warm=warm)
+    assert min(pcs.values()) > 0.999
+
+
 def dyn_counts(nexp, nchip, T, last, seed=3):
     """Per-chip, per-expert row counts (test_ws_fab_bench.dyn_counts on the lane design's orders): zeros, tiny, tile
     edges, above the old MMAX (2048), every token of a chip on one expert; the extremes on each chip's last expert of
