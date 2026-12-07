@@ -469,12 +469,10 @@ void sub_exp_first_col_blocks(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb,
 }
 
 // ===================== Fixed-offset softmax (SDPA_FIXED_MAX) =====================
-// Ring joint SDPA with SDPAProgramConfig::fixed_max = c: every score is exponentiated as exp(scale * s - c) with
-// one constant c for the whole call instead of the running row max. The caller guarantees scale * s <= c (e.g. a
-// Cauchy-Schwarz bound from the q / k norms), so no exp input exceeds 0 and the online-softmax rescale is exactly 1:
-// no max reduce, no max subtraction, no SALAD multiply (the previous state is added), and the exp runs on the
-// Q@K^T matmul's DEST before its only pack. The max CBs carry zero tiles (normalize_row_streaming scales the sink
-// term by exp(-c)).
+// SDPAProgramConfig::fixed_max = c: every score is exponentiated as exp(scale * s - c) with one constant c instead
+// of the running row max. The caller guarantees scale * s <= c, so the online-softmax rescale is exactly 1: no max
+// reduce or subtraction, SALAD adds the previous state, and the exp runs on the Q@K^T DEST before its only pack. The
+// max CBs carry zero tiles (normalize_row_streaming scales the sink term by exp(-c)).
 #ifdef SDPA_FIXED_MAX
 constexpr bool kSdpaFixedMax = true;
 constexpr uint32_t kSdpaFixedMaxBits = SDPA_FIXED_MAX;
@@ -1184,9 +1182,8 @@ static void sdpa_inner_loop_step(
         CircularBuffer(save_max_cb).reserve_back(Sq_chunk_t);
     }
 
-    // Fixed offset: P@V row groups of the streaming height when it divides the Q chunk, else the solver's (which
-    // always does; never taller). bf8 K / V (bf16 Q, P, output, sums): the fixed path's unpacks switch formats
-    // explicitly (with all-bf16 inputs the formats never change and these compile away).
+    // Fixed offset: P@V row groups of the streaming height when it divides the Q chunk, else the solver's. With bf8
+    // K / V the fixed path's unpacks switch formats explicitly; with all-bf16 inputs these compile away.
     [[maybe_unused]] constexpr uint32_t fx_qktv_h_streaming =
         ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
     [[maybe_unused]] constexpr uint32_t fx_qktv_h =

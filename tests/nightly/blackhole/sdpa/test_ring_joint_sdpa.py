@@ -7886,7 +7886,9 @@ def score_bound(q, k):
     return norms[0] * norms[1] * q.shape[-1] ** -0.5
 
 
-@pytest.mark.parametrize("local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"])
+@pytest.mark.parametrize(
+    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
+)
 @pytest.mark.parametrize(
     "kv_dtype, use_attention_sink",
     [(ttnn.bfloat16, False), (ttnn.bfloat16, True), (ttnn.bfloat8_b, True)],
@@ -7894,7 +7896,7 @@ def score_bound(q, k):
 )
 @pytest.mark.parametrize("slack", [0.0, 30.0], ids=["tight", "loose"])
 def test_ring_joint_attention_fixed_max_accuracy(
-    local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink, slack
+    local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink, slack, expect_error
 ):
     """program_config.fixed_max: softmax with a constant offset c (the inputs' score bound, or that plus slack) instead
     of the running max matches the CPU reference; an offset out of range is rejected."""
@@ -7916,7 +7918,7 @@ def test_ring_joint_attention_fixed_max_accuracy(
             inputs=inputs,
         )
         run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"fixed_max": float(c)}, **case)
-        with pytest.raises(RuntimeError, match="out of range"):
+        with expect_error(RuntimeError, "out of range"):
             run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"fixed_max": 100.0}, **case)
     finally:
         close_ring_joint_sdpa_runtime(runtime)
@@ -7929,9 +7931,7 @@ def test_ring_joint_attention_fixed_max_accuracy(
     ids=["h6_n7232", "h10_n9472"],
 )
 @pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["kv_bf16", "kv_bf8"])
-def test_ring_joint_attention_fixed_max_perf(
-    heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype
-):
+def test_ring_joint_attention_fixed_max_perf(heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype):
     """Time per call of the online softmax and fixed_max, alternated, same inputs (with an attention sink)."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
