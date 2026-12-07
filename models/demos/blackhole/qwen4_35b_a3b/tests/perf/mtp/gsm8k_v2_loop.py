@@ -25,6 +25,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[
+    6
+]  # the repo root: run as a script, sys.path[0] is this directory, not the root (decode_demo does the same)
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "prefill"))
 

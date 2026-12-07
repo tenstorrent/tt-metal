@@ -241,3 +241,22 @@ def test_score_uses_only_live_lanes():
     off[1] = _dump(1, [7, 7, 3, 3], real=2)  # lanes 2 and 3 are dead copies: never scored
     s = gp.score(off, [0, 1], decode, refs)
     assert sorted(s) == [0, 1, 2, 3, 4, 5] and all(s[q]["strict"] for q in s)
+
+
+def test_script_finds_the_model_package_from_any_cwd(tmp_path):
+    """claim 1 died at 'No module named models.demos.blackhole.qwen4_35b_a3b': run as a script only the script directory is on sys.path."""
+    import subprocess
+
+    code = (
+        "import sys, runpy; sys.argv = ['x', '--help']; "
+        f"sys.path.insert(0, {str(PERF / 'mtp')!r}); import gsm8k_v2_loop as g; "
+        "import importlib; importlib.import_module('models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2'); print('ok', g.ROOT)"
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={k: v for k, v in __import__("os").environ.items() if k != "PYTHONPATH"},
+    )
+    assert "ok" in r.stdout, r.stderr[-800:]
