@@ -53,8 +53,9 @@ main() {
         exit 1
     fi
 
-    # The destination is replaced as a whole, so it must be absent, empty, or an SFPI install already.
-    if [[ -e "$dest" && ! -f "$dest/sfpi.version" && ! -f "$dest/$COMPILER" ]] &&
+    # The destination is replaced as a whole, so it must be absent, empty, or an SFPI install already. The default
+    # one is this script's own (gitignored), so what an interrupted install left of it is replaced.
+    if [[ "$dest" != "$default_dest" && -e "$dest" && ! -f "$dest/sfpi.version" && ! -f "$dest/$COMPILER" ]] &&
        [[ -n "$(ls -A "$dest" 2>/dev/null)" ]] ; then
         echo "ERROR: '$dest' exists and is not an SFPI install; refusing to replace it" >&2
         exit 1

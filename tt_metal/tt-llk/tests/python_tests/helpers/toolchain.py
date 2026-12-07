@@ -76,6 +76,11 @@ def session_sfpi_root(llk_home: Path) -> Path:
     return find_sfpi_root(llk_home) or candidate_sfpi_roots(llk_home)[0]
 
 
+def sfpi_compiler(root: Path) -> Path:
+    """The C++ compiler of the toolchain at ``root``."""
+    return Path(root) / _COMPILER
+
+
 def missing_sfpi_message(llk_home: Path) -> str:
     tried = "\n".join(
         f"  {root / _COMPILER}" for root in candidate_sfpi_roots(llk_home)

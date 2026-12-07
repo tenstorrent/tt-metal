@@ -15,7 +15,9 @@ on:
       # What verify_wheel.sh installs with: no other pull request job resolves the wheel against them.
       - tt_metal/tt-llk/tests/requirements.txt
       - tt_metal/tt-llk/tests/install_sfpi.sh
-      - tt_metal/tt-llk/tests/sfpi-info.sh
+      # The files themselves: tt-llk/tests has links to them, and a path filter sees a link only when the link changes.
+      - tt_metal/sfpi-info.sh
+      - tt_metal/sfpi-version
       - tt_metal/tt-llk/tests/python_tests/tt_llk_harness/VERSION
   workflow_dispatch:
     inputs:
@@ -55,7 +57,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
         with:
-          fetch-depth: 1
+          # 2: a pull request's merge commit and its base, which VERSION is compared with below.
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
@@ -71,12 +74,22 @@ jobs:
           RELEASE: >-
             ${{ github.event_name == 'push' ||
                 (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') }}
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION_FILE: tt_metal/tt-llk/tests/python_tests/tt_llk_harness/VERSION
         run: |
           set -euo pipefail
           echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
           options=(--out-dir dist)
+          # A pull request that changes VERSION is held to the number a release needs, so a number that cannot be
+          # released fails here and not on main. HEAD is the merge commit; its first parent is the base.
+          numbered="$RELEASE"
+          if [ "$EVENT_NAME" = "pull_request" ] && ! git diff --quiet HEAD^1 HEAD -- "$VERSION_FILE"; then
+            numbered=true
+          fi
           if [ "$RELEASE" = "true" ]; then
             options+=(--release)
+          fi
+          if [ "$numbered" = "true" ]; then
             # Greater than every release there is, whichever way this run was started. A lookup that fails stops
             # the release; only a project TestPyPI does not have yet makes this the first one.
             newest="$(python3 "$LLK_PATH/tests/harness_wheel/newest_release.py")"
@@ -99,7 +112,8 @@ jobs:
           name: tt-llk-harness-wheel
           path: dist/${{ steps.wheel.outputs.wheel }}
           if-no-files-found: error
-          retention-days: 1
+          # As long as the publish job can wait for the environment's approval.
+          retention-days: 30
 
   publish:
     name: "Publish to TestPyPI"

@@ -5,8 +5,9 @@
 
     tests/harness_wheel/newest_release.py
 
-The release workflow passes it to ``make_wheel.py --release --after``, so a
-release is refused unless its number is greater than every one published. An
+The release workflow passes it to ``make_wheel.py --after``, so a release, and
+a pull request that changes ``VERSION``, is refused unless its number is greater
+than every one published. An
 answer that is neither the project nor "no such project" is an error: a release
 must not go ahead on a lookup that failed.
 """
