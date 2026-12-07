@@ -84,13 +84,17 @@ class LossSettings(Block):
 
 class CheckpointFormat(Block):
     """``sft_config.checkpoint``: the format (``peft``, ``hf`` or ``tt``; see ``ttml.training.CheckpointSettings``),
-    whether the last step saves too, whether each holds the dcp state a run resumes from, how many to keep, and the
-    base model an adapter names."""
+    whether the last step saves too, whether each holds the dcp state a run resumes from, which to keep (the newest
+    ``keep_last``, and the ``keep_best`` best by ``best_metric``), and the base model an adapter names."""
 
     format: Literal["peft", "hf", "tt"]
     save_last: bool = True
     resume_state: bool = False
     keep_last: Optional[int] = Field(default=None, gt=0)
+    keep_best: Optional[int] = Field(default=None, gt=0)
+    # The trainer metric that ranks them (val_loss, or one a callback sets in trainer.metrics), and which way is better.
+    best_metric: str = Field(default="val_loss", min_length=1)
+    best_mode: Literal["min", "max"] = "min"
     base_model_name_or_path: Optional[str] = None
 
 
@@ -162,6 +166,9 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             save_last=block.checkpoint.save_last,
             resume_state=block.checkpoint.resume_state,
             keep_last=block.checkpoint.keep_last,
+            keep_best=block.checkpoint.keep_best,
+            best_metric=block.checkpoint.best_metric,
+            best_mode=block.checkpoint.best_mode,
             base_model_name_or_path=block.checkpoint.base_model_name_or_path,
         )
     return SFTSettings(
@@ -280,7 +287,7 @@ def build_trainer(
         optimizer=dict(config.optimizer),
         precision=config.precision,
         lr_lambda=lr_lambda(run, total_steps),
-        callbacks=([checkpoints.losses] if checkpoints else []) + list(callbacks),
+        callbacks=list(callbacks),
         compute_loss_func=loss,
         checkpoint_saver=checkpoints.save if checkpoints else None,
         checkpoint_loader=checkpoints.load if checkpoints else None,

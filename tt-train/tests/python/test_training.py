@@ -663,6 +663,30 @@ def test_a_run_resumes_only_a_state_its_config_matches(hf_dir, tmp_path, expect_
 
 
 @pytest.mark.requires_device
+def test_checkpoints_record_the_trainer_metrics_and_keep_the_best(hf_dir, tmp_path):
+    scores = {1: 9.0, 2: 1.0, 3: 2.0, 4: 3.0}
+
+    class Score(TrainingCallback):
+        def on_step_end(self, trainer, step, loss, lr):
+            trainer.metrics["score"] = scores[step]
+
+    record = Record()
+    config = _config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
+    _sft(config)["checkpoint"].update(resume_state=True, keep_last=1, keep_best=1, best_metric="score", best_mode="max")
+    _run(Training([Score(), record], dataset=_provider()), config)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-1", "ckpt-step-4"], "the best and the newest"
+    evals = dict(record.of("eval"))
+    first = json.loads((tmp_path / "ckpt-step-1" / "trainer_state.json").read_text())
+    assert first["val_loss"] is None, "step 1 wasn't validated"
+    assert first["metrics"]["score"] == 9.0 and first["metrics"]["val_step"] == 0
+    last = json.loads((tmp_path / "ckpt-step-4" / "trainer_state.json").read_text())
+    assert last["val_loss"] == pytest.approx(evals[4]) and last["metrics"]["val_step"] == 4
+    assert last["metrics"]["train_loss"] == last["train_loss"]
+    assert dcp.read_header(str(tmp_path / "ckpt-step-4" / "state"))["metrics"] == last["metrics"]
+
+
+@pytest.mark.requires_device
 def test_a_full_fine_tune_saves_a_huggingface_model(hf_dir, tmp_path):
     _run(Training(dataset=_provider()), _config(hf_dir, tmp_path, lora=False, max_steps=2))
     files = {p.name for p in (tmp_path / "ckpt-step-2").iterdir()}
