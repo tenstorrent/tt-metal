@@ -631,12 +631,13 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
 
 /**
  * @brief Unpack num_tiles tiles of operand A from L1: the block form of @ref _llk_unpack_A_.
- * @note On unpack to dest each tile takes its own DEST handshake, as @ref _llk_unpack_A_ does; the math thread's
- *       @ref _llk_math_eltwise_unary_datacopy_block_ loops per tile too.
+ * @note A block of four-face 32-bit tiles on unpack to dest takes one DEST slot handshake, which the math thread's
+ *       @ref _llk_math_eltwise_unary_datacopy_block_ must match (both threads take the block path under the same predicate).
  * @note The init is @ref _llk_unpack_A_init_ with the same template args and transpose_of_faces 0.
  * @tparam tiles_back_to_back: The caller's tiles are uncompressed and tile_stride_16B is their size, so the unpacker's Z counter walks
  *         from one tile into the next with no address write per tile (not for unpack to dest).
  * @tparam math_risc_ack: The handshake of the per-tile unpack to dest loop, the math thread's u2d_math_risc_ack.
+ * @tparam is_fp32_dest_acc_en: The DEST holds 32 bits per datum; the block handshake applies only then.
  * @param address: L1 address (16-byte words) of the first tile.
  * @param num_tiles: Number of tiles, at least one.
  * @param tile_stride_16B: Distance between the tiles in 16-byte words (the CB page size).
@@ -651,7 +652,8 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest                          = false,
     bool tiles_back_to_back                      = false,
-    bool math_risc_ack                           = false>
+    bool math_risc_ack                           = false,
+    bool is_fp32_dest_acc_en                     = false>
 inline void _llk_unpack_A_block_(
     const std::uint32_t address,
     const std::uint32_t num_tiles,
@@ -673,11 +675,55 @@ inline void _llk_unpack_A_block_(
 
     if (should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
     {
+        // Four-face tiles lie back to back in DEST: one slot handshake per block, the MOP once per tile with its Z counters walking on.
+        // In L1 the unpack to dest path always steps tile_stride_16B per tile (tiles_back_to_back does not apply here): a page of exactly
+        // one tile keeps the Z counters walking on; a larger page keeps the single handshake and moves the base address per tile.
+        if (!is_fp32_dest_acc_en || num_faces != 4)
+        {
+            for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+            {
+                _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false /*z_stride_per_tile*/, math_risc_ack>(
+                    address + tile * tile_stride_16B, unpack_src_format, unpack_dst_format);
+            }
+            return;
+        }
+        LLK_ASSERT(
+            tile_stride_16B >= num_faces * face_r_dim * datum_size_in_bytes(unpack_src_format),
+            "The unpack to dest block steps at least one four-face 32-bit tile (tile_stride_16B) between tiles in L1");
+        // A CB page larger than the tile (tile_stride_16B is the page size in 16-byte words; four 16-row faces of 32-bit datums are face_r_dim * 16 words)
+        const bool tile_per_page = tile_stride_16B != face_r_dim * 16;
+
+        TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111); // Clear z/w start counters
+        volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
+        wait_for_next_context(2);
+        cfg[(unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        semaphore_post(semaphore::UNPACK_SYNC);
+        set_dst_write_addr_keep_z(unp_cfg_context);
+        wait_for_dest_available();
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+#pragma GCC unroll 0
         for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
         {
-            _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false /*z_stride_per_tile*/, math_risc_ack>(
-                address + tile * tile_stride_16B, unpack_src_format, unpack_dst_format);
+            if (__builtin_expect(tile_per_page, 0) && tile != 0)
+            {
+                // Next tile at its page: srcA read position back to the first face (channel 1, the DEST position, walks on), then the base
+                // address of this context from the instruction stream, behind the previous tile's UNPACRs
+                const std::uint32_t tile_address = address + tile * tile_stride_16B;
+                TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b0001);
+                TT_SETDMAREG(0, LOWER_HALFWORD(tile_address), 0, LO_16(p_gpr_unpack::TMP0));
+                TT_SETDMAREG(0, UPPER_HALFWORD(tile_address), 0, HI_16(p_gpr_unpack::TMP0));
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK0);
+                TT_WRCFG(
+                    p_gpr_unpack::TMP0,
+                    p_cfg::WRCFG_32b,
+                    (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+                TTI_NOP; // the WRCFG takes two cycles; the MOP's first UNPACR must see the new base
+            }
+            ckernel::ckernel_template::run();
         }
+        unpack_to_dest_tile_done_keep_z(unp_cfg_context);
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+        switch_config_context(unp_cfg_context);
         return;
     }
 

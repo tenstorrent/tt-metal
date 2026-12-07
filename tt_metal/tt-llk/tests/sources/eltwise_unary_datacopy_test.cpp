@@ -18,6 +18,18 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// params.h carries the driver's flags (build.h), which the #ifdef below reads: it has to come first
+#include "params.h"
+
+// DATACOPY_SYNC_FULL (driver template flag): one DEST section is the whole DEST, not half of it
+#ifdef DATACOPY_SYNC_FULL
+constexpr ckernel::DstSync DATACOPY_DEST_SYNC = ckernel::DstSync::SyncFull;
+#else
+constexpr ckernel::DstSync DATACOPY_DEST_SYNC = ckernel::DstSync::SyncHalf;
+#endif
+// DATACOPY_NEIGHBOURS (driver template flag): each DEST section is first filled from buffer_B, then the block overwrites its range
+#define DATACOPY_SECTION_TILES (ckernel::get_dest_max_tiles<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>())
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_lib_unpack_wrappers.h"
@@ -67,6 +79,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const Operand& buffer_A                = params.buffer_A;
+    [[maybe_unused]] const Operand& buffer_B = params.buffer_B;
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
@@ -130,16 +143,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 if constexpr (!tilize_en)
                 {
 #if UNPACK_BLOCK && defined(ARCH_BLACKHOLE)
-                    const std::uint32_t tile_stride_16B = (buffer_A[1] - buffer_A[0]) >> 4;
+                    // DATACOPY_PAGE_TWO_TILES (driver template): the CB pages are two tiles long, so the block steps two tiles of L1 per tile
+#ifdef DATACOPY_PAGE_TWO_TILES
+                    constexpr std::uint32_t page_tiles = 2;
+#else
+                    constexpr std::uint32_t page_tiles = 1;
+#endif
+                    const std::uint32_t tile_stride_16B = page_tiles * ((buffer_A[1] - buffer_A[0]) >> 4);
                     for (int block_num = 0; block_num < NUM_BLOCKS; ++block_num)
                     {
+#ifdef DATACOPY_NEIGHBOURS
+                        for (std::uint32_t section_tile = 0; section_tile < DATACOPY_SECTION_TILES; ++section_tile)
+                        {
+                            _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest DATACOPY_UNPACK_ARGS>(
+                                L1_ADDRESS(buffer_B[block_num * DATACOPY_SECTION_TILES + section_tile]), formats.unpack_A_src, formats.unpack_A_dst);
+                        }
+#endif
                         _llk_unpack_A_block_<
                             BroadcastType::NONE,
                             false,
                             EltwiseBinaryReuseDestType::NONE,
                             unpack_to_dest,
-                            DATACOPY_TILES_BACK_TO_BACK != 0>(
-                            L1_ADDRESS(buffer_A[block_num * NUM_TILES_IN_BLOCK]),
+                            DATACOPY_TILES_BACK_TO_BACK != 0,
+                            false /*math_risc_ack*/,
+                            is_fp32_dest_acc_en>(
+                            L1_ADDRESS(buffer_A[block_num * NUM_TILES_IN_BLOCK * page_tiles]),
                             NUM_TILES_IN_BLOCK,
                             tile_stride_16B,
                             formats.unpack_A_src,
@@ -235,7 +263,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             BroadcastType::NONE,
             is_int_fpu_en,
             llk_test_pack_mode_v<false, tilize_en>>(tensor_shape, formats.math);
-        _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+        _llk_math_pack_sync_init_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         PROFILER_SYNC();
     }
@@ -253,14 +281,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (int block_num = 0; block_num < NUM_BLOCKS; ++block_num)
                     {
 #if UNPACK_BLOCK && defined(ARCH_BLACKHOLE)
-                        _llk_math_eltwise_unary_datacopy_block_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                        _llk_math_eltwise_unary_datacopy_block_<DataCopyType::A2D, DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
                             DST_INDEX, NUM_TILES_IN_BLOCK, formats.math, formats.math, num_faces);
 #else
                         for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                         {
                             _llk_math_eltwise_unary_datacopy_wrapper_<
                                 DataCopyType::A2D,
-                                DstSync::SyncHalf,
+                                DATACOPY_DEST_SYNC,
                                 is_fp32_dest_acc_en,
                                 BroadcastType::NONE,
                                 unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
@@ -287,11 +315,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                         {
                             LLK_ASSERT(
-                                (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                (DST_INDEX + tile_num < get_dest_max_tiles<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                                 "tile_num exceeds max dest tiles");
                             _llk_math_eltwise_unary_datacopy_wrapper_<
                                 DataCopyType::A2D,
-                                DstSync::SyncHalf,
+                                DATACOPY_DEST_SYNC,
                                 is_fp32_dest_acc_en,
                                 BroadcastType::NONE,
                                 unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
@@ -306,11 +334,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block_num = 0; block_num < NUM_BLOCKS; ++block_num)
                 {
-                    _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
+                    _llk_math_wait_for_dest_available_<DATACOPY_DEST_SYNC>();
+#ifdef DATACOPY_NEIGHBOURS
+                    for (std::uint32_t section_tile = 0; section_tile < DATACOPY_SECTION_TILES; ++section_tile)
+                    {
+                        _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                            section_tile, formats.math, formats.math, tensor_shape);
+                    }
+#endif
 #if UNPACK_BLOCK && defined(ARCH_BLACKHOLE)
                     if constexpr (unpack_to_dest)
                     {
-                        _llk_math_eltwise_unary_datacopy_block_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                        _llk_math_eltwise_unary_datacopy_block_<DataCopyType::A2D, DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
                             DST_INDEX, NUM_TILES_IN_BLOCK, formats.math, formats.math, num_faces);
                     }
                     else
@@ -319,17 +354,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                         {
                             LLK_ASSERT(
-                                (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                (DST_INDEX + tile_num < get_dest_max_tiles<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                                 "tile_num exceeds max dest tiles");
                             _llk_math_eltwise_unary_datacopy_wrapper_<
                                 DataCopyType::A2D,
-                                DstSync::SyncHalf,
+                                DATACOPY_DEST_SYNC,
                                 is_fp32_dest_acc_en,
                                 BroadcastType::NONE,
                                 unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
                         }
                     }
-                    _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                    _llk_math_dest_section_done_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en>();
                 }
             }
         }
@@ -363,12 +398,12 @@ inline void pack_dest_block(
     // Block-float outputs and tiles of fewer than four faces close every tile
     if (IS_BFP_FORMAT(pack_dst) || num_faces != 4)
     {
-        _llk_pack_block_closed_<DstSync::SyncHalf, is_fp32_dest_acc_en>(
+        _llk_pack_block_closed_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en>(
             dst_index, L1_ADDRESS(buffer_Res[first]), num_tiles, (L1_ADDRESS(buffer_Res[first + 1]) - L1_ADDRESS(buffer_Res[first])) << 4, num_faces);
     }
     else
     {
-        _llk_pack_block_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index, L1_ADDRESS(buffer_Res[first]), num_tiles);
+        _llk_pack_block_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index, L1_ADDRESS(buffer_Res[first]), num_tiles);
     }
 }
 #endif
@@ -391,7 +426,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<false, tilize_en>>(
             formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
-        _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+        _llk_pack_dest_init_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
     {
@@ -411,16 +446,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                     {
                         LLK_ASSERT(
-                            (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                            (DST_INDEX + tile_num < get_dest_max_tiles<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "tile_num exceeds max dest tiles");
-                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                        _llk_pack_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                             DST_INDEX + tile_num, L1_ADDRESS(buffer_Res[block_num * NUM_TILES_IN_BLOCK + tile_num]));
                     }
 #endif
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
                     if constexpr (PERF_PACK_SECTION_RELEASE)
                     {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        _llk_pack_dest_section_done_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en>();
                     }
                 }
             }
@@ -432,19 +467,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (int block_num = 0; block_num < NUM_BLOCKS; ++block_num)
                 {
                     _llk_packer_wait_for_math_done_();
+#ifdef DATACOPY_NEIGHBOURS
+                    // the whole section: the block's range and the tiles around it
+                    for (std::uint32_t section_tile = 0; section_tile < DATACOPY_SECTION_TILES; ++section_tile)
+                    {
+                        _llk_pack_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                            section_tile, L1_ADDRESS(buffer_Res[block_num * DATACOPY_SECTION_TILES + section_tile]));
+                    }
+#else
 #if DATACOPY_PACK_BLOCK && defined(ARCH_BLACKHOLE)
                     pack_dest_block(formats.pack_dst, DST_INDEX, buffer_Res, block_num * NUM_TILES_IN_BLOCK, NUM_TILES_IN_BLOCK, num_faces);
 #else
                     for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                     {
                         LLK_ASSERT(
-                            (DST_INDEX + tile_num < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                            (DST_INDEX + tile_num < get_dest_max_tiles<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "tile_num exceeds max dest tiles");
-                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
+                        _llk_pack_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                             DST_INDEX + tile_num, L1_ADDRESS(buffer_Res[block_num * NUM_TILES_IN_BLOCK + tile_num]));
                     }
 #endif
-                    _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+#endif
+                    _llk_pack_dest_section_done_<DATACOPY_DEST_SYNC, is_fp32_dest_acc_en>();
                 }
             }
         }
