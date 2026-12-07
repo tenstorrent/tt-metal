@@ -148,3 +148,29 @@ target_compile_definitions(x280_telemetry_v2_loader PRIVATE X280_IMAGE_DIR="${X2
 # Building the loader also builds the firmware image it will load.
 add_dependencies(x280_telemetry_v2_loader x280_image_firmware-telemetry-v2)
 add_dependencies(x280_telemetry_v2_loader x280_image_firmware-telemetry-socket)
+
+# No-Metal versions of the socket host and TUI. They link tt-kmd-lib only (no TT::Metalium, no UMD).
+add_executable(x280_telemetry_host_socket_nometal host/telemetry_host_socket_nometal.cpp)
+target_include_directories(
+    x280_telemetry_host_socket_nometal
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/host
+)
+target_link_libraries(x280_telemetry_host_socket_nometal PRIVATE tt-kmd-lib::tt-kmd-lib)
+
+add_executable(x280_telemetry_tui_socket_nometal host/telemetry_tui_socket_nometal.cpp)
+target_include_directories(
+    x280_telemetry_tui_socket_nometal
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/host
+)
+target_link_libraries(
+    x280_telemetry_tui_socket_nometal
+    PRIVATE
+        tt-kmd-lib::tt-kmd-lib
+        ftxui::screen
+        ftxui::dom
+        ftxui::component
+)
