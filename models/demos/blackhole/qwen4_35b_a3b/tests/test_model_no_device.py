@@ -882,7 +882,7 @@ def test_state_spec_gdn_rows_follow_live_users():
 
 
 def test_live_users_bconfig_rows_tile_and_dead_rows():
-    for b, tile, dead in ((4, 4, 0), (8, 8, 0), (16, 16, 0), (32, 32, 0)):
+    for b, tile, dead in ((1, 4, 3), (2, 4, 2), (4, 4, 0), (8, 8, 0), (16, 16, 0), (32, 32, 0)):
         c = M.ModelOptions(live=b).bconfig
         assert (c.users, c.rows, c.rows_tile, c.dead_rows) == (b, b, tile, dead)
     assert M.ModelOptions(live=4).bconfig.stock_mm_tile == 16  # stock DRAM-sharded matmul minimum

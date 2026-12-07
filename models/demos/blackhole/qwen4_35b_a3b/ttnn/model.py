@@ -177,7 +177,7 @@ class ModelOptions:
 
     @property
     def bconfig(self):
-        """b2-tinytile's :class:`BConfig` for the live users (``rows_tile`` / ``dead_rows`` / ``stock_mm_tile``); B in {4, 8, 16, 32} only."""
+        """b2-tinytile's :class:`BConfig` for the live users (``rows_tile`` / ``dead_rows`` / ``stock_mm_tile``); B in {1, 2, 4, 8, 16, 32} only."""
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import BConfig
 
         return BConfig(users=self.live)

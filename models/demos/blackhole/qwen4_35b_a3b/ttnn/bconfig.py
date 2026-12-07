@@ -22,6 +22,11 @@ from dataclasses import dataclass
 
 TILE = 32
 TILE_HEIGHTS = (4, 8, 16, 32)
+USERS_OK = (
+    1,
+    2,
+    *TILE_HEIGHTS,
+)  # decode batches B the geometry is defined for (K7: B = 1 / 2 use the 4-row tile of B = 4 and run the second QSA pair on dead lanes)
 STOCK_MM_HEIGHTS = (16, 32)  # DRAM-sharded decode matmul (matmul_device_operation.cpp:1681-1690)
 CUSTOM_MM_HEIGHTS = (1, 2, 4, 8)  # tt_metal/hw/inc/api/compute/experimental/custom_mm.h
 # T1 (b2-tinytile, chip 2, stock sparse_sdpa, sink 40 + ones column merge, PCC 0.99974): sdpa us by live users per chip U and K virtual tokens per user.
@@ -37,8 +42,8 @@ class BConfig:
     tile_override: int = 0  # 0 = smallest tile that holds the rows
 
     def __post_init__(self):
-        if self.users not in TILE_HEIGHTS or self.users % 2:  # B in {4, 8, 16, 32}; QSA DP2 needs an even split
-            raise ValueError(f"users must be one of {TILE_HEIGHTS}, got {self.users}")
+        if self.users not in USERS_OK:  # B in {1, 2, 4, 8, 16, 32}
+            raise ValueError(f"users must be one of {USERS_OK}, got {self.users}")
         if self.rows_per_user not in (1, 2) or self.rows > 2 * TILE:
             raise ValueError(f"rows_per_user 1|2 and rows <= 64, got {self.rows_per_user} x {self.users}")
         if self.tile_override and self.tile_override not in TILE_HEIGHTS:
@@ -111,11 +116,12 @@ class BConfig:
 
     @property
     def qsa_users_per_pair(self) -> int:
-        return self.users // 2
+        """Users of one QSA pair (the 1x4 mesh runs ONE program, both pairs keep the same lane slots): B / 2, B = 1 -> 1 (pair 1 runs dead lanes; ``pair_users(B, override)``)."""
+        return -(-self.users // 2)
 
     @property
     def qsa_lanes_per_pair(self) -> int:
-        return self.rows // 2
+        return -(-self.rows // 2)
 
     @property
     def ids_rows(self) -> int:  # stock embedding needs a multiple of 32 ids; token row is one 32-lane tile
