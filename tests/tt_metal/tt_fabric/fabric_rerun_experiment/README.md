@@ -1,8 +1,73 @@
 # Fabric rerun experiment: can tt-metal main rerun a two-host fabric job without a reset?
 
-Plan and implementation design, tt-metal PR (the tt-blaze draft #7276 was closed in its favour). Nothing in this
-directory is implemented or has run; the pieces below are what the follow-up commits add, in the order listed. The companion canvas (`plan.html`, published at
-<https://claude.ai/artifact/RJPNFXSp26MjyJN61HyyGn>) is the same plan as a page.
+The single-host experiment below runs on a four-chip Blackhole QuietBox 2. Sections 1–8 describe the follow-up
+on two cabled Blackhole galaxies. The companion [experiment page](plan.html) records the results.
+
+## Single-host testing first
+
+On 4 December 2026 all 43 fresh hardware reruns passed on the four-chip QuietBox 2, including a
+30-minute soak and all-to-all traffic on two local MPI ranks with two chips each. This two-chip-per-rank case also passed in both jobs on 6 December. The [results table](plan.html#results)
+records the individual cases, link observations, host cleanup and remaining cross-host work.
+
+Run the local baseline before reserving a Galaxy pair. Use an idle QuietBox 2 with four visible chips, an existing
+Python environment with TTNN dependencies and tt-exalens, and a Release build from this checkout. From the
+repository root, point `PYTHON_ENV_DIR` at the environment and run:
+
+```sh
+source "$PYTHON_ENV_DIR/bin/activate"
+export TT_METAL_HOME="$PWD" PYTHONPATH="$PWD/ttnn:$PWD/tools:$PWD"
+./build_metal.sh
+./build_metal.sh --configure-only --build-tests
+cmake --build build --target fabric_unit_tests test_tt_fabric test_system_health
+E=tests/tt_metal/tt_fabric/fabric_rerun_experiment
+OUT=build/fabric-rerun
+python "$E/run_single_host.py" collective "$OUT/S0" --pairs 10
+baseline=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseline_open_s"])' "$OUT/S0/summary.json")
+python "$E/run_single_host.py" idle "$OUT/S5" --pairs 25 --baseline-open-s "$baseline"
+TT_METAL_DISABLE_MULTI_AERISC=1 python "$E/run_single_host.py" collective "$OUT/S7" --baseline-open-s "$baseline"
+TT_METAL_OPERATION_TIMEOUT_SECONDS=30 python "$E/run_single_host.py" collective "$OUT/S8" --baseline-open-s "$baseline"
+python "$E/run_single_host.py" mux-1d "$OUT/S9-1d" --baseline-open-s "$baseline"
+python "$E/run_single_host.py" mux-2d "$OUT/S9-2d" --baseline-open-s "$baseline"
+python "$E/run_single_host.py" cpp-2d "$OUT/native-2d"
+python "$E/run_single_host.py" collective "$OUT/S6" --soak-seconds 1800 --baseline-open-s "$baseline"
+python "$E/run_single_host.py" queued "$OUT/queued" --baseline-open-s "$baseline"
+export PATH="/opt/openmpi-v5.0.7-ulfm/bin:$PATH"  # Adjust to the ULFM installation used by this build.
+python "$E/run_single_host.py" two-rank "$OUT/two-rank"
+python "$E/run_single_host.py" two-rank build/fabric-rerun-one-chip-per-rank --rank-binding "$E/qb2_one_chip_per_rank.yaml"
+python "$E/report_single_host.py" "$OUT"
+```
+
+Each pair runs in two fresh processes. C0 precedes the first open, C1 follows its exit and C2 follows the rerun.
+The collective gathers four distinct tiles around a 1D ring and checks every chip against the host tensor.
+S5 omits the op for 50 opens and closes. S6 repeats the checked collective for 30 minutes and then runs one
+short collective in a new process. The bounded queue case checks one collective, enqueues 128 more,
+then calls close without a host completion wait. Its rerun checks a new collective. Sampling outstanding
+packets at the termination word remains part of W4. The native 2D case sends a checked payload and semaphore update to a
+neighbour. Its gtest emits the active router list and both L1 addresses into XML while the mesh is open.
+The Python probe reads those exact words with tt-exalens after the native process has exited.
+The two-rank case assigns two chips to each local MPI process. It requires both ranks to report actual
+all-to-all traffic on the run and rerun. Native traffic-process timings include setup, traffic and teardown.
+
+Each output directory must be new. It retains workload logs, C0/C1/C2 SQLite and JSON snapshots, timings and
+`summary.json`, including the last attempted pair on failure. R5 requires a successful immediate rerun.
+The local R6 checks all 16 sampled link endpoints, retrain/CRC/uncorrectable FEC deltas, and a rerun open within
+1.5× the reference. Native process time includes its workload and close, so the native open-time criterion is
+unscored. Corrected FEC, TXQ resends, RXQ drops, firmware stages, visible device holders and shared-memory names
+are recorded separately. A lock filename can survive a successful reopen. The driver issues no device reset or
+link retrain and stops launching workloads on a failed run or rerun.
+
+To sample inactive ports as well, create a fresh directory and run `python "$E/fabric_census.py" DIRECTORY`.
+The all-port JSON includes each channel's firmware stage and link state. The host-state snapshot reads owner
+PID/TID fields from existing UMD mutex files whose layout matches this build. Zero means no recorded owner
+at the sampling instant. An unreadable or unrecognized record is stored as null.
+
+For cross-host implementation, first validate the two-rank launcher and W1 control plane on the dual-Galaxy mock.
+The clean dual-host driver below runs W1 and W2 with a fresh per-node census at each checkpoint. W1 checks
+the control-plane routing and forwarding lists. W2 sends traffic. In hardware mode the driver samples all Ethernet
+channels, including ports facing the other host, and saves per-host link and host-state differences. Compare
+the observed endpoints to the cabling inventory before signing off on R6. Full two-host R6 also needs an
+instrumented mesh-open measurement. W4 and the remaining clean-close stresses are follow-up work in section 6. Keep separate results for the two host ranks and stop the hardware chain on a failed
+rerun. A physical Galaxy pair is required for the cross-host teardown and link verdicts.
 
 ## 1. Background
 
@@ -78,15 +143,14 @@ Everything is test code. No change under `tt_metal/` is part of this experiment.
 
 | id | command | exercises | length |
 |---|---|---|---|
-| W1 | `tt-run --tcp-interface ens5f0np0 --mesh-graph-descriptor tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto --hosts A,B ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter=MultiHost.TestDualGalaxyFabric2DSanity` | control plane, fabric 2D on 64 chips, a traffic pass, clean close (the CI's own dual-galaxy row, `tests/scripts/multihost/run_dual_galaxy_tests.sh`) | 1 to 2 min |
+| W1 | `tt-run --tcp-interface ens5f0np0 --mesh-graph-descriptor tests/tt_metal/tt_fabric/custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto --hosts A,B ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter=MultiHost.BHDualGalaxyFabric2DSanity` | dual-Galaxy 2D control-plane routing and forwarding checks (Blackhole mock coverage in `tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh`) | 1 to 2 min |
 | W2 | same launch, `./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_stability_short_running.yaml` with `--num-packets` sized to 3 min | sustained cross-host traffic, so an ending or a stress lands with every link loaded | 3 min |
 | W3 | same launch, `pytest tests/tt_metal/tt_fabric/fabric_rerun_experiment/test_ttnn_open_op_close.py` (a copy of tt-blaze's `tools/teardown_probe/hw/test_hw_probe.py` probe) with `TEARDOWN_FABRIC=FABRIC_2D`, one 8x4 mesh per rank | the ttnn path with fault points (after open, after the op, in close) | 1 min |
 | W4 | same launch, the new `test_fabric_close_stress` gtest (section 6.3) with its case knob | the S1 to S4 stresses: kernels still running when the fixture's close runs | 1 to 2 min |
 
 ### Endings
 
-Pass 1 runs E0 only. E1 to E6 are built into the driver as expected-fail cells (recorded as `xfail: not run`
-unless `--include-failures`), so the matrix is complete when main changes.
+The clean driver runs E0 and lists E1–E6 under `endings_not_run`. The table describes the planned failure-ending matrix.
 
 | id | ending | injection | expected on main |
 |---|---|---|---|
@@ -129,8 +193,7 @@ router); V3 `TT_METAL_OPERATION_TIMEOUT_SECONDS=30` vs unset on the faulted run;
 census C0 (both hosts) -> W under E/S (bounded, 900 s) -> census C1 -> W clean, no reset -> census C2 -> verdict
 ```
 
-No reset is ever issued by the driver. One `recover.sh` at the start of the Slurm job gives a known baseline;
-from then on the cells run back to back. A rerun that fails ends the chain: the failure is recorded with its
+The driver takes the initial census on the machine as found and issues no reset. The cells run back to back. A rerun that fails ends the chain: the failure is recorded with its
 census, the operator decides whether to reset and resume (`--resume-from`), and that reset counts against R6.
 S11's directed retrain is the cluster-validation protocol (`run_cluster_validation --mode LINK_RETRAIN` on the
 one link) and is recorded as such.
@@ -155,6 +218,8 @@ one link) and is recorded as such.
 - **nothing left**: the host census diff is empty on both hosts.
 
 ## 6. Implementation plan
+
+This section retains the design for the full matrix. The single-host harness and the clean W1/W2 dual-host baseline are implemented locally. The W4 stresses, failure-ending runner and resume protocol are planned.
 
 Everything lives under `tests/tt_metal/tt_fabric/fabric_rerun_experiment/` in this repo: the plan, the census, the driver and its YAML, the
 sbatch, the ttnn probe and the close-stress gtest. The census and the driver start from tt-blaze's
@@ -231,26 +296,24 @@ V4 and the modes on the cells that failed or were marginal (about 5 h). Then the
 
 Total about 7 engineer-days and 1.5 galaxy-pair days.
 
-## 7. How it will be run
+## 7. Running the clean dual-host baseline
 
 ```sh
 # build (once)
 cd /data/rsong/tt-metal-main-exp && CC=clang-20 CXX=clang++-20 ./build_metal.sh --build-tests
 
-# dry run on the sandbox, mock dual galaxy, no device
+# Print the launch command, then actually execute W1 and its rerun on two local mock ranks.
 E=tests/tt_metal/tt_fabric/fabric_rerun_experiment
-python3 $E/fabric_rerun_experiment.py $E/fabric_rerun_2host.yaml --mock --dry-run
+python "$E/fabric_rerun_experiment.py" "$E/fabric_rerun_2host.yaml" --mock --dry-run
+python "$E/fabric_rerun_experiment.py" "$E/fabric_rerun_2host.yaml" --mock --output build/fabric-rerun/mock-driver
 
-# the hardware job (only when told): two cabled galaxies in ring order
-sbatch -p bh_sc36_2_120c_pod1 --nodelist=bh-glx-120-c01u02,bh-glx-120-c01u08 $E/fabric_rerun_2host.sbatch   # pass 1
-RERUN_ROTATIONS=3 sbatch ... $E/fabric_rerun_2host.sbatch             # the stress rotations
-RERUN_INCLUDE_FAILURES=1 sbatch ... $E/fabric_rerun_2host.sbatch      # E1..E6, later, when main changes
-
-# the report
-python3 $E/build_rerun_report.py results/fabric_rerun/<jobid>/
+# From the shared checkout on the Slurm cluster, run W1 and W2 on the allocated pair.
+sbatch -p bh_sc36_2_120c_pod1 --nodelist=bh-glx-120-c01u02,bh-glx-120-c01u08 "$E/fabric_rerun_2host.sbatch"
+# The job writes job-<id>/dual-host-summary.json and a directory per workload.
+# Each contains rank-tagged logs and a read-only C0/C1/C2 snapshot from each host.
 ```
 
-Rules: one Slurm job at a time; no reset is issued after the baseline; a failed rerun stops the chain and the
+The clean baseline driver uses the pair as found and issues no reset, including at startup. Run one Slurm job at a time; a failed rerun stops the chain and the
 operator decides; nothing is submitted to hardware until the host pair and the go are confirmed.
 
 ## 8. What the outcomes mean

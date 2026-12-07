@@ -1,0 +1,8 @@
+mesh_descriptors {
+  name: "QuietBoxPair"
+  arch: BLACKHOLE
+  device_topology { dims: [1, 2] dim_types: [LINE, LINE] }
+  host_topology { dims: [1, 2] }
+  channels { count: 2 policy: RELAXED }
+}
+top_level_instance { mesh { mesh_descriptor: "QuietBoxPair" mesh_id: 0 } }

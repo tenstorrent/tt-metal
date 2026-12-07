@@ -1,0 +1,16 @@
+# Clean dual-Galaxy baseline. The mock rank binding matches the upstream W1 CI row.
+mesh: tests/tt_metal/tt_fabric/custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto
+mock_binding: tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_bh_galaxy_experimental/dual_bh_galaxy_experimental_cluster_desc_mapping.yaml
+workloads:
+  W1:
+    command:
+      - ./build/test/tt_metal/tt_fabric/fabric_unit_tests
+      - --gtest_filter=MultiHost.BHDualGalaxyFabric2DSanity
+    rank_success: "[       OK ] MultiHost.BHDualGalaxyFabric2DSanity"
+  W2:
+    require_traffic_count: true
+    command:
+      - ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric
+      - --test_config
+      - tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_stability_short_running.yaml
+    rank_success: "All tests completed successfully"

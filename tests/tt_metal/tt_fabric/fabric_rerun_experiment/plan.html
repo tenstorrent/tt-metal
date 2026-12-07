@@ -34,8 +34,12 @@ a{color:var(--acc2)}
 <nav class="pages"><a href="https://claude.ai/artifact/PSPKGV1YrxG92jau8WoEag">what is left</a> · <a href="https://claude.ai/artifact/SS5gWpLEpWnUK3X3WJ6R3U">tt-metal and fabric</a> · <a href="https://claude.ai/artifact/VaRk1N42DHksnCHHz8RUgn">ttnn and the distributed API</a> · <strong>fabric rerun experiment</strong> · <a href="https://github.com/tenstorrent/tt-blaze/pull/7276">PR #7276</a></nav>
 <header>
 <h1>Can tt-metal main rerun a multi-host fabric job without a reset?</h1>
-<p class="lead">An experiment on <strong>tt-metal main as of today</strong> (PR1 merged, PR2 not), two cabled Blackhole galaxies, no PR under test: run a fabric workload across both hosts, end it one of seven ways, rerun it at once with no <code>tt-smi</code> reset, and read the device before, after and after the rerun. <strong>First iteration: the clean case only.</strong> Every failure ending (E1–E6) is expected to fail on main and is built as an expected-fail cell but not run. What we check is that a clean close really does what the code says, and then we stress it: a clean shutdown under full Ethernet buffers, under backpressure, with a worker left connected, with a link down, over and over, to find the cases where even a clean shutdown does not come back without a reset. Plan only: nothing here has been built or run yet.</p>
+<p class="lead">An experiment on <strong>tt-metal main as of today</strong> (PR1 merged, PR2 not), two cabled Blackhole galaxies, no PR under test: run a fabric workload across both hosts, end it one of seven ways, rerun it at once with no <code>tt-smi</code> reset, and read the device before, after and after the rerun. <strong>First iteration: the clean case only.</strong> Every failure ending (E1–E6) is expected to fail on main and is built as an expected-fail cell but not run. What we check is that a clean close really does what the code says, and then we stress it: a clean shutdown under full Ethernet buffers, under backpressure, with a worker left connected, with a link down, over and over, to find the cases where even a clean shutdown does not come back without a reset. The local QuietBox 2 checks and the two-Galaxy hardware plan are tracked separately below.</p>
 </header>
+<section>
+<h2>Single-host testing first</h2>
+<p>The four-chip Blackhole QuietBox 2 runs a checked TTNN all-gather twice in fresh processes, with a read-only census before, between and after. Ten pairs establish the traffic baseline. Fifty idle opens and closes check drift. The C++ 2D workload records the active router addresses so the census can read their status after exit. The <a href="README.md">README</a> has the commands, the pass criteria and the path to the raw results.</p>
+</section>
 
 <section>
 <h2>What we are testing, and what we expect main to show</h2>
@@ -60,12 +64,12 @@ a{color:var(--acc2)}
 <h3>Workloads (all on main, all through tt-run with the dual-galaxy MGD across both hosts)</h3>
 <div class="tbl"><table>
 <tr><th>id</th><th>command</th><th>what it exercises</th><th>length</th></tr>
-<tr><td>W1</td><td><code>tt-run --tcp-interface ens5f0np0 --mesh-graph-descriptor tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto --hosts A,B ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter=MultiHost.TestDualGalaxyFabric2DSanity</code></td><td>control plane, fabric 2D up on 64 chips, a sanity traffic pass, clean close. The CI's own dual-galaxy row (<code>run_dual_galaxy_tests.sh</code>).</td><td>~1–2 min</td></tr>
+<tr><td>W1</td><td><code>tt-run --tcp-interface ens5f0np0 --mesh-graph-descriptor tests/tt_metal/tt_fabric/custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto --hosts A,B ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter=MultiHost.BHDualGalaxyFabric2DSanity</code></td><td>Dual-Galaxy 2D control-plane routing and forwarding checks. W2 supplies the traffic workload. Blackhole mock coverage (<code>run_fabric_cpu_only_unit_tests.sh</code>).</td><td>~1–2 min</td></tr>
 <tr><td>W2</td><td>same launch, <code>./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_stability_short_running.yaml</code> (or <code>test_fabric_big_mesh_sanity_common.yaml</code>), <code>--num-packets</code> sized to ~3 min</td><td>sustained cross-host traffic: the ending lands while every link carries packets, which is where stale traffic (H6) comes from</td><td>~3 min</td></tr>
 <tr><td>W3</td><td>same launch, <code>pytest tools/teardown_probe/hw/test_hw_probe.py::test_ttnn_open_op_close</code> with <code>TEARDOWN_FABRIC=FABRIC_2D</code>, one 8x4 mesh per rank</td><td>the ttnn path (open, a replicated write, a cross-host gather, close) with the probe's fault points, so an ending can be placed after open, after the op or in close</td><td>~1 min</td></tr>
 </table></div>
 <h3>Endings</h3>
-<p><strong>Pass 1 runs E0 only.</strong> E1–E6 are built into the driver as expected-fail cells (the driver records them as "xfail: not run" unless <code>--include-failures</code>) so the matrix is complete when main changes; on main today every one of them leaves routers running and is expected to need the next open's reclaim at best.</p>
+<p><strong>Pass 1 runs E0 only.</strong> The clean driver records E1–E6 as unrun. The failure-ending matrix below is planned.</p>
 <div class="tbl"><table>
 <tr><th>id</th><th>ending</th><th>how it is injected</th><th>what main does today (expected)</th></tr>
 <tr><td>E0</td><td>clean</td><td>nothing</td><td>full teardown; the baseline every other cell is compared against; <strong>the only ending pass 1 runs, under the S stresses below</strong></td></tr>
@@ -149,7 +153,7 @@ a{color:var(--acc2)}
 </section>
 
 <section>
-<h2>What to build (then run, when you say go)</h2>
+<h2>Implementation plan for the full matrix</h2>
 <div class="tbl"><table>
 <tr><th>#</th><th>piece</th><th>where</th><th>days</th></tr>
 <tr><td>1</td><td><strong>A main checkout and build</strong>: <code>/data/rsong/tt-metal-main-exp</code> at origin/main, built with tests (<code>fabric_unit_tests</code>, <code>test_tt_fabric</code>, <code>test_system_health</code>, <code>tt-run-rank</code>), tt-exalens in the venv for the census. The CC/CXX and the kernel-cache gotchas from the earlier builds apply.</td><td>NFS, shared by both galaxies</td><td class="num">0.5</td></tr>
@@ -167,8 +171,26 @@ a{color:var(--acc2)}
 </section>
 
 <section>
-<h2>Results</h2>
-<p>Empty until the run. One row per cell: ending, workload, what the faulted run did, device state at C1 (routers, eth stage, links), rerun verdict (open time, sync, pass), C2 deltas, R5, R6, nothing-left; then the stress trend chart.</p>
+<h2 id="results">Results</h2>
+<h3>Single host, two physical devices per MPI rank · 6 December 2026</h3>
+<p>Rank 0 opened PCIe devices 0 and 1. Rank 1 opened devices 2 and 3. Both ranks passed native all-to-all traffic in the first job and the immediate rerun. Whole-job times were 5.322 s and 5.172 s. Both link comparisons passed. The dual-Blackhole-Galaxy mock also passed W1 on both ranks in two successive jobs.</p>
+<h3>Single host, one physical device per MPI rank · 6 December 2026</h3>
+<p>Rank 0 opened PCIe device 0 and rank 1 opened PCIe device 1 on the same QuietBox. Each rank passed the native all-to-all fabric traffic test in both the first job and the immediate rerun, without a reset. The complete jobs took 4.874 s and 2.118 s. Both link comparisons passed. Mesh-open timing was unscored. The rank logs and census snapshots are in <code>build/fabric-rerun-one-chip-per-rank/</code>. This adds one pair to the 43 below.</p>
+<h3>Four-chip Blackhole QuietBox 2 · 4 December 2026</h3>
+<p>All <strong>43 of 43 immediate hardware reruns passed</strong> on the QuietBox 2, with no device reset, cluster validation or directed link retrain. PR head <code>2a2c0211d3d</code> uses the runtime from <code>9236cbbe5aa</code>. The original PR contained the experiment design. The harness and native router observation were added in this checkout.</p>
+<div class="tbl"><table>
+<tr><th>Local test</th><th>Fresh run/rerun pairs passed</th><th>Measurement</th></tr>
+<tr><td>S0 · checked TTNN all-gather</td><td>10/10</td><td>First mesh open 7.751 s. Rerun range 0.133–3.257 s.</td></tr>
+<tr><td>S5 · idle opens and closes</td><td>25/25</td><td>50 process launches. Cycle 1 opened in 3.252 s and cycle 50 in 0.132 s.</td></tr>
+<tr><td>S6 · 30-minute soak</td><td>1/1</td><td>9,251,693 all-gathers checked on every chip in 1,800.000 s. Fresh rerun opened in 0.140 s and verified one more.</td></tr>
+<tr><td>S7, S8, S9 · single ERISC, 30 s operation timeout, 1D mux, 2D mux</td><td>4/4</td><td>Rerun opens 0.111 s, 3.255 s, 3.251 s and 3.252 s, respectively.</td></tr>
+<tr><td>Native 2D · payload and semaphore</td><td>1/1</td><td>All 16 router status words read TERMINATED after both exits.</td></tr>
+<tr><td>Bounded queued close</td><td>1/1</td><td>Submitted 128 additional all-gathers directly before close. The verified rerun opened in 0.134 s. Exact queue occupancy at termination was unmeasured.</td></tr>
+<tr><td>Two local MPI ranks · native all-to-all</td><td>1/1</td><td>Two chips per rank. Both ranks verified traffic in both jobs. Whole-process times 6.882 s and 5.524 s.</td></tr>
+</table></div>
+<p>All 129 checkpoints found the same 16 active Ethernet endpoints up, in Base FW / In reset, with no visible device holders. Retrain, CRC and uncorrectable FEC counts had zero deltas across every pair. The 41 pairs with explicit mesh-open timing met local R6. The two native pairs lack a separate mesh-open measurement. An all-port sample during the soak found 16 up, eight down and 24 unused channels; all 16 active endpoints showed Kernel / Kernel.</p>
+<p>The all-counters-flat hypothesis failed. Across 50 idle opens, the triage tool reported +7,086,552 TXQ resends and +907,070,208 RXQ drops. Across a separate 10.39 s interval with no workload or open, both remained flat while corrected FEC rose by 140,281,636. Eight UMD shared-memory filenames first appeared after the initial close. Four of 16 mutexes had recorded owners during the soak and all 16 had zero owner fields at the end. No visible device holder or new MPI session directory remained in the final idle control.</p>
+<p>The two-rank dual-Galaxy mock passed W1 twice. A physical two-Galaxy verdict remains open. This test host lacked Slurm commands and could not resolve the three documented login hosts or either target Galaxy. The physical W1/W2 baseline, cross-host port inventory and timings, exact W4 queue/connection stresses, rank skew and directed link-down remain follow-up work. The HTML evidence table, plot, workload logs, SQLite snapshots and JSON diffs are in <code>build/fabric-rerun/</code>.</p>
 </section>
 <footer>Plan written 2026-12-04. Code read: tt-metal main + the teardown trace in "what is left"; tools reused: <code>check_eth_status.py</code>, <code>device_census.py</code>, <code>run_hw_array.py</code>, <code>run_dual_galaxy_tests.sh</code>.</footer>
 </main>
