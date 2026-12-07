@@ -23,6 +23,7 @@
 #else
 #include <tt-metalium/allocator.hpp>
 #endif
+#include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
@@ -184,7 +185,9 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
         for (uint32_t x = 1; x < gx; ++x) {
             d[x] = int(ed::get_worker_noc_hop_distance(device, first, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0));
         }
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        log_warning(tt::LogOp, "automatmul: no NoC hop distances on this device ({}): the die's physical columns are "
+                    "inferred from the DRAM anchor (planner prices may misplace a harvested die)", e.what());
         return {};
     }
     auto tensix = [](int c) { return (c >= 1 && c <= 7) || (c >= 10 && c <= 16); };
@@ -213,7 +216,12 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
         }
         fits = keep;
     }
-    return fits.size() == 1 ? fits[0] : std::vector<int>{};
+    if (fits.size() != 1) {
+        log_warning(tt::LogOp, "automatmul: {} physical column layouts fit this die's NoC hop distances: its columns are "
+                    "inferred from the DRAM anchor (planner prices may misplace a harvested die)", fits.size());
+        return {};
+    }
+    return fits[0];
 }
 
 void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
