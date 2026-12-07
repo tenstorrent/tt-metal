@@ -363,7 +363,7 @@ def run_golden(ttnn, mesh, args):
         for n in (1022, 1026, 1024, 1024):
             Sp = (n + 31) // 32 * 32
             xc = torch.zeros(Sp, 2048)
-            xc[:n] = xrows(p0, p0 + n)
+            xc[:n] = x[p0 : p0 + n]
             xcd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16,
                                                  layout=ttnn.TILE_LAYOUT,
                                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
@@ -627,7 +627,7 @@ def run_rand(ttnn, mesh, args):
     for ci, n in enumerate(chunks):
         Sp = (n + 31) // 32 * 32
         xc = torch.zeros(Sp, 2048)
-        xc[:n] = x[p0 : p0 + n]
+        xc[:n] = xrows(p0, p0 + n)
         xd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
         qp.dbg.clear()
