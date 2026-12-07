@@ -272,7 +272,9 @@ def pcc_rmse(got, want):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
-@pytest.mark.parametrize("variants", ["base", "base,pack_x,overlap,pack_routing,all"])
+@pytest.mark.parametrize(
+    "variants", ["base", "base,pack_x,overlap,pack_routing,all"], ids=["baseline_stages", "variants"]
+)
 @pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
