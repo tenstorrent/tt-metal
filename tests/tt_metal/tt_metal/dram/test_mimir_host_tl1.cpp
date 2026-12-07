@@ -613,17 +613,15 @@ TEST(MimirFwPreflight, FirmwareLoadPreflight) {
             }
         }
 
-        // The runtime writes the reset vector once, to hart 0's register, and relies on it reaching every hart.
+        // The runtime sets the reset vector of every hart with one call that names no hart.
         ASSERT_NO_FATAL_FAILURE(poison_cce_reset_vectors(cluster, chip, cce_index));
         const Hal& hal = MetalContext::instance().hal();
         const uint32_t fw_launch_addr_value =
             hal.get_jit_build_config(
                    hal.get_programmable_core_type_index(HalProgrammableCoreType::DRAM), kDramDmProcessorClass, 0)
                 .fw_launch_addr_value;
-        cluster.write_reg(
-            &fw_launch_addr_value,
-            tt_cxy_pair(chip, cce_virtual_core(cluster, chip, cce_index)),
-            manifest.fw_launch_addr);
+        cluster.set_cce_reset_vector(
+            tt_cxy_pair(chip, cce_virtual_core(cluster, chip, cce_index)), fw_launch_addr_value);
         const std::vector<uint64_t> reset_vectors = read_cce_reset_vectors(cluster, soc, chip, cce_index);
         for (uint32_t hart = 0; hart < cce_hart_count(); ++hart) {
             EXPECT_EQ(reset_vectors[hart], fw_launch_addr_value) << "CCE" << cce_index << " hart " << hart;

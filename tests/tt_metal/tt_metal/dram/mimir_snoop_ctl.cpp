@@ -12,20 +12,15 @@
 #include "tt_metal/tt_metal/dram/mimir_hw_state.hpp"
 #include "tt_metal/tt_metal/dram/mimir_test_common.hpp"
 
-// dev_mem_map.h defines CCE_RESET_VECTOR_BASE as a macro; read UMD's constant of the same name with the macro hidden.
-#pragma push_macro("CCE_RESET_VECTOR_BASE")
-#undef CCE_RESET_VECTOR_BASE
 #include "tt-umd/arch/grendel_implementation.hpp"
 #include "tt-umd/coordinates/grendel_noc_address_resolver.hpp"
-namespace tt::tt_metal::mimir_test::snoop_ctl_impl {
-// SMC view of CCE0's tt_cluster_ctrl register plane: its first register is RESET_VECTOR_0 (CCE-local 0x03000000).
-inline constexpr uint64_t kClusterCtrlBaseAddress = tt::umd::grendel::CCE_RESET_VECTOR_BASE;
-}  // namespace tt::tt_metal::mimir_test::snoop_ctl_impl
-#pragma pop_macro("CCE_RESET_VECTOR_BASE")
 
 namespace tt::tt_metal::mimir_test {
 
 namespace snoop_ctl_impl {
+
+// SMC view of CCE0's tt_cluster_ctrl register plane: its first register is RESET_VECTOR_0 (CCE-local 0x03000000).
+inline constexpr uint64_t kClusterCtrlBaseAddress = tt::umd::grendel::CCE_RESET_VECTOR_BASE;
 
 inline constexpr uint64_t kRemapBaseAddress = tt::umd::grendel::CCE_DMRISC_REMAP_BASE;
 inline constexpr uint64_t kRemapEntryStride = tt::umd::grendel::CCE_DMRISC_REMAP_ENTRY_STRIDE;

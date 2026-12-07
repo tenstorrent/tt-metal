@@ -21,14 +21,7 @@
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/tt_metal/dram/mimir_access.hpp"
 
-// dev_mem_map.h defines CCE_RESET_VECTOR_BASE as a macro; read UMD's constant of the same name with the macro hidden.
-#pragma push_macro("CCE_RESET_VECTOR_BASE")
-#undef CCE_RESET_VECTOR_BASE
 #include "tt-umd/arch/grendel_implementation.hpp"
-namespace tt::tt_metal::mimir_test::hw_state_impl {
-inline constexpr uint64_t kCceResetVectorBaseAddress = tt::umd::grendel::CCE_RESET_VECTOR_BASE;
-}
-#pragma pop_macro("CCE_RESET_VECTOR_BASE")
 
 namespace tt::tt_metal::mimir_test {
 
@@ -47,6 +40,7 @@ inline constexpr uint64_t kAttDebugMiscOffset = 0x2C;
 inline constexpr uint64_t kAttEndpointTableOffset = 0x2000;
 inline constexpr uint64_t kD2dTileStride = 0x00200000ULL;
 inline constexpr uint64_t kCceResetBaseAddress = tt::umd::grendel::CCE_PF_CTRL_RESET_BASE;
+inline constexpr uint64_t kCceResetVectorBaseAddress = tt::umd::grendel::CCE_RESET_VECTOR_BASE;
 inline constexpr uint64_t kCceResetVectorHartStride = tt::umd::grendel::CCE_HART_RESET_VECTOR_STRIDE;
 inline constexpr uint64_t kCceUncoreReleased = tt::umd::grendel::CCE_UNCORE_RELEASED;
 inline constexpr uint64_t kCceAxiReadErrorOffset = 0x98;
