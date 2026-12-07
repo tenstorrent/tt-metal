@@ -448,7 +448,7 @@ class DecodeStack:
                         _ZERO_HOST[zkey] = r["host"]
             t2 = _t.time()
             pt["zeros"] += t2 - t1
-            for _ in range(int(os.environ.get("QWEN4_RESTORE_TRIES", 64))):
+            for _ in range(int(os.environ.get("QWEN4_RESTORE_TRIES", 256))):
                 if alloc_only:
                     t = ttnn.allocate_tensor_on_device(r["tspec"], self.mesh)
                 else:
@@ -457,13 +457,18 @@ class DecodeStack:
                 r.setdefault("tried", []).append(a)
                 if a == r["addr"]:
                     break
-                ttnn.deallocate(t, force=True)
                 if a < r["addr"]:
+                    ttnn.deallocate(t, force=True)
                     raise RuntimeError(f"restore_l1: L1 at {r['addr']:#x} is taken (got {a:#x}): free every L1 buffer "
                                        "allocated after park_l1() first")  # fmt: skip
                 pt["retries"] += 1
-                grid = mc.shard_spec.grid if (mc.shard_spec is not None and pt["retries"] % 2) else None
-                fillers.append(filler(a - r["addr"], grid))
+                if len(r["tried"]) > 1 and r["tried"][-2] == a:
+                    # the gap filler went elsewhere: a is a hole that fits this tensor but not the filler (holes
+                    # between other stacks' resident blocks, buckets at B 32: bk_t32e): the tensor plugs it itself
+                    fillers.append(t)
+                    continue
+                ttnn.deallocate(t, force=True)
+                fillers.append(filler(a - r["addr"]))
             else:
                 _l1_diag(r, self)
                 raise RuntimeError(
