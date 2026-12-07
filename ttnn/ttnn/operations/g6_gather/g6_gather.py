@@ -197,9 +197,13 @@ def _rm_pages(t):
     return (int(t.buffer_page_size()), ppr, int(t.buffer_aligned_page_size()))
 
 
-def _out_memory_config(input, memory_config, out):
+def _out_memory_config(input, memory_config, out, d=None, index=None):
+    """The result placement stock gives: out's; for a last-dim gather memory_config, else the input's;
+    for any other dim the index's (stock ignores memory_config there)."""
     if out is not None:
         return out.memory_config()
+    if d is not None and index is not None and d != max(len(tuple(input.shape)), 1) - 1:
+        return index.memory_config()
     return memory_config if memory_config is not None else input.memory_config()
 
 
@@ -207,7 +211,7 @@ def g6_gather_plan(input, dim, index, *, memory_config=None, out=None, sub_core_
     """The frozen plan a call selects (regime, block knobs, cores, footprint)."""
     d = _canonical_dim(dim, len(tuple(input.shape)))
     grid = cores_key(input.device(), sub_core_grids)
-    out_mc = _out_memory_config(input, memory_config, out)
+    out_mc = _out_memory_config(input, memory_config, out, d, index)
     if _uses_fast_path(input, d, index, out_mc):
         return compute_plan(
             _as_4d(tuple(input.shape)),
@@ -259,7 +263,7 @@ def g6_gather(
     d = validate(input, dim, index, sparse_grad=sparse_grad, out=out)
 
     device = input.device()
-    out_mc = _out_memory_config(input, memory_config, out)
+    out_mc = _out_memory_config(input, memory_config, out, d, index)
     output_tensor = out
     if output_tensor is None:
         output_tensor = ttnn.allocate_tensor_on_device(

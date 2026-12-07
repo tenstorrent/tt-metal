@@ -168,6 +168,12 @@ def compute_plan(
     if num_tile_rows * Wt >= 2**32 or num_tile_rows * Kt >= 2**32:
         raise ValueError("g6_gather: page id range exceeds uint32")
     regime = select_regime(W, K, e, window_bytes)
+    # A piece of R_min face rows is a whole DRAM read window for both x and the index.
+    R_min = max(1, window_bytes // (FACE_DIM * min(e, ib)))
+    fits = [r for r in ROW_GROUP_CHOICES if r >= R_min and _footprint_b(r, Wp, Kp, e, ib=ib) <= L1_BUDGET]
+    if regime == REGIME_ROW_GROUP_STREAM and not fits and rows_per_group is None:
+        # Rows too wide to keep R_min of them resident: look each element up in its own window.
+        regime = REGIME_WINDOW_LOOKUP
 
     if regime == REGIME_WINDOW_LOOKUP:
         S = max(FACE_DIM, window_bytes // e)
@@ -188,9 +194,6 @@ def compute_plan(
     else:
         S = 0
         spb = 0
-        # A piece of R_min face rows is a whole DRAM read window for both x and the index.
-        R_min = max(1, window_bytes // (FACE_DIM * min(e, ib)))
-        fits = [r for r in ROW_GROUP_CHOICES if r >= R_min and _footprint_b(r, Wp, Kp, e, ib=ib) <= L1_BUDGET]
         if not fits:
             raise ValueError(
                 f"g6_gather: row group of {R_min} rows ({_footprint_b(R_min, Wp, Kp, e, ib=ib)} B) exceeds the L1 bound {L1_BUDGET} B"
