@@ -303,7 +303,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     const std::optional<ttnn::MeshCoordinate>& linear_far_end_coord = std::nullopt,
     bool gather_in1 = false,
     bool transpose_b = false,
-    bool swiglu_last_chunk = false) {
+    bool swiglu_last_chunk = false,
+    std::optional<float> situ_beta = std::nullopt,
+    std::optional<float> situ_linear_beta = std::nullopt) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = input_tensor.device();
 
@@ -838,6 +840,11 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // kernel containing output-writer or compute code sees FUSE_SWIGLU.
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
+        // SiTU-GLU instead of SwiGLU over the same gate/up tile pairs; the betas are the compute kernel's
+        // situ_beta_bits / situ_linear_beta_bits (below).
+        if (situ_beta.has_value()) {
+            defines["FUSE_SWIGLU_SITU"] = "1";
+        }
     }
     if (gather_in1) {
         defines["GATHER_IN1"] = "1";
@@ -1903,6 +1910,13 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
              {"in1_chain_len", in0_parallel_axis_cores},
              {"in1_chain_increasing", in1_noc == tt::tt_metal::NOC::NOC_0}});
     }
+    if (fuse_swiglu && situ_beta.has_value()) {
+        // SiTU-GLU's betas as fp32 bit patterns: the compute kernel's compile-time constants (FUSE_SWIGLU_SITU)
+        desc.kernels[kComputeKernelIdx].named_compile_time_args.insert(
+            desc.kernels[kComputeKernelIdx].named_compile_time_args.end(),
+            {{"situ_beta_bits", std::bit_cast<uint32_t>(*situ_beta)},
+             {"situ_linear_beta_bits", std::bit_cast<uint32_t>(*situ_linear_beta)}});
+    }
 
     // Each block goes from its sender core across its row or column of the grid (in1 down the columns, in0 along the
     // rows; the other way round on a transposed grid); without multicast the channels are absent.
@@ -2052,7 +2066,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     const std::optional<MeshCoordinate>& linear_far_end_coord,
     bool gather_in1,
     bool transpose_b,
-    bool swiglu_last_chunk) {
+    bool swiglu_last_chunk,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
     return ::detail::all_gather_minimal_matmul_async_factory_helper(
         input_tensor,
         weight_tensor,
@@ -2092,7 +2108,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
         linear_far_end_coord,
         gather_in1,
         transpose_b,
-        swiglu_last_chunk);
+        swiglu_last_chunk,
+        situ_beta,
+        situ_linear_beta);
 }
 
 tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
@@ -2191,7 +2209,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         linear_far_end_coord,
         attributes.gather_in1,
         attributes.transpose_b,
-        attributes.swiglu_last_chunk);
+        attributes.swiglu_last_chunk,
+        attributes.situ_beta,
+        attributes.situ_linear_beta);
 }
 
 AllGatherMinimalMatmulAsyncProgramFactory::cached_mesh_workload_t
