@@ -6,7 +6,7 @@ set -u
 P=/home/smarton/fasth3/data/t1429/post; T=/home/smarton/fasth3/tt-metal/tt-project
 mkdir -p $P/bgviz
 for ck in "$@"; do
-  IFS=: read -r c a re <<< "$ck"; re=${re:-.}
+  IFS=: read -r c a re <<< "$ck"; re=${re:-.*}
   while [ ! -e $P/done-$c ]; do sleep 60; done
   A=$P/crops/$a.arms
   [ -s "$A" ] || { echo "$ck: no arms list $A"; continue; }
