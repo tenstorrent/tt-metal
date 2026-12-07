@@ -6750,6 +6750,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     without the queue dynamics (ISR-8); recorded, stopped (coordinator).
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
+- **INT-1 (2026-12-07, branch tcheda/automatmul-int): ISR-7 (d3539d952cd) and NAT-4 (b9ca2ce31a3) merged on the
+  release head (4d2676ab860, ISR-6 included); decisions.** Every conflict keeps both mechanisms (merge commits list them).
+  Decisions the merge had to make, where neither branch had both features:
+  - A fused bias (NAT) with a caller's bf16 Dst (ISR-7): the 2D / 1D bias scratch CB (CB_BTMP) follows the Dst format
+    like the partials CB (bf16 tiles with a bf16 Dst; the pass packs Dst into it and unpacks it again by the CB's
+    format), and BANDS' cb_part (sized for spill or bias) follows it too. Not run on hardware.
+  - The batched mode (NAT round 3, C++ only) keeps its fp32 Dst (its builder and plan_batched are unchanged): a caller's
+    bf16 Dst on a batched weight is served with fp32 accumulation, priced as such.
+  - ISR-7's 2D output keys (out_px / out_perm / dst16) are set on every 2D plan, NAT's native 2D route on sharded
+    tensors included (C++ Planner::plan2d_kw; _pyref AutoMatmulWeight.out_kw() for plan2d and plan2d_sharded): that
+    route's DRAM output is written by the same 2D writers on two VCs (AMM_OUT_WVC). Without it in _pyref the call
+    parity was RED on l1s shared_fused M 128 (9.263 vs 9.244 us).
+  - fp32_dest_acc_en is honoured (ISR-7) in the thin matmul with NAT's ttnn.matmul signature; the "fp32 accumulation
+    always" statements (README, SUPPORT_MATRIX cells, §2.22) are updated.
+  Pick diff (device-free, `fp_model/int/`: `pickdiff3.py`, `attribute.py`, the ablations of `sb/int_ablate.sh`): every
+  signature priced on isr7 and on nat4 alone (the 1434 parity signatures, the 169 CMP / A-B signatures of
+  `cmpsigs.py`, NAT-4's 70 C++-only cells through `natcells/`), QB2 and Galaxy grids. Every pick that moved is
+  explained by a mechanism of the other branch: vs nat4, int with ISR-6's credit window and ISR-7's 2D output routes
+  switched off gives nat4's picks and prices on every signature (moves: ISR-7 2D output routes, ISR-6 c3 -> c2 / c1
+  on bf16 HiFi4 K3072 N3072 M64 and the gate-up decode cases, as ISR-6 / ISR-7 reported); vs isr7, int with ISR-6
+  switched off gives isr7's picks except NAT's L1S route rule (native 2D against GATHER, the conversion route only
+  where no 2D plan fits: qsa_kv / shared_fused M 128 native 2D; on the Galaxy grid the M 128 sharded calls that
+  converted to a 1D plan now gather: six signatures). NAT-4's C++ cells: the moves (QB2 5, Galaxy 10, all 2D at M >= 1024) vanish
+  with AMM_2D_OUT_LINKS=0. No unexplained move.
 
 ## 5. Contradictions between sources (latest state)
 
