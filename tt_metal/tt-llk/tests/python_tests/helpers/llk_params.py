@@ -499,6 +499,19 @@ class StochasticRounding(Enum):
     All = "StochRndType::All"
 
 
+class PackReconfig(Enum):
+    """Packer state rewritten before every block of a perf pack loop (none outside perf)."""
+
+    No = "No"
+    DataFormat = "DataFormat"
+    L1Acc = "L1Acc"
+    Relu = "Relu"
+
+    @property
+    def cpp_enum_value(self):
+        return str(list(PackReconfig).index(self))
+
+
 class PackerReluType(Enum):
     """
     Relu activation function types for packer operations.

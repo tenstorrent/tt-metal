@@ -1446,7 +1446,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_matmul": "perf_matmul"},
     },
     "perf_pack_l1_acc": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -1473,6 +1473,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_reconfig",
             "tile_cnt",
             "tilize",
             "unpack_to_dest",
@@ -1514,7 +1515,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_pack_rows": "perf_pack_rows"},
     },
     "perf_pack": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -1541,6 +1542,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_reconfig",
             "relu_config",
             "relu_type",
             "tile_cnt",
