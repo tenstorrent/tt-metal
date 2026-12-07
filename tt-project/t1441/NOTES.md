@@ -45,3 +45,38 @@ Card differences to name in the hand-off (tt-project/t1437/CARD.txt): step LCM/s
 names none) against Euler or res_multistep here; an upscale pass "still optimal" against one pass at full size;
 10% VSA or 13% SLA sparsity against every forward dense; Mystic strength 0.5-0.9 on its card against 0.25 fused into
 v1tm025; RTX Video Super Resolution x1.2 and film grain after against the raw export; shift 12/3 the same.
+
+## State at 09:30 PST 12-07 (run 5239): control2 judged and posted; the Euler recheck waits on blx04 job 593
+
+Control2 (done):
+- Verdict: `/home/smarton/fasth3/private/mystic-chili/control2/VERDICT.txt` (copy: VERDICT-CONTROL2.txt here).
+  CONFIRMED by RULE.txt + RULE-ADDENDUM-EULER.txt on the Euler pair (as served, job 576: it decides, sulphur's
+  note 8cb6934414fbe41c says no serving worker sets LTX_H3_RES_MULTISTEP=1) and on the res_multistep pair (side
+  row, job 573). Matched text: all six clips hold (kept_min 0.992-0.999, largest change 1.9-2.2). As written,
+  Euler: s44 0.944/2.7 holds, s42 0.454/11.3 misses (push-in from frame 70), s43 0.826/28.4 misses (cut between
+  frames 12 and 14); res_multistep the same clip by clip (0.936/2.8, 0.407/10.2, 0.818/30.7).
+- Base row (task 1402's clips, LightX2V fused, two passes 4+3 LCM, text as written): all six hold, no cut.
+- Posted `ROWS mystic-chili control2` 1/3-3/3 at 09:25 PST. Table: control2/rows/CONTROL2.txt.
+
+Euler recheck of task 1418's findings (coordinator update 2; open):
+- Rule: RULE-ADDENDUM-EULER-RECHECK.txt, 09:03 PST, sha256 120cb02d1a88..., before job 593 was submitted.
+- Chain c4 (plan-c4.txt): blx04 job 593, submitted 09:06 PST, nine clips (ex4lk Ek, ex4lks E, ex4lkn E; seeds
+  44/42/43), cases in /home/smarton/fasth3/data/t1441/cases-lk.json (prep1441k.sh). At 09:27 PST it was 9th in
+  the broker's queue (jobs 585-592 ahead, all FastH3's own, up to 10 min each).
+- Launcher go1441k.sh runs detached (run 5239, pid 349550): chain c4, then postk1441.sh (measures, near-copy,
+  crisp, sheets, pair videos, recheck1441.py table), then writes post.c4.done and notes progress on o569.
+- Sampler list of 1418's clips: `recheck1441.py samplers` (written to control2/rows/SAMPLERS-1418.txt by
+  postk1441.sh): every locked-text clip and the control of 1418 ran res_multistep; Euler only on KE/KEk/H4x.
+
+## Next step (the wake after `test -s tt-project/t1441/post.c4.done`)
+1. `cat tt-project/t1441/post.c4.done` (c4 rc, records, last post line); `tail -c 1500 post.c4.log`;
+   `head -c 600 /home/smarton/fasth3/private/mystic-chili/control2/log/postk.err`. If the launcher died (no
+   post.c4.done, no go1441k.rc): relaunch go1441k.sh with `ttp detach` (the chain adopts job 593 from c4.state).
+2. `head -c 3000 control2/rows/EULER-RECHECK.txt`: record check first (Euler, 8 forwards, 0 warnings, text and
+   noise equal to 1418's); a clip marked NOT JUDGED is not judged.
+3. Read the sheets before quoting any number: look/lk-s44.png (s42, s43), lks-lkn-s44.png (s42, s43),
+   lk-last.png, eyes-lk.png, quill-lk.png, sign-lk.png, diff-lk.png, diff-lks.png, diff-lkn.png.
+4. Judge A1..A7 (finding A) and B1, B2 (finding B) by the addendum; a look can only turn a hold into a miss; a
+   miss: rows only, the coordinator decides, nothing is rerun.
+5. Post `ROWS mystic euler-recheck` (at most 3 parts under 1,100 characters; `ttp links --file` on each part
+   first), write result.json (`message` = control2 verdict + recheck), `ttp obligation receipt o569`.
