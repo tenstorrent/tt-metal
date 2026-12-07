@@ -22,7 +22,9 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from helpers.chip_architecture import ChipArchitecture
 from helpers.counters import LLK_COUNTERS_HEADER, _parse_perf_cfg
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     ApproximationMode,
     DestAccumulation,
@@ -1301,3 +1303,27 @@ def test_each_code_position_dumps_only_its_own_rows(tmp_path, monkeypatch):
     for position, tile_cnt in (("p0", 4), ("p4", 8)):
         rows = pd.read_csv(tmp_path / position / "perf_x.gw0.csv")
         assert rows["tile_cnt"].tolist() == [tile_cnt] * len(rows)
+
+
+@pytest.mark.parametrize(
+    "arch, expected",
+    [
+        (ChipArchitecture.WORMHOLE, DestAccumulation.Yes),
+        (ChipArchitecture.BLACKHOLE, DestAccumulation.Yes),
+        (ChipArchitecture.QUASAR, DestAccumulation.No),
+    ],
+)
+def test_perf_config_records_the_promoted_dest_acc(monkeypatch, arch, expected):
+    # A Float16_b input packed to Float16 needs a 32-bit Dest on Wormhole and Blackhole, so
+    # TestConfig runs it with dest_acc=Yes whatever the sweep asked for. The report must say
+    # what ran: PerfConfig.run writes self.dest_acc, so a rewritten sweep value would key the
+    # measurement on a configuration that did not run.
+    monkeypatch.setattr(TestConfig, "CHIP_ARCH", arch)
+    cfg = PerfConfig(
+        test_name="perf_promoted_dest_acc",
+        formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
+        run_types=[PerfRunType.L1_TO_L1],
+        dest_acc=DestAccumulation.No,
+    )
+
+    assert cfg.dest_acc == expected
