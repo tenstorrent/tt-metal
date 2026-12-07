@@ -70,7 +70,7 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
    (`bash chain1422.sh ba ba <plan> - 2` etc. only if it triggers), the VBench block (scoring watch), the answer; `touch R/log/judged-vb` after the VBench read.
 5. `ttp obligation progress o569` every 2 h; `ttp obligation receipt o569` once the table is checked.
 
-## State (01:10 PST 12-07, run 5138: stage srv read and judged)
+## State (01:00 PST 12-07, run 5138: stage srv read and judged)
 - Stage srv (job 454, rendered 00:01-00:09 PST 12-07) is measured, looked at and judged (`R/log/judged-srv`). Notes
   posted: `ROWS fast-vs-full erosmax s44`, `s42`, `s43`, `ROWS 4s-same-shape erosmax as served`, `CROSS-CHECK
   fast-vs-full` (against the relayer's cb/b4 rows).
@@ -91,8 +91,16 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
 - 4 s clips are 107 frames; `noise_sha256` in the clip's json is a list, pass 1 (small) then pass 2 (full).
 - New: `look1422.py` (modes mean, frames, chroma, psnr; run as `fasth3-cpu python_env/bin/python -I`; a batch of
   sheets takes over 2 minutes, so start it with nohup and read its log).
-- Chain: v1n job 470 was queued at 01:01 PST; `chain1422`, `postwatch1422`, `scorewatch1422` run. `R/log/wake-by`
-  is set to about 03:00 PST.
+- Chain: v1n job 470 (submitted 00:09 PST) was still queued at 01:06 PST, seventh in blx04's queue behind jobs
+  of tasks 1419 and 1424 and of other projects; `chain1422`, `postwatch1422`, `scorewatch1422` run.
+  `R/log/wake-by` is set to 02:52 PST.
 - Still open: arm 50 (pass lines against 50 and the look), arm O and the bisect decision, the VBench read, the
   page clips with arm 50, the follow-up naming the cheapest arm that holds P2/P5 (candidates: arm 5 at 11.8 s, the
   card's 8+3 two-pass, F with 2 refine steps: none rendered on this request except arm 5).
+- Hand-off of run 5138 (01:10 PST): `waiting` on the probe, with the stage-srv numbers as the chat message and one
+  follow-up filed early: "ErosMax stream clip: the cheapest recipe without the fast recipe's blink artifact and
+  fur flicker" (3 small + 2 refine `ex4fl-10-f3r2-2e`, 4 small + 1 refine `ex4fl-10-f4r1-2e`, same noise, same
+  measures; both tokens parse in `drive_t1422.py`, neither is rendered). At the final hand-off check
+  `ttp task FastH3 list` first and file it again only if no such task exists. Among the rendered arms only arm 5
+  (11.8 s) holds every line: S is level with 5 on fur (1.07) and blinks clean, but sits 3.8% over 5 on the sign and
+  5.3% on the leaves.
