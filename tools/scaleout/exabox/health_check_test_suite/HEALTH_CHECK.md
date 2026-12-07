@@ -218,8 +218,9 @@ a numeric FAIL naming its BDF and tray. Before each step every chip's AICLK
 must fall to 800 MHz (the idle-to-load jump), the tray HSCs are read every 2 s
 and the chips are recounted after it.
 
-A stage config's `busbar_steps` replaces the tier's steps and its
-`busbar_extra` adds a caller's steps after them.
+A stage config's `busbar_steps` replaces the tier's steps, its `load_mode`
+runs another length's steps in their place, and its `busbar_extra` adds a
+caller's steps after them.
 
 Mesh open, compile and the links test come on top, at every length: about
 10 min more by estimate, not yet measured. The links test keeps its 10 s per
@@ -421,6 +422,9 @@ the run before any stage (`tiers.stage_config`):
   part step writes `busbar_<name>.json` (`ok`, `hung`, `link_fault`, `fails`) before its `after` hook call.
 - `busbar_extra`: steps of the same form that run after the tier's own (or after `busbar_steps`); a name may not
   repeat one of the plan's.
+- `load_mode`: `daily`, `weekly`, `full` or `smoke`; runs the bus-bar steps of that length (the table in
+  [The galaxy load](#the-galaxy-load)) in place of the tier's own, so a caller picks the load's length apart from the
+  tier. `busbar_steps` still replaces them, `smoke` still wins, and a tier without the load refuses it.
 - `smoke`: `true` shortens a run to seconds without dropping a code path: the tier's pre-test resets become its first
   one and the retest is not run (the end reset stays), each bus-bar step's wait for idle clocks is capped at
   `tiers.SMOKE_S` (a chip still over the idle clock is logged, not a WARN), and the links stage's pair test and sweep

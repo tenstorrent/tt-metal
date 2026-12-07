@@ -1065,10 +1065,10 @@ def main() -> int:
             chosen = select_stages(chosen, args.stage_order)
         except ValueError as e:
             ap.error(str(e))
-    if cfg and {"busbar_steps", "busbar_extra"} & cfg.keys() and not chosen.load_mode:  # would silently not run
+    if cfg and {"busbar_steps", "busbar_extra", "load_mode"} & cfg.keys() and not chosen.load_mode:  # would not run
         loaded = ", ".join(n for n, t in TIERS.items() if t.load_mode)
         ap.error(
-            f"--stage-config busbar_steps/busbar_extra: tier {args.tier}"
+            f"--stage-config busbar_steps/busbar_extra/load_mode: tier {args.tier}"
             f"{' with --stage-order ' + args.stage_order if args.stage_order is not None else ''} "
             f"does not run the bus-bar stage (tiers: {loaded})"
         )

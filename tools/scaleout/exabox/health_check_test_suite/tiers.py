@@ -236,9 +236,10 @@ BUSBAR_STEPS: dict[str, tuple[Step, ...]] = {
 
 
 def busbar_plan(load_mode: str, cfg: dict, smoke: bool) -> tuple[Step, ...]:
-    """The bus-bar steps a run takes: the stage config's busbar_steps, else BUSBAR_STEPS of the tier's load_mode (of
-    "smoke" in a smoke run), then the stage config's busbar_extra."""
-    return (*(cfg.get("busbar_steps") or BUSBAR_STEPS["smoke" if smoke else load_mode]), *cfg.get("busbar_extra", ()))
+    """The bus-bar steps a run takes: the stage config's busbar_steps, else BUSBAR_STEPS of its load_mode, else of the
+    tier's (of "smoke" in a smoke run), then the stage config's busbar_extra."""
+    mode = "smoke" if smoke else cfg.get("load_mode", load_mode)
+    return (*(cfg.get("busbar_steps") or BUSBAR_STEPS[mode]), *cfg.get("busbar_extra", ()))
 
 
 _WEEKLY = Tier(
@@ -422,6 +423,7 @@ def smoke_cut(tier: Tier) -> Tier:
 STAGE_CONFIG_KEYS = (
     "busbar_steps",
     "busbar_extra",
+    "load_mode",
     "pair_s",
     "sweep_s",
     "cable_layouts",
@@ -484,6 +486,7 @@ def stage_config(text: str) -> dict:
     busbar_steps (a list of Step fields) replaces the tier's bus-bar steps; a step of load "part" runs its argv, a
     program in galaxy_dir and its args; galaxy_dir (a directory) holds the caller's part programs in place of galaxy/.
     busbar_extra (the same fields) adds steps after the tier's own, or after busbar_steps.
+    load_mode (a key of BUSBAR_STEPS) runs the bus-bar steps of that length in place of the tier's own.
     smoke (true or false) is the smoke knob: run_diag then takes the tier through
     smoke_cut(), caps each bus-bar quiet at SMOKE_S, and runs the links stage's tests for their first round only.
     A key or value it does not know is a ValueError, so a typo stops the run before any stage."""
@@ -499,11 +502,13 @@ def stage_config(text: str) -> dict:
         else:
             bad.append("galaxy_dir (a directory of the part programs)")
             gdir = None
+    lm = cfg.get("load_mode", "smoke")
+    bad += [] if isinstance(lm, str) and lm in BUSBAR_STEPS else [f"load_mode (one of {', '.join(BUSBAR_STEPS)})"]
     for key in ("busbar_steps", "busbar_extra"):
         if key in cfg:
             bad += _busbar_steps(cfg, key, gdir, num)
-    for mode in BUSBAR_STEPS:  # full has names weekly lacks
-        names = [str(st.name) for st in busbar_plan(mode, cfg, False)]
+    for mode in BUSBAR_STEPS if not bad else ():  # full has names weekly lacks
+        names = [str(st.name) for st in busbar_plan(mode, cfg, mode == "smoke")]
         if len(set(names)) < len(names):
             bad.append(f"busbar_steps/busbar_extra names repeat in {mode}: {names}")
             break

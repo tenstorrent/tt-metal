@@ -765,6 +765,32 @@ class TestBusbarPlan(unittest.TestCase):
         own = stage_config(f'{{"busbar_steps": [{mine}], "busbar_extra": [{extra}]}}')
         self.assertEqual([s.name for s in busbar_plan("full", own, True)], ["y", "x"])
 
+    def test_a_stage_config_load_mode_sets_the_length(self):
+        extra = '{"name": "x", "quiet_s": 0, "load": "pcie_bw", "load_s": 0}'
+        cfg = stage_config(f'{{"load_mode": "daily", "busbar_extra": [{extra}]}}')
+        self.assertEqual(busbar_plan("full", cfg, False), (*BUSBAR_STEPS["daily"], Step("x", 0, "pcie_bw", 0)))
+        self.assertEqual(busbar_plan("full", stage_config('{"load_mode": "weekly"}'), False), BUSBAR_STEPS["weekly"])
+        self.assertEqual(busbar_plan("daily", cfg, True)[:-1], BUSBAR_STEPS["smoke"])
+        smoke_name = f'{{"name": "{BUSBAR_STEPS["smoke"][0].name}", "quiet_s": 0, "load": "pcie_bw", "load_s": 0}}'
+        with self.assertRaises(ValueError):  # a smoke run under load_mode still takes the smoke steps' names
+            stage_config(f'{{"load_mode": "daily", "busbar_extra": [{smoke_name}]}}')
+        for bad in ('"nope"', '""', "1", '["daily"]', "null"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(f'{{"load_mode": {bad}}}')
+
+    def test_cli_refuses_load_mode_on_a_tier_without_the_bus_bar_stage(self):
+        import diag_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "c.json").write_text('{"load_mode": "daily"}')
+            argv = ["diag_runner.py", "--tier", "flash", "--stage-config", str(Path(tmp) / "c.json")]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(diag_runner, "run_diag") as run_diag:
+                with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_:
+                    diag_runner.main()
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("does not run the bus-bar stage", err.getvalue())
+        run_diag.assert_not_called()
+
     def test_bad_extra_steps_are_refused(self):
         for bad in (
             '{"busbar_extra": []}',
