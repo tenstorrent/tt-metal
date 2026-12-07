@@ -152,3 +152,8 @@ Verdict by the rule: NOT ACCEPTED (marginal). The measured cost, if bfp8 is take
 lead / user as an accuracy-for-memory trade, accuracy skill "Changes"): top-1 -0.18 pt [-0.47, +0.10] and KL +1.4%
 [-7%, +9%] on the served path at B 1; all accuracy-gate rows within bounds; decode step +14 us at B 1, none at B 8 / 16;
 frees 4.80 GB per chip.
+
+Decision (lead, 2026-12-07 17:00Z): no default flip. QWEN4_PLE_FMT stays bf16; bfp8 is opt-in, used only where 1M
+context cannot fit otherwise, as a recorded accuracy-for-memory trade (the numbers above; REPORT.md Choices / Known
+limits). Whether that trade is acceptable for the 1M setup (and a possible single 8-seat 1M setup that would run the
+evals on bfp8 too) is with the user.

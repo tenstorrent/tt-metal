@@ -504,6 +504,12 @@ fixed 03:35Z so run_cost.py can attribute items).
 - Weight precision v1: dense bf8, experts bf8, GR bf16, router bf16, LM head bf8. Basis (doc/PRECISION.md): the model
   as normally deployed (HF, bf16 weights + activations) is itself KL 0.23 / top-1 88.7% from fp32 (3 texts, n=512);
   v1 weights-only is KL 0.12 / 91.5%. bf4 experts (KL 0.56 on the golden text vs native 0.44) rejected for now.
+- PLE n-gram table: bf16 by default; bfp8 (QWEN4_PLE_FMT=bfp8, 136 instead of 256 B per row, frees 4.80 GB per chip)
+  is opt-in, only where 1M context cannot fit otherwise. It is an accuracy-for-memory trade, NOT ACCEPTED by
+  doc/AB_dtypes.md's pre-stated rule (marginal): served path B 1, paired bfp8 - bf16 over 6 texts (n 9083): KL
+  +0.00014 [-0.00066, +0.00089], top-1 -0.18 [-0.47, +0.10] pt; fails (b) model-written p95 by 0.00005 and (d) on
+  reasoning top-1 (-0.69 [-1.33, -0.09] pt) and long3 KL (+0.0009 [+0.00002, +0.0018]); every accuracy_gate row in
+  bounds; decode +14 us/step at B 1, none at B 8 / 16. GR bf8: rejected (CPU study). bf4 experts: not studied.
 - Residual stream replicated per chip in v1; branch-sharded GR in progress (cuts GR DRAM floor 1.31 -> 0.33 ms/step).
 - Fabric 2D torus with a custom 1x4 ring descriptor (FABRIC_1D_RING unusable off galaxy).
 - End-to-end accuracy gate (40 layers + head): logits pcc > 0.999 per step against an fp32 reference that follows
@@ -742,6 +748,9 @@ fixed 03:35Z so run_cost.py can attribute items).
     kind of marks and measured 0.17 ms/step traced, so the traced gain may be several times smaller.
 
 ## Known limits
+- PLE table bfp8 (1M setup only, opt-in): measured accuracy cost on the served path at B 1, top-1 -0.18 pt [-0.47,
+  +0.10] and KL +1.4% vs the bf16 table; not accepted by doc/AB_dtypes.md's rule (marginal, see Choices). A setup
+  serving 1M with it (and any eval run on that setup) carries this cost.
 - Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
   DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
   outlier-driven: every served interval contains its bound, and no paired served - v1 difference is
