@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include "llk_size_mode.h"
 #include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
@@ -294,7 +295,6 @@ inline void llk_math_matmul(
     const std::uint32_t dst_index,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
-    const std::uint32_t k_steps = 1,
     const std::uint32_t held_a = matmul_held_a_init) {
     static_assert(num_faces == 4, "num_faces other than 4 is not supported in llk_math_matmul");
 
@@ -320,6 +320,10 @@ inline void llk_math_matmul(
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
         StateDiscard<std::uint32_t>(dst_index)));
 
-    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, reuse_dir, row_end_fold>(
-        dst_index, ct_dim, rt_dim, k_steps, held_a);
+    // the branchless DEST half base read faster on LoFi half one-tile blocks, slower at full sync and in
+    // run-time direction calls, and it grows size-mode kernels
+    constexpr bool half_base =
+        math_fidelity == MathFidelity::LoFi && DST_SYNC_MODE == DstSync::SyncHalf && reuse_dir != 3 && !LLK_SIZE_MODE;
+    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, reuse_dir, row_end_fold, half_base>(
+        dst_index, ct_dim, rt_dim, held_a);
 }

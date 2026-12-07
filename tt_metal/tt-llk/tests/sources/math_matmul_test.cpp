@@ -157,6 +157,11 @@ constexpr int matmul_in1_order = 1;
 #else
 constexpr int matmul_in1_order = 0;
 #endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ROW_MOP)
+constexpr bool matmul_row_mop = true;
+#else
+constexpr bool matmul_row_mop = false;
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -187,21 +192,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 146
         START_PERF_MEASURE("INIT")
-#line 191
+#line 196
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 #ifdef ARCH_BLACKHOLE
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP, !MATMUL_ROW_MOP /* tile_mop */>(
-            in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, !matmul_row_mop /* tile_mop */>(
 #else
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(
 #endif
+            in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         PROFILER_SYNC();
     }
     {
 #line 153
         START_PERF_MEASURE("TILE_LOOP")
-#line 205
+#line 210
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -215,10 +220,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (MATMUL_ROW_MOP)
+                    if constexpr (matmul_row_mop)
                     {
-                        // Row MOP: the block's KT_DIM K steps in one call
-                        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+                        // Row MOP: the block's KT_DIM K steps, one call each
+                        for (std::uint32_t k = 0; k < KT_DIM; k++)
+                        {
+                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(DST_INDEX, CT_DIM, RT_DIM);
+                        }
                     }
                     else
                     {
@@ -247,10 +255,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     LLK_ASSERT(
                         (NUM_TILES_IN_BLOCK <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                         "Matmul block exceeds destination capacity");
-                    if constexpr (MATMUL_ROW_MOP)
+                    if constexpr (matmul_row_mop)
                     {
-                        // Row MOP: the block's KT_DIM K steps in one call
-                        _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+                        // Row MOP: the block's KT_DIM K steps, one call each
+                        for (std::uint32_t k = 0; k < KT_DIM; k++)
+                        {
+                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(DST_INDEX, CT_DIM, RT_DIM);
+                        }
                     }
                     else
                     {
@@ -415,7 +426,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 242
         START_PERF_MEASURE("INIT")
-#line 431
+#line 442
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -445,7 +456,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 257
         START_PERF_MEASURE("TILE_LOOP")
-#line 461
+#line 472
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             return;
