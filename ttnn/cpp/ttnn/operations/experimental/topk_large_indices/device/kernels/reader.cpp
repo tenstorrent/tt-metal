@@ -57,14 +57,15 @@ __attribute__((noinline)) uint32_t fill_neginf(uint32_t l1_addr, uint32_t num_el
 
 // What the reader hands the compute and the writer next (see topk_two_level::item_maxima): a page in the header CB
 // and one in the writer's mailbox.
-FORCE_INLINE void two_level_announce(uint32_t code, uint32_t row) {
+FORCE_INLINE void two_level_announce(uint32_t code, uint32_t row, bool shared = false) {
     using namespace topk_two_level;
     CircularBuffer writer_mailbox(tl_args::cb_writer_mailbox);
     writer_mailbox.reserve_back(1);
     auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(writer_mailbox.get_write_ptr());
     words[writer_header_code_word] = code;
     words[writer_header_row_word] = row;
-    wait_l1_store(reinterpret_cast<uint32_t>(&words[writer_header_row_word]));
+    words[writer_header_shared_word] = shared;
+    wait_l1_store(reinterpret_cast<uint32_t>(&words[writer_header_shared_word]));
     writer_mailbox.push_back(1);
     CircularBuffer header(tl_args::cb_header);
     header.reserve_back(1);
@@ -344,47 +345,77 @@ FORCE_INLINE void two_level_run(
     using namespace topk_two_level;
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
     CircularBuffer table_cb(tl_args::cb_table);
-    const auto* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_cb.get_read_ptr());
-    // The first core joins the split row after its first whole row's maxima, or at once without whole rows.
-    bool join_pending = has_split && !second_half;
+    // Each row's stage 2 is announced one item early, before the previous row's stage 3, so the writer builds a row's
+    // table while the compute sorts the previous row's candidates: the table CB holds two tables.
+    const auto whole_row_maxima = [&](uint32_t local_row) {
+        const uint32_t row = first_row + local_row * row_stride;
+        two_level_announce(item_maxima, row);
+        two_level_stage2(noc, input, block_max, search_len, row, 0, stage2_chunks(search_len));
+    };
+    // A table is the oldest in the table CB when its row is gathered.
+    const auto gather_by_table_cb = [&](uint32_t row, uint32_t num_chunks) {
+        two_level_gather(
+            noc,
+            input,
+            search_len,
+            row,
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_cb.get_read_ptr()),
+            num_chunks,
+            false);
+        table_cb.wait_front(table_pages);
+        table_cb.pop_front(table_pages);
+    };
     if (has_split) {
         const auto maxima = half_bounds({split_stage2_chunks(search_len), chunk_keys}, chunk_keys, second_half);
         two_level_announce(item_maxima_half, split_row);
         two_level_stage2(
             noc, input, block_max, search_len, split_row, maxima.first_chunk, maxima.first_chunk + maxima.num_chunks);
+    }
+    if (num_whole_rows > 0) {
+        whole_row_maxima(0);
+    }
+    if (has_split) {
         two_level_announce(item_candidate_half, split_row);
         // A chunk is a table page (see two_level_gather): the first core gathers by the table's first half, the
         // second by its writer's copy of the second half.
-        two_level_gather(
-            noc,
-            input,
-            search_len,
-            split_row,
-            second_half
-                ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(tl_args::cb_half_table).get_write_ptr())
-                : table,
-            candidate_chunks / 2,
-            second_half);
-        if (!second_half) {
-            table_cb.wait_front(table_pages);
-            table_cb.pop_front(table_pages);
+        if (second_half) {
+            two_level_gather(
+                noc,
+                input,
+                search_len,
+                split_row,
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(tl_args::cb_half_table).get_write_ptr()),
+                candidate_chunks / 2,
+                true);
+        } else {
+            gather_by_table_cb(split_row, candidate_chunks / 2);
+            two_level_announce(item_join, split_row, /*shared*/ num_whole_rows == 0);
         }
     }
     for (uint32_t local_row = 0; local_row < num_whole_rows; ++local_row) {
-        const uint32_t row = first_row + local_row * row_stride;
-        two_level_announce(item_maxima, row);
-        two_level_stage2(noc, input, block_max, search_len, row, 0, stage2_chunks(search_len));
-        if (join_pending) {
-            two_level_announce(item_join, split_row);
-            join_pending = false;
+        if (local_row + 1 < num_whole_rows) {
+            whole_row_maxima(local_row + 1);
         }
-        two_level_announce(item_candidates, row);
-        two_level_gather(noc, input, search_len, row, table, candidate_chunks, false);
-        table_cb.wait_front(table_pages);
-        table_cb.pop_front(table_pages);
+        two_level_announce(
+            item_candidates, first_row + local_row * row_stride, /*shared*/ local_row + 1 == num_whole_rows);
+        gather_by_table_cb(first_row + local_row * row_stride, candidate_chunks);
     }
-    if (join_pending) {
-        two_level_announce(item_join, split_row);
+    // The second half of this core's last output, once the writer posts it (see topk_two_level::OutputJob).
+    if (num_whole_rows > 0 || (has_split && !second_half)) {
+        Semaphore<> output_sem(tl_args::output_sem);
+        output_sem.wait(1);
+        const auto* job =
+            reinterpret_cast<const volatile tt_l1_ptr OutputJob*>(CircularBuffer(tl_args::cb_staging).get_write_ptr());
+        const uint32_t last_stored = two_level_map_slices(
+            job->src,
+            job->dst,
+            job->table_addr,
+            job->first_slice,
+            job->end_slice,
+            job->source_slices_per_row,
+            job->slice_bytes);
+        wait_l1_store(last_stored);
+        output_sem.set(0);
     }
     two_level_announce(item_end, 0);
 }

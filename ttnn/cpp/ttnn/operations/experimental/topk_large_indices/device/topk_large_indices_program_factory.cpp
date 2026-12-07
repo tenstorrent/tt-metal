@@ -433,8 +433,9 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         create_cb(cb_header, 2, 64, tt::DataFormat::UInt32);
         // The reader's own staging for the gather.
         create_cb(cb_staging, 1, topk_two_level::staging_bytes, tt::DataFormat::Float16_b);
-        // The block table, a candidate chunk's page at a time, from the writer to the reader.
-        create_cb(cb_table, topk_two_level::table_pages, topk_two_level::table_page_bytes, tt::DataFormat::UInt32);
+        // The block tables, a candidate chunk's page at a time, from the writer to the reader: two, as a row's table is
+        // built during the previous row's stage 3.
+        create_cb(cb_table, 2 * topk_two_level::table_pages, topk_two_level::table_page_bytes, tt::DataFormat::UInt32);
         // The writer's per-block flags, from which it builds the table.
         const uint32_t flag_bytes = tt::round_up(topk_two_level::flag_words(input_width) * sizeof(uint32_t), 64);
         create_cb(cb_block_flags, 1, flag_bytes, tt::DataFormat::UInt32);
@@ -458,6 +459,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         two_level_args[topk_two_level::arg_cb_half_table] = cb_half_table;
         two_level_args[topk_two_level::arg_cb_writer_mailbox] = cb_writer_mailbox;
         two_level_args[topk_two_level::arg_cb_split_table] = cb_split_table;
+        // A core's last output, mapped half by the writer and half by the reader (see topk_two_level::OutputJob).
+        two_level_args[topk_two_level::arg_output_sem] = tt::tt_metal::CreateSemaphore(program, all_cores, 0);
     }
     const auto append_two_level_args = [&](std::vector<uint32_t>& compile_args) {
         compile_args.insert(compile_args.end(), two_level_args.begin(), two_level_args.end());
