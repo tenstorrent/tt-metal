@@ -60,12 +60,12 @@ constexpr uint32_t RAW_ROW_TILES = 2u * NUM_TILES;
 constexpr uint32_t RAW_ROW_BYTES = RAW_ROW_TILES * kTileBytes;
 
 static_assert(
-    LOG2_N == 11u,
-    "spl_rfft_r4_reader Phase 2f-D initial scope: LOG2_N=11 (inner N=2048 "
-    "for N_logical=4096 rfft).");
+    LOG2_N == 11u || LOG2_N == 12u,
+    "spl_rfft_r4_reader M1-A scope: LOG2_N in {11, 12} (inner N=2048 for "
+    "N_logical=4096, inner N=4096 for N_logical=8192).");
 static_assert(
-    NUM_TILES == 2u,
-    "spl_rfft_r4_reader Phase 2f-D initial scope: NUM_TILES=2.");
+    NUM_TILES == 2u || NUM_TILES == 4u,
+    "spl_rfft_r4_reader M1-A scope: NUM_TILES in {2, 4}.");
 
 FORCE_INLINE uint32_t reverse10(uint32_t x) {
     uint32_t r = 0;
@@ -332,10 +332,73 @@ void kernel_main() {
             cb_y_i.pop_front(4);
         }
 
-        // ── 4. Cross-tile r4 stages (none at N_inner=2048; skip loop if 0) ──
+        // ── 4. Cross-tile r4 stages (1 stage at N_inner=4096, 0 at N_inner=2048) ──
+        // Exact port of spl_r4_reader.cpp cross-tile r4 loop (lines 320-382).
+        // NUM_TILES=4 required for this loop to have any work (at N_inner=4096).
         for (uint32_t cs = 0; cs < CROSS_TILE_R4_STAGES; ++cs) {
-            // Not exercised at Phase 2f-D scope (N_inner=2048 → 0 cross-tile r4 stages).
-            // Same pattern as spl_r4_reader.cpp lines 320-382; copy if needed for N_inner=4096.
+            const uint32_t q = IN_TILE_R4_STAGES + cs;
+
+            // Load 3 full twiddle tiles (W_HALF, W_QUARTER, W_Q_NJ) at page_id=q.
+            cb_wh_r.reserve_back(1); cb_wh_i.reserve_back(1);
+            cb_wq_r.reserve_back(1); cb_wq_i.reserve_back(1);
+            cb_wn_r.reserve_back(1); cb_wn_i.reserve_back(1);
+            noc.async_read(wh_r_gen, cb_wh_r, kTileBytes, {.page_id = q}, {});
+            noc.async_read(wh_i_gen, cb_wh_i, kTileBytes, {.page_id = q}, {});
+            noc.async_read(wq_r_gen, cb_wq_r, kTileBytes, {.page_id = q}, {});
+            noc.async_read(wq_i_gen, cb_wq_i, kTileBytes, {.page_id = q}, {});
+            noc.async_read(wn_r_gen, cb_wn_r, kTileBytes, {.page_id = q}, {});
+            noc.async_read(wn_i_gen, cb_wn_i, kTileBytes, {.page_id = q}, {});
+            noc.async_read_barrier();
+            cb_wh_r.push_back(1); cb_wh_i.push_back(1);
+            cb_wq_r.push_back(1); cb_wq_i.push_back(1);
+            cb_wn_r.push_back(1); cb_wn_i.push_back(1);
+
+            // Full-tile DMA: STATE[t] -> Xt for t in 0..3.
+            cb_x0_r.reserve_back(1); cb_x0_i.reserve_back(1);
+            cb_x1_r.reserve_back(1); cb_x1_i.reserve_back(1);
+            cb_x2_r.reserve_back(1); cb_x2_i.reserve_back(1);
+            cb_x3_r.reserve_back(1); cb_x3_i.reserve_back(1);
+            const uint32_t x0r_l1 = cb_x0_r.get_write_ptr();
+            const uint32_t x0i_l1 = cb_x0_i.get_write_ptr();
+            const uint32_t x1r_l1 = cb_x1_r.get_write_ptr();
+            const uint32_t x1i_l1 = cb_x1_i.get_write_ptr();
+            const uint32_t x2r_l1 = cb_x2_r.get_write_ptr();
+            const uint32_t x2i_l1 = cb_x2_i.get_write_ptr();
+            const uint32_t x3r_l1 = cb_x3_r.get_write_ptr();
+            const uint32_t x3i_l1 = cb_x3_i.get_write_ptr();
+
+            async_local_memcpy(noc, state_r_l1 + 0u * kTileBytes, x0r_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_i_l1 + 0u * kTileBytes, x0i_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_r_l1 + 1u * kTileBytes, x1r_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_i_l1 + 1u * kTileBytes, x1i_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_r_l1 + 2u * kTileBytes, x2r_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_i_l1 + 2u * kTileBytes, x2i_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_r_l1 + 3u * kTileBytes, x3r_l1, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, state_i_l1 + 3u * kTileBytes, x3i_l1, kTileBytes, my_noc_x, my_noc_y);
+            noc.async_write_barrier();
+
+            cb_x0_r.push_back(1); cb_x0_i.push_back(1);
+            cb_x1_r.push_back(1); cb_x1_i.push_back(1);
+            cb_x2_r.push_back(1); cb_x2_i.push_back(1);
+            cb_x3_r.push_back(1); cb_x3_i.push_back(1);
+
+            // Wait, then gather Y_OUT[t] -> STATE[t].
+            cb_y_r.wait_front(4);
+            cb_y_i.wait_front(4);
+            const uint32_t y_r_l1 = cb_y_r.get_read_ptr();
+            const uint32_t y_i_l1 = cb_y_i.get_read_ptr();
+
+            async_local_memcpy(noc, y_r_l1 + 0u * kTileBytes, state_r_l1 + 0u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_i_l1 + 0u * kTileBytes, state_i_l1 + 0u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_r_l1 + 1u * kTileBytes, state_r_l1 + 1u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_i_l1 + 1u * kTileBytes, state_i_l1 + 1u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_r_l1 + 2u * kTileBytes, state_r_l1 + 2u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_i_l1 + 2u * kTileBytes, state_i_l1 + 2u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_r_l1 + 3u * kTileBytes, state_r_l1 + 3u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            async_local_memcpy(noc, y_i_l1 + 3u * kTileBytes, state_i_l1 + 3u * kTileBytes, kTileBytes, my_noc_x, my_noc_y);
+            noc.async_write_barrier();
+            cb_y_r.pop_front(4);
+            cb_y_i.pop_front(4);
         }
 
         // ── 5. r2 cleanup butterflies (odd LOG2_N — N_inner=2048 has 1) ──

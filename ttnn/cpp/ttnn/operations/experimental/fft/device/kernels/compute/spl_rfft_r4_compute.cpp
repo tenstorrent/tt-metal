@@ -105,18 +105,18 @@ constexpr uint32_t R2_CLEANUP_BFLYS_PER_ROW = HAS_R2_CLEANUP ? (NUM_TILES / 2u) 
 
 // ── Phase 2f-C initial scope: N_logical=4096 rfft only ─────────────────
 static_assert(
-    LOG2_N == 11u,
-    "spl_rfft_r4_compute Phase 2f-C initial scope: LOG2_N=11 (inner N=2048 "
-    "for N_logical=4096 rfft). LOG2_N=12 (inner N=4096 for N_logical=8192) "
+    LOG2_N == 11u || LOG2_N == 12u,
+    "spl_rfft_r4_compute M1-A scope: LOG2_N in {11, 12} (inner N=2048 for "
+    "N_logical=4096 rfft, inner N=4096 for N_logical=8192 rfft). Larger "
     "is a planned follow-up.");
 static_assert(
-    NUM_TILES == 2u,
-    "spl_rfft_r4_compute Phase 2f-C initial scope: NUM_TILES=2. NUM_TILES=4 "
+    NUM_TILES == 2u || NUM_TILES == 4u,
+    "spl_rfft_r4_compute M1-A scope: NUM_TILES in {2, 4}. NUM_TILES=8 "
     "needs the reader cross-tile r4 loop generalization — deferred.");
 static_assert(
-    HALF_TILES == 1u,
-    "spl_rfft_r4_compute Phase 2f-C initial scope: HALF_TILES=1. HALF_TILES=2 "
-    "fires at N_logical=8192 — deferred along with LOG2_N=12.");
+    HALF_TILES == 1u || HALF_TILES == 2u,
+    "spl_rfft_r4_compute M1-A scope: HALF_TILES in {1, 2}. PASS B loop is "
+    "already generic over HALF_TILES — just the compile-time guard changes.");
 
 enum : uint32_t { OP_ADD = 0, OP_SUB = 1, OP_MUL = 2 };
 

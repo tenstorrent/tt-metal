@@ -27,7 +27,8 @@ RfftDeviceOperation::program_factory_t RfftDeviceOperation::select_program_facto
     const auto& input = args.input_real;
     const auto* device = input.device();
     const uint32_t N_logical = static_cast<uint32_t>(input.padded_shape()[-1]);
-    if (device != nullptr && device->arch() == tt::ARCH::BLACKHOLE && N_logical == 4096u) {
+    if (device != nullptr && device->arch() == tt::ARCH::BLACKHOLE &&
+        (N_logical == 4096u || N_logical == 8192u)) {
         return SinglePassLargeRfftR4Factory{};
     }
     return SinglePassLargeRfftFactory{};

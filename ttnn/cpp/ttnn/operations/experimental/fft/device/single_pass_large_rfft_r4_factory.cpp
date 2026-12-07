@@ -65,12 +65,12 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeRfftR4Factory::create_pr
         B *= static_cast<uint32_t>(shape[d]);
     }
 
-    // Phase 2f-D scope: N_logical=4096 only.  Widening to N_logical=8192
-    // (N_inner=4096, LOG2_N=12 even → no r2 cleanup) is a straightforward
-    // follow-up but out of initial scope — see notes/19.
+    // M1-A scope: N_logical in {4096, 8192}.  At N_logical=8192 the inner
+    // LOG2_N=12 is EVEN → no r2 cleanup needed (HAS_R2_CLEANUP=false in
+    // reader/compute).  NUM_TILES=4 → one cross-tile r4 stage in reader.
     TT_FATAL(
-        is_pow2_rfft_r4(N_logical) && N_logical == 4096u,
-        "SinglePassLargeRfftR4Factory: N_logical={} must be 4096 in Phase 2f-D scope.",
+        is_pow2_rfft_r4(N_logical) && (N_logical == 4096u || N_logical == 8192u),
+        "SinglePassLargeRfftR4Factory: N_logical={} must be 4096 or 8192 in M1-A scope.",
         N_logical);
     TT_FATAL(is_pow2_rfft_r4(B) && B >= 1u, "SinglePassLargeRfftR4Factory: B={} must be pow-2.", B);
     TT_FATAL(
