@@ -12,10 +12,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4105.90612603873,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3586.0979140162744,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -34,10 +34,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 36151.53289898698,
+    "device_kernel_ns": 31614.1087949747,
     "device_num_cores": 110.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 79872.0,
+    "device_l1_peak_bytes": 81920.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -56,10 +56,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 2947.925022646717,
+    "device_kernel_ns": 2012.6891205086174,
     "device_num_cores": 1.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 6144.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -78,10 +78,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4113.314834313791,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3031.9972654551975,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -100,10 +100,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4064.417359698389,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3137.187495529626,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -122,10 +122,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 36315.265351865826,
+    "device_kernel_ns": 31214.83038645275,
     "device_num_cores": 110.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 79872.0,
+    "device_l1_peak_bytes": 81920.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -144,10 +144,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 3016.085138777277,
+    "device_kernel_ns": 1966.0202156164412,
     "device_num_cores": 1.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 6144.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -166,10 +166,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4117.0191884513215,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3281.6388678149337,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -188,10 +188,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4109.61048017626,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3229.0437527777194,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -210,10 +210,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4203.701075269533,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3058.6652111078697,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -232,10 +232,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4145.913150724058,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3143.8544819427943,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {
       "dtype": "BFLOAT16",
       "layout": "TILE"
@@ -254,10 +254,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 12417.777777777777,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 9690.37037037037,
+    "device_num_cores": 64.0,
     "device_num_programs": 3.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {}
   },
   {
@@ -273,10 +273,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 1006.6666666666666,
+    "device_kernel_ns": 1023.7037037037036,
     "device_num_cores": 1.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 6144.0,
     "observed_axes": {}
   },
   {
@@ -292,10 +292,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 1289.6296296296296,
+    "device_kernel_ns": 1484.4444444444443,
     "device_num_cores": 1.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 6144.0,
     "observed_axes": {}
   },
   {
@@ -311,10 +311,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 978.5185185185185,
+    "device_kernel_ns": 1034.8148148148148,
     "device_num_cores": 1.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 6144.0,
     "observed_axes": {}
   },
   {
@@ -330,10 +330,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 1278.5185185185185,
+    "device_kernel_ns": 1484.4444444444443,
     "device_num_cores": 1.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 6144.0,
     "observed_axes": {}
   },
   {
@@ -349,10 +349,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 4677.0370370370365,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3464.4444444444443,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {}
   },
   {
@@ -368,10 +368,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 6111.11111111111,
-    "device_num_cores": 110.0,
+    "device_kernel_ns": 3933.333333333333,
+    "device_num_cores": 64.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 8192.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {}
   },
   {
@@ -387,10 +387,10 @@
     "max_abs_diff": null,
     "median_abs_diff": null,
     "ulp_p99": null,
-    "device_kernel_ns": 3175.555555555555,
-    "device_num_cores": 8.0,
+    "device_kernel_ns": 2616.296296296296,
+    "device_num_cores": 2.0,
     "device_num_programs": 1.0,
-    "device_l1_peak_bytes": 4096.0,
+    "device_l1_peak_bytes": 12288.0,
     "observed_axes": {}
   },
   {
@@ -398,9 +398,9 @@
     "test_file": "eval.golden_tests.g6_triu.test_regression",
     "shape": "diagonal_bool",
     "nodeid": "eval/golden_tests/g6_triu/test_regression.py::test_validation[diagonal_bool]",
-    "status": "failed",
-    "failure_category": "other",
-    "failure_message": "eval.l1_profiling.L1ProfilingError: L1 profiling returned peak_total=0; expected a positive allocation peak from the graded operation\nE   eval.l1_profiling.L1ProfilingError: L1 profiling returned peak_total=0; expected a positive allocation peak from the graded operation",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
     "pcc": null,
     "rms": null,
     "max_abs_diff": null,
@@ -417,9 +417,9 @@
     "test_file": "eval.golden_tests.g6_triu.test_regression",
     "shape": "diagonal_float",
     "nodeid": "eval/golden_tests/g6_triu/test_regression.py::test_validation[diagonal_float]",
-    "status": "failed",
-    "failure_category": "other",
-    "failure_message": "eval.l1_profiling.L1ProfilingError: L1 profiling returned peak_total=0; expected a positive allocation peak from the graded operation\nE   eval.l1_profiling.L1ProfilingError: L1 profiling returned peak_total=0; expected a positive allocation peak from the graded operation",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
     "pcc": null,
     "rms": null,
     "max_abs_diff": null,
@@ -436,9 +436,9 @@
     "test_file": "eval.golden_tests.g6_triu.test_regression",
     "shape": "rank5",
     "nodeid": "eval/golden_tests/g6_triu/test_regression.py::test_validation[rank5]",
-    "status": "failed",
-    "failure_category": "other",
-    "failure_message": "eval.l1_profiling.L1ProfilingError: L1 profiling returned peak_total=0; expected a positive allocation peak from the graded operation\nE   eval.l1_profiling.L1ProfilingError: L1 profiling returned peak_total=0; expected a positive allocation peak from the graded operation",
+    "status": "passed",
+    "failure_category": null,
+    "failure_message": null,
     "pcc": null,
     "rms": null,
     "max_abs_diff": null,
@@ -466,7 +466,7 @@
     "device_kernel_ns": null,
     "device_num_cores": null,
     "device_num_programs": null,
-    "device_l1_peak_bytes": 2048.0,
+    "device_l1_peak_bytes": null,
     "observed_axes": {}
   }
 ]
