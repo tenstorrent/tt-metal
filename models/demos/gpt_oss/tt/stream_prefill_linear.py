@@ -174,7 +174,11 @@ class WorkPlan:
         return (
             f"WorkPlan({len(self.items)} cores, MB {self.MB}, G {self.G}, resident {self.resident}, "
             f"x_bufs {self.x_bufs}, cost {self.cost * 1e6:.1f} us"
-            + (f", x multicast over {self.group} cores" + (" (grid columns)" if self.column else "") if self.group else "")
+            + (
+                f", x multicast over {self.group} cores" + (" (grid columns)" if self.column else "")
+                if self.group
+                else ""
+            )
             + (f", weights multicast over {self.ranges} cores" if self.w_mcast else "")
             + ")"
         )
@@ -235,8 +239,21 @@ def plan_work(spec, m_tiles, n_cores, x_tile, w_tile, out_tile, budget, out_tile
     for streamed in (False, True):
         for mc, cores_avail in modes:
             best = _plan_search(
-                spec, m_tiles, cores_avail, x_tile, w_tile, out_tile, budget, len(slots), R, kt, w_total, x_total, mc,
-                best, streamed,
+                spec,
+                m_tiles,
+                cores_avail,
+                x_tile,
+                w_tile,
+                out_tile,
+                budget,
+                len(slots),
+                R,
+                kt,
+                w_total,
+                x_total,
+                mc,
+                best,
+                streamed,
             )
         if best is not None:
             break
@@ -455,7 +472,10 @@ def _l1_base(mesh_device):
     if cached is None or cached[0] is not mesh_device:  # (the entry holds the mesh: its id is not reused meanwhile)
         import ttnn
 
-        cached = _L1_BASE[id(mesh_device)] = (mesh_device, ttnn.get_allocator_base_address(mesh_device, ttnn.BufferType.L1))
+        cached = _L1_BASE[id(mesh_device)] = (
+            mesh_device,
+            ttnn.get_allocator_base_address(mesh_device, ttnn.BufferType.L1),
+        )
     return cached[1]
 
 
@@ -489,11 +509,16 @@ class StreamPrefillLinear:
         self.mesh_device = mesh_device
         self.spec = StreamSpec(k, n, mesh_device.dram_grid_size().x, order)
         self.math_fidelity = math_fidelity
-        self._programs = {}  # (row tiles, dtypes, L1 budget, widths, memory configs) -> (plan, (kernels, cbs))
-        # Cheap-key fast path: (x shape, dtypes, out width, L1 budget, x's memory config if sharded, the
-        # memory_config argument) -> (program entry, output shape, output memory config). A call at 128 tokens spent
-        # ~58 us on the host, half of it checks and key building (shape lists, str of memory configs); 73 calls per
-        # prefill.
+        # (row tiles, dtypes, widths, memory configs) -> {L1 budget planned for: (plan, kernels, cbs, sems, hash,
+        # tables)}. A program planned for budget B fits whenever B bytes of circular buffers fit below the lowest L1
+        # buffer, so a call reuses the program of the largest B <= the live budget (_l1_budget) instead of keying on
+        # the live value: the L1 state of a trace capture can differ from its warmup (another allocation, another bucket
+        # order) without a new program, whose argument tables would be written to the device during the capture.
+        self._programs = {}
+        # Cheap-key fast path: (x shape, dtypes, the stream's shape, out width, x's memory config, the memory_config
+        # argument) -> (program entry, output shape, output memory config, the budget it was planned for). A call at 128
+        # tokens spent ~58 us on the host, half of it checks and key building (shape lists, str of memory configs); 73
+        # calls per prefill.
         self._fast = {}
 
     def __call__(self, x, stream, out_dtype, out_width=None, memory_config=None):
@@ -502,22 +527,25 @@ class StreamPrefillLinear:
         import ttnn
 
         mesh = self.mesh_device
-        fk = (tuple(x.shape), x.dtype, stream.dtype, out_dtype, out_width, _l1_budget(mesh), str(x.memory_config()))
+        fk = (tuple(x.shape), x.dtype, stream.dtype, tuple(stream.shape), out_dtype, out_width, str(x.memory_config()))
         fk += (str(memory_config) if memory_config is not None else None,)
         hit = self._fast.get(fk)
         if hit is None:
             out = self._call_slow(x, stream, out_dtype, out_width, memory_config)
-            key = self._last_key
-            l1_out = out.memory_config().buffer_type == ttnn.BufferType.L1
-            self._fast[fk] = (self._programs[key], list(out.shape), out.memory_config(), key[4] if l1_out else None)
+            self._fast[fk] = (self._last_entry, list(out.shape), out.memory_config(), self._last_budget)
             return out
-        (plan, kernels, cbs, sems, phash, tables), out_shape, out_mc, l1_budget = hit
+        (plan, kernels, cbs, sems, phash, tables), out_shape, out_mc, budget = hit
         # (the C++ functions under ttnn.empty / ttnn.generic_op: their python wrappers cost ~10 us a call here)
-        out = ttnn.empty.function(out_shape, dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=out_mc)
-        if l1_budget is not None and _l1_budget(mesh) != l1_budget:
-            # (an L1 output landed elsewhere than when the program was built: the checked path re-plans for it)
+        out = ttnn.empty.function(
+            out_shape, dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=out_mc
+        )
+        if _l1_budget(mesh) < budget:
+            # (less L1 headroom than the program was planned for, e.g. an L1 output landed lower: the checked path
+            # finds or plans a program that fits)
             ttnn.deallocate(out)
-            return self._call_slow(x, stream, out_dtype, out_width, memory_config)
+            out = self._call_slow(x, stream, out_dtype, out_width, memory_config)
+            self._fast[fk] = (self._last_entry, list(out.shape), out.memory_config(), self._last_budget)
+            return out
         ones = _ones_tensor(mesh, x.dtype)
         kernels[0].common_runtime_args = [
             stream.buffer_address(),
@@ -532,7 +560,7 @@ class StreamPrefillLinear:
         return out
 
     def _call_slow(self, x, stream, out_dtype, out_width, memory_config):
-        """The checked path: validates the shapes, builds (or finds) the program, records its key in _last_key."""
+        """The checked path: validates the shapes, builds (or finds) the program, records it in _last_entry / _last_budget."""
         import ttnn
 
         from .fused_decode.stream import NBIAS as STREAM_NBIAS
@@ -560,19 +588,31 @@ class StreamPrefillLinear:
         ones = _ones_tensor(mesh, x.dtype)
         grid = mesh.compute_with_storage_grid_size()
         budget = _l1_budget(mesh)  # (after the output: an L1 output lowers it)
-        key = (m_tiles, str(x.dtype), str(stream.dtype), str(out_dtype), budget, out_tiles)
+        key = (m_tiles, str(x.dtype), str(stream.dtype), str(out_dtype), out_tiles)
         key += (str(x.memory_config()), str(out.memory_config()))  # (the tensor accessors' compile-time args)
-        self._last_key = key
-        cached = self._programs.get(key)
-        if cached is None:
+        by_budget = self._programs.setdefault(key, {})
+        fits = [b for b in by_budget if b <= budget]
+        if fits:
+            planned = max(fits)
+            cached = by_budget[planned]
+        else:
+            if ttnn.is_trace_capture_active(mesh):
+                ttnn.deallocate(out)
+                raise RuntimeError(
+                    f"StreamPrefillLinear({spec.k}, {spec.n}): no program for {m_tiles} row tiles within {budget} bytes "
+                    "of L1 during a trace capture (building one writes its argument tables to the device); run this "
+                    "shape once before the capture, with at most this much L1 allocated"
+                )
+            planned = budget
             plan = plan_work(
                 spec, m_tiles, grid.x * grid.y, x_tile, w_tile, o_tile, budget, out_tiles, (grid.x, grid.y)
             )
             kernels, cbs, sems, tables = self._descriptors(plan, x, stream, ones, out, out_dtype, grid)
             # The program is fixed by the key (the addresses are common runtime args, which the cache hit patches): a
             # custom hash skips hashing every core's runtime args on each call (the host time of a call at 1K).
-            phash = hash(("StreamPrefillLinear", spec.k, spec.n, tuple(spec.order), self.math_fidelity) + key)
-            cached = self._programs[key] = (plan, kernels, cbs, sems, phash & ((1 << 64) - 1), tables)
+            phash = hash(("StreamPrefillLinear", spec.k, spec.n, tuple(spec.order), self.math_fidelity, budget) + key)
+            cached = by_budget[budget] = (plan, kernels, cbs, sems, phash & ((1 << 64) - 1), tables)
+        self._last_entry, self._last_budget = cached, planned
         plan, kernels, cbs, sems, phash, tables = cached
         # Only the buffer addresses change between calls (common runtime args; the program hash ignores their values).
         # The kernels have no per-core runtime args (stream_prefill_args.hpp): a cache hit patches these 6 words.

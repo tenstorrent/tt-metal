@@ -37,7 +37,6 @@ from ..test_factory import parametrize_mesh_with_fabric
 TILE = 32
 
 
-
 def _per_device(t):
     return [ttnn.to_torch(s).float() for s in ttnn.get_device_tensors(t)]
 
@@ -85,7 +84,19 @@ def _column_order_ok(got, want, n_tiles):
         (2880, 50272, "plain", 32, ttnn.bfloat16, ttnn.bfloat8_b, 65536, None),  # LM head + power-of-two zero columns
         (1024, 2880, "plain", 640, ttnn.bfloat16, ttnn.bfloat16, None, 240 * 1024),  # small L1: several M blocks
     ],
-    ids=["qkv128", "qkv1056", "qkv4096", "qkv8192", "o128", "o2048", "o8192", "router8", "router1024", "lm_head", "small_l1"],
+    ids=[
+        "qkv128",
+        "qkv1056",
+        "qkv4096",
+        "qkv8192",
+        "o128",
+        "o2048",
+        "o8192",
+        "router8",
+        "router1024",
+        "lm_head",
+        "small_l1",
+    ],
 )
 def test_stream_prefill_linear(mesh_device, device_params, k, n, kind, rows, x_dtype, out_dtype, out_width, budget):
     if not is_blackhole():
@@ -113,10 +124,35 @@ def test_stream_prefill_linear(mesh_device, device_params, k, n, kind, rows, x_d
     saved_cap = spl.L1_CAP
     if budget is not None:
         spl.L1_CAP = budget
+    x_values = torch.randn(1, 1, rows, k, generator=gen)
+
+    def new_x(values):
+        return ttnn.from_torch(
+            values,
+            dtype=x_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
     try:
         out = op(x, stream, out_dtype, out_width=out_width)
+        # the cached program (the fast path: only the buffer addresses patched) on the same input, then on a copy of
+        # it at another address (a live tensor holds the old one's place), then on other values
+        again = op(x, stream, out_dtype, out_width=out_width)
+        keep = new_x(x_values)  # occupies memory so the next x lands elsewhere
+        x2 = new_x(ttnn.to_torch(ttnn.get_device_tensors(x)[0]).reshape(1, 1, rows, k))  # x's values, exactly
+        assert x2.buffer_address() != x.buffer_address()
+        moved = op(x2, stream, out_dtype, out_width=out_width)
+        x3 = new_x(x_values)
+        other = op(x3, stream, out_dtype, out_width=out_width)
     finally:
         spl.L1_CAP = saved_cap
+    assert len(op._fast) == 1 and sum(len(v) for v in op._programs.values()) == 1, "one program, reused"
+    for d, (a, b, c) in enumerate(zip(_per_device(out), _per_device(again), _per_device(moved))):
+        assert torch.equal(a, b), f"device {d}: second call differs"
+        assert torch.equal(a, c), f"device {d}: the same x at another address differs"
     width = out_width or n
     assert out.dtype == out_dtype and list(out.shape) == [1, 1, rows, width]
     spec = StreamSpec(k, n, banks, order)
@@ -130,6 +166,13 @@ def test_stream_prefill_linear(mesh_device, device_params, k, n, kind, rows, x_d
         if n <= 2880:
             assert _column_order_ok(got[:, :n], want, n // TILE), f"device {d}: output columns out of order"
         assert not got[:, n:].any(), f"device {d}: zero columns not zero"
+    x3s = _per_device(x3)
+    for d, (got, layout_dev) in enumerate(zip(_per_device(other), _per_device(stream))):
+        w, b = _stored(layout_dev.reshape(srows, -1), spec)
+        want = x3s[d].reshape(rows, k).double() @ w + b
+        pcc = _pcc(got.reshape(rows, width)[:, :n], want)
+        assert pcc >= 0.999, f"device {d}: cached program on new values, PCC {pcc}"
+    keep.deallocate(True)
     # the stream is untouched
     for d, (got, was) in enumerate(zip(_per_device(stream), before)):
         assert torch.equal(got, was), f"device {d}: stream changed"

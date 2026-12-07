@@ -60,20 +60,22 @@ def _download_command(repo, revision, path):
 
 
 def _fetch(repo, revision, path):
-    """The local path of one Hub location (a file, or a directory with its files). Offline and not in the cache: a
-    RuntimeError naming the download command."""
+    """The local path of one Hub location (a file, or a directory with its files). Not in the cache and not
+    downloadable (offline, or the Hub unreachable): a RuntimeError naming the download command. Any other error (a
+    permission error, a bad cache entry) raises as it is."""
     from huggingface_hub import hf_hub_download, snapshot_download
+
     try:
-        from huggingface_hub.errors import LocalEntryNotFoundError
+        from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
     except ImportError:  # huggingface_hub < 0.23
-        from huggingface_hub.utils import LocalEntryNotFoundError
+        from huggingface_hub.utils import LocalEntryNotFoundError, OfflineModeIsEnabled
 
     try:
         if _is_file(path):
             return hf_hub_download(repo, path, revision=revision)
         root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
         return os.path.join(root, path) if path else root
-    except LocalEntryNotFoundError as e:
+    except (LocalEntryNotFoundError, OfflineModeIsEnabled) as e:  # not in the cache, and not downloadable here
         where = f"{repo}@{revision}" + (f"/{path}" if path else "")
         raise RuntimeError(
             f"gpt-oss rounded weights {where} are not in the Hugging Face cache "

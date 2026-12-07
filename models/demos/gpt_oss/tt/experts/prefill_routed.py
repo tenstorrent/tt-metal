@@ -228,10 +228,14 @@ def routed_tp_stream_supported(layer_idx, decode_weights):
 
 def routed_tp_dense_supported(dense_weights):
     """Whether the routed prefill experts read the batched dense decode MoE weights (dense TP mode): they exist
-    (experts/weights.py DenseDecodeExpertWeights), every expert is whole tiles, and the weight dtype is one the
-    page-table weights take (bfloat4_b / bfloat8_b)."""
+    (experts/weights.py DenseDecodeExpertWeights), the prefill reads the GPTQ experts (GPT_OSS_PREFILL_GPTQ: the dense
+    decode weights then hold the GPTQ rounding, weights.py dense_gptq_dir), every expert is whole tiles, and the weight
+    dtype is one the page-table weights take (bfloat4_b / bfloat8_b). Without GPTQ the dense decode weights are the
+    device's bf4 rounding of the checkpoint on every layer, layers 0 and 1 included (ROUTED_PREFILL_BF8_LAYERS keeps
+    those on bf8), so prefill keeps its own experts (EP mode)."""
     return (
         dense_weights is not None
+        and prefill_gptq_enabled()
         and dense_weights.intermediate_padded % ttnn.TILE_SIZE == 0
         and dense_weights.gate.dtype in (ttnn.bfloat4_b, ttnn.bfloat8_b)
     )
@@ -1176,6 +1180,12 @@ class RoutedPrefillExperts:
         # alignment pads of E_local regions sum to a multiple of 32 below 32*E_local); one spare tile follows.
         spare = k * C + ttnn.TILE_SIZE * (self.experts_per_chip - 1)
         rows = spare + ttnn.TILE_SIZE
+        if self._tp_route is not None:
+            # TP mode: tp_route.py builds the pair rows and the row -> token table itself; the device tensors below are
+            # EP mode's only (about 18 MB per layer at C = 32768, never read here)
+            consts = {"rows": rows, "spare": spare}
+            self._consts[C] = consts
+            return consts
         # Scatter order is slot-major (pair r = slot * C + token), so the token of pair r is r mod C.
         pair_token = torch.arange(k * C, dtype=torch.int32).remainder(C).reshape(1, k * C)
         split = C >= ROUTED_SCATTER_SPLIT_MIN_C
@@ -1459,7 +1469,9 @@ class RoutedPrefillExperts:
                 # Cast straight into this block's rows of the preallocated output (a narrow view): no concat.
                 ttnn.typecast(part, self.out_dtype, output_tensor=ttnn.narrow(out, 2, out_start + s, e - s))
             else:
-                pieces.append(part if same_dtype else ttnn.typecast(part, self.out_dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+                pieces.append(
+                    part if same_dtype else ttnn.typecast(part, self.out_dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                )
             if not (out is None and same_dtype):
                 ttnn.deallocate(part)
         ttnn.deallocate(out_rm)
@@ -1481,7 +1493,11 @@ class RoutedPrefillExperts:
         reduced = []
         for start in range(0, seq_len, C):
             n = min(C, seq_len - start)
-            chunk = [_row_view(x, 2, start, n), _row_view(topk_indices, 0, start, n), _row_view(topk_weights, 0, start, n)]
+            chunk = [
+                _row_view(x, 2, start, n),
+                _row_view(topk_indices, 0, start, n),
+                _row_view(topk_weights, 0, start, n),
+            ]
             reduced += self._chunk(
                 *(t for t, _ in chunk),
                 block_tokens=users * user_len,

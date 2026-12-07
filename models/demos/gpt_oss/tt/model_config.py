@@ -715,9 +715,7 @@ class ModelArgs:
                                 )
                             )
                         ),
-                        "routed_prefill_weights": (
-                            routed_version or previous.get("routed_prefill_weights", False)
-                        ),
+                        "routed_prefill_weights": (routed_version or previous.get("routed_prefill_weights", False)),
                         "dense_settings": self._settings(self.DENSE_SETTING_VARS),
                         "fused_decode_settings": (
                             self._settings(self.FUSED_DECODE_SETTING_VARS)
