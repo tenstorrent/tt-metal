@@ -170,14 +170,33 @@ class Qwen4TTForCausalLM:
     ):
         """KV token pool shared by all requests.  The plugin does NOT measure free DRAM: set this from the DRAM measured
         free after the weights load (>>> REAL MODEL), or QWEN4_KV_POOL_TOKENS.  Must admit one max_model_len request."""
-        env = os.environ.get("QWEN4_KV_POOL_TOKENS")
-        if env:
-            return int(env)
         if _BACKEND != "real":
-            return max(262144, int(max_model_len or 0))
+            env = os.environ.get("QWEN4_KV_POOL_TOKENS")
+            return int(env) if env else max(262144, int(max_model_len or 0))
         from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 
         seqs = int(max_num_seqs or 32)
+        pool = cls._pool_tokens(GC, seqs, max_model_len)
+        # the QSA batch-sum limit of the B 2-7 bucket stacks (23 QSA cores; the generator refuses to start past it),
+        # also over a pinned QWEN4_KV_POOL_TOKENS: bk_agentic8b (687104 from the measurement) and CI 47874139911 /
+        # 47879390601 (vLLM's align-mode blocks on top of the pool) failed at start
+        bks = GC.decode_buckets(seqs)
+        cap = GC.qsa_pool_cap(bks, seqs, int(max_model_len or 65536), _PREFIX_CACHING)
+        if cap is not None and pool > cap:
+            logger.warning(f"Qwen4 KV pool {pool} tokens capped to {cap}: the QSA batch-sum limit of decode buckets "
+                           f"{[b for b in bks if 2 <= b <= 7]} on {os.environ.get('QMK_QSA_MIN_CORES', 23)} QSA cores "
+                           f"(+ {GC.vllm_extra_blocks(seqs, _PREFIX_CACHING)} vLLM blocks on top of the pool)")  # fmt: skip
+            pool = cap
+        if max_model_len and pool < int(max_model_len):
+            raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {seqs} seqs")
+        return pool
+
+    @classmethod
+    def _pool_tokens(cls, GC, seqs, max_model_len):
+        """the pool before the QSA cap: QWEN4_KV_POOL_TOKENS, the measured DRAM plan, or the static plan"""
+        env = os.environ.get("QWEN4_KV_POOL_TOKENS")
+        if env:
+            return int(env)
         if os.environ.get("QWEN4_DRAM_MEASURED", "1") == "1":
             # measured headroom (QWEN4_DRAM_PEAK=1 served init, tools/dram_measured.json): the warm-up's prefill
             # workspace (qsa_prefill.warm ~250 MB buffers) is in the measurement, not a guessed reserve
@@ -196,11 +215,6 @@ class Qwen4TTForCausalLM:
             if bb:  # the extra decode buckets' stacks come out of the pool
                 m["bucket_extra_gb"], m["buckets"] = bb / 1e9, bks
                 m["pool_tokens"] = max(0, (m["pool_tokens"] - bb // int(m["kv_bytes_per_token"])) // GC.VB * GC.VB)
-            # the QSA batch-sum limit of the B 2-7 stacks (23 QSA cores; the generator refuses to start past it):
-            # bk_agentic8b, max 8 at 262144 with the 8@262144 measurement: pool 687104 > B 4's ~622080 tokens
-            cap = GC.qsa_pool_cap(bks, seqs, int(max_model_len or 65536))
-            if cap is not None and m["pool_tokens"] > cap:
-                m["qsa_cap_tokens"], m["pool_tokens"] = cap, cap
             logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
             if max_model_len and m["pool_tokens"] < int(max_model_len):
                 raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
@@ -218,7 +232,7 @@ class Qwen4TTForCausalLM:
             plan["pool_tokens"] = pool
         logger.info(f"Qwen4 DRAM plan (per chip): {plan}")
         if max_model_len and pool < int(max_model_len):
-            raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {max_num_seqs} seqs ({plan})")
+            raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {seqs} seqs ({plan})")
         return pool
 
     @classmethod
