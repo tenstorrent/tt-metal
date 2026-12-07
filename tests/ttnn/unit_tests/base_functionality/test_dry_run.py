@@ -18,6 +18,8 @@ def _dry(function, *args):
         ttnn._ttnn.device.EndDryRun()
 
 
+# Left out of the mock cache warm: it finishes the queue in its body, which then builds everything queued before it.
+@pytest.mark.mock_warm(skip=True)
 def test_dry_run_queues_kernel_builds(device):
     """On a mock, an op launched in a dry run has its kernel builds listed, and nothing is built until the queue is
     finished. Finishing it accounts for every listed build without the op being launched for real: built by the queue,
