@@ -8,8 +8,10 @@ done
 # the ladder arms of the 02:45 PST update (chain lad, ladwatch1422.sh): their own marker, not covered by judged-all
 if [ -e "$R/log/post-lad.done" ] && [ ! -e "$R/log/judged-lad" ]; then echo "t1422: the ladder clips are measured and wait for their look"; exit 0; fi
 # the one-switch arms of the bisect (bisect1422.sh): bv and bs first, then ba and bf
+# (run 5191) the wake waits for the judging material too (tmp/matwatch1422.sh: thin-line rows and crop sheets,
+# log/mat-<stage>.done); the check-in time below covers a material job that died
 for st in bis1 bis2; do
-  if [ -e "$R/log/post-$st.done" ] && [ ! -e "$R/log/judged-$st" ]; then echo "t1422: the one-switch clips of $st are measured and wait for their look"; exit 0; fi
+  if [ -e "$R/log/mat-$st.done" ] && [ ! -e "$R/log/judged-$st" ]; then echo "t1422: the one-switch clips of $st are measured and wait for their look"; exit 0; fi
 done
 # the VBench rows of arm O (vb/scored-all, judged-vb) wake nothing on their own: they are read at the next wake
 for rc in $T/state/runs/*/postwatch1422.rc; do

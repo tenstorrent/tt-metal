@@ -263,3 +263,20 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
    applies: all four arms were submitted on three seeds.
 2. Then the final table and answer (where F misses a line, the cheapest arm that holds it, as a follow-up),
    `ttp obligation progress o569` every 2 h (last 06:10 PST) and the receipt once the whole table is checked.
+
+### Hand-off of run 5191 (06:27 PST 12-07): the wake waits for the judging material too
+
+- `tmp/matwatch1422.sh` runs detached (pid 2260623, log `tt-project/state/runs/5191/matwatch1422.log`, ends by itself
+  after bis2's material or at 12:00 PST): after `R/log/post-bis1.done` it runs `tmp/mat_bis.sh bis1 bv bs`, after
+  `R/log/post-bis2.done` `tmp/mat_bis.sh bis2 ba bf`. Each writes `R/ladder/crisp-<tag>.jsonl` (thin-line rows),
+  `R/ladder/crisp-all.txt` (crispsum over the ladder file and every crisp-bis*.jsonl), the sheets
+  `R/crops/{leaves,sign,fur,diffmean}-<tag>-s{44,42,43}.jpg` (rows S, the arms in order, O), `R/log/look-<tag>.out`
+  (the diff-mean figures per clip) and at the end `R/log/mat-<tag>.done`.
+- `probe1422.sh` now fires on `mat-<tag>.done` without `judged-<tag>` (no longer on `post-<tag>.done`), and at the
+  check-in time in `R/log/wake-by` (08:00 PST; rewrite it at each wake).
+- So step 1 of 'Next step for a wake' shrinks to: read the one-switch lines in the block 'speed defaults' of
+  `R/TABLE.txt`, `R/ladder/crisp-all.txt`, `R/log/look-<tag>.out`, view a leaves and a diff-mean sheet, post
+  `ROWS fast-vs-full erosmax switch-bisect`, `touch R/log/judged-<tag>`. Warm seconds from
+  `/home/smarton/fasth3/data/t1422/out/<arm>/renders.jsonl` (`render_s`; drop seed 44, the first clip of the process):
+  bv 9.93, 9.96; bs 11.24, 12.14; S 9.87, 10.48; O 12.63, 13.45.
+- The chat message of run 5191 carried the ladder answer and the thin-line rows; the next message carries the switch rows.
