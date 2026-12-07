@@ -70,7 +70,8 @@ uint32_t in_flight = 0;
 uint32_t writes_issued = 0;
 uint32_t next_channel = 0;
 
-FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
+static_assert(abi::TRANSACTION_IDS <= NOC_MAX_TRANSACTION_ID);
+FORCE_INLINE uint32_t trid_of(uint32_t index) { return index % abi::TRANSACTION_IDS + 1; }
 FORCE_INLINE uint32_t staging_of(uint32_t index) {
     return header->staging_addr + index * header->staging_stride + HEADER_PAD;
 }

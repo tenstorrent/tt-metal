@@ -11,7 +11,10 @@ namespace tt::tt_fabric::host_rdma::service_abi {
 
 inline constexpr uint32_t MAX_CHANNELS = 8;
 inline constexpr uint32_t QUEUE_DEPTH = 64;
-inline constexpr uint32_t WINDOW = 8;  // packets in flight, each on its own NoC transaction ID (1..WINDOW)
+inline constexpr uint32_t WINDOW = 64;  // packets in flight
+// NoC transaction IDs the window's packets share, 1..TRANSACTION_IDS (0 is the service's own): slot i takes
+// (i % TRANSACTION_IDS) + 1, so waiting on a slot's ID also waits on the later slots that share it.
+inline constexpr uint32_t TRANSACTION_IDS = 15;
 inline constexpr uint32_t NOC_ALIGNMENT = 16;
 inline constexpr uint32_t LAYOUT_ALIGNMENT = 64;
 // A NoC read from DRAM takes the low address bits of its L1 destination, so a payload read out of DRAM lands at this
