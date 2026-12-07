@@ -9,6 +9,32 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
+## Run 5165 (03:28 PST 12-07 on, deep wake): yyz2-d26u08 left, seed 44 continues on yyz2-d35u02
+Order: coordinator update of 03:30 PST 12-07 (Quad's note 468e5de2f575d87b: yyz2-d26u08 is with Mithu Nair's team).
+- Measured first forwards (watcher logs): yyz2-d26u08 seed 44 30.44 min (1,826 s), yyz2-d35u02 seed 43 29.92 min,
+  yyz2-d30u08 seed 42 30.06 min; each 28 threads on CPUs 4-31. The watchers posted the three rate notes at 03:25-03:27 PST.
+- yyz2-d26u08 left at 03:34 PST: watcher `beanw2-s44` stopped (`ttp detach --stop`); forward00.pt (sha256 b07315d7...,
+  equal on both sides), run.log, progress.jsonl and the detach log copied to
+  `/home/smarton/fasth3/data/t1420/ref-yyz2-d26u08-s44/`; render stopped by its process group (`kill -- -877559`: driver
+  877559 and render 877566, both ours, checked gone); `/home/smarton/fasth3-ref1420` removed and checked gone; machine
+  change 7756 closed; Quad told (reply eb8d09d129f520d2). Lost: about 9 min of forward 2.
+- Seed 44 on yyz2-d35u02 since 03:35:41 PST: `ttp detach --remote yyz2-d35u02 --dir /home/smarton/fasth3-ref1420/detach
+  bean-s44 -- env CPUS=36-63 THREADS=28 bash /home/smarton/fasth3-ref1420/bin/job1420.sh 44` (driver pid 1445341, render
+  pid 1445348). Staged from blx04: `noise-s44/` and d26u08's forward00.pt (`stage-bean/yyz2-d35u02-s44.sha256`, equal on
+  the box); text-state.pt copied on the box from ref-s43 (sha256 eb3dd7ee..., blx04's). run.log 03:36:29 PST: the three
+  noise lines "equal" and "forward 1: read back from forward00.pt (its input equals the loop's)": the two Beanfield boxes
+  make bit-equal inputs, so the state is portable between them. Seed 44: forward 1 computed on yyz2-d26u08, forwards
+  2-8 on yyz2-d35u02.
+- Core sets on yyz2-d35u02 (32 cores, 64 threads, weka on CPUs 1-2): seed 43 keeps CPUs 4-31; seed 44 has 36-63, their
+  SMT siblings (no logical CPU shared; the box has no second set of free physical cores).
+- Watcher of seed 44: `beanw3-s44` (run 5165; `env PROG=1 CPUS=36-63 bash bean/watch1420.sh yyz2-d35u02 44`); it fetches to
+  `ref-yyz2-d35u02-s44` and posts into `post-yyz2-d35u02-s44`. probe1420.sh's table names it.
+- Cross-host check of forward 1, seed 44, blx04 (12 threads, Intel) against yyz2-d26u08 (28 threads, AMD), file
+  `ref-yyz2-d26u08-s44/cmp-forward1-blx04-vs-d26u08.json` (`scratch-tmp/cmpfwd.py`): input x max abs difference 1.0e-3,
+  rms 1.2e-6 (std 1.0; audio input equal); output v PCC 0.99999999992, rms 1.8e-5 against std 1.41 (max abs 7.2e-3);
+  audio output rms 6.2e-6. The two hosts agree on forward 1 to rounding. 9,248 s on blx04 against 1,826 s (5.06 times).
+- Part B of the update: nothing to stop on blx04, its render had ended itself at 03:16 PST (run 5163 below).
+
 ## Run 5163 (03:23-03:35 PST 12-07, a standard wake): the blx04 render ended itself; nothing judged
 - Woken by the probe line "the blx04 chain chain1420c ended (rc 4) without DONE". Cause, from the log's last line
   (`/home/smarton/fasth3/data/t1420/ref-s44.log`, also `MEMORY-STOP.txt`): "refrun1420 03:16:19 PST: 52 GB of host memory
@@ -230,9 +256,9 @@ Scripts made ready in this run (none has run on exabox yet; self-tests on blx04 
 Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason; exit 1 until then).
 A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one per line: `post-<alias>-s<seed>`,
 `fail-<alias>-s<seed>`, `blx04-s44`), so the probe does not wake on it again.
-1. Probe line "rows ready: s44 ...": `/home/smarton/fasth3/data/t1420/post-yyz2-d26u08-s44/` holds the reference clip, the
+1. Probe line "rows ready: s44 ...": `/home/smarton/fasth3/data/t1420/post-yyz2-d35u02-s44/` holds the reference clip, the
    difference videos, the 2x crops and the measures beside the twins. Check in
-   `/home/smarton/fasth3/data/t1420/ref-yyz2-d26u08-s44/run.log`: the `noise ...: the tree's ... equal` lines, the
+   `/home/smarton/fasth3/data/t1420/ref-yyz2-d35u02-s44/run.log`: the `noise ...: the tree's ... equal` lines, the
    `chunked attention:` line, which forwards were read back, and the timesteps of each forward (1000 x the shifted grid).
    Look at the stacked videos and the 2x crops before any number is quoted (P4 of RULE-1420.txt), then judge P1-P3 and
    post `ROWS hyperflow-cpu s44` (at most 3 parts under 1,100 characters, long tables in a file) with clip and
@@ -245,10 +271,14 @@ A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one
 3. Done, nothing left to stop: the blx04 render ended itself at 03:16 PST 12-07 on its memory floor (run 5163 above);
    the marker `/home/smarton/fasth3/data/t1420/blx04-s44-ended` exists. Do not restart it on blx04.
 4. When a box's frames and forward files are on blx04 and read: `ssh <alias> rm -rf /home/smarton/fasth3-ref1420`, check
-   it is gone, `ttp machines change close <7756|7757|7758>`, and tell Quad the box is free
-   (`ttp note --to Quad "... [Authored by AI]"`). All three by 15:00 PST 12-07 (what Quad was told), or tell Quad the new time.
-5. blx04 kept forward 1 of seed 44 only (`ref-s44/forward00.pt`): compare it with yyz2-d26u08's forward 1 file
-   (same noise, same code, fp32) and give the difference in the seed-44 row.
+   it is gone, `ttp machines change close <7757|7758>` (7756, yyz2-d26u08, is closed), and tell Quad the box is free
+   (`ttp note --to Quad "... [Authored by AI]"`). Both by 15:00 PST 12-07 (what Quad was told), or tell Quad the new time.
+   yyz2-d35u02 carries seeds 44 and 43: remove its folder only after both are fetched.
+5. Done in run 5165 (forward 1 of seed 44, blx04 against yyz2-d26u08: equal to rounding, see that run's section); give
+   the figures in the seed-44 row.
+6. If Quad asks for yyz2-d30u08 (a note from Quad): stop seed 42 there at its next saved forward (by the pid in
+   `ref-s42/pid`, group of `detach/bean-s42.pid`), copy `ref-s42/forward*.pt` back and resume it where a box is free
+   (the state is portable between the Beanfield boxes: bit-equal inputs).
 
 ## Files
 - `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before

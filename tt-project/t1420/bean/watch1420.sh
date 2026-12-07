@@ -10,7 +10,7 @@
 #   watch1420.sh ALIAS SEED     (ttp detach beanw-s<SEED> --resumable --idle-ok ... -- bash watch1420.sh ALIAS SEED)
 set -uo pipefail
 R=/home/smarton/fasth3/tt-metal; E=$R/tt-project/t1420; TTP=$R/tt-project/harness/bin/ttp; D=/home/smarton/fasth3/data/t1420
-A=${1:?ssh alias}; SEED=${2:?seed}; T=/home/smarton/fasth3-ref1420; THREADS=${THREADS:-28}
+A=${1:?ssh alias}; SEED=${2:?seed}; T=/home/smarton/fasth3-ref1420; THREADS=${THREADS:-28}; CPUS=${CPUS:-4-31}  # CPUS: for the notes only
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"; LOG=$D/bean-$A-s$SEED.log; ST=$D/bean-$A-s$SEED.state
 say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG"; }
 pst() { TZ=America/Los_Angeles date +"%H:%M PST %m-%d"; }
@@ -38,7 +38,7 @@ while :; do
     meas=1; left=$((8 - n))
     hx=$(echo "$st" | grep -E 'read back from|input differs' | sed 's/^\[[^]]*\] //' | cut -c1-150 | tr '\n' ';')
     end=$(awk -v m="$m" -v l="$left" -v now="$(date +%s)" 'BEGIN { printf "%d", now + m * 60 * l }')
-    "$TTP" note "ROWS hyperflow-cpu $A-rate at $(pst): host $A ($(field "$st" node)), $THREADS threads on CPUs 4-31; $what. $first (measured: $(awk -v m="$m" 'BEGIN { printf "%.0f", m * 60 }') s a forward); $n of 8 forward files on the box. Which host computed what: ${hx:-every forward so far was computed on this box.} Estimate, not a measurement: the last forward ends about $(pst_at "$end"), the decode after it (its time on this host is not measured yet). Log on the box: $T/ref-s$SEED/run.log." > /dev/null 2>&1
+    "$TTP" note "ROWS hyperflow-cpu $A-rate at $(pst): host $A ($(field "$st" node)), $THREADS threads on CPUs $CPUS; $what. $first (measured: $(awk -v m="$m" 'BEGIN { printf "%.0f", m * 60 }') s a forward); $n of 8 forward files on the box. Which host computed what: ${hx:-every forward so far was computed on this box.} Estimate, not a measurement: the last forward ends about $(pst_at "$end"), the decode after it (its time on this host is not measured yet). Log on the box: $T/ref-s$SEED/run.log." > /dev/null 2>&1
     "$TTP" obligation progress o569 "$A seed $SEED: $first, $n forwards kept at $(pst)" --task 1420 > /dev/null 2>&1
     say "rate note: $first; $n kept"
   fi
@@ -46,7 +46,7 @@ while :; do
   [ "$(field "$st" done)" = 1 ] && break
   if [ $proj = 0 ] && [ $meas = 0 ] && [ -n "$b" ] && [ "$b" -ge 8 ]; then
     proj=1; keep
-    "$TTP" note "ROWS hyperflow-cpu $A-rate (projected, an estimate: its first forward here still runs) at $(pst): host $A, $THREADS threads on CPUs 4-31; $what. Forward $bf: block $b of $nb after $s s, so a forward takes about $(awk -v s="$s" -v b="$b" -v n="$nb" 'BEGIN { printf "%.0f", s * n / b / 60 }') min and 8 forwards about $(awk -v s="$s" -v b="$b" -v n="$nb" 'BEGIN { printf "%.1f", s * n / b * 8 / 3600 }') h (from the blocks, not a measured forward); $n forward files on the box." > /dev/null 2>&1
+    "$TTP" note "ROWS hyperflow-cpu $A-rate (projected, an estimate: its first forward here still runs) at $(pst): host $A, $THREADS threads on CPUs $CPUS; $what. Forward $bf: block $b of $nb after $s s, so a forward takes about $(awk -v s="$s" -v b="$b" -v n="$nb" 'BEGIN { printf "%.0f", s * n / b / 60 }') min and 8 forwards about $(awk -v s="$s" -v b="$b" -v n="$nb" 'BEGIN { printf "%.1f", s * n / b * 8 / 3600 }') h (from the blocks, not a measured forward); $n forward files on the box." > /dev/null 2>&1
     say "rate note (projected): forward $bf block $b/$nb at $s s"
   fi
   if [ "${STOP_BLX:-0}" = 1 ] && [ $stopped = 0 ] && [ $meas = 1 ] && [ ! -e $D/ref-s44/DONE ] && [ ! -e $D/blx04-s44-ended ]; then
