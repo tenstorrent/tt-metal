@@ -18,6 +18,7 @@
 #include "hostdev/dev_msgs.h"
 #include "noc/noc_parameters.h"
 #include "api/debug/dprint.h"
+#include "api/debug/waypoint.h"
 #include "risc_common.h"
 #if !defined(COMPILE_FOR_TRISC)
 #if defined(KERNEL_BUILD)
@@ -279,6 +280,23 @@ FORCE_INLINE void notify_dispatch_core_done(uint64_t dispatch_addr, uint8_t noc_
         true    // posted
     );
 #endif
+}
+#endif
+
+#if defined(COMPILE_FOR_BRISC) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
+// Spins until NCRISC and the TRISCs have finished; the BRISC firmware and the NoC counter capture in the BRISC kernel
+// entry both wait here.
+FORCE_INLINE void wait_subordinates_done(volatile tt_l1_ptr subordinate_map_t* sync) {
+    WAYPOINT("NTW");
+    while (sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
+#if defined(ARCH_WORMHOLE)
+        // Avoid hammering L1 while other cores are trying to work. Seems not to be needed on Blackhole, probably
+        // because invalidate_l1_cache takes time.
+        asm volatile("nop; nop; nop; nop; nop");
+#endif
+        invalidate_l1_cache();
+    }
+    WAYPOINT("NTD");
 }
 #endif
 

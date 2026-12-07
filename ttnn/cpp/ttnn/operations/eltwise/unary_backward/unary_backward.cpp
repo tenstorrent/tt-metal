@@ -32,7 +32,7 @@
 #include "ttnn/operations/eltwise/binary/binary_composite.hpp"
 #include "tools/profiler/op_profiler.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <cstdint>
 
 namespace ttnn {
@@ -833,29 +833,25 @@ std::vector<Tensor> acosh_bw(
     Tensor in_rsqrt =
         ttnn::rsqrt(ttnn::subtract(in_sq, 1.0f, std::nullopt, output_mem_config), false, output_mem_config);
     Tensor grad_a = ttnn::multiply(grad, in_rsqrt, std::nullopt, output_mem_config);
-    float t_nan = tt::tt_metal::hal::get_nan();
-    float t_inf = tt::tt_metal::hal::get_inf();
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
+    float t_nan = props.sfpu_nan();
+    float t_inf = props.sfpu_inf();
+
+    Tensor is_pole = ttnn::eq(in_sq, 1.0f, std::nullopt, output_mem_config);
+    Tensor is_nan = ttnn::logical_or(
+        ttnn::lt(in_sq, 1.0f, std::nullopt, output_mem_config),
+        ttnn::logical_and(is_pole, ttnn::eqz(grad, output_mem_config), std::nullopt, output_mem_config),
+        std::nullopt,
+        output_mem_config);
 
     Tensor check_condition =
         ttnn::multiply(ttnn::signbit(grad, output_mem_config), -1.0f, std::nullopt, output_mem_config);
 
     grad_a = ttnn::where(
-        ttnn::logical_or(
-            ttnn::lt(in_sq, 1.0f, std::nullopt, output_mem_config),
-            ttnn::logical_and(
-                ttnn::eq(input, 1.0f, std::nullopt, output_mem_config),
-                ttnn::eqz(grad, output_mem_config),
-                std::nullopt,
-                output_mem_config),
-            std::nullopt,
-            output_mem_config),
+        is_nan,
         t_nan,
         ttnn::where(
-            ttnn::logical_and(
-                ttnn::le(input, 1.0f, std::nullopt, output_mem_config),
-                ttnn::ge(input, -1.0f, std::nullopt, output_mem_config),
-                std::nullopt,
-                output_mem_config),
+            is_pole,
             ttnn::multiply(
                 ttnn::add(
                     check_condition, ttnn::eqz(check_condition, output_mem_config), std::nullopt, output_mem_config),

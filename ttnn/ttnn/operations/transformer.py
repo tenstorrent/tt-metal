@@ -34,6 +34,8 @@ ChunkGdnPhasedProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnPhasedPr
 ChunkGdnFusedProgramConfig = ttnn._ttnn.operations.transformer.ChunkGdnFusedProgramConfig
 ChunkGdnWyInverse = ttnn._ttnn.operations.transformer.ChunkGdnWyInverse
 FusedRecurrentGdnProgramConfig = ttnn._ttnn.operations.transformer.FusedRecurrentGdnProgramConfig
+FusedRecurrentGdnGeometry = ttnn._ttnn.operations.transformer.FusedRecurrentGdnGeometry
+fused_recurrent_gated_delta_rule_geometry = ttnn._ttnn.operations.transformer.fused_recurrent_gated_delta_rule_geometry
 
 
 def _golden_function(

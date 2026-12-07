@@ -94,18 +94,19 @@ The cos/sin matrices, are generated in two slightly different ways, depending on
 
 The following code sample shows how `RotarySetup` can be used in decode mode:
 ```py
-from models.tt_transformers.rope import RotarySetup
+from models.ttt_compat.tt.rope import RotarySetup
 
 # Step 1: Create the setup object
 rope_setup_decode = RotarySetup(
     mesh_device,
+    batch,
     head_dim,
     max_seq_len,
     rope_theta,
-    use_scaled_rope
+    rope_scaling=None,  # or a RopeScaling config from models.ttt_compat.tt.common
 )
 
-transformation_mats_decode = rope_setup_decode.get_trans_mats()
+transformation_mats_decode = rope_setup_decode.get_both_trans_mats()["decode"]
 
 
 # Step 2: Get user position ids
@@ -121,7 +122,7 @@ cos_matrix, sin_matrix = cos_sin_matrices
 # Step 4: Perform the RoPE operation
 out = ttnn.experimental.rotary_embedding_llama(
     x,  # example input
-    cos_matrix
+    cos_matrix,
     sin_matrix,
     transformation_mats_decode,
     is_decode_mode=True

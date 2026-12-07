@@ -1600,8 +1600,8 @@ class OpConfig:
     uniform_spec: bool = False
 
 
-# Dest Half + FP32 dest holds 4 tiles of 32x32. BH unary perf uses [128, 64]
-# (8 tiles), which overflows that dest cap, so Quasar keeps [64, 64] (4 tiles).
+# Dest Half + FP32 dest holds 4 tiles of 32x32, so the Quasar unary perf size is
+# [64, 64] (4 tiles); the WH/BH unary and typecast perf tests sweep it as well.
 TENSOR_DIMS = ([32, 32], [64, 64])
 PERF_INPUT_DIMENSIONS_UNARY = [[64, 64]]
 DEST_SYNC_MODES = (DestSync.Half, DestSync.Full)
@@ -2365,7 +2365,7 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # exp_tile reaches the kernel through calculate_exponential, which takes the HW-implied Dest format. The
-# sweeps above run exp through the ExpDest op type with an explicit layout, so this keeps that entry covered.
+# sweeps above run exp through the Dest op type (SfpuDestOp) with an explicit layout, so this keeps that entry covered.
 _EXP_COMPUTE_API_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),

@@ -580,3 +580,49 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 1, 0, 0)},
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 0, 0, 0)},
     ]
+
+
+def _failing_release():
+    raise RuntimeError("release failed")
+
+
+def test_a_failed_serve_still_releases_the_trace_and_logs_a_failed_release(monkeypatch, expect_error):
+    logged = []
+    monkeypatch.setattr(runner, "logger", SimpleNamespace(exception=logged.append))
+
+    def serve(*args):
+        raise RuntimeError("serve failed")
+
+    monkeypatch.setattr(runner, "_serve_request", serve)
+    with expect_error(RuntimeError, "serve failed"):
+        runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+    assert logged == ["[prefill] release_trace after a failed serve"]
+
+
+def test_a_served_runtime_releases_the_trace_it_has_after_serving(monkeypatch):
+    released = []
+
+    def serve(runtime, *args):
+        runtime.release_trace = lambda: released.append(True)
+
+    monkeypatch.setattr(runner, "_serve_request", serve)
+    runner._serve_then_release(SimpleNamespace(), None, None, None, None, 0, True)
+    assert released == [True]
+
+
+def test_a_failed_release_after_a_served_runtime_raises(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "_serve_request", lambda *args: None)
+    with expect_error(RuntimeError, "release failed"):
+        runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+
+
+def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 8)
+    rank0 = []
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
+    runner._assert_ranks_agree_on_config(0, 2)
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
+    with expect_error(RuntimeError, "DIFFERENT prefill configs"):
+        runner._assert_ranks_agree_on_config(1, 2)

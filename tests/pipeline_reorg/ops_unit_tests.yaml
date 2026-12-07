@@ -647,8 +647,8 @@
     # DS_PREFILL_REUSE_MODEL=1 keeps one mesh open across cases (not for the perf gate: its targets were taken without).
     DS_PREFILL_REUSE_MODEL=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py -vvv --tb=short -k "kimi_k3_1 and 2x4" || exit $?
     DS_PREFILL_REUSE_MODEL=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -vvv --tb=short -k kimi_k3_1 || exit $?
-    LOGURU_LEVEL=ERROR TT_METAL_SHM_TRACKING_DISABLED=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k kimi_k3_1 -vvv --tb=short || exit $?
-    LOGURU_LEVEL=ERROR TT_METAL_SHM_TRACKING_DISABLED=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 -vvv --tb=short || exit $?
+    LOGURU_LEVEL=ERROR pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k kimi_k3_1 -vvv --tb=short || exit $?
+    LOGURU_LEVEL=ERROR pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 -vvv --tb=short || exit $?
     exit $exit_code
   # The D2DStreamServiceTest gtest negative tests log the TT_FATALs they provoke, unmarked.
   ai_summary:
@@ -686,6 +686,25 @@
       timeout: 10
   owner_id: U094PKWHNJ0 # Petar Milojevic
   team: models
+  budget_type: e2e
+  category: dp_op_unit_tests
+
+- name: ttnn all_to_all_matmul tests (QB2; ring and line)
+  # ttnn.experimental.all_to_all_matmul, the fused MLA prefill all-to-all + matmul (forward, q-stem, converse).
+  # The whole QuietBox 2 as a straight 1x4 ring (FABRIC_2D_TORUS_XY + the [RING, RING] descriptor next to the tests,
+  # so the op splits the antipode over both directions): accuracy vs torch references, refusals, the
+  # caller-resources contract, and the device-time gates (real-time profiler, fail only on a regression). Then the
+  # same box as a 1x4 line (FABRIC_2D + the [LINE, LINE] descriptor, read once per process, hence a second pytest):
+  # topology=Linear accuracy, trace replay and refusals, and the line device-time gates. The Galaxy 4x4 layouts
+  # run by hand (all_to_all_matmul/galaxy/run_galaxy_4x4.sh).
+  cmd: |
+    TT_MESH_GRAPH_DESC_PATH=tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/bh_qb_1_4_ring_ring.textproto pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -v --timeout=600 || exit $?
+    TT_MESH_GRAPH_DESC_PATH=tt-train/configs/mgd/bh_1_4_line_line.textproto pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/test_all_to_all_matmul_line_bh.py tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/test_all_to_all_matmul_perf_bh.py -v --timeout=600
+  skus:
+    bh_quietbox_2:
+      timeout: 25
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
   budget_type: e2e
   category: dp_op_unit_tests
 

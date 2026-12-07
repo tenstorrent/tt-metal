@@ -10,17 +10,42 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
-tt::tt_metal::ProgramDescriptor FusedRMSNormPostAllGatherProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts FusedRMSNormPostAllGatherProgramFactory::create_program_artifacts(
     const FusedRmsnormPostAllGatherParams& operation_attributes,
     const FusedRmsnormPostAllGatherInputs& tensor_args,
     Tensor& output_tensor) {
     using namespace tt::constants;
     using namespace tt::tt_metal;
+
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INPUT_DFB{"input"};
+    const DFBSpecName STATS_DFB{"stats"};
+    const DFBSpecName REDUCE_SCALAR_DFB{"reduce_scalar"};
+    const DFBSpecName EPSILON_DFB{"epsilon"};
+    const DFBSpecName REDUCE_RESULT_DFB{"reduce_result"};
+    const DFBSpecName OUTPUT_DFB{"output"};
+    const DFBSpecName WEIGHT_DFB{"weight"};
+    const DFBSpecName INTERMEDIATE_DFB{"intermediate"};
+    const DFBSpecName TRANSFORMATION_MAT_DFB{"transformation_mat"};
+    const DFBSpecName ROPE_COS_DFB{"rope_cos"};
+    const DFBSpecName ROPE_SIN_DFB{"rope_sin"};
+    const DFBSpecName ROTATED_INPUT_DFB{"rotated_input"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName STATS{"stats"};
+    const TensorParamName WEIGHT{"weight"};
+    const TensorParamName TRANSFORMATION_MAT{"transformation_mat"};
+    const TensorParamName ROPE_COS{"rope_cos"};
+    const TensorParamName ROPE_SIN{"rope_sin"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& stats_tensor = tensor_args.stats_tensor;
@@ -70,7 +95,7 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPostAllGatherProgramFactory::create_
     const uint32_t num_cores = core_grid.size();
 
     ////////////////////////////////////////////////////////////////////////////
-    //                Circular Buffer Data Format Setup
+    //                Dataflow Buffer Data Format Setup
     //////////////////////////////////////////////////////////////////////////
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), compute_kernel_config);
@@ -118,124 +143,53 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPostAllGatherProgramFactory::create_
     log_debug(tt::LogOp, "rope_cos_data_format: {}", rope_cos_data_format);
     log_debug(tt::LogOp, "rope_sin_data_format: {}", rope_sin_data_format);
 
-    // Optional tensor buffers passed as Buffer* so the framework patches their
-    // addresses on cache hits (BufferBinding). Plain uint32_t goes stale when
-    // the allocator moves the buffer on a subsequent dispatch (cf. #44565).
-    Buffer* const weight_buffer = has_weight ? weight_tensor.value().buffer() : nullptr;
-    Buffer* const transformation_mat_buffer = fuse_rope ? transformation_mat.value().buffer() : nullptr;
-    Buffer* const rope_cos_buffer = fuse_rope ? rope_cos.value().buffer() : nullptr;
-    Buffer* const rope_sin_buffer = fuse_rope ? rope_sin.value().buffer() : nullptr;
-
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
     //////////////////////////////////////////////////////////////////////////
     /*
-    CB 0: input
-    CB 1: stats
-    CB 2: reduce scalar
-    CB 3: epsilon
-    CB 4: reduce result
-    CB 5: output
+    DFB input: input
+    DFB stats: stats
+    DFB reduce_scalar: reduce scalar
+    DFB epsilon: epsilon
+    DFB reduce_result: reduce result
+    DFB output: output
 
     if (has_weight)
-        CB 6: weight
+        DFB weight: weight
 
     if (has_weight or fuse_rope)
-        CB 7: intermediate hold x * RMS before applying weight or rope
+        DFB intermediate: intermediate hold x * RMS before applying weight or rope
 
     if (fuse_rope)
-        CB 8: transformation mat
-        CB 9: rope cos
-        CB 10: rope sin
-        CB 11: rotated input
+        DFB transformation_mat: transformation mat
+        DFB rope_cos: rope cos
+        DFB rope_sin: rope sin
+        DFB rotated_input: rotated input
     */
 
-    const uint32_t input_cb_id = tt::CBIndex::c_0;
-    const uint32_t stats_cb_id = tt::CBIndex::c_1;
-    const uint32_t reduce_scalar_cb_id = tt::CBIndex::c_2;
-    const uint32_t epsilon_cb_id = tt::CBIndex::c_3;
-    const uint32_t reduce_result_cb_id = tt::CBIndex::c_4;
-    const uint32_t output_cb_id = tt::CBIndex::c_5;
-    const uint32_t weight_cb_id = tt::CBIndex::c_6;
-    const uint32_t intermediate_cb_id = tt::CBIndex::c_7;
-    const uint32_t transformation_mat_cb_id = tt::CBIndex::c_8;
-    const uint32_t rope_cos_cb_id = tt::CBIndex::c_9;
-    const uint32_t rope_sin_cb_id = tt::CBIndex::c_10;
-    const uint32_t rotated_input_cb_id = tt::CBIndex::c_11;
-
     constexpr uint32_t double_buffer_constant = 2;
-    const uint32_t input_cb_num_tiles = dst_reg_count * double_buffer_constant;
-    const uint32_t stats_cb_num_tiles = stats_tiles_cols * double_buffer_constant;
-    const uint32_t reduce_scalar_cb_num_tiles = 1;
-    const uint32_t epsilon_cb_num_tiles = 1;
-    const uint32_t reduce_result_cb_num_tiles = 1;
-    const uint32_t output_cb_num_tiles = dst_reg_count * double_buffer_constant;
-    // kernels use weight_cb in granularity of dst_reg_count, so we need to size appropriately
-    const uint32_t weight_cb_num_tiles = tt::round_up(num_tile_cols, dst_reg_count);
-    const uint32_t intermediate_cb_num_tiles = dst_reg_count;
-    const uint32_t transformation_mat_cb_num_tiles = 1;
-    const uint32_t rope_cos_sin_cb_num_tiles = head_dim_tiles;
+    const uint32_t input_dfb_num_tiles = dst_reg_count * double_buffer_constant;
+    const uint32_t stats_dfb_num_tiles = stats_tiles_cols * double_buffer_constant;
+    const uint32_t reduce_scalar_dfb_num_tiles = 1;
+    const uint32_t epsilon_dfb_num_tiles = 1;
+    const uint32_t reduce_result_dfb_num_tiles = 1;
+    const uint32_t output_dfb_num_tiles = dst_reg_count * double_buffer_constant;
+    // kernels use the weight DFB in granularity of dst_reg_count, so we need to size appropriately
+    const uint32_t weight_dfb_num_tiles = tt::round_up(num_tile_cols, dst_reg_count);
+    const uint32_t intermediate_dfb_num_tiles = dst_reg_count;
+    const uint32_t transformation_mat_dfb_num_tiles = 1;
+    const uint32_t rope_cos_sin_dfb_num_tiles = head_dim_tiles;
 
     const uint32_t epsilon_packed = std::bit_cast<uint32_t>(eps);
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        input_cb_id,
-        stats_cb_id,
-        weight_cb_id,
-        reduce_scalar_cb_id,
-        epsilon_cb_id,
-        transformation_mat_cb_id,
-        rope_cos_cb_id,
-        rope_sin_cb_id,
-        num_tile_cols,
-        dst_reg_count,
-        stats_tiles_cols,
-        W * num_devices,  // reduce_factor
-        epsilon_packed,
-        static_cast<uint32_t>(has_weight),
-        static_cast<uint32_t>(fuse_rope),
-        head_dim_tiles};
-
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(stats_tensor.buffer()).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(has_weight ? weight_tensor.value().buffer() : nullptr)
-        .append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(fuse_rope ? transformation_mat.value().buffer() : nullptr)
-        .append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(fuse_rope ? rope_cos.value().buffer() : nullptr)
-        .append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(fuse_rope ? rope_sin.value().buffer() : nullptr)
-        .append_to(reader_compile_time_args);
-
-    std::vector<uint32_t> writer_compile_time_args = {
-        output_cb_id,
-        num_tile_cols,
-        dst_reg_count,
-        head_dim_tiles,
-        num_heads,
-        num_tile_rows,
-    };
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
-
-    std::vector<uint32_t> compute_args = {
-        input_cb_id,
-        stats_cb_id,
-        weight_cb_id,
-        reduce_scalar_cb_id,
-        epsilon_cb_id,
-        reduce_result_cb_id,
-        intermediate_cb_id,
-        output_cb_id,
-        transformation_mat_cb_id,
-        rope_cos_cb_id,
-        rope_sin_cb_id,
-        rotated_input_cb_id,
-        num_tile_cols,
-        dst_reg_count,
-        stats_tiles_cols,
-        static_cast<uint32_t>(has_weight),
-        static_cast<uint32_t>(fuse_rope),
-        head_dim_tiles};
+    // The kernels gate every use of the optional weight / ROPE buffers and tensors on these defines.
+    KernelSpec::CompilerOptions::Defines fusion_defines;
+    if (has_weight) {
+        fusion_defines.emplace("HAS_WEIGHT", "1");
+    }
+    if (fuse_rope) {
+        fusion_defines.emplace("FUSE_ROPE", "1");
+    }
 
     const auto* compute_kernel_file =
         "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/compute/"
@@ -246,46 +200,352 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPostAllGatherProgramFactory::create_
     const auto cores = corerange_to_cores(core_grid, num_cores, true);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Build ProgramDescriptor
+    //                      Build ProgramSpec
     ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor program_descriptor;
-
     // Reader kernel
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
-        "rms_post_allgather_reader.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = core_grid_set;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_kernel_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
+            "rms_post_allgather_reader.cpp",
+        .compiler_options = {.defines = fusion_defines},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_DFB,
+                    .accessor_name = "input",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = STATS_DFB,
+                    .accessor_name = "stats",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = REDUCE_SCALAR_DFB,
+                    .accessor_name = "reduce_scalar",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = EPSILON_DFB,
+                    .accessor_name = "epsilon",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = INPUT,
+                    .accessor_name = "input",
+                },
+                TensorBinding{
+                    .tensor_parameter_name = STATS,
+                    .accessor_name = "stats",
+                },
+            },
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", dst_reg_count},
+                {"stats_tiles_cols", stats_tiles_cols},
+                {"reduce_factor", W * num_devices},
+                {"epsilon_value", epsilon_packed},
+                {"head_dim_tiles", head_dim_tiles},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_row_start", "tile_row_end"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
     // Writer kernel
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
-        "rms_post_allgather_writer.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = core_grid_set;
-    writer_kernel_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_kernel_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/fused_distributed_rmsnorm/device/kernels/dataflow/"
+            "rms_post_allgather_writer.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUTPUT_DFB,
+                    .accessor_name = "output",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = OUTPUT,
+                    .accessor_name = "output",
+                },
+            },
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", dst_reg_count},
+                {"head_dim_tiles", head_dim_tiles},
+                {"num_heads", num_heads},
+                {"num_tile_rows", num_tile_rows},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_row_start", "tile_row_end"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
     // Compute kernel
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source = compute_kernel_file;
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = core_grid_set;
-    compute_kernel_desc.compile_time_args = std::move(compute_args);
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode};
+    auto compute_hw_config = ttnn::to_compute_hardware_config(compute_kernel_config);
+    if (fp32_dest_acc_en) {
+        // Float32 DFBs the compute kernel consumes; they unpack to SrcA/B as before.
+        compute_hw_config.unpack_modes.emplace(REDUCE_RESULT_DFB, UnpackMode::UnpackToSrc);
+        if (has_weight || fuse_rope) {
+            compute_hw_config.unpack_modes.emplace(INTERMEDIATE_DFB, UnpackMode::UnpackToSrc);
+        }
+        if (stats_data_format == tt::DataFormat::Float32) {
+            compute_hw_config.unpack_modes.emplace(STATS_DFB, UnpackMode::UnpackToSrc);
+        }
+        if (fuse_rope && rope_cos_data_format == tt::DataFormat::Float32) {
+            compute_hw_config.unpack_modes.emplace(ROPE_COS_DFB, UnpackMode::UnpackToSrc);
+        }
+        if (fuse_rope && rope_sin_data_format == tt::DataFormat::Float32) {
+            compute_hw_config.unpack_modes.emplace(ROPE_SIN_DFB, UnpackMode::UnpackToSrc);
+        }
+    }
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = compute_kernel_file,
+        .compiler_options = {.defines = fusion_defines, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_DFB,
+                    .accessor_name = "input",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = STATS_DFB,
+                    .accessor_name = "stats",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = REDUCE_SCALAR_DFB,
+                    .accessor_name = "reduce_scalar",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = EPSILON_DFB,
+                    .accessor_name = "epsilon",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = REDUCE_RESULT_DFB,
+                    .accessor_name = "reduce_result",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = REDUCE_RESULT_DFB,
+                    .accessor_name = "reduce_result",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUTPUT_DFB,
+                    .accessor_name = "output",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .compile_time_args =
+            {
+                {"num_tile_cols", num_tile_cols},
+                {"block_size", dst_reg_count},
+                {"stats_tiles_cols", stats_tiles_cols},
+                {"head_dim_tiles", head_dim_tiles},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tile_rows_to_process"}},
+        .hw_config = compute_hw_config,
+    };
+
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = INPUT_DFB,
+            .entry_size = input_tile_size,
+            .num_entries = input_dfb_num_tiles,
+            .data_format_metadata = input_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = STATS_DFB,
+            .entry_size = stats_tile_size,
+            .num_entries = stats_dfb_num_tiles,
+            .data_format_metadata = stats_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = REDUCE_SCALAR_DFB,
+            .entry_size = reduce_scalar_tile_size,
+            .num_entries = reduce_scalar_dfb_num_tiles,
+            .data_format_metadata = reduce_scalar_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = EPSILON_DFB,
+            .entry_size = reduce_scalar_tile_size,
+            .num_entries = epsilon_dfb_num_tiles,
+            .data_format_metadata = reduce_scalar_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = REDUCE_RESULT_DFB,
+            .entry_size = intermediate_tile_size,
+            .num_entries = reduce_result_dfb_num_tiles,
+            .data_format_metadata = intermediate_data_format,
+        },
+        DataflowBufferSpec{
+            .unique_id = OUTPUT_DFB,
+            .entry_size = output_tile_size,
+            .num_entries = output_dfb_num_tiles,
+            .data_format_metadata = output_data_format,
+        },
+    };
+
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = INPUT, .spec = input_tensor.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = STATS, .spec = stats_tensor.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.mesh_tensor().tensor_spec()},
+    };
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(STATS, stats_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());
+
+    if (has_weight) {
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = WEIGHT_DFB,
+            .entry_size = weight_tile_size,
+            .num_entries = weight_dfb_num_tiles,
+            .data_format_metadata = weight_data_format,
+        });
+        reader_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = WEIGHT_DFB,
+            .accessor_name = "weight",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = WEIGHT_DFB,
+            .accessor_name = "weight",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
+        reader_spec.tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = WEIGHT,
+            .accessor_name = "weight",
+        });
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = WEIGHT, .spec = weight_tensor.value().mesh_tensor().tensor_spec()});
+        run_args.tensor_args.emplace(WEIGHT, weight_tensor.value().mesh_tensor());
+    }
+
+    if (has_weight || fuse_rope) {
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = INTERMEDIATE_DFB,
+            .entry_size = intermediate_tile_size,
+            .num_entries = intermediate_dfb_num_tiles,
+            .data_format_metadata = intermediate_data_format,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = INTERMEDIATE_DFB,
+            .accessor_name = "intermediate",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = INTERMEDIATE_DFB,
+            .accessor_name = "intermediate",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
+    }
+
+    if (fuse_rope) {
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = TRANSFORMATION_MAT_DFB,
+            .entry_size = transformation_mat_tile_size,
+            .num_entries = transformation_mat_dfb_num_tiles,
+            .data_format_metadata = transformation_mat_data_format,
+        });
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = ROPE_COS_DFB,
+            .entry_size = rope_cos_tile_size,
+            .num_entries = rope_cos_sin_dfb_num_tiles,
+            .data_format_metadata = rope_cos_data_format,
+        });
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = ROPE_SIN_DFB,
+            .entry_size = rope_sin_tile_size,
+            .num_entries = rope_cos_sin_dfb_num_tiles,
+            .data_format_metadata = rope_sin_data_format,
+        });
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = ROTATED_INPUT_DFB,
+            .entry_size = input_tile_size,
+            .num_entries = intermediate_dfb_num_tiles,
+            .data_format_metadata = input_data_format,
+        });
+        reader_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = TRANSFORMATION_MAT_DFB,
+            .accessor_name = "transformation_mat",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        reader_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = ROPE_COS_DFB,
+            .accessor_name = "rope_cos",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        reader_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = ROPE_SIN_DFB,
+            .accessor_name = "rope_sin",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = TRANSFORMATION_MAT_DFB,
+            .accessor_name = "transformation_mat",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = ROPE_COS_DFB,
+            .accessor_name = "rope_cos",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = ROPE_SIN_DFB,
+            .accessor_name = "rope_sin",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_DFB,
+            .accessor_name = "rotated_input",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = ROTATED_INPUT_DFB,
+            .accessor_name = "rotated_input",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        });
+        reader_spec.tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = TRANSFORMATION_MAT,
+            .accessor_name = "transformation_mat",
+        });
+        reader_spec.tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = ROPE_COS,
+            .accessor_name = "rope_cos",
+        });
+        reader_spec.tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = ROPE_SIN,
+            .accessor_name = "rope_sin",
+        });
+        tensor_parameters.push_back(TensorParameter{
+            .unique_id = TRANSFORMATION_MAT, .spec = transformation_mat.value().mesh_tensor().tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = ROPE_COS, .spec = rope_cos.value().mesh_tensor().tensor_spec()});
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = ROPE_SIN, .spec = rope_sin.value().mesh_tensor().tensor_spec()});
+        run_args.tensor_args.emplace(TRANSFORMATION_MAT, transformation_mat.value().mesh_tensor());
+        run_args.tensor_args.emplace(ROPE_COS, rope_cos.value().mesh_tensor());
+        run_args.tensor_args.emplace(ROPE_SIN, rope_sin.value().mesh_tensor());
+    }
 
     // Build runtime args per core
-    reader_kernel_desc.runtime_args.reserve(num_cores);
-    writer_kernel_desc.runtime_args.reserve(num_cores);
-    compute_kernel_desc.runtime_args.reserve(num_cores);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
         CoreCoord core = cores.at(core_id);
@@ -294,132 +554,44 @@ tt::tt_metal::ProgramDescriptor FusedRMSNormPostAllGatherProgramFactory::create_
         const uint32_t tile_row_end = std::min(tile_row_start + num_tile_rows_per_core, num_tile_rows);
         const uint32_t num_tile_rows_to_process = tile_row_end - tile_row_start;
 
-        reader_kernel_desc.emplace_runtime_args(
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
             core,
-            {input_tensor.buffer(),
-             stats_tensor.buffer(),
-             weight_buffer,
-             transformation_mat_buffer,
-             rope_cos_buffer,
-             rope_sin_buffer,
-             tile_row_start,
-             tile_row_end});
+            {{"tile_row_start", tile_row_start}, {"tile_row_end", tile_row_end}});
 
-        compute_kernel_desc.emplace_runtime_args(core, {num_tile_rows_to_process});
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"num_tile_rows_to_process", num_tile_rows_to_process}});
 
-        writer_kernel_desc.emplace_runtime_args(core, {output_tensor.buffer(), tile_row_start, tile_row_end});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"tile_row_start", tile_row_start}, {"tile_row_end", tile_row_end}});
     }
 
-    program_descriptor.kernels.push_back(std::move(reader_kernel_desc));
-    program_descriptor.kernels.push_back(std::move(writer_kernel_desc));
-    program_descriptor.kernels.push_back(std::move(compute_kernel_desc));
+    ProgramSpec spec{
+        .name = "fused_rmsnorm_post_all_gather",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = core_grid_set,
+                },
+            },
+    };
 
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Build CBDescriptors
-    ////////////////////////////////////////////////////////////////////////////
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = input_cb_num_tiles * input_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(input_cb_id),
-            .data_format = input_data_format,
-            .page_size = input_tile_size}}}});
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
 
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = stats_cb_num_tiles * stats_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(stats_cb_id),
-            .data_format = stats_data_format,
-            .page_size = stats_tile_size}}}});
-
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = reduce_scalar_cb_num_tiles * reduce_scalar_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(reduce_scalar_cb_id),
-            .data_format = reduce_scalar_data_format,
-            .page_size = reduce_scalar_tile_size}}}});
-
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = epsilon_cb_num_tiles * reduce_scalar_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(epsilon_cb_id),
-            .data_format = reduce_scalar_data_format,
-            .page_size = reduce_scalar_tile_size}}}});
-
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = reduce_result_cb_num_tiles * intermediate_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(reduce_result_cb_id),
-            .data_format = intermediate_data_format,
-            .page_size = intermediate_tile_size}}}});
-
-    program_descriptor.cbs.push_back(CBDescriptor{
-        .total_size = output_cb_num_tiles * output_tile_size,
-        .core_ranges = core_grid_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(output_cb_id),
-            .data_format = output_data_format,
-            .page_size = output_tile_size}}}});
-
-    if (has_weight) {
-        program_descriptor.cbs.push_back(CBDescriptor{
-            .total_size = weight_cb_num_tiles * weight_tile_size,
-            .core_ranges = core_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(weight_cb_id),
-                .data_format = weight_data_format,
-                .page_size = weight_tile_size}}}});
-    }
-
-    if (has_weight || fuse_rope) {
-        program_descriptor.cbs.push_back(CBDescriptor{
-            .total_size = intermediate_cb_num_tiles * intermediate_tile_size,
-            .core_ranges = core_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(intermediate_cb_id),
-                .data_format = intermediate_data_format,
-                .page_size = intermediate_tile_size}}}});
-    }
-
-    if (fuse_rope) {
-        program_descriptor.cbs.push_back(CBDescriptor{
-            .total_size = transformation_mat_cb_num_tiles * transformation_mat_tile_size,
-            .core_ranges = core_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(transformation_mat_cb_id),
-                .data_format = transformation_mat_data_format,
-                .page_size = transformation_mat_tile_size}}}});
-
-        program_descriptor.cbs.push_back(CBDescriptor{
-            .total_size = rope_cos_sin_cb_num_tiles * rope_cos_tile_size,
-            .core_ranges = core_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(rope_cos_cb_id),
-                .data_format = rope_cos_data_format,
-                .page_size = rope_cos_tile_size}}}});
-
-        program_descriptor.cbs.push_back(CBDescriptor{
-            .total_size = rope_cos_sin_cb_num_tiles * rope_sin_tile_size,
-            .core_ranges = core_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(rope_sin_cb_id),
-                .data_format = rope_sin_data_format,
-                .page_size = rope_sin_tile_size}}}});
-
-        program_descriptor.cbs.push_back(CBDescriptor{
-            .total_size = intermediate_cb_num_tiles * input_tile_size,
-            .core_ranges = core_grid_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(rotated_input_cb_id),
-                .data_format = input_data_format,
-                .page_size = input_tile_size}}}});
-    }
-
-    return program_descriptor;
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::experimental::prim

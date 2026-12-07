@@ -4215,6 +4215,9 @@ class EltwiseBinaryGolden(FidelityMasking):
                 t2,
                 math_format_for_fidelity,
                 math_fidelity,
+                # A Float32 output from 16-bit operands keeps the fp32 Dest result; rounding it
+                # to the operand dtype first would check the packed value against a BF16 golden.
+                keep_float32=data_format == DataFormat.Float32,
                 exponent_bias=15 if hw_dest_dtype is torch.float16 else 127,
             )
 
