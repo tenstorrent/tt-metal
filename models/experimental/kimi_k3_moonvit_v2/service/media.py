@@ -104,6 +104,10 @@ class KimiTokenizer:
         """Token ids of `text`, with every special token's name encoded as that token."""
         return self._model.encode(text, allowed_special="all")
 
+    def decode(self, ids: list[int]) -> str:
+        """The text of `ids`, with every special token written as its name."""
+        return self._model.decode(ids)
+
 
 @functools.cache
 def load_tokenizer(source: str) -> KimiTokenizer:

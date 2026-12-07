@@ -125,6 +125,7 @@ def test_tokenizer_matches_the_checkpoints_own():
     texts += ["", "hello <|media_pad|> world\n", "图像 1x2", "<|im_end|>[EOS]<|reserved_token_163700|>"]
     for text in texts:
         assert ours.encode(text) == hf.encode(text), text
+        assert ours.decode(ours.encode(text)) == text, text
     for token, token_id in ours.special_tokens.items():
         assert hf.convert_tokens_to_ids(token) == token_id, token
 
