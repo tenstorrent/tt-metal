@@ -28,6 +28,14 @@ on:
         type: string
         default: tt-ubuntu-2204-large-stable
         description: "Runner label for the image build."
+      verify-runs-on:
+        required: false
+        type: string
+        default: ubuntu-latest
+        description: >-
+          Runner label for the hardware-free image check. Should be a runner of
+          inputs.architecture where one exists, so the image runs natively;
+          otherwise any runner, with emulate set so QEMU is registered.
       emulate:
         required: false
         type: boolean
@@ -62,6 +70,7 @@ jobs:
     runs-on: ${{ inputs['runs-on'] }}
     outputs:
       image_digest: ${{ steps.get-digest.outputs.IMAGE_DIGEST }}
+      python_version: ${{ steps.generate-tag-name.outputs.PYTHON_VERSION }}
     steps:
       - name: Checkout
         uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
@@ -214,6 +223,67 @@ jobs:
           echo "Built image: $IMAGE_ID"
           echo "IMAGE_DIGEST=$IMAGE_ID" >> $GITHUB_OUTPUT
 
+  verify-docker-image:
+    # Hardware-free checks on the image that was just published, for EVERY
+    # architecture. smoke-test-docker-image below needs a Wormhole card and so
+    # only ever runs on amd64; there is no arm64 or riscv64 Tenstorrent
+    # hardware, which left those images published with nothing checked at all
+    # and - because tag-docker-image-as-latest treats a skipped smoke test as
+    # a pass - taggable as latest unverified.
+    #
+    # This does not replace the hardware test. It catches what does not need a
+    # card: an image built for the wrong architecture, a broken venv, a ttnn
+    # that will not import, an OpenMPI without its UCX components, a missing
+    # sfpi. See .github/scripts/smoke-image.sh.
+    name: "Verify ${{ inputs.image }} (${{ inputs.architecture }})"
+    if: ${{ !inputs.dry-run }}
+    needs: create-docker-release-image
+    runs-on: ${{ inputs['verify-runs-on'] }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+      - name: Set up QEMU for ${{ inputs.architecture }}
+        if: ${{ inputs.emulate }}
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: ${{ inputs.architecture }}
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Hardware-free smoke test
+        env:
+          IMAGE: ${{ needs.create-docker-release-image.outputs.image_digest }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+          PYTHON_VERSION: ${{ needs.create-docker-release-image.outputs.python_version }}
+        run: |
+          set -euo pipefail
+          docker pull --platform "linux/${ARCHITECTURE}" "$IMAGE"
+          # Check the registry metadata before running anything. Inside an
+          # emulated container `uname -m` reports the emulated architecture
+          # whatever the manifest claims, so the label has to be checked from
+          # outside as well as in.
+          GOT=$(docker image inspect --format '{{.Architecture}}' "$IMAGE")
+          if [ "$GOT" != "$ARCHITECTURE" ]; then
+            echo "::error::image manifest says ${GOT}, expected ${ARCHITECTURE}"
+            exit 1
+          fi
+          echo "image manifest architecture: ${GOT}"
+          docker run --rm --platform "linux/${ARCHITECTURE}" \
+            -e EXPECT_ARCH="${ARCHITECTURE}" \
+            -e EXPECT_PYTHON="${PYTHON_VERSION}" \
+            -v "${PWD}/.github/scripts/smoke-image.sh:/smoke-image.sh:ro" \
+            "$IMAGE" bash /smoke-image.sh
+
   smoke-test-docker-image:
     # The smoke-test runners are amd64 hosts with Wormhole cards, so they can
     # only run an amd64 image. Another architecture is published untested until
@@ -273,12 +343,17 @@ jobs:
       - uses: tenstorrent/tt-metal/.github/actions/cleanup@main
         if: always()
   tag-docker-image-as-latest:
-    needs: [smoke-test-docker-image, create-docker-release-image]
+    needs: [smoke-test-docker-image, verify-docker-image, create-docker-release-image]
     # Proceed when the smoke test passed, and also when it was skipped because
-    # this architecture has no runners; a build failure still stops it.
+    # this architecture has no hardware to run it on; a build failure still
+    # stops it. verify-docker-image is required outright rather than merely
+    # "not failed": it runs for every architecture whenever this job does, so
+    # there is no skip to tolerate, and it is the only check an arm64 or
+    # riscv64 image gets before being tagged latest.
     if: >-
       ${{ !inputs.dry-run && !cancelled()
       && needs.create-docker-release-image.result == 'success'
+      && needs.verify-docker-image.result == 'success'
       && needs.smoke-test-docker-image.result != 'failure' }}
     runs-on: ubuntu-latest
     steps:
