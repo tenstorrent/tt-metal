@@ -997,3 +997,15 @@ def test_the_off_side_is_reused_by_default_no_device_ab(mk):
     decide(o, "P.1", "accept")
     o.run()
     assert o.led.status("P.1") in ("PASS", "FAIL"), o.led.status("P.1")  # the accept ran the gate
+
+
+def test_a_reused_off_side_pick_can_be_rejected(mk):
+    """F345: a pick waiting with the off side reused has no A/B table; reject must still revert and close it
+    (DeepSeek-V4.1 WR.1: KeyError 'table' in perf_reject)."""
+    p = pick()
+    del p["ab_off"]
+    o = mk([p], CHANGE)
+    assert o.run() == HUMAN
+    decide(o, "P.1", "reject")
+    o.run()
+    assert o.led.status("P.1") == "REJECTED", o.led.status("P.1")

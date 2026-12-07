@@ -3441,7 +3441,7 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   restores the on / off report; `ab: {before: true}` always measures 'before') records ab = {off: "reused (F345)"}
   and waits for the decision with what to compare; decide --accept runs the gate (the agent's gate --check units are
   kept, F169) and commits. defaults.yaml perf.ab_off: reuse.
-  Selftest: test_perf_ab.py::test_the_off_side_is_reused_by_default_no_device_ab (the on / off report tests set
+  Selftests: test_perf_ab.py::test_the_off_side_is_reused_by_default_no_device_ab, ::test_a_reused_off_side_pick_can_be_rejected (WR.1: perf_reject read the missing table) (the on / off report tests set
   ab_off: measure).
 
 ## F346: test files under the model-code roots need no isolation reach (DeepSeek-V4.1 IL.1, 2026-12-07)

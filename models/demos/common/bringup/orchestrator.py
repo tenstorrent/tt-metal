@@ -2703,7 +2703,7 @@ class Orchestrator:
             subprocess.run(["git", "checkout", "HEAD", "--", *tracked], cwd=repo, check=True)
         for p in set(owned) - set(tracked):
             (repo / p).unlink(missing_ok=True)
-        why = f"rejected by the owner on the A/B report {rec['table']}; reverted {len(owned)} files (old path)"
+        why = f"rejected by the owner on the A/B report {rec.get('table') or '(F345: off side reused, no table)'}; reverted {len(owned)} files (old path)"
         self.led.update(
             tid, status="REJECTED", reason=[why], waiting=None, history_add={"t": now(), "status": "REJECTED"}
         )
