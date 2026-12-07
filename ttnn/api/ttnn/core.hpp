@@ -90,6 +90,7 @@ public:
     void set_python_operation_id(std::int64_t python_operation_id_);
     std::int64_t fetch_and_increment_python_operation_id();
 
+    std::int64_t get_device_operation_id();
     void set_device_operation_id(std::int64_t device_operation_id);
     std::int64_t fetch_and_increment_device_operation_id();
 
