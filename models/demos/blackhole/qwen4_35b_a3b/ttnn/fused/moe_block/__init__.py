@@ -171,6 +171,9 @@ class Lin:
 class MoeBlock:
     """Router + shared expert + combine around a ``StockExperts`` (the routed experts) on one chip (1x1 mesh)."""
 
+    stream = None  # K2 (``BlockOpts.stream``): the ``StreamExperts``; class defaults so a block built without ``__init__`` (host-test fakes) is a stock block
+    use_stream = False
+
     def __init__(
         self,
         mesh,
@@ -251,7 +254,7 @@ class MoeBlock:
         False when the stock chain runs: the caller then keeps its 0/1 fill matmul."""
         if self.front is None or not self.use_front:
             return False
-        if self.use_stream:
+        if self.use_stream and n < 32:  # n = 32 is "off" (the undo of a fold), not a count of live rows
             assert n <= self.stream.rows, f"live rows {n} > the {self.stream.rows} rows the stream ops compute"
         self.front.set_live_tokens(n)
         return True

@@ -729,6 +729,7 @@ class MoeShard:
             opts,
             routed_weights=stream_weights_from_files(unit, chip, self.geo) if opts.stream else None,
         )
+        moe_front_flag.report_effective(self.blk)
 
     def partial(self, x, keep_routing=False):
         """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""

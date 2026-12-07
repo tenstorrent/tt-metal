@@ -71,7 +71,12 @@ def stream_enabled() -> bool:
     the front's L1 routing shards, the shared partial folded into the down program) instead of moe_compute + tilize + the R1 tail.  Needs ``QWEN4_MOE_STREAM_ROWS``
     = the live rows (k + 1) B in (2, 4, 8, 16) and LoFi experts + the R1 trim (like R1).  No default-on before the audit and the in-situ A/B.
     """
-    return os.environ.get(ENV_STREAM, "0") == "1" and enabled()
+    on = os.environ.get(ENV_STREAM, "0") == "1"
+    if on and not enabled():  # never a silent stock fallback in a measured cell
+        raise ValueError(
+            f"{ENV_STREAM}=1 needs the fused front ({ENV}=1, the default): the routing shards are its outputs"
+        )
+    return on
 
 
 def stream_rows(rows=None) -> int:
@@ -103,6 +108,43 @@ def block_opts(live=None, rows=None) -> mb.BlockOpts:
             stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
         )
     return mb.BlockOpts(**kw)
+
+
+_REPORTED: set = set()
+
+
+def effective(blk) -> dict:
+    """What a built ``MoeBlock`` really runs (read off the block, not the env): the K2 stream path on / off and its rows, whether the moe_compute weights are held, the front's x rows."""
+    s = getattr(blk, "stream", None)
+    return dict(
+        stream=bool(s is not None and blk.use_stream),
+        stream_rows=int(s.rows) if s is not None else 0,
+        stream_only=bool(blk.opts.stream_only),
+        stream_drop_xrm=bool(blk.opts.stream_drop_xrm),
+        trim_k=int(s.gu.trim_k) if s is not None else 0,
+        front=blk.front is not None,
+        r1=blk.tail is not None,
+    )
+
+
+def report_effective(blk) -> dict:
+    """Startup print (once per process per distinct set, like ``v2_absorb_effective``): the ``moe_stream_effective`` phase line (``QWEN4_PHASE_LOG=1``) always, one plain line when the stream is on.
+    Called by ``MoeShard`` after the block is built, so the demo's lever defaults and the env have reached the build (the flag is read at layer build, never at import).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
+
+    eff = effective(blk)
+    key = tuple(sorted(eff.items()))
+    if key not in _REPORTED:
+        _REPORTED.add(key)
+        phase("moe_stream_effective", **eff)
+        if eff["stream"]:
+            print(
+                "moe_stream_effective: "
+                + " ".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in eff.items()),
+                flush=True,
+            )
+    return eff
 
 
 def _alias(pool, key, obj, names) -> None:
