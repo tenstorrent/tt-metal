@@ -454,6 +454,10 @@ the run before any stage (`tiers.stage_config`):
 - `hang_guard`: `true` to take a chip that hangs off PCIe (as root) once its config space and its upstream port's are
   saved to `captures/hung_<bdf>.txt`, so nothing reads the hung chip's BAR and stalls the CPU. Off by default: the
   chip is only named, and it needs root.
+- `cpld_dump`: the path of a CPLD dump script a caller provides (else none, and the log says "not installed"). It runs
+  once per drop event, as `DIAG` then `PSU`, before the drop's recovery, under the I2C lock, at most four times a run, with
+  a BMC sensor snapshot saved beside its output in `captures/cpld/`. It needs root or a sudo rule for it; each tray CPLD's
+  page index is written back after it.
 - `ipmitool`: the ipmitool command as is for the capture reads (else `ipmitool`, or `sudo -n ipmitool`).
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in

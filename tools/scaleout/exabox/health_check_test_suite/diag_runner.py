@@ -392,6 +392,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
             *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
             *(["--hang-guard"] if cfg.get("hang_guard") else []),
+            *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
         ]
     )
     for stale in ("state.json", "findings.live", "peaks.live"):  # a new run, not the last one's baselines and findings

@@ -192,6 +192,8 @@ import sys
 a = sys.argv[1:]
 if a[:1] == ["sel"]:
     print("1 | SEL entry")
+elif a[:1] == ["sensor"]:
+    print("12V_IN | 12.1 | Volts")
 elif a[:3] == ["raw", "0x06", "0x52"] and int(a[5], 16):
     print(" ".join(["00"] * int(a[5], 16)))
 elif a[:3] == ["raw", "0x04", "0x2d"]:
@@ -1087,7 +1089,7 @@ class TestOnceAndFlags(unittest.TestCase):
         f.chip("0000:41:00.0")
         f.run("stage-start")
         order = []
-        ev = lambda *a: order.append(("evidence", a[2], a[3]))  # noqa: E731
+        ev = lambda *a: order.append(("evidence", a[3], a[4]))  # noqa: E731
         with mock.patch.object(captures, "_evidence", ev):
             f.run("after", "mix", "pass")  # clean: no evidence
             f.drop("0000:02:00.0")
@@ -1098,6 +1100,59 @@ class TestOnceAndFlags(unittest.TestCase):
             f.run("reset", "C2")  # the same reset step: not again
         self.assertEqual(order[0], ("evidence", "the end of mix", [1]))
         self.assertEqual([o[1] for o in order if o[0] == "evidence"], ["the end of mix", "the C2 reset"])
+
+
+class TestCpldDump(unittest.TestCase):
+    """The CPLD dump hook: off without a script path, once per drop event with one, saved beside a sensor snapshot."""
+
+    def setUp(self):
+        self.f = Fake(self)
+        self.tool = self.f.d / "dump.sh"
+        self.tool.write_text("")
+        self.runs, self.st = [], {}
+
+    def dump(self, trays, root=True, **kw) -> str:
+        def run_with_timeout(argv, timeout, **k):
+            if argv[-1] == "sensor":
+                return 0, "12V_IN | 12.1 | Volts\n", "", False
+            self.runs.append(argv[-1])
+            return 0, f"page dump {argv[-1]}\n", "", False
+
+        bmc = captures.Bmc(ipmitool=str(self.f.ipmi), lock=str(self.f.d / "lock"))
+        a = _args(cpld_dump=str(self.tool), **kw)
+        with self.f.raw_patch(), mock.patch.object(captures, "run_with_timeout", run_with_timeout), mock.patch.object(
+            captures, "root_cmd", lambda c: (c if root else None, "")
+        ):
+            return captures._cpld_dump(bmc, self.st, self.f.d, trays, a)
+
+    def test_no_script_path_reports_not_installed_and_runs_nothing(self):
+        bmc = captures.Bmc(ipmitool=str(self.f.ipmi), lock=str(self.f.d / "lock"))
+        self.assertEqual(
+            captures._cpld_dump(bmc, self.st, self.f.d, [1], _args()), "CPLD dump: not installed (no --cpld-dump)"
+        )
+        self.tool.unlink()
+        self.assertIn("not installed", self.dump([1]))
+        self.assertEqual((self.f.calls, self.runs), ([], []))
+
+    def test_it_runs_once_per_drop_and_saves_the_dump_beside_a_sensor_snapshot(self):
+        said = self.dump([2])
+        self.assertEqual(self.runs, ["DIAG", "PSU"])
+        out = self.f.d / "cpld"
+        dump = next(out.glob("*_tray2.txt")).read_text()
+        self.assertIn("=== DIAG\npage dump DIAG", dump)
+        self.assertIn("12V_IN | 12.1", next(out.glob("*_sensors.txt")).read_text())
+        self.assertIn("CPLD dump saved", said)
+        self.assertEqual(
+            len([c for c in self.f.calls if c.endswith(" 0x00 0x50 0x00")]), 4
+        )  # each tray's page index back
+        self.assertIn("not run (same event", self.dump([2]))  # the same drop: not again
+        self.assertEqual(self.runs, ["DIAG", "PSU"])
+        self.dump([3])  # another tray's drop: again
+        self.assertEqual(self.runs, ["DIAG", "PSU", "DIAG", "PSU"])
+
+    def test_no_sudo_rule_says_so_and_runs_nothing(self):
+        self.assertIn("no root, and sudo -n -l does not list", self.dump([1], root=False))
+        self.assertEqual(self.runs, [])
 
 
 class TestCli(unittest.TestCase):

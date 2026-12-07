@@ -351,6 +351,7 @@ def add_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument(
         "--hang-guard", action="store_true", help="take a hung chip off PCIe after saving its state (needs root)"
     )
+    g.add_argument("--cpld-dump", help="a CPLD dump script to run once per drop event (default: none, not installed)")
 
 
 def _where(k: str) -> str:  # k: "<tray>:<addr>"
@@ -422,6 +423,10 @@ def _alive(pid: int, group: bool = False) -> bool:  # a process group: alive als
     except OSError:
         return False
     return True
+
+
+CPLD_DUMP_MAX = 4
+CPLD_DUMP_ACTIONS = ("DIAG", "PSU")  # the script's read actions; it is given one at a time
 
 
 def _save_cmd(path: Path, argv: list[str], what: str, timeout_s: float = 60) -> str:
@@ -663,10 +668,52 @@ def _dump_tray(bmc: Bmc, d: Path, t: int, what: str) -> str:
     return f"{head}: CPLD {cpld}; {hs} (dump {f})"
 
 
-def _evidence(bmc: Bmc, d: Path, what: str, trays: list[int]) -> None:
-    """Before anything resets what it shows: each tray's power dump, the SEL and the kernel log."""
+def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args) -> str:
+    """The --cpld-dump script, once per drop event (at most CPLD_DUMP_MAX a run), under the I2C lock, with a BMC sensor
+    snapshot beside it. The script selects CPLD pages; each tray CPLD's page index 0x50 is written back after it."""
+    if not args.cpld_dump:
+        return "CPLD dump: not installed (no --cpld-dump)"
+    tool = Path(args.cpld_dump)
+    if not tool.is_file():
+        return f"CPLD dump: not installed ({tool} missing)"
+    if trays == st.get("cpld_open") or st.get("cpld_n", 0) >= CPLD_DUMP_MAX:
+        return f"CPLD dump of tray(s) {trays}: not run (same event, or {CPLD_DUMP_MAX} dumps this run)"
+    st["cpld_open"], st["cpld_n"] = trays, st.get("cpld_n", 0) + 1
+    runs = {m: root_cmd(["timeout", "-s", "KILL", "90", "bash", str(tool), m])[0] for m in CPLD_DUMP_ACTIONS}
+    if not bmc.cmd:
+        return f"CPLD dump not run: {bmc.why}"
+    if None in runs.values():
+        return f"CPLD dump not run: no root, and sudo -n -l does not list 'timeout -s KILL 90 bash {tool} DIAG|PSU'"
+    ts, out = time.strftime("%Y%m%dT%H%M%S"), d / "cpld"
+    out.mkdir(exist_ok=True)
+    snap = (
+        _save_cmd(out / f"{ts}_sensors.txt", [*bmc.cmd, "sensor"], "BMC sensor snapshot")
+        if bmc.listed("sensor")
+        else "BMC sensor snapshot not saved: no root, and sudo -n -l does not list ipmitool sensor"
+    )
+    with bmc.locked() as held:
+        if not held:
+            return f"CPLD dump not run: the I2C lock {bmc.lock} was not free in {LOCK_WAIT_S} s; {snap}"
+        idx = {t: bmc.read(HSC_BUS[t], TRAY_CPLD, (0x50, 1), lock=False) for t in HSC_BUS}
+        text = "".join(f"=== {m}\n" + "".join(run_with_timeout(argv, 100, cwd=d)[1:3]) for m, argv in runs.items())
+        for t, v in idx.items():
+            if v is not None:
+                bmc.raw(0x06, 0x52, HSC_BUS[t], TRAY_CPLD, 0x00, 0x50, v, lock=False)
+    f = out / f"{ts}_tray{'+'.join(map(str, trays))}.txt"
+    f.write_text(
+        text
+        + "".join(
+            f"tray {t} CPLD index 0x50 before: {'not read' if v is None else hex(v)}, written back\n"
+            for t, v in idx.items()
+        )
+    )
+    return f"CPLD dump saved: {f}; {snap}"
+
+
+def _evidence(bmc: Bmc, st: dict, d: Path, what: str, trays: list[int], args) -> None:
+    """Before anything resets what it shows: each tray's power dump, the CPLD dump, the SEL and the kernel log."""
     ts = time.strftime("%Y%m%dT%H%M%S")
-    lines = [_dump_tray(bmc, d, t, what) for t in trays]
+    lines = [_dump_tray(bmc, d, t, what) for t in trays] + ([_cpld_dump(bmc, st, d, trays, args)] if trays else [])
     if not bmc.cmd:
         lines.append(f"SEL not saved: {bmc.why}")
     elif bmc.listed("sel", "elist"):
@@ -688,7 +735,9 @@ def _remove(bdf: str, d: Path, args) -> str:
     if os.geteuid() != 0:
         return "not removed: needs root"
     dev = (PCI / bdf).resolve()
-    with suppress(OSError), open(d / f"hung_{bdf}.txt", "w") as f:  # the state is best effort; the access stops either way
+    with suppress(OSError), open(
+        d / f"hung_{bdf}.txt", "w"
+    ) as f:  # the state is best effort; the access stops either way
         for name, p in (("chip", dev), ("upstream port", dev.parent)):
             with suppress(OSError):
                 f.write(f"{name} {p.name} config space:\n{(p / 'config').read_bytes()[:256].hex(' ', 4)}\n")
@@ -719,7 +768,7 @@ def _guard(st: dict, d: Path, step: str, args) -> None:
         )
 
 
-def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str) -> None:
+def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> None:
     """Chips gone since the stage started (else of the 32): each tray's evidence once; a bad step's SEL and kernel log."""
     gone = sorted(set(st["stage"]["chips"] if "stage" in st else ALL_BDFS) - set(chips()))
     trays = sorted({_tray(b) for b in gone} - set(st.get("dropped", [])))
@@ -729,7 +778,7 @@ def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str) -> None:
             f"chips lost during {step}: {', '.join(b.split(':', 1)[1] for b in gone)} (tray {', '.join(map(str, trays))})"
         )
     if trays or status.lower() in ("hung", "hang", "fail", "drop", "lost"):
-        _evidence(bmc, d, f"the end of {step}", trays)
+        _evidence(bmc, st, d, f"the end of {step}", trays, args)
 
 
 def _hwmon(bdf: str) -> tuple[float | None, float | None]:
@@ -1058,7 +1107,7 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
         s["since"] = step
     if s and (ln := load_line(d, (s.get("part") or [step, s["t0"]])[1], step)):
         log(ln)
-    _drops(bmc, st, d, step, status)
+    _drops(bmc, st, d, step, status, args)
     _guard(st, d, step, args)
     part = (s or {}).get("part")
     return load_low(d, part[1], step) if part and part[0] == step and status == "pass" else []
@@ -1094,7 +1143,7 @@ def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     have = set(chips())
     if trays := sorted({_tray(b) for b in ALL_BDFS if b not in have} - set(st.get("dumped", {}).get(step, []))):
         st.setdefault("dumped", {})[step] = trays
-        _evidence(bmc, d, f"the {step} reset", trays)
+        _evidence(bmc, st, d, f"the {step} reset", trays, args)
     last = st.get("aer_last") or (st.get("stage") or {}).get("aer")
     st["aer_last"] = now = aer.read_aer(PCI.parents[2])
     return aer.aer_lines(last, now, f"before {step}") if last is not None else []
