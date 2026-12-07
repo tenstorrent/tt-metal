@@ -57,6 +57,14 @@ _MAX_CONTEXT = 1048576
 _TP = 4  # QB2 mesh (1, 4)
 
 
+# decode batch buckets on by default when served, up to max_num_seqs 8 (doc/AB_buckets.md: the B 1 / 2 / 4 stacks are
+# bitwise equal per row to the B 8 stack, served_check ALL PASS at max 8): one or a few users run the B 1 / 2 / 4 trace.
+# Above 8 one bucket (QWEN4_BUCKET_AUTO_MAX 8) until the B 16 stack is row invariant with B <= 8 (REPORT known limits:
+# requests crossing 8 -> 16 are not reproducible). QWEN4_DECODE_BUCKETS=none: one bucket at every max
+os.environ.setdefault("QWEN4_DECODE_BUCKETS", "auto")
+os.environ.setdefault("QWEN4_BUCKET_AUTO_MAX", "8")
+
+
 def _bucket_extra_bytes(max_seqs: int) -> tuple:
     """(buckets, DRAM bytes per chip) the decode buckets beyond max_num_seqs take (QWEN4_DECODE_BUCKETS): per extra
     bucket stack its own small tensors (QWEN4_BUCKET_BASE_GB), plus one GR weight copy per extra GR layout variant
