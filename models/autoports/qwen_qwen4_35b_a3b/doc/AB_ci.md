@@ -129,6 +129,12 @@ old-image stubbed dry run 47858573975 was cancelled 12-07 and is not re-run on t
       -f extra-profiles="qwen4-35b-a3b-qb2-1m:print" -f parallel-profiles="qwen4-35b-a3b-qb2-agentic:agentic" \
       -f docker-image=<new image>
 
+NOT YET VALIDATED IN CI: the merge step (ci/merge_profile_benchmarks.py, tested only locally) and the 1M leg
+(extra profile qwen4-35b-a3b-qb2-1m). The old-image dry run 47858573975 and the new-image dry run 47879426152 were both
+cancelled while queued (12-07, by the lead, to free runners). They get tested in a full release rehearsal on the final
+image, with the real 1M profile instead of the print stub, once long1m's 1M server works. The parallel-legs wiring is
+exercised by 47880267549 (3 legs).
+
 Agentic-profile dry run alone (single leg, no new wiring needed):
 
     gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
