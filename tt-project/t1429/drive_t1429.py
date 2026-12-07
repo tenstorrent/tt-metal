@@ -106,8 +106,17 @@ ARMS1429 = {
     # F31 3; K41 is F41 with a bicubic upscale.
     "F41": {"nodes": [0, 2, 4, 6, 7, 8], "low": 4}, "F31": {"nodes": [0, 2, 4, 7, 8], "low": 3},
     "K41": {"nodes": [0, 2, 4, 6, 7, 8], "low": 4, "env": {"MINIMAX_H3_LOWRES_UPSCALE": "bicubic"}},
+    # wave 4 (08:30 PST 12-07), dense forwards on a re-spaced grid whose last two nodes are 0.297 and 0.068 (task 1432:
+    # the still-pixel pulse is set by the first forwards' guess and falls when the last ones start low): R5 is B5 with
+    # 0.297 for 0.161, R4 is 1.0 0.703 0.297 0.068 0 (B4 ended with one step from 0.161), R3 and R2 are the 3 and 2
+    # forward ends of the same idea (R2 is the only dense arm inside 8.0 s).
+    "R5": {"nodes": [0, 2, 4, 5, 7, 8]}, "R4": {"nodes": [0, 3, 5, 7, 8]}, "R3": {"nodes": [0, 4, 7, 8]}, "R2": {"nodes": [0, 5, 8]},
+    # arm D, the tree's step cache (a forward reuses the last computed forward's blocks 1.. while its first block's
+    # output moved less than the threshold): D1 at the base model's served value, D2 looser. Served grid, 8 forwards.
+    "D1": {"env": {"MINIMAX_H3_STEP_CACHE": "0.06276"}}, "D2": {"env": {"MINIMAX_H3_STEP_CACHE": "0.15"}},
 }
-ARM_KEYS = ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES")
+ARM_KEYS = ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES",
+            "MINIMAX_H3_STEP_CACHE")
 M601 = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
 O601 = np.array([16.0, 128.0, 128.0])
 PIN_HANDOFF_FRAMES = 8
