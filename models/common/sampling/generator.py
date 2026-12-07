@@ -149,6 +149,7 @@ class SamplingGenerator:
             self.tt_sampling,
             max_batch_size=seed_batch_size,
             salt_duplicate_seeds=getattr(args, "salt_duplicate_seeds", True),
+            host_seeds_every_step=bool(getattr(args, "sampling_host_seeds_every_step", False)),
         )
         self._slot_state_requires_authoritative_reload = False
 
@@ -672,7 +673,13 @@ class SamplingGenerator:
 
         # Explicit request seeds update a persistent seed tensor every token;
         # run them directly so trace replay cannot observe stale seed state.
-        use_internal_trace = enable_trace and not self.seed_manager.has_active_request_seed()
+        # host_seeds_every_step rewrites it every token as well for a step that
+        # draws; a force-argmax step reads no seed and keeps its trace.
+        use_internal_trace = (
+            enable_trace
+            and not self.seed_manager.has_active_request_seed()
+            and not (self.seed_manager.host_seeds_every_step and not force_argmax)
+        )
         if use_internal_trace and not count_tokens:
             raise ValueError("count_tokens=False cannot be honoured on a traced sample(); pass enable_trace=False.")
         if not use_internal_trace:
@@ -1027,9 +1034,28 @@ class SeedManager:
 
     `reset_seed` updates host RNGs only. `get_new_values` advances RNGs and
     writes to device. `write_device_seed_values` writes explicit seeds only.
+
+    ``host_seeds_every_step``: push one host-drawn seed per unseeded slot every
+    step instead of the init / SKIP / steady sequence above. A multi-device
+    sampler draws the token on every device replica and a decode trace embeds
+    each replica's own copy, while the host returns device 0's. The steady state
+    trusts every device's PRNG to advance identically between draws; a step that
+    perturbs one device's PRNG makes the replicas draw different tokens, so the
+    model continues from a token the client never saw (served Gemma 4 31B on
+    8-chip engines, 2026-12-07: "was joined joined by", "left of of the frame").
+    Per-step host seeds make every replica draw from the same seed, as explicit
+    request seeds already do.
     """
 
-    def __init__(self, tt_sampling=None, max_batch_size=32, salt_duplicate_seeds=True, *, seed_buffer=None):
+    def __init__(
+        self,
+        tt_sampling=None,
+        max_batch_size=32,
+        salt_duplicate_seeds=True,
+        *,
+        seed_buffer=None,
+        host_seeds_every_step=False,
+    ):
         if tt_sampling is None and seed_buffer is None:
             raise TypeError("SeedManager requires tt_sampling or a mutable seed_buffer")
         if tt_sampling is not None and seed_buffer is not None:
@@ -1047,6 +1073,7 @@ class SeedManager:
         # MUST match, and salting them is a regression. Demo paths that do replicate one seed
         # across slots (e.g. simple_text_demo.py) keep the default and are unaffected.
         self.salt_duplicate_seeds = salt_duplicate_seeds
+        self.host_seeds_every_step = bool(host_seeds_every_step)
         self.seeds = [None for _ in range(max_batch_size)]
         self.seed_counters = [0 for _ in range(max_batch_size)]
         # Last per-slot device seeds pushed by get_new_values; the Python sampler turns these
@@ -1498,7 +1525,11 @@ class SeedManager:
 
         if not self._seed_active:
             self._active_request_seed = False
-            if self._reseted:
+            if self.host_seeds_every_step:
+                # every device replica draws from the same seed (class docstring)
+                new_seeds = [self._next_device_seed_from_rng(self.rngs[i]) for i in range(self.max_batch_size)]
+                self._needs_skip = False
+            elif self._reseted:
                 new_seeds = [self._next_unseeded_device_seed() for _ in range(self.max_batch_size)]
                 self._needs_skip = True
             elif self._needs_skip:

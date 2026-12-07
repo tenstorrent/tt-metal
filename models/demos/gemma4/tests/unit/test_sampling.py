@@ -63,6 +63,11 @@ def test_gemma4_make_sampling_args_sets_sampling_dp_from_mesh_rows():
     assert args.sampling_dp == 4
     # Same-seed requests must stay bit-identical on the vLLM path (spec test non_uniform_seeding).
     assert args.salt_duplicate_seeds is False
+    # Every device replica must draw from the same seed, also for unseeded requests (2026-12-07 repeated words).
+    assert args.sampling_host_seeds_every_step is True
+    for shape in ((1, 4), (1, 8)):
+        line = _FakeMeshDevice(shape)
+        assert Gemma4Model._make_sampling_args(_FakeConfig(), line, tp=shape[1]).sampling_host_seeds_every_step is True
 
 
 def _make_sampling_args(mesh_device, *, use_topk_logprobs=False):

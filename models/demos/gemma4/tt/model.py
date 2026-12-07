@@ -1082,6 +1082,12 @@ class Gemma4Model:
         # vLLM path: same-seed requests must reproduce identically (n>1 children already
         # arrive with distinct seeds), so keep SeedManager salting off, as llama3_70b_galaxy does.
         args.salt_duplicate_seeds = False
+        # Every device of the mesh draws the sampled token and the next decode step embeds each device's own copy:
+        # unseeded rows get a host seed every step so the replicas cannot draw different tokens
+        # (SeedManager host_seeds_every_step; measured 2026-12-07 on the 31B Galaxy engines: 1-3 repeated words per
+        # 4.5K sampled words, 4-10 per 3K image-description words, 0 with this on). A drawing step then samples
+        # eagerly; a force-argmax step keeps its sampling trace.
+        args.sampling_host_seeds_every_step = args.num_devices > 1
         return args
 
     def _compute_per_layer_inputs(self, input_ids_torch, embeds_torch):

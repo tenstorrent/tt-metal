@@ -644,6 +644,44 @@ def test_releasing_last_seeded_request_rearms_unseeded_sampling():
     assert manager.get_new_values([0]) is None
 
 
+def test_host_seeds_every_step_seeds_unseeded_rows_on_every_step():
+    """A multi-device sampler draws on every device replica; unseeded rows must not fall into the SKIP steady
+    state (device PRNG advancing on its own), which let the replicas of a served Gemma 4 engine draw different
+    tokens ("was joined joined by"). Every step pushes one host seed per slot, never SKIP, never nothing."""
+    manager = _RecordingSeedManager(4, host_seeds_every_step=True)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    pushes = [manager.get_new_values([0, 1, 2, 3]) for _ in range(4)]
+    for push in pushes:
+        assert push is not None and len(push) == 4
+        assert all(0 < seed < MAX_UINT32 for seed in push)
+    assert len(set(pushes)) == len(pushes), "each step must push fresh seeds"
+    assert manager.pushed == [list(push) for push in pushes]
+    assert not manager.has_active_request_seed()
+
+
+def test_host_seeds_every_step_samples_eagerly_unless_force_argmax():
+    """Per-step host seeds rewrite the seed tensor every token, so a drawing step must not capture or replay a
+    sampling trace (as for explicit request seeds); a force-argmax step reads no seed and keeps its trace."""
+    sampling = SamplingGenerator.__new__(SamplingGenerator)
+    sampling._trace_states = {}
+    sampling._active_trace_bucket = None
+    sampling._penalties_active = False
+    sampling._log_probs_active = False
+    sampling.seed_manager = _RecordingSeedManager(4, host_seeds_every_step=True)
+    sampling.tt_sampling = SimpleNamespace(force_argmax_sampling=False)
+    eager, captured = [], []
+    sampling._run_sampling = lambda logits, **kwargs: eager.append(logits) or ("eager", None)
+    sampling.capture_trace = lambda logits, **kwargs: captured.append(logits)
+    sampling._execute_trace = lambda key: ("replayed", None)
+
+    assert sampling.sample("logits", enable_trace=True) == ("eager", None)
+    assert eager == ["logits"] and captured == []
+
+    sampling.tt_sampling.force_argmax_sampling = True
+    assert sampling.sample("logits", enable_trace=True) == ("replayed", None)
+    assert captured == ["logits"] and eager == ["logits"]
+
+
 @pytest.mark.parametrize("capacity,replicas,slot", [(32, 1, 31), (32, 2, 63), (128, 1, 127)])
 def test_generator_release_request_routes_global_state_slot(capacity, replicas, slot):
     from models.tt_transformers.tt.generator import Generator
@@ -799,8 +837,8 @@ SEED_TEST_BATCH = 32  # format_sampling_params requires a multiple of 32
 class _RecordingSeedManager(SeedManager):
     """SeedManager that records each step's device seed vector instead of pushing it."""
 
-    def __init__(self, max_batch_size=SEED_TEST_BATCH):
-        super().__init__(SimpleNamespace(_sampling_dp=1), max_batch_size=max_batch_size)
+    def __init__(self, max_batch_size=SEED_TEST_BATCH, **kwargs):
+        super().__init__(SimpleNamespace(_sampling_dp=1), max_batch_size=max_batch_size, **kwargs)
         self.pushed = []
 
     def write_device_seed_values(self, seed_values):

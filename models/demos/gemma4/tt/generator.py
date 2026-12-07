@@ -3194,6 +3194,8 @@ class ChunkedPrefillPageTableGuardMixin:
                         continue
                     if not force_argmax and not getattr(tt_sampling, "_allow_topk_sampling", True):
                         continue
+                    if not force_argmax and sampling.seed_manager.host_seeds_every_step:
+                        continue  # per-step host seeds: a drawing key samples eagerly (SamplingGenerator.sample)
                     tt_sampling._force_argmax_sampling = force_argmax
                     _, slot = sampling._trace_slot(False, False, force_argmax, False)
                     if slot["id"] is not None:
