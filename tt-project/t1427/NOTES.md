@@ -12,6 +12,8 @@ pairs and ROWS notes of both scenes exist and were checked).
 - Device jobs, blx04 broker, preemptable, 600 s, one scene each: job 487 = motion (`mo`), job 488 = hedgehog (`hh`).
   At 01:44 PST they were at places 7 and 8 behind other FastH3 jobs (first in, first out, up to 10 min a job):
   487 starts by about 02:47 PST, 488 by about 02:57 PST at the latest.
+  02:06 PST wake (run 5148, probe not yet passed): both still queued, places 3 and 4, behind job 475 (running since
+  02:01, 25 min cap) and jobs 485 and 486; chain pid 3354963 alive; no clip yet, nothing to judge. Same wait kept.
 - Chain: `chains1427.sh`, detached as `chains1427`, pid 3354963, log and rc in `tt-project/state/runs/5140/`.
   After each scene's job it runs `post1427.sh <scene>` under `fasth3-cpu`: exports, pairs, rows, background, table,
   then a model-free `ttp note` "t1427 FILES cell-rerender <scene>" with the paths (for order o569: the page does not
