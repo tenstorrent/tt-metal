@@ -10,7 +10,6 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 #include <algorithm>
-#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
