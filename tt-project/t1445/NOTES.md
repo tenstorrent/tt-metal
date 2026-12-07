@@ -232,3 +232,31 @@ Seed-42 split for task 1446 (posted 14:45 PST as note `ROWS flash twin s42 split
   (A | O | S | task 1446's CPU clip, 107 frames, seed 44), `ROWS flash port`, `ROWS flash verdict`, o569 receipt.
 - Time bound /home/smarton/fasth3/data/t1445/wake/bound (16:33 PST): o569 progress is due every 2 h (last 14:45 PST).
 - A failed job: last 20 log lines and the first error line before any cause is named.
+
+## Addendum 15:03 PST 12-07 (run 5329): the 14:49 PST update (order o591, acked) and the scoring stop
+Order of work, one job of mine in blx04's line at a time; no row waits for a VBench score:
+1. Seed-42 4 s twins of arms S (job 681, chain flashS3) and O (chain flashO3) on land head 10155687b2b4: shift.py on the
+   sign-text and leaves windows (largest px, px a frame) and the method.py flicker rows beside arm A's (4.8 px, 0.19 px a
+   frame; 1.61/1.10) and the CPU reference's (0.01 px). Says whether the sway is the author's branch only or the port's
+   too, and whether the speed defaults matter (S against O).
+2. `ROWS flash-port hitch` from arm S's tracking shots. `hitchw1445.sh` (detached as hitchw1445 from run 5329) adopts
+   task 1456's clips every 60 s and, once flashS-mos-n243-f6-t-s{44,42,43} exist in out/flashs56 or out/flashs4, runs
+   hitch1445.sh -> post/HITCH-s56.txt, sheets in post/hitch, then writes hitch-s56.rc (rc 3 after 3 h, about 17:45 PST).
+   Task 1456's first job 675 ran cold and ended exit 7 with only its warm-up clip; its chain's job 684 is in line
+   behind my 681 (line at 15:00 PST: 678 running, then 679, 681, 682, 683, 684, 685, 686).
+Arm A seed 42 repeat: no clip on disk answers it. One render exists (out/flasha2, 12:56 PST); task 1446's
+hfa-ex4s-n107-f6-a-s42-raw.mp4 is a copy of it (same md5). No job goes to it before 1 and 2.
+
+Scoring (no VBench scoring starts on blx04):
+- Run 5297's `score1445.sh` (fasth3-score --list, 18 rows) sent the list to exabox job 262544, which never started; while
+  such a job is PENDING the driver scores the list's clips on blx04 one at a time, and no switch turns that off. 12 rows
+  were scored on blx04 that way; the 13th (flashA-ex4s-n243-f6-e-s44 motion_smoothness, pid 1052350) was running at 15:00.
+- `scorestop1445.sh` (detached as scorestop1445 from run 5329) waits for that clip's `VB ` line, then ends the list with
+  `ttp detach --stop` (the hook refuses a plain signal to a job an earlier run detached, and --stop ends the whole
+  group, so it must not run before the clip ends). Verify at the next wake: tt-project/state/runs/5329/scorestop1445.rc
+  is 0, tt-project/state/runs/5297/score1445.rc exists, post/vb/flashA-ex4s-n243-f6-e-s44.ms.log has its VB line.
+- `score1445.sh` now refuses to run without T1445_SCORE_OFFBOX=1. Set it only when fasth3-score has a route that keeps a
+  list off blx04 (Beanfield, once task 1461 posts `ROWS scoring route beanfield`), or when the list's exabox job has
+  started or ended. Never rerun the old list as is: a row claimed `local` on exabox would fall back to blx04's places.
+- Scores on disk (post/vb/*.log): fast dims for all 9 clips; motion_smoothness for flashA stream s42, s43 (s44 when the
+  running clip ends). Missing motion_smoothness: flashA tracking shot s44, served hffe5 s44, hffs1 s42/s43/a-s44, hffm1.
