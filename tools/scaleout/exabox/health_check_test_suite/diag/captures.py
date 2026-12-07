@@ -356,9 +356,16 @@ def add_args(ap: argparse.ArgumentParser) -> None:
     )
     g.add_argument("--ipmitool", help="the ipmitool command as is (default ipmitool, or sudo -n ipmitool)")
     g.add_argument(
-        "--hang-guard", action="store_true", help="take a hung chip off PCIe after saving its state (needs root)"
+        "--hang-guard",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="take a hung chip off PCIe after saving its state (default on; needs root, else a WARN line and the chip stays)",
     )
-    g.add_argument("--cpld-dump", help="a CPLD dump script to run once per drop event (default: none, not installed)")
+    g.add_argument(
+        "--cpld-dump",
+        default=os.environ.get(CPLD_DUMP_ENV, ""),
+        help=f"a CPLD dump script to run once per drop event (default ${CPLD_DUMP_ENV}; none: 'not installed', a no-op)",
+    )
 
 
 def _where(k: str) -> str:  # k: "<tray>:<addr>"
@@ -434,6 +441,7 @@ def _alive(pid: int, group: bool = False) -> bool:  # a process group: alive als
 
 HANG_CONFIRM_S = 5
 CPLD_DUMP_MAX = 4
+CPLD_DUMP_ENV = "HC_CPLD_DUMP"  # the dump script a caller provides, when --cpld-dump is not given
 CPLD_DUMP_ACTIONS = ("DIAG", "PSU")  # the script's read actions; it is given one at a time
 
 
@@ -683,7 +691,7 @@ def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args, trip: bool =
     came back and drops again is. A *trip* (new HSC bits) is its own event. The script selects CPLD pages; each tray
     CPLD's page index 0x50 is written back after it. The poller is stopped for the dump, so no read races the script."""
     if not args.cpld_dump:
-        return "CPLD dump: not installed (no --cpld-dump)"
+        return f"CPLD dump: not installed (no --cpld-dump, no ${CPLD_DUMP_ENV})"
     tool = Path(args.cpld_dump)
     if not tool.is_file():
         return f"CPLD dump: not installed ({tool} missing)"
@@ -769,7 +777,7 @@ def _remove(bdf: str, d: Path, args) -> str:
     """Save the hung chip's and its upstream port's config space, then take the chip off PCIe, so nothing reads its BAR:
     an MMIO read of a hung chip stalls the CPU into a machine check. Only with --hang-guard, and as root."""
     if not args.hang_guard:
-        return "not removed (--hang-guard off)"
+        return "not removed (--no-hang-guard)"
     if os.environ.get("HOLD_ACTIVE") == "1":
         return "not removed (hold mode: the chip stays reachable for debugging)"
     if os.geteuid() != 0:
@@ -793,10 +801,11 @@ def _remove(bdf: str, d: Path, args) -> str:
         return f"not removed: {e}"
 
 
-def _guard(st: dict, d: Path, step: str, args) -> None:
-    """Name the hung chips the poller saw (and took off PCIe with --hang-guard) and any found now. A chip the poller saw
-    mid-reset that answers again is not hung; a chip gone from PCIe (no config space) or one still all ones stays."""
-    seen = {}
+def _guard(st: dict, d: Path, step: str, args) -> list[str]:
+    """Name the hung chips the poller saw (and took off PCIe, unless --no-hang-guard) and any found now. A chip the poller
+    saw mid-reset that answers again is not hung; a chip gone from PCIe (no config space) or one still all ones stays.
+    A chip the guard could not take off (no root, or sysfs refused) is a WARN line, once a run, never a FAIL."""
+    seen, warn = {}, []
     with suppress(ValueError):
         for ln in _lines(d / "hung.tsv"):
             t, b, *how = ln.split("\t")
@@ -811,6 +820,12 @@ def _guard(st: dict, d: Path, step: str, args) -> None:
             f"hang guard: {b} (tray {_tray(b)}) config space reads ffffffff, first seen {_hhmm(t)} ({time.time() - t:.0f} s before the end of {step})"
             + (f"; {how}" if how else "")
         )
+        if how.startswith("not removed:") and "answers again" not in how and b not in st.setdefault("guard_warned", []):
+            st["guard_warned"].append(b)
+            warn.append(
+                f"WARN hang guard skipped for {b} (tray {_tray(b)}), the chip is hung and stays on PCIe: {how[13:]}"
+            )
+    return warn
 
 
 def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> None:
@@ -970,7 +985,7 @@ def _poll_start(st: dict, d: Path, args, mode: str = "poll", step: str = "") -> 
     argv = [sys.executable, "-m", "diag.captures", mode, str(d), *([step] if mode == "poll" else [])]
     argv += ["--watch-pgid", str(os.getpgrp())]
     argv += [x for k, v in (("--ipmitool", args.ipmitool), ("--i2c-lock", args.i2c_lock)) if v for x in (k, v)]
-    argv += ["--hang-guard"] * args.hang_guard
+    argv += ["--no-hang-guard"] * (not args.hang_guard)
     with open(d / f"{mode}.err", "a") as err:
         p = subprocess.Popen(
             argv, cwd=SUITE_DIR, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err
@@ -1157,9 +1172,9 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     if s and (ln := load_line(d, (s.get("part") or [step, s["t0"]])[1], step)):
         log(ln)
     _drops(bmc, st, d, step, status, args)
-    _guard(st, d, step, args)
+    out = _guard(st, d, step, args)
     part = (s or {}).get("part")
-    return load_low(d, part[1], step) if part and part[0] == step and status == "pass" else []
+    return out + (load_low(d, part[1], step) if part and part[0] == step and status == "pass" else [])
 
 
 def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:

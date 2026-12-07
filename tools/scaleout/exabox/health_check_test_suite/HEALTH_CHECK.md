@@ -451,13 +451,16 @@ the run before any stage (`tiers.stage_config`):
 - `i2c_lock`: the box-wide I2C lock file (else `$HSC_I2C_LOCK`).
 - `start_clear_faults`: `true` to send CLEAR_FAULTS once per HSC (none when any reads OFF) with the run-start record, before
   the first stage; the before and after state is in the report.
-- `hang_guard`: `true` to take a chip that hangs off PCIe (as root) once its config space and its upstream port's are
-  saved to `captures/hung_<bdf>.txt`, so nothing reads the hung chip's BAR and stalls the CPU. Off by default: the
-  chip is only named, and it needs root.
-- `cpld_dump`: the path of a CPLD dump script a caller provides (else none, and the log says "not installed"). It runs
-  once per drop event, as `DIAG` then `PSU`, before the drop's recovery, under the I2C lock, at most four times a run, with
-  a BMC sensor snapshot saved beside its output in `captures/cpld/`. It needs root or a sudo rule for it; each tray CPLD's
-  page index is written back after it.
+- `hang_guard`: on by default; `false` turns it off (`--no-hang-guard`). A chip that hangs off PCIe has its config space
+  and its upstream port's saved to `captures/hung_<bdf>.txt`, then it is taken off PCIe (as root), so nothing reads the
+  hung chip's BAR and stalls the CPU. It acts only on a chip already hung. Not in hold mode (`HOLD_ACTIVE=1`): the chip
+  stays reachable. Where it lacks the access (no root, or sysfs refuses the write) it skips with a WARN line naming the
+  chip by BDF and tray, once a run, never a FAIL.
+- `cpld_dump`: on by default, and a no-op until a caller provides a CPLD dump script: its path here, else
+  `$HC_CPLD_DUMP`; with none (or a missing file) the log says "not installed". It runs once per drop event, as `DIAG`
+  then `PSU`, before the drop's recovery, under the I2C lock, at most four times a run, with a BMC sensor snapshot saved
+  beside its output in `captures/cpld/`. It needs root or a sudo rule for it; each tray CPLD's page index is written
+  back after it.
 - `ipmitool`: the ipmitool command as is for the capture reads (else `ipmitool`, or `sudo -n ipmitool`).
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in

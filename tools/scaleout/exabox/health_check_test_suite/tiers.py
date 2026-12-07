@@ -524,7 +524,7 @@ def stage_config(text: str) -> dict:
         bad += [] if num(cfg.get(k, 0)) else [f"{k} (a number >= 0)"]
     bad += [] if isinstance(cfg.get("i2c_lock", ""), str) else ["i2c_lock (a path)"]
     bad += [] if isinstance(cfg.get("start_clear_faults", False), bool) else ["start_clear_faults (true or false)"]
-    bad += [] if isinstance(cfg.get("hang_guard", False), bool) else ["hang_guard (true or false)"]
+    bad += [] if isinstance(cfg.get("hang_guard", True), bool) else ["hang_guard (true or false)"]
     bad += [] if isinstance(cfg.get("cpld_dump", ""), str) else ["cpld_dump (a path)"]
     bad += [] if isinstance(cfg.get("ipmitool", ""), str) else ["ipmitool (a command)"]
     bad += [] if isinstance(cfg.get("smoke", False), bool) else ["smoke (true or false)"]

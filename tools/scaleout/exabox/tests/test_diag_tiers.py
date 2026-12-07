@@ -254,6 +254,22 @@ class TestStageConfig(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 stage_config(bad)
 
+    def test_hang_guard_and_cpld_dump_are_on_by_default_with_an_opt_out(self):
+        import diag_runner
+
+        self.assertIs(stage_config('{"hang_guard": false}')["hang_guard"], False)
+        for bad in ('{"hang_guard": "no"}', '{"cpld_dump": 1}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                stage_config(bad)
+        got = []
+        for cfg in ({}, {"hang_guard": True}, {"hang_guard": False, "cpld_dump": "/x/dump"}):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                diag_runner, "run_event", lambda ev, step, st, outdir, args, bmc=None: got.append(args) or []
+            ), mock.patch.object(diag_runner, "CaptureBmc"):
+                diag_runner.stage_captures(Path(tmp), cfg, [])("stage-start", "busbar", "-")
+        self.assertEqual([a.hang_guard for a in got], [True, True, False])
+        self.assertEqual(got[2].cpld_dump, "/x/dump")
+
     def test_the_ipmitool_key_is_checked_and_reaches_the_capture_args(self):
         import diag_runner
 

@@ -1039,21 +1039,23 @@ class TestOnceAndFlags(unittest.TestCase):
         )
 
     def guard(self, f, root: bool, **kw) -> str:
-        """The guard's log on a chip that reads all ones, with or without --hang-guard and root."""
+        """The guard's log on a chip that reads all ones, with or without --no-hang-guard and root; its WARN lines in
+        self.warned."""
         f.chip("0000:03:00.0")
         (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 8)
         (f.d / "hung.tsv").unlink(missing_ok=True)
         with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log, mock.patch.object(
             captures.os, "geteuid", lambda: 0 if root else 1000
         ), mock.patch.object(captures, "HANG_CONFIRM_S", 0):
-            captures._guard({"stage": {"chips": ["0000:03:00.0"]}}, f.d, "mix", _args(**kw))
+            self.warned = captures._guard({"stage": {"chips": ["0000:03:00.0"]}}, f.d, "mix", _args(**kw))
         return " ".join(c.args[0] for c in log.call_args_list)
 
     def test_the_hang_guard_saves_the_chips_state_then_takes_it_off_pcie(self):
         f = Fake(self)
         f.chip("0000:03:00.0")
         (f.pci / "0000:03:01.1" / "config").write_bytes(b"\x52\x1e\x00\x00")
-        said = self.guard(f, True, hang_guard=True)
+        said = self.guard(f, True)  # on by default
+        self.assertEqual(self.warned, [])
         self.assertEqual((f.pci / "0000:03:00.0" / "remove").read_text(), "1")
         state = (f.d / "hung_0000:03:00.0.txt").read_text()
         self.assertIn("chip 0000:03:00.0 config space:\nffffffff ffffffff", state)
@@ -1087,15 +1089,57 @@ class TestOnceAndFlags(unittest.TestCase):
         f.run("reset", "C2")
         self.assertFalse((cap / "removed.txt").exists())  # the reset brings it back
 
-    def test_the_hang_guard_stops_nothing_without_its_flag_or_root(self):
-        for root, kw, why in ((True, {}, "--hang-guard off"), (False, {"hang_guard": True}, "needs root")):
-            with self.subTest(why):
-                f = Fake(self)
-                said = self.guard(f, root, **kw)
-                self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
-                self.assertEqual(list(f.d.glob("hung_*")), [])
-                self.assertIn("hang guard: 0000:03:00.0 (tray ", said)
-                self.assertIn(why, said)
+    def test_the_hang_guard_is_on_by_default_and_has_an_opt_out(self):
+        self.assertTrue(_args().hang_guard)
+        ap = argparse.ArgumentParser()
+        captures.add_args(ap)
+        self.assertFalse(ap.parse_args(["--no-hang-guard"]).hang_guard)
+        self.assertTrue(ap.parse_args(["--hang-guard"]).hang_guard)
+
+    def test_the_hang_guard_opt_out_stops_nothing_and_is_no_warning(self):
+        f = Fake(self)
+        said = self.guard(f, True, hang_guard=False)
+        self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
+        self.assertEqual(list(f.d.glob("hung_*")), [])
+        self.assertIn("--no-hang-guard", said)
+        self.assertEqual(self.warned, [])
+
+    def test_the_hang_guard_without_root_skips_with_a_warn_naming_bdf_and_tray(self):
+        f = Fake(self)
+        said = self.guard(f, False)
+        self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
+        self.assertEqual(list(f.d.glob("hung_*")), [])
+        self.assertIn("hang guard: 0000:03:00.0 (tray ", said)
+        self.assertIn("needs root", said)
+        (warn,) = self.warned
+        self.assertTrue(warn.startswith("WARN hang guard skipped for 0000:03:00.0 (tray "), warn)
+        self.assertIn("needs root", warn)
+        self.assertNotIn("FAIL", warn)
+
+    def test_the_hang_guard_skips_with_a_warn_where_sysfs_refuses_and_says_it_once(self):
+        f = Fake(self)
+        f.chip("0000:03:00.0")
+        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 8)
+        (f.pci / "0000:03:00.0" / "remove").mkdir()  # a write to it raises OSError
+        st = {"stage": {"chips": ["0000:03:00.0"]}}
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log"), mock.patch.object(
+            captures.os, "geteuid", lambda: 0
+        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0):
+            first = captures._guard(st, f.d, "mix", _args())
+            again = captures._guard(st, f.d, "mix", _args())
+        self.assertEqual(len(first), 1)
+        self.assertIn("0000:03:00.0 (tray ", first[0])
+        self.assertTrue(first[0].startswith("WARN "))
+        self.assertEqual(again, [])
+
+    def test_the_after_event_returns_the_guards_warn(self):
+        f = Fake(self)
+        f.chip("0000:03:00.0")
+        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 8)
+        f.run("stage-start")
+        with mock.patch.object(captures.os, "geteuid", lambda: 1000), mock.patch.object(captures, "log"):
+            lines = f.run("after", "mix", "pass")
+        self.assertEqual(len([ln for ln in lines if ln.startswith("WARN hang guard skipped for 0000:03:00.0")]), 1)
 
     def test_a_chip_that_answers_again_during_the_confirm_wait_is_not_removed(self):
         f = Fake(self)
@@ -1109,13 +1153,13 @@ class TestOnceAndFlags(unittest.TestCase):
         self.assertEqual(how, "not removed: answers again")
         self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
 
-    def test_the_poller_removes_a_hung_chip_only_with_the_flag(self):
+    def test_the_poller_removes_a_hung_chip_by_default(self):
         f = Fake(self)
         _, bad = self.hung_pair(f)
         (bad / "config").write_bytes(b"\xff" * 6)
         d = f.d / "out"
         d.mkdir()
-        a = _args(ipmitool=str(f.ipmi), i2c_lock=str(f.d / "lock"), hang_guard=True)
+        a = _args(ipmitool=str(f.ipmi), i2c_lock=str(f.d / "lock"))
         stopper = threading.Timer(0.5, (d / "poll.stop").touch)
         stopper.start()
         self.addCleanup(stopper.cancel)
@@ -1196,10 +1240,18 @@ class TestCpldDump(unittest.TestCase):
         ), mock.patch.object(captures, "chips", lambda: list(present)):
             return captures._cpld_dump(bmc, self.st, self.f.d, trays, a, **kw.pop("k", {}))
 
+    def test_the_script_path_defaults_to_the_environment_and_none_is_a_no_op(self):
+        with mock.patch.dict(captures.os.environ, {"HC_CPLD_DUMP": "/some/where/dump.sh"}):
+            self.assertEqual(_args().cpld_dump, "/some/where/dump.sh")
+        with mock.patch.dict(captures.os.environ):
+            captures.os.environ.pop("HC_CPLD_DUMP", None)
+            self.assertEqual(_args().cpld_dump, "")
+
     def test_no_script_path_reports_not_installed_and_runs_nothing(self):
         bmc = captures.Bmc(ipmitool=str(self.f.ipmi), lock=str(self.f.d / "lock"))
         self.assertEqual(
-            captures._cpld_dump(bmc, self.st, self.f.d, [1], _args()), "CPLD dump: not installed (no --cpld-dump)"
+            captures._cpld_dump(bmc, self.st, self.f.d, [1], _args(cpld_dump="")),
+            "CPLD dump: not installed (no --cpld-dump, no $HC_CPLD_DUMP)",
         )
         self.tool.unlink()
         self.assertIn("not installed", self.dump([1]))

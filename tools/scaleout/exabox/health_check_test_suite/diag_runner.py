@@ -391,7 +391,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
             *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
             *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
-            *(["--hang-guard"] if cfg.get("hang_guard") else []),
+            *(["--no-hang-guard"] if cfg.get("hang_guard") is False else []),
             *(["--cpld-dump", cfg["cpld_dump"]] if cfg.get("cpld_dump") else []),
         ]
     )
