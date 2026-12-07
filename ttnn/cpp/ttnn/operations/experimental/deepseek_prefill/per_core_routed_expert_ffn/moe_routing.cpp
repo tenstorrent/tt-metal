@@ -15,6 +15,8 @@
 
 namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
 
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x) { return ttnn::prim::moe_pack_rows(x); }
+
 ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate) {
     using namespace tt::tt_metal;
     const auto& shape = gate.logical_shape();

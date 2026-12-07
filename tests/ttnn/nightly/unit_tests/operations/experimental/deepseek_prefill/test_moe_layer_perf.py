@@ -170,6 +170,16 @@ class Layer:
         y = self.experts(x_rows, index)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
+    def packed(self, x):
+        """x's rows packed row-major into tile pages before the all-gather: the experts read them directly."""
+        x_packed = ops.moe_pack_rows(x)
+        weights, ids = self.route(x)
+        x_all = self.gather_rows(x_packed)
+        ids_all, w_all = self.gather_routing(ids), self.gather_routing(weights)
+        index = self.index(ids_all)
+        y = self.experts(x_all, index)
+        return self.reduce_scatter(self.combine(y, index, w_all))
+
     def stage_times(self):
         """Each baseline stage alone, traced, on the outputs of the stages before it."""
         x = self.x
@@ -204,7 +214,7 @@ class Layer:
         )
 
 
-VARIANTS = {"base": Layer.base}
+VARIANTS = {"base": Layer.base, "packed": Layer.packed}
 
 
 def pcc_rmse(got, want):
@@ -214,7 +224,7 @@ def pcc_rmse(got, want):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
-@pytest.mark.parametrize("variants", ["base"])
+@pytest.mark.parametrize("variants", ["base", "base,packed"])
 @pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",

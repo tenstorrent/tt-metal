@@ -14,8 +14,8 @@
 #include "ttnn/tensor/tensor.hpp"
 
 // The routing ops around per_core_routed_expert_moe (moe_routing.hpp): router scores and top-k, routing index,
-// combine. One program each on the whole compute grid; buffer addresses are common runtime args bound to their
-// buffers, so a cache hit only patches addresses.
+// combine, and the row packing of x for its transport. One program each on the whole compute grid; buffer addresses are
+// common runtime args bound to their buffers, so a cache hit only patches addresses.
 namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
 
 // x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
@@ -119,6 +119,25 @@ struct MoeRoutedCombineDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
+// x [..., rows, d] bf16 TILE -> [..., rows * d / 32, 32] bf16 TILE whose 2 KB pages hold x's rows row-major.
+struct MoePackRowsDeviceOperation {
+    struct operation_attributes_t {
+        static constexpr auto attribute_names = std::forward_as_tuple();
+        auto attribute_values() const { return std::forward_as_tuple(); }
+    };
+    struct tensor_args_t {
+        Tensor x;
+    };
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
+    using tensor_return_value_t = Tensor;
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+};
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
 
 namespace ttnn::prim {
@@ -147,5 +166,7 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
     const tt::tt_metal::MemoryConfig& output_memory_config);
+
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x);
 
 }  // namespace ttnn::prim

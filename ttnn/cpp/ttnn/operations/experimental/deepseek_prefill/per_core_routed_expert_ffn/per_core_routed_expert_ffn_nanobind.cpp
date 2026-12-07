@@ -37,7 +37,8 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         x is whatever the caller's transport (all-gather, a ring hop, an all-to-all) delivered.
 
         Args:
-            dispatched_buffer (ttnn.Tensor): ROW_MAJOR bf16 (rows, d).
+            dispatched_buffer (ttnn.Tensor): BFLOAT16 rows: ROW_MAJOR (rows, d), or moe_pack_rows's TILE tensor
+                (or a tile transport of it): its 2 KB pages hold 1024 / d rows each, row-major.
             expert_region_offsets (ttnn.Tensor): UINT32 ROW_MAJOR, one row: per global expert, its first output row.
             expert_token_counts (ttnn.Tensor): UINT32 ROW_MAJOR, one row: per global expert, its rows.
             global_expert_idx_table (ttnn.Tensor): UINT32 ROW_MAJOR, one row: local expert -> global expert.
@@ -77,6 +78,22 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("output") = nb::none(),
         nb::arg("hidden_offset") = 0,
         nb::arg("hidden_size") = 0);
+
+    ttnn::bind_function<"moe_pack_rows", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        Packs x's rows row-major into 2 KB tile pages (Blackhole), for a tile transport that
+        per_core_routed_expert_moe reads directly (no untilize of the transported rows). Pure data movement.
+
+        Args:
+            x (ttnn.Tensor): TILE BFLOAT16 (..., rows, d): rows a multiple of 32, d a multiple of 32 dividing 1024.
+
+        Returns:
+            ttnn.Tensor: TILE BFLOAT16 (..., rows * d / 32, 32): page i holds rows i * P ... i * P + P - 1 of x,
+            row-major (P = 1024 / d). A tile all-gather along dim -2 of it gives the gathered rows in device order.
+        )doc",
+        &per_core_routed_expert_ffn::moe_pack_rows,
+        nb::arg("x").noconvert());
 
     ttnn::bind_function<"prepare_moe_router_gate", "ttnn.experimental.deepseek_prefill.">(
         mod,

@@ -685,6 +685,72 @@ ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
     return desc;
 }
 
+// ---- row packing
+
+void MoePackRowsDeviceOperation::validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t& t) {
+    validate_device("x", t.x);
+    const auto& shape = t.x.logical_shape();
+    TT_FATAL(
+        t.x.layout() == Layout::TILE && t.x.dtype() == DataType::BFLOAT16 && shape.rank() >= 2,
+        "x must be a TILE BFLOAT16 [..., rows, d] tensor, got {} {} {}",
+        t.x.layout(),
+        t.x.dtype(),
+        shape);
+    const uint32_t d = shape[-1];
+    TT_FATAL(
+        d % TILE_DIM == 0 && 1024 % d == 0,
+        "d ({}) must be a multiple of {} that divides 1024 (whole rows per 2 KB page)",
+        d,
+        TILE_DIM);
+    TT_FATAL(shape[-2] % TILE_DIM == 0, "rows ({}) must be a multiple of {}", shape[-2], TILE_DIM);
+}
+
+MoePackRowsDeviceOperation::spec_return_value_t MoePackRowsDeviceOperation::compute_output_specs(
+    const operation_attributes_t&, const tensor_args_t& t) {
+    ttnn::Shape shape = t.x.logical_shape();
+    shape[-2] = shape[-2] * (shape[-1] / TILE_DIM);
+    shape[-1] = TILE_DIM;
+    return TensorSpec(
+        shape,
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+}
+
+MoePackRowsDeviceOperation::tensor_return_value_t MoePackRowsDeviceOperation::create_output_tensors(
+    const operation_attributes_t& op, const tensor_args_t& t) {
+    return create_device_tensor(compute_output_specs(op, t), t.x.device());
+}
+
+ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
+    const operation_attributes_t&, const tensor_args_t& t, tensor_return_value_t& out) {
+    ProgramDescriptor desc;
+    const Grid grid = compute_grid(t.x);
+    const uint32_t d_tiles = t.x.logical_shape()[-1] / TILE_DIM;
+    const uint32_t num_units = t.x.logical_shape().volume() / (TILE_DIM * TILE_DIM * d_tiles);  // tile-rows
+    constexpr uint32_t CB_BUF = 0;
+    // per data-movement RISC: two input tile-rows and one tile-row of output pages
+    add_cb(desc, grid.cores, CB_BUF, 2 * 3 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE);
+    for (uint32_t risc = 0; risc < 2; ++risc) {
+        const KernelDescriptor::NamedCompileTimeArgs named = {
+            {"cb_buf", CB_BUF},
+            {"d_tiles", d_tiles},
+            {"num_units", num_units},
+            {"num_cores", grid.num_cores},
+            {"grid_y", grid.grid_y},
+            {"risc", risc},
+        };
+        auto k = risc == 0 ? kernel("moe_pack_rows.cpp", grid, named, ReaderConfigDescriptor{})
+                           : kernel("moe_pack_rows.cpp", grid, named, WriterConfigDescriptor{});
+        TensorAccessorArgs(t.x.buffer()).append_to(k.compile_time_args);
+        TensorAccessorArgs(out.buffer()).append_to(k.compile_time_args);
+        k.emplace_common_runtime_args({t.x.buffer(), out.buffer()});
+        desc.kernels.push_back(std::move(k));
+    }
+    return desc;
+}
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
 
 namespace ttnn::prim {
@@ -737,6 +803,11 @@ ttnn::Tensor moe_routed_combine(
         Op::operation_attributes_t{.output_dtype = output_dtype, .output_memory_config = output_memory_config},
         Op::tensor_args_t{
             .expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights});
+}
+
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x) {
+    using Op = pc::MoePackRowsDeviceOperation;
+    return ttnn::device_operation::launch<Op>(Op::operation_attributes_t{}, Op::tensor_args_t{.x = x});
 }
 
 }  // namespace ttnn::prim

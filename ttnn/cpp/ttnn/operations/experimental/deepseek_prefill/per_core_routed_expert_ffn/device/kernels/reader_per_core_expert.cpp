@@ -6,9 +6,9 @@
 // row tiles over the cores (expert_plan.hpp) and writes this core's units into the plan page the compute and writer
 // kernels read. Then per unit (local expert e, output rows first ... first + rows - 1): the first gate / up block, the
 // unit's x rows (one tile-row of 32 rows per push; row r of the unit is x row x_row_index[first + r], or x row
-// first + r), then the other gate / up blocks of the hidden slice. A gate / up block is block_tiles hidden tiles: per k
-// tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj ([E, d, H] or blocked
-// [E, H / B, d, B]). The down blocks are the writer's.
+// first + r; each page of x holds x_page_rows rows), then the other gate / up blocks of the hidden slice. A gate / up
+// block is block_tiles hidden tiles: per k tile [gate h0, up h0, gate h1, up h1, ...], read from gate_proj / up_proj
+// ([E, d, H] or blocked [E, H / B, d, B]). The down blocks are the writer's.
 
 #include <cstdint>
 
@@ -38,6 +38,7 @@ void kernel_main() {
     constexpr uint32_t plan_capacity = get_named_compile_time_arg_val("plan_capacity");
     constexpr uint32_t max_rows = get_named_compile_time_arg_val("max_rows");
     constexpr uint32_t x_rows = get_named_compile_time_arg_val("x_rows");
+    constexpr uint32_t x_page_rows = get_named_compile_time_arg_val("x_page_rows");  // rows per page of x
     constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
     constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
     constexpr uint32_t weight_tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
@@ -57,7 +58,7 @@ void kernel_main() {
     constexpr uint32_t FIRST_BLOCK = get_named_compile_time_arg_val("first_block");
     constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 
-    const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), ROW_BYTES);
+    const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), x_page_rows * ROW_BYTES);
     const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(1), num_global_experts * 4);
     const auto idx_acc = TensorAccessor(idx_args, get_common_arg_val<uint32_t>(2), num_experts * 4);
     const auto offsets_acc = TensorAccessor(offsets_args, get_common_arg_val<uint32_t>(3), num_global_experts * 4);
@@ -157,7 +158,12 @@ void kernel_main() {
                 if (id >= x_rows) {  // out-of-range row id: not read (its output row is garbage)
                     continue;
                 }
-                noc.async_read(x_acc, CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES), ROW_BYTES, {.page_id = id}, {});
+                noc.async_read(
+                    x_acc,
+                    CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
+                    ROW_BYTES,
+                    {.page_id = id / x_page_rows, .offset_bytes = (id % x_page_rows) * ROW_BYTES},
+                    {});
             }
             noc.async_read_barrier();
             cbx.push_back(d_tiles);

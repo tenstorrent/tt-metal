@@ -13,6 +13,7 @@
 #include "ttnn/tensor/tensor.hpp"
 
 // The routing around per_core_routed_expert_moe, all on device (no host sync), transport kept out:
+//   moe_pack_rows      x -> its rows row-major in 2 KB tile pages, for a tile transport the expert op reads directly
 //   moe_router         x -> top-k expert ids and routing weights (exact fp32 logits)
 //   moe_routing_index  ids -> the expert op's counts, region offsets and x_row_index, and each pair's output row
 //   per_core_routed_expert_moe
@@ -21,6 +22,12 @@
 // combine). With ring balancing each device also holds its ring predecessor's experts and the index moves whole
 // overloaded experts to the successor per call.
 namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+
+// Row packing (Blackhole): x [..., rows, d] bf16 TILE (rows a multiple of 32, d a multiple of 32 dividing 1024) ->
+// [..., rows * d / 32, 32] bf16 TILE whose 2 KB pages hold x's rows row-major, 1024 / d per page, in order. A tile
+// CCL moves pages unchanged (an all-gather along dim -2 gives the gathered rows in device order), and
+// per_core_routed_expert_moe reads rows from such a tensor directly: no untilize of the transported rows.
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x);
 
 // The gate [d, E] or [H, d, E] (host, FLOAT32) split into bf16 pieces for moe_router: a host TILE BFLOAT16 tensor
 // [H, kGatePieces * d, E] (kGatePieces = 7) to move to the device (or shard like the gate). Once per gate.
@@ -76,6 +83,7 @@ ttnn::Tensor moe_routed_combine(
 }  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
 
 namespace ttnn {
+using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_pack_rows;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routed_combine;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index;
