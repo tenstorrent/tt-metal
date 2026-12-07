@@ -40,10 +40,10 @@ def test_split_exact_parts():
     assert torch.isin(b, torch.tensor([0.0, 8])).all(), "big part must be 0 or 8 u"
 
 
-def test_split_exact_rejects_non_mxfp4():
+def test_split_exact_rejects_non_mxfp4(expect_error):
     w = _w(1, 32, 32)
     w[0, 0, 0] = 0.3 * w[0, 1:16, 0].abs().max()  # not on the group's grid
-    with pytest.raises(AssertionError):
+    with expect_error(AssertionError, ""):
         ms.split_exact(w)
 
 
@@ -145,10 +145,10 @@ def test_metadata_word_boundary_at_10_tiles():
     assert all(w >> 32 == 0 for w in words) and words[-1] >> (3 * 9 + 3) & 3 == ms.FMT_BFP2
 
 
-def test_metadata_rejects_bad_lengths():
-    with pytest.raises(AssertionError):
+def test_metadata_rejects_bad_lengths(expect_error):
+    with expect_error(AssertionError, ""):
         ms.metadata_words([(1, ms.FMT_BFP4)] * 3)  # odd
-    with pytest.raises(AssertionError):
+    with expect_error(AssertionError, ""):
         ms.metadata_words([(1, ms.FMT_BFP4)] * 258)  # over 256
 
 
