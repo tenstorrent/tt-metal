@@ -724,6 +724,10 @@ _ROW_INDEPENDENT_CONFIGS: dict[tuple[str, tuple[int, int]], tuple[tuple[int, int
             (3072, 128): (4, 8, 1, 4, 1, True),
             (3072, 2304): (12, 4, 12, 1, 4, True),
             (3072, 1152): (7, 4, 4, 1, 4, True),
+            # The VAE attention's qkv and out with channels split 4 ways on
+            # axis 0 (TP 4 x H 8): get_matmul_config's blocks for M > 384.
+            (512, 384): (8, 8, 8, 2, 2, True),
+            (512, 128): (8, 8, 2, 2, 2, True),
         },
     ),
 }
