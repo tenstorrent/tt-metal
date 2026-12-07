@@ -32,7 +32,7 @@ B=8 x 262144 = 2.1M tokens does not fit any pool (bf16 ~0.65M, bfp8 ~1.17M), so 
 per-row context whose sum (1.05M) a pool holds. More QSA cores help B=1 at 262K by 0.61 ms (-7.5%): the score pass
 over 2048 tile rows runs on 57 instead of 21 cores.
 
-l1m_dec1m (76443b1fda4, 2026-12-07 10:57-11:35Z, logs wt/long1m-logs/dec1m/; QMK_PLE_DUMMY_ROWS=4096 for the 1M runs:
+l1m_dec1m (76443b1fda4, 2026-12-07 10:57-11:21Z, logs wt/long1m-logs/dec1m/; QMK_PLE_DUMMY_ROWS=4096 for the 1M runs:
 bf16 KV of 1M plus the 10 GB n-gram table do not fit until kv8):
 | B | ctx | QSA cores | ms/step | tok/s | floor ms (roofline, indexer split /4) | util |
 |---|---|---|---|---|---|---|
