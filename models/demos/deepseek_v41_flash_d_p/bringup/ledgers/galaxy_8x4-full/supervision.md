@@ -503,3 +503,4 @@ RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_
 - 22:5x No owner answer by the heartbeat: queued PL.13 (ladder walls, 6 positions x 4 packings, tracking off; ~30 min), then the page agent updates the ladder numbers and drops the caveat.
 - 23:2x PL.13 PASS c26b6ab3aec: ladder walls with tracking off (shm_tracking 0); cells within +-1.5 % of MO.1/PL.12 (noise). Page agent re-updating perf + mainlining from PL.13, caveat removed.
 - 23:3x Pages: perf 1796685643-6d9c, mainlining 1796685653-7a73 from PL.13 (provenance unchanged, no ladder numbers). Served single-request cells still tracking-on: queued PL.14 (skip positions both entries, 6 positions, tracking off).
+- 23:40 PL.14 PASS 6382e597afe (single-request entries served+private, 6 positions, tracking off). Page agent finishing perf + mainlining (last caveat).
