@@ -45,7 +45,9 @@ def plan(spec, ledger, tids: list[str]) -> dict:
         limits = gate.gate_limits(task, tasks)
         units = gate.unit_stamps(spec, task, env, tasks, keys)
         delta = stamps.Delta(run_dir, tid)
-        unders = stamps.under_test_key(spec.repo, spec, gate.under_test_paths(task, tasks), with_bytes=True)
+        unders = stamps.under_test_key(
+            spec.repo, spec, gate.under_test_paths(task, tasks), with_bytes=True, tests=gate.gate_tests(task, tasks)
+        )
         for u, cmd, st, sid in units:
             uenv = dict(env, **{M.TASK_ENV: gate.unit_base(u)})
             whole = len(units) == 1

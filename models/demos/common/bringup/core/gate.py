@@ -826,6 +826,31 @@ def cpu_task_env(task: dict) -> dict:
     return {hostmem.RESERVE_ENV: "0"} if task.get("device") is False else {}
 
 
+def gate_tests(task: dict, tasks: dict | None = None) -> set | None:
+    """F349: the test files / folders the task's gate units run (node ids cut at ``::``), or None when a unit's command
+    names none (its tests unknown: every test module counts, as before)."""
+    import shlex
+
+    out = set()
+    for _, cmd in gate_units(task, tasks or {}):
+        found = set()
+        for seg in re.split(r"&&|;|\n", cmd):
+            try:
+                words = shlex.split(seg)
+            except ValueError:
+                return None
+            for w in words:
+                if w.startswith("-") or "=" in w.split("/", 1)[0]:
+                    continue
+                f = w.split("::", 1)[0]
+                if f.endswith(".py") or "/tests" in f or f.startswith("tests"):
+                    found.add(f.rstrip("/"))
+        if not found:
+            return None
+        out |= found
+    return out
+
+
 def under_test_paths(task: dict, tasks: dict | None = None) -> list[str]:
     """F169: the paths the task may change, and for a fix job those of the gate tasks its units run (their code)."""
     tasks = tasks or {}
@@ -1036,7 +1061,9 @@ def run_units(
         else [(u, c, None, None) for u, c in gate_units(task, tasks)]
     )
     unders = (  # F175: (semantic, bytes): a record written before F173 carries the byte key of an identical tree
-        stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)
+        stamps.under_test_key(
+            spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
+        )
         if delta is not None
         else ("", "")
     )
@@ -1126,7 +1153,9 @@ def run_units(
                 if store is not None:
                     st, sid = next((x[2], x[3]) for x in unit_stamps(spec, task, env, tasks) if x[0] == u)
                 if delta is not None:
-                    unders = stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)
+                    unders = stamps.under_test_key(
+                        spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
+                    )
                     under = unders[0]
             if len(plan) > 1:
                 f.write(f"# {u}\n$ {cmd}\n")
@@ -1402,7 +1431,9 @@ def delta_status(spec: Spec, ledger: Ledger, tid: str) -> list[tuple[str, str]]:
     tasks = ledger.tasks()
     task = tasks[tid]
     delta = stamps.Delta(spec.run_dir(run_name(ledger)), tid)
-    under = stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)  # F175
+    under = stamps.under_test_key(
+        spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
+    )  # F175
     limits = gate_limits(task, tasks)  # FIX.25
     env = gate_env(spec, ledger, tid)
     units = gate_units(task, tasks)
@@ -1684,7 +1715,9 @@ def run_gate(
         res.lines.append(f"  drift files pinned in {len(pinned)} end-to-end gates: {', '.join(pinned) or '-'}")
     if commit and verdict == "PASS":
         pre_key = stamps.code_key(spec.repo, spec)  # F317: the tree the units passed on
-        pre_under = stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)
+        pre_under = stamps.under_test_key(
+            spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
+        )
         try:
             with ledger.locked():
                 res.commit = git_commit(
@@ -1696,7 +1729,9 @@ def run_gate(
         except RuntimeError as e:  # F149: the checks passed; only the commit waits (F110 made it a FAIL and a re-run)
             return _refused(spec, ledger, task, res, e)
         post_key = stamps.code_key(spec.repo, spec)
-        post_under = stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True)
+        post_under = stamps.under_test_key(
+            spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
+        )
         why = f"{tid} commit {res.commit}: pre-commit hooks"
         run_dir = spec.run_dir(run_name(ledger))
         if post_key != pre_key:  # F317: the commit's hooks reformatted what the units ran on

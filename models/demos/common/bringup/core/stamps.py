@@ -579,12 +579,17 @@ def semantic_py_hash(text: str) -> str:
     return "ast:" + sha16(ast.dump(_Strip().visit(tree), annotate_fields=False, include_attributes=False))
 
 
-def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False):
+_TEST_FILE = re.compile(r"(^|.*/)test_[^/]*\.py$")
+
+
+def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False, tests=None):
     """F169: the content of the model's own code and tests (models/demos/<model>/ without its bring-up records: of
     bringup/ only the Python, e.g. hooks.py), the forks and ttnn / tt_metal (ttnn/, tt_metal/), the paths the task
     (and a fix job's gate tasks) may change, and the goldens. A passed unit stays passed for its task while this key is
     unchanged (gate --continue). with_bytes (F175): also the byte-for-byte key of the same files, which records made
-    before F173 carry (an identical tree is the same code: they stay valid)."""
+    before F173 carry (an identical tree is the same code: they stay valid). tests (F349, owner 2026-12-07): the gate's
+    test arguments (gate.gate_tests): a test module (test_*.py) none of them runs is left out, so editing another test
+    file (a probe, a perf test) no longer makes every passed unit stale; helpers and conftest.py always count."""
     try:
         own = str(Path(spec.model_dir).resolve().relative_to(Path(repo).resolve())).rstrip("/") + "/"
     except ValueError:  # a model outside the repo
@@ -595,6 +600,8 @@ def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False):
     def keep(p: str) -> bool:
         if _NOT_CODE.match(p) or _SKIP.match(p):
             return False
+        if tests is not None and _TEST_FILE.match(p) and not _runs_test(p, tests):
+            return False  # F349: a test module no gate unit runs cannot change what the units measured
         if p.startswith(own + "bringup/"):
             return p.endswith(".py")
         return p.startswith(own) or any(p == r or p.startswith(r if r.endswith("/") else r + "/") for r in roots)
@@ -604,13 +611,20 @@ def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False):
     raw = sha16("\n".join(f"{p}\0{h}" for p, h in sorted(files.items())) + "\n" + gk)
     # F173: the model's own Python by behaviour, not bytes (a docstring / Setting-text edit re-ran 18 units)
     sem = {
-        p: semantic_py_hash((Path(repo) / p).read_text(errors="replace"))
-        if p.endswith(".py") and p.startswith(own) and (Path(repo) / p).is_file()
-        else h
+        p: (
+            semantic_py_hash((Path(repo) / p).read_text(errors="replace"))
+            if p.endswith(".py") and p.startswith(own) and (Path(repo) / p).is_file()
+            else h
+        )
         for p, h in files.items()
     }
     key = sha16("\n".join(f"{p}\0{h}" for p, h in sorted(sem.items())) + "\n" + gk)
     return (key, raw) if with_bytes else key
+
+
+def _runs_test(path: str, tests) -> bool:
+    """F349: whether a gate's test arguments (files, folders, node ids) run the test module ``path``."""
+    return any(path == t or path.startswith(t.rstrip("/") + "/") for t in tests)
 
 
 def goldens_key(spec) -> str:

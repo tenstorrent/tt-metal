@@ -3471,3 +3471,9 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   owner waiver of load-time code. Selftest: test_gate_passed_rerun.py.
 - MO.1 recovered by hand: the agent's merged moe_weights.py restored (the key matched the units' 11f5e823ed645038),
   owner waiver tests.isolation_waivers.MO.1 for the two load-time functions, gate --continue: committed in 4 s.
+
+## F349: the code under test counts only the test modules the gate runs (owner 2026-12-07, DeepSeek-V4.1 MO.1)
+- under_test_key hashed every test_*.py under the model / forks / ttnn: editing a probe test no gate unit runs made
+  every passed unit stale (MO.1's test_p17_x_pieces.py edit). stamps.under_test_key(..., tests=gate.gate_tests(task)):
+  a test module none of the gate's commands names (file, folder or node id) is left out; helpers and conftest.py
+  always count; a gate whose commands name no tests keeps the old behaviour. Selftest: test_under_test_tests.py.
