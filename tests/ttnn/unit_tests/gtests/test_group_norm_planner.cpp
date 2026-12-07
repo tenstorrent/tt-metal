@@ -121,13 +121,10 @@ protected:
         return planner::stable_budget(interleaved(live), true, device_id, rank);
     }
 
+    // The refusal text when no warmed budget can serve the capture, else empty.
     static std::string error_of(uint64_t live, uint32_t rank = 0) {
-        try {
-            in_capture(live, 0, rank);
-        } catch (const std::exception& e) {
-            return e.what();
-        }
-        return {};
+        const planner::StableBudget got = in_capture(live, 0, rank);
+        return got.exhausted ? got.refusal : std::string();
     }
 };
 
@@ -190,7 +187,7 @@ TEST_F(GroupNormStableBudget, RankWalksTheFittingBudgetsLargestFirst) {
 
 TEST_F(GroupNormStableBudget, NoStaleReuseOnceEveryFittingProgramIsGone) {
     // The caller found no fitting rank's program in the program cache (it was cleared): asking past the last rank
-    // refuses instead of handing back a budget whose program would have to compile inside the capture.
+    // reports a refusal instead of handing back a budget whose program would have to compile inside the capture.
     warm(1000, 900);
     warm(600, 500);
     const std::string error = error_of(5000, /*rank=*/2);
@@ -198,6 +195,24 @@ TEST_F(GroupNormStableBudget, NoStaleReuseOnceEveryFittingProgramIsGone) {
         error.find("free L1 in trace capture (5000 B) has no warmed plan whose program is in the program cache"),
         std::string::npos)
         << error;
+}
+
+TEST_F(GroupNormStableBudget, ExhaustedHandsBackTheLiveBudgetForTheCallerToTry) {
+    // A refusal is not thrown: the caller plans against the live budget and refuses only if that program is not
+    // cached either, so a capture that works without the store keeps working.
+    warm(1000, 900);
+    const planner::StableBudget below = in_capture(899);
+    EXPECT_TRUE(below.exhausted);
+    EXPECT_FALSE(below.warmed);
+    EXPECT_EQ(below.budget, 899u);
+    EXPECT_FALSE(below.refusal.empty());
+
+    const planner::StableBudget past = in_capture(5000, 0, /*rank=*/1);
+    EXPECT_TRUE(past.exhausted);
+    EXPECT_FALSE(past.warmed);
+    EXPECT_EQ(past.budget, 5000u);
+
+    EXPECT_FALSE(in_capture(5000, 0, 0).exhausted);
 }
 
 TEST_F(GroupNormStableBudget, SameBudgetKeepsTheLargerNeed) {

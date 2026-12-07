@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -156,12 +157,16 @@ uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::B
 // the rank-th largest recorded sample whose plan fits `live` (rank 0: the largest), flagged `warmed`; the caller
 // must check that the program for that budget is still in the program cache, since the store outlives a cleared
 // cache, and ask for the next rank when it is not. A signature nothing was recorded for (the op never compiled for
-// it) gets `live`, not warmed. TT_FATAL when samples exist but none of that rank fits or is left.
+// it) gets `live`, not warmed. When samples exist but none of that rank fits or is left, `exhausted` is set, `budget`
+// is `live` and `refusal` holds the error text: the caller may still try the live budget (a program cached for it is a
+// hit, as without the store) and refuses with `refusal` only if that fails too.
 // The signature is `live` without the budget, the output placement (out_l1, in_place) and the shard geometry, so a
 // rerouted or fallen-back run finds the samples of its siblings: the program-cache check is what makes one valid.
 struct StableBudget {
     uint64_t budget = 0;
     bool warmed = false;
+    bool exhausted = false;
+    std::string refusal;
 };
 StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id, uint32_t rank = 0);
 

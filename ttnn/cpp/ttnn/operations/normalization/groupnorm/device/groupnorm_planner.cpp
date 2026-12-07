@@ -886,7 +886,7 @@ void record_budget(const PlanInputs& solved, uint64_t device_id, const Plan& pla
 
 StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id, uint32_t rank) {
     if (!capturing) {
-        return {live.l1_budget, false};
+        return {live.l1_budget, false, false, {}};
     }
     const PlanInputs key = signature_of(live);
     std::vector<BudgetSample> samples;
@@ -899,7 +899,7 @@ StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t devi
         }
     }
     if (samples.empty()) {
-        return {live.l1_budget, false};
+        return {live.l1_budget, false, false, {}};
     }
     uint64_t least_need = samples.front().need;
     std::vector<uint64_t> fitting;
@@ -910,18 +910,28 @@ StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t devi
         }
     }
     std::sort(fitting.begin(), fitting.end(), std::greater<>());
-    TT_FATAL(
-        !fitting.empty(),
-        "group_norm: free L1 in trace capture ({} B) is below the warmed plan's need ({} B); warm up under the L1 "
-        "occupancy the capture will see",
-        live.l1_budget,
-        least_need);
-    TT_FATAL(
-        rank < fitting.size(),
-        "group_norm: free L1 in trace capture ({} B) has no warmed plan whose program is in the program cache; warm "
-        "up under the L1 occupancy the capture will see",
-        live.l1_budget);
-    return {fitting[rank], true};
+    if (fitting.empty()) {
+        return {
+            live.l1_budget,
+            false,
+            true,
+            fmt::format(
+                "group_norm: free L1 in trace capture ({} B) is below the warmed plan's need ({} B); warm up under "
+                "the L1 occupancy the capture will see",
+                live.l1_budget,
+                least_need)};
+    }
+    if (rank >= fitting.size()) {
+        return {
+            live.l1_budget,
+            false,
+            true,
+            fmt::format(
+                "group_norm: free L1 in trace capture ({} B) has no warmed plan whose program is in the program "
+                "cache; warm up under the L1 occupancy the capture will see",
+                live.l1_budget)};
+    }
+    return {fitting[rank], true, false, {}};
 }
 
 void reset_budget_store() {

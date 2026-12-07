@@ -4,6 +4,7 @@
 #include "groupnorm.hpp"
 
 #include <array>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
@@ -394,6 +395,14 @@ bool trace_capture_active(const Tensor& input) {
     return ttnn::core::current_mesh_command_queue(*input.device()).trace_id().has_value();
 }
 
+// The rank that skips the store and plans against the live free L1.
+constexpr uint32_t kLiveBudget = std::numeric_limits<uint32_t>::max();
+
+// Thrown by measure_budget when the store has samples for the call but none can serve the capture.
+struct NoWarmedBudget {
+    std::string refusal;
+};
+
 // Measures the free L1 for `params`' plan and sets params.l1_budget to it. Under trace capture the budget is held
 // steady (planner::stable_budget, the rank-th choice); `warmed` is set when it came from a recorded warm-up.
 void measure_budget(
@@ -407,8 +416,14 @@ void measure_budget(
     if (!capturing) {
         return;
     }
+    if (rank == kLiveBudget) {
+        return;
+    }
     const planner::StableBudget stable =
         planner::stable_budget(plan_inputs(params, tensors), capturing, tensors.input.device()->id(), rank);
+    if (stable.exhausted) {
+        throw NoWarmedBudget{stable.refusal};
+    }
     params.l1_budget = stable.budget;
     warmed = warmed || stable.warmed;
 }
@@ -507,7 +522,7 @@ std::optional<ResolvedCall> resolve_attempt(
             call.move_output_to = native_default ? input.memory_config() : *memory_config;
         }
     }
-    if (warmed && !program_cached(call.params, tensors)) {
+    if ((warmed || rank == kLiveBudget) && !program_cached(call.params, tensors)) {
         return std::nullopt;
     }
     return call;
@@ -526,14 +541,27 @@ ResolvedCall resolve_call(
     const std::optional<Tensor>& output_tensor) {
     const bool capturing = trace_capture_active(input);
     // Outside capture the first attempt is the answer. Under capture each rank is another warmed budget, until one
-    // has its program cached; stable_budget refuses once none is left.
+    // has its program cached. With none left the live budget is the last resort: a program cached for it is a hit, as
+    // it is without the store. Only when that is not cached either does the capture refuse.
+    std::string refusal;
     for (uint32_t rank = 0;; ++rank) {
-        std::optional<ResolvedCall> call = resolve_attempt(
-            input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, rank);
-        if (call.has_value()) {
-            return *std::move(call);
+        try {
+            if (std::optional<ResolvedCall> call = resolve_attempt(
+                    input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, rank);
+                call.has_value()) {
+                return *std::move(call);
+            }
+        } catch (const NoWarmedBudget& none) {
+            refusal = none.refusal;
+            break;
         }
     }
+    if (std::optional<ResolvedCall> call = resolve_attempt(
+            input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, kLiveBudget);
+        call.has_value()) {
+        return *std::move(call);
+    }
+    TT_THROW("{}", refusal);
 }
 
 }  // namespace ttnn::operations::normalization::group_norm
