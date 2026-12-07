@@ -1009,3 +1009,16 @@ def test_a_reused_off_side_pick_can_be_rejected(mk):
     decide(o, "P.1", "reject")
     o.run()
     assert o.led.status("P.1") == "REJECTED", o.led.status("P.1")
+
+
+def test_the_perf_brief_runs_accuracy_once_through_gate_check_when_the_off_side_is_reused():
+    """F347 (DeepSeek-V4.1 IL.2): with the off side reused (F345, the default) the accept keeps the agent's gate --check
+    units, so the brief must not also send the gate's commands through `orchestrator measure` (every wall ran twice)."""
+    import yaml
+
+    perf = yaml.safe_load((Path(__file__).parents[1] / "briefs" / "roles.yaml").read_text())["perf"]
+    flat = " ".join(perf.split())
+    assert "through your `gate $task_id --check`" in flat
+    assert "never run the same commands through `orchestrator measure` as well" in flat
+    assert "Only when tasks.yaml sets `ab_off: measure`" in flat
+    assert "with `ab_off: measure` do not run the whole gate" in flat

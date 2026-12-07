@@ -446,6 +446,11 @@ all 6 cells, p~0.005, that removed 15-37 ms of runqueue wait by construction). N
 that removes work by construction with identical bytes, because it is small or because its gate is long: shorten the
 gate instead (below). The minimum-gain rule is about STARTING only (owner, 2026-12-07): estimate the gain first; under ~1 ms
 a chunk, ask the owner whether to go for it. Once a pick is implemented and is a clear win, it is accepted, never reverted.
+Estimate it on the SERVING path (owner, 2026-12-07, DeepSeek-V4.1 IL.2: ~2.5 h on an indexer change for layers that the
+serving cut, DECODER_SKIP=decode, never runs in prefill; a few minutes of reading the model's decoder / kv_only split
+would have shown 0 ms a served chunk): before queueing or starting a pick, read the code and confirm the changed calls
+run in the mode the ladder and the server use. If they do not, say so with the per-chunk gain in each mode and ask the
+owner first; such a pick's gate is the mode where it runs, never the serving ladder (which cannot move by construction).
 
 Size the gate to the change (owner, 2026-12-07, binding: "I can't take one hour of testing for every change"). A host-only
 change that keeps every output byte identical (thread placement, scheduling, a clock hint, a probe or test file) is gated

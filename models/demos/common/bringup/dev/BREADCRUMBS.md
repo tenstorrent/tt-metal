@@ -3449,3 +3449,13 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   test ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py: "not reached" by the isolation tests.
   core/isolation.plan now drops test code (a tests/ folder, test_*.py, conftest.py) from the changed files it judges.
   Selftest: test_isolation_reach.py::test_test_files_under_the_model_roots_need_no_reach.
+
+## F347: the perf brief runs the gate's commands once, through gate --check (DeepSeek-V4.1 IL.2, 2026-12-07)
+- IL.2 (ab_mode full, off side reused by F345) ran every gate command, the four ladder wall packings included, through
+  `orchestrator measure --part test` as its brief said, then again through `gate --check`: since F345 the accept keeps
+  only the gate --check units, so the measure runs were a carbon copy (~1 h of device time).
+- briefs/roles.yaml (perf): accuracy and walls go through `gate $task_id --check`; `orchestrator measure` only when the
+  task sets `ab_off: measure` (the on / off report). Selftest:
+  test_perf_ab.py::test_the_perf_brief_runs_accuracy_once_through_gate_check_when_the_off_side_is_reused.
+- Skill (same day, owner): estimate a pick on the SERVING path before starting it (IL.2's changed calls never run under
+  DECODER_SKIP=decode); a pick that does not reach serving is asked first and gated in the mode where it runs.

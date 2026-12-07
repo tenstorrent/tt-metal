@@ -109,7 +109,10 @@ perf: |
   (frozen tests, every rung, the per-section profile) runs once before the final task. While iterating, run only what
   your change needs. With a full A/B (tasks.yaml ab_mode: full):
   After a probe that pays, accuracy first. Before any profile, run the frozen tests of the step the change touches: the accuracy commands of
-  the gate below, in gate order, each once, through
+  the gate below, in gate order, each once, through your `gate $task_id --check` (F347: by default the 'off' side is
+  reused, F345, and the accept keeps your gate --check units, F169; never run the same commands through `orchestrator
+  measure` as well: that measures every unit twice, DeepSeek-V4.1 IL.2). Only when tasks.yaml sets `ab_off: measure`
+  (an on / off report), run them instead through
   `python -m models.demos.common.bringup.orchestrator measure --task $task_id --part <the command's test file stem>`
   (`--part test`: all of them; `--part <rung>` / `--part profile`: the A/B report's ladder rungs and profile). It runs
   them exactly as the A/B report's change-on side (your switch on, its environment) and the report reuses every run
@@ -120,8 +123,10 @@ perf: |
   you profile, to tune: only the e2e chunk time and the changed section's time, with the plain profile
   (test_profile.py without BRINGUP_PROFILE_OPS; a few minutes). Never profile per op over the whole model: per-op mode
   runs on the representative layers only (BRINGUP_PROFILE_LAYERS picks others) and only when the section time cannot
-  explain a result. Do not run the whole gate: when you exit, the orchestrator runs the frozen tests, the ladder and
-  one plain profile with the change on and off, and the owner decides from that table whether it is applied.
+  explain a result. By default (off side reused, F345) your gate --check is the change-on side the owner decides from
+  and the accept reuses its units; with `ab_off: measure` do not run the whole gate: when you exit, the orchestrator
+  runs the frozen tests, the ladder and one plain profile with the change on and off, and the owner decides from that
+  table whether it is applied.
 serving: |
   Role: serving contract, for $model, before anything is planned or built. Follow your agent instructions
   (agents/serving-contract.md): write `$bringup_dir/serving_contract.md`, `$bringup_dir/contract_tests.yaml` and the
