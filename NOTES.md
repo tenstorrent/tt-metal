@@ -1,8 +1,10 @@
 # Task 1429 notes (fast HyperFlow for streaming)
 
-State at 11:50 PST 2026-12-07 (run 5281): finished. Hand-off `done`, `no_push`: the branch holds notes and one code
-commit, 373ce7eeb9fa (a 7-step HyperFlow request = B6's six forwards), which is NOT to push (B6 does not hold;
-coordinator 09:15 and 10:36 PST). Drivers live in the project root, `tt-project/t1429/`.
+State at 12:15 PST 2026-12-07 (run 5287): finished. Hand-off `done`, `no_push`: the branch holds notes and two code
+commits, 373ce7eeb9fa (a 7-step HyperFlow request = B6's six forwards) and 229f0ff0b203 (its comments), which are
+NOT to push (B6 does not hold; coordinator 09:15 and 10:36 PST). Drivers live in the project root,
+`tt-project/t1429/`; the step-map sheet viewer moved there too (`view1429.py`, root commit 052ac8bfee5b), so the
+branch carries no scratch file.
 
 ## Result
 - Ranked table: `/home/smarton/fasth3/private/fast-hyperflow/RANKED.txt` (12 jobs read; rows in `ROWS-arms.txt`
