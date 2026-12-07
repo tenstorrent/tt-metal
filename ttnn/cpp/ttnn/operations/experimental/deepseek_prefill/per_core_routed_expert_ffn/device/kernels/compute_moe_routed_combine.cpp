@@ -5,7 +5,8 @@
 // moe_routed_combine, compute. Per token tile: num_choices choice tiles (reader_moe_routed_combine.cpp: row i of choice
 // tile q is token i's q-th routed row, or zeros) and their weight tiles (column 0: the weight of that row). Per output
 // column block the choice rows are tilized, then out = sum_q w_q * Y_q on the SFPU: fp32 fused multiply-adds in dest
-// (the weights broadcast along the rows, exact fp32), packed to the output format.
+// (the weights broadcast along the rows, exact fp32; the first choice overwrites what the tilize left in dest), packed
+// to the output format.
 
 #include <cstdint>
 
@@ -22,7 +23,17 @@
 #include "sfpi.h"
 namespace ckernel::sfpu {
 
-// dest tile acc += dest tile y * dest tile w (one rounding)
+// dest tile acc = y * w
+template <int ITERATIONS>
+inline void calculate_moe_combine_mul(const uint acc, const uint y, const uint w) {
+    constexpr uint dst_tile_size = 32;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::dst_reg[acc * dst_tile_size] = sfpi::dst_reg[y * dst_tile_size] * sfpi::dst_reg[w * dst_tile_size];
+        sfpi::dst_reg++;
+    }
+}
+
+// dest tile acc += y * w (one rounding)
 template <int ITERATIONS>
 inline void calculate_moe_combine_fma(const uint acc, const uint y, const uint w) {
     constexpr uint dst_tile_size = 32;
@@ -52,22 +63,10 @@ constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t Y_PAGES = Q_MAX * DB;
 constexpr uint32_t W_SLOT = DB, Y_SLOT = DB + 1;
 
-// dest is not cleared between kernels and the multiply-adds accumulate into it from the first acquire: clear it
-FORCE_INLINE void clear_dest() {
-    MATH(({
-        using namespace ckernel;
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_1);
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, 0, 0, ADDR_MOD_1, 0);
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0);
-        TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
-    }));
-}
-
 }  // namespace
 
 void kernel_main() {
     compute_kernel_hw_startup(cb_rows, cb_y);
-    clear_dest();
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     const uint32_t count = num_units / num_cores + (me < num_units % num_cores ? 1 : 0);
 
@@ -111,17 +110,28 @@ void kernel_main() {
                 copy_init(cb_y);
                 for (uint32_t i = 0; i < DB; ++i) {
                     copy_tile(cb_y, q * DB + i, Y_SLOT);
-                    MATH(
-                        (SFPU_BINARY_INIT(unused),
-                         SFPU_BINARY_CALL(
-                             DST_SYNC_MODE,
-                             DST_ACCUM_MODE,
-                             calculate_moe_combine_fma,
-                             (8),
-                             i,
-                             Y_SLOT,
-                             W_SLOT,
-                             VectorMode::RC)));
+                    MATH(SFPU_BINARY_INIT(unused));
+                    if (q == 0) {
+                        MATH(SFPU_BINARY_CALL(
+                            DST_SYNC_MODE,
+                            DST_ACCUM_MODE,
+                            calculate_moe_combine_mul,
+                            (8),
+                            i,
+                            Y_SLOT,
+                            W_SLOT,
+                            VectorMode::RC));
+                    } else {
+                        MATH(SFPU_BINARY_CALL(
+                            DST_SYNC_MODE,
+                            DST_ACCUM_MODE,
+                            calculate_moe_combine_fma,
+                            (8),
+                            i,
+                            Y_SLOT,
+                            W_SLOT,
+                            VectorMode::RC));
+                    }
                 }
             }
             tile_regs_commit();
