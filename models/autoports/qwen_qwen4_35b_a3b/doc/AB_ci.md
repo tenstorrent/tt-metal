@@ -50,11 +50,16 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 | # | run | workflow | builds | outcome | wall | notes |
 |---|---|---|---|---|---|---|
 | 1 | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | am 00903087, tt-metal 5a36e1ea308, tti 59a0a626 | expected FAIL (tokenizer check, as #3) | | image build 22 min (10:55-11:16Z); left running (not cancelled) |
-| 2 | https://github.com/tenstorrent/agentic-models/actions/runs/47805105661 | evals (GPQA) | same | expected FAIL (as #3) | | |
+| 2 | https://github.com/tenstorrent/agentic-models/actions/runs/47805105661 | evals (GPQA) | same | FAIL at setup 12:00Z | 64 min | runner p03t07: image pull 41 min (11:19-12:00); then "Insufficient disk space: 216GB (Required: 260GB)" |
 | 3 | https://github.com/tenstorrent/agentic-models/actions/runs/47805110711 | agentic (DeepSWE) | same | FAIL at setup 11:36Z | 40 min | runner p04t05; workspace volume; image pull ~4 min; HF download 14.5 min (~114 GB); then run.py: "Pinned checkpoint download failed or is incomplete": setup_host requires tokenizer.json at the top level, Qwen4 has it in tokenizer-compat/. Fixed in tti 35249df4 (metadata checkpoint_tokenizer_file) |
 | 4 | https://github.com/tenstorrent/agentic-models/actions/runs/47812039021 | benchmarks | image ...5a36e1ea-1c0ef11-131639006698784 (docker-image input), am 60dbae10 workflow, tti 35249df4 | running | | persistent-root ~/qwen4-ci-persistent-volume |
 | 5 | https://github.com/tenstorrent/agentic-models/actions/runs/47812043920 | evals (GPQA-198) | same | running | | |
 | 6 | https://github.com/tenstorrent/agentic-models/actions/runs/47812048759 | agentic (DeepSWE-4) | same | running | | |
+| 7 | https://github.com/tenstorrent/agentic-models/actions/runs/47812266871 | benchmarks | same image, tti 522eab78 (+ tokenizer_trust_remote_code: vllm bench needs the remote-code tiktoken tokenizer; #4 lacks it) | queued 11:39Z (no free runner: ~5 bh-qb-ge runners busy) | | |
+
+tti 5a3df52b (after #7 was dispatched): setup_host's disk check counts what the model volume already holds toward
+min_disk_gb. Without it, a persistent volume that holds ~230 GB fails the next run on that runner, because the check
+wants 260 GB free on top of it. Runner disks differ: p03t07 had 216 GB free, below the ~230 GB the model needs.
 
 Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id instead of the impl_name.
 
