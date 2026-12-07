@@ -61,7 +61,7 @@ No further entries:
   pass are listed in verification_report.md § Recommendations.
 -->
 
-### [ ] Refinement 2 — g6_arange answers every ttnn.arange call itself
+### [x] Refinement 2 — g6_arange answers every ttnn.arange call itself
 
 **Type**: feature
 
@@ -75,3 +75,4 @@ No further entries:
 - The golden suite and the unit tests pass on a healthy chip; the golden suite's L1-capture exemptions (conftest) stay by test-name prefix.
 - ttnn's own unit tests that call `ttnn.arange` pass with the op switched in and every call answered by the op (the shim counts refusals; zero allowed).
 - A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
+- **Outcome**: Every refusal-file form and a 60-case grid (dtypes bf16/f32/u16/u32/i32 × TILE/RM, DRAM/L1, width/height-sharded, host, empty, 31 call styles incl. stock's errors by kind) matches ttnn.arange bit-exact. The ttnn tests that call arange pass through the shim with 0 refusals (536 calls). No native ttnn op is called in the op, and no device data is uploaded. Stock launches no device program for any call (it builds on the host and uploads), so the A/B has no case to tie or lose; g6 numbers are in the changelog, and the old paths are unchanged (f32 TILE 1M 34.8 µs). Conflict: 3 golden `test_refused_calls` ids (empty_result, bool_start, uint32_negative) expect refusals that stock answers. The proposed golden change is in the changelog. Remaining headroom: bf16 pays a per-element RNE (1M: ~55–59 µs vs u16 ~35–38 µs).

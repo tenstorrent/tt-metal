@@ -9,10 +9,15 @@
 // 32-bit stores into cb_value_staging (raw L1 scratch, same-thread producer/consumer, no
 // CB handshake) and stored with async NoC writes; one barrier at the end.
 //
+// Element width is a CT arg: 4 B (float32, uint32, int32) or 2 B (bfloat16, uint16) — Refinement 2.
 // Schedule per RISC:
 //   for block: make_values (float32: incremental exact-run encode, else int64 RNE per element;
-//                           uint32: wrapping 32-bit ramp) into slot block % depth
-//              store_issue (TILE: two 64-B face-row writes per unit on two cmd bufs; RM: one run per block)
+//                           bfloat16: exact bf16 run, else binary32 run + per-element bf16 RNE, else
+//                           int64 -> binary32 RNE -> bf16 RNE (stock's double rounding);
+//                           uint32/int32/uint16: wrapping ramp stored at element width) into slot block % depth
+//              store_issue (TILE: two face-row writes (16 elements each) per unit on two cmd bufs;
+//                           RM: one run per block, cut at page boundaries — one page interleaved,
+//                           one shard width per page when the output is sharded)
 //   drain_writes (noc_async_write_barrier)
 //
 // HELPER BYPASS (Perf 1, measured — do not "fix" back to noc_async_write): the TILE store programs

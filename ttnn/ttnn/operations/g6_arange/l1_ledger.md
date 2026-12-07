@@ -42,3 +42,13 @@ words + 2 words per used core).
 > — 0 B read, minimum bytes written (logical row-0 bytes, ≤ 124 B tail padding). Implemented: the
 > same split. The implemented split is also the cheapest; every alternative (whole-page store,
 > interleaved unit dealing, compute-engine fill, injector + multicast) moves the same or more bytes.
+
+## Refinement 2 (every ttnn.arange call)
+- `cb_value_staging` page = `UNIT_ELEMS * elem_bytes`: 128 B for 4-byte dtypes (float32, uint32, int32), 64 B for
+  2-byte dtypes (bfloat16, uint16). Capacity formula unchanged (×`NUM_DM_RISCS` since Perf 1); the 2-byte footprint
+  is half the 4-byte one. No CB added.
+- Data movement: `out` TILE writes row 0 of each tile as two `16 * elem_bytes` face-row writes; ROW_MAJOR writes
+  `N * elem_bytes` B as one run per block, cut at page boundaries (one page interleaved; one page per shard width
+  when the output is sharded, L1 target cores reached over the NoC). Output may be DRAM or L1, interleaved or
+  sharded. Empty ranges and `device=None` calls move nothing on the device (no program).
+- Common RT args: 7 words (the 7th is the ROW_MAJOR page width in elements).
