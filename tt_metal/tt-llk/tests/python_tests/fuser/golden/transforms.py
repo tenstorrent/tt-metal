@@ -31,6 +31,8 @@ def broadcast_tile(tile, operation, node, operand):
         num_faces,
         1,
         tile_shape.face_r_dim,
+        num_faces_r_dim=tile_shape.num_faces_r_dim,
+        num_faces_c_dim=tile_shape.num_faces_c_dim,
     )
     return untilize_block(
         broadcast,

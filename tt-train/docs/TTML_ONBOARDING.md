@@ -115,11 +115,8 @@ training_config:
 
 4. **Disable wandb** (if desired):
 ```bash
-# Option 1: Use offline mode
+# Use offline mode
 wandb offline
-
-# Option 2: Disable in code (C++ examples)
-# Pass -w 0 flag to disable wandb logging
 ```
 
 **What gets logged:**
@@ -191,7 +188,7 @@ os.chdir(os.path.join(os.environ.get("TT_METAL_HOME", "."), "tt-train"))
 # ============================================================
 # 2. Load Model Configuration
 # ============================================================
-model_config_path = "configs/model_configs/tinyllama.yaml"
+model_config_path = "configs/model_configs/tinyllama_bpe.yaml"
 model_yaml = load_config(model_config_path)
 print(f"Loaded model config: {model_config_path}")
 
@@ -259,23 +256,6 @@ print(f"Generated: {generated_text}")
 # 7. Cleanup
 # ============================================================
 ctx.close_device()
-```
-
-**Quick Command (C++):**
-
-The model configuration defaults to `tt-train/configs/model_configs/tinyllama_bpe.yaml`;
-pass `--model-config <path>` if your weights use a different one.
-
-```bash
-# Build the inference example
-cd "$TT_METAL_HOME"
-cmake --build build --target llama_inference
-
-# Run with pre-trained weights
-./build/tt-train/sources/examples/nano_gpt/llama_inference \
-  --model-path path/to/model.msgpack \
-  --prompt "1,2,3" \
-  --max-tokens 50
 ```
 
 **Next Steps:**
@@ -438,15 +418,6 @@ python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt
 
 # BPE tokenization (full 50k vocab, realistic parameter counts)
 python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt_bpe.yaml
-```
-
-[Full C++ nanogpt training example](/tt-train/sources/examples/nano_gpt/main.cpp).
-
-To run the nanogpt C++ training example:
-```bash
-export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
-cd "$TT_METAL_RUNTIME_ROOT"
-./build/tt-train/sources/examples/nano_gpt/nano_gpt -c ./tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
 A complete language model training example:
@@ -1034,7 +1005,7 @@ Profile kernel execution times and identify bottlenecks:
 export TT_METAL_RUNTIME_ROOT="$PWD"
 env -u TT_METAL_DPRINT_CORES \
 TT_METAL_WATCHER_NOINLINE=1 \
-python -m tracy -r -v -p ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
   --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
@@ -1378,7 +1349,7 @@ export TT_METAL_RUNTIME_ROOT="$PWD"
 ./build_metal.sh -b Release --build-tt-train
 
 # Run with Tracy
-python -m tracy -r -v -p ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
   --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 

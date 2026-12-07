@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
+
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import unpacks_to_dest
@@ -42,6 +44,8 @@ from helpers.test_variant_parameters import (
     SEED_BROADCAST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
+    TemplateParameter,
+    generate_input_dim,
 )
 from helpers.tile_constants import get_tile_params
 from helpers.tile_shape import construct_tile_shape
@@ -73,6 +77,16 @@ BCAST_TYPES = [
     BroadcastType.Scalar,
 ]
 BCAST_DEST_SYNC = DestSync.Half
+
+
+@dataclass
+class EXACT_COL_BCAST(TemplateParameter):
+    """COL broadcast moves with MOVB2D, keeping -0.0 and NaN, instead of ELWADD with zero."""
+
+    exact_col_bcast: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool EXACT_COL_BCAST = {str(self.exact_col_bcast).lower()};"
 
 
 def get_valid_dest_acc_bcast(formats):
@@ -130,6 +144,37 @@ def get_valid_broadcast_types(formats, dest_acc, tile_dimensions):
     return broadcast_types
 
 
+def get_valid_exact_col_bcast(formats, dest_acc, broadcast_type):
+    """The exact COL broadcast applies to a 16-bit float Dst."""
+    if (
+        broadcast_type == BroadcastType.Column
+        and dest_acc == DestAccumulation.No
+        and formats.input_format == DataFormat.Float16_b
+    ):
+        return [False, True]
+    return [False]
+
+
+def _inject_nan_and_negative_zero_into_column(
+    src, tile_cnt, num_faces_r_dim, num_faces_c_dim, face_r_dim
+):
+    """Put NaN and -0.0 into rows of the column a COL broadcast reads (column 0 of each left face)."""
+    elements_per_tile = num_faces_r_dim * num_faces_c_dim * face_r_dim * 16
+    tiles = src[: tile_cnt * elements_per_tile].view(
+        tile_cnt, num_faces_r_dim, num_faces_c_dim, face_r_dim, 16
+    )
+    tiles[:, :, 0, 0::4, 0] = float("nan")
+    tiles[:, :, 0, 1::4, 0] = -0.0
+
+
+def _bf16_pack_rounding(tensor):
+    """The bf16 pack's rounding conversion: NaN becomes infinity of the same sign, -0.0 becomes +0.0."""
+    signed_inf = torch.where(torch.signbit(tensor), -torch.inf, torch.inf).to(
+        tensor.dtype
+    )
+    return torch.where(torch.isnan(tensor), signed_inf, tensor + 0.0)
+
+
 def get_perf_input_dimensions_bcast(dest_acc, tile_dimensions):
     """The tall dest-full matrix; the wide one runs identical linear work."""
     if tile_dimensions not in BCAST_PERF_TILE_DIMENSIONS:
@@ -160,6 +205,7 @@ def _run_unpack_bcast_test(
     loop_factor: int = 1,
     acc_to_dest=None,
     seed_broadcast_type=None,
+    exact_col_bcast: bool = False,
 ):
     """Unary broadcast of A, or with acc_to_dest set, a plain seed_broadcast_type pass of A followed by an
     acc_to_dest broadcast_type pass of B (sources/unpack_A_bcast_acc_to_dest_test.cpp).
@@ -188,6 +234,10 @@ def _run_unpack_bcast_test(
     )
     if acc_to_dest is not None:
         src_A, src_B = signed_cancelling_operands(src_A, src_B)
+    if exact_col_bcast:
+        _inject_nan_and_negative_zero_into_column(
+            src_A, tile_cnt_A, num_faces_r_dim, num_faces_c_dim, face_r_dim
+        )
 
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         BCAST_DEST_SYNC,
@@ -202,6 +252,7 @@ def _run_unpack_bcast_test(
     templates = [
         BROADCAST_TYPE(broadcast_type),
         DEST_SYNC(BCAST_DEST_SYNC),
+        EXACT_COL_BCAST(exact_col_bcast),
     ]
     if acc_to_dest is not None:
         templates += [
@@ -225,6 +276,11 @@ def _run_unpack_bcast_test(
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
             NUM_BLOCKS(num_blocks),
             LOOP_FACTOR(loop_factor),
+            generate_input_dim(
+                input_dimensions,
+                input_dimensions,
+                tile_dimensions=tile_dimensions,
+            ),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -287,6 +343,14 @@ def _run_unpack_bcast_test(
     # --- Assertions ------------------------------------------------------
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    if exact_col_bcast:
+        # Dst holds the NaN and -0.0 that MOVB2D keeps, but the bf16 pack rounds them before L1.
+        golden_bits = _bf16_pack_rounding(golden_tensor).view(torch.int16)
+        assert torch.equal(
+            golden_bits, res_tensor.view(torch.int16)
+        ), "Exact COL broadcast differs in bits"
+        return
+
     # acc_to_dest: a Float16_b sum rounds once (1 step); Bfp8_b stimuli sit on a 1/16 grid where every
     # sum is exact, and a non-accumulating broadcast copies exactly.
     max_ulp = None
@@ -319,6 +383,7 @@ def _run_unpack_bcast_test(
     tile_dimensions=get_valid_tile_dimensions_bcast,
     broadcast_type=get_valid_broadcast_types,
     input_dimensions=get_input_dimensions_bcast,
+    exact_col_bcast=get_valid_exact_col_bcast,
 )
 def test_unpack_bcast(
     formats,
@@ -326,9 +391,15 @@ def test_unpack_bcast(
     tile_dimensions,
     broadcast_type,
     input_dimensions,
+    exact_col_bcast,
 ):
     _run_unpack_bcast_test(
-        formats, dest_acc, tile_dimensions, broadcast_type, input_dimensions
+        formats,
+        dest_acc,
+        tile_dimensions,
+        broadcast_type,
+        input_dimensions,
+        exact_col_bcast=exact_col_bcast,
     )
 
 

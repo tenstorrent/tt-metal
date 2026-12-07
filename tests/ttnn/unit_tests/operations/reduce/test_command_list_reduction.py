@@ -17,7 +17,7 @@ ALPHA = 0.8
 
 @pytest.fixture
 def builder(device):
-    builder = ttnn.experimental.CommandListBuilder(device)
+    builder = ttnn.CommandListBuilder(device)
     yield builder
     if builder.is_recording:
         builder.__exit__(None, None, None)
@@ -63,7 +63,7 @@ def test_update_args_moves_accumulation_to_the_new_input(device, builder, comman
     input_a = to_device(device, torch_a)
     input_b = to_device(device, torch_b)
 
-    x = ttnn.experimental.CmdListParam(input_a, "x")
+    x = ttnn.CmdListParam(input_a, "x")
     with builder:
         out = op(**{keyword: x}, dim=-1)
     command_list = builder.build()
@@ -86,8 +86,8 @@ def test_update_args_moves_ema_input_and_preallocated_output(device, builder, co
     out_a = to_device(device, torch.zeros(EMA_SHAPE, dtype=torch.bfloat16))
     out_b = to_device(device, torch.zeros(EMA_SHAPE, dtype=torch.bfloat16))
 
-    x = ttnn.experimental.CmdListParam(input_a, "x")
-    out = ttnn.experimental.CmdListParam(out_a, "out")
+    x = ttnn.CmdListParam(input_a, "x")
+    out = ttnn.CmdListParam(out_a, "out")
     with builder:
         ttnn.ema(input_tensor=x, alpha=ALPHA, out=out)
     command_list = builder.build()
@@ -105,8 +105,8 @@ def test_update_args_moves_ema_input_and_preallocated_output(device, builder, co
 @skip_for_slow_dispatch()
 def test_ema_alpha_is_not_a_command_list_parameter(device, builder, command_lists):
     torch_a = torch.rand(EMA_SHAPE, dtype=torch.bfloat16)
-    x = ttnn.experimental.CmdListParam(to_device(device, torch_a), "x")
-    alpha = ttnn.experimental.CmdListParam(ALPHA, "alpha")
+    x = ttnn.CmdListParam(to_device(device, torch_a), "x")
+    alpha = ttnn.CmdListParam(ALPHA, "alpha")
     with builder:
         out = ttnn.ema(input_tensor=x, alpha=alpha)
     command_list = builder.build()
@@ -132,7 +132,7 @@ def test_update_args_moves_argmax_to_the_new_input(device, builder, command_list
     input_b = ttnn.from_torch(distinct_rows(shape, 1), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     expected_b = ttnn.to_torch(ttnn.argmax(input_b, dim=-1))
 
-    x = ttnn.experimental.CmdListParam(input_a, "x")
+    x = ttnn.CmdListParam(input_a, "x")
     with builder:
         out = ttnn.argmax(input_tensor=x, dim=-1)
     command_list = builder.build()
@@ -150,7 +150,7 @@ def test_update_args_moves_topk_to_the_new_input(device, builder, command_lists)
     input_b = to_device(device, distinct_rows(shape, 1))
     expected_values, expected_indices = (ttnn.to_torch(t) for t in ttnn.topk(input_b, k=32, dim=-1))
 
-    x = ttnn.experimental.CmdListParam(input_a, "x")
+    x = ttnn.CmdListParam(input_a, "x")
     with builder:
         values, indices = ttnn.topk(input_tensor=x, k=32, dim=-1)
     command_list = builder.build()
@@ -171,7 +171,7 @@ def test_topk_recording_is_rejected_when_the_multi_core_factory_is_selected(devi
     device_input = to_device(device, distinct_rows((1, 1, 32, 8192), 0).float() % 256)
     with builder:
         with expect_error(RuntimeError, "Command lists only support Metal 2.0 programs"):
-            ttnn.topk(input_tensor=ttnn.experimental.CmdListParam(device_input, "x"), k=32, dim=-1)
+            ttnn.topk(input_tensor=ttnn.CmdListParam(device_input, "x"), k=32, dim=-1)
 
 
 @skip_for_slow_dispatch()
@@ -199,7 +199,7 @@ def test_update_args_moves_sampling_to_the_new_input(device, builder, command_li
     # The same seed gives the same samples (see operations/reduce/test_sampling.py).
     expected_b = ttnn.to_torch(ttnn.sampling(values_b, indices, k=k, p=p, temp=temp, seed=seed))
 
-    x = ttnn.experimental.CmdListParam(values_a, "x")
+    x = ttnn.CmdListParam(values_a, "x")
     with builder:
         out = ttnn.sampling(input_values_tensor=x, input_indices_tensor=indices, k=k, p=p, temp=temp, seed=seed)
     command_list = builder.build()
@@ -228,7 +228,7 @@ def test_update_args_moves_moe_to_the_new_input(device, builder, command_lists):
     ttnn_expert_mask, ttnn_topk_mask = to_device(device, expert_mask), to_device(device, topk_mask)
     expected_b = ttnn.to_torch(ttnn.moe(input_b, ttnn_expert_mask, ttnn_topk_mask, k))
 
-    x = ttnn.experimental.CmdListParam(input_a, "x")
+    x = ttnn.CmdListParam(input_a, "x")
     with builder:
         out = ttnn.moe(input_tensor=x, expert_mask_tensor=ttnn_expert_mask, topk_mask_tensor=ttnn_topk_mask, k=k)
     command_list = builder.build()
