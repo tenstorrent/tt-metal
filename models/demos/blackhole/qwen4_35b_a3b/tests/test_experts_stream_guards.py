@@ -66,7 +66,9 @@ def test_pass2_gate_up_unwritten_act_pages_are_refused(expect_error):
 
 def test_pass2_down_cols_above_four_are_refused(expect_error):
     with expect_error(AssertionError):
-        cmm.DownStreamCmm(None, 4096, 512, 64, rows=8, readers=2)  # 8 columns per core do not fit DEST
+        cmm.DownStreamCmm(
+            None, 8192, 512, 64, rows=8, readers=2
+        )  # 16 columns per core do not fit DEST (8 FP32 tiles with SyncFull)
 
 
 def _t(dtype, layout, shape):
@@ -116,3 +118,68 @@ def test_pass2_down_tensor_guards(expect_error):
     dn.check_tensors(**ok)
     with expect_error(AssertionError, match="out"):
         dn.check_tensors(**{**ok, "out": _t(ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (32, 8 * 32))})
+
+
+# ---- K2a-2 audit-2 host guards (G2 rings, G3 / G4 trim, G5 dest-reuse CB pairing, G7 one Route)
+
+
+def _cb(index, dtype, page, pages, tile):
+    return ttnn.CBDescriptor(
+        total_size=page * pages,
+        core_ranges=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(
+                buffer_index=index, data_format=dtype, page_size=page, tile=ttnn.TileDescriptor(ttnn.Tile(tile))
+            )
+        ],
+    )
+
+
+def test_g2_rings(expect_error):
+    cmm._check_xg_rings([("XG_BUFS", "4")], 2, 64, 4 * 64, 8)  # the shipped rows-16 config
+    cmm._check_xg_rings([], 1, 64, 3 * 64, 4)  # rows 8: the kernel default depth 3
+    for defs, nblk, w, sc in (
+        ([("XG_BUFS", "3")], 2, 3 * 64, 8),  # odd ring with NBLK 2: straddles the ring end
+        ([("XG_BUFS", "4")], 2, 3 * 64, 8),  # define != CB size
+        ([("XG_BUFS", "4")], 2, 4 * 64, 7),  # cb_sc not a multiple of NBLK
+        ([], 1, 4 * 64, 4),  # NBLK 1, define absent: the default depth is 3
+    ):
+        with expect_error(AssertionError, "."):
+            cmm._check_xg_rings(defs, nblk, 64, w, sc)
+
+
+def test_g3_g4_trim(expect_error):
+    cmm._check_trim_route(9523, object(), False)  # device-side trim with a route
+    cmm._check_trim_route(0, None, False)  # no trim, host routing
+    cmm._check_trim_route(9523, None, True)  # host leg with pre-trimmed scores
+    for k, route, pre in ((9523, None, False), (9523, object(), True), (-1, object(), False)):
+        with expect_error(AssertionError, "."):
+            cmm._check_trim_route(k, route, pre)
+    with expect_error(AssertionError, "."):
+        cmm.GateUpStreamCmm(None, 2048, 512, 64, rows=8, readers=2, trim=0.99)  # K < 0
+    assert cmm.GateUpStreamCmm(None, 2048, 512, 64, rows=8, readers=2, trim=1 / 0.9910).trim_k == 9523
+
+
+def test_g5_dest_reuse_cbs(expect_error):
+    short = [8, 32]
+    a = _cb(0, ttnn.bfloat16, 512, 2, short)
+    cmm._check_dest_reuse_cbs(a, _cb(6, cmm.ACT_DTYPE, 512, 4, short))
+    for bad in (
+        _cb(6, ttnn.float32, 1024, 4, short),
+        _cb(6, ttnn.bfloat16, 512, 4, [4, 32]),
+        _cb(6, ttnn.bfloat16, 1024, 4, short),
+    ):
+        with expect_error(AssertionError, "."):
+            cmm._check_dest_reuse_cbs(a, bad)
+
+
+def test_g7_xd_needs_xgs_route(expect_error):
+    gu = cmm.GateUpStreamCmm(None, 2048, 512, 64, rows=8, readers=2)
+    dn = cmm.DownStreamCmm(None, 2048, 512, 64, rows=8, readers=2, gu=gu)
+    r1, r2 = object(), object()
+    gu.last_route = r1
+    with expect_error(AssertionError, "G7"):
+        dn.check_route_pairing(r2)
+    dn.check_route_pairing(r1)
+    gu.last_route = None
+    dn.check_route_pairing(None)

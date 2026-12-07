@@ -197,7 +197,9 @@ try:
     gu = cmm.GateUpStreamCmm(
         mesh, H, I, geo.local_experts, rows=R, readers=a.readers, trim=a.trim if a.route != "host" else 1.0
     )
-    dn = cmm.DownStreamCmm(mesh, H, I, geo.local_experts, rows=R, readers=a.readers)
+    dn = cmm.DownStreamCmm(
+        mesh, H, I, geo.local_experts, rows=R, readers=a.readers, gu=gu
+    )  # gu=: xd checks it gets xg's Route object (G7)
     w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0[0], w1[0], banks))
     w_dn = xs.to_stream_tensor(mesh, xs.down_layout(w2[0], banks))
     ident = cmm.identity_tile(mesh)
@@ -213,6 +215,13 @@ try:
     x_probe = x_t
     sh_t = up(torch.zeros(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT) if a.shared else None
     shk = {"shared": sh_t} if a.shared else {}
+    rec(
+        ev="bufs",
+        shared_addr=sh_t.buffer_address() if a.shared else None,
+        out_addr=out_t.buffer_address(),
+        distinct=(not a.shared) or sh_t.buffer_address() != out_t.buffer_address(),
+        trim_k=gu.trim_k,
+    )  # A1: shared and out are distinct DRAM interleaved buffers (asserted again in DownStreamCmm.check_tensors)
     gj_out = torch.Generator().manual_seed(21)
 
     def junk_out():
@@ -321,8 +330,15 @@ try:
         a.route != "host"
     ):  # moe_front-style routing shards: [1, 32, 8] uint16 / bf16, ONE core (not one of the op cores)
         busy = {(c.x, c.y) for c, *_ in list(gu.assignments) + list(dn.assignments)}
-        drain = next(
-            ttnn.CoreCoord(x, y) for x in range(12) for y in range(10) if (x, y) not in busy and x != a.exclude_col
+        drain = (
+            next(  # A1 / C2: x != y in NoC (virtual) coordinates, or a swapped x / y in the kernels would be invisible
+                ttnn.CoreCoord(x, y)
+                for x in range(12)
+                for y in range(10)
+                if (x, y) not in busy
+                and x != a.exclude_col
+                and (lambda c: int(c.x) != int(c.y))(mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)))
+            )
         )
         l1cfg = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -340,6 +356,7 @@ try:
         route = cmm.make_route(mesh, idx_l1, sc_l1, geo.local_lo)
         # audit C2: the drain core is no op core and its virtual (NoC) coordinates are logged (a swapped x / y is only visible when x != y)
         assert (drain.x, drain.y) not in busy, "the drain core must not be an op core"
+        assert route.drain_x != route.drain_y, "A1: the drain core's NoC x == y: a swapped x / y would not be seen"
         rec(
             ev="route_core",
             drain_logical=[drain.x, drain.y],
@@ -431,7 +448,10 @@ try:
                 poison()
             if dirty:
                 dirty()
-            gu(x_t, ids_t, sc_t, w_gu, ident, act_t, **rk)
+            hk = (
+                {"scores_pretrimmed": True} if (gu.trim_k and not rk) else {}
+            )  # the host leg: its scores tensor already carries trim_bits (A5 / G3)
+            gu(x_t, ids_t, sc_t, w_gu, ident, act_t, **rk, **hk)
             ttnn.synchronize_device(mesh)
             act_pages = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE * NB * (I // 32), TL * 32)
             row = dict(ev="cmm_pcc", case=name, call=rpt, active=A)
