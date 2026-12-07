@@ -562,7 +562,7 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
     }
     auto compute_ct = make_compute_ct(blocking, experts_per_chip, activations_are_row_major);
 
-    KernelDescriptor::Defines dataflow_defines{{"H_MCAST_POSTED", geo::H_MCAST_POSTED ? "1" : "0"}};
+    KernelDescriptor::Defines dataflow_defines;
     if (operation_arguments.fuse_bias) {
         dataflow_defines.emplace_back("FUSE_BIAS", "1");
     }
