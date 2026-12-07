@@ -43,9 +43,22 @@ device_fault_after() {
 }
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 place() { tt-device-mcp status 2>/dev/null | awk -v id="$1" '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 == id { print $1; f = 1; exit } END { if (!f) print "0 (running or ended)" }'; }
+flash_waiting() {  # ids of the jobs waiting in blx04's line whose command names flash (the broker's own job rows)
+  local id c s=
+  for id in $(tt-device-mcp status 2>/dev/null | awk '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 ~ /^[0-9]+$/ { print $2 }'); do
+    c=$(tt-device-mcp status -j "$id" 2>/dev/null | sed -n 's/^Command: //p' || true)
+    case "$c" in *[Ff][Ll][Aa][Ss][Hh]*) s="$s $id" ;; esac
+  done
+  echo $s
+}
 submit() {  # the submit script, and a note the moment the broker has the job
-  local out rc=0 id why
-  out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
+  local out rc=0 id why fl
+  # Coordinator's update of 09:57 PST 12-07 (message id 3774): the HyperFlow Flash jobs (labels that start with
+  # flash) go first among FastH3's: none of ours is submitted while one waits in line. One job of ours in line at most:
+  # this chain holds one job at a time and the task runs one chain at a time.
+  fl=$(flash_waiting || true)
+  if [ -n "$fl" ]; then out="flash job(s) $fl wait in blx04's line: task #1443 submits after them (message id 3774)"; rc=75
+  else out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?; fi
   printf '%s\n' "$out"
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
   if [ -n "$id" ]; then
