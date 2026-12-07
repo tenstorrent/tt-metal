@@ -45,4 +45,8 @@ void dump_tensor_flatbuffer(
     const std::string& file_name, const Tensor& tensor, DumpTensorMode mode = DumpTensorMode::DISTRIBUTED_GATHER);
 Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distributed::MeshDevice* device = nullptr);
 
+// Large loads onto a device read into pinned host buffers that the device keeps for the rest of the process, so later
+// loads skip pinning. This frees them, for example once a model has loaded its weights. A later load pins new ones.
+void release_load_staging(tt::tt_metal::distributed::MeshDevice& device);
+
 }  // namespace ttnn

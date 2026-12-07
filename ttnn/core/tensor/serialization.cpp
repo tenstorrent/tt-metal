@@ -131,4 +131,6 @@ Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distri
     return tensor;
 }
 
+void release_load_staging(tt::tt_metal::distributed::MeshDevice& device) { release_tensor_file_staging(device); }
+
 }  // namespace ttnn

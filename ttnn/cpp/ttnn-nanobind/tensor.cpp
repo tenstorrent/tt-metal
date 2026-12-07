@@ -731,6 +731,14 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
                 Load tensor to file using FlatBuffer format with inline file storage.
             )doc")
         .def(
+            "release_load_staging",
+            &release_load_staging,
+            nb::arg("device"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            R"doc(
+                Free the pinned host buffers that large device loads keep for reuse on this device.
+            )doc")
+        .def(
             "verify_shards_match_topology",
             &ttnn::verify_shards_match_topology,
             nb::arg("tensor"),

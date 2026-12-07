@@ -112,6 +112,7 @@ Core
    ttnn.get_optimal_worker_cores_for_sharded_tensor
    ttnn.load_tensor
    ttnn.reallocate
+   ttnn.release_load_staging
    ttnn.split_work_to_cores
    ttnn.to_device
    ttnn.to_dtype

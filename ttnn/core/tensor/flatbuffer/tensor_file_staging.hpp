@@ -27,4 +27,7 @@ namespace ttnn {
 std::optional<Tensor> load_tensor_file_staged(
     int fd, size_t file_size, std::string_view file_name, tt::tt_metal::distributed::MeshDevice* device);
 
+// Frees the host buffers kept for `device` by load_tensor_file_staged. A later load allocates and pins new ones.
+void release_tensor_file_staging(const tt::tt_metal::distributed::MeshDevice& device);
+
 }  // namespace ttnn
