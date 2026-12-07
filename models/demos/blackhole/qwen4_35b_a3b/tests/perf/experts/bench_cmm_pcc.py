@@ -98,6 +98,12 @@ ap.add_argument(
     help="mutant probe (audit N5 / A8): with --route both, rewrite the routing shards with another routing between the device-routed xg and xd calls (must FAIL the dev-vs-host compare, no hang)",
 )
 ap.add_argument(
+    "--max_cases",
+    type=int,
+    default=0,
+    help="run only the first N cases (a silicon rung starts with the smallest one: --edges_first --max_cases 1 = A = 1)",
+)
+ap.add_argument(
     "--time",
     type=int,
     default=0,
@@ -399,6 +405,8 @@ try:
             (f"active{n}",) + es.route_active(g, geo_r, n) + (geo.local_lo,)
             for n in [int(v) for v in a.actives.split(",") if v]
         ]
+    if a.max_cases:
+        cases = cases[: a.max_cases]
     for name, idx, scores, lo in cases:
         x = torch.randn(32, H, generator=g).to(torch.bfloat16)
         if not a.no_junk:
