@@ -1,41 +1,62 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_squeeze(input_tensor, dim) — torch.squeeze(x, dim) for one size-1 dim, bit-exact.
+"""g6_squeeze(input_tensor, dim=None) — answers every ttnn.squeeze call itself (Refinement 4).
 
-Plan "view" (Perf 1): under the storage condition (the output's pages are the input's pages in
-the same order, eval/prompts/g6_squeeze.txt "## Programs and storage") the call launches NO
-device program. validate() gates the call, then the output is the input's own device buffer under
-the squeezed shape (tt::tt_metal::view via ttnn._ttnn.tensor.experimental_tensor_view): metadata
-only, no allocation, no value moved or read, the input stays valid and unchanged. validate()
-refuses every call outside the storage condition, so this is the op's one path.
+Semantics (ttnn.squeeze's public contract, black-box): `dim` is None (squeeze every size-1 dim), an
+int, or a sequence of ints; every listed dim must lie in [-rank, rank-1] (rank 0 behaves as rank 1)
+and appear once, else RuntimeError; a listed dim whose size is not 1 is ignored. The result is the
+input under the squeezed shape, same dtype / layout / memory config.
 
-The host path is the whole cost of the call, so it avoids the slow pybind accessors measured in
-Perf 1 (iterating a ttnn.Shape: ~2 us; the view binding itself: ~3 us): shapes are indexed and
-re-ranked with Shape.to_rank, never converted to Python sequences on the hot path.
+Three plans, one per call (never more than one device program, never a native ttnn op):
+- "view"    (Perf 1): the output's pages are the input's pages in the same order — ROW_MAJOR with the
+            last dim unchanged, TILE with the last two dims unchanged, or a zero-volume tensor. No
+            program: the output is the input's own buffer under the new shape
+            (ttnn._ttnn.tensor.experimental_tensor_view). Covers every production case.
+- "gather"  : the last dim (ROW_MAJOR) or the last two dims (TILE) change, so pages must be rebuilt:
+            one generic_op program, reader gathers the needed bytes of each output page into L1,
+            writer stores whole pages. Modes: RM element gather, TILE row move, TILE column gather.
+- "host"    : a host-tensor input is answered on the host (stock returns a host tensor too).
 """
 
 from __future__ import annotations
+
+import operator
+from pathlib import Path
 
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-# BB-08: the plan is constant (one built regime).
+# BB-08: the plan is chosen per call (view when the storage condition holds — every production case).
 PLAN = "view"
+PLANS = ("view", "gather", "host")
 
-# Kept refusal (from the retired copy program, BB-05): a page must fit STAGE_DEPTH-deep in
-# STAGE_BUDGET_BYTES of L1. The view path stages nothing; the refusal is kept so the op refuses
-# exactly what it refused before.
-STAGE_BUDGET_BYTES = 1 << 20
-STAGE_DEPTH = 2
-_MAX_ALIGNED_PAGE = STAGE_BUDGET_BYTES // STAGE_DEPTH
+KERNEL_DIR = Path(__file__).parent / "kernels"
+
+# Gather-plan knobs (one source of truth; the kernels derive everything from the CT args below).
+RM_CHUNK_BYTES_MAX = 16 * 1024  # largest RM output chunk (one unit) staged in L1
+RM_CHUNK_ALIGN_BYTES = 64  # chunk boundaries stay 64 B multiples (DRAM / L1 write alignment)
+GATHER_SLOTS = 1024  # 64 B scratch slots per reader barrier (TILE column gather: one tile per barrier)
+OUT_CB_DEPTH = 2  # output-unit double buffer (reader assembles unit k+1 while writer stores unit k)
+_SLOT_BYTES = 64
 
 _DEVICE = ttnn.StorageType.DEVICE
-_DRAM = ttnn.BufferType.DRAM
-_INTERLEAVED = ttnn.TensorMemoryLayout.INTERLEAVED
 _TILE = ttnn.TILE_LAYOUT
 _view = ttnn._ttnn.tensor.experimental_tensor_view
+
+_MODE_RM_GATHER, _MODE_TILE_ROWS, _MODE_TILE_COL = 0, 1, 2
+_FMT = {ttnn.bfloat8_b: 1, ttnn.bfloat4_b: 2}
+_ESIZE = {
+    ttnn.bfloat16: 2,
+    ttnn.uint16: 2,
+    ttnn.float32: 4,
+    ttnn.int32: 4,
+    ttnn.uint32: 4,
+    ttnn.uint8: 1,
+}
+# The gather plan moves these dtypes; stock's page-rebuilding path refuses uint8 the same way.
+_GATHER_DTYPES = (ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.bfloat8_b, ttnn.bfloat4_b)
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +79,16 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
+    "dtype": [
+        ttnn.bfloat16,
+        ttnn.float32,
+        ttnn.bfloat8_b,
+        ttnn.bfloat4_b,
+        ttnn.int32,
+        ttnn.uint32,
+        ttnn.uint16,
+        ttnn.uint8,
+    ],
     "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
 }
 
@@ -75,53 +105,42 @@ EXCLUSIONS = []
 # ---------------------------------------------------------------------------
 
 
-def _canonical_dim(input_tensor, dim) -> int:
-    if isinstance(dim, bool) or not isinstance(dim, int):
-        raise ValueError(f"g6_squeeze: dim must be an int, got {type(dim).__name__}")
-    n = len(input_tensor.shape)
-    if not (-n <= dim < n):
-        raise ValueError(f"g6_squeeze: dim {dim} out of range [{-n}, {n - 1}] for rank {n}")
-    return dim + n if dim < 0 else dim
+def _dims_list(dim):
+    """`dim` as a list of ints (None -> None), with stock's argument-type refusals (TypeError)."""
+    if dim is None:
+        return None
+    if isinstance(dim, (list, tuple)):
+        return [_as_int(d) for d in dim]
+    return [_as_int(dim)]
 
 
-def _refuse_memory(mem):
-    if mem.buffer_type != _DRAM or mem.memory_layout != _INTERLEAVED:
-        raise ValueError(f"g6_squeeze: input_tensor must be DRAM interleaved, got {mem}")
+def _as_int(d):
+    """An int-like dim (int, bool, numpy integer); anything else is stock's TypeError."""
+    try:
+        return operator.index(d)
+    except TypeError:
+        raise TypeError(f"g6_squeeze(): incompatible function arguments: dim {d!r} is not an int") from None
 
 
-def _validate(input_tensor, dim, _DEVICE=_DEVICE, _DRAM_MC=ttnn.DRAM_MEMORY_CONFIG, _TILE=_TILE):
-    """Gate the call; return (canonical dim, input logical shape, rank, layout).
-
-    Hot path: every check below is one pybind accessor and a compare (Perf 1 host budget)."""
-    shape = input_tensor.shape
+def _squeezed_dims(shape, dim):
+    """Canonical, sorted set of dims to drop (stock: out-of-range / repeated -> RuntimeError)."""
     n = len(shape)
-    if type(dim) is int and -n <= dim < n:
-        d = dim + n if dim < 0 else dim
-    else:
-        d = _canonical_dim(input_tensor, dim)  # raises on a bad dim; accepts int subclasses
+    dims = _dims_list(dim)
+    if dims is None:
+        return [i for i in range(n) if shape[i] == 1]
+    r = max(n, 1)  # a rank-0 tensor takes dims as a rank-1 one
+    seen = set()
+    for d in dims:
+        if not (-r <= d < r):
+            raise RuntimeError(f"Dimension out of range (expected to be in range of [{-r},{r - 1}], but got {d})")
+        c = d + r if d < 0 else d
+        if c in seen:
+            raise RuntimeError(f"dim {c} appears multiple times in the list of dims")
+        seen.add(c)
+    return sorted(c for c in seen if c < n and shape[c] == 1)
 
-    if input_tensor.storage_type() != _DEVICE:
-        raise ValueError("g6_squeeze: input_tensor must be on device")
-    mem = input_tensor.memory_config()
-    if mem != _DRAM_MC:  # one compare on the hot path; the field check decides otherwise
-        _refuse_memory(mem)
 
-    if n < 3 or n > 5:
-        raise ValueError(f"g6_squeeze: rank must be 3..5, got {n}")
-    if shape[d] != 1:
-        raise ValueError(f"g6_squeeze: dim {dim} has size {shape[d]}, not 1")
-
-    layout = input_tensor.layout
-    # Storage condition: the output's pages are the input's pages in the same order.
-    if d >= n - (2 if layout == _TILE else 1):
-        raise ValueError(
-            f"g6_squeeze: squeezing dim {d} of a rank-{n} {layout} tensor changes its page layout "
-            "(storage condition fails)"
-        )
-
-    # Registry gate. Equivalent to projecting INPUT_TAGGERS over the scenario: tag_layout is the
-    # scenario's layout, and EXCLUSIONS is matched on the same (dtype, layout) axes.
-    dtype = input_tensor.dtype
+def _registry_gate(dtype, layout):
     if dtype not in SUPPORTED["dtype"]:
         raise UnsupportedAxisValue(f"g6_squeeze: dtype={dtype!r} not in SUPPORTED {SUPPORTED['dtype']}")
     if layout not in SUPPORTED["layout"]:
@@ -132,27 +151,231 @@ def _validate(input_tensor, dim, _DEVICE=_DEVICE, _DRAM_MC=ttnn.DRAM_MEMORY_CONF
             if all(axes.get(k) == v for k, v in exc.items()):
                 raise ExcludedCell(f"g6_squeeze: unsupported combination (refinement candidate): {exc}")
 
-    if input_tensor.buffer_aligned_page_size() > _MAX_ALIGNED_PAGE:
-        raise ValueError(
-            f"g6_squeeze: page of {input_tensor.buffer_aligned_page_size()} B cannot be staged "
-            f"{STAGE_DEPTH}-deep in {STAGE_BUDGET_BYTES} B of L1"
+
+def validate(input_tensor, dim=None):
+    """Gate the call; return the sorted canonical dims that are dropped."""
+    if not isinstance(input_tensor, ttnn.Tensor):
+        raise TypeError(f"g6_squeeze(): incompatible function arguments: input_tensor of type {type(input_tensor)}")
+    shape = input_tensor.shape
+    dropped = _squeezed_dims([shape[i] for i in range(len(shape))], dim)
+    _registry_gate(input_tensor.dtype, input_tensor.layout)
+    return dropped
+
+
+# ---------------------------------------------------------------------------
+# Plans
+# ---------------------------------------------------------------------------
+
+
+def _last2(dims):
+    """(H, W) of a logical shape list, rank < 2 padded with leading 1s."""
+    d = [1, 1] + list(dims)
+    return d[-2], d[-1]
+
+
+def _padded(out_dims, layout, tile):
+    if layout == _TILE:
+        th, tw = tile
+        d = list(out_dims) if len(out_dims) >= 2 else ([1] * (2 - len(out_dims)) + list(out_dims))
+        d[-2] = -(-d[-2] // th) * th
+        d[-1] = -(-d[-1] // tw) * tw
+        return d
+    return list(out_dims) if out_dims else [1]
+
+
+def _is_view(in_dims, out_dims, layout):
+    vol = 1
+    for s in in_dims:
+        vol *= s
+    if vol == 0:
+        return True
+    if layout == _TILE:
+        return _last2(in_dims) == _last2(out_dims)
+    return _last2(in_dims)[1] == _last2(out_dims)[1]
+
+
+def _work_split(device, units):
+    grid = device.compute_with_storage_grid_size()
+    _, all_cores, g1, g2, n1, n2 = ttnn.split_work_to_cores(grid, units, row_wise=True)
+    assignment, start = [], 0
+    for group, per_core in ((g1, n1), (g2, n2)):
+        if per_core == 0:
+            continue
+        for core in ttnn.corerange_to_cores(group, None, True):
+            assignment.append((core, start, per_core))
+            start += per_core
+    return all_cores, assignment
+
+
+def _gather_program(x, out, in_dims, out_dims):
+    """One program: reader gathers each output unit into L1, writer stores it (see kernel headers)."""
+    device = x.device()
+    dtype, layout = x.dtype, x.layout
+    fmt = _FMT.get(dtype, 0)
+    esize = _ESIZE.get(dtype, 2)  # bfp: the column gather assembles bfloat16 tiles
+    H_in, W_in = _last2(in_dims)
+    H_out, W_out = _last2(out_dims)
+    vol = 1
+    for s in out_dims:
+        vol *= s
+    p = [0] * 6
+    if layout == _TILE:
+        unit_bytes = out.buffer_aligned_page_size()
+        units = out.buffer_num_pages()
+        Ht_out, Wt_out = -(-H_out // 32), -(-W_out // 32)
+        if W_out == W_in:  # H == 1 squeezed: row move
+            mode = _MODE_TILE_ROWS
+            p[:3] = [Wt_out, Ht_out, H_out]
+        else:  # W == 1 squeezed: column gather
+            mode = _MODE_TILE_COL
+            p[:6] = [W_out, Wt_out, H_out, Ht_out, H_in, -(-H_in // 32)]
+        writer_p = [0, unit_bytes, esize, 0, 0, 1, 1, 1]
+    else:  # ROW_MAJOR, input last dim 1 squeezed
+        mode = _MODE_RM_GATHER
+        sticks = vol // W_out
+        grid = device.compute_with_storage_grid_size()
+        cores = grid.x * grid.y
+        align_e = RM_CHUNK_ALIGN_BYTES // esize
+        # Coarsest chunk that fills the grid, capped by the L1 staging budget.
+        want = -(-(W_out * sticks) // cores)
+        chunk = min(-(-max(want, 1) // align_e) * align_e, RM_CHUNK_BYTES_MAX // esize)
+        page_e = out.buffer_page_size() // esize  # W_out, or the shard width of a width-sharded output
+        ppr = -(-W_out // page_e)
+        if chunk >= W_out:
+            chunk = W_out
+        if ppr > 1:  # a chunk must not cross an output page
+            chunk = page_e
+        cps = -(-W_out // chunk)
+        units = sticks * cps
+        unit_bytes = -(-chunk * esize // 16) * 16
+        p[:3] = [W_out, chunk, cps]
+        writer_p = [1, unit_bytes, esize, W_out, chunk, cps, page_e, ppr]
+
+    all_cores, assignment = _work_split(device, units)
+    slots = GATHER_SLOTS
+    cbs = [
+        ttnn.CBDescriptor(
+            total_size=OUT_CB_DEPTH * unit_bytes,
+            core_ranges=all_cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=dtype, page_size=unit_bytes)],
+        ),
+        ttnn.CBDescriptor(
+            total_size=(slots + 1) * _SLOT_BYTES,
+            core_ranges=all_cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.uint8, page_size=(slots + 1) * _SLOT_BYTES)
+            ],
+        ),
+    ]
+    bfp_pack = mode == _MODE_TILE_COL and fmt != 0  # decode to bfloat16, packer re-blocks to bfp
+    if bfp_pack:
+        gathered_bytes = 32 * 32 * 2
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=OUT_CB_DEPTH * gathered_bytes,
+                core_ranges=all_cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=2, data_format=ttnn.bfloat16, page_size=gathered_bytes)
+                ],
+            )
         )
-    return d, shape, n, layout
+    reader_ct = [mode, fmt, esize, unit_bytes, *p, slots]
+    reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    writer_ct = list(writer_p)
+    writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    in_addr, out_addr = x.buffer_address(), out.buffer_address()
+    for core, start, n in assignment:
+        reader_rt[core.x][core.y] = [in_addr, start, n]
+        writer_rt[core.x][core.y] = [out_addr, start, n]
+        compute_rt[core.x][core.y] = [n]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_squeeze_gather_reader.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=reader_ct,
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "g6_squeeze_unit_writer.cpp"),
+            core_ranges=all_cores,
+            compile_time_args=writer_ct,
+            runtime_args=writer_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+    ]
+    if bfp_pack:
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "g6_squeeze_bfp_pack.cpp"),
+                core_ranges=all_cores,
+                compile_time_args=[],
+                runtime_args=compute_rt,
+                config=ttnn.ComputeConfigDescriptor(),
+            )
+        )
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
-def validate(input_tensor, dim) -> int:
-    """Gate the call; return the canonical dim."""
-    return _validate(input_tensor, dim)[0]
+def _sharded_out_mem(x, mem, in_dims, out_dims):
+    """Output memory config of a page-rebuilding squeeze of a sharded input (stock's rule, black-box).
+
+    The output is spread evenly over the input's grid on the sharded axis: HEIGHT -> shard height
+    ceil(H / cores), full width; WIDTH -> full height, ceil(W / cores); BLOCK -> per grid axis, and
+    the grid shrinks to the shards used (H, W: the output's 2D padded height and width; TILE shard
+    dims round up to whole tiles). A shard spanning the full height is labelled WIDTH_SHARDED."""
+    ss = mem.shard_spec
+    rnd = (lambda v: -(-v // 32) * 32) if x.layout == _TILE else (lambda v: v)
+    H_out, W_out = _last2(out_dims)
+    full_w = rnd(W_out)
+    full_h = rnd(H_out)
+    for s in out_dims[:-2]:
+        full_h *= s
+    grid = ss.grid
+    kind = mem.memory_layout
+    if kind == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        box = grid.bounding_box()
+        gx, gy = box.end.x - box.start.x + 1, box.end.y - box.start.y + 1
+        if ss.orientation != ttnn.ShardOrientation.ROW_MAJOR:
+            gx, gy = gy, gx
+        out_h, out_w = rnd(-(-full_h // gy)), rnd(-(-full_w // gx))
+        ny, nx = -(-full_h // out_h), -(-full_w // out_w)
+        if ss.orientation != ttnn.ShardOrientation.ROW_MAJOR:
+            nx, ny = ny, nx
+        grid = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(box.start, ttnn.CoreCoord(box.start.x + nx - 1, box.start.y + ny - 1))}
+        )
+    else:
+        cores = grid.num_cores()
+        if kind == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            out_h, out_w = rnd(-(-full_h // cores)), full_w
+        else:
+            out_h, out_w = full_h, rnd(-(-full_w // cores))
+        kind = ttnn.TensorMemoryLayout.WIDTH_SHARDED if out_h >= full_h else ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    return ttnn.MemoryConfig(kind, mem.buffer_type, ttnn.ShardSpec(grid, [out_h, out_w], ss.orientation))
 
 
-def _drop_dim(shape, n, d):
-    """`shape` without its size-1 dim d, as a ttnn.Shape (no Python iteration of the Shape)."""
-    if d:
-        for i in range(d):
-            if shape[i] != 1:
-                return ttnn.Shape([shape[i] for i in range(n) if i != d])
-    # Every dim up to and including d is 1: dropping d == dropping one leading 1.
-    return shape.to_rank(n - 1)
+def _gather(x, in_dims, out_dims):
+    dtype = x.dtype
+    if dtype not in _GATHER_DTYPES:
+        raise RuntimeError("Can only work with bfloat16/float32 or int32/uint32 tensors")
+    if x.layout == _TILE and list(x.tile.tile_shape) != [32, 32]:
+        # Known gap (Refinement 4 changelog): the gather kernels assume 32x32 tiles / 16x16 faces.
+        raise RuntimeError(f"g6_squeeze: page-rebuilding squeeze of a {list(x.tile.tile_shape)} tile tensor")
+    mem = x.memory_config()
+    if mem.is_sharded():
+        mem = _sharded_out_mem(x, mem, in_dims, out_dims)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(out_dims), dtype, x.layout, x.device(), mem)
+    return ttnn.generic_op([x, out], _gather_program(x, out, in_dims, out_dims))
+
+
+def _host(x, out_dims):
+    t = ttnn.to_torch(x)
+    kwargs = {"dtype": x.dtype, "layout": x.layout}
+    if x.layout == _TILE:
+        kwargs["tile"] = x.tile
+    return ttnn.from_torch(t.reshape(out_dims), **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -160,14 +383,42 @@ def _drop_dim(shape, n, d):
 # ---------------------------------------------------------------------------
 
 
-def g6_squeeze(input_tensor: ttnn.Tensor, dim: int) -> ttnn.Tensor:
-    d, shape, n, layout = _validate(input_tensor, dim)
-    # Logical: dim d dropped. Padded: ROW_MAJOR = logical; TILE = the input's padded shape without
-    # dim d (last two dims rounded up to whole tiles; d lies outside them by the storage condition).
-    if d == 0:  # every production case but one: dropping a leading 1
-        logical = shape.to_rank(n - 1)
-        padded = input_tensor.padded_shape.to_rank(n - 1) if layout == _TILE else logical
-    else:
-        logical = _drop_dim(shape, n, d)
-        padded = _drop_dim(input_tensor.padded_shape, n, d) if layout == _TILE else logical
-    return _view(input_tensor, logical, padded)
+def _leading_ones(shape, d):
+    for i in range(d):
+        if shape[i] != 1:
+            return False
+    return True
+
+
+def g6_squeeze(input_tensor: ttnn.Tensor, dim=None) -> ttnn.Tensor:
+    # Hot path (every production case, Perf 1 host budget): one int dim of size 1, all dims up to it
+    # equal to 1, outside the page dims -> drop a leading 1 with Shape.to_rank, no Shape iteration.
+    if type(dim) is int and type(input_tensor) is ttnn.Tensor:
+        shape = input_tensor.shape
+        n = len(shape)
+        if -n <= dim < n and input_tensor.storage_type() == _DEVICE:
+            d = dim + n if dim < 0 else dim
+            layout = input_tensor.layout
+            if shape[d] == 1 and d < n - (2 if layout == _TILE else 1) and _leading_ones(shape, d):
+                _registry_gate(input_tensor.dtype, layout)
+                logical = shape.to_rank(n - 1)
+                padded = input_tensor.padded_shape.to_rank(n - 1) if layout == _TILE else logical
+                return _view(input_tensor, logical, padded)
+    dropped = validate(input_tensor, dim)
+    shape = input_tensor.shape
+    n = len(shape)
+    on_device = input_tensor.storage_type() == _DEVICE
+    if not dropped:  # identity: the input's own buffer under its own shape
+        if not on_device:
+            return _host(input_tensor, [shape[i] for i in range(n)])
+        return _view(input_tensor, shape, input_tensor.padded_shape)
+    layout = input_tensor.layout
+    in_dims = [shape[i] for i in range(n)]
+    drop = set(dropped)
+    out_dims = [in_dims[i] for i in range(n) if i not in drop]
+    if not on_device:
+        return _host(input_tensor, out_dims)
+    if _is_view(in_dims, out_dims, layout):
+        tile = input_tensor.tile.tile_shape if layout == _TILE else None
+        return _view(input_tensor, ttnn.Shape(out_dims), ttnn.Shape(_padded(out_dims, layout, tile)))
+    return _gather(input_tensor, in_dims, out_dims)

@@ -124,26 +124,23 @@ def test_g6_squeeze_input_unchanged(device):
 
 
 def test_g6_squeeze_refusals(device, expect_error):
-    def _expect_refusal(fn):
-        # Any message: the spec names only the exception types.
-        with expect_error((ValueError, RuntimeError), ""):
-            fn()
+    """Refinement 4: the op refuses exactly what stock ttnn.squeeze refuses, with the same kind."""
 
     torch.manual_seed(42)
     x = _to_device(torch.randn((1, 1, 32, 2560), dtype=torch.bfloat16), TILE, device)
-    _expect_refusal(lambda: g6_squeeze(x, 2))  # size 32, not 1
-    _expect_refusal(lambda: g6_squeeze(x, 4))  # out of range
-    _expect_refusal(lambda: g6_squeeze(x, -5))  # out of range
-    _expect_refusal(lambda: g6_squeeze(x, 0.0))  # not an int
+    with expect_error(RuntimeError, "Dimension out of range"):
+        g6_squeeze(x, 4)
+    with expect_error(RuntimeError, "Dimension out of range"):
+        g6_squeeze(x, -5)
+    with expect_error(RuntimeError, "appears multiple times"):
+        g6_squeeze(x, [0, -4])
+    with expect_error(TypeError, ""):
+        g6_squeeze(x, 0.0)  # not an int
 
+    # Calls Phase 0 refused and stock answers: now answered, same shape as stock.
     x2 = _to_device(torch.randn((1, 2560), dtype=torch.bfloat16), RM, device)
-    _expect_refusal(lambda: g6_squeeze(x2, 0))  # rank 2
-
     x_rm = _to_device(torch.randn((2, 4, 1), dtype=torch.bfloat16), RM, device)
-    _expect_refusal(lambda: g6_squeeze(x_rm, 2))  # drops the last dim: storage condition fails
-
     x_l1 = _to_device(torch.randn((1, 1, 32, 64), dtype=torch.bfloat16), TILE, device, ttnn.L1_MEMORY_CONFIG)
-    _expect_refusal(lambda: g6_squeeze(x_l1, 0))  # not DRAM interleaved
-
     x_host = ttnn.from_torch(torch.randn((1, 1, 32, 64), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=TILE)
-    _expect_refusal(lambda: g6_squeeze(x_host, 0))  # not on device
+    for t, d in ((x, 2), (x2, 0), (x_rm, 2), (x_l1, 0), (x_host, 0)):
+        assert tuple(g6_squeeze(t, d).shape) == tuple(ttnn.squeeze(t, d).shape)

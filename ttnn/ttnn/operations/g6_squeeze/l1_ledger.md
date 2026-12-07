@@ -53,3 +53,15 @@ Totals per call (per device): DRAM read `P·A`, DRAM write `P·A` (c1: 12 582 91
 - **Disjoint lifetime**: single CB. No pairs.
 - **Bounds**: every symbol is bounded; the total is closed-form and capped by `STAGE_BUDGET_BYTES`.
 - **Traffic**: 1 read + 1 write per page, as implemented. Cheapest split (R-view, 0 crossings) is a `deferred` regime row with a positive reason (no legal Python route to a metadata view that is not a ttnn op call; lead question Q1).
+
+## Refinement 4 — gather program (page-rebuilding squeezes only; the view plan uses 0 B of L1)
+
+| CB | Index | Producer → consumer | Size | Shares with / why not |
+|----|-------|---------------------|------|-----------------------|
+| `cb_out_units` | 0 | reader (plain) or compute (bfp column gather) → writer | `OUT_CB_DEPTH (2) · unit_bytes` — one output tile (≤ 4 KiB fp32), or one RM chunk (≤ `RM_CHUNK_BYTES_MAX` = 16 KiB) | Packed into directly (it is the destination page); depth 2 so the reader assembles unit k+1 while the writer stores unit k. |
+| `cb_scratch` (reader-private) | 1 | reader only (raw scratch, never pushed) | `(GATHER_SLOTS + 1) · 64` = 65 600 B | Holds the in-flight NoC reads of one barrier batch (BH DRAM reads need src ≡ dst mod 64, so bytes land in 64 B-aligned slots and are RISC-copied into the unit). Cannot alias `cb_out_units`: the unit is being assembled from it. |
+| `cb_gathered` | 2 | reader → compute (bfp column gather only) | `2 · 2048` B (bfloat16 tiles) | Only exists for bfloat8_b/bfloat4_b column gathers: the reader decodes elements to bfloat16, the packer re-blocks them into bfp in `cb_out_units`. |
+
+Peak per core ≈ 65.6 KiB + 2·16 KiB (+ 4 KiB bfp) ≤ 102 KiB.
+
+Data movement (gather plan): every output page written once (DRAM/L1 write = output bytes). Reads: TILE row move — one read per (source tile, face) of one face row (H_in = 1 makes the input mostly padding, reads only the valid row); TILE column gather — one read per contiguous run of rows inside one source-tile face; RM gather — one read per input page (each page holds one element). Cross-core: 0 (sharded inputs/outputs are reached through TensorAccessor).
