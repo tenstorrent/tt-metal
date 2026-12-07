@@ -122,7 +122,7 @@ struct operation_attributes_t {
     uint32_t index_cache_num_layers{1};
     uint32_t index_cache_layer_idx{0};
     // block_max_output only: the maxima are produced only for dispatches whose valid length (in whole tiles) is at
-    // least this, the length from which their consumer reads them (0: always). Hashed (a compile-time argument).
+    // least this, the length from which their consumer reads them (0: always). NOT hashed: a runtime arg.
     uint32_t block_max_from_length{0};
     // Runtime KV length: the valid prefix this dispatch (rest masked). NOT hashed, so growing kv_len <= T
     // reuses ONE program. grid/work-split/output width stay keyed on the hashed T. nullopt == T.

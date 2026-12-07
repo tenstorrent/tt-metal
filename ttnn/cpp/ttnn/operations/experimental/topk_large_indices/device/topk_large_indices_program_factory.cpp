@@ -95,7 +95,7 @@ void set_runtime_args(
         runtime_args.search_len;
     // The row assignment depends on the row count and, through the column split, on the chunk count. It uses the
     // physical width, as in metadata mode: the kernels bound each row (or half row) by search_len on the device, so
-    // a new valid_length changes only the common args above, not every core's (#66654). A two-level program also
+    // a new valid_length changes only the common args above, not every core's. A two-level program also
     // picks its mode on device, so both modes share this assignment.
     const uint32_t input_width = input.logical_shape()[-1];
     const uint32_t num_chunks = tt::div_up(input_width, shared.llk_k);

@@ -255,6 +255,14 @@ static_assert(
                        block_max_row_bytes >= k_tiles_per_unit * sizeof(uint16_t) + NOC_DRAM_WRITE_ALIGNMENT_BYTES - 2),
     "indexer_score: block maxima scratch pitch");
 
+// Waits for this RISC's stores to L1, the last of them to the word at `addr`, to land before the NoC reads them: the
+// fence drains the store queue, L1 serves the load after the stores, and using the loaded value waits for the load.
+inline __attribute__((always_inline)) void wait_l1_store(uint32_t addr) {
+    asm volatile("fence" ::: "memory");
+    uint32_t value = *reinterpret_cast<const volatile uint32_t*>(addr & ~3u);
+    asm volatile("mv %0, %0" : "+r"(value) : : "memory");
+}
+
 /** Write one q-row's block maxima: run i is the strip's tiles from runs.col[i], whose maxima go to entries from
  *  runs.logical[i], runs.width[i] of them. */
 template <typename MaxAcc>
@@ -274,6 +282,9 @@ inline void write_block_maxima(Noc noc, const MaxAcc& max_acc, uint32_t page_row
                 row[i] = src[(runs.col[run] + i) * POOL_TILE_HW + datum];
             }
         }
+        wait_l1_store(
+            scratch_addr + (tt::constants::TILE_HEIGHT - 1) * block_max_row_bytes + lead +
+            (runs.width[run] - 1) * sizeof(uint16_t));
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
             noc.async_write<out_opts>(
                 CoreLocalMem<uint32_t>(scratch_addr + rr * block_max_row_bytes + lead),
@@ -398,10 +409,12 @@ void kernel_main() {
                 runs.single(k_tile0, valid_w);
             }
             // Below the length from which the maxima are read, compute pushes none (see block_max_from_length).
-            if (block_max_out && kv_len_tiles >= block_max_from_tiles) {
-                for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
-                    write_block_maxima(
-                        noc, max_acc, (group * q_tiles_per_unit + q_row) * tt::constants::TILE_HEIGHT, runs);
+            if constexpr (block_max_out) {
+                if (kv_len_tiles >= block_max_from_tiles) {
+                    for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
+                        write_block_maxima(
+                            noc, max_acc, (group * q_tiles_per_unit + q_row) * tt::constants::TILE_HEIGHT, runs);
+                    }
                 }
             }
             for (uint32_t g = 0; g < num_out_groups; ++g) {

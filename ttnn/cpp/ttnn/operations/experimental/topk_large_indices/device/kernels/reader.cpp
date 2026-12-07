@@ -81,7 +81,7 @@ __attribute__((noinline)) void gather_read(uint32_t src, uint32_t dst, uint32_t 
 }
 
 // At most gather_ring of the gather's DRAM reads in flight: read i takes transaction id i % gather_ring + 1 once read
-// i - gather_ring, its id's last, has landed. Measured best of 2, 4, 8 and an unbounded queue.
+// i - gather_ring, its id's last, has landed.
 constexpr uint32_t gather_ring = 4;
 __attribute__((noinline)) void gather_dram_read(
     uint32_t src, uint32_t dst, uint32_t bytes, uint8_t noc_id, uint32_t i) {
