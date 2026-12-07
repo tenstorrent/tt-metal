@@ -75,7 +75,7 @@ for f in $WEIGHTS $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
   $ENC $MINIMAX_H3_LOWRES_UPSCALER \
-  $T1418_CASES $T1418_FRAMES/ex4-first.png $T1418_FRAMES/ex4-last.png $T1418_SAMPLER $TT_METAL_CACHE; do
+  $T1418_CASES $T1418_FRAMES/ex4-first.png $T1418_FRAMES/ex4-last.png $T1418_FRAMES/ex1-first.png $T1418_FRAMES/ex6-first.png $T1418_SAMPLER $TT_METAL_CACHE; do
   [ -e "$f" ] || { echo "T1418_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1418_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }

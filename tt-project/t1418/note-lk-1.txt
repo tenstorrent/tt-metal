@@ -1,0 +1,9 @@
+ROWS mystic-chili locked-text (1/3). task #1418, blx04 job 508, tree ltx-rt f0920c13c067, rendered 12-07. Our Mystic 8 on Chili's locked text as a first+last request (arm LK) is as steady as Chili's locked clips on all 7 lines of the rule hashed before the frames (K1-K7), seeds 44 / 42 / 43:
+K1 sign flicker, mean: ours 0.517, Chili 0.593
+K2 leaves flicker, mean: 0.357, Chili 0.433
+K3 fur flicker, mean: 0.920, Chili 1.617
+K4 background kept (kept_min): 0.752 / 0.754 / 0.753, Chili 0.625 / 0.629 / 0.625
+K5 near copies 0 % each seed; largest whole-frame change 3.7 / 4.0 / 4.6 (line: under 10), Chili 4.1 / 12.1 / 4.9
+K6 camera path px/s: 0.14 / 0.15 / 0.13, Chili 0.51 / 1.07 / 0.46
+K7 looks at frames 24, 120, 200 and the last, three seeds: sign, flowers and product board stay, the last frame meets the last picture, no new artifact.
+Same start noise as our earlier clips per seed, 8 forwards, 0 warnings. Export: x264 crf 17, no filter on either side (Chili's clips decoded and encoded again the same way). Table: /home/smarton/fasth3/private/mystic-chili/rows/LOCKED.txt

@@ -1,0 +1,46 @@
+RULE-1418-ADDENDUM-CONTROL (task 1418, written 05:33 PST 12-07, before any clip of the scenes it names is rendered)
+
+Why. Coordinator updates of 03:50 and 04:30 PST 12-07: the rows so far name the request text as the cell (the
+hedgehog text asks for plant shelving that its start picture does not show; arm S repaints the sign wall, arms N and
+NT with the clause cut keep it). The control: the same served recipe on a scene whose text agrees with its picture,
+and on a motion scene. "If S keeps the background there, the text reading holds; if not, post rows, the coordinator
+decides."
+
+Scenes (both from the project's existing scene files; pictures 1344x768, used as they are):
+  ex1  the still scene whose text agrees with its picture: the FreshMart owl. Text: case ex1 of
+       /home/smarton/fasth3/data/t1117/cases.json (1336 characters, sha256 7a25fef858ea...6e46e): owl mascot, white
+       delivery hatchback, grey facade, green awning, sliding glass doors, "The camera holds a steady, static wide
+       shot". Picture: /home/smarton/fasth3/data/t1386/frames/ex1-first.png (sha256 6b25d566dfb6...eaa74), which
+       shows each of those things.
+  ex6  the motion scene: the woman and the yak, hand-held camera slowly orbiting (task 1409's orbit scene). Text:
+       case ex6 of /home/smarton/fasth3/data/t1409/cases.json (2317 characters, sha256 1be8335db9aa...bce5).
+       Picture: /home/smarton/fasth3/data/t1409/frames/ex6-first.png (sha256 83e59e3561a1...695f). Its text also
+       describes its picture (woman on a rock, white yak, blue backpack, stone building, snow peaks).
+
+Arm. S exactly as served for Mystic (label mys = v1tm025, tree f0920c13c067, res_multistep over the tree's Euler
+loop, 8 forwards, shift 12, one pass, the prompt as text alone on the start-picture job), 10 s 1344x768, seeds 44,
+42, 43. One blx04 job, 600 s, preemptable. Nothing but the scene differs from arm S of the hedgehog; the record's
+start-noise sha256 is given beside arm S's of the same seed (same shape and seed: expected equal).
+
+Measures (run in place with -I, on the raw export of the base rows' command): bgkept.py (kept_25 .. kept_100,
+kept_min), the largest whole-frame |frame - previous| with its frame (C1, from the near-copy measure on the lossless
+frames), the near-copy share, swim.py (cam_px_s), cadence.py. first.py, the fur window and dark.py are boxes of the
+hedgehog picture: not run on these scenes.
+
+Lines.
+  X1  ex1, each seed: C1 under 10 (no one-frame cut; hedgehog arm S seed 44 read 28.5 at its cut, every clip
+      without a cut 8.4 or less).
+  X2  ex1, each seed: kept_min at or above 0.50 (hedgehog: repainted walls read 0.14 to 0.23, kept walls 0.65 to
+      0.85), and on the look (frames 0, 120, 200, 242) the facade, the sign and the awning of the start picture are
+      still there.
+  X3  ex6, each seed: C1 under 10, and on the look the building, the yak and the peaks of the start picture are the
+      same things seen from a camera that moved. kept_min is given but is no line on ex6: bgkept.py fits zoom and
+      shift only, and an orbit is neither, so a low figure there is judged by the look.
+Reading. X1 and X2 hold on all three seeds: served S keeps the background of a scene whose text agrees with its
+picture, so the text reading of the hedgehog holds. One or more misses: the rows and looks are posted and the
+coordinator decides; I name which seed and what the look shows. X3 is reported beside them; a cut or a swapped
+background on ex6 is named as a finding against the text reading.
+
+No code lands from this control. Seen before this was hashed: the two start pictures and the two texts (to choose
+the scenes); no clip of served Mystic on either scene exists on the host (task 1409 rendered ex6 with the two-pass
+arms H14 and H4x only).

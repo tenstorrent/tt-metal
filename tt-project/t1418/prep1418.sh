@@ -27,6 +27,13 @@ for p in "first fa775f75695ceac3a41b5248808690089600e5eb3661428791af86c8fcee7ba9
   cmp $D/t1386/frames/ex4-$1.png $R/frames/ex4-$1.png
   [ "$(sha256sum < $R/frames/ex4-$1.png | cut -d' ' -f1)" = "$2" ] || { echo "T1418_INPUT picture ex4-$1 is not the rule's"; exit 2; }
 done
+# control scenes (RULE-1418-ADDENDUM-CONTROL): the owl ex1 (task 1386's staged picture) and the orbit scene ex6 (task 1409's)
+for p in "ex1 t1386 6b25d566dfb606bb57253282015c1f5a2a4c0d4e61b4b1269b323d0f143eaa74" "ex6 t1409 83e59e3561a1dcbfc236971ddc581728006682d990ebfd05063bca8e21bb695f"; do
+  set -- $p
+  [ -e $R/frames/$1-first.png ] || cp --reflink=auto $D/$2/frames/$1-first.png $R/frames/$1-first.png
+  cmp $D/$2/frames/$1-first.png $R/frames/$1-first.png
+  [ "$(sha256sum < $R/frames/$1-first.png | cut -d' ' -f1)" = "$3" ] || { echo "T1418_INPUT picture $1-first is not the rule's"; exit 2; }
+done
 $PY -I - $D $R <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
@@ -69,6 +76,12 @@ lkn = lk.replace(CLAUSE, "")
 assert hashlib.sha256(lkn.encode()).hexdigest() == "b01311727757f75f7fd5f2d4cb97d9161ede0c6ab98953fa15720cb5f91753ee"
 for case, text in (("ex4lk", lk), ("ex4lks", lk), ("ex4lkn", lkn)):
     cases[case] = {"video_prompt": text, "chars": len(text), "sha256": hashlib.sha256(text.encode()).hexdigest()}
+# control scenes (RULE-1418-ADDENDUM-CONTROL): their own staged texts, unchanged
+for case, src, sha in (("ex1", "t1117", "7a25fef858eaf8e67f9085dc8a64e916bb953b6fb1ff6f26e23b97ab0596e46e"),
+                       ("ex6", "t1409", "1be8335db9aa182812d2d071a59ce2116c12f182e017392fa06507c8f3ecbce5")):
+    text = json.loads((D / src / "cases.json").read_text())[case]["video_prompt"]
+    assert hashlib.sha256(text.encode()).hexdigest() == sha, f"T1418_INPUT the prompt of {case} is not the rule's"
+    cases[case] = {"video_prompt": text, "chars": len(text), "sha256": sha}
 out = R / "cases.json"
 new = json.dumps(cases, indent=1, sort_keys=True) + "\n"
 # a staged case never changes; a later rule addendum may add cases

@@ -1,0 +1,24 @@
+RULE-1418-ADDENDUM-CONTROL-CRISP.txt of FastH3 task 1418. Written 05:37 PST 12-07, before the control job is submitted and before
+any clip of the control scenes is rendered. Not rewritten after a result. It adds to RULE-1418-ADDENDUM-CONTROL.txt
+(sha256 16c5f825087a0be97b10c84d6e9c516ab65a141d5c7136fe397a21530ad7a364); it changes none of its lines.
+
+Why: coordinator update of 05:35 PST 12-07: the sharpness task's thin-line measure
+(/home/smarton/fasth3/private/sharp-chili/crisp.py version 2, band c only; rule
+/home/smarton/fasth3/private/sharp-chili/RULE.txt) is accepted for arms of one request from the same noise, and its
+rows are to be added to the locked exact-text arm and to the control scene.
+
+Locked exact-text arm (mys-ex4lk-10-Sk, seeds 44, 42, 43): the tool as it is, windows eyes 310,395,140,70 and quill
+250,328,200,72 on the hedgehog start picture /home/smarton/chat-run/chili/ex4-first.jpg, band c, rows 'f0' and 'all',
+beside Chili locked's figures of the sharpness rule (eyes 1.405 / 1.475 / 1.408, quill 0.974 / 0.994 / 0.985).
+LK and Chili locked are one request (first+last pictures, the locked text) but not one noise and not one prompt
+rewrite: the rows are given beside each other, and by the sharpness rule only frame 0 and the crops decide
+across requests. No line of K1-K7 changes.
+
+Control scene ex1 (FreshMart owl, arm S, seeds 44, 42, 43): the tool with WIN replaced by two windows on the ex1
+start picture (1344x768 units), chosen on the start picture alone:
+  sign 500,95,440,130  (the FreshMart MARKET letters on the facade; still in a static shot)
+  owl  590,530,85,65   (the owl's face)
+band c, rows 'f0', 'all' and 'still'. 1.00 = the start picture's own figure. Given beside the rows; no line: the
+control has one arm and no pair. A sign figure that falls with kept_min says the facade was repainted; that is
+read on the look, not from this number.
+Control scene ex6 (orbit): the tool is not run: the camera moves, so a fixed window does not hold one thing.

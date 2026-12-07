@@ -151,6 +151,10 @@ CASE_ARMS = {"ex4": ("S", "E", "L", "KE", "KL", "KS", "H4x"), "ex4fl": ("Sk", "E
 # Prompt arms (RULE-1418-ADDENDUM-PROMPTARMS): a case whose job is ex4's or ex4fl's and whose text alone differs.
 JOB_OF = {"ex4": "ex4", "ex4nc": "ex4", "ex4st": "ex4", "ex4ncst": "ex4", "ex4fl": "ex4fl", "ex4fs": "ex4fl",
           "ex4lk": "ex4fl", "ex4lks": "ex4", "ex4lkn": "ex4"}  # locked-camera text (RULE-1418-ADDENDUM-LOCKED)
+# Control scenes (RULE-1418-ADDENDUM-CONTROL): the start-picture job as served (arm S) on another picture and text.
+JOB_OF.update({"ex1": "ex4", "ex6": "ex4"})
+PIC_OF = {"ex1": ("ex1", "the FreshMart owl ex1 start picture (task 1386's staged copy), used as it is"),
+          "ex6": ("ex6", "the woman-and-yak ex6 start picture of the orbit scene (task 1409's staged copy), used as it is")}
 WEIGHTS = {"mys": policy.EROS_MAX_V1_TURBO_MYSTIC_025, "m75": policy.EROS_MAX_V1_TURBO_MYSTIC}
 LAST_ARMS = ("fl", "st31u", "st4u", "st31one", "st4one")  # first+last requests
 # shape: (seconds, width, height, start picture)
@@ -235,7 +239,8 @@ def clip_of(token):
     env = dict(env)
     two = env.get("MINIMAX_H3_LOWRES_STEPS", "0") != "0"
     fr = os.environ["T1418_FRAMES"]
-    files = {"image": f"{fr}/ex4-{picture}"}
+    files = {"image": f"{fr}/{PIC_OF.get(case, ('ex4',))[0]}-{picture}"}
+    assert case not in PIC_OF or arm == "S", f"{token}: a control scene runs arm S alone"
     if job == "ex4fl":
         files["last_image"] = f"{fr}/ex4-last.png"
     return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "first+last" if job == "ex4fl" else "start picture",
@@ -517,7 +522,7 @@ def test_t1418(mesh_device):
         keys, notes = {}, {}
         for k, f in c["files"].items():
             notes[k] = {"from": Path(f).name, "sha256": _sha(f),
-                        "why": f"the hedgehog ex4 {'last' if k == 'last_image' else 'start'} picture of the chat's chili set, fitted to the clip's size (task 1386's staged copy)"}  # fmt: skip
+                        "why": PIC_OF[c["case"]][1] if c["case"] in PIC_OF else f"the hedgehog ex4 {'last' if k == 'last_image' else 'start'} picture of the chat's chili set, fitted to the clip's size (task 1386's staged copy)"}  # fmt: skip
             keys[k] = Image.open(f).convert("RGB")
         env = dict(c["env"])
         two, ran_forwards = c["two"], c["ran"]

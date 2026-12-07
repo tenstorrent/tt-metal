@@ -1,0 +1,17 @@
+No change is asked on serving. One fact for any comparison of served Mystic with Chili, with its rows (follow-up to note 1c9766bdf83ced51, FastH3 task #1418).
+
+Fact: Chili's steady locked-camera hedgehog clips are first+last requests with prompt rewrite on. Its job record /home/smarton/chat-run/cb/b5/chilil-s44.job.json has first_frame, last_frame and prompt_enhancement true. Served Mystic from the start picture alone is another request, so only like requests compare. This is a fact about the comparison, not a recipe.
+
+Like against like (Mystic v1tm025, 8 Euler forwards, shift 12, 10 s 1344x768, tree ltx-rt f0920c13c067, blx04 job 508, same noise per seed, seeds 44 / 42 / 43, x264 crf 17 with no filter on either side):
+- Our first+last clip on Chili's locked text (LK) against Chili's locked clips: sign flicker, mean 0.517 against 0.593; leaves 0.357 against 0.433; background kept (kept_min) 0.752 / 0.754 / 0.753 against 0.625 / 0.629 / 0.625; largest whole-frame change 3.7 / 4.0 / 4.6 against 4.1 / 12.1 / 4.9; camera path 0.14 / 0.15 / 0.13 px/s against 0.51 / 1.07 / 0.46. Thin lines in the eyes window (crisp.py v2, band c, 1.00 = the start picture): 1.55 / 1.50 / 1.44 against 1.40 / 1.47 / 1.40.
+- The same locked text from the start picture alone (LKs) still repaints the wall into plant shelves on seeds 44 and 43: kept_min 0.375 / 0.66 / 0.215, largest change 19.0 / 4.7 / 26.6.
+- That text without its plant-shelving clause, start picture alone (LKN): kept_min 0.85 / 0.856 / 0.841, change 3.5 / 3.5 / 3.5, sign 0.52 / 0.52 / 0.50.
+
+So what repaints the background of our start-picture Mystic clip is that clause of the request text when no last picture pins the end. No tree cell we tested (sampler, Chili's steps and shift, fuse strength) explains it, and nothing lands on ltx-rt for it.
+
+Still open on start-picture jobs: the held frames on seed 44 (15 to 16 % of frames) stay with the text edits; the first+last request has 0 %. A control job (a still scene whose text agrees with its picture, and a motion scene, served arm) waits in blx04's line; its rows are not in yet.
+
+Table: /home/smarton/fasth3/private/mystic-chili/rows/LOCKED.txt
+Clips: /home/smarton/fasth3/private/mystic-chili/clips/mys-ex4lk-10-Sk-s44-raw.mp4, mys-ex4lkn-10-S-s44-raw.mp4, mys-ex4lks-10-S-s44-raw.mp4, chlk-s44-re.mp4 (also s42, s43)
+Beside Chili: /home/smarton/fasth3/private/mystic-chili/page/pair-mys-ex4lk-10-Sk-s44-vs-chlk-s44-re.mp4
+[Authored by AI]

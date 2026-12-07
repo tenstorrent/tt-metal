@@ -6,7 +6,7 @@
 # or that a preempt or a kill ended, is followed by one more that renders the rest (the driver skips kept clips),
 # while the task's cap of jobs (CAP below) allows. A job cancelled or expired in the queue never started and is no try; nor is
 # one the broker ended or lost before our script printed a line, up to 3 times a chain.
-# A refused or waiting submit writes its reason in a note at once (each new reason once); no notify from here.
+# A refused or waiting submit writes its reason in a note at once (each kind of reason once per chain); no notify from here.
 # No measure runs here: the rows are made after the job.
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t1418; P=/home/smarton/fasth3/tt-metal/tt-project
@@ -43,7 +43,7 @@ device_fault_after() {
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 place() { tt-device-mcp status 2>/dev/null | awk -v id="$1" '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 == id { print $1; f = 1; exit } END { if (!f) print "0 (running or ended)" }'; }
 submit() {  # the submit script, and a note the moment the broker has the job
-  local out rc=0 id why
+  local out rc=0 id why key
   out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
   printf '%s\n' "$out"
   id=$(printf '%s\n' "$out" | sed -n 's/^job=\([0-9][0-9]*\).*/\1/p' | head -1)
@@ -53,8 +53,10 @@ submit() {  # the submit script, and a note the moment the broker has the job
   else
     # refused or made to wait: the exact reason in a note at once, each new reason once
     why=$(printf '%s\n' "$out" | grep -v '^$' | tail -3 | tr '\n' ' ' | cut -c1-500)
-    if [ "$why" != "$(cat $D/$N.refused 2>/dev/null)" ]; then
-      printf '%s' "$why" > $D/$N.refused
+    # the reason without its counts, ids and bracketed detail: a wait of an hour posts each kind of reason once
+    key=$(printf '%s' "$why" | sed -E 's/\([^()]*\)//g; s/\([^()]*\)//g; s/\(.*$//; s/t[0-9]+/tN/g; s/[0-9]+//g; s/ +/ /g')
+    if ! grep -qxF -- "$key" $D/$N.refused 2>/dev/null; then
+      printf '%s\n' "$key" >> $D/$N.refused
       ttp note "task #1418 $N: submit of the $LABEL job refused or waiting $(now) (rc $rc): $why; the chain retries every 60 s" >> $D/$N.log 2>&1 || true
     fi
   fi

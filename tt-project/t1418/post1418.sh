@@ -20,7 +20,9 @@ names() {  # <label>: every clip with a record and all its lossless frames (243 
     local j n s
     for j in "$D/out/$1"/$1-*.json; do
         [ -e "$j" ] || continue
-        n=$(basename "$j" .json); s=$(stat -L -c %s "$D/out/$1/$n.yuv" 2>/dev/null || echo 0)
+        n=$(basename "$j" .json)
+        case "$n" in *-ex1-*|*-ex6-*) continue ;; esac  # control scenes: postx1418.sh (the boxes here are the hedgehog's)
+        s=$(stat -L -c %s "$D/out/$1/$n.yuv" 2>/dev/null || echo 0)
         case "$n" in *-4-*) [ "$s" = 165666816 ] && echo "$n" ;; *) [ "$s" = 376233984 ] && echo "$n" ;; esac
     done
 }
