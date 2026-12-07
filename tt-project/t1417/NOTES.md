@@ -1,5 +1,26 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
+## State after run 5193 (06:10 PST 12-07): seed 43 and q7r left this task; three clips are left. Read this first.
+
+- Update of 05:55 PST: the served seed-43 clip and the reference-picture clip (q7r) belong to a new task (task #1436 by the chat
+  line of 06:02 PST: seed 43 on yyz2-d35u08, q7r on yyz2-b20u20). Neither had started here. Disarmed at 06:04 PST with
+  `bfrun1417.sh <box> bfdisarm1417.sh`: on yyz2-c28u02 the waiting bfnext1417.sh was stopped (pid 3980806) and arms-later.txt
+  emptied; on yyz2-c28u08 the seed-43 line was dropped from arms.txt (the driver reads it again after each arm). bf-post.txt
+  and the bf-arms files here have only the three clips. Never start A or B again; never touch /home/smarton/fasth3-ref<other id>.
+- Live read 06:04 PST: card clip (yyz2-c28u08) has 8 small forwards and full-size forward 1 of 3 (4,162 s, ended 05:35 PST):
+  estimate, forward 3 ends about 07:55 PST. Served seed 44 (yyz2-c28u02) and seed 42 (yyz2-c31u02): forward 1 of 4 kept
+  (ended 05:01 PST), estimate forward 4 ends about 08:32 PST. All three drivers run.
+- As each post/<NAME>/DONE comes (card first), in this order: (1) read pub.txt, first.txt, perframe.txt (capped), look at
+  crops-<NAME>.png and frames of diff-<NAME>.mp4, post `ROWS olderos-cpu <recipe> s<seed>` (frames 8 and 24 against the served
+  clip of the same seed; push-in apart from softness), add NAME to /home/smarton/fasth3/data/t1417/post.seen,
+  `ttp obligation progress o569`; (2) check the mp4 and records are under /home/smarton/fasth3/data/t1417/bf/<KEY>/ (copy the
+  PNG frames and the final latent too if small); (3) on the box stop guard (job/guard.pid) and any driver by pid,
+  `rm -rf /home/smarton/fasth3-ref1417` (through a script run by ssh; nothing else on the box), `ttp machines change close`
+  7769 (yyz2-c28u02) / 7770 (yyz2-c28u08) / 7771 (yyz2-c31u02), drop the box's line from bf.seen, tell Quad
+  (`ttp note --to Quad`), post the note line `BOX-FREE <alias>`. yyz2-c31u02 first when two are done: Quad wants it for a soak.
+- Final hand-off: cells cpu-served-s44, cpu-card-s44, cpu-served-s42; cpu-served-s43 and cpu-q7r go in cells_unrunnable
+  ("moved to the part-2 task by the update of 05:55 PST"). bf.deadline is 09:45 PST.
+
 ## State after run 5179 (05:15 PST 12-07, light wake): rate row posted; wake only on a finished clip. Read this first.
 
 - Measured full-size forward (served recipe, 26 threads on cpus 6-31): 4,195 s on yyz2-c28u02 (seed 44), 4,166 s on yyz2-c31u02
