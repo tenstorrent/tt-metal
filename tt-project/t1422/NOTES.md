@@ -135,3 +135,44 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   --all` at 02:10 PST): the hand-off of run 5147 carries it again, word for word.
 - Still open: arm 50 seed 43 and the three-seed lines against 50 (touch `R/log/judged-v1n` after its look), arm O and
   the bisect decision, the VBench read, page clips with arm 50, the final table and answer, the obligation receipt.
+
+## State of run 5166 (2026-12-07 03:55 PST)
+
+- Update of 02:45 PST (ladder) and the urgent update after it are taken up. Rule addendum written before the submit:
+  `R/RULE-addendum-ladder.txt`, sha256 `5c86a100a931cd63d2e44e1753d3439d8fb50e4f048382fac313b6d78eade7be` (RULE.txt
+  unchanged, `a6879ccb...`). Lines L1 flicker (sign, leaves within 3% of arm 50, else share of the gap S to 50 closed),
+  L2 luma (within 1.0 grey level of arm 50 at 8/24/120), L3 pulse (still px amp at or under arm 50's + 0.03), L4
+  kept_min not under S's and no artifact in the look that S lacks, L5 warm seconds against 8.0 s. Seeds 44 and 42.
+- Driver: `drive_t1422.py` takes arm `lc` (MINIMAX_H3_SAMPLER=lcm) and 12 forwards. Tokens: K8 `ex4fl-10-f8-lc-s<seed>`,
+  E8 `ex4fl-10-f8-eu-s<seed>`, K12 `ex4fl-10-f12-lc-s<seed>`, label `srv` (the served low-step file v1t).
+- Chain `lad` (detached `lad1422` of run 5166): blx04 job 514 submitted 03:37 PST, plan K8 s44, E8 s44, K8 s42, E8
+  s42, K12 s44, K12 s42 (optional K12 s43, K8 s43, E8 s43; at most 2 jobs). 12th in line at 03:50 PST. Estimate from
+  the 5-step clip (1.88 s a full-size forward): about 17.4 s a clip at 8 forwards and 25 s at 12, so the six clips
+  may need the second job. K8 s44 is the first clip of its process and K12 s44 the first of its block: their seconds
+  are not warm numbers (ladder1422.py marks them).
+- Post wiring for the ladder: `ladwatch1422.sh` (detached `ladwatch1422` of run 5166) waits for `lad.done`, runs
+  `post1422.sh` (export, diff video, measures; it now takes `R/log/post.lock` so two post runs never overlap) and
+  `ladder1422.sh` (pulse of task 1432's script `R/log/pulse1432.py` on the raw exports -> `R/ladder/pulse.jsonl`,
+  diff-mean stills `R/ladder/diffmean-s<seed>.jpg`, 2x sheets `sign-`, `fur-`, `eyes-`, `head-`, `last-s<seed>.jpg`,
+  `chroma-s<seed>.txt`, then `ladder1422.py` -> `R/ladder/LADDER.txt` with L1-L5 per seed and on both seeds), then
+  writes `R/log/post-lad.done`. `probe1422.sh` wakes on it until `R/log/judged-lad` exists. Tested at 03:50 PST on the
+  twelve existing clips (`T1422_LADDER_ALL=1 bash ladder1422.sh`): pulse still px amp S +0.339/+0.325/+0.335, F
+  +0.347/+0.341/+0.344, 5 +0.317/+0.317/+0.320, 50 +0.083/+0.155/+0.109 (seeds 44/42/43; the table of task 1432 has
+  0.32-0.34 and 0.12).
+- Arm 50 seed 43 judged (blx04 job 492, post 03:39 PST, `R/log/judged-v1n` set). Rows `R/rows-s43.txt`: S fur/sign/
+  leaves flicker 1.06/0.54/0.39, luma -6.17/-6.71/-6.39, 10.5 s; F 1.39/0.45/0.38, -5.78/-6.08/-5.86, 6.5 s; 5
+  0.92/0.51/0.37, -5.93/-6.37/-6.25, 11.8 s; 50 0.75/0.14/0.11, -1.76/-1.76/-1.76, 152.2 s (first clip of its
+  process). Diff-mean still `R/crops/diffmean-50-s43.jpg` (columns S, F, 5, 50; x8, frames 24-96): sign 5.62, 4.88,
+  5.31, 1.63; leaves 4.67, 4.63, 4.55, 1.91. Note `ROWS fast-vs-full erosmax s43 with arm 50` posted.
+- Three seeds, F against 50 (`R/TABLE.txt`): P1 fur detail holds (+0.19/+0.35/+0.23, 'rewards grain'); P2 flicker
+  misses (fur +70%, sign 3.0x, leaves 3.5x); P3 luma misses (4.3-4.4 grey levels darker); P4 kept_min misses by the
+  letter (0.757 against 0.759). S and 5 miss the same lines. F against 5: P1 holds, P2 misses on fur (+9.7% mean,
+  seed 43 alone +51%), P3 and P4 hold.
+- In the line at 03:50 PST: job 496 (arm O, running since 03:47 PST), job 514 (ladder). `postwatch1422` (run 5121)
+  measures arm O and writes `post-all.done`; `R/log/wake-by` is 05:40 PST.
+- The cheapest-arm follow-up of runs 5138 and 5147 is not carried again: the ladder of the 02:45 PST update is that
+  work, inside this task.
+- Still open: arm O and the bisect decision (only if O beats S by 0.10 fur detail or 3% fur flicker; `touch
+  R/log/judged-all` after its look), the ladder note `ROWS fast-vs-full erosmax ladder` (look at the sheets first;
+  `touch R/log/judged-lad`), the VBench read (`judged-vb`), page clips F, S, 5, 50 with diff videos, the final table
+  and answer, the obligation receipt.

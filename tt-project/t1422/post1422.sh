@@ -34,6 +34,7 @@ DIFF='format=gbrp,tblend=all_mode=difference,lutrgb=r=min(val*8\,255):g=min(val*
 X264="-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24"
 exec 8>&-    # give an inherited fasth3-cpu lock back: each command below takes it itself
 mkdir -p "$R"/{clips,log,crops,pairs,pf-fur,first,dark,bgkept,cadence,method,pf-face} "$D/tmp"
+exec 9>> "$R/log/post.lock"; flock 9    # one post run at a time: postwatch1422.sh and ladwatch1422.sh may both call this
 log() { echo "$(TZ=America/Los_Angeles date '+%F %T %Z') $*" | tee -a "$R/log/post.log"; }
 
 tool() {  # tool <folder> <env> <script in chat-run> <clip> [name]

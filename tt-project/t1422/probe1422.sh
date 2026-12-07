@@ -5,6 +5,8 @@ T=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/private/fast-
 for st in ${T1422_STAGES:-srv v1n all}; do
   if [ -e "$R/log/post-$st.done" ] && [ ! -e "$R/log/judged-$st" ] && [ ! -e "$R/log/judged-all" ]; then echo "t1422: stage $st is measured and waits for its look"; exit 0; fi
 done
+# the ladder arms of the 02:45 PST update (chain lad, ladwatch1422.sh): their own marker, not covered by judged-all
+if [ -e "$R/log/post-lad.done" ] && [ ! -e "$R/log/judged-lad" ]; then echo "t1422: the ladder clips are measured and wait for their look"; exit 0; fi
 if [ -e "$R/log/judged-all" ] && [ -e "$R/vb/scored-all" ] && [ ! -e "$R/log/judged-vb" ]; then echo "t1422: VBench is scored and waits for its read"; exit 0; fi
 if [ -e "$R/log/judged-all" ] && [ ! -e "$R/vb/scored-all" ]; then echo "t1422: waiting on the VBench scoring of the clips"; exit 1; fi
 for rc in $T/state/runs/*/postwatch1422.rc; do
