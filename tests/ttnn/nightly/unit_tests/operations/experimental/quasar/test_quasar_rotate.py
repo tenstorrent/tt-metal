@@ -11,6 +11,8 @@ from loguru import logger
 from tt_py_test_utils_common.utility_functions import skip_for_blackhole
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
+pytestmark = pytest.mark.use_module_device
+
 
 def get_rotate_tolerances(input_shape, angle, interpolation_mode):
     """
@@ -138,6 +140,7 @@ def test_custom_center(device, center, interpolation_mode):
         ("nearest", ttnn.bfloat16),
         ("nearest", ttnn.float32),
         ("bilinear", ttnn.bfloat16),
+        ("bilinear", ttnn.float32),
     ],
 )
 def test_custom_fill_values(device, fill, interpolation_mode, dtype):

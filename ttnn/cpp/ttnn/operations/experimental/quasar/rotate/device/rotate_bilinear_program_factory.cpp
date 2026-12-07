@@ -300,12 +300,21 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
 
     // Compute settings carried over from the legacy ComputeConfigDescriptor{HiFi4, fp32_dest_acc_en = false,
     // math_approx_mode = false}; dst_full_sync_en was left at its default (false), so double_buffer_dest stays
-    // true. No 32-bit Dest, so no unpack modes are required.
+    // true. Quasar's packer converts a 16-bit Dest only to 16-bit, FP8 or MX formats, so a Float32 output needs a
+    // 32-bit Dest there; full-sync Dest then holds 8 tiles, enough for the up to MAX_TILES_PER_REDUCTION tiles the
+    // validation allows in one c-block.
+    const bool fp32_dest = is_quasar && output_dfb_data_format == tt::DataFormat::Float32;
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
+    if (fp32_dest) {
+        unpack_modes.emplace(IN_DFB, UnpackMode::UnpackToSrc);
+        unpack_modes.emplace(SCALAR, UnpackMode::UnpackToSrc);
+    }
     const ComputeHardwareConfig compute_hw_config{
         .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
         .sfpu_precision_mode = Precision::Precise,
-        .enable_32_bit_dest = false,
-        .double_buffer_dest = true,
+        .enable_32_bit_dest = fp32_dest,
+        .double_buffer_dest = !fp32_dest,
+        .unpack_modes = unpack_modes,
         .config_1xx = ComputeHardwareConfig::Compute1XXConfig{},
     };
 

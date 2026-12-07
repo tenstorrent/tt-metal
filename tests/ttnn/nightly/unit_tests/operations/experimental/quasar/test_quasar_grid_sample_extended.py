@@ -13,6 +13,8 @@ import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc
 from ttnn.operations.pool import golden_grid_sample
 
+pytestmark = pytest.mark.use_module_device
+
 try:
     from tracy import signpost
 
