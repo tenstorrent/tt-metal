@@ -5,8 +5,8 @@
 #include "node.hpp"
 #include "node_types.hpp"
 
-#include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <enchantum/enchantum.hpp>
 #include <map>
@@ -293,7 +293,7 @@ NodeType get_bh_glx_rev_from_system() {
     }
     uint64_t board_id;
     try {
-        std::vector<int> pci_devices = tt::umd::PCIDevice::enumerate_devices();
+        std::vector<int> pci_devices = tt::umd::enumerate_tt_devices();
         if (pci_devices.empty()) {
             log_warning(
                 tt::LogDistributed,
@@ -301,7 +301,7 @@ NodeType get_bh_glx_rev_from_system() {
             cached = NodeType::BH_GALAXY_REV_AB;
             return *cached;
         }
-        auto device = tt::umd::TTDevice::create(pci_devices[0]);
+        auto device = tt::umd::create_tt_device(pci_devices[0]);
         device->init_device();
         board_id = device->get_board_id();
     } catch (const std::exception& e) {

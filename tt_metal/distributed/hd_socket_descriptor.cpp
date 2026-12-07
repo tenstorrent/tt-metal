@@ -11,7 +11,7 @@
 #include <internal/mesh_device.hpp>
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
-#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd-workload/device_numbering.hpp>
 
 #include <cerrno>
 #include <chrono>
@@ -44,7 +44,7 @@ void HDSocketDescriptor::populate_from_owner(
     // device number is identical in every process on the host, so the connector can
     // translate it back to its own local logical id (see PCIeCoreWriter).
     uint32_t logical_device_id = static_cast<uint32_t>(internal::get_device(*mesh_device, core.device_coord)->id());
-    auto physical_device_num = tt::umd::PCIDevice::get_pci_device_id(static_cast<int>(logical_device_id));
+    auto physical_device_num = tt::umd::logical_to_device_number(static_cast<int>(logical_device_id));
     TT_FATAL(
         physical_device_num.has_value(),
         "Failed to resolve physical PCIe device for logical chip id {} while exporting H2D socket descriptor.",
