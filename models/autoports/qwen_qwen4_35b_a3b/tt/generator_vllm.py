@@ -553,10 +553,17 @@ class Qwen4TTForCausalLM:
         """Handle -> host torch: tokens [B,1] int64, or logits [B,1,V]."""
         d = tt_out.data if isinstance(tt_out, _Handle) else tt_out
         if self.real:
-            if is_tokens:
-                return self.model.read_tokens(d).reshape(-1, 1).to(torch.int64)
-            return d["logits"].reshape(d["nb"], 1, -1)
-        return d.reshape(-1, 1).to(torch.int64) if is_tokens else d
+            out = (
+                self.model.read_tokens(d).reshape(-1, 1).to(torch.int64)
+                if is_tokens
+                else d["logits"].reshape(d["nb"], 1, -1)
+            )
+        else:
+            out = d.reshape(-1, 1).to(torch.int64) if is_tokens else d
+        # the step's output is on the host: a "decode" step line with no "read" after it = a step in flight (the stall
+        # watchdog in tools/serve_run.sh)
+        self._log_step(kind="read")
+        return out
 
     # ---- warmup, lifecycle ------------------------------------------------------------------------------------------
     def warmup_model_prefill(self, kv_cache=None, can_sample_on_device=False, enable_trace=False, **kw):

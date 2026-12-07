@@ -2,13 +2,13 @@
 
 Run as serve_run's EVAL_CMD (URL, MODEL_NAME, QWEN4_STEP_LOG in the environment), with SERVE_WATCHDOG_S (e.g. 60) and
 SERVE_WATCHDOG_PREFILL_S (e.g. 180) set for serve_run:
-  1. a short request (server works)
+  1. a short request (server works), then idle for SERVE_WATCHDOG_S + 40 s: no restart
   2. prefill stall: a long prompt; SIGSTOP the engine right after its first prefill_start step line. The watchdog must
      NOT restart before SERVE_WATCHDOG_PREFILL_S - margin (a long prefill is progress), and must restart after it;
      the client retries until a reply comes from the restarted server
   3. decode stall: a long generation; SIGSTOP the engine once decode steps flow; the watchdog must restart within
      SERVE_WATCHDOG_S + slack; the client retries until a reply
-  4. a short request after the restarts
+  4. a short request after the restarts, idle again: still exactly 2 restarts
 Prints PASS / FAIL per check and exits 1 on any FAIL.
 """
 
@@ -118,6 +118,10 @@ def wait_stall(n_before, limit_s):
 out = chat("Say hello.", 16)
 check(bool(out.get("choices")), "short request before the stalls")
 
+# 1b. idle after a finished request: no restart (the last step line is a read, /metrics shows no work)
+time.sleep(STALL + 40)
+check(len(stalls()) == 0, f"no restart while idle for {STALL + 40} s")
+
 # 2. prefill stall
 n0, s0 = len(steps()), len(stalls())
 long_prompt = "Count the words in this text. " + " ".join(f"w{i} lorem ipsum dolor" for i in range(6000))
@@ -133,7 +137,7 @@ dt = wait_stall(s0, PSTALL + 300)
 check(
     dt is not None and dt >= PSTALL - 20, f"prefill stall: restart after {dt and round(dt)} s, not before ~{PSTALL} s"
 )
-t.join(timeout=2400)
+t.join(timeout=900)
 log(f"in-flight prefill request: {'reply' if 'out' in res else res.get('err')}")
 out, n, w = chat_retry("Say hello again.", 16)
 check(out is not None, f"reply after the prefill-stall restart ({n} attempts, {w:.0f} s)")
@@ -148,7 +152,7 @@ check(sum(s.get("kind") == "decode" for s in steps()[n1:]) >= 200, "decode steps
 check(stop_engine(), "found the EngineCore to stop (decode)")
 dt = wait_stall(s1, STALL + 120)
 check(dt is not None and dt <= STALL + 60, f"decode stall: restart after {dt and round(dt)} s (limit {STALL} s)")
-t.join(timeout=2400)
+t.join(timeout=900)
 log(f"in-flight decode request: {'reply' if 'out' in res else res.get('err')}")
 out, n, w = chat_retry("Say hello a third time.", 16)
 check(out is not None, f"reply after the decode-stall restart ({n} attempts, {w:.0f} s)")
@@ -156,6 +160,7 @@ check(out is not None, f"reply after the decode-stall restart ({n} attempts, {w:
 # 4. healthy after the restarts: one more request, no extra restart
 out = chat("Count to five.", 32)
 check(bool(out.get("choices")), "short request after the restarts")
-check(len(stalls()) == s1 + 1, f"exactly 2 watchdog restarts ({len(stalls())})")
+time.sleep(STALL + 40)
+check(len(stalls()) == s1 + 1, f"exactly 2 watchdog restarts, none while idle after them ({len(stalls())})")
 print("WDTEST", "ALL PASS" if not fails else f"FAIL: {fails}", flush=True)
 sys.exit(1 if fails else 0)

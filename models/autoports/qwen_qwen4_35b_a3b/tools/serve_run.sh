@@ -148,15 +148,17 @@ echo "[serve_run] healthy after $(( $(date +%s) - T0 ))s"
 grep -E "Applied TT_MODEL_CLASS_OVERRIDES|prefix caching|Prefix caching|async|supports_" "$SERVER_LOG" | head -12
 
 # Engine-stall watchdog (SERVE_WATCHDOG_S > 0, qwen4 profile; the decode hang: traced decode stops with no error, see
-# REPORT "Open defect: traced decode hangs"): progress = a new line in the adapter's step log (QWEN4_STEP_LOG: a
-# prefill_start line before every prefill chunk, a line after it, a line per decode step). Stalled = the engine has
-# requests (running + waiting > 0 on /metrics, which the API process still answers when the engine is stuck) and no
-# new step line for SERVE_WATCHDOG_S s (default 300 when on), or for SERVE_WATCHDOG_PREFILL_S (default 3600) when the
-# last line is a prefill_start (a long prefill chunk is progress, not a stall), or the server process is gone. Then:
-# kill the server's process group, tt-smi -r, wait 60 s, start it again with the same args, wait healthy; clients see
-# connection errors meanwhile and must retry. At most SERVE_WATCHDOG_MAX restarts (default 30). One line per event in
-# $OUT/watchdog.log and stdout; a line every 120 s while a long prefill or a restart runs (devjob's HANG_S then only
-# fires if the watchdog itself is stuck).
+# REPORT "Open defect: traced decode hangs"). Progress = a new line in the adapter's step log (QWEN4_STEP_LOG):
+# prefill_start before a prefill chunk, prefill after it, decode after a decode step is dispatched, read after a decode
+# output reached the host. Work in flight, from the last line: prefill_start = a prefill (limit
+# SERVE_WATCHDOG_PREFILL_S, default 3600: a long prefill chunk is progress, not a stall); decode = a dispatched step not
+# yet read (limit SERVE_WATCHDOG_S, default 300 when on); prefill / read = the engine finished its step, so it has work
+# only if /metrics says running + waiting > 0 (those gauges are published after each finished step, so they are not
+# stale here; during a step in flight they are, which is why the step lines decide). Stalled = work in flight and no
+# new line for its limit, or the server process gone. Then: kill the server's process group, tt-smi -r, wait 60 s,
+# start it again with the same args, wait healthy; clients see connection errors meanwhile and must retry. At most
+# SERVE_WATCHDOG_MAX restarts (default 30). One line per event in $OUT/watchdog.log and stdout; a line every 120 s
+# while a long prefill or a restart runs (devjob's HANG_S then only fires if the watchdog itself is stuck).
 watchdog() {
   local stall=$SERVE_WATCHDOG_S pstall=${SERVE_WATCHDOG_PREFILL_S:-3600} max=${SERVE_WATCHDOG_MAX:-30} poll=${SERVE_WATCHDOG_POLL_S:-10}
   local sl=$QWEN4_STEP_LOG last_n=-1 last_t=$(date +%s) restarts=0 note_t=0
@@ -169,20 +171,23 @@ watchdog() {
     if [ "$n" != "$last_n" ]; then last_n=$n; last_t=$now; continue; fi
     age=$((now - last_t))
     kind=$(tail -n 1 "$sl" 2>/dev/null | grep -o '"kind": "[a-z_]*"' | cut -d'"' -f4)
-    lim=$stall; [ "$kind" = prefill_start ] && lim=$pstall
     if ! kill -0 "$p" 2>/dev/null; then
       why="server process gone"
     elif [ $age -ge "$stall" ]; then
-      m=$(curl -sf --max-time 10 "http://localhost:$PORT/metrics")
-      work=$(awk '/^vllm:num_requests_(running|waiting)[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
-      if [ -z "$m" ]; then
-        why="no step for ${age}s and /metrics does not answer"
-      elif [ "$work" -gt 0 ] && [ $age -ge "$lim" ]; then
-        why="no step for ${age}s with $work requests (last step: ${kind:-none})"
-      elif [ "$work" -gt 0 ] && [ $((now - note_t)) -ge 120 ]; then
-        note_t=$now; wlog "prefill in flight for ${age}s (limit ${lim}s), $work requests"
-      elif [ "$work" = 0 ]; then
-        last_t=$now  # idle: no requests, no steps expected
+      case "$kind" in
+      prefill_start) lim=$pstall; work="a prefill chunk";;
+      decode) lim=$stall; work="a dispatched decode step";;
+      *) lim=$stall
+         m=$(curl -sf --max-time 10 "http://localhost:$PORT/metrics")
+         work=$(awk '/^vllm:num_requests_(running|waiting)[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+         if [ -z "$m" ]; then work="unknown (/metrics does not answer)"
+         elif [ "$work" = 0 ]; then work=""; last_t=$now  # idle: no requests, no steps expected
+         else work="$work requests (metrics)"; fi;;
+      esac
+      if [ -n "$work" ] && [ $age -ge "$lim" ]; then
+        why="no step for ${age}s, in flight: $work (last step line: ${kind:-none})"
+      elif [ -n "$work" ] && [ $((now - note_t)) -ge 120 ]; then
+        note_t=$now; wlog "no step for ${age}s (limit ${lim}s), in flight: $work"
       fi
     fi
     [ -z "$why" ] && continue
@@ -203,6 +208,8 @@ watchdog() {
       wlog "restart $restarts not healthy; next poll retries"; last_t=0; continue
     fi
     wlog "healthy again after $(( $(date +%s) - t1 ))s"
+    # the dead server's last line (an unread decode, a prefill_start) must not read as work in flight of the new one
+    echo "{\"t\": $(date +%s), \"kind\": \"watchdog_restart\", \"n\": $restarts}" >> "$sl"
     last_n=$(wc -l < "$sl" 2>/dev/null || echo 0); last_t=$(date +%s)
   done
 }
