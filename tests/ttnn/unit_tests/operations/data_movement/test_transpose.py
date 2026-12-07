@@ -44,6 +44,45 @@ def test_transpose_hc_row_major_height_sharded_padded_width(device, height, widt
     assert torch.equal(output, torch_input.transpose(1, 2))
 
 
+def _assert_hc_transpose_with_two_shards(device, shape, grid_cores, transpose, explicit_output):
+    batches, channels, height, width = shape
+    rows = batches * channels * height
+    shard_width = 64
+    torch_input = (torch.arange(rows * width) % 251).reshape(shape).to(torch.bfloat16)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_cores - 1, 0))})
+    memory_config = ttnn.create_sharded_memory_config(
+        (rows // 2, shard_width),
+        core_grid=grid,
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+    assert tuple(input_tensor.padded_shape) == (batches, channels, height, shard_width)
+    assert input_tensor.memory_config().shard_spec.grid == grid
+
+    options = {"memory_config": memory_config} if explicit_output else {}
+    output = ttnn.to_torch(transpose(input_tensor, 1, 2, **options))
+    torch.testing.assert_close(output, torch_input.transpose(1, 2), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [48, 64], ids=["padded", "unpadded"])
+@pytest.mark.parametrize("explicit_output", [False, True], ids=["default-output", "explicit-output"])
+@pytest.mark.parametrize("use_quasar", [False, True], ids=["standard", "experimental"])
+def test_transpose_hc_row_major_height_sharded_special_case(device, width, explicit_output, use_quasar):
+    # Each shard holds exactly one batch (C * H sticks), and H is a multiple of C.
+    # This satisfies the special-case predicate in both factories.
+    transpose = ttnn.experimental.quasar.transpose if use_quasar else ttnn.transpose
+    _assert_hc_transpose_with_two_shards(device, (2, 4, 32, width), 2, transpose, explicit_output)
+
+
+def test_transpose_hc_row_major_height_sharded_unused_grid_core(device):
+    # One batch spans two shards. Running the third grid core would gather from a nonexistent fourth shard.
+    _assert_hc_transpose_with_two_shards(device, (1, 4, 32, 48), 3, ttnn.transpose, explicit_output=True)
+
+
 @pytest.mark.parametrize(
     "shape, dims", _SHAPE_DIMS, ids=[f"{'x'.join(map(str, shape))}-{dims[0]}{dims[1]}" for shape, dims in _SHAPE_DIMS]
 )
