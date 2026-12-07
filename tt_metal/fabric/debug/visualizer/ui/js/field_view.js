@@ -68,13 +68,22 @@ export function renderFieldValue(field) {
         case "name":
             return element("span", {}, String(field.value));
         case "stream_reg":
-            return element("span", {}, describeStreamRegister(field.region.decoded), describeWhere(field));
+            return element("span", {}, describeStreamRegister(field.region.decoded), describeRegionAnalysis(field.region), describeWhere(field));
         case "l1":
-            return element("span", { className: "l1-value" }, renderL1Decoded(field.region.decoded), describeWhere(field));
+            return element("span", { className: "l1-value" }, renderL1Decoded(field.region.decoded), describeRegionAnalysis(field.region), describeWhere(field));
         default:
             // A kind the UI doesn't know: whatever value it has.
             return element("span", {}, renderPlainValue(field.value));
     }
+}
+
+// What decode concluded about a region's value (its `analysis`, such as a handshake's complete), as "name value" pairs.
+function describeRegionAnalysis(region) {
+    const entries = Object.entries(region.analysis ?? {});
+    if (!entries.length) return null;
+    const parts = entries.map(([name, value]) =>
+        `${name.replaceAll("_", " ")} ${value === true ? "yes" : value === false ? "no" : renderPlainValue(value)}`);
+    return element("span", { className: "region-analysis" }, ` · ${parts.join(" · ")}`);
 }
 
 // Where a region field is: its stream or address, and whether it's inactive.
@@ -92,7 +101,7 @@ function describeStreamRegister(decoded) {
     if (!decoded) return "not read";
     if ("count" in decoded) {
         const parts = [`${decoded.count}${decoded.depth !== null && decoded.depth !== undefined ? ` of ${decoded.depth}` : ""}`];
-        for (const name of ["unsent", "uncredited", "taken_at", "signed"]) {
+        for (const name of ["unsent", "uncredited", "credit_mode", "signed"]) {
             if (decoded[name] !== undefined && decoded[name] !== null) parts.push(`${name.replace("_", " ")} ${decoded[name]}`);
         }
         return parts.join(" · ");

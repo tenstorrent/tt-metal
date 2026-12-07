@@ -119,7 +119,9 @@ routers. The views read only the model's objects. So when the decoded file's lay
 the one file to change.
 
 Two kinds of value pass through the model as decode writes them, since their shapes are decode's: a region's
-`decoded`, such as a ring buffer slot's header or a routing table, and a router's analysis, such as its activity.
+`decoded`, such as a ring buffer slot's header or a routing table, and an analysis, a router's such as its activity
+or a region's such as its handshake's `complete` or a ring buffer's slots, each `{ written, path }`. A channel's
+`slotHeaders` joins the two: one `{ header, path }` per slot written, null for a slot never written.
 Decode's docs describe both: `docs/INTERPRET.md` and `docs/ANALYSES.md` beside its README.
 
 ## Using the page
@@ -192,7 +194,8 @@ and a bar only shows how many slots are in use.
   that's gone, and click it to open that header (see Packet headers and paths below). Under the slots, a table counts
   where the channel's headers go: the router that reads each packet next, what it does there, and where it goes after.
 - **Credit counters:** the router's four credit counter arrays. The columns a channel uses are bright.
-- **Fields:** every field, per ERISC, grouped by category, in each card and for the router. Fields the builder didn't
+- **Fields:** every field, per ERISC, grouped by category, in each card and for the router, with what decode
+  concluded about a field's value beside it, such as whether a handshake completed. Fields the builder didn't
   allocate are listed under Not allocated.
 - **Routing table:** at the bottom, `routing_l1_info_t` as decode reads it, as text. The router's own
   `state_manager` and which copy of the chip's table it holds, then the chip's table: its identity beside the chip's,

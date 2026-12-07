@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// A ring buffer slot's packet header, as decode wrote it: the header's own members, its NoC command, its route, and
-// the path the route takes, hop by hop, from the receiver that reads the packet next. The path is the route as
-// written; beside each hop the view shows what decode leaves to it, the hop router's live directions and whether its
-// receiver has forwarding disabled. A slot's header is the last one written to it, whether or not its packet is
-// still there.
+// A ring buffer slot's packet header, as decode wrote it: the header's own members, its NoC command and its route, and,
+// from the ring buffer's analysis, the path the route takes, hop by hop, from the receiver that reads the packet next.
+// The path is the route as written; beside each hop the view shows what decode leaves to it, the hop router's live
+// directions and whether its receiver has forwarding disabled. A slot's header is the last one written to it, whether
+// or not its packet is still there.
 
 import { element, formatHex } from "./format.js";
 import { renderPlainValue } from "./field_view.js";
@@ -26,16 +26,18 @@ function shortRouterPath(path) {
 }
 
 // What one slot's header says, and its path. `slot` is { router, kind ("sender" | "receiver"), index, address,
-// header }. onShowPath() draws the path on the hardware view; onSelectRouter(path) opens a hop's router.
+// slotHeader }, slotHeader being the channel's { header, path } entry or null. onShowPath() draws the path on the
+// hardware view; onSelectRouter(path) opens a hop's router.
 export function renderSlotHeader(model, slot, { onSelectRouter, onShowPath }) {
-    const { router, kind, header } = slot;
-    if (!header) {
+    const { router, kind, slotHeader } = slot;
+    if (!slotHeader) {
         return element("div", { className: "slot-detail" },
             element("p", { className: "hint" }, "Never written: the slot's header is all zeros, as routers leave it at startup."));
     }
+    const { header, path } = slotHeader;
     const showButton = element("button", { type: "button", className: "ghost" }, "Show on hardware");
     showButton.addEventListener("click", onShowPath);
-    const firstHop = header.path?.[0];
+    const firstHop = path?.[0];
     const startNote = kind === "sender"
         ? `The path starts at the receiver that reads the packet next, ${firstHop?.router ?? firstHop?.chip ?? "the peer"}, across ${router.name}'s link.`
         : `The path starts here, at ${router.name}'s receiver.`;
@@ -47,9 +49,9 @@ export function renderSlotHeader(model, slot, { onSelectRouter, onShowPath }) {
             element("div", {}, element("p", { className: "column-title" }, "Header"), renderHeaderMembers(header)),
             element("div", {}, element("p", { className: "column-title" }, "Command"), renderCommand(header.command)),
             element("div", {}, element("p", { className: "column-title" }, "Route"), renderRoute(header.route))),
-        element("p", { className: "column-title" }, `Path · ${describePathShape(header.path)}`),
+        element("p", { className: "column-title" }, `Path · ${describePathShape(path)}`),
         element("p", { className: "hint" }, startNote),
-        renderPathList(model, header.path ?? [], onSelectRouter));
+        renderPathList(model, path ?? [], onSelectRouter));
 }
 
 function keyValues(entries) {
@@ -182,14 +184,14 @@ function routerLink(path, onSelectRouter) {
     return button;
 }
 
-// Where a channel's headers go, counted over every slot with one: the router that reads each packet next, what it
-// does there, and where the packet goes after it.
-export function renderHeaderSummary(model, headers, onSelectRouter) {
-    const written = headers.filter(Boolean);
+// Where a channel's headers go, counted over every slot written: the router that reads each packet next, what it
+// does there, and where the packet goes after it. `slotHeaders` is the channel's, one { header, path } or null a slot.
+export function renderHeaderSummary(model, slotHeaders, onSelectRouter) {
+    const written = slotHeaders.filter(Boolean);
     if (!written.length) return null;
     const groups = new Map();
-    for (const header of written) {
-        const path = header.path ?? [];
+    for (const slotHeader of written) {
+        const path = slotHeader.path ?? [];
         const first = path[0];
         const children = path.filter((node) => node.parent === 0);
         const then = children.length
@@ -212,5 +214,5 @@ export function renderHeaderSummary(model, headers, onSelectRouter) {
                 element("td", {}, row.action),
                 element("td", {}, row.then))))),
         element("p", { className: "hint" },
-            `${written.length} of ${headers.length} slots have a header; the rest were never written. Each is the last header written to its slot.`));
+            `${written.length} of ${slotHeaders.length} slots have a header; the rest were never written. Each is the last header written to its slot.`));
 }

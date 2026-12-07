@@ -18,8 +18,9 @@ const CHANNEL_STATUS_NOTES = {
     mux: "The router's tensix mux carries this channel, so it has no slots in the router.",
     trimmed: "The channel trimming profile turned this channel off, so it has no slots.",
 };
-const TAKEN_AT_NOTES = {
-    retire: "The receiver takes a packet once it has issued the packet's forward or local write.",
+// What a receiver's count means under each of its VC's credit modes.
+const RECEIVER_CREDIT_MODE_NOTES = {
+    completion: "The receiver takes a packet once it has issued the packet's forward or local write.",
     first_level_ack: "The receiver takes a packet when it acks it with first-level ack.",
 };
 // The peer's credit counter array that pairs with each of this router's: the to_sender arrays count credits the
@@ -309,7 +310,7 @@ function renderReceiver(model, router, channel, callbacks) {
         rows.push(["Held", element("span", { className: "meter-line" },
             meter(packetsSent.count, packetsSent.depth, packetsSent.count >= packetsSent.depth ? "full" : packetsSent.count ? "busy" : "idle"),
             `${packetsSent.count} of ${packetsSent.depth} slots`),
-        `pkts_sent: packets the peer sent that the receiver hasn't taken yet. ${TAKEN_AT_NOTES[packetsSent.taken_at] ?? ""}`]);
+        `pkts_sent: packets the peer sent that the receiver hasn't taken yet. ${RECEIVER_CREDIT_MODE_NOTES[packetsSent.credit_mode] ?? ""}`]);
     } else if (packetsSent) {
         rows.push(["Packets sent", String(packetsSent.count ?? packetsSent.raw)]);
     }
@@ -377,8 +378,8 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
     if (!ringBuffer) return null;
     const slotCount = ringBuffer.num_elements ?? 0;
     const slotBytes = ringBuffer.element_size ?? 0;
-    const headers = ringBuffer.decoded?.elements ?? [];
-    const neverWritten = headers.filter((header) => header === null).length;
+    const { slotHeaders } = slotChannel;
+    const neverWritten = slotHeaders.filter((slotHeader) => slotHeader === null).length;
     const readout = element("p", { className: "slot-readout" }, "Hover a slot for its address and last header; click it to open the header.");
     const detail = element("div", { className: "slot-detail-holder" });
     const strip = element("div", { className: "slots", role: "group", ariaLabel: "Slots" });
@@ -396,19 +397,19 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
             detail.replaceChildren();
             return;
         }
-        const header = headers[index] ?? null;
-        detail.replaceChildren(renderSlotHeader(model, { router, kind: slotChannel.kind, index, address: addressOf(index), header }, {
+        const slotHeader = slotHeaders[index] ?? null;
+        detail.replaceChildren(renderSlotHeader(model, { router, kind: slotChannel.kind, index, address: addressOf(index), slotHeader }, {
             onSelectRouter,
-            onShowPath: () => onShowPath?.({ label: `${channelLabel} slot ${index}`, routerPath: router.path, kind: slotChannel.kind, path: header?.path ?? [] }),
+            onShowPath: () => onShowPath?.({ label: `${channelLabel} slot ${index}`, routerPath: router.path, kind: slotChannel.kind, path: slotHeader?.path ?? [] }),
         }));
     }
 
     for (let index = 0; index < slotCount; index++) {
-        const header = headers[index] ?? null;
-        const slot = element("button", { type: "button", className: header ? "slot" : "slot never-written", ariaLabel: `Slot ${index}` });
+        const slotHeader = slotHeaders[index] ?? null;
+        const slot = element("button", { type: "button", className: slotHeader ? "slot" : "slot never-written", ariaLabel: `Slot ${index}` });
         slot.setAttribute("aria-pressed", "false");
         const describe = () => {
-            readout.textContent = `Slot ${index} of ${slotCount} · ${formatHex(addressOf(index))} · ${describeHeader(header)}`;
+            readout.textContent = `Slot ${index} of ${slotCount} · ${formatHex(addressOf(index))} · ${describeSlotHeader(slotHeader)}`;
         };
         slot.addEventListener("pointerenter", describe);
         slot.addEventListener("focus", describe);
@@ -423,13 +424,14 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
             neverWritten ? ` · ${neverWritten} never written (hollow)` : ""),
         readout,
         detail,
-        renderHeaderSummary(model, headers, onSelectRouter));
+        renderHeaderSummary(model, slotHeaders, onSelectRouter));
 }
 
-function describeHeader(header) {
-    if (!header) return "never written";
+function describeSlotHeader(slotHeader) {
+    if (!slotHeader) return "never written";
+    const { header, path } = slotHeader;
     const sendType = header.noc_send_type?.name ?? header.noc_send_type?.value ?? "unknown send type";
-    const destination = header.route?.dst ?? header.path?.at(-1)?.chip ?? null;
+    const destination = header.route?.dst ?? path?.at(-1)?.chip ?? null;
     return `last header: ${sendType}, ${(header.payload_size_bytes ?? 0).toLocaleString("en-US")} B payload${destination ? `, to ${destination}` : ""}`;
 }
 
