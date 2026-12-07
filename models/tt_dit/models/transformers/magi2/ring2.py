@@ -91,8 +91,7 @@ def _cb(cores, index, nbytes, dtype=ttnn.uint32, page=None):
 
 def _defines(hl, n, t, p, lmax, ntmax, grid, top_k, sp):
     return [("IX_HL", str(hl)), ("IX_N", str(n)), ("IX_T", str(t)), ("IX_P", str(p)), ("IX_LMAX", str(lmax)),
-            ("IX_NTMAX", str(ntmax)), ("IX_GRID_Y", str(grid.y)), ("R2_K", str(top_k)), ("R2_SP", str(sp)),
-            ("EX_FENCE", "1")]  # fmt: skip
+            ("IX_NTMAX", str(ntmax)), ("IX_GRID_Y", str(grid.y)), ("R2_K", str(top_k)), ("R2_SP", str(sp))]  # fmt: skip
 
 
 def _acc(x: ttnn.Tensor) -> list[int]:
