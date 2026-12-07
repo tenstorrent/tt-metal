@@ -82,7 +82,8 @@ def _l1_diag(r, ds):
 
         for k, t in far_stage._SYNC.items():
             try:
-                print(f"[l1_diag]   sync {k[1][:3]}.. {t.buffer_address():#x} alloc {t.is_allocated()}", flush=True)
+                al = t.is_allocated()
+                print(f"[l1_diag]   sync {k[1][:3]}.. {t.buffer_address() if al else -1:#x} alloc {al}", flush=True)
             except Exception as ex:  # noqa: BLE001
                 print("[l1_diag]   sync ?", ex, flush=True)
         if getattr(ds, "arena", None) is not None:
