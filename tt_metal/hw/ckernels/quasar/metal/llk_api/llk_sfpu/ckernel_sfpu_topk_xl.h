@@ -1205,6 +1205,18 @@ inline void stamp(LoadId load_id) {
 // =============================================================================
 
 // Load a fused word and decode it: LREG1 = value word (bf16 << 16), LREG0 = raw u16 index.
+// Instruction counts of the split helpers, for the replay bodies below. Each is asserted against the
+// emitted stream by the replay-length static_asserts; keep them in step when a helper changes.
+constexpr std::uint32_t SPLIT_FUSED_WORD_LEN = 5;
+constexpr std::uint32_t STORE_SPLIT_WORD_LEN = 2;
+
+// decode_row_major emits one 5-instruction group per coordinate field, and K = 2048 carries the extra
+// tile-in-sequence field: col_low4 (3) + row_low4 (4) + row_hi (5) + [tile (5)] + the final MOV (1).
+template <std::uint32_t K>
+constexpr std::uint32_t decode_row_major_len() {
+    return K == 2048 ? 23 : 18;
+}
+
 inline void split_fused_word() {
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
     TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);  // key -> [bf16 | u16]
@@ -1280,13 +1292,19 @@ inline void separate_indices() {
 template <std::uint32_t K>
 inline void separate_indices_row_major() {
     using geometry = Geometry<K>;
+    constexpr std::uint32_t body_len =
+        SPLIT_FUSED_WORD_LEN + decode_row_major_len<K>() + 1 /*chunk-base OR*/ + STORE_SPLIT_WORD_LEN;
+    static_assert(body_len <= REPLAY_BANK_DEPTH, "the row-major split body must fit the replay bank");
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+    load_replay_buf<0, body_len>([] {
         split_fused_word();
         decode_row_major<K>();
         TTI_SFPOR(PROG_LREG12, p_sfpu::LREG0);  // + chunk base
         store_split_word<geometry::indices_offset>();
+    });
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+        replay<0, body_len>();
     }
 }
 
@@ -1295,12 +1313,16 @@ inline void separate_indices_global() {
     using geometry = Geometry<K>;
     // Chunk id sits at [15:11] = chunk_id * 2048; rescale to chunk_id * K.
     constexpr std::uint32_t chunk_field_shift = (static_cast<int>(log2_u32(K)) - 11) & 0xFFF;
-    set_addr_mod6<EIGHTH_FACE_INC>();
-    set_dest_rwc<0>();
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
-        split_fused_word();
-        TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG4, SFPMOV_MOD1_COPY);
-        decode_row_major<K>();
+    // The chunk-id tail does not fit beside the decode at K = 2048, so there the recorded body stops after
+    // the decode and the tail issues inline; at K < 2048 the decode is 5 shorter and the whole body fits.
+    constexpr std::uint32_t prefix_len = SPLIT_FUSED_WORD_LEN + 1 /*MOV*/ + decode_row_major_len<K>();
+    constexpr std::uint32_t tail_len =
+        1 /*AND*/ + (K != 2048 ? 1u : 0u) /*SHFT*/ + 1 /*OR*/ + (OR_SEGMENT_BASE ? 1u : 0u) + STORE_SPLIT_WORD_LEN;
+    constexpr bool whole_fits = prefix_len + tail_len <= REPLAY_BANK_DEPTH;
+    constexpr std::uint32_t body_len = whole_fits ? prefix_len + tail_len : prefix_len;
+    static_assert(body_len <= REPLAY_BANK_DEPTH, "the global split prefix must fit the replay bank");
+
+    const auto tail = [] {
         TTI_SFPAND(PROG_LREG12, p_sfpu::LREG4);  // chunk id field
         if constexpr (K != 2048) {
             TTI_SFPSHFT(chunk_field_shift, p_sfpu::LREG4, p_sfpu::LREG4, SFPSHFT_MOD1_IMM_LOGICAL);
@@ -1310,6 +1332,23 @@ inline void separate_indices_global() {
             TTI_SFPOR(p_sfpu::LREG5, p_sfpu::LREG0);
         }
         store_split_word<geometry::indices_offset>();
+    };
+
+    set_addr_mod6<EIGHTH_FACE_INC>();
+    set_dest_rwc<0>();
+    load_replay_buf<0, body_len>([&] {
+        split_fused_word();
+        TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG4, SFPMOV_MOD1_COPY);
+        decode_row_major<K>();
+        if constexpr (whole_fits) {
+            tail();
+        }
+    });
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+        replay<0, body_len>();
+        if constexpr (!whole_fits) {
+            tail();
+        }
     }
 }
 
