@@ -137,10 +137,14 @@ class Qwen3(AbstractModuleBase):
         rope_params = build_rope_params_from_config(config, config.head_dim)
 
         self.blocks = ModuleList(
-            [Qwen3Block(config, layer_idx, rope_params) for layer_idx in range(config.num_hidden_layers)]
+            [self._block(config, layer_idx, rope_params) for layer_idx in range(config.num_hidden_layers)]
         )
 
         self.ln_fc = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def _block(self, config, layer_idx: int, rope_params: ttml.ops.rope.RotaryEmbeddingParams) -> AbstractModuleBase:
+        """Decoder layer ``layer_idx``; a subclass can build another kind of layer with the same forward signature."""
+        return Qwen3Block(config, layer_idx, rope_params)
 
     def _snapshot(self, x, fwd_label: str, bwd_label: str):
         if not self.track_memory:
