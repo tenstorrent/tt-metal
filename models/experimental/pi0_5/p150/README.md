@@ -214,23 +214,29 @@ TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 PI05_NUM_DENOISE_S
 
 ### LIBERO sim — task-success rollout (single chip)
 
-Full setup + all flags in [`libero_sim/README.md`](libero_sim/README.md). Needs a
-**fine-tuned** checkpoint — `pi05_base` is not fine-tuned for LIBERO (it produces near-0%).
-Prefix the LIBERO env vars (`PI0_TOKENIZER_PATH`, `LIBERO_REPO_PATH`, `MUJOCO_GL=osmesa`)
-and run on one chip with `--backend ttnn` (`TT_VISIBLE_DEVICES=0`):
+Needs a **fine-tuned** checkpoint — `pi05_base` is not fine-tuned for LIBERO (it produces
+near-0%). Do the one-time setup in [LIBERO simulator rollout](#libero-simulator-rollout) first
+(tokenizer, checkpoint, LIBERO, mujoco pin), then:
 
 ```bash
-export PI05_CHECKPOINT_DIR=$PI05_SIM/pi05_libero_finetuned   # fine-tuned checkpoint (setup below), not pi05_base
+export PI05_SIM=$HOME/pi05_sim                                     # same dir as in the setup
+source models/experimental/pi0_5/p150/common/pi05_production.env   # perf flags
+export PI05_CHECKPOINT_DIR=$PI05_SIM/pi05_libero_finetuned         # after the source (env file sets another path)
+
+LIBERO_ENV="PI0_TOKENIZER_PATH=$PI05_SIM/paligemma_tokenizer.model LIBERO_REPO_PATH=$PI05_SIM/libero_repo \
+  MUJOCO_GL=osmesa TT_METAL_HOME=$PWD PYTHONPATH=$PWD:$PI05_SIM/libero_repo TT_VISIBLE_DEVICES=0"
 ROLL="models/experimental/pi0_5/p150/libero_sim/libero_rollout.py --checkpoint $PI05_CHECKPOINT_DIR \
   --backend ttnn --steps-sweep 5 --replan-steps 5 \
   --suites libero_spatial libero_object libero_goal libero_10 --task-range 0 9"
 
 # Quick check — 40 episodes (1 init/task × 10 tasks × 4 suites)
-python_env/bin/python -u $ROLL --num-episodes 1
+env $LIBERO_ENV python_env/bin/python -u $ROLL --num-episodes 1
 
 # Full run — 400 episodes (10 init/task × 10 tasks × 4 suites)
-python_env/bin/python -u $ROLL --num-episodes 10
+env $LIBERO_ENV python_env/bin/python -u $ROLL --num-episodes 10
 ```
+
+For the upstream openpi `pi05_libero` checkpoint, see [Run](#run) below.
 
 ---
 
@@ -279,9 +285,8 @@ TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=3 PI05_NUM_DENOISE_STEPS=5 \
 
 The same test runs the upstream openpi `pi05_libero` checkpoint (the one used for LIBERO with
 `--action-horizon 10 --state-in-prompt false`); `action_horizon` is read from the checkpoint's
-`config.json`, so only `PI05_CHECKPOINT_DIR` changes. Convert it from
-`gs://openpi-assets/checkpoints/pi05_libero` the same way as `pi05_base`
-(`--config_name pi05_libero --precision bfloat16`). Measured on one chip of a 32-chip BH Galaxy,
+`config.json`, so only `PI05_CHECKPOINT_DIR` changes. Get it with step 2b of the
+[LIBERO setup](#one-time-setup) (public GCS original, converted with openpi's exporter). Measured on one chip of a 32-chip BH Galaxy,
 production env, 2-camera runs with `PI0_VLM_CHUNK_SIZE=768`. On this host `pi05_base` runs 2–4%
 slower than the table above (36.45 / 42.58 / 51.58 / 59.01 ms), so compare against those:
 
@@ -425,10 +430,27 @@ curl -L -o $PI05_SIM/paligemma_tokenizer.model \
 # 2. Checkpoint: lerobot pi05_libero_finetuned (default, PUBLIC — no HF login).
 #    Downloads + verifies via the loader. This is the LIBERO-validated checkpoint
 #    (single-chip 38/40 = 95%). See weights/README.md.
-#    (For the gated upstream openpi variant: add `--variant upstream`, needs login.)
 python_env/bin/python models/experimental/pi0_5/p150/weights/download_pi05_libero.py \
   --out $PI05_SIM/pi05_libero_finetuned
-export PI05_CHECKPOINT_DIR=$PI05_SIM/pi05_libero_finetuned
+
+# 2b. Optional: upstream openpi pi05_libero (action_horizon 10). The HF mirror is gated
+#     (`--variant upstream` above, needs login); the public GCS original converts with
+#     openpi's exporter at the same commit as weights/download_pi05_base.sh (~12 GB
+#     download, needs uv and ~44 GB RAM). The exporter writes config.json; copy assets/.
+export PI05_CACHE=$HOME/pi05_cache
+mkdir -p $PI05_CACHE/pi05_libero_jax && (cd $PI05_CACHE/pi05_libero_jax && \
+  curl -sfL "https://storage.googleapis.com/storage/v1/b/openpi-assets/o?prefix=checkpoints/pi05_libero/&fields=items(name)" \
+  | python3 -c "import json,sys; [print(i['name']) for i in json.load(sys.stdin)['items']]" \
+  | while read -r n; do f=${n#checkpoints/pi05_libero/}; mkdir -p "$(dirname "$f")"; \
+      curl -sfL --retry 5 -o "$f" "https://storage.googleapis.com/openpi-assets/$n"; done)
+[ -d $PI05_CACHE/openpi ] || git clone https://github.com/Physical-Intelligence/openpi.git $PI05_CACHE/openpi
+(cd $PI05_CACHE/openpi && git checkout 215abfb217dbac7d5f1273282331b9b1866c0479 && \
+  UV_LINK_MODE=copy GIT_LFS_SKIP_SMUDGE=1 uv sync && \
+  cp -r src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/ && \
+  JAX_PLATFORMS=cpu .venv/bin/python examples/convert_jax_model_to_pytorch.py \
+    --checkpoint_dir $PI05_CACHE/pi05_libero_jax --config_name pi05_libero --precision bfloat16 \
+    --output_path $PI05_CACHE/pi05_libero_upstream)
+cp -r $PI05_CACHE/pi05_libero_jax/assets $PI05_CACHE/pi05_libero_upstream/
 
 # 3. LIBERO from source (the PyPI package is broken)
 git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git $PI05_SIM/libero_repo
@@ -452,20 +474,25 @@ echo n | python_env/bin/python -c "import libero.libero"
 ### Run
 
 ```bash
-source models/experimental/pi0_5/p150/common/pi05_production.env      # perf flags
-export PI05_CHECKPOINT_DIR=$PI05_SIM/pi05_libero_finetuned           # re-export: the env file sets the author's path
+export PI05_SIM=$HOME/pi05_sim
+source models/experimental/pi0_5/p150/common/pi05_production.env   # perf flags
+LIBERO_ENV="PI0_TOKENIZER_PATH=$PI05_SIM/paligemma_tokenizer.model LIBERO_REPO_PATH=$PI05_SIM/libero_repo \
+  MUJOCO_GL=osmesa TT_METAL_HOME=$PWD PYTHONPATH=$PWD:$PI05_SIM/libero_repo TT_VISIBLE_DEVICES=0"
+COMMON="--backend ttnn --steps-sweep 5 --replan-steps 5 \
+  --suites libero_spatial libero_object libero_goal libero_10 --task-range 0 9 --num-episodes 1"
+R=models/experimental/pi0_5/p150/libero_sim/libero_rollout.py
 
-PI0_TOKENIZER_PATH=$PI05_SIM/paligemma_tokenizer.model \
-LIBERO_REPO_PATH=$PI05_SIM/libero_repo \
-MUJOCO_GL=osmesa TT_METAL_HOME=$PWD PYTHONPATH=$PWD:$PI05_SIM/libero_repo \
-python_env/bin/python -u models/experimental/pi0_5/p150/libero_sim/libero_rollout.py \
-  --checkpoint $PI05_CHECKPOINT_DIR \
-  --suites libero_spatial libero_object libero_goal libero_10 \
-  --task-range 0 9 --num-episodes 1 --steps-sweep 5 \
-  --backend ttnn --replan-steps 5
-# → 40 episodes (1 init/task × 4 suites). Add --video-dir <dir> for per-episode mp4s;
-#   scale up with --num-episodes N (up to 50 canonical inits/task).
+# lerobot pi05_libero_finetuned (horizon 50, state in prompt — the script's defaults)
+env $LIBERO_ENV python_env/bin/python -u $R --checkpoint $PI05_SIM/pi05_libero_finetuned $COMMON
+
+# upstream openpi pi05_libero (setup step 2b): horizon 10, no state in prompt
+env $LIBERO_ENV python_env/bin/python -u $R --checkpoint $HOME/pi05_cache/pi05_libero_upstream \
+  --action-horizon 10 --state-in-prompt false $COMMON
 ```
+
+`--num-episodes 1` runs 40 episodes (1 init/task × 10 tasks × 4 suites); `--num-episodes 10`
+runs 400. Add `--video-dir <dir>` for per-episode mp4s. `--checkpoint` is passed explicitly
+here, so the env file's `PI05_CHECKPOINT_DIR` does not matter.
 
 Machine-specific env vars (not in `pi05_production.env`): `PI0_TOKENIZER_PATH`,
 `LIBERO_REPO_PATH`, `MUJOCO_GL=osmesa`, and `TT_METAL_CACHE` if `$HOME/.cache` is a
@@ -499,8 +526,8 @@ only the obs source + action sink change. See [`demo/README.md`](demo/README.md)
 
 ```bash
 # No-hardware smoke on the 1×8 mesh (MockRobot, log-only)
-export PI05_CHECKPOINT_DIR=/home/tt-admin/pi05_cache/pi05_libero_upstream
-export PI0_TOKENIZER_PATH=/home/tt-admin/pi05_cache/tokenizer/paligemma_tokenizer.model
+export PI05_CHECKPOINT_DIR=$HOME/pi05_cache/pi05_libero_upstream      # LIBERO setup step 2b
+export PI0_TOKENIZER_PATH=$HOME/pi05_sim/paligemma_tokenizer.model     # LIBERO setup step 1
 export TT_METAL_HOME=$PWD PYTHONPATH=$PWD TT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15
 python_env/bin/python models/experimental/pi0_5/p150/demo/demo_realrobot.py \
   --checkpoint $PI05_CHECKPOINT_DIR --backend ttnn_1x8 --task "pick up the black bowl" --steps 40
