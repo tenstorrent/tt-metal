@@ -64,9 +64,9 @@ def _pf_opts():
 
 PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
-# QWEN4_DECODE_ASYNC_READ=1: decode() queues a non-blocking read of its output right behind the step (read_tokens waits
+# QWEN4_DECODE_ASYNC_READ=1 (default; 0 = the blocking read): decode() queues a non-blocking read of its output right behind the step (read_tokens waits
 # on its event), so the read of step N does not queue behind step N + 1 (served 1 user: the host gap)
-ASYNC_READ = os.environ.get("QWEN4_DECODE_ASYNC_READ", "0") == "1"
+ASYNC_READ = os.environ.get("QWEN4_DECODE_ASYNC_READ", "1") == "1"
 
 
 def _l1_allocated(mesh) -> int:
