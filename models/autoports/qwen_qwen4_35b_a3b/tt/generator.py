@@ -66,6 +66,28 @@ PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
 
 
+def _free_host_copies():
+    """host RAM: every Matvec stage keeps its quantized weights on the host (wq, [K, N] fp32 per chip: only the mk
+    tests' reference uses them; with the weight cache they are copies of zero placeholders), ~9.6 GB per decode stack
+    (probe_bucket_mem: B 8 stack 18 GB RSS, each bucket stack +13-18 GB; served max 32 with 6 stacks was OOM-killed).
+    Dropped once a stack is built, then the freed heap is handed back to the OS. QWEN4_KEEP_HOST_WQ=1 keeps them."""
+    if os.environ.get("QWEN4_KEEP_HOST_WQ", "0") == "1":
+        return
+    import ctypes
+    import gc
+
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec
+
+    for o in gc.get_objects():
+        if isinstance(o, Matvec) and getattr(o, "wq", None):
+            o.wq = None
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+
+
 def _layer_of(name: str) -> int:
     m = re.search(r"layers\.(\d+)\.", name)
     assert m, name
@@ -485,6 +507,7 @@ class Qwen4Generator:
                               probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
         self.stacks[self.B] = self.ds
+        _free_host_copies()
         t2 = time.time()
         self.dram_gb["decode"] = _dram_gb(self.mesh)
         if len(self.buckets) > 1:
@@ -604,6 +627,7 @@ class Qwen4Generator:
                             os.environ[k] = v
                 ds.keep_shared = True
                 ds.park_l1()
+                _free_host_copies()
                 self.stacks[bk] = ds
                 self.dram_gb[f"decode_b{bk}"] = _dram_gb(self.mesh)
                 logger.info(f"Qwen4 decode bucket B={bk}: stack {time.time() - t0:.1f}s, DRAM per chip "
