@@ -548,6 +548,14 @@ def index_tail4(
     ):
         raise ValueError(f"compressed cache must be TILE bf16 [{pool}, 1, 32k, 128], got {cache_shape}")
     lane_tile_rows = cache_shape[2] // fp.TILE
+    ring_pages = {index: pages for index, _, pages in qb._INDEX_TAIL_CBS}
+    if rpu > 1 and (
+        ring_pages.get(10) != qb.INDEX_TILES or ring_pages.get(26) != 2 or ring_pages.get(27) != 2
+    ):  # K1 (audit F1): lane i > 0 patches the ring tiles lane i - 1 left in cb_ring (exactly one lane: the write pointer wraps back to the same address), and the key hand-off
+        # writes the rope core's cb_in_k / cb_rot_k at fixed addresses (exactly 2 pages pushed 2 at a time)
+        raise ValueError(
+            f"rows_per_user > 1 needs cb_ring (10) = {qb.INDEX_TILES} pages and cb_in_k / cb_rot_k (26 / 27) = 2 pages, got {ring_pages.get(10)} / {ring_pages.get(26)} / {ring_pages.get(27)}"
+        )
     mesh = projection.device()
     out = fp.allocate((1, heads, rows, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, mesh)
     pair_rows = -(-npairs // qb.LANE_COLUMNS)

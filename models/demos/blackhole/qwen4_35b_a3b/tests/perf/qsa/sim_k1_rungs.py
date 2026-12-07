@@ -13,13 +13,14 @@ Cases: lanes 2 / 4 / 8 / 16 / 32 (users 1 / 2 / 4 / 8 / 16, rows per user 2) x p
 ``reread`` = the reader re-reads the ring from DRAM for every lane (the ring write of lane k - 1 may not have landed: the race K1 removes);
 ``swap_rows`` = the key rows of a user are processed in the WRONG order (the key columns, positions and block tables of its tile rows swapped before the launch).
 The mutated kernels are written to a scratch dir (never into the repo).
+``--variant SPEC`` (``k1_variants.py``): K1 with a timing perturbation (``dly_*``: expect EQUAL), a structural mutant or a timing mutant (the removed-barrier class: ttsim cannot see it, silicon may);
+``--repeat N``: N K1 launches per case, each compared with the one K0 reference (a timing race needs hundreds on silicon).  The silicon smoke is ``k1_silicon_smoke.py`` (this rung + ``sim_k1_extra.py`` + variants in ONE process).
 """
 
 import argparse
 import os
 import signal
 import sys
-import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +36,7 @@ if not os.environ.get(
 import torch  # noqa: E402
 
 import ttnn  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.tests.perf.qsa import k1_variants as k1v  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import qsa_q4  # noqa: E402
 
 U32, BF, RM, TILE = ttnn.uint32, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
@@ -174,21 +176,11 @@ def cases():
 CASES = cases()
 
 
-def mutant_reader(scratch):
-    """The K1 norm reader with the lane > 0 ring re-read from DRAM restored (the shipped reader skips it)."""
-    src = (KDIR / "index_tail_reader_norm.cpp").read_text()
-    assert src.count("if (i == 0) {") == 1
-    text = src.replace("if (i == 0) {", "if (true) {")
-    text = text.replace(
-        '"../../qsa_block/kernels/index_tail_cbs.h"', f'"{KDIR.parent.parent / "qsa_block/kernels/index_tail_cbs.h"}"'
-    )
-    text = text.replace('"positions_u32.h"', f'"{KDIR / "positions_u32.h"}"')
-    path = Path(scratch) / "index_tail_reader_norm_reread.cpp"
-    path.write_text(text)
-    return str(path)
-
-
-def run_case(mesh, name, mutant=None, seed=7):
+def run_case(mesh, name, mutant=None, seed=7, repeat=1, variant=None, expect=None):
+    """One case: the K0 reference (the r row programs, clean kernels) once, then K1 ``repeat`` times (a timing race needs hundreds of launches on silicon), each compared
+    element for element.  ``mutant``: ``swap_rows`` (data) or ``reread`` (= variant ``reread``); ``variant``: a ``k1_variants`` spec installed for the K1 launches only.
+    ``expect``: ``equal`` (default without a variant), ``detected`` (default with a mutant / variant: some launch differs, raises or hangs), ``info`` (a timing mutant: record, always ok).
+    """
     users, rpu, phase, merged = CASES[name]
     h = host_inputs(users, rpu, phase, seed)
     a = launch(mesh, h, users, rpu, k1=False, merged=merged)
@@ -197,41 +189,56 @@ def run_case(mesh, name, mutant=None, seed=7):
     )
     if merged:
         sane &= bool((a["sq"] != 0).any())
-    if mutant == "swap_rows":
-        hb = swap_rows(h, users, rpu)
-    else:
-        hb = h
-    if mutant == "reread":
-        scratch = tempfile.mkdtemp(prefix="k1_mutant_")
-        qsa_q4.INDEX_TAIL["reader_norm"] = mutant_reader(scratch)
+    hb = swap_rows(h, users, rpu) if mutant == "swap_rows" else h
+    variant = "reread" if mutant == "reread" else variant
+    label = mutant or variant
+    expect = expect or ("detected" if label else "equal")
+    restore = k1v.apply(variant) if variant else (lambda: None)
+    worst = {k: 0 for k in a}
+    bad_launches = 0
     try:
-        b = launch(mesh, hb, users, rpu, k1=True, merged=merged)
+        for _ in range(repeat):
+            b = launch(mesh, hb, users, rpu, k1=True, merged=merged)
+            bad = {k: int((bits(a[k]) != bits(b[k])).sum()) for k in a}
+            bad_launches += int(any(bad.values()))
+            worst = {k: max(worst[k], bad[k]) for k in a}
     except Exception as e:  # noqa: BLE001  (a build / launch error of a broken variant IS the detection)
         return summary(
-            f"{name}_{mutant or 'k1'}",
-            mutant is not None,
-            detected=int(mutant is not None),
+            f"{name}_{label or 'k1'}",
+            expect != "equal",
+            detected=1,
+            expect=expect,
             raised=type(e).__name__,
             msg=str(e).splitlines()[0][:160] if str(e) else "",
         )
-    bad = {k: int((bits(a[k]) != bits(b[k])).sum()) for k in a}
-    equal = not any(bad.values())
+    finally:
+        restore()
+    equal = bad_launches == 0
     edge = int(any((int(h["pos"][rpu * u + r]) + 1) % 4 == 0 for u in range(users) for r in range(rpu - 1)))
-    if mutant is not None:
+    if label:
         return summary(
-            f"{name}_{mutant}", not equal, detected=int(not equal), block_edge=edge, mismatching_elements=bad
+            f"{name}_{label}",
+            {"detected": not equal, "info": True, "equal": equal}[expect],
+            detected=int(not equal),
+            expect=expect,
+            repeat=repeat,
+            bad_launches=bad_launches,
+            block_edge=edge,
+            mismatching_elements=worst,
         )
     return summary(
         f"{name}_k1",
         equal and sane,
         bit_equal=int(equal),
         separate_outputs_nontrivial=int(sane),
+        repeat=repeat,
+        bad_launches=bad_launches,
         block_edge=edge,
-        mismatching_elements=bad,
+        mismatching_elements=worst,
     )
 
 
-def supervised(name, mutant, seed, hang_after):
+def supervised(name, mutant, seed, hang_after, repeat=1, variant=None, expect=None):
     """A mutant case in a forked child (the simulator holds the GIL and ignores SIGTERM while a broken program hangs): SIGKILL after ``hang_after`` s = hang = DETECTED.
     The child is a sim-only process (strace-guarded by sim.sh); never use this with a real chip open."""
     pid = os.fork()
@@ -240,7 +247,7 @@ def supervised(name, mutant, seed, hang_after):
         try:
             mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
             try:
-                status = 0 if run_case(mesh, name, mutant, seed) else 1
+                status = 0 if run_case(mesh, name, mutant, seed, repeat, variant, expect) else 1
             finally:
                 ttnn.close_mesh_device(mesh)
         finally:
@@ -253,36 +260,43 @@ def supervised(name, mutant, seed, hang_after):
         time.sleep(0.5)
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
-    return summary(f"{name}_{mutant}", True, detected=1, hang=1, after_s=hang_after)
+    return summary(f"{name}_{mutant or variant}", expect != "equal", detected=1, hang=1, after_s=hang_after)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cases", default=",".join(CASES), help="comma list of case names (default: all)")
     ap.add_argument("--mutant", default=None, choices=("reread", "swap_rows"))
+    ap.add_argument(
+        "--variant", default=None, help="a k1_variants spec (timing perturbation / structural or timing mutant)"
+    )
+    ap.add_argument("--expect", default=None, choices=("equal", "detected", "info"))
+    ap.add_argument("--repeat", type=int, default=1, help="K1 launches per case, each compared with the K0 reference")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument(
         "--hang-after",
         type=float,
         default=120.0,
-        help="--mutant: seconds after which a hung case counts as DETECTED (killed)",
+        help="--mutant / --variant that is not expected EQUAL: seconds after which a hung case counts as DETECTED (killed; ttsim only)",
     )
     a = ap.parse_args()
     names = a.cases.split(",")
     ok = True
     caught = 0
-    if a.mutant:
+    label = a.mutant or a.variant
+    expect = a.expect or ("detected" if label else "equal")
+    if label and expect != "equal":
         for name in names:
-            caught += int(supervised(name, a.mutant, a.seed, a.hang_after))
-        print(f"MUTANT {a.mutant} detected_in={caught}/{len(names)} cases", flush=True)
+            caught += int(supervised(name, a.mutant, a.seed, a.hang_after, a.repeat, a.variant, expect))
+        print(f"MUTANT {label} detected_in={caught}/{len(names)} cases", flush=True)
         ok = (
-            caught > 0
-        )  # the mutant must break SOME case (at the block edge); a case it does not reach is not a failure
+            caught > 0 or expect == "info"
+        )  # a broken variant must break SOME case (at the block edge); one it does not reach is not a failure
     else:
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
         try:
             for name in names:
-                ok &= run_case(mesh, name, None, a.seed)
+                ok &= run_case(mesh, name, a.mutant, a.seed, a.repeat, a.variant, expect)
         finally:
             ttnn.close_mesh_device(mesh)
     print("RESULT", "PASS" if ok else "FAIL", flush=True)

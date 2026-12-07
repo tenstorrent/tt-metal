@@ -188,6 +188,45 @@ def test_index_tail4_k1_rejects_bad_geometry(mesh, pool, kw, msg):
         qsa_q4.index_tail4(*args, **kw)
 
 
+@pytest.mark.parametrize("variant", ["ring3", "ring5", "ring8", "cb26_3"])
+def test_index_tail4_k1_guards_the_ring_geometry(mesh, variant):
+    """Audit F1: K1 (rows_per_user > 1) rests on cb_ring being EXACTLY head_tiles pages and the key hand-off CBs 26 / 27 exactly 2 pages: any other count is refused at build time
+    (the sim / silicon mutants ring3 / ring5 / ring8 / cb26_3 of k1_variants); rows_per_user = 1 does not depend on it and still builds.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.tests.perf.qsa import k1_variants as k1v
+
+    args = _k1_inputs(mesh, 2)
+    restore = k1v.apply(variant)
+    try:
+        with pytest.raises(ValueError, match="cb_ring"):  # allow-pytest.raises
+            qsa_q4.index_tail4(*args, lanes=[0, 2], user_of=range(2), heads=4, rows_per_user=2, build_only=True)
+        qsa_q4.index_tail4(*args, lanes=[0, 1], user_of=range(2), heads=4, rows_per_user=1, build_only=True)
+    finally:
+        restore()
+    qsa_q4.index_tail4(*args, lanes=[0, 2], user_of=range(2), heads=4, rows_per_user=2, build_only=True)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "dly_all@7",
+        "wb_nobarrier+dly_writer_ring@300",
+        "no_rope_ready_wait+dly_rope_compute@3000",
+        "reread",
+        "nopatch_lane1",
+    ],
+)
+def test_k1_variants_apply_to_the_shipped_kernels(spec):
+    """Every marker of ``k1_variants`` occurs exactly once in the shipped kernels (a drifted kernel fails loudly) and ``apply`` restores the kernel table."""
+    from models.demos.blackhole.qwen4_35b_a3b.tests.perf.qsa import k1_variants as k1v
+
+    before = (dict(qsa_q4.INDEX_TAIL), dict(qsa_q4.qb.INDEX_TAIL), qsa_q4.qb._INDEX_TAIL_CBS)
+    restore = k1v.apply(spec)
+    assert (dict(qsa_q4.INDEX_TAIL), dict(qsa_q4.qb.INDEX_TAIL)) != before[:2]
+    restore()
+    assert (dict(qsa_q4.INDEX_TAIL), dict(qsa_q4.qb.INDEX_TAIL), qsa_q4.qb._INDEX_TAIL_CBS) == before
+
+
 @pytest.mark.parametrize("users", [5, 16])
 def test_index_tail4_query_only_no_lanes(mesh, users):
     """D-69 fix S: ``lanes=()`` = the all-key-less query-only program of the draft passes (more users than the 4 query pairs); the ring / cache are only passed along."""

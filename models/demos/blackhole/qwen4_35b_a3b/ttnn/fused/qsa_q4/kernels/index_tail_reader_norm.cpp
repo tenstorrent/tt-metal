@@ -23,6 +23,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/debug/assert.h"
 #include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
@@ -118,11 +119,16 @@ void kernel_main() {
         }
     }
 
+    uint32_t first_ring_l1 = 0;
     for (uint32_t i = 0; i < lane_count; ++i) {
         const uint32_t lane = lane_first + i;
         const uint32_t slot = positions[lane] & 3;
         CircularBuffer(cb_ring).reserve_back(head_tiles);
         const uint32_t ring_l1 = CircularBuffer(cb_ring).get_write_ptr();
+        if (i == 0) {
+            first_ring_l1 = ring_l1;
+        }
+        ASSERT(ring_l1 == first_ring_l1);  // watcher only (audit F1): lane i > 0 patches the tiles lane i - 1 left here
         if (i == 0) {  // lane i > 0: the ring tiles of lane i - 1 (patched, same user) are still in ring_l1
             for (uint32_t c = 0; c < head_tiles; ++c) {
                 noc.async_read(
