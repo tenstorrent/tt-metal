@@ -59,7 +59,7 @@ void kernel_main() {
         noc.async_read(
             padding_config_accessor,
             padding_config_cb,
-            padding_config_cb.get_tile_size(),
+            padding_config_accessor.get_aligned_page_size(),
             {.page_id = 0},
             {.offset_bytes = 0});
         noc.async_read_barrier();
