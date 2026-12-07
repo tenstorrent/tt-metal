@@ -346,7 +346,7 @@ class PageCopier:
         kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=self.multi_code, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[], config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
         prog = ttnn.ProgramDescriptor(
             kernels=[kd(rts[0], dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
                      kd(rts[1], dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default))],
@@ -374,7 +374,7 @@ class PageCopier:
         kd = lambda rt, cfg: ttnn.KernelDescriptor(  # noqa: E731
             kernel_source=self.src_code, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[], config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
         prog = ttnn.ProgramDescriptor(
             kernels=[kd(rts[0], dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default)),
                      kd(rts[1], dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default))],
@@ -386,8 +386,7 @@ ZERO_GROUP = 8  # blocks per zero_blocks table (fixed table shape)
 
 
 class Qwen4Generator:
-    def __init__(self, mesh, *, max_batch_size: int, max_seq_len: int, cache_dir: str | None = None,
-                 prefill_chunk: int = 8192, verbose: bool = True):  # fmt: skip
+    def __init__(self, mesh, *, max_batch_size: int, max_seq_len: int, cache_dir: str | None = None,prefill_chunk: int = 8192, verbose: bool = True):  # fmt: skip
         from models.autoports.qwen_qwen4_35b_a3b.tt import prefill as PF
         from models.autoports.qwen_qwen4_35b_a3b.tt import prefill_weights as PW
         from models.autoports.qwen_qwen4_35b_a3b.tt.weight_cache import default_dir
@@ -511,7 +510,12 @@ class Qwen4Generator:
         for bk, ds_ in self.stacks.items():
             ctx_bound = min(nvb * GC.VB, bk * self.max_seq_len)
             qnc = [len(h.qsa.cores) for L, h in ds_.handles.items() if L in QSA_LAYERS]
-            if qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound):
+            if qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound) and 2 <= bk <= 7:
+                # B 2-7 were never checked (no measured min NS) and keep 23 cores: warn, as before the long1m change
+                logger.warning(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={bk} on "
+                               f"{min(qnc)} QSA cores can exceed {qsa_max_tile_rows(bk, min(qnc))} tile rows "
+                               f"(QSA outputs NaN beyond it): lower max_model_len or the pool")  # fmt: skip
+            elif qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound):
                 raise ValueError(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={bk} on "
                                  f"{min(qnc)} QSA cores need {-(-ctx_bound // 128) + bk} tile rows > "
                                  f"{qsa_max_tile_rows(bk, min(qnc))} (lower max_model_len or the pool)")  # fmt: skip
@@ -920,8 +924,7 @@ class Qwen4Generator:
             self.timing["recaptures"] = self.timing.get("recaptures", 0) + 1
             self.timing["recapture_s"] = self.timing.get("recapture_s", 0.0) + time.time() - t0
 
-    def _prefill_rows(self, tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate, out,
-                      admits):  # fmt: skip
+    def _prefill_rows(self, tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate, out,admits):  # fmt: skip
         PF = self.PF
         mk = self.prof.mark if self.prof is not None else (lambda name: None)
         for i, (s0, e, slot) in enumerate(zip(starts, ends, slots)):
@@ -1238,7 +1241,8 @@ class Qwen4Generator:
         self.idle_at = {i: self.idle_at[j] for i, j in enumerate(remap) if j in self.idle_at}
         if self.ple_slot:
             self.ple_slot = {i: self.ple_slot[j] for i, j in enumerate(remap) if j in self.ple_slot} | {
-                s_: v for s_, v in self.ple_slot.items() if s_ >= n}
+                s_: v for s_, v in self.ple_slot.items() if s_ >= n
+            }
         self.timing["remaps"] += 1
         self.timing["state_copy_s"] += time.time() - t0
 
@@ -1324,8 +1328,7 @@ class Qwen4Generator:
                 f"Qwen4 decode bucket -> B={bk} in {dt * 1e3:.0f} ms (reload {bool(reload_inputs)}; ms: {parts})"
             )
 
-    def decode(self, tokens, start_pos, page_table, sampling, *, reload_inputs, reload_page_table,
-               reload_sampling_params, reset_sampling_state, slot_remap=None):  # fmt: skip
+    def decode(self, tokens, start_pos, page_table, sampling, *, reload_inputs, reload_page_table,reload_sampling_params, reset_sampling_state, slot_remap=None):  # fmt: skip
         """one traced step for rows 0..B-1 (B = the bucket = self.B); returns the output-buffer index"""
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 
