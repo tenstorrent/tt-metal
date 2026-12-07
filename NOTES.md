@@ -73,3 +73,25 @@ Work one step per run, reads small (coordinator, 12:28): no read over 150 lines,
   /home/smarton/fasth3/tt-metal/tt-project/state/runs/5289` (`--passed` for pass only).
 - The landing head will need its own device run if runtime files change again (review fixes): one arm S job and
   one swap job on that exact head.
+
+## Task 1456 (fix of review 1455), run 5314, 2026-12-07 13:35 PST: stopped on budget, nothing tested
+
+Code commit 0eeeb097b095 holds the edits for findings 1-3. No test has run on it and no device job was started.
+- Done in code: transformer file back to ltx-rt (no temb_from_host); base pipeline back to ltx-rt plus the
+  _build_transformer config re-read, a new _partition_dir hook and _read_checkpoint_tensors (moved from Turbo);
+  Flash: host time embedding, _timestep_rows, read_flash_tensors, create_pipeline override and densified_linears
+  gone, _prepare_transformer sets transformer.two_time (endpoint tensors read from the Flash folder, padded),
+  _step_endpoints calls MiniMaxH3HyperFlow.endpoints, _read_safetensors goes through the base reader,
+  resolve_flash_dir catches LocalEntryNotFoundError; unit tests rewritten on _built_base_pipeline + adopt;
+  device test parametrized (task, forwards, duration), no env vars.
+- CPU run failed before collecting: wrapper = /home/smarton/fasth3/data/t1444/tmp/cpu-flash.sh with W set to
+  worktrees/t1456, through fasth3-cpu. First error line:
+  "E   ModuleNotFoundError: No module named 'ttnn.comparison'" (conftest.py:22 ->
+  tt_py_test_utils_common/utility_functions.py:18). The t1140-land build's ttnn lacks that module for this
+  worktree's conftest; cause not looked into.
+- Left: get the two unit files running by exact id and fix what fails; a CPU test that _prepare_transformer
+  sets two_time with the gate and padded endpoint weights; each test's failing result without the change;
+  ttp slop --diff; land branch from origin/ltx-rt (code commits only) with a true "why this size:" line; the
+  arm O PSNR floor written before the compare; blx04 jobs on the land head (arm S, arm O, W1, W2, one case of
+  the device test or cut the file); ttp checks --target origin/ltx-rt; the ponytail lane.
+- To check on the device: after W1 (Flash then HyperFlow) the rebuilt transformer must not keep Flash's two_time.
