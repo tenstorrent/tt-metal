@@ -1,0 +1,83 @@
+# Task 1420: HyperFlow with the authors' code at 4 s, beside ours
+
+All times PST (the host clock and the logs are UTC: subtract 8 h).
+
+## The order
+- User msg 3552: "We need to make sure our hyperflow is as sharp and flicker-free as nvidia".
+- Changed by user msg 3556 (22:25 PST 12-06): "ok CPU is as good as nvidia, but let's compare the same shapes. let's say 4s."
+  So: no GPU hunt and no 10 s sizing. The CPU run of the authors' code stands in for NVIDIA. Shape: 4 s = 107 frames,
+  1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
+- This task submits no device job. no_push: reads, CPU renders and notes only.
+
+## What runs now
+- `ttp detach chain1420b` (started 22:54 PST 12-06; chain pid 3279002): `tt-project/t1420/chain1420.sh`, seeds 44, 42, 43
+  one after another. Log `tt-project/state/runs/5119/chain1420b.log`, rc `tt-project/state/runs/5119/chain1420b.rc`.
+  (`chain1420`, the first try, was stopped by me, rc 137: not a failure.)
+- Seed 44 render: python pid in `/home/smarton/fasth3/data/t1420/ref-s44/pid`; log `/home/smarton/fasth3/data/t1420/ref-s44.log`
+  and `ref-s44/run.log`; rows in `ref-s44/progress.jsonl`; `ref-s44/DONE` when it ends.
+- 8 threads on cores 16-23 through fasth3-cpu, fp32, dense attention in query-row chunks (ADDENDUM).
+- Text stage took 773 s (446 s on 12-02): our cores are shared with other tasks' jobs (load average about 100), so a
+  forward may take about twice the 2.3 h estimated before. The chain posts the real projection after forward 1
+  (`ROWS ref-s44 projected: ...`).
+- Memory: the render holds 116-139 GB; host MemAvailable 138 GB at 23:14 PST. The runner ends itself (exit 75) under
+  60 GB available; forwards on disk (`forwardNN.pt`) are replayed on a relaunch of the same chain under a new detach name.
+
+## Next step (exact)
+1. When `/home/smarton/fasth3/data/t1420/ref-s44/DONE` exists the chain runs `tt-project/t1420/post1420.sh 44` by itself:
+   the one encode, diff video, stacked video, 2x crops and measures land in `/home/smarton/fasth3/data/t1420/post-s44/`
+   (`perframe.txt`, `first.txt`, `dark.txt`, `pub.json`, `stack-ref-s44.mp4`, `diff-ref-s44.mp4`, `crops-ref-s44.png`).
+2. Check in `ref-s44/run.log`: the `noise ...: the tree's ... equal` lines (start noise loaded as made by the tree) and the
+   `chunked attention:` line.
+3. Our clip of the same seed, length and start noise (a 4 s device HyperFlow clip, 107 frames): none existed in
+   `/home/smarton/chat-run/cb` at 23:14 PST 12-06 and the coordinator has sent no path. With a path:
+   `DIRECT=1 OUT=/home/smarton/fasth3/data/t1420/pairs-s44 tt-project/t1420/post1420.sh 44 ours-s44=<clip.mp4>`
+   then judge P1-P4 of `RULE-1420.txt`. Without one: context rows only (our 10 s served clips, named with date), no verdict.
+4. Look at the stacked video and the crops before any number is quoted (P4). Then `ROWS ref-s44 ...` note with paths.
+5. Seeds 42 and 43 follow in the same chain; if hours do not allow, say so.
+
+## Files
+- `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before
+  any frame; never rewritten.
+- `ADDENDUM-1420-sdpa.txt` sha256 057edaa008affc01d9119268ede5d47ce0f9e8738db112727903e60ac869f29e, written 22:46 PST 12-06.
+  Slip: its text says "about 23:05 PST"; 22:46 PST is right. Not rewritten.
+- `ref1420.py` runner, `refrun1420.sh` wrapper, `chain1420.sh` chain, `noise1420.py` start noise, `sdpa_test1420.py`.
+- `post1420.sh` post step (self-tested 23:09 PST 12-06 into `/home/smarton/fasth3/data/t1420/post-sselftest/`).
+- `perframe1420.py`, `first1420.py`, `dark1420.py`: copies of `/home/smarton/chat-run`'s measures with frame 96 in place
+  of 120 (the one change; named in each file's first line). `pub1420.py`: whole-frame figures for published clips.
+
+## Start noise (the ltx-rt tree's own noise call, host only; tree 74d30a3909cd, torch 2.14.0+cpu, blx04)
+- seed 44, made 22:42 PST 12-06, `/home/smarton/fasth3/data/t1420/noise-s44/`:
+  sha256 over the tree's rows (condition, video, audio) 09bc2db757381a3d87dfaed6949fffd7afaa0e25f3fd2a3bcd2fac520aa523ba;
+  video (1,24,32,48,84) 5c0f495aef4534ba43084516eae0835f3971303b4fa1f2ae04589e673cae6cb5;
+  audio 52374fc7a3026b0ccdf24dca1e5064cdeaf40316ad010baef510e1a0d472b49f.
+- seeds 42, 43: made by the chain before each render: read `noise-s42/noise.json`, `noise-s43/noise.json`.
+
+## Known so far
+- gpu-check: blx04 has no NVIDIA GPU (note 22:22 PST 12-06).
+- Maker: HyperFlow is Video Rebirth's adapter ("HyperFlow is Video Rebirth's 8-step LoRA for MiniMax-H3"), not NVIDIA's.
+  NVIDIA's parts are the optional Sol-Attn sparse attention kernel (off by default) and the H200 GPUs the authors time
+  on. The spec's "NVIDIA's step adapter" is wrong on this point.
+- Card claims (vendor): two NVIDIA runs of one seed differ across GPU counts or attention backends at PSNR about 27 and
+  34 dB ("only visibly similar"); Sol-Attn about 23 dB against dense; a fixed seed on one setup repeats at 43-50 dB;
+  precision bf16 blocks, fp32 time embedders; example 124 frames, 1344x768. No comparison clips in the repo (README TODO).
+- Published clips (step 2; fetched about 22:57 PST 12-06 from https://www.videorebirth.com/lp/hyperflow):
+  8 showcase clips in `/home/smarton/fasth3/data/t1420/pub-clips/`, sha256 in `pub-clips.sha256`, figures in
+  `pub-read/pub.json`, sheets `pub-read/sheet-cate*.png`. All 1344x768 24 fps web re-encodes, 243-328 frames; no prompt,
+  seed, steps, hardware or start picture stated; none is the hedgehog. Camera moves or cuts in all: 4 have under 20%
+  still area (no flicker number), the other 4 read 7.01, 3.58, 7.66, 4.07 on a "still" mask that holds for the first
+  shot only: not a flicker reading. Whole-frame sharpness 48-226 (other scenes); ours on the hedgehog 80.8 and 80.0,
+  TT Console 74.5: scale only, no verdict.
+  Slips: the first note (23:03 PST) counted 5/3 instead of 4/4; the correction note right after names "23:07 PST" for it.
+- Context rows by the frame-96 measures (10 s clips, so not like for like with a 4 s clip; no verdict):
+  - our served HyperFlow 10 s seed 44 (`/home/smarton/chat-run/cb/b4/hf-s44.mp4`, as served 12-06, tree not known to me),
+    first 107 frames, second encode: fur detail 8/24/96 = 2.01 / 1.46 / 2.87; fur flicker 1.12; luma against the start
+    picture -4.4 / -4.4 / -7.2; static text 0.11, leaves 0.11.
+  - TT Console 10 s seed 44 (`/home/smarton/chat-run/cb/b4/ttc-s44.mp4`): fur detail 2.45 / 2.13 / 2.43; fur flicker 0.89;
+    luma -2.9 / -3.0 / -5.8; static text 0.18, leaves 0.16.
+
+## Not known
+- What an NVIDIA GPU makes of this request (no GPU here; the stand-in is the authors' code on CPU, fp32, dense).
+- Until the seed-44 render ends: whether the authors' render is sharper or steadier than ours.
+
+## Ledger
+- blx04 change #7714: data folder `/home/smarton/fasth3/data/t1420` (undo `rm -rf` of it; ends 2026-12-20).
