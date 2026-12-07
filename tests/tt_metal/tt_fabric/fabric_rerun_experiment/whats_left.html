@@ -69,6 +69,55 @@ a{color:var(--acc2)}
 </section>
 
 <section>
+<h2>Breakdown per section<small>what has to be done or fixed, and the days</small></h2>
+<div class="tbl"><table>
+<tr><th>section</th><th>item</th><th>what to do or fix</th><th class="num">days</th></tr>
+<tr><td rowspan=5><strong>Launcher and rank side</strong><br><span class=num>2 wk</span></td><td>land PR2 (#64546)</td><td>review cycle, the SC4 and CPU lanes green</td><td class="num">4</td></tr>
+<tr><td>no collective in close after a failure</td><td>skip the barrier and the profiler read in close_impl when terminating or a peer exited</td><td class="num">2</td></tr>
+<tr><td>a stop is not a failure</td><td>close_mesh_device after SIGTERM writes no failure record</td><td class="num">1</td></tr>
+<tr><td>operation-timeout default</td><td>tt-run exports TT_METAL_OPERATION_TIMEOUT_SECONDS per rank; no wait is unbounded</td><td class="num">2</td></tr>
+<tr><td>cross-host leftover sweep (#66310)</td><td>when the launcher is gone, end the stamped processes on each host, bounded</td><td class="num">2</td></tr>
+<tr><td rowspan=7><strong>Fabric teardown: a complete close, on every ending</strong><br><span class=num>4 wk</span></td><td>confirm TERMINATED</td><td>after the termination word, poll each router's and mux's status word; name the ones that miss it</td><td class="num">3</td></tr>
+<tr><td>barrier after TERMINATED, before any RISC reset</td><td>so no host resets Ethernet cores a peer still sends into</td><td class="num">1</td></tr>
+<tr><td>kernels stopped at close</td><td>bounded wait for launched cores, then a forced stop (reset) of the ones still running; today they block the close before the routers</td><td class="num">4</td></tr>
+<tr><td>Ethernet cores verified at base</td><td>read back the firmware-stage word per core after the flag is cleared; log the ones not at base</td><td class="num">2</td></tr>
+<tr><td>close from teardown() on every ending</td><td>a stopped, raising or timed-out rank runs the device close (steps above) instead of _exit</td><td class="num">5</td></tr>
+<tr><td>cold exits</td><td>a rank that died without running anything: its wrapper does the return-to-base</td><td class="num">3</td></tr>
+<tr><td>router drains its Ethernet side</td><td>TXQ waited, RXQ drained before TERMINATED (fabric team; not needed for R5)</td><td class="num">2</td></tr>
+<tr><td rowspan=4><strong>Fabric recovery: a dirty device at the next open</strong><br><span class=num>2.5 wk</span></td><td>termination word and a cross-host order at open</td><td>write it to every router before the exit flag; both hosts finish their return-to-base before either launches</td><td class="num">4</td></tr>
+<tr><td>forced return to base for a stuck core</td><td>reuse the validation tool's mailbox path (return_links_to_base_firmware) for the cores whose heartbeat never resumes</td><td class="num">4</td></tr>
+<tr><td>name and retry</td><td>list every stuck core, retry once after the forced return, then fail</td><td class="num">2</td></tr>
+<tr><td>re-zero before the handshake</td><td>counters and stream registers cleared so a late frame from the old session cannot land</td><td class="num">2</td></tr>
+<tr><td rowspan=6><strong>Dynamic Ethernet link retrain</strong><br><span class=num>4 wk + external</span></td><td>retrain at control-plane start</td><td>land #67080 #67092 #67098: a cable that trained down is retrained before routes are built</td><td class="num">5</td></tr>
+<tr><td>launch-time retry</td><td>on a router-sync timeout, retrain the links behind the routers stuck at STARTED, retry once</td><td class="num">5</td></tr>
+<tr><td>a dead link ends the job, named</td><td>telemetry in the timeout reason; the job ends within the operation timeout</td><td class="num">4</td></tr>
+<tr><td>host-side link poller (optional)</td><td>a thread reading the eth mailboxes; marks the rank failed as soon as RX_LINK_UP drops</td><td class="num">3</td></tr>
+<tr><td>the dead-link close cell (S11)</td><td>mailbox port-down under a close, with the census</td><td class="num">3</td></tr>
+<tr><td>active-time recovery</td><td>router-level link check, ERISC 2.0 firmware: fabric and firmware teams</td><td class="num">ext.</td></tr>
+<tr><td rowspan=7><strong>Blaze</strong><br><span class=num>4.5 wk</span></td><td>pin bump to PR2 and its hooks</td><td>replace the mpi4py path with fail_rank / teardown</td><td class="num">3</td></tr>
+<tr><td>symmetric, bounded terminate</td><td>try/finally so every rank runs the same barrier count; set the flags on every path</td><td class="num">4</td></tr>
+<tr><td>termination-aware socket waits</td><td>a termination check inside every socket wait in the kernels</td><td class="num">8</td></tr>
+<tr><td>the CLI closes the mesh on error</td><td>extend the try over the open; bounded synchronize; close</td><td class="num">2</td></tr>
+<tr><td>SIGTERM in the scripted run</td><td>a stop enters the collective teardown with tt-run's grace</td><td class="num">2</td></tr>
+<tr><td>hang watcher stops locally</td><td>fail_rank and a non-zero exit instead of SIGKILL</td><td class="num">2</td></tr>
+<tr><td>exit codes, pytest plugin</td><td>return the rank's code; the plugin's grace re-measured</td><td class="num">1</td></tr>
+<tr><td rowspan=7><strong>Topology mapper</strong><br><span class=num>2.5 wk · mock only</span></td><td>UNSAT ends the job without the wrapper</td><td>a status broadcast after the solve, or abort on the return-1 paths</td><td class="num">2</td></tr>
+<tr><td>phase 1 under the launch timeout</td><td>pass launch_timeout and expected_ranks as phase 2 does</td><td class="num">1</td></tr>
+<tr><td>remove the detached thread</td><td>the all-gather is polled; the operation timeout bounds it</td><td class="num">1</td></tr>
+<tr><td>MGD hash and duplicate host rank</td><td>fatal on a mismatch, naming the rank</td><td class="num">2</td></tr>
+<tr><td>one clock for a slow solve</td><td>rank 0's receive loop does not expire while rank 0 solves</td><td class="num">2</td></tr>
+<tr><td>three solver verdicts</td><td>UNSAT, budget-exhausted and wall-clock reported as different failures, with a knob</td><td class="num">2</td></tr>
+<tr><td>phase-1 cache</td><td>PGD bytes and the binary in the key; a lock; the dir cleaned before a rerun</td><td class="num">2</td></tr>
+<tr><td rowspan=5><strong>Verification</strong><br><span class=num>3 wk of galaxy time</span></td><td>the cells again after step 1</td><td>S and E cells with the census: every close leaves TERMINATED, kernels stopped, eth at base</td><td class="num">4</td></tr>
+<tr><td>the cells again after step 2</td><td>E1 E2 E3 E5 E6: the rerun opens with no reset</td><td class="num">3</td></tr>
+<tr><td>the link rows</td><td>port down before open, at launch, mid-run; S11</td><td class="num">3</td></tr>
+<tr><td>a nightly galaxy row</td><td>one teardown cell per night, graded by the verdict script</td><td class="num">3</td></tr>
+<tr><td>the quad</td><td>the two-host rows on four galaxies</td><td class="num">2</td></tr>
+</table></div>
+<p class="lead">Days are one engineer's. Per section: launcher 11, fabric teardown 20, fabric recovery 12, link retrain 20 (+ external), blaze 22, mapper 12, verification 15 on the galaxies. Sequential total about 14 weeks; two engineers about 9.</p>
+</section>
+
+<section>
 <h2>The flow<small>done, in review, and what is left, in order</small></h2>
 <figure>
 <div class="gantt">
@@ -93,8 +142,8 @@ a{color:var(--acc2)}
 <text x="8" y="189">2 · Fabric recovery: a dirty device at the next open</text>
 <rect x="600" y="174" width="101" height="22" rx="4" style="fill:var(--acc)"/><text x="650" y="189" text-anchor="middle" font-size="12" fill="#fff">unblock · force · 2.5 wk</text>
 <text x="8" y="221">3 · Link layer: retrain (S11, B rows)</text>
-<rect x="681" y="206" width="162" height="22" rx="4" style="fill:var(--acc2)"/><text x="762" y="221" text-anchor="middle" font-size="12" fill="#fff">start · launch · named · 4 wk</text>
-<rect x="843" y="206" width="121" height="22" rx="4" style="fill:var(--ext)"/><text x="903" y="221" text-anchor="middle" font-size="12" style="fill:var(--extfg)">active-time: FW teams</text>
+<rect x="701" y="206" width="162" height="22" rx="4" style="fill:var(--acc2)"/><text x="782" y="221" text-anchor="middle" font-size="12" fill="#fff">start · launch · named · 4 wk</text>
+<rect x="863" y="206" width="101" height="22" rx="4" style="fill:var(--ext)"/><text x="913" y="221" text-anchor="middle" font-size="12" style="fill:var(--extfg)">active-time: FW teams</text>
 <text x="8" y="253">4 · Blaze pipeline (H rows)</text>
 <rect x="478" y="238" width="182" height="22" rx="4" style="fill:var(--acc2)"/><text x="569" y="253" text-anchor="middle" font-size="12" fill="#fff">pin · terminate · sockets · 4.5 wk</text>
 <text x="8" y="285">5 · Mapper (mock M rows)</text>
@@ -102,21 +151,26 @@ a{color:var(--acc2)}
 <text x="8" y="317">Verification on silicon</text>
 <rect x="337" y="302" width="61" height="22" rx="4" style="fill:var(--ok)"/><text x="367" y="317" text-anchor="middle" font-size="12" style="fill:var(--okfg)">2 pairs</text>
 <rect x="398" y="302" width="445" height="22" rx="4" style="fill:var(--warn)"/><text x="620" y="317" text-anchor="middle" font-size="12" style="fill:var(--warnfg)">the cells again after each step · link rows · a CI row · 3 wk of galaxy time</text>
-<g stroke="currentColor" stroke-width="1.4" fill="none" marker-end="url(#arr)" stroke-opacity=".7">
-<path d="M600 153 C 620 153, 620 185, 598 185"/>
-<path d="M701 185 C 720 185, 720 217, 679 217"/>
-<path d="M478 81 C 500 81, 500 249, 476 249"/>
+<g stroke="currentColor" stroke-width="1.6" fill="none" marker-end="url(#arr)" stroke-opacity=".8">
+<path d="M600 164 L 600 172"/>
+<path d="M701 196 L 701 204"/>
+<path d="M478 92 L 478 236"/>
+</g>
+<g font-size="10.5" fill-opacity=".8">
+<text x="606" y="170">2 starts when 1 is done</text>
+<text x="707" y="202">3 starts when 2 is done</text>
+<text x="484" y="232">4 starts when PR2 has landed</text>
 </g>
 <g font-size="11" fill-opacity=".8">
 <line x1="600" y1="28" x2="600" y2="350" stroke="currentColor" stroke-dasharray="3 3" stroke-opacity=".5"/><text x="604" y="349">M1 every close clean</text>
 <line x1="701" y1="28" x2="701" y2="350" stroke="currentColor" stroke-dasharray="3 3" stroke-opacity=".5"/><text x="705" y="349">M2 no reset after a failure</text>
-<line x1="843" y1="28" x2="843" y2="366" stroke="currentColor" stroke-dasharray="3 3" stroke-opacity=".5"/><text x="847" y="365">M3 link down ends the job</text>
+<line x1="863" y1="28" x2="863" y2="366" stroke="currentColor" stroke-dasharray="3 3" stroke-opacity=".5"/><text x="867" y="365">M3 link down ends the job</text>
 </g>
 <text x="8" y="384" font-size="12" fill-opacity=".8">One engineer in sequence: about 14 weeks from today. Two (one on 1–3, one on 4–5): about 9. Active-time link recovery is the fabric and firmware teams', outside these numbers.</text>
 </g>
 </svg>
 </div>
-<figcaption>Green is done or built; orange and blue are left; the arrows are the hard dependencies: cleanup before reclaim, reclaim before the link work (a dead link under a close is where they meet), PR2 before blaze's pin bump. Steps 4 and 5 run on the mock and can go in parallel.</figcaption>
+<figcaption>Green is done or built; orange and blue are left. The three short arrows are the only hard dependencies: 1 → 2 (the close must be complete before the open's recovery is built on it), 2 → 3 (a dead link under a close is where the link work meets the teardown), PR2 → 4 (blaze's pin bump). 5 and verification have none. Two engineers: one takes 1 → 2 → 3, the other 5 then 4.</figcaption>
 </figure>
 </section>
 
@@ -167,7 +221,7 @@ a{color:var(--acc2)}
 <tr><td class="num">wk 5 · M1</td><td>Every close leaves routers TERMINATED, kernels stopped, Ethernet cores at base, on every ending; the census says so.</td></tr>
 <tr><td class="num">wk 7.5 · M2</td><td>A Ctrl-C, crash or kill needs no reset: the next open reclaims the routers on both hosts.</td></tr>
 <tr><td class="num">wk 6.5</td><td>A blaze pipeline stops cleanly after a dead or hung stage, a raise or a SIGTERM, with the rank's code.</td></tr>
-<tr><td class="num">wk 11 · M3</td><td>A link down ends the job within the timeout with the link named; a link that trained down is retrained at start and retried at launch.</td></tr>
+<tr><td class="num">wk 11.5 · M3</td><td>A link down ends the job within the timeout with the link named; a link that trained down is retrained at start and retried at launch.</td></tr>
 <tr><td class="num">wk 14</td><td>The link rows and a nightly galaxy row run with the census. The job surviving a link down is outside this plan.</td></tr>
 </table></div>
 </section>
