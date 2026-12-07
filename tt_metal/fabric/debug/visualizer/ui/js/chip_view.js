@@ -195,7 +195,7 @@ function planesOf(chip) {
 // Every chip, by mesh: "C0 · 0, 0 · physical 0". With more than one mesh, each mesh is an option group.
 function buildChipSelect(model) {
     const chipOption = (chip) => {
-        const detail = chip.ownerRankNumber === null ? "rank not loaded" : `physical ${chip.data.physical_chip_id ?? "?"}`;
+        const detail = chip.ownerRankNumber === null ? "rank not loaded" : `physical ${chip.physicalChipId ?? "?"}`;
         return element("option", { value: chip.path }, `${chip.id} · ${chip.row}, ${chip.column} · ${detail}`);
     };
     const meshes = [...model.meshes.values()];
@@ -204,23 +204,22 @@ function buildChipSelect(model) {
 }
 
 function renderFacts(facts, model, chip) {
-    const ownerRank = model.ranks.find((rank) => rank.number === chip.ownerRankNumber);
     const directions = new Set(chip.routers.map((router) => router.direction));
     const planes = planesOf(chip);
-    const localSync = chip.data.local_sync;
+    const { localSync } = chip;
     const entries = [
         ["Mesh coordinates", `row ${chip.row}, column ${chip.column}`],
-        ["Physical chip", String(chip.data.physical_chip_id ?? "unknown")],
-        ["ASIC", chip.data.asic_id ?? "unknown"],
-        ["Host", ownerRank ? `rank ${chip.hostRank} on ${ownerRank.decoded.run.host_name ?? "unknown host"}` : `rank ${chip.hostRank}, not loaded`],
+        ["Physical chip", String(chip.physicalChipId ?? "unknown")],
+        ["ASIC", chip.asicId ?? "unknown"],
+        ["Host", chip.ownerRankNumber !== null ? `rank ${chip.hostRank} on ${chip.hostName ?? "unknown host"}` : `rank ${chip.hostRank}, not loaded`],
     ];
     if (chip.ownerRankNumber !== null) {
         entries.push(["Routers", `${chip.routers.length} on ${formatCount(planes.length, "plane")}, ${formatCount(directions.size, "direction")}`]);
         if (localSync) {
-            entries.push(["Local sync master", `${localSync.master?.split("/").at(-1) ?? "none"}, syncing ${formatCount(localSync.num_routers ?? 0, "router")}`]);
+            entries.push(["Local sync master", `${localSync.masterPath?.split("/").at(-1) ?? "none"}, syncing ${formatCount(localSync.numRouters, "router")}`]);
         }
     }
-    if (chip.data.z_port_role && chip.data.z_port_role !== "none") entries.push(["Z port role", chip.data.z_port_role]);
+    if (chip.zPortRole && chip.zPortRole !== "none") entries.push(["Z port role", chip.zPortRole]);
     facts.replaceChildren(...entries.map(([label, value]) => element("div", {}, element("dt", {}, label), element("dd", {}, value))));
 }
 
@@ -279,9 +278,7 @@ function edgeVcsOn(chip, plane) {
     const vcs = new Set();
     for (const router of chip.routers) {
         if (plane !== null && router.plane !== plane) continue;
-        for (const [vc, vcEdges] of Object.entries(router.data.intra_chip_downstream_edges ?? {})) {
-            if (Object.keys(vcEdges ?? {}).length) vcs.add(vc);
-        }
+        for (const edge of router.edges) vcs.add(edge.vc);
     }
     return [...vcs].sort((first, second) => Number(first.slice(2)) - Number(second.slice(2)));
 }
@@ -293,19 +290,18 @@ function findEdges(model, chip, plane, vc) {
     const found = [];
     for (const router of chip.routers) {
         if (plane !== null && router.plane !== plane) continue;
-        // In 1D live_downstreams is null: a packet's route only says whether to forward, to the one downstream.
-        const live = router.data.live_downstreams === null || router.data.live_downstreams === undefined ? null : router.data.live_downstreams[vc] ?? [];
-        for (const [edgeName, edge] of Object.entries(router.data.intra_chip_downstream_edges?.[vc] ?? {})) {
-            const channelPath = edge.downstream_channel ?? "";
-            const [downstreamPath, channel] = channelPath.split("/channels/");
+        // In 1D there are no live directions: a packet's route only says whether to forward, to the one downstream.
+        const live = router.liveDirectionsByVc === null ? null : router.liveDirectionsByVc[vc] ?? [];
+        for (const edge of router.edges.filter((candidate) => candidate.vc === vc)) {
+            const downstreamPath = edge.downstream.routerPath;
             const downstream = model.routersByPath.get(downstreamPath) ?? null;
-            const freeSlots = Object.values(edge.fields ?? {}).map((fields) => fields.free_slots?.decoded).find(Boolean) ?? null;
+            const { freeSlots } = edge;
             found.push({
                 router,
                 downstream,
                 downstreamPath,
-                channel: channel ?? channelPath,
-                edgeName,
+                channel: `${edge.downstream.vc ?? ""} ${edge.downstream.name ?? ""}`,
+                edgeName: edge.name,
                 vc,
                 live: live === null || (downstream ? live.includes(DIRECTION_WORDS[downstream.direction]) : false),
                 liveKnown: live !== null,
@@ -350,12 +346,12 @@ function drawDie(model, chip, placed, edges, viewState) {
         const color = planeColor(router.plane);
         if (onPlane) anchorsSvg += `<circle class="anchor" cx="${anchor.x}" cy="${anchor.y}" r="3.5" style="fill:${color}"/>`;
         if (stub) stubsSvg += `<line class="router-stub${onPlane ? "" : " dim"}" x1="${stub[0]}" y1="${stub[1]}" x2="${stub[2]}" y2="${stub[3]}" style="stroke:${color}"/>`;
-        const verdict = router.data.analysis?.activity?.verdict ?? "unknown";
+        const { verdict } = router;
         const classes = ["router", `verdict-${verdict}`];
         if (!onPlane) classes.push("dim");
-        if (router.data.analysis?.capture?.status !== "complete") classes.push("partly-read");
+        if (router.captureStatus !== "complete") classes.push("partly-read");
         if (router.path === viewState.selectedRouterPath) classes.push("selected");
-        const ethChannel = router.data.identity?.eth_chan;
+        const ethChannel = router.ethChannel;
         const label = `${router.name}, ${DIRECTION_NAMES[router.direction] ?? "unknown direction"}, plane ${router.plane}, ` +
             `Ethernet channel ${ethChannel ?? "unknown"}: ${verdict.replace("_", " ")}`;
         routersSvg += `<g class="${classes.join(" ")}" data-path="${escapeXml(router.path)}" tabindex="0" role="button" aria-label="${escapeXml(label)}">` +
@@ -417,12 +413,12 @@ function drawPeerLabels(model, chip, placed) {
 function describeSide(model, side, routers) {
     const sideName = (DIRECTION_NAMES[side] ?? side).toUpperCase();
     if (!routers.length) return { main: `${sideName} · no routers`, detail: "", peerChipPath: null };
-    const peerPaths = routers.map((router) => router.data.link?.peer).filter(Boolean);
+    const peerPaths = routers.map((router) => router.link?.peerPath).filter(Boolean);
     if (!peerPaths.length) return { main: `${sideName} · no peer`, detail: "", peerChipPath: null };
     const peerChipPaths = [...new Set(peerPaths.map((path) => path.split("/").slice(0, 2).join("/")))];
     const notes = [compactRouterNames(peerPaths.map((path) => path.split("/").at(-1)))];
-    if (routers.some((router) => router.data.link?.wrap)) notes.push("wrap");
-    if (routers.some((router) => router.data.link?.cross_host)) notes.push("crosses ranks");
+    if (routers.some((router) => router.link?.wrap)) notes.push("wrap");
+    if (routers.some((router) => router.link?.crossRank)) notes.push("crosses ranks");
     if (routers.some((router) => model.linkByRouterPath.get(router.path)?.check !== "both_ends")) notes.push("not confirmed from both ends");
     if (!peerChipPaths.every((path) => model.chipsByPath.has(path))) notes.push("peer chip not in the capture");
     return {
@@ -448,17 +444,15 @@ function compactRouterNames(names) {
 function renderTable(tableBody, model, chip, viewState, selectRouter) {
     const skippedRouterPaths = new Set(model.discoverySkippedCores.map((skipped) => skipped.router?.path).filter(Boolean));
     tableBody.replaceChildren(...chip.routers.map((router) => {
-        const link = router.data.link ?? {};
+        const link = router.link;
         const linkNotes = [];
-        if (link.edge_capability && link.edge_capability !== "intramesh_cardinal") linkNotes.push(link.edge_capability);
-        if (link.wrap) linkNotes.push("wrap");
-        if (link.cross_host) linkNotes.push("crosses ranks");
-        if (link.peer && model.linkByRouterPath.get(router.path)?.check !== "both_ends") linkNotes.push("not confirmed");
-        const activity = router.data.analysis?.activity ?? {};
-        const verdict = activity.verdict ?? "unknown";
-        const stopped = (activity.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
-        const capture = router.data.analysis?.capture ?? {};
-        const captureText = (capture.status ?? "unknown").replace("_", " ") + (skippedRouterPaths.has(router.path) ? ", discovery skipped" : "");
+        if (link?.edgeCapability && link.edgeCapability !== "intramesh_cardinal") linkNotes.push(link.edgeCapability);
+        if (link?.wrap) linkNotes.push("wrap");
+        if (link?.crossRank) linkNotes.push("crosses ranks");
+        if (link && model.linkByRouterPath.get(router.path)?.check !== "both_ends") linkNotes.push("not confirmed");
+        const { verdict } = router;
+        const stopped = (router.activity?.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
+        const captureText = router.captureStatus.replace("_", " ") + (skippedRouterPaths.has(router.path) ? ", discovery skipped" : "");
         const findings = findingsOn(model, router);
         const classes = [];
         if (router.path === viewState.selectedRouterPath) classes.push("selected");
@@ -467,8 +461,8 @@ function renderTable(tableBody, model, chip, viewState, selectRouter) {
         element("td", {}, router.name),
         element("td", {}, DIRECTION_NAMES[router.direction] ?? "?"),
         element("td", {}, String(router.plane ?? "?")),
-        element("td", {}, String(router.data.identity?.eth_chan ?? "?")),
-        element("td", {}, link.peer ?? "none"),
+        element("td", {}, String(router.ethChannel ?? "?")),
+        element("td", {}, link?.peerPath ?? "none"),
         element("td", {}, linkNotes.join(", ") || "—"),
         element("td", { title: VERDICT_DESCRIPTIONS[verdict] ?? "" },
             element("span", { className: `verdict-dot verdict-${verdict}` }), verdict.replace("_", " "), stopped ? ` (${stopped} stopped)` : ""),
@@ -493,7 +487,7 @@ function findingsOn(model, router) {
 }
 
 function renderLegend(legend, model, chip, edges) {
-    const verdicts = new Set(chip.routers.map((router) => router.data.analysis?.activity?.verdict ?? "unknown"));
+    const verdicts = new Set(chip.routers.map((router) => router.verdict));
     const swatch = (markup) => {
         const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
         svg.setAttribute("viewBox", "0 0 30 12");
@@ -511,7 +505,7 @@ function renderLegend(legend, model, chip, edges) {
         items.push(element("span", {}, swatch(`<g class="edge idle" style="--plane:var(--fg-muted)"><path class="edge-line" d="M2,6 L28,6"/></g>`),
             "Connected, not a live direction"));
     }
-    if (chip.routers.some((router) => router.data.analysis?.capture?.status !== "complete")) {
+    if (chip.routers.some((router) => router.captureStatus !== "complete")) {
         items.push(element("span", {}, swatch(`<g class="router partly-read"><rect x="8" y="0.5" width="14" height="11" rx="2"/></g>`), "Not fully read"));
     }
     if (model.discoverySkippedCores.some((skipped) => skipped.router?.chip === chip)) {
@@ -525,7 +519,7 @@ function renderEdgeReadout(readout, edge) {
     const downstreamName = edge.downstream?.name ?? edge.downstreamPath;
     const facts = [
         ["From", `${edge.router.name} receiver, ${edge.vc}`],
-        ["Into", `${downstreamName} ${edge.channel.replace("senders/", "sender ").replaceAll("/", " ")}`],
+        ["Into", `${downstreamName} sender ${edge.channel}`],
         ["Live direction", !edge.liveKnown ? "yes: in 1D the router forwards to its one downstream" :
             edge.live ? "yes: live_downstreams names this direction" : "no: connected, but live_downstreams doesn't name this direction"],
     ];
@@ -541,22 +535,21 @@ function renderRouterReadout(readout, model, router, pinned) {
         readout.replaceChildren();
         return;
     }
-    const identity = router.data.identity ?? {};
-    const activity = router.data.analysis?.activity ?? {};
-    const capture = router.data.analysis?.capture ?? {};
-    const stopped = (activity.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
-    const regions = capture.regions ? Object.entries(capture.regions).map(([name, count]) => `${count} ${name}`).join(", ") : "";
+    const stopped = (router.activity?.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
+    const regionCounts = router.capture?.regions;
+    const regions = regionCounts ? Object.entries(regionCounts).map(([name, count]) => `${count} ${name}`).join(", ") : "";
+    const core = (xy) => (xy ? `${xy.x}, ${xy.y}` : "unknown");
     const facts = [
-        ["Ethernet channel", String(identity.eth_chan ?? "unknown")],
-        ["Cores", `logical ${(identity.logical_core ?? []).join(", ")} · virtual ${(identity.virtual_core ?? []).join(", ")}`],
-        ["Peer", router.data.link?.peer ?? "none"],
-        ["Verdict", `${(activity.verdict ?? "unknown").replace("_", " ")}${stopped ? `: ${stopped} stopped` : ""}`],
-        ["Capture", `${capture.status ?? "unknown"}${regions ? ` (regions: ${regions})` : ""}`],
+        ["Ethernet channel", String(router.ethChannel ?? "unknown")],
+        ["Cores", `logical ${core(router.logicalCore)} · virtual ${core(router.virtualCore)}`],
+        ["Peer", router.link?.peerPath ?? "none"],
+        ["Verdict", `${router.verdict.replace("_", " ")}${stopped ? `: ${stopped} stopped` : ""}`],
+        ["Capture", `${router.captureStatus}${regions ? ` (regions: ${regions})` : ""}`],
     ];
-    const live = Object.entries(router.data.live_downstreams ?? {}).filter(([, directions]) => directions.length)
+    const live = Object.entries(router.liveDirectionsByVc ?? {}).filter(([, directions]) => directions.length)
         .map(([vc, directions]) => `${vc}: ${directions.join(", ")}`);
-    facts.push(["Live directions", router.data.live_downstreams === null ? "its one downstream (1D)" : live.join("; ") || "none"]);
-    if (router.chip.data.local_sync?.master === router.path) facts.push(["Local sync", "master for this chip"]);
+    facts.push(["Live directions", router.liveDirectionsByVc === null ? "its one downstream (1D)" : live.join("; ") || "none"]);
+    if (router.chip.localSync?.masterPath === router.path) facts.push(["Local sync", "master for this chip"]);
     readout.replaceChildren(
         element("div", { className: "readout-title" }, element("b", {}, router.path),
             ` · ${DIRECTION_NAMES[router.direction] ?? "?"}, plane ${router.plane}`,

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// One display for every field a router, channel or edge has, whatever its kind (l1, stream_reg, number, flag, enum).
-// Enums show by name, l1 structs as a nested list, and a field the UI doesn't know about still shows what it holds.
-// A field is null when the builder didn't allocate what it describes.
+// One display for every field a router, channel or edge has, whatever its kind (flag, number, name, l1, stream_reg),
+// as the capture model describes it. l1 structs show as a nested list, and a field of a kind the UI doesn't know still
+// shows what it holds. A field is null when the builder didn't allocate what it describes.
 
 import { element, formatHex } from "./format.js";
 
@@ -16,7 +16,8 @@ const CATEGORY_NAMES = {
     not_allocated: "Not allocated",
 };
 
-// A table of `fieldsByErisc` ({ erisc0: { name: field }, ... }): one row per field name, one column per ERISC.
+// A table of `fieldsByErisc` ({ erisc0: { name: field }, ... }, as the capture model gives them): one row per field
+// name, one column per ERISC.
 export function renderFieldTable(fieldsByErisc, fieldNames = null) {
     const eriscs = Object.keys(fieldsByErisc ?? {});
     const names = fieldNames ?? [...new Set(eriscs.flatMap((erisc) => Object.keys(fieldsByErisc[erisc] ?? {})))];
@@ -60,29 +61,29 @@ export function renderFieldsByCategory(fieldsByErisc, categoryOrder) {
 // What one field holds, as a node.
 export function renderFieldValue(field) {
     if (field === null || field === undefined) return element("span", { className: "faint", title: "The builder didn't allocate it" }, "not allocated");
-    const where = describeWhere(field);
     switch (field.kind) {
         case "flag":
             return element("span", {}, field.value ? "yes" : "no");
         case "number":
+        case "name":
             return element("span", {}, String(field.value));
-        case "enum":
-            return element("span", {}, field.value_name ?? String(field.value), field.value_name ? element("span", { className: "faint" }, ` (${field.value})`) : null);
         case "stream_reg":
-            return element("span", {}, describeStreamRegister(field.decoded), where);
+            return element("span", {}, describeStreamRegister(field.region.decoded), describeWhere(field));
         case "l1":
-            return element("span", { className: "l1-value" }, renderL1Decoded(field.decoded), where);
+            return element("span", { className: "l1-value" }, renderL1Decoded(field.region.decoded), describeWhere(field));
         default:
-            // A kind the UI doesn't know: whatever value or decoded value it has.
-            return element("span", {}, renderPlainValue(field.value ?? field.decoded ?? field));
+            // A kind the UI doesn't know: whatever value it has.
+            return element("span", {}, renderPlainValue(field.value));
     }
 }
 
+// Where a region field is: its stream or address, and whether it's inactive.
 function describeWhere(field) {
+    const region = field.region;
     const parts = [];
-    if (field.stream_id !== undefined) parts.push(`stream ${field.stream_id}`);
-    if (field.address !== undefined && field.kind === "l1") parts.push(`at ${formatHex(field.address)}`);
-    if (field.active === false || field.decoded?.active === false) parts.push("inactive");
+    if (region.stream_id !== undefined) parts.push(`stream ${region.stream_id}`);
+    if (region.address !== undefined && field.kind === "l1") parts.push(`at ${formatHex(region.address)}`);
+    if (region.active === false || region.decoded?.active === false) parts.push("inactive");
     return parts.length ? element("span", { className: "faint where" }, ` · ${parts.join(" · ")}`) : null;
 }
 

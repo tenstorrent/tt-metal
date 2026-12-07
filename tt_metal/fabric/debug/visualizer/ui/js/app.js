@@ -100,7 +100,7 @@ function showCaptureView(model) {
     page.loadView.hidden = true;
     page.captureView.hidden = false;
     page.openOtherButton.hidden = false;
-    document.title = `${model.capture.capture_id} · ${PAGE_TITLE}`;
+    document.title = `${model.capture.id} · ${PAGE_TITLE}`;
     window.scrollTo(0, 0);
 }
 
