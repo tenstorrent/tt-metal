@@ -82,6 +82,11 @@ class TestCaptureEvents(unittest.TestCase):
         self.assertTrue(lines[0].startswith("tray 3 (c1:00.0-c8:00.0): "), lines)
         self.assertTrue(lines[1].startswith("host: "), lines)
 
+    def test_a_power_sensor_name_with_an_underscore_still_names_its_tray(self):
+        sel = "   3 | 11/20/2026 | 10:05:00 | Power_UBB1 | Lower Critical going low | Asserted\n"
+        lines = self.capture(fake_run({"ipmitool": (0, sel), "journalctl": (0, "")})).checks[0].data["lines"]
+        self.assertTrue(lines[0].startswith("tray 2 (41:00.0-48:00.0): "), lines)
+
     def test_records_in_the_start_snapshot_are_old_even_when_dated_today(self):
         old = "4 | 11/20/2026 | 09:00:00 | Voltage UBB0 | Lower Critical going low | Asserted"
         new = "5 | 11/20/2026 | 10:30:00 | Voltage UBB0 | Lower Critical going low | Asserted"
@@ -1056,6 +1061,32 @@ class TestOnceAndFlags(unittest.TestCase):
         self.assertIn("hang guard: 0000:03:00.0 (tray ", said)
         self.assertIn("removed from PCIe", said)
 
+    def test_hold_mode_keeps_the_hung_chip_reachable(self):
+        f = Fake(self)
+        f.chip("0000:03:00.0")
+        (f.pci / "0000:03:00.0" / "config").write_bytes(b"\xff" * 8)
+        with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures.os, "geteuid", lambda: 0):
+            with mock.patch.dict(captures.os.environ, {"HOLD_ACTIVE": "1"}):
+                how = captures._remove("0000:03:00.0", f.d, _args(hang_guard=True))
+        self.assertIn("hold mode", how)
+        self.assertFalse((f.pci / "0000:03:00.0" / "remove").exists())
+        self.assertFalse((f.d / "removed.txt").exists())
+
+    def test_a_chip_the_guard_removed_is_not_reported_as_lost(self):
+        f = Fake(self)
+        f.chip("0000:02:00.0")
+        f.chip("0000:81:00.0")
+        f.run("stage-start")
+        f.drop("0000:02:00.0")
+        cap = f.d / "out" / "captures"
+        (cap / "removed.txt").write_text("0000:02:00.0\n")  # what _remove writes
+        with mock.patch.object(captures, "_evidence") as ev, mock.patch.object(captures, "log") as log:
+            f.run("after", "mix", "-")
+        ev.assert_not_called()
+        self.assertNotIn("chips lost", " ".join(c.args[0] for c in log.call_args_list))
+        f.run("reset", "C2")
+        self.assertFalse((cap / "removed.txt").exists())  # the reset brings it back
+
     def test_the_hang_guard_stops_nothing_without_its_flag_or_root(self):
         for root, kw, why in ((True, {}, "--hang-guard off"), (False, {"hang_guard": True}, "needs root")):
             with self.subTest(why):
@@ -1115,6 +1146,33 @@ class TestOnceAndFlags(unittest.TestCase):
         self.assertEqual([o[1] for o in order if o[0] == "evidence"], ["the end of mix", "the C2 reset"])
 
 
+class TestTripDump(unittest.TestCase):
+    """A new HSC status bit, or an HSC FAIL at stage end, asks for the CPLD dump on its tray, before any recovery."""
+
+    def test_a_new_status_bit_after_a_step_and_a_fail_at_stage_end_each_dump_their_tray(self):
+        f = Fake(self)
+        f.run("stage-start")
+        f.set(2, 0x42, 0x79, "40 00")  # OFF
+        with mock.patch.object(captures, "_cpld_dump", return_value="done") as dump:
+            f.run("after", "mix", "-")
+            f.run("after", "mix", "-")  # no new bit: not again
+        self.assertEqual([c.args[3] for c in dump.call_args_list], [[2]])
+        self.assertTrue(dump.call_args.args[5])  # a trip, not a lost chip
+        f.set(4, 0x40, 0x79, "40 00")
+        with mock.patch.object(captures, "_cpld_dump", return_value="done") as dump:
+            out = f.run("stage-end", "mix")
+        self.assertTrue(any("HSC FAIL" in x for x in out))
+        self.assertEqual([c.args[3] for c in dump.call_args_list], [[2, 4]])
+
+    def test_no_trip_no_dump(self):
+        f = Fake(self)
+        f.run("stage-start")
+        with mock.patch.object(captures, "_cpld_dump") as dump:
+            f.run("after", "mix", "-")
+            f.run("stage-end", "mix")
+        dump.assert_not_called()
+
+
 class TestCpldDump(unittest.TestCase):
     """The CPLD dump hook: off without a script path, once per drop event with one, saved beside a sensor snapshot."""
 
@@ -1124,7 +1182,7 @@ class TestCpldDump(unittest.TestCase):
         self.tool.write_text("")
         self.runs, self.st = [], {}
 
-    def dump(self, trays, root=True, **kw) -> str:
+    def dump(self, trays, root=True, present=(), **kw) -> str:  # *present*: the chips on PCIe; the rest are missing
         def run_with_timeout(argv, timeout, **k):
             if argv[-1] == "sensor":
                 return 0, "12V_IN | 12.1 | Volts\n", "", False
@@ -1135,8 +1193,8 @@ class TestCpldDump(unittest.TestCase):
         a = _args(cpld_dump=str(self.tool), **kw)
         with self.f.raw_patch(), mock.patch.object(captures, "run_with_timeout", run_with_timeout), mock.patch.object(
             captures, "root_cmd", lambda c: (c if root else None, "")
-        ):
-            return captures._cpld_dump(bmc, self.st, self.f.d, trays, a)
+        ), mock.patch.object(captures, "chips", lambda: list(present)):
+            return captures._cpld_dump(bmc, self.st, self.f.d, trays, a, **kw.pop("k", {}))
 
     def test_no_script_path_reports_not_installed_and_runs_nothing(self):
         bmc = captures.Bmc(ipmitool=str(self.f.ipmi), lock=str(self.f.d / "lock"))
@@ -1166,12 +1224,44 @@ class TestCpldDump(unittest.TestCase):
     def test_a_busy_lock_does_not_use_up_the_event_and_a_new_stage_is_a_new_one(self):
         with mock.patch.object(captures.Bmc, "locked", lambda b, **kw: contextlib.nullcontext(False)):
             self.assertIn("was not free", self.dump([2]))
-        self.assertEqual(self.st, {})
+        self.assertEqual((self.st.get("cpld_open"), self.st.get("cpld_n")), ([], None))
         self.dump([2])
         self.assertEqual(self.runs, ["DIAG", "PSU"])
-        self.st.pop("cpld_open")  # what the next stage's start does
-        self.dump([2])
+        self.dump([2])  # still missing in the next stage: the same drop event
+        self.assertEqual(self.runs, ["DIAG", "PSU"])
+        back = [b for b in captures.ALL_BDFS if captures._tray(b) == 2]
+        self.dump([3], present=back)  # tray 2 is back, tray 3 drops: dumped, and tray 2 is no longer open
+        self.assertEqual((self.st["cpld_open"], len(self.runs)), ([3], 4))
+        self.dump([2], present=[b for b in captures.ALL_BDFS if captures._tray(b) == 3])  # tray 2 drops anew: again
+        self.assertEqual((self.st["cpld_open"], len(self.runs)), ([2], 6))
+
+    def test_a_trip_is_its_own_event_even_with_no_chip_missing(self):
+        self.dump([2], present=captures.ALL_BDFS, k={"trip": True})
+        self.dump([2], present=captures.ALL_BDFS, k={"trip": True})
         self.assertEqual(self.runs, ["DIAG", "PSU", "DIAG", "PSU"])
+
+    def test_a_script_that_cannot_start_does_not_stop_the_page_index_going_back(self):
+        def boom(argv, timeout, **k):
+            raise OSError("no such file")
+
+        bmc = captures.Bmc(ipmitool=str(self.f.ipmi), lock=str(self.f.d / "lock"))
+        with self.f.raw_patch(), mock.patch.object(captures, "run_with_timeout", boom), mock.patch.object(
+            captures, "root_cmd", lambda c: (c, "")
+        ), mock.patch.object(captures, "chips", lambda: []):
+            said = captures._cpld_dump(bmc, self.st, self.f.d, [2], _args(cpld_dump=str(self.tool)))
+        self.assertIn("CPLD dump saved", said)
+        self.assertIn("not run: OSError", next((self.f.d / "cpld").glob("*_tray2.txt")).read_text())
+        self.assertEqual(len([c for c in self.f.calls if c.endswith(" 0x00 0x50 0x00")]), 4)
+
+    def test_the_poller_is_stopped_for_the_dump_and_started_again_after(self):
+        self.st["poll_pid"], self.st["poll_step"] = 123, "busbar"
+        stopped = []
+        with mock.patch.object(captures, "_poll_stop", lambda st, d, mode="poll": stopped.append(st.pop("poll_pid"))):
+            with mock.patch.object(captures, "_poll_start") as start:
+                self.dump([2])
+        self.assertEqual(stopped, [123])
+        start.assert_called_once()
+        self.assertEqual(start.call_args.kwargs, {"step": "busbar"})
 
     def test_no_sudo_rule_says_so_and_runs_nothing(self):
         self.assertIn("no root, and sudo -n -l does not list", self.dump([1], root=False))

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import sensors
-from .captures import SEL_POWER_RE, _read, _sel_since, capture_events, poll_hsc
+from .captures import SEL_POWER_RE, _read, _sel_since, capture_events, poll_hsc, sel_lines
 from .common import SUITE_DIR, call_hook, capture, kill_process_group, log, run_group
 from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
@@ -298,9 +298,12 @@ def hung_chip(text: str, bdfs: dict[int, str]) -> str:
     return format_bdf(bdfs.get(open_ids[-1], f"device {open_ids[-1]}")) if open_ids else ""
 
 
+def sel_power(lines: list[str] | None) -> list[str] | None:
+    return None if lines is None else [ln for ln in lines if SEL_POWER_RE.search(ln)]
+
+
 def sel_power_lines(dry_run: bool) -> list[str] | None:
-    out, _ = _read(["ipmitool", "sel", "elist"], dry_run)
-    return None if out is None else [ln.strip() for ln in out.splitlines() if SEL_POWER_RE.search(ln)]
+    return sel_power(sel_lines(dry_run))
 
 
 def boot_time() -> float:

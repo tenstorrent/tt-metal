@@ -42,12 +42,11 @@ if _SUITE_DIR not in sys.path:
     sys.path.insert(0, _SUITE_DIR)
 
 from diag.aer import AerWindow, check_aer, read_aer  # noqa: E402
-from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_power_lines  # noqa: E402
+from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_power, sel_power_lines  # noqa: E402
 from diag.captures import (  # noqa: E402
     CAPTURE_FINDING,
     EVENTS,
     PSU_AC_LOST,
-    SEL_POWER_RE,
     SEL_THERMAL,
     Bmc as CaptureBmc,
     add_args,
@@ -961,9 +960,12 @@ def run_diag(
     _finish(report, captures_phase, t0, summary=True, all_skip_stays_skip=True)
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
     psu_phase = Phase(name="psu_ac")
-    sel0 = sel_read.result()
-    power0 = None if sel0 is None else [ln for ln in sel0 if SEL_POWER_RE.search(ln)]
-    _guarded(psu_phase, PSU_AC_LOST, SKIP, lambda: check_psu_ac(psu_phase, power0, sel_power_lines(dry_run)))
+    _guarded(
+        psu_phase,
+        PSU_AC_LOST,
+        SKIP,
+        lambda: check_psu_ac(psu_phase, sel_power(sel_read.result()), sel_power_lines(dry_run)),
+    )
     _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run))
     _finish(report, psu_phase, time.time(), summary=True, all_skip_stays_skip=True)
 

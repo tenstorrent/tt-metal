@@ -67,7 +67,7 @@ KERNEL_EVENT_RE = re.compile(
 )
 
 # The board number in a SEL sensor name (UBB0 to UBB3) is the tray, 1 to 4.
-SEL_UBB_RE = re.compile(r"\bUBB([0-3])\b")
+SEL_UBB_RE = re.compile(r"UBB([0-3])(?!\d)")  # also in sensor names like Power_UBB1
 
 # `ipmitool sel elist` dates: "   7 | 11/20/2026 | 10:00:01 | ...".
 SEL_DATE_RE = re.compile(r"^\s*\w+\s*\|\s*(\d\d/\d\d/\d{4})\s*\|")
@@ -627,6 +627,7 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
             + f" (WARN over {SAG_MOHM:.1f}, information over {SAG_INFO_MOHM:.1f})"
         )
     st["named"] = sorted(named)
+    st["trip_trays"] = sorted({int(k[0]) for k in fails})
     uvl = [k for k, a in after.items() if (a["STATUS_INPUT"] or 0) & 0x30]
     judged = "UV latched: " + (", ".join(uvl) or "none")
     if unr := {k: _unread(a) for k, a in after.items() if _unread(a)}:
@@ -676,15 +677,19 @@ def _dump_tray(bmc: Bmc, d: Path, t: int, what: str) -> str:
     return f"{head}: CPLD {cpld}; {hs} (dump {f})"
 
 
-def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args) -> str:
+def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args, trip: bool = False) -> str:
     """The --cpld-dump script, once per drop event (at most CPLD_DUMP_MAX a run), under the I2C lock, with a BMC sensor
-    snapshot beside it. The script selects CPLD pages; each tray CPLD's page index 0x50 is written back after it."""
+    snapshot beside it. A drop event is a tray newly missing: one still missing from an earlier stage is not new, one that
+    came back and drops again is. A *trip* (new HSC bits) is its own event. The script selects CPLD pages; each tray
+    CPLD's page index 0x50 is written back after it. The poller is stopped for the dump, so no read races the script."""
     if not args.cpld_dump:
         return "CPLD dump: not installed (no --cpld-dump)"
     tool = Path(args.cpld_dump)
     if not tool.is_file():
         return f"CPLD dump: not installed ({tool} missing)"
-    if trays == st.get("cpld_open") or st.get("cpld_n", 0) >= CPLD_DUMP_MAX:
+    missing = {_tray(b) for b in ALL_BDFS if b not in set(chips())}
+    st["cpld_open"] = open_ = [t for t in st.get("cpld_open", []) if t in missing]  # dumped, and still missing
+    if not (new := trays if trip else [t for t in trays if t not in open_]) or st.get("cpld_n", 0) >= CPLD_DUMP_MAX:
         return f"CPLD dump of tray(s) {trays}: not run (same event, or {CPLD_DUMP_MAX} dumps this run)"
     runs = {m: root_cmd(["timeout", "-s", "KILL", "90", "bash", str(tool), m])[0] for m in CPLD_DUMP_ACTIONS}
     if not bmc.cmd:
@@ -698,15 +703,28 @@ def _cpld_dump(bmc: Bmc, st: dict, d: Path, trays: list[int], args) -> str:
         if bmc.listed("sensor")
         else "BMC sensor snapshot not saved: no root, and sudo -n -l does not list ipmitool sensor"
     )
-    with bmc.locked() as held:
-        if not held:
-            return f"CPLD dump not run: the I2C lock {bmc.lock} was not free in {LOCK_WAIT_S} s; {snap}"
-        st["cpld_open"], st["cpld_n"] = trays, st.get("cpld_n", 0) + 1
-        idx = {t: bmc.read(HSC_BUS[t], TRAY_CPLD, (0x50, 1), lock=False) for t in HSC_BUS}
-        text = "".join(f"=== {m}\n" + "".join(run_with_timeout(argv, 100, cwd=d)[1:3]) for m, argv in runs.items())
-        for t, v in idx.items():
-            if v is not None:
-                bmc.raw(0x06, 0x52, HSC_BUS[t], TRAY_CPLD, 0x00, 0x50, v, lock=False)
+    polling = "poll_pid" in st
+    _poll_stop(st, d)
+    try:
+        with bmc.locked() as held:
+            if not held:
+                return f"CPLD dump not run: the I2C lock {bmc.lock} was not free in {LOCK_WAIT_S} s; {snap}"
+            if not trip:
+                st["cpld_open"] = sorted({*open_, *new})
+            st["cpld_n"] = st.get("cpld_n", 0) + 1
+            idx = {t: bmc.read(HSC_BUS[t], TRAY_CPLD, (0x50, 1), lock=False) for t in HSC_BUS}
+            text = ""
+            for m, argv in runs.items():
+                try:
+                    text += f"=== {m}\n" + "".join(run_with_timeout(argv, 100, cwd=d)[1:3])
+                except Exception as e:  # a script that cannot start must not stop the page index going back
+                    text += f"=== {m}\nnot run: {e!r}\n"
+            for t, v in idx.items():
+                if v is not None:
+                    bmc.raw(0x06, 0x52, HSC_BUS[t], TRAY_CPLD, 0x00, 0x50, v, lock=False)
+    finally:
+        if polling:
+            _poll_start(st, d, args, step=st.get("poll_step", ""))
     f = out / f"{ts}_tray{'+'.join(map(str, trays))}.txt"
     f.write_text(
         text
@@ -735,11 +753,25 @@ def _evidence(bmc: Bmc, st: dict, d: Path, what: str, trays: list[int], args) ->
         log(f"{what}: {ln}")
 
 
+def _trip_dump(bmc: Bmc, st: dict, d: Path, step: str, trays: list[int], args) -> None:
+    """The CPLD dump for trays whose HSC tripped (new status bits) during *step*, before anything recovers them."""
+    if trays:
+        log(
+            f"HSC trip during {step}, tray(s) {', '.join(map(str, trays))}: {_cpld_dump(bmc, st, d, trays, args, True)}"
+        )
+
+
+def _removed(d: Path) -> set[str]:  # chips the guard took off PCIe: gone on purpose, not lost
+    return set(_lines(d / "removed.txt"))
+
+
 def _remove(bdf: str, d: Path, args) -> str:
     """Save the hung chip's and its upstream port's config space, then take the chip off PCIe, so nothing reads its BAR:
     an MMIO read of a hung chip stalls the CPU into a machine check. Only with --hang-guard, and as root."""
     if not args.hang_guard:
         return "not removed (--hang-guard off)"
+    if os.environ.get("HOLD_ACTIVE") == "1":
+        return "not removed (hold mode: the chip stays reachable for debugging)"
     if os.geteuid() != 0:
         return "not removed: needs root"
     time.sleep(HANG_CONFIRM_S)  # a chip mid-reset reads all ones for a moment: only one that still does is hung
@@ -754,6 +786,8 @@ def _remove(bdf: str, d: Path, args) -> str:
                 f.write(f"{name} {p.name} config space:\n{(p / 'config').read_bytes()[:256].hex(' ', 4)}\n")
     try:
         (PCI / bdf / "remove").write_text("1")
+        with open(d / "removed.txt", "a") as f:
+            f.write(bdf + "\n")
         return f"state in hung_{bdf}.txt, removed from PCIe"
     except OSError as e:
         return f"not removed: {e}"
@@ -781,7 +815,7 @@ def _guard(st: dict, d: Path, step: str, args) -> None:
 
 def _drops(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> None:
     """Chips gone since the stage started (else of the 32): each tray's evidence once; a bad step's SEL and kernel log."""
-    gone = sorted(set(st["stage"]["chips"] if "stage" in st else ALL_BDFS) - set(chips()))
+    gone = sorted(set(st["stage"]["chips"] if "stage" in st else ALL_BDFS) - set(chips()) - _removed(d))
     trays = sorted({_tray(b) for b in gone} - set(st.get("dropped", [])))
     if trays:
         st["dropped"] = sorted({*st.get("dropped", []), *trays})
@@ -942,6 +976,8 @@ def _poll_start(st: dict, d: Path, args, mode: str = "poll", step: str = "") -> 
             argv, cwd=SUITE_DIR, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err
         )
     st[f"{mode}_pid"] = p.pid
+    if mode == "poll":
+        st["poll_step"] = step
 
 
 def _poll_stop(st: dict, d: Path, mode: str = "poll") -> None:
@@ -1092,7 +1128,6 @@ def _stage_start(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> l
             f"HSC idle box before {step}: VIN median {statistics.median(vin.values()):.3f} V, min {vin[lo]:.3f} V ({lo}), max {vin[hi]:.3f} V ({hi})"
         )
     st["dropped"] = []
-    st.pop("cpld_open", None)  # a tray that drops in this stage is a new drop event
     st["stage"] = {"t0": time.time(), "before": before, "last": before, "since": "the stage's before read", "pset": {}}
     st["stage"].update(chips=chips(), aer=aer.read_aer(PCI.parents[2]))
     _poll_start(st, d, args, step=step)
@@ -1102,10 +1137,11 @@ def _stage_start(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> l
 def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:
     if (s := st.get("stage")) and bmc.cmd:
         t0 = (s.get("part") or [step, s["t0"]])[1]
-        got, set_now = [], []
+        got, set_now, trip = [], [], set()
         for k, r in _regs(bmc, ("STATUS_WORD", "STATUS_INPUT")).items():
             last = s["last"].get(k, {})
             if new := _bits(r) - _bits(last):
+                trip.add(int(k[0]))
                 got.append(f"{k} {'+'.join(sorted(new))}")
                 s["pset"].setdefault(k, []).append(
                     f"{step} ({_hhmm(t0)}-{_hhmm(time.time())}) set {'+'.join(sorted(new))}"
@@ -1117,6 +1153,7 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
             f"HSC read after {step} ({_hhmm(t0)}-{_hhmm(time.time())}), no clear: set since {s['since']}: {', '.join(got) or 'none'}; power bits set now: {', '.join(set_now) or 'none'}"
         )
         s["since"] = step
+        _trip_dump(bmc, st, d, step, sorted(trip), args)
     if s and (ln := load_line(d, (s.get("part") or [step, s["t0"]])[1], step)):
         log(ln)
     _drops(bmc, st, d, step, status, args)
@@ -1133,6 +1170,7 @@ def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> lis
         after = _regs(bmc, ("STATUS_WORD", "STATUS_INPUT", "READ_VIN", "READ_IOUT"))
         before = s["before"] if s else st["run"].get("cleared") or st["run"]["regs"]  # no stage-start: the whole run
         out += _judge(step, before, after, peaks, _vin_rows(d, s["t0"]) if s else {}, st, args, s["pset"] if s else {})
+        _trip_dump(bmc, st, d, step, st.pop("trip_trays", []), args)
         if lines := st.pop("peak_lines", []):  # the peak lines for the caller's run log (info, never a finding)
             with suppress(OSError), (d / "peaks.live").open("a", encoding="utf-8") as f:
                 f.writelines(f"stage-end\t{step}\t{ln}\n" for ln in lines)
@@ -1152,10 +1190,11 @@ def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
         r = _regs(bmc, ("STATUS_WORD", "STATUS_INPUT"))
         latched = (f"{k} {_latch_say(v)}" for k, v in r.items())
         log(f"HSC latch before {step}: " + ", ".join(latched))
-    have = set(chips())
+    have = set(chips()) | _removed(d)
     if trays := sorted({_tray(b) for b in ALL_BDFS if b not in have} - set(st.get("dumped", {}).get(step, []))):
         st.setdefault("dumped", {})[step] = trays
         _evidence(bmc, st, d, f"the {step} reset", trays, args)
+    (d / "removed.txt").unlink(missing_ok=True)  # the reset brings them back
     last = st.get("aer_last") or (st.get("stage") or {}).get("aer")
     st["aer_last"] = now = aer.read_aer(PCI.parents[2])
     return aer.aer_lines(last, now, f"before {step}") if last is not None else []
