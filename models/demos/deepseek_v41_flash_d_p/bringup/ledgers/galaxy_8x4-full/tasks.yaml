@@ -1987,6 +1987,93 @@ tasks:
   gate:
     cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
     metrics: {}
+- id: UC.1
+  title: 'HW.2 fix: uclamp_min 1024 on every thread of the serving process (the host CPU clock drops to 2.3 / 1.5 GHz after each blocking wait under schedutil):
+    measured -0.7..-3.0 ms a chunk'
+  step: perf
+  role: perf
+  device: true
+  ab_mode: full
+  ab_rungs:
+  - last
+  ab:
+    env:
+      HOST_UCLAMP: 'off'
+    change:
+      HOST_UCLAMP: 'on'
+  deps:
+  - HW.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/results/fork_calls.json
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup
+  - ttnn/cpp/ttnn-nanobind
+  - tests/ttnn/unit_tests/operations
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/UC.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/tt/csrc
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
+      DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000 LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on
+      DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000 LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000 LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on
+      DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py && BRINGUP_CHUNK=8192 DS41_PACKED=on
+      DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  brief:
+    prior_work: 'results/HW.2_report.md (sections 3-4: schedutil P-state drops after blocking waits; uca prototype hw2c: walls -0.7..-3.0 ms a chunk, faster
+      in 16-18 of 21 rounds, lookup_pack 4.69 -> 3.61, device L1->L2 8.12 -> 6.73, stall rate 25.0 -> 17.9 %), tests/perf/test_hw2_stall.py'
+    details: 'Ship HW.2''s prototype: a Setting HOST_UCLAMP (on / off, default on after the pick). At model load (and in the resident / serving process),
+      apply sched_setattr(SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN, util_min 1024) to every thread of the process (dispatch workers, engram C++ pool,
+      chain thread, the main thread, every other); new threads inherit it; re-apply when a lazily started pool or thread appears (engram_host.cpp Pool,
+      the chain thread). Native where it lives in C++ (the engram pool: set it in the pool''s thread start); no device input, no program, no per-chunk value.
+      Off must restore the previous clamp (call-time switch so both sides run interleaved in one load, as hw2c). It must work unprivileged (it did in hw2c)
+      and fail soft with one warning if the kernel refuses. Note for the report: the box alternative is the performance governor (root; owner). Probe =
+      HW.2''s interleaved probe (on vs off, >= 21 rounds, 4x2k / 8x1k / single, steady and resumed, 131072 and 1024000), then the gate. Owner rules (every
+      one binding): at most 110 cores of a chip run matmul at the same time, nothing else capped; every Python-built program is a native C++ TTNN op (NATIVE_PORT_RULES.md);
+      serving never rebuilds (test_no_rebuild 0 builds); no per-chunk host derivation; tt-d-gen contract unchanged; determinism first; do NOT touch the
+      MoE; no engram upload via H2D stream / DRISC. Perf-pick order: quick accuracy probe, then a perf probe (the IV.1 interleaved probe tests/perf/test_iv1_interleave.py:
+      >= 21 rounds, on vs off in ONE load, paired CIs and the stall rate), record it (core.probe write); only if it pays: the gate. NO separate off-side
+      ladder: today''s committed code is measured (results/IL.0.json; IV.1''s interleaved runs). Measure on the resident runner. Run only the tests you
+      add and the model-level checks.'
 - id: EC.1
   title: 'IV.1 fix 2: start each back-to-back chunk''s engram chain before the device reaches the chunk (ids read off CQ 0''s queue behind the previous
     chunk)'
@@ -2002,7 +2089,7 @@ tasks:
     change:
       IDS_READ_EARLY: 'on'
   deps:
-  - HW.2
+  - UC.1
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/REMOVED.md
