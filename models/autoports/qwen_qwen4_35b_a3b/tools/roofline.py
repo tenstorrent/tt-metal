@@ -59,7 +59,7 @@ def decode_bytes(batch, ctx, prec, union=None):
     # plus indexer pooled keys (ctx/4 groups x 128) split by sequence over chips.
     sel = min(ctx, 2051)
     d["kv"] = batch * N_QSA * sel * 2 * 256 * DT[prec["kv"]]
-    d["indexer_k"] = batch * N_QSA * (ctx / 4) * 128 * DT[prec["kv"]] / CHIPS
+    d["indexer_k"] = batch * N_QSA * (ctx / 4) * 128 * DT[prec.get("idx", prec["kv"])] / CHIPS
     return d
 
 
@@ -80,7 +80,7 @@ def program_bytes(batch, ctx, prec, union=None):
     qsa = {
         "qsa_w": P["qsa"] / N_QSA * dn / CHIPS,
         "kv": batch * sel * 2 * 256 * DT[prec["kv"]],
-        "indexer_k": batch * (ctx / 4) * 128 * DT[prec["kv"]] / CHIPS,
+        "indexer_k": batch * (ctx / 4) * 128 * DT[prec.get("idx", prec["kv"])] / CHIPS,
     }
     return {
         "gdn_layer": {**common, **gdn},
@@ -124,6 +124,7 @@ def main():
     ap.add_argument("--lm-head", default="bf8")
     ap.add_argument("--kv", default="bf16")
     ap.add_argument("--state", default="fp32")
+    ap.add_argument("--idx", default="bf16", help="indexer compressed keys dtype (kept bf16 when K/V go bfp8)")
     ap.add_argument("--step-ms", type=float)
     ap.add_argument("--batch", type=int)
     ap.add_argument("--ctx", type=int)
@@ -135,7 +136,9 @@ def main():
     ap.add_argument("--len", type=int)
     ap.add_argument("--programs", action="store_true", help="per-program / per-part floors at --batch / --ctx (us)")
     a = ap.parse_args()
-    prec = dict(dense=a.dense, expert=a.expert, gr=a.gr, router="bf16", lm_head=a.lm_head, kv=a.kv, state=a.state)
+    prec = dict(
+        dense=a.dense, expert=a.expert, gr=a.gr, router="bf16", lm_head=a.lm_head, kv=a.kv, idx=a.idx, state=a.state
+    )
     spec = json.load(open(a.spec))
     if a.programs and a.batch and a.ctx:
         pb = program_bytes(a.batch, a.ctx, prec, a.union)
