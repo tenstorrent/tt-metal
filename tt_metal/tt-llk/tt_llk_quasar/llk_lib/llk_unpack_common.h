@@ -135,8 +135,7 @@ inline void _llk_unpack_dest_section_advance_()
  *
  * dest_register_offset is kept in DEST rows (0, 256 or 512); a 32x32 tile spans 1 << get_dest_tile_size_log2 rows, the
  * same stride @ref _set_dst_write_addr_ uses on the math thread, so the two sides agree on where bank 1 starts. The
- * shift assumes full 32x32 tiles: the UNP_DEST tile counter steps in buffer-descriptor tiles, and a tiny-tile operand
- * is described in one-face tiles, which would put bank 1 at the wrong rows. The API init asserts the shape.
+ * shift covers 4-face tiles only: tiny tiles place their bank base in rows (@ref _llk_unpack_to_dest_dst_tile_counter_).
  */
 inline std::uint32_t _llk_unpack_dest_bank_tile_offset_()
 {
@@ -155,15 +154,18 @@ inline std::uint32_t _llk_unpack_dest_bank_tile_offset_()
  * @tparam EN_32BIT_DEST: FP32 dest accumulation (validated with unpack_src_format / unpack_dst_format).
  * @param unpack_src_format: BD/L1 input DataFormat (used only for the conversion check).
  * @param unpack_dst_format: OUT_DATA_FORMAT register value to program (unpacker gasket output).
+ * @param unpack_to_dest: The operand is unpacked to Dest (UNP_DEST), which needs the gasket at Float32 for a Float32
+ *        operand; only used for the format check.
  */
 template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
-inline void _llk_unpack_reconfig_data_format_src_(const std::uint32_t unpack_src_format, const std::uint32_t unpack_dst_format)
+inline void _llk_unpack_reconfig_data_format_src_(
+    const std::uint32_t unpack_src_format, const std::uint32_t unpack_dst_format, const bool unpack_to_dest = false)
 {
     static_assert(
         (UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B) || (UNP_SEL == p_unpacr::UNP_S), "UNP_SEL must be p_unpacr::UNP_A, UNP_B, or UNP_S");
 
     LLK_ASSERT(
-        ckernel::unpack::is_quasar_unpack_reconfig_pair_supported<EN_32BIT_DEST>(unpack_src_format, unpack_dst_format, false /* unpack_to_dest */),
+        ckernel::unpack::is_quasar_unpack_reconfig_pair_supported<EN_32BIT_DEST>(unpack_src_format, unpack_dst_format, unpack_to_dest),
         "Unsupported Quasar unpacker OUT_DATA_FORMAT for this L1 format and unpack path.");
 
     const auto out_fmt = static_cast<std::uint8_t>(unpack_dst_format);

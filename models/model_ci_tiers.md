@@ -63,6 +63,7 @@ it is classified differently on different systems.
 | Llama3.1-8B-DP | WH Galaxy |
 | Llama3.3-70B | WH Galaxy |
 | Qwen3-32B | WH Galaxy, BH Galaxy |
+| GLM-5.3-Flash | BH Galaxy, BH SC1, BH P150b CIv2 (host suites) |
 | Qwen3.6-27B | BH QuietBox 2 |
 | Qwen3.6-35B-A3B | BH QuietBox 2 |
 | GPT-OSS 120B | WH LLMBox, WH Galaxy, BH QuietBox 2, BH Galaxy |
@@ -127,7 +128,6 @@ it is classified differently on different systems.
 | Qwen3-0.6B | WH N150, BH P150 |
 | Qwen3-1.7B | WH N150, BH P150 |
 | Gemma-4-E2B | WH N150, BH P150 |
-| PaddleOCR-VL-1.6 | BH P150 |
 | Gemma-4-E4B | BH P300, BH QuietBox 2 |
 | Mamba-2.8B | WH N150 |
 | Phi-3-mini | WH N150 |
@@ -151,7 +151,7 @@ it is classified differently on different systems.
 | MobileNetV3 | WH N150 |
 | RetinaNet | WH N150 |
 | SSD512 | WH N150 |
-| VAD v2 | WH N150 |
+| VAD | WH N150 |
 | OpenPDN-MNIST | WH N150 |
 | YuNet | WH N150 |
 | VibeVoice-1.5B | BH P150 |
