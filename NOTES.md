@@ -5,8 +5,9 @@ State at 23:15 PST 12-06, against origin/ltx-rt 74d30a3909cd. Finished; nothing 
 ## Result
 - Inventory: `scratch/INVENTORY.md` (117 refs of the last 21 days off ltx-rt, 97 finished code tasks
   whose landing record did not read as on ltx-rt). Built by `scratch/classify_refs.py`,
-  `scratch/classify2.py` and `scratch/inventory.py`; its last section and seven rows were edited by
-  hand after the build (a rerun of `inventory.py` keeps the corrected rows, not the last section).
+  `scratch/classify2.py` and `scratch/inventory.py` (shared git helper: `scratch/reflib.py`); its last
+  section and seven rows were edited by hand after the build (a rerun of `inventory.py` keeps the
+  corrected rows, not the last section).
 - Class b (reviewed pass, code not on ltx-rt): none. Nothing was landed; no device job, no push.
 - Records fixed with `ttp task FastH3 superseded` (15): #647, #769, #1104, #1327, #1022, #932, #706,
   #701, #702, #708, #720, #722, #822, #858, #1071. Table with heads and shas: last section of
@@ -20,7 +21,7 @@ State at 23:15 PST 12-06, against origin/ltx-rt 74d30a3909cd. Finished; nothing 
   No such branch is left.
 - With `--ref origin/ltx-rt` a sha that is an ancestor of the branch head is refused; for a task
   whose own push landed part of its head (#1327, #1022, #932) the call without `--ref` records it.
-- `scratch/holds.py <head> <sha>...` is a read-only copy of the harness's half-the-lines rule.
+- `scratch/holds.py <head> <sha>...` asks the harness's own half-the-lines rule (`ttp.landed._holds_part`), read-only.
 
 ## Corrections to the first inventory note (22:47 PST)
 - f7838db0744 and 2aa2c934a83 are not on ltx-rt. The landed forms are 3fc308b8b8e4 (#702),
@@ -49,3 +50,7 @@ See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`
   main's tip ran past 180 s). A later notes commit is pushed the same way at hand-off.
 - Hand-off written 23:55 PST 12-06 (scratch/mkresult.py makes result.json). Nothing is left to do in this task;
   part B waits for the coordinator's decision.
+- The hand-off check sent it back once (00:00 PST 12-07): its scan of the scratch scripts counted a git helper
+  copied into four of them, a copy of the harness's holds rule, module-level tables and bare numbers. Fixed: one
+  helper in scratch/reflib.py, holds.py calls the harness's rule, the bodies are in functions, the numbers have
+  names. The scripts give the same rows as before (checked on one ref each). Hand-off written again after that.

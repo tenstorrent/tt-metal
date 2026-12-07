@@ -7,40 +7,27 @@ Run in a clean worktree whose HEAD is origin/ltx-rt.  Prints JSON lines.
 """
 import json
 import re
-import subprocess
 import sys
 
-TIP = "origin/ltx-rt"
-NOTES = re.compile(r"^(tmp/|tt-project/|scratch/|READY_[^/]*[.]md$)|(^|/)NOTES[.]md$")
-
-
-def git(*a, inp=None, ok=True):
-    p = subprocess.run(["git", *a], input=inp, capture_output=True, text=True)
-    if ok and p.returncode:
-        raise SystemExit(f"git {a}: {p.stderr}")
-    return p
-
-
-def code_files(commit):
-    out = git("show", "--no-renames", "--format=", "--name-only", commit).stdout.split("\n")
-    return [f for f in out if f and not NOTES.search(f)]
+from reflib import TIP, code_files, git_proc
 
 
 def code_added(commit, files):
     n = 0
-    for line in git("show", "--no-renames", "--format=", "--numstat", commit, "--", *files).stdout.splitlines():
+    numstat = git_proc("show", "--no-renames", "--format=", "--numstat", commit, "--", *files, check=True).stdout
+    for line in numstat.splitlines():
         a = line.split("\t")[0]
         n += int(a) if a.isdigit() else 0
     return n
 
 
 def patch_state(commit, files):
-    diff = git("show", "--no-renames", "--format=", "--binary", commit, "--", *files).stdout
-    if git("apply", "--check", "-R", "-", inp=diff, ok=False).returncode == 0:
+    diff = git_proc("show", "--no-renames", "--format=", "--binary", commit, "--", *files, check=True).stdout
+    if git_proc("apply", "--check", "-R", "-", inp=diff).returncode == 0:
         return "present"
-    if git("apply", "--check", "-", inp=diff, ok=False).returncode == 0:
+    if git_proc("apply", "--check", "-", inp=diff).returncode == 0:
         return "absent-clean"
-    if git("apply", "--check", "--3way", "-", inp=diff, ok=False).returncode == 0:
+    if git_proc("apply", "--check", "--3way", "-", inp=diff).returncode == 0:
         return "absent-3way"
     return "conflict"
 
@@ -50,11 +37,11 @@ def main():
         ref, sha, _, date = line.split()
         m = re.match(r"(?:ttp|archive)/t(\d+)", ref)
         row = {"ref": ref, "sha": sha, "date": date, "task": int(m.group(1)) if m else None}
-        if git("merge-base", "--is-ancestor", ref, TIP, ok=False).returncode == 0:
+        if git_proc("merge-base", "--is-ancestor", ref, TIP).returncode == 0:
             row["cls"] = "on-ltx-rt"
             print(json.dumps(row), flush=True)
             continue
-        cherry = git("cherry", TIP, ref).stdout.split("\n")
+        cherry = git_proc("cherry", TIP, ref, check=True).stdout.split("\n")
         commits = []
         for c in cherry:
             if not c:
@@ -67,7 +54,7 @@ def main():
             commits.append(
                 {
                     "h": h[:12],
-                    "s": git("log", "-1", "--format=%s", h).stdout.strip()[:110],
+                    "s": git_proc("log", "-1", "--format=%s", h, check=True).stdout.strip()[:110],
                     "state": state,
                     "added": code_added(h, files),
                     "ltx": any(f.startswith("models/tt_dit/") and "/ltx" in f for f in files),

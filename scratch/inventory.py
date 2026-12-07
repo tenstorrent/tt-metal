@@ -166,7 +166,7 @@ REF_OVERRIDE = {
 def cls_of(task, ref=None):
     if ref in REF_OVERRIDE:
         return REF_OVERRIDE[ref]
-    if ref and task == 932 and ref.startswith("archive/t932"):
+    if ref and ref.startswith("archive/t932-"):
         return "c", C[932]
     for pr, ids in MAIN.items():
         if task in ids:
