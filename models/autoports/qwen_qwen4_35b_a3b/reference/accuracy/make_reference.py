@@ -19,7 +19,7 @@ response, frozen in reference/data/long2_response.json); every response position
   response only (no recompute of the prompt) and write <case>.pt as a whole-text run would.
 A TT logits file has the same keys (token_ids, positions, logits; others optional).
 Case `long131` (run_spec accuracy_long): texts.long131_prompt (131200 tokens, huggingface_hub download path + hf_api)
-+ the port's greedy response (reference/data/long131_response.json, tools/acc131k.py gen); stored = every response
++ the port's greedy response (texts.LONG131_RESPONSE, tools/acc131k.py gen); stored = every response
 position (all >= 131072) + 256 prompt positions evenly spaced over 32768 .. 131198.
 Timings per (layer, chunk) are written to <case>.timing.json for extrapolation to longer contexts.
 """

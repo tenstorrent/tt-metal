@@ -364,7 +364,9 @@ ACCURACY_CASES = {
 }
 
 
-LONG131_RESPONSE = os.path.join(os.path.dirname(__file__), "data", "long131_response.json")
+LONG131_RESPONSE = (
+    "/home/ubuntu/bringup/ref_ab/accuracy/long131_response.json"  # outside git (reference/data is a link)
+)
 LONG131_Q = (
     "Here is the source of the huggingface_hub package. Explain how a file download flows through these modules "
     "(which functions call which), then point out the bugs and design problems you see, citing file and function names."
@@ -393,8 +395,8 @@ def long131_prompt(n_prompt=LONG131_N):
 
 
 def long131_chat(n_prompt=LONG131_N, n_resp=None):
-    """long131_prompt + the port's own greedy continuation (frozen in reference/data/long131_response.json by
-    tools/acc131k.py gen)"""
+    """long131_prompt + the port's own greedy continuation (frozen in LONG131_RESPONSE by tools/acc131k.py
+    gen)"""
     import json
 
     ids, cats = long131_prompt(n_prompt)
