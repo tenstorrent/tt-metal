@@ -32,6 +32,8 @@ ap.add_argument(
     help="reps of: --switch-conc users decode together (bucket up), then one lone 150-token request",
 )
 ap.add_argument("--switch-conc", type=int, default=4)
+ap.add_argument("--idle", type=int, default=0, help="reps of: --idle-s quiet seconds, then one lone 150-token request")
+ap.add_argument("--idle-s", type=float, default=30.0)
 a = ap.parse_args()
 rng = random.Random(1234)
 fo = open(a.out, "a")
@@ -122,8 +124,26 @@ for i in range(a.switch):
     sw.append(t)
     emit(d)
 
+# idle: a lone request after the server sat quiet (no request in flight) for --idle-s seconds
+idl = []
+for i in range(a.idle):
+    reset_cache()
+    time.sleep(a.idle_s)
+    times = []
+    q0 = time.time()
+    t, _ = stream(prompt(150), 8, times)
+    d = dict(kind="idle", rep=i, quiet_s=a.idle_s, ttft_s=round(t, 3),
+             tok_gaps_ms=[round(1e3 * (b - x), 1) for x, b in zip(times, times[1:])])  # fmt: skip
+    if a.steps:
+        time.sleep(0.3)
+        st = [json.loads(x) for x in open(a.steps)]
+        w = [s for s in st if q0 - 1.0 < s["t"] < (times[-1] if times else q0 + t) + 0.2]
+        d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s.get("ms", -1), 1), s.get("ends")) for s in w][:60]
+    idl.append(t)
+    emit(d)
+
 if a.no_stall:
-    emit(dict(kind="summary", switch_ttft_s=[round(x, 3) for x in sw],
+    emit(dict(kind="summary", idle_ttft_s=[round(x, 3) for x in idl], switch_ttft_s=[round(x, 3) for x in sw],
               ttft_median_s={n: round(statistics.median(v), 3) for n, v in ttfts.items()}))  # fmt: skip
     raise SystemExit(0)
 # stall: dec users decoding, then one long prompt
