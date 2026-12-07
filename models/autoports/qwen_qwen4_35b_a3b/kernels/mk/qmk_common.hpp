@@ -170,6 +170,26 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
     return get_noc_multicast_addr(x1, y1, x0, y0, addr);
 }
 
+// Path-reservation-safe multicast (QMK_MCAST_SAFE; the pattern of tt-metal's dispatcher, cq_dispatch.cpp: "Workaround
+// mcast path reservation hangs by always waiting for a write barrier before doing an mcast that isn't linked to a
+// previous mcast"): wait until every earlier write of this RISC's NoC is acked, then issue the packets of the multicast
+// as one linked chain (every packet but the last linked), so an unlinked multicast never starts while another is in
+// flight. (Plain noc_async_write_multicast splits > NOC_MAX_BURST_SIZE into back-to-back unlinked packets.)
+FORCE_INLINE void mcast_write_safe(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t n) {
+    noc_async_write_barrier();
+    while (bytes > NOC_MAX_BURST_SIZE) {
+        noc_async_write_multicast(src, dst, NOC_MAX_BURST_SIZE, n, true);
+        src += NOC_MAX_BURST_SIZE;
+        dst += NOC_MAX_BURST_SIZE;
+        bytes -= NOC_MAX_BURST_SIZE;
+    }
+    noc_async_write_multicast(src, dst, bytes, n, false);
+}
+FORCE_INLINE void mcast_sem_set_safe(uint32_t src, uint64_t dst, uint32_t n) {
+    noc_async_write_barrier();
+    noc_semaphore_set_multicast(src, dst, n, false);
+}
+
 }  // namespace qmk
 #else
 // ---------------------------------------------------------------------------------------------------------------

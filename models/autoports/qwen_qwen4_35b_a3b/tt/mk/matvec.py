@@ -144,7 +144,8 @@ class Bcast(Stage):
                 rects += [a[0], a[1], c[0], c[1], (x1 - x0 + 1) * (y1 - y0 + 1)]
             consts = dict(FROM_DRAM=int(from_dram), IN_SEM=in_sem, IN_TARGET=tgt, XTB=self.page_bytes, KT=self.pages,
                           VAL_SEM=self.val_sem[risc], X_SEM=self.sem_id, EPOCH=self.epoch, NRECT=len(rs),
-                          STAGE_CB=self.stage_cb.get(risc, 0), SP=self.sp)  # fmt: skip
+                          STAGE_CB=self.stage_cb.get(risc, 0), SP=self.sp,
+                          MSAFE=int(os.environ.get("QMK_MCAST_SAFE", "0") != "0"))  # fmt: skip
             out.append(
                 Call(self.role, risc, "xfeed", consts, rt=lambda chip, core, r=rects: [land, buf, xd] + r, ct=ct)
             )

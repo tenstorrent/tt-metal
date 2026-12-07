@@ -100,7 +100,9 @@ constexpr uint32_t MY_RISC = 1;
 constexpr uint32_t MY_RISC = 0;
 #endif
 // QMK_GR_MCAST_UNICAST (C::UNI, hang discriminator, opt-in): every rectangle multicast of the feeds becomes one unicast
-// write per core of the rectangle (same address, same barrier). Corners are NoC (translated) coordinates, either order
+// write per core of the rectangle (same address, same barrier). Corners are NoC (translated) coordinates, either order.
+// QMK_MCAST_SAFE (C::MSAFE, decode-hang fix candidate, opt-in): each multicast waits for this RISC's earlier writes'
+// acks and issues its packets as one linked chain (qmk::mcast_write_safe)
 template <class F>
 FORCE_INLINE void rect_each(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, F&& f) {
     const uint32_t xa = x0 < x1 ? x0 : x1, xb = x0 < x1 ? x1 : x0, ya = y0 < y1 ? y0 : y1, yb = y0 < y1 ? y1 : y0;
@@ -116,6 +118,8 @@ FORCE_INLINE void rect_write(
     if constexpr (C::UNI) {
         rect_each(
             x0, y0, x1, y1, [&](uint32_t x, uint32_t y) { noc_async_write(src, get_noc_addr(x, y, addr), bytes); });
+    } else if constexpr (C::MSAFE) {
+        qmk::mcast_write_safe(src, qmk::mcast_addr(x0, y0, x1, y1, addr), bytes, n);
     } else {
         noc_async_write_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, addr), bytes, n);
     }
@@ -126,6 +130,8 @@ FORCE_INLINE void rect_sem_set(
     if constexpr (C::UNI) {
         rect_each(
             x0, y0, x1, y1, [&](uint32_t x, uint32_t y) { noc_semaphore_set_remote(src, get_noc_addr(x, y, addr)); });
+    } else if constexpr (C::MSAFE) {
+        qmk::mcast_sem_set_safe(src, qmk::mcast_addr(x0, y0, x1, y1, addr), n);
     } else {
         noc_semaphore_set_multicast(src, qmk::mcast_addr(x0, y0, x1, y1, addr), n);
     }
