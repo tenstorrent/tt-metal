@@ -547,14 +547,20 @@ inline constexpr bool pack_strides_u2d = true;
 template <auto>
 inline constexpr PackMode llk_pack_default_mode = PackMode::Default;
 
+// reconfigured: the reconfigure's state, stored by the caller of the noinline reconfigure (store_state false there),
+// so that call writes no memory and the caller keeps its registers across it. zero_ch1: hw_configure and the fast
+// untilize close; elsewhere a channel-1 stride left by the strided fast untilize (Y) or the W forms (W) is idle, as
+// they reset their channel-1 counter at the end of every block and no other pack program moves it. ch1_u2d: with an unpack
+// to DEST the inits keep them, and the reconfigures only with fp32 DEST.
 template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
     std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
-    // Channel 1 is zeroed below: its cached W stride goes with it.
+    // The state stores first: behind the config writes they wait for them.
     if constexpr (store_state)
     {
-        llk_pack_state_store<true>(reconfigured ? 0x100 : 0);
+        llk_pack_state_store<zero_ch1 || (ch1_u2d && pack_strides_u2d<pack_mode>)>(reconfigured ? 0x100 : 0);
+        pack_strides_width = pack_mode == PackMode::Default ? x_stride : 0;
     }
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
@@ -570,11 +576,14 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
     TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_XY_REG_0_Xstride_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_ZW_REG_0_Zstride_ADDR32);
-    // Channel-1 (L1 output) strides are zero for every pack mode: output placement comes from
-    // L1_Dest_addr and the packer's write pointer. Only the fast-untilize strided pack sets a
-    // channel-1 (Y) stride, in its own init.
-    TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_XY_REG_1_Xstride_ADDR32);
-    TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32);
+    // A performance need, not an ordering one: the channel-1 strides are idle (no program moves the channel-1 counters), so skipping
+    // the writes is correct. With an unpack to DEST they stay as, like the NOPs below, they delay the pack start, which keeps it off
+    // the unpackers' L1 grants in a u2d loop's init and an fp32 reconfigure.
+    if constexpr (zero_ch1 || (ch1_u2d && pack_strides_u2d<pack_mode>))
+    {
+        TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_XY_REG_1_Xstride_ADDR32);
+        TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32);
+    }
     TTI_NOP;
     TTI_NOP;
 }
@@ -656,6 +665,19 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 // reconfigure keeps its stride write in that kernel.
 template <int tag>
 inline constexpr bool pack_strides_writer = false;
+// One list of the pack_strides_writer tags (1 to LLK_PACK_STRIDES_WRITER_TAGS). d is 0 through a template parameter of the caller
+// (static_cast<int>(dep) * 0), so the tags are read where the caller is instantiated, after the headers that specialize them.
+constexpr int LLK_PACK_STRIDES_WRITER_TAGS = 10;
+template <int d, int... i>
+constexpr bool llk_pack_any_strides_writer_of(std::integer_sequence<int, i...>)
+{
+    return (pack_strides_writer<d + 1 + i> || ...);
+}
+template <int d>
+constexpr bool llk_pack_any_strides_writer()
+{
+    return llk_pack_any_strides_writer_of<d>(std::make_integer_sequence<int, LLK_PACK_STRIDES_WRITER_TAGS> {});
+}
 // Fast tilize writes the strides too: llk_pack_fast_tilize.h sets this.
 template <DstSync>
 inline constexpr bool pack_fast_tilize_linked = false;
@@ -674,6 +696,7 @@ inline constexpr bool pack_reconfig_u2d = LLK_UNPACK_TO_DEST_ANY != 0;
 template <DstSync>
 inline constexpr bool pack_reconfig_u2d = true;
 #endif
+
 // A kernel bound by the kernel config buffer (LLK_SIZE_MODE): the metal API sets it, for the calls a kernel may wrap and so
 // cannot take a template argument.
 template <DstSync>
@@ -712,10 +735,8 @@ template <std::uint32_t dep, DstSync sync>
 constexpr bool llk_pack_only_default_program()
 {
     constexpr int t = static_cast<int>(dep * 0);
-    return !(pack_fast_tilize_linked<sync> || pack_fast_untilize_linked<sync> || pack_strides_writer<t + 1> || pack_strides_writer<t + 2> ||
-             pack_strides_writer<t + 3> || pack_strides_writer<t + 4> || pack_strides_writer<t + 5> || pack_strides_writer<t + 6> ||
-             pack_strides_writer<t + 7> || pack_strides_writer<t + 8> || pack_strides_writer<t + 9> || pack_strides_writer<t + 10> ||
-             pack_init_writer<t + 1> || pack_init_writer<t + 2> || pack_init_writer<t + 3>);
+    return !(pack_fast_tilize_linked<sync> || pack_fast_untilize_linked<sync> || llk_pack_any_strides_writer<t>() || pack_init_writer<t + 1> ||
+             pack_init_writer<t + 2> || pack_init_writer<t + 3>);
 }
 
 // A block-float or 32-bit output: a 16-bit one drains too fast for the release to hide the write.
@@ -814,6 +835,58 @@ constexpr bool llk_pack_pre_dst_sync()
 {
     return sync == DstSync::SyncHalf && !pack_size_mode<sync> && llk_pack_only_default_program<0, sync>() &&
            llk_pack_pre_output<static_cast<std::uint32_t>(sync)>();
+}
+
+// No other writer of the default program's address modes, strides or X counter linked: hw_configure leaves the address
+// modes and X counter live, and a default init writes the strides only where they differ (llk_pack_width_single, else
+// pack_strides_width). Programs that mark themselves (LLK_PACK_OTHER_PROGRAM_SET) are checked at run time. dep: a template argument of the caller, so the tags are read at
+// its instantiation.
+// The bits of the live word llk_pack_init_live_kernel builds (llk_pack_block_tile.h) and _llk_pack_init_ reads.
+constexpr std::uint32_t LLK_PACK_INIT_LIVE        = 1; // the default program is live: ADDR_MODs, strides and X counter are hw_configure's
+constexpr std::uint32_t LLK_PACK_INIT_LIVE_WIDTHS = 4; // the CBs differ in packer input width: strides are written where the width differs
+template <auto dep, DstSync sync, std::size_t n, typename S>
+constexpr bool llk_pack_init_live(const S& pack_src_format, const unsigned char (&pack_dst_format)[n])
+{
+    constexpr int d = static_cast<int>(dep) * 0;
+    if (pack_fast_tilize_linked<sync> || pack_fast_untilize_linked<sync> || llk_pack_any_strides_writer<d>() || pack_init_writer<d + 1> ||
+        pack_init_writer<d + 2>)
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; i++)
+    {
+        if (pack_src_format[i] != to_underlying(DataFormat::Invalid) && pack_dst_format[i] != to_underlying(DataFormat::Invalid))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Every pack CB of one packer input width: the strides hw_configure wrote stay those of every default init.
+template <std::size_t n, typename S>
+constexpr bool llk_pack_width_single(const S& pack_src_format, const unsigned char (&pack_dst_format)[n])
+{
+    bool any            = false;
+    std::uint32_t size0 = 0;
+    for (std::size_t i = 0; i < n; i++)
+    {
+        const std::uint32_t src = pack_src_format[i];
+        if (src == to_underlying(DataFormat::Invalid) || pack_dst_format[i] == to_underlying(DataFormat::Invalid))
+        {
+            continue;
+        }
+        if (!any)
+        {
+            any   = true;
+            size0 = datum_size_in_bytes(src);
+        }
+        else if (datum_size_in_bytes(src) != size0)
+        {
+            return false;
+        }
+    }
+    return any;
 }
 
 
@@ -1070,7 +1143,7 @@ inline void reconfig_packer_data_format_and_state(
     if constexpr (!size)
     {
         pack_strides_width = datum_size_in_bytes(pack_src_format);
-        llk_pack_state_store<true>(0x100);
+        llk_pack_state_store<is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<skip>>>(0x100);
     }
 }
 
