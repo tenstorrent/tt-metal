@@ -80,32 +80,40 @@ for y in "$D"/out/*/*.yuv; do
         "$CPU" ffmpeg -v error -y -threads 4 -i "$c" -i "$R/clips/$n-diff.mp4" -filter_complex vstack=inputs=2 $X264 -an "$D/tmp/$n-page.mp4" </dev/null 2>> "$R/log/diff.err" \
             && mv "$D/tmp/$n-page.mp4" "$R/clips/$n-page.mp4" || log "FAILED page $n"
     fi
-    measure "$c"
+    cs=$(echo "$n" | sed -n 's/^[a-z0-9]*-\([a-z0-9]*\)s-n[0-9]*-.*/\1/p')    # the scene: ex4 (hedgehog) or mo (motion, text alone)
+    if [ "$cs" = ex4 ]; then measure "$c"; else    # another scene: the tools that read the hedgehog's own windows are left out
+        tool first "T1419=1" first.py "$c"; tool cadence "T1419=1" cadence.py "$c"; bg "$c"; tool dark "T1419=1" dark.py "$c"
+    fi
     # RULE lines 4 and 5 and the first pass: against arm S of the same job (the clip itself when it is S)
-    arm=$(echo "$n" | sed -n 's/.*-n[0-9]*-\([A-Z][0-9]*\)-[ae]-s[0-9]*\(-r[0-9]*\)\?$/\1/p')
-    s=$(dirname "$y")/$(echo "$n" | sed 's/-n\([0-9]*\)-[A-Z][0-9]*-\([ae]\)-s\([0-9]*\).*$/-n\1-S-\2-s\3/').yuv
+    arm=$(echo "$n" | sed -n 's/.*-n[0-9]*-\([A-Z][0-9]*\)-[aet]-s[0-9]*\(-r[0-9]*\)\?$/\1/p')
+    s=$(dirname "$y")/$(echo "$n" | sed 's/-n\([0-9]*\)-[A-Z][0-9]*-\([aet]\)-s\([0-9]*\).*$/-n\1-S-\2-s\3/').yuv
     if [ ! -s "$R/steps/$n.json" ] && [ -s "$s" ]; then
         last=-; case "$n" in *-e-s*) last=$FR/ex4-last.png ;; esac
-        "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows "$D/tmp/$n.steps.json" "$s" "$y" "$FR/ex4-first.png" "$last" >> "$R/log/steps.log" 2>&1 </dev/null \
+        first=$FR/ex4-first.png; case "$n" in *-t-s*) first=- ;; esac
+        "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows "$D/tmp/$n.steps.json" "$s" "$y" "$first" "$last" >> "$R/log/steps.log" 2>&1 </dev/null \
             && mv "$D/tmp/$n.steps.json" "$R/steps/$n.json" || log "FAILED steps $n"
     fi
-    echo "$n|HyperFlow arm ${arm:-?}|$(grep -o '"forwards": [0-9]*' "$j" | head -1 | tr -dc 0-9)|$c" >> "$D/tmp/pulse.list"
+    [ "$cs" = ex4 ] && echo "$n|HyperFlow arm ${arm:-?}|$(grep -o '"forwards": [0-9]*' "$j" | head -1 | tr -dc 0-9)|$c" >> "$D/tmp/pulse.list"
 done
 
 # ---- per job, mode and seed: 2x crops of RULE's windows, S row first, then every arm of the job
 for d in "$D"/out/*/; do
     l=$(basename "$d")
-    for sc in "$R"/clips/$l-ex4s-n243-S-[ae]-s[0-9][0-9]-raw.mp4; do
+    for sc in "$R"/clips/$l-*s-n243-S-[aet]-s[0-9][0-9]-raw.mp4; do
         [ -s "$sc" ] || continue
         k=$(basename "$sc" -raw.mp4); ms=${k#*-S-}     # e-s44
+        cs=${k#$l-}; cs=${cs%%s-n243-*}                # ex4 or mo
         A="S=$sc"
-        for c in "$R"/clips/$l-ex4s-n243-*-$ms-raw.mp4; do
-            a=$(basename "$c" -raw.mp4); a=${a#$l-ex4s-n243-}; a=${a%-$ms}
+        for c in "$R"/clips/$l-${cs}s-n243-*-$ms-raw.mp4; do
+            a=$(basename "$c" -raw.mp4); a=${a#$l-${cs}s-n243-}; a=${a%-$ms}
             [ "$a" = S ] || A="$A|$a=$c"
         done
         [ "$(cat "$R/crops/$l-$ms.arms" 2>/dev/null)" = "$A" ] && continue
         ok=1
-        for w in quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110 sign:1150,300,192,192; do
+        W="quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110 sign:1150,300,192,192"
+        # the motion scene has no start picture to choose windows on: four fixed windows (centre, left, right, ground)
+        [ "$cs" = ex4 ] || W="centre:576,264,192,240 left:150,250,240,200 right:950,250,240,200 ground:500,560,300,160"
+        for w in $W; do
             ( IFS='|'; set -- $A; "$CPU" "$PY" -I "$CROPS" "$R/crops/$l-$ms-${w%%:*}.jpg" "${w#*:}" 8,24,60,120,180,235 "$@" >> "$R/log/crops.log" 2>&1 </dev/null ) || { ok=0; log "FAILED crops $l $ms ${w%%:*}"; }
         done
         [ $ok = 1 ] && echo "$A" > "$R/crops/$l-$ms.arms"

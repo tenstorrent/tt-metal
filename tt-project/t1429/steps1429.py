@@ -67,9 +67,16 @@ def rows(out, s_yuv, a_yuv, start, last):
         "max_over_median": round(float(st.max()) / med, 3), "min_over_median": round(float(st.min()) / med, 3),
         "step_first": round(float(st[0]), 4), "step_last": round(float(st[-1]), 4),
         "step_112_128_max_over_median": round(float(st[111:128].max()) / med, 3) if len(st) >= 128 else None,
-        "psnr_first_vs_start_picture": psnr(ya[0], picture(start)),
+        "psnr_first_vs_start_picture": psnr(ya[0], picture(start)) if start != "-" else None,  # "-": a text-alone clip
         "psnr_last_vs_last_picture": psnr(ya[-1], picture(last)) if last != "-" else None,
     }
+    def lap(y):  # whole-frame fine detail: variance of the 4-neighbour Laplacian of the luma
+        f = y.astype(np.float32)
+        return float((f[1:-1, 2:] + f[1:-1, :-2] + f[2:, 1:-1] + f[:-2, 1:-1] - 4 * f[1:-1, 1:-1]).var())
+    at = [i for i in (8, 24, 60, 120, 180, 235) if i < min(len(ya), len(ys))]
+    da, ds = [lap(ya[i]) for i in at], [lap(ys[i]) for i in at]
+    row.update(wf_frames=at, wf_detail=[round(x, 2) for x in da], wf_detail_S=[round(x, 2) for x in ds],
+               wf_detail_over_S=[round(x / max(y, 1e-9), 3) for x, y in zip(da, ds)])
     if len(ys) == len(ya):
         per = [psnr(a, s) for a, s in zip(ya, ys)]
         n = len(ya) * W * H
@@ -169,7 +176,7 @@ def table(labels):
     pu = pulses()
     for d in sorted(p for p in (D / "out").iterdir() if p.is_dir() and (not labels or p.name in labels)):
         recs = {}
-        for j in sorted(d.glob(f"{d.name}-ex4s-*.json")):
+        for j in sorted(d.glob(f"{d.name}-*s-n*.json")):
             try:
                 r = json.loads(j.read_text())
             except ValueError:
@@ -178,7 +185,7 @@ def table(labels):
                 recs[j.stem] = r
         if not recs:
             continue
-        print(f"== {d.name}: tree {next(iter(recs.values())).get('commit', '?')[:12]}, 10 s 1344x768, hedgehog ex4; arm value / S value on each rule line")
+        print(f"== {d.name}: tree {next(iter(recs.values())).get('commit', '?')[:12]}, 10 s 1344x768, scene {next(iter(recs.values())).get('case', '?')} ({next(iter(recs.values())).get('kind', '?')}); arm value / S value on each rule line")
         for name, r in recs.items():
             if r.get("repeat") or r.get("error"):
                 if r.get("error"):
@@ -203,7 +210,8 @@ def table(labels):
                   f" (S {fmt(s.get('f8'))}/{fmt(s.get('f24'))}/{fmt(s.get('f120'))}; TT Console LightX2V 2.39/2.45/2.31)")
             print(f"     first pass vs S: PSNR mean {fmt(a.get('psnr_vs_S_mean'))} min {fmt(a.get('psnr_vs_S_min'))} dB, PCC {fmt(a.get('pcc_vs_S'), 4)}, audio cos {fmt(a.get('audio_cos_vs_S'), 4)}"
                   f" rms {fmt(a.get('audio_rms'), 4)} clipped {a.get('audio_clipped')} silent {fmt(a.get('audio_silent_share'), 4)}; blink 112-128 max/med {fmt(a.get('step_112_128_max_over_median'))}")
-            print(f"     sharpness (line 1): crops {R}/crops/{d.name}-{r['mode']}-s{r['seed']}-{{quills,eyes,chest,sign}}.jpg; thin-line number: no number yet")
+            print(f"     whole-frame detail arm/S at frames {a.get('wf_frames')}: {a.get('wf_detail_over_S')} (Laplacian variance of the luma; rewards grain)")
+            print(f"     sharpness (line 1): crops {R}/crops/{d.name}-{r['mode']}-s{r['seed']}-*.jpg; thin-line number: no number yet")
             print(f"     clip {R}/clips/{name}-raw.mp4  diff {R}/clips/{name}-diff.mp4")
 
 

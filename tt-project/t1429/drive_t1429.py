@@ -54,6 +54,7 @@ OPT = [x for x in os.environ.get("T1205_OPT", "").split(",") if x]
 ADAPTER = os.environ.get("T1205_ADAPTER", "")
 FRAME = os.environ.get("T1205_FRAME", "")
 END = os.environ.get("T1205_END", "")
+CASE1429 = os.environ.get("T1429_CASE", "ex4")  # task 1429: the scene of an hff* job; "mo" is the motion scene, sent as text alone (mode t)
 SET = [x for x in os.environ.get("T1205_SET", "").split(",") if x]  # the switches the arm sets (run1205.sh), by name
 # label -> the adapter's video shift, audio shift, forwards, digest start
 ADAPTERS = {"hf": (12.0, 3.0, 8, "9297f4505bfd"), "lx": (6.0, 3.0, 4, os.environ.get("T1205_DIGEST", "97b775707bb5"))}
@@ -85,6 +86,7 @@ ARMS1429 = {
     "B6": {"nodes": [0, 2, 4, 5, 6, 7, 8]}, "B5": {"nodes": [0, 2, 4, 6, 7, 8]}, "B4": {"nodes": [0, 2, 4, 6, 8]},
     "C62": {"low": 6}, "C42": {"nodes": [0, 2, 4, 5, 6, 7, 8], "low": 4},
     "C32": {"nodes": [0, 2, 4, 6, 7, 8], "low": 3}, "C31": {"nodes": [0, 2, 4, 6, 8], "low": 3},
+    "C41": {"nodes": [0, 2, 4, 5, 6, 8], "low": 4}, "C51": {"nodes": [0, 2, 4, 5, 6, 7, 8], "low": 5},
     "A1": {"env": {"H3_SOL_ATTN": "1"}},
     "A2": {"env": {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "2"}},
     "A3": {"env": {"H3_SOL_ATTN": "1"}, "tail_dense": 2},
@@ -300,7 +302,7 @@ def served_noise(c):
     """The start noise of arm S's clip of this label, picture mode and seed (task 1429), None when there is none to compare."""
     if not c.get("arm") or (c["arm"] == "S" and not c.get("repeat")):
         return None
-    p = ROOT / f"{LABEL}-ex4s-n{c['frames']}-S-{c['mode']}-s{c['seed']}.json"
+    p = ROOT / f"{LABEL}-{c['case']}s-n{c['frames']}-S-{c['mode']}-s{c['seed']}.json"
     return json.loads(p.read_text()).get("noise_sha256") if p.exists() else "no arm S clip"
 
 
@@ -318,11 +320,11 @@ def clip_of(token):
                 "mode": "a", "seed": 43 + k, "source": source, "variant": {"sampler": None, "video_shift": what.get("video_shift")},
                 "chain": {"arm": arm, "k": k, **what}}
     if LABEL.startswith("hff"):  # task 1429: ex4s-n<frames>-<arm>-<a|e>-s<seed>[-r<k>], arm of ARMS1429
-        m = re.fullmatch(r"ex4s-n(\d+)-([A-Z]\d*)-([ae])-s(\d+)(?:-r(\d+))?", token)
+        m = re.fullmatch(rf"{CASE1429}s-n(\d+)-([A-Z]\d*)-([aet])-s(\d+)(?:-r(\d+))?", token)
         assert m and m.group(2) in ARMS1429, f"plan token {token!r}"
         frames, arm, spec = int(m.group(1)), m.group(2), ARMS1429[m.group(2)]
         assert frames in FRAMES and policy.get_num_frames(FRAMES[frames]) == frames, f"token {token}: {frames} frames is not a clip of {FRAMES}"
-        return {"name": f"{LABEL}-{token}", "token": token, "case": "ex4", "dur": FRAMES[frames], "frames": frames,
+        return {"name": f"{LABEL}-{token}", "token": token, "case": CASE1429, "dur": FRAMES[frames], "frames": frames,
                 "forwards": len(spec["nodes"]) - 1 if "nodes" in spec else ADAPTERS[MODEL][2], "mode": m.group(3), "seed": int(m.group(4)),
                 "source": None, "arm": arm, "spec": spec, "repeat": int(m.group(5) or 0)}
     m = re.fullmatch(r"ex4s-n(\d+)-f(\d+)-([ae])-s(\d+)(?:-(lcm))?(?:-v(\d+))?", token)
@@ -583,9 +585,12 @@ def test_t1205(mesh_device):
             elif kind in ("SectionStart", "SectionEnd"):
                 marks.setdefault(event.name, []).append(now)
 
-        picture, origin = start_picture(c)
-        Image.fromarray(picture).save(ROOT / f"{name}.start.png")
-        pictures = {"image": Image.fromarray(picture)}
+        if c["mode"] == "t":  # text alone: no picture is sent
+            picture, origin, pictures = None, {"text_alone": True}, {}
+        else:
+            picture, origin = start_picture(c)
+            Image.fromarray(picture).save(ROOT / f"{name}.start.png")
+            pictures = {"image": Image.fromarray(picture)}
         if c["mode"] == "e":
             with Image.open(END) as im:
                 assert im.size == (WIDTH, HEIGHT), f"{END}: {im.size}"  # cover-cropped as serving does, before the call
@@ -647,7 +652,7 @@ def test_t1205(mesh_device):
         else:
             pattern = "".join("L" if fs else "d" if f else "s" for f, fs in zip(flags[-forwards:], first[-forwards:]))
         rec = {
-            "name": name, "token": c["token"], "case": c["case"], "kind": "start and end frame" if c["mode"] == "e" else "start frame", "seconds": c["dur"],
+            "name": name, "token": c["token"], "case": c["case"], "kind": {"e": "start and end frame", "t": "text alone"}.get(c["mode"], "start frame"), "seconds": c["dur"],
             "seed": c["seed"], "forwards": forwards, "mode": c["mode"], "variant": variant, "video_shift_ran": ran_shift, "chain": chain, "keyframe_noise_aug_ran": ran_aug, "arm_env": ran_env, "arm": c.get("arm"), "arm_spec": spec, "grid_ran": ran_grid, "repeat": c.get("repeat"), "start_picture": {**origin, "sha256": _sha(picture)},
             "size": f"{WIDTH}x{HEIGHT}", "frames": c["frames"],
             "prompt_sha256": cases[c["case"]]["sha256"][:12], "prompt_chars": cases[c["case"]]["chars"], "weights": weights,
@@ -670,7 +675,7 @@ def test_t1205(mesh_device):
             (served_noise(c) in (None, req.get("noise_sha256")), f"start noise {req.get('noise_sha256')} is not arm S's {served_noise(c)}"),
             (req.get("noise_sha256") == [MAIN_NOISE[(c["dur"], c["seed"])]] if (c["dur"], c["seed"]) in MAIN_NOISE and len(pictures) == 1 else True,
              f"start noise {req.get('noise_sha256')} is not main's {MAIN_NOISE.get((c['dur'], c['seed']))}"),
-            (len(keyframes) == len(pictures) and keyframes[0].shape == picture.shape and bool((keyframes[0] == picture).all()),
+            (len(keyframes) == len(pictures) and (not pictures or (keyframes[0].shape == picture.shape and bool((keyframes[0] == picture).all()))),
              f"the encoder's first picture is not the one sent ({[list(k.shape) for k in keyframes]})"),
         ]
         rec["warnings"] = [why for ok, why in checks if not ok]
@@ -710,7 +715,7 @@ def test_t1205(mesh_device):
                 stopped.append(f"{name}: its source clip {c['source']} is not kept")
                 continue
             spec = c.get("spec") or {}
-            two = (c["mode"] == "e", c["frames"], bool(spec.get("low")), tuple(sorted((spec.get("env") or {}).items())))  # a second keyframe, another length, a small first stage or another Sol schedule: its first clip traces again
+            two = (c["mode"], c["frames"], bool(spec.get("low")), tuple(sorted((spec.get("env") or {}).items())))  # a second keyframe, another length, a small first stage or another Sol schedule: its first clip traces again
             need = 25.0 + c["forwards"] * 2.5 + ((80.0 if spec.get("low") else 50.0) if two not in compiled else 0.0)
             if c.get("chain"):  # the client path of the source clip (pin, x264, decode), and a changed arm's table writes
                 need += (12.0 if c["source"] else 0.0) + (15.0 if len(c["chain"]) > 2 else 0.0)
