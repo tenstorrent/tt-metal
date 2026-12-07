@@ -44,6 +44,24 @@ def width_mc(device, C, M, K, th):
 
 
 _W = {}
+_SEEN = set()
+
+# IO-6 (NAT, 2026-12-04): the weight caches below are keyed by id(device). The device / mesh_device fixtures are
+# function-scoped, so in one pytest process a later test's device can be allocated at a closed device's address: the
+# same id() then returned the closed device's prepared weight (freed buffers: a segfault in matmul_reduce_scatter after
+# 25 ccl cases). The cache now lives exactly as long as the test's device: cleared before the device closes.
+@pytest.fixture(autouse=True)
+def _weights_live_with_the_device(device):
+    import os
+
+    log = os.environ.get("AMM_IO6_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(f"{__name__} {id(device)} {'REUSED' if id(device) in _SEEN else 'new'}\n")
+    _SEEN.add(id(device))
+    yield
+    _W.clear()
+
 
 
 def gate_up(device, K, n, wdt, fid):
@@ -259,8 +277,8 @@ def test_epi_unsupported(device):
     a = ttnn.from_torch(torch.randn(1, 1, 32, 2560), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with pytest.raises(ValueError, match="paired weight"):
         amm.matmul(a, w, activation="swiglu")
-    with pytest.raises(ValueError, match="output dtype"):
-        amm.matmul(a, w, dtype=ttnn.bfloat8_b)
+    with pytest.raises(ValueError, match="output dtype"):  # bf8 / bf4 outputs are converted since IO (2026-12-01)
+        amm.matmul(a, w, dtype=ttnn.uint32)
     with pytest.raises(ValueError, match="swiglu=True takes"):
         amm.prepare_weight(device, torch.randn(2560, 64), swiglu=True)
 

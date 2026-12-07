@@ -43,6 +43,16 @@ struct Cfg {
     bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": the bf16-Dst contour, clk::clock dst16)
     double osc() const { return oscale.value_or(1.0); }
     uint32_t ocbv() const { return ocb.value_or(2048); }
+    std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
+    uint32_t atbv() const { return atb.value_or(2048); }
+    bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
+    bool il = false;    // NAT: the weight read tile by tile through its TensorAccessor (WeightLayout::il)
+    bool trb = false;   // NAT: stored [N, K] (the read's bank map)
+    uint32_t bias_tb = 2048;
+    uint32_t l1b = 0;   // NAT-4: the weight in L1: the L1 banks its pages rotate over (0: DRAM; WeightLayout::l1_banks)
+    uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
+    bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
+    uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
 };
 
 struct Terms {
@@ -53,6 +63,10 @@ struct Terms {
 
 struct Io {
     bool din = true, dout = true;  // input / output in DRAM (_cost2d._io)
+    // NAT: an L1-sharded input read in place (the tt in0 sender's TensorAccessor): its shard's tile rows / columns
+    // (0: interleaved). The in0 senders whose rows lie in one shard read its pages from that one core: their responses
+    // share its NoC port (LINK_B_CLK per cycle), split over the shard columns a K block spans (in0_shard_cap).
+    uint32_t in_mh = 0, in_kw = 0;
 };
 
 // candidate filters and output pricing (_mm2d._cand_kw + AutoMatmulWeight.epi_kw)
@@ -60,6 +74,7 @@ struct CandKw {
     bool pair = false;
     double oscale = 1.0;
     uint32_t ocb = 2048;
+    uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
     bool rem = true, tr = false, tr_only = false;
     uint32_t nob = 1, nob_min = 1, nobw = 1;
     uint32_t ibw_only = 0;  // candidates' ibw_only (0: None): only this K block (also above the cap)
@@ -67,6 +82,15 @@ struct CandKw {
     std::vector<int> out_px;  // ISR-7 (_cost2d.OUT_KW): set on every candidate (Cfg::out_px / out_perm / dst16)
     uint32_t out_perm = 0;
     bool dst16 = false;
+    bool tt_only = false;   // in0s=("tt",) (NAT: an L1-sharded input is read through the tt sender's TensorAccessor)
+    bool bias = false;      // NAT: a fused bias (C++ only)
+    bool il = false;        // NAT: WeightLayout::il (C++ only): one-tile requests over the 8 banks, no read-ahead
+    bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
+    uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
+    uint32_t bpb = 0;         // NAT-14: WeightLayout::bpb (a batched weight height-sharded by batch over the banks)
+    uint32_t l1b = 0;         // NAT-4: WeightLayout::l1_banks (an L1 weight)
+    uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
+    bool tra = false;         // NAT-4: transpose_a (C++ only)
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(
@@ -81,6 +105,8 @@ const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_lo
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x);
+// NAT-4: transpose_a's in0 transpose pass in mm2d_compute (tt-metal's transpose_tile_block): cycles for n in0 tiles
+double tra_pass_cycles(double n);
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,
@@ -103,6 +129,8 @@ std::pair<double, double> lower_bound(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
     const std::string& dtype, bool clocked = true);
 double period(double span, uint32_t cores);
+// NAT: one subblock's fused-bias pass in mm2d_compute (2D and 1D), cycles [A: BANDS copy-out constants]
+double bias_sub_cycles(double tiles);
 
 struct Choice {
     double t = 0;
@@ -120,6 +148,10 @@ struct Chunk {
     double t_us = 0;
     Terms terms;
 };
+// NAT round 3: the batched mode's plan for a weight [B, K, N] (every core its own in0 / in1 sender; C++ only)
+std::optional<std::pair<double, Chunk>> plan_batched(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
 // _cost2d.plan (and _mm2d.plan_2d's call): -> (t_us, chunks) or nullopt
 std::optional<std::pair<double, std::vector<Chunk>>> plan(
     uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,

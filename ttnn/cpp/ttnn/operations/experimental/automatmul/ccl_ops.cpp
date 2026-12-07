@@ -564,6 +564,7 @@ CollectiveWeightPtr prepare_ag_weight(
     cw->W = W;
     cw->layout = layout;
     cw->mesh = mesh;
+    cw->mesh_id = mesh->id();
     cw->Ktl = Ktl;
     cw->kbw = kbw;
     cw->ilv = ilv;
@@ -596,6 +597,7 @@ CollectiveWeightPtr prepare_ag_swiglu_weight(
     cw->W = W;
     cw->layout = layout;
     cw->mesh = mesh;
+    cw->mesh_id = mesh->id();
     cw->Ktl = Ktl;
     cw->kbw = kbw;
     cw->ilv = ilv;
@@ -622,6 +624,7 @@ CollectiveWeightPtr prepare_rs_weight(
     cw->W = W;
     cw->layout = layout;
     cw->mesh = mesh;
+    cw->mesh_id = mesh->id();
     cw->Nb = N / ring.n;
     cw->axis = ring.axis;
     cw->force_line = line_hook();
@@ -661,6 +664,20 @@ std::string ccl_path(const CollectiveWeight& w, uint32_t S, const std::optional<
     return out;
 }
 
+// IO-6 (NAT): the input's mesh, which must be the one the weight was prepared on (an id match: a closed mesh's id is
+// never reused, its pointer may be). A weight kept past its mesh's close (a cache keyed by the Python mesh object's
+// id(), which the next mesh can reuse) was a segfault inside the call (w.mesh freed); now a ValueError
+MeshDevice* live_mesh(const CollectiveWeight& w, const Tensor& x) {
+    MeshDevice* m = x.device();
+    if (m == nullptr || m->id() != w.mesh_id) {
+        throw std::invalid_argument(
+            "automatmul: this collective weight was prepared on mesh " + std::to_string(w.mesh_id) +
+            ", the input is on mesh " + (m ? std::to_string(m->id()) : std::string("(none)")) +
+            ": prepare the weight on the input's mesh (a mesh closed since the weight's preparation took its buffers)");
+    }
+    return m;
+}
+
 // ------------------------------------------------------------------------------------------------ all_gather_matmul
 Tensor all_gather_matmul(
     const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& activation,
@@ -669,7 +686,7 @@ Tensor all_gather_matmul(
     const uint32_t S = rows_of(x);
     TT_FATAL(x.logical_shape()[3] == w.Ktl * 32, "automatmul: x K = {} does not match the weight's slice {}",
              x.logical_shape()[3], w.Ktl * 32);
-    MeshDevice* mesh = w.mesh;
+    MeshDevice* mesh = live_mesh(w, x);
     const auto& L = *w.layout;
     const auto key = call_key("ag", S, activation, path, x);
     std::shared_ptr<CclCall> ent;
@@ -716,7 +733,7 @@ Tensor all_gather_matmul(
         if (ent->launches.empty()) {
             prim::Epilogue e;
             e.act = ccl::ccl_epi(activation).act;
-            e.fp32_out = false;
+            e.odt = prim::Dt::BF16;
             const auto ls = per_group(mesh, ring_of(mesh, w.axis, w.force_line), kernel_dir, G, out, w.W, [&](const ccl::CclEnv& env) {
                 return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env,
                                            ccl::AgIo{addrs[0], addrs[1], addrs[2], addr_of(G)});
@@ -743,7 +760,7 @@ Tensor all_gather_matmul(
         ent->launches.push_back(convert(mesh, ln, {addr_of(xd), addr_of(xd), addr_of(G)}, kernel_dir));
     }
     run(ent->launches[0], xd, xd, G);
-    return matmul(G, w.W, w.layout, activation, false, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
+    return matmul(G, w.W, w.layout, activation, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
 }
 
 // ------------------------------------------------------------------------------------------------ matmul_reduce_scatter
@@ -775,7 +792,7 @@ Tensor matmul_reduce_scatter(
     const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& path, const std::string& kernel_dir) {
     TT_FATAL(w.kind == "rs", "automatmul: matmul_reduce_scatter needs prepare_rs_weight's weight");
     const uint32_t S = rows_of(x);
-    MeshDevice* mesh = w.mesh;
+    MeshDevice* mesh = live_mesh(w, x);
     const auto& L = *w.layout;
     if (x.logical_shape()[3] != L.K) {
         throw std::invalid_argument("automatmul: x K = " + std::to_string(x.logical_shape()[3]) +
@@ -817,7 +834,7 @@ Tensor matmul_reduce_scatter(
         w.calls[key] = ent;
     }
     if (ent->program == "split") {
-        Tensor p = matmul(x, w.W, w.layout, std::nullopt, false, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
+        Tensor p = matmul(x, w.W, w.layout, std::nullopt, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
         Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
         p.deallocate(true);
         return y;

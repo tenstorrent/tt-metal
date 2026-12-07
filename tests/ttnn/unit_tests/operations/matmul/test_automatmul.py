@@ -204,6 +204,57 @@ def test_automatmul_dram_sharded(device, M, K, N):
     assert pcc(got, a_t @ w_t) >= PCC["bf8"]
 
 
+def _uneven_dram_ws(device, K, N, shard_w, dtype=ttnn.bfloat8_b):
+    """a DRAM WIDTH_SHARDED weight over the 8 banks with shard [K, shard_w] whose last shard is partial"""
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM,
+                           ttnn.ShardSpec(grid, (K, shard_w), ttnn.ShardOrientation.ROW_MAJOR))
+    return w_t, ttnn.from_torch(w_t.reshape(1, 1, K, N), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device,
+                                memory_config=mc)
+
+
+@pytest.mark.parametrize("M, in_l1ws", [(1, False), (32, False), (32, True), (256, False), (2048, False)])
+def test_automatmul_uneven_dram_sharded_weight(device, M, in_l1ws):
+    """Llama-70B BH Galaxy (W1W3_RING_MEMCFG; CMP l70_ff1_p2k): a 2048 x 3584 bf8 weight WIDTH_SHARDED over the 8 DRAM
+    banks as 8 x 480 columns (15 tiles per bank, 7 in the last). Read in place (rows 15 tiles apart, the last bank's
+    strips cut at column 112); before IO it stopped with a TT_FATAL in weight_prep."""
+    amm = ttnn.experimental.automatmul
+    K, N = 2048, 3584
+    w_t, t = _uneven_dram_ws(device, K, N, 480)
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    if in_l1ws:
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 1))})
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                               ttnn.ShardSpec(grid, (32, K // 16), ttnn.ShardOrientation.ROW_MAJOR))
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    y = amm.linear(a, t)
+    assert list(y.shape) == [1, 1, M, N]
+    w = amm._raw_weight(t, None)
+    assert w.layout_kind == "dram_sharded"
+    assert [s for s in w.last_info["io"] if not s.startswith("route:")] == []
+    p = pcc(ttnn.to_torch(y).float(), a_t @ w_t)
+    assert p >= PCC["bf8"], f"PCC {p:.5f} ({w.last_info})"
+    assert amm.prepare_weight(device, t, math_fidelity="HiFi2").layout_kind == "dram_sharded"  # in place, no copy
+
+
+def test_automatmul_uneven_dram_sharded_weight_refused(device):
+    """an uneven DRAM-sharded weight whose cut last shard leaves strips of three widths (N = 3400 as 8 x 480: 2 of 15
+    tiles in bank 7) is not read in place: ValueError naming prepare_weight, which converts it (host)."""
+    amm = ttnn.experimental.automatmul
+    K, N = 1024, 3400
+    w_t, t = _uneven_dram_ws(device, K, N, 480)
+    a_t = torch.randn(1, 1, 32, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="prepare_weight"):
+        amm.linear(a, t)
+    w = amm.prepare_weight(device, t, math_fidelity="HiFi2")
+    assert w.layout_kind == "strips"
+    assert pcc(ttnn.to_torch(amm.linear(a, w)).float(), a_t @ w_t) >= PCC["bf8"]
+
+
 @pytest.mark.parametrize("M", [1, 256])
 def test_automatmul_wraps_ttnn_weight(device, M):
     """An existing ttnn DRAM-sharded weight (as models create it for ttnn.linear) is used in place."""
@@ -307,7 +358,10 @@ def test_automatmul_output_tensor_checked(device):
         y = amm.matmul(a, w, output_tensor=good)
         assert y is good
         assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= PCC["bf8"]
-    for shape, dt in (([1, 1, M, N], ttnn.float32), ([1, 1, M, N + 256], ttnn.bfloat16), ([1, 1, 2 * M, N], ttnn.bfloat16)):
+    # IO (2026-12-01): a float32 output_tensor without dtype= is filled as float32 (dtype defaults to the output's)
+    y = amm.matmul(a, w, output_tensor=_dram_out(device, [1, 1, M, N], ttnn.float32))
+    assert y.dtype == ttnn.float32 and pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= PCC["bf8"]
+    for shape, dt in (([1, 1, M, N + 256], ttnn.bfloat16), ([1, 1, 2 * M, N], ttnn.bfloat16)):
         bad = _dram_out(device, shape, dt)
         with pytest.raises(ValueError, match="output_tensor must be"):
             amm.matmul(a, w, output_tensor=bad)
@@ -318,11 +372,13 @@ def test_automatmul_output_tensor_checked(device):
 
 def test_automatmul_tile_width_checked(device):
     """FIX-5: the call cache keys on the whole input tile shape: after a 32x32-tile call is memoized, an input of the
-    same shape in 32x16 tiles is refused (it used to replay the 32x32 programs over 32x16 tiles)."""
+    same shape in 32x16 tiles must not replay the 32x32 programs over 32x16 tiles: it is refused (IO, 2026-12-01: not
+    converted either, since ttnn's device untilize returns wrong data for 32x16 tiles)."""
     amm = ttnn.experimental.automatmul
     torch.manual_seed(0)
     M, K, N = 32, 2560, 1024
-    w = amm.prepare_weight(device, torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
     a_t = torch.randn(1, 1, M, K) * 0.5
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     for _ in range(2):
@@ -331,5 +387,5 @@ def test_automatmul_tile_width_checked(device):
         a16 = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((32, 16)))
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"no 32x16 bf16 tiles in this tt-metal: {e}")
-    with pytest.raises(ValueError, match="unsupported"):
+    with pytest.raises(ValueError, match="tile width must be 32"):
         amm.matmul(a16, w)

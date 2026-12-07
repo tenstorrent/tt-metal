@@ -10,6 +10,8 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <array>
 #include <cstdlib>
@@ -64,7 +66,6 @@ constexpr double MC_PKT_DEST = noc::ACK;
 constexpr double PKT_CYC = noc::SMALL_PKT;
 constexpr double LINK_B_CLK = noc::LINK_B;
 double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
-double MC_RESP_PG() { return double(noc::flits(2048)); }
 }  // namespace C
 
 constexpr bool JUMP = true;
@@ -309,10 +310,21 @@ std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
 // PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
 // multicast runs: a response turning south at its bank's endpoint row r shares the links r -> nby - 1 when
 // 1 <= r <= nby - 2. -> (bytes per block, bytes of one request per such bank summed) of the worst column
+// NAT (il): a weight read tile by tile through its TensorAccessor: column c's tile of K row k is page k Nt_full + c in
+// bank (k Nt_full + c) % 8, one request per tile. Over a K block the requests spread evenly over the 8 banks (exact when
+// Nt_full % 8 == 0, balanced to one tile per row otherwise): segments of one tile, each bank carrying 1/8 of them
+std::vector<std::array<int64_t, 3>> il_segments(int64_t Nt_full) {
+    std::vector<std::array<int64_t, 3>> segs;
+    for (int64_t c = 0; c < Nt_full; ++c) {
+        segs.push_back({c, 1, c % 8});
+    }
+    return segs;
+}
+
 std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
-                                         int64_t ibw, int64_t w_tb) {
+                                         int64_t ibw, int64_t w_tb, bool il = false) {
     static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
-    const auto segs = strip_segments(Nt_full);
+    const auto segs = il ? il_segments(Nt_full) : strip_segments(Nt_full);
     std::pair<int64_t, int64_t> worst{0, 0};
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -335,7 +347,73 @@ struct In1Shape {
     double tot, occ;
 };
 
-In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb) {
+// NAT-11 (il / trb): a weight read tile by tile, one request per tile; each bank's occupancy from the page map over
+// one K block (all column senders read the same block at once): row-major [K, N] page k Nt + n, [N, K] page n Kt + k
+// (a block of ibw < 8 rows sits in ibw banks when Kt % 8 == 0). Its own function: the 2D cycle model's strip shape
+// (in1_shape) calls it for il weights only.
+// NAT-4: the same read from an L1 weight: page p is served by L1 bank p % l1b (interleaved; a sharded weight's
+// pages taken as spread over its l1b shard cores the same way), one target service (noc::T_SVC_L1) and the
+// response's flits per request at the bank's core, at AICLK f; no DRAM channel
+// (a sharded weight: the stored tensor's tile (r, c) in shard (r / shr) ceil(C / shc) + c / shc, one core each)
+int64_t l1_bank(int64_t r, int64_t c, int64_t C, uint32_t l1b, uint32_t shr, uint32_t shc) {
+    if (!shr || !shc) {
+        return (r * C + c) % int64_t(l1b);
+    }
+    return ((r / shr) * cdiv(C, int64_t(shc)) + c / shc) % int64_t(l1b);
+}
+
+In1Shape in1_shape_l1(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                      bool trb, int64_t Kt, uint32_t l1b, double f, uint32_t shr = 0, uint32_t shc = 0) {
+    std::vector<double> occ(l1b, 0.0);
+    int64_t nreq_max = 0, tot = 0, link = 0;
+    const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / (f * 1e3);
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        int64_t nreq = 0, b = 0;
+        for (int64_t n = n0; n < n1; ++n) {
+            for (int64_t k = 0; k < ibw; ++k) {
+                occ[trb ? l1_bank(n, k, Kt, l1b, shr, shc) : l1_bank(k, n, Nt_full, l1b, shr, shc)] += svc;
+                nreq += 1;
+                b += w_tb;
+            }
+        }
+        nreq_max = std::max(nreq_max, nreq);
+        tot += b;
+        link = std::max(link, b);
+    }
+    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+}
+
+In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                      bool trb, int64_t Kt) {
+    std::array<double, 8> occ{};
+    int64_t nreq_max = 0, tot = 0, link = 0;
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        int64_t nreq = 0, b = 0;
+        for (int64_t n = n0; n < n1; ++n) {
+            for (int64_t k = 0; k < ibw; ++k) {
+                occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += (C::REQ_A_NS + double(w_tb) / C::CH0_GBPS) * 1e-3;
+                nreq += 1;
+                b += w_tb;
+            }
+        }
+        nreq_max = std::max(nreq_max, nreq);
+        tot += b;
+        link = std::max(link, b);
+    }
+    return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
+}
+
+In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                   bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
+                   uint32_t shr = 0, uint32_t shc = 0) {
+    if (il && l1b) {
+        return in1_shape_l1(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt, l1b, f, shr, shc);
+    }
+    if (il) {
+        return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
+    }
     std::array<double, 8> occ{};
     const auto segs = strip_segments(Nt_full);
     int64_t nreq_max = 0, tot = 0, link = 0;
@@ -359,8 +437,9 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 }
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                    double f, double req_us, bool tr) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
+                    double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0,
+                    uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f, shr, shc);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -373,9 +452,9 @@ double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t N
                      s.occ, per});
 }
 
-double in1_req_us(double f, double in0_gbps = 0.0) {  // IN1_CH_SHARE
+double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
     const double u0 = std::min(1.0, in0_gbps / (8 * C::CH_PG_GBPS));
-    return C::C_REQ1_ALONE / (f * 1e3) + u0 * 2048 / (C::CH_PG_GBPS * 1e3) / 2;
+    return C::C_REQ1_ALONE / (f * 1e3) + u0 * atb / (C::CH_PG_GBPS * 1e3) / 2;  // half an activation page queued
 }
 
 double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
@@ -398,13 +477,41 @@ double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
     return t / double(bal.size());
 }
 
-std::string tb_name(uint32_t w_tb) { return w_tb == 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }
+std::string tb_name(uint32_t w_tb) { return w_tb >= 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }  // (NAT-4: fp32 as bf16)
 
 double out_l1(uint32_t ocb) { return double(ocb + 4096); }  // OUT_IN_PARTIALS off
 
 }  // namespace internal
 
 using namespace internal;
+
+namespace {
+// NAT: an in0 sender's page rate from an L1-sharded input (Io in_mh / in_kw): the senders whose pcm rows share one
+// shard (ceil(in_mh / pcm), at most nby) read the same K block from its core at the same time, so their responses
+// share that core's NoC port at LINK_B_CLK bytes per cycle; a K block spanning ceil(ibw / in_kw) shard columns spreads
+// over that many cores. r0: the interleaved-L1 rate (GB/s); returns it capped.
+double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t nby, double f) {
+    if (!io.in_mh || io.din) {
+        return r0;
+    }
+    const int64_t share = std::clamp<int64_t>(cdiv(int64_t(io.in_mh), pcm), 1, std::max<int64_t>(1, nby));
+    const int64_t spans = std::max<int64_t>(1, io.in_kw ? cdiv(ibw, int64_t(io.in_kw)) : 1);
+    return std::min(r0, C::LINK_B_CLK * f * double(std::min(spans, share)) / double(share));
+}
+}  // namespace
+
+// NAT: one subblock's bias pass in mm2d_compute (fp32 pack to the scratch CB, the bcast add's unpack of both tiles and
+// its math, the configuration switches to the add and back to the matmul), from the BANDS copy-out constants: per tile
+// an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
+// kernel's pass not measured]
+double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
+// NAT-4: transpose_a's pass (tt-metal's transpose_tile_block, 4 tiles per Dst acquire): per tile the packer's tile pack
+// (59 cycles, the copy-out pack of bias_sub_cycles) bounds the unpack-with-transpose and the datacopy it overlaps;
+// per block the two reconfigurations and the matmul re-init (C_TR_BLK). [A] until tra_probe measures them.
+double tra_pass_cycles(double n) {
+    constexpr double C_TR_TILE = 59.0, C_TR_BLK = 120.0;
+    return n * C_TR_TILE + C_TR_BLK;
+}
 
 double period(double span, uint32_t cores) {
     return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
@@ -424,9 +531,10 @@ std::pair<double, Terms> simulate(
     const bool ra = cfg.read_ahead;
     const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
-                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
-                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
     const bool din = io.din, dout = io.dout;
@@ -436,7 +544,8 @@ std::pair<double, Terms> simulate(
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
     // ---- in0
     const int64_t n0 = pcm * ibw;
-    const double B0 = double(n0 * 2048);
+    const double atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
+    const double B0 = double(n0) * atb;
     int64_t n0s = 1;
     double agg = 0, r0, L0;
     if (din) {
@@ -446,14 +555,15 @@ std::pair<double, Terms> simulate(
         r0 = std::min(C::LINK_B_CLK * f, agg / conc);
         L0 = C::L_PAGE_DRAM;
     } else {
-        r0 = 2048 * f / C::C_PG_L1;
+        r0 = atb * f / C::C_PG_L1;  // one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
+        r0 = in0_shard_cap(r0, io, pcm, ibw, nby, f);
         L0 = C::L_PAGE_L1;
     }
-    const double tpg0 = 2048 / (r0 * 1e3);
+    const double tpg0 = atb / (r0 * 1e3);
     double tpg_first = tpg0;
     const double tpg_ = tpg0;
     if (din) {  // IN0_FIRST_ALL
-        tpg_first = 2048 / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
+        tpg_first = atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
     }
     const double B1 = double(ibw * pcn * w_tb);
     double x2s = 0.0;  // (MC_2S_OV: replaced by rx_s)
@@ -485,9 +595,10 @@ std::pair<double, Terms> simulate(
         const double tb_ = (double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk;
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
-    const double req1 = in1_req_us(f, in0_gbps);
-    const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb);
+    const double req1 = in1_req_us(f, in0_gbps, atb);
+    const double rd1 =
+        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -510,7 +621,7 @@ std::pair<double, Terms> simulate(
             mc1 += npk1 * C::MC_COL_RX / fk;
         }
         if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
-            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb);
+            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il);
             const double ovL = double(ovb) / C::LINK_B_CLK / fk;
             ovP = npk1 * double(ovr) / C::LINK_B_CLK / fk;
             resp1 = ovL;
@@ -518,7 +629,8 @@ std::pair<double, Terms> simulate(
     }
     // ---- compute
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
-    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
+    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+                           (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     const double t_blk = blk_cyc / fk;
     const int64_t nsub = n_subblocks(cfg);
     const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
@@ -659,7 +771,7 @@ std::pair<double, Terms> simulate(
             }
         }
         if (pend > 0) {
-            const double p_ = C::MC_RESP_PG() / fk;
+            const double p_ = double(noc::flits(atb)) / fk;  // MC_RESP_PG: the page's flits on the row links
             double dd = d - res;
             dd = pend * tpg0 <= dd + p_ * pend ? dd + p_ * pend : dd / (1.0 - std::min(0.9, p_ / tpg0));
             d = res + dd;
@@ -788,9 +900,10 @@ std::pair<double, Terms> simulate(
     const double per_sub = (t_blk + reload) / double(nsub);
     double wr = std::max(risc1, last_start);
     const double p_act = tiles * act_cyc / fk;
+    const double p_bias = cfg.bias ? bias_sub_cycles(tiles) / fk : 0.0;  // NAT: each subblock's bias pass
     double avail = last_start;
     for (int64_t j = 0; j < nsub; ++j) {
-        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act + p_bias;
         wr = std::max(wr, avail) + w;
     }
     double span = std::max({wr, C_end.back(), avail});
@@ -799,7 +912,7 @@ std::pair<double, Terms> simulate(
     }
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    const double A_bytes = double(nobw * Mt * Kt * 2048), W_bytes = double(nobm * Kt * Nt * w_tb);
+    const double A_bytes = double(nobw * Mt * Kt) * atb, W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
     const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
@@ -906,18 +1019,22 @@ std::pair<double, double> lower_bound(
     const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
     const bool din = io.din, dout = io.dout;
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
-    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0);
+    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+                           (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
-    const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc);
-    const double B0 = double(pcm * ibw * 2048);
+    const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc) +
+                            (cfg.bias ? double(n_subblocks(cfg)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
+    const double atb = cfg.atbv();
+    const double B0 = double(pcm * ibw) * atb;
     const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t nslot1 = cfg.read_ahead ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
-                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) >
-                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC)
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+                             double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
     const double B1 = double(ibw * pcn * w_tb);
@@ -940,9 +1057,9 @@ std::pair<double, double> lower_bound(
         double r0, agg = 0;
         if (din) {
             agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
-            r0 = std::min({C::LINK_B_CLK * f, agg, 2048 * f / iss0pg});
+            r0 = std::min({C::LINK_B_CLK * f, agg, atb * f / iss0pg});
         } else {
-            r0 = 2048 * f / C::C_PG_L1;
+            r0 = in0_shard_cap(atb * f / C::C_PG_L1, io, pcm, ibw, nby, f);
         }
         const double rd0 = B0 / (r0 * 1e3);
         const double mc0 = mcast_us(B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
@@ -951,7 +1068,9 @@ std::pair<double, double> lower_bound(
         if (din) {
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
-        const double rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f), tr);
+        const double rd1 =
+            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b,
+                         cfg.l1shr, cfg.l1shc);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -967,10 +1086,11 @@ std::pair<double, double> lower_bound(
         return {T0, 0.0};
     }
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    const double A_b = double(nobw * Mt * Kt * 2048), W_b = double(nobm * Kt * Nt * w_tb),
+    const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
-    busy += C::DRAM_CYC_PER_B * (W_b + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
-    busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b));
+    busy += C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
+    busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b) +
+                                (cfg.l1b ? W_b : 0.0));  // (NAT-4: an L1 weight's bytes cross the NoC only)
     auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16)), cores); };
     double hi = h(T0);
     double lo = T0;
@@ -1007,8 +1127,11 @@ std::vector<Cfg> candidates_one(
     const bool pair = kw.pair;
     auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
     std::vector<bool> in0s{false, true};  // ("tt", "amm")
+    if (kw.tt_only || kw.tra) {  // (NAT-4: transpose_a reads in0 with the tt sender's swapped strides)
+        in0s = {false};
+    }
     if (nob * nobw > 1 || kw.amm_only) {
-        in0s = {true};
+        in0s = kw.tt_only ? std::vector<bool>{} : std::vector<bool>{true};
     }
     for (int64_t gy = 1; gy <= int64_t(grid.second); ++gy) {
         const int64_t pcm = cdiv(Mt, gy * nob);
@@ -1048,8 +1171,13 @@ std::vector<Cfg> candidates_one(
                 if (swp > sw0 && fid != "HiFi4") {
                     subs.insert({sh, swp, true});
                 }
+                if (kw.trb) {  // NAT: matmul_block (transposed in1 tiles): whole subblocks, no padded / remainder ones
+                    for (auto it = subs.begin(); it != subs.end();) {
+                        it = std::get<2>(*it) ? subs.erase(it) : std::next(it);
+                    }
+                }
                 std::set<std::tuple<int64_t, int64_t, int64_t>> rem_subs;
-                if (kw.rem && sh == 1) {  // REM_SUB
+                if (kw.rem && !kw.trb && sh == 1) {  // REM_SUB
                     int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
                     swr = std::min(swr, pcn);
                     const int64_t r = pcn % swr;
@@ -1059,7 +1187,7 @@ std::vector<Cfg> candidates_one(
                 }
                 const int64_t cap = (pcn == 1 && pcm <= 2) ? 40 : (pcm >= 2 ? std::max<int64_t>(16, Kt / 16) : 16);
                 std::vector<bool> ras{false};
-                if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1) {
+                if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
                     ras = {false, true};
                 }
                 std::vector<std::tuple<int64_t, int64_t, bool, int64_t>> all;
@@ -1084,8 +1212,10 @@ std::vector<Cfg> candidates_one(
                                 const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
                                 // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                                 const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
-                                if (double(pcm * ibw * 2 * 2048 + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
-                                        double(pcm * (pcn_o - pcn) * kw.ocb) >
+                                const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
+                                                      (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
+                                if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
+                                        double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
                                     double(budget)) {
                                     continue;
                                 }
@@ -1111,6 +1241,17 @@ std::vector<Cfg> candidates_one(
                                 if (kw.ocb != 2048) {
                                     c.ocb = kw.ocb;
                                 }
+                                if (kw.atb != 2048) {
+                                    c.atb = kw.atb;
+                                }
+                                c.bias = kw.bias;
+                                c.il = kw.il;
+                                c.trb = kw.trb;
+                                c.l1b = kw.l1b;
+                                c.l1shr = kw.l1shr;
+                                c.l1shc = kw.l1shc;
+                                c.tra = kw.tra;
+                                c.bias_tb = kw.bias_tb;
                                 c.rem = rw;
                                 c.tr = tr;
                                 c.nob = nob;
@@ -1470,6 +1611,134 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
             auto r = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, best->first, act_cyc, m_mult, k2);
             if (r && r->first < best->first) {
                 best = r;
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::cost2d
+
+namespace ttnn::experimental::prim::automatmul::cost2d {
+
+// NAT round 3: the batched mode (a weight [B, K, N]: per-head / per-expert). Every core is its own in0 and in1 sender
+// (no multicast): core (x, g) computes output columns [x pcn, (x + 1) pcn) of batches [g q, (g + 1) q), q = B / G,
+// reading its activation rows (automatmul's in0 sender, Mt x ibw pages per K block) and its weight tiles (one request
+// per tile, ibw x pcn per block) itself, both one block ahead in three slots (NAT-15). Priced from the 2D model's own
+// constants: per block the slowest of the in1 reader (its issue, its response stream at C_REQ1_ALONE per request, its
+// link), the in0 pages (C_ISS0_BLK + C_PG_L1 each, or the link) and the compute (pair_cycles per tile pair, c_blk per
+// block); per batch the last block's compute, the activation and the output write; the cores together against the
+// DRAM channels (8 x CH_PG_GBPS: weights, DRAM activations and outputs); one first read latency per core
+// (L_PAGE_DRAM / L_RD_IN1); period() for the launch.
+std::optional<std::pair<double, Chunk>> plan_batched(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
+    const double f = C::F_MAX, fk = f * 1e3;
+    const int64_t ncores = int64_t(grid.first) * grid.second;
+    const double atb = double(kw.atb), ocb = double(kw.ocb);
+    std::optional<std::pair<double, Chunk>> best;
+    // debug hook AMM_BATCHED=pcn:G:ibw (0 = any): only those configurations (measurement probes)
+    int64_t f_pcn = 0, f_G = 0, f_ibw = 0;
+    if (const char* v = std::getenv("AMM_BATCHED"); v && *v) {
+        std::sscanf(v, "%lld:%lld:%lld", reinterpret_cast<long long*>(&f_pcn), reinterpret_cast<long long*>(&f_G),
+                    reinterpret_cast<long long*>(&f_ibw));
+    }
+    for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
+        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn)) {
+            continue;
+        }
+        const int64_t s = Nt / pcn;
+        for (int64_t G = 1; G <= int64_t(B); ++G) {
+            if (B % G || s * G > ncores || (f_G && G != f_G)) {
+                continue;
+            }
+            const int64_t q = B / G, cores = s * G;
+            for (int64_t ibw = 1; ibw <= int64_t(Kt); ++ibw) {
+                if (Kt % ibw || ibw > 16 || (f_ibw && ibw != f_ibw)) {
+                    continue;
+                }
+                const int64_t nb = Kt / ibw;
+                const int64_t s0 = nb * q > 1 ? 3 : 1;  // mm2d_program batched_slots: both readers one block ahead
+                for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
+                    if (Mt % sh) {
+                        continue;
+                    }
+                    int64_t sw = 0;
+                    for (int64_t d = 1; d <= pcn; ++d) {
+                        if (pcn % d == 0 && sh * d <= 4) {
+                            sw = d;
+                        }
+                    }
+                    if (!sw || (kw.pair && sw % 2)) {
+                        continue;
+                    }
+                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s0 * w_tb) +
+                                      double(Mt * pcn) * (ocb + 4096.0);
+                    if (cb > double(budget)) {
+                        continue;
+                    }
+                    // NAT-15: both readers run one block ahead (AMM_IN1_PIPE, the in0 sender's prefetch), so a block
+                    // costs each reader its own work, not a read latency: in1 the block's issue and its requests
+                    // (C_ISS1_BLK + C_REQ1_ALONE per request: the 2D model's in1 block, measured) or its link; in0 its
+                    // issue and pages (or link)
+                    const double nreq1 = double(ibw * pcn);
+                    const double in1_us = std::max(C::C_ISS1_BLK + nreq1 * C::C_REQ1_ALONE,
+                                                   nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
+                    const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
+                                                             double(Mt * ibw) * atb / C::LINK_B_CLK)
+                                                  : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
+                    const double cyc = internal::pair_cycles(dtype, sh, sw, fid, w_tb, ibw);
+                    const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
+                    const double blk = std::max({in1_us, in0_us, comp_us});
+                    const double act_us = double(Mt * pcn) * act_cyc / fk;
+                    const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
+                    // per batch: its blocks, then the last block's compute, the activation and the output write (the
+                    // in1 RISC writes it; the next batch's first block is already in flight); once per core the first
+                    // block's read latency (in0 page or in1 block, whichever lands later)
+                    const double tail = comp_us + act_us + out_us;
+                    const double lat0 = std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
+                    const double core = lat0 + double(q) * (double(nb) * blk + tail);
+                    const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
+                                          (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
+                    // the weight: interleaved over the 8 channels; height-sharded by batch (NAT-14) a batch lives in
+                    // one bank and a group reads its batches one after the other, so min(8, G, banks holding data)
+                    // channels serve it at once
+                    const double w_b = double(B) * Kt * Nt * w_tb;
+                    const double nbw = kw.bpb ? double(std::min<int64_t>({8, G, (int64_t(B) + kw.bpb - 1) / kw.bpb})) : 8.0;
+                    const double dram_us = w_b / (nbw * C::CH_PG_GBPS * 1e3) + dram_b / (8.0 * C::CH_PG_GBPS * 1e3);
+                    // with the channels the limit: every core keeps a block in flight, so they stream until the last
+                    // block, then the first latency and the last batch's tail
+                    // NAT-14: an activation L1-sharded over a few cores (tt-metal's batched DRAM-sharded I/O: whole
+                    // batches per shard on the 8 bank workers): each shard core serves its in_mh x Kt pages to all s
+                    // column cores of its batches, one read at a time: the L1 target service (noc::T_SVC_L1) then the
+                    // response's flits on its port (_noc's lone-read decomposition, MEAS_dm s10.6)
+                    const double serve_pg = double(noc::T_SVC_L1) + double(noc::flits(atb));
+                    const double serve_us = (!io.din && io.in_mh) ? double(io.in_mh) * Kt * double(s) * serve_pg / fk
+                                                                  : 0.0;
+                    const double t = period(std::max({core, dram_us + lat0 + tail, serve_us + lat0 + tail}),
+                                            uint32_t(cores));
+                    if (!best || t < best->first * (1 - TIE)) {
+                        Chunk ch;
+                        ch.cfg.grid_x = uint32_t(s);
+                        ch.cfg.grid_y = uint32_t(G);
+                        ch.cfg.cores = uint32_t(cores);
+                        ch.cfg.pcm = Mt;
+                        ch.cfg.pcn = uint32_t(pcn);
+                        ch.cfg.ibw = uint32_t(ibw);
+                        ch.cfg.sh = uint32_t(sh);
+                        ch.cfg.sw = uint32_t(sw);
+                        ch.cfg.l1acc = nb > 2;
+                        ch.cfg.Mt = Mt;
+                        ch.cfg.Nt = Nt;
+                        ch.cfg.budget = budget;
+                        ch.cfg.bq = uint32_t(q);
+                        ch.cfg.bg = uint32_t(G);
+                        ch.Mt = Mt;
+                        ch.Nt = Nt;
+                        ch.t_us = t;
+                        best = std::make_pair(t, ch);
+                    }
+                }
             }
         }
     }

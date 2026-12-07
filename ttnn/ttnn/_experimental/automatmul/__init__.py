@@ -12,6 +12,8 @@
     y = amm.matmul(a, w_gu, activation="swiglu")           # silu(a @ W_gate) * (a @ W_up)
     y = amm.matmul(a, w, dtype=ttnn.float32)               # the fp32 accumulator as output
     y = amm.matmul(a, w_ttnn)                              # a plain ttnn weight on device (DRAM-sharded or interleaved)
+    y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc, program_config=pc, compute_kernel_config=ckc)
+                                                           # ttnn.linear's arguments (SUPPORT_MATRIX.md)
     wm = amm.prepare_mlp(device, w_gate, w_up, w_down); y = amm.mlp(a, wm)
     w = amm.prepare_ag_weight(mesh, [W_0, .., W_3]); y = amm.all_gather_matmul(x, w)
     w = amm.prepare_rs_weight(mesh, [W_0, .., W_3]); y = amm.matmul_reduce_scatter(x, w)
@@ -53,7 +55,7 @@ _debug._NATIVE[0] = _N
 if _N is not None and _debug._CUR:
     _debug._push()  # AMM_DEBUG hooks of this process
 
-__all__ = ["prepare_weight", "matmul", "AutoMatmulWeight", "input_tile_height", "calibrate_clock", "prepare_mlp",
+__all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "calibrate_clock", "prepare_mlp",
            "mlp", "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
            "CollectiveWeight"]
 
@@ -96,9 +98,11 @@ ACT_STRINGS = {
     "sigmoid_approx": ("SIGMOID", (0.0, 1.0)),
     "hardsigmoid": ("HARDSIGMOID", ()),
     "hardtanh": ("HARDTANH", (-1.0, 1.0)),
+    "selu": ("SELU", (1.0507009873554805, 1.6732632423543772)),  # NAT round 3: (scale, alpha), tt-metal's defaults
+    "softplus": ("SOFTPLUS", (1.0, 20.0)),  # NAT round 3: (beta, threshold)
     "swiglu": ("SWIGLU", ()),  # binary epilogue on a paired weight: silu(gate) * up, half the columns
 }
-_KACT = ("GELU", "GELU_TANH", "TANH", "SILU", "RELU6", "SIGMOID", "HARDSIGMOID", "HARDTANH")
+_KACT = ("GELU", "GELU_TANH", "TANH", "SILU", "RELU6", "SIGMOID", "HARDSIGMOID", "HARDTANH", "SELU", "SOFTPLUS")
 
 
 def _f32_bits(x):
@@ -140,6 +144,12 @@ def _act_arg(activation):
     elif op == "HARDTANH":
         p0 = _f32_bits(p[0]) if p[0] is not None else 0xBF800000
         p1 = _f32_bits(p[1]) if p[1] is not None else 0x3F800000
+    elif op == "SELU":  # NAT round 3: (scale, alpha)
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0507009873554805)
+        p1 = _f32_bits(p[1] if p[1] is not None else 1.6732632423543772)
+    elif op == "SOFTPLUS":  # NAT round 3: (beta, threshold); the kernel's 1 / beta is derived from beta
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0)
+        p1 = _f32_bits(p[1] if p[1] is not None else 20.0)
     else:  # SILU
         p0, p1 = 0, 0
     return f"KEY:{op}:{p0}:{p1}:0"
@@ -147,14 +157,6 @@ def _act_arg(activation):
 
 def _is_swiglu(act):
     return act == "swiglu" or (act is not None and act.startswith("KEY:SWIGLU:"))
-
-
-def _odt(dtype):
-    if dtype is None or dtype == ttnn.bfloat16:
-        return None
-    if dtype == ttnn.float32:
-        return ttnn.float32
-    raise ValueError(f"output dtype must be ttnn.bfloat16 or ttnn.float32, got {dtype}")
 
 
 # ------------------------------------------------------------------------------------------------ weights
@@ -180,8 +182,10 @@ class AutoMatmulWeight:
     """A weight in automatmul's layout: the device tensor (W) and its layout (AutomatmulWeightLayout: strips, die
     geometry). act / odt: the epilogue plan() prices (set per call by matmul; None / "bf16" by default)."""
 
-    def __init__(self, device, W, layout, fidelity, wdtype, layout_kind="strips", pairs=False, n_half=None):
+    def __init__(self, device, W, layout, fidelity, wdtype, layout_kind="strips", pairs=False, n_half=None,
+                 transposed=False):
         self.device, self.W, self.layout, self.fidelity = device, W, layout, fidelity
+        self.transposed = transposed  # prepared from a [N, K] weight (prepare_weight(..., transpose_b=True))
         self.wdtype, self.layout_kind = wdtype, layout_kind
         self.pairs, self.n_half = pairs, n_half
         self.K, self.N, self.Kt, self.Nt = layout.K, layout.N, layout.Kt, layout.Nt
@@ -255,28 +259,59 @@ def _pair_columns(g, u):
     return torch.stack([gp.reshape(K, n32 // 32, 32), up.reshape(K, n32 // 32, 32)], dim=2).reshape(K, 2 * n32)
 
 
-def _wrap_checks(t):
+def _wrap_checks(t, transposed=False):
     mc = t.memory_config()
+    batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
+    # NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read in place tile by tile (1D / 2D,
+    # through the weight's TensorAccessor), as tt-metal's 1D / 2D programs read them
+    if (not batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and
+            (t.dtype in _DTYPES or t.dtype == ttnn.float32) and
+            (mc.buffer_type == ttnn.BufferType.L1 or t.dtype == ttnn.float32)):
+        if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            raise ValueError("transpose_b=True reads an interleaved [N, K] weight in place; convert this sharded one "
+                             "once with ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+        if mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
+                             "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
+        return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
-            ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED):
-        raise ValueError("a ttnn weight passed to automatmul must be DRAM interleaved or DRAM WIDTH_SHARDED "
-                         "(tt-metal's DRAM-sharded weight); prepare other weights with prepare_weight")
+            ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
+            (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):
+        raise ValueError("a ttnn weight is read in place only when it is DRAM interleaved or DRAM WIDTH_SHARDED "
+                         f"(tt-metal's DRAM-sharded weight), got {mc.buffer_type} {mc.memory_layout}; convert it once "
+                         "with ttnn.experimental.automatmul.prepare_weight(device, w)")
     if t.dtype not in _DTYPES or t.layout != ttnn.TILE_LAYOUT or list(t.tile.tile_shape) != [32, 32]:
-        raise ValueError("weight must be bfloat16 / bfloat8_b / bfloat4_b in TILE layout with 32x32 tiles")
-    if any(d != 1 for d in list(t.shape)[:-2]):
-        raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(t.shape)}")
-    Nt = t.padded_shape[-1] // 32
-    if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and Nt % 8:
-        raise ValueError(
-            f"a DRAM-interleaved weight is read in place only when its N tiles (ceil(N / 32)) are a multiple of 8 (N = "
-            f"{t.shape[-1]}: {Nt} tiles): otherwise a column's tiles move between DRAM banks from one K row to the "
-            "next and no strip read covers them. Convert it once with "
-            "ttnn.experimental.automatmul.prepare_weight(device, w) (a copy in the strip layout, same bytes), or pad "
-            "N to a multiple of 256.")
-    return "interleaved" if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED else "dram_sharded"
+        raise ValueError("a ttnn weight is read in place only as bfloat16 / bfloat8_b / bfloat4_b in TILE layout with "
+                         f"32x32 tiles, got {t.dtype} {t.layout}; convert it once with "
+                         "ttnn.experimental.automatmul.prepare_weight(device, w)")
+    if batched:  # NAT round 3: read in place by the batched mode (every core its own in0 / in1 sender)
+        return "batched"
+    if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        raise ValueError("transpose_b=True reads a DRAM-interleaved [N, K] weight in place; convert this one once with "
+                         "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+    # NAT: a DRAM-interleaved weight with ceil(N / 32) % 8 != 0, or stored [N, K] (transpose_b), is read tile by tile
+    # through its TensorAccessor (1D / 2D, as tt-metal reads it)
+    Nt = t.padded_shape[-2 if transposed else -1] // 32
+    if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+        return "interleaved_tiles" if (transposed or Nt % 8) else "interleaved"
+    return "dram_sharded"
 
 
-def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi", mesh_shard_dim=None, swiglu=False):
+def _in_place(t):
+    """A device weight matmul reads where it lies: DRAM, TILE 32x32, bf16 / bf8 / bf4, [1, 1, K, N] or [K, N], and
+    DRAM WIDTH_SHARDED or interleaved with ceil(N / 32) % 8 == 0."""
+    mc = t.memory_config()
+    if mc.buffer_type != ttnn.BufferType.DRAM or t.layout != ttnn.TILE_LAYOUT or t.dtype not in _DTYPES:
+        return False
+    if list(t.tile.tile_shape) != [32, 32] or any(d != 1 for d in list(t.shape)[:-2]):
+        return False
+    if mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        return True
+    return mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and (t.padded_shape[-1] // 32) % 8 == 0
+
+
+def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi", mesh_shard_dim=None, swiglu=False,
+                   transpose_b=False):
     """Convert a torch weight [K, N] (y = x @ W) to the automatmul layout on `device` (one die or a mesh).
 
     dtype: weight storage (bfloat8_b, bfloat16 or bfloat4_b). math_fidelity: "LoFi" | "HiFi2" | "HiFi4" or a
@@ -285,10 +320,15 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
     (row-parallel, the caller reduces); or pass a list of D per-device [K', N'] tensors. Every per-device K must be a
     multiple of 32.
     weight may also be a ttnn weight tensor on the device, [1, 1, K, N] or [K, N] TILE (dtype taken from it):
-    DRAM-sharded (WIDTH_SHARDED in DRAM) or DRAM-interleaved with N a multiple of 256: used in place, no copy;
+    DRAM-sharded (WIDTH_SHARDED in DRAM over the 8 banks, the last shard may be partial) or DRAM-interleaved with N a
+    multiple of 256: used in place, no copy;
     DRAM-interleaved otherwise: converted once through the host into the strip layout (single device).
+    Any other device weight (L1, row-major, another sharding, fp32, ...) is converted once through the host into the
+    strip layout (single device; dtype: the tensor's if bf16 / bf8 / bf4, else the dtype argument).
     swiglu=True: weight = (W_gate, W_up), torch [K, n] each (or a list of per-device pairs): one paired weight for
-    matmul(a, w, activation="swiglu") = silu(a @ W_gate) * (a @ W_up). Returns an AutoMatmulWeight."""
+    matmul(a, w, activation="swiglu") = silu(a @ W_gate) * (a @ W_up).
+    transpose_b=True: weight is stored [N, K] (ttnn.linear(..., transpose_b=True)); the prepared weight is its
+    transpose and matmul / linear then take transpose_b=True with it. Returns an AutoMatmulWeight."""
     N_ = _op()
     fid = _fid_name(math_fidelity)
     nd = _num_devices(device)
@@ -308,20 +348,32 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
                                                        fid, pairs=True, n_half=n_half)
         return AutoMatmulWeight(device, W, lay, fid, dtype, pairs=True, n_half=n_half)
     if isinstance(weight, ttnn.Tensor):
-        mc = weight.memory_config()
-        if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and mc.buffer_type == ttnn.BufferType.DRAM \
-                and (weight.padded_shape[-1] // 32) % 8:
-            if nd > 1:
-                raise ValueError("converting an interleaved device weight with N % 256 != 0 is single-device only; "
-                                 "pass the torch weight with mesh_shard_dim instead")
-            if weight.dtype not in _DTYPES:
-                raise ValueError(f"weight dtype must be bfloat16, bfloat8_b or bfloat4_b, got {weight.dtype}")
-            if any(d != 1 for d in list(weight.shape)[:-2]):
-                raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}")
-            host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
-            return prepare_weight(device, host, dtype=weight.dtype, math_fidelity=math_fidelity)
-        kind = _wrap_checks(weight)
-        return AutoMatmulWeight(device, weight, N_.automatmul_wrap_weight(weight, fid), fid, weight.dtype, kind)
+        if not transpose_b and _in_place(weight):
+            try:
+                kind = _wrap_checks(weight)
+                return AutoMatmulWeight(device, weight, N_.automatmul_wrap_weight(weight, fid), fid, weight.dtype, kind)
+            except ValueError:  # a DRAM-sharded weight the programs do not read in place: converted below
+                if nd > 1:
+                    raise
+        # converted once through the host into the strip layout
+        if nd > 1:
+            raise ValueError("converting a device weight that is not read in place (transpose_b, N % 256 != 0 "
+                             "interleaved, L1, other layouts) is single-device only; pass the torch weight with "
+                             "mesh_shard_dim instead")
+        if any(d != 1 for d in list(weight.shape)[:-2]):
+            raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}: a batched second "
+                             "operand is ttnn.matmul's")
+        host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
+        wdt = weight.dtype if weight.dtype in _DTYPES else dtype
+        return prepare_weight(device, host, dtype=wdt, math_fidelity=math_fidelity, transpose_b=transpose_b)
+    if transpose_b:
+        if isinstance(weight, (list, tuple)):
+            weight = [t.T for t in weight]
+        else:
+            weight = weight.T
+        w = prepare_weight(device, weight, dtype=dtype, math_fidelity=math_fidelity, mesh_shard_dim=mesh_shard_dim)
+        w.transposed = True
+        return w
     if dtype not in _DTYPES:
         raise ValueError(f"dtype must be bfloat16, bfloat8_b or bfloat4_b, got {dtype}")
     if isinstance(weight, (list, tuple)):
@@ -362,17 +414,18 @@ _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
 
 
-def _raw_weight(t, fidelity):
+def _raw_weight(t, fidelity, transposed=False):
     mc = t.memory_config()
     ss = mc.shard_spec
     fid = _fid_name(fidelity if fidelity is not None else RAW_DEFAULT_FIDELITY)
     dev = t.device()
     key = (id(dev), t.buffer_address(), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
-           mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid)
+           mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed))
     w = _RAW.get(key)
     if w is None:
-        kind = _wrap_checks(t)
-        w = AutoMatmulWeight(dev, t, _op().automatmul_wrap_weight(t, fid), fid, t.dtype, kind)
+        kind = _wrap_checks(t, transposed)
+        w = AutoMatmulWeight(dev, t, _op().automatmul_wrap_weight(t, fid, bool(transposed)), fid, t.dtype, kind,
+                             transposed=bool(transposed))
         _RAW[key] = w
         if len(_RAW) > _RAW_MAX:
             _RAW.popitem(last=False)
@@ -382,42 +435,79 @@ def _raw_weight(t, fidelity):
     return w
 
 
-def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activation=None, math_fidelity=None,
-           dtype=None, compute_kernel_config=None):
-    """y = act(a @ W).
+def _ckc_fidelity(ckc):
+    f = getattr(ckc, "math_fidelity", None) if ckc is not None else None
+    return None if f is None else _fid_name(f)
 
-    a: ttnn tensor [..., M, K] (leading dims 1), bfloat16, TILE layout (32x32 tiles, or 8/16-row tiles for M <= 16),
-       DRAM or L1 interleaved, or L1 width/height/block sharded, on w's device.
-    w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight [1, 1, K, N] / [K, N] on the device (TILE layout,
-       bfloat16 / bfloat8_b / bfloat4_b): DRAM WIDTH_SHARDED or DRAM interleaved with N a multiple of 256, read in place
-       (wrapped once and cached per buffer).
-    memory_config: output placement, DRAM (default) or L1 interleaved, or L1 sharded (with a shard spec, or
-       ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG for tt-metal's DRAM-sharded matmul output layout).
-    output_tensor: optional preallocated output (same spec as the default output).
+
+def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activation=None, math_fidelity=None,
+           dtype=None, bias=None, transpose_a=False, transpose_b=False, program_config=None,
+           compute_kernel_config=None, core_grid=None, output_tile=None, optional_output_tensor=None, global_cb=None,
+           sub_device_id=None):
+    """y = act(a @ W + bias): ttnn.matmul / ttnn.linear's arguments, planned and run by automatmul (no tuning).
+
+    a: ttnn tensor [..., M, K] on w's device. Native: bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE 32x32 (bf16
+       also 8/16-row tiles for M <= 32), DRAM or L1 interleaved, or L1 width/height/block sharded (ROW_MAJOR or
+       COL_MAJOR) at any M. Converted by one ttnn op first: block-float / fp32 in tiny tiles (typecast), ROW_MAJOR
+       (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses those), other tiles.
+       Leading dims against the one weight are folded into M (a view, no copy).
+    w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight read in place (TILE 32x32): bf16 / bf8 / bf4 DRAM
+       WIDTH_SHARDED or DRAM interleaved (any N; [N, K] with transpose_b), batched [..., B, K, N], and (NAT-4) any L1
+       weight (interleaved or sharded) and float32 weights, read tile by tile by the 1D / 2D programs.
+    memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
+       ND shard specs are converted from an interleaved result.
+    dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
+       kernels (block-float in 32x32 tiles; tiny tiles or with a bias: typecast after).
+    output_tensor / optional_output_tensor: a preallocated output (written in place when it is the default output's
+       spec, else filled by a copy).
+    activation: None, "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid", "relu6",
+       "hardsigmoid", "hardtanh", a ttnn.UnaryOpType / ttnn.UnaryWithParam of those, or "swiglu" (a paired weight).
+       program_config.fused_activation is taken when activation is None.
+    bias: added after the matmul, the activation after it (act(a W + b), as ttnn.linear).
+    transpose_a: a is [..., K, M]: read in place by the 1D / 2D programs (swapped tile strides, tiles transposed in
+       compute, as tt-metal) for an interleaved 32x32-tile input of one batch with an interleaved output; otherwise
+       transposed first (ttnn.transpose). transpose_b: a plain [N, K] weight read in place, or a prepared one.
+    math_fidelity / compute_kernel_config.math_fidelity: a plain ttnn weight's fidelity (default HiFi2, as
+       ttnn.linear); a prepared weight's must match. compute_kernel_config.fp32_dest_acc_en (ISR-7): False runs a bf16
+       Dst and bf16 partials (the caller's accuracy choice, as tt-metal; a float32 output keeps the fp32 Dst); without
+       a config the Dst is fp32. packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted, the planner's choice.
+    program_config, core_grid: accepted and ignored except program_config.fused_activation and untilize_out (a
+       row-major output: to_layout after the call); automatmul plans the grid and blocking itself. output_tile: must be the output's tile (the input's tile height x 32) or None.
+    sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
+    global_cb: refused (tt-metal refuses a worker-sender global CB on Blackhole; automatmul reads the weight itself).
     plan: force a path for experiments: "2D", "BANDS", "1D", "ROWS", "P<P>c<cs>k<ks>", a band count P, or "gather"
        / "gather:P=..,cs=..,ks=..,S=.." (the L1 activation-relay program).
-    activation: None, "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid", "relu6",
-       "hardsigmoid", "hardtanh", a ttnn.UnaryOpType / ttnn.UnaryWithParam of those, or "swiglu" (a paired weight:
-       silu(a @ W_gate) * (a @ W_up), [..., M, n]).
-    math_fidelity: for a plain ttnn weight only (default HiFi2, as ttnn.linear with a bf16 activation).
-    dtype: output dtype, ttnn.bfloat16 (default) or ttnn.float32 (the fp32 accumulator, after the activation).
-    compute_kernel_config: optional, as ttnn.linear's: its math_fidelity (a plain ttnn weight; a prepared weight must
-       match it) and fp32_dest_acc_en (False: a bf16 Dst and bf16 partials, the caller's accuracy choice, as tt-metal;
-       without a config the Dst is fp32). A float32 output keeps the fp32 Dst.
-    Returns [..., M, N] (swiglu: [..., M, n]) in dtype, TILE layout with the input's tile height."""
-    raw = isinstance(w, ttnn.Tensor)
+    Returns [..., M, N] (swiglu: [..., M, n]) in dtype, TILE layout with the input's tile height. See SUPPORT_MATRIX.md."""
+    if global_cb is not None:
+        raise ValueError("automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; "
+                         "automatmul reads the weight from DRAM itself: drop global_cb and the prefetcher for this call")
+    if optional_output_tensor is not None:
+        if output_tensor is not None and output_tensor is not optional_output_tensor:
+            raise ValueError("pass one of output_tensor / optional_output_tensor")
+        output_tensor = optional_output_tensor
+    fused = getattr(program_config, "fused_activation", None) if program_config is not None else None
+    if fused is not None:
+        if activation is None:
+            activation = fused
+        elif _act_arg(activation) != _act_arg(fused):
+            raise ValueError(f"activation={activation!r} and program_config.fused_activation={fused!r} differ")
+    ckc_fid = _ckc_fidelity(compute_kernel_config)
+    if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
+        raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
+    fidelity = math_fidelity if math_fidelity is not None else ckc_fid
     dst_fp32 = True
-    if compute_kernel_config is not None:  # ISR-7: the caller's compute config (fidelity, Dst accumulation format)
-        mf = getattr(compute_kernel_config, "math_fidelity", None)
-        if math_fidelity is None and mf is not None:
-            math_fidelity = mf
+    if compute_kernel_config is not None:  # ISR-7: the caller's Dst accumulation format
         dst_fp32 = bool(getattr(compute_kernel_config, "fp32_dest_acc_en", True))
+    raw = isinstance(w, ttnn.Tensor)
     if raw:
-        w = _raw_weight(w, math_fidelity)
+        w = _raw_weight(w, fidelity, bool(transpose_b))  # NAT: an [N, K] weight is read in place (tile transpose)
     elif not isinstance(w, AutoMatmulWeight):
         raise TypeError("w must come from ttnn.experimental.automatmul.prepare_weight or be a ttnn weight tensor")
-    elif math_fidelity is not None and _fid_name(math_fidelity) != w.fidelity:
-        raise ValueError(f"w was prepared with math_fidelity={w.fidelity}; prepare another copy for {math_fidelity}")
+    else:
+        if fidelity is not None and _fid_name(fidelity) != w.fidelity:
+            raise ValueError(f"w was prepared with math_fidelity={w.fidelity}; prepare another copy for {fidelity}")
+        if bool(transpose_b) != w.transposed:
+            raise ValueError(f"transpose_b={bool(transpose_b)} but w was prepared with transpose_b={w.transposed}")
     w0 = w
     if not dst_fp32:
         w = w.with_dst(False)
@@ -426,13 +516,30 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if _is_swiglu(act) and not w.pairs:
             raise ValueError('activation="swiglu" needs a paired weight: prepare_weight(device, (W_gate, W_up), '
                              'swiglu=True)')
-        y = _N.automatmul_matmul(a, w.W, w.layout, activation=act, dtype=_odt(dtype), memory_config=memory_config,
+        if output_tile is not None:
+            th = a.tile.tile_shape[0] if a.layout == ttnn.TILE_LAYOUT else 32
+            if list(output_tile.tile_shape) != [th, 32]:
+                raise ValueError(f"output_tile {list(output_tile.tile_shape)} unsupported: the output takes the "
+                                 f"input's tile height ([{th}, 32])")
+        y = _N.automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
                                  output_tensor=output_tensor, plan=None if plan is None else str(plan),
-                                 kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0")
+                                 kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
+                                 transpose_a=bool(transpose_a), sub_device_id=sub_device_id)
     finally:
         if raw:
             w.W = w0.W = None  # the cache does not keep the caller's tensor alive
-    return output_tensor if output_tensor is not None else y
+    if output_tensor is not None:
+        return output_tensor
+    if getattr(program_config, "untilize_out", False):  # tt-metal's 1D config with a row-major output
+        r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(y)
+        return r
+    return y
+
+
+def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):
+    """ttnn.linear's signature: matmul(input_tensor_a, input_tensor_b, bias=bias, ...)."""
+    return matmul(input_tensor_a, input_tensor_b, bias=bias, **kwargs)
 
 
 # ------------------------------------------------------------------------------------------------ fused decode MLP

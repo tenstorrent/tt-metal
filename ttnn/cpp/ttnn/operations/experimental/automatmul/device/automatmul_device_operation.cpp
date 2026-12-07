@@ -89,7 +89,9 @@ uint64_t WeightLayout::content_hash() const {
     uint64_t h = 0x5EED;
     for (uint64_t v : {uint64_t(K), uint64_t(N), uint64_t(Kt), uint64_t(Nt), uint64_t(wdtype), uint64_t(fidelity),
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
-                       uint64_t(gx), uint64_t(gy), uint64_t(dst_fp32)}) {
+                       uint64_t(gx), uint64_t(gy), uint64_t(dst_fp32), uint64_t(il), uint64_t(trb), uint64_t(batch),
+                       uint64_t(bpb), uint64_t(l1_banks), uint64_t(l1_shr), uint64_t(l1_shc), uint64_t(ox), uint64_t(oy),
+                       uint64_t(subdev)}) {
         combine(h, v);
     }
     for (const auto& [c, v] : co) {
@@ -220,12 +222,13 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         for (uint64_t v : {uint64_t(k.Mt), uint64_t(k.Nt), uint64_t(k.mt0), uint64_t(k.nt0), uint64_t(k.ibw),
                            uint64_t(k.sub_h), uint64_t(k.sub_w), uint64_t(k.rem), uint64_t(k.pcm), uint64_t(k.pcn),
                            uint64_t(k.l1acc), uint64_t(k.read_ahead), uint64_t(k.cb_budget), uint64_t(k.in0_amm),
-                           uint64_t(k.tr), uint64_t(k.nob), uint64_t(k.nobw)}) {
+                           uint64_t(k.tr), uint64_t(k.nob), uint64_t(k.nobw), uint64_t(k.bq), uint64_t(k.bg)}) {
             combine(h, v);
         }
     }
-    for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.fp32_out),
-                       uint64_t(L.arg_tables)}) {
+    for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.odt),
+                       uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.epi.bdt), uint64_t(L.arg_tables),
+                       uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
     if (L.epi.act.has_value()) {
@@ -240,6 +243,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         ttsl::hash::hash_objects_with_default_seed(
             t.a.logical_shape(), t.a.dtype(), t.a.tensor_spec().tile(), t.a.memory_config(), t.output.memory_config(),
             t.output.dtype(), t.output.tensor_spec().tile()));
+    if (t.bias.has_value()) {  // NAT: the bias accessor's compile-time args depend on its spec
+        combine(h, ttsl::hash::hash_objects_with_default_seed(t.bias->logical_shape(), t.bias->dtype(),
+                                                               t.bias->tensor_spec().tile(), t.bias->memory_config()));
+    }
     return h;
 }
 
@@ -264,9 +271,10 @@ Tensor automatmul_native_launch(
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
     const std::optional<Tensor>& w2,
-    const std::optional<Tensor>& hidden) {
+    const std::optional<Tensor>& hidden,
+    const std::optional<Tensor>& bias) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,

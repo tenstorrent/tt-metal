@@ -30,7 +30,7 @@ struct Strip {
     uint32_t row_stride = 0;  // bytes between K rows in DRAM; 0 = contiguous rows (strip layout)
 };
 
-enum class WeightDtype : uint8_t { BF16, BF8, BF4 };
+enum class WeightDtype : uint8_t { BF16, BF8, BF4, FP32 };  // NAT-4: FP32 (4096 B tiles, unpacked to tf32 as tt-metal)
 enum class Fidelity : uint8_t { LoFi, HiFi2, HiFi4 };
 
 struct CallCache;  // native_matmul.cpp
@@ -49,6 +49,25 @@ struct WeightLayout {
     // fp32_dest_acc_en=False (tt's model configs): a bf16 Dst and bf16 partials for a bf16 output (hw::dst_fp32)
     bool dst_fp32 = true;
     uint32_t num_devices = 1;  // devices the weight is on (an in-place interleaved weight on one die reads tile by tile)
+    // NAT: a DRAM-interleaved weight read tile by tile through its TensorAccessor in natural column order (no strips):
+    // ceil(N / 32) % 8 != 0 (a column's tiles change bank from one K row to the next), or stored [N, K] (trb: read
+    // with the tile indices swapped and each tile transposed in the unpacker, as tt-metal's transpose_b). 1D / 2D only.
+    bool il = false;
+    bool trb = false;
+    // NAT round 3: a batched weight [1, B, K, N] (per head / per expert; il): B independent [K, N] matrices, batch b's
+    // tile (k, n) at page (b Kt + k) Nt + n; the batched mode only
+    uint32_t batch = 1;
+    // NAT-14: a batched weight DRAM HEIGHT_SHARDED with whole batches per bank: bpb batches in each bank (0: interleaved)
+    uint32_t bpb = 0;
+    // NAT-4: a weight in L1 (interleaved or sharded; il, read tile by tile through its TensorAccessor): the number of
+    // L1 banks its interleaved pages rotate over (the planner prices their serving instead of the DRAM channels);
+    // 0: in DRAM
+    uint32_t l1_banks = 0;
+    uint32_t l1_shr = 0, l1_shc = 0;  // NAT-4: an L1-sharded weight's shard [rows, cols] in tiles (0: interleaved)
+    // NAT-4: sub_device_id: plans and programs on the sub-device's worker rectangle; logical core (x, y) of a program is
+    // die core (x + ox, y + oy). gx / gy are then the rectangle's size and co the rectangle's NoC coordinates.
+    uint32_t ox = 0, oy = 0;
+    bool subdev = false;  // NAT-4: a sub-device view (1D / 2D plans only: BANDS / ROWS / GATHER place by bank anchors)
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
     std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major
@@ -76,9 +95,21 @@ struct ActKey {
     bool operator==(const ActKey&) const = default;
 };
 
+// A call's activation / output dtype (NAT, 2026-12-04: bf8 / bf4 / fp32 activations are unpacked and bf8 / bf4
+// outputs packed by the kernels; DESIGN.md §2.24).
+enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
+
 struct Epilogue {
     std::optional<ActKey> act;
-    bool fp32_out = false;
+    Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
+    Dt idt = Dt::BF16;  // the activation's dtype (unpacked to SrcB as it is)
+    // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
+    bool bias = false;
+    Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB format and tile bytes)
+    // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
+    // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
+    bool tra = false;
+    bool fp32_out() const { return odt == Dt::FP32; }
 };
 
 // The io of one call as the factory sees it.
@@ -86,8 +117,12 @@ struct CallIo {
     uint32_t M = 0;
     uint32_t in_tile_h = 32;  // the input tensor's tile height
     bool in_l1 = false, out_l1 = false;
+    bool in_sharded = false, out_sharded = false;  // NAT: L1-sharded tensors addressed through their TensorAccessor
     uint32_t a_addr = 0, w_addr = 0, out_addr = 0;
+    uint32_t a_pstride = 0;  // NAT-4: the input buffer's aligned page size (0: its tile size); tiny block-float pages
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
+    uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
+    std::vector<uint32_t> bias_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     std::string kernel_dir;                                // where automatmul's kernels live
 };

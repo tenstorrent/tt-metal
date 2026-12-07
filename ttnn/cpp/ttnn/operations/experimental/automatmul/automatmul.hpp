@@ -49,6 +49,12 @@ CallKey make_key(
 // Process-wide generation: the Python side bumps it whenever a debug hook, switch or newly seen die may change plans
 // (automatmul._dispatch.ENV_GEN). Entries of an older generation miss.
 uint64_t generation();
+
+// a tensor dtype as the kernels' dtype (bf16 / fp32 / bf8 / bf4; anything else throws std::invalid_argument)
+ttnn::experimental::prim::automatmul::Dt dt_of(tt::tt_metal::DataType d);
+// a requested output dtype (nullopt: bf16, the low-level entries' default)
+ttnn::experimental::prim::automatmul::Dt odt_of(const std::optional<tt::tt_metal::DataType>& d);
+tt::tt_metal::DataType data_type_of(ttnn::experimental::prim::automatmul::Dt d);
 void bump_generation();
 
 // Run a planned call: allocate the output (unless preallocated) and launch each program into it.
@@ -74,12 +80,13 @@ Tensor automatmul_bands(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::AutomatmulBandsProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
 
 // A 2D multicast call: its chunks (consecutive programs, one output) built by the C++ factory.
 Tensor automatmul_2d(
@@ -88,12 +95,14 @@ Tensor automatmul_2d(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const std::vector<ttnn::experimental::prim::automatmul::Automatmul2DChunk>& chunks,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
+    bool transpose_a = false);  // NAT-4: a is [..., K, M] (the output [..., M, N])
 
 // A ROWS call built by the C++ factory.
 Tensor automatmul_rows(
@@ -102,7 +111,7 @@ Tensor automatmul_rows(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::AutomatmulRowsProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
@@ -117,12 +126,13 @@ Tensor automatmul_gather(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::AutomatmulGatherProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     const tt::tt_metal::MemoryConfig& out_mc,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
 
 // A 1D call built by the C++ factory.
 Tensor automatmul_1d(
@@ -131,12 +141,14 @@ Tensor automatmul_1d(
     const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
     const ttnn::experimental::prim::automatmul::Automatmul1DProgramConfig& config,
     const std::optional<std::string>& activation,
-    bool fp32_out,
+    ttnn::experimental::prim::automatmul::Dt odt,
     tt::tt_metal::BufferType out_buffer,
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
+    bool transpose_a = false);  // NAT-4: a is [..., K, M] (the output [..., M, N])
 
 // The fused decode MLP (gate / up with SwiGLU, then down; _mlp._run_fused) built by the C++ factory: one program, the
 // hidden activation in L1 for the call only.

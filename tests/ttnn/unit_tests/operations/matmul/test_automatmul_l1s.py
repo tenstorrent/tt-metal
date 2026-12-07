@@ -217,25 +217,31 @@ def test_automatmul_l1s_large_shards(device, M, K, N, C):
 
 # ------------------------------------------------------------------------------------------------ input checks (FIX)
 @pytest.mark.parametrize("M", [32, 512], ids=["gather_route", "conversion_route"])
-def test_l1s_dram_sharded_output_refused(device, M):
-    """FIX-3 (2026-11-27): a DRAM-sharded output is refused on both routes (GATHER at M = 32, the conversion route at
-    M = 512), as a memory_config and as a preallocated output_tensor. GATHER's writers address output shards in worker
-    L1, so a preallocated DRAM-sharded output used to get its bytes written into L1; the conversion route accepted it."""
+def test_l1s_dram_sharded_output_converted(device, M):
+    """FIX-3 (2026-11-27) refused a DRAM-sharded output on both routes because GATHER's writers address output shards
+    in worker L1 (a preallocated DRAM-sharded output used to get its bytes written into L1). IO (2026-12-01): the
+    kernels still never write DRAM shards; matmul_io runs the call into DRAM interleaved and converts (to_memory_config
+    / copy into the preallocated tensor). Both routes, as a memory_config and as an output_tensor, forced gather too."""
     K, N = 2560, 2048
     torch.manual_seed(0)
-    w = amm.prepare_weight(device, torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
-    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a_t = torch.randn(1, 1, M, K)
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
                         memory_config=width_mc(device, 8, M, K, 32))
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
     dmc = ttnn.MemoryConfig(TM.WIDTH_SHARDED, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, (M, N // 8), RM))
-    with pytest.raises(ValueError, match="sharded outputs must be in L1"):
-        amm.matmul(a, w, memory_config=dmc)
+    ref = a_t @ w_t
+    y = amm.matmul(a, w, memory_config=dmc)
+    assert y.memory_config() == dmc
+    assert pcc(ttnn.to_torch(y).float(), ref) >= 0.998
+    assert any("DRAM width-sharded" in s for s in w.last_info["io"])
     out = ttnn.from_torch(torch.zeros(1, 1, M, N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
                           memory_config=dmc)
-    with pytest.raises(ValueError, match="sharded outputs must be in L1"):
-        amm.matmul(a, w, output_tensor=out)
-    with pytest.raises(ValueError, match="sharded outputs must be in L1"):
-        amm.matmul(a, w, output_tensor=out, plan="gather")
+    for plan in (None, "gather"):
+        y = amm.matmul(a, w, output_tensor=out, plan=plan)
+        assert y is out
+        assert pcc(ttnn.to_torch(out).float(), ref) >= 0.998
 
 
 @pytest.mark.parametrize("K, N", [(2560, 256), (2560, 2048)])

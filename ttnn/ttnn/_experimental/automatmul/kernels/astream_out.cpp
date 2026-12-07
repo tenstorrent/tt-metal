@@ -28,6 +28,9 @@
 // AMM_OUT_PAIR (define; the SwiGLU epilogue): the compute packed one output tile per gate / up pair, so this core's
 //   output is m_r x w / 2 tiles at output column c0 / 2 (Nt_out is the output's width); the K-split partials keep w.
 // The output tile size is cb_out's (bf16 or fp32 output).
+// AMM_BIAS (define, = cb_bias; NAT 2026-12-04): a fused bias. Runtime arg 34 is the bias tensor's address, its
+//   TensorAccessor args follow the K-split args; an output core (has_out == 1) reads its w bias tiles (output columns
+//   c0 .. c0 + w - 1, through AMM_OCOL) into cb_bias before the stream; the compute adds them after all of K.
 // AMM_OUT_WVC (define; DRAM output written on NoC1): pages of banks 4-7 (NoC1 doors at x = 9) go on static VC 3, banks
 //   0-3 (x = 0) on NOC_UNICAST_WRITE_VC (1), as amm_out_r1.h: a door row's two NoC1 doors share its westbound links,
 //   and on one VC a page blocked at one door holds the other door's pages behind it (wormhole; DESIGN.md 2.18 N15,
@@ -101,13 +104,40 @@ void kernel_main() {
     const uint32_t G = get_arg_val<uint32_t>(28);
     const uint32_t boff = get_arg_val<uint32_t>(29);
     const uint32_t blk = m_r * kb;
+#ifdef AMM_IN_DSTRIDE
+    // NAT-4: a block-float tile below 32 rows sits in a 64 B-aligned CB slot (the host's CB page); each read fills it
+    constexpr uint32_t act_tb = AMM_IN_DSTRIDE;
+#else
     const uint32_t act_tb = get_tile_size(cb_in0);
+#endif
+#ifdef AMM_IN_PSTRIDE
+    // NAT-4 (NAT-5): a block-float input in 16 / 8-row tiles: its pages (544 / 272 B) sit at the buffer's aligned page
+    // size in each bank (DRAM: 64 B aligned), so the bank offsets step by that, one read per page
+    constexpr uint32_t a_ps = AMM_IN_PSTRIDE;
+#else
+    const uint32_t a_ps = act_tb;
+#endif
     const uint32_t blk_bytes = blk * act_tb;
     const bool resident = nb <= Da;
     const uint32_t credit_addr = get_semaphore(sem_credit_id);
     volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(credit_addr);
     const uint32_t ring = get_write_ptr(cb_in0);
     const uint32_t nchunk = (nb + G - 1) / G;
+#ifdef AMM_BIAS
+    if (has_out == 1) {  // the bias tiles of this core's output columns, before the stream (the compute needs them last)
+        constexpr uint32_t cb_bias = AMM_BIAS;
+        constexpr auto bias_args = TensorAccessorArgs<out_args.next_compile_time_args_offset() + 3>();
+        const auto s_bias = TensorAccessor(bias_args, get_arg_val<uint32_t>(34));
+        const uint32_t btb = get_tile_size(cb_bias);
+        cb_reserve_back(cb_bias, w);
+        const uint32_t l1b = get_write_ptr(cb_bias);
+        for (uint32_t n = 0; n < w; ++n) {
+            noc_async_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_bias, w);
+    }
+#endif
 
     if constexpr (act_skip) {
         cb_reserve_back(cb_in0, nb * blk);
@@ -166,6 +196,12 @@ void kernel_main() {
                                     noc_async_read(get_noc_addr_from_bank_id<true>(dbank, a_), l1, 1024);
                                     l1 += act_tb;
                                 }
+#elif defined(AMM_IN_PSTRIDE)
+                                uint32_t a_ = in_addr + ((mt0 + m) * KT8 + j) * a_ps;
+                                for (uint32_t i = 0; i < nt; ++i, a_ += a_ps) {
+                                    noc_async_read(get_noc_addr_from_bank_id<true>(dbank, a_), l1, act_tb);
+                                    l1 += act_tb;
+                                }
 #else
                                 noc_async_read(
                                     get_noc_addr_from_bank_id<true>(dbank, in_addr + ((mt0 + m) * KT8 + j) * act_tb),
@@ -183,7 +219,7 @@ void kernel_main() {
 #else
                                 constexpr uint32_t pg = 0;
                                 const uint32_t page0 = (mt0 + m) * Kt_in + 8 * j + dbank;
-                                uint32_t bank = page0 % IN_NBANKS, off = in_addr + (page0 / IN_NBANKS) * act_tb;
+                                uint32_t bank = page0 % IN_NBANKS, off = in_addr + (page0 / IN_NBANKS) * a_ps;
 #endif
                                 for (uint32_t i = 0; i < nt; ++i) {
                                     noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1,
@@ -192,7 +228,7 @@ void kernel_main() {
                                     bank += 8;
                                     while (bank >= IN_NBANKS) {
                                         bank -= IN_NBANKS;
-                                        off += pg ? pg : act_tb;
+                                        off += pg ? pg : a_ps;
                                     }
                                 }
                             }
@@ -218,13 +254,13 @@ void kernel_main() {
 #else
                         const uint32_t page = (mt0 + m) * Kt_in + (b + boff) * kb;
                         uint32_t bank = page % IN_NBANKS;
-                        uint32_t off = in_addr + (page / IN_NBANKS) * act_tb;
+                        uint32_t off = in_addr + (page / IN_NBANKS) * a_ps;
                         for (uint32_t k = 0; k < kb; ++k) {
                             noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1, act_tb);
                             l1 += act_tb;
                             if (++bank == IN_NBANKS) {
                                 bank = 0;
-                                off += act_tb;
+                                off += a_ps;
                             }
                         }
 #endif
@@ -345,7 +381,11 @@ void kernel_main() {
 #else
         const uint32_t oc0 = c0, ow = w;
 #endif
+#ifdef AMM_OUT_DSTRIDE
+        constexpr uint32_t otb = AMM_OUT_DSTRIDE;  // NAT-4: a block-float tile below 32 rows in a 64 B-aligned slot
+#else
         const uint32_t otb = get_tile_size(cb_out);
+#endif
         const uint32_t nt = m_r * ow;
         uint32_t t = 0;
         for (uint32_t m = 0; m < m_r; ++m) {

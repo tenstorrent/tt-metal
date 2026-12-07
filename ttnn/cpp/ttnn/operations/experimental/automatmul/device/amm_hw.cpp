@@ -18,6 +18,11 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#if __has_include(<tt-metalium/data_formats/data_format.hpp>)  // tt-metal main
+#include <tt-metalium/data_formats/data_format.hpp>
+#else
+#include <tt-metalium/tt_backend_api_types.hpp>
+#endif
 
 namespace ttnn::experimental::prim::automatmul::hw {
 
@@ -26,6 +31,7 @@ uint32_t tile_bytes(WeightDtype d) {
         case WeightDtype::BF16: return 2048;
         case WeightDtype::BF8: return 1088;
         case WeightDtype::BF4: return 576;
+        case WeightDtype::FP32: return 4096;
     }
     return 0;
 }
@@ -68,7 +74,8 @@ namespace {
 
 const std::map<std::string, uint32_t>& kact() {
     static const std::map<std::string, uint32_t> m{{"GELU", 1}, {"GELU_TANH", 2}, {"TANH", 3}, {"SILU", 4},
-                                                   {"RELU6", 5}, {"SIGMOID", 6}, {"HARDSIGMOID", 7}, {"HARDTANH", 8}};
+                                                   {"RELU6", 5}, {"SIGMOID", 6}, {"HARDSIGMOID", 7}, {"HARDTANH", 8},
+                                                   {"SELU", 9},  {"SOFTPLUS", 10}};  // (NAT round 3: the last two)
     return m;
 }
 
@@ -111,7 +118,9 @@ std::optional<ActKey> act_key(const std::optional<std::string>& activation) {
         {"gelu_approx", {"GELU", {1.0f}}}, {"gelu_tanh", {"GELU_TANH", {}}}, {"silu", {"SILU", {}}},
         {"tanh", {"TANH", {}}},          {"sigmoid", {"SIGMOID", {0.0f, 0.0f}}},
         {"sigmoid_approx", {"SIGMOID", {0.0f, 1.0f}}}, {"hardsigmoid", {"HARDSIGMOID", {}}},
-        {"hardtanh", {"HARDTANH", {-1.0f, 1.0f}}},     {"swiglu", {"SWIGLU", {}}}};
+        {"hardtanh", {"HARDTANH", {-1.0f, 1.0f}}},     {"swiglu", {"SWIGLU", {}}},
+        {"selu", {"SELU", {1.0507009873554805f, 1.6732632423543772f}}},  // NAT round 3: (scale, alpha)
+        {"softplus", {"SOFTPLUS", {1.0f, 20.0f}}}};                         // (beta, threshold)
     auto it = strings.find(s);
     if (it == strings.end()) {
         throw std::invalid_argument("automatmul: activation " + *activation + " not supported");
@@ -135,6 +144,12 @@ std::optional<ActKey> act_key(const std::optional<std::string>& activation) {
     } else if (op == "HARDTANH") {
         p0 = pv(0) ? f32_bits(*pv(0)) : 0xBF800000u;
         p1 = pv(1) ? f32_bits(*pv(1)) : 0x3F800000u;
+    } else if (op == "SELU") {  // NAT round 3: (scale, alpha)
+        p0 = f32_bits(pv(0).value_or(1.0507009873554805f));
+        p1 = f32_bits(pv(1).value_or(1.6732632423543772f));
+    } else if (op == "SOFTPLUS") {  // (beta, threshold); the kernel's 1 / beta: act_defines
+        p0 = f32_bits(pv(0).value_or(1.0f));
+        p1 = f32_bits(pv(1).value_or(20.0f));
     }
     return ActKey{op, p0, p1, 0};
 }
@@ -144,13 +159,15 @@ bool act_fastable(const ActKey& k) {
            (k.op == "SIGMOID" && k.p0 == 0 && k.p1 == 0);
 }
 
-std::optional<ActKey> act_variant(const std::optional<ActKey>& key, bool fp32_out) {
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt) {
     if (!key.has_value() || key->op == "RELU") {
         return key;
     }
     // debug hooks ACT_FAST (default ACT_FAST_FORM) / ACT_ROWS != "0" (amm_debug)
     static_assert(ACT_FAST_FORM == 4);
-    const uint32_t fast = (!fp32_out && act_fastable(*key)) ? debug::act_fast_form() : 0;
+    // (the fast forms leave Dst in bf16 precision: an fp32 output keeps the exact form; bf8 / bf4 outputs are coarser
+    // than bf16, so they take the fast forms as bf16 does)
+    const uint32_t fast = (odt != Dt::FP32 && act_fastable(*key)) ? debug::act_fast_form() : 0;
     const bool rows = debug::act_rows();
     ActKey k = *key;
     k.p2 = (fast & 3) | ((fast & 4) ? 8 : 0) | (rows ? 4 : 0);
@@ -193,7 +210,13 @@ Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
         out.emplace_back("AMM_SFPU_ACT", std::to_string(kact().at(key->op)));
         out.emplace_back("AMM_ACT_P0", std::to_string(key->p0) + "u");
         out.emplace_back("AMM_ACT_P1", std::to_string(key->p1) + "u");
-        out.emplace_back("AMM_ACT_P2", "0u");
+        uint32_t p2 = 0;
+        if (key->op == "SOFTPLUS") {  // tt-metal's PARAM2: 1 / beta (beta in p0)
+            float beta;
+            std::memcpy(&beta, &key->p0, 4);
+            p2 = f32_bits(1.0f / beta);
+        }
+        out.emplace_back("AMM_ACT_P2", std::to_string(p2) + "u");
     }
     out.insert(out.end(), impl.begin(), impl.end());
     return out;
@@ -201,11 +224,43 @@ Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
 
 Defines fast_mm_defines(uint32_t th) { return th == 32 ? Defines{{"AMM_FAST_MM", "1"}} : Defines{}; }
 
-double out_scale(const std::optional<ActKey>& key, bool fp32_out) {
-    return (is_pair(key) ? 0.5 : 1.0) * (fp32_out ? 4.0 : 2.0) / 2.0;
+uint32_t dt_tile_bytes(Dt d, uint32_t th) {
+    switch (d) {
+        case Dt::BF16: return th * 64;
+        case Dt::FP32: return th * 128;
+        case Dt::BF8: return th * 34;  // th x 32 bytes of mantissas + one shared exponent byte per 16 datums
+        case Dt::BF4: return th * 18;  // th x 16 bytes of mantissas + one exponent byte per 16 datums
+    }
+    return th * 64;
 }
 
-uint32_t out_tile_bytes(uint32_t th, bool fp32_out) { return th * 32 * (fp32_out ? 4 : 2); }
+const char* dt_name(Dt d) {
+    switch (d) {
+        case Dt::BF16: return "bf16";
+        case Dt::FP32: return "fp32";
+        case Dt::BF8: return "bf8";
+        case Dt::BF4: return "bf4";
+    }
+    return "bf16";
+}
+
+double out_scale(const std::optional<ActKey>& key, Dt odt) {
+    return (is_pair(key) ? 0.5 : 1.0) * double(dt_tile_bytes(odt, 32)) / 2048.0;
+}
+
+tt::DataFormat dt_format(Dt d) {
+    switch (d) {
+        case Dt::BF16: return tt::DataFormat::Float16_b;
+        case Dt::FP32: return tt::DataFormat::Float32;
+        case Dt::BF8: return tt::DataFormat::Bfp8_b;
+        case Dt::BF4: return tt::DataFormat::Bfp4_b;
+    }
+    return tt::DataFormat::Float16_b;
+}
+
+double in_scale(Dt idt) { return double(dt_tile_bytes(idt, 32)) / 2048.0; }
+
+uint32_t out_tile_bytes(uint32_t th, Dt odt) { return dt_tile_bytes(odt, th); }
 
 std::vector<Core> bbox_cores(const std::vector<Core>& cores) {
     TT_FATAL(!cores.empty(), "automatmul: bbox of no cores");
@@ -306,7 +361,10 @@ const std::map<std::string, std::pair<double, double>>& act_ab() {
         {"RELU6", {0.0, 218.0 / 32}}, {"HARDSIGMOID", {0.0, 274.0 / 32}}, {"HARDTANH", {0.0, 210.0 / 32}},
         {"SWIGLU", {7.0, 28.06}},
         {"SILU_BF3", {32.6, 20.86}}, {"SIGMOID_BF3", {30.1, 19.82}}, {"GELU_TANH_BF3", {33.9, 24.17}},
-        {"SWIGLU_BF3", {16.3, 11.43}}, {"GELU_BF3", {40.0, 30.19}}};
+        {"SWIGLU_BF3", {16.3, 11.43}}, {"GELU_BF3", {40.0, 30.19}},
+        // NAT round 3 [M] QB2 qb2-120-p04t03 (test_act_selu_softplus_cycles, act_probe): tt-metal's forms, whole tile
+        // whatever the rows (rows 16 = rows 32): selu 1398.98, softplus 875.81 cycles per tile
+        {"SELU", ab(1398.98, 1398.98)}, {"SOFTPLUS", ab(875.81, 875.81)}};
     return m;
 }
 constexpr std::pair<double, double> ACT_AB_DEFAULT{0.0, 2000.0 / 32};

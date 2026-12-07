@@ -40,6 +40,9 @@ std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& outp
         TT_FATAL(t.hidden.has_value(), "automatmul: a fused MLP launch needs its hidden tensor");
         return {ad(t.a), ad(t.w), ad(*t.w2), ad(*t.hidden), ad(output)};
     }
+    if (t.bias.has_value()) {  // NAT: io 3
+        return {ad(t.a), ad(t.w), ad(output), ad(*t.bias)};
+    }
     return {ad(t.a), ad(t.w), ad(output)};
 }
 
@@ -49,6 +52,36 @@ void patch(tt::tt_metal::Program& program, const LaunchSpec& spec, const std::ve
     }
     for (const auto& s : spec.core_slots) {
         tt::tt_metal::GetRuntimeArgs(program, s.kernel, s.core)[s.index] = addr[s.io] + s.offset;
+    }
+}
+
+// NAT-4 sub_device_id: a program built on a sub-device view of the weight (local cores (x, y), the view's NoC
+// coordinates already the die's) runs on die cores (x + ox, y + oy): every kernel / CB / semaphore core range and
+// per-core runtime-arg core, and the address slots' cores, move by the origin
+tt::tt_metal::CoreRangeSet shift(const tt::tt_metal::CoreRangeSet& s, uint32_t ox, uint32_t oy) {
+    std::vector<tt::tt_metal::CoreRange> rs;
+    for (const auto& r : s.ranges()) {
+        rs.emplace_back(tt::tt_metal::CoreCoord{r.start_coord.x + ox, r.start_coord.y + oy},
+                        tt::tt_metal::CoreCoord{r.end_coord.x + ox, r.end_coord.y + oy});
+    }
+    return tt::tt_metal::CoreRangeSet(rs);
+}
+
+void to_sub_device(tt::tt_metal::ProgramDescriptor& pd, std::vector<bands::IoSlot>& io_slots, uint32_t ox, uint32_t oy) {
+    for (auto& k : pd.kernels) {
+        k.core_ranges = shift(k.core_ranges, ox, oy);
+        for (auto& [c, v] : k.runtime_args) {
+            c = tt::tt_metal::CoreCoord{c.x + ox, c.y + oy};
+        }
+    }
+    for (auto& cb : pd.cbs) {
+        cb.core_ranges = shift(cb.core_ranges, ox, oy);
+    }
+    for (auto& sm : pd.semaphores) {
+        sm.core_ranges = shift(sm.core_ranges, ox, oy);
+    }
+    for (auto& sl : io_slots) {
+        sl.core = Core{sl.core.first + ox, sl.core.second + oy};
     }
 }
 
@@ -114,14 +147,21 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     const Tensor& a = tensor_args.a;
     CallIo io;
     const auto& shape = a.logical_shape();
-    io.M = shape[shape.rank() - 2];
+    io.M = shape[shape.rank() - (L.epi.tra ? 1 : 2)];  // (NAT-4: transpose_a's input is [K, M])
     io.in_tile_h = a.tensor_spec().tile().get_height();
     io.in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     io.out_l1 = output.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
+    io.in_sharded = a.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
+    io.out_sharded = output.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
     const auto addr = io_addresses(tensor_args, output);
     io.a_addr = addr[0];
+    io.a_pstride = a.buffer() != nullptr ? uint32_t(a.buffer()->aligned_page_size()) : 0u;  // NAT-4
     io.w_addr = addr[1];
-    io.out_addr = addr.back();
+    io.out_addr = tensor_args.w2.has_value() ? addr.back() : addr[2];
+    if (tensor_args.bias.has_value()) {
+        io.bias_addr = addr[3];
+        io.bias_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.bias->buffer()).get_compile_time_args();
+    }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'
     io.a_accessor_ct = tt::tt_metal::TensorAccessorArgs(*a.buffer()).get_compile_time_args();
@@ -200,10 +240,14 @@ NativeCachedProgram native_create(
     const auto addr = io_addresses(tensor_args, output);
     auto [pd, io_slots] = native_descriptor(L, tensor_args, output);
     guard::check_program(pd, cost::geometry(*L.weight));  // GRD: K5 / K6 / K7 before launch (DESIGN.md §1.2 K6)
+    if (L.weight->ox || L.weight->oy) {  // NAT-4: built on a sub-device view (local cores): to the die's cores
+        to_sub_device(pd, io_slots, L.weight->ox, L.weight->oy);
+    }
     NativeShared sv;
     if (L.arg_tables) {
         // the weights' address args are found by value (as _dispatch.Launcher does: weights=((1, extent), ...))
-        std::vector<std::pair<uint32_t, uint32_t>> weights{{1u, L.weight->Kt * L.weight->Nt * L.weight->tb}};
+        std::vector<std::pair<uint32_t, uint32_t>> weights{
+            {1u, L.weight->batch * L.weight->Kt * L.weight->Nt * L.weight->tb}};  // (NAT: every batch)
         if (L.weight2) {
             weights.emplace_back(2u, L.weight2->Kt * L.weight2->Nt * L.weight2->tb);
         }

@@ -21,6 +21,10 @@
 // computes silu(gate) * up into the gate tile of every pair (amm_act.h) and only those tiles are packed, so cb_out gets
 // MR x W / 2 tiles (row-major); K split and spill partials keep all W columns. The output dtype is cb_out's (bf16, or
 // fp32 for matmul(..., dtype=ttnn.float32): the fp32 Dst / partials packed as they are).
+// AMM_BIAS (host define, = cb_bias; NAT 2026-12-04): a fused bias, one bf16 tile per output column of this core (the
+// output RISC reads them before the stream). After all of K the fp32 result (the partials; SPILL == 0 first packs Dst
+// into them) is added to the bias row broadcast over the tile's rows (add_tiles_bcast_rows, SrcA = partials, SrcB =
+// bias), then the epilogue and the pack, as tt-metal's fused bias. K split: band 0's copy-out only.
 // AMM_WSLOT (host define, VOC 2026-11-26; wstream.cpp): a weight ring of slots of AMM_WSLOT tiles for both strip widths
 // (no common LCM ring); the block (KB x W tiles, row stride W) fills the front of its slot, so waits / pops / window
 // offsets count slots. Not used by a resident strip.
@@ -32,6 +36,9 @@
 #include "api/compute/pack.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "mm_fast.h"
+#ifdef AMM_BIAS
+#include "api/compute/bcast.h"
+#endif
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0  // 1: mm_fast.h inner loop (32-row activation tiles only; the host sets it)
 #endif
@@ -62,6 +69,37 @@
 #else
 #define AMM_RELU_ON()
 #define AMM_RELU_OFF()
+#endif
+
+#ifdef AMM_BIAS
+// the fp32 partials (n tiles, row-major MR x W) + the bias row of each column -> Dst -> epilogue -> cb_out; srca_cb /
+// srcb_cb: the formats SrcA / SrcB were configured for
+template <uint32_t W>
+inline void bias_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, uint32_t cb_out, uint32_t n_tiles,
+                          uint32_t outn) {
+    constexpr uint32_t cb_bias = AMM_BIAS;
+    cb_wait_front(cb_part, n_tiles);
+    cb_wait_front(cb_bias, W);
+    reconfig_data_format(srca_cb, cb_part, srcb_cb, cb_bias);
+    pack_reconfig_data_format(cb_part, cb_out);
+    add_bcast_rows_init(cb_part, cb_bias);
+    cb_reserve_back(cb_out, outn);
+    AMM_RELU_ON();
+    for (uint32_t t0 = 0; t0 < n_tiles; t0 += 8) {  // (SwiGLU never has a bias: no pair alignment needed)
+        const uint32_t n = (t0 + 8 <= n_tiles) ? 8 : n_tiles - t0;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            add_tiles_bcast_rows(cb_part, cb_bias, t0 + i, (t0 + i) % W, i);
+        }
+        tile_regs_commit();
+        AMM_PACK_OUT(n, cb_out);
+        tile_regs_release();
+    }
+    AMM_RELU_OFF();
+    cb_push_back(cb_out, outn);
+    cb_pop_front(cb_part, n_tiles);
+    cb_pop_front(cb_bias, W);
+}
 #endif
 
 template <uint32_t W, uint32_t SBH, uint32_t SBW>
@@ -136,12 +174,28 @@ inline void body() {
             }
         }
         tile_regs_commit();
+#ifdef AMM_BIAS
+        // Dst -> the fp32 partials, then partials + bias -> cb_out
+        pack_reconfig_data_format(cb_out, cb_part);
+        cb_reserve_back(cb_part, MR * W);
+        tile_regs_wait();
+        for (uint32_t i = 0; i < MR * W; ++i) {
+            pack_tile(i, cb_part);
+        }
+        tile_regs_release();
+        cb_push_back(cb_part, MR * W);
+        bias_copy_out<W>(cb_in1, cb_in0, cb_part, cb_out, MR * W, OUTN);
+#else
         cb_reserve_back(cb_out, OUTN);
+#ifdef AMM_OUT_RECONF
+        pack_reconfig_data_format(cb_out);  // NAT-4: block-float tiny output (tile dims, exponent section) before the pack
+#endif
         AMM_RELU_ON();
         AMM_PACK_OUT(MR * W, cb_out);
         AMM_RELU_OFF();
         tile_regs_release();
         cb_push_back(cb_out, OUTN);
+#endif
     } else {
         constexpr uint32_t NCB = NB / KCB;
         matmul_block_init(cb_in0, cb_in1, 0, SBW, SBH, KB);
@@ -251,6 +305,9 @@ inline void body() {
             }
             return;
         }
+#ifdef AMM_BIAS
+        bias_copy_out<W>(srca_cb, cb_in0, cb_part, cb_out, MR * W, OUTN);
+#else
         // fp32 partials -> bf16 output, 8 Dst tiles at a time
         cb_wait_front(cb_part, MR * W);
         reconfig_data_format_srca(srca_cb, cb_part);
@@ -272,6 +329,7 @@ inline void body() {
         AMM_RELU_OFF();
         cb_push_back(cb_out, OUTN);
         cb_pop_front(cb_part, MR * W);
+#endif
     }
     if constexpr (W_RES) {
         cb_pop_front(cb_in1, NB * wblk);

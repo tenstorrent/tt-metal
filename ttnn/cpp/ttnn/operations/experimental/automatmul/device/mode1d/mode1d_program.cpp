@@ -14,6 +14,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
 
@@ -54,6 +55,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -240,11 +242,18 @@ Mode1DProgram build_1d_program(
     const uint32_t Mt = cfg.Mt, Kt = w.Kt, Nt = w.Nt, NF = w.Nt;
     const uint32_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sub_h, sw = cfg.sub_w;
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
+    TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
-    const uint32_t otb = hw::out_tile_bytes(32, epi.fp32_out);
+    const uint32_t otb = hw::out_tile_bytes(32, epi.odt);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t q = pair ? 2 : 1;
     TT_FATAL(q == 1 || (pcn % 2 == 0 && sw % 2 == 0 && Nt % 2 == 0), "automatmul 1D: SwiGLU needs even blocks");
+    // NAT: a fused bias, as 2D's (mm2d_program): tt-metal's FUSE_BIAS read in the in1 kernel (SKIP_MCAST: each slice
+    // core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped; permuted columns
+    // (AMM_OUT_PERM_WB) through the same permutation), mm2d_compute's bias pass
+    const bool bias = epi.bias;
+    constexpr uint32_t CB_BIAS = 3, CB_BTMP = 8;
+    TT_FATAL(!bias || !pair, "automatmul 1D: a fused bias needs no SwiGLU");
     const uint32_t NFo = NF / q, swo = sw / q, pcno = pcn / q;
     const uint32_t n = cdiv(Nt, pcn);
     const uint32_t nb = Kt / ibw;
@@ -285,6 +294,16 @@ Mode1DProgram build_1d_program(
 
     std::vector<uint32_t> in0_s_ct{1, Kt, ibw, Mt * Kt, ibw, Mt, Mt * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
                                    n - 1, gx * gy - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    // NAT-4 transpose_a: the activation is [K, M]: tile (m, k) at page k Mt + m (the tt sender's strides swap; compute
+    // transposes each tile, AMM_IN0_TR)
+    const bool tra = epi.tra;
+    TT_FATAL(!tra || !cfg.in0_amm, "automatmul 1D: transpose_a needs the tt in0 sender");
+    if (tra) {
+        in0_s_ct[0] = Mt;
+        in0_s_ct[1] = 1;
+        in0_s_ct[2] = ibw * Mt;
+        in0_s_ct[3] = Mt;
+    }
     const std::vector<uint32_t> in0_r_ct{ibw * Mt, nb, 1, 1, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_ct{1,      NF,      ibw * NF, pcn,      pcn,       ibw, pcn * ibw, nb,       1,  1,
                                  SEM_IN1_S, SEM_IN1_R, 0,  0,        Kt * NF,   1,   1,         0,        0,  1,
@@ -293,6 +312,10 @@ Mode1DProgram build_1d_program(
     in1_ct.insert(in1_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
     in1_ct.insert(in1_ct.end(), {0, 0});
     in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    if (bias) {  // FUSE_BIAS: the bias tile stride along N (compile-time arg 29), then its accessor after the output's
+        in1_ct[29] = 1;
+        in1_ct.insert(in1_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+    }
     const std::vector<uint32_t> comp_ct{ibw, Mt / sh, Mt * ibw, sh * ibw, pcn / sw, pcn * ibw, pcn, nb, 1,
                                         1,   sh,      sw,       sh * sw,  1,        Mt * pcn,  0,   0,  0};
 
@@ -302,8 +325,14 @@ Mode1DProgram build_1d_program(
     std::vector<std::vector<uint32_t>> segs;
     uint32_t maxseg = 0;
     const bool il = cfg.w_interleaved;  // tt-metal's interleaved read: the tensor accessor, natural output order
-    TT_FATAL(!il || (w.out_perm && cfg.nslot1 <= 2), "automatmul 1D: interleaved reads need an in-place interleaved "
-             "weight and nslot1 <= 2");
+    TT_FATAL(!il || ((w.out_perm || w.il) && cfg.nslot1 <= 2), "automatmul 1D: interleaved reads need an in-place "
+             "interleaved weight and nslot1 <= 2");
+    TT_FATAL(il || !w.il, "automatmul 1D: this weight is read tile by tile (w_interleaved)");
+    if (w.trb) {  // NAT: [N, K] storage: tile (k, n) is page n Kt + k (tt-metal's transpose_b index swap)
+        in1_ct[0] = Kt;        // stride along N
+        in1_ct[1] = 1;         // stride along K
+        in1_ct[2] = ibw;       // next K block
+    }
     for (uint32_t i = 0; i < n && !il; ++i) {
         const uint32_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
         std::vector<uint32_t> seg{0};
@@ -322,6 +351,12 @@ Mode1DProgram build_1d_program(
         segs.push_back(std::move(seg));
     }
     hw::Defines in1_def{{"SKIP_MCAST", "1"}};
+    if (w.trb) {
+        in1_def.emplace_back("AMM_IN1_COLREAD", "1");  // [N, K]: column-major tile order (consecutive banks)
+    }
+    if (bias) {
+        in1_def.emplace_back("FUSE_BIAS", "1");
+    }
     if (!il) {
         in1_def.insert(in1_def.end(), {{"IN1_STRIPS", "1"}, {"IN1_MAXSEG", std::to_string(maxseg)},
                                        {"IN1_NSLOT", std::to_string(nslot1)}});
@@ -364,13 +399,14 @@ Mode1DProgram build_1d_program(
     }
     for (uint32_t i = 0; i < n; ++i) {
         const Core c = holder[i];
-        std::vector<uint32_t> args{waddr, pcn * i, 0, 0, 0, 0, 0, io.out_addr, pcno * i};
+        std::vector<uint32_t> args{waddr, w.trb ? pcn * i * Kt : pcn * i, 0, 0, 0, 0, 0, io.out_addr, pcno * i};
         const std::vector<uint32_t> wpad =
             i == n - 1 ? std::vector<uint32_t>{last_bw, Mt / sh, sh, 0, pcn / sw, last_nz_sb_w, last_sb_w / q,
                                                skip_sub_addr, skip_w}
                        : std::vector<uint32_t>{pcn, Mt / sh, sh, 0, pcn / sw, pcn / sw, swo, 0, 0};
         args.insert(args.end(), wpad.begin(), wpad.end());
-        args.insert(args.end(), {0, 0, 1});
+        // bias addr, bias start tile (NAT: FUSE_BIAS), N blocks inside the tensor
+        args.insert(args.end(), {bias ? io.bias_addr : 0u, bias ? pcn * i : 0u, 1});
         const uint32_t seg_base = args.size();
         if (!il) {
             args.insert(args.end(), segs[i].begin(), segs[i].end());
@@ -378,6 +414,9 @@ Mode1DProgram build_1d_program(
         }
         rt_1[c] = args;
         out.io_slots.push_back({1, c, 7, 2, 0});
+        if (bias) {
+            out.io_slots.push_back({1, c, 18, 3, 0});  // the bias address (io 3)
+        }
         out.io_slots.push_back({1, c, 0, 1, 0});
         for (uint32_t s = 0; !il && s < segs[i][0]; ++s) {
             const uint32_t idx = seg_base + 1 + 4 * s + 1;
@@ -459,7 +498,7 @@ Mode1DProgram build_1d_program(
     {
         ComputeConfigDescriptor cc;
         cc.math_fidelity = fidelity(w.fidelity);
-        const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7
+        const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7
         cc.fp32_dest_acc_en = d32;
         cc.dst_full_sync_en = false;
         cc.math_approx_mode = false;
@@ -477,7 +516,20 @@ Mode1DProgram build_1d_program(
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
-        k.defines.emplace_back("AMM_FAST_MM", "1");
+        if (debug::get("SKIPMM") == std::optional<std::string>("1")) {
+            k.defines.emplace_back("AMM_SKIP_MM", "1");  // experiment (AMM_DEBUG=SKIPMM=1): data movement and packing only
+        }
+        if (w.trb) {
+            k.defines.emplace_back("AMM_IN1_TR", "1");  // transposed tiles: matmul_block (no row loop)
+        } else {
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
+        if (tra) {
+            k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
+        }
+        if (bias) {
+            k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
+        }
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
@@ -485,14 +537,23 @@ Mode1DProgram build_1d_program(
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    pd.cbs.push_back(cb(Mt * ibw * nslot0 * 2048, box, 0, tt::DataFormat::Float16_b, 2048));
+    const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's dtype (NAT)
+    pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
-    {  // ISR-7: the partials in the Dst's format
-        const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);
-        const uint32_t ptb = hw::part_tile_bytes(32, d32);
-        pd.cbs.push_back(cb(Mt * pcn * ptb, box, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
+    // ISR-7: the partials in the Dst's format; INT: a fused bias's scratch (NAT) too (a bf16 Dst packs bf16 tiles)
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());
+    const uint32_t ptb = hw::part_tile_bytes(32, d32);
+    const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    pd.cbs.push_back(cb(Mt * pcn * ptb, box, 5, pfmt, ptb));
+    if (tra) {  // NAT-4: the transposed in0 block
+        pd.cbs.push_back(cb(Mt * ibw * in0_tb, box, 10, hw::dt_format(epi.idt), in0_tb));
+    }
+    if (bias) {
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
+        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb));
     }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;

@@ -80,6 +80,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -112,7 +113,7 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
     const uint32_t U = Mt * (32 / th);
     const uint32_t q = U / C, r = U % C;
     const uint32_t mr = q + (r ? 1 : 0);
-    const uint32_t act_tb = th * 64;
+    const uint32_t act_tb = hw::dt_tile_bytes(epi.idt, th);  // the activation's dtype (NAT)
     uint32_t kb = 0;
     for (auto d : hw::divisors(Kt)) {
         if (d * Nt * w.tb <= 98304 && d * mr * act_tb <= 32768) {
@@ -125,7 +126,7 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
     const uint32_t NB = Kt / kb;
     const bool spill = mr * Nt > 8;
     const uint32_t w_b = Kt * Nt * w.tb;
-    const uint32_t out_b = static_cast<uint32_t>(mr * Nt * act_tb * hw::out_scale(epi.act, epi.fp32_out));
+    const uint32_t out_b = static_cast<uint32_t>(mr * Nt * th * 64 * hw::out_scale(epi.act, epi.odt));
     const uint32_t part_b = (spill ? mr * Nt : 1) * th * 128;
     std::vector<uint32_t> depths{NB};
     for (uint32_t d : {8u, 6u, 4u, 3u}) {
@@ -159,6 +160,7 @@ RowsProgram build_rows_program(
     const uint32_t th = 32;
     const auto shp = shape(w, epi, io.M, io.cb_room);
     TT_FATAL(shp.has_value(), "automatmul ROWS: no shape for M={}", io.M);
+    TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul ROWS: interleaved io only (its readers / writers walk banks)");
     const auto& sh = *shp;
     const uint32_t Kt = w.Kt, Nt = w.Nt, kb = sh.kb, NB = sh.NB, Da = sh.Da, mr = sh.mr, KCB = sh.KCB;
     const uint32_t gx = w.gx, gy = w.gy;
@@ -169,7 +171,7 @@ RowsProgram build_rows_program(
         }
     }
     const CoreRangeSet everyone = hw::rects_crs(cores);
-    const uint32_t act_tb = th * 64;
+    const uint32_t act_tb = hw::dt_tile_bytes(epi.idt, th);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t out_Nt = pair ? Nt / 2 : Nt;
     // extra rows to the cores that read the activation fastest (the two east-most NoC columns, then bottom rows)
@@ -203,11 +205,11 @@ RowsProgram build_rows_program(
     }
     RowsProgram out;
     auto& pd = out.program;
-    const uint32_t otb = hw::out_tile_bytes(th, epi.fp32_out);
-    pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
+    const uint32_t otb = hw::out_tile_bytes(th, epi.odt);
+    pd.cbs.push_back(cb(NB * kb * mr * act_tb, everyone, cb_in0, hw::dt_format(epi.idt), act_tb, th));
     pd.cbs.push_back(cb(mr * out_Nt * otb, everyone, cb_out,
-                        epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, otb, th));
-    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: the partials in the Dst's format
+                        hw::dt_format(epi.odt), otb, th));
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: the partials in the Dst's format
     const uint32_t ptb = hw::part_tile_bytes(th, d32);
     pd.cbs.push_back(cb((sh.spill ? mr * Nt : 1) * ptb, everyone, cb_part,
                         d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb, th));
@@ -349,7 +351,7 @@ RowsProgram build_rows_program(
     if (d32) {
         cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
     }
-    if (epi.fp32_out) {
+    if (epi.fp32_out()) {
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }
     for (const auto& [n, cs] : groups) {

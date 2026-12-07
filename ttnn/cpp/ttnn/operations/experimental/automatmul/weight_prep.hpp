@@ -49,6 +49,6 @@ std::pair<Tensor, LayoutPtr> prepare_weight_dies(
     uint32_t N, tt::tt_metal::DataType dtype, ttnn::experimental::prim::automatmul::Fidelity fid, bool pairs = false,
     uint32_t n_half = 0);
 // an existing DRAM WIDTH_SHARDED (tt-metal's DRAM-sharded) or DRAM-interleaved (Nt % 8 == 0) weight, read in place
-LayoutPtr wrap_weight(const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid);
+LayoutPtr wrap_weight(const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, bool transposed = false);
 
 }  // namespace ttnn::experimental::automatmul

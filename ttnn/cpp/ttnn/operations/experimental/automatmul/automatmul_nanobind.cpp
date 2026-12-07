@@ -307,6 +307,10 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("pairs", &prim::WeightLayout::pairs)
         .def_ro("n_half", &prim::WeightLayout::n_half)
         .def_ro("out_perm", &prim::WeightLayout::out_perm)
+        .def_ro("il", &prim::WeightLayout::il)
+        .def_ro("trb", &prim::WeightLayout::trb)
+        .def_ro("batch", &prim::WeightLayout::batch)
+        .def_ro("bpb", &prim::WeightLayout::bpb)
         .def_ro("gx", &prim::WeightLayout::gx)
         .def_ro("gy", &prim::WeightLayout::gy)
         .def_ro("readers", &prim::WeightLayout::readers)
@@ -342,7 +346,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_bands(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, config, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -402,7 +406,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_2d(
-                a, w, layout, chunks, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, chunks, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -445,7 +449,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_rows(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, config, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -485,7 +489,7 @@ void bind_automatmul(nb::module_& mod) {
            const std::optional<Tensor>& output_tensor,
            bool arg_tables) {
             return amm::automatmul_gather(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32,
+                a, w, layout, config, activation, amm::odt_of(dtype),
                 memory_config, cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"),
@@ -549,7 +553,7 @@ void bind_automatmul(nb::module_& mod) {
            bool arg_tables) {
             const auto bt = memory_config.has_value() ? memory_config->buffer_type() : tt::tt_metal::BufferType::DRAM;
             return amm::automatmul_1d(
-                a, w, layout, config, activation, dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32, bt,
+                a, w, layout, config, activation, amm::odt_of(dtype), bt,
                 cb_room, kernel_dir, output_tensor, arg_tables);
         },
         nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("config"), nb::arg("activation") = nb::none(),
@@ -711,8 +715,9 @@ void bind_automatmul(nb::module_& mod) {
             std::visit([&](const auto& c) { L.config = c; }, config);
             L.weight = layout;
             L.weight_hash = layout->content_hash();
-            L.epi.fp32_out = dtype.has_value() && *dtype == tt::tt_metal::DataType::FLOAT32;
-            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.fp32_out);
+            L.epi.odt = amm::odt_of(dtype);
+            L.epi.idt = amm::dt_of(a.dtype());
+            L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), L.epi.odt);
             L.cb_room = cb_room;
             L.kernel_dir = kernel_dir;
             return prim::native_descriptor(L, prim::AutomatmulInputs{a, w, output}, output).program;
@@ -751,7 +756,7 @@ void bind_automatmul(nb::module_& mod) {
     ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
         mod,
         R"doc(The layout of a ttnn weight read in place (DRAM WIDTH_SHARDED, or DRAM interleaved with N a multiple of 256).)doc",
-        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2");
+        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false);
     mod.def(
         "automatmul_layout_dst",
         [](const std::shared_ptr<const prim::WeightLayout>& layout, bool dst_fp32) {
@@ -770,10 +775,15 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and
         run by the C++ program factories; the plan of a call signature is cached on the weight. activation: a name or
         "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32; plan: None, "2D", "BANDS", "1D", "ROWS",
-        "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]".)doc",
+        "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
+        write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
+        bias is added after the matmul (the activation after it); transpose_a: read in place (1D / 2D) for an
+        interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
+        plan and programs on that sub-device's worker rectangle (NAT-4).)doc",
         &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
-        nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true);
+        nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
+        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none());
     ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
         mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
         &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),
@@ -849,6 +859,7 @@ void bind_automatmul(nb::module_& mod) {
             if (ci->sub) {
                 d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);
             }
+            d["io"] = ci->io;
             return d;
         },
         nb::arg("layout"), R"doc(What the last call on this weight ran (mode and configuration), or None.)doc");

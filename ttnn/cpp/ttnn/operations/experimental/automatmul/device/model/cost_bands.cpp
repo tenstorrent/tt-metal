@@ -200,7 +200,9 @@ std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<s
 }
 
 std::string dtype_name(const WeightLayout& w) {
-    return w.tb == 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
+    // NAT-4: a float32 weight (4096 B tiles) unpacks to tf32 in SrcA like bf16: the bf16 math tables (fidelity phases);
+    // its bytes are priced through w.tb
+    return w.tb >= 2048 ? "bf16" : (w.tb == 576 ? "bf4" : "bf8");
 }
 
 std::string fid_name(Fidelity f) {
@@ -216,7 +218,10 @@ std::string fid_name(Fidelity f) {
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a) {
     Epilogue e;
     e.act = epi.act;
-    e.fp32_out = epi.fp32_out;
+    e.odt = epi.odt;
+    e.idt = epi.idt;
+    e.bias = epi.bias;
+    e.bdt = epi.bdt;
     const auto sh_ = bands::shape5(w, e, a.M, a.P, a.th, a.cs, a.ks, a.l1b_kb, a.cb_room);
     if (!sh_) {
         return std::nullopt;

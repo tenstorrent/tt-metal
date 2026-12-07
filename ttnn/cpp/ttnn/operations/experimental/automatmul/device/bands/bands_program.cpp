@@ -14,6 +14,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "../amm_guard.hpp"
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "bands_geometry.hpp"
 #include "../model/cost_bands.hpp"
@@ -25,12 +26,14 @@ using namespace tt::tt_metal;
 namespace {
 
 constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_out = 16, cb_part = 24, cb_recv = 25;
+constexpr uint32_t cb_bias = 5;  // NAT: the fused bias (this core's output columns, one bf16 tile each)
 
 tt::DataFormat weight_format(WeightDtype d) {
     switch (d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -104,6 +107,7 @@ BandsProgram build_bands_program(
     const uint32_t M = io.M, P = cfg.P, cs = cfg.cs, ks = cfg.ks;
     const auto shp = shape5(w, epi, M, P, cfg.tile_h, cs, ks, cfg.l1b_kb, io.cb_room);
     TT_FATAL(shp.has_value(), "automatmul BANDS: P{}c{}k{} does not fit at M={}", P, cs, ks, M);
+    TT_FATAL(gather || (!io.in_sharded && !io.out_sharded), "automatmul BANDS: sharded io needs the gather program");
     const auto& sh = *shp;
     // The planner never offers a P whose last band has no rows (_bands.plan); the builder still builds one with 0
     // rows there (as Python does), but a P whose bands would start past Mt makes the Python builder write a negative
@@ -149,7 +153,10 @@ BandsProgram build_bands_program(
     const std::vector<uint32_t> widths(wset.begin(), wset.end());
     TT_FATAL(widths.size() <= 2, "automatmul BANDS: {} strip widths", widths.size());
     const bool pair = hw::is_pair(epi.act);
-    const uint32_t otb = hw::out_tile_bytes(th, epi.fp32_out);
+    // (NAT-4: a block-float tile below 32 rows packs into a 64 B-aligned CB slot, as the input's: AMM_OUT_DSTRIDE)
+    const uint32_t otb_raw = hw::out_tile_bytes(th, epi.odt);
+    // (debug hook TOUT=raw: the unaligned slot, for the block-float tiny-output probe)
+    const uint32_t otb = debug::get("TOUT") == std::optional<std::string>("raw") ? otb_raw : (otb_raw + 63) / 64 * 64;
     const auto wr = width_rings(widths, D, NB, kb, sh.spill, sh.KCB, Da);
     TT_FATAL(wr.has_value(), "automatmul BANDS: no common weight ring (D={}, NB={})", D, NB);
     const auto& Dw = wr->first;
@@ -163,16 +170,21 @@ BandsProgram build_bands_program(
     if (wslot) {
         wslot_def.emplace_back("AMM_WSLOT", std::to_string(wslot));
     }
-    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
 
     BandsProgram out;
     auto& pd = out.program;
-    pd.cbs.push_back(cb(Da * kb * m_r * act_tb, everyone, cb_in0, tt::DataFormat::Float16_b, act_tb, th));
+    pd.cbs.push_back(cb(Da * kb * m_r * act_tb, everyone, cb_in0, hw::dt_format(epi.idt), act_tb, th));
     pd.cbs.push_back(cb(m_r * (pair ? wmax / 2 : wmax) * otb, everyone, cb_out, out_fmt, otb, th));
-    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: the partials in the Dst's format
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: the partials in the Dst's format
     const uint32_t ptb = hw::part_tile_bytes(th, d32);
     const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    pd.cbs.push_back(cb((sh.spill ? m_r * wmax : 1) * ptb, everyone, cb_part, pfmt, ptb, th));
+    pd.cbs.push_back(cb(((sh.spill || epi.bias) ? m_r * wmax : 1) * ptb, everyone, cb_part, pfmt, ptb, th));
+    if (epi.bias) {
+        TT_FATAL(th == 32 && !pair, "automatmul BANDS: a fused bias needs 32-row tiles and no SwiGLU");
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        pd.cbs.push_back(cb(wmax * btb, everyone, cb_bias, hw::dt_format(epi.bdt), btb, th));
+    }
     pd.cbs.push_back(cb(in1_tiles * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
     if (ks > 1) {
         pd.cbs.push_back(cb((ks - 1) * m_r * wmax * ptb, everyone, cb_recv, pfmt, ptb, th));
@@ -191,7 +203,7 @@ BandsProgram build_bands_program(
     std::map<Core, std::vector<uint32_t>> w_rt, a_rt;
     for (const auto& c : everyone_l) {
         w_rt[c] = std::vector<uint32_t>(21, 0);
-        a_rt[c] = std::vector<uint32_t>(34, 0);
+        a_rt[c] = std::vector<uint32_t>(epi.bias ? 35 : 34, 0);  // (NAT: 34 = the bias address)
     }
     const uint32_t waddr = io.w_addr;
     std::map<Core, std::pair<const Group*, uint32_t>> member_of;
@@ -429,9 +441,15 @@ BandsProgram build_bands_program(
                      bi > 0 ? bi - 1 : 0,
                      (ks > 1 && bi == 0) ? ks - 1 : 0,
                      ks > 1 ? m_r : std::min(m_r, sh.Mt - bi * m_r)});
+                if (epi.bias) {
+                    a.push_back(io.bias_addr);
+                }
                 a_rt[c] = a;
                 out.io_slots.push_back(IoSlot{1, c, 1, 0, 0});
                 out.io_slots.push_back(IoSlot{1, c, 2, 2, 0});
+                if (epi.bias) {
+                    out.io_slots.push_back(IoSlot{1, c, 34, 3, 0});
+                }
             }
         }
     }
@@ -482,6 +500,9 @@ BandsProgram build_bands_program(
         a_ct.insert(a_ct.end(), ogw.begin(), ogw.end());
         a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
         a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+        if (epi.bias) {  // (l1s_astream.cpp: the bias accessor before the shard tables)
+            a_ct.insert(a_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+        }
         a_ct.insert(a_ct.end(), itab.begin(), itab.end());
         a_ct.insert(a_ct.end(), otab.begin(), otab.end());
     } else {
@@ -489,6 +510,9 @@ BandsProgram build_bands_program(
         a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
         a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
         a_ct.insert(a_ct.end(), {cb_part, cb_recv, SEM_AV0 + S_MAX});
+        if (epi.bias) {  // (astream_out.cpp: after the K-split args)
+            a_ct.insert(a_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+        }
     }
     KernelDescriptor ak;
     ak.kernel_source = kdir + (gather ? "/l1s_astream.cpp" : "/astream_out.cpp");
@@ -503,6 +527,19 @@ BandsProgram build_bands_program(
     }
     if (pair) {
         ak.defines.emplace_back("AMM_OUT_PAIR", "1");
+    }
+    if (epi.bias) {
+        ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (otb != otb_raw) {
+        ak.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(otb));
+    }
+    if (!gather && act_tb != hw::dt_tile_bytes(epi.idt, th)) {
+        // NAT-4 (NAT-5): block-float pages in 16-row tiles: the CB slots are 64 B-aligned pages (AMM_IN_DSTRIDE, the
+        // read size), the source pages sit at the buffer's aligned page size in each bank (AMM_IN_PSTRIDE)
+        ak.defines.emplace_back("AMM_IN_DSTRIDE", std::to_string(act_tb));
+        ak.defines.emplace_back("AMM_IN_PSTRIDE",
+                                std::to_string(io.a_pstride ? io.a_pstride : hw::dt_tile_bytes(epi.idt, th)));
     }
     if (!gather && th == 16 && io.in_tile_h == 32) {  // half_defines: the 16-row view of a 32-row input
         ak.defines.emplace_back("ROWS_HALF", "1");
@@ -523,7 +560,7 @@ BandsProgram build_bands_program(
     if (d32) {
         cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
     }
-    if (epi.fp32_out) {
+    if (epi.fp32_out() && !epi.bias) {  // (a fused bias unpacks the partials to SrcA for the add)
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }
     auto subs = [&](uint32_t ww) -> std::pair<uint32_t, uint32_t> {
@@ -564,9 +601,17 @@ BandsProgram build_bands_program(
             CoreCoord{c.first, c.second}, std::vector<uint32_t>{member ? 1u : 0u, mw != wa ? 1u : 0u, ks_role, ks - 1});
     }
     ck.defines = hw::fast_mm_defines(th);
+    if (otb_raw % 64 || debug::get("TOUT") == std::optional<std::string>("reconf")) {
+        // NAT-4: a block-float output in tiny tiles: the packer reconfigured to cb_out before the final pack in every
+        // path (SPILL 0 packed it on the hw-startup configuration and returned garbage at M 16)
+        ck.defines.emplace_back("AMM_OUT_RECONF", "1");
+    }
     const auto ad = hw::act_defines(epi.act, hw::act_half(epi.act, M, th));
     ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
     ck.defines.insert(ck.defines.end(), wslot_def.begin(), wslot_def.end());
+    if (epi.bias) {
+        ck.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
     ck.config = cc;
 
     pd.kernels.push_back(std::move(wk));

@@ -38,6 +38,12 @@ using Seg = std::array<int64_t, 3>;  // (c0, width, bank) of one live strip, col
 using Segs = std::vector<Seg>;
 
 inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
+// NAT: a weight read tile by tile (WeightLayout::il) has no BANDS plan: 1D also at one row tile (M <= 32). Not for
+// other weights: at one row tile 1D measured 0-1.8 us slower than BANDS in 3 of 4 decode shapes where the two prices sit
+// within the BANDS model's own +-1 us error (DESIGN 2.24 NAT-8), so a 1D pick there would be a coin toss
+inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
+// NAT-4: also at one row tile where no BANDS plan exists for the call: transpose_a (1D / 2D only), a sub-device
+inline int64_t mt_min(const WeightLayout& w, bool no_bands) { return (w.il || no_bands || w.subdev) ? 1 : MT_MIN; }
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 inline constexpr double CH_SHARED_BCLK = 34.8, CH_UNSHARED_BCLK = 47.0;
 inline constexpr double C_PG_L1_TT = 44.7;
@@ -54,6 +60,7 @@ struct Geo {
     int east = 6;
     int gx = 11, gy = 10;
     std::optional<std::vector<int>> phys_x;
+    int oy = 0;  // NAT-4: a sub-device view's first die row (its logical row y is die row y + oy)
     auto operator<=>(const Geo&) const = default;
     XY phys(const Core& c) const;  // _geometry(geo).phys[c]
 };
@@ -69,11 +76,22 @@ struct Cfg {
     uint32_t nslot0 = 2, nslot1 = 2, Mt = 0, Nt = 0;
     Place place = Place::Blind;
     bool w_interleaved = false;
+    // NAT: a tile-by-tile weight (WeightLayout::il): bank loads per K block from the page map (kt: the weight's K tiles;
+    // trb: stored [N, K], tile (k, n) at page n Kt + k)
+    bool il = false, trb = false;
+    uint32_t kt = 0;
     std::optional<Geo> geo;  // absent: tt_cfg (tt-metal's own program)
     std::optional<double> oscale;  // epilogue keys, present only when not the default
     std::optional<uint32_t> ocb;
     bool dst16 = false;  // ISR-7: a caller's bf16 Dst (cfg "dst16": the bf16-Dst contour, clk::clock dst16)
     double osc() const { return oscale.value_or(1.0); }
+    std::optional<uint32_t> atb;  // activation bytes per tile (NAT: bf8 / bf4 / fp32 in0), present only when not 2048
+    uint32_t atbv() const { return atb.value_or(2048); }
+    bool bias = false;  // NAT: a fused bias (the bias / scratch CBs, the last block's bias pass)
+    bool tra = false;   // NAT-4: transpose_a (the in0 transpose pass per K block; tt sender)
+    uint32_t l1b = 0;   // NAT-4: an L1 weight's banks (0: DRAM)
+    uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
+    bool subdev = false;  // NAT-4: planned on a sub-device's rectangle (WeightLayout::subdev)
 };
 
 struct Terms {
@@ -95,8 +113,16 @@ struct CandKw {
     std::optional<std::pair<uint32_t, uint32_t>> sub_only;
     std::vector<Place> places{Place::Blind, Place::Near, Place::Rows};
     bool w_interleaved = false, pair = false;
+    bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)
     double oscale = 1.0;
     uint32_t ocb = 2048;
+    uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
+    bool bias = false;    // NAT: a fused bias (C++ only)
+    uint32_t bias_tb = 2048;  // NAT: its tile bytes (dtype)
+    bool tra = false;         // NAT-4: transpose_a
+    uint32_t l1b = 0;         // NAT-4: an L1 weight's banks
+    uint32_t l1shr = 0, l1shc = 0;
+    bool subdev = false;      // NAT-4: WeightLayout::subdev
     Geo geo;
     std::optional<Segs> segs;
     bool dst16 = false;  // ISR-7
@@ -155,7 +181,8 @@ struct In1Shape {
     int64_t link = 0, nreq_max = 0;
     double occ = 0, rsz = 0;
 };
-In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved);
+In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
+                   const Cfg* il_cfg = nullptr);
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb);
 // (core us, channel us, requests of the busiest core)
@@ -178,7 +205,8 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 std::array<int, 8> strip_vcs();
 uint32_t strip_vcmap();
 std::optional<std::pair<uint32_t, uint32_t>> slots(int64_t nb, bool in0_amm, int64_t ns1, int64_t Mt, int64_t pcn,
-                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb);
+                                                   int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb,
+                                                   int64_t atb = 2048);
 
 std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64_t w_tb,
                             std::pair<uint32_t, uint32_t> grid, int64_t budget, const CandKw& kw);

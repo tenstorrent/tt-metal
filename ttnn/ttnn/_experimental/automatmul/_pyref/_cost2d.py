@@ -931,7 +931,7 @@ def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False
     return max(link / (C["LINK_B_CLK"] * f * 1e3), nreq_max * req, tot / (agg * 1e3) if agg else 0.0, occ, per)
 
 
-def in1_req_us(f, in0_gbps=0.0):
+def in1_req_us(f, in0_gbps=0.0, atb=2048):
     """us per in1 strip-row request (IN1_CH_SHARE): C_REQ1_ALONE + u0 x S0 / 2, the mean residual service of an in0 page
     at the request's DRAM channel, busy with in0 a fraction u0 = in0_gbps / 8 / CH_PG_GBPS of the time (in0 pages are
     spread evenly over the 8 channels: in0_bank_balance). [M] W8c (k16k M=1024 8x8 ibw16, 1.35 GHz): in0 at the column
@@ -940,7 +940,7 @@ def in1_req_us(f, in0_gbps=0.0):
     if not C["IN1_CH_SHARE"]:
         return C["C_REQ_IN1"] / (f * 1e3)
     u0 = min(1.0, in0_gbps / (8 * C["CH_PG_GBPS"]))
-    return C["C_REQ1_ALONE"] / (f * 1e3) + u0 * 2048 / (C["CH_PG_GBPS"] * 1e3) / 2
+    return C["C_REQ1_ALONE"] / (f * 1e3) + u0 * atb / (C["CH_PG_GBPS"] * 1e3) / 2
 
 
 @lru_cache(maxsize=65536)
@@ -959,10 +959,25 @@ def in0_bank_balance(Mt, Kt, ibw, nb):
 
 
 def _io(io):
-    """'dram' | 'l1' | (in_l1, out_l1) -> (input in DRAM, output in DRAM)."""
+    """'dram' | 'l1' | (in_l1, out_l1) | (in_l1, out_l1, (in_mh, in_kw)) -> (input in DRAM, output in DRAM)."""
     if isinstance(io, str):
         return (io == "dram", io == "dram")
     return (not io[0], not io[1])
+
+
+def in0_shard_cap(r0, io, pcm, ibw, nby, f):
+    """NAT: an in0 sender's page rate from an L1-sharded input read in place (io's third item: the shard's tile rows /
+    columns): the senders whose pcm rows share one shard (ceil(in_mh / pcm), at most nby) read the same K block from its
+    core at the same time, so their responses share that core's NoC port at LINK_B_CLK bytes per cycle; a K block
+    spanning ceil(ibw / in_kw) shard columns spreads over that many cores. r0: the interleaved-L1 rate (GB/s)."""
+    if isinstance(io, str) or len(io) < 3 or not io[2] or not io[0]:
+        return r0
+    mh, kw = io[2]
+    if not mh:
+        return r0
+    share = min(max(-(-mh // pcm), 1), max(1, nby))
+    spans = max(1, -(-ibw // kw) if kw else 1)
+    return min(r0, C["LINK_B_CLK"] * f * min(spans, share) / share)
 
 
 def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0):
@@ -985,7 +1000,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     nslot1 = in1_slots(nb) if ra else dbuf
     nslot0 = in1_slots(nb) if in0 == "amm" else dbuf
     pcn_cb = -(-pcn // cfg["sub"][1]) * cfg["sub"][1]  # the output CB's padded width (program_2d pcno_cb; VOC)
-    if nslot0 > dbuf and pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb + pcm * pcn * out_l1(cfg.get("ocb", 2048)) \
+    if nslot0 > dbuf and pcm * ibw * nslot0 * cfg.get("atb", 2048) + pcn * ibw * nslot1 * w_tb + pcm * pcn * out_l1(cfg.get("ocb", 2048)) \
             + pcm * (pcn_cb - pcn) * cfg.get("ocb", 2048) > cfg.get("budget", 1400 * 1024):
         nslot0 = dbuf
     din, dout = _io(io)
@@ -998,7 +1013,8 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
 
     # ---- in0: 2 KB pages per grid-row sender (NoC1), multicast along the row from the wrong corner
     n0 = pcm * ibw
-    B0 = n0 * 2048
+    atb = cfg.get("atb", 2048)  # activation bytes per page (NAT: the input's dtype)
+    B0 = n0 * atb
     # in0 sender placement (pricing options for W1's builders; program_2d today: one sender per row at the west end):
     # cfg["in0_pos"] = "east": one sender at the row's east end, NoC1's start corner (multicast cost follows the span);
     # cfg["in0_n"] = 2: two senders per row (west + east end) taking alternate K blocks, each with its own RISC; their
@@ -1028,19 +1044,20 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
             conc = 1.0 + (n0s * nby - 1) * min(1.0, rho)
             r0 = min(C["LINK_B_CLK"] * f, agg / conc)
         else:
-            r0 = min(2048 * f / c_pg_dram(nby), agg / max(1.0, n0s * nby * rho))
+            r0 = min(atb * f / c_pg_dram(nby), agg / max(1.0, n0s * nby * rho))
         L0 = C["L_PAGE_DRAM"]
     else:
-        r0 = 2048 * f / C["C_PG_L1"]
+        r0 = atb * f / C["C_PG_L1"]  # one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
+        r0 = in0_shard_cap(r0, io, pcm, ibw, nby, f)
         L0 = C["L_PAGE_L1"]
     rd0 = B0 / (r0 * 1e3)
-    tpg0 = 2048 / (r0 * 1e3)  # us per page of one sender's read stream
+    tpg0 = atb / (r0 * 1e3)  # us per page of one sender's read stream
     # W8: the first block's reads start at the kernel launch on every row at once (the rows have not drifted yet), so
     # they share the column cap among all n0s x nby senders, not 1 + (n - 1) rho [M] job 220433 zones (tt_router1k /
     # 512: read-window concurrency 7.26 / 7.72 of 8 at block 0, 5.4 / 7.4 at block 1, 4.5 / 4.9 by block 4)
     tpg_first = tpg_ = tpg0
     if din and conc0 and C["IN0_FIRST_ALL"]:
-        tpg_first = 2048 / (min(C["LINK_B_CLK"] * f, agg / (n0s * nby)) * 1e3)
+        tpg_first = atb / (min(C["LINK_B_CLK"] * f, agg / (n0s * nby)) * 1e3)
     B1 = ibw * pcn * w_tb
     x2s = C["MC_2S"] * min(1.0, B1 / B0) if nby > 1 else 0.0
     rx_s = 0.0
@@ -1073,7 +1090,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     if din:
         tb_ = (pcm * pcn * ibw * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk
         in0_gbps = min(agg, n0s * nby * B0 / (tb_ * 1e3))
-    req1 = in1_req_us(f, in0_gbps)
+    req1 = in1_req_us(f, in0_gbps, atb)
     rd1 = in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, f, req1, tr)
     # PF4 (N16-1): one reader's own floor for a block (its column link, its request issue); the aggregate share rd1
     # binds only while the other readers keep the doors busy, which they do through this reader's issue gap
@@ -1293,7 +1310,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
                 out0 = sum(min(n_, (e_ - t) / tpg0) for e_, n_ in segs if e_ > t)
                 pend = min(pend, max(0.0, out0 - C["MC_RESP_Q"]))
             if pend > 0 and C["MC_RESP_PG"]:
-                p_ = C["MC_RESP_PG"] / fk
+                p_ = float(_noc.flits(atb)) / fk  # MC_RESP_PG: the page's flits on the shared row links
                 dd = d - res
                 dd = dd + p_ * pend if pend * tpg0 <= dd + p_ * pend else dd / (1.0 - min(0.9, p_ / tpg0))
                 d = res + dd
@@ -1438,7 +1455,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
     # less. [M] Counted at matmul weight they dropped the modelled clock and doubled the activation's price (2560 x 4096
     # M=512 bf8 HiFi2: +32 / +58 us silu / gelu against +17 / +33 measured; left out: +15 / +32).
     # the weight once per M block, the activation once per N block
-    A_bytes, W_bytes, O_bytes = nobw * Mt * Kt * 2048, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
+    A_bytes, W_bytes, O_bytes = nobw * Mt * Kt * atb, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     dram_bytes = W_bytes + (A_bytes if din else 0) + (O_bytes if dout else 0)
     noc_bytes = (A_bytes if nbx > 1 else 0) + (W_bytes if nby > 1 else 0) + (0 if din else A_bytes) + (0 if dout else O_bytes)
     busy += C["DRAM_CYC_PER_B"] * dram_bytes + C["NOC_CYC_PER_B"] * noc_bytes
@@ -1538,7 +1555,7 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, f_lo=None, act_c
         agg = min(in0_cap_bclk(nby, cfg.get("tr")) * f, 8 * C["CH_PG_GBPS"]) * bal  # the busiest door (see simulate)
         if C["IN0_CONC"]:
             return min(C["LINK_B_CLK"] * f, agg / (1.0 + (n0s * nby - 1) * min(1.0, rho)))
-        return min(2048 * f / c_pg_dram(nby), agg / max(1.0, n0s * nby * rho))
+        return min(cfg.get("atb", 2048) * f / c_pg_dram(nby), agg / max(1.0, n0s * nby * rho))
 
     warm = [1.0]  # the duty found at the previous clock of this solve
 
@@ -1604,7 +1621,8 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     blk_cyc = pcm * pcn * ibw * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)
     rl_cyc = reload_cycles(pcm * pcn, bool(cfg.get("dst16"))) if nb >= 2 else 0.0
     comp_cyc = nob * (nb * blk_cyc + rl_cyc)
-    B0 = pcm * ibw * 2048
+    atb = cfg.get("atb", 2048)
+    B0 = pcm * ibw * atb
     nrho = max(1.0, nby / 16.0 + 15.0 / 16.0)
     bal = in0_bank_balance(Mt, Kt, ibw, nb) if din else 1.0
     seg = (pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)
@@ -1614,7 +1632,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     nslot1 = in1_slots(nb) if cfg.get("read_ahead") else dbuf
     nslot0 = in1_slots(nb) if cfg.get("in0", "tt") == "amm" else dbuf
     pcn_cb = -(-pcn // cfg["sub"][1]) * cfg["sub"][1]  # the output CB's padded width (program_2d pcno_cb; VOC)
-    if nslot0 > dbuf and pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * w_tb + pcm * pcn * out_l1(cfg.get("ocb", 2048)) \
+    if nslot0 > dbuf and pcm * ibw * nslot0 * atb + pcn * ibw * nslot1 * w_tb + pcm * pcn * out_l1(cfg.get("ocb", 2048)) \
             + pcm * (pcn_cb - pcn) * cfg.get("ocb", 2048) > cfg.get("budget", 1400 * 1024):
         nslot0 = dbuf
     B1 = ibw * pcn * w_tb
@@ -1638,11 +1656,11 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
         if din:
             agg = min(in0_cap_bclk(nby, tr) * f, 8 * C["CH_PG_GBPS"]) * bal  # the busiest door (see simulate)
             if C["IN0_CONC"]:  # (simulate: the duty can fall to any value, so one reader; the issue loop bounds the pages)
-                r0 = min(C["LINK_B_CLK"] * f, agg, 2048 * f / C["C_ISS0_PG"])
+                r0 = min(C["LINK_B_CLK"] * f, agg, atb * f / C["C_ISS0_PG"])
             else:
-                r0 = min(2048 * f / c_pg_dram(nby), agg / nrho)
+                r0 = min(atb * f / c_pg_dram(nby), agg / nrho)
         else:
-            r0 = 2048 * f / C["C_PG_L1"]
+            r0 = in0_shard_cap(atb * f / C["C_PG_L1"], io, pcm, ibw, nby, f)
         rd0 = B0 / (r0 * 1e3)
         mc0 = mcast_us(B0, nbx - 1, max(1, nbx - 1) if tr else (max(nbx - 1, C["H_EAST"]) if cfg.get("in0_pos") == "east"
                                                                else C["H_WRONG"]), f)
@@ -1669,7 +1687,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
     if not clocked:
         return T0
     busy = nob * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores)
-    A_b, W_b, O_b = nobw * Mt * Kt * 2048, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
+    A_b, W_b, O_b = nobw * Mt * Kt * atb, nobm * Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * ((A_b if nbx > 1 else 0) + (W_b if nby > 1 else 0) + (0 if din else A_b) + (0 if dout else O_b))
     d16 = bool(cfg.get("dst16"))
@@ -1706,7 +1724,7 @@ def out_l1(ocb=2048):
 
 
 def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=1400 * 1024, in0s=("tt", "amm"), ibw_only=None, sub_only=None,
-               pair=False, oscale=1.0, ocb=2048, rem=True, tr=False, tr_only=False, nob=1, nob_min=1, nobw=1):
+               pair=False, oscale=1.0, ocb=2048, rem=True, tr=False, tr_only=False, nob=1, nob_min=1, nobw=1, atb=2048):
     """program_2d's configuration space as the planner enumerates it: every distinct grid split; output subblock one
     row of the widest width <= 4 that divides the last grid column too (taller only for one column per core), plus
     below HiFi4 the widest dividing pcn with the last column padded; every K block dividing Kt up to the cap (40 for
@@ -1729,15 +1747,17 @@ def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=1400 * 1024, in0s=("
                 if nb_ * nw_ < max(1, int(nob_min)):
                     continue
                 out += _candidates(Mt, Kt, Nt, fid, w_tb, (grid[1], grid[0]) if orient else grid, budget, in0s,
-                                   ibw_only, sub_only, pair, oscale, ocb, rem, orient, nb_, nw_)
+                                   ibw_only, sub_only, pair, oscale, ocb, rem, orient, nb_, nw_, atb)
     return out
 
 
 def _candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, in0s, ibw_only, sub_only, pair, oscale, ocb, rem, tr, nob=1,
-                nobw=1):
+                nobw=1, atb=2048):
     """candidates() for one orientation and output blocks per core; grid = (N blocks max, M blocks max)."""
     out = []
-    epi = {k: v for k, v in (("oscale", oscale), ("ocb", ocb)) if v != {"oscale": 1.0, "ocb": 2048}[k]}
+    # (atb: the activation's bytes per page, NAT: bf8 / bf4 / fp32 inputs; a cfg key only when not 2048)
+    epi = {k: v for k, v in (("oscale", oscale), ("ocb", ocb), ("atb", atb))
+           if v != {"oscale": 1.0, "ocb": 2048, "atb": 2048}[k]}
     ev = (lambda d: d % 2 == 0) if pair else (lambda d: True)
     if nob * nobw > 1:
         in0s = tuple(i for i in in0s if i == "amm")
@@ -1802,7 +1822,7 @@ def _candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, in0s, ibw_only, sub_only, p
                             # a remainder's or a padded last subblock's slot is sw wide (VOC: the vocabulary head's tr
                             # plan pcn 49 / sw 4 allocated 52-wide output rows, 18 KB over the CB room, and clashed)
                             pcn_o = -(-pcn // sw_) * sw_
-                            if pcm * ibw * 2 * 2048 + s1 * pcn * ibw * w_tb + pcm * pcn * out_l1(ocb) \
+                            if pcm * ibw * 2 * atb + s1 * pcn * ibw * w_tb + pcm * pcn * out_l1(ocb) \
                                     + pcm * (pcn_o - pcn) * ocb > budget:
                                 continue
                             for pos in in0_positions(gx):

@@ -42,6 +42,11 @@ void kernel_main() {
 #endif
 
     const uint32_t tb = get_tile_size(cb_in0);
+#ifdef AMM_IN0_ACC
+    // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
+    constexpr auto in0_acc_args = TensorAccessorArgs<29>();
+    const auto s0 = TensorAccessor(in0_acc_args, in0_addr);
+#endif
     const uint32_t block_bytes = block_tiles * tb;
     const uint32_t sem_s_addr = get_semaphore(sem_s_id);
     const uint32_t sem_r_addr = get_semaphore(sem_r_id);
@@ -87,6 +92,12 @@ void kernel_main() {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
             const uint32_t page = prow + wl;
+#ifdef AMM_IN0_ACC
+            for (uint32_t w = wl; w < wh; ++w) {
+                noc_async_read(s0.get_noc_addr(page + (w - wl)), dst, tb);
+                dst += tb;
+            }
+#else
             uint32_t bank = page % NB, off = in0_addr + (page / NB) * tb;
             for (uint32_t w = wl; w < wh; ++w) {
                 noc_async_read(get_noc_addr_from_bank_id<IN0_DRAM == 1>(bank, off), dst, tb);
@@ -96,6 +107,7 @@ void kernel_main() {
                     off += tb;
                 }
             }
+#endif
             prow += Kt;
         }
         // rows past the tensor (last M block) keep whatever the slot held: their outputs are not written

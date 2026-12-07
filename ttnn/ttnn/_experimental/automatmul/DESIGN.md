@@ -73,7 +73,7 @@ shape of `fp_model/vstt/*.jsonl`, so `vstt_an.py` / `cmp67.py` read them; `vs_re
    ISR-7 (2026-12-05, Galaxy 75 W, the Llama-70B wo shape at the 1.35 GHz cap, E per 10-call replay): automatmul BANDS
    2.8-3.3 us, 2D 4.8-5.6, 1D 7.3; tt-metal 2D 10.2, default linear 11.6-12.0; amm 2D at the 0.80 GHz floor 10.6 k
    cycles (own-clock ring stamps; `dispatch_terms_2d` 13.7 us vs 13.1 measured). Above the floor a TDP-limited op's split
-   reads a smaller E (its 10-call trace's idle gaps raise its clock): tt-metal's l70_wo_p1k at 75 W reads E ~0. §2.24.
+   reads a smaller E (its 10-call trace's idle gaps raise its clock): tt-metal's l70_wo_p1k at 75 W reads E ~0. §2.25.
 
 ## 1. Hardware constraints (hard rules)
 
@@ -290,10 +290,10 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   - wstream still issues 16 KB pieces: "below 16 KB lose 10-25 %". (§5 C14 covers the conflict.)
   - A DRAM-sharded weight with 1 KB rows is 1.4-2.4x slower. **ISR (2026-12-04): that was wstream's issue loop (6-7
     divides per request, ~238 cycles), not the channel; with the division-free row loop 1-2 KB rows stream at
-    44.7-45.5 B/clk per bank with 4 readers (§2.24).** More than 4 readers per bank at <= 1.2 KB: ~32 cycles per
-    request at the door (§2.24 T_RESP_MIN).
+    44.7-45.5 B/clk per bank with 4 readers (§2.25).** More than 4 readers per bank at <= 1.2 KB: ~32 cycles per
+    request at the door (§2.25 T_RESP_MIN).
 - **Channel occupancy per request:** REQ_A ~5 cycles (4-10) + bytes / 47 B/clk. [DM s2 run A, s10.6, s16.2; CB line 273-275]
-  ISR: weight reads use REQ_A_RD 0.5 (s10.6 endpoint-row readers); the 5 stays for writes (§2.24).
+  ISR: weight reads use REQ_A_RD 0.5 (s10.6 endpoint-row readers); the 5 stays for writes (§2.25).
 - **Full-rate stream:** one channel needs 47.4 B/clk at 1.35 GHz, 74 % of a link. [EXP "The budget"; BV2]
   - Two full channels never fit on one link (94.8 > 63.75); measured 31-32 each.
   - One channel through one port needs f ≥ 1.004 GHz.
@@ -500,7 +500,7 @@ Dispatch rules:
 - **Reading:** each strip is read once, in K blocks into a ring, and unicast-forwarded to P−1 partners with credit flow control. With a K split, each band reads its own K part. [B docstring line 16-17; K/wstream.cpp line 4-12]
 - **Pieces of 16 KB;** up to 8 requests in flight; VC = bank & 3; stateful issue; row-strided source for dram_sharded / column split. [B program5 line 1048-1069; K/wstream.cpp line 94-98]
   - ISR (2026-12-04): a row-strided strip with rows <= 16 KB and no slot padding issues its block's rows from running
-    offsets (`fast_rows`, 32 cycles per request); the generic piece loop costs ~238 cycles per piece (§2.24).
+    offsets (`fast_rows`, 32 cycles per request); the generic piece loop costs ~238 cycles per piece (§2.25).
   - VC = bank & 3 is justified by DM s17.3 (§1.4). BSM (2026-11-26): it puts banks 0 and 4 (doors on row 11) on one VC; (bank & 3) ^ (bank >> 2)
     measured -4.7 % on the head, +1.1-1.5 % on k16k M=64 P1c1k2, neutral elsewhere (§4 BSM-3). Depth 8 has no recorded evidence (DESIGN_GAPS B1; Little's law: a reader at 4 per bank needs ~12 B/clk × ~1.75 k cycles loaded latency ≈ 21 KB in flight, and 8 blocks hold 32-128 KB, so depth does not bind).
   - **Stateful issue: kept (the only issue since 2026-11-25, S2; the plain-read alternative is in §3), measured neutral (K1, TTOP p02t03, 2026-11-24, traced, 2 reps).**
@@ -4492,6 +4492,70 @@ call caches key on every property their programs depend on. Handover with the ex
   test_automatmul_ccl 49 passed, 0 failed (11 new: AG x L1 / L1 width-sharded on fused / split, RS on fused / decoupled /
   split, input checks). No hang, no reset beyond the runner's.
 
+- **IO (2026-12-01): every configuration a ttnn.matmul / ttnn.linear call brings is native, converted or refused.**
+  Exact matrix with the serving mode, conversion cost and proving test per cell: `SUPPORT_MATRIX.md` (op dir).
+  Handover: `qwen38-mm-bw/fp_model/IO_HANDOVER.md`; scripts and data `fp_model/io/`.
+  - **Decision: an adapter in front of the core, not new kernels.** `matmul_io.cpp` (the public entry,
+    `automatmul_matmul`) turns an input the kernels do not read into one they do with one ttnn op (typecast,
+    to_layout, to_memory_config, transpose) and turns the kernels' output into what the caller asked for with one
+    op (typecast, to_memory_config, copy into a preallocated tensor, add for a bias). `matmul()`, its call cache,
+    the planner and every program are unchanged: they only ever see native configurations, so parity with `_pyref`
+    is untouched (the adapter is C++-only, recorded in PORT_STATUS). Why: one op per conversion is always correct
+    and its cost is one ttnn op; native kernel support per cell (bf8 output packing, a bias epilogue, bf8 activation
+    unpack) is a per-mode kernel and cost-model change, justified only where the measured conversion cost matters
+    (§4 IO-1..IO-3).
+  - **Leading dims are a view, not a copy.** `[..., M, K]` against one weight is `[B Mp, K]` in the tile layout's
+    own memory order (each batch's rows padded to whole tiles, Mp = padded M), so the adapter re-describes the same
+    buffer (`ttnn::experimental::view`, logical = padded) and views the output back to `[..., M, N]` with the padded
+    rows as padding. Cost 0; the padded rows are computed (M = 7 per batch computes 32), as tt-metal's fuse_batch
+    does. Sharded inputs keep their shard spec (the 2D physical shape does not change).
+  - **`dtype=None` is the input's dtype** (ttnn.matmul's rule; before IO it meant bf16). bf16 / fp32 outputs are
+    packed by the kernels; bf8 / bf4 are typecast from bf16.
+  - **Weights stay explicit.** A ttnn weight the kernels cannot read in place (`transpose_b`, L1, other N, row-major,
+    fp32) is still refused by `matmul` with the `prepare_weight` call that converts it once (the 2.2 / FIX reasons:
+    no hidden DRAM copy, no stale cache keyed by address). `prepare_weight` now converts any such device weight through
+    the host, and `transpose_b=True` prepares an `[N, K]` weight (the weight records it; `linear(..., transpose_b=)`
+    must match it).
+  - **Uneven DRAM-sharded weights are read in place (CMP finding, 2026-12-02).** Llama-70B's BH W1W3_RING_MEMCFG
+    shards a 3584-wide weight as 8 x 480 (15 tiles per bank, 7 in the last); `wrap_weight` stopped with a TT_FATAL
+    ("expected 8 shards of [K, Wb*32]"). tt-metal allocates every shard at the full shard shape, so each bank's K rows
+    are Wb tiles apart whether or not the shard is full: the strips keep row stride Wb and the last bank's strips are
+    cut at the weight's last tile column (`sharded_strips`). Served in place where the cut leaves at most two strip
+    widths (the BANDS programs' limit; 3584 / 480 gives 4 and 3); otherwise, and for any other DRAM-sharded layout
+    (other bank sets or order, shard height != K), `ValueError` naming `prepare_weight`, which converts it through the
+    host. Test `test_automatmul.py::test_automatmul_uneven_dram_sharded_weight` (that exact shape, M = 1 / 32 / 256 / 2048, DRAM and L1
+    width-sharded input) and `_refused` (N = 3400 as 8 x 480: widths 4 / 3 / 2).
+  - **ttnn.linear's arguments are accepted.** `compute_kernel_config.math_fidelity` is a plain weight's fidelity (a
+    prepared weight's must match); fp32 accumulation always (an `fp32_dest_acc_en=False` request gets more accuracy
+    than asked, never less); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
+    are ignored except `fused_activation` (taken when `activation` is None; a conflicting pair is refused) and
+    `untilize_out` (row-major output). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
+    grid, and the prefetcher's ring is a different program shape.
+  - **Bias = add after the matmul,** the activation as the add's post-activation (`act(a W + b)`, ttnn.linear's
+    order); with a bias the kernels write interleaved and a sharded result is made after the add. Refused with
+    SwiGLU (the bias would have to precede the fold).
+  - **Tiny tiles:** native only where the planner has a tiny-tile plan (M <= 32, one batch). 16x32 tiles otherwise
+    (and when the planner finds no plan) are retiled to 32x32 (to_layout through row-major; nothing ran before the
+    planner's refusal). 8x32 and 32x16 tiles are refused there: ttnn's device untilize returns wrong data for them
+    (§4 IO-4), and a conversion that computes garbage is worse than a refusal.
+  - **`last_info()["io"]`** lists the conversions of the weight's last call (`in0: ...`, `out: ...`, `bias: ...`), and
+    the L1S conversion route's own copies (`route: ...`), so a test or a user can see which cells ran converted.
+  - Before / after (what was refused and is accepted now): bf8 / bf4 / fp32 / row-major / other-tile / DRAM-sharded
+    / block COL_MAJOR inputs, leading dims > 1, bf8 / bf4 outputs, DRAM-sharded outputs, preallocated outputs of
+    another spec, bias, transpose_a / transpose_b, compute_kernel_config / program_config / core_grid / output_tile /
+    optional_output_tensor arguments. Still refused: SUPPORT_MATRIX.md "Still refused".
+  - Verified [M] (BH Galaxy chip, TTOP bh-glx-120-d08u14 / d06u02 chip 0, 2026-12-01/02): test_automatmul_io 421
+    passed, the rest of the suite 950 passed (GLX-11's node deselected), 0 failed. QB2 (TTOP qb2-120-p04t03, main
+    21a3626, 2026-12-02): 1378 passed, 0 failed over every file but ccl (incl. the uneven DRAM-sharded weight cases);
+    ccl one process per case (the release protocol): 49 / 49; in one process: 25 passed, then a segfault inside
+    matmul_reduce_scatter (priced, S = 1024), open (§4 IO-6). QB2 conversion costs agree with the Galaxy's within ~1 us
+    at decode (SUPPORT_MATRIX.md "Costs"). kargs (device-free, sandbox): quick 7 passed; full 7 passed
+    (--timeout=14400; 3600 s is too short for its planning fixture on the loaded sandbox).
+    Converted-cell cost (traced, us over the native call, `fp_model/io/io_cost.py`): bf8 out +1.6..+2.1 at M = 32,
+    +16 at M = 512 (2560 x 4096); bf8 in +4.6..+9.7 / +13; bias +2.6..+3.5 / +23; fp32 in +4.8..+20; batch fold
+    +1.1..+1.4 at decode (the padded rows). ttnn.linear (program_config None) is slower on every one of these cells
+    and refuses row-major / DRAM-sharded inputs and DRAM-sharded / block COL_MAJOR outputs.
+
 ### 2.21 Blackhole Galaxy: what differs, what was changed, how it compares with tt-metal (GLX, 2026-11-27)
 
 Measured on exabox `bh_110a_sc16` (bh-glx-110-a07u02 / a07u08 / a07u14 / a08u08, chip 0 each), tt-metal main
@@ -4825,7 +4889,245 @@ What does not run on a Galaxy, with the reason: a fused reduce-scatter on a line
 models' Galaxy block widths (bank pairs, GCL-4); any collective under a 2D fabric config (1D API, GCL-6); a calibrated
 clock under caps other than 75 W without `calibrate_clock` (GLX-8). Nothing cheap was left to fix there.
 
-### 2.24 The in-place weight reader: issue cost, door per-response gap, own-piece waits (ISR, 2026-12-04)
+### 2.24 Native I/O: what tt-metal's matmul takes, served as given (NAT, 2026-12-04)
+
+Requirement (user, for the next release): native support for anything tt-metal's matmul supports, not slower than
+tt-metal; a reshard, typecast or other ttnn op around the call, for a configuration tt-metal's matmul takes directly, is
+not acceptable. Branch `tcheda/automatmul-nat` (on `tcheda/automatmul-io` 081aa926688 + `tcheda/automatmul` b87056f45f0).
+Handover `qwen38-mm-bw/fp_model/NAT_HANDOVER.md`; scripts and data `qwen38-mm-bw/fp_model/nat/`.
+
+**What tt-metal main 21a3626 takes natively** (read from `ttnn/cpp/ttnn/operations/matmul/`, citations in
+NAT_HANDOVER §2; table cell by cell in SUPPORT_MATRIX.md "tt-metal (main 21a3626) native support"):
+- in0: DRAM / L1 interleaved; L1 width (1D in0, DS, gather), height (1D in1, 2D one column, reuse), block (2D, reuse;
+  COL_MAJOR with transpose_mcast) sharded; bf16 / bf8 / bf4 / fp32 (and, by validation only, fp8 / mx formats);
+  tiny tiles in reuse (2D / 1D: not below 16 rows with a block-float weight); transpose_a in 1D / 2D / reuse.
+- **DRAM-sharded in0 and outputs are refused** [M] (QB2 p04t01, `fp_model/nat/dram_shard_probe.py`): 2D, 1D and the
+  default config bind a sharded in0 / output as an L1 buffer and fail at program build ("not L1-resident",
+  `dfb.cpp:63`); the DRAMSharded config fails to compile (LocalTensorAccessor's static assert: "requires an
+  L1-resident tensor"), so the suspected silent corruption does not happen. A DRAM BLOCK_SHARDED tensor exists only on
+  the 1 x 8 bank row (a 2-D DRAM grid fails at allocation, `buffer.cpp:266` core.y == 0); matmul refuses it like a
+  DRAM width-sharded one. So automatmul's conversion of DRAM-sharded tensors serves configurations beyond tt-metal's.
+- in1: DRAM interleaved (any N), DRAM width-sharded, DRAM height-sharded / ND (batched), L1 sharded; transpose_b;
+  batched B (reuse, MC, 2D, BHS). Output: interleaved, L1 width / height / block (both orientations); any float dtype.
+- bias fused in 2D / 1D / reuse / DS / BHS; activations relu, gelu, gelu_tanh, tanh, silu, relu6, sigmoid,
+  hardsigmoid, hardtanh, selu, softplus (program_config.fused_activation); untilize_out in 1D (matmul only).
+
+**Decisions.**
+- **Dtypes are a CB format, not a conversion.** `Dt` (bf16 / fp32 / bf8 / bf4) replaces `fp32_out` (`Epilogue` /
+  `CostEpi`: `odt`, `idt`). Every program's in0 CB takes the activation's format and tile size (`hw::dt_tile_bytes`:
+  bf16 th 64, fp32 th 128, bf8 th 34, bf4 th 18 bytes), cb_out the output's; the unpacker and packer convert (the
+  weight was already unpacked from bf8 / bf4 this way; fp32 in0 lands in SrcB as tf32, as tt-metal's). No kernel
+  changed: the readers / writers take tile sizes from their CBs and page strides from the tensors (bf8 / bf4 / fp32
+  32x32 tiles are 64 B aligned). Not native (converted as before): block-float in 8/16-row tiles (544 / 272 B pages
+  are not 64 B aligned and the tiny-tile plans are bf16), and a block-float output with a bias (the bias is added
+  after the call, so the output is rounded once, after the add). The 16-row half-tile view (`half32`) needs bf16 in and
+  bf16 / fp32 out (a block-float tile keeps its exponents apart from its mantissas, so a half tile is not contiguous).
+  bf8 / bf4 outputs take the fast activation forms as bf16 does (coarser than bf16); fp32 keeps the exact forms.
+- **Pricing.** Activation bytes per page `atb` (2D / 1D cfg and CandKw; BANDS / ROWS geometry act_tb; ROWS page): the
+  DRAM / NoC bytes, the in0 CB budgets, the multicast bytes, the in0 page's flits and the in1 request's channel share
+  scale with it; the per-page issue cost (C_PG_L1, C_ISS0_PG) does not (one request per tile whatever its size).
+  Output bytes through `out_scale` (bf8 17 / 32, bf4 9 / 32 of a bf16 tile). bf16 / fp32 prices are bit-identical to
+  before (parity).
+- **L1 block-sharded COL_MAJOR** is the transpose_mcast layout: shard (r, q) on grid core (x0 + r, y0 + q)
+  (`shard_geom`); GATHER and the 2D accessors read / write it in place.
+- **L1-sharded tensors at any M: the 2D program on the tensors as they are** (no conversion route). The tt in0 sender
+  reads in0 through a TensorAccessor built from the input buffer (sharded args address each page's shard core); the 2D
+  writers write through the output's. automatmul's own in0 sender walks interleaved banks, so a sharded input plans
+  only tt-sender candidates (`CandKw::tt_only`); BANDS (non-gather), ROWS and 1D refuse sharded io (their readers /
+  writers walk banks). The planner prices this 2D plan against GATHER (`l1s_choice`: `native2d`); the conversion route
+  remains only where no 2D configuration fits (none found in the tests).
+  Mechanism priced (`in0_shard_cap`): the senders whose pcm rows lie in one shard (ceil(in_mh / pcm), at most nby) read
+  the same K block from one core at the same time, so their responses share that core's NoC port at LINK_B_CLK B / clk;
+  a K block spanning ceil(ibw / in_kw) shard columns spreads over that many cores. Assumed [A]: the sharded
+  TensorAccessor's page address costs no more issue cycles than the interleaved one (C_PG_L1 per page); writes into
+  output shards priced as L1-interleaved writes (destination sharing not priced). Both to be measured (§4 NAT-8).
+- **DRAM-sharded stays converted** (tt-metal refuses it, above).
+- **Fused bias in BANDS / GATHER (IO-2, partial).** A row bias ([N], [1, N], [1, 1, 1, N]; bf16, 32x32 tiles,
+  interleaved; an interleaved output) is io 3 of the device operation (AutomatmulInputs.bias, the arg tables' io
+  fix-ups take any io index). The output RISC (astream_out / l1s_astream) reads its core's w bias tiles (output
+  columns through AMM_OCOL) into cb 5 before the stream; compute.cpp adds them after all of K: SPILL 1 replaces the
+  partials copy-out's copy_tile with add_tiles_bcast_rows(partials, bias) (row 0 broadcast, as tt-metal's FUSE_BIAS),
+  SPILL 0 first packs Dst to the partials (cb_part then holds MR x W tiles); the activation and the pack follow, so
+  act(a W + b) as ttnn.linear. K split: band 0's copy-out only. With a bias the partials are unpacked to SrcA (tf32),
+  not to Dst, also for an fp32 output (as tt-metal's fused bias). Priced: one more SrcB unpack per output tile
+  (C_BIAS_UNPACK 16 cycles [A], the SrcA unpack time measured for weight tiles), plus the accumulating pack of Dst
+  without spill. **2D** (also the native 2D route on shards) fuses it with tt-metal's own FUSE_BIAS data movement in
+  the in1 kernels (the sender reads the block's pcn bias tiles after the K loop and multicasts them like an in1 block,
+  rt args 18 / 19, compile-time arg 29, the bias accessor after the output's; the receivers' in3_block_w) and a bias
+  pass in mm2d_compute's last K block: each subblock's fp32 sum is packed to a scratch CB (8), added to the bias row
+  into Dst, then the epilogue and the pack, and the matmul configuration is restored for the next subblock. Priced per
+  subblock (`bias_sub_cycles`: the BANDS copy-out constants per tile and per pass [A]) and in the CB budget. An
+  in-place interleaved weight's programs compute its columns bank-major (AMM_OUT_PERM_WB: computed column c is output
+  column (c % Wb) * 8 + c / Wb); the in1 sender reads each column's bias tile through the same map (BANDS already reads
+  its bias through AMM_OCOL). Not with several output blocks per core, not with SwiGLU. **1D** fuses it the same way (the same in1 kernel with SKIP_MCAST: each
+  slice core reads its own pcn bias tiles after the K loop, the last slice's beyond N skipped by tt-metal's
+  last_block_w guard; the same compute pass, CBs 3 / 8, cost1d's CB budget and per-subblock pass). ROWS has no fused
+  bias: the planner adds `bias_add_us` (the add priced as a conversion of the output's bytes [A]) to its price, it runs without the bias and the activation, and matmul_io adds both
+  after (ttnn::add, the activation as its post-op). Not fused either: a full [M, N] bias, a non-bf16 bias, a
+  sharded bias or output (§4 NAT-1).
+- **IO-6 closed: a closed mesh's collective weight reused.** test_automatmul_ccl / _glxmesh / _act / _epi / _act_fast
+  cache prepared weights in module dicts keyed by `id(device)`. The device / mesh_device fixtures are function-scoped,
+  and a CollectiveWeight holds the C++ tensors, not the Python mesh object, so within one pytest process a later test's
+  mesh object can take a closed one's id(): the cache returned the closed mesh's weight, whose `mesh` pointer was freed
+  (and whose buffers were gone), and the call segfaulted on it: matmul_reduce_scatter after 25 ccl cases (QB2),
+  all_gather_matmul after 47 glxmesh cases (ISR's one-process Galaxy run on tcheda/automatmul b87056f, without this
+  fix: so not caused by the io branch). Per-case processes never reuse an id; the guard tree's 49 / 49 in one process
+  was the allocator's luck. Not the collectives' own state: the C++ per-mesh state (rings, global semaphores, buffers,
+  arg-table stores) is keyed by MeshDevice::id(), unique per opened mesh (a static counter), or retires a store whose
+  device id changed. Fix: (1) an autouse fixture clears the test caches before the device closes (AMM_IO6_LOG records
+  each id reuse); (2) the op: a CollectiveWeight records its mesh's id at preparation and all_gather_matmul /
+  matmul_reduce_scatter take the mesh from the input after checking the id (`live_mesh`): a weight kept past its mesh
+  is a ValueError, not a dangling MeshDevice. Acceptance in one process: QB2 ccl 49 / 49 (5 id reuses), Galaxy glxmesh
+  142 / 142 (30 id reuses) with the test fix (4a28a418c4c); with the op guard too (95df15f6cdf): QB2 ccl 49 / 49,
+  Galaxy bh-glx-120-d09u02 glxmesh 142 / 142 (20 id reuses), NAT_HANDOVER §3.
+
+**Validation** [M] (NAT tree 7384e842ffa unless marked):
+- QB2 (TTOP qb2-120-p04t03, 2026-12-04): test_automatmul_io 453 passed (incl. every dtype pair native in 32x32 tiles:
+  PCC >= 0.984 bf4, the bf16 cells 0.99996; 32 new sharded prefill cells, M = 512 / 1024, all 2D with no conversion);
+  test_automatmul_l1s 81 passed / 2 skipped. BH Galaxy chip (TTOP bh-glx-120-d06u02 chip 0): io 453, l1s 81 / 2.
+  Final (binaries 4a28a418c4c): QB2 single-die suite 1423 passed (1 failed: a 1D bias test case below 1D's M range,
+  fixed in the test), ccl one process 49 / 49 and per case 49 / 49; Galaxy chip suite 1424 passed, glxmesh one process
+  142 / 142; after the in-place fused bias (8a333705693) io 472 / 472 on both (NAT_HANDOVER §3).
+- Device-free parity (TTOP sandbox, sources 7384e842ffa + the bias commits): programs 1340 identical / 0 failing (94 not
+  ported), call path 1434 same on the QB2 grid and on the Galaxy grid, cost model 25663 calls / 0 failing.
+
+**Round 2 decisions (NAT, 2026-12-04, after origin/tcheda/automatmul 94940acae3c, GRD's guard, was merged).**
+- **Plain interleaved weights read tile by tile (IO-5 closed).** tt-metal reads any DRAM-interleaved weight, and an
+  [N, K] one with transpose_b, natively; automatmul refused them (prepare_weight at load, a host round trip: not parity).
+  WeightLayout::il marks a weight with no strips (ceil(N / 32) % 8 != 0, or [N, K]: trb). Such a weight plans 1D / 2D
+  only: the in1 sender's stock read (tt-metal's own: one TensorAccessor page per tile, natural column order; 1D through
+  its w_interleaved path, 2D without IN1_STRIPS); [N, K]: the tile strides swapped (stride along N = Kt, along K = 1,
+  next K block = ibw, a column block starting at n0 Kt) and each tile transposed in the unpacker (AMM_IN1_TR:
+  matmul_block's transpose argument; the row loop has no transpose, so no AMM_FAST_MM and no remainder subblock).
+  Priced (C++ only): one request per tile (cost1d's w_interleaved read, cost2d's in1 read with no read-ahead), each
+  bank's load per K block taken from the page map, since every sender reads the same K block at once: [K, N] page
+  k Nt + n spreads a block over the banks, but [N, K] page n Kt + k puts a block of ibw < 8 K rows into ibw banks when
+  Kt % 8 == 0 (the Galaxy CMP's trb_n2k_m32 at 1D ibw 4 ran 67.0 us against 43.4 priced with an even spread). No BANDS / ROWS / GATHER / half-tile plans for such a weight; the L1S route goes native 2D at any M.
+- **1D at one row tile: only for a weight read tile by tile.** Tried as a priced decode candidate for every weight
+  (MT_MIN 1 in C++ and _pyref: 7 of 1434 parity signatures moved to 1D, all within 1 % of BANDS) and measured (NAT-8):
+  at M 32 1D ran 0-1.8 us slower than BANDS in 3 of 4 shapes, and the two prices sit inside the BANDS model's own
+  +-1 us error there (BANDS K 2560 N 4160 over-priced by 0.5-0.9 us), so the pick was a coin toss that lost 4 % on
+  K 2560 N 4160 (the act / epi suites' BANDS cases). Reverted: 1D at one row tile only where BANDS cannot run (il).
+- **Bias in any float dtype, sharded, and with a sharded output.** Epilogue / CostEpi carry the bias's dtype (bdt):
+  its CB format and tile bytes in BANDS / 2D / 1D and in their CB budgets (BANDS' geometry now counts the bias CB,
+  which it did not); matmul_io fuses bf16 / bf8 / bf4 / fp32 biases, interleaved or sharded (the kernels read the bias
+  through its TensorAccessor), with any output placement; a sharded result a plan wrote without its bias gets the add
+  on an interleaved copy. Not fused: ROWS, SwiGLU, a full [M, N] bias (NAT-1).
+- **The CB room counts a sharded output the call allocates** (4a28a418c4c, round 1's last fix).
+- Every new program passes GRD's launch check (test_automatmul_guard, and every program the suites build).
+
+**Round 3 (NAT, 2026-12-04 evening; origin/tcheda/automatmul 139f12b160f, ISR, merged first).**
+- [N, K] reads column by column (NAT-11 closed): the convoy, not the compute.
+- Batched weights [B, K, N] read in place by a batched mode (NAT-3); its readers one block ahead (NAT-15); tt-metal's
+  batched DRAM-sharded I/O (weight height-sharded by batch, activation / output L1 height-sharded) read and written in
+  place and priced (NAT-13 / 14). QB2: not slower than tt-metal on any surveyed batched shape, on either I/O.
+- Fused selu / softplus through tt-metal's own forms (NAT-6; measured cycles 1399 / 876 per tile).
+- What tt-metal main accepts on Blackhole, established on a BH Galaxy chip (`fp_model/nat/accept_probe.py`,
+  `results/glx_acc`): transpose_a, an L1-interleaved weight, an fp32 weight, a bf8 activation in 16x32 tiles, fused
+  selu / softplus and sub_device_id (an 8 x 4 sub-device): accepted. 8x32 block-float activations: refused
+  (matmul_device_operation.cpp:213). bf4 in 16x32 tiles: runs, PCC 0.985. fp8_e4m3: no TILE tensor
+  (tensor_spec.cpp:172: ROW_MAJOR only); mxfp4 / mxint8 / 4 / 2: no tensor (unsupported data format); mxfp8 / mxfp6: no
+  ttnn dtype. untilize_out (1D, ttnn.matmul): runs, wrong data (PCC 0.07). global_cb: a worker-sender global CB is
+  refused (matmul_device_operation.cpp:1283: the sender must be a DRAM core: the prefetcher's); the DRAM-prefetcher
+  path itself not built here. The probe also found automatmul returning wrong data for a bf8 / bf4 activation in
+  16x32 / 8x32 tiles (its typecast to bf16): refused now (NAT-5).
+
+**Against tt-metal on the same I/O** [M] (CMP protocol, tree 7384e842ffa; QB2 qb2-120-p04t03 die 0, Galaxy
+bh-glx-120-d06u02 chip 0; table SUPPORT_MATRIX.md "NAT", cells NAT_HANDOVER §4): 39 cells per machine (dtype pairs at
+M 32 / 1024, L1 block-sharded ROW / COL_MAJOR, L1 width-sharded, Llama 70B Galaxy shapes). Best automatmul (in place or
+strips) / tt-metal's best config, sustained geomean 0.769 (QB2) / 0.751 (GLX), no cell lost. In place: 0.826 / 0.807,
+one cell lost on both: l70_qkv (M 32, K 2048, N 1280 bf8; 13.24 vs 11.52 us, 1.15x; strips 8.06). Its in-place read (5
+tile columns per bank, interleaved page order) runs 64 % slower than BANDS is priced (9.22 us, the strips' price), so the
+planner never tries another plan (§4 NAT-9). The sharded cells win most (0.33-0.66): tt-metal's block-sharded 2D and
+width-sharded DRAMSharded configs run far below automatmul's 2D on the same shards. ws_p1024 (512 KB width shards in and
+out): tt-metal refuses every config (L1 allocation / CB clash); automatmul hit a CB / L1 buffer clash too, because the
+output shard it allocates after planning was not counted in the CB room. Fixed (4a28a418c4c: plan_entry takes the
+output shard's bytes off the room; test_io_sharded_large_shards).
+- Parity (sandbox): programs 1340 identical (0 failing), call path 1434 same (QB2 grid; incl. 420 dtype signatures and
+  the native2d route), Galaxy grid / cost: NAT_HANDOVER.md.
+
+**Against tt-metal** (fp_model/nat/cmp, ABBA, P and 10-call, stamped AICLK; tt's best program config on the same I/O):
+SUPPORT_MATRIX.md "NAT: automatmul vs tt-metal" and NAT_HANDOVER §4.
+
+**Round 4 (NAT-4, 2026-12-05; branch `tcheda/automatmul-nat4`, handover NAT_HANDOVER.md §9).** The configurations
+tt-metal accepts on Blackhole that automatmul still converted or refused, re-established on a BH Galaxy chip (exabox
+bh-glx-110-a09u08, 75 W; `fp_model/nat/r4/cmp/cmp4.py`, every tt program-config family on the same I/O, results
+`fp_model/nat/r4/results/glx2/acc`), are now read as they are:
+- **transpose_a: native in 1D / 2D** (tt-metal: native in 1D / 2D / reuse, transposed first in MC / DS). The activation
+  tensor [K, M] is read by the tt in0 sender with its tile strides swapped (along K: MtF, along M: 1, next K block ibw
+  MtF, next M block pcm; start tile m0) and each K block's in0 tiles are transposed into `cb_in0_transposed` (cb 10) by
+  mm2d_compute before the block's matmul (AMM_IN0_TR: tt-metal's transpose_tile_block, 4 tiles per Dst acquire; the
+  packer L1 accumulation it turns off is turned back on for the next partials pack). The planner then offers 1D (also at
+  one row tile: no BANDS / ROWS / GATHER plan reads a transposed input) and 2D with the tt sender only, and prices the
+  pass per block (`cost2d::tra_pass_cycles`: per tile the 59-cycle tile pack the copy-out measured, per block 120 for the
+  reconfigurations [A: the pass is not measured alone; the tra / notra CMP twins bound it]). Native for an interleaved
+  32x32-tile input of one batch with an interleaved output; a sharded, tiny-tile or batched transposed input keeps
+  ttnn.transpose first (tt-metal's MC / DS / BHS do the same). Galaxy, pass a: 14.9 vs tt 16.0 us (M 32), 97.0 vs 107.8
+  (M 1024), 25.1 vs 29.9 (M 128, K 4096).
+- **L1 weights (interleaved, WIDTH or BLOCK_SHARDED) and fp32 weights: read in place tile by tile** (WeightLayout::il,
+  1D / 2D through the weight's TensorAccessor, the read tt-metal's 1D / 2D use). Priced: an L1 weight has no DRAM
+  channel; each request occupies the L1 bank that serves it for noc::T_SVC_L1 plus the response's flits (the NAT-14
+  serving decomposition), the bank of a page from the allocator's L1 bank count (interleaved) or the shard map
+  (`l1_shr` / `l1_shc`; `cost2d::in1_shape_l1`, `cost1d::l1_serve_us`), and its bytes count as NoC, not DRAM, energy in
+  the clock fixed point. A float32 weight is WeightDtype::FP32 (4096 B tiles, Float32 CBs, unpacked to tf32 in SrcA as
+  tt-metal does). In DRAM it is read as strips wherever its layout is one, as every other DRAM weight (interleaved with
+  ceil(N/32) % 8 == 0, tt-metal's own DRAM-sharded layout; round 4b, 771ebed044b): tile by tile it lost to tt-metal's
+  DRAM-sharded program on that program's own tensor (Galaxy, M 32 K = N = 2048: 48.8 vs 40.6 us), as strips BANDS reads
+  it at 35.8 (0.88; M 128 0.75; interleaved M 1024 2D strips 126.7 vs tt 130.8). Other float32 layouts (DRAM interleaved
+  with ceil(N/32) % 8 != 0, [N, K], height-sharded, a DS weight whose partial last shard leaves three strip widths) stay
+  tile by tile. Its math is priced with the bf16 tables (the fidelity phases are the same), its bytes through w.tb;
+  the SrcA unpack of a 4 KB tile is taken as the bf16 tile's 17 cycles [A: the unpacker is datum-, not byte-bound for 1-2
+  KB tiles (bf8 16, bf16 17); to be measured]. **An L1 HEIGHT_SHARDED weight is refused:** tt-metal refuses it in every
+  program config on BH ("input B in L1 must be WIDTH_SHARDED", matmul_device_operation.cpp:2556; the default, 1D and
+  reuse configs all TT_FATAL in the sweep), and automatmul's tile read of one returned wrong data (BH Galaxy chip,
+  K = N = 2048 bf8 on 64 one-tile-row shards: PCC 0.017, `r4/results/glx2/acc/amm_a.jsonl` wl1hs_m32). An L1
+  BLOCK_SHARDED weight, which tt-metal takes only in minimal_matmul, is read correctly (PCC 0.99997) at 0.82 of it.
+- **bf8 / bf4 activations in 16x32 tiles: native at M <= 32** (NAT-5): the tiny-tile BANDS reader steps its bank
+  offsets by the input buffer's aligned page size (544 / 272 B pages sit 576 / 320 B apart in a DRAM bank;
+  `CallIo::a_pstride`, AMM_IN_PSTRIDE in astream_out), one read per page. 8x32 block-float tiles stay refused (tt-metal
+  refuses them, matmul_device_operation.cpp:213). Block-float 16x32 tiles above M = 32 or with batch dims, and fp32
+  tiny tiles, are not native (see §4 NAT-5).
+- **sub_device_id: native (1D / 2D on the sub-device's worker rectangle).** matmul_io builds a view of the weight layout
+  over the rectangle (`sub_view`: gx / gy its size, co its NoC coordinates, origin ox / oy, `subdev`; cached per
+  layout and rectangle), the planner plans 1D (also at one row tile) / 2D on it, and the program factory translates the
+  built program (kernel / CB / semaphore core ranges, per-core runtime-arg cores, the address slots) by the origin
+  after GRD's check. tt-metal anchors its 1D / 2D grid at the sub-device's start the same way and refuses its default
+  config there. A non-rectangular sub-device is refused (tt-metal's 1D refuses it too).
+- **untilize_out and global_cb** stay converted / refused on tt-metal's own evidence (§4 NAT-7), re-measured in round 4
+  on the BH Galaxy chip (`fp_model/nat/accept_probe.py`, `r4/results/glx4/accept.jsonl`): untilize_out in tt-metal's
+  1D config returns PCC 0.073 (automatmul's to_layout after the call: 0.99999); a global CB with a worker sender is a
+  TT_FATAL (matmul_device_operation.cpp:1283, the sender must be the prefetcher's DRAM core).
+- **16-row tiles up to 256 rows (NAT-4):** bf16 / bf8 / bf4 activations in 16x32 tiles are read natively by one BANDS
+  band up to 256 rows (batches folded); 8-row tiles stay at M <= 32. A block-float output in 16x32 tiles is packed into
+  64 B-aligned CB slots and written page by page (AMM_OUT_DSTRIDE), the activation's pages read into 64 B-aligned slots
+  (AMM_IN_DSTRIDE) from their buffer's aligned page stride (AMM_IN_PSTRIDE): with 544 B slots the DRAM reads landed
+  misaligned and returned garbage (BH Galaxy, PCC ~0; tt-metal's sender uses the DRAM-aligned tile size the same way).
+  The 2D / 1D / ROWS programs and the kept 2D rule never take 16-row tiles (32-row programs).
+- **L1-weight 1D pricing (L1W).** The first L1-weight price picked pcn 1 / ibw 32 / the tt sender on 64 slices (priced
+  9.78, measured 13.5; ABBA 1.014 of tt-metal's 13.31). Two mechanisms the L1 path lacked, both from existing terms:
+  the L1 banks' responses' busiest NoC0 link per K block (`cost1d::l1_resp_link_us`; placement-blind bank map, routes
+  east then south: 80 B/clk demanded at pcn 1, over-subscribed) and, while it is over-subscribed, the box's NoC1
+  landings (the in0 multicast and the in0 pages into the sender) slowed to LINK_B / 2 inside the slices' in1 windows
+  (§2.18 N6 / P5g: slowed multicasts landed at 26.6-30.8 B/clk; the sender-tile page landing assumed the same NIU path
+  [A]); and the L1 weight's bytes as NoC, not DRAM, activity in the clock fixed point. The pick moves to pcn 2 (first
+  ibw 16 / the amm sender, the sweep's measured best 9.30 us, `r4/results/glx4`; on the final tree ibw 32 / the tt
+  sender, sustained 9.92 against the sweep's best 9.72, `r4/results/glx5`): interleaved ABBA against tt-metal's best
+  (1D 12 x 2, ibw 8, pcn 3, 13.28 us) 0.7517 [0.7511, 0.7523]. Not
+  fully derived: pcn 1 / ibw 32 is still priced 10.2 against 12.3-13.5 measured (§4 NAT-16).
+- **Sub-device 1D pricing (NAT-17).** On a sub-device the DRAM-interleaved weight's tile-by-tile reads from the 8 DRAM
+  doors all cross into one rectangle: the 1D price now applies the L1W pair to them (`cost1d::resp_link_priced`: an L1
+  weight, or a DRAM-interleaved weight on a sub-device). The door of a slice's tile (k, c) is EP_NOC0[(k Nt + c) % 8]
+  (the interleaved page rotation), averaged over the 8 k phases; the busiest NoC0 response link into the rectangle
+  (east then south from the door, the rectangle's die rows from the view's origin: Geo `oy`) bounds the block's read
+  (`in1_block_us` = max(channel, link)), and the box's NoC1 landings are contended while that link is over-subscribed.
+  The pick moves from pcn 2 / ibw 8 (32 slices) to
+  pcn 4 / ibw 16 (16 slices), within 1 % of the sweep's best; ABBA 1.0082 -> 0.9691 of tt-metal (§4 NAT-17).
+
+### 2.25 The in-place weight reader: issue cost, door per-response gap, own-piece waits (ISR, 2026-12-04)
+
+(Numbered 2.24 on tcheda/automatmul-isr / -isr6 / -isr7; renumbered when merged next to NAT's §2.24. The ISR entries'
+cross-references (§0.1, §1.2, §2.3, §4 ISR-*) were updated to §2.25 on tcheda/automatmul-int; a "§2.24" left in an
+ISR text means this section.)
 
 The in-place DRAM-sharded / interleaved weight (`_sharded_strips`: 4 strips per bank, one request per strip row of
 1-5 tiles) lost to tt-metal's DRAM-sharded reader by up to 1.5x (CMP §4 loss A: l8_qkv 23.64 vs 15.66 us P). The
@@ -5372,6 +5674,188 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **IO-1: native bf8 / bf4 output.** CLOSED (NAT, §2.24): packed from Dst in 32x32 tiles; tiny tiles / with a bias still
+  converted (NAT-5). Original note: 31 surveyed rows ask a bf8 output; matmul_io packs bf16 and typecasts (one more
+  op; cost in SUPPORT_MATRIX.md "Costs"). Native: the output CB in Bfp8_b and the writers' page size from
+  `tile_size(Bfp8_b, th x 32)` (1088 B at 32 rows; 544 / 272 B at 16 / 8 rows are not 64 B multiples, so DRAM pages
+  are padded: the BANDS / ROWS / GATHER writers' contiguous multi-tile writes must step by the aligned page), and
+  `out_scale` / `out_tile_bytes` in both cost models (`_hw.out_scale`). Probe: the conversion's measured cost at decode
+  against the bytes it saves the next op.
+- **IO-2: fused bias.** 7 rows (gpt-oss). matmul_io adds it after the call (`ttnn.add`, plus the activation).
+  Native: a bias row CB added to Dst before the epilogue (BANDS: after all of K; 2D / 1D: last K block, as tt-metal's
+  `FUSE_BIAS`), priced as one more unpack per output tile.
+- **IO-3: bf8 activations unpacked directly.** CLOSED (NAT, §2.24): bf8 / bf4 / fp32 unpacked as given (32x32 tiles).
+  Original note: 17 rows feed bf8 activations; matmul_io typecasts them to bf16 first,
+  which doubles the activation bytes the kernels then read. Native: in0 CBs in Bfp8_b (the activation senders move
+  1088 B tiles; the multicast chunking is in bytes) and the cost models' activation bytes from the input dtype.
+- **IO-4: tiny-tile retile.** ttnn's device untilize returns wrong data for 8x32 and 32x16 tiles (main 21a3626,
+  `fp_model/io/dbg_tiles.py` on a BH Galaxy chip, 2026-12-01: to_torch of the tensor is right, to_layout(ROW_MAJOR)
+  of it is not; 16x32 is exact). So 8x32 inputs above M = 32 (or without an 8-row plan) and 32x16 inputs are refused,
+  not converted. Fix in ttnn (untilize for 8-row / 16-wide tiles), then let matmul_io retile them.
+- **IO-6: test_automatmul_ccl segfaults in one pytest process** CLOSED (NAT, §2.24): id(device)-keyed test weight caches
+  returned a closed device's weight (a dangling mesh pointer in the call); caches now live as long as the test's device,
+  and the collective calls check the weight's mesh id against the input's (ValueError). Original note: (QB2, 2026-12-02): 25 cases pass, then a segfault
+  inside `matmul_reduce_scatter` at op=down-S=1024-priced; one process per case is 49 / 49. Not compared yet with the
+  base tree in one process (no such run exists; the release ran ccl per case). Probe: the same single-process run on
+  origin/tcheda/automatmul (GCL).
+- **NAT-1: fused bias, what is left.** Fused (§2.24, NAT round 2): a row bias in any float dtype (bf16 / bf8 / bf4 /
+  fp32: its CB format), interleaved or sharded (read through its TensorAccessor), with any output placement, in BANDS /
+  GATHER / 2D / 1D, on prepared, in-place and tile-by-tile weights. Not fused: ROWS (the planner adds bias_add_us and
+  picks another mode when it is cheaper; ROWS shares astream_out / compute.cpp with BANDS, its builder needs the bias
+  CB, args and io slot), SwiGLU (tt-metal has no fused SwiGLU), a full [M, N] bias (tt-metal adds it separately too).
+- **NAT-9: l70_qkv in place is 1.15x tt-metal** (§2.24): the in-place interleaved read of a weight with 5 tile columns
+  per bank (N = 1280) runs 64 % slower than BANDS' price (the strips' rate). ISR's division-free in-place row reader
+  (tcheda/automatmul-isr b6957ea735d) measured 0.810 of tt there on a Galaxy: not duplicated here. 1D at one row tile
+  (tt-metal's best config for it) was tried as a decode candidate and not enabled (NAT-8: its price does not order it
+  against BANDS reliably).
+- **NAT-2: transpose_a. CLOSED (round 4, §2.24):** read in place by 1D / 2D (swapped tt-sender strides, AMM_IN0_TR);
+  a sharded / tiny-tile / batched transposed input is still transposed first (as tt-metal's MC / DS / BHS). Original
+  note: transpose_a (tt-metal accepts it on BH, round 3). transpose_b on a plain DRAM-interleaved [N, K] weight is read in place (round 2: swapped tile
+  strides, AMM_IN1_TR). transpose_a still runs ttnn.transpose per call (tt-metal reads it natively in 1D / 2D /
+  reuse: the in0 readers' tile index swap and an in0 tile transpose in compute).
+- **NAT-3: batched weights [B, K, N]: the batched mode (round 3).** A weight [..., B, K, N] (DRAM interleaved, or
+  DRAM height-sharded by batch) is read in place (WeightLayout batch, il); input batch b meets matrix b (matmul_io
+  does not fold). Program (mm2d_program build_batched_program, an Automatmul2DChunk with bq / bg): core i = g s + x
+  (s = Nt / pcn column parts, bg batch groups) computes columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq),
+  every core its own in0 sender (automatmul's, SKIP_MCAST, AMM_NOB = bq: batch j's rows j Mt Kt pages on; a sharded
+  activation through its TensorAccessor, AMM_IN0_ACC) and its own in1 sender-writer (tile by tile with tt-metal's batch
+  loop: KtNt / MtNt per batch, bcast_B 0), both one block ahead in three slots (AMM_IN1_PIPE / IN0_NSLOT 3, NAT-15);
+  compute runs one phase per batch (XRS_NPH). No multicast. Priced (cost2d::plan_batched, C++ only): per K block the
+  slowest of the in1 block (C_ISS1_BLK + C_REQ1_ALONE per request), the in0 pages and the compute; per batch the last
+  block's compute, the activation and the output write; one first read latency per core; the cores against the DRAM
+  channels (a weight height-sharded by batch: the min(8, G) banks its groups read at once, NAT-14) and, for an
+  activation L1-sharded on a few cores, those cores' serving (NAT-14); period() for the launch.
+  Measured: NAT_HANDOVER §8 (`fp_model/nat/bt_probe.py`, `bhs_probe.py`, `bmm_probe.py`). Not native: a fused bias;
+  SwiGLU.
+- **NAT-13: a sharded activation in the batched mode: CLOSED (round 3).** tt-metal's in0 sender with SKIP_MCAST is
+  still not readable by GRD's launch check (program_mcasts skips SKIP_MCAST only for automatmul's own senders; the
+  guard is GRD's, unchanged here), so automatmul's own sender reads a sharded activation through its TensorAccessor
+  (AMM_IN0_ACC): DeepSeek's L1 height-sharded wkv_b input is read in place.
+- **NAT-14: tt-metal's batched DRAM-sharded I/O: CLOSED (round 3).** The weight height-sharded by batch (WeightLayout
+  bpb: whole batches per bank) and the L1 height-sharded activation / output are read and written in place. Two
+  mechanisms the interleaved price missed, both priced from existing constants: a batch lives in one bank and a group
+  reads its batches one after another, so min(8, G) channels serve the weight at once; and the activation's few shard
+  cores serve every column core's reads one at a time (noc::T_SVC_L1 + the response's flits per 2 KB page): with
+  s = Nt / pcn > 1 that serving, not DRAM, sets the time (128-head wkv_b2: pcn 1 measured 103 us, pcn 4 30 us).
+  The experts shape on this I/O (B 4 padded to 8 banks) stays bank-bound (one 17.6 MB batch per bank, ~670 us);
+  tt-metal refuses it.
+- **NAT-4: weights read in place, what is left. CLOSED for L1 and fp32 weights (round 4, §2.24):** L1 interleaved /
+  WIDTH / BLOCK_SHARDED and float32 weights are read tile by tile in place; an L1 HEIGHT_SHARDED weight is refused
+  (tt-metal refuses it; automatmul's read of one gave PCC 0.017). Original note: DRAM interleaved with any N and [N, K] are read in place (round 2);
+  L1-resident weights (the same TensorAccessor read works; the read is priced only for DRAM banks), fp32 weights (a
+  WeightDtype and its unpack / compute cycles) and DRAM height-sharded / ND weights (batched, NAT-3) need prepare_weight.
+- **NAT-5: block-float activations in tiny tiles. Round 4: native in 16x32 tiles at M <= 32 (one batch)**, the BANDS
+  tiny-tile reader stepping by the buffer's aligned page size (§2.24). Still not native: block-float 16x32 above M = 32
+  or with batch dims (tt-metal's 2D / 1D / reuse take 16-row in0 tiles; automatmul's 1D / 2D programs are 32-row only),
+  refused rather than typecast (the typecast returns wrong data); bf16 16x32 above M = 32 is converted to 32x32 tiles
+  (to_layout). Native for both: 16-row tiles in the 1D / 2D programs (in0 / out CB tile dims, matmul_block instead of the
+  row loop, the planner's Mt in 16-row tiles). Original note: tt-metal accepts bf8 in 16x32 tiles on BH (8x32: refused; bf4
+  16x32: runs at PCC 0.985). automatmul converted them with ttnn::typecast to bf16, which returned wrong data (PCC
+  0.02 / NaN on a BH Galaxy chip): refused since round 3 (ValueError). Native needs the tiny-tile BANDS plans to read
+  544 / 272 B block-float pages (not 64 B aligned: the readers' bank strides assume aligned tiles).
+- **NAT-6: fused selu / softplus: native (round 3);** priced from their measured pack-thread cycles (act_probe,
+  test_act_selu_softplus_cycles, QB2: tt-metal's forms run the whole tile whatever the rows: selu 1399, softplus 876
+  cycles per tile) in ACT_AB (C++ and _pyref).
+  fp8_e4m3 / mx formats: not tt-native on BH (no tiled tensor of them: round 3 evidence above).
+- **NAT-7: untilize_out and the prefetcher; sub_device_id native (round 4, §2.24).** sub_device_id plans and runs on
+  the sub-device's rectangle (1D / 2D). untilize_out and global_cb stay as below (evidence re-run in round 4:
+  `fp_model/nat/accept_probe.py`). Original note: tt-metal's untilize_out returns wrong data on BH (PCC 0.07, round 3),
+  so automatmul's conversion (to_layout after the call) is the only correct path. global_cb: tt-metal refuses a
+  worker-sender global CB; its DRAM-prefetcher path (BH models run use_prefetcher=False) not established. sub_device_id:
+  accepted by tt-metal on BH, refused by automatmul (its plans use the whole grid: planning inside a sub-device's core
+  range is the change).
+- **NAT-8: the NAT paths' assumed terms, measured** (round 2, `fp_model/nat/nat8_probe.py`, QB2 qb2-120-p04t03,
+  tree 243e614c3c6, `fp_model/nat/results/qb2_n8/probe.jsonl`: paired whole-call differences, one feature toggled):
+  - the fused bias pass (BANDS M 32 / 1D M 128 / 2D M 1024 at K 2880, N 4096): measured +0.80 / +1.24 / +0.02 us
+    sustained against +0.47 / +0.45 / +0.45 priced. Within 0.8 us of the call (0.6-3 %); constants kept.
+  - the native 2D route's sharded input (M 1024, K = N = 2048, L1 output, against L1 interleaved: 61.5 us measured,
+    59.7 priced): height-sharded 8 cores +0.2 us (priced +0.4), block COL_MAJOR 4 x 8 +0.9, block ROW_MAJOR 8 x 4 +4.0,
+    **width-sharded 8 cores +9.9** (priced +0.4). The page issue cost assumption holds (height / COL_MAJOR); the shard
+    core's port is under-priced where every in0 sender reads the same shard core for a K block (width shards, and
+    block shards with one K column per sender row): NAT-10.
+  - sharded output writes (L1 interleaved input): block 8 x 4 -0.1 us (priced 0), **height-sharded 8 cores +16.6**
+    (priced 0): every core of a grid row writes into the same output shard core (destination sharing): NAT-10.
+  - the tile-by-tile weight read (il / trb): 1D within -5 / +2 % of its price (M 32 / 128); 2D over-priced 20-28 % at
+    M 32 / 128 (so the planner keeps 1D there, which is also faster) and under-priced 6 % (N 4160) / 10 % ([N, K]) at
+    M 1024 (the [N, K] path's matmul_block, priced with the row loop's cycles).
+  - 1D at one row tile against BANDS (M 32; K x N 2560 x 4160, 4096 x 14336, 4096 x 2048, 2560 x 4096; L1 and DRAM io):
+    1D measured 0.2 us faster (4096 x 14336) to 2.8 us slower than BANDS; 1D's price within -0.25 / +1.8 us, BANDS'
+    within -0.9 / +0.6 us of the measurement. Too close for the prices to order them: not enabled (§2.24 round 2).
+- **NAT-10: shard-core port sharing in the native 2D route. Round 4 data, not closed** (BH Galaxy a09u08, 75 W,
+  `fp_model/nat/r4/price_probe.py` n10in / n10out, `r4/results/glx4/price.jsonl`; M 1024, K = N = 2048 bf8, plan 2D):
+  input side: L1 interleaved in 76.9 us (priced 75.6, 88 cores); width-sharded on 4 / 8 / 16 / 32 cores and block 8 x 4
+  / 4 x 8: the native 2D plan (tt sender, transposed, 64 cores, ibw 4) priced 104.5 for every shard count, measured
+  104.2 / 100.0 / 98.6 / 97.9 / 97.4 / 97.3: within 0-7 % above the measurement, the shard count's effect (6 % from 4 to
+  32 shard cores, the port share) not in the price but the plan is the same one, so the pick does not move. Output side
+  (L1 interleaved in, height-sharded out on 4 / 8 / 16 cores): priced 77.7 / 75.6 / 75.6, measured 102.9 / 100.0 /
+  93.3 (+20-33 %): the writers of a grid row into one shard core. Port time alone (the shard's bytes at LINK_B) is 8-15
+  us of the 16-26 us excess; the rest is the writers' per-subblock write barriers queueing at the shared destination
+  (not derived: needs per-writer stamps of the barrier waits). It does not move a pick (2D is the only native plan for
+  these outputs; tt-metal refuses height-sharded outputs at M 512+, §2.24 round 2). Original note: the in0 senders reading one
+  shard core per K block (in0_shard_cap prices a per-sender share of LINK_B_CLK, which the measured +9.9 us shows is not
+  the binding term) and the writers of a grid row into one output shard core. Price both as a per-K-block (per output
+  block) port-time term: the bytes one shard core serves (receives) per block over LINK_B_CLK x f, in the in0 (writer)
+  critical path; then re-measure with the probe. tt-metal comparison for height-sharded outputs is not in the CMP yet.
+- **NAT-11: the [N, K] read's bank convoy. CLOSED (round 3).** trb_n2k_m32 (M 32, K 2048, N 7168) ran 52.2 us against
+  43.2 priced (Galaxy). Not the compute: with the matmul dropped (AMM_DEBUG=SKIPMM=1) the old path ran the same, so it
+  was data movement. With Kt % 8 == 0, tile (k, n) of an [N, K] weight is page n Kt + k in bank k % 8: one K row of
+  every column sits in one bank, and the stock read walks the block row by row, so every sender sent its pcn requests
+  for row k to the same bank at the same time, then all moved to the next bank (tt-metal's 1D does the same). The
+  block is now read column by column (AMM_IN1_COLREAD: consecutive K rows, consecutive banks; same CB placement).
+  Measured on the Galaxy (`fp_model/nat/trb_probe.py`, `results/glx_trb`): 44.4 us at the planner's 1D ibw 8 / 45
+  cores (priced 43.2), 43.5 at ibw 16; tt-metal's best 1D on the same [N, K] weight 47.2 (ibw 16, 120 cores): 0.94.
+  trb_m32 (pcn 1, no convoy) 33.0 vs tt 33.3. The pricing (page-map bank loads per K block) was right once the order
+  was; the matmul_block path costs nothing visible at M 32.
+- **NAT-12: 1D's core count for a tile-by-tile read. Round 4: the pick is the measured best** (BH Galaxy a09u08,
+  `price_probe.py` n12, forced AMM_1D_PCN): M 32, K 5120, N 31040: the pick (97 cores, ibw 16) 446.2 us, every forced
+  slice width 452-474; N 62080: the pick (97 cores, pcn 20) 885.8, forced 886.9 (the same configuration) to 915.2. The
+  price is 2-4 % under the measurement and nearly flat (869-879) where the measurement spreads 3 %; the 47-core pick of
+  round 2 came from the tie rule, which the even bank spread for [K, N] avoids. The residual spread does not follow the
+  core count monotonically (54 cores 915, 61 902, 70 903, 81 915, 89 897, 97 886, 108 910, 115 901): run-to-run and
+  ibw effects of the same size, so no core-count mechanism is priced. Original note: The 62080-column head
+  (M 32, K 5120, il) priced 867.8 us at 97 cores and 867.0 at 47 (0.1 % apart: the 1D tie rule then prefers fewer
+  slices); measured 878.8 vs 925.7 on the same Galaxy chip (5 %). More cores issue the tile requests in parallel; the
+  per-core request term (nreq_max x C_REQ_IN1) is not the binding one in either price. Measure the issue rate per
+  core for one-tile requests at 40-100 cores and price it; until then cost1d keeps the even bank spread for [K, N]
+  (which picked 97 cores) and uses the page-map bank loads only for [N, K].
+
+- **NAT-15 residual (round 4): analysed, not landed.** Galaxy re-measurement after the round-3 kernel fix
+  (`r4/results/glx2/bmm.jsonl`): every batched row below tt-metal (wkv_b1 0.88 / 0.87, wkv_b2 0.92 / 0.96, 128-head
+  0.91 / 0.59, experts 0.79 / 0.61, interleaved / tt's batched DRAM-sharded I/O). The price's flatness across core
+  counts: a per-core event model of the three RISC loops in kernel order (`fp_model/nat/r4/an/batched_model2.py`, from
+  existing constants: the in1 reader's serial issue -> barrier -> push and its per-batch output write with a full ack
+  per subblock, the partials reload, the activation's NoC1 row link, read-ahead taken only when compute has freed the
+  slot) cuts the residual from median / max 0.16 / 1.0 to 0.08 / 0.29 on QB2 bt8 and 0.17 / 1.0 to 0.08 / 0.33 on the
+  Galaxy (bt7 the same). Picks: wkv_b1 +12 -> +9 % of the measured best, wkv_b2_all +8 -> +4 %, wkv_b2 unchanged, but
+  experts4_gu +0 -> +12 % (it measures 202 -> 234 us as ibw grows, which no existing term explains: request-queue depth
+  or DRAM row locality). Not landed while it regresses a shape; the C++ port (236 lines, plan_batched only) is in
+  `fp_model/nat/r4/an/plan_batched_nat16.diff`. Measurements that would settle it: experts G4 ibw 1 vs 15 with
+  AMM_SKIP_MM (data movement or not), then the block issue split around a barrier (queue depth vs locality); stamps of
+  the in0 prefetch taken / skipped and issue -> barrier cycles on wkv_b2 pcn4 G1 ibw1. Original note (round 3): Mechanism: the stock in1 read (and the in0 sender with two
+  slots) waited for each block's reads before issuing the next, one read latency per block (L_RD_IN1 / L_PAGE_DRAM),
+  during which the core had nothing at the channels; with every core on the same block schedule the channels idled
+  with it. Measured: per extra K block +0.23-0.34 us on wkv_b2 / 128-head wkv_b2 (ibw 2 vs 4, the old kernel), the
+  pick (smallest ibw, priced without that latency) 3-13 % above the best. Kernel fix: both readers one block ahead
+  in three slots, across batches too (AMM_IN1_PIPE, IN0_NSLOT 3); the price drops the per-batch latency (one per core).
+  QB2 after (`results/qb2_bt9`): wkv_b2 7.57 vs tt 8.45 (0.90), 128-head 38.0 vs 41.8 (0.91), wkv_b1 9.43 vs 10.49
+  (0.90). Residual: the price is flat across core counts where the measurement is not (wkv_b1: 64 cores 8.1 us, 16
+  cores 10.8, both priced ~6.8: the cores' own request streams and the channel time add rather than overlap there;
+  not derived), so the pick is within 0-16 % of the measured best, all below tt-metal.
+- **NAT-16: the L1-weight 1D price, what is left (round 4).** With the response-link and contended-landing terms
+  (§2.24 round 4 L1W) the pick is the measured best, but pcn 1 / ibw 32 / tt (64 slices, 64 KB in0 blocks, a 12 x 6 box)
+  is still priced 10.2 against 12.3-13.5 measured (the same plan 12.3 and 13.5 in one session), and the pcn 1 amm rows
+  are priced 1.6-1.9 us over. Measurement: stamps of the per-block read barrier, credit wait, multicast flush and flag
+  of the tt chain from (11, 5) into the 12 x 6 box with and without the slices' 32-tile L1 reads, and at 12 x 3.
+- **NAT-17: sub_device_id decode near tie.** CLOSED (round 4, §2.24 round 4 sub-device 1D price). Before: sub84_m32 (8 x 4
+  sub-device at (0, 0), M 32, K = N = 2048 bf8) picked 1D pcn 2 / ibw 8 / tt on 32 slices, priced 14.8 against 17.86
+  measured, interleaved ABBA 1.0082 [1.0063, 1.0101] of tt-metal's 1D 8 x 2 / pcn 4 (17.74). After (1b081c938ad): the
+  pick is pcn 4 / ibw 16 / tt on 16 slices, 17.24-17.26 us against the sweep's best 17.10 (pcn 4 / ibw 8; 1 %), ABBA
+  **0.9691 [0.9690, 0.9693]**; the CMP sub-device cells 0.91-0.97 (`r4/results/glx6`). What is left: the 1D price on a
+  sub-device is still 8-12 % under its measurement, flat across the plans (the pick does not depend on it).
+- **IO-5: in-place reads of any interleaved weight.** CLOSED (NAT round 2, §2.24): a DRAM-interleaved weight with
+  ceil(N/32) % 8 != 0 (Qwen3.8 GDN N = 4120 / 4160, the 62080-column head) and a plain [N, K] weight with transpose_b
+  (DeepSeek) are read in place tile by tile through the weight's TensorAccessor (1D / 2D: tt-metal's own read).
+
 - **GRD-1 (2026-12-02): K6 inside one broadcast chain is not enforced.** The ISA rule names "another broadcast ... from
   any initiator", which includes a chain's own previous transaction; its mitigation is to have every broadcast
   acknowledged before an unlinked one starts. The 2D / 1D / CCL in0 and in1 senders meet it: a block waits for every
@@ -6069,9 +6553,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
-- **ISR-1 (resolved by the per-program VC map, §2.24 "ISR-1 decision"; the text below is the first round's state)**
+- **ISR-1 (resolved by the per-program VC map, §2.25 "ISR-1 decision"; the text below is the first round's state)**
   **bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1).** With
-  the issue loop fixed (§2.24) the bank queues are deep and g31_qkv_sl P1c1k1 runs bank 0 (door (0,11)) 3-4 us behind the
+  the issue loop fixed (§2.25) the bank queues are deep and g31_qkv_sl P1c1k1 runs bank 0 (door (0,11)) 3-4 us behind the
   other banks (its readers' requests pass door 4's router on VC 0). Measured fixes (kernel A/B, p03t08): VC (bank & 3) ^
   (bank >> 2) 29.40 -> 27.30 us, bank 4 alone on VC 1 27.29, 2-4 blocks in flight 27.18-27.32; each costs 0.5-6 % on
   other cases (g31_qkv_full, l8_gateup, l8_o, q27_lmh, q27_gateup). The same coupling is CMP's loss D on the heads
@@ -6087,12 +6571,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   under-prices both, c1 by 1.2 us (q27_o c1 12.38 vs 10.79). Profile (`fp_model/isr/out/prof_p*`): the c1 output
   writes end 1.6 us after the weight stream (c2 1.0). The price now picks c2 for l8_o / ttt8_wo (wins); the c1 tail term
   is open.
-- **ISR-5 (resolved round 3, §2.24 "ISR-5 decision": the output writes' NoC1 routes; written on NoC0 now and priced on
+- **ISR-5 (resolved round 3, §2.25 "ISR-5 decision": the output writes' NoC1 routes; written on NoC0 now and priced on
   their routes; the text below is the second round's state): the cost of decoupling a benign pair.** door_vcs costs +0.2-0.6 us on c1 / c2 plans where bank 0 / 4's
-  shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.24). The profiler cannot see it (zones
+  shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.25). The profiler cannot see it (zones
   invert it). Hypothesis: with the pair coupled, bank 4's farthest readers finish 4-6 us early and their output writes
   leave before the last blocks, shortening the final write burst. Pricing it needs the output tail per member.
-- **ISR-6 (resolved round 5, §2.24 "ISR-6 decision": link credit saturation by three standing request queues on
+- **ISR-6 (resolved round 5, §2.25 "ISR-6 decision": link credit saturation by three standing request queues on
   the row a door's responses use; the text below is the round 3-4 state): a door row's reader chain under c3 (request-path
   round robin).** On Galaxy
   bh-glx-120-d09u02 chip 0 (130 W, fw 19.17.1.0) the planner picks c3 for q27_gateup / g31_gateup (priced within 0.2
@@ -6117,12 +6601,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   66.7 (bank 2's: 62.9-67.3): no VC map removes it. Reading: column 9's door backlogs back bank 6's requests up into row
   9, which bank 2's row requests share; a request-network congestion chain, not a single-VC head-of-line. The 4-reader-
   per-input request model (REQ_TREE) and REQ_HOL with door_vcs both fail to reproduce it (offline, not landed). Open.
-- **ISR-7 (closed round 5, §2.24 ISR-7): the 2D output writes' door-row head-of-line on one VC (kernel: banks 4-7 on
+- **ISR-7 (closed round 5, §2.25 ISR-7): the 2D output writes' door-row head-of-line on one VC (kernel: banks 4-7 on
   VC 3) and their price on the routes; the K loop was priced right (round 4's write stamp sat at the in1 receive).**
-- **ISR-7a (landed round 5, §2.24 ISR-7 "ISR-7a"): the 2D output's busiest link priced at its own rate.** The link rule
+- **ISR-7a (landed round 5, §2.25 ISR-7 "ISR-7a"): the 2D output's busiest link priced at its own rate.** The link rule
   priced the busiest link's pages at the door's 45.8 cycles; a link passes one 2 KB page per 33 flit-cycles plus the
   wormhole merge bubbles upstream, 41.0 measured (WR_LINK_CYC). Open residue: the 2D / 1D clock at small M (k512 M=256)
-  and the transposed small-grid K loop (tiny M=1024): §2.24 ISR-7a.
+  and the transposed small-grid K loop (tiny M=1024): §2.25 ISR-7a.
 - **ISR-7c (open, proposal for the user): each die's own contour without user action.** Today the contour is chosen
   once per device in C++ `die_contour.cpp` `new_device` (first automatmul call / prepare on that device): AMM_DIE_CONTOUR,
   else the cache `~/.cache/automatmul/contour_<chip id>.json` (`clk::resolve`, checked against the firmware bundle and
@@ -6148,7 +6632,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   cycles per block (a partial row: 154 pages), rows 2-4 10.5 k, rows 5-10 14.5-16 k; l70_ff1_p2k (a07u08) rows 2-4
   5.7-9.0 k vs 5-10 9.8-11.3 k; gdn_out M=2048 (a08u02) 8.0-8.3 k vs 10.1-10.3 k; 8-row grids equal within 3 %. The
   model has one timeline (the slowest row's), so a link-bound output phase is priced later than the hardware, whose
-  early rows write during the late rows' K loop (ff2's bf16-Dst saving hidden: §2.24 ISR-7d). Round 7 probe (exabox
+  early rows write during the late rows' K loop (ff2's bf16-Dst saving hidden: §2.25 ISR-7d). Round 7 probe (exabox
   258371, a08u02, `isr7/lab/rowdrift.py` on fp/dm_lab's dm_read.cpp; 10 column-0 NoC1 readers with ff2's 182-page
   blocks, all reading at once): every row reads at 104-114 cycles per page, alone (in0_full) and with each added
   traffic of the K loop: the in1 strip readers prepared or in place, on logical row 0 (a NoC0 DRAM-endpoint row) or

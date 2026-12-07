@@ -393,9 +393,12 @@ def _matmul(a, w, memory_config, output_tensor, plan, act, odt="bf16"):
     M = _rows(a)
     if a.shape[-1] != w.K:
         raise ValueError(f"input K = {a.shape[-1]} does not match weight K = {w.K}")
-    if a.dtype != ttnn.bfloat16 or a.layout != ttnn.TILE_LAYOUT:
-        raise ValueError("input must be bfloat16 in TILE layout")
+    if a.layout != ttnn.TILE_LAYOUT:
+        raise ValueError("input must be in TILE layout")
+    w.idt = odt_name(a.dtype)  # bf16 / fp32 / bf8 / bf4: unpacked as given (NAT)
     th = a.tile.tile_shape[0]
+    if th != 32 and (w.idt in ("bf8", "bf4") or w.odt in ("bf8", "bf4")):
+        raise ValueError("block-float inputs and outputs are read / written in 32x32 tiles only")
     if a.tile.tile_shape[1] != 32:
         raise ValueError(f"input tile {a.tile.tile_shape} unsupported (need [8|16|32, 32])")
     if output_tensor is not None:
@@ -413,7 +416,8 @@ def _matmul(a, w, memory_config, output_tensor, plan, act, odt="bf16"):
     io = (a.memory_config().buffer_type == ttnn.BufferType.L1, _o.buffer_type == ttnn.BufferType.L1)
     w.half32 = False
     p, _ = w.plan(M, th=th, force=plan, io=io)
-    if plan is None and th == 32 and M <= 16:
+    # (the 16-row view reads / writes half tiles as contiguous bytes: bf16 / fp32 only, NAT)
+    if plan is None and th == 32 and M <= 16 and w.idt == "bf16" and w.odt in ("bf16", "fp32"):
         # 32-row input tiles at M <= 16: also price the 16-row plan (faces 0-1 of each tile read; F1 item 3) and run the
         # cheaper. The output keeps 32-row tiles, with rows 16-31 left unwritten. On since F1's QB2 check (2026-11-24,
         # 24 cases): PCC identical; traced -0.3 to -1.4 us, but up to +0.18 us on three L1 cases the model misranks (a

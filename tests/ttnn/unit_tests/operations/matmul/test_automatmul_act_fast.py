@@ -95,6 +95,24 @@ def Env(fast=None, rows=None):
 
 
 _W = {}
+_SEEN = set()
+
+# IO-6 (NAT, 2026-12-04): the weight caches below are keyed by id(device). The device / mesh_device fixtures are
+# function-scoped, so in one pytest process a later test's device can be allocated at a closed device's address: the
+# same id() then returned the closed device's prepared weight (freed buffers: a segfault in matmul_reduce_scatter after
+# 25 ccl cases). The cache now lives exactly as long as the test's device: cleared before the device closes.
+@pytest.fixture(autouse=True)
+def _weights_live_with_the_device(device):
+    import os
+
+    log = os.environ.get("AMM_IO6_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(f"{__name__} {id(device)} {'REUSED' if id(device) in _SEEN else 'new'}\n")
+    _SEEN.add(id(device))
+    yield
+    _W.clear()
+
 
 
 def weights(device, K, N, pair=False):
@@ -347,6 +365,17 @@ def test_act_fast_cycles(device):
                 assert 1 < c < 6000, (act, f, rows, c)
             c = per_tile(device, probe_defs(act, f, 0), pack=True) - pack0
             print(f"ACTCYC {act} fast{f} rows32 over_pack {c:.2f}")
+
+
+def test_act_selu_softplus_cycles(device):
+    """NAT round 3: pack-thread cycles per tile of tt-metal's SELU / SOFTPLUS forms (whole tile and faces 0-1), the
+    measurement _hw.ACT_AB's entries for them come from; prints ACTCYC lines"""
+    base = per_tile(device, [])
+    for act in ("selu", "softplus"):
+        full = per_tile(device, probe_defs(act, 0, 0)) - base
+        half = per_tile(device, probe_defs(act, 0, 16)) - base
+        print(f"ACTCYC {act} fast0 rows32 sfpu {full:.2f} rows16 sfpu {half:.2f}")
+        assert 1 < full < 20000, (act, full)
 
 
 @pytest.mark.parametrize("M", [1, 32, 512])

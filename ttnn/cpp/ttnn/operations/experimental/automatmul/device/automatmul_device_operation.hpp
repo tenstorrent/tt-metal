@@ -61,5 +61,6 @@ Tensor automatmul_native_launch(
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
     const std::optional<Tensor>& w2 = std::nullopt,
-    const std::optional<Tensor>& hidden = std::nullopt);
+    const std::optional<Tensor>& hidden = std::nullopt,
+    const std::optional<Tensor>& bias = std::nullopt);
 }  // namespace ttnn::prim

@@ -89,6 +89,9 @@ inline constexpr double C_PACK_ACC = 43.3;
 inline constexpr double C_COPY = 59.0;
 inline constexpr double C_COPY_PASS = 370.0;
 inline constexpr double C_COPY_ACC = 102.0;
+// NAT: a fused bias reads one more tile per output tile (the bias row into SrcB): the SrcA unpack time of a tile,
+// 16 cycles (mm_fast.h, measured for the weight tiles of any format) [A: the SrcB unpack of a bf16 tile taken equal]
+inline constexpr double C_BIAS_UNPACK = 16.0;
 inline constexpr uint32_t DEPTH = 8;
 inline constexpr uint32_t ACT_AHEAD = 2;
 inline constexpr double DRAM_CYC_PER_B = 0.022;

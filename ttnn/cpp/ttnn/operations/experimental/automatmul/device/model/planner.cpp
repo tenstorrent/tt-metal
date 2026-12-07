@@ -13,6 +13,7 @@
 
 #include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
+#include "call_path.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../rows/rows_program.hpp"
 #include "cost_bands.hpp"
@@ -57,6 +58,31 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
     const auto key = std::make_tuple(M, in_l1, out_l1);
     auto it = plans2d_.find(key);
     if (it == plans2d_.end()) {
+        const auto p = plan2d_kw(M, in_l1, out_l1, bound, false, 0, 0);
+        if (!p && bound) {
+            return std::nullopt;  // nothing under the bound (not cached)
+        }
+        it = plans2d_.emplace(key, p).first;
+    }
+    const auto& p = it->second;
+    if (!p || !bound || p->t_us < *bound) {
+        return p;
+    }
+    return std::nullopt;
+}
+
+std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw) {
+    const auto key = std::make_tuple(M, out_l1, in_mh, in_kw);
+    auto it = plans2d_sh_.find(key);
+    if (it == plans2d_sh_.end()) {
+        it = plans2d_sh_.emplace(key, plan2d_kw(M, true, out_l1, std::nullopt, true, in_mh, in_kw)).first;
+    }
+    return it->second;
+}
+
+std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
+                                        uint32_t in_mh, uint32_t in_kw) {
+    {
         const uint32_t Mt = (M + 31) / 32;
         cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
         kw.tr = true;
@@ -66,21 +92,45 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
             const auto g = cost::geometry(w_);
             kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
             kw.out_perm = w_.out_perm;
-            kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out);
+            kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
         }
-        const double osc = hw::out_scale(epi_.act, epi_.fp32_out);  // AutoMatmulWeight.epi_kw
+        const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
         if (hw::is_pair(epi_.act) || osc != 1.0) {
             kw.pair = hw::is_pair(epi_.act);
             kw.oscale = osc;
             kw.ocb = uint32_t(2048 * osc);
         }
+        kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
+        kw.tt_only = tt_only;
+        kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+        kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
+        kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
+        kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
+        kw.bpb = w_.bpb;  // NAT-14
+        kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
+        kw.l1shr = w_.l1_shr;
+        kw.l1shc = w_.l1_shc;
+        kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
-        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1},
-                                    {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
-        if (!r && bound) {
-            return std::nullopt;  // nothing under the bound (not cached)
+        if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
+            const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
+                                                {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
+            if (!b) {
+                return std::nullopt;
+            }
+            PlanC q;
+            q.mode = "2D";
+            q.t_us = b->first;
+            q.tile_h = 32;
+            q.Mt = Mt;
+            q.blocks = 1;
+            q.P = 0;
+            q.chunks = {b->second};
+            return q;
         }
+        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw},
+                                    {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
         std::optional<PlanC> p;
         if (r) {
             PlanC q;
@@ -93,18 +143,13 @@ std::optional<PlanC> Planner::plan2d(uint32_t M, bool in_l1, bool out_l1, std::o
             q.chunks = r->second;
             p = q;
         }
-        it = plans2d_.emplace(key, p).first;
-    }
-    const auto& p = it->second;
-    if (!p || !bound || p->t_us < *bound) {
         return p;
     }
-    return std::nullopt;
 }
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
     const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::MT_MIN <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1) {
+    if (!(cost1d::mt_min(w_, epi_.tra) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1);
@@ -138,7 +183,10 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
 std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     Epilogue e;
     e.act = epi_.act;
-    e.fp32_out = epi_.fp32_out;
+    e.odt = epi_.odt;
+    e.idt = epi_.idt;
+    e.bias = epi_.bias;
+    e.bdt = epi_.bdt;
     const auto sh = rows::shape(w_, e, M, cb_room_);
     if (!sh) {
         return std::nullopt;
@@ -159,7 +207,9 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
 
 std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound) {
     std::vector<PlanC> out;
-    auto p2 = plan2d(M, in_l1, out_l1, bound < INF ? std::optional<double>(bound) : std::nullopt);
+    // (NAT-4: the 2D / 1D / ROWS programs read 32-row tiles only; 16-row tiles above M = 32 are BANDS's)
+    auto p2 = (th && *th != 32) ? std::nullopt
+                                : plan2d(M, in_l1, out_l1, bound < INF ? std::optional<double>(bound) : std::nullopt);
     if (p2) {
         out.push_back(*p2);
     }
@@ -174,10 +224,19 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if (!th || *th == 32) {
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
+        }
+    }
+    if (epi_.bias) {  // NAT: ROWS adds a bias after the call (BANDS / GATHER / 2D / 1D fuse it; not with SwiGLU)
+        const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
+        const bool fuses = !hw::is_pair(epi_.act);
+        for (auto& p : out) {
+            if (!((p.mode == "2D" || p.mode == "1D") && fuses)) {
+                p.t_us += bias_add_us(M, out_N, epi_.odt);
+            }
         }
     }
     return out;
@@ -188,6 +247,16 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const std::string* fs = std::get_if<std::string>(&force);
     const uint32_t* fP = std::get_if<uint32_t>(&force);
     const bool fnone = std::holds_alternative<std::monostate>(force);
+    // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
+    // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
+    const bool tiles_only = w_.il || epi_.tra || w_.subdev;
+    if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
+        throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
+                                          : "transpose_a / a sub-device: 1D / 2D plans only");
+    }
+    if (tiles_only && th && *th != 32) {
+        throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
+    }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt);
         if (!p || (th && *th != 32)) {
@@ -198,8 +267,10 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (th && *th != 8 && *th != 16 && *th != 32) {
         throw std::invalid_argument("unsupported activation tile height");
     }
-    if (th && (*th == 8 || *th == 16) && M > 32) {
-        throw std::invalid_argument("tiny tiles above M = 32");
+    // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M; 8-row tiles'
+    // plans need M <= 32)
+    if (th && ((*th == 8 && M > 32) || (*th == 16 && M > BANDS_MAX_M))) {
+        throw std::invalid_argument("tiny tiles above M = 32 (8-row) / 256 (16-row)");
     }
     if (fs && *fs == "ROWS") {
         auto p = rows(M, in_l1, out_l1);
@@ -238,8 +309,11 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::vector<Job> jobs;
     Epilogue e;
     e.act = epi_.act;
-    e.fp32_out = epi_.fp32_out;
-    if (!fnone || M <= BANDS_MAX_M) {
+    e.odt = epi_.odt;
+    e.idt = epi_.idt;
+    e.bias = epi_.bias;
+    e.bdt = epi_.bdt;
+    if ((!fnone || M <= BANDS_MAX_M) && !tiles_only) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
             if (fP && P != *fP) {
@@ -295,7 +369,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     }
     std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.lb < b.lb; });
     double best = INF;
-    bool others = others0;
+    bool others = others0 || (tiles_only && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
     for (size_t i = 0; i < jobs.size(); ++i) {
@@ -349,7 +423,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         }
     }
     PlanC pick = cands[pk];
-    if (fnone && M > 32 && pick.mode == "BANDS" && pick.ks == 1 && Mt32 <= w_.gy && w_.Nt <= w_.gx) {  // kept rule (M bands only, QKV)
+    if (fnone && M > 32 && (!th || *th == 32) && pick.mode == "BANDS" && pick.ks == 1 && Mt32 <= w_.gy &&
+        w_.Nt <= w_.gx) {  // (NAT-4: not for 16-row tiles, which only BANDS reads)  // kept rule (M bands only, QKV)
         auto p2 = plan2d(M, in_l1, out_l1, std::nullopt);
         if (p2 && p2->chunks.size() == 1 && p2->chunks[0].cfg.pcm == 1 && p2->chunks[0].cfg.pcn == 1) {
             bool in = false;

@@ -25,6 +25,7 @@
 
 #include "ccl_ops.hpp"
 #include "device/automatmul_weight_layout.hpp"
+#include "native_matmul.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -45,7 +46,7 @@ std::pair<Tensor, AutomatmulLayout> automatmul_prepare_swiglu_weight(
 std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
     const std::string& fidelity, bool pairs, uint32_t n_half);
-AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity);
+AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed = false);
 
 Tensor automatmul_matmul(
     const Tensor& a,
@@ -57,7 +58,10 @@ Tensor automatmul_matmul(
     const std::optional<Tensor>& output_tensor,
     const std::optional<std::string>& plan,
     const std::string& kernel_dir,
-    bool arg_tables);
+    bool arg_tables,
+    const std::optional<Tensor>& bias,
+    bool transpose_a,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);  // NAT-4
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,

@@ -41,7 +41,6 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr uint32_t L1_BUDGET5 = 1400 * 1024, L1_CB_BUDGET_2D = 1400 * 1024;
-constexpr double CONV_FIXED_US = 1.4, CONV_GBPS = 400.0;
 constexpr double CH_GBPS = 63.4;  // _cost_bands.C.CH_GBPS
 constexpr uint32_t ACT_AHEAD = 2;
 constexpr std::array<double, 6> ROOM_SPLITS{0.2, 0.25, 0.3, 0.35, 0.4, 0.5};
@@ -72,7 +71,12 @@ CallPlan plan_call(
     e.half32 = false;
     Planner pl(w, e, cb_room);
     CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false};
-    if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16) {
+    // (the half-tile view reads / writes the top or bottom 16 rows of a 32-row tile as contiguous bytes: bf16 / fp32
+    // only; a block-float tile keeps its exponents apart from its mantissas)
+    // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
+    const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
+                         !epi.tra && !w.subdev;  // (NAT-4: 1D / 2D only)
+    if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
         Planner pl16(w, e16, cb_room);
@@ -84,24 +88,29 @@ CallPlan plan_call(
     return r;
 }
 
-double conversion_us(double in_bytes, double out_bytes) {
-    double s = 0;
-    for (double b : {in_bytes, out_bytes}) {
-        if (b) {
-            s += CONV_FIXED_US + b / (CONV_GBPS * 1e3);
-        }
-    }
-    return s;
-}
 
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force,
-    const std::map<std::string, uint32_t>& ov, bool gather_asked) {
+    const std::map<std::string, uint32_t>& ov, bool gather_asked, uint32_t in_mh, uint32_t in_kw) {
     L1sChoice out;
     Planner pl(w, epi, cb_room);
     std::optional<PlanC> p;
-    if (!force_2d) {
+    // NAT: the 2D plan on the tensors as they are (an L1-sharded input through the tt in0 sender, a sharded output
+    // through the writers' TensorAccessor); 32-row tiles only (2D's)
+    auto native2d = [&]() -> std::optional<PlanC> {
+        if (th != 32) {
+            return std::nullopt;
+        }
+        return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
+    };
+    if (force_2d) {
+        if (auto pn = native2d()) {
+            out.interleaved = pn;
+            out.native2d = true;
+            return out;
+        }
+    } else {
         Force f = std::string("BANDS");  // _l1s.matmul: w.plan(M, force=plan if plan is not None else "BANDS")
         if (force.has_value()) {
             f = std::all_of(force->begin(), force->end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
@@ -118,12 +127,24 @@ L1sChoice l1s_choice(
                 p.reset();
             }
         }
-        if (!force.has_value() && ov.empty() && M > 32) {
-            auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first;
-            if (pi.mode != "BANDS") {
+        if (!force.has_value() && ov.empty() && (M > 32 || w.il)) {
+            // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits (a weight read
+            // tile by tile has no GATHER: at any M)
+            if (auto pn = native2d()) {
+                if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU
+                    pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
+                }
+                if (!p || pn->t_us < p->t_us) {
+                    out.interleaved = pn;
+                    out.native2d = true;
+                    return out;
+                }
+            } else if (auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first; pi.mode != "BANDS") {
                 const uint32_t out_N = hw::is_pair(epi.act) ? w.n_half : w.N;
-                const double t_conv = conversion_us(in_sharded ? double(uint64_t(M) * w.K * 2) : 0.0,
-                                                    out_sharded ? double(uint64_t(M) * out_N * (epi.fp32_out ? 4 : 2)) : 0.0);
+                // (bytes per element of the activation / output dtype: a tile's bytes / 1024)
+                const double ib = double(hw::dt_tile_bytes(epi.idt, 32)) / 1024.0, ob = double(hw::dt_tile_bytes(epi.odt, 32)) / 1024.0;
+                const double t_conv = conversion_us(in_sharded ? double(uint64_t(M) * w.K) * ib : 0.0,
+                                                    out_sharded ? double(uint64_t(M) * out_N) * ob : 0.0);
                 if (!p || pi.t_us + t_conv < p->t_us) {
                     p = pi;
                 }
@@ -170,7 +191,7 @@ MlpChoice mlp_price(
     const WeightLayout& gu, const WeightLayout& dn, uint32_t M, uint32_t th, bool in_l1, bool out_l1,
     std::optional<uint32_t> room) {
     CostEpi ea;
-    ea.act = hw::act_variant(hw::act_key(std::string("swiglu")), false);
+    ea.act = hw::act_variant(hw::act_key(std::string("swiglu")), Dt::BF16);
     const CostEpi eb;
     MlpChoice r;
     Planner pa(gu, ea, room), pb(dn, eb, room);

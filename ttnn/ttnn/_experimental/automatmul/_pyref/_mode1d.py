@@ -267,7 +267,7 @@ def ch_time_us(cfg, ibw, w_tb, segs, req_bytes, occ, f, act_b=0.0, lb=False):
     slow = {} if lb else door_kresp(cfg["geo"], cfg["Nt"], cfg["pcn"], w_tb, tuple(segs), cfg.get("place", "blind"),
                                     cfg.get("corner", True), kresp_clock(f))
     ch = max(slow.get(b, 1.0) * ibw * (rb / chb + rq * req_occ(rb / rq, chb)) + act_b / chb
-             + act_b / 2048 * req_occ(2048, chb) for b, (rb, rq) in enumerate(zip(lay[4], lay[7])) if rb)
+             + act_b / cfg.get("atb", 2048) * req_occ(cfg.get("atb", 2048), chb) for b, (rb, rq) in enumerate(zip(lay[4], lay[7])) if rb)
     ch /= fk
     # the busiest physical response link at the NoC link rate (64 B/clk [B] NOC-1): where many channels' streams
     # converge on one link (lm_head pcn 3: 25 % of all weight bytes on one link) it binds before the channels do
@@ -515,19 +515,19 @@ def in1_shape(pcn, n, Nt, ibw, w_tb, segs, interleaved=False):
     return link, nreq_max, max(occ), rb / max(rw, 1.0)
 
 
-def _slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, ocb=2048):
+def _slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, ocb=2048, atb=2048):
     """(in0 slots, in1 slots) or None when the CBs do not fit. ocb: output CB bytes per computed tile (epilogue)."""
     dbuf = 2 if nb > 1 else 1
     s0 = 3 if (in0 == "amm" and nb >= 3) else dbuf
     s1 = min(ns1, 3 if nb >= 3 else dbuf)
-    if Mt * ibw * s0 * 2048 + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget:
+    if Mt * ibw * s0 * atb + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget:
         return None
     return s0, s1
 
 
 def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, in0s=IN0_KINDS, corners=(True,),
                ibw_only=None, sub_only=None, places=PLACES, w_interleaved=False, pair=False, oscale=1.0, ocb=2048,
-               geo=(6, 11, 10), segs=None, ns1_only=None, dst16=False):
+               geo=(6, 11, 10), segs=None, ns1_only=None, dst16=False, atb=2048):
     """The 1D configurations program_1d builds: every distinct core count n = ceil(Nt / pcn) from 2 to the grid; output
     subblock one row of the widest width <= 4 dividing pcn and the last core's width (below HiFi4 also the widest
     dividing pcn, the last core padded), plus the tallest height <= 4 / width dividing Mt; every K block dividing Kt up
@@ -536,7 +536,9 @@ def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, in0s=I
     CB bytes per computed tile; oscale = output bytes vs bf16 (cfg keys read by simulate / lower_bound)."""
     out = []
     segs = segs or C2.strip_segments(Nt)
-    epi = {k: v for k, v in (("oscale", oscale), ("ocb", ocb)) if v != {"oscale": 1.0, "ocb": 2048}[k]}
+    # (atb: the activation's bytes per page, NAT: bf8 / bf4 / fp32 inputs; a cfg key only when not 2048)
+    epi = {k: v for k, v in (("oscale", oscale), ("ocb", ocb), ("atb", atb))
+           if v != {"oscale": 1.0, "ocb": 2048, "atb": 2048}[k]}
     ev = (lambda d: d % 2 == 0) if pair else (lambda d: True)
     ncores = grid[0] * grid[1]
     from ._noc import PKT_MAX
@@ -574,7 +576,7 @@ def candidates(Mt, Kt, Nt, fid, w_tb, grid=(11, 10), budget=L1_CB_BUDGET, in0s=I
                 for ns1 in ((2, 3) if nb >= 3 and not w_interleaved else (2,)):
                     if ns1_only and ns1 != ns1_only:
                         continue
-                    sl = _slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, ocb)
+                    sl = _slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, ocb, atb)
                     if sl is None or (in0 == "amm" and sl[0] < 3):
                         continue  # "amm" with 2 slots is the "tt" sender's schedule
                     for sh, sw, pad in sorted(subs):
@@ -703,13 +705,14 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
 
     # ---- in0: one sender, Mt x ibw 2 KB pages per block, linked multicast into the bounding box (NoC1)
     n0 = Mt * ibw
-    B0 = n0 * 2048
+    atb = cfg.get("atb", 2048)  # activation bytes per page (NAT: the input's dtype)
+    B0 = n0 * atb
     if din:
         bal = C2.in0_bank_balance(Mt, Kt, ibw, nb)
-        r0 = min(2048 * f / in0_page_cyc(cfg), 8 * C["CH_PG_GBPS"] * bal)  # GB/s
+        r0 = min(atb * f / in0_page_cyc(cfg), 8 * C["CH_PG_GBPS"] * bal)  # GB/s
         L0 = C["L_PAGE_DRAM"]
     else:
-        r0 = 2048 * f / in0_l1_page_cyc(cfg)
+        r0 = atb * f / in0_l1_page_cyc(cfg)
         L0 = C["L_PAGE_L1"]
     rd0 = B0 / (r0 * 1e3)
     H = span_hops(gx, gy) if cfg.get("corner") else C["H_WRONG"]
@@ -735,13 +738,13 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     own = bool(C.get("IN0_OWNSLOT", 0))
 
     # ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
-    act_b = (Mt * ibw * 2048 / (8 * C2.in0_bank_balance(Mt, Kt, ibw, nb))) if din else 0.0
+    act_b = (Mt * ibw * atb / (8 * C2.in0_bank_balance(Mt, Kt, ibw, nb))) if din else 0.0
     # N2 (G16): the weight request as 2D prices it (IN1_CH_SHARE): C_REQ1_ALONE + the mean residual of an in0 page at
     # the request's channel, u0 from the in0 sender's DRAM rate (at most one block per compute block)
     req1 = None
     if NOC1D and C.get("IN1_CH_SHARE"):
         tb_ = (Mt * pcn * ibw * C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw) + C2.c_blk(sh * sw)) / fk
-        req1 = C2.in1_req_us(f, min(r0, B0 / (tb_ * 1e3)) if din else 0.0)
+        req1 = C2.in1_req_us(f, min(r0, B0 / (tb_ * 1e3)) if din else 0.0, atb)
     rd1c, rd1ch, nreq1 = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1)
     if "geo" in cfg and not cfg.get("w_interleaved"):  # L1: request head-of-line wait on the slowest reader's path
         from . import _debug
@@ -778,7 +781,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     win = []  # the strip reads' channel windows [t1, end] of the blocks so far (N15: in0 pages wait behind them)
     crw = []  # the receivers' credit atomics at the sender's NIU [first, last landed] per block (N15)
     a_cred = max(0, n - 1) * _noc.ATOM_TGT / fk
-    r_land = n0 * _noc.flits(2048) / fk  # the block's responses into the sender: one flit per cycle
+    r_land = n0 * _noc.flits(atb) / fk  # the block's responses into the sender: one flit per cycle
 
     def in0_read(t, stream0, kk):
         """block kk's in0 pages issued from t: done = first response + the issue loop (N15:) + the strip door's
@@ -882,7 +885,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
     # ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
     busy = n * (Mt * pcn * Kt * cyc + nb * (C2.c_blk(sh * sw) + C["C_NOCW"]) + rl_cyc)
     busy *= C2.power_ratio(dtype, fid, sh, sw)
-    A_b, W_b, O_b = Mt * Kt * 2048, Kt * Nt * w_tb, Mt * Nt * 2048 * osc
+    A_b, W_b, O_b = Mt * Kt * atb, Kt * Nt * w_tb, Mt * Nt * 2048 * osc
     busy += C["DRAM_CYC_PER_B"] * (W_b + (A_b if din else 0) + (O_b if dout else 0))
     busy += C["NOC_CYC_PER_B"] * (A_b + (0 if din else A_b) + (0 if dout else O_b))
     terms = dict(f=f, cores=n, nb=nb, fill=max(A0, B0_), compute=nb * t_blk, reload=reload, blk_c=t_blk,
@@ -991,12 +994,13 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
     cyc = C2.pair_cycles(dtype, sh, sw, fid, w_tb, ibw)
     blk = (Mt * pcn * ibw * cyc + C2.c_blk(sh * sw) + C["C_NOCW"]) / fk
     comp = nb * blk + (C2.reload_cycles(Mt * pcn, bool(cfg.get("dst16"))) / fk if nb >= 2 else 0.0)
-    B0 = Mt * ibw * 2048
+    atb = cfg.get("atb", 2048)
+    B0 = Mt * ibw * atb
     if din:
-        r0 = min(2048 * f / in0_page_cyc(cfg), 8 * C["CH_PG_GBPS"] * C2.in0_bank_balance(Mt, Kt, ibw, nb))
+        r0 = min(atb * f / in0_page_cyc(cfg), 8 * C["CH_PG_GBPS"] * C2.in0_bank_balance(Mt, Kt, ibw, nb))
         L0 = C["L_PAGE_DRAM"]
     else:
-        r0 = 2048 * f / in0_l1_page_cyc(cfg)
+        r0 = atb * f / in0_l1_page_cyc(cfg)
         L0 = C["L_PAGE_L1"]
     rd0 = B0 / (r0 * 1e3)
     H = span_hops(gx, gy) if cfg.get("corner") else C["H_WRONG"]
@@ -1295,7 +1299,8 @@ def program_1d(device, a, w, out, cfg, act=None):
     SwiGLU (act "SWIGLU", a paired weight): pcn and the subblock width are even, the compute packs one tile per gate /
     up pair and the writers get the output geometry halved along N (as program_2d)."""
     import ttnn
-    from ._hw import KDIR, FID, act_defines, is_pair, odt_ttnn, out_tile_bytes, probe_coords, rects_crs, dst_fp32, part_tile_bytes
+    from ._hw import KDIR, FID, act_defines, dt_tile_bytes, is_pair, odt_ttnn, out_tile_bytes, probe_coords, rects_crs, dst_fp32, \
+        part_tile_bytes
 
     Mt, Kt, Nt, NF = cfg["Mt"], w.Kt, w.Nt, w.Nt
     pcn, ibw = cfg["pcn"], cfg["ibw"]
@@ -1478,8 +1483,8 @@ def program_1d(device, a, w, out, cfg, act=None):
     fmt = lambda i, df, ps: ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=ps)
     # CBs and semaphores on the whole bounding box: the multicast lands in every core of it at the same addresses
     cbs = [
-        ttnn.CBDescriptor(total_size=Mt * ibw * nslot0 * 2048, core_ranges=box,
-                          format_descriptors=[fmt(0, ttnn.bfloat16, 2048)]),
+        ttnn.CBDescriptor(total_size=Mt * ibw * nslot0 * dt_tile_bytes(w.idt, 32), core_ranges=box,
+                          format_descriptors=[fmt(0, odt_ttnn(w.idt), dt_tile_bytes(w.idt, 32))]),
         ttnn.CBDescriptor(total_size=pcn * ibw * nslot1 * w_tb, core_ranges=box,
                           format_descriptors=[fmt(1, w_dtype, w_tb)]),
         ttnn.CBDescriptor(total_size=Mt * pcno * otb, core_ranges=box, format_descriptors=[fmt(4, odt_ttnn(odt), otb)]),

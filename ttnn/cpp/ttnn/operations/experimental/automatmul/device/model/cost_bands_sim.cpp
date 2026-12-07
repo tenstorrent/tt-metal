@@ -41,9 +41,9 @@ std::vector<std::pair<Core, std::vector<std::pair<uint32_t, double>>>> out_banks
     const bool pair = hw::is_pair(epi.act);
     const uint32_t th = pl.th;
     const bool half32 = epi.half32 && th == 16;
-    double obytes = double(th * 64) * hw::out_scale(epi.act, epi.fp32_out) * (pair ? 2 : 1);
+    double obytes = double(th * 64) * hw::out_scale(epi.act, epi.odt) * (pair ? 2 : 1);
     if (half32) {
-        obytes = double(2 * th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+        obytes = double(2 * th * 64) * hw::out_scale(epi.act, epi.odt);
     }
     const int64_t Nt_out = pair ? w.Nt / 2 : w.Nt;
     const int64_t perm = w.out_perm;
@@ -128,7 +128,7 @@ const std::map<Core, std::map<noc::Link, double>>& out_l1_links(
     }
     const auto& og = *pl.out_geo;
     const bool pair = hw::is_pair(epi.act);
-    const double out_tb = double(pl.th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const double out_tb = double(pl.th * 64) * hw::out_scale(epi.act, epi.odt);
     const uint32_t perm = w.out_perm;
     std::map<Core, std::map<noc::Link, double>> ol;
     for (const auto& [m, gb] : pl.member_of) {
@@ -1123,8 +1123,10 @@ std::tuple<double, double, Detail> Sim::run() {
         double t = comp_end.at(m);
         const uint32_t ntile = m_r * wd;
         double cy;
-        if (!spill) {
+        if (!spill && !epi.bias) {
             cy = ntile * C::C_PACK_BF16 + C::C_PACK_BF16_PASS;
+        } else if (!spill) {  // NAT bias: Dst -> fp32 partials (one accumulating pack each), then the copy-out with the bias
+            cy = ntile * (C::C_PACK_ACC + C::C_COPY + C::C_BIAS_UNPACK) + C::C_COPY_PASS;
         } else {
             if (ks > 1) {
                 double mx = t;
@@ -1136,7 +1138,7 @@ std::tuple<double, double, Detail> Sim::run() {
                 }
                 t = mx + us(double(ks - 1) * ntile * C::C_COPY_ACC);
             }
-            cy = ntile * C::C_COPY + C::C_COPY_PASS;
+            cy = ntile * (C::C_COPY + (epi.bias ? C::C_BIAS_UNPACK : 0.0)) + C::C_COPY_PASS;
         }
         t += us(cy + hw::act_tail_cycles(epi.act, ntile, pl.M, th));
         busy += cy;
@@ -1144,7 +1146,7 @@ std::tuple<double, double, Detail> Sim::run() {
         t = std::max(t, act_chunk(member_grp.at(m), nchunk - 1));
         out_starts.emplace_back(m, t);
     }
-    const double out_tb = double(th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const double out_tb = double(th * 64) * hw::out_scale(epi.act, epi.odt);
     const bool half32 = epi.half32 && th == 16;
     const double zb = half32 ? std::min(1024.0, out_tb) : 0.0;
     const int wpt = half32 ? 2 : 1;
@@ -1368,7 +1370,11 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         busy += cyc;
         const auto bi = pl.member_of.at(m).second;
         if (!(ks > 1 && bi > 0)) {
-            busy += m_r * wd * (spill ? C::C_COPY : C::C_PACK_BF16) + (spill ? C::C_COPY_PASS : C::C_PACK_BF16_PASS);
+            if (epi.bias) {  // NAT (as the output stage above)
+                busy += m_r * wd * ((spill ? 0.0 : C::C_PACK_ACC) + C::C_COPY + C::C_BIAS_UNPACK) + C::C_COPY_PASS;
+            } else {
+                busy += m_r * wd * (spill ? C::C_COPY : C::C_PACK_BF16) + (spill ? C::C_COPY_PASS : C::C_PACK_BF16_PASS);
+            }
         }
     }
     const uint32_t Ga = pl.Ga, nchunk = pl.nchunk, act_tb = pl.act_tb;
@@ -1440,7 +1446,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
             ob += g.m_valid * cols;
         }
     }
-    const double out_b = double(ob * pl.th * 64) * hw::out_scale(epi.act, epi.fp32_out);
+    const double out_b = double(ob * pl.th * 64) * hw::out_scale(epi.act, epi.odt);
     double sbe = 0;
     for (double v : bank_eff) {
         sbe += v;
@@ -1451,7 +1457,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         noc_b += double(int64_t(g.rects.size()) * NB * m_r * kb * pl.act_tb);
     }
     const double act = busy + C::DRAM_CYC_PER_B * dram_b + C::NOC_CYC_PER_B * noc_b;
-    const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: a bf16 Dst's own contour
+    const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
     auto h = [&](double T) {
         return std::max(
@@ -1494,7 +1500,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
         auto [end, busy, det] = simulate(w, epi, pl, f);
         return std::make_pair(fixed_us(f) + end, det);
     };
-    const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7: a bf16 Dst's own contour
+    const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     auto act = [&](double T, const Detail& det, double) { return clk::clock(wdt, fid, activity(det, T), d16); };
     auto r = clk::solve_clock<Detail>(run, act, C::F_MAX, 1e-3);
     const double disp = launch_floor(pl);

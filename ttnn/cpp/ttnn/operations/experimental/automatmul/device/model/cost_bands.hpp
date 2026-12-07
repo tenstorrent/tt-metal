@@ -66,8 +66,13 @@ struct OutGeo {
 
 struct CostEpi {
     std::optional<ActKey> act;  // act_variant applied
-    bool fp32_out = false;
+    Dt odt = Dt::BF16;  // output dtype (bytes: hw::out_scale / out_tile_bytes)
+    Dt idt = Dt::BF16;  // activation dtype (bytes: hw::in_scale / dt_tile_bytes)
     bool half32 = false;
+    bool bias = false;  // NAT: a fused bias (BANDS / GATHER native; other modes add it after: bias_add_us)
+    Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
+    bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
+    bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };
 

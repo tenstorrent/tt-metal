@@ -462,6 +462,37 @@ void kernel_main() {
     bool in1_cb_base_set = false, in1_prefetched = false;
 #endif  // IN1_STRIPS
 
+#ifdef AMM_IN1_PIPE
+    // NAT round 3 (the batched mode: SKIP_MCAST, interleaved weight, IN1_NSLOT = 3): one block's reads into the slot at
+    // l1 under transaction id g % 15 + 1 (at most two blocks in flight), row-major or (AMM_IN1_COLREAD) column by column
+    auto in1p_read = [&](uint32_t tile0, uint32_t l1, uint32_t g) {
+        noc_async_read_set_trid((g % 15) + 1);
+#ifdef AMM_IN1_COLREAD
+        for (uint32_t w = 0; w < in1_block_w; ++w) {
+            uint32_t tid = tile0 + w * in1_tensor_stride_w;
+            for (uint32_t h = 0; h < in1_block_h; ++h) {
+                noc_async_read(s1.get_noc_addr(tid), l1 + (h * in1_block_w + w) * in1_aligned_tile_size_bytes,
+                               in1_single_tile_size_bytes);
+                tid += in1_tensor_stride_h;
+            }
+        }
+#else
+        for (uint32_t h = 0; h < in1_block_h; ++h) {
+            uint32_t tid = tile0;
+            for (uint32_t w = 0; w < in1_block_w; ++w) {
+                noc_async_read(s1.get_noc_addr(tid), l1, in1_single_tile_size_bytes);
+                l1 += in1_aligned_tile_size_bytes;
+                tid += in1_tensor_stride_w;
+            }
+            tile0 += in1_tensor_stride_h;
+        }
+#endif
+        noc_async_read_set_trid(0);
+    };
+    uint32_t in1p_base = 0, in1p_slot = 0, in1p_g = 0;
+    bool in1p_base_set = false, in1p_prefetched = false;
+#endif  // AMM_IN1_PIPE
+
     for (uint32_t b = 0; b < batch; ++b) {
         uint32_t in1_batch_tile_id = in1_tensor_start_tile_id;
 #ifdef XRS_NPH
@@ -695,6 +726,43 @@ void kernel_main() {
                         }
 #endif
                         in1_slot = (in1_slot + 1) % IN1_NSLOT;
+#elif defined(AMM_IN1_PIPE)
+                        // NAT round 3: the interleaved read one block ahead, the next batch's first block included:
+                        // block k + 1's reads go out before block k's barrier when its slot is free (no wait here), so
+                        // the reader has no first-response gap per block. The stock path below reads, waits, pushes:
+                        // one read latency per block, during which this core has no request at the DRAM channels and,
+                        // the cores running the same block schedule, neither has any other (DESIGN NAT-15, measured)
+                        dfb_in1.reserve_back(in1_block_num_tiles);
+                        if (!in1p_base_set) {
+                            in1p_base = static_cast<uint32_t>(dfb_in1.get_write_ptr());
+                            in1p_base_set = true;
+                        }
+                        if (!in1p_prefetched) {
+                            in1p_read(in1_tensor_current_inner_dim_block_start_tile_id,
+                                      in1p_base + in1p_slot * in1_block_size_bytes, in1p_g);
+                        }
+                        in1_tensor_current_inner_dim_block_start_tile_id += in1_tensor_next_block_stride;
+                        {
+                            bool has_next = block + 1 < num_blocks_inner_dim;
+                            uint32_t nxt_tile = in1_tensor_current_inner_dim_block_start_tile_id;
+                            if constexpr (
+                                num_blocks_h_dim == 1 && num_blocks_w_dim == 1 && batch_loop_lim == 1 && bcast_B == 0) {
+                                if (!has_next && b + 1 < batch) {  // the next batch's block 0
+                                    has_next = true;
+                                    nxt_tile = in1_tensor_start_tile_id + KtNt;
+                                }
+                            }
+                            bool early = false;
+                            if (has_next && dfb_in1.pages_reservable_at_back(2 * in1_block_num_tiles)) {
+                                in1p_read(nxt_tile, in1p_base + ((in1p_slot + 1) % IN1_NSLOT) * in1_block_size_bytes,
+                                          in1p_g + 1);
+                                early = true;
+                            }
+                            noc_async_read_barrier_with_trid((in1p_g % 15) + 1);
+                            in1p_prefetched = early;
+                            in1p_slot = (in1p_slot + 1) % IN1_NSLOT;
+                            ++in1p_g;
+                        }
 #elif !defined(IN1_SHARDED)
                         // Operand 1 - interleaved
                         dfb_in1.reserve_back(in1_block_num_tiles);
@@ -704,7 +772,29 @@ void kernel_main() {
 
                         // Copy in1 block into CB, as the default kernel
                         uint32_t in1_tensor_row_start_tile_id = in1_tensor_current_inner_dim_block_start_tile_id;
+#ifdef AMM_IN1_COLREAD
+                        // NAT (an [N, K] weight, Kt % 8 == 0): one K row's tiles of every column sit in one bank (page
+                        // n Kt + k), so the row-major order sends every sender's requests to one bank at a time; walk
+                        // the block column by column (consecutive K rows: consecutive banks), same CB placement
+                        for (uint32_t w = 0; w < in1_block_w; ++w) {
+                            if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                                uint32_t tid = in1_tensor_row_start_tile_id + w * in1_tensor_stride_w;
+                                for (uint32_t h = 0; h < in1_block_h; ++h) {
+                                    noc.async_read(
+                                        s1,
+                                        dfb_in1,
+                                        in1_single_tile_size_bytes,
+                                        {.page_id = tid},
+                                        {.offset_bytes = (h * in1_block_w + w) * in1_aligned_tile_size_bytes});
+                                    tid += in1_tensor_stride_h;
+                                }
+                            }
+                        }
+                        in1_write_offset = in1_block_h * in1_block_w * in1_aligned_tile_size_bytes;
+                        for (uint32_t h = 0; h < 0; ++h) {
+#else
                         for (uint32_t h = 0; h < in1_block_h; ++h) {
+#endif
                             uint32_t in1_tensor_tile_id = in1_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in1_block_w; ++w) {
                                 if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
@@ -858,11 +948,18 @@ void kernel_main() {
                         uint32_t in3_tensor_tile_id = in3_tensor_current_w_dim_block_tile_id;
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
                             if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                                // NAT: with AMM_OUT_PERM_WB computed column c is output column (c % Wb) * 8 + c / Wb:
+                                // its bias tile is that output column's
                                 noc.async_read(
                                     s3,
                                     dfb_in3,
                                     bias_single_tile_size_bytes,
+#ifdef AMM_OUT_PERM_WB
+                                    {.page_id = (in3_tensor_tile_id % AMM_OUT_PERM_WB) * 8 +
+                                                in3_tensor_tile_id / AMM_OUT_PERM_WB},
+#else
                                     {.page_id = in3_tensor_tile_id},
+#endif
                                     {.offset_bytes = in3_write_offset});
                             }
                             in3_write_offset += bias_single_tile_size_bytes;

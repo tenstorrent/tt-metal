@@ -57,7 +57,8 @@ STRIPS_PER_BANK = 4
 # KernelActivation of tt-metal's matmul kernels (ttnn/operations/matmul/shared_with_host/activation_type.hpp); the
 # compute kernels apply it with bmm_fused_activation.hpp (SFPU run by the pack thread on the final Dst tiles, as
 # tt-metal's bmm kernels do), relu with the packer's ReLU (free).
-KACT = {"GELU": 1, "GELU_TANH": 2, "TANH": 3, "SILU": 4, "RELU6": 5, "SIGMOID": 6, "HARDSIGMOID": 7, "HARDTANH": 8}
+KACT = {"GELU": 1, "GELU_TANH": 2, "TANH": 3, "SILU": 4, "RELU6": 5, "SIGMOID": 6, "HARDSIGMOID": 7, "HARDTANH": 8,
+        "SELU": 9, "SOFTPLUS": 10}
 # the strings of ttnn's string_to_unary_with_param (unary_op_utils.cpp) that a matmul can fuse: (op, params)
 ACT_STRINGS = {
     "relu": ("RELU", ()),
@@ -71,6 +72,8 @@ ACT_STRINGS = {
     "sigmoid_approx": ("SIGMOID", (0.0, 1.0)),
     "hardsigmoid": ("HARDSIGMOID", ()),
     "hardtanh": ("HARDTANH", (-1.0, 1.0)),
+    "selu": ("SELU", (1.0507009873554805, 1.6732632423543772)),  # NAT round 3: (scale, alpha), tt-metal's defaults
+    "softplus": ("SOFTPLUS", (1.0, 20.0)),  # NAT round 3: (beta, threshold)
     # binary epilogue on a paired weight (prepare_weight(..., swiglu=True)): out = silu(gate) * up, half the columns
     "swiglu": ("SWIGLU", ()),
 }
@@ -118,6 +121,12 @@ def act_key(activation):
     elif op == "HARDTANH":
         p0 = _f32_bits(p[0]) if p[0] is not None else 0xBF800000
         p1 = _f32_bits(p[1]) if p[1] is not None else 0x3F800000
+    elif op == "SELU":  # NAT round 3: (scale, alpha)
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0507009873554805)
+        p1 = _f32_bits(p[1] if p[1] is not None else 1.6732632423543772)
+    elif op == "SOFTPLUS":  # NAT round 3: (beta, threshold)
+        p0 = _f32_bits(p[0] if p[0] is not None else 1.0)
+        p1 = _f32_bits(p[1] if p[1] is not None else 20.0)
     else:  # SILU
         p0, p1 = 0, 0
     return (op, p0, p1, 0)
@@ -154,7 +163,8 @@ def act_variant(key, odt="bf16"):
         return key
     from . import _debug
 
-    fast = int(_debug.get("ACT_FAST", ACT_FAST_FORM)) if odt == "bf16" and act_fastable(key) else 0
+    # (an fp32 output keeps the exact forms; bf8 / bf4 outputs are coarser than bf16 and take the fast ones: NAT)
+    fast = int(_debug.get("ACT_FAST", ACT_FAST_FORM)) if odt != "fp32" and act_fastable(key) else 0
     if fast not in (0, 3, 4):
         raise ValueError(f"debug hook ACT_FAST={fast}: forms 0, 3 and 4 only (1 / 2 were removed, DESIGN.md 3)")
     rows = _debug.get("ACT_ROWS") != "0"
@@ -207,7 +217,7 @@ def act_defines(key, half=False):
     if key[0] == "SWIGLU":
         return [("AMM_SWIGLU", "1")] + impl
     return [("AMM_SFPU_ACT", str(KACT[key[0]])), ("AMM_ACT_P0", f"{key[1]}u"), ("AMM_ACT_P1", f"{key[2]}u"),
-            ("AMM_ACT_P2", "0u")] + impl
+            ("AMM_ACT_P2", f"{_softplus_p2(key)}u")] + impl
 
 
 # Pack-thread cycles per output tile of the epilogue (fp32 Dst), as a + b * r: r = SFPU rows covered per tile (one
@@ -219,6 +229,16 @@ def act_defines(key, half=False):
 # worth nothing (measured: an activate / pack interleave changed no timing). tt-metal's fp32-accurate code: ~52-88
 # cycles per row; the bf16-grade forms (amm_act.h AMM_ACT_FAST): 29-35 (gelu: tt-llk's piecewise form, 75); the
 # *_APPROX LUT variants (2026-11-17 probe, whole tile / faces 0-1 only): ~4-7.
+def _softplus_p2(key):
+    """tt-metal's SOFTPLUS PARAM2: 1 / beta (beta's f32 bits in p0); 0 for every other op (NAT round 3)"""
+    import struct
+
+    if key[0] != "SOFTPLUS":
+        return 0
+    beta = struct.unpack("<f", struct.pack("<I", key[1]))[0]
+    return _f32_bits(1.0 / beta)
+
+
 def _ab(full, half):
     return (2 * half - full, (full - half) / 16)
 
@@ -235,7 +255,10 @@ ACT_AB = {"RELU": (0.0, 0.0), "SILU": (14.0, 53.12), "GELU": (20.6, 87.87), "GEL
           # tile, erf gelu 30.19 (pipelined; 38.74 one row at a time). = compiled instructions per row + 1 per SFPSWAP
           # + ~0.8 (silu 19 + 2, gelu_tanh 22 + 2, SwiGLU 21 + 2 per pair row, gelu 28 + 2)
           "SILU_BF3": (32.6, 20.86), "SIGMOID_BF3": (30.1, 19.82), "GELU_TANH_BF3": (33.9, 24.17),
-          "SWIGLU_BF3": (16.3, 11.43), "GELU_BF3": (40.0, 30.19)}
+          "SWIGLU_BF3": (16.3, 11.43), "GELU_BF3": (40.0, 30.19),
+          # NAT round 3 [M] QB2 qb2-120-p04t03 (test_act_selu_softplus_cycles): tt-metal's forms, whole tile whatever
+          # the rows: selu 1398.98, softplus 875.81 cycles per tile
+          "SELU": _ab(1398.98, 1398.98), "SOFTPLUS": _ab(875.81, 875.81)}
 ACT_AB_DEFAULT = (0.0, 2000.0 / 32)  # an op without a measurement (none today)
 # Form 4 (the default): form H's instructions with SFPLOADMACRO co-issue (amm_act.h amm_lm_*; qwen38-mm-bw/fp_model/act/
 # HANDOVER.md "A3"), for the ops with a macro schedule (the others run form H: act_name maps them to _BF3), whole tiles
@@ -333,35 +356,42 @@ def act_tail_cycles(key, tiles, M=None, th=32):
 
 
 # ----------------------------------------------------------------------------- output epilogue (dtype, pairs)
-# Output dtype of the call (matmul(..., dtype=)): "bf16" (default) or "fp32" (the fp32 Dst result packed as is).
-ODT = {"bf16": 2, "fp32": 4}  # bytes per element
+# Output dtype of the call (matmul(..., dtype=)): "bf16" (default), "fp32" (the fp32 Dst result packed as is), or
+# "bf8" / "bf4" (packed block-float from Dst; NAT 2026-12-04). The activation's dtype (w.idt) is any of the four too:
+# the kernels unpack it as given (bf8 / bf4 in 32x32 tiles).
+ODT = {"bf16": 2, "fp32": 4, "bf8": 1.0625, "bf4": 0.5625}  # bytes per element (a 32x32 tile's bytes / 1024)
+
+
+def dt_tile_bytes(dt, th=32):
+    """Bytes of one th x 32 tile in dtype dt (bf8: th 32 mantissa bytes + one exponent byte per 16 datums; bf4: th 16
+    + th 2)."""
+    return {"bf16": th * 64, "fp32": th * 128, "bf8": th * 34, "bf4": th * 18}[dt]
 
 
 def odt_name(dtype):
-    """ttnn dtype (or None / name) of the output -> "bf16" | "fp32"."""
-    if dtype is None or dtype in ("bf16", "fp32"):
+    """ttnn dtype (or None / name) -> "bf16" | "fp32" | "bf8" | "bf4"."""
+    if dtype is None or dtype in ("bf16", "fp32", "bf8", "bf4"):
         return dtype or "bf16"
-    if dtype == ttnn.bfloat16:
-        return "bf16"
-    if dtype == ttnn.float32:
-        return "fp32"
-    raise ValueError(f"output dtype must be ttnn.bfloat16 or ttnn.float32, got {dtype}")
+    for t, n in ((ttnn.bfloat16, "bf16"), (ttnn.float32, "fp32"), (ttnn.bfloat8_b, "bf8"), (ttnn.bfloat4_b, "bf4")):
+        if dtype == t:
+            return n
+    raise ValueError(f"dtype must be ttnn.bfloat16, float32, bfloat8_b or bfloat4_b, got {dtype}")
 
 
 def odt_ttnn(odt):
-    return ttnn.float32 if odt == "fp32" else ttnn.bfloat16
+    return {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}[odt]
 
 
 def out_tile_bytes(th, odt="bf16"):
     """Bytes of one output tile (th x 32) in the output dtype."""
-    return th * 32 * ODT[odt]
+    return dt_tile_bytes(odt, th)
 
 
 def out_scale(key, odt="bf16"):
     """The one planner hook for the output side of the epilogue: output bytes per computed tile relative to a bf16
-    tile (SwiGLU writes one tile per gate / up pair: 0.5; fp32 output: 2). The cost models scale their output writes,
-    output DRAM / NoC bytes and output CBs by it."""
-    return (0.5 if is_pair(key) else 1.0) * ODT[odt] / 2
+    tile (SwiGLU writes one tile per gate / up pair: 0.5; fp32 output: 2; bf8 17 / 32, bf4 9 / 32). The cost models
+    scale their output writes, output DRAM / NoC bytes and output CBs by it."""
+    return (0.5 if is_pair(key) else 1.0) * dt_tile_bytes(odt, 32) / 2048
 
 
 def pair_widths(Nt):

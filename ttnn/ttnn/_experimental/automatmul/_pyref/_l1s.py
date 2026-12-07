@@ -18,8 +18,8 @@ import os
 
 import ttnn
 
-from ._hw import KDIR, FID, act_defines, act_half, p32_partials, dst_fp32, part_tile_bytes, bbox_cores, divisors, fast_mm_defines, is_pair, out_tile_bytes, \
-    rects_crs
+from ._hw import KDIR, FID, act_defines, act_half, p32_partials, dst_fp32, part_tile_bytes, bbox_cores, divisors, dt_tile_bytes, \
+    fast_mm_defines, is_pair, odt_ttnn, out_tile_bytes, rects_crs
 from ._bands import (BANDS_MAX_M, NSEM5, S_MAX, SEM_AC, SEM_AV0, SEM_WC, SEM_WV, WSTREAM_PARTNER_SLOTS, act_corner,
                      chunk_blocks, mc_rect_args, start_corner_order, wstream_readers)
 from . import _guards
@@ -61,15 +61,19 @@ def shard_geom(mc, rows_t, cols_t, th):
         if kw < cols_t:
             raise ValueError(f"height-sharded shard width {kw} tiles < tensor width {cols_t}")
     elif lay == TM.BLOCK_SHARDED:
-        if not row_major:
-            raise ValueError("block-sharded: only ROW_MAJOR shard orientation")
         nrow, ncol = -(-rows_t // mh), -(-cols_t // kw)
         g = ss.grid.bounding_box()
-        gx = g.end.x - g.start.x + 1
-        # shard (r, q) sits on grid core (x0 + q, y0 + r)
-        cores = [(g.start.x + q, g.start.y + r) for r in range(nrow) for q in range(ncol)]
-        if ncol > gx:
-            raise ValueError("block-sharded grid narrower than the shard columns")
+        gx, gy = g.end.x - g.start.x + 1, g.end.y - g.start.y + 1
+        # ROW_MAJOR: shard (r, q) sits on grid core (x0 + q, y0 + r); COL_MAJOR (tt-metal's transpose_mcast layout,
+        # NAT 2026-12-04): the shard rows run along x, shard (r, q) on (x0 + r, y0 + q)
+        if row_major:
+            cores = [(g.start.x + q, g.start.y + r) for r in range(nrow) for q in range(ncol)]
+            if ncol > gx or nrow > gy:
+                raise ValueError("block-sharded grid smaller than the shard grid")
+        else:
+            cores = [(g.start.x + r, g.start.y + q) for r in range(nrow) for q in range(ncol)]
+            if nrow > gx or ncol > gy:
+                raise ValueError("block-sharded grid smaller than the shard grid")
     else:
         raise ValueError(f"unsupported memory layout {lay}")
     nsh = nrow * ncol
@@ -199,7 +203,7 @@ def program_gather(w, M, P, a, out, th=None, cs=1, ks=1, ig=None, og=None, s_for
     ptb, pfmt = part_tile_bytes(th, d32), (ttnn.float32 if d32 else ttnn.bfloat16)
     cbs = [
         ttnn.CBDescriptor(total_size=Da * kb * m_r * act_tb, core_ranges=everyone, format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)]),
+            ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=odt_ttnn(w.idt), page_size=act_tb, tile=td)]),
         ttnn.CBDescriptor(total_size=m_r * (wmax // 2 if pair else wmax) * otb, core_ranges=everyone,
                           format_descriptors=[ttnn.CBFormatDescriptor(
                               buffer_index=cb_out, data_format=w.out_dtype(), page_size=otb, tile=td)]),
@@ -426,7 +430,20 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
             w.out_geo = None
     w._l1s_geo = w.out_geo  # what this call planned with (the conversion route's inner call resets w.out_geo)
     p = None
-    if plan != "2D":
+    native = False
+
+    def native2d():
+        """NAT: the 2D plan on the tensors as they are: an L1-sharded input through the tt in0 sender's TensorAccessor
+        (w.plan2d_sharded prices its shard-source sharing), a sharded output through the writers'; 32-row tiles."""
+        if th != 32:
+            return None
+        return w.plan2d_sharded(M, io[1], ig["mh"], ig["kw"]) if ig is not None else w.plan2d(M, io=io)
+
+    if plan == "2D":
+        pn = native2d()
+        if pn is not None:
+            p, native = pn, True
+    else:
         # Two ways to run: GATHER (BANDS reading the shards, no conversion) or the interleaved planner's choice (2D at
         # large M or narrow N) on a converted input, with the output converted back. Each is estimated by its own model;
         # the second pays the conversions on top (conversion_us). The cheaper runs.
@@ -441,14 +458,25 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
             except ValueError:
                 p = None
         if plan is None and not ov and M > 32:
-            pi, _ = w.plan(M, th=th, io=io)
-            if pi.mode != "BANDS":
-                t_conv = conversion_us(M * w.K * 2 if ig is not None else 0,
-                                       M * w.out_N() * (4 if w.odt == "fp32" else 2) if is_sharded(mc) else 0)
+            # NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits
+            pn = native2d()
+            if pn is not None:
+                if p is None or pn.t_us < p.t_us:
+                    p, native = pn, True
+            elif (pi := w.plan(M, th=th, io=io)[0]).mode != "BANDS":
+                # (bytes per element of the activation / output dtype: a tile's bytes / 1024)
+                t_conv = conversion_us(M * w.K * (dt_tile_bytes(w.idt, 32) / 1024) if ig is not None else 0,
+                                       M * w.out_N() * (dt_tile_bytes(w.odt, 32) / 1024) if is_sharded(mc) else 0)
                 if p is None or pi.t_us + t_conv < p.t_us:
                     p = pi
+    w.last_route = "native2d" if native else ("gather" if p is not None and p.mode == "BANDS" else "convert")
+    if native:
+        if output_tensor is None:
+            omc_ = default_out_mc(a, w, mc, th, M) if is_sharded(mc) else mc
+            output_tensor = ttnn.allocate_tensor_on_device(output_spec(a, w, th, omc_), w.device)
+        return w.run(a, M, p, output_tensor)
     if p is None or p.mode != "BANDS":
-        # prefill-sized M: convert to interleaved L1, run the interleaved path (2D), convert the output
+        # no native plan fits: convert to interleaved L1, run the interleaved path (2D), convert the output
         from . import matmul as _mm
 
         ai = a

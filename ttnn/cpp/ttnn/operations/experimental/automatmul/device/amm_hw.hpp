@@ -20,6 +20,10 @@
 
 #include "automatmul_weight_layout.hpp"
 
+namespace tt {
+enum class DataFormat : uint8_t;  // tt-metalium data_formats/data_format.hpp
+}
+
 namespace ttnn::experimental::prim::automatmul::hw {
 
 inline constexpr uint32_t NUM_BANKS = 8;
@@ -33,7 +37,7 @@ std::vector<std::vector<uint32_t>> pair_widths(uint32_t Nt);
 
 // Activation keys (_hw.act_key for the string forms, then act_variant with the default implementation bits).
 std::optional<ActKey> act_key(const std::optional<std::string>& activation);
-std::optional<ActKey> act_variant(const std::optional<ActKey>& key, bool fp32_out);
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt);
 bool is_pair(const std::optional<ActKey>& key);
 uint32_t act_fast(const ActKey& key);
 bool act_fastable(const ActKey& key);
@@ -42,7 +46,13 @@ uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th);
 using Defines = std::vector<std::pair<std::string, std::string>>;
 Defines act_defines(const std::optional<ActKey>& key, uint32_t half);
 Defines fast_mm_defines(uint32_t th);
-double out_scale(const std::optional<ActKey>& key, bool fp32_out);
+double out_scale(const std::optional<ActKey>& key, Dt odt);
+// bytes of one th x 32 tile in dtype d (bf8: th 32 datums + th 2 exponents; bf4: th 16 + th 2)
+uint32_t dt_tile_bytes(Dt d, uint32_t th);
+// activation bytes per tile relative to a bf16 tile (the cost models' in0 bytes and in0 CBs scale by it)
+double in_scale(Dt idt);
+const char* dt_name(Dt d);
+tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 
 // Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
 // sw >= sh.
@@ -54,7 +64,7 @@ uint32_t mvmul_phases(Fidelity fid);
 double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
-uint32_t out_tile_bytes(uint32_t th, bool fp32_out);
+uint32_t out_tile_bytes(uint32_t th, Dt odt);
 // ISR-7: fp32 Dst unless the weight's layout asks for a bf16 one (WeightLayout::dst_fp32 false, the caller's
 // compute_kernel_config) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the partials CBs follow
 inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }

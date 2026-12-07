@@ -319,8 +319,8 @@ Placement choose_workers(
 // ------------------------------------------------------------------------------------------------ plans
 cost::CostEpi ccl_epi(const std::optional<std::string>& act) {
     cost::CostEpi e;
-    e.act = hw::act_variant(hw::act_key(act), false);
-    e.fp32_out = false;
+    e.act = hw::act_variant(hw::act_key(act), Dt::BF16);
+    e.odt = Dt::BF16;
     e.half32 = false;
     return e;
 }
@@ -328,7 +328,7 @@ cost::CostEpi ccl_epi(const std::optional<std::string>& act) {
 std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a) {
     const uint32_t Nt = a.Nt.value_or(w.Nt);
     cost2d::CandKw kw;
-    const double osc = hw::out_scale(epi.act, epi.fp32_out);  // AutoMatmulWeight.epi_kw
+    const double osc = hw::out_scale(epi.act, epi.odt);  // AutoMatmulWeight.epi_kw
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);
         kw.oscale = osc;

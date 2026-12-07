@@ -36,6 +36,7 @@ from ._hw import (
     act_cycles,
     act_defines,
     act_half,
+    dt_tile_bytes,
     p32_partials,
     is_pair,
     odt_ttnn,
@@ -255,11 +256,13 @@ class AutoMatmulWeight:
     # Per call (set by automatmul.matmul, like cb_room): the fused activation key (_hw.act_key) or None. Plans and
     # programs are cached per key; the cost models add its SFPU cycles per output tile.
     act = None
-    # Per call: the output dtype ("bf16" | "fp32", matmul(..., dtype=)); plans and programs are cached per (act, odt).
+    # Per call: the output dtype ("bf16" | "fp32" | "bf8" | "bf4", matmul(..., dtype=)) and the activation's dtype
+    # (idt, the input tensor's; NAT); plans and programs are cached per (act, odt, half32, idt).
     odt = "bf16"
     # ISR-7: the compute's Dst format (C++ WeightLayout::dst_fp32): False when the caller's compute_kernel_config asks
     # for fp32_dest_acc_en=False (a bf16 Dst and bf16 partials for a bf16 output, _hw.dst_fp32); a copy of the weight
     dst_fp32 = True
+    idt = "bf16"
     # A paired weight (prepare_weight(..., swiglu=True)): its columns are gate / up tile pairs [g0 u0 g1 u1 ...], every
     # strip holds whole pairs (even widths), and activation="swiglu" packs silu(g) * u, N / 2 columns. n_half: the
     # logical width of gate (and up).
@@ -273,7 +276,7 @@ class AutoMatmulWeight:
     @property
     def epi(self):
         """The epilogue part of every plan / program cache key (half32: the th = 16 view's zero-row writes)."""
-        return (self.act, self.odt, self.half32)
+        return (self.act, self.odt, self.half32, self.idt)
 
     def _widths(self, Nt):
         return pair_widths(Nt) if self.pairs else strip_widths(Nt)
@@ -654,7 +657,7 @@ class AutoMatmulWeight:
         if P > Mt:
             return None
         m_r = math.ceil(Mt / P)
-        act_tb = th * 32 * 2
+        act_tb = dt_tile_bytes(self.idt, th)  # the activation's dtype (NAT)
         wmax = max(s.w for s in G)
         Kt = self.Kt // ks
         # K-block: largest divisor of Kt with a weight block <= 16 KB (one DRAM request) and an activation block <= 32 KB
@@ -836,14 +839,32 @@ class AutoMatmulWeight:
         self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt, len(r[1]), 0)
         return self._plans[key]
 
+    def plan2d_sharded(self, M, out_l1, in_mh, in_kw):
+        """NAT: the 2D plan reading an L1-sharded input in place (shard [in_mh, in_kw] tiles; the tt in0 sender, its
+        TensorAccessor addressing the shards; the senders sharing a shard share its core's NoC port:
+        _cost2d.in0_shard_cap) and writing the output in place (sharded or interleaved, the writers' TensorAccessor).
+        None where no 2D configuration fits."""
+        io = (True, bool(out_l1), (in_mh, in_kw))
+        key = ("2Dsh", M, io, self.cb_room, self.epi)
+        if key not in self._plans:
+            Mt = math.ceil(M / 32)
+            r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
+                        budget=self.cb_budget2d(), io=io, bound=None, act_cyc=act_cycles(self.act), in0s=("tt",),
+                        **self.epi_kw())
+            self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt,
+                                                           len(r[1]), 0)
+        return self._plans[key]
+
     def epi_kw(self):
         """The 2D / 1D candidate filters and output pricing of this call's epilogue (_cost2d / _mode1d candidates):
         pair (SwiGLU: every core's columns and subblocks hold whole gate / up pairs), oscale (output bytes per
         computed tile vs bf16, _hw.out_scale) and ocb (output CB bytes per computed tile)."""
         osc = out_scale(self.act, self.odt)
+        # atb: the activation's bytes per page (NAT: its dtype), passed only when not a bf16 tile
+        atb = {} if self.idt == "bf16" else dict(atb=dt_tile_bytes(self.idt, 32))
         if not is_pair(self.act) and osc == 1.0:
-            return {}
-        return dict(pair=is_pair(self.act), oscale=osc, ocb=int(2048 * osc))
+            return atb
+        return dict(pair=is_pair(self.act), oscale=osc, ocb=int(2048 * osc), **atb)
 
     def _plan_others(self, M, th, io, bound):
         """2D (bounded), 1D (bounded; M = 33-512, on by default since 2026-11-18, AMM_1D=0 leaves it out) and ROWS
@@ -1099,7 +1120,8 @@ class AutoMatmulWeight:
                 total_size=Da * kb * m_r * act_tb,
                 core_ranges=everyone,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)
+                    ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=odt_ttnn(self.idt), page_size=act_tb,
+                                            tile=td)
                 ],
             ),
             ttnn.CBDescriptor(
@@ -1385,7 +1407,12 @@ class AutoMatmulWeight:
         """Program descriptors for (M, plan, I/O placement), built once; later calls only patch tensor addresses."""
         var = plan.terms.get("variant") if plan.mode == "BANDS" else (
             {k: v for k, v in plan.terms["cfg"].items() if k != "terms"} if plan.mode == "1D" else None)
+        from ._l1s import _sig  # NAT: a sharded input / output (the native 2D plan) has its own accessor args
+        if plan.mode == "2D":
+            var = tuple((c.get("in0"), c.get("ibw"), c.get("Mt"), c.get("mt0"), c.get("nt0")) for c in plan.terms["chunks"])
+            var = {"chunks": var}
         key = (M, plan.mode, plan.s, plan.cs, plan.ks, plan.tile_h, a.memory_config().buffer_type, out.memory_config().buffer_type,
+               _sig(a.memory_config()), _sig(out.memory_config()),
                self.cb_room, tuple(sorted(var.items())) if var else None, self.epi,
                act_corner(), _debug.key(),
                *(os.environ.get(v, "") for v in ("AMM_IN0_PFCAP", "AMM_BANDS_L1")))  # kernel switches (A/B in one process)
@@ -1429,6 +1456,7 @@ class AutoMatmulWeight:
                         out_perm=self.out_perm,
                         odt=self.odt,
                         dst_fp32=getattr(self, "dst_fp32", True),
+                        idt=self.idt,
                     )
                     info = {
                         "mode": "2D",

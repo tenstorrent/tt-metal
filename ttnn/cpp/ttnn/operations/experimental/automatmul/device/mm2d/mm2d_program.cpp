@@ -45,6 +45,7 @@ tt::DataFormat weight_format(WeightDtype d) {
         case WeightDtype::BF16: return tt::DataFormat::Float16_b;
         case WeightDtype::BF8: return tt::DataFormat::Bfp8_b;
         case WeightDtype::BF4: return tt::DataFormat::Bfp4_b;
+        case WeightDtype::FP32: return tt::DataFormat::Float32;  // NAT-4
     }
     return tt::DataFormat::Invalid;
 }
@@ -72,6 +73,170 @@ CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::Da
 
 }  // namespace
 
+// NAT round 3: the batched mode (a weight [B, K, N]). Core i = g s + x (row-major over the grid; s = Nt / pcn column
+// parts, g < bg batch groups) computes output columns [x pcn, (x + 1) pcn) of batches [g bq, (g + 1) bq): its own in0
+// sender (automatmul's mm2d_in0_sender, SKIP_MCAST: Mt x ibw pages per K block, Mt Kt per batch, one block ahead with
+// three slots) and its own in1 sender-writer (SKIP_MCAST, the tile-by-tile read one block ahead, AMM_IN1_PIPE: KtNt
+// per batch, bcast_B 0; the output MtNt per batch), mm2d_compute's phase loop over the bq batches (XRS_NPH). No
+// multicast, no semaphore traffic.
+static uint32_t batched_slots(uint32_t nb, uint32_t q) { return nb * q > 1 ? 3 : 1; }
+
+Mm2dProgram build_batched_program(
+    const WeightLayout& w, const Epilogue& epi, const CallIo& io, const std::vector<uint32_t>& w_accessor_ct,
+    const Automatmul2DChunk& c) {
+    const uint32_t Mt = c.Mt, Kt = w.Kt, NF = w.Nt, pcn = c.pcn, ibw = c.ibw, sh = c.sub_h, sw = c.sub_w;
+    const uint32_t q = c.bq, G = c.bg, s = NF / pcn;
+    TT_FATAL(!epi.bias && !hw::is_pair(epi.act), "automatmul batched: no fused bias / SwiGLU");
+    TT_FATAL(NF % pcn == 0 && pcn % sw == 0 && Mt % sh == 0 && Kt % ibw == 0 && q * G == w.batch,
+             "automatmul batched: inconsistent blocking");
+    TT_FATAL(s * G <= w.gx * w.gy, "automatmul batched: {} cores > the grid", s * G);
+    const uint32_t nb = Kt / ibw, pcm = Mt;
+    // NAT-15: both readers one block ahead (three slots) whenever a core has more than one block (K blocks x batches):
+    // in0 through the sender's IN0_NSLOT prefetch, in1 through AMM_IN1_PIPE (the next batch's block 0 included)
+    const uint32_t dbuf = batched_slots(nb, q);
+    const bool l1acc_en = c.l1acc && nb > 2;
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
+    const uint32_t nsw = pcn / sw;
+    std::vector<Core> cores;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        cores.emplace_back(i % w.gx, i / w.gx);
+    }
+    const CoreRangeSet all = hw::rects_crs(cores);
+    // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
+    // interleaved pages by bank, a sharded activation through its TensorAccessor (AMM_IN0_ACC, NAT-13)
+    std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
+                                 0, 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    in0_ct.push_back(io.in_l1 ? 0 : 1);  // IN0_DRAM
+    if (io.in_sharded) {
+        TT_FATAL(!io.a_accessor_ct.empty(), "automatmul batched: a sharded activation needs its accessor args");
+        in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    }
+    std::vector<uint32_t> in1_ct{1,         NF,        ibw * NF, pcn,      pcn, ibw, pcn * ibw, nb,       1, 1,
+                                 SEM_IN1_S, SEM_IN1_R, 0,        0,        Kt * NF, q, 0,  0,         0,  1,
+                                 NF,        sw,        sh * NF,  pcn,      pcm * NF, sw, sh, sw * sh, Mt * NF,
+                                 0,         0,         0,        0};
+    if (w.trb) {
+        in1_ct[0] = Kt;
+        in1_ct[1] = 1;
+        in1_ct[2] = ibw;
+    }
+    in1_ct.insert(in1_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+    in1_ct.insert(in1_ct.end(), {0, 0});
+    in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, nsw, pcn * ibw, pcn, nb, 1,
+                                  1,   sh,       sw,        sh * sw,  1,   pcm * pcn, 0,   0,  0};
+    using RT = std::map<Core, std::vector<uint32_t>>;
+    RT rt0, rt1;
+    Mm2dProgram out;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        const uint32_t x = i % s, g = i / s, b0 = g * q;
+        const Core cc = cores[i];
+        rt0[cc] = {io.a_addr, b0 * Mt * Kt, 0, 0, 0, 0, q * Mt};
+        std::vector<uint32_t> a1{io.w_addr, b0 * Kt * NF + (w.trb ? x * pcn * Kt : x * pcn), 0, 0, 0, 0, 0, io.out_addr,
+                                 b0 * Mt * NF + x * pcn};
+        a1.insert(a1.end(), {pcn, pcm / sh, sh, 0, nsw, nsw, sw, 0, 0, 0, 0, 1});
+        rt1[cc] = a1;
+        out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
+        out.io_slots.push_back(IoSlot{1, cc, 0, 1, a1[1] * 0});
+        out.io_slots.push_back(IoSlot{1, cc, 7, 2, 0});
+    }
+    auto to_rt = [](const RT& m) {
+        KernelDescriptor::RuntimeArgs r;
+        for (const auto& [cc, v] : m) {
+            r.emplace_back(CoreCoord{cc.first, cc.second}, v);
+        }
+        return r;
+    };
+    auto dm = [](DataMovementProcessor p, NOC n) { return DataMovementConfigDescriptor{.processor = p, .noc = n}; };
+    const std::string kdir = io.kernel_dir;
+    auto& pd = out.program;
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_in0_sender.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = in0_ct;
+        k.runtime_args = to_rt(rt0);
+        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"}};
+        if (q > 1) {
+            k.defines.emplace_back("AMM_NOB", std::to_string(q));  // one M block per batch
+            k.defines.emplace_back("AMM_NOBW", "1");
+        }
+        if (io.in_sharded) {
+            k.defines.emplace_back("AMM_IN0_ACC", "1");
+        }
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
+        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_in1_sender_writer.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = in1_ct;
+        k.runtime_args = to_rt(rt1);
+        k.defines = {{"SKIP_MCAST", "1"}};
+        if (w.trb) {
+            k.defines.emplace_back("AMM_IN1_COLREAD", "1");
+        }
+        if (dbuf > 2) {
+            k.defines.emplace_back("AMM_IN1_PIPE", "1");
+            k.defines.emplace_back("IN1_NSLOT", std::to_string(dbuf));
+        }
+        k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
+        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        ComputeConfigDescriptor cc;
+        cc.math_fidelity = fidelity(w.fidelity);
+        cc.fp32_dest_acc_en = true;
+        cc.dst_full_sync_en = false;
+        cc.math_approx_mode = false;
+        cc.unpack_to_dest_mode.assign(NUM_CBS, UnpackToDestMode::Default);
+        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_compute.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = comp_ct;
+        k.defines = {{"FP32_DEST_ACC_EN", "1"}};
+        if (l1acc_en) {
+            k.defines.emplace_back("PACKER_L1_ACC", "1");
+        }
+        if (w.trb) {
+            k.defines.emplace_back("AMM_IN1_TR", "1");
+        } else {
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
+        const auto ad = hw::act_defines(epi.act, 0);
+        k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        k.defines.emplace_back("AMM_FASTBLK", "1");
+        if (q > 1) {
+            k.defines.emplace_back("XRS_NPH", std::to_string(q));  // one phase per batch
+        }
+        k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
+                                     {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
+        k.config = cc;
+        pd.kernels.push_back(std::move(k));
+    }
+    pd.cbs.push_back(cb(pcm * ibw * dbuf * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
+    pd.cbs.push_back(cb(pcn * ibw * dbuf * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
+    pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb));
+    pd.cbs.push_back(cb(pcm * pcn * 4096, all, 5, tt::DataFormat::Float32, 4096));
+    for (uint32_t i = 0; i < 4; ++i) {
+        SemaphoreDescriptor sd;
+        sd.id = i;
+        sd.core_ranges = all;
+        sd.initial_value = 0;
+        pd.semaphores.push_back(sd);
+    }
+    for (const auto& c2 : pd.cbs) {
+        out.cb_bytes += c2.total_size;
+    }
+    out.nbx = s;
+    out.nby = G;
+    return out;
+}
+
 Mm2dProgram build_mm2d_program(
     const WeightLayout& w,
     const Epilogue& epi,
@@ -79,6 +244,9 @@ Mm2dProgram build_mm2d_program(
     const std::vector<uint32_t>& w_accessor_ct,
     const Automatmul2DChunk& c,
     const Mm2dExtra& extra) {
+    if (c.bq) {  // NAT round 3: the batched mode
+        return build_batched_program(w, epi, io, w_accessor_ct, c);
+    }
     const uint32_t Mt = c.Mt, Kt = w.Kt, Nt = c.Nt, nt0 = c.nt0, mt0 = c.mt0, NF = w.Nt;
     const uint32_t ibw = c.ibw, sh = c.sub_h, sw = c.sub_w, pcm = c.pcm, pcn = c.pcn, rem = c.rem;
     TT_FATAL(
@@ -86,6 +254,15 @@ Mm2dProgram build_mm2d_program(
         "automatmul 2D: inconsistent blocking (Kt={}, ibw={}, pcm={}, sh={}, pcn={}, sw={}, rem={})", Kt, ibw, pcm, sh,
         pcn, sw, rem);
     const uint32_t nsw = cdiv(pcn, sw);
+    // NAT: a sharded input is read only through the tt in0 sender's TensorAccessor (automatmul's sender walks the
+    // interleaved banks); a sharded output only through the writers' TensorAccessor (all 2D writers)
+    TT_FATAL(!io.in_sharded || !c.in0_amm, "automatmul 2D: a sharded input needs the tt in0 sender");
+    // NAT: a fused bias (tt-metal's FUSE_BIAS data movement in the in1 kernels: the sender reads the block's pcn bias
+    // tiles after the K loop and multicasts them like an in1 block; mm2d_compute adds them per subblock of the last K
+    // block). One output block per core, no SwiGLU. An in-place interleaved weight's permuted columns (AMM_OUT_PERM_WB)
+    // read their bias tiles through the same permutation (the sender's bias page id).
+    const bool bias = epi.bias;
+    constexpr uint32_t CB_BIAS = 3, CB_BTMP = 8;
     const bool pair = hw::is_pair(epi.act);
     TT_FATAL(!pair || (pcn % 2 == 0 && sw % 2 == 0 && nt0 % 2 == 0 && Nt % 2 == 0 && NF % 2 == 0), "automatmul 2D: "
              "SwiGLU needs even blocks");
@@ -98,19 +275,22 @@ Mm2dProgram build_mm2d_program(
     TT_FATAL(tr ? (nby <= w.gx && nbx <= w.gy) : (nbx <= w.gx && nby <= w.gy), "automatmul 2D: grid {}x{} does not fit",
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
+    TT_FATAL(!bias || (nobt == 1 && !pair), "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
     const bool l1acc_en = c.l1acc && num_blocks > 2;
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
              "accumulation", nob, nobw);
-    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out);  // ISR-7
-    const uint32_t in0_tb = 2048, out_tb = hw::out_tile_bytes(32, epi.fp32_out), int_tb = hw::part_tile_bytes(32, d32);
+    const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt),
+                   int_tb = hw::part_tile_bytes(32, d32);
     const uint32_t in1_tb = w.tb;
     TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
-    if (nslot0 > dbuf && (pcm * ibw * nslot0 * 2048 + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
-                              pcm * (nsw * sw - pcn) * (out_tb / q) >
+    const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
+    if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
+                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
         nslot0 = dbuf;
     }
@@ -168,6 +348,17 @@ Mm2dProgram build_mm2d_program(
 
     std::vector<uint32_t> in0_s_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, num_blocks, 1,
                                    1, SEM_IN0_S, SEM_IN0_R, nbx - 1, nbx - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    // NAT-4 transpose_a: the activation is [K, M] (MtF tile columns): tile (m, k) is page k MtF + m; the tt sender's
+    // strides (along K, along M, next K block, next M block) swap, compute transposes the tiles (AMM_IN0_TR)
+    const bool tra = epi.tra;
+    const uint32_t MtF = cdiv(io.M, 32);
+    TT_FATAL(!tra || (!c.in0_amm && !io.in_sharded), "automatmul 2D: transpose_a needs the tt in0 sender on an interleaved input");
+    if (tra) {
+        in0_s_ct[0] = MtF;
+        in0_s_ct[1] = 1;
+        in0_s_ct[2] = ibw * MtF;
+        in0_s_ct[3] = pcm;
+    }
     std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
     in0_s_ct_full.insert(in0_s_ct_full.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
     in0_s_ct_full.insert(in0_s_ct_full.end(), {0, 0, 0});
@@ -178,9 +369,16 @@ Mm2dProgram build_mm2d_program(
     in1_s_ct.insert(in1_s_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
     in1_s_ct.insert(in1_s_ct.end(), {0, 0});
     in1_s_ct.insert(in1_s_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    if (bias) {  // FUSE_BIAS: the bias tile stride along N (compile-time arg 29), then its accessor after the output's
+        in1_s_ct[29] = 1;
+        in1_s_ct.insert(in1_s_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+    }
     const std::vector<uint32_t> in0_r_ct{ibw * pcm, num_blocks, nobw, nob, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_r_ct{pcn * ibw, num_blocks, nobw,   nob,  SEM_IN1_S, SEM_IN1_R, 1,        1,    NFo, swo,
                                    sh * NFo,  pcno,       pcm * NFo, swo, sh,  swo * sh,  Mt * NFo, 0,    0};
+    if (bias) {
+        in1_r_ct[17] = pcn;  // FUSE_BIAS: the bias block's tiles
+    }
     in1_r_ct.insert(in1_r_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
     std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, pcn / sw, pcn * ibw, pcn, num_blocks, 1,
                                   1,   sh,       sw,        sh * sw,  1,        pcm * pcn, 0,   0,   0};
@@ -194,13 +392,26 @@ Mm2dProgram build_mm2d_program(
     if (!in1_recv.num_cores()) {
         in1_s_def.emplace_back("SKIP_MCAST", "1");
     }
-    in1_s_def.emplace_back("IN1_STRIPS", "1");
+    // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) takes the kernel's
+    // stock TensorAccessor read (tt-metal's): no strips, natural column order; [N, K] with swapped tile strides
+    const bool il = w.il;
+    if (!il) {
+        in1_s_def.emplace_back("IN1_STRIPS", "1");
+    } else if (w.trb) {
+        in1_s_def.emplace_back("AMM_IN1_COLREAD", "1");  // [N, K]: column-major tile order (consecutive banks)
+        in1_s_ct[0] = Kt;   // stride along N
+        in1_s_ct[1] = 1;    // stride along K
+        in1_s_ct[2] = ibw;  // next K block
+    }
+    if (bias) {
+        in1_s_def.emplace_back("FUSE_BIAS", "1");
+    }
     if (w.kt8) {
         in1_s_def.emplace_back("IN1_KPERM", std::to_string(w.kt8));
         in1_s_def.emplace_back("IN1_KPERM_R", std::to_string(w.kr));
     }
     hw::Defines comp_def;
-    if (hw::dst_fp32(w.dst_fp32, epi.fp32_out)) {  // ISR-7: only with the fp32 Dst (as tt-metal's matmul defines it)
+    if (hw::dst_fp32(w.dst_fp32, epi.fp32_out())) {  // ISR-7: only with the fp32 Dst (as tt-metal's matmul defines it)
         comp_def.emplace_back("FP32_DEST_ACC_EN", "1");
     }
     if (l1acc_en) {
@@ -225,7 +436,7 @@ Mm2dProgram build_mm2d_program(
     }
     auto segments = [&](uint32_t x) {
         std::vector<uint32_t> seg;
-        if (x * pcn >= Nt) {  // an N block wholly in the padding of the last grid column
+        if (il || x * pcn >= Nt) {  // (il: no segments) an N block wholly in the padding of the last grid column
             return std::vector<uint32_t>{0};
         }
         const uint32_t c0 = x * pcn, c1 = std::min(Nt, (x + 1) * pcn);
@@ -264,8 +475,10 @@ Mm2dProgram build_mm2d_program(
             maxseg = std::max(maxseg, segs[x].back()[0]);
         }
     }
-    in1_s_def.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
-    in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
+    if (!il) {
+        in1_s_def.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
+        in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
+    }
     hw::Defines perm_def;
     if (w.out_perm) {
         perm_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
@@ -274,7 +487,7 @@ Mm2dProgram build_mm2d_program(
         perm_def.emplace_back("AMM_OUT_WVC", "1");
     }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
-    if (nslot1 > 2) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
+    if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
     }
     const std::string kdir = io.kernel_dir;
@@ -309,7 +522,7 @@ Mm2dProgram build_mm2d_program(
                 const auto st = tr ? noc0(y, std::min<int64_t>(1, xe)) : noc0(xe, y);
                 const auto en = tr ? noc0(y, xe) : noc0(std::min<int64_t>(1, xe), y);
                 slots.push_back({"in0_s", pc, 0, 0, 0});
-                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * Kt, st[0], st[1], en[0], en[1],
+                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : Kt), st[0], st[1], en[0], en[1],
                                 y == ye ? rows_last : nob * pcm, 0};
             } else {
                 const Core sp = P(sx, y);
@@ -322,7 +535,8 @@ Mm2dProgram build_mm2d_program(
                 // tr: along the sender's row on NoC1 (start = the east end); else down the column from NoC0's start corner
                 const auto st = tr ? noc0(ye, x) : noc0(x, std::min<int64_t>(1, ye));
                 const auto en = tr ? noc0(std::min<int64_t>(1, ye), x) : noc0(x, ye);
-                std::vector<uint32_t> args{waddr, nt0 + pcn * nobw * x, st[0], st[1], en[0], en[1], 0, io.out_addr,
+                const uint32_t col0 = nt0 + pcn * nobw * x;
+                std::vector<uint32_t> args{waddr, w.trb ? col0 * Kt : col0, st[0], st[1], en[0], en[1], 0, io.out_addr,
                                            out_start};
                 if (x == xe) {
                     args.insert(args.end(), {last_bw, pcm / sh, sh, 0, nsw, last_nz_sb_w, last_sb_w / q,
@@ -331,7 +545,8 @@ Mm2dProgram build_mm2d_program(
                     args.insert(args.end(), {pcn, pcm / sh, sh, 0});
                     args.insert(args.end(), rem_wb.begin(), rem_wb.end());
                 }
-                args.insert(args.end(), {0, 0, validw});  // bias addr, bias start, N blocks inside the tensor
+                // bias addr, bias start tile (NAT: FUSE_BIAS), N blocks inside the tensor
+                args.insert(args.end(), {bias ? io.bias_addr : 0u, bias ? nt0 + pcn * nobw * x : 0u, validw});
                 std::vector<uint32_t> seg_bases;
                 for (const auto& sg : segs[x]) {
                     seg_bases.push_back(args.size());
@@ -343,6 +558,9 @@ Mm2dProgram build_mm2d_program(
                 }
                 rt_in1_s[pc] = args;
                 slots.push_back({"in1_s", pc, 7, 2, 0});
+                if (bias) {
+                    slots.push_back({"in1_s", pc, 18, 3, 0});
+                }
                 // weight-address args (io 1): arg 0 and every segment's address
                 slots.push_back({"in1_s", pc, 0, 1, 0});
                 for (size_t b = 0; b < segs[x].size(); ++b) {
@@ -434,6 +652,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in1_r);
         k.defines = perm_def;
         k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        if (bias) {
+            k.defines.emplace_back("FUSE_BIAS", "1");
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, n_in1r);
         pd.kernels.push_back(std::move(k));
@@ -458,6 +679,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in1_ro);
         k.defines = perm_def;
         k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        if (bias) {
+            k.defines.emplace_back("FUSE_BIAS", "1");
+        }
         k.named_compile_time_args = in1_names;
         k.config = dm(R0, wr);
         pd.kernels.push_back(std::move(k));
@@ -487,7 +711,15 @@ Mm2dProgram build_mm2d_program(
         k.core_ranges = all_cores;
         k.compile_time_args = comp_ct;
         k.defines = comp_def;
-        k.defines.emplace_back("AMM_FAST_MM", "1");
+        if (w.trb) {  // NAT: transposed in1 tiles: matmul_block (no row loop, so no remainder subblock)
+            TT_FATAL(!rem, "automatmul 2D: an [N, K] weight needs whole subblocks (no AMM_REM_W)");
+            k.defines.emplace_back("AMM_IN1_TR", "1");
+        } else {
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
+        if (tra) {
+            k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
+        }
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
@@ -495,16 +727,28 @@ Mm2dProgram build_mm2d_program(
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
         }
         k.defines.emplace_back("AMM_FASTBLK", "1");  // AMM_2D_FASTBLK default
+        if (bias) {
+            k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    const tt::DataFormat out_fmt = epi.fp32_out ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, tt::DataFormat::Float16_b, in0_tb));
+    const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
+    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
+    if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
+        pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
+    }
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+    if (bias) {
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));
+        // INT: the scratch in the Dst's format (ISR-7's bf16 Dst packs bf16 tiles; int_tb follows d32)
+        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+    }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;
         s.id = i;

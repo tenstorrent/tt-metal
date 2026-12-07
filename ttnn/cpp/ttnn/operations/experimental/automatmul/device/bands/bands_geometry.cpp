@@ -309,7 +309,10 @@ std::optional<Shape5> shape5(
         return std::nullopt;
     }
     const uint32_t m_r = ceil_div(Mt, P);
-    const uint32_t act_tb = t * 32 * 2;
+    uint32_t act_tb = hw::dt_tile_bytes(epi.idt, t);  // the activation's dtype (NAT)
+    if (act_tb % 64) {  // NAT-4: a block-float tile below 32 rows (544 / 272 B): CB slots at the 64 B-aligned page, as
+        act_tb = (act_tb + 63) / 64 * 64;  // tt-metal's aligned tile size (DRAM reads land 64 B-aligned)
+    }
     const uint32_t Kt = w.Kt / ks;
     uint32_t kb = 0;
     for (auto d : hw::divisors(Kt)) {
@@ -322,9 +325,12 @@ std::optional<Shape5> shape5(
     }
     const uint32_t NB = Kt / kb;
     const bool spill = m_r * wmax > 8 || ks > 1;
-    const uint32_t out_b = static_cast<uint32_t>(m_r * wmax * t * 64 * hw::out_scale(epi.act, epi.fp32_out));
-    const uint32_t part_b = spill ? m_r * wmax * t * 32 * 4 : t * 32 * 4;
-    const uint32_t fixed = out_b + part_b + (ks - 1) * m_r * wmax * t * 32 * 4;
+    const uint32_t out_b = static_cast<uint32_t>(m_r * wmax * t * 64 * hw::out_scale(epi.act, epi.odt));
+    // (NAT: a fused bias packs the Dst result into the fp32 partials first, then adds the bias row from them)
+    const uint32_t part_b = (spill || epi.bias) ? m_r * wmax * t * 32 * 4 : t * 32 * 4;
+    // (NAT: + the fused bias's CB, one row of wmax bias tiles)
+    const uint32_t fixed = out_b + part_b + (ks - 1) * m_r * wmax * t * 32 * 4 +
+                           (epi.bias ? wmax * hw::dt_tile_bytes(epi.bdt, 32) : 0);
     std::vector<uint32_t> depths{NB};
     for (uint32_t d : {8u, 6u, 4u, 3u}) {
         if (d < NB) {

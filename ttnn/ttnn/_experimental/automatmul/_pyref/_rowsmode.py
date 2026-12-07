@@ -21,7 +21,8 @@ import os
 import ttnn
 
 from . import _debug
-from ._hw import KDIR, FID, act_defines, p32_partials, dst_fp32, part_tile_bytes, divisors, fast_mm_defines, out_scale, out_tile_bytes, probe_coords, rects_crs, Plan
+from ._hw import KDIR, FID, act_defines, p32_partials, dst_fp32, part_tile_bytes, divisors, dt_tile_bytes, fast_mm_defines, \
+    odt_ttnn, out_scale, out_tile_bytes, probe_coords, rects_crs, Plan
 
 ROWS_L1 = 1400 * 1024  # CB budget (as the 2D path)
 W_SENDERS = 2  # weight senders: one per grid rectangle (count semaphores 8, 9)
@@ -58,13 +59,13 @@ def shape(w, M, th=32):
     U = Mt * (32 // th)
     q, r = divmod(U, C)
     mr = q + (1 if r else 0)
-    act_tb = th * 64
+    act_tb = dt_tile_bytes(w.idt, th)  # the activation's dtype (NAT)
     kbs = [d for d in divisors(Kt) if d * Nt * w.tb <= 98304 and d * mr * act_tb <= 32768] or [1]
     kb = max(kbs)
     NB = Kt // kb
     spill = mr * Nt > 8
     w_b = Kt * Nt * w.tb
-    out_b = int(mr * Nt * act_tb * out_scale(w.act, w.odt))  # cb_out (SwiGLU: half the tiles; fp32: twice the bytes)
+    out_b = int(mr * Nt * th * 64 * out_scale(w.act, w.odt))  # cb_out (SwiGLU: half the tiles; fp32: twice the bytes)
     part_b = (mr * Nt if spill else 1) * th * 128
     best = None
     for Da in [NB] + [d for d in (8, 6, 4, 3) if d < NB]:
@@ -151,7 +152,7 @@ def program(w, M, a, out):
     gx, gy = w.g.x, w.g.y
     cores = [(x, y) for y in range(gy) for x in range(gx)]
     everyone = rects_crs(cores)
-    act_tb = th * 64
+    act_tb = dt_tile_bytes(w.idt, th)
     td = ttnn.TileDescriptor(th, 32)
     cb_in0, cb_in1, cb_out, cb_part, cb_recv = 0, 1, 16, 24, 25
     # rows per core: the r extra rows go to the cores that read the activation fastest. Measured (qsa_kv M=4096, all
@@ -175,7 +176,7 @@ def program(w, M, a, out):
     # rows just uses part of it.
     d32 = dst_fp32(w, w.odt)  # ISR-7: the partials in the Dst's format (_hw.dst_fp32)
     cbs = [ttnn.CBDescriptor(total_size=NB * kb * mr * act_tb, core_ranges=everyone, format_descriptors=[
-        ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=ttnn.bfloat16, page_size=act_tb, tile=td)])]
+        ttnn.CBFormatDescriptor(buffer_index=cb_in0, data_format=odt_ttnn(w.idt), page_size=act_tb, tile=td)])]
     otb = out_tile_bytes(th, w.odt)
     cbs += [
         ttnn.CBDescriptor(total_size=mr * w.out_Nt() * otb, core_ranges=everyone,

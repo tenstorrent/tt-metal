@@ -31,6 +31,10 @@ struct CollectiveWeight {
     Tensor W;
     std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout> layout;
     tt::tt_metal::distributed::MeshDevice* mesh = nullptr;
+    // IO-6 (NAT): MeshDevice::id() of the mesh it was prepared on (unique per opened mesh). A call checks it against
+    // the input's (open) mesh before touching `mesh`: after that mesh closes, `mesh` dangles (the next mesh may even be
+    // allocated at the same address) and the weight's buffers are gone
+    int mesh_id = -1;
     uint32_t Ktl = 0, kbw = 0, ilv = 2;  // "ag": the slice width in tiles, the gather's K block, the K interleave
     uint32_t Nb = 0;                     // "rs": the output block width per die
     uint32_t axis = 1;                   // GCL: the mesh axis the collective runs on (its groups: ring_of)

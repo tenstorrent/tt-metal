@@ -55,13 +55,16 @@ struct Automatmul2DChunk {
     bool tr = false;            // transposed orientation: M over the grid columns, N over the rows (PF)
     uint32_t nob = 1;           // output blocks of pcm rows per core along M (PF, AMM_NOB)
     uint32_t nobw = 1;          // ... of pcn columns along N (PF, AMM_NOBW)
+    uint32_t bq = 0;            // NAT round 3: the batched mode: batches per core (0: not batched)
+    uint32_t bg = 1;            // ... batch groups (cores: Nt / pcn columns x bg groups)
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw);
+            Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
+            bq, bg);
     }
 };
 

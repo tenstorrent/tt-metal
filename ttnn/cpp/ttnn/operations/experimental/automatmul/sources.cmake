@@ -69,6 +69,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS
     device/ccl/ccl_program.cpp
     automatmul.cpp
     native_matmul.cpp
+    matmul_io.cpp
     weight_prep.cpp
     ccl_ops.cpp
     die_contour.cpp
