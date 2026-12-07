@@ -635,7 +635,10 @@ class Qwen4Generator:
                 t0 = time.time()
                 # QWEN4_BUCKET_ENV="K=V,...": build-time switches for the smaller stacks only (e.g. QMK_XP_IDDEAL=1)
                 extra = dict(kv.split("=", 1) for kv in os.environ.get("QWEN4_BUCKET_ENV", "").split(",") if "=" in kv)
-                if os.environ.get("QWEN4_BUCKET_INVARIANT", "1") == "1":
+                # QWEN4_BUCKET_INVARIANT_MIN=k: stacks below k are built plain (their own fastest sums; not bitwise to
+                # the larger stacks), e.g. 2: a plain B 1 stack
+                inv_min = int(os.environ.get("QWEN4_BUCKET_INVARIANT_MIN", "1"))
+                if os.environ.get("QWEN4_BUCKET_INVARIANT", "1") == "1" and bk >= inv_min:
                     # every row's sums in the order of the B >= 4 stacks (bk_t5: B 1 / 2 / 4 logits bitwise equal to
                     # B 8's): MoE experts dealt by id (IDDEAL, default for B > 1 only), GR / PLE glue at RB >= 4 and
                     # 4-row tiny tiles (RB < 4 folds lane groups in another order)

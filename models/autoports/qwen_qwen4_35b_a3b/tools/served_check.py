@@ -27,6 +27,7 @@ ap.add_argument("--n", type=int, default=6)
 ap.add_argument("--max-tokens", type=int, default=64)
 ap.add_argument("--conc", type=int, default=32)
 ap.add_argument("--speed-tokens", type=int, default=256)
+ap.add_argument("--speed-prompt-words", type=int, default=0, help="speed check: pad each prompt with ~N words of context")
 ap.add_argument("--extra-conc", default="", help="comma list: more concurrency levels for the speed check")
 ap.add_argument("--cross-first", type=int, default=4, help="cross check: requests in the first wave")
 ap.add_argument("--cross-delay", type=float, default=2.0, help="cross check: s before the second wave joins")
@@ -225,6 +226,15 @@ if "seeds" not in skip:
 
 # ---- speed
 if "speed" not in skip:
+    _plain_msgs = msgs
+
+    def msgs(topic):  # noqa: F811  (--speed-prompt-words: a longer prompt, e.g. ~600 tokens)
+        m = _plain_msgs(topic)
+        if args.speed_prompt_words:
+            pad = " ".join(f"{TOPICS[i % len(TOPICS)]}." for i in range(args.speed_prompt_words // 5))
+            m[0]["content"] = f"Background notes: {pad}\n\n" + m[0]["content"]
+        return m
+
     r1 = stream(msgs(TOPICS[0]), args.speed_tokens)
     rec("speed_b1", True, **r1)
     for conc in [int(c) for c in args.extra_conc.split(",") if c] + [args.conc]:
