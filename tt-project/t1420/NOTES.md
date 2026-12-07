@@ -33,27 +33,78 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   The first run's noise lines (23:18 PST) read "equal" for all three draws; the relaunch prints them again when its
   first forward starts.
 - Seeds 42 and 43 at this rate: two more days each. They stay in the chain, but they do not fit the user's hours.
-- A faster route this task did not take (outside its spec's host rules: "CPU work through harness/bin/fasth3-cpu on our
-  cores, at most 12 threads"): a whole exabox node's CPUs through Slurm, one forward per batch of at most 30 minutes,
-  replaying `forwardNN.pt`; the authors' weights (text encoder, transformer, VAE) and the venv would have to be staged
-  under /data/smarton/fasth3/ first. Named for the coordinator in the hand-off.
+- The faster route (ordered by the coordinator 23:35 PST 12-06, tightened 00:02 PST 12-07): see "Exabox arm" below.
 - Memory: the render holds about 140 GB; the runner ends itself (exit 75) under 60 GB available; forwards on disk
   (`forwardNN.pt`) are replayed on a relaunch of the same chain under a new detach name (`chain1420d`).
 
+## Exabox arm (run 5130, 12-07)
+- Order: the exabox render is the one that counts; only nodes bh-glx-120-a07u02 and bh-glx-120-a07u08; plain sbatch through
+  the toolkit; never preempt; seed 44 first, 42 and 43 only after seed 44's rate is known; post `ROWS hyperflow-cpu timing`
+  after forward 1. The blx04 render is never stopped.
+- State at 00:17 PST 12-07 (sinfo): both named nodes are DOWN+DRAIN ("dc-team-assignment-keep-drained : Not responding",
+  since 12-03 02:29) and sit in partition bh_rev_c_sp4_A2A9. Nothing can be submitted to them. I asked the coordinator
+  (high notify, 00:1x PST) which node to use; my pick: bh-glx-110-a08u14 (partition bh_110a_sc16, limit 6 h, idle, on our
+  CPU-scoring list FH_SCORE_OK). No answer yet when this was written. The order says "No other node or partition", so
+  nothing was submitted elsewhere.
+- State at 00:30 PST 12-07: staging ended 00:26 PST with rc 0 (manifest ok, 50 files; `venv.rc` 0; the adapter file is in
+  /data/smarton/fasth3/models/lightx2v-h3-turbo/; the login node's fh-submit.sh is the `--ref-render` one, sha256
+  1a4b41124adf8643; 1.2 G; exabox ledger #7730). Both named nodes still drained; bh-glx-110-a08u14 idle. No Slurm job of
+  this task was ever submitted. Run 5130 handed off `blocked` with the node question (pick: bh-glx-110-a08u14).
+  For bh-glx-110-a08u14: `exabox/part` = bh_110a_sc16, `exabox/minutes` = 330 (the partition's limit is 6 h).
+  Seeds 42 and 43 are not staged yet: `exabox/stage1420.sh 42` (it copies `noise-s42/`; the text state is the same
+  request's, so copy `ref-s44/text-state.pt` to `ref-s42/` on exabox first or let the job run the text encoder there:
+  the text encoder files are not linked into `model/`, so the copy is the way).
+- Toolkit: `fh-submit.sh --ref-render` (cpu jobs up to 480 min, name ref-*, at most 2 nodes; commit 6e2387f6a877, test
+  `tt-project/exabox/test_refrender_time.sh`). Without it the toolkit refuses cpu jobs over 30 min.
+- Staged on the login node by `exabox/stage1420.sh 44` (log `tt-project/state/runs/5130/stage1420.log`): under
+  /data/smarton/fasth3/t1420: `src-hyperflow/repo` (commit in `src-hyperflow.commit`), `bin/` (runner, job scripts,
+  package list, blx04's SHA256SUMS of the H3 model), `in/` (prompt, start picture), `noise-s44/`, `ref-s44/text-state.pt`
+  (the text conditioning made on blx04: no text encoder run there), `model/` (links to the shared
+  /data/smarton/fasth3/models/minimax-h3 plus modular_model_index.json), `venv/` (uv, python 3.10, the 51 packages of
+  blx04's venv-ref; `venv.rc` 0 when built). MANIFEST.sha256 is checked on arrival. The link is slow (about 0.1 MB/s seen).
+- Jobs: `exabox/precheck-job.sh` (CPUs, memory, python, HF route, sha256 of every H3 file the render reads and of the
+  adapter, a --dry of the runner; prints PRECHECK PASS), `exabox/render-job.sh` (threads = physical cores, refuses under
+  170 GB available, `--block-progress 4`), submitted by `exabox/sub1420.sh precheck | render SEED` (node from `exabox/node`,
+  which must be a line of `exabox/nodes-allowed`; minutes from `exabox/minutes`, default 300; partition from `exabox/part`
+  if set). State on exabox: `bash /data/smarton/fasth3/t1420/bin/status1420.sh 44 [JOBID]`.
+- Chain: `ttp detach exa1420 --idle-ok "waits on exabox Slurm jobs" -- bash tt-project/t1420/exa1420.sh 44`. It syncs the
+  small files, checks the venv, runs the pre-check once per node, then render pieces until DONE, posts the timing notes
+  (projected from block rows, measured after forward 1), fetches the frames to
+  `/home/smarton/fasth3/data/t1420/ref-exabox-s44/` and runs post1420.sh beside the device twins into
+  `/home/smarton/fasth3/data/t1420/post-exabox-s44/`. Runtime state: `/home/smarton/fasth3/data/t1420/exabox-state/`
+  (chain.state, JOBS.txt, precheck-<node>.pass); logs `/home/smarton/fasth3/data/t1420/exa1420.log`, `exa1420-chain.log`.
+- To start once a node is named: put its name in `exabox/nodes-allowed` and `exabox/node` (and `exabox/part`,
+  `exabox/minutes` if the partition's limit is under 300 min), commit them with tp-commit, launch the chain.
+
+## Device twins of seed 44 (task 1419, read only; coordinator 00:02 PST 12-07)
+- S, as served: `/home/smarton/fasth3/data/t1419/out/hfs/hfs-ex4s-n107-f8-a-s44.{yuv,json,rows.npy,aud.npy}` (blx04 job 450);
+  O, speed defaults off: `/home/smarton/fasth3/data/t1419/out/hfo/hfo-ex4s-n107-f8-a-s44.*` (job 449). Tree 3170ed33b257.
+  Raw x264 crf 17 exports: `/home/smarton/fasth3/data/t1419/post/clips/<name>-raw.mp4`. Seeds 42 and 43 beside them.
+- Compared with the reference run, from the twins' json (00:25 PST 12-07): prompt sha256 f5588a0c87f7 (1215 chars) equal;
+  start picture file bytes equal (sha256 fa775f75695ceac3 for both paths; the json's own picture hash 8329736bfdb8ab30 is
+  of another form); adapter weights sha256 9297f450.. equal; start noise video rows 291b63a011ae4d3c and audio
+  52374fc7a3026b0c equal; 8 forwards, 107 frames, 1344x768; video and audio sigma grids equal at all 9 points to the
+  authors' grid after its shift (12 video, 3 audio: 1, 0.99391, 0.98429, 0.96606, 0.92308, 0.83494, 0.69685, 0.46875, 0;
+  audio 1, 0.97608, 0.93998, 0.8768, 0.75, 0.55843, 0.36495, 0.18072, 0); keyframe noise level 0.999 on both sides
+  (diffusers `keyframe_noise_aug`).
+- Not compared: the condition (keyframe) noise rows. The twins' json records only the video and audio noise sha256.
+  The reference loads the tree's own condition draw (tree 74d30a3909cd, rows sha256 d38d8f9668b903f9); the twins ran tree
+  3170ed33b257. The three draws come from one generator in order condition, video, audio, so equal video and audio draws
+  make an equal condition draw likely, but that is an inference, not a comparison.
+- S and O differ in: matmul fidelity (S HiFi2 for qkv and ff1, O HiFi4 everywhere), step cache, AdaLN precompute, prompt
+  reuse, VAE decoder fidelity (see `arm_env` in the json). Both ran dense attention on all 8 forwards (pattern dddddddd).
+
 ## Next step (exact)
-1. When `/home/smarton/fasth3/data/t1420/ref-s44/DONE` exists the chain runs `tt-project/t1420/post1420.sh 44` by itself:
-   the one encode, diff video, stacked video, 2x crops and measures land in `/home/smarton/fasth3/data/t1420/post-s44/`
-   (`perframe.txt`, `first.txt`, `dark.txt`, `pub.json`, `stack-ref-s44.mp4`, `diff-ref-s44.mp4`, `crops-ref-s44.png`).
-2. Check in `ref-s44/run.log`: the `noise ...: the tree's ... equal` lines (start noise loaded as made by the tree) and the
-   `chunked attention:` line.
-3. Our clip of the same seed, length and start noise (a 4 s device HyperFlow clip, 107 frames): none existed in
-   `/home/smarton/chat-run/cb` at 23:14 PST 12-06, the coordinator has sent no path, and tasks 1417, 1418 and 1424 render
-   none (read 23:29 PST 12-06). It needs a device job, which this task does not submit: a follow-up in the hand-off.
-   With a path:
-   `DIRECT=1 OUT=/home/smarton/fasth3/data/t1420/pairs-s44 tt-project/t1420/post1420.sh 44 ours-s44=<clip.mp4>`
-   then judge P1-P4 of `RULE-1420.txt`. Without one: context rows only (our 10 s served clips, named with date), no verdict.
-4. Look at the stacked video and the crops before any number is quoted (P4). Then `ROWS ref-s44 ...` note with paths.
-5. Seeds 42 and 43 follow in the same chain; if hours do not allow, say so.
+1. Exabox: when the coordinator names a node, start the chain (above). When its rc file exists, read
+   `/home/smarton/fasth3/data/t1420/exa1420.log` and the pair inputs in `post-exabox-s44/`.
+2. blx04: when `/home/smarton/fasth3/data/t1420/ref-s44/DONE` exists the chain `chain1420c` runs `post1420.sh 44` by itself
+   into `/home/smarton/fasth3/data/t1420/post-s44/`. Pair with the twins:
+   `DIRECT=1 OUT=/home/smarton/fasth3/data/t1420/pairs-s44 tt-project/t1420/post1420.sh 44 hfs-s44=<S raw.mp4> hfo-s44=<O raw.mp4>`.
+3. Check in the reference's `run.log`: the `noise ...: the tree's ... equal` lines, the `chunked attention:` line and the
+   timesteps of each forward (they must be 1000 x the shifted video grid above).
+4. Look at the stacked videos and the 2x crops before any number is quoted (P4 of RULE-1420.txt), then judge P1-P3 and
+   post `ROWS ref-s44 ...` with paths. If both boxes end seed 44, compare their frames and forward files.
+5. Seeds 42 and 43: only after seed 44's rate is known; if hours do not allow, say so.
 
 ## Files
 - `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before
@@ -70,7 +121,22 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   sha256 over the tree's rows (condition, video, audio) 09bc2db757381a3d87dfaed6949fffd7afaa0e25f3fd2a3bcd2fac520aa523ba;
   video (1,24,32,48,84) 5c0f495aef4534ba43084516eae0835f3971303b4fa1f2ae04589e673cae6cb5;
   audio 52374fc7a3026b0ccdf24dca1e5064cdeaf40316ad010baef510e1a0d472b49f.
-- seeds 42, 43: made by the chain before each render: read `noise-s42/noise.json`, `noise-s43/noise.json`.
+- seeds 42, 43: made 00:38 PST 12-07 (same script, one thread; `scratch-tmp/noise4243.sh` in the data folder), the chain
+  finds them on disk. Rows sha256 (video / audio / condition):
+  seed 42 983304346682b242d05f32eb45aea64fd0d0208f5c305ac8470df7d7cad0ffe3 /
+  bb0049736757635b6fd6f67f958c2cceda992f136480159570327cddb92784c0 /
+  ccf474aaa6d04b64996e8a89658a6c4901ce7feee12ac7678db381bae2f495de;
+  seed 43 8507da4331f361f4ddb2b9cc127340d3e4dc4e949970d62f7d6b8d87e1acb3d0 /
+  95aa470226dcbd33a9db3ad1a841c1dadddd2b6ef62aa5ccf6ef4126dc9f4e4e /
+  e58f3456149161ee94dbcc1c1d4b56f55b62f8964207c050002e2cac396b490e;
+  seed 44 291b63a011ae4d3c7d0a0f122c24e72858d8d79d8947bea5e06ff7e419123f49 /
+  52374fc7a3026b0ccdf24dca1e5064cdeaf40316ad010baef510e1a0d472b49f /
+  d38d8f9668b903f90a9870422d0ab9893f2ab712ec6616c88c95de2346849c3c.
+- Against the device twins (task 1419, S job 450 and O job 449, tree 3170ed33b257): video and audio shas equal on all
+  three seeds (the json keeps the first 16 hex). The condition (keyframe) noise is not in the twins' json: not compared
+  directly; it is drawn first from the same generator and the video draw after it matches, so it is very likely equal.
+- Run 5119's scratch files in /tmp (`/tmp/t1420-*`, 12 files) were moved to `/home/smarton/fasth3/data/t1420/scratch-tmp/`
+  at 00:35 PST 12-07; nothing of this task is left in /tmp.
 
 ## Known so far
 - gpu-check: blx04 has no NVIDIA GPU (note 22:22 PST 12-06).
