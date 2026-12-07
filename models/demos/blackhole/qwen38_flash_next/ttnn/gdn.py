@@ -1620,6 +1620,14 @@ class Qwen38TTNNGDN:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
+        # rms_norm in the rows chain: bf16 accumulation, the config gdn_pre_rows and gdn_post_rows reproduce bitwise.
+        self.norm_compute_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=False,
+        )
         # The projection linears (qkvzab, out) run the fidelity of their weight format (decode_matmul: HiFi4 for bf16,
         # HiFi2 for bf8, LoFi for bf4); every other program keeps compute_config.
         self.projection_compute_config = ttnn.init_device_compute_kernel_config(
@@ -2642,7 +2650,9 @@ class Qwen38TTNNGDN:
             heads_tensor = ttnn.reshape(expanded, (1, tile_rows, VALUE_HEADS_PER_DEVICE, HEAD_DIM), pad_value=0.0)
             _retag_head_shard_after_reshape(heads_tensor, reference=expanded, shard_dim=2)
             _deallocate(expanded)
-            normed = ttnn.rms_norm(heads_tensor, epsilon=QK_L2_NORM_EPS / HEAD_DIM)
+            normed = ttnn.rms_norm(
+                heads_tensor, epsilon=QK_L2_NORM_EPS / HEAD_DIM, compute_kernel_config=self.norm_compute_config
+            )
             _deallocate(heads_tensor)
             if full_rows:
                 landed = ttnn.multiply(normed, HEAD_DIM**-0.5, output_tensor=target)
@@ -2780,7 +2790,11 @@ class Qwen38TTNNGDN:
         _deallocate(recurrent_output)
         _retag_head_shard_after_reshape(head_rows_bf16, reference=z, shard_dim=1)
         normalized_heads = ttnn.rms_norm(
-            head_rows_bf16, weight=self.weights.norm, epsilon=RMS_NORM_EPS, memory_config=l1
+            head_rows_bf16,
+            weight=self.weights.norm,
+            epsilon=RMS_NORM_EPS,
+            memory_config=l1,
+            compute_kernel_config=self.norm_compute_config,
         )
         _deallocate(head_rows_bf16)
         _require_shape(

@@ -9,17 +9,13 @@
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_device_operation.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_common.hpp"
+#include "ttnn/operations/normalization/layernorm/layernorm.hpp"
 #include "ttnn/device.hpp"
 
 namespace ttnn {
 
 DeviceComputeKernelConfig rmsnorm_default_compute_config(tt::ARCH arch) {
-    // Quasar's simulator does not support fp32 accumulation of bf16 inputs yet.
-    bool quasar = arch == tt::ARCH::QUASAR;
-    bool approx_mode = quasar;
-    bool fp32_acc = !quasar;
-    return init_device_compute_kernel_config(
-        arch, std::nullopt, tt::tt_metal::MathFidelity::HiFi4, approx_mode, fp32_acc);
+    return layernorm_default_compute_config(arch);
 }
 
 Tensor rms_norm(
@@ -77,11 +73,13 @@ Tensor rms_norm(
     const auto* sharded_config = program_config.has_value()
                                      ? std::get_if<prim::LayerNormShardedMultiCoreProgramConfig>(&*program_config)
                                      : nullptr;
-    const bool wide_subblock = sharded_config != nullptr && sharded_config->subblock_w > 4;
+    const auto default_config = rmsnorm_default_compute_config(arch);
+    const bool wide_subblock =
+        sharded_config != nullptr && sharded_config->subblock_w > ttnn::get_dest_reg_count(default_config);
     auto kernel_config_val = compute_kernel_config.value_or(
         row_major_affine || wide_subblock
             ? init_device_compute_kernel_config(arch, std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, false)
-            : rmsnorm_default_compute_config(arch));
+            : default_config);
     return ttnn::prim::layer_norm(
         input_tensor,
         epsilon,

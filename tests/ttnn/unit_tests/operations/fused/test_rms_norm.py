@@ -199,9 +199,19 @@ def test_rms_norm_0d(device, x, eps, w, b, dtype):
     ), f"x={x} eps={eps} w={w} b={b}: ttnn={output.item()!r} torch={expected.item()!r}"
 
 
-@pytest.mark.parametrize("w", [2560, 4096, 16384])
-@pytest.mark.parametrize("outliers", [False, True])
-@pytest.mark.parametrize("use_weight", [False, True])
+def rms_norm_reference(torch_input_tensor, torch_weight=None, eps=1e-6):
+    # RMSNorm in float64, correctly rounded to bf16.
+    weight = None if torch_weight is None else torch_weight.double()
+    expected = torch.nn.functional.rms_norm(torch_input_tensor.double(), (torch_input_tensor.shape[-1],), weight, eps)
+    return expected.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    *merge_gate_subset(
+        {"use_weight": [False, True], "outliers": [False, True], "w": [2560, 4096, 16384]},
+        keep=lambda use_weight, outliers, w: use_weight and not outliers and w == 4096,
+    )
+)
 def test_rms_norm_default_precision(device, w, outliers, use_weight):
     # The default compute config must stay within 1 bf16 step of the correctly rounded result.
     torch.manual_seed(0)
@@ -210,18 +220,18 @@ def test_rms_norm_default_precision(device, w, outliers, use_weight):
         torch_input_tensor[..., torch.randperm(w)[:8]] *= 100
     torch_input_tensor = torch_input_tensor.to(torch.bfloat16)
     torch_weight = (torch.randn((w,)) * 0.1 + 1).to(torch.bfloat16)
-
-    x = torch_input_tensor.double()
-    expected = x / torch.sqrt((x * x).mean(-1, keepdim=True) + 1e-6)
-    if use_weight:
-        expected = expected * torch_weight.double()
-    expected = expected.to(torch.bfloat16)
+    expected = rms_norm_reference(torch_input_tensor, torch_weight if use_weight else None)
 
     input_tensor = ttnn.from_torch(torch_input_tensor, device=device, layout=ttnn.TILE_LAYOUT)
     weight = ttnn.from_torch(torch_weight, device=device, layout=ttnn.TILE_LAYOUT) if use_weight else None
     output_tensor = ttnn.to_torch(ttnn.rms_norm(input_tensor, epsilon=1e-6, weight=weight))
+    default_config = ttnn.rmsnorm_default_compute_config(device.arch())
+    explicit_output_tensor = ttnn.to_torch(
+        ttnn.rms_norm(input_tensor, epsilon=1e-6, weight=weight, compute_kernel_config=default_config)
+    )
 
     assert ulp_distance(expected, output_tensor).max().item() <= 1
+    assert torch.equal(output_tensor, explicit_output_tensor)
 
 
 @pytest.mark.parametrize(
@@ -236,10 +246,7 @@ def test_rms_norm_default_precision_sharded(device, h, w, grid_x, grid_y, strate
     torch.manual_seed(0)
     torch_input_tensor = torch.randn((1, 1, h, w)).to(torch.bfloat16)
     torch_weight = (torch.randn((w,)) * 0.1 + 1).to(torch.bfloat16)
-
-    x = torch_input_tensor.double()
-    expected = x / torch.sqrt((x * x).mean(-1, keepdim=True) + 1e-6) * torch_weight.double()
-    expected = expected.to(torch.bfloat16)
+    expected = rms_norm_reference(torch_input_tensor, torch_weight)
 
     memory_config = ttnn.create_sharded_memory_config(
         shape=(1, 1, h, w),
@@ -257,14 +264,18 @@ def test_rms_norm_default_precision_sharded(device, h, w, grid_x, grid_y, strate
 
 
 @pytest.mark.parametrize(
-    "arch, math_approx_mode, fp32_dest_acc_en",
-    [("WORMHOLE_B0", False, True), ("BLACKHOLE", False, True), ("QUASAR", True, False)],
+    "arch, math_fidelity",
+    [
+        ("WORMHOLE_B0", ttnn.MathFidelity.HiFi3),
+        ("BLACKHOLE", ttnn.MathFidelity.HiFi4),
+        ("QUASAR", ttnn.MathFidelity.HiFi4),
+    ],
 )
-def test_rms_norm_default_compute_config(arch, math_approx_mode, fp32_dest_acc_en):
+def test_rms_norm_default_compute_config(arch, math_fidelity):
     config = ttnn.rmsnorm_default_compute_config(getattr(ttnn.device.Arch, arch))
-    assert config.math_fidelity == ttnn.MathFidelity.HiFi4
-    assert config.math_approx_mode == math_approx_mode
-    assert config.fp32_dest_acc_en == fp32_dest_acc_en
+    assert config.math_fidelity == math_fidelity
+    assert not config.math_approx_mode
+    assert config.fp32_dest_acc_en
 
 
 def bf16_accumulation_config(device):
@@ -273,6 +284,7 @@ def bf16_accumulation_config(device):
     )
 
 
+@pytest.mark.merge_gate
 def test_rms_norm_default_config_wide_subblock(device, expect_error):
     memory_config = ttnn.create_sharded_memory_config(
         shape=(1, 1, 32, 2048), core_grid=ttnn.CoreGrid(y=1, x=8), strategy=ttnn.ShardStrategy.WIDTH
@@ -306,18 +318,23 @@ def test_rms_norm_default_config_wide_subblock(device, expect_error):
         run(fp32_config)
 
 
-def test_rms_norm_default_config_row_major_weight(device):
-    # Too wide for fp32 accumulation with a ROW_MAJOR weight, but fits with bf16 accumulation.
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("row_major_tensor", ["weight", "bias"])
+def test_rms_norm_default_config_row_major_weight(device, row_major_tensor):
+    # Too wide for fp32 accumulation with a ROW_MAJOR weight or bias, but fits with bf16 accumulation.
     w = 5632
     torch.manual_seed(0)
     input_tensor = ttnn.from_torch(
         torch.randn((1, 1, 32, w)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
     )
-    weight = ttnn.from_torch(
+    affine = ttnn.from_torch(
         torch.randn((1, 1, w // 32, 32)) * 0.1 + 1, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
     )
-    output = ttnn.rms_norm(input_tensor, epsilon=1e-6, weight=weight)
+    output = ttnn.rms_norm(input_tensor, epsilon=1e-6, **{row_major_tensor: affine})
     expected = ttnn.rms_norm(
-        input_tensor, epsilon=1e-6, weight=weight, compute_kernel_config=bf16_accumulation_config(device)
+        input_tensor,
+        epsilon=1e-6,
+        compute_kernel_config=bf16_accumulation_config(device),
+        **{row_major_tensor: affine},
     )
     assert torch.equal(ttnn.to_torch(output), ttnn.to_torch(expected))
