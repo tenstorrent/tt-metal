@@ -61,7 +61,7 @@ No further entries:
   pass are listed in verification_report.md § Recommendations.
 -->
 
-### [ ] Refinement W1 — g6_arange answers every ttnn.arange call itself
+### [ ] Refinement 2 — g6_arange answers every ttnn.arange call itself
 
 **Type**: feature
 
