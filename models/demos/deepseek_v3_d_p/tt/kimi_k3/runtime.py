@@ -177,18 +177,21 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         return True
 
     def _warm_media(self) -> None:
-        """Compile the eager splice once, with one image row over a whole forward, as MiniMax-M3's runtime does: the
-        row is zeros, so the store need not be reachable at compile time. The splice's buffers stay allocated for
-        serving. This compiles the table shape one image row needs: a table sized for the whole forward covers every
-        forward, while a table that grows with the image count compiles each taller shape on its first forward. A
+        """Compile the eager splice once, at the largest load, as MiniMax-M3's runtime does: one image per chunk over
+        the first SP rank's positions of that chunk, so that rank's table holds every position it has. The rows are
+        zeros, so the store need not be reachable at compile time. The splice's buffers stay allocated for serving. A
         traced runtime has one fixed table, which compile()'s warm passes already ran."""
         cfg = self.config
         if self.media_embedding_reader is None or not cfg.is_first_rank:
             return
         if cfg.use_trace:
             return
-        self.model.warm_media([MediaRef(0, 0, 1, stub_media_key(1, 0))], cfg.chunk_size, cfg.forward_chunks)
-        logger.info(f"Kimi media splice warmed: one image row over {cfg.forward_chunks} x {cfg.chunk_size} tokens")
+        n = cfg.chunk_size // cfg.sp_factor
+        refs = [MediaRef(k, 0, n, stub_media_key(n, k)) for k in range(cfg.forward_chunks)]
+        self.model.warm_media(refs, cfg.chunk_size, cfg.forward_chunks)
+        logger.info(
+            f"Kimi media splice warmed at the largest load: {cfg.forward_chunks} x {n} image rows on one SP rank"
+        )
 
     def release_trace(self) -> None:
         """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent.

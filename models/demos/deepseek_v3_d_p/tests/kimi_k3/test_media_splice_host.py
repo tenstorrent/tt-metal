@@ -279,7 +279,7 @@ def test_runtime_pops_media_refs_and_refuses_them_off_the_first_rank(monkeypatch
     assert runtime.model.media_refs_hook is None
 
 
-def test_warm_media_splices_one_image_row_once_without_a_device():
+def test_warm_media_splices_the_largest_load_once_without_a_device():
     from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 
     runtime = object.__new__(TtKimiK3Runtime)
@@ -291,23 +291,30 @@ def test_warm_media_splices_one_image_row_once_without_a_device():
             calls.append((list(refs), chunk, n))
 
     runtime.model = Model()
-    one_row = MediaRef(0, 0, 1, stub_media_key(1, 0))
-    # One chunk a forward, and the media manifest's packed shape of four: one warm either way, over the whole forward.
+    # One chunk a forward, and the media manifest's packed shape of four: one warm either way, one image per chunk.
     for n_chunks in (1, 4):
-        runtime.config = SimpleNamespace(is_first_rank=True, use_trace=False, chunk_size=128, forward_chunks=n_chunks)
+        runtime.config = SimpleNamespace(
+            is_first_rank=True, use_trace=False, sp_factor=SP, chunk_size=128, forward_chunks=n_chunks
+        )
         calls.clear()
         runtime._warm_media()
-        assert calls == [([one_row], 128, n_chunks)]
-    # The row plans to table slot 1 of the first SP rank, over a lookup of the forward's whole shape.
-    chunks = [PrefillChunk(k, 0, 128) for k in range(4)]
-    plan = plan_media_splice([one_row], chunks, _rows, SP, 128 // SP, by_position=True)
-    assert [(rank, slot, len(rows)) for rank, slot, rows in plan.runs] == [(0, 1, 1)]
-    assert tuple(plan.lookup.shape) == (SP, 4 * 128 // SP) and int(plan.is_img.sum()) == 1
+        refs = [MediaRef(k, 0, CHUNK_LOCAL, stub_media_key(CHUNK_LOCAL, k)) for k in range(n_chunks)]
+        assert calls == [(refs, 128, n_chunks)]
+        # Every image row lands on the first SP rank, filling one slot per position it holds: the tallest table.
+        chunks = [PrefillChunk(k, 0, 128) for k in range(n_chunks)]
+        plan = plan_media_splice(refs, chunks, _rows, SP, CHUNK_LOCAL, by_position=True)
+        s_local = n_chunks * CHUNK_LOCAL
+        assert {rank for rank, _, _ in plan.runs} == {0}
+        assert sum(len(rows) for _, _, rows in plan.runs) == s_local == int(plan.lookup.max())
+        assert tuple(plan.lookup.shape) == (SP, s_local) and int(plan.is_img.sum()) == s_local
     # Traced (compile()'s warm passes cover its one table), off the first rank, or without a reader: no eager warm.
     for cfg, reader in (
-        (SimpleNamespace(is_first_rank=True, use_trace=True, chunk_size=128, forward_chunks=4), object()),
-        (SimpleNamespace(is_first_rank=False, use_trace=False, chunk_size=128, forward_chunks=4), object()),
-        (SimpleNamespace(is_first_rank=True, use_trace=False, chunk_size=128, forward_chunks=4), None),
+        (SimpleNamespace(is_first_rank=True, use_trace=True, sp_factor=SP, chunk_size=128, forward_chunks=4), object()),
+        (
+            SimpleNamespace(is_first_rank=False, use_trace=False, sp_factor=SP, chunk_size=128, forward_chunks=4),
+            object(),
+        ),
+        (SimpleNamespace(is_first_rank=True, use_trace=False, sp_factor=SP, chunk_size=128, forward_chunks=4), None),
     ):
         runtime.config, runtime.media_embedding_reader = cfg, reader
         calls.clear()
