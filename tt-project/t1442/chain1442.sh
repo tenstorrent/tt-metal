@@ -23,7 +23,7 @@ fi
 echo $$ > $PIDF
 # The task's cap is 10 jobs (loads L, Lo and H, each with its leaf job and a resume, and one spare), counted over
 # every chain's .ran file.
-CAP=14  # 10 until 12:52 PST 12-07; the coordinator's order of then adds the one-switch arms of L (two jobs and a resume each)
+CAP=17  # 14 until 14:00 PST 12-07: the 13:00 PST update adds arm L3 and one more arm H job, and job 645 ended in 0.3 s on the swept build; 10 until 12:52 PST 12-07; the coordinator's order of then adds the one-switch arms of L (two jobs and a resume each)
 SHA=$(cat $R/tree-74d30a3909cd/COMMIT); RUN=${RUN1442:-run1442.sh}; TREE="ltx-rt"
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
