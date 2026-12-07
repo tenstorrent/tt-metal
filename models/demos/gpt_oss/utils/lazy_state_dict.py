@@ -85,8 +85,9 @@ class GptOssLazyStateDict(Mapping[str, torch.Tensor]):
         # replace the checkpoint ones for prefill and decode alike: each key is served under its own name and as
         # "<key>_decode" (the name the fused decode stream copies read). Both layouts hold those values exactly in
         # bfloat8_b, so prefill and decode compute with the same weights; tt/weight_source.py dense_rounded_tag() names
-        # every cache made from them.
-        self._decode_rounded_path = env_path("GPT_OSS_DENSE_ROUNDED_DECODE")  # a local file or hf://...
+        # every cache made from them. Only for Meta-format loads (the TT model): the file's q / k are in Meta order, and
+        # an HF-order load (convert_to_meta_format=False, a reference model) keeps the checkpoint's own tensors.
+        self._decode_rounded_path = env_path("GPT_OSS_DENSE_ROUNDED_DECODE") if convert_to_meta_format else None
         self._decode_rounded = None
         if self._decode_rounded_path:
             self._decode_rounded = torch.load(self._decode_rounded_path, mmap=True)

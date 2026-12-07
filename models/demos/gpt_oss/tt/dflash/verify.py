@@ -214,9 +214,11 @@ class FusedVerify:
         self.w_transposed, self.w_split = {}, {}
         for li, L in enumerate(self.layers):
             e = L.mlp.experts
-            assert e.decode_weight_dtype == ttnn.bfloat4_b, "the DFlash union MoE streams BFP4 expert weights"
+            # each stream's own dtype decides (the layer's decode_weight_dtype only when a stream has none): a
+            # BF8-listed layer whose gate|up and down are both split streams holds no BF8 stream; an unsplit BF8
+            # stream fails the check below
             dw = e.decode_weights
-            dts = (dw.gate_up_dtype, dw.down_dtype)
+            dts = (dw.gate_up_dtype or e.decode_weight_dtype, dw.down_dtype or e.decode_weight_dtype)
             native = [_native_stream(d) for d in dts]
             split = [_exact_split_stream(d) for d in dts]
             if not all(n or x or d in (None, ttnn.bfloat4_b) for n, x, d in zip(native, split, dts)):
