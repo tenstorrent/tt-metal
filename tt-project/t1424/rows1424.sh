@@ -30,12 +30,13 @@ for l in ${labels[@]+"${labels[@]}"}; do
 done
 for l in ${labels[@]+"${labels[@]}"}; do  # same token, same noise: PSNR and PCC against S, and the pair video
   [ $l != S ] || continue
+  b=S; [ $l != R-off ] || b=R  # R-off (arm RO) pairs with R: the same request and noise, the five switches off
   for c in $(own $l); do
     n=$(basename $c .mp4); t=${n#$l-}
-    [ -s $CL/S-$t.mp4 ] || continue
-    case " ${items[*]} " in *" S-$t="*) ;; *) items+=("S-$t=$CL/S-$t.mp4") ;; esac
-    items+=("$n~S=$c@S-$t")
-    bash $D/post1424.sh pair S $l $t | grep -v '^have ' | cut -c1-160
+    [ -s $CL/$b-$t.mp4 ] || continue
+    case " ${items[*]} " in *" $b-$t="*) ;; *) items+=("$b-$t=$CL/$b-$t.mp4") ;; esac
+    items+=("$n~$b=$c@$b-$t")
+    bash $D/post1424.sh pair $b $l $t | grep -v '^have ' | cut -c1-160
   done
 done
 for l in ${encodes[@]+"${encodes[@]}"}; do
@@ -54,10 +55,31 @@ for l in ${labels[@]+"${labels[@]}"}; do
   [ -s $T/dark-$l-$n.txt ] || $PY $CR/dark.py $PIC $clips > $T/dark-$l-$n.txt 2>&1
   [ -s $T/bgkept-$l-$n.txt ] || $PY $CR/bgkept.py $clips > $T/bgkept-$l-$n.txt 2>&1
   [ -s $T/cadence-$l-$n.txt ] || $PY $CR/cadence.py $clips > $T/cadence-$l-$n.txt 2>&1
+  # camera motion (cam_px_s, zoom_pct_s): a tree that pushes in more must not read as a blurrier tree (update 03:58 PST 12-07)
+  [ -s $T/swim-$l-$n.jsonl ] || $PY $CR/swim.py $clips > $T/swim-$l-$n.jsonl 2> $T/swim-$l-$n.err
 done
+# The R-dark row: the mean-luma curve over all frames of R, R-off and S (luma1424.py; dark.py needs frame 120, so it
+# runs on the 10 s clips only), with stills at frames 8, 24 and 96.
+case " ${labels[*]-} " in *" R "*|*" R-off "*)
+  mkdir -p $OUTD/dark; args=() tag=
+  for s in 44 42 43; do for l in R R-off S; do
+    c=$(ls $CL/$l-ex4-4-*-s$s.mp4 2>/dev/null | grep -v -e '-diff\.mp4$' | head -1)
+    [ -s "$c" ] && { args+=("$l-s$s=$c"); tag=$tag$l$s; }
+  done; done
+  for c in $CL/R-ex4-10-ref-s*.mp4 $CL/R-off-ex4-10-ref-s*.mp4 $CL/S-ex4-10-srv-s44.mp4; do
+    case $c in *-diff.mp4) continue ;; esac
+    [ -s "$c" ] || continue
+    n=$(basename $c .mp4); n=${n/-ex4-10-*-s/-10s-s}; args+=("$n=$c"); tag=$tag$n
+    [ -s $T/dark10-$n.txt ] || $PY $CR/dark.py $PIC $c > $T/dark10-$n.txt 2>&1
+  done
+  tag=$(printf %s "$tag" | md5sum | cut -c1-8)
+  [ -s $OUTD/dark/luma-$tag.json ] || $PY $D/luma1424.py $OUTD/dark $tag pic:start=$PIC "${args[@]}" > $OUTD/dark/luma-$tag.json \
+    || echo "ROWS1424 luma curve failed"
+  echo "ROWS1424 dark: $OUTD/dark/luma-$tag.{json,csv,png} stills-$tag.png" ;;
+esac
 for s in 44 42 43; do
   args=() tag=
-  for l in S O R T1115 sdpa qkv ffup agmm vaed; do
+  for l in S O R R-off T1115 sdpa qkv ffup agmm vaed; do
     for c in $CL/$l-ex4-4-*-s$s.mp4; do
       case $c in *-diff.mp4) continue ;; esac
       [ -s "$c" ] && { args+=("$l=$c"); tag=$tag$l; }

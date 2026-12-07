@@ -10,6 +10,7 @@
 #   O     every matmul speed default of ours off: MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4
 #         MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_AGMM_MODE=accurate H3_VAE_DECODER_MM_FIDELITY=HiFi4
 #   sdpa, qkv, ffup, agmm, vaed   S with that one default off
+#   R     serving's reference-picture job (file q7r, task ref2va); R-off: R with O's five switches (arm RO)
 # The cached weights (norm weights folded, AdaLN tables precomputed) are the served ones in every label: a label
 # that would need other weights fails at the driver's cache check instead of building them.
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
@@ -52,7 +53,13 @@ case $KIND in
      # build, every speed default as the tree has it; serving's picture step and prompt form come from $SERVER
      STEM=q7r; SERVER=$R/ltx-server-6cee3ec2499d; MODEL_SUB=transformer_ref
      export H3_TRANSFORMER_FILE=$R/q7r.safetensors H3_TASK=ref2va PYTHONPATH=$PYTHONPATH:$SERVER T1424_SERVER=$SERVER
-     EXTRA="$R/dit_cache/minimax-h3/audio_encoder_split-weight_wp3/TP1_0_mesh4x8_fp32 $SERVER/ltx_server/worker.py $SERVER/ltx_server/h3.py $SERVER/ltx_server/ref_cutout.py $SERVER/tools/ltx_cases.py $R/frames/ex4-ref-source.jpg" ;;
+     EXTRA="$R/dit_cache/minimax-h3/audio_encoder_split-weight_wp3/TP1_0_mesh4x8_fp32 $SERVER/ltx_server/worker.py $SERVER/ltx_server/h3.py $SERVER/ltx_server/ref_cutout.py $SERVER/tools/ltx_cases.py $R/frames/ex4-ref-source.jpg"
+     case $LABEL in
+       R) ;;
+       R-off) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 \
+                MINIMAX_H3_AGMM_MODE=accurate H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
+       *) echo "T1424_INPUT unknown label $LABEL"; exit 2 ;;
+     esac ;;
 S) ;;
 O) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 \
      MINIMAX_H3_AGMM_MODE=accurate H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
