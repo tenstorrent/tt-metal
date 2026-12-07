@@ -122,6 +122,7 @@ FORMATS = {
         _format("Q5_0", 32, 22),
         _format("Q5_1", 32, 24),
         _format("TQ1_0", 256, 54),
+        _format("PQ2_0", 128, 34),
     )
 }
 
@@ -136,6 +137,7 @@ _FP16_FIELDS = {
     "Q5_0": (0,),
     "Q5_1": (0, 2),
     "Q2_0": (0,),
+    "PQ2_0": (0,),
     "Q1_0": (0,),
     "Q2_K": (80, 82),
     "Q3_K": (108,),
@@ -210,9 +212,9 @@ def random_blocks(
 def dequantize(fmt: GgufFormat, blocks: np.ndarray) -> np.ndarray:
     """ggml's dequantization of (n, nb, block_bytes) blocks: (n, k) float32."""
     n, nb, _ = blocks.shape
-    if fmt.name in ("Q1_0", "Q2_0"):
+    if fmt.name in ("Q1_0", "Q2_0", "PQ2_0"):
         # Not in gguf-py: dequantize_row_q1_0 / dequantize_row_q2_0 of ggml's src/ggml-quants.c, as of ggml-org/ggml
-        # commit 421bdd0adeb5461f27ce3b884e80efcda11a78b8.
+        # commit 421bdd0adeb5461f27ce3b884e80efcda11a78b8. PQ2_0 is Q2_0's codec with one fp16 scale per 128 weights.
         d = np.ascontiguousarray(blocks[:, :, 0:2]).view(np.float16).astype(np.float32)
         qs = blocks[:, :, 2:]
         w = np.arange(fmt.block_elems)
@@ -380,7 +382,9 @@ def _planes(name, blk):
         else (
             1
             if name == "Q1_0"
-            else 2 if name in ("Q3_K", "Q2_K", "TQ2_0", "Q2_0") else 4
+            else 2
+            if name in ("Q3_K", "Q2_K", "TQ2_0", "Q2_0", "PQ2_0")
+            else 4
         )
     )
     hi_bits = (
@@ -423,7 +427,7 @@ def _planes(name, blk):
             lb, ls = 8 + 16 * j + w % 16, 4 * (w % 32 // 16)
         elif name == "TQ2_0":
             lb, ls = 32 * h + e, 2 * t
-        elif name == "Q2_0":
+        elif name in ("Q2_0", "PQ2_0"):
             lb, ls = 2 + w // 4, 2 * (w % 4)
         elif name == "Q1_0":
             lb, ls = 2 + w // 8, w % 8
@@ -507,7 +511,7 @@ def _pack_codes_bfp(fmt, planes, t, kt):
 
 def _scale_page_planes(fmt, t, g):
     name, S = fmt.name, []
-    if name in ("Q8_0", "Q4_0", "IQ4_NL", "Q2_0", "Q1_0"):
+    if name in ("Q8_0", "Q4_0", "IQ4_NL", "Q2_0", "PQ2_0", "Q1_0"):
         S = [_pair16(t, g, 0)]
     elif name == "TQ2_0":
         S = [_pair16(t, g, 64)]

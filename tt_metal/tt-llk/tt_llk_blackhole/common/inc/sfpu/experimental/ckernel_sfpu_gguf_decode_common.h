@@ -24,7 +24,7 @@ using ckernel::gguf::Format, ckernel::gguf::page_layout, ckernel::gguf::round_up
 using ckernel::gguf::Q8_0, ckernel::gguf::Q4_0, ckernel::gguf::IQ4_NL, ckernel::gguf::MXFP4, ckernel::gguf::NVFP4, ckernel::gguf::Q6_K, ckernel::gguf::Q4_K,
     ckernel::gguf::Q5_K, ckernel::gguf::Q3_K, ckernel::gguf::Q2_K, ckernel::gguf::IQ4_XS, ckernel::gguf::TQ2_0, ckernel::gguf::Q2_0, ckernel::gguf::Q1_0,
     ckernel::gguf::IQ2_XXS, ckernel::gguf::IQ1_S, ckernel::gguf::IQ2_S, ckernel::gguf::IQ3_S, ckernel::gguf::IQ3_XXS, ckernel::gguf::IQ2_XS,
-    ckernel::gguf::IQ1_M, ckernel::gguf::Q4_1, ckernel::gguf::Q5_0, ckernel::gguf::Q5_1, ckernel::gguf::TQ1_0;
+    ckernel::gguf::IQ1_M, ckernel::gguf::Q4_1, ckernel::gguf::Q5_0, ckernel::gguf::Q5_1, ckernel::gguf::TQ1_0, ckernel::gguf::PQ2_0;
 
 // SFPTRANSP of LRegs 0..3 (4..7 are scratch). Uses all eight LRegs: no other value stays in an LReg across it.
 template <typename V>
