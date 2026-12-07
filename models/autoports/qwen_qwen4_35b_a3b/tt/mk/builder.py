@@ -61,8 +61,9 @@ def tile_rows_for(batch: int) -> int:
 def tiny_rows_for(batch: int) -> int:
     """tiny activation tiles (MkBuilder(tiny=True)): the smallest of 1 / 2 / 4 / 8 / 16 / 32 rows >= batch. Only the
     bf16 activations (x, outputs, act) use them; fp32 partials that are unpacked to DST stay >= 16 rows (b.ptr)"""
+    lo = int(os.environ.get("QMK_TINY_MIN", "1"))  # decode buckets: B 1 / 2 stacks on 4-row tiles like B 4
     for tr in (1, 2, 4, 8, 16, 32):
-        if batch <= tr:
+        if batch <= tr and tr >= lo:
             return tr
     raise ValueError(f"batch {batch} > 32")
 
