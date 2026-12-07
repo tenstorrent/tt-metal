@@ -490,6 +490,14 @@ class DecodeStack:
             self._diag_new = new
             pt["place"] += _t.time() - t2
         pt["fillers"] = len(fillers)
+        # the all-reduce lanes' sync blocks are found through far_stage._SYNC by every later build (other bucket
+        # stacks): a restored block replaces its dict entry too, else the dict keeps the freed tensor (a later stack's
+        # programs would sync on a freed address, and the restored copy is parked as if it were the stack's own)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage
+
+        for k, v in list(far_stage._SYNC.items()):
+            if id(v) in new:
+                far_stage._SYNC[k] = new[id(v)]
         if prof:  # separate the async uploads from the rest
             t2s = _t.time()
             ttnn.synchronize_device(self.mesh)
