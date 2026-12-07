@@ -18,6 +18,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
+    DestAccumulation,
     DestSync,
     PerfRunType,
     Tilize,
@@ -167,6 +168,10 @@ def _run_unary_datacopy_test(
     unpack_block: bool = False,
     early_poll: bool = False,  # _llk_unpack_A_ early_context_poll
     math_risc_ack: bool = False,  # main's unpack to dest handshake on both threads
+    page_tiles: int = 1,  # L1 tiles per CB page of the A operand; the others are sentinels
+    dest_sync: DestSync = DestSync.Half,
+    dest_index: int = 0,  # first DEST tile of the block
+    neighbours=None,  # (tiles per block, sections): fill each section from operand B, then block-copy operand A over its range
 ):
     """Shared body for the unary datacopy tests.
 
@@ -225,9 +230,45 @@ def _run_unary_datacopy_test(
         blocks_calculation_algorithm,
     )
 
+    tile_cnt_res = tile_cnt_A
+    if neighbours is not None:
+        # Each DEST section holds the tiles of operand B (per tile unpack to dest) and the block of operand A over [dest_index, dest_index +
+        # block_tiles); the whole section is packed, so the tiles before and after the block must stay operand B
+        block_tiles, sections = neighbours
+        dest_tiles = 4 if dest_acc == DestAccumulation.Yes else 8
+        section_tiles = dest_tiles * (2 if dest_sync == DestSync.Full else 1)
+        assert dest_index + block_tiles <= section_tiles
+        src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+            stimuli_format_A=formats.input_format,
+            input_dimensions_A=[32, 32 * block_tiles * sections],
+            stimuli_format_B=formats.input_format,
+            input_dimensions_B=[32, 32 * section_tiles * sections],
+        )
+        tiles_a = src_A.reshape(tile_cnt_A, -1)
+        golden = src_B.reshape(tile_cnt_B, -1).clone()
+        for section in range(sections):
+            first = section * section_tiles + dest_index
+            golden[first : first + block_tiles] = tiles_a[
+                section * block_tiles : (section + 1) * block_tiles
+            ]
+        golden_tensor = golden.reshape(-1)
+        num_blocks, num_tiles_in_block, tile_cnt_res = (
+            sections,
+            block_tiles,
+            tile_cnt_B,
+        )
+
+    # A CB page of page_tiles tiles holds one tile of the operand and sentinels; the golden is made from the operand alone
+    if page_tiles > 1:
+        tiles = src_A.reshape(tile_cnt_A, -1)
+        paged = tiles.new_empty(tile_cnt_A, page_tiles, tiles.shape[1])
+        paged[:, 0] = tiles
+        paged[:, 1:] = (-tiles - 7).unsqueeze(1)
+        src_A = paged.reshape(-1)
+
     # Blocks of two or more tiles pack with one block run under the block unpack; uncompressed four-face
     # tiles lie back to back in L1 like CB pages, so the block unpack walks from one into the next.
-    pack_block = unpack_block and num_tiles_in_block > 1
+    pack_block = unpack_block and num_tiles_in_block > 1 and neighbours is None
     back_to_back = (
         unpack_block
         and num_faces == 4
@@ -262,13 +303,16 @@ def _run_unary_datacopy_test(
                     ("DATACOPY_TILES_BACK_TO_BACK", back_to_back),
                     ("DATACOPY_EARLY_POLL", early_poll),
                     ("DATACOPY_MATH_RISC_ACK", math_risc_ack),
+                    ("DATACOPY_PAGE_TWO_TILES", page_tiles == 2),
+                    ("DATACOPY_SYNC_FULL", dest_sync == DestSync.Full),
+                    ("DATACOPY_NEIGHBOURS", neighbours is not None),
                 )
                 if on
             ],
         ],
         "runtimes": [
-            DEST_INDEX(0),
-            TILE_COUNT(tile_cnt_A),
+            DEST_INDEX(dest_index),
+            TILE_COUNT(tile_cnt_res),
             NUM_FACES(num_faces),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
@@ -280,9 +324,9 @@ def _run_unary_datacopy_test(
             src_B,
             formats.input_format,
             formats.output_format,
-            tile_count_A=tile_cnt_A,
+            tile_count_A=tile_cnt_A * page_tiles,
             tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
+            tile_count_res=tile_cnt_res,
             num_faces=num_faces,
         ),
         "dest_acc": dest_acc,
@@ -471,4 +515,86 @@ def test_eltwise_unary_datacopy_early_poll(
         input_dimensions,
         early_poll=early_poll,
         math_risc_ack=math_risc_ack,
+    )
+
+
+# Float32 into a 32-bit DEST unpacks to DEST through the block call; the CB pages are two tiles long (tile_stride_16B is the page, not the
+# tile), the block handshake stays one per block. 2, 3 and 4 tile blocks, and eight blocks of four.
+DATACOPY_PAGE_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[32, 64], [32, 96], [64, 64], [128, 256]],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_PAGE_SWEEP)
+def test_eltwise_unary_datacopy_block_page(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        unpack_block=True,
+        page_tiles=2,
+    )
+
+
+# Blocks of 32-bit tiles at full sync, crossing the half boundary of DEST, from a nonzero DEST tile, and of 2 and 3 tiles (a block that does
+# not fill its half takes the per tile clear loop). Every section is filled with the tiles of operand B first; the tiles around the block must
+# keep them. (dest index, tiles per block), per DEST sync.
+DATACOPY_NEIGHBOUR_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[32, 32]],
+    dest_sync_and_block=[
+        (DestSync.Half, 0, 2),
+        (DestSync.Half, 0, 3),
+        (DestSync.Half, 1, 2),
+        (DestSync.Half, 1, 3),
+        (DestSync.Half, 2, 2),
+        (DestSync.Full, 0, 2),
+        (DestSync.Full, 0, 3),
+        (DestSync.Full, 0, 8),
+        (DestSync.Full, 2, 3),
+        (DestSync.Full, 2, 4),
+        (DestSync.Full, 3, 4),
+        (DestSync.Full, 4, 4),
+        (DestSync.Full, 5, 3),
+    ],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_NEIGHBOUR_SWEEP)
+def test_eltwise_unary_datacopy_block_sections(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    dest_sync_and_block,
+):
+    dest_sync, dest_index, block_tiles = dest_sync_and_block
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        unpack_block=True,
+        dest_sync=dest_sync,
+        dest_index=dest_index,
+        neighbours=(block_tiles, 3),
     )
