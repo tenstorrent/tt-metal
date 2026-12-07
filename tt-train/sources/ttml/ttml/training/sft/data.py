@@ -11,21 +11,30 @@ Three providers are registered for ``training_config.sft_config.data.provider``:
 - ``custom``: a local JSON / JSONL / CSV / Parquet file per split, rendered with the ``alpaca`` template, its columns
   named by ``column_mapping``.
 
+Each declares the options it takes (``Options``): ``sft_config.data.options`` with a key it doesn't take, or a value it
+can't use, is refused before anything is downloaded.
+
 Each example is ``input_ids`` (prompt, response and EOS) and ``labels``, the next-token target of each position with
-the prompt's masked to ``-100``: only the response (and its EOS) is trained on. The prompt and the response are tokenized apart and joined,
-so the label boundary never moves into a token the two share. Examples longer than the model's sequence length are
-dropped. A provider also says which template it trained with (``metadata``), which ``Training`` writes next to each
-checkpoint, so a server applies the same prompt at inference.
+the prompt's masked to ``-100``: only the response (and its EOS) is trained on. The prompt and the response are
+tokenized apart and joined, so the label boundary never moves into a token the two share. Examples longer than the
+model's sequence length are dropped, and the log says how many. A provider also says which template it trained with
+(``metadata``), which ``Training`` writes next to each checkpoint, so a server applies the same prompt at inference.
 
 The templates are the inference contract: tt-inference-server sends these exact prompts.
 """
 
 from __future__ import annotations
 
+import logging
 from string import Template
 from typing import Any, Mapping, Optional, Sequence
 
-from ..data import Example, register_dataset_provider
+from pydantic import Field, field_validator, model_validator
+
+from .._block import Block, read_block
+from ..data import DATA_OPTIONS, Example, register_dataset_provider
+
+logger = logging.getLogger(__name__)
 
 IGNORED_INDEX = -100
 # Orders the raw examples before a validation split is carved out of them: a resumed run must hold out what the run
@@ -69,17 +78,27 @@ def tokenize_example(tokenizer: Any, prompt: str, response: str) -> Example:
     return {"input_ids": prompt_ids + response_ids, "labels": labels}
 
 
+class PromptResponseOptions(Block):
+    """The options every prompt/response provider takes: keep only the first so many examples of a split that fit the
+    sequence length."""
+
+    max_train_examples: Optional[int] = Field(default=None, gt=0)
+    max_validation_examples: Optional[int] = Field(default=None, gt=0)
+
+
 class PromptResponseProvider:
     """A dataset rendered as prompts and responses and tokenized. Subclasses load the raw splits and render one
-    example; ``options["max_train_examples"]`` / ``["max_validation_examples"]`` keep only the first so many."""
+    example, and declare the options they take (``Options``)."""
 
+    name: Optional[str] = None  # as sft_config.data.provider names it, for messages
+    Options: type[PromptResponseOptions] = PromptResponseOptions
     # The template a server applies at inference to an adapter trained on this data (dataset_metadata.json).
     dataset_loader: Optional[str] = None
 
     def __init__(self, options: Mapping[str, Any], tokenizer: Any, max_sequence_length: int) -> None:
+        self.settings = read_block(self.Options, options, DATA_OPTIONS)
         if tokenizer is None:
             raise ValueError(f"the {type(self).__name__} data needs the model's tokenizer, and the checkpoint has none")
-        self.options = dict(options)
         self.tokenizer = tokenizer
         self.max_sequence_length = max_sequence_length
         self._train: Optional[list[Example]] = None
@@ -92,22 +111,36 @@ class PromptResponseProvider:
     def prompt_and_response(self, example: Mapping[str, Any]) -> tuple[str, str]:
         raise NotImplementedError
 
-    def _examples(self, raw: Any, limit_key: str) -> list[Example]:
-        limit = self.options.get(limit_key)
-        examples = []
+    def _examples(self, raw: Any, split: str) -> list[Example]:
+        """The split's rows as examples, the first ``max_<split>_examples`` that fit the sequence length. A row longer
+        than it is dropped, and the log says how many were."""
+        limit = getattr(self.settings, f"max_{split}_examples")
+        examples, dropped = [], 0
         for row in raw:
             example = tokenize_example(self.tokenizer, *self.prompt_and_response(row))
-            if len(example["input_ids"]) <= self.max_sequence_length:
-                examples.append(example)
-                if limit is not None and len(examples) >= int(limit):
-                    break
+            if len(example["input_ids"]) > self.max_sequence_length:
+                dropped += 1
+                continue
+            examples.append(example)
+            if limit is not None and len(examples) >= limit:
+                break
+        if dropped:
+            logger.warning(
+                "%s data: dropped %d of the %d %s examples read, longer than transformer_config.max_sequence_length "
+                "(%d tokens)",
+                self.name or type(self).__name__,
+                dropped,
+                dropped + len(examples),
+                split,
+                self.max_sequence_length,
+            )
         return examples
 
     def _load(self) -> None:
         if self._train is None:
             train, validation = self.raw_splits()
-            self._train = self._examples(train, "max_train_examples")
-            self._validation = self._examples(validation, "max_validation_examples") if validation is not None else None
+            self._train = self._examples(train, "train")
+            self._validation = self._examples(validation, "validation") if validation is not None else None
 
     def train_examples(self) -> Sequence[Example]:
         self._load()
@@ -133,6 +166,7 @@ def _carve(dataset: Any, validation_ratio: float) -> tuple[Any, Any]:
 class SST2Provider(PromptResponseProvider):
     """GLUE SST-2 sentiment classification, answered as ``{"label": "positive"}``."""
 
+    name = "sst2"
     dataset_loader = "SST2"
 
     def raw_splits(self):
@@ -147,17 +181,23 @@ class SST2Provider(PromptResponseProvider):
         return prompt, SST2_RESPONSE_TEMPLATE.substitute(label=SST2_LABELS[example["label"]])
 
 
+class AlpacaOptions(PromptResponseOptions):
+    """The ``alpaca`` data's options: also the share of it held out for validation."""
+
+    validation_ratio: float = Field(default=0.02, gt=0.0, lt=1.0)
+
+
 class AlpacaProvider(PromptResponseProvider):
     """tatsu-lab/alpaca instruction following; ``validation_ratio`` (0.02) of it is held out."""
 
+    name = "alpaca"
+    Options = AlpacaOptions
     dataset_loader = "Alpaca"
 
     def raw_splits(self):
         from datasets import load_dataset
 
-        return _carve(
-            load_dataset("tatsu-lab/alpaca", split="train"), float(self.options.get("validation_ratio", 0.02))
-        )
+        return _carve(load_dataset("tatsu-lab/alpaca", split="train"), self.settings.validation_ratio)
 
     def prompt_and_response(self, example):
         return alpaca_prompt(example["instruction"], example.get("input", "")), example["output"]
@@ -165,6 +205,8 @@ class AlpacaProvider(PromptResponseProvider):
 
 # The example fields each custom template reads; a column mapping maps them to dataset columns.
 CUSTOM_TEMPLATES = {"alpaca": {"required": {"instruction", "output"}, "optional": {"input"}}}
+# The file types the custom data reads, and the datasets builder that reads each.
+FILE_TYPES = {"json": "json", "jsonl": "json", "csv": "csv", "parquet": "parquet"}
 
 
 def resolve_column_mapping(template: str, column_mapping: Optional[Mapping[str, str]], columns: set[str]) -> dict:
@@ -195,30 +237,65 @@ def resolve_column_mapping(template: str, column_mapping: Optional[Mapping[str, 
     return resolved
 
 
+class CustomOptions(PromptResponseOptions):
+    """The ``custom`` data's options: a file per split (``validation_path`` optional), their type (json, jsonl, csv or
+    parquet; by default the train file's extension), the template the rows are rendered with (``alpaca``), and the
+    column holding each of its fields, for columns not named like them. The type and the template may be in any
+    case."""
+
+    train_path: str = Field(min_length=1)
+    validation_path: Optional[str] = None
+    file_type: Optional[str] = None
+    template: str = "alpaca"
+    column_mapping: Optional[dict[str, str]] = None
+
+    @field_validator("file_type", "template", mode="before")
+    @classmethod
+    def _any_case(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("template")
+    @classmethod
+    def _known_template(cls, value: str) -> str:
+        if value not in CUSTOM_TEMPLATES:
+            raise ValueError(f"{value!r} is not one of {sorted(CUSTOM_TEMPLATES)}")
+        return value
+
+    @model_validator(mode="after")
+    def _known_file_type(self) -> "CustomOptions":
+        if self.reader is None:
+            which = f"file_type {self.file_type!r}" if self.file_type else "the train file's extension"
+            raise ValueError(f"{which} is not a type the custom data reads, one of {sorted(FILE_TYPES)}")
+        return self
+
+    @property
+    def reader(self) -> Optional[str]:
+        """The ``datasets`` builder that reads the files, from ``file_type`` or else the train file's extension."""
+        return FILE_TYPES.get(self.file_type or self.train_path.rsplit(".", 1)[-1].lower())
+
+
 class CustomProvider(PromptResponseProvider):
-    """Local files, one per split: options ``train_path``, ``validation_path`` (optional), ``file_type`` (json,
-    jsonl, csv or parquet; by default the train file's extension), ``template`` (``alpaca``) and ``column_mapping``."""
+    """Local files, one per split (``CustomOptions``), rendered with the template through the column mapping."""
+
+    name = "custom"
+    Options = CustomOptions
 
     def __init__(self, options, tokenizer, max_sequence_length):
         super().__init__(options, tokenizer, max_sequence_length)
-        if not self.options.get("train_path"):
-            raise ValueError("the custom data needs training_config.sft_config.data.options.train_path")
-        self.template = str(self.options.get("template", "alpaca")).strip().lower()
         self.column_mapping: dict = {}
-        self.dataset_loader = {"alpaca": "Alpaca"}.get(self.template)
+        self.dataset_loader = {"alpaca": "Alpaca"}.get(self.settings.template)
 
     def _read(self, path: str):
         from datasets import load_dataset
 
-        file_type = self.options.get("file_type") or str(self.options["train_path"]).rsplit(".", 1)[-1]
-        builder = "json" if file_type in ("json", "jsonl") else file_type
-        return load_dataset(builder, data_files={"split": str(path)}, split="split")
+        return load_dataset(self.settings.reader, data_files={"split": str(path)}, split="split")
 
     def raw_splits(self):
-        train = self._read(self.options["train_path"])
-        validation = self._read(self.options["validation_path"]) if self.options.get("validation_path") else None
+        settings = self.settings
+        train = self._read(settings.train_path)
+        validation = self._read(settings.validation_path) if settings.validation_path else None
         self.column_mapping = resolve_column_mapping(
-            self.template, self.options.get("column_mapping"), set(train.column_names)
+            settings.template, settings.column_mapping, set(train.column_names)
         )
         return train, validation
 

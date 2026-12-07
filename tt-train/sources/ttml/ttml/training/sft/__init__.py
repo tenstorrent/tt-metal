@@ -29,9 +29,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Optional, Sequence
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
-from .._block import Block
+from .._block import Block, read_block
 from ..checkpoint import CheckpointSettings
 from ..config import (
     RunSettings,
@@ -122,15 +122,7 @@ class SFTSettings:
 
 def _block(raw: Mapping[str, Any]) -> SFTBlock:
     """``sft_config`` checked field by field; errors name each field by its place in the config."""
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{BLOCK} must be a mapping, got {raw!r}")
-    try:
-        return SFTBlock.model_validate(dict(raw))
-    except ValidationError as error:
-        problems = [
-            f"{BLOCK}.{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}" for issue in error.errors()
-        ]
-        raise ValueError("\n".join(problems)) from None
+    return read_block(SFTBlock, raw, BLOCK)
 
 
 def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
