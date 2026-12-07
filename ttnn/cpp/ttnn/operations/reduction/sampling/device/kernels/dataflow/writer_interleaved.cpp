@@ -41,7 +41,12 @@ void kernel_main() {
     constexpr auto final_indices_stick_size = get_arg(args::final_indices_stick_size);
     // The host also supplies out_stick_size; this kernel does not read it.
     constexpr auto core_id = get_arg(args::core_id);
+#ifndef SAMPLING_TOP64
     constexpr auto ids_per_batch = get_arg(args::ids_per_batch);
+#else /* SAMPLING_TOP64 */
+    constexpr auto max_k = get_arg(args::max_k);
+    constexpr uint32_t candidate_tiles = max_k / 32;
+#endif /* SAMPLING_TOP64 */
     constexpr auto num_cores = get_arg(args::num_cores);
     // Local sort-index width must match the index buffer format / fp32 dest accumulation chosen by
     // the host: 32-bit (Int32) on Quasar, 16-bit (UInt16) on WH/BH.
@@ -80,6 +85,13 @@ void kernel_main() {
         k = k_chunk[core_id];
     }
 
+#ifdef SAMPLING_TOP64
+    // Parameters are device-resident, so validate them here. Keep the access
+    // bounded even when device assertions are disabled in a production build.
+    ASSERT(k >= 1 && k <= max_k);
+    k = k < 1 ? 1 : (k > max_k ? max_k : k);
+
+#endif /* SAMPLING_TOP64 */
     const auto addrg_p = TensorAccessor(tensor::p);
     // Read the entire aligned chunk to avoid NOC alignment issues
     noc.async_read(addrg_p, p_chunk, p_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
@@ -106,7 +118,11 @@ void kernel_main() {
     generate_bcast_unary_scalar(dfb_temp, temp_packed);
     // generate the top-k mask
     constexpr uint32_t one = 1;
+#ifndef SAMPLING_TOP64
     generate_mask<dfb::mask, one>(one, ids_per_batch / 32, k - 1);
+#else /* SAMPLING_TOP64 */
+    generate_mask<dfb::mask, one>(one, candidate_tiles, k - 1);
+#endif /* SAMPLING_TOP64 */
     // get random number
     dfb_rand.wait_front(1);
     const CoreLocalMem<volatile uint16_t> rand_values(dfb_rand.get_read_ptr());
@@ -138,8 +154,13 @@ void kernel_main() {
     const float rand_f = ((digit_0 * RAND_DIGIT_BASE + digit_1) * RAND_DIGIT_BASE + digit_2) * RAND_GRID_SCALE;
     // wait for compute kernel
     dfb_final_indices.wait_front(num_users);
+#ifndef SAMPLING_TOP64
     dfb_local_values.wait_front(1);
     dfb_local_indices.wait_front(1);
+#else /* SAMPLING_TOP64 */
+    dfb_local_values.wait_front(candidate_tiles);
+    dfb_local_indices.wait_front(candidate_tiles);
+#endif /* SAMPLING_TOP64 */
     // Read producer-written compute outputs from these buffers in SRAM.
     const CoreLocalMem<volatile uint16_t> local_values(dfb_local_values.get_read_ptr());
 
@@ -149,6 +170,7 @@ void kernel_main() {
     const CoreLocalMem<volatile uint32_t> final_indices(
         dfb_final_indices.get_read_ptr() + (core_id * final_indices_stick_size));
 
+#ifndef SAMPLING_TOP64
     uint32_t start_id_local_phase_0 = core_id * FACE_WIDTH;
     // each user is on 1 core, so core_id = user_id
     // users 0-16 have their data on first 2 faces (2 * FACE_WIDTH * FACE_HEIGHT = 2*16*16 = 512 values)
@@ -164,23 +186,48 @@ void kernel_main() {
         start_id_local_phase_1 = end_id_local_phase_0;
         end_id_local_phase_1 = end_id_local_phase_0;
     }
+#else /* SAMPLING_TOP64 */
+    // Candidate ranks run across tiles, not across adjacent rows in a face.
+    // Each tile contains four 16x16 faces. This also handles rows 16..31 and
+    // ranks 32..63 without reading a neighboring user's probability or index.
+    const auto candidate_offset = [](uint32_t rank) {
+        constexpr uint32_t row_face = (core_id / FACE_HEIGHT) * 2 * FACE_WIDTH * FACE_HEIGHT;
+        constexpr uint32_t row_offset = (core_id % FACE_HEIGHT) * FACE_WIDTH;
+        const uint32_t col = rank % 32;
+        return (rank / 32) * 1024 + row_face + row_offset + (col / FACE_WIDTH) * FACE_WIDTH * FACE_HEIGHT +
+               col % FACE_WIDTH;
+    };
+#endif /* SAMPLING_TOP64 */
 
+#ifndef SAMPLING_TOP64
     // Top-p filtering in float32 for precision
+#else /* SAMPLING_TOP64 */
+    // Top-p filtering in float32. Include the first candidate crossing p.
+#endif /* SAMPLING_TOP64 */
     const float p_f = bf16_to_f32(static_cast<uint16_t>(p & 0xFFFF));
     float cum_prob_f = 0.0f;
     uint32_t kept_tokens = 0;
+#ifndef SAMPLING_TOP64
     bool cutoff_found_in_phase_0 = false;
     bool cutoff_found_in_phase_1 = false;
     uint32_t top_p_cutoff = end_id_local_phase_1;  // Default to all tokens
     for (uint32_t i = start_id_local_phase_0; i < end_id_local_phase_0; ++i) {
         cum_prob_f += bf16_to_f32(local_values[i]);
+#else /* SAMPLING_TOP64 */
+    for (uint32_t rank = 0; rank < k; ++rank) {
+        cum_prob_f += bf16_to_f32(local_values[candidate_offset(rank)]);
+        ++kept_tokens;
+#endif /* SAMPLING_TOP64 */
         if (cum_prob_f > p_f) {
+#ifndef SAMPLING_TOP64
             top_p_cutoff = i + 1;
             cutoff_found_in_phase_0 = true;
             kept_tokens = top_p_cutoff - start_id_local_phase_0;
+#endif /* ! SAMPLING_TOP64 */
             break;
         }
     }
+#ifndef SAMPLING_TOP64
     if (!cutoff_found_in_phase_0) {
         kept_tokens = FACE_WIDTH;
         for (uint32_t i = start_id_local_phase_1; i < end_id_local_phase_1; ++i) {
@@ -206,20 +253,38 @@ void kernel_main() {
         // keep all tokens in phase 0 and part of tokens in phase 1 which is (kept_tokens - FACE_WIDTH)
         end_id_local_phase_1 = start_id_local_phase_1 + (kept_tokens - FACE_WIDTH);
     }
+#endif /* ! SAMPLING_TOP64 */
 
+#ifndef SAMPLING_TOP64
     // Stochastic sampling in float32. rand_f is the k/2^24 threshold assembled above.
+#else /* SAMPLING_TOP64 */
+    // Stochastic sampling in float32. Use the final retained candidate as the
+    // rounding fallback if cumulative divisions land just below the threshold.
+#endif /* SAMPLING_TOP64 */
     float cum_sum_f = 0.0f;
+#ifndef SAMPLING_TOP64
     uint32_t sampled_index = final_indices[local_indices[start_id_local_phase_0]];
     bool index_found = false;
 
     for (uint32_t i = start_id_local_phase_0; i < end_id_local_phase_0; ++i) {
         cum_sum_f += bf16_to_f32(local_values[i]) / cum_prob_f;
+#else /* SAMPLING_TOP64 */
+    uint32_t sampled_index = final_indices[local_indices[candidate_offset(kept_tokens - 1)]];
+    for (uint32_t rank = 0; rank < kept_tokens; ++rank) {
+        const uint32_t offset = candidate_offset(rank);
+        cum_sum_f += bf16_to_f32(local_values[offset]) / cum_prob_f;
+#endif /* SAMPLING_TOP64 */
         if (cum_sum_f > rand_f) {
+#ifndef SAMPLING_TOP64
             sampled_index = final_indices[local_indices[i]];
             index_found = true;
+#else /* SAMPLING_TOP64 */
+            sampled_index = final_indices[local_indices[offset]];
+#endif /* SAMPLING_TOP64 */
             break;
         }
     }
+#ifndef SAMPLING_TOP64
     if (!index_found) {
         for (uint32_t i = start_id_local_phase_1; i < end_id_local_phase_1; ++i) {
             cum_sum_f += bf16_to_f32(local_values[i]) / cum_prob_f;
@@ -229,6 +294,7 @@ void kernel_main() {
             }
         }
     }
+#endif /* ! SAMPLING_TOP64 */
     {
         const auto out_lock = index_out.scoped_lock(core_id, 1);
         index_out[core_id] = sampled_index;
@@ -236,8 +302,13 @@ void kernel_main() {
 
     // Release consumed buffers
     dfb_rand.pop_front(1);
+#ifndef SAMPLING_TOP64
     dfb_local_values.pop_front(1);
     dfb_local_indices.pop_front(1);
+#else /* SAMPLING_TOP64 */
+    dfb_local_values.pop_front(candidate_tiles);
+    dfb_local_indices.pop_front(candidate_tiles);
+#endif /* SAMPLING_TOP64 */
     dfb_final_indices.pop_front(num_users);
 
     const auto s_out = TensorAccessor(tensor::output);

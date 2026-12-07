@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 #include <cmath>
+#include "ttnn/operations/nanbeige_opt_in.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -1396,6 +1397,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
+    // Opt-in (TTNN_NANBEIGE_PRECISION): preserve online attention state across long exact chunked prefill.
+    const bool fp32_online_state = ttnn::nanbeige::precision() && fp32_dest_acc_en && !exp_approx_mode &&
+                                   flexible_chunked && !use_attention_sink && device->arch() == tt::ARCH::BLACKHOLE;
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
@@ -1721,11 +1725,31 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     };
 
     std::map<std::string, std::string> defines_map;
+    // Per-row chunk starts: a [batch] chunk_start_idx tensor (validation accepted only [1] before).
+    const bool batched_chunk_start = flexible_chunked && tensor_args.chunk_start_idx_tensor->logical_shape()[0] > 1;
+    if (batched_chunk_start) {
+        defines_map["BATCHED_CHUNK_START"] = "1";
+    }
     defines_map["STATS_GRANULARITY"] = std::to_string(stats_granularity);
     defines_map["SUB_EXP_GRANULARITY"] = std::to_string(sub_exp_granularity);
     defines_map["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines_map["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines_map["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    if (fp32_online_state) {
+        // Opt-in FP32 online state and score math (TTNN_NANBEIGE_PRECISION). The fp32 max CBs
+        // below come with it, and its row max is reduced on the SFPU (reduce_max_row_fp32).
+        defines_map["SDPA_FP32_ONLINE_STATE"] = "1";
+        defines_map["SDPA_FP32_SCORE_MATH"] = "1";
+        if (output_tensor.dtype() == DataType::BFLOAT16) {
+            defines_map["SDPA_FP32_ONLINE_BF16_OUTPUT"] = "1";
+        }
+    }
+    // Opt-in (TTNN_NANBEIGE_PRECISION): the exact fp32 row max of upstream tt-metal #65746, which the
+    // pin predates. It matches the fp32 max CBs allocated below.
+    const bool exact_fp32_row_max = ttnn::nanbeige::precision() && fp32_dest_acc_en;
+    if (exact_fp32_row_max) {
+        defines_map["SDPA_EXACT_FP32_ROW_MAX"] = "1";
+    }
     log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
 
     KernelDescriptor::Defines defines(defines_map.begin(), defines_map.end());
@@ -1747,9 +1771,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
     tt::DataFormat scalar_df =
         (input_tensor_q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    tt::DataFormat im_df =
-        tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
+    tt::DataFormat im_df = fp32_online_state ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     tt::DataFormat stats_df = im_df;
+    // The row max must keep the fp32 scores' peak exactly, or (score - max) * scale overflows exp.
+    tt::DataFormat max_df = exact_fp32_row_max ? fp32_dest_intermediate_dataformat(fp32_dest_acc_en) : stats_df;
     tt::DataFormat qk_im_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
     tt::DataFormat sum_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
     // salad_correct_fused inits mul_bcast_cols with out CB and applies it to sum CB too —
@@ -1765,6 +1790,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     uint32_t scalar_tile_size = tt::tile_size(scalar_df);
     uint32_t im_tile_size = tt::tile_size(im_df);
     uint32_t stats_tile_size = tt::tile_size(stats_df);
+    uint32_t max_tile_size = tt::tile_size(max_df);
     uint32_t qk_im_tile_size = tt::tile_size(qk_im_df);
     uint32_t sum_tile_size = tt::tile_size(sum_df);
 
@@ -1835,7 +1861,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     }
     const uint32_t block_map_stick_size = allocate_mask_block_map_cb(tensor_args, cb_ids, allocate_cb);
     if (flexible_chunked) {
-        constexpr uint32_t chunk_start_idx_page_size = 32;
+        // A [batch] start vector is read whole; a [1] start keeps the 32-byte page.
+        const uint32_t chunk_start_idx_page_size =
+            batched_chunk_start
+                ? std::max<uint32_t>(32, tensor_args.chunk_start_idx_tensor->buffer()->aligned_page_size())
+                : 32;
         cb_ids.chunk_start_idx_compute = allocate_cb(chunk_start_idx_page_size, 1, tt::DataFormat::Int32);
         cb_ids.chunk_start_idx_writer = allocate_cb(chunk_start_idx_page_size, 1, tt::DataFormat::Int32);
     }
@@ -1858,8 +1888,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     cb_ids.qk_im = allocate_tile_cb(qk_tiles, qk_im_tile_size, qk_im_df);
     cb_ids.out_im_A = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
     cb_ids.out_im_B = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
-    cb_ids.max_A = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
-    cb_ids.max_B = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
+    cb_ids.max_A = allocate_tile_cb(statistics_tiles, max_tile_size, max_df);
+    cb_ids.max_B = allocate_tile_cb(statistics_tiles, max_tile_size, max_df);
     cb_ids.sum_A = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     cb_ids.sum_B = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     cb_ids.exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
@@ -2007,10 +2037,20 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_compile_time_args;
     compute_desc.defines = defines;
+    std::vector<UnpackToDestMode> online_unpack_modes;
+    if (fp32_online_state) {
+        online_unpack_modes.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+        // These buffers are consumed exclusively by the SFPU online-state helpers.
+        // QK/max buffers retain their existing FPU intake; QK/PV matmuls are unchanged.
+        for (const auto cb : {cb_ids.out_im_A, cb_ids.out_im_B, cb_ids.sum_A, cb_ids.sum_B, cb_ids.exp_max_diff}) {
+            online_unpack_modes[cb] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = online_unpack_modes,
         .math_approx_mode = math_approx_mode,
     };
 
