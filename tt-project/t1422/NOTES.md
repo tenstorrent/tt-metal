@@ -186,3 +186,36 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   clip against S's 9.9 and 10.5 s; s44 is the first clip of the process (94.8 s). `postwatch1422` was exporting it at
   03:55 PST; its rows and its look are the next wake's first step (stage all), then the bisect decision.
 - Job 514 (ladder) was eleventh in line at 03:54 PST: start likely 05:00-05:45 PST, rows about 10 min after its end.
+
+### State of run 5173 (04:30 PST 12-07)
+
+- Arm O (every speed default off, blx04 job 496) judged against S on seeds 44, 42, 43; `R/log/judged-all` set. Not
+  visibly sharper: 2x fur crops and 3x sign and leaves crops (`R/crops/furOS-|signOS-|leavesOS-s{44,42,43}.jpg`, rows
+  S, O) cannot be told apart. The still background is a little steadier, in the rows and in the diff-mean stills
+  alike (`R/crops/diffmeanOS-s*.jpg`, frames 24-96, x8: sign 5.48/5.27/5.76 for O against 6.05/5.62/6.20 for S on
+  seeds 42/43/44; leaves 4.42/4.20/4.53 against 4.91/4.67/5.05). Three-seed means, O less S: fur detail +0.057/
+  +0.103/+0.100 at frames 8/24/120 ('rewards grain': grain 2.10 against 1.83), flicker fur -3.1%, sign -6.2%,
+  leaves -14.4%; luma 0.3 grey levels closer; kept_min 0.755 both; head dip D 1.67 against 0.67; sign pulse 3.48
+  against 2.99. Warm seconds (seeds 42, 43): clip 13.04 against 10.18, denoise 10.69 against 7.64 (2.54 s against
+  1.89 s a forward). Sheets were made by `tmp/look_off.sh`. Note `ROWS fast-vs-full erosmax all-off` posted.
+- Bisect: the rule's trigger is met on the three-seed means (+0.103 >= 0.10 at frame 24; -3.1% fur flicker), so
+  `bisect1422.sh` runs detached (`bisect1422`, run 5173): lane A bv then ba, lane B bs then bf, each one job of
+  `chain1422.sh <b> <b> ex4fl-10-f4-eu-s44,..s42,..s43 - 2`. At 04:23 PST both first submits were refused (12 FastH3
+  jobs wait on blx04, the cap); the chains hold tickets and retry every 60 s. After bv and bs: `post1422.sh`, then
+  `R/log/post-bis1.done`; after ba and bf: `R/log/post-bis2.done`. The probe wakes on each (`judged-bis1`,
+  `judged-bis2`). `table1422.py` prints, in the block 'speed defaults', the mean line of O less S and one line per
+  one-switch arm: gains, flicker %, warm seconds (seeds 42, 43; seed 44 is a job's first clip) and its share of O's
+  gain, NAMED when at least half.
+- Ladder job 514: 8th of 15 waiting at 04:22 PST (job 504 running).
+- VBench of arm O is being scored (`score1422.sh`; s42 fast done 04:2x PST); `R/vb/scored-all` wakes the task.
+
+### Next step for a wake (after run 5173)
+
+1. `bash tt-project/t1422/probe1422.sh` names the stage. `scored-all`: read the VBench rows of O beside S, F, 5, 50
+   in `R/TABLE.txt`, `touch R/log/judged-vb`. `post-lad.done`: ladder look and note (see run 5166's list), `touch
+   R/log/judged-lad`. `post-bis1.done` / `post-bis2.done`: read the one-switch lines in `R/TABLE.txt`, make sheets
+   like `tmp/look_off.sh` for the arm (rows S, arm, O), `touch R/log/judged-bis1` / `judged-bis2`; a switch is named
+   only with its warm seconds beside it (follow-up 12782: at least half the gain for under 1.0 s a clip); it lands
+   nothing.
+2. Then page clips F, S, 5, 50 with diff videos, the final table and answer (where F misses a line, the cheapest arm
+   that holds it), `ttp obligation progress o569` every 2 h and the receipt once the whole table is checked.

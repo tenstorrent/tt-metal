@@ -241,6 +241,41 @@ def main():
             L.append(f"  seed {s}: O less S fur detail at 8/24/120 {'/'.join(f'{x:+.2f}' for x in g)}, fur flicker {fl:+.1f}%, "
                      f"clip {O.get('render_s')} s against {S.get('render_s')} s: bisect {'TRIGGERS' if trig else 'does not trigger'}")
             res.setdefault("bisect", {})[str(s)] = {"gain": g, "flicker_pct": fl, "triggers": trig}
+    # the rule's trigger is on the three-seed means; then one switch at a time against S (RULE.txt step 4): a switch
+    # is named when turning it off alone gains at least half of O's gain (on the same seeds)
+    ok = lambda a, s: bool(T.get(a, {}).get(s)) and all(T[a][s].get(k) is not None for k in P1 + P2)
+    both = [s for s in SEEDS if ok("S", s) and ok("O", s)]
+
+    def less(a, seeds):  # arm a less S over these seeds: detail gains, flicker % (fur, sign, leaves), seconds a clip
+        A = {k: mean([T[a][s].get(k) for s in seeds]) for k in cols}
+        S = {k: mean([T["S"][s].get(k) for s in seeds]) for k in cols}
+        warm = [s for s in seeds if s != SEEDS[0]] or seeds  # a job's first clip (seed 44) carries the warm-up
+        sec = f"warm seconds (seeds {','.join(map(str, warm))}) " + ", ".join(
+            f"{h} {fmt(mean([T[a][s].get(k) for s in warm]), 1).strip()} against {fmt(mean([T['S'][s].get(k) for s in warm]), 1).strip()}"
+            for k, h in (("render_s", "clip"), ("denoise_s", "denoise"), ("decode_s", "decode")))
+        return [round(A[k] - S[k], 3) for k in P1], [round(100 * (A[k] / S[k] - 1), 1) for k in P2], sec
+
+    if both:
+        g, fl, sec = less("O", both)
+        trig = max(g) >= 0.10 or fl[0] <= -3.0
+        L.append(f"  mean of seeds {','.join(map(str, both))}: O less S fur detail at 8/24/120 {'/'.join(f'{x:+.3f}' for x in g)}, "
+                 f"flicker fur/sign/leaves {'/'.join(f'{x:+.1f}%' for x in fl)}, {sec}: bisect {'TRIGGERS' if trig else 'does not trigger'}")
+        res.setdefault("bisect", {})["mean"] = {"seeds": both, "gain": g, "flicker_pct": fl, "triggers": trig}
+        for b in ("ba", "bf", "bs", "bv"):
+            sb = [s for s in both if ok(b, s)]
+            if not sb:
+                continue
+            gb, flb, secb = less(b, sb)
+            go, flo, _ = less("O", sb)
+            i = max(range(len(P1)), key=lambda j: go[j])
+            sh = {"detail": round(gb[i] / go[i], 2) if go[i] > 0 else None,
+                  **{k: (round(flb[j] / flo[j], 2) if flo[j] < 0 else None) for j, k in enumerate(P2)}}
+            named = (go[i] > 0 and gb[i] >= 0.5 * go[i]) or (flo[0] <= -3.0 and flb[0] <= 0.5 * flo[0])
+            L.append(f"  {b} ({ARMS[b][2]}) less S, seeds {','.join(map(str, sb))}: fur detail {'/'.join(f'{x:+.3f}' for x in gb)}, "
+                     f"flicker fur/sign/leaves {'/'.join(f'{x:+.1f}%' for x in flb)}, {secb}; share of O's gain: detail at frame "
+                     f"{P1[i][3:]} {sh['detail']}, flicker fur {sh['fur_fl']} sign {sh['sign_fl']} leaves {sh['leaves_fl']}: "
+                     f"{'NAMED by the rule (at least half of the gain)' if named else 'not named'}")
+            res.setdefault("one_switch", {})[b] = {"seeds": sb, "gain": gb, "flicker_pct": flb, "share": sh, "named": named}
     # first pass: PSNR, PCC, audio cosine of the same-noise pairs
     if pairs:
         L += ["", "=== same-noise pairs, first pass (PSNR dB, PCC over the raw exports; audio cosine of the two waves)"]
