@@ -140,7 +140,8 @@ class QsaPrefill:
         #   QSA_PF_FASTMASK   (default 1, validated qsa_pf_fm) the split's mask from bits with the bf8 fast paths
         #                     (qsa_pf_selt2.cpp mode 2); 0: selt mode 2
         self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
-        self.bits_pad = os.environ.get("QSA_PF_BITS_PAD", "0") == "1"  # _bits_shape (opt-in until gated)
+        # _bits_shape; default since l1m_serve262k_b (262K rand: selection exact 32/32, pcc 0.999596 = unpadded)
+        self.bits_pad = os.environ.get("QSA_PF_BITS_PAD", "1") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
