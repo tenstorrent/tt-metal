@@ -36,9 +36,21 @@ pairs and ROWS notes of both scenes exist and were checked).
   mean T minus D imaging_quality of -0.010 or lower there is a rule (ii) miss of T; L is not visibly softer anywhere.
 - Pick (a proposal only): D for what users see now; of the fast arms L, not T.
 
-## Next step at a wake (only if the VBench rows were not in at the hand-off)
+## Hand-off (03:50 PST 12-07, run 5164): done, the VBench rows left to a follow-up
 
-`python3 tt-project/t1427/vbrows1427.py | tail -n 40`; post `ttp note "ROWS cell-rerender vbench ..."` (under 1,100
+- The reply for the chat is `scratch/message.md` (result.json `message`). The look does not wait for VBench (spec), so
+  the hand-off is `done` with rule (ii) "not scored yet".
+- VBench: list vb1427 (started 03:35 PST) was still copying the 18 clips to exabox at 03:48 PST (0 of 18 rows, no rc
+  file). result.json `next_step` names `runs/5164/vb1427.rc`, so the daemon keeps the job.
+- No arm is reported as passing its verdict (L flickers more than D, T is softer in motion, (ii) not scored): no
+  default-on change is proposed; the cell stays off users until the user's own word after Steve's look.
+
+## Next step (the follow-up: the VBench rows)
+
+Wait on `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5164/vb1427.rc`, then
+`python3 tt-project/t1427/vbrows1427.py | tail -n 40`; if fewer than 18 clips are scored, start the list again (it
+skips the scored clips): `ttp detach vb1427b --idle-ok "waits on exabox Slurm jobs" -- tt-project/harness/bin/fasth3-score
+--list /home/smarton/fasth3/data/t1427/tmp/vb.list`. Post `ttp note "ROWS cell-rerender vbench ..."` (under 1,100
 characters a part) with rule (ii) per arm and scene; a miss goes as rows with the pair paths. Nothing else is open.
 
 ## Earlier state (01:50 PST 12-07, before the jobs ran)
