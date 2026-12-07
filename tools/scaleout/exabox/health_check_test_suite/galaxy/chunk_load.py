@@ -212,14 +212,6 @@ ap.add_argument(
 )
 ap.add_argument("--rows", required=True)
 ap.add_argument("--beat", required=True)
-ap.add_argument(
-    "--fast-poll-s",
-    type=float,
-    default=float(os.environ.get("FLEET_FASTPOLL_S") or 4.0),
-    help="read each chip's power and current from sysfs every --fast-poll-ms for this long after each chunk "
-    "starts (the PEAK line's peaks); read-only, 0 = off",
-)
-ap.add_argument("--fast-poll-ms", type=float, default=float(os.environ.get("FLEET_FASTPOLL_MS") or 100.0))
 a = ap.parse_args()
 try:
     ROT = cs.cols_rotation(a.heavy_cols_rotate, ub_heavy_cols(a))  # heavy tile columns per chunk
@@ -1415,15 +1407,6 @@ try:
 
     qc = qcm.QuietClock(pcis, say=lambda s: print(s, flush=True), tick=beat)
 
-    FP = (
-        cs.FastPoll(
-            os.path.join(os.path.dirname(a.rows) or ".", "fastpoll.txt"),
-            window_s=a.fast_poll_s,
-            every=a.fast_poll_ms / 1000,
-        )
-        if a.fast_poll_s > 0
-        else None
-    )
     try:
 
         def hs_row(**kw):  # each chunk's start row sets the --heavy-x window's end; quiets have none
@@ -1447,7 +1430,6 @@ try:
             util=util,
             extra=load,
             qc=qc,
-            fast=FP,
             hang_stop=os.environ.get("HOLD_ACTIVE", "0") != "1",
         )
     # no close: the device is hung; --hold never gets here (hang_stop off), the chip stays for triage
@@ -1460,10 +1442,6 @@ try:
         )
         print("HANG EXIT " + str(h), flush=True)
         os._exit(3)
-    if FP is not None:  # the fast window's unreadable samples, one line per chip
-        FP.join()
-        for x in FP.unread_lines():
-            print(f"{time.strftime('%F %T')} {x}", flush=True)
     nbad = nerr = 0
     for r in [json.loads(x) for x in open(a.rows) if '"event": "verify"' in x]:
         nbad += sum(1 for c in r["chips"].values() if c.get("mismatched") or c.get("bad_parts"))

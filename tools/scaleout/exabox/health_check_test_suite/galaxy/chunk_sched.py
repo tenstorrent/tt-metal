@@ -15,14 +15,9 @@ step. Every window's epochs go to rows.jsonl (k counts chunks from 0; lines for 
   {"event": "start", "k": K, "start": E, "chunk_s": S}                    written as chunk K starts
   {"event": "chunk", "k": K, "start": E, "end": E, "chunk_s": S, "launches": N, "blocks": B, "util": {...}}
   {"event": "verify", "k": K, "start": E, "end": E, "chips": {...}}       chunk-end per-chip numeric readback
-  {"event": "quiet", "k": K, "start": E, "end": E}                       K = the chunk it follows (-1: a lead quiet)
-  {"event": "preramp", "k": -1, "start": E, "pre_s": S, "warm_s": W}      the pre-ramp starts
-  {"event": "preramp_end", "k": -1, "start": E, "end": E, "measured": [E, E], "launches": N}
-Pre-ramp: with pre_s, full load runs right before chunk 1 and is not counted in the
-chunks: pre_s s of load, then warm_s s more; chunk 1 follows with no sync and no quiet, so it starts at full power. Its launches are chunk 1's (step(0, i)): chunk 1's verify reads their counters too.
+  {"event": "quiet", "k": K, "start": E, "end": E}                       K = the chunk it follows
 
   chunk_sched.py report <rows.jsonl>               the stage's lines (CHUNK, LOAD, QUIET, NUMERIC FAIL/PASS)
-  chunk_sched.py sched                             "<chunks> <load s> <quiet s> <chunk minutes, comma-separated>"
 """
 import json
 import math
@@ -68,15 +63,11 @@ def mins(seconds):
     return f"{seconds / 60:g}"
 
 
-def plan(chunks_s, gap_s, lead_s=0.0):
-    """The nominal timeline from t=0: [(kind, k, start, end)]: an optional lead quiet (k -1), then each chunk k and the
-    quiet k after it."""
-    if not chunks_s or any(c <= 0 for c in chunks_s) or gap_s < 0 or lead_s < 0:
-        raise ValueError(f"bad schedule: chunks {list(chunks_s)} s, gap {gap_s} s, lead {lead_s} s")
+def plan(chunks_s, gap_s):
+    """The nominal timeline from t=0: [(kind, k, start, end)]: each chunk k and the quiet k after it."""
+    if not chunks_s or any(c <= 0 for c in chunks_s) or gap_s < 0:
+        raise ValueError(f"bad schedule: chunks {list(chunks_s)} s, gap {gap_s} s")
     out, t = [], 0.0
-    if lead_s:
-        out.append(("quiet", -1, t, t + lead_s))
-        t += lead_s
     for k, c in enumerate(chunks_s):
         out.append(("chunk", k, t, t + c))
         t += c
@@ -130,86 +121,6 @@ def quiet_row(qc):
     return dict(settle_s=r["settle_s"], never=r["never"], cap_s=r["cap_s"])
 
 
-class FastPoll:
-    """A short fast window at each chunk start, so the PEAK line sees the first bursts' spikes that the 5 s
-    C8 sample misses. A thread reads every chip's hwmon power1_input and curr1_input from sysfs every `every` s for `window_s` s
-    and appends "<epoch> <bdf> - <uW> <MHz> <mA> - <mA max>" rows (c8_telemetry.txt's format). Read-only: no device open, no
-    write, no sync or readback in the burst; never a power limit. A power1_input or curr1_input over UNREAD (all ones
-    while the ARC is not ready, 4294967296) is unreadable: written as "-", counted per BDF in unread."""
-
-    UNREAD = 1e9  # uW or mA: over it a read is unreadable, never a chip's power or current
-
-    def __init__(self, out, sysroot="/sys", window_s=4.0, every=0.1, clock=time.time, sleep=time.sleep):
-        self.out, self.root, self.window_s, self.every, self.clock, self.sleep = (
-            out,
-            sysroot,
-            window_s,
-            every,
-            clock,
-            sleep,
-        )
-        self.threads = []
-        self.samples = 0
-        self.unread = {}
-
-    def chips(self):
-        import glob
-
-        r = []
-        for d in sorted(glob.glob(os.path.join(self.root, "class/tenstorrent/tenstorrent!*"))):
-            h = sorted(glob.glob(os.path.join(d, "device/hwmon/hwmon*")))
-            if h:
-                r.append((os.path.basename(os.path.realpath(os.path.join(d, "device"))), h[0], d))
-        return r
-
-    @staticmethod
-    def _rd(path):
-        try:
-            with open(path) as f:
-                return f.read().strip() or "-"
-        except OSError:
-            return "-"
-
-    def _ok(self, v):
-        """v, or None when it is unreadable"""
-        try:
-            return v if float(v) <= self.UNREAD else None
-        except ValueError:
-            return v
-
-    def unread_lines(self):
-        return [f"telemetry: {n} unreadable samples on {b}" for b, n in sorted(self.unread.items())]
-
-    def poll(self, start):
-        cs = self.chips()
-        end = start + self.window_s
-        with open(self.out, "a") as f:
-            while self.clock() < end:
-                t0 = self.clock()
-                for b, h, d in cs:
-                    p, a = self._ok(self._rd(h + "/power1_input")), self._ok(self._rd(h + "/curr1_input"))
-                    if p is None or a is None:
-                        self.unread[b] = self.unread.get(b, 0) + 1
-                    f.write(
-                        f"{t0:.3f} {b} - {p or '-'} {self._rd(d + '/tt_aiclk')} {a or '-'} - "
-                        f"{self._rd(h + '/curr1_max')}\n"
-                    )
-                    self.samples += 1
-                f.flush()
-                self.sleep(max(0.0, self.every - (self.clock() - t0)))
-
-    def start(self, k, start):
-        import threading
-
-        t = threading.Thread(target=self.poll, args=(start,), daemon=True)
-        t.start()
-        self.threads.append(t)
-
-    def join(self):
-        for t in self.threads:
-            t.join(self.window_s + 2)
-
-
 class HangStop(Exception):
     def __init__(self, k, chips):
         self.k, self.chips = k, chips
@@ -232,19 +143,12 @@ def run(
     verify,
     row,
     beat=lambda s: None,
-    lead_s=0.0,
     clock=time.time,
     sleep=time.sleep,
     gate=None,
     util=lambda k, launches, blocks, secs: {},
-    stop=lambda: False,
     extra=None,
     qc=None,
-    pre_s=0.0,
-    warm_s=0.0,
-    pre_done=None,
-    after=None,
-    fast=None,
     hang_stop=False,
 ):
     """Drive the schedule: each chunk k of chunks_s[k] s of load, its chunk-end verify, then gap_s s of quiet. step(k, i)
@@ -252,53 +156,18 @@ def run(
     per-chip dict; row(**kw) writes a row; extra(k), if given, is the chunk row's "load" (chunk_load.py: heavy op,
     run-ahead, checks, fallbacks). qc, if given (quiet_clock.QuietClock): each quiet counts from every chip
     at <= 800 MHz, and each chunk after a quiet starts with every chip asked for its busy clock, its clocks in the start
-    row. pre_s: the pre-ramp before chunk 1 (module doc); pre_done(start, end)'s dict goes in its end row as
-    "topup". after(k), if given, runs after chunk k's verify row and before its quiet, never inside a burst (for
-    chunk_load.py's G3 readback). fast, if given (FastPoll), starts its window with each chunk's start row. Returns launches done.
+    row. Returns launches done.
     """
     gate = gate or Gate()
     i = 1
-    if lead_s:
-        beat(f"done {i - 1} quiet -1")
-        s, e = hold_quiet(gate, sync, lead_s, clock, sleep, qc, "sustained lead quiet")
-        row(event="quiet", k=-1, start=round(s, 3), end=round(e, 3), lead=True, **quiet_row(qc))
-    quieted = bool(lead_s)
-    if pre_s > 0:  # full load before chunk 1, not counted in its chunk_s; no sync and no quiet after it
-        p0 = clock()
-        p1 = None
-        n = 0
-        top = None
-        row(event="preramp", k=-1, start=round(p0, 3), pre_s=pre_s, warm_s=warm_s)
-        for lap, secs in enumerate((pre_s, warm_s)):
-            if lap:
-                p1 = clock()
-                top = pre_done(p0, p1) if pre_done else None
-            end = clock() + secs
-            while clock() < end and not stop():
-                beat(f"launch {i}")
-                step(0, i)
-                beat(f"done {i}")
-                i += 1
-                n += 1
-        row(
-            event="preramp_end",
-            k=-1,
-            start=round(p0, 3),
-            end=round(clock(), 3),
-            measured=[round(p0, 3), round(p1 if p1 is not None else clock(), 3)],
-            launches=n,
-            **({"topup": top} if top is not None else {}),
-        )
-        quieted = False
+    quieted = False
     for k, chunk_s in enumerate(chunks_s):
         aic = {"aiclk": qc.busy(f"chunk {k + 1}")} if qc is not None and quieted else {}
         start = clock()
         end = start + chunk_s
         n = blocks = 0
         row(event="start", k=k, start=round(start, 3), chunk_s=chunk_s, n=len(chunks_s), **aic)
-        if fast is not None:
-            fast.start(k, start)
-        while clock() < end and not stop():
+        while clock() < end:
             beat(f"launch {i}")
             blocks += step(k, i)
             beat(f"done {i}")
@@ -323,11 +192,7 @@ def run(
         row(event="verify", k=k, start=round(v0, 3), end=round(clock(), 3), chips=chips)
         if hang_stop and timeout_chips(chips):  # a device timeout ends the run at once (never in --hold)
             raise HangStop(k, timeout_chips(chips))
-        if after is not None:
-            after(k)
         beat(f"done {i - 1}")
-        if stop():
-            break
         if gap_s:
             beat(f"done {i - 1} quiet {k}")
             s, e = hold_quiet(gate, sync, gap_s, clock, sleep, qc, f"sustained quiet after chunk {k + 1}")
@@ -868,25 +733,6 @@ def timing_text(t):
     )
 
 
-def topup_text(t):
-    """The pre-ramp's top-up (chunk_load.py's TopUp.info()): which chips got more heavy ops per burst, and why."""
-    if not isinstance(t, dict):
-        return "top-up not run"
-    if t.get("why"):
-        return f"top-up off: {t['why']}"
-    if not t.get("chips"):
-        return f"top-up: none needed ({t.get('at_limit', '?')}/{t.get('measured', '?')} chips at their power or current limit)"
-    f = lambda v: "?" if v is None else f"{v:.0f}"  # noqa: E731
-    return (
-        f"top-up on {len(t['chips'])} chip(s) below their limit ({t.get('at_limit', '?')}/{t.get('measured', '?')} at it), "
-        f"{t.get('op', 'heavy matmul')} per {t.get('steps', '?')}-op burst: "
-        + ", ".join(
-            f"{c['bdf']} (tray {c.get('tray') or '?'}) +{c['extra']} at {f(c.get('power_w'))}/{f(c.get('tdp_w'))} W"
-            for c in t["chips"]
-        )
-    )
-
-
 def load_line(r, n):
     """One LOAD line per chunk row: TFLOP/s per chip from the launch rate; the heavy op, run-ahead and checks from the
     row's "load"; the heavy ops on smaller minimal_matmul blocks ('heavy blocks:'); and every fallback.
@@ -909,8 +755,6 @@ def load_line(r, n):
         s += f", {ld['run_ahead']}"
     if ld.get("concurrent"):
         s += f", {ld['concurrent']}"
-    if ld.get("topup"):  # more heavy ops on the chips the pre-ramp found below their limit
-        s += f", {ld['topup']}"
     if ld.get("checks") is not None:
         s += f", {ld['checks']} numeric checks ({ld.get('checks_per_launch', '?')} per launch)"
     if ld.get("heavy_blocks"):  # minimal_matmul on smaller blocks that fit L1: still minimal_matmul, no fallback
@@ -951,13 +795,7 @@ def report(rows):
             )
             out.append(load_line(r, n))
         elif r.get("event") == "quiet":
-            at = (
-                f"before chunk {r['k'] + 1}/{n}"
-                if legacy
-                else "before chunk 1"
-                if r["k"] < 0
-                else f"after chunk {r['k'] + 1}/{n}"
-            )
+            at = f"before chunk {r['k'] + 1}/{n}" if legacy else f"after chunk {r['k'] + 1}/{n}"
             st = f", {r['settle_s']:.1f} s to idle clock before it" if r.get("settle_s") is not None else ""
             out.append(f"QUIET {at}: {hms(r['start'])}-{hms(r['end'])}, {r['end'] - r['start']:.1f} s idle{st}")
             if r.get("never"):  # a chip above 800 MHz after the 5 min cap is a finding
@@ -990,11 +828,6 @@ def report(rows):
             else:  # too long for one line (4x8): the head, then one line per tray
                 out.append(head + "; chips by tray:")
                 out += [f"CHUNK WARN part {p} off, {t}: {b}" for t, b in trays]
-        elif r.get("event") == "preramp_end":  # the uncounted full-load pre-ramp and the top-up it chose
-            out.append(
-                f"PRERAMP before chunk 1/{n} (not counted): {hms(r['start'])}-{hms(r['end'])}, "
-                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches" + "; " + topup_text(r.get("topup"))
-            )
     chips = numeric(rows)
     checked = {t: 0 for t in (1, 2, 3, 4)}
     # a CCL part mixes every chip's data (all-gather, reduce-scatter): a chip that fails a chip-local part spreads its
@@ -1249,13 +1082,9 @@ def lost_chunks(rows):
 
 
 def main(argv):
-    if not argv or argv[0] not in ("report", "sched") or (argv[0] == "report" and len(argv) < 2):
+    if not argv or argv[0] != "report" or len(argv) < 2:
         print(__doc__, file=sys.stderr)
         return 2
-    if argv[0] == "sched":
-        chunks, gap = schedule()
-        print(len(chunks), f"{sum(chunks):g}", f"{gap:g}", ",".join(mins(c) for c in chunks))
-        return 0
     for line in report(load(argv[1])):
         print(line)
     return 0

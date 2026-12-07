@@ -967,7 +967,7 @@ def parse_args(argv=None):
         choices=sorted(HEAVY),
         default=HEAVY_DEFAULT,
         help=f"matmul loads: the burst op (default {HEAVY_DEFAULT}; lofi_all = 16k_bf8_lofi + PCIe "
-        "write + all_gather + DRAM add per step; mm = the old 2048x8192 @ 8192x16384)",
+        "write + all_gather + DRAM add per step)",
     )
     ap.add_argument(
         "--burst-gap-ms",
@@ -1051,11 +1051,10 @@ def parse_args(argv=None):
     )
     a = ap.parse_args(argv)
     a.heavy_act = (a.sfpu_act or SFPU_ACT) if a.sfpu_par else None  # heavy_op's fused epilogue (as chunk_load.py)
-    a.m, a.k, a.n, a.topo, a.mesh = (
+    a.m, a.k, a.n, a.mesh = (
         2048,
         8192,
         16384,
-        "ring",
         "4x8",
     )  # the 2048x8192 @ 8192x16384 bf16 matmul on the 4x8 mesh
     if a.cycles < 1:
@@ -1170,11 +1169,10 @@ def guarded(run):
         run.finish("ERROR", EXIT_ERROR, error=f"{type(e).__name__}: {str(e)[:300]}")
 
 
-# --heavy: the burst's op, enqueued back to back (full load, far above DIDT). "mm" is the old
-# 2048x8192 @ 8192x16384 ttnn.matmul; the 16k ones are 16384^3 minimal_matmul with all of their inputs in DRAM.
+# --heavy: the burst's op, enqueued back to back (full load, far above DIDT). The 16k ones are 16384^3
+# minimal_matmul with all of their inputs in DRAM.
 # Measured on one box: box kW and TFLOP/s per chip for each.
 HEAVY = {
-    "mm": None,
     "16k_hifi2": ("HiFi2", False, 2, 4, "bfloat16"),
     "16k_hifi4": ("HiFi4", True, 2, 2, "bfloat16"),
     "16k_bf8_lofi": ("LoFi", False, 2, 4, "bfloat8_b"),
@@ -1218,26 +1216,13 @@ HEAVY_EXTRAS = {"lofi_all": ("pcie", "all_gather", "dram")}
 # The default: lofi_all with 50 ms gaps. On one box (the gap tuning) it
 # gave the highest chip and box peaks of the gap sweep: 288 W per chip (122% over TDP), 11.52 kW PSU peak, 297 TFLOP/s per chip.
 HEAVY_DEFAULT = "lofi_all"
+FABRIC_CONFIG = "FABRIC_1D_RING"  # set before the mesh open
 # chunk_load.py --sfpu-par 1's fused epilogue: the fast gelu (param 1). The A/B on one box
 # (3 x 10 min sustained load): gelu:1 kept matmul TFLOP/s per MHz within 1.4% of no epilogue (the
 # 2% no-FPU-stall rule) at 11.47 kW box against 11.31; the accurate gelu:0 cost 15% per MHz (an FPU stall) and fell to 11.11 kW
 SFPU_ACT = "gelu:1"
-# Measured TFLOP/s per chip of each --heavy (same table; lofi_all at 50 ms gaps): the op cap when ttnn has no events
-HEAVY_TFLOPS = {
-    "mm": 137.5,
-    "16k_hifi2": 171.0,
-    # minimal_matmul on the smaller blocks of MM_BLOCKS: heavy_x_rate rows of a smoke run
-    "16k_hifi4": 122.0,
-    "16k_bf8_lofi": 328.8,
-    "lofi_all": 297.0,
-    # measured: heavy_x_rate rows of a smoke run (median of 3 warm runs alone, per chip)
-    "16k_bfp4_lofi": 509.08,
-    # estimated from the LoFi rate of the same format over the fidelity phases (2 and 3) until a heavy_x_rate row is in
-    "16k_bf8_hifi2": 164.4,
-    "16k_bfp4_hifi3": 169.7,
-    "8k_fp32_hifi4": 113.2,  # the same smoke run, as 16k_hifi4
-    "8k_int32_eltwise": 0.03,
-}
+# Measured TFLOP/s per chip of lofi_all (at 50 ms gaps): the op cap when ttnn has no events
+HEAVY_TFLOPS = {"lofi_all": 297.0}
 # lofi_all's PCIe host -> device write per step, MB per chip: 16 in a C4 burst (--pcie-mb 16). The sustained part
 # (the bus-bar stage chunks, full's long chunk included) writes 16 too: an earlier setting of 48 came from one box's run
 # (11.19 kW mean against 10.90 kW for 16), but another box measured 16 MB at 12.15 kW mean and
@@ -1254,7 +1239,7 @@ FALLBACK_TFLOPS = 80.8
 # are most of that, so a smaller K block comes next (K 8 fits 16k_hifi4, K 4 fits 8k_fp32_hifi4); the subblocks stay
 # HEAVY's. Only when the last one overflows too does the op fall back to ttnn.matmul.
 MM_BLOCKS = ((8, 16, 8), (8, 8, 8), (8, 4, 8), (4, 4, 4))
-# Where each fp32-accumulate op starts in MM_BLOCKS: the largest K that fits (its HEAVY_TFLOPS was measured there), so
+# Where each fp32-accumulate op starts in MM_BLOCKS: the largest K that fits, so
 # no heavy process builds and throws on the blocks above it first. Every other op starts at MM_BLOCKS[0]; an L1
 # refusal still steps any op down.
 MM_FIRST = {"16k_hifi4": 1, "8k_fp32_hifi4": 2}
@@ -1511,15 +1496,11 @@ def heavy_out_n(h, cols=HEAVY_COLS):
     return 32 * cols if S == 16384 else S
 
 
-def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, fabric=True, cq_why=None):
+def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, cq_why=None):
     """(op, FLOPs per op, description) for --heavy; op.tensors are the inputs it uploaded (freed at the end); op.ran the
     op that runs, {"op": name, "fallback": None or why minimal_matmul is not used}. A load with
     HEAVY_EXTRAS (lofi_all) adds op.ran["load"] and op.ran["extras_fallback"] (each extra in line or off, and why):
-    cq1 the PCIe write's queue (None: queue 0, cq_why says why), fabric False: no all_gather."""
-    if HEAVY[a.heavy] is None:
-        op = lambda: ttnn.matmul(x, w)
-        op.tensors, op.ran = (), dict(op="ttnn.matmul", fallback=None)
-        return op, 2 * a.m * a.k * a.n, f"bf16 matmul {a.m}x{a.k} @ {a.k}x{a.n}"
+    cq1 the PCIe write's queue (None: queue 0, cq_why says why)."""
     if a.heavy in HEAVY_ELTWISE:
         return _int_eltwise_op(a, ttnn, torch, mesh)
     fid, fp32, sh, sw, dt = HEAVY[a.heavy]
@@ -1649,8 +1630,6 @@ def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, fabric=True, cq_why=None):
     shape = tuple(getattr(mesh, "shape", ()) or ())
     ax = 1 if len(shape) == 2 and shape[1] <= shape[0] else 0  # the 4-way axis (axis 1 of 8x4), in-box links only
     off = {}  # extra -> why it is off
-    if not fabric:
-        off["all_gather"] = "all_gather off: no fabric (--topo none)"
     lin = getattr(getattr(ttnn, "Topology", None), "Linear", None)
 
     def ag():
@@ -1693,27 +1672,11 @@ def heavy_op(a, ttnn, torch, mesh, x, w, cq1=None, fabric=True, cq_why=None):
     )
 
 
-def fabric_name(a):
-    return None if a.topo == "none" else "FABRIC_1D" if a.topo == "linear" else "FABRIC_1D_RING"
-
-
 def traffic_plan(a):
     """What the run puts on the device, in words (logged, kept in the result)."""
-    fab = (
-        f"fabric {fabric_name(a)} set before the open (routers start on the ethernet cores, up all run)"
-        if fabric_name(a)
-        else "NO fabric (no fabric config, no routers started, no CCL possible)"
-    )
-    gap = (
-        f"in bursts of {a.burst_steps} with {a.burst_gap_ms:g} ms pause after each"
-        if a.burst_gap_ms > 0 and a.burst_steps > 0
-        else "back to back, one synchronize at the end"
-    )
-    ccl = (
-        "all_gather on in-box links in each step"
-        if "all_gather" in HEAVY_EXTRAS.get(a.heavy, ()) and fabric_name(a)
-        else "NO CCL op"
-    )
+    fab = f"fabric {FABRIC_CONFIG} set before the open (routers start on the ethernet cores, up all run)"
+    gap = f"in bursts of {a.burst_steps} with {a.burst_gap_ms:g} ms pause after each"
+    ccl = "all_gather on in-box links in each step"
     return f"{fab}; burst {a.burst_s}s on all chips of the {a.mesh} mesh: --heavy {a.heavy} {gap}, {ccl}"
 
 
@@ -1721,11 +1684,11 @@ def body(run):
     a, ids = run.a, run.ids
     mark(
         f"start host={os.uname().nodename} chips={len(ids)} m={a.m} k={a.k} n={a.n} "
-        f"idle={a.idle_s}s burst={a.burst_s}s topo={a.topo} mesh={a.mesh}"
+        f"idle={a.idle_s}s burst={a.burst_s}s mesh={a.mesh}"
     )
     mm = run.result["tt_mm_env"] = {k: v for k, v in sorted(os.environ.items()) if k.startswith("TT_MM_")}
     mark(f"mitigation env seen by this (the ttnn) process: {' '.join(f'{k}={v}' for k, v in mm.items()) or 'none'}")
-    tr = run.result["traffic"] = dict(plan=traffic_plan(a), fabric_config=fabric_name(a), fabric_init=False, matmuls=0)
+    tr = run.result["traffic"] = dict(plan=traffic_plan(a), fabric_config=FABRIC_CONFIG, fabric_init=False, matmuls=0)
     mark(f"traffic plan: {tr['plan']}")
     mark("trays: " + " ".join(f"{t}:{[c for c, p in ids.items() if tray_of(p) == t]}" for t in (1, 2, 3, 4)))
     v = run.result["versions"] = versions(ids)
@@ -1758,10 +1721,9 @@ def body(run):
     run.ttnn = ttnn
     mark("imports done")
     run.set_phase("mesh_open", a.open_timeout_s)
-    if a.topo != "none":
-        run.step_mark(f"fabric: set_fabric_config({fabric_name(a)}) called")
-        ttnn.set_fabric_config(getattr(ttnn.FabricConfig, fabric_name(a)))
-        run.step_mark(f"fabric: set_fabric_config({fabric_name(a)}) returned")
+    run.step_mark(f"fabric: set_fabric_config({FABRIC_CONFIG}) called")
+    ttnn.set_fabric_config(getattr(ttnn.FabricConfig, FABRIC_CONFIG))
+    run.step_mark(f"fabric: set_fabric_config({FABRIC_CONFIG}) returned")
     r, c = (int(v) for v in a.mesh.lower().split("x"))
     run.step_mark("UMD start: open_mesh_device called (UMD cluster start, then fabric routers come up)")
     cq_why, mesh = None, None
@@ -1782,8 +1744,8 @@ def body(run):
     run.step_mark("UMD start: open_mesh_device returned (fabric up)")
     mark(f"mesh open {tuple(mesh.shape)}")
     mark(f"AICLK after mesh open: {clocks_line(ids)}")  # measured: the open takes the chips to stock 1350 MHz
-    tr["fabric_init"] = a.topo != "none"
-    mark(f"traffic: fabric init {'done, ' + fabric_name(a) if tr['fabric_init'] else 'NOT done (no fabric)'}")
+    tr["fabric_init"] = True
+    mark(f"traffic: fabric init done, {FABRIC_CONFIG}")
 
     def upload(t):
         return ttnn.from_torch(
@@ -1826,9 +1788,7 @@ def body(run):
     def mm(xx=None):
         return ttnn.matmul(x if xx is None else xx, w)
 
-    hv, hflops, hdesc = heavy_op(
-        a, ttnn, torch, mesh, x, w, cq1=cq1, fabric=a.topo != "none", cq_why=cq_why
-    )  # the full-load op (lofi_all by default)
+    hv, hflops, hdesc = heavy_op(a, ttnn, torch, mesh, x, w, cq1=cq1, cq_why=cq_why)  # the full-load op (lofi_all)
     ttnn.synchronize_device(mesh)
     mark(f"heavy op: {hdesc}; inputs uploaded, no compute yet")
 
