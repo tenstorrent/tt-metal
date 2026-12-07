@@ -722,9 +722,12 @@ class Qwen4Generator:
         """one line the measurement job reads (tools/dram_measured.json): pool as vLLM sized it, measured headroom"""
         import json
 
+        from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import dram_variant
+
         r = self.dram_peak.report()
         r.update(tag=tag, slots=self.B, num_vblocks=self.num_vblocks, steady_bytes=_alloc_bytes(self.mesh)[0],
-                 kv_bytes_per_token=GC.N_QSA * GC.KV_BYTES_PER_TOKEN_LAYER, dram_gb=self.dram_gb)  # fmt: skip
+                 kv_bytes_per_token=GC.N_QSA * GC.KV_BYTES_PER_TOKEN_LAYER, dram_gb=self.dram_gb,
+                 variant=dram_variant())  # fmt: skip
         logger.info("QWEN4_DRAM_PEAK " + json.dumps(r))
 
     def _reset_slot_rows_after_warmup(self):

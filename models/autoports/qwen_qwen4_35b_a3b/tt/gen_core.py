@@ -305,6 +305,17 @@ def seq_steady_bytes() -> int:
     return N_GDN * GDN_SLOT_BYTES + (1 + N_GDN // N_QSA) * VB * N_QSA * KV_BYTES_PER_TOKEN_LAYER
 
 
+def dram_variant() -> str:
+    """the DRAM-layout variant a dram_measured.json key carries after "/" ("" = the default layout): measurements of
+    one layout never size the pool of another"""
+    v = []
+    if os.environ.get("QWEN4_PLE_FMT", "bf16") == "bfp8":
+        v.append("ple_bfp8")
+    if os.environ.get("QWEN4_KV8", "0") == "1":
+        v.append("kv8")
+    return "+".join(v)
+
+
 def dram_plan_measured(
     slots: int, margin_gb: float | None = None, path: str | None = None, max_ctx: int = 65536
 ) -> dict:
@@ -324,7 +335,11 @@ def dram_plan_measured(
     # keys "B" (measured at max_model_len 65536) or "B@ctx": the QSA prefill warm-up's largest context bucket (and so
     # the workspace peak) grows with max_model_len, so only a measurement at >= this max_ctx counts
     allm = {}
+    var = dram_variant()
     for k, v in json.load(open(path)).items():
+        k, _, kvar = k.partition("/")  # "B@ctx/variant": only this layout's measurements count
+        if kvar != var:
+            continue
         b, _, c = k.partition("@")
         allm.setdefault(int(b), []).append((int(c) if c else 65536, v))
     meas = {}
@@ -333,7 +348,8 @@ def dram_plan_measured(
         if ok:
             meas[b] = ok[0][1]
     if not meas:
-        raise RuntimeError(f"{path} holds no measurement at max_model_len >= {max_ctx} (run dram_meas at that length)")
+        raise RuntimeError(f"{path} holds no measurement at max_model_len >= {max_ctx} for layout '{var}' "
+                           f"(run dram_meas at that length and layout)")  # fmt: skip
     head_of = lambda m: min(int(m["min_largest_free_bytes"]), int(m["min_free_bytes"]))  # noqa: E731
     keys = sorted(k for k in meas if k >= slots)
     if keys:

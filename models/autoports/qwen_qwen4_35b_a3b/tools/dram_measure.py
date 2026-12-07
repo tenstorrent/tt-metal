@@ -46,7 +46,11 @@ def main():
                    steady_bytes=p["steady_bytes"], total_bytes=p["total_bytes"], kv_bytes_per_token=p["kv_bytes_per_token"],
                    samples=p["samples"], tag=p["tag"], source=a.source or os.path.dirname(log))  # fmt: skip
         rec["max_model_len"] = ctx
-        out[str(p["slots"]) if ctx in (None, 65536) else f"{p['slots']}@{ctx}"] = rec
+        key = str(p["slots"]) if ctx in (None, 65536) else f"{p['slots']}@{ctx}"
+        if p.get("variant"):  # tt/gen_core.dram_variant: the layout (e.g. ple_bfp8) the server ran with
+            key += "/" + p["variant"]
+            rec["variant"] = p["variant"]
+        out[key] = rec
         print(f"slots {p['slots']}: pool {pool}, headroom {min(rec['min_free_bytes'], rec['min_largest_free_bytes']) / 1e9:.3f} GB "
               f"(peak {rec['peak_alloc_bytes'] / 1e9:.3f} of {rec['total_bytes'] / 1e9:.3f} GB, {rec['samples']} samples, {rec['tag']})")  # fmt: skip
     json.dump(out, open(a.out, "w"), indent=1, sort_keys=True)
