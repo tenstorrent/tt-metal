@@ -83,7 +83,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // Both architectures set one SrcA and one SrcB dvalid per face.
+            // One SrcA and one SrcB dvalid per tile on Blackhole, per face on Wormhole.
             _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(LOOP_FACTOR * TILE_CNT * dvalids_per_tile(num_faces));
         }
         else

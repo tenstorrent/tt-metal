@@ -119,14 +119,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
             4 * phases,
             []
             {
-                if constexpr (type == PoolType::MAX)
-                {
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0);
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0);
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, 0);
-                }
-                else
+                if constexpr (type != PoolType::MAX)
                 {
                     for (std::uint32_t fid = 0; fid < phases - 1; fid++)
                     {
@@ -227,7 +220,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam is_int_fpu_en: Must be false. The MOP based reduce has no int32 to int8 cast. Kept for API compatibility.
+ * @tparam is_int_fpu_en: Must be false for MAX REDUCE_ROW, the MOP based reduce has no int32 to int8 cast.
  * @param dst_index: Tile index into the destination register.
  * @param tensor_shape: Tensor shape describing tile dimensions.
  * @note Call @ref _llk_math_reduce_init_ with matching template args before this
@@ -236,7 +229,9 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
 template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity math_fidelity, bool is_int_fpu_en = false>
 inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::TensorShape tensor_shape)
 {
-    static_assert(!is_int_fpu_en, "is_int_fpu_en is not supported by the Blackhole reduce: the MOP has no int32 to int8 cast");
+    static_assert(
+        !is_int_fpu_en || type != PoolType::MAX || dim != ReduceDim::REDUCE_ROW,
+        "Integer MAX REDUCE_ROW requires an int32 to int8 cast, which the Blackhole reduce MOP does not implement");
 
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_reduce_", tensor_shape);
 
@@ -246,8 +241,7 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
         "Reduce narrow tile requires num_faces 1 or 2; num_faces=4 is full-width 32x32");
 
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-    // This abomination must stay outside the MOP because sparse SDPA expects the math MOP and replay slots
-    // to stay the same, just to avoid one init.
+    // This must stay outside the MOP because sparse SDPA expects the math MOP and replay to stay the same, just to avoid one init
     if constexpr (dim == ReduceDim::REDUCE_COL && type == PoolType::MAX)
     {
         const std::uint32_t num_faces = tensor_shape.total_num_faces();
@@ -479,18 +473,14 @@ inline void _llk_math_reduce_init_(const ckernel::TensorShape& tensor_shape)
 
     math::reset_counters(p_setrwc::SET_ABD_F);
 
+    // Max row reduce transposes through MOVD2B and ELWADD, which flush values with a zero low byte unless the flag is kept on.
+    // All other reduces use the default flag, so a previous copy init cannot leak into the pooling.
     if constexpr (type == PoolType::MAX && dim == ReduceDim::REDUCE_ROW)
     {
-        // The MOVD2B/ELWADD transpose in the MOP is affected by the src zero flag: with the flag off, a datum
-        // whose low byte is zero (e.g. bf16 0x4400 = 768.0) is flushed to 0 and the max is wrong.
-        // The GMPOOLs run in the same MOP, so the flag cannot be toggled around the transpose alone.
-        // Keep it on for the whole reduce. The uninit restores it.
         math::_configure_preserve_zero_flag_state_();
     }
     else
     {
-        // Use the default chosen by the formats, like matmul and eltwise binary init do, so a previous
-        // copy_init that turned the flag on does not leak into the GMPOOL/GAPOOL.
         math::_configure_default_zero_flag_state_();
     }
 }
