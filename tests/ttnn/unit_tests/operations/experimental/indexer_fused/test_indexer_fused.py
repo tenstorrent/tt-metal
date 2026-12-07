@@ -744,15 +744,20 @@ def test_trace_replay(sp_axis, mesh_device):
         ttnn.deallocate(tt_marker)
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
-def test_resources_keep_no_l1(sp_axis, mesh_device):
-    """The resources hold only the counters and mailboxes (L1_SMALL when the mesh has room there), and a call
-    allocates nothing but its DRAM outputs: L1 holds no exchange buffer between calls."""
+def _allocated(mesh_device, buffer_type):
+    return ttnn.get_memory_view(mesh_device, buffer_type).total_bytes_allocated_per_bank
+
+
+def _resources_keep_no_l1(sp_axis, buffer_type, mesh_device):
     case = _regression_case(mesh_device, sp_axis)
+    case.resources = None
     before = mesh_device.lowest_occupied_compute_l1_address()
-    case.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
+    l1_before = _allocated(mesh_device, ttnn.BufferType.L1)
+    case.resources = ttnn.experimental.indexer_fused_resources(mesh_device, buffer_type=buffer_type)
     with_res = mesh_device.lowest_occupied_compute_l1_address()
-    if before is not None and with_res is not None:
+    if buffer_type == ttnn.BufferType.L1_SMALL:
+        assert _allocated(mesh_device, ttnn.BufferType.L1) == l1_before, "L1_SMALL resources took regular L1"
+    elif before is not None and with_res is not None:
         assert before - with_res <= 4096, f"resources took {before - with_res} B of L1 per core"
     cache_before = case.read_cache()
     output = case.call()
@@ -760,6 +765,22 @@ def test_resources_keep_no_l1(sp_axis, mesh_device):
     for t in output:
         ttnn.deallocate(t)
     assert mesh_device.lowest_occupied_compute_l1_address() == with_res, "a call left L1 occupied"
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_resources_keep_no_l1(sp_axis, mesh_device, expect_error):
+    """The resources hold only the counters and mailboxes (in L1 by default; DRAM is refused), and a call allocates
+    nothing but its DRAM outputs: L1 holds no exchange buffer between calls."""
+    with expect_error(ValueError, "buffer_type"):
+        ttnn.experimental.indexer_fused_resources(mesh_device, buffer_type=ttnn.BufferType.DRAM)
+    _resources_keep_no_l1(sp_axis, ttnn.BufferType.L1, mesh_device)
+
+
+@pytest.mark.l1_small
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_resources_l1_small(sp_axis, mesh_device):
+    """Resources in L1_SMALL, for a caller that sized that region for them, leave L1 untouched."""
+    _resources_keep_no_l1(sp_axis, ttnn.BufferType.L1_SMALL, mesh_device)
 
 
 def _placements(t):

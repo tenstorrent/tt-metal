@@ -764,10 +764,11 @@ class IndexerCase:
             self.tt_valid = create_position(valid, mesh_device)
         self.chunk = 0
 
-        self.compute_kernel_config = ttnn.ComputeConfigDescriptor()
-        self.compute_kernel_config.math_fidelity = self.extras.get("math_fidelity", ttnn.MathFidelity.HiFi2)
-        self.compute_kernel_config.fp32_dest_acc_en = fp32_dest_acc_en
-        self.compute_kernel_config.math_approx_mode = False
+        self.compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=self.extras.get("math_fidelity", ttnn.MathFidelity.HiFi2),
+            math_approx_mode=False,
+            fp32_dest_acc_en=fp32_dest_acc_en,
+        )
         self.topology, self.num_links = topology, num_links
 
     def _hidden(self, chunk):

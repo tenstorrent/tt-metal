@@ -161,7 +161,7 @@ Plan build_geometry(const PlanInputs& in) {
 
     const uint32_t a_x0 = qx;
     const uint32_t a_h = p.gy - 1;
-    const uint32_t a_cells_max = (p.gx - qx) * (p.gy - 1);
+    const uint32_t a_cells_max = std::min((p.gx - qx) * (p.gy - 1), kMaxMatmulCores - p.num_q);
     TT_FATAL(p.S_t > 0 && a_cells_max > 0, "indexer_fused: no rows to place (S_t={})", p.S_t);
     p.R = tt::div_up(p.S_t, std::min(p.S_t, a_cells_max));
     const uint32_t used = tt::div_up(p.S_t, p.R);
