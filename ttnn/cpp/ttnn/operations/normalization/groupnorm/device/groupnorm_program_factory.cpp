@@ -143,6 +143,9 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     auto* device = input.device();
     const planner::PlanInputs inputs = plan_inputs(attrs, t);
     const planner::Plan plan = planner::solve_plan(inputs);
+    // A program is being compiled for this budget: a later trace capture may reuse it (planner::stable_budget).
+    planner::record_budget(
+        inputs, device->id(), plan, ttnn::core::current_mesh_command_queue(*device).trace_id().has_value());
     const std::vector<planner::CoreWork> work = planner::distribute_work(plan, inputs);
     const auto& fmt = plan.fmt;
     TT_FATAL(output.dtype() == input.dtype(), "group_norm: output dtype must be the input dtype");
