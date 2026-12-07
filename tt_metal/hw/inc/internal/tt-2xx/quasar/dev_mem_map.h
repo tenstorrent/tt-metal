@@ -201,16 +201,21 @@
 #define MEM_DM_CACHED_SEM_BASE (MEM_NOC_SEM_LOCK_BASE + MEM_NOC_SEM_LOCK_SIZE)
 #define MEM_DM_CACHED_SEM_ROW 8
 #define MEM_DM_CACHED_SEM_SIZE 128  // keep >= NUM_SEMAPHORES * MEM_DM_CACHED_SEM_ROW
-// Guard size edits: all three regions must stay whole, 64B-aligned cache lines.
+#define MEM_DM_CACHED_SEM_LOCK_BASE (MEM_DM_CACHED_SEM_BASE + MEM_DM_CACHED_SEM_SIZE)
+#define MEM_DM_CACHED_SEM_LOCK_ROW 64
+#define MEM_DM_CACHED_SEM_LOCK_SIZE \
+    ((MEM_DM_CACHED_SEM_SIZE / MEM_DM_CACHED_SEM_ROW) * MEM_DM_CACHED_SEM_LOCK_ROW)
+// Guard size edits: all semaphore regions must stay whole, 64B-aligned cache lines.
 #if (MEM_NOC_CAS_RET_SIZE % 64 != 0) || (MEM_NOC_SEM_LOCK_SIZE % 64 != 0) || (MEM_DM_CACHED_SEM_BASE % 64 != 0) || \
-    (MEM_DM_CACHED_SEM_SIZE % 64 != 0)
-#error "CAS-ret/lock regions and the cached semaphore pool must be whole, aligned 64B cache lines"
+    (MEM_DM_CACHED_SEM_SIZE % 64 != 0) || (MEM_DM_CACHED_SEM_LOCK_BASE % 64 != 0) || \
+    (MEM_DM_CACHED_SEM_LOCK_SIZE % 64 != 0)
+#error "Semaphore regions must be whole, aligned 64B cache lines"
 #endif
 
 // Read-only reserved memory boundary for watcher checks
 #define MEM_MAP_READ_ONLY_END (MEM_TENSIX_FABRIC_CONNECTIONS_BASE + MEM_TENSIX_FABRIC_OFFSET_OF_ALIGNED_INFO)
 // Read-write reserved memory boundary for watcher checks
-#define MEM_MAP_END (MEM_DM_CACHED_SEM_BASE + MEM_DM_CACHED_SEM_SIZE)
+#define MEM_MAP_END (MEM_DM_CACHED_SEM_LOCK_BASE + MEM_DM_CACHED_SEM_LOCK_SIZE)
 
 // Kernel config region size after MEM_MAP_END (see create_tensix_mem_map()).
 #define MEM_KERNEL_CONFIG_SIZE (100 * 1024)
@@ -268,9 +273,11 @@
 #define MEM_DISPATCH_NOC_CAS_RET_BASE ((MEM_DISPATCH_SEM_REGIONS_BASE + 63) & ~63)
 #define MEM_DISPATCH_NOC_SEM_LOCK_BASE (MEM_DISPATCH_NOC_CAS_RET_BASE + MEM_NOC_CAS_RET_SIZE)
 #define MEM_DISPATCH_DM_CACHED_SEM_BASE (MEM_DISPATCH_NOC_SEM_LOCK_BASE + MEM_NOC_SEM_LOCK_SIZE)
-#define MEM_DISPATCH_SEM_REGIONS_END (MEM_DISPATCH_DM_CACHED_SEM_BASE + MEM_DM_CACHED_SEM_SIZE)
-#if (MEM_DISPATCH_DM_CACHED_SEM_BASE % 64 != 0)
-#error "Dispatch cached semaphore pool must start on a 64B cache line"
+#define MEM_DISPATCH_DM_CACHED_SEM_LOCK_BASE (MEM_DISPATCH_DM_CACHED_SEM_BASE + MEM_DM_CACHED_SEM_SIZE)
+#define MEM_DISPATCH_SEM_REGIONS_END \
+    (MEM_DISPATCH_DM_CACHED_SEM_LOCK_BASE + MEM_DM_CACHED_SEM_LOCK_SIZE)
+#if (MEM_DISPATCH_DM_CACHED_SEM_BASE % 64 != 0) || (MEM_DISPATCH_DM_CACHED_SEM_LOCK_BASE % 64 != 0)
+#error "Dispatch cached semaphore regions must start on a 64B cache line"
 #endif
 
 // Watcher ring buffer head, taken with a cached AMO. Nothing else may share its line: writing back the dirty line
@@ -292,19 +299,23 @@
 #define MEM_SEM_CAS_RET_BASE MEM_DISPATCH_NOC_CAS_RET_BASE
 #define MEM_SEM_LOCK_BASE MEM_DISPATCH_NOC_SEM_LOCK_BASE
 #define MEM_SEM_CACHED_POOL_BASE MEM_DISPATCH_DM_CACHED_SEM_BASE
+#define MEM_SEM_CACHED_LOCK_BASE MEM_DISPATCH_DM_CACHED_SEM_LOCK_BASE
 #else
 #define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
 #define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
 #define MEM_SEM_CACHED_POOL_BASE MEM_DM_CACHED_SEM_BASE
+#define MEM_SEM_CACHED_LOCK_BASE MEM_DM_CACHED_SEM_LOCK_BASE
 #endif
 #define MEM_SEM_CAS_RET_SIZE MEM_NOC_CAS_RET_SIZE
 #define MEM_SEM_LOCK_SIZE MEM_NOC_SEM_LOCK_SIZE
 #define MEM_SEM_CACHED_POOL_ROW MEM_DM_CACHED_SEM_ROW
 #define MEM_SEM_CACHED_POOL_SIZE MEM_DM_CACHED_SEM_SIZE
+#define MEM_SEM_CACHED_LOCK_ROW MEM_DM_CACHED_SEM_LOCK_ROW
+#define MEM_SEM_CACHED_LOCK_SIZE MEM_DM_CACHED_SEM_LOCK_SIZE
 
-// Span covering all three regions above, for the boot-time zeroing that treats them as one block.
+// Span covering all semaphore regions above, for the boot-time zeroing that treats them as one block.
 #define MEM_SEM_REGIONS_BASE MEM_SEM_CAS_RET_BASE
-#define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_POOL_BASE + MEM_SEM_CACHED_POOL_SIZE - MEM_SEM_CAS_RET_BASE)
+#define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CAS_RET_BASE)
 
 // Only DM0 needs an init-local staging area on a dispatch engine. RTA/semaphore kernel config overlays its start.
 #define MEM_DISPATCH_KERNEL_CONFIG_SIZE (2 * 1024)

@@ -101,7 +101,8 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
 #ifdef ARCH_QUASAR
         auto* word = reinterpret_cast<std::uint32_t*>(l1_offset);
         const auto sem_id = (l1_offset - MEM_SEM_CACHED_POOL_BASE) / MEM_SEM_CACHED_POOL_ROW;
-        auto* lock_word = reinterpret_cast<std::uint32_t*>(MEM_SEM_LOCK_BASE + sem_id * L1_ALIGNMENT);
+        auto* lock_word =
+            reinterpret_cast<std::uint32_t*>(MEM_SEM_CACHED_LOCK_BASE + sem_id * MEM_SEM_CACHED_LOCK_ROW);
         SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
         for (;;) {
             while (__atomic_load_n(word, __ATOMIC_RELAXED) < value) {
