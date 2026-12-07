@@ -20,7 +20,8 @@ namespace ttnn::operations::common {
 // the one shape entry those ops' kernels take as a runtime argument, so it stays out of the hash; everything else
 // (the other dims, padding, alignment, dtype, layout, memory config) stays in. With the rows in the key every served
 // sequence length would compile and cache a program of its own. Ops never need to tell their keys apart here: the
-// framework folds the op's type hash into every custom program hash.
+// framework folds the op's type hash into every custom program hash. Ops that take all outer dims of a channels-last
+// row-major tensor as runtime arguments key on its rank and last dim alone (hash_spec_without_outer_dims).
 
 namespace detail {
 // Folds every entry of `dims` except the one at `rows_dim`, counted from the end (-2 is the row dim of a
@@ -67,6 +68,39 @@ inline ttsl::hash::hash_t hash_spec_without_rows(const std::optional<Tensor>& te
     return tensor.has_value() ? ttsl::hash::hash_objects_with_default_seed(
                                     true, hash_spec_without_rows(tensor->tensor_spec(), rows_dim))
                               : ttsl::hash::hash_objects_with_default_seed(false);
+}
+
+// Hashes the spec except every dim before the last: the rank, the last dim of the logical and padded shapes, dtype,
+// layout, memory config and alignment stay in. For a row-major tensor whose pages are rows of channels, this is what
+// an interleaved tensor accessor and the page-size derived quantities see.
+inline ttsl::hash::hash_t hash_spec_without_outer_dims(const tt::tt_metal::TensorSpec& spec) {
+    const auto& layout = spec.tensor_layout();
+    auto h = ttsl::hash::hash_objects_with_default_seed(
+        layout.get_data_type(),
+        layout.get_page_config(),
+        layout.get_memory_config(),
+        spec.logical_shape().rank(),
+        spec.logical_shape()[-1],
+        spec.padded_shape()[-1]);
+    for (const uint32_t a : layout.get_alignment().view()) {
+        h = ttsl::hash::hash_objects(h, a);
+    }
+    return h;
+}
+
+inline ttsl::hash::hash_t hash_spec_without_outer_dims(const std::optional<tt::tt_metal::TensorSpec>& spec) {
+    return spec.has_value() ? ttsl::hash::hash_objects_with_default_seed(true, hash_spec_without_outer_dims(*spec))
+                            : ttsl::hash::hash_objects_with_default_seed(false);
+}
+
+inline ttsl::hash::hash_t hash_spec_without_outer_dims(const Tensor& tensor) {
+    return hash_spec_without_outer_dims(tensor.tensor_spec());
+}
+
+inline ttsl::hash::hash_t hash_spec_without_outer_dims(const std::optional<const Tensor>& tensor) {
+    return tensor.has_value()
+               ? ttsl::hash::hash_objects_with_default_seed(true, hash_spec_without_outer_dims(tensor->tensor_spec()))
+               : ttsl::hash::hash_objects_with_default_seed(false);
 }
 
 // Rows of a tensor with its upper dims folded in: the count the row-free kernels iterate. The spec's cached physical
