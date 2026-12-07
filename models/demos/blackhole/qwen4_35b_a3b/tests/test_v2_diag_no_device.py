@@ -153,6 +153,22 @@ def test_tracker_detail_hook_keeps_the_flagged_buffers_and_reraises(monkeypatch,
             "Found 2 device buffer(s) still alive before trace replay.\nBuffer 101 [op: ttnn.allocate_tensor_on_device]\nBuffer 999 [op: ttnn.from_torch]\n"
         )
 
+    seen_diag = []
+
+    def fake(
+        cls, mesh, tid
+    ):  # noqa: F811 - the referrer pass (``_diagnostics_enabled``) must be off while the real verify runs
+        seen_diag.append(cls._diagnostics_enabled)
+        raise RuntimeError(
+            "Found 2 device buffer(s) still alive before trace replay.\nBuffer 101 [op: ttnn.allocate_tensor_on_device]\nBuffer 999 [op: ttnn.from_torch]\n"
+        )
+
+    monkeypatch.setattr(TAT, "_diagnostics_enabled", True)
+    monkeypatch.setitem(
+        TAT._tracebacks,
+        999,
+        'Traceback:\n  File "/x/qwen4_35b_a3b/ttnn/layer.py", line 12, in mixer\n    y = f(x)\n  File "/x/qwen4_35b_a3b/ttnn/mtp_v2.py", line 7, in _stage_body\n    g()\n',
+    )
     monkeypatch.setattr(TAT, "verify_before_replay", classmethod(fake))
     monkeypatch.setattr(v2_diag, "_TRACKER", [type("Tr", (), {"cur": "g1_B4"})()])
     monkeypatch.setattr(v2_diag, "_DETAIL", {})
@@ -166,3 +182,32 @@ def test_tracker_detail_hook_keeps_the_flagged_buffers_and_reraises(monkeypatch,
         and got[101]["shape"] == [1, 1, 32, 64]
     )
     assert "note" in got[999]  # an allocation the log did not see (from_torch) is reported as such, not dropped
+    assert (
+        got[999]["alloc_stack"] == ["ttnn/layer.py:12 mixer", "ttnn/mtp_v2.py:7 _stage_body"]
+        and "alloc_stack" not in got[101]
+    )
+    assert seen_diag == [False] and TAT._diagnostics_enabled is True  # off during the real verify, restored after
+
+
+def test_find_live_names_the_live_tensor_of_a_buffer_the_log_did_not_see():
+    class Tensor:  # the stand-in for ttnn.Tensor (the finder takes the type)
+        shape, dtype, layout = (1, 4, 32, 2048), "bf16", "TILE"
+
+        def __init__(self, bid):
+            self.bid = bid
+
+        def buffer_unique_id(self):
+            return self.bid
+
+        def memory_config(self):
+            return "L1 INTERLEAVED" if self.bid == 7 else "DRAM INTERLEAVED"
+
+    class Holder:
+        pass
+
+    h = Holder()
+    h.r_out, h.other = Tensor(7), Tensor(8)
+    got = v2_diag._find_live(7, Tensor)
+    assert got["live"] and got["shape"] == [1, 4, 32, 2048] and got["memory_config"].startswith("L1")
+    assert got["holders"] == ["Holder.r_out"]
+    assert v2_diag._find_live(9, Tensor) is None  # no live Python tensor: C++-owned or released

@@ -10,6 +10,7 @@ Instruments (``run_g1 --canary``; the first two are from the hcdense ring rung `
 """
 from __future__ import annotations
 
+import gc
 import re
 import traceback
 
@@ -68,6 +69,62 @@ class AllocLog:
         return t
 
 
+def _holders(obj, limit: int = 4, skip=()) -> list[str]:
+    """Who references ``obj``: ``Owner.attr`` for an instance attribute or a dict value, ``list[n]`` / ``tuple[n]`` / the type name otherwise (one level, cheap; frames and the ``skip`` lists skipped)."""
+    out = []
+    for r in gc.get_referrers(obj):
+        if type(r).__name__ in ("frame", "cell") or any(r is x for x in skip):
+            continue
+        if isinstance(r, dict):
+            keys = [str(k) for k, v in r.items() if v is obj][:2]
+            owner = next((type(o).__name__ for o in gc.get_referrers(r) if getattr(o, "__dict__", None) is r), "dict")
+            out.append(f"{owner}.{'/'.join(keys)}")
+        elif isinstance(r, (list, tuple)):
+            out.append(f"{type(r).__name__}[{len(r)}]")
+        else:
+            names = [str(k) for k, v in getattr(r, "__dict__", {}).items() if v is obj][:2]
+            out.append(f"{type(r).__name__}.{'/'.join(names)}" if names else type(r).__name__)
+    return out[:limit]
+
+
+def _find_live(bid: int, tensor_type=None) -> dict | None:
+    """Shape / dtype / layout / memory config / holders of the LIVE Python ``ttnn.Tensor`` whose buffer id is ``bid`` (a flagged buffer the allocation log did not see: C++-side allocations, e.g. an op's
+    output).  One ``gc`` scan, run once per distinct flagged id.  None when no Python tensor holds the buffer (C++-owned, or already released).
+    """
+    if tensor_type is None:
+        import ttnn
+
+        tensor_type = ttnn.Tensor
+    objs = gc.get_objects()
+    for o in objs:
+        if not isinstance(o, tensor_type):
+            continue
+        try:
+            if o.buffer_unique_id() != bid:
+                continue
+            return dict(
+                live=True,
+                shape=list(o.shape),
+                dtype=str(o.dtype),
+                layout=str(o.layout),
+                memory_config=str(o.memory_config()),
+                holders=_holders(o, skip=(objs,)),
+            )
+        except Exception:  # host tensors, deallocated ones: not this buffer
+            continue
+    return None
+
+
+def _frames(tb: str, n: int = 8) -> list[str]:
+    """The last ``n`` ``File "...", line N, in f`` frames of a formatted Python stack, paths cut to the package."""
+    out = []
+    for line in tb.splitlines():
+        m = re.match(r'\s*File "([^"]+)", line (\d+), in (\S+)', line)
+        if m:
+            out.append(f"{m[1].split('qwen4_35b_a3b/')[-1]}:{m[2]} {m[3]}")
+    return out[-n:]
+
+
 def _detail_hook(alloc):
     """Wrap the real verify_before_replay (BEFORE ``R.Tracker`` swallows its error) to keep the flagged buffers' ``AllocLog`` records per tracker label."""
     from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker as T
@@ -75,6 +132,8 @@ def _detail_hook(alloc):
     orig = T.verify_before_replay.__func__
 
     def wrapped(cls, mesh_device, trace_id):
+        diag = cls._diagnostics_enabled
+        cls._diagnostics_enabled = False  # TT_METAL_TRACE_ALLOC_TRACEBACKS=1 still fills ``cls._tracebacks``; its referrer pass (a gc scan per flagged replay) is skipped
         try:
             orig(cls, mesh_device, trace_id)
         except RuntimeError as ex:
@@ -82,14 +141,21 @@ def _detail_hook(alloc):
             seen = _DETAIL.setdefault(label, {})
             for bid, op in _BUF.findall(str(ex)):
                 if int(bid) not in seen and len(seen) < 24:
-                    seen[int(bid)] = dict(
-                        op=op,
-                        **alloc.info.get(
-                            int(bid),
-                            dict(note="not allocated through ttnn.allocate_tensor_on_device after a capture began"),
-                        ),
-                    )
+                    info = alloc.info.get(int(bid))
+                    if info is None:  # allocated outside the Python entry point: find the live tensor instead
+                        info = dict(
+                            note="not allocated through ttnn.allocate_tensor_on_device after a capture began",
+                            **(_find_live(int(bid)) or dict(live=False)),
+                        )
+                    tb = cls._tracebacks.get(int(bid))
+                    if (
+                        tb
+                    ):  # the tracker's own allocation stack (TRACEBACKS=1): the Python frames of the op that allocated it
+                        info = dict(info, alloc_stack=_frames(tb))
+                    seen[int(bid)] = dict(op=op, **info)
             raise
+        finally:
+            cls._diagnostics_enabled = diag
 
     T.verify_before_replay = classmethod(wrapped)
 
