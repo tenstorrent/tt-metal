@@ -1,3 +1,28 @@
+# Addendum 15:38 PST 12-07 (run 5338): read this first, it is the newest
+
+Orders in force: the updates of 14:25, 14:40, 14:46 PST and of 15:27 PST (hand-off line lifted from $64 to $85; one step per run).
+
+Done in this run (woken by key `twinS-s42`, now in pieces.seen):
+- `ROWS flash-cpu s42 arm S` posted. Table: /home/smarton/fasth3/data/t1446/split/rows-s42-armS.txt; JSON
+  split/bgshift-s42-S.json (ref, A, S) and split/bgshift-s44-S.json (ref, S). S = the port as served, land head
+  10155687b2b4, blx04 job 681, lossless frames /home/smarton/fasth3/data/t1445/out/flashs3/frames/flashS-ex4s-n107-f6-a-s<seed>.yuv;
+  start noise equal (video sha256 983304346682b242).
+  Seed 42: S does not sway; its windows move apart in x (text +5.83 px, leaves -6.48 px at frame 106: 12.3 px over
+  1150 px, about 1.1 %, 0.10-0.12 px a frame), a slow zoom. Flicker text / leaves: ref 0.657 / 0.469, A 1.931 / 1.220,
+  S 1.120 / 0.702; shift out: S 0.723 / 0.585 (1.10x / 1.25x of ref), A 0.812 / 0.693 (1.24x / 1.48x).
+  Seed 44: S equals the reference (0.06 px; 0.667 / 0.472 against 0.665 / 0.466).
+- Step 4 (left-over 1.24x / 1.48x): a turn or zoom term is ruled out by arithmetic on the tracks (largest per-frame
+  difference between the two windows' shifts 0.29 px A, 0.41 px S over 1150 px: under 0.035 px a frame at a window's
+  edge). Cause: not known. Do not spend more on it.
+
+Still open, one step per run:
+1. Tracking rows (chain gotrack-yyz2-c28u02 posts `ROWS flash-cpu hitch`; about 17:05 PST): read
+   /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s44-124f-track/rows.txt, frames 60, 84, 108 with 52, 76 beside;
+   `echo hitch-44-124f-track >> /home/smarton/fasth3/data/t1446/pieces.seen`.
+2. Arm O's 4 s twin on seed 42 (key `twinO-s42`): same call as above with `O=<its yuv>` added, out split/bgshift-s42-O.json;
+   say whether the zoom is there with the speed defaults off; `echo twinO-s42 >> pieces.seen`.
+3. Clean-up on yyz2-c28u02 (entry 7956) and yyz2-d30u08 (entry 7905), one note to Quad; then `ttp obligation receipt o569`.
+
 # Addendum 15:00 PST 12-07 (run 5334): read this first, it is the newest
 
 Orders in force: coordinator updates of 14:25, 14:40 and 14:46 PST (order o591: no VBench scoring starts on blx04).
