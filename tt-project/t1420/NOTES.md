@@ -9,6 +9,38 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
+## Run 5180 (05:07-05:35 PST 12-07, deep wake): the move of seed 44 is automated, the probe follows it
+Coordinator's decision of 04:30 PST: one render per host. When seed 42's last forward is kept on yyz2-d30u08
+(about 06:55 PST, estimate), seed 44 leaves yyz2-d35u02 for yyz2-d30u08 and seed 43 runs alone on yyz2-d35u02.
+- State read at 05:08 PST: seed 42 on yyz2-d30u08 in forward 5 of 8 (4 kept, 30.14 min a forward alone); seed 43 on
+  yyz2-d35u02 in forward 4 (3 kept); seed 44 on yyz2-d35u02 in forward 3 (2 kept; 48.8 min a forward paired).
+- Mover: `tt-project/t1420/bean/move1420.sh`, detached job `move-s44` of run 5180 (local pid 142286, resumable), log
+  `/home/smarton/fasth3/data/t1420/move-s44.log`, state folder `/home/smarton/fasth3/data/t1420/move-s44/`
+  (`deadline`, `prestage.ok`, `ok-forwardNN.pt`, `forwards.sha256`, `trigger`, `moved`, mirror `ref-s44/`).
+  It (1) put seed 44's start noise and `text-state.pt` on yyz2-d30u08 (sha256 equal blx04's; done 05:16 PST);
+  (2) copies each kept forward of seed 44 yyz2-d35u02 -> blx04 -> yyz2-d30u08 with sha256 equal on the three
+  (forward00 05:18 PST, forward01 after it; about 2 min a file); (3) when seed 42's progress has forward index 8 or
+  DONE: waits for seed 44's forward in progress if it is within 10 min of kept, stops watcher `beanw3-s44` (run 5165)
+  and seed 44's render on yyz2-d35u02 by its process group (pid checked against the pid file), syncs the last kept
+  forward, starts `bean-s44` on yyz2-d30u08 with `CPUS=36-63 THREADS=28`, checks the "read back from" lines, posts
+  a note, the o569 progress, one line to Quad, edits changes 7757 and 7758; (4) becomes seed 44's watcher on
+  yyz2-d30u08 (frames to `ref-yyz2-d30u08-s44/`, rows in `post-yyz2-d30u08-s44/`).
+- CPUs 36-63, not 4-31 as the update worded it: they are the SMT siblings of 4-31, so the same 28 cores, and seed 42's
+  decode (still pinned to 4-31 with its threads) shares no logical CPU with seed 44's forwards. After seed 42's
+  decode ends seed 44 has the 28 cores alone. Said in the ack note of 05:15 PST.
+- Hold: `touch /home/smarton/fasth3/data/t1420/move-s44.hold` keeps seed 44 paired on yyz2-d35u02 (if Quad asks for
+  yyz2-d30u08 back before the move). Mover exit codes: the watcher's after the move; 3 seed 42 ended without its
+  last forward; 4 held, no move by its 4 h deadline, or the stop was refused; 5 a step failed after seed 44 was
+  stopped (then: read the log's last 20 lines; seed 44's forwards are all in `move-s44/ref-s44/` on blx04, start
+  `bean-s44` again on a free box with them).
+- Probe `probe1420.sh` rewritten: seed 44 follows `5180/move-s44` (or `5165/beanw3-s44` once `fail-move-s44` is in
+  `pieces.seen`); it wakes on a finished clip (`post-<box>-s<seed>/DONE`, either box), on a job that ended without
+  rows, and on a move triggered over 30 min ago and not done (`stuck-move-s44`). Not on single forwards.
+- Estimates (05:30 PST): seed 42's last forward 06:55 PST, its rows about 07:20 PST; seed 44 on yyz2-d30u08 from
+  about 07:00 PST with 5 forwards kept (4 if forward 5 is over 10 min away), ends 08:30-09:00 PST, rows about
+  09:00-09:25 PST; seed 43 alone from about 07:00 PST, ends about 08:15-08:40 PST, rows about 08:40-09:05 PST.
+- Nothing judged in this run: no clip ended.
+
 ## Run 5165 (03:28 PST 12-07 on, deep wake): yyz2-d26u08 left, seed 44 continues on yyz2-d35u02
 Order: coordinator update of 03:30 PST 12-07 (Quad's note 468e5de2f575d87b: yyz2-d26u08 is with Mithu Nair's team).
 - Measured first forwards (watcher logs): yyz2-d26u08 seed 44 30.44 min (1,826 s), yyz2-d35u02 seed 43 29.92 min,
@@ -264,36 +296,44 @@ Scripts made ready in this run (none has run on exabox yet; self-tests on blx04 
 
 ## Next step (exact)
 Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason; exit 1 until then).
-A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one per line: `post-<alias>-s<seed>`,
-`fail-<alias>-s<seed>`, `blx04-s44`), so the probe does not wake on it again.
-0. Since 03:52 PST the probe also wakes on seed 42's rows alone (`post-yyz2-d30u08-s42/DONE`, about 07:20 PST, estimate):
-   seed 42 runs alone and ends about two hours before the paired seeds 43 and 44 (about 09:45 PST, estimate). Read and
-   post it as step 1 says (`ROWS hyperflow-cpu s42`, its twins are in task 1419's clips), add `post-yyz2-d30u08-s42` to
-   `pieces.seen`, remove the folder on yyz2-d30u08 once `ref-yyz2-d30u08-s42/` holds the frames and forward files
-   (close change 7757, tell Quad the box is free), then wait on the probe again for seed 44.
-1. Probe line "rows ready: s44 ...": `/home/smarton/fasth3/data/t1420/post-yyz2-d35u02-s44/` holds the reference clip, the
-   difference videos, the 2x crops and the measures beside the twins. Check in
-   `/home/smarton/fasth3/data/t1420/ref-yyz2-d35u02-s44/run.log`: the `noise ...: the tree's ... equal` lines, the
-   `chunked attention:` line, which forwards were read back, and the timesteps of each forward (1000 x the shifted grid).
-   Look at the stacked videos and the 2x crops before any number is quoted (P4 of RULE-1420.txt), then judge P1-P3 and
-   post `ROWS hyperflow-cpu s44` (at most 3 parts under 1,100 characters, long tables in a file) with clip and
-   difference-video paths and the start noise's sha256; say which forwards each host computed. Then seeds 42 and 43 the
-   same way, the conclusion, `ttp obligation receipt o569 "<evidence>"`.
-2. Probe line "a watcher ended without rows": read the last 20 lines of `/home/smarton/fasth3/data/t1420/bean-<alias>-s<seed>.log`
-   and, on the box, of `/home/smarton/fasth3-ref1420/detach/bean-s<seed>.log` and `ref-s<seed>/run.log`, and the first
-   error line, before naming a cause. A restart replays the forwards on the box: the same `ttp detach --remote` line as
-   above, then the watcher again under a new name (and that name in the probe's table).
-3. Done, nothing left to stop: the blx04 render ended itself at 03:16 PST 12-07 on its memory floor (run 5163 above);
-   the marker `/home/smarton/fasth3/data/t1420/blx04-s44-ended` exists. Do not restart it on blx04.
-4. When a box's frames and forward files are on blx04 and read: `ssh <alias> rm -rf /home/smarton/fasth3-ref1420`, check
-   it is gone, `ttp machines change close <7757|7758>` (7756, yyz2-d26u08, is closed), and tell Quad the box is free
-   (`ttp note --to Quad "... [Authored by AI]"`). Both by 15:00 PST 12-07 (what Quad was told), or tell Quad the new time.
-   yyz2-d35u02 carries seeds 44 and 43: remove its folder only after both are fetched.
-5. Done in run 5165 (forward 1 of seed 44, blx04 against yyz2-d26u08: equal to rounding, see that run's section); give
-   the figures in the seed-44 row.
-6. If Quad asks for yyz2-d30u08 (a note from Quad): stop seed 42 there at its next saved forward (by the pid in
-   `ref-s42/pid`, group of `detach/bean-s42.pid`), copy `ref-s42/forward*.pt` back and resume it where a box is free
-   (the state is portable between the Beanfield boxes: bit-equal inputs).
+A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one per line: `post-<box>-s<seed>`,
+`fail-move-s44`, `fail-beanw3-s44`, `fail-beanw-s42`, `fail-beanw-s43`, `stuck-move-s44`, `blx04-s44`), so the probe
+does not wake on it again.
+0. First at every wake: `tail -n 8 /home/smarton/fasth3/data/t1420/move-s44.log | cut -c1-260` (did the move happen,
+   how many forwards were read back on yyz2-d30u08) and `ttp steer`.
+1. Probe line "rows ready: s42 (post-yyz2-d30u08-s42)" (about 07:20 PST, estimate): the folder
+   `/home/smarton/fasth3/data/t1420/post-yyz2-d30u08-s42/` holds the reference clip, the difference videos, the 2x
+   crops and the measures beside the twins of task 1419 (hfs, hfo, hfm, hfv). Check in
+   `/home/smarton/fasth3/data/t1420/ref-yyz2-d30u08-s42/run.log` (capped reads): the `noise ...: the tree's ... equal`
+   lines, the `chunked attention:` line, which forwards were read back, the timesteps of each forward and the decode's
+   seconds ("final video latents decoded in"). Look at the stacked videos and the 2x crops before any number is quoted
+   (P4 of RULE-1420.txt), then judge P1-P3 ("one seed") and post `ROWS hyperflow-cpu s42` (at most 3 parts under
+   1,100 characters, long tables in a file) with clip and difference-video paths, the start noise's sha256, the
+   decode's seconds, the box and the render date. Add `post-yyz2-d30u08-s42` to `pieces.seen`. Then wait on the probe.
+2. The same for seed 43 (`post-yyz2-d35u02-s43`) and seed 44 (`post-yyz2-d30u08-s44`; say which forwards each box
+   computed: yyz2-d35u02 the first 4 or 5, yyz2-d30u08 the rest; forward 1 was also computed on blx04 and
+   yyz2-d26u08, PCC 0.99999999992 between the two). With all three: the mean-over-seeds verdict by RULE-1420.txt, the
+   conclusion (what is known and not known about NVIDIA's HyperFlow output on this request; whether the authors'
+   render is sharper or steadier than ours at the same recipe), `ttp obligation receipt o569 "<evidence>"`.
+3. Probe line "a job ended without rows": read the last 20 lines of the named log
+   (`/home/smarton/fasth3/data/t1420/bean-<box>-s<seed>.log` or `move-s44.log`) and, on the box, of
+   `/home/smarton/fasth3-ref1420/detach/bean-s<seed>.log` and `ref-s<seed>/run.log`, and the first error line, before
+   naming a cause. A restart replays the kept forwards: `ttp detach --remote <box> --dir
+   /home/smarton/fasth3-ref1420/detach bean-s<seed> -- env CPUS=<list> THREADS=28 bash
+   /home/smarton/fasth3-ref1420/bin/job1420.sh <seed>`, then the watcher again (`PROG=1 CPUS=<list> bash
+   tt-project/t1420/bean/watch1420.sh <box> <seed>` under `ttp detach <new name> --resumable --idle-ok ...`) and that
+   name in the probe's table. Add the handled piece name to `pieces.seen`.
+4. Probe line "the move of seed 44 was triggered over 30 min ago": read `move-s44.log`; if seed 44 runs nowhere,
+   start it by hand as step 3 says from `move-s44/ref-s44/` (all kept forwards are there); add `stuck-move-s44`.
+5. When a box's frames and forward files are on blx04 and read: look at the folder, `ssh <box> rm -rf
+   /home/smarton/fasth3-ref1420`, check it is gone, `ttp machines change close <7757|7758>` (7756, yyz2-d26u08, is
+   closed and that box is never used again), and tell Quad the box is free (`ttp note --to Quad "... [Authored by
+   AI]"`). Both by 15:00 PST 12-07 (what Quad was told), or tell Quad the new time. After the move yyz2-d30u08
+   carries seeds 42 and 44: remove its folder only after both are fetched; yyz2-d35u02 after seed 43.
+6. If Quad asks for yyz2-d30u08 before the move: `touch /home/smarton/fasth3/data/t1420/move-s44.hold`, then stop seed
+   42 there at its next saved forward (by the pid in `ref-s42/pid`, group of `detach/bean-s42.pid`), copy
+   `ref-s42/forward*.pt` back and resume it where a box is free (the state is portable: bit-equal inputs).
+7. Done, nothing left to stop: the blx04 render ended itself at 03:16 PST 12-07 (run 5163). Do not restart it on blx04.
 
 ## Files
 - `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before
