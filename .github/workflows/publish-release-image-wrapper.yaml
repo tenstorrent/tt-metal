@@ -23,6 +23,7 @@ on:
         options:
           - "amd64"
           - "arm64"
+          - "riscv64"
         description: "Host architecture to build for. The image is published as tt-metalium-<platform>-<image>-<arch>."
       runs-on:
         required: false
@@ -43,11 +44,16 @@ jobs:
       toolchain: ${{ steps.resolve.outputs.toolchain }}
       runs-on: ${{ steps.resolve.outputs.runs-on }}
       tool-runs-on: ${{ steps.resolve.outputs.tool-runs-on }}
+      emulate: ${{ steps.resolve.outputs.emulate }}
     steps:
       - name: Resolve toolchain and runner
         id: resolve
         run: |
           set -euo pipefail
+          # EMULATE marks an architecture with no runner pool: the wheel is
+          # cross-compiled on an amd64 runner and only the image assembly is
+          # emulated. amd64 and arm64 build natively and leave it false.
+          EMULATE=false
           case "${{ inputs.architecture }}" in
             amd64)
               echo "toolchain=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
@@ -64,6 +70,16 @@ jobs:
               DEFAULT_RUNNER=ubuntu-24.04-arm
               TOOL_RUNNER=ubuntu-24.04-arm
               ;;
+            riscv64)
+              # No riscv64 runners exist anywhere, so this one is a true cross
+              # build: an amd64 runner, a cross toolchain file, and a sysroot.
+              # See cmake/host-tools.cmake for the generators that still have
+              # to run on the build host.
+              echo "toolchain=cmake/riscv64-linux-clang-20-cross-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              DEFAULT_RUNNER=tt-ubuntu-2204-large-stable
+              TOOL_RUNNER=ubuntu-latest
+              EMULATE=true
+              ;;
             *)
               echo "Unsupported architecture: ${{ inputs.architecture }}" >&2
               exit 1
@@ -75,10 +91,14 @@ jobs:
             echo "No default runner pool for ${{ inputs.architecture }}; pass runs-on." >&2
             exit 1
           fi
-          echo "runs-on=$RUNNER" >> "$GITHUB_OUTPUT"
-          # The tool layers are small, so they build on a shared runner rather
-          # than the large pool the wheel needs - but still a native one.
-          echo "tool-runs-on=${TOOL_RUNNER:-$RUNNER}" >> "$GITHUB_OUTPUT"
+          {
+            echo "runs-on=$RUNNER"
+            # The tool layers are small, so they build on a shared runner
+            # rather than the large pool the wheel needs - still a native one
+            # wherever the architecture has one.
+            echo "tool-runs-on=${TOOL_RUNNER:-$RUNNER}"
+            echo "emulate=$EMULATE"
+          } >> "$GITHUB_OUTPUT"
 
   # Tool layers are per-architecture, so an architecture nothing has published
   # before has none of them in the registry. Build whatever is missing before
@@ -187,3 +207,4 @@ jobs:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       architecture: ${{ inputs.architecture }}
       runs-on: ${{ needs.resolve-architecture.outputs.runs-on }}
+      emulate: ${{ needs.resolve-architecture.outputs.emulate == 'true' }}

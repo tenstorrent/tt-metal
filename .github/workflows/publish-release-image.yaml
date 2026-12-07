@@ -23,7 +23,12 @@ on:
         required: false
         type: string
         default: tt-ubuntu-2204-large-stable
-        description: "Runner label for the image build. Must be a runner of inputs.architecture."
+        description: "Runner label for the image build."
+      emulate:
+        required: false
+        type: boolean
+        default: false
+        description: "Set when the runner is NOT of inputs.architecture. Registers QEMU and builds the image for that platform instead of the runner's. Assembling a release image is apt plus a pip install of an already-built wheel, so emulating it is cheap - unlike the wheel build, which is cross-compiled instead."
       tag-latest:
         required: false
         type: boolean
@@ -74,6 +79,11 @@ jobs:
           # the proxy and connect to Harbor directly, which times out.
           echo "PROXY_HTTP=${HTTP_PROXY:-${http_proxy:-}}" >> "$GITHUB_ENV"
           echo "PROXY_HTTPS=${HTTPS_PROXY:-${https_proxy:-}}" >> "$GITHUB_ENV"
+      - name: Set up QEMU for ${{ inputs.architecture }}
+        if: ${{ inputs.emulate }}
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: ${{ inputs.architecture }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
         with:
@@ -144,6 +154,11 @@ jobs:
             [ "$tag" = "null" ] && { echo "ERROR: missing tag for tool '$tool' in compute-tool-tags output"; exit 1; }
             SET+="${TARGET}.contexts.${tool}-layer=docker-image://${HARBOR_PREFIX}${tag}"$'\n'
           done
+          if [ "${{ inputs.emulate }}" = "true" ]; then
+            # Without this the bake would build for the runner's own platform
+            # and publish it under an ${{ inputs.architecture }} name.
+            SET+="${TARGET}.platform=linux/${{ inputs.architecture }}"$'\n'
+          fi
           SET+="${TARGET}.tags=${TAG_NAME}"$'\n'
           SET+="${TARGET}.output=type=image,push=true,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true"$'\n'
           SET+="${TARGET}.args.WHEEL_FILENAME=${WHEEL_FILENAME}"$'\n'
