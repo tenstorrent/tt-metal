@@ -9,6 +9,8 @@
 // QMK_PIN_API is 1 at the pin, detected from a header the pin lacks (api/compute/sfpu_row_sum.h, added after it);
 // on the newer tt-metal this header adds nothing and the calls resolve to tt-metal's own overloads.
 #pragma once
+#ifndef QMK_PIN_COMPUTE_HPP  // also guarded by macro: tt/mk/builder.py inlines model-folder headers as text
+#define QMK_PIN_COMPUTE_HPP
 
 #if !defined(QMK_PIN_API)
 #if __has_include("api/compute/sfpu_row_sum.h")
@@ -126,3 +128,4 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
 
 }  // namespace ckernel
 #endif
+#endif  // QMK_PIN_COMPUTE_HPP
