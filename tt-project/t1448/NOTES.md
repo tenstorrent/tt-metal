@@ -48,7 +48,7 @@ Spec of 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, chained, sulph
   /tmp/h3_1448.txt (removed at 12:38 PST); nothing was written under /home/smarton/sulphur.
 - Slip already reported: job 634 was admitted at 12:17 PST while flash job 632 was still queued.
 
-## State at 13:27 PST 12-07 (run 5310, handed off waiting on the CPU read of the face clips)
+## State at 13:25 PST 12-07 (run 5310, handed off waiting on the CPU read of the face clips)
 
 - Job 641 ended clean 13:14 PST: the text clip and 20 first+last face clips (S, F, X 2+2, A 3+2, B 4+1, L 3+1 at 0.2
   on seeds 44/42/43; R one pass of 3 on 44/42) under /home/smarton/fasth3/data/t1448/out/srv (srv-fafl-10-*.yuv, 7.5G).
