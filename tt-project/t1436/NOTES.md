@@ -43,8 +43,11 @@ float32, 26 threads on cpus 6-31 (weka keeps cpus 1, 2; cpus 0, 3, 4, 5 stay fre
   twin measured by the same tools, with the verdict by `RULE-REF4S.txt` as it stands, the kept_min and cam_px_s rows, the model
   card differences (task 1417's NOTES.md), the reconcile line (seconds per forward x 4 + decode = clip time, residue named, from
   results.txt, rows.txt, run.log, done.json) and what is not known. Then `touch /home/smarton/fasth3/data/t1436/probe/<NAME>.rows`,
-  clean the box (`bfrun1436.sh <alias> <script that removes /home/smarton/fasth3-ref1436>`), `ttp machines change close 7798`
-  (or 7799) and tell Quad the box is free.
+  keep the forwards for the device-side split (run 5252 below; detached, the tunnel is slow, about 50 MB):
+  `rsync -a --include='p2-fwd-*' --exclude='*' <alias>:/home/smarton/fasth3-ref1436/ref/<KEY>/ /home/smarton/fasth3/data/t1436/bf/<KEY>/fwd/`,
+  clean the box (`bash tt-project/t1436/bfrun1436.sh <alias> bfend1436.sh end`: it ends what is left by the recorded pids and
+  removes /home/smarton/fasth3-ref1436), `ttp machines change close 7856` (A, yyz2-c31u02; 7799 for B, yyz2-b20u20) and tell
+  Quad the box is free (`ttp note --to Quad "... [Authored by AI]"`).
 - `<NAME>: rows' inputs given up`: read `post/<NAME>/enc.log`, `copy.log`, `post.log`; fix; remove `GIVEUP` and `tries`; restart
   the watcher if it ended.
 - `<BOX> reports N FAILED or YIELD rows`: `bash tt-project/t1436/bfstat1436.sh <BOX>`; fix and restart (`bfgo1436.sh`), or post
@@ -92,6 +95,79 @@ float32, 26 threads on cpus 6-31 (weka keeps cpus 1, 2; cpus 0, 3, 4, 5 stay fre
 - For the ROWS reconcile line of A: forward 2's seconds and piece 2's seconds include the pause; the pause times are in
   `/home/smarton/fasth3-ref1436/job/pause.log` on the box and in `pause/events.log` (`paused.total` seconds) on blx04.
   Copy `job/pause.log` before the box is cleaned.
+
+## Run 5252 (09:57-10:45 PST 12-07): render A moved to yyz2-c31u02; the background trace
+
+- Coordinator order of 09:57 PST: render A had stood paused since 08:09 with no smoke-ended note from Quad; move it to
+  yyz2-c31u02. Done: Quad told first (note bd8ea6fff14067a2) and after (316f80e9dfbf7f3a). The kept state (start noise,
+  conditioning, forward 1) went from yyz2-d35u08 to blx04 (`/home/smarton/fasth3/data/t1436/move/ref-small/<KEY>/`, checked
+  against the old box's sha256 list `move/<KEY>.sha256`), then to the new box (`bfmove1436.sh`, `bfplace1436.sh`), weights and
+  venv fetched there as before. Driver started 10:20 PST (`bfgo1436b.sh`): driver 48947, render 49091, guard 4174537,
+  fetch 48952. Forward 1 was replayed from disk, forward 2 started 10:21 PST. Change entry 7856 (undo
+  `ssh yyz2-c31u02 rm -rf /home/smarton/fasth3-ref1436`, ends 12-10 10:04 PST).
+- Old box yyz2-d35u08: driver 2670104, render 2793261 and guard 2670107 ended by their recorded pids, folder removed at
+  10:24:44 PST (`bfend1436.sh end`), entries 7828 and 7798 closed. Its driver.log, pause.log, results.txt and rows.txt are in
+  `/home/smarton/fasth3/data/t1436/move/box-d35u08/`.
+- /home/smarton/traytest-* on yyz2-c31u02 is Quad's: left alone.
+- Rows: the first box's NOISE, RATE and piece 1 rows stand before the new box's own in its results.txt and rows.txt
+  (`bfrows1436.sh`). On the new box the pieces count from 1 again: its piece 1 = forward 1 replayed + forward 2. The watcher's
+  `watch/cpu-served4-s43.rate` exists, so no second RATE note goes out by itself. A bug found on the way:
+  `{ cat A; cat B 2> /dev/null; } > f.new && mv f.new f` never moved when B was missing; fixed with `if [ -e B ]` in
+  `bfplace1436.sh` and `bfrows1436.sh`.
+- For A's reconcile line: forward 1 4161.3 s (piece 4213 s) on yyz2-d35u08; piece 2 ran 1801 s there before the pause of
+  08:09:25 and was lost; pause and move cost 2 h 12 min (08:09 to 10:21). The first move chain failed (rc 4) because ssh
+  splits the argument line again (no parentheses, semicolons or quotes in a line passed through `bfrun1436.sh`).
+- Estimates posted 10:25 PST (RATE note): A forward 4 kept about 13:50, clip and rows about 14:30 (this replaced 13:30);
+  B forward 4 about 11:33, clip and rows about 12:10. `watch/cpu-served4-s43.eta` = 1796682600; `pause/state` = `moved`
+  (the pause checks of `probe1436b.sh` are off).
+- A measure tool run by hand: the hook refuses `env -i ...` typed as a command (it drops or sets the device mask). Run it
+  with the inherited environment (`HOME=/home/smarton/fasth3/data/t1436/home tt-project/harness/bin/fasth3-cpu <venv python>
+  -I <tool> <clip>`) or inside a script that passes the mask through as `post1436.sh` does.
+- User order of 09:57 PST (message id 3774, HyperFlow Flash) changed nothing in this task: no step of this spec touches it.
+
+### ROWS olderos-cpu background trace (posted 10:35 PST, 3 parts)
+
+Question (coordinator): task 1417's seed-44 CPU clip keeps the sign text far steadier than the device clip (1.24 against 3.48;
+seed 42 alike, 2.48 against 2.60). Which device arm of task 1424 (same noise) brings it down?
+Tools: `trace1436.py`, `trace1436.sh` (CPU only, `fasth3-cpu`). Tables `/home/smarton/fasth3/data/t1436/trace/trace-s44.txt`,
+`trace-s42.txt`; difference sheets `diff-s44.png`, `diff-s42.png`; camera rows `swim-cpu.txt`; the note's text `note/p1..p3.txt`.
+The table's measure (`first1420.py`) is the mean frame-to-frame step in two windows fixed on the screen, frames 24 to end:
+a picture that moves counts as much as one that shimmers. The trace splits it: step / px a frame the window's picture moves
+(phase correlation) / step left after that shift is taken out.
+
+| seed 44, frames 24-end | sign text | leaves | whole frame against CPU, frames 0 / 8 / 24 / 60 / 96 |
+| --- | --- | --- | --- |
+| CPU (authors' code) | 1.24 / 0.06 / 1.07 | 0.68 / 0.04 / 0.64 | |
+| S as served | 3.48 / 0.42 / 1.54 | 2.18 / 0.53 / 1.24 | 2.67 / 8.84 / 17.26 / 27.14 / 34.93 |
+| O speed defaults off | 3.50 / 0.45 / 1.41 | 2.38 / 0.63 / 1.19 | 2.04 / 8.36 / 17.37 / 28.57 / 36.48 |
+| T1115 the 11-15 tree | 3.58 / 0.46 / 1.38 | 1.81 / 0.40 / 1.09 | 2.00 / 6.06 / 15.02 / 25.97 / 32.21 |
+| sdpa2 attention matmul HiFi2 | 4.06 / 0.58 / 1.45 | 2.38 / 0.64 / 1.23 | 2.17 / 8.87 / 17.96 / 29.27 / 37.67 |
+| K0 prompt keyframes off | 3.55 / 0.44 / 1.56 | 1.74 / 0.32 / 1.15 | 2.60 / 7.53 / 16.06 / 26.35 / 32.07 |
+
+| seed 42, frames 24-end | sign text | leaves | whole frame against CPU |
+| --- | --- | --- | --- |
+| CPU | 2.48 / 0.19 / 1.59 | 1.38 / 0.10 / 1.09 | |
+| S | 2.60 / 0.23 / 1.61 | 1.49 / 0.22 / 1.10 | 2.47 / 5.76 / 10.52 / 10.24 / 12.27 |
+| O | 2.46 / 0.23 / 1.43 | 1.35 / 0.20 / 0.99 | 1.74 / 4.88 / 9.48 / 10.88 / 11.71 |
+| T1115 | 2.33 / 0.21 / 1.40 | 1.29 / 0.18 / 0.96 | 1.83 / 4.35 / 8.77 / 11.68 / 13.19 |
+| sdpa2 | 2.64 / 0.25 / 1.51 | 1.38 / 0.21 / 1.01 | 1.91 / 5.51 / 10.33 / 10.18 / 12.39 |
+| K0 | 3.14 / 0.37 / 1.55 | 1.51 / 0.25 / 1.11 | 2.37 / 4.18 / 6.12 / 7.58 / 13.24 |
+
+- Net shift of the sign window, frames 24-end: seed 44 CPU 4.6 px, arms 34.1-47.7 px; seed 42 CPU 15.5 px, arms 16.9-29.9 px.
+- swim.py (cam_px_s / zoom % a second / cam_net_px): seed 44 CPU 1.17 / 0.48 / 3.1, S 4.33 / 2.02 / 5.9, O 4.73 / 2.19 / 7.2,
+  sdpa2 4.96 / 2.37 / 6.6, K0 3.62 / 1.73 / 3.2; seed 42 CPU 2.93 / 1.29 / 3.5, S 2.97 / 1.21 / 3.3, O 2.82 / 1.17 / 3.4,
+  sdpa2 2.97 / 1.22 / 3.1, K0 3.32 / 1.49 / 2.9 (device rows from task 1424's tools folder).
+- Difference sheets: seed 44 CPU: sign and background almost black at frames 8, 24, 60, 96, only the hedgehog moves; every
+  device arm: the hedgehog's whole outline and the sign text lit from frame 8 on (camera push-in). Seed 42: all six alike.
+- Reading: on seed 44 the gap is mostly a camera push-in that every device arm has from the first frames and the CPU clip has
+  not; with the window's shift taken out a smaller gap stays (1.38-1.56 against 1.07 sign, 1.09-1.24 against 0.64 leaves).
+  No arm brings the device clip down to the CPU clip. On seed 42 the CPU clip moves too and all arms equal it.
+- Not known: what on the device sends seed 44 into the push-in (none of the four switches); whether it is systematic or one
+  seed's chance (seed 43's CPU clip is the third seed; its device twin pushes in too, cam_px_s 3.34); which stage.
+- Next lever (a device job, outside this task; follow-up in the hand-off): the device's forward 1 against the CPU's kept
+  forward 1 from the same input (seed 43: `move/ref-small/<KEY>/p2-fwd-0.npy` with its input hash in `p2-fwd-0.json`), then
+  the final latents (`/home/smarton/fasth3/data/t1417/bf/<KEY>/p2-latent-video.npy` for seeds 44 and 42), then the CPU latent
+  through the device VAE. On blx04 for seeds 44 and 42: start noise, `cond.npy`, final latent; no per-forward outputs.
 
 ## Rows of the device twin A from the same tools (test run of post1436.sh, 06:15)
 
