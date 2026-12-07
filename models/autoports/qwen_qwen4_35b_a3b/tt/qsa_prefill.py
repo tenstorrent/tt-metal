@@ -778,27 +778,37 @@ class QsaPrefill:
             kct = ttnn.to_layout(kcb, ttnn.TILE_LAYOUT)
             self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
         self._mark("cache writes (kv, kc, tail)")
+
         # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
-        if self.kvtile:
-            K, V = self._kvtile(st["kv"], P["bt_t"], P["T"], Tp)
-        if not self.kvtile or self.kvtile_check:
-            kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
-            self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
-            kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
-            ttnn.deallocate(kvr)
-            K0 = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
-            V0 = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
-            ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
+        def gather_kv():
+            K = V = None
             if self.kvtile:
-                for a, b, nm in ((K, K0, "K"), (V, V0, "V")):
-                    ta = ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
-                    tb = ttnn.to_torch(b, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
-                    nd = int((ta != tb).sum())
-                    print(f"QSA_PF_KVTILE_CHECK L{L} T {P['T']} Tp {Tp} {nm}: {nd} differing values")
-                    assert nd == 0, f"QSA_PF_KVTILE: {nm} differs from the unfused gather in {nd} values"
-                    ttnn.deallocate(b)
-            else:
-                K, V = K0, V0
+                K, V = self._kvtile(st["kv"], P["bt_t"], P["T"], Tp)
+            if not self.kvtile or self.kvtile_check:
+                kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+                self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
+                kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(kvr)
+                K0 = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
+                V0 = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+                ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
+                if self.kvtile:
+                    for a, b, nm in ((K, K0, "K"), (V, V0, "V")):
+                        ta = ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                        tb = ttnn.to_torch(b, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                        nd = int((ta != tb).sum())
+                        print(f"QSA_PF_KVTILE_CHECK L{L} T {P['T']} Tp {Tp} {nm}: {nd} differing values")
+                        assert nd == 0, f"QSA_PF_KVTILE: {nm} differs from the unfused gather in {nd} values"
+                        ttnn.deallocate(b)
+                else:
+                    K, V = K0, V0
+            return K, V
+
+        # QSA_PF_KV_LATE=1: the dense K / V (1.07 GB per chip at a 1M bucket) gathered after the selection, the scores
+        # freed first: the peak is max(scores + mask, mask + K / V) instead of scores + mask + K / V (l1m_serve1m:
+        # warm-up out of DRAM at Sp 1024 x 794624). Same ops, same bytes
+        kv_late = os.environ.get("QSA_PF_KV_LATE", "0") == "1"
+        K, V = (None, None) if kv_late else gather_kv()
         any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
@@ -855,6 +865,11 @@ class QsaPrefill:
                     split
                 )  # split: row i's debug words / scores on chip (i // 32) % ndev
             self._mark("select + mask")
+            if K is None:
+                if scores is not None and dbg is None:
+                    ttnn.deallocate(scores)
+                K, V = gather_kv()
+                self._mark("gathers (K/V) late")
             Kc, Vc, Tk = K, V, Tp
             if self.kslice:
                 Tk = min(Tp, ctx_bucket(pos0 + c0 + n, 0))
