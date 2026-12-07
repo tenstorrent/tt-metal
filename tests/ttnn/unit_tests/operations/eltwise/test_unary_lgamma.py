@@ -49,3 +49,29 @@ def test_lgamma_bridge_boundary_is_no_worse_than_the_bridge(device, z, inside):
         f"{err_inside:.4e} ({err_boundary / err_inside:.1f}x). The boundary is being sent to "
         f"the Stirling arm instead of the bridge it belongs to."
     )
+
+
+# The reflection arm takes sin(pi * frac(x)), and frac is x - trunc(x), so just above a negative
+# integer frac sits near -1 and the pi * frac product throws away most of the distance to the
+# pole. Sixty-four offsets from 1e-6 to 1e-2 on each side stay representable next to every pole
+# (smaller offsets collapse to the integer itself at -5) and pin both directions.
+_POLES = [-1.0, -2.0, -3.0, -5.0]
+_POLE_OFFSETS = torch.logspace(-6, -2, 64, dtype=torch.float64)
+
+
+@pytest.mark.parametrize("pole", _POLES)
+def test_lgamma_reflection_near_negative_integers(device, pole):
+    values = torch.cat([pole + _POLE_OFFSETS, pole - _POLE_OFFSETS]).to(torch.float32)
+    padded = torch.zeros((1, 1, 32, 32), dtype=torch.float32)
+    padded.view(-1)[: values.numel()] = values
+
+    tt_in = ttnn.from_torch(padded, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    got = ttnn.to_torch(ttnn.lgamma(tt_in)).view(-1)[: values.numel()].double()
+    ref = torch.lgamma(values.double())
+
+    rel = (got - ref).abs() / ref.abs()
+    worst = rel.argmax().item()
+    assert rel.max().item() <= 5.1e-4, (
+        f"lgamma({values[worst].item():.9g}) is {rel[worst].item():.2e} off "
+        f"(got {got[worst].item():.9g}, want {ref[worst].item():.9g})"
+    )
