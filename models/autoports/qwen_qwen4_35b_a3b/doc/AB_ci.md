@@ -120,6 +120,15 @@ already holds the 16-seat volume. An unhealthy host re-dispatches only that leg,
 The agentic profile's KV pool (max_tokens_all_users_override and QWEN4_KV_POOL_TOKENS) is a PLACEHOLDER 589824 until
 the buckets agent reports the measured 8@262144 pool.
 
+Pre-release dry run on the new image (one dispatch: merge step, 1M print leg and the parallel-profiles wiring; the
+old-image stubbed dry run 47858573975 was cancelled 12-07 and is not re-run on the old image):
+
+    gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
+      -f model=qwen4_35b_a3b -f spec=catalog -f inference-server-ref=mvasiljevic/qwen4-ab-profiles \
+      -f workflow=benchmarks -f impl=qwen4-35b-a3b-qb2 -f only-benchmark-targets=true \
+      -f extra-profiles="qwen4-35b-a3b-qb2-1m:print" -f parallel-profiles="qwen4-35b-a3b-qb2-agentic:agentic" \
+      -f docker-image=<new image>
+
 Agentic-profile dry run alone (single leg, no new wiring needed):
 
     gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
