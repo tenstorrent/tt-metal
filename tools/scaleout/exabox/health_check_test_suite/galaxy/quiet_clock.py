@@ -15,7 +15,7 @@ With the mesh open, tt-umd holds this process's max-clock vote in the driver (th
 and the firmware keeps a chip at full clock while any vote stands, whatever 0x54 says. So the idle request first drops
 that vote (kmd_vote), as tt-umd's own idle clock state does.
 After a quiet taken with the mesh open, busy() puts the vote back (AICLK_GO_BUSY, ARC 0x52, to a chip with no vote to
-restore), so the next load runs at full clock, and logs every chip's clock at the load start.
+restore and not named stuck), so the next load runs at full clock, and logs every chip's clock at the load start.
 Nothing here reads or changes a power limit: only the max-clock vote, the two clock-state messages and sysfs clock reads.
 """
 import fcntl
@@ -243,16 +243,19 @@ class QuietClock:
 
     def busy(self, label):
         """After a quiet with the mesh open: the max-clock vote back on every chip still on the bus, the busy request
-        to a chip with no vote to restore (the next load runs at full clock), a short wait for the clocks to rise, then
-        every chip's clock at the load start, logged."""
+        to a chip with no vote to restore and not named stuck (the next load runs at full clock), a short wait for the
+        clocks to rise, then every chip's clock at the load start, logged."""
         on = [c for c, v in self.clocks().items() if alive(v)]
         voted = self.vote(on, True)
-        rest = [c for c in on if c not in voted]
+        rest = [c for c in on if c not in voted and c not in self.stuck]  # no busy request holds a chip named stuck
         r = self.send(rest, MSG_GO_BUSY) if rest else dict(sent=0, failed=[])
         t0 = self.clock()
         while True:
             clocks = self.clocks()
-            if all(not alive(v) or v > IDLE_MHZ for v in clocks.values()) or self.clock() - t0 >= BUSY_WAIT_S:
+            if (
+                all(not alive(v) or v > IDLE_MHZ or c in self.stuck for c, v in clocks.items())
+                or self.clock() - t0 >= BUSY_WAIT_S
+            ):
                 break
             self.sleep(POLL_S)
         self.say(

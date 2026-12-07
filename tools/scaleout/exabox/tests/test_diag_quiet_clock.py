@@ -106,6 +106,17 @@ class QuietClockTest(unittest.TestCase):
         rec = q.settle("q2")
         self.assertEqual((rec["at_idle"], rec["still_above_named_earlier"]), (4, []))
 
+    def test_a_chip_with_no_vote_named_in_an_earlier_quiet_gets_no_busy_request(self):
+        chips = FakeChips(4, no_fd=(3,))
+        q = self.quiet(chips)
+        q.settle("q1")
+        q.stuck[3] = 1350
+        t0 = q.clock()
+        q.busy("q1")
+        self.assertLess(q.clock() - t0, qc.BUSY_WAIT_S)  # the wait for clocks to rise skips it
+        rec = q.settle("q2")
+        self.assertEqual((rec["at_idle"], rec["still_above_named_earlier"]), (4, []))
+
     def test_kmd_vote_sets_only_the_read_write_fds_of_the_chips_asked(self):
         with tempfile.TemporaryDirectory() as d:
             for c in ("3", "5", "x"):
