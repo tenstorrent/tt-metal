@@ -1,7 +1,7 @@
 #!/bin/bash
 # runp1445.sh: task 1445's copy of t1444/run1444.sh for the ltx-rt port arms (the data folder is /home/smarton/fasth3/data/t1445,
 # the port pieces under its port/; the driver is t1445/drive_port1445.py, a copy of t1444/drive_flash1444.py): HyperFlow Flash
-# from an ltx-rt head, laid over the t1140-land build. Clips are named flashS-* (labels flashs*) and flashO-* (labels flasho*).
+# from an ltx-rt head, laid over this task's own build of the port head (buildp1445.sh; the shared t1140-land build was removed 13:23 PST 12-07). Clips are named flashS-* (labels flashs*) and flashO-* (labels flasho*).
 # runp1445.sh <commit> <label> <budget s, at most 570>|check <plan> [<optional plan>|-]
 # One blx04 broker job: one model load, then the plan's clips.
 #   label flashs*  arm S: Flash with the speed defaults the 8-step HyperFlow is served with (serving's load keys
@@ -14,8 +14,8 @@ set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1445; D=$P/t1445
-B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/port/jit
-[ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1205_INPUT task 1140's build is not finished clean"; exit 3; }
+B=$R/port/build; BUILD=$(cat $R/port/COMMIT.build 2>/dev/null); JIT=$R/port/jit
+[ "$(cat $R/port/build.done 2>/dev/null)" = 0 ] && [ -n "$BUILD" ] || { echo "T1205_INPUT this task's build (buildp1445.sh) is not finished clean"; exit 3; }
 W=$R/port/tree-${SHA:0:12}
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1205_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ -n "$want" ] && [ "${want:0:12}" = "${SHA:0:12}" ] || { echo "T1205_INPUT no tree copy of $SHA at $W"; exit 3; }
