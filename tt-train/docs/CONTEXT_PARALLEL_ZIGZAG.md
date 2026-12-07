@@ -111,6 +111,9 @@ balance gain (see §4).
 
 ## 4. When it wins
 
+The 1k and 2k tokens-per-device thresholds come from CP8 on an 8x4 Galaxy (TP4). CP2 and CP4 were measured only from
+4k tokens per device, where zig-zag is faster; their break-even was not measured.
+
 - From about 2k tokens per device, zig-zag is faster, and the gain grows with the local sequence toward the
   (2N - 1) / N ceiling (§2.1).
 - With 1k tokens per device, contiguous is faster: each step is too short to hide the extra dispatches (§3).
