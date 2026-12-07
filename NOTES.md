@@ -1,6 +1,6 @@
 # Task 1429 notes (fast HyperFlow for streaming)
 
-State at 06:50 PST 2026-12-07 (run 5196). No code change on the task branch (notes and drivers only: `no_push`).
+State at 06:44 PST 2026-12-07 (run 5196). No code change on the task branch (notes and drivers only: `no_push`).
 Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-opt: 7b1e481e79b9 wave-3 arms,
 10f780ab536b wave-3 waiter, plan and post step; aca28ac6696d, 045a4f966953, faeb7b3ed9e8 plan lines).
 
