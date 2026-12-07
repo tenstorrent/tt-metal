@@ -363,7 +363,7 @@ def run_golden(ttnn, mesh, args):
         for n in (1022, 1026, 1024, 1024):
             Sp = (n + 31) // 32 * 32
             xc = torch.zeros(Sp, 2048)
-            xc[:n] = x[p0 : p0 + n]
+            xc[:n] = xrows(p0, p0 + n)
             xcd = ttnn.to_device(ttnn.from_torch(xc.reshape(1, 1, Sp, 2048), dtype=ttnn.bfloat16,
                                                  layout=ttnn.TILE_LAYOUT,
                                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
@@ -550,11 +550,43 @@ def run_buckets(ttnn, mesh, args):
     return ok
 
 
+class LiteRaw:
+    """--rand-lite (1M contexts on a ~25 GB host budget): one chip's raw projections kept as the k | v and indexer-k
+    columns of every token (+ the k 1 / rms column) and the full rows of the checked query rows only; indexes like
+    the [T, 3200 (+1)] tensor for the patterns oracle_rows / check_caches use"""
+
+    def __init__(self, parts, full_rows):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_END, C_IK, C_IQ, C_K
+
+        self.C_K, self.C_IQ, self.C_IK, self.C_END = C_K, C_IQ, C_IK, C_END
+        nkv, nik = C_IQ - C_K, C_END - C_IK  # compact parts: k | v, indexer k, [1 / rms]
+        cat = torch.cat(parts)
+        self.kv, self.ik = cat[:, :nkv], cat[:, nkv : nkv + nik]
+        self.rk = cat[:, nkv + nik :] if cat.shape[1] > nkv + nik else None
+        self.full = full_rows  # {position: [3200 (+1)] row}
+        self.shape = (self.kv.shape[0], C_END + (1 if self.rk is not None else 0))
+
+    def __getitem__(self, key):
+        r, cs = key
+        if isinstance(cs, int):
+            assert cs == self.C_END and self.rk is not None, cs
+            return self.rk[r, 0] if not isinstance(r, int) else self.rk[r, 0].item()
+        a = cs.start or 0
+        b = cs.stop if cs.stop is not None else self.shape[1]
+        if isinstance(r, int) and r in self.full:
+            return self.full[r][a:b]
+        if self.C_K <= a and b <= self.C_IQ:
+            return self.kv[r, a - self.C_K : b - self.C_K]
+        if self.C_IK <= a and b <= self.C_END:
+            return self.ik[r, a - self.C_IK : b - self.C_IK]
+        raise KeyError(f"LiteRaw: columns {a}:{b} kept only for the checked rows")
+
+
 def run_rand(ttnn, mesh, args):
     """random weights / x: S tokens as `chunks` (slot 0); sampled rows (chip 0..3) vs the oracle on the device's raw
     projections: attention pcc, selection (exact vs own scores; vs oracle within tol = 2 x the row's score error)"""
     from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import DeviceState
-    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import QsaPrefill, random_host_weights
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import C_IK, C_IQ, C_K, QsaPrefill, random_host_weights
 
     chunks = args.rand
     S = sum(chunks)
@@ -573,12 +605,24 @@ def run_rand(ttnn, mesh, args):
         prologue_kernel=bool(args.rand_mask_tiles),
     )
     g = torch.Generator().manual_seed(1)
-    x = torch.randn(S, 2048, generator=g)
-    if args.tie:
-        x = x[torch.arange(S) % (37 * 4)].clone()
+    if args.rand_lite:  # x per chunk (S x 2048 fp32 is 8.6 GB at 1M); tie: one period of 37 groups
+        per = torch.randn(37 * 4, 2048, generator=g)
+
+        def xrows(a, b):
+            return per[torch.arange(a, b) % (37 * 4)] if args.tie else torch.randn(b - a, 2048, generator=g)
+
+    else:
+        x = torch.randn(S, 2048, generator=g)
+        if args.tie:
+            x = x[torch.arange(S) % (37 * 4)].clone()
+
+        def xrows(a, b):
+            return x[a:b]
+
     p0 = 0
     ok = True
     raw = [[] for _ in range(4)]
+    full = [{} for _ in range(4)]  # --rand-lite: the checked rows' full projections per chip
     checks = []
     for ci, n in enumerate(chunks):
         Sp = (n + 31) // 32 * 32
@@ -588,17 +632,23 @@ def run_rand(ttnn, mesh, args):
                                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), mesh)  # fmt: skip
         qp.dbg.clear()
         qp(3, xd, slot=0, pos0=p0, S=n)
-        for c, t in enumerate(xw_rk(ttnn, qp, n)):
-            raw[c].append(t)
         rows = sorted(set([0, n - 1, n // 2] + torch.randint(0, n, (13,), generator=g).tolist()))
-        if not args.rand_check_last or ci >= len(chunks) - args.rand_check_last:  # (long contexts: the last chunks)
+        checked = not args.rand_check_last or ci >= len(chunks) - args.rand_check_last
+        for c, t in enumerate(xw_rk(ttnn, qp, n)):
+            if args.rand_lite:  # k | v, indexer k, 1 / rms of every token; full rows of the checked rows only
+                if checked:
+                    for r in rows:
+                        full[c][p0 + r] = t[r].clone()
+                t = torch.cat([t[:, C_K:C_IQ], t[:, C_IK:]], 1)  # compact: k | v (512), indexer k (128), [1 / rms]
+            raw[c].append(t)
+        if checked:  # (long contexts: the last chunks)
             dsel = dev_selection(ttnn, qp, n)
             att = [torch.cat([chips(ttnn, o)[c].float().reshape(4, -1, 256) for o in qp.dbg["attn"]], 1)
                    for c in range(4)]  # fmt: skip
             checks.append((p0, rows, [dsel[i] for i in rows], [a[:, rows].permute(1, 0, 2) for a in att]))
         print(f"rand chunk {ci} at {p0} (n {n}) done", flush=True)
         p0 += n
-    raw = [torch.cat(r) for r in raw]
+    raw = [LiteRaw(r, full[c]) for c, r in enumerate(raw)] if args.rand_lite else [torch.cat(r) for r in raw]
     worst_p, worst_r, n_sel, n_self, n_eq, bad = 1.0, 0.0, 0, 0, 0, 0
     for p0, rows, dsel, att in checks:
         for c in range(4):
@@ -833,6 +883,8 @@ def main():
         "--long-cmp", type=int, default=0, help="QSA_PF_LONG == in-L1 select / mask bitwise up to this context"
     )
     ap.add_argument("--long-chunk", type=int, default=8192, help="--long-cmp chunk rows")
+    ap.add_argument("--rand-lite", action="store_true",
+                    help="--rand: keep only k | v / indexer-k columns of unchecked rows (1M on a ~25 GB host)")  # fmt: skip
     ap.add_argument("--rand-check-last", type=int, default=0, help="--rand: check only the last N chunks (0 = all)")
     ap.add_argument("--padded", action="store_true", help="golden: bucketed lengths (N=1000 in 1024, 3000 in 4096)")
     ap.add_argument("--tie", action="store_true", help="random case with exact score ties")
