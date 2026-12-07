@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
                     "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--opcount", action="store_true", help="after timing, one run counting the ttnn calls by name "
+                    "(module-level ttnn.* functions wrapped for that run)")  # fmt: skip
     ap.add_argument("--cmp-desc", action="store_true", help="after timing, rerun with QWEN4_PF_DESC_CACHE flipped; "
                     "last-token logits must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--cprofile", action="store_true", help="after timing, one run under cProfile: host time per "
@@ -150,6 +152,37 @@ def main():
             print(f"cmp-opt {a.cmp_opt} vs {k}={old}: last-token logits bitwise equal {same} "
                   f"(max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
             print("PASS" if same else "FAIL", flush=True)
+        if a.opcount:
+            import collections
+
+            import ttnn
+
+            cnt, saved = collections.Counter(), {}
+            for mod, pre in (
+                (ttnn, "ttnn."),
+                (ttnn.transformer, "ttnn.transformer."),
+                (ttnn.experimental, "ttnn.experimental."),
+            ):
+                for nm in dir(mod):
+                    f = getattr(mod, nm, None)
+                    if nm.startswith("_") or not callable(f) or isinstance(f, type):
+                        continue
+
+                    def wr(*args, _f=f, _n=pre + nm, **kw):
+                        cnt[_n] += 1
+                        return _f(*args, **kw)
+
+                    saved[(mod, nm)] = f
+                    try:
+                        setattr(mod, nm, wr)
+                    except Exception:  # noqa: BLE001
+                        saved.pop((mod, nm))
+            try:
+                pf.run(ids[a.ctx :], chunk=a.chunk)
+            finally:
+                for (mod, nm), f in saved.items():
+                    setattr(mod, nm, f)
+            print(f"opcount total {sum(cnt.values())}: " + ", ".join(f"{k} {v}" for k, v in cnt.most_common(40)))
         if a.cprofile:
             import cProfile
             import pstats
