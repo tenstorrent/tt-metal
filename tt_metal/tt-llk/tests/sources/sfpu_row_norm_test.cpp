@@ -9,8 +9,6 @@
 //   OP_MODE == 2: _calculate_row_layernorm_
 //   OP_MODE == 3: single-chunk wide-row 3-stage layernorm
 //   OP_MODE == 4: 2-chunk wide-row layernorm (chunk 0 ACCUMULATE=false, chunk 1 ACCUMULATE=true)
-//   OP_MODE == 5: _calculate_row_rmsnorm_halves_ (NUM_ROWS == 8 only)
-//   OP_MODE == 6: K-chunk RMSNorm stats (sum_to_stat + sum_stats [accumulate=false/true] + stat_to_rsqrt_row)
 
 #include <cstdint>
 
@@ -249,77 +247,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             1 /* dst_index */,
             VectorMode::RC_custom);
     }
-    else if constexpr (ROW_NORM_OP_MODE == 5)
-    {
-        static_assert(ROW_NORM_OP_MODE != 5 || ROW_NORM_NUM_ROWS == 8, "OP_MODE 5 is M == 8 RMSNorm halves");
-        _llk_math_eltwise_unary_sfpu_params_(
-            ckernel::sfpu::_calculate_row_rmsnorm_halves_<
-                false /* APPROX */,
-                false /* FAST_APPROX */,
-                is_fp32_dest_acc_en,
-                ROW_NORM_TILE_H,
-                ROW_NORM_NUM_TILES,
-                ROW_NORM_SCALE_SUM>,
-            0 /* dst_index */,
-            VectorMode::RC_custom,
-            ROW_NORM_INV_WIDTH_BITS,
-            ROW_NORM_EPSILON_BITS);
-    }
-    else
-    {
-        static_assert(ROW_NORM_OP_MODE != 6 || ROW_NORM_NUM_TILES == 3, "OP_MODE 6 expects 3 chunks");
-        // Pack each of the 3 tiles into its own Face-1 stat slot in place.
-        for (std::uint32_t c = 0; c < 3; ++c)
-        {
-            _llk_math_eltwise_unary_sfpu_params_(
-                ckernel::sfpu::_calculate_row_sum_to_stat_<
-                    is_fp32_dest_acc_en,
-                    ROW_NORM_NUM_ROWS,
-                    ROW_NORM_TILE_H,
-                    1 /* NUM_TILES */,
-                    0 /* STATS_TILE */,
-                    ROW_NORM_STATS_IS_FP32>,
-                c /* dst_index */,
-                VectorMode::RC_custom);
-        }
-        // Sum chunks 0 and 1 into tile 3 (ACCUMULATE=false), then accumulate chunk 2 into tile 3 (ACCUMULATE=true).
-        _llk_math_eltwise_unary_sfpu_params_(
-            ckernel::sfpu::_calculate_row_sum_stats_<
-                is_fp32_dest_acc_en,
-                ROW_NORM_NUM_ROWS,
-                2 /* NUM_STATS */,
-                3 /* OUT_TILE */,
-                false /* ACCUMULATE */,
-                ROW_NORM_STATS_IS_FP32>,
-            0 /* dst_index */,
-            VectorMode::RC_custom);
-        _llk_math_eltwise_unary_sfpu_params_(
-            ckernel::sfpu::_calculate_row_sum_stats_<
-                is_fp32_dest_acc_en,
-                ROW_NORM_NUM_ROWS,
-                1 /* NUM_STATS */,
-                1 /* OUT_TILE -> tile 3 */,
-                true /* ACCUMULATE */,
-                ROW_NORM_STATS_IS_FP32>,
-            2 /* dst_index */,
-            VectorMode::RC_custom);
-        // Convert total in tile 3 Face 1 to inv_rms row vector in tile 0.
-        _llk_math_eltwise_unary_sfpu_params_(
-            ckernel::sfpu::_calculate_row_stat_to_rsqrt_row_<
-                false /* APPROX */,
-                false /* FAST_APPROX */,
-                is_fp32_dest_acc_en,
-                ROW_NORM_NUM_ROWS,
-                ROW_NORM_TILE_H,
-                3 /* STATS_TILE */,
-                ROW_NORM_SCALE_SUM,
-                false /* FACE0_ONLY */,
-                ROW_NORM_STATS_IS_FP32>,
-            0 /* dst_index */,
-            VectorMode::RC_custom,
-            ROW_NORM_INV_WIDTH_BITS,
-            ROW_NORM_EPSILON_BITS);
-    }
 
     _llk_math_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
 }
@@ -341,7 +268,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_dest_init_wrapper_<DST_SYNC, is_fp32_dest_acc_en, PackMode::Default>();
 
     _llk_packer_wait_for_math_done_();
-    constexpr std::uint32_t kPackTiles = (ROW_NORM_OP_MODE == 1 || ROW_NORM_OP_MODE == 6) ? 1 : ROW_NORM_NUM_TILES;
+    constexpr std::uint32_t kPackTiles = (ROW_NORM_OP_MODE == 1) ? 1 : ROW_NORM_NUM_TILES;
     for (std::uint32_t tile = 0; tile < kPackTiles; ++tile)
     {
         _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(params.buffer_Res[tile]));

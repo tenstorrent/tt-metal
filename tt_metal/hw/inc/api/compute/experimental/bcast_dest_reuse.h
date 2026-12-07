@@ -30,7 +30,7 @@ template <
     MathFidelity math_fidelity,
     bool unpack_full_transpose = false>
 ALWI void bcast_dest_reuse_tiles_init(std::uint32_t icb0) {
-    UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+    UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
         unpack_full_transpose /*transpose_of_faces*/, unpack_full_transpose /*within_face_16x16_transpose*/, icb0)));
     MATH((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, math_fidelity>(
         icb0, false /*acc_to_dest*/)));
@@ -48,7 +48,7 @@ template <
     std::uint32_t num_tiles,
     bool unpack_full_transpose = false>
 ALWI void bcast_dest_reuse_tiles_init(std::uint32_t icb0) {
-    UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+    UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
         unpack_full_transpose /*transpose_of_faces*/, unpack_full_transpose /*within_face_16x16_transpose*/, icb0)));
     MATH((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, MATH_FIDELITY>(
         icb0, false /*acc_to_dest*/)));

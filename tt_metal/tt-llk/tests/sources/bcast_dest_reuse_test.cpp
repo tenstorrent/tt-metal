@@ -61,7 +61,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, SEED_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
 
-        _llk_unpack_A_bcast_dest_reuse_init_<BCAST_NUM_TILES, BCAST_TYPE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+        _llk_unpack_A_bcast_dest_reuse_init_<BCAST_NUM_TILES, BCAST_TYPE>(
             BCAST_UNPACK_FULL_TRANSPOSE /* transpose_of_faces */, BCAST_UNPACK_FULL_TRANSPOSE /* within_face_16x16_transpose */, FACE_R_DIM, BCAST_NUM_FACES);
         PROFILER_SYNC();
     }
@@ -93,7 +93,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // Only the following bcast_dest_reuse init should repair this one-row span.
                     config_unpacker_x_end<p_setadc::UNP_A>(1 /*face_r_dim*/);
                 }
-                _llk_unpack_A_bcast_dest_reuse_init_<BCAST_NUM_TILES, BCAST_TYPE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                _llk_unpack_A_bcast_dest_reuse_init_<BCAST_NUM_TILES, BCAST_TYPE>(
                     BCAST_UNPACK_FULL_TRANSPOSE /* transpose_of_faces */,
                     BCAST_UNPACK_FULL_TRANSPOSE /* within_face_16x16_transpose */,
                     FACE_R_DIM,

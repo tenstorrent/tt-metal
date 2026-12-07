@@ -96,7 +96,7 @@ def _run_row_norm(
             for t in range(num_tiles)
         ]
     )
-    out_tiles = 1 if op_mode in (1, 6) else num_tiles
+    out_tiles = 1 if op_mode == 1 else num_tiles
     config = TestConfig(
         "sources/sfpu_row_norm_test.cpp",
         input_output_formats([data_format], same=True)[0],
@@ -262,29 +262,17 @@ def test_sfpu_row_norm_reduce_one_face_ignores_face1(
         assert abs(out[0, row_idx, 0].item() - want) <= atol + rtol * abs(want)
 
 
-@pytest.mark.parametrize("tile_h_kind", ["native", "16", "32"])
 @pytest.mark.parametrize("dest_acc", [DestAccumulation.No, DestAccumulation.Yes])
-def test_sfpu_row_norm_halves(tile_h_kind: str, dest_acc: DestAccumulation) -> None:
-    """M == 8 RMSNorm via _calculate_row_rmsnorm_halves_ (bit-for-bit M == 1 parity on native tiles)."""
+def test_sfpu_row_norm_m8_matches_single_row(dest_acc: DestAccumulation) -> None:
+    """M == 8 native-tile RMSNorm matches single-row M == 1 bit for bit."""
     num_rows = 8
-    tile_h = num_rows if tile_h_kind == "native" else int(tile_h_kind)
     num_tiles = 2
-    torch.manual_seed(42 + num_rows * 17 + tile_h + 5)
+    torch.manual_seed(42 + num_rows * 17 + num_rows + 5)
     tiles = torch.randn(num_tiles, 32, 32)
     if dest_acc == DestAccumulation.No:
         tiles = tiles.to(torch.bfloat16).float()
 
-    out = _run_row_norm(5, num_rows, tile_h, num_tiles, dest_acc, tiles)
-    x = _logical_rows(tiles, num_rows, tile_h)
-    atol = 2e-2 if dest_acc == DestAccumulation.No else 1e-4
-    rtol = 2e-2 if dest_acc == DestAccumulation.No else 1e-4
-    got = _logical_rows(out, num_rows, tile_h)
-    want = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + EPSILON)
-    torch.testing.assert_close(got, want, atol=atol, rtol=rtol)
-
-    # On native tiles each row equals the row normalized alone (M == 1) bit for bit.
-    if tile_h != num_rows:
-        return
+    out = _run_row_norm(0, num_rows, num_rows, num_tiles, dest_acc, tiles)
     for r in range(num_rows):
         alone = torch.zeros(num_tiles, 32, 32)
         alone[:, 0, :] = tiles[:, r, :]
@@ -296,54 +284,3 @@ def test_sfpu_row_norm_halves(tile_h_kind: str, dest_acc: DestAccumulation) -> N
         assert (
             n_bad == 0
         ), f"row {r}: {n_bad.item()} of {num_tiles * 32} words differ from the row normalized alone"
-
-
-@pytest.mark.parametrize("num_rows", [1, 2, 4, 8])
-@pytest.mark.parametrize("tile_h_kind", ["native", "16", "32"])
-@pytest.mark.parametrize(
-    ("dest_acc", "stats_is_fp32"),
-    [
-        (DestAccumulation.No, False),
-        (DestAccumulation.Yes, True),
-        (DestAccumulation.Yes, False),
-    ],
-)
-def test_sfpu_row_norm_k_chunk_stats(
-    num_rows: int,
-    tile_h_kind: str,
-    dest_acc: DestAccumulation,
-    stats_is_fp32: bool,
-) -> None:
-    """K-chunk RMSNorm stats pipeline: sum_to_stat -> sum_stats (accumulate=false/true) -> stat_to_rsqrt_row."""
-    tile_h = num_rows if tile_h_kind == "native" else int(tile_h_kind)
-    num_tiles = 3
-    torch.manual_seed(131 + num_rows * 19 + tile_h)
-    tiles = torch.randn(num_tiles, 32, 32).square()
-    if dest_acc == DestAccumulation.No:
-        tiles = tiles.to(torch.bfloat16).float()
-
-    out = _run_row_norm(
-        6,
-        num_rows,
-        tile_h,
-        num_tiles,
-        dest_acc,
-        tiles,
-        stats_is_fp32=stats_is_fp32,
-    )
-    x = _logical_rows(tiles, num_rows, tile_h)
-    want = torch.rsqrt(x.mean(dim=-1) + EPSILON)
-
-    if dest_acc == DestAccumulation.No:
-        atol, rtol = 2e-2, 2e-2
-    elif stats_is_fp32:
-        atol, rtol = 1e-4, 1e-4
-    else:
-        atol, rtol = 1e-3, 1e-3
-
-    stride = num_rows if tile_h >= 16 else tile_h
-    for r in range(num_rows):
-        for row_idx in range(r, tile_h, stride):
-            assert abs(out[0, row_idx, 0].item() - want[r].item()) <= (
-                atol + rtol * abs(want[r].item())
-            )

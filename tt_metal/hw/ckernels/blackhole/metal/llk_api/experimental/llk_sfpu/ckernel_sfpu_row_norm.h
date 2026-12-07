@@ -5,8 +5,8 @@
 // Per-row RMSNorm and LayerNorm SFPU kernels for packed (M, 32), stacked (16/32, 32), and
 // 1-face (16, 16) tiles (M in {1, 2, 4, 8}, TILE_H in {M, 16, 32}). Faces sit at offset f * 8
 // SFPU vectors regardless of face_r_dim; stacked M in {1, 2} folds subvectors via subvec_transp.
-// Wide-row LayerNorm and K-chunk RMSNorm share a 1-tile stats layout: Face 0 holds mean and
-// Face 1 holds sum-of-squares / inv_std (hi+lo double-BF16 when !STATS_IS_FP32).
+// Wide-row LayerNorm packs mean in STATS_TILE Face 0 and variance/inv_std in Face 1
+// (hi+lo double-BF16 when !STATS_IS_FP32).
 #pragma once
 
 #include <cstdint>
@@ -81,23 +81,7 @@ sfpi_inline void for_each_row_group(Fn&& fn) {
     }
 }
 
-// Walks even/odd row-group pairs (step 2) for M == 8: v+0..v+1 hold rows 0..3, v+2..v+3 hold rows 4..7.
-template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, typename Fn>
-sfpi_inline void for_each_row_group_pair(Fn&& fn) {
-    static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
-#pragma GCC unroll 8
-    for (std::uint32_t t = 0; t < NUM_TILES; ++t) {
-#pragma GCC unroll 4
-        for (int f = 0; f < kFaces<TILE_H>; ++f) {
-#pragma GCC unroll 2
-            for (int g = 0; g < kRowGroups<TILE_H>; g += 2) {
-                fn(static_cast<int>(t) * kTileVecs + f * kFaceVecs + 2 * g);
-            }
-        }
-    }
-}
-
-// Walks one half-band (HALF == 0 for rows 0..3, HALF == 1 for rows 4..7) for single-pass M == 8 LayerNorm/RMSNorm.
+// Walks one half-band (HALF == 0 for rows 0..3, HALF == 1 for rows 4..7) for M == 8.
 template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF, typename Fn>
 sfpi_inline void for_each_half_row_group(Fn&& fn) {
     static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
@@ -177,15 +161,15 @@ sfpi_inline void store4(
 }
 
 template <bool is_fp32_dest_acc_en>
-sfpi_inline void scale4(int v0, int v1, int v2, int v3, sfpi::vFloat s01, sfpi::vFloat s23) {
+sfpi_inline void scale4(int v0, int v1, int v2, int v3, sfpi::vFloat s) {
     sfpi::vFloat x0 = sfpi::dst_reg[v0];
     sfpi::vFloat x1 = sfpi::dst_reg[v1];
     sfpi::vFloat x2 = sfpi::dst_reg[v2];
     sfpi::vFloat x3 = sfpi::dst_reg[v3];
-    x0 *= s01;
-    x1 *= s01;
-    x2 *= s23;
-    x3 *= s23;
+    x0 *= s;
+    x1 *= s;
+    x2 *= s;
+    x3 *= s;
     store4<is_fp32_dest_acc_en>(v0, v1, v2, v3, x0, x1, x2, x3);
 }
 
@@ -223,28 +207,22 @@ sfpi_inline void sub_mul4(int v0, int v1, int v2, int v3, sfpi::vFloat m, sfpi::
 template <std::uint32_t NUM_ROWS, std::uint32_t TILE_H>
 sfpi_inline sfpi::vFloat reduce_row_lanes(sfpi::vFloat v) {
     v = subvec_sum(v);
-    if constexpr (NUM_ROWS == 1 && TILE_H == 2) {
+    if constexpr ((NUM_ROWS == 1 && TILE_H >= 2) || (NUM_ROWS == 2 && TILE_H >= 4)) {
         sfpi::vFloat a = v, b = v, c = v, d = v;
         sfpi::vFloat z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
         sfpi::subvec_transp(a, b, c, d, z0, z1, z2, z3);
-        a = a + b;
-        return a;
-    } else if constexpr (NUM_ROWS == 1 && TILE_H >= 4) {
-        sfpi::vFloat a = v, b = v, c = v, d = v;
-        sfpi::vFloat z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
-        sfpi::subvec_transp(a, b, c, d, z0, z1, z2, z3);
-        a = (a + b) + (c + d);
-        return a;
-    } else if constexpr (NUM_ROWS == 2 && TILE_H >= 4) {
-        sfpi::vFloat a = v, b = v, c = v, d = v;
-        sfpi::vFloat z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
-        sfpi::subvec_transp(a, b, c, d, z0, z1, z2, z3);
-        a = a + c;
-        b = b + d;
-        c = a;
-        d = b;
-        sfpi::subvec_transp(a, b, c, d, z0, z1, z2, z3);
-        return a;
+        if constexpr (NUM_ROWS == 1 && TILE_H == 2) {
+            return a + b;
+        } else if constexpr (NUM_ROWS == 1) {
+            return (a + b) + (c + d);
+        } else {
+            a = a + c;
+            b = b + d;
+            c = a;
+            d = b;
+            sfpi::subvec_transp(a, b, c, d, z0, z1, z2, z3);
+            return a;
+        }
     } else {
         return v;
     }
@@ -335,8 +313,8 @@ sfpi_inline void store_row_vector(sfpi::vFloat top, sfpi::vFloat bot) {
     }
 }
 
-// Half-band helpers for single-pass M == 8 LayerNorm: processing rows 0..3 (HALF=0) then
-// rows 4..7 (HALF=1) keeps peak live LRegs across rsqrt at 2 (mean + var) instead of 4.
+// Half-band helpers for M == 8: processing rows 0..3 (HALF=0) then rows 4..7 (HALF=1) keeps peak
+// live LRegs low and accumulates even/odd columns in the M == 1 order (bit-exact parity on native tiles).
 template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF>
 sfpi_inline sfpi::vFloat sum_values_half() {
     sfpi::vFloat acc0 = 0.0f;
@@ -344,6 +322,19 @@ sfpi_inline sfpi::vFloat sum_values_half() {
     for_each_half_row_group<TILE_H, NUM_TILES, HALF>([&](int v) __attribute__((always_inline)) {
         acc0 += sfpi::dst_reg[v + 0];
         acc1 += sfpi::dst_reg[v + 1];
+    });
+    return subvec_sum(acc0 + acc1);
+}
+
+template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF>
+sfpi_inline sfpi::vFloat sum_squares_half() {
+    sfpi::vFloat acc0 = 0.0f;
+    sfpi::vFloat acc1 = 0.0f;
+    for_each_half_row_group<TILE_H, NUM_TILES, HALF>([&](int v) __attribute__((always_inline)) {
+        sfpi::vFloat x0 = sfpi::dst_reg[v + 0];
+        sfpi::vFloat x1 = sfpi::dst_reg[v + 1];
+        acc0 += x0 * x0;
+        acc1 += x1 * x1;
     });
     return subvec_sum(acc0 + acc1);
 }
@@ -362,6 +353,13 @@ sfpi_inline sfpi::vFloat sum_centered_squares_half(sfpi::vFloat mean) {
 }
 
 template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF, bool is_fp32_dest_acc_en>
+sfpi_inline void scale_half(sfpi::vFloat inv_rms) {
+    for_each_half_row_group_quad<TILE_H, NUM_TILES, HALF>(
+        [&](int v0, int v1, int v2, int v3)
+            __attribute__((always_inline)) { scale4<is_fp32_dest_acc_en>(v0, v1, v2, v3, inv_rms); });
+}
+
+template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF, bool is_fp32_dest_acc_en>
 sfpi_inline void center_scale_half(sfpi::vFloat mean, sfpi::vFloat inv_std) {
     if constexpr (!is_fp32_dest_acc_en) {
         const sfpi::vFloat neg_mean_inv = -(mean * inv_std);
@@ -375,43 +373,13 @@ sfpi_inline void center_scale_half(sfpi::vFloat mean, sfpi::vFloat inv_std) {
     }
 }
 
-// Half-band helpers for single-pass M == 8 RMSNorm: even and odd columns accumulate apart and add
-// at the end (same order as M == 1) so each packed row equals the row normalized alone bit for bit.
-template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF>
-sfpi_inline sfpi::vFloat sum_squares_half() {
-    sfpi::vFloat acc0 = 0.0f;
-    sfpi::vFloat acc1 = 0.0f;
-    for_each_half_row_group<TILE_H, NUM_TILES, HALF>([&](int v) __attribute__((always_inline)) {
-        sfpi::vFloat x0 = sfpi::dst_reg[v + 0];
-        sfpi::vFloat x1 = sfpi::dst_reg[v + 1];
-        acc0 += x0 * x0;
-        acc1 += x1 * x1;
-    });
-    return subvec_sum(acc0 + acc1);
-}
-
-template <std::uint32_t TILE_H, std::uint32_t NUM_TILES, int HALF, bool is_fp32_dest_acc_en>
-sfpi_inline void scale_half(sfpi::vFloat inv_rms) {
-    for_each_half_row_group_quad<TILE_H, NUM_TILES, HALF>(
-        [&](int v0, int v1, int v2, int v3)
-            __attribute__((always_inline)) { scale4<is_fp32_dest_acc_en>(v0, v1, v2, v3, inv_rms, inv_rms); });
-}
-
 template <std::uint32_t NUM_ROWS, std::uint32_t TILE_H, std::uint32_t NUM_TILES, std::uint32_t TILE_W = 32>
 sfpi_inline void sum_values(sfpi::vFloat& top, sfpi::vFloat& bot) {
     static_assert(valid_tile_shape<NUM_ROWS, TILE_H, TILE_W>, "row_norm: invalid (NUM_ROWS, TILE_H, TILE_W)");
     static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
     if constexpr (NUM_ROWS == 8) {
-        sfpi::vFloat acc_top = 0.0f;
-        sfpi::vFloat acc_bot = 0.0f;
-        for_each_row_group_pair<TILE_H, NUM_TILES>([&](int v) __attribute__((always_inline)) {
-            acc_top += sfpi::dst_reg[v + 0];
-            acc_bot += sfpi::dst_reg[v + 2];
-            acc_top += sfpi::dst_reg[v + 1];
-            acc_bot += sfpi::dst_reg[v + 3];
-        });
-        top = subvec_sum(acc_top);
-        bot = subvec_sum(acc_bot);
+        top = sum_values_half<TILE_H, NUM_TILES, 0>();
+        bot = sum_values_half<TILE_H, NUM_TILES, 1>();
     } else {
         sfpi::vFloat acc0 = 0.0f;
         sfpi::vFloat acc1 = 0.0f;
@@ -428,20 +396,8 @@ sfpi_inline void sum_squares(sfpi::vFloat& top, sfpi::vFloat& bot) {
     static_assert(valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
     if constexpr (NUM_ROWS == 8) {
-        sfpi::vFloat acc_top = 0.0f;
-        sfpi::vFloat acc_bot = 0.0f;
-        for_each_row_group_pair<TILE_H, NUM_TILES>([&](int v) __attribute__((always_inline)) {
-            sfpi::vFloat x0 = sfpi::dst_reg[v + 0];
-            sfpi::vFloat x2 = sfpi::dst_reg[v + 2];
-            acc_top += x0 * x0;
-            acc_bot += x2 * x2;
-            sfpi::vFloat x1 = sfpi::dst_reg[v + 1];
-            sfpi::vFloat x3 = sfpi::dst_reg[v + 3];
-            acc_top += x1 * x1;
-            acc_bot += x3 * x3;
-        });
-        top = subvec_sum(acc_top);
-        bot = subvec_sum(acc_bot);
+        top = sum_squares_half<TILE_H, NUM_TILES, 0>();
+        bot = sum_squares_half<TILE_H, NUM_TILES, 1>();
     } else {
         sfpi::vFloat acc0 = 0.0f;
         sfpi::vFloat acc1 = 0.0f;
@@ -461,20 +417,8 @@ sfpi_inline void sum_centered_squares(
     static_assert(valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
     if constexpr (NUM_ROWS == 8) {
-        sfpi::vFloat acc_top = 0.0f;
-        sfpi::vFloat acc_bot = 0.0f;
-        for_each_row_group_pair<TILE_H, NUM_TILES>([&](int v) __attribute__((always_inline)) {
-            sfpi::vFloat d0 = sfpi::dst_reg[v + 0] - mean_top;
-            sfpi::vFloat d2 = sfpi::dst_reg[v + 2] - mean_bot;
-            acc_top += d0 * d0;
-            acc_bot += d2 * d2;
-            sfpi::vFloat d1 = sfpi::dst_reg[v + 1] - mean_top;
-            sfpi::vFloat d3 = sfpi::dst_reg[v + 3] - mean_bot;
-            acc_top += d1 * d1;
-            acc_bot += d3 * d3;
-        });
-        var_top = subvec_sum(acc_top);
-        var_bot = subvec_sum(acc_bot);
+        var_top = sum_centered_squares_half<TILE_H, NUM_TILES, 0>(mean_top);
+        var_bot = sum_centered_squares_half<TILE_H, NUM_TILES, 1>(mean_bot);
     } else {
         (void)mean_bot;
         sfpi::vFloat acc0 = 0.0f;
@@ -494,13 +438,12 @@ sfpi_inline void scale_tiles(sfpi::vFloat top, sfpi::vFloat bot) {
     static_assert(valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
     if constexpr (NUM_ROWS == 8) {
-        for_each_row_group_pair<TILE_H, NUM_TILES>([&](int v) __attribute__((always_inline)) {
-            scale4<is_fp32_dest_acc_en>(v + 0, v + 1, v + 2, v + 3, top, bot);
-        });
+        scale_half<TILE_H, NUM_TILES, 0, is_fp32_dest_acc_en>(top);
+        scale_half<TILE_H, NUM_TILES, 1, is_fp32_dest_acc_en>(bot);
     } else {
         (void)bot;
         for_each_row_group_quad<TILE_H, NUM_TILES>([&](int v0, int v1, int v2, int v3) __attribute__((always_inline)) {
-            scale4<is_fp32_dest_acc_en>(v0, v1, v2, v3, top, top);
+            scale4<is_fp32_dest_acc_en>(v0, v1, v2, v3, top);
         });
     }
 }
@@ -510,31 +453,16 @@ sfpi_inline void center_scale_tiles(
     sfpi::vFloat mean_top, sfpi::vFloat mean_bot, sfpi::vFloat inv_top, sfpi::vFloat inv_bot) {
     static_assert(valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
-    // M == 8 walks rows 0..3, then rows 4..7, keeping six live LRegs instead of eight.
-    if constexpr (!is_fp32_dest_acc_en) {
+    if constexpr (NUM_ROWS == 8) {
+        center_scale_half<TILE_H, NUM_TILES, 0, is_fp32_dest_acc_en>(mean_top, inv_top);
+        center_scale_half<TILE_H, NUM_TILES, 1, is_fp32_dest_acc_en>(mean_bot, inv_bot);
+    } else if constexpr (!is_fp32_dest_acc_en) {
+        (void)mean_bot;
+        (void)inv_bot;
         const sfpi::vFloat neg_top = -(mean_top * inv_top);
-        if constexpr (NUM_ROWS == 8) {
-            for_each_half_row_group_quad<TILE_H, NUM_TILES, 0>(
-                [&](int v0, int v1, int v2, int v3)
-                    __attribute__((always_inline)) { mul_add4<false>(v0, v1, v2, v3, inv_top, neg_top); });
-            const sfpi::vFloat neg_bot = -(mean_bot * inv_bot);
-            for_each_half_row_group_quad<TILE_H, NUM_TILES, 1>(
-                [&](int v0, int v1, int v2, int v3)
-                    __attribute__((always_inline)) { mul_add4<false>(v0, v1, v2, v3, inv_bot, neg_bot); });
-        } else {
-            (void)mean_bot;
-            (void)inv_bot;
-            for_each_row_group_quad<TILE_H, NUM_TILES>(
-                [&](int v0, int v1, int v2, int v3)
-                    __attribute__((always_inline)) { mul_add4<false>(v0, v1, v2, v3, inv_top, neg_top); });
-        }
-    } else if constexpr (NUM_ROWS == 8) {
-        for_each_half_row_group_quad<TILE_H, NUM_TILES, 0>(
-            [&](int v0, int v1, int v2, int v3)
-                __attribute__((always_inline)) { sub_mul4<true>(v0, v1, v2, v3, mean_top, inv_top); });
-        for_each_half_row_group_quad<TILE_H, NUM_TILES, 1>(
-            [&](int v0, int v1, int v2, int v3)
-                __attribute__((always_inline)) { sub_mul4<true>(v0, v1, v2, v3, mean_bot, inv_bot); });
+        for_each_row_group_quad<TILE_H, NUM_TILES>([&](int v0, int v1, int v2, int v3) __attribute__((always_inline)) {
+            mul_add4<false>(v0, v1, v2, v3, inv_top, neg_top);
+        });
     } else {
         (void)mean_bot;
         (void)inv_bot;
@@ -570,18 +498,35 @@ sfpi_inline void scale_add_rsqrt(
     }
 }
 
-// Adds the packed statistic in Face 1 of tiles [FIRST, NUM_STATS) to top/bot, in FP32.
-template <std::uint32_t FIRST, std::uint32_t NUM_STATS, std::uint32_t NUM_ROWS, bool STATS_IS_FP32>
-sfpi_inline void add_packed_stats(sfpi::vFloat& top, sfpi::vFloat& bot) {
-    if constexpr (FIRST < NUM_STATS) {
-        sfpi::vFloat t, b;
-        load_packed_stat<FIRST, 1, NUM_ROWS, STATS_IS_FP32>(t, b);
-        top += t;
-        if constexpr (NUM_ROWS == 8) {
-            bot += b;
-        }
-        add_packed_stats<FIRST + 1, NUM_STATS, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    }
+template <
+    bool APPROXIMATION_MODE,
+    bool FAST_APPROX,
+    bool is_fp32_dest_acc_en,
+    std::uint32_t TILE_H,
+    std::uint32_t NUM_TILES,
+    bool SCALE_SUM,
+    int HALF>
+sfpi_inline void rmsnorm_half(const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
+    sfpi::vFloat inv_rms = sum_squares_half<TILE_H, NUM_TILES, HALF>();
+    sfpi::vFloat unused;
+    scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(inv_rms, unused, inv_width_bits, epsilon_bits);
+    scale_half<TILE_H, NUM_TILES, HALF, is_fp32_dest_acc_en>(inv_rms);
+}
+
+template <
+    bool APPROXIMATION_MODE,
+    bool FAST_APPROX,
+    bool is_fp32_dest_acc_en,
+    std::uint32_t TILE_H,
+    std::uint32_t NUM_TILES,
+    int HALF>
+sfpi_inline void layernorm_half(const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
+    sfpi::vFloat mean = sum_values_half<TILE_H, NUM_TILES, HALF>();
+    mean *= Converter::as_float(inv_width_bits);
+    sfpi::vFloat inv_std = sum_centered_squares_half<TILE_H, NUM_TILES, HALF>(mean);
+    sfpi::vFloat unused;
+    scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, true>(inv_std, unused, inv_width_bits, epsilon_bits);
+    center_scale_half<TILE_H, NUM_TILES, HALF, is_fp32_dest_acc_en>(mean, inv_std);
 }
 
 }  // namespace ckernel::sfpu::row_norm
@@ -597,6 +542,7 @@ inline void _row_norm_init_() {
 // so follow-on FPU ops see completed DEST writes.
 
 // Single-pass in-DST per-row RMSNorm across NUM_TILES tiles starting at dst_reg[0].
+// For NUM_ROWS == 8, processes rows 0..3 then rows 4..7 so native tiles match M == 1 bit for bit.
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,
@@ -609,40 +555,17 @@ __attribute__((noinline)) inline void _calculate_row_rmsnorm_(
     const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
     static_assert(row_norm::valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(row_norm::valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
-    sfpi::vFloat top, bot;
-    row_norm::sum_squares<NUM_ROWS, TILE_H, NUM_TILES>(top, bot);
-    row_norm::scale_add_rsqrt<NUM_ROWS, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(
-        top, bot, inv_width_bits, epsilon_bits);
-    row_norm::scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(top, bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-}
-
-// Single-pass in-DST per-row RMSNorm of M == 8 rows, rows 0..3 then rows 4..7, each row summed and scaled in
-// the M == 1 order so native-tile outputs equal each row normalized alone bit for bit.
-template <
-    bool APPROXIMATION_MODE,
-    bool FAST_APPROX,
-    bool is_fp32_dest_acc_en,
-    std::uint32_t TILE_H,
-    std::uint32_t NUM_TILES,
-    bool SCALE_SUM = true>
-__attribute__((noinline)) inline void _calculate_row_rmsnorm_halves_(
-    const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
-    static_assert(row_norm::valid_tile_h<8, TILE_H>, "row_norm: invalid (8, TILE_H)");
-    static_assert(row_norm::valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
-    {
-        sfpi::vFloat inv_rms = row_norm::sum_squares_half<TILE_H, NUM_TILES, 0>();
-        sfpi::vFloat unused;
-        row_norm::scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(
-            inv_rms, unused, inv_width_bits, epsilon_bits);
-        row_norm::scale_half<TILE_H, NUM_TILES, 0, is_fp32_dest_acc_en>(inv_rms);
-    }
-    {
-        sfpi::vFloat inv_rms = row_norm::sum_squares_half<TILE_H, NUM_TILES, 1>();
-        sfpi::vFloat unused;
-        row_norm::scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(
-            inv_rms, unused, inv_width_bits, epsilon_bits);
-        row_norm::scale_half<TILE_H, NUM_TILES, 1, is_fp32_dest_acc_en>(inv_rms);
+    if constexpr (NUM_ROWS == 8) {
+        row_norm::rmsnorm_half<APPROXIMATION_MODE, FAST_APPROX, is_fp32_dest_acc_en, TILE_H, NUM_TILES, SCALE_SUM, 0>(
+            inv_width_bits, epsilon_bits);
+        row_norm::rmsnorm_half<APPROXIMATION_MODE, FAST_APPROX, is_fp32_dest_acc_en, TILE_H, NUM_TILES, SCALE_SUM, 1>(
+            inv_width_bits, epsilon_bits);
+    } else {
+        sfpi::vFloat top, bot;
+        row_norm::sum_squares<NUM_ROWS, TILE_H, NUM_TILES>(top, bot);
+        row_norm::scale_add_rsqrt<NUM_ROWS, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(
+            top, bot, inv_width_bits, epsilon_bits);
+        row_norm::scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(top, bot);
     }
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
@@ -689,49 +612,35 @@ __attribute__((noinline)) inline void _calculate_row_layernorm_(
     static_assert(row_norm::valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(row_norm::valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
     if constexpr (NUM_ROWS == 8) {
-        {
-            sfpi::vFloat mean = row_norm::sum_values_half<TILE_H, NUM_TILES, 0>();
-            mean *= Converter::as_float(inv_width_bits);
-            sfpi::vFloat var = row_norm::sum_centered_squares_half<TILE_H, NUM_TILES, 0>(mean);
-            var = var * Converter::as_float(inv_width_bits) + Converter::as_float(epsilon_bits);
-            sfpi::vFloat inv_std = _calculate_sqrt_body_<APPROXIMATION_MODE, true, FAST_APPROX>(var);
-            row_norm::center_scale_half<TILE_H, NUM_TILES, 0, is_fp32_dest_acc_en>(mean, inv_std);
-        }
-        {
-            sfpi::vFloat mean = row_norm::sum_values_half<TILE_H, NUM_TILES, 1>();
-            mean *= Converter::as_float(inv_width_bits);
-            sfpi::vFloat var = row_norm::sum_centered_squares_half<TILE_H, NUM_TILES, 1>(mean);
-            var = var * Converter::as_float(inv_width_bits) + Converter::as_float(epsilon_bits);
-            sfpi::vFloat inv_std = _calculate_sqrt_body_<APPROXIMATION_MODE, true, FAST_APPROX>(var);
-            row_norm::center_scale_half<TILE_H, NUM_TILES, 1, is_fp32_dest_acc_en>(mean, inv_std);
-        }
+        row_norm::layernorm_half<APPROXIMATION_MODE, FAST_APPROX, is_fp32_dest_acc_en, TILE_H, NUM_TILES, 0>(
+            inv_width_bits, epsilon_bits);
+        row_norm::layernorm_half<APPROXIMATION_MODE, FAST_APPROX, is_fp32_dest_acc_en, TILE_H, NUM_TILES, 1>(
+            inv_width_bits, epsilon_bits);
     } else if constexpr (NUM_ROWS <= 2 && TILE_H > NUM_ROWS) {
         static_assert(
             SCRATCH_TILE >= NUM_TILES && SCRATCH_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>,
             "row_norm: SCRATCH_TILE must lie in [NUM_TILES, DEST capacity)");
         // subvec_transp clobbers all LRegs on Blackhole, so stash mean in SCRATCH_TILE across it.
-        sfpi::vFloat var;
+        sfpi::vFloat inv_std, unused;
         {
-            sfpi::vFloat mean, unused;
+            sfpi::vFloat mean;
             row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused);
             mean *= Converter::as_float(inv_width_bits);
             row_norm::store_packed_stat<SCRATCH_TILE, 0, NUM_ROWS, is_fp32_dest_acc_en>(mean, unused);
-            row_norm::sum_centered_squares<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused, var, unused);
+            row_norm::sum_centered_squares<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused, inv_std, unused);
         }
-        var = var * Converter::as_float(inv_width_bits) + Converter::as_float(epsilon_bits);
-        sfpi::vFloat inv_std = _calculate_sqrt_body_<APPROXIMATION_MODE, true, FAST_APPROX>(var);
-        sfpi::vFloat mean, unused;
+        row_norm::scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, true>(
+            inv_std, unused, inv_width_bits, epsilon_bits);
+        sfpi::vFloat mean;
         row_norm::load_packed_stat<SCRATCH_TILE, 0, NUM_ROWS, is_fp32_dest_acc_en>(mean, unused);
         row_norm::center_scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(mean, unused, inv_std, unused);
     } else {
-        sfpi::vFloat mean, unused;
+        sfpi::vFloat mean, inv_std, unused;
         row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused);
         mean *= Converter::as_float(inv_width_bits);
-
-        sfpi::vFloat var;
-        row_norm::sum_centered_squares<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused, var, unused);
-        var = var * Converter::as_float(inv_width_bits) + Converter::as_float(epsilon_bits);
-        sfpi::vFloat inv_std = _calculate_sqrt_body_<APPROXIMATION_MODE, true, FAST_APPROX>(var);
+        row_norm::sum_centered_squares<NUM_ROWS, TILE_H, NUM_TILES>(mean, unused, inv_std, unused);
+        row_norm::scale_add_rsqrt<1, APPROXIMATION_MODE, FAST_APPROX, true>(
+            inv_std, unused, inv_width_bits, epsilon_bits);
         row_norm::center_scale_tiles<NUM_ROWS, TILE_H, NUM_TILES, is_fp32_dest_acc_en>(mean, unused, inv_std, unused);
     }
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
@@ -750,8 +659,7 @@ __attribute__((noinline)) inline void _calculate_row_reduce_mean_(const std::uin
     static_assert(row_norm::valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
     static_assert(row_norm::valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
     static_assert(
-        STATS_TILE >= NUM_TILES && STATS_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>,
-        "row_norm: STATS_TILE must lie in [NUM_TILES, DEST capacity)");
+        STATS_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>, "row_norm: STATS_TILE exceeds DEST capacity");
     sfpi::vFloat top, bot;
     row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(top, bot);
     const sfpi::vFloat inv_w = Converter::as_float(inv_width_bits);
@@ -819,81 +727,6 @@ __attribute__((noinline)) inline void _calculate_row_finalize_inv_std_(
     row_norm::scale_add_rsqrt<NUM_ROWS, APPROXIMATION_MODE, FAST_APPROX, true>(
         var_top, var_bot, inv_width_bits, epsilon_bits);
     row_norm::store_packed_stat<STATS_TILE, 1, NUM_ROWS, STATS_IS_FP32>(var_top, var_bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-}
-
-// K-chunk RMSNorm reduce tail: sums NUM_TILES FPU-accumulated x^2 tiles [0, NUM_TILES) per row in FP32
-// and stores the raw sum (no 1/width, epsilon, or rsqrt) as a packed statistic in Face 1 of STATS_TILE.
-// Every load completes before the store, so STATS_TILE may be one of the summed tiles.
-template <
-    bool is_fp32_dest_acc_en,
-    std::uint32_t NUM_ROWS,
-    std::uint32_t TILE_H,
-    std::uint32_t NUM_TILES,
-    std::uint32_t STATS_TILE,
-    bool STATS_IS_FP32 = is_fp32_dest_acc_en>
-__attribute__((noinline)) inline void _calculate_row_sum_to_stat_() {
-    static_assert(row_norm::valid_tile_h<NUM_ROWS, TILE_H>, "row_norm: invalid (NUM_ROWS, TILE_H)");
-    static_assert(row_norm::valid_num_tiles<NUM_TILES>, "row_norm: NUM_TILES must be in [1, 8]");
-    static_assert(
-        STATS_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>, "row_norm: STATS_TILE exceeds DEST capacity");
-    sfpi::vFloat top, bot;
-    row_norm::sum_values<NUM_ROWS, TILE_H, NUM_TILES>(top, bot);
-    row_norm::store_packed_stat<STATS_TILE, 1, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-}
-
-// K-chunk RMSNorm apply, step 1: sums the packed per-row statistics in Face 1 of tiles [0, NUM_STATS)
-// in FP32, adds OUT_TILE's own when ACCUMULATE is true, and stores the total in Face 1 of OUT_TILE.
-// Every load completes before the store, so OUT_TILE may be one of the summed tiles when !ACCUMULATE.
-template <
-    bool is_fp32_dest_acc_en,
-    std::uint32_t NUM_ROWS,
-    std::uint32_t NUM_STATS,
-    std::uint32_t OUT_TILE,
-    bool ACCUMULATE,
-    bool STATS_IS_FP32 = is_fp32_dest_acc_en>
-__attribute__((noinline)) inline void _calculate_row_sum_stats_() {
-    static_assert(row_norm::valid_num_rows<NUM_ROWS>, "row_norm: NUM_ROWS must be 1, 2, 4, or 8");
-    static_assert(
-        NUM_STATS >= 1 && NUM_STATS <= row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>,
-        "row_norm: NUM_STATS must fit in DEST");
-    static_assert(
-        OUT_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>, "row_norm: OUT_TILE exceeds DEST capacity");
-    static_assert(!ACCUMULATE || OUT_TILE >= NUM_STATS, "row_norm: an accumulated OUT_TILE would be summed twice");
-    sfpi::vFloat top, bot;
-    row_norm::load_packed_stat<0, 1, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    row_norm::add_packed_stats<1, NUM_STATS, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    if constexpr (ACCUMULATE) {
-        row_norm::add_packed_stats<OUT_TILE, OUT_TILE + 1, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    }
-    row_norm::store_packed_stat<OUT_TILE, 1, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
-}
-
-// K-chunk RMSNorm apply, step 2: computes inv_rms = rsqrt(sum * inv_width + eps) (or rsqrt(sum + eps)
-// when !SCALE_SUM) from Face 1 of STATS_TILE and replicates it into tile 0 as a row vector over ROW_H
-// rows (Face 0 only when FACE0_ONLY is true for bcast_dest_reuse BroadcastType::COL, or all faces).
-template <
-    bool APPROXIMATION_MODE,
-    bool FAST_APPROX,
-    bool is_fp32_dest_acc_en,
-    std::uint32_t NUM_ROWS,
-    std::uint32_t ROW_H,
-    std::uint32_t STATS_TILE,
-    bool SCALE_SUM = true,
-    bool FACE0_ONLY = false,
-    bool STATS_IS_FP32 = is_fp32_dest_acc_en>
-__attribute__((noinline)) inline void _calculate_row_stat_to_rsqrt_row_(
-    const std::uint32_t inv_width_bits, const std::uint32_t epsilon_bits) {
-    static_assert(row_norm::valid_tile_h<NUM_ROWS, ROW_H>, "row_norm: invalid (NUM_ROWS, ROW_H)");
-    static_assert(
-        STATS_TILE < row_norm::kMaxFullDestTiles<is_fp32_dest_acc_en>, "row_norm: STATS_TILE exceeds DEST capacity");
-    sfpi::vFloat top, bot;
-    row_norm::load_packed_stat<STATS_TILE, 1, NUM_ROWS, STATS_IS_FP32>(top, bot);
-    row_norm::scale_add_rsqrt<NUM_ROWS, APPROXIMATION_MODE, FAST_APPROX, SCALE_SUM>(
-        top, bot, inv_width_bits, epsilon_bits);
-    row_norm::store_row_vector<0, NUM_ROWS, is_fp32_dest_acc_en, ROW_H, FACE0_ONLY>(top, bot);
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 

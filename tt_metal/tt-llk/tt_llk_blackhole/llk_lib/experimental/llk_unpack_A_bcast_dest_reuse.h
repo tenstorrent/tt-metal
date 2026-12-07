@@ -18,24 +18,10 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
-template <
-    std::uint32_t num_tiles,
-    BroadcastType BType                          = BroadcastType::NONE,
-    bool acc_to_dest                             = false,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest                          = false>
-inline void _llk_unpack_A_bcast_dest_reuse_mop_config_(
-    const bool transpose_of_faces,
-    const std::uint32_t num_faces,
-    [[maybe_unused]] const std::uint32_t unpack_src_format,
-    [[maybe_unused]] const std::uint32_t unpack_dst_format = 0)
+template <std::uint32_t num_tiles, BroadcastType BType>
+inline void _llk_unpack_A_bcast_dest_reuse_mop_config_(const bool transpose_of_faces, const std::uint32_t num_faces)
 {
-    static_assert(
-        ((BType == BroadcastType::SCALAR || BType == BroadcastType::COL) && acc_to_dest && (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)),
-        "Not supported configuration!");
-    static_assert(
-        (((BType == BroadcastType::NONE) && (!acc_to_dest) && (binary_reuse_dest == EltwiseBinaryReuseDestType::NONE)) || (!unpack_to_dest)),
-        "Not supported configuration when unpacking to dest!");
+    static_assert(BType == BroadcastType::SCALAR || BType == BroadcastType::COL, "bcast_dest_reuse supports BroadcastType::SCALAR and BroadcastType::COL only");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     static constexpr std::uint32_t unpack_srca =
@@ -86,22 +72,16 @@ inline void _llk_unpack_A_bcast_dest_reuse_mop_config_(
 /**
  * @brief Initialize unpacker A for bcast dest-reuse (`SCALAR` or `COL`, `num_tiles` per `_llk_unpack_A_`).
  * @note Pairs with @ref _llk_math_bcast_dest_reuse_init_ on the math thread and @ref _llk_unpack_A_
- *       with the same `<BType, true, DEST_TO_SRCB>` template arguments.
+ *       with `<BType, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>`.
  */
-template <
-    std::uint32_t num_tiles,
-    BroadcastType BType                          = BroadcastType::NONE,
-    bool acc_to_dest                             = false,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest                          = false>
+template <std::uint32_t num_tiles, BroadcastType BType>
 inline void _llk_unpack_A_bcast_dest_reuse_init_(
     const std::uint32_t transpose_of_faces          = 0,
     const std::uint32_t within_face_16x16_transpose = 0,
     const std::uint32_t face_r_dim                  = FACE_R_DIM,
-    const std::uint32_t num_faces                   = 4,
-    const std::uint32_t unpack_src_format           = 0,
-    const std::uint32_t unpack_dst_format           = 0)
+    const std::uint32_t num_faces                   = 4)
 {
+    static_assert(BType == BroadcastType::SCALAR || BType == BroadcastType::COL, "bcast_dest_reuse supports BroadcastType::SCALAR and BroadcastType::COL only");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     // Set transpose register to prevent state pollution
@@ -109,10 +89,9 @@ inline void _llk_unpack_A_bcast_dest_reuse_init_(
 
     // Real UNPACRs read L1 on SrcA only (SrcB gets a ZEROSRC NOP), so program x_end on UNP_A.
     static_assert(
-        _llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(),
+        _llk_unpack_A_address_on_unpacker_A_<BType, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB, false>(),
         "bcast_dest_reuse unpack: the X span is programmed on unpacker A, so the operand address must be routed there too");
     config_unpacker_x_end<p_setadc::UNP_A>(face_r_dim);
 
-    _llk_unpack_A_bcast_dest_reuse_mop_config_<num_tiles, BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
-        transpose_of_faces > 0, num_faces, unpack_src_format, unpack_dst_format);
+    _llk_unpack_A_bcast_dest_reuse_mop_config_<num_tiles, BType>(transpose_of_faces > 0, num_faces);
 }

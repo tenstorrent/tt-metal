@@ -89,8 +89,8 @@ std::vector<float> run_row_norm(
     const auto stats_fmt = stats_is_fp32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const std::uint32_t tile_bytes = tile_elements * (fp32_dest ? sizeof(float) : sizeof(bfloat16));
     const std::uint32_t stats_tile_bytes = tile_elements * (stats_is_fp32 ? sizeof(float) : sizeof(bfloat16));
-    const std::uint32_t out_tiles = (mode == 1 || mode == 5) ? 1u : num_tiles;
-    const std::uint32_t stats_cb_tiles = (mode == 5) ? num_tiles : 1u;
+    const std::uint32_t out_tiles = (mode == 1) ? 1u : num_tiles;
+    const std::uint32_t stats_cb_tiles = 1u;
 
     Program program = CreateProgram(mesh);
     auto& cq = mesh.mesh_command_queue();
@@ -315,10 +315,10 @@ TEST_F(LLKBlackholeSingleCardFixture, RowNormWideRowMultiChunkAndBf16StatsInFp32
     }
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, RowNormHalvesOneFaceAndKChunkStats) {
+TEST_F(LLKBlackholeSingleCardFixture, RowNormM8BitExactAndOneFace) {
     auto& mesh = *devices_.at(0);
 
-    // 1. row_rmsnorm_halves (M=8 native): matches single-row row_rmsnorm<1, 1> bit for bit.
+    // 1. row_rmsnorm<8, 8> matches single-row row_rmsnorm<1, 1> bit for bit.
     {
         constexpr std::uint32_t num_rows = 8;
         constexpr std::uint32_t tile_h = 8;
@@ -329,7 +329,7 @@ TEST_F(LLKBlackholeSingleCardFixture, RowNormHalvesOneFaceAndKChunkStats) {
         for (auto& v : input) {
             v = dist(rng);
         }
-        const auto halves_out = run_row_norm(mesh, 4u, num_rows, tile_h, num_tiles, true, true, input);
+        const auto m8_out = run_row_norm(mesh, 0u, num_rows, tile_h, num_tiles, true, true, input);
         for (std::uint32_t r = 0; r < num_rows; ++r) {
             std::vector<float> single_in(num_tiles * tile_elements, 0.0f);
             for (std::uint32_t t = 0; t < num_tiles; ++t) {
@@ -340,7 +340,7 @@ TEST_F(LLKBlackholeSingleCardFixture, RowNormHalvesOneFaceAndKChunkStats) {
             const auto ref_out = run_row_norm(mesh, 0u, 1u, 1u, num_tiles, true, true, single_in);
             for (std::uint32_t t = 0; t < num_tiles; ++t) {
                 for (std::uint32_t c = 0; c < tile_dim; ++c) {
-                    const auto got_bits = std::bit_cast<std::uint32_t>(halves_out[(t * tile_dim + r) * tile_dim + c]);
+                    const auto got_bits = std::bit_cast<std::uint32_t>(m8_out[(t * tile_dim + r) * tile_dim + c]);
                     const auto ref_bits = std::bit_cast<std::uint32_t>(ref_out[t * tile_elements + c]);
                     EXPECT_EQ(got_bits, ref_bits) << "row=" << r << ", t=" << t << ", c=" << c;
                 }
@@ -369,47 +369,6 @@ TEST_F(LLKBlackholeSingleCardFixture, RowNormHalvesOneFaceAndKChunkStats) {
         const double want = 1.0 / std::sqrt(sum / static_cast<double>(num_tiles * face_dim * face_dim) + kEpsilon);
         for (std::uint32_t r = 0; r < face_dim; ++r) {
             EXPECT_NEAR(output[r * tile_dim], want, 1e-4 + 1e-4 * std::abs(want));
-        }
-    }
-
-    // 3. K-chunk RMSNorm (row_sum_to_stat -> L1 stats CB -> row_sum_stats -> row_stat_to_rsqrt_row).
-    {
-        constexpr std::uint32_t num_tiles = 3;
-        struct Case {
-            std::uint32_t num_rows;
-            std::uint32_t tile_h;
-            bool stats_is_fp32;
-            double tol;
-        };
-        const Case cases[] = {
-            {4, 16, true, 1e-4},
-            {4, 16, false, 1e-3},
-            {8, 32, false, 1e-3},
-        };
-        for (const auto& tc : cases) {
-            SCOPED_TRACE(
-                ::testing::Message() << "num_rows=" << tc.num_rows << ", tile_h=" << tc.tile_h
-                                     << ", stats_is_fp32=" << tc.stats_is_fp32);
-            std::mt19937 rng(606 + tc.num_rows * 11 + tc.tile_h);
-            std::normal_distribution<float> dist(0.0f, 1.5f);
-            std::vector<float> input(num_tiles * tile_elements);
-            for (auto& v : input) {
-                const float x = dist(rng);
-                v = x * x;
-            }
-            const auto output =
-                run_row_norm(mesh, 5u, tc.num_rows, tc.tile_h, num_tiles, true, tc.stats_is_fp32, input);
-            const auto x_rows = extract_logical_rows(input, num_tiles, tc.num_rows, tc.tile_h);
-            for (std::uint32_t r = 0; r < tc.num_rows; ++r) {
-                double sum = 0.0;
-                for (double v : x_rows[r]) {
-                    sum += v;
-                }
-                const double want = 1.0 / std::sqrt(sum / static_cast<double>(x_rows[r].size()) + kEpsilon);
-                for (std::uint32_t row_idx = r; row_idx < tc.tile_h; row_idx += tc.num_rows) {
-                    EXPECT_NEAR(output[row_idx * tile_dim], want, tc.tol + tc.tol * std::abs(want));
-                }
-            }
         }
     }
 }

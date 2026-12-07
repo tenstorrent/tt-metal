@@ -12,12 +12,7 @@
  * LLK UNPACK A - BCAST DEST REUSE
  *************************************************************************/
 
-template <
-    std::uint32_t num_tiles,
-    BroadcastType BType = BroadcastType::NONE,
-    bool acc_to_dest = false,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+template <std::uint32_t num_tiles, BroadcastType BType>
 inline void llk_unpack_A_bcast_dest_reuse_init(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
@@ -27,14 +22,6 @@ inline void llk_unpack_A_bcast_dest_reuse_init(
     const std::uint32_t face_r_dim = get_operand_face_r_dim(operand_id);
     const std::uint32_t num_faces = get_operand_num_faces(operand_id);
 
-    const std::uint32_t operand_unpack_src_format = unpack_src_format[operand_id];
-    const std::uint32_t operand_unpack_dst_format = unpack_dst_format[operand_id];
-
-    _llk_unpack_A_bcast_dest_reuse_init_<num_tiles, BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
-        transpose_of_faces,
-        within_face_16x16_transpose,
-        face_r_dim,
-        num_faces,
-        operand_unpack_src_format,
-        operand_unpack_dst_format);
+    _llk_unpack_A_bcast_dest_reuse_init_<num_tiles, BType>(
+        transpose_of_faces, within_face_16x16_transpose, face_r_dim, num_faces);
 }
