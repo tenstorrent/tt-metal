@@ -62,18 +62,18 @@ private:
 // Semaphores. All but one are MONOTONE — never reset within a dispatch, compared against a running
 // total, which is what makes them race-free across M-blocks. The exception is the h all-gather's
 // per-slot VALID cells (SEM_H_RDY_BASE + s): a Flag, set and cleared each round.
-FORCE_INLINE volatile tt_l1_ptr uint32_t* sem_ptr(uint32_t id) {
-    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(static_cast<uint32_t>(get_semaphore(id)));
-}
-
 FORCE_INLINE void sem_wait_min(uint32_t id, uint32_t target) {
     Semaphore<> sem(id);
     sem.wait_min(target);
 }
 
-//: An intra-core publish: producer and consumer are two RISC-Vs on the same core sharing one L1,
-//: and the word has exactly one writer, so a plain volatile store is the whole handshake.
-FORCE_INLINE void sem_publish(uint32_t id, uint32_t value) { *sem_ptr(id) = value; }
+// Sets the read command buffer's sticky transaction id for the reads that follow. Setting read state is the Noc API's
+// only tag write without a transfer; every later read programs its own address.
+FORCE_INLINE void set_read_trid(const Noc& noc, uint32_t trid) {
+    const uint8_t noc_id = noc.get_noc_id();
+    noc.set_async_read_state<NocOptions::TXN_ID>(
+        UnicastEndpoint{}, 0, {.noc_x = my_x[noc_id], .noc_y = my_y[noc_id], .addr = 0}, {.trid = trid});
+}
 
 // Peers. The grid COLUMN in virtual coordinates, KGROUPS (vx, vy) pairs in ROW order at `RT_PEERS`.
 // Row r sits at index r on every core in the column, which is what lets "worker r owns tiles
@@ -189,7 +189,8 @@ FORCE_INLINE void scatter_payload(
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    scatter_payload_to(rt_peers, src_cb, get_write_ptr(dst_cb), workers, slice_tiles, my_row, tile_bytes);
+    scatter_payload_to(
+        rt_peers, src_cb, CircularBuffer(dst_cb).get_write_ptr(), workers, slice_tiles, my_row, tile_bytes);
 }
 
 //: Publish one completion per destination after its payload has landed.  This is separate from

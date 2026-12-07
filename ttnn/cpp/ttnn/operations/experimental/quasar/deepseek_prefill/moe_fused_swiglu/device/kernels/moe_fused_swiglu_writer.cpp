@@ -119,13 +119,12 @@ constexpr uint32_t COMMON_HRECT = 1 + 2 * EXPERTS_PER_CHIP;
 // Per-expert weight bases, role-major: EXPERTS_PER_CHIP W_up addresses then EXPERTS_PER_CHIP
 // W_down addresses, shared by every worker through common runtime arguments.
 constexpr uint32_t COMMON_WEIGHTS = 1;  // Common runtime arguments: shared expert buffer addresses.
-constexpr bool kHMcastPosted = (H_MCAST_POSTED != 0);
 
 inline bool h_round_on_writer(uint32_t r) { return ((H_ROUND_NOC1_MASK >> r) & 1u) != 0; }
 
 // A complete writer-owned round.  Payload, linked flag, flush and the rotating-sender local reset
 // all stay on this RISC/NoC, which is the ownership boundary the earlier byte-wise split violated.
-inline void h_slot_send_posted_noc1(uint32_t slot, uint32_t l1, uint32_t size) {
+inline void h_slot_send_noc1(uint32_t slot, uint32_t l1, uint32_t size) {
     Noc noc;
     const auto hrect = moe_fused_swiglu::McastRect<noc_index>(
         get_common_arg_val<uint32_t>(COMMON_HRECT + 0),
@@ -136,31 +135,14 @@ inline void h_slot_send_posted_noc1(uint32_t slot, uint32_t l1, uint32_t size) {
     constexpr uint32_t ndest = NUM_CORES - 1;
     Semaphore<> hf(SEM_H_RDY_BASE + slot);
 
-    // Both arms as in the reader's twin: the POSTED variant stays raw because
-    // Noc::async_write_multicast static_asserts against it.
-    if constexpr (kHMcastPosted) {
-        ncrisc_noc_fast_write_any_len<noc_mode>(
-            noc.get_noc_id(),
-            write_cmd_buf,
-            l1,
-            get_noc_multicast_addr(rb.sx, rb.sy, rb.ex, rb.ey, l1, noc.get_noc_id()),
-            size,
-            NOC_MULTICAST_WRITE_VC,
-            /*mcast=*/true,
-            /*linked=*/true,
-            ndest,
-            /*multicast_path_reserve=*/true,
-            /*posted=*/true);
-    } else {
-        noc.async_write_multicast(
-            CoreLocalMem<uint32_t>(l1),
-            MulticastEndpoint{},
-            size,
-            ndest,
-            {},
-            {.noc_x_start = rb.sx, .noc_y_start = rb.sy, .noc_x_end = rb.ex, .noc_y_end = rb.ey, .addr = l1},
-            /*linked=*/true);
-    }
+    noc.async_write_multicast(
+        CoreLocalMem<uint32_t>(l1),
+        MulticastEndpoint{},
+        size,
+        ndest,
+        {},
+        {.noc_x_start = rb.sx, .noc_y_start = rb.sy, .noc_x_end = rb.ex, .noc_y_end = rb.ey, .addr = l1},
+        /*linked=*/true);
     hf.set(VALID);
     hf.set_multicast(noc, rb.sx, rb.sy, rb.ex, rb.ey, ndest, /*linked=*/false);
     noc.async_writes_flushed();
@@ -190,8 +172,7 @@ using BRG = moe_fused_swiglu::WeightRuns<WG_SHARD_W>;
 // old and new numbers stay comparable; give any new fast path its own zone.
 
 void kernel_main() {
-    // Bound to this kernel's noc_index (NOC_1). The raw ncrisc_* multicasts below pass the same
-    // noc_index explicitly, so every transaction this kernel issues rides one NoC.
+    // Bound to this kernel's noc_index (NOC_1), so every transaction this kernel issues rides one NoC.
     Noc noc;
     // Device-2.0 CircularBuffer views over the same compile-time ids. A view only wraps the index,
     // so constructing them costs no L1 access and changes no ordering -- the free-function calls
@@ -404,7 +385,7 @@ void kernel_main() {
                     // ONE TRANSACTION ID PER K-BLOCK. Every block still goes to DRAM at once (that
                     // concurrency is the point of the batch); tagging lets the drain below release
                     // block r when IT lands rather than when the last one does.
-                    noc_async_read_set_trid(r + 1);
+                    moe_fused_swiglu::set_read_trid(noc, r + 1);
                     moe_fused_swiglu::read_wd_rows<BRD>(
                         wd_acc,
                         hbase,
@@ -417,7 +398,7 @@ void kernel_main() {
                         wd_base + (WD_PACKED ? hbase * WD_EC_MAX : r * WD_BLOCK_TILES) * W_TILE,
                         W_TILE);
                 }
-                noc_async_read_set_trid(0);  // back to untagged for the output write-back's cmd buf
+                moe_fused_swiglu::set_read_trid(noc, 0);  // back to untagged for the output write-back's cmd buf
                 wd_drain_pending = true;
             };
             // DRAIN IN BLOCK ORDER, PUBLISHING AS WE GO. Costs the writer nothing over one blanket
@@ -430,7 +411,7 @@ void kernel_main() {
                 MaybeDeviceZoneScope("writer_wd_drain");
                 Semaphore<> pub(SEM_WDSPLIT);
                 for (uint32_t r = 0; r < HGROUPS; ++r) {
-                    noc_async_read_barrier_with_trid(r + 1);
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = r + 1});
                     pub.set(gb * HGROUPS + r + 1);
                 }
                 wd_drain_pending = false;
@@ -477,10 +458,9 @@ void kernel_main() {
                     // The three BFP8 phase views have the physical LCM capacity, which can exceed
                     // GATHER_PAGES (N=1024: 48 vs 24). The reader advances the logical gather cursor;
                     // this writer's local CB-interface cursor is not a valid remote-address proxy in
-                    // that case. Derive the identical physical slot directly from block index.
-                    const auto& iface = get_local_cb_interface(cb_gather_gate);
-                    const uint32_t base = iface.fifo_limit - iface.fifo_size;
-                    gate_dst = base + ((gb * GATHER_PAGES) % PHASE_ALIAS_PAGES) * H_TILE;
+                    // that case. Derive the identical physical slot directly from block index. This RISC-V
+                    // never reserves cb_gather_gate, so its write pointer stays at the CB base.
+                    gate_dst += ((gb * GATHER_PAGES) % PHASE_ALIAS_PAGES) * H_TILE;
                 }
                 // The GATE half of the column all-to-all, on NOC_1. The reader carries the UP half on
                 // NOC_0: split by PAYLOAD, not destination, so each RISC-V owns one
@@ -587,13 +567,13 @@ void kernel_main() {
                 // physical row is therefore r % DEPTH_H even though its VALID flag rotates globally.
                 const uint32_t hdst = h_buf.get_write_ptr() + (my_row % DEPTH_H) * HID_T * H_TILE;
                 noc.async_read(
-                    PrecomposedUnicastEndpoint{},
+                    UnicastEndpoint{},
                     CoreLocalMem<uint32_t>(hdst),
                     HID_T * H_TILE,
-                    {.noc_addr = get_noc_addr(h_local_buf.get_write_ptr(), noc.get_noc_id())},
+                    {.noc_x = my_x[noc_index], .noc_y = my_y[noc_index], .addr = h_local_buf.get_write_ptr()},
                     {});
                 noc.async_read_barrier();
-                h_slot_send_posted_noc1(flag_slot, hdst, HID_T * H_TILE);
+                h_slot_send_noc1(flag_slot, hdst, HID_T * H_TILE);
 
                 asm volatile("fence" ::: "memory");
                 mailbox_words[moe_fused_swiglu::MBOX_HSEND_DONE] = hsend_seq;
