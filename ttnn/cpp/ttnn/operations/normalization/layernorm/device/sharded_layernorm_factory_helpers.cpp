@@ -57,6 +57,7 @@ const m2::DFBSpecName COL_MASK{"col_mask"};
 const m2::DFBSpecName VAR{"var"};
 const m2::DFBSpecName EX2PE{"ex2pe"};
 const m2::DFBSpecName STATS_REDUCED{"stats_reduced"};
+const m2::DFBSpecName MEAN_LOCAL{"mean_local"};
 const m2::DFBSpecName TRANSPOSE{"transpose"};
 const m2::DFBSpecName X{"x"};
 const m2::DFBSpecName RECIPROCALS{"reciprocals"};
@@ -526,13 +527,6 @@ DFBSizeParams::Sizes DFBSizeParams::compute() const {
     sizes.in6_dfb_size = in0_block_tiles * beta_single_tile_size / block_ht;
 
     sizes.x_dfb_size = in0_block_tiles * single_tile_size;
-    if (is_post_all_gather && !rms_norm) {
-        // Non-RMSNORM post-allgather reuses x as both the E[x^2] and the intermediate buffer.
-        // The allgather worker writes 1 tile to the E[x^2] slot first, advancing the write
-        // pointer. The buffer needs an extra tile so the subsequent intermediate write has enough
-        // contiguous space.
-        sizes.x_dfb_size += single_tile_size;
-    }
     sizes.xmm_dfb_size = in0_block_tiles * single_tile_size;
 
     sizes.ex_partial_dfb_size = in0_block_tiles * single_tile_size / block_wt;
@@ -627,6 +621,18 @@ std::optional<tt::DataFormat> data_format_of(const m2::ProgramSpec& spec, const 
     return std::nullopt;
 }
 
+// After the all-gather, layer norm squares the reduced mean for the variance term. RMS norm has no
+// mean, so it has no read-back and no buffer for one. This mirrors the kernel's RMSNORM define.
+bool post_all_gather_reads_mean_back(const SpecConfig& c) {
+    return c.is_post_all_gather && !(c.rms_norm && !c.use_welford);
+}
+
+// After the all-gather, x only holds the normalised block on its way to gamma or beta. With neither,
+// the compute kernel packs straight to the output and never touches x.
+bool compute_uses_x(const SpecConfig& c) {
+    return !c.is_post_all_gather || c.has_gamma || c.has_beta || c.welford_fp32_alias;
+}
+
 }  // namespace
 
 void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
@@ -716,8 +722,11 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
         add_dfb(spec, BETA, sizes.in6_dfb_size, c.beta_single_tile_size, c.beta_dfb_data_format);
     }
 
-    // x: the pre-add result before the all-gather, x itself in the middle stage, E[x]^2 after it.
-    add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    // x: the pre-add result before the all-gather, x itself in the middle stage, and the block awaiting
+    // gamma or beta after it.
+    if (compute_uses_x(c)) {
+        add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    }
 
     // x - E[x], and the gamma/beta streaming intermediate. The pre-all-gather stage produces
     // statistics only and never forms either.
@@ -767,14 +776,21 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
         }
     }
 
-    // These three are the only buffers this op places on a subset of its cores: the all-to-all compute
+    // These are the only buffers this op places on a subset of its cores: the all-to-all compute
     // kernel binds them alone, so they exist on the all-to-all cores only. A buffer's device-facing slot
     // is the lowest one no buffer sharing a core with it has taken, so declaring them here, after every
     // all-core buffer, keeps each core's occupied slots a gap-free run starting at zero.
     if (c.is_post_all_gather) {
         add_dfb(spec, STATS, sizes.stats_dfb_size, c.stats_single_tile_size, c.stats_dfb_data_format, STATS_T);
         add_dfb(spec, STATS_REDUCED, sizes.stats_reduced_dfb_size, c.single_tile_size, c.dfb_data_format);
-        add_dfb(spec, VAR, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+        if (post_all_gather_reads_mean_back(c)) {
+            // One page: compute's own copy of E[x]. stats_reduced has the reader as its consumer, so
+            // compute cannot wait on or pop it. Var[x] itself never leaves the registers.
+            add_dfb(spec, MEAN_LOCAL, c.single_tile_size, c.single_tile_size, c.dfb_data_format);
+        } else {
+            // RMS norm reduces straight to E[x^2] and reads it back from here.
+            add_dfb(spec, VAR, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+        }
     }
 }
 
@@ -1140,7 +1156,9 @@ void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is
     if (c.has_beta && !c.is_pre_all_gather) {
         bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::CONSUMER);
     }
-    bind_self_loop(kernel, X, "x");
+    if (compute_uses_x(c)) {
+        bind_self_loop(kernel, X, "x");
+    }
 
     if (c.is_pre_all_gather) {
         if (c.has_b) {
@@ -1177,14 +1195,18 @@ void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is
         bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::CONSUMER);
         bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
         bind_self_loop(kernel, EX2, "ex2");
-        // The statistics reduction runs only on the cores that gather, and its three buffers are
+        // The statistics reduction runs only on the cores that gather, and its buffers are
         // placed with it.
         if (is_all_to_all_worker) {
             bind_self_loop(kernel, STATS, "stats");
-            bind_self_loop(kernel, VAR, "var");
             // The reader drains the reduced statistics to multicast them, so compute is the producer
-            // alone even though it also reads its own result back.
+            // alone. The mean it squares for the variance term comes from its own copy in mean_local.
             bind_dfb(kernel, STATS_REDUCED, "stats_reduced", m2::DFBEndpointType::PRODUCER);
+            if (post_all_gather_reads_mean_back(c)) {
+                bind_self_loop(kernel, MEAN_LOCAL, "mean_local");
+            } else {
+                bind_self_loop(kernel, VAR, "var");
+            }
         }
         return;
     }
@@ -1240,7 +1262,7 @@ void add_compute_defines(m2::KernelSpec& kernel, const SpecConfig& c, bool is_al
     if (c.use_two_stage_reduce) {
         kernel.compiler_options.defines.emplace("TWO_STAGE_REDUCE", "1");
     }
-    // The all-to-all workers read three extra runtime arguments and touch three extra buffers, so the
+    // The all-to-all workers read three extra runtime arguments and touch extra buffers, so the
     // distinction has to be visible to the preprocessor rather than to `if constexpr` alone.
     if (is_all_to_all_worker) {
         kernel.compiler_options.defines.emplace("IS_ALLGATHER_WORKER", "1");
