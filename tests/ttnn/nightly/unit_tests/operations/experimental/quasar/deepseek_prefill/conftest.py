@@ -25,6 +25,7 @@ QUASAR_DEEPSEEK_PREFILL_COPIES = (
     "moe_grouped_topk",
     "moe_hash_gate",
     "offset_cumsum",
+    "pack_scaled_fp8_kv_cache",
     "per_token_cast_back",
     "per_token_cast_to_fp8",
     "post_combine_reduce",
