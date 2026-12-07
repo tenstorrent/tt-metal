@@ -31,26 +31,25 @@ from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
 pytestmark = run_for_blackhole()
 
 _ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
-# The distributed recurrence on LoudBox with TP on either axis, and on one 4x4 prefill stage (a Galaxy
-# tray half) with its deployed layout: TP=4 on the axis-0 line, SP=4 on the axis-1 ring.
+# The distributed recurrence on LoudBox, and on one 4x4 prefill stage (a Galaxy tray half) with its deployed
+# layout: SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
 _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0",
+            id="4x4-torus-x",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0",
+            id="4x4-torus-xy",
         ),
     ],
     indirect=["mesh_device", "device_params"],
