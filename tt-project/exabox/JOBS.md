@@ -322,3 +322,5 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 259741 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 06:09:53 PST | 12-06 06:33:23 PST | COMPLETED rc=0 | t1400 scoring 1 clips |
 | 259813 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 07:29:24 PST | 12-06 07:52:10 PST | COMPLETED rc=0 | t1409 scoring 3 clips |
 | 259845 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 08:05:57 PST | 12-06 08:31:37 PST | COMPLETED rc=0 | t1409 scoring 18 clips |
+| 260611 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-06 23:41:14 PST | 12-06 23:41:21 PST | COMPLETED rc=0 | task 1417 CPU pre-check: cores, memory, python, Hugging Face reach |
+| 260694 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-07 00:58:33 PST | 12-07 01:11:58 PST | COMPLETED rc=0 | t1422 scoring 18 clips |
