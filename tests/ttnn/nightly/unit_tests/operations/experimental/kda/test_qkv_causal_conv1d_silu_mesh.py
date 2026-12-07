@@ -10,13 +10,13 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     encode_tail,
     make_actual_start,
     qkv_device_inputs,
     qkv_reference,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.recurrent_chunk_scan_test_utils import to_device
 from tests.ttnn.nightly.unit_tests.operations.experimental.kda.sequence_parallel_test_utils import (
     assert_immutable,
@@ -90,7 +90,9 @@ def test_sp_convolution_rebinds_histories(mesh_device, axis, widths, page_channe
             else:
                 expected = qkv_reference(host, history if rank == first_rank else predecessor, taps, widths)
             for golden, actual in zip(expected, got, strict=True):
-                assert_accurate(golden, actual, name=f"SP convolution rank={rank}", nrmse_threshold=0.009)
+                assert_accurate(
+                    golden, actual, name=f"SP convolution rank={rank}", nrmse_threshold=0.009, pcc_threshold=0.999
+                )
         assert_immutable(owned, before)
         current = [*owned, *outputs]
         if previous:

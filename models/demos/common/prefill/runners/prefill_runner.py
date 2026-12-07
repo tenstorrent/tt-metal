@@ -350,7 +350,6 @@ assert not (DFLASH_ENABLED and not USE_TRACE), (
 )
 
 os.environ.setdefault("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)
-os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")
 
 _shutdown = False
 
@@ -802,12 +801,13 @@ def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
 
 
 def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
-    """Metadata sent back in the D2H ack. Normally this is the metadata the rank received. On the first rank with
-    media refs, the received metadata also carries the refs and is too long for the ack, so send only the chunk
-    records, rebuilt every forward."""
-    if not (MEDIA_MAX_REFS and d2h_service is not None and runtime.config.is_first_rank):
+    """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
+    chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
+    received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
+    chunk."""
+    if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
         return sockets.metadata
-    words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32).reshape(1, 1, 1, -1)
+    words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
     # Refilling in place is safe: _socket_next's blocking metadata read already waited for the previous forward,
     # whose D2H ack read this record.
     if sockets.ack_record is not None and sockets.ack_record.is_allocated():
@@ -1474,6 +1474,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
+        "PREFILL_MEDIA_MAX_REFS": MEDIA_MAX_REFS,
         "PREFILL_MASTER_RANK": int(os.environ.get("PREFILL_MASTER_RANK", "0")),
         # Only the master rank writes it, and a rank started without it would skip the write unnoticed.
         model_descriptor.PATH_ENV: os.environ.get(model_descriptor.PATH_ENV, ""),
@@ -1493,6 +1494,24 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         f"global_env, which tt-run applies to EVERY rank. Exporting PREFILL_MANIFEST in the shell only "
         f"reaches rank 0."
     )
+
+
+def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank: int, is_first_rank: bool) -> None:
+    """Serve requests, then call the runtime's release_trace hook, also when serving raises. After a failed serve, a
+    failing hook is logged, so the serve error is the one raised."""
+
+    def release_trace():
+        getattr(runtime, "release_trace", lambda: None)()
+
+    try:
+        _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
+    except BaseException:
+        try:
+            release_trace()
+        except Exception:
+            logger.exception("[prefill] release_trace after a failed serve")
+        raise
+    release_trace()
 
 
 def main() -> None:
@@ -1574,6 +1593,7 @@ def main() -> None:
         mtp_levels=MTP_LEVELS,
         mtp_decode_levels=MTP_DECODE_LEVELS,
         forward_chunks=FORWARD_CHUNKS,
+        media_max_refs=MEDIA_MAX_REFS,
         weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
         tp_shard_kv=TP_SHARD_KV,
         sp_axis=SP_AXIS,
@@ -1598,11 +1618,7 @@ def main() -> None:
     kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     runtime.compile(kv_caches)
 
-    _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
-
-    _release_trace = getattr(runtime, "release_trace", None)
-    if _release_trace is not None:
-        _release_trace()
+    _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
 
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
     ttnn.close_mesh_device(mesh_device)

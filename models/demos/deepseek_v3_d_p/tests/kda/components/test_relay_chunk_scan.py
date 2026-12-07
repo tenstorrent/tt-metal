@@ -14,11 +14,7 @@ from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda.ops import sigmoid_gated_rms_norm_reference
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     assert_device_time,
     closed_form_tensor,
@@ -27,6 +23,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     median_device_us,
     pack_complement,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.kda.config import kimi_k3_program_config
@@ -235,7 +232,13 @@ class _Transforms:
                 nrmse_threshold=0.01,
             )
             got_carry = ttnn.to_torch(local_carry).double()
-            assert_accurate(expected_carry.float(), got_carry.float(), name=f"carry {name}", nrmse_threshold=0.03)
+            assert_accurate(
+                expected_carry.float(),
+                got_carry.float(),
+                name=f"carry {name}",
+                nrmse_threshold=0.03,
+                pcc_threshold=0.999,
+            )
             if chained_final is not None:
                 relay_error = torch.linalg.vector_norm(got_carry - expected_carry).item()
                 chain_error = torch.linalg.vector_norm(chained_final - expected_carry).item()
@@ -502,6 +505,7 @@ def test_relay_chunk_scan_applies_the_final_transition_of_a_separated_tail(mesh_
             ttnn.to_torch(local_carry),
             name=f"carry start={start} end={end} rank={rank} tp={tp}",
             nrmse_threshold=0.03,
+            pcc_threshold=0.999,
         )
     for tensor in (output, carry, final_e_tt, final_b_tt, actual_start, actual_end):
         if tensor is not None:
@@ -711,7 +715,9 @@ class _ShardedSlab:
     def assert_matches_host(self, name: str) -> None:
         for index, stored in enumerate(ttnn.get_device_tensors(self.slab)):
             rank = _rank_tp(self.mesh_device, index)[0]
-            assert_bit_identical(self.rank_heads(rank), ttnn.to_torch(stored), name=f"{name} slab, device {index}")
+            assert_equal(
+                self.rank_heads(rank), ttnn.to_torch(stored), name=f"{name} slab, device {index}", bitwise=True
+            )
 
 
 def _tensor_state_call(relay, transforms, initial: torch.Tensor, start: int, end: int | None):
@@ -750,7 +756,9 @@ def _assert_outputs(
     chunks = _rank_chunks(_sp_tp(mesh_device)[0], start, end)
     for index, (reference, local) in enumerate(zip(expected, ttnn.get_device_tensors(output), strict=True)):
         rows = 32 * chunks[_rank_tp(mesh_device, index)[0]][0]
-        assert_bit_identical(reference[:, :rows], ttnn.to_torch(local)[:, :rows], name=f"{name} output, device {index}")
+        assert_equal(
+            reference[:, :rows], ttnn.to_torch(local)[:, :rows], name=f"{name} output, device {index}", bitwise=True
+        )
 
 
 def _sharded_cases(sp_size: int) -> list[tuple[int, int, int, int | None]]:

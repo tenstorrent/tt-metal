@@ -349,6 +349,14 @@ constexpr uint32_t kMaxColGroup = 4;
 constexpr uint32_t kColGroupMinTiles = 128;
 constexpr uint32_t kColGroupFewBanksMinTiles = 48;
 
+// ROW_A_COL_B counts as A: A is the row (LLK-broadcast) operand.
+bool llk_bcast_operand_is_a(const SubtileBroadcastType subtile_broadcast_type) {
+    return subtile_broadcast_type == SubtileBroadcastType::ROW_A ||
+           subtile_broadcast_type == SubtileBroadcastType::ROW_A_COL_B ||
+           subtile_broadcast_type == SubtileBroadcastType::COL_A ||
+           subtile_broadcast_type == SubtileBroadcastType::SCALAR_A;
+}
+
 bool is_llk_bcast(
     const tt::ARCH arch,
     const SubtileBroadcastType subtile_broadcast_type,
@@ -1349,6 +1357,79 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     const bool inputs_row_major =
         CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
 
+    const tt::ARCH arch = a.device()->arch();
+    bool use_llk_bcast =
+        !inputs_row_major && CMAKE_UNIQUE_NAMESPACE::is_llk_bcast(
+                                 arch, operation_attributes.subtile_broadcast_type, a_dtype, b_dtype, fp32_dest_acc_en);
+
+    // The B2D broadcast path for BFP formats introduces rounding that EXP/EXP2
+    // amplifies beyond acceptable tolerance.
+    if (use_llk_bcast && op_has_exp) {
+        use_llk_bcast = false;
+    }
+
+    // Where op does not support LLK bcast for scalar and col broadcast
+    if (use_llk_bcast && is_where_op &&
+        (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_A ||
+         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_B ||
+         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A ||
+         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B)) {
+        use_llk_bcast = false;
+    }
+
+    // Integer relational/equality ops on UInt16 use direct SFPU comparison
+    // (LT/GT/LE/GE/EQ/NE), with DEST configured for Fp16_b accumulation
+    // (fp32_dest_acc_en is false for UInt16).  Under SCALAR broadcast the B2D
+    // datacopy unpacker writes a single u16 lane into all DEST positions; the
+    // resulting Fp16_b-tagged DEST is then read back by the SFPU comparison
+    // kernel, which interprets the integer bit pattern through the
+    // format-conversion path and corrupts the comparison result (#36217).
+    // Fall back to software broadcast for this combination - non-broadcast u16
+    // relational ops and broadcasted arithmetic u16 ops (no postprocess) are
+    // unaffected.
+    if (use_llk_bcast && a_data_format == tt::DataFormat::UInt16 && b_data_format == tt::DataFormat::UInt16 &&
+        (op_config.postprocess.has_value() ||
+         (std::holds_alternative<OpConfig::SfpuBinaryOp>(op_config.binary_op) &&
+          (std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::LT ||
+           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::GT ||
+           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::LE ||
+           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::GE ||
+           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::EQ ||
+           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::NE))) &&
+        (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A ||
+         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B)) {
+        use_llk_bcast = false;
+    }
+
+    // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources, so ROW broadcasts fall back.
+    // SCALAR takes ELWADD under an FP32 Dst, which loses NaN and -0.0, so it keeps the reader broadcast too.
+    if (use_llk_bcast && fp32_dest_acc_en) {
+        if (arch == tt::ARCH::BLACKHOLE) {
+            auto sbt = operation_attributes.subtile_broadcast_type;
+            bool falls_back =
+                (sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B ||
+                 sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
+                 sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A);
+            if (falls_back) {
+                use_llk_bcast = false;
+            }
+        }
+    }
+
+    // SFPU LLK-broadcast kernels unpack straight into DEST; a pre-activation's bf16 pack would lose NaN and -0.0.
+    const bool llk_bcast_is_a =
+        CMAKE_UNIQUE_NAMESPACE::llk_bcast_operand_is_a(operation_attributes.subtile_broadcast_type);
+    if (use_llk_bcast && is_sfpu_op) {
+        const auto activations =
+            compute_kernel_defines.find(llk_bcast_is_a ? "PROCESS_LHS_ACTIVATIONS(i)" : "PROCESS_RHS_ACTIVATIONS(i)");
+        if (activations != compute_kernel_defines.end() && !activations->second.empty()) {
+            use_llk_bcast = false;
+        }
+    }
+
+    // SFPU and where LLK-broadcast kernels unpack the broadcast operand straight into DEST, without c_5/c_6.
+    const bool needs_bcast_staging_cb = !(use_llk_bcast && (is_sfpu_op || is_where_op));
+
     // CB: a (c_0)
     {
         uint32_t a_num_pages = a_num_tiles_per_shard.value_or(2);
@@ -1411,10 +1492,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         });
     }
 
-    if (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_A ||
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_A_COL_B ||
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_A ||
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A) {
+    if (needs_bcast_staging_cb && (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_A ||
+                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_A_COL_B ||
+                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_A ||
+                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A)) {
         desc.cbs.push_back(CBDescriptor{
             .total_size = a_single_tile_size * 2,
             .core_ranges = all_device_cores,
@@ -1425,10 +1506,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
             }}},
         });
     }
-    if (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B ||
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B_COL_A ||
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_B ||
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B) {
+    if (needs_bcast_staging_cb && (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B ||
+                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B_COL_A ||
+                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_B ||
+                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B)) {
         desc.cbs.push_back(CBDescriptor{
             .total_size = b_single_tile_size * 2,
             .core_ranges = all_device_cores,
@@ -1573,72 +1654,13 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
 
     compute_kernel_defines["BCAST_INPUT"] = kernel_config.bcast_input_str();
 
-    const tt::ARCH arch = a.device()->arch();
-    bool use_llk_bcast =
-        !inputs_row_major && CMAKE_UNIQUE_NAMESPACE::is_llk_bcast(
-                                 arch, operation_attributes.subtile_broadcast_type, a_dtype, b_dtype, fp32_dest_acc_en);
-
-    // The B2D broadcast path for BFP formats introduces rounding that EXP/EXP2
-    // amplifies beyond acceptable tolerance.
-    if (use_llk_bcast && op_has_exp) {
-        use_llk_bcast = false;
-    }
-
-    // Where op does not support LLK bcast for scalar and col broadcast
-    if (use_llk_bcast && is_where_op &&
-        (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_A ||
-         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_B ||
-         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A ||
-         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B)) {
-        use_llk_bcast = false;
-    }
-
-    // Integer relational/equality ops on UInt16 use direct SFPU comparison
-    // (LT/GT/LE/GE/EQ/NE), with DEST configured for Fp16_b accumulation
-    // (fp32_dest_acc_en is false for UInt16).  Under SCALAR broadcast the B2D
-    // datacopy unpacker writes a single u16 lane into all DEST positions; the
-    // resulting Fp16_b-tagged DEST is then read back by the SFPU comparison
-    // kernel, which interprets the integer bit pattern through the
-    // format-conversion path and corrupts the comparison result (#36217).
-    // Fall back to software broadcast for this combination - non-broadcast u16
-    // relational ops and broadcasted arithmetic u16 ops (no postprocess) are
-    // unaffected.
-    if (use_llk_bcast && a_data_format == tt::DataFormat::UInt16 && b_data_format == tt::DataFormat::UInt16 &&
-        (op_config.postprocess.has_value() ||
-         (std::holds_alternative<OpConfig::SfpuBinaryOp>(op_config.binary_op) &&
-          (std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::LT ||
-           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::GT ||
-           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::LE ||
-           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::GE ||
-           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::EQ ||
-           std::get<OpConfig::SfpuBinaryOp>(op_config.binary_op) == OpConfig::SfpuBinaryOp::NE))) &&
-        (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A ||
-         operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B)) {
-        use_llk_bcast = false;
-    }
-
-    // On Blackhole, the B2D datacopy path (MOVB2D) has a known issue in FP32 dest
-    // accumulation mode with non-32-bit source formats (BH Issue #449).  SCALAR and
-    // ROW broadcasts use MOVB2D, which produces corrupted results when
-    // fp32_dest_acc_en is true.  COL broadcast is unaffected because it uses ELWADD
-    // instead of MOVB2D.  Fall back to the software-broadcast path for the affected
-    // broadcast types on Blackhole when FP32 dest accumulation is active.
-    if (use_llk_bcast && fp32_dest_acc_en) {
-        if (arch == tt::ARCH::BLACKHOLE) {
-            auto sbt = operation_attributes.subtile_broadcast_type;
-            bool uses_movb2d =
-                (sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B ||
-                 sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
-                 sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A);
-            if (uses_movb2d) {
-                use_llk_bcast = false;
-            }
-        }
-    }
-
     if (use_llk_bcast) {
         CMAKE_UNIQUE_NAMESPACE::overwrite_compute_kernel_name_and_defines(
             compute_kernel, operation_attributes.subtile_broadcast_type, compute_kernel_defines, is_where_op);
+        // These SFPU ops mishandle exact -0.0 / subnormal inputs; feed them +0.0 instead.
+        const bool flush_zeros =
+            op_type == BinaryOpType::ATAN2 || op_type == BinaryOpType::POWER || op_type == BinaryOpType::XLOGY;
+        compute_kernel_defines["BCAST_FLUSH_ZEROS"] = flush_zeros ? "1" : "0";
         reader_defines["BCAST_LLK"] = "1";
     } else {
         reader_defines["BCAST_LLK"] = "0";

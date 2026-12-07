@@ -3,8 +3,8 @@
 //
 // Types for the standalone fused_recurrent_gated_delta_rule ttnn op.
 // Algorithm: flash-linear-attention `naive_recurrent_gated_delta_rule` (the recurrent form the
-// vLLM `fused_sigmoid_gating_delta_rule_update` implements). One Tensix core per head walks the
-// T token axis sequentially, holding the recurrent state S [K,V] on-core.
+// vLLM `fused_sigmoid_gating_delta_rule_update` implements). One Tensix core per unit (a V-slice of a head) walks
+// the T token axis sequentially, holding its slice of the recurrent state S [K,V] on-core.
 //
 // Per token t (S = state, g_t log-decay, beta_t gate, q pre-scaled + L2-normed, k L2-normed):
 //   S      <- exp(g_t) * S                 (scalar decay)
@@ -25,7 +25,11 @@ struct FusedRecurrentGatedDeltaRuleParams {
     uint32_t B;        // batch rows of the call
     uint32_t H;        // key heads; value head hv reads key head hv / (HV / H)
     uint32_t HV;       // value heads
-    uint32_t BH;       // B * HV  (one Tensix core per head)
+    uint32_t BH;       // B * HV
+    // The geometry (kernels/fused_recurrent_gdn_units.hpp): BH * num_slices units on num_cores cores.
+    uint32_t num_slices;      // NV: V-slices per head
+    uint32_t units_per_core;  // the most units a core runs
+    uint32_t num_cores;       // C
     uint32_t T;        // number of tokens processed sequentially per head
     uint32_t key_dim;  // K (multiple of 32)
     uint32_t val_dim;  // V (multiple of 32)
