@@ -8,6 +8,8 @@ means task 1369. Every arm here sends MINIMAX_H3_PROMPT_KEYFRAMES=0, as serving 
   eu   one pass of 8 Euler forwards at full size (what serving sends for a Mystic start-picture job).
   2m   A: arm 2p with MINIMAX_H3_LOWRES_SCALE=5/6 (the small pass at 1120x640, latent 40x70).
   2k   B1: arm 2p with MINIMAX_H3_FIRST_LATENT_HOLD=1 (the start picture's latent held in every forward).
+  2j   B6: arm 2p with MINIMAX_H3_FIRST_LATENT_HOLD=small (the hold in the small pass's forwards only; label v1ts,
+       the tree of the task branch's commit 7c2391aefdba).
   2f   B2: arm 2p with the clean full-size encode of the start picture put back at latent frame 0 of the upscaled
        latent before the refine (done in this driver's hand-off hook; the tree has no such switch).
   Every two-pass arm records how far latent frame 0 of the hand-off is from that clean encode (handoff_first_latent).
@@ -127,8 +129,8 @@ ARMS = {"eu": "euler", "2p": "lcm", "2e": "euler",  # task 1271: 2e = the two-pa
         "2b": "euler", "2q": "lcm", "se": "euler", "sl": "lcm",  # task 1317: bicubic two-pass arms, one-pass small arms
         "lc": "lcm", "me": "euler", "ml": "lcm",
         "sh": "euler", "2h": "euler", "2a": "euler", "2l": "lcm",
-        "2m": "lcm", "2k": "lcm", "2f": "lcm", "2d": "lcm", "2s": "lcm", "2t": "lcm"}  # task 1431; task 1324: one pass at full size under LCM; one pass at 1120x640
-TWO = ("2p", "2e", "2b", "2q", "2h", "2a", "2l", "2m", "2k", "2f", "2d", "2s", "2t")
+        "2m": "lcm", "2k": "lcm", "2f": "lcm", "2d": "lcm", "2s": "lcm", "2t": "lcm", "2j": "lcm"}  # task 1431; task 1324: one pass at full size under LCM; one pass at 1120x640
+TWO = ("2p", "2e", "2b", "2q", "2h", "2a", "2l", "2m", "2k", "2f", "2d", "2s", "2t", "2j")
 SMALL = ("se", "sl", "me", "ml", "sh")  # one pass at a small pass's size from the small pass's inputs (task 1324: me, ml)
 UPSCALE = {"2b": "bicubic", "2q": "bicubic"}  # the other two-pass arms: learned
 USHOT = ()  # task 1431: no decode of the hand-off latent
@@ -137,13 +139,13 @@ DENOISE_OF = {"2d": "0.5"}  # the refine's denoise (policy: above 0 and at most 
 STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
 HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
 PUTBACK = ("2f",)  # the clean full-size start-picture latent put back at latent frame 0 before the refine
-HOLD, HOLD_FULL = ("sh", "2h", "2k"), ("2a", "2l")  # task 1431: the clean-keyframe switch; the first-latent hold  # the learned two-pass arms also decode their hand-off latent (the rule's U)
+HOLD, HOLD_FULL, HOLD_SMALL = ("sh", "2h", "2k"), ("2a", "2l"), ("2j",)  # task 1431: the clean-keyframe switch; the first-latent hold  # the learned two-pass arms also decode their hand-off latent (the rule's U)
 SMALL_SIZE, SMALL_LATENT, FULL_LATENT = (896, 512), (32, 56), (48, 84)  # (width, height); latent (height, width)
 MID_SIZE, MID_LATENT = (1120, 640), (40, 70)  # task 1324, rule addition A1: the candidate size, 5/6 of the full size
 SIZE_OF = {"se": (SMALL_SIZE, SMALL_LATENT), "sl": (SMALL_SIZE, SMALL_LATENT), "me": (MID_SIZE, MID_LATENT), "ml": (MID_SIZE, MID_LATENT),
            "sh": (SMALL_SIZE, SMALL_LATENT)}  # fmt: skip
 FAMILY = {**{a: "two" for a in TWO}, "se": "small", "sl": "small", "me": "mid", "ml": "mid", "lc": "eu",
-          "sh": "smallh", "2h": "twoh", "2a": "twoa", "2l": "twoa", "2m": "twom", "2k": "twoh", "2s": "twos"}  # arms that share compiled shapes
+          "sh": "smallh", "2h": "twoh", "2a": "twoa", "2l": "twoa", "2m": "twom", "2k": "twoh", "2s": "twos", "2j": "twoj"}  # arms that share compiled shapes
 REFINE = 3
 # task 1106's L1344 (task 1104's request): the card's recipe as one request; MINIMAX_H3_LOWRES_STEPS = the forwards
 TWO_PASS = {"MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_REFINE_STEPS": str(REFINE), "MINIMAX_H3_LOWRES_UPSCALE": "learned"}
@@ -242,7 +244,7 @@ def _sha(path):
 def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
     # task 1260: -w2 a second warm-up, -c1..-c4 the clips of a chain
-    m = re.fullmatch(r"(ex4|ex1|ex2)(s|fl)-10-f(3|4|6|8)(?:r(2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t)-s(\d+)(-w2?|-wr|-c[1-4])?", token)
+    m = re.fullmatch(r"(ex4|ex1|ex2)(s|fl)-10-f(3|4|6|8)(?:r(2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t|2j)-s(\d+)(-w2?|-wr|-c[1-4])?", token)
     assert m, f"bad plan token {token}"
     case, shape, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), m.group(5), int(m.group(6))
     refine = int(m.group(4) or REFINE)
@@ -547,6 +549,8 @@ def test_t1431(mesh_device):
             env["MINIMAX_H3_FIRST_LATENT_HOLD"] = "1"
         if c["arm"] in HOLD_FULL:
             env["MINIMAX_H3_FIRST_LATENT_HOLD"] = "full"
+        if c["arm"] in HOLD_SMALL:
+            env["MINIMAX_H3_FIRST_LATENT_HOLD"] = "small"
         (w, h), lat = SIZE_OF[c["arm"]] if small_arm else ((WIDTH, HEIGHT), FULL_LATENT)
         ran_forwards = forwards + (c["refine"] if two else 0)
         for k in REQUEST_KEYS:
@@ -639,7 +643,12 @@ def test_t1431(mesh_device):
                                           and any(block in k["rows"] for k in calls)
                                           and not any(2 * block in k["rows"] for k in calls)):
             warnings.append(f"arm A: the keyframe blocks are not 2 x {full_block} and {block} rows: {[k['rows'] for k in calls]}")
-        if c["arm"] not in HOLD + HOLD_FULL and any(n in k["rows"] for k in calls for n in (2 * block, 2 * full_block)):
+        # arm 2j (B6): the low-res stage's block is doubled, the full-size request's is single
+        if c["arm"] in HOLD_SMALL and not (any(2 * block in k["rows"] for k in calls)
+                                           and any(full_block in k["rows"] for k in calls)
+                                           and not any(2 * full_block in k["rows"] for k in calls)):
+            warnings.append(f"arm 2j: the keyframe blocks are not 2 x {block} and {full_block} rows: {[k['rows'] for k in calls]}")
+        if c["arm"] not in HOLD + HOLD_FULL + HOLD_SMALL and any(n in k["rows"] for k in calls for n in (2 * block, 2 * full_block)):
             warnings.append(f"an arm without the hold shows a doubled keyframe block: {[k['rows'] for k in calls]}")
         rec["warnings"] = warnings
         if error is not None:

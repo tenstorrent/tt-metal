@@ -31,9 +31,9 @@ import measure1324 as m  # noqa: E402  (search at +-24 px, seconds, the export's
 
 TOOLS = {"perframe": "/home/smarton/chat-run/perframe.py", "bands": "/home/smarton/chat-run/bands.py"}
 BG = ROOT + "/t990/bgstab.py"
-NAME = re.compile(r"^(v1t[bc]?|mysb?)-ex4s-10-f8-(2p|lc|eu|2m|2k|2f|2d|2s|2t)-s(\d+)$")
-MODEL = {"v1t": "ErosMax", "v1tb": "ErosMax", "v1tc": "ErosMax", "mys": "Mystic", "mysb": "Mystic"}
-ARM = {"2p": "S", "lc": "P", "eu": "E", "2m": "A", "2k": "B1", "2f": "B2", "2d": "B3", "2s": "B4", "2t": "B5"}
+NAME = re.compile(r"^(v1t[bcs]?|mysb?)-ex4s-10-f8-(2p|lc|eu|2m|2k|2f|2d|2s|2t|2j)-s(\d+)$")
+MODEL = {"v1t": "ErosMax", "v1tb": "ErosMax", "v1tc": "ErosMax", "v1ts": "ErosMax", "mys": "Mystic", "mysb": "Mystic"}
+ARM = {"2p": "S", "lc": "P", "eu": "E", "2m": "A", "2k": "B1", "2f": "B2", "2d": "B3", "2s": "B4", "2t": "B5", "2j": "B6"}
 LONG = {"S": "two passes as served: 8 LCM at 896x512, learned upscaler, 3 LCM at 1344x768",
         "P": "one pass, 8 LCM forwards at 1344x768 (control)",
         "E": "one pass, 8 Euler forwards at 1344x768 (how serving renders Mystic)",
@@ -42,7 +42,8 @@ LONG = {"S": "two passes as served: 8 LCM at 896x512, learned upscaler, 3 LCM at
         "B2": "S with a fresh full-size encode of the start picture put back before the refine",
         "B3": "S with the refine's denoise at 0.5 instead of 0.3 (MINIMAX_H3_REFINE_DENOISE=0.5)",
         "B4": "S with the small pass at 1/2 size (672x384, MINIMAX_H3_LOWRES_SCALE=1/2)",
-        "B5": "S with 12 small forwards instead of 8 (MINIMAX_H3_LOWRES_STEPS=12)"}  # fmt: skip
+        "B5": "S with 12 small forwards instead of 8 (MINIMAX_H3_LOWRES_STEPS=12)",
+        "B6": "S with the start picture's latent held in the small pass's forwards only (MINIMAX_H3_FIRST_LATENT_HOLD=small, commit 7c2391aefdba)"}  # fmt: skip
 SEEDS = (44, 42, 43)
 W, H = m.W, m.H
 WIN = {"fur": (100, 330, 320, 240), "sign": (1150, 300, 192, 192), "leaves": (0, 270, 192, 192)}
@@ -351,9 +352,9 @@ def do_table(model):
         if d["model"] != model:
             continue
         # S of a later job (label ...b) is a repeat of S: kept beside as S' and not used as the base
-        arm = {"b": "S'", "c": "S''"}.get(d["label"][-1], "S") if d["arm"] == "S" else d["arm"]  # label ...c: the third job's repeat
+        arm = {"b": "S'", "c": "S''", "s": "S'''"}.get(d["label"][-1], "S") if d["arm"] == "S" else d["arm"]  # label ...c: the third job's repeat
         R[(arm, d["seed"])] = d
-    arms = [a for a in ("S", "S'", "S''", "P", "E", "A", "B1", "B2", "B3", "B4", "B5") if any(k[0] == a for k in R)]
+    arms = [a for a in ("S", "S'", "S''", "S'''", "P", "E", "A", "B1", "B2", "B3", "B4", "B5", "B6") if any(k[0] == a for k in R)]
     seeds = [s for s in SEEDS if ("S", s) in R]
     CTL = "P" if any(k[0] == "P" for k in R) else "E"  # Mystic has no P clips: dense E stands in P's place (RULE Addendum 4)
     out, verdict, L = {"model": model, "arms": {}}, {}, []
@@ -459,7 +460,7 @@ def do_table(model):
     L.append("")
     L.append("Verdict lines of the rule (arm against S; R1 against P of the same seed)")
     for a in arms:
-        if a in ("S", "S'", "S''", "P", "E"):
+        if a in ("S", "S'", "S''", "S'''", "P", "E"):
             continue
         se, v = out["arms"][a]["seeds"], {}
         ok = [s for s in seeds if s in se]

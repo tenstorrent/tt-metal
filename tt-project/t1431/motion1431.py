@@ -108,19 +108,24 @@ def do_grid():
 
 
 def do_scene(tag, label, dense, seeds):
+    # T1431_SCENE_BASE: the label of an earlier job that holds S and the dense clip; T1431_SCENE_B: the token read
+    # in the B1 column (2j = MINIMAX_H3_FIRST_LATENT_HOLD=small, the rule's B6)
+    base, tok_b = os.environ.get("T1431_SCENE_BASE", label), os.environ.get("T1431_SCENE_B", "2k")
+    hold = {"2k": "1", "2j": "small"}.get(tok_b, "?")
     src = OUT / label
-    arms = ARMS + ((ms.ARM[dense], dense),)
+    arms = (("S", "2p"), ("B1", tok_b), (ms.ARM[dense], dense))
     for d in ("clips", "look"):
         (X / d).mkdir(parents=True, exist_ok=True)
     res, pairs, lines = {}, [], []
     for seed in seeds:
-        names = {a: f"{label}-ex2s-10-f8-{tok}-s{seed}" for a, tok in arms}
-        if not all((src / f"{n}.json").exists() for n in names.values()):
+        names = {a: f"{label if a == 'B1' else base}-ex2s-10-f8-{tok}-s{seed}" for a, tok in arms}
+        if not all((OUT / n.split("-")[0] / f"{n}.json").exists() for n in names.values()):
             print(f"scene: seed {seed} lacks an arm under {src}, left out", flush=True)
             continue
         row, sheet = {}, []
         for a, name in names.items():
             t0 = time.time()
+            src = OUT / name.split("-")[0]
             rec = json.loads((src / f"{name}.json").read_text())
             mp4 = X / "clips" / f"{name}.mp4"
             mp4 = mp4 if mp4.exists() else ms.export(src, name, rec, src / f"{name}.yuv")
@@ -152,7 +157,7 @@ def do_scene(tag, label, dense, seeds):
                               "swim_dense": (r.get("dense") or {}).get("swim_mean"), "swim_arm": (r.get("arm") or {}).get("swim_mean")}  # fmt: skip
     dn = ms.ARM[dense]
     lines.append(f"{tag}, motion scene ex2 (beach bar, the man breathes and turns), 10 s 1344x768, start-picture job; "
-                 f"S two passes as served, B1 = S + MINIMAX_H3_FIRST_LATENT_HOLD=1, {dn} dense one pass; "
+                 f"S two passes as served, B1 = S + MINIMAX_H3_FIRST_LATENT_HOLD={hold} (token {tok_b}), {dn} dense one pass; "
                  f"written {time.strftime('%Y-%m-%d %H:%M PST', time.gmtime(time.time() - 8 * 3600))}")  # fmt: skip
     lines.append("seed arm  m2 mean |frame - previous|: whole clip | frames 1-4 | frames 5-8 (share of S)   "
                  "per frame t1..t12   m5 kept_min (25/50/75/100 %)   m4 s/clip   same noise as S")
@@ -277,11 +282,13 @@ def do_copies(tag, cells):
                 f"first of 13-end: {b[:8] or '-'}  [{name}]"
             )
             print(lines[-1], flush=True)
-        if "S" in res[cell] and "B1" in res[cell]:
-            s_, b_ = res[cell]["S"], res[cell]["B1"]
+        for b in ("B1", "B6"):
+            if "S" not in res[cell] or b not in res[cell]:
+                continue
+            s_, b_ = res[cell]["S"], res[cell][b]
             ok = len(b_["early"]) <= len(s_["early"]) + 1 and len(b_["late"]) <= len(s_["late"]) + 1
-            res[cell]["pass"] = ok
-            lines.append(f"  {cell} m6 B1 against S: {'pass' if ok else 'MISS'}")
+            res[cell]["pass" if b == "B1" else f"pass_{b}"] = ok
+            lines.append(f"  {cell} m6 {b} against S: {'pass' if ok else 'MISS'}")
     (X / f"rows-copies-{tag}.txt").write_text("\n".join(lines) + "\n")
     (X / f"rows-copies-{tag}.json").write_text(json.dumps(res, indent=1))
     print("\n".join(lines[-len(cells):]))

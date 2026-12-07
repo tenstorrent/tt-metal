@@ -26,6 +26,7 @@ POSTS=
 CAP=${T1431_CAP:-6}
 NEWG=${T1431_NEWG:-not stated}
 SHA=$(cat $R/tree-74d30a3909cd/COMMIT); RUN=run1431.sh; TREE="the ltx-rt tip"
+[ "$LABEL" != v1ts ] || { SHA=$(cat $R/tree-7c2391aefdba/COMMIT); TREE="the task branch's commit"; }
 LINK="[task #1431](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1431)"
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true

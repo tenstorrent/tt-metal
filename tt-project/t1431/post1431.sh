@@ -29,7 +29,7 @@ if [ "$L" = v1td ]; then
   echo "POST1431 $L: scene seeds ${S3#,} -> $T/rows-motion-$L.txt; near-copy count -> $T/rows-copies-ErosMax-motion.txt (rc $rc)"
   exit $rc
 fi
-case "$L" in v1t | v1tb | v1tc) M=ErosMax ;; mys | mysb) M=Mystic ;; *) echo "POST1431 unknown label $L"; exit 3 ;; esac
+case "$L" in v1t | v1tb | v1tc | v1ts) M=ErosMax ;; mys | mysb) M=Mystic ;; *) echo "POST1431 unknown label $L"; exit 3 ;; esac
 [ -d "$O" ] || { echo "POST1431 no folder $O"; exit 3; }
 # while a job of this task is on the device this waits (at most 20 minutes): its load is kept out of that job's
 # seconds per clip (R8 reads them)
@@ -49,6 +49,22 @@ if [ -z "${T1431_NONOTE:-}" ]; then
   sd=$(head -1 "$T/rows-$M.txt" | sed -n 's/.*seeds \([0-9 ]*\);.*/\1/p')
   msg="ROWS head-dip $M auto (1/1): automatic, after job label $L, not yet read by the worker of [task #1431](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1431). R1 dip D, px down in frames 1-8, seeds $sd (raw export | lossless | against the start picture):$r1 Verdict lines:${vd:- none yet} Table: $T/rows-$M.txt"
   if [ -n "${T1431_NOTE_DRY:-}" ]; then printf '%s\n' "$msg" | head -c 1090; echo; else ttp note "$(printf '%s' "$msg" | head -c 1090)" > /dev/null 2>&1 || true; fi
+fi
+if [ "$L" = v1ts ]; then
+  # arm B6 (token 2j, MINIMAX_H3_FIRST_LATENT_HOLD=small) on the motion scene, against job v1td's S, B1 and dense
+  # clips of the same start noise: the near-copy count (m6), then the scene rows (m1-m5) with B6 in the B1 column.
+  C=; S3=
+  for s in 44 43 42; do
+    [ -s "$O/$L-ex2s-10-f8-2j-s$s.json" ] || continue
+    C="$C ErosMotion-s$s:S=v1td-ex2s-10-f8-2p-s$s,B1=v1td-ex2s-10-f8-2k-s$s,B6=$L-ex2s-10-f8-2j-s$s,P=v1td-ex2s-10-f8-lc-s$s"; S3="$S3,$s"
+  done
+  if [ -n "$C" ]; then
+    "$PY" -I "$D/motion1431.py" copies ErosMax-motion-small $C > "$T/copies-ErosMax-motion-small.log" 2>&1 ||
+      echo "POST1431 $L copies: failed ($(tail -1 "$T/copies-ErosMax-motion-small.log" | cut -c1-200))"
+    T1431_SCENE_BASE=v1td T1431_SCENE_B=2j "$PY" -I "$D/motion1431.py" scene ErosMax-small $L lc "${S3#,}" > "$T/scene-ErosMax-small.log" 2>&1 ||
+      echo "POST1431 $L scene: failed ($(tail -1 "$T/scene-ErosMax-small.log" | cut -c1-200))"
+    echo "POST1431 $L: near-copy count -> $T/rows-copies-ErosMax-motion-small.txt; scene rows (B6 in the B1 column) -> $T/rows-motion-$L.txt"
+  fi
 fi
 ttp progress report result --key "post-$L-$n" "task 1431 post step $L: $n clips measured, table $T/rows-$M.txt" > /dev/null 2>&1 || true
 exit 0

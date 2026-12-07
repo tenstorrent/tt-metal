@@ -5,7 +5,7 @@
 # (drive_t1431.py), kept as lossless yuv420p frames. Rule: /home/smarton/fasth3/private/head-dip/RULE.txt.
 # A copy of task #1369's run1369.sh. Tree: the ltx-rt tip 74d30a3909cd, taken from git by prep1431.sh; the build is
 # task 1140's worktree t1140-land (its C++ sources match the tree); weights and kernel caches staged by prep1431.sh.
-#   labels  v1t, v1tb, v1tc, v1td   the ErosMax file /home/sulphur/models/v1/v1t.safetensors
+#   labels  v1t, v1tb, v1tc, v1td, v1ts (v1ts on the tree of commit 7c2391aefdba)   the ErosMax file /home/sulphur/models/v1/v1t.safetensors
 #           mys, mysb   the Mystic 0.25 file /home/sulphur/models/v1/v1tm025.safetensors
 # Load switches, as serving sets them for these modes (sulphur ltx_server/h3.py at github/main d0dc070d2):
 # H3_SOL_ATTN=0, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_AGMM_MODE=balanced, MINIMAX_H3_FF_UP_MM_FIDELITY=lofi,
@@ -17,6 +17,7 @@
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
 SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0
+[ "$LABEL" != v1ts ] || SHA=7c2391aefdbadc5c8fdc0aae2983635be1c6ef38  # label v1ts: the task branch's commit with MINIMAX_H3_FIRST_LATENT_HOLD=small (arm 2j)
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1431; D=$P/t1431
 [ ! -s "$D/plan-$LABEL.txt" ] || { PLAN=$(sed -n 1p "$D/plan-$LABEL.txt"); OPT=$(sed -n 2p "$D/plan-$LABEL.txt"); }  # a plan set after the submit: a queued job keeps its place
@@ -27,6 +28,8 @@ W=$R/tree-${SHA:0:12}
 want=$(cat $W/COMMIT 2>/dev/null); [ "$want" = "$SHA" ] || { echo "T1431_INPUT no tree copy of $SHA at $W"; exit 3; }
 grep -q '^FIRST_LATENT_HOLD_ENV = ' $W/models/tt_dit/pipelines/minimax_h3/policy.py ||
   { echo "T1431_INPUT the tree copy at $W has no first-latent hold switch"; exit 3; }
+[ "$LABEL" != v1ts ] || grep -q '^def full_size_keyframe_anchors' $W/models/tt_dit/pipelines/minimax_h3/policy.py ||
+  { echo "T1431_INPUT the tree copy at $W has no small-pass hold"; exit 3; }
 git -C $B diff --quiet $want -- ttnn tt_metal || { echo "T1431_INPUT build worktree sources differ from $want"; exit 3; }
 git -C $B diff --quiet $BUILD $want -- ttnn tt_metal ':!ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels' || { echo "T1431_INPUT the build $BUILD differs from $want outside kernels"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
@@ -48,7 +51,7 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
-v1t | v1tb | v1tc | v1td) STEM=v1t; DRIVER=$D/drive_t1431.py; CASES=$R/cases.json ;;
+v1t | v1tb | v1tc | v1td | v1ts) STEM=v1t; DRIVER=$D/drive_t1431.py; CASES=$R/cases.json ;;
 mys | mysb) STEM=v1tm025; DRIVER=$D/drive_t1431.py; CASES=$R/cases.json ;;
 *) echo "T1431_INPUT unknown label $LABEL"; exit 2 ;;
 esac
