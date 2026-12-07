@@ -69,8 +69,8 @@ MODES = ("untraced", "traced")
 # traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
 # subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
-# the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
-# LoudBox by the Galaxy 8x4 ratios.
+# the SC1 high-power legs. GLM-5.3 Galaxy 4x4 and K3.1 Galaxy 4x4 subtorus: estimates scaled from one Galaxy. LoudBox:
+# estimates from a dev LoudBox, scaled by the K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced).
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.19, 1.82, 5.78, 5.47),
@@ -88,10 +88,10 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.32, 1.10, 1.35, 1.14),
     },
     "LoudBox": {
-        # Mean across three runs with a populated, seeded synthetic prefix.
-        "kimi_k3_1": (1.89, 1.69, 3.17, 3.01),
-        "glm_5_3": (2.00, 1.52, 3.00, 2.68),
-        "glm_5_3-no_indexer": (1.30, 1.22, 1.90, 1.62),
+        # With a populated, seeded synthetic prefix.
+        "kimi_k3_1": (1.83, 1.71, 3.23, 3.13),
+        "glm_5_3": (1.68, 1.48, 3.02, 2.84),
+        "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
     },
 }
 # Cases whose run-to-run spread on CI exceeds MARGIN[mode]: (case, box, scenario, mode) -> margin. GLM-5.3 shared layer,
