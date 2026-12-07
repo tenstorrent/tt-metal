@@ -68,7 +68,8 @@ NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's subm
 
 def _free_host_copies():
     """host RAM: every Matvec stage keeps its quantized weights on the host (wq, [K, N] fp32 per chip: only the mk
-    tests' reference uses them; with the weight cache they are copies of zero placeholders), ~9.6 GB per decode stack
+    tests' reference uses them; with the weight cache they are copies of zero placeholders) and its setup input (w;
+    the LM head's fp32 vocab slices: 2 GB), ~11.6 GB per decode stack
     (probe_bucket_mem: B 8 stack 18 GB RSS, each bucket stack +13-18 GB; served max 32 with 6 stacks was OOM-killed).
     Dropped once a stack is built, then the freed heap is handed back to the OS. QWEN4_KEEP_HOST_WQ=1 keeps them."""
     if os.environ.get("QWEN4_KEEP_HOST_WQ", "0") == "1":
@@ -79,8 +80,11 @@ def _free_host_copies():
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.matvec import Matvec
 
     for o in gc.get_objects():
-        if isinstance(o, Matvec) and getattr(o, "wq", None):
-            o.wq = None
+        if isinstance(o, Matvec):
+            if getattr(o, "wq", None):
+                o.wq = None
+            if isinstance(getattr(o, "w", None), (list, tuple)):  # the setup's input (the LM head's: 2 GB fp32)
+                o.w = None
     gc.collect()
     try:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
