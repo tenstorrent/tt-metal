@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """task 1446: read Quad's and tt-buddy's status files (read only) for one Beanfield box before a render starts there.
 python3 -I boxok1446.py ALIAS -> one line 'ok: ...' (exit 0) or 'wait: ...' (exit 3) with the rows read.
-wait: a file is unreadable, the box is in neither file, Quad's row is not free and names a tray test, soak or stream,
+wait: a file is unreadable, the box is in neither file, Quad's row is not free (any Quad run: a smoke too),
 or the free-boxes entry has blockers, is on the never list, or is not free for a soak, tray test, stream or worker."""
 import csv
 import json
@@ -20,8 +20,8 @@ try:
         seen += 1
         quad, what = (row.get("quad") or ""), (row.get("what") or "")
         parts.append("tsv [quad=%s; what=%s; others_device_ok=%s; updated=%s]" % (quad[:60], what[:160], (row.get("others_device_ok") or "")[:120], (row.get("updated") or "")[:40]))
-        if not quad.lower().startswith("free") and re.search(r"tray|soak|stream", quad + " " + what, re.I):
-            wait.append("Quad's row is not free and names a tray test, soak or stream")
+        if not quad.lower().startswith("free"):  # any Quad run (smoke, plain run, tray test, soak, stream) keeps us off
+            wait.append("Quad's row is not free (%s)" % (what[:60] or quad[:60]))
     else:
         parts.append("tsv [no row]")
 except Exception as e:  # noqa: BLE001
