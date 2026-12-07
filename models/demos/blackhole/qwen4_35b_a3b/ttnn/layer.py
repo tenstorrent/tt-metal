@@ -534,7 +534,19 @@ class FileExperts(es.StockExperts):
     ``from_torch`` weight uploads for ``to_device``).  The converter packs with ring 8: asserted against the live chip.
     """
 
-    def __init__(self, mesh, geo, unit: Unit, chip: int, *, math_fidelity=ttnn.MathFidelity.HiFi4, ohsd: int = 8):
+    def __init__(
+        self,
+        mesh,
+        geo,
+        unit: Unit,
+        chip: int,
+        *,
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        ohsd: int = 8,
+        stream_only: bool = False,
+    ):
+        """``stream_only`` (K2 ``QWEN4_MOE_STREAM_ONLY``): the moe_compute weights are NOT uploaded (the stream path holds the only copy of the routed experts: no
+        second 4.2 GB / chip); ``block_fused`` / ``block`` of this object must not run."""
         from ttnn.experimental.moe_compute_utils import (
             auto_output_width_shard_dim,
             get_weight_core_shard_maps,
@@ -553,8 +565,11 @@ class FileExperts(es.StockExperts):
         meta = unit.entry("experts_w0_w1")["meta"]
         assert self.ring == meta["ring"] == 8, f"live ring {self.ring} != converter ring {meta['ring']}"
         w01_cfg, w2_cfg, _, _ = get_weight_mem_configs(1, e, h, n, w01_map, w2_map, dram_crs, has_bias=False)
-        self.tt_w01 = ttnn.to_device(unit.host("experts_w0_w1", chip), mesh, memory_config=w01_cfg)
-        self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
+        if stream_only:
+            self.tt_w01 = self.tt_w2 = None
+        else:
+            self.tt_w01 = ttnn.to_device(unit.host("experts_w0_w1", chip), mesh, memory_config=w01_cfg)
+            self.tt_w2 = ttnn.to_device(unit.host("experts_w2", chip), mesh, memory_config=w2_cfg)
         mapping = torch.ones(1, geo.global_experts, dtype=torch.int32)
         mapping[0, geo.local_lo : geo.local_lo + e] = 0
         if (
@@ -621,6 +636,19 @@ def block_weights_from_files(cfg, unit: Unit, chip: int) -> mb.BlockWeights:
     return mb.BlockWeights(bf(unit.torch("router", chip).float().t()), bf(gate), bf(up), bf(down), bf(sg))
 
 
+def stream_weights_from_files(unit: Unit, chip: int, geo) -> tuple:
+    """The chip's routed experts for the K2 stream path as (w0, w1 ``[E, H, I]``, w2 ``[E, I, H]``) bf16: the converter's moe_compute-packed bfp4 files, unpacked
+    (``convert.check.unpack_experts``: lossless, the values are bfp4-representable) so that ``StreamExperts`` re-lays them out for the DRAM stream.  Host work per
+    layer at build time (a converter recipe emitting the stream layout directly would remove it)."""
+    from models.demos.blackhole.qwen4_35b_a3b.convert.check import unpack_experts
+
+    ring = unit.entry("experts_w0_w1")["meta"]["ring"]
+    w0, w1, w2 = unpack_experts(
+        unit.torch("experts_w0_w1", chip), unit.torch("experts_w2", chip), geo.hidden, geo.inter, ring
+    )
+    return w0.to(torch.bfloat16), w1.to(torch.bfloat16), w2.to(torch.bfloat16)
+
+
 class MoeShard:
     """One chip-slice of the MoE sub-block: router (replicated) + the chip's 64 experts + its 128-column shared expert."""
 
@@ -634,19 +662,29 @@ class MoeShard:
         experts_fidelity="HiFi4",
         experts_chip: int | None = None,
         live: int | None = None,
+        stream_rows: int | None = None,
     ):
-        """``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices). ``live``: the model's live users B
+        """``stream_rows`` (``QWEN4_MOE_STREAM``): the live rows (k + 1) B of the stream experts (default: the env override). ``experts_chip``: take the routed-expert files of ANOTHER chip (mutation sanity: swapped slices). ``live``: the model's live users B
         (``QWEN4_R1_FOLD``: the R1 reader builds its act tiles from the B live rows)."""
         self.chip = chip
         self.geo = es.Geo.from_config(
             cfg, ep=4, chip=chip if experts_chip is None else experts_chip
         )  # (the expert id range follows the expert files: slice-0 timing investigation)
         self.bw = block_weights_from_files(cfg, unit, chip)
+        opts = moe_front_flag.block_opts(live, stream_rows)
         self.se = FileExperts(
             mesh, self.geo, unit, chip if experts_chip is None else experts_chip,
             math_fidelity=getattr(ttnn.MathFidelity, moe_front_flag.experts_fidelity(experts_fidelity)),
+            stream_only=opts.stream and opts.stream_only,
         )  # fmt: skip
-        self.blk = mb.MoeBlock(mesh, self.se, self.bw, chip, moe_front_flag.block_opts(live))
+        self.blk = mb.MoeBlock(
+            mesh,
+            self.se,
+            self.bw,
+            chip,
+            opts,
+            routed_weights=stream_weights_from_files(unit, chip, self.geo) if opts.stream else None,
+        )
 
     def partial(self, x, keep_routing=False):
         """x [1,1,32,2048] bf16 TILE (the HC-mlp read output) -> the chip's PARTIAL [1,1,32,2048] bf16 DRAM."""

@@ -93,6 +93,13 @@ ap.add_argument(
     help="mutant hook: NAME=INT sets cmm.NAME before the ops are built (e.g. ROUTE_PAGE_BYTES=1280)",
 )
 ap.add_argument(
+    "--per_device_lo_delta",
+    type=int,
+    default=None,
+    help="F3: run the MeshProgramDescriptor path of the device-routed ops with experts_tail.PER_DEVICE_LOCAL_LO = [geo.local_lo + DELTA] (1 device): 0 must be bit-equal to the "
+    "SPMD run, any other value must FAIL the dev-vs-host compare (the per-device local_lo is the one the kernels decode with)",
+)
+ap.add_argument(
     "--probe_rewrite",
     action="store_true",
     help="mutant probe (audit N5 / A8): with --route both, rewrite the routing shards with another routing between the device-routed xg and xd calls (must FAIL the dev-vs-host compare, no hang)",
@@ -337,6 +344,12 @@ try:
 
         idx_l1 = l1_up(torch.zeros(1, 32, 8, dtype=torch.int32), ttnn.uint16)
         sc_l1 = l1_up(torch.zeros(1, 32, 8), ttnn.bfloat16)
+        if a.per_device_lo_delta is not None:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+
+            et.PER_DEVICE_LOCAL_LO = [
+                geo.local_lo + a.per_device_lo_delta
+            ]  # set_route re-sets it per case (the real cases use the 4 chips' slices in turn)
         route = cmm.make_route(mesh, idx_l1, sc_l1, geo.local_lo)
         # audit C2: the drain core is no op core and its virtual (NoC) coordinates are logged (a swapped x / y is only visible when x != y)
         assert (drain.x, drain.y) not in busy, "the drain core must not be an op core"
@@ -362,6 +375,8 @@ try:
                     ttnn.from_torch(src, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), dst
                 )
 
+            if a.per_device_lo_delta is not None:
+                et.PER_DEVICE_LOCAL_LO = [lo + a.per_device_lo_delta]
             return dataclasses.replace(route, local_lo=lo)
 
     rk = {}  # extra kwargs of the main (oracle-checked) calls

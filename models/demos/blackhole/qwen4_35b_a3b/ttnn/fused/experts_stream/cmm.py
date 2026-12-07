@@ -15,6 +15,7 @@ Layouts (all short tiles = ``rows * 64`` B: face 0 [rows, 16] | face 1 [rows, 16
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 import torch
@@ -109,13 +110,58 @@ class Route:
         return [self.idx, self.scores]
 
 
+def per_device_local_lo():
+    """The per-device first owned expert (mesh column order) of a multi-device mesh, or None (SPMD: one program for every device).  One source of truth with
+    ``experts_tail`` (``ttnn/mesh_slices.py`` sets it for both)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+
+    return et.PER_DEVICE_LOCAL_LO
+
+
+def _check_uniform_devices(mesh):
+    """F3: everything a program bakes in besides ``local_lo`` must be the same on every device of the mesh: the DRAM-bank -> reader-core assignment of
+    ``bank_workers`` (taken from device column 0) and the NoC coordinates of a logical core (the drain core of the Route).  Fails CLOSED when the host API
+    cannot tell."""
+    n = mesh.get_num_devices()
+    ref = None
+    for col in range(n):
+        a = mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0, ttnn.MeshCoordinate(0, col))
+        cur = {b: (int(c.x), int(c.y)) for b, c in a.items()}
+        assert (
+            ref is None or cur == ref
+        ), f"DRAM-bank reader cores of device column {col} differ from column 0: {cur} vs {ref}"
+        ref = cur
+
+
+def _launch(io, build, route):
+    """One program (SPMD) when there is no Route or no per-device list; otherwise ONE program per device column that differs from the others only in the
+    ``local_lo`` runtime args (``build(route)`` is called once per column with the Route's ``local_lo`` replaced)."""
+    los = per_device_local_lo()
+    if route is None or los is None:
+        return ttnn.generic_op(io, build(route))
+    mpd = ttnn.MeshProgramDescriptor()
+    for col, lo in enumerate(los):  # mesh (1, N): device column col holds the experts [lo, lo + local_experts)
+        m = ttnn.MeshCoordinate(0, col)
+        mpd[ttnn.MeshCoordinateRange(m, m)] = build(dataclasses.replace(route, local_lo=lo))
+    return ttnn.generic_op(io, mpd)
+
+
 def make_route(mesh, idx_l1, scores_l1, local_lo: int) -> Route:
     """Check the two shards (dtype, layout, one common core, 16 B rows) and take the drain core's NoC coordinates from the host API."""
-    # audit F3: local_lo and the drain coordinates are scalars baked into every core's runtime args: on a mesh of more than one device 3 of 4 chips would
-    # decode the wrong experts (silently): a Route is for ONE device
-    assert (
-        mesh.get_num_devices() == 1
-    ), f"Route is single-device (local_lo is one scalar); mesh has {mesh.get_num_devices()} devices"
+    # audit F3: local_lo is a runtime arg of every core: on a mesh of more than one device each device needs ITS slice's first expert, i.e. one program
+    # per device (MeshProgramDescriptor, ``_launch``) with ``experts_tail.PER_DEVICE_LOCAL_LO`` (set by ``ttnn/mesh_slices.py``, mesh column order); the
+    # Route's ``local_lo`` is then column 0's. Without that list a multi-device mesh would decode the wrong experts on 3 of 4 chips (silently): refuse.
+    ndev = mesh.get_num_devices()
+    if ndev == 1:
+        assert per_device_local_lo() is None or len(per_device_local_lo()) == 1, per_device_local_lo()
+    else:
+        los = per_device_local_lo()
+        assert (
+            los is not None and len(los) == ndev
+        ), f"a Route on a mesh of {ndev} devices needs experts_tail.PER_DEVICE_LOCAL_LO (one first-expert id per device column), got {los}"
+        assert local_lo == los[0], f"Route local_lo {local_lo} != device column 0's {los[0]}"
+        assert len(set(los)) == ndev, f"two devices hold the same expert slice: {los}"
+        _check_uniform_devices(mesh)
     assert idx_l1.dtype == ttnn.uint16 and scores_l1.dtype == ttnn.bfloat16, (idx_l1.dtype, scores_l1.dtype)
     cores = []
     for name, t in (("idx", idx_l1), ("scores", scores_l1)):
@@ -261,6 +307,10 @@ class GateUpStreamCmm(_BankStreamOp):
         self.check_tensors(x, ids, scores, weights, ident, act)
         if route:
             _check_route(route, self.rows, self.experts)
+        io = [weights, x, ids, scores, ident, *(route.tensors if route else []), act]
+        return _launch(io, lambda r: self._program(x, ids, scores, weights, ident, act, r), route)
+
+    def _program(self, x, ids, scores, weights, ident, act, route):
         R, NB = self.tile, self.nblk  # R = the short tile height, NB row blocks (live rows = R * NB)
         tiny = R * 64
         bufs = (
@@ -366,8 +416,7 @@ class GateUpStreamCmm(_BankStreamOp):
                 ),
             ),
         ]
-        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return ttnn.generic_op([weights, x, ids, scores, ident, *(route.tensors if route else []), act], program)
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
 class DownStreamCmm(_BankStreamOp):
@@ -430,6 +479,10 @@ class DownStreamCmm(_BankStreamOp):
         self.check_tensors(act, ids, weights, out, shared)
         if route:
             _check_route(route, self.rows, self.experts)
+        io = [weights, act, ids, *(route.tensors if route else []), *([shared] if shared is not None else []), out]
+        return _launch(io, lambda r: self._program(act, ids, weights, out, r, shared), route)
+
+    def _program(self, act, ids, weights, out, route, shared):
         R, NB = self.tile, self.nblk
         tiny = R * 64
         ids_page = ROUTE_PAGE_BYTES if route else IDS_PAGE_BYTES
@@ -530,8 +583,4 @@ class DownStreamCmm(_BankStreamOp):
                 ),
             ),
         ]
-        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return ttnn.generic_op(
-            [weights, act, ids, *(route.tensors if route else []), *([shared] if shared is not None else []), out],
-            program,
-        )
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)

@@ -30,6 +30,7 @@ from models.demos.blackhole.qwen4_35b_a3b.reference import router_topk
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_front as mf
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.experts_stream import block as xb
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (
     DTYPES,
     dm,
@@ -112,6 +113,10 @@ class BlockOpts:
     r1_trim: float = 1 / 0.9910  # undoes LoFi's 0.991 output gain (b2-experts P3.3)
     r1_fold: int = 0  # F-MOE b-fold: B live rows (1..8) = the R1 reader builds its act tiles from the RM combine rows, no tilize op; 0 = off (needs r1)
     front_keep_stock: bool = True  # fused front: keep the stock chain built (the ``use_front`` fallback); False: do not upload its weights (DRAM x1, not x2)
+    stream: bool = False  # K2: the stream experts (``experts_stream/block.py``) replace moe_compute + tilize + the R1 tail (+ the front's x_rows); needs the fused front. DEFAULT OFF: audit + in-situ A/B before any default-on
+    stream_drop_xrm: bool = False  # stream: the front does not write moe_compute's x rows (the stock fallback then runs the untilize op): False keeps the front IDENTICAL to the shipped one (the in-situ A/B), True = the final config
+    stream_only: bool = False  # stream: the moe_compute weights are not uploaded (``FileExperts(stream_only)``): the stream copy is the only one; ``use_stream`` cannot be turned off
+    stream_rows: int = 8  # live rows the stream ops compute, (k + 1) B in {2, 4, 8, 16}; the rows >= stream_rows of the block partial hold only the shared partial
 
 
 def _fidelity(dtype_name: str, name: str | None = None):
@@ -166,7 +171,16 @@ class Lin:
 class MoeBlock:
     """Router + shared expert + combine around a ``StockExperts`` (the routed experts) on one chip (1x1 mesh)."""
 
-    def __init__(self, mesh, experts: es.StockExperts, w: BlockWeights, chip: int, opts: BlockOpts = BlockOpts()):
+    def __init__(
+        self,
+        mesh,
+        experts: es.StockExperts,
+        w: BlockWeights,
+        chip: int,
+        opts: BlockOpts = BlockOpts(),
+        routed_weights=None,
+    ):
+        """``routed_weights`` = (w0, w1, w2) ``[E, H, I]`` / ``[E, I, H]`` of THIS chip's slice for ``opts.stream`` (default: the host weights of ``experts``)."""
         self.mesh, self.se, self.opts, self.chip = mesh, experts, opts, chip
         g = experts.geo
         cfg = g.cfg
@@ -209,7 +223,7 @@ class MoeBlock:
         self.front = None  # the stock chain above stays built: it is the known-good fallback (``use_front`` switches)
         if o.fused_front:
             fo = mf.FrontOpts(
-                do_xrm=o.front_xrm,
+                do_xrm=o.front_xrm and not (o.stream and o.stream_drop_xrm),  # the stream path reads the TILE x itself
                 router_dtype=o.router_dtype,
                 shared_dtype=o.shared_dtype,
                 partial_dtype=o.front_partial,
@@ -220,12 +234,25 @@ class MoeBlock:
             weights = mf.upload_weights(mesh, w.router, w.sh_gate[a:b], w.sh_up[a:b], w.sh_sg, w.sh_down[:, a:b], fo)
             self.front = mf.MoeFront(mesh, weights, experts.routing_l1, fo)
         self.use_front = self.front is not None
+        self.stream = None
+        if o.stream:
+            assert o.fused_front, "BlockOpts.stream needs the fused front (the routing L1 shards are its outputs)"
+            if routed_weights is not None:
+                self.stream = xb.StreamExperts(mesh, g, *routed_weights, rows=o.stream_rows, trim=o.r1_trim)
+            else:
+                self.stream = xb.StreamExperts.from_stock(mesh, experts, rows=o.stream_rows, trim=o.r1_trim)
+        self.use_stream = (
+            self.stream is not None
+        )  # False at run time = the shipped stock experts (the in-situ A/B switch; the model A/B is one PROCESS per arm)
+        assert not o.stream_only or o.stream, "stream_only needs stream"
 
     def set_dead_live(self, n: int) -> bool:
         """Dead-row fold: the fused front routes the tokens >= ``n`` like token 0 (``n`` = 32: off).  True when it applies (the fused front is built and in use),
         False when the stock chain runs: the caller then keeps its 0/1 fill matmul."""
         if self.front is None or not self.use_front:
             return False
+        if self.use_stream:
+            assert n <= self.stream.rows, f"live rows {n} > the {self.stream.rows} rows the stream ops compute"
         self.front.set_live_tokens(n)
         return True
 
@@ -365,6 +392,16 @@ class MoeBlock:
     def _block_fused(self, x, keep_routing: bool, red):
         """The fused front: ONE program for router + shared (+ x rows); its outputs are persistent tensors (not deallocated)."""
         f = self.front(x)
+        if (
+            self.use_stream and red is None
+        ):  # K2: gate|up + down on the L1 routing shards, the shared partial folded in: no moe_compute / tilize / tail
+            out = self.stream(x, f["shared"], f["idx_l1"], f["scores_l1"])
+            if keep_routing:
+                self.last_routing = (
+                    ttnn.to_torch(f["idx"]).reshape(-1, self.geo.top_k).to(torch.int64),
+                    ttnn.to_torch(f["scores"]).reshape(-1, self.geo.top_k).float(),
+                )
+            return out
         x_rows = f["x_rows"] if self.front.opts.do_xrm else self.x_rows(x)
         r = dict(idx=f["idx"], scores=f["scores"], idx_l1=f["idx_l1"], scores_l1=f["scores_l1"])
         own = ()
