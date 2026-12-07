@@ -1245,6 +1245,20 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         vc2_forwards ? this->receiver_channel_to_downstream_adapter->get_downstream_edm_count_for_vc(2) : 0;
     const uint32_t vc2_downstream_edm_size = std::max<uint32_t>(
         1, std::bit_width(this->receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(2)));
+    // The kernel takes the downstream teardown semaphores in VC order (VC0's, then VC1's, then VC2's): one past the
+    // allocated ones is an unwritten -1, and zeroing it hangs the router at init
+    const uint32_t num_teardown_semaphores = builder_config::get_downstream_edm_count(
+        fabric_context.is_2D_routing_enabled(),
+        fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards);
+    TT_FATAL(
+        num_vc0_downstream_edms + num_vc1_downstream_edms + num_vc2_downstream_edms <= num_teardown_semaphores,
+        "Router on eth channel {} has {} + {} + {} downstream routers (VC0 + VC1 + VC2), more than the {} teardown "
+        "semaphores",
+        this->my_eth_channel,
+        num_vc0_downstream_edms,
+        num_vc1_downstream_edms,
+        num_vc2_downstream_edms,
+        num_teardown_semaphores);
 
     auto actual_sender_channels_vc0 = actual_sender_channels_per_vc_.has_value()
                                           ? actual_sender_channels_per_vc_.value()[0]
