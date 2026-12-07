@@ -14,7 +14,6 @@
 
 namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
 
-// The activation enum is shared with unified_routed_expert_moe (the cooperative path of the same op family).
 using unified_routed_expert_ffn::RoutedExpertActivation;
 
 struct PerCoreRoutedExpertFfnParams {

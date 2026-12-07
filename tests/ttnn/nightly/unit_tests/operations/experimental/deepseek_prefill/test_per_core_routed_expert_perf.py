@@ -67,7 +67,7 @@ def traced_ms(mesh_device, fn, reps=4):
 
 
 def setup(mesh_device, zipf, seed=3):
-    """Device tensors of one routing and weight set: (inputs dict, torch row_index, counts)."""
+    """Device tensors of one routing and weight set, and the per-expert counts."""
     gen = torch.Generator().manual_seed(seed)
     row_index, counts = routing(zipf, gen)
     n = TOKENS_PER_GROUP
@@ -102,17 +102,24 @@ def setup(mesh_device, zipf, seed=3):
         ],
         "output": dev(torch.zeros(EXPERTS * n, D).bfloat16(), ttnn.bfloat16),
     }
-    return inputs, row_index, counts
+    return inputs, counts
 
 
 def per_core_call(t, fidelity, blocked=True):
     weights = [*t["w_blocked"], t["w"][2]] if blocked else t["w"]
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
     return lambda: ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(
-        t["x"], t["offsets"], t["counts"], t["table"], *weights, TOKENS_PER_GROUP,
-        compute_kernel_config=cfg, activation=ttnn.RoutedExpertActivation.SwiGluOai,
-        x_row_index=t["x_row_index"], output=t["output"],
-    )  # fmt: skip
+        t["x"],
+        t["offsets"],
+        t["counts"],
+        t["table"],
+        *weights,
+        TOKENS_PER_GROUP,
+        compute_kernel_config=cfg,
+        activation=ttnn.RoutedExpertActivation.SwiGluOai,
+        x_row_index=t["x_row_index"],
+        output=t["output"],
+    )
 
 
 def unified_call(t):
@@ -120,17 +127,24 @@ def unified_call(t):
         math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=False, math_approx_mode=False
     )
     return lambda: ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
-        t["x"], t["offsets"], t["counts"], t["table"], *t["w_lists"], TOKENS_PER_GROUP,
-        compute_kernel_config=cfg, activation=ttnn.RoutedExpertActivation.SwiGluOai,
-        x_row_index=t["x_row_index"], output_row_major=True,
-    )  # fmt: skip
+        t["x"],
+        t["offsets"],
+        t["counts"],
+        t["table"],
+        *t["w_lists"],
+        TOKENS_PER_GROUP,
+        compute_kernel_config=cfg,
+        activation=ttnn.RoutedExpertActivation.SwiGluOai,
+        x_row_index=t["x_row_index"],
+        output_row_major=True,
+    )
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
 @pytest.mark.parametrize("zipf", [1.2, 0.0], ids=["zipf1.2", "uniform"])
 @pytest.mark.parametrize("mesh_device, device_params", TRACE_PARAMS, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_perf(mesh_device, device_params, zipf):
-    t, _, counts = setup(mesh_device, zipf)
+    t, counts = setup(mesh_device, zipf)
     res = {"rows": sum(counts), "max_rows": max(counts), "row_tiles": sum((c + 31) // 32 for c in counts)}
     res["per_core_hifi2_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.HiFi2))
     res["per_core_lofi_ms"] = traced_ms(mesh_device, per_core_call(t, ttnn.MathFidelity.LoFi))

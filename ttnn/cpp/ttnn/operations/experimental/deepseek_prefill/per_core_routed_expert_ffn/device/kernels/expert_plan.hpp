@@ -14,9 +14,6 @@
 //
 // Two weight costs are tried: 0 (row tiles balanced, more weight reads) and kWeightCost (whole experts, fewer
 // reads); the deal with the lower kBalanceWeight * (most row tiles on a core) + (units: weight passes) is kept.
-//
-// The deal only needs per-expert row counts, so a caller can run it per call, per shard or per ring hop: whatever
-// counts the op is given.
 
 #pragma once
 
