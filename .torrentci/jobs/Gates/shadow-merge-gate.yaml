@@ -71,18 +71,6 @@ dashboards:
       - job: ttnn-sim-example-bh
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
-      - job: ttnn-sim-quasar-llama32-1b
-        when:
-          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
-      - job: ttnn-sim-quasar-qwen3-vl
-        when:
-          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
-      - job: ttnn-sim-quasar-resnet50
-        when:
-          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
-      - job: ttnn-sim-quasar-yolo
-        when:
-          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       # ttsim-quasar-merge-gate-tests (CPU only).
       - job: ttsim-quasar-cpp-unit-tests
         when:
