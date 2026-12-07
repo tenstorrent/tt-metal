@@ -1,6 +1,6 @@
 #!/bin/bash
 # Task 1437 wait probe (read-only on the box, under a minute; run from /home/smarton/fasth3/tt-metal).
-# usage: probe1437.sh [render|twins]
+# usage: probe1437.sh [render|twins|final]
 #   render (default): exit 0 once the reference render on yyz2-d26u02 ended (DONE, FAILED or YIELD in results.txt) or its
 #     driver is gone; 1 while it runs; 255 while ssh does not answer.
 #   twins: also exit 0 once the detached device-twin chain (run 5201, twins1437: arm S, then arm O) has ended.
@@ -11,6 +11,17 @@ if [ "${1:-render}" = twins ]; then
   W="$W and on the device twins (blx04 broker)"
   "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5201/twins1437" > /dev/null 2>&1; t=$?
   if [ "$t" = 0 ] || [ "$t" = 4 ]; then echo "t1437: the device-twin chain ended (detach check $t)"; exit 0; fi
+fi
+if [ "${1:-render}" = final ]; then
+  # final: the detached watcher of run 5246 (watch1437.sh) looks at the box every 5 minutes and, at DONE, encodes there,
+  # copies the clip and measures it. Exit 0 once it wrote FINAL or WAKE, or it is gone, or it has not seen the box for
+  # 100 minutes; 1 while it runs. No ssh from this mode (the watcher's last look is in $S/results.txt and rows.txt).
+  for k in FINAL WAKE; do [ -e "$S/$k" ] && { echo "t1437: the watcher wrote $k: $(head -c 200 "$S/$k")"; exit 0; }; done
+  "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5246/watch1437.rc" > /dev/null 2>&1; t=$?
+  [ "$t" = 1 ] || { echo "t1437: the watcher is gone without FINAL or WAKE (detach check $t)"; exit 0; }
+  seen=$(cat "$S/box.seen" 2>/dev/null || echo 0); now=$(date +%s)
+  [ $((now - seen)) -lt 6000 ] || { echo "t1437: the watcher has not seen $BOX for $(( (now - seen) / 60 )) minutes"; exit 0; }
+  echo "$W (watcher of run 5246: encode, copy, rows)"; exit 1
 fi
 r=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 "$BOX" 'B=/home/smarton/fasth3-ref1437; p=$(cat $B/job/driver.pid 2>/dev/null); a=gone; [ -n "$p" ] && grep -qa bf1437 /proc/$p/cmdline 2>/dev/null && a=alive; e=$(grep -c -E " (DONE|FAILED|YIELD) " $B/results.txt 2>/dev/null); f=$(ls $B/ref/mystic-s44 2>/dev/null | grep -c -- "-fwd-[0-9]*\.json$"); echo "driver=$a ended=${e:-0} forwards=$f"' 2> /dev/null | head -c 200)
 case "$r" in
