@@ -615,7 +615,225 @@ def test_pack_block_tiles(
     )
 
 
+@skip_for_wormhole
+@parametrize(
+    formats=PACK_FORMATS,
+    dest_acc=[DestAccumulation.No],
+    input_dimensions=lambda block_tiles: [[64, 32 * block_tiles]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Full],
+    dest_index=[0],
+    block_tiles=[9, 10, 12, 13, 16],
+    pack_block=[2, 3, 5],
+)
+def test_pack_block_tiles_full(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    pack_block,
+):
+    """Blocks of 9 to 16 tiles, which only a full sync section of a 16 bit DEST holds: the default W offset forms (2), the W offset forms (3), the plain and closed blocks (5)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=pack_block,
+        block_tiles=block_tiles,
+    )
+
+
+# the input dimensions of the other formats and equivalence sweeps, and of the byte count in the equivalence message
+EQUIV_DIMS = [96, 128]
+
+PACK_BLOCK_OTHER_FORMATS = [
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+    InputOutputFormat(DataFormat.UInt8, DataFormat.UInt8),
+    InputOutputFormat(DataFormat.Lf8, DataFormat.Lf8),
+    InputOutputFormat(DataFormat.Fp8_e4m3, DataFormat.Fp8_e4m3),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Fp8_e4m3),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Tf32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Tf32),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.UInt8),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.UInt16),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Lf8),
+    InputOutputFormat(DataFormat.Int32, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int32, DataFormat.UInt8),
+    InputOutputFormat(DataFormat.Int32, DataFormat.UInt16),
+    InputOutputFormat(DataFormat.UInt32, DataFormat.UInt32),
+]
+
+
 def _skip_unsupported_conversion(formats, dest_acc):
     # the pack's hw configure asserts on these (is_packer_to_L1_conversion_supported), and the trapped core wedges the card
     if not llk_accepts(configured_pack_src(formats, dest_acc), formats.output_format):
         pytest.skip("The packer does not convert this input to this output format.")
+
+
+# The golden does not model these conversions: the per-tile pack fails them the same way.
+PACK_BLOCK_GOLDEN_GAPS = {
+    (DataFormat.Float16_b, DataFormat.Int8, DestAccumulation.No),
+    (DataFormat.Float16_b, DataFormat.UInt8, DestAccumulation.No),
+    (DataFormat.Float16_b, DataFormat.UInt16, DestAccumulation.No),
+    (DataFormat.Float16_b, DataFormat.UInt16, DestAccumulation.Yes),
+    (DataFormat.Float16_b, DataFormat.Lf8, DestAccumulation.No),
+    (DataFormat.Float16_b, DataFormat.Lf8, DestAccumulation.Yes),
+    (DataFormat.Int32, DataFormat.UInt16, DestAccumulation.Yes),
+    (DataFormat.Int8, DataFormat.Int8, DestAccumulation.No),
+    (DataFormat.UInt8, DataFormat.UInt8, DestAccumulation.No),
+    (DataFormat.Lf8, DataFormat.Lf8, DestAccumulation.Yes),
+}
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(
+    formats=PACK_BLOCK_OTHER_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[EQUIV_DIMS],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[2, 3, 4],
+    pack_block=[2, 3, 5],
+)
+def test_pack_block_other_formats(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    pack_block,
+):
+    """Plain output formats beyond Float16_b, Float32 and Int32: blocks of 2 to 4 tiles in the default W offset forms (2), the W offset forms (3) and the plain blocks (5)."""
+    _skip_unsupported_conversion(formats, dest_acc)
+    if (
+        formats.input_format,
+        formats.output_format,
+        dest_acc,
+    ) in PACK_BLOCK_GOLDEN_GAPS:
+        pytest.skip("The golden does not model this conversion.")
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=pack_block,
+        block_tiles=block_tiles,
+        allow_int32_mix=True,
+    )
+
+
+_EQUIV_PER_TILE = {}
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(
+    formats=PACK_BLOCK_OTHER_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[EQUIV_DIMS],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[2, 3, 4],
+    pack_block=[0, 2, 3, 5],
+)
+def test_pack_block_equivalence(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    pack_block,
+):
+    """The default W offset (2), W offset (3) and plain (5) block forms write the same L1 bytes as the per-tile packs (0), for the formats the golden cannot judge too."""
+    _skip_unsupported_conversion(formats, dest_acc)
+    if (
+        formats.output_format in (DataFormat.Int8, DataFormat.UInt8)
+        and dest_acc == DestAccumulation.No
+    ):
+        pytest.skip(
+            "llk_pack_block keeps these per tile: from a 16 bit DEST the per-tile pack writes two faces, the block forms four."
+        )
+    if TestConfig.BUILD_MODE == BuildMode.PRODUCE and pack_block != 0:
+        # the compile session ends a test at its first compile skip: build the per-tile reference of the cell first, so
+        # the consume session of this id finds its ELFs even when only this block form id is selected
+        try:
+            test_pack(
+                formats,
+                dest_acc,
+                input_dimensions,
+                relu_type,
+                dest_sync,
+                dest_index,
+                pack_block=0,
+                block_tiles=block_tiles,
+                allow_int32_mix=True,
+                equiv_out={},
+            )
+        except pytest.skip.Exception:
+            pass
+    raw = {}
+    rng_state = torch.get_rng_state()
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=pack_block,
+        block_tiles=block_tiles,
+        allow_int32_mix=True,
+        equiv_out=raw,
+    )
+    cell = (
+        formats.input_format,
+        formats.output_format,
+        dest_acc,
+        dest_sync,
+        block_tiles,
+    )
+    if pack_block == 0:
+        _EQUIV_PER_TILE[cell] = raw[0]
+    elif TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+        if cell not in _EQUIV_PER_TILE:
+            # the per-tile id of the cell ran on another xdist worker, or not yet: the same stimuli, packed per tile
+            ref_raw = {}
+            torch.set_rng_state(rng_state)
+            test_pack(
+                formats,
+                dest_acc,
+                input_dimensions,
+                relu_type,
+                dest_sync,
+                dest_index,
+                pack_block=0,
+                block_tiles=block_tiles,
+                allow_int32_mix=True,
+                equiv_out=ref_raw,
+            )
+            _EQUIV_PER_TILE[cell] = ref_raw[0]
+        ref = _EQUIV_PER_TILE[cell]
+        diff = [i for i in range(len(ref)) if ref[i] != raw[pack_block][i]]
+        assert (
+            not diff
+        ), f"pack_block form {pack_block} differs from the per-tile packs in {len(diff)} of {len(ref)} bytes, from byte {diff[0]} ref {ref[diff[0]:diff[0]+24].hex()} form {raw[pack_block][diff[0]:diff[0]+24].hex()} last diff {diff[-1]} (tile bytes {len(ref) // (EQUIV_DIMS[0] * EQUIV_DIMS[1] // 1024)})"
