@@ -73,15 +73,27 @@ customer's 988 ms measurement from 3 weeks ago.
 
 ## Where we stand vs. the customer (evalkov, cryo-EM / MotionCor3)
 
-| Metric                                | Customer measured (3w ago) | Current main | Delta         |
-|---------------------------------------|----------------------------|--------------|---------------|
-| ttnn.experimental.fft @ 1024² 2-D     | 9.4 ms                     | ~4-5 ms      | ~2×           |
-| ttnn.experimental.fft @ 2048² 2-D     | 285 ms                     | ~20-25 ms    | ~12×          |
-| ttnn.experimental.fft @ 4096² 2-D     | **988 ms**                 | **50.12 ms** (measured) | **19.7×**  |
-| Accuracy                              | 2-3e-7                     | 2-3e-7       | preserved     |
+All numbers measured on BH Dec 7, 2026 (kernels-only, per-frame 2-D):
 
-(1024² and 2048² numbers to be reconfirmed Monday via `/tmp/remeasure.py` — SPL
-value measured, side numbers extrapolated from per-point time.)
+| Size      | Customer measured (3w ago) | Current main (BH, measured) | Speedup   | Path used          |
+|-----------|----------------------------|-----------------------------|-----------|--------------------|
+| 1024²     | 9.4 ms                     | 9.19 ms                     | 1.02×     | cfft + cfft        |
+| 2048²     | 285 ms                     | 32.35 ms                    | **8.8×**  | cfft + cfft        |
+| **4096²** | **988 ms**                 | **50.08 ms**                | **19.7×** | rfft-r4 + cfft     |
+| 8192²     | (not measured by customer) | 278.69 ms                   | —         | rfft-r2 + cfft     |
+
+Accuracy preserved at 2-3e-7 rel err across all sizes.
+
+Notes:
+- 1024² gain is small — the size already fits in a single tile, SPL doesn't
+  change the regime. Not currently a target.
+- 2048² gain comes purely from SPL replacing the old 2-pass stage-level
+  dispatch. No rfft at this size yet.
+- **4096² is where all the weekend wins stacked**: SPL + rfft + radix-4 +
+  BH-fused kernel. This is the hero number.
+- **8192² is the next target for M1-A** — row pass is 145 ms today because
+  N=8192 still goes through the old r2 rfft path. Widening rfft-r4 to N=8192
+  on BH drops row pass to ~90 ms → 8192² total ~200 ms.
 
 Customer's bar: "within a small factor of L40S cuFFT" — L40S cuFFT @ 4096² is
 1.45 ms. Small factor = 5-10 ms target. We're 6-12× off that bar today.

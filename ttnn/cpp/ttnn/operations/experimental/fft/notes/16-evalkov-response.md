@@ -16,15 +16,22 @@ fp32 accuracy is preserved. The composed 2-D path (`ttnn.experimental.rfft` row
 pass + `ttnn.experimental.fft` col pass) is now active by default. On Blackhole
 p300c, one chip, measured Dec 7, 2026:
 
-| Size     | Your 3-weeks-ago number | Current main (measured)  | Speedup |
-|----------|-------------------------|--------------------------|---------|
-| 1024²    | 9.4 ms                  | ~4-5 ms                  | ~2×     |
-| 2048²    | 285 ms                  | ~20-25 ms                | ~12×    |
-| 4096²    | 988 ms                  | **50.12 ms** (kernels)   | **19.7×** |
+All numbers measured on BH Dec 7, 2026 (kernels-only, per-frame 2-D):
+
+| Size     | Your 3-weeks-ago number | Current main (measured)  | Speedup   |
+|----------|-------------------------|--------------------------|-----------|
+| 1024²    | 9.4 ms                  | 9.19 ms                  | 1.02×     |
+| 2048²    | 285 ms                  | 32.35 ms                 | **8.8×**  |
+| **4096²**| **988 ms**              | **50.08 ms**             | **19.7×** |
+| 8192²    | (not measured)          | 278.69 ms                | —         |
 
 The 4096² number breaks down to:
-- Row pass (rfft, radix-4 on BH): 28.12 ms
+- Row pass (rfft, radix-4 BH-fused kernel): 28.09 ms
 - Col pass (complex SPL on N/2 cols, Hermitian-compressed): 21.99 ms
+
+Note on 1024²: SPL doesn't change the regime at this size (single-tile FFT is
+already near-optimal). Not a current target. 8192² is on our roadmap — M1 will
+widen the rfft-r4 kernel to N=8192 on BH, projected ~200 ms.
 
 Accuracy preserved at 2-3e-7 rel err per FFT. We can share the test script and the
 exact commit — reproducing these numbers should be a `git pull && pytest` away.
