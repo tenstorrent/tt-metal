@@ -115,12 +115,22 @@ struct DeviceStaging {
 };
 
 // The pools and the readers live for the whole process and are never destroyed: freeing pinned memory releases its
-// entry in the pin cache, which may already be gone during static destruction.
+// entry in the pin cache, which may already be gone during static destruction. Their memory is freed only on request,
+// by release_tensor_file_staging.
+struct StagingPools {
+    std::mutex mutex;
+    std::unordered_map<int, std::unique_ptr<DeviceStaging>> by_device;
+};
+
+StagingPools& staging_pools() {
+    static auto* pools = new StagingPools();
+    return *pools;
+}
+
 DeviceStaging& staging_for(const tt::tt_metal::distributed::MeshDevice& device) {
-    static auto* pools = new std::unordered_map<int, std::unique_ptr<DeviceStaging>>();
-    static auto* pools_mutex = new std::mutex();
-    std::lock_guard lock(*pools_mutex);
-    auto& pool = (*pools)[device.id()];
+    auto& pools = staging_pools();
+    std::lock_guard lock(pools.mutex);
+    auto& pool = pools.by_device[device.id()];
     if (pool == nullptr) {
         pool = std::make_unique<DeviceStaging>();
     }
@@ -250,6 +260,23 @@ std::optional<Tensor> load_tensor_file_staged(
     // The upload either pins the staging memory and blocks until the devices have read it, or copies it before
     // returning, so the slots are free for the next load once this returns.
     return tensor.to_device(device, tensor.tensor_spec().memory_config());
+}
+
+void release_tensor_file_staging(const tt::tt_metal::distributed::MeshDevice& device) {
+    DeviceStaging* staging = nullptr;
+    {
+        auto& pools = staging_pools();
+        std::lock_guard lock(pools.mutex);
+        const auto it = pools.by_device.find(device.id());
+        if (it == pools.by_device.end()) {
+            return;
+        }
+        staging = it->second.get();
+    }
+    // A load holds this lock until its upload is done with the slots, so none is in use once it is taken. Dropping
+    // the last reference to a slot's memory also drops its pin cache entries before the memory is freed.
+    std::lock_guard lock(staging->mutex);
+    std::vector<StagingSlot>().swap(staging->slots);
 }
 
 }  // namespace ttnn
