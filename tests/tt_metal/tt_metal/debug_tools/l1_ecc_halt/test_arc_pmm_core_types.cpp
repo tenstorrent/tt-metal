@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -49,6 +50,7 @@ namespace {
 
 constexpr const char* pmm_send_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/arc_pmm_send.cpp";
 constexpr const char* noc_id_regs_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/noc_id_regs.cpp";
+constexpr const char* pmm_record_send_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/arc_pmm_record_send.cpp";
 constexpr uint32_t noc_id_bits = 6;
 constexpr uint32_t noc_id_mask = (1u << noc_id_bits) - 1;
 // The records use the halt record's event type, with their own cause so they can't be taken for a halt.
@@ -266,6 +268,27 @@ protected:
         return message;
     }
 
+    // Like send(), but the kernel on s writes the record itself and builds the message with arc_pmm_prepare_message(),
+    // so msg_xy must be s's NOC0 coordinates. Checks the message the kernel built, and returns it.
+    uint32_t send_with_helper(const Sender& s, const CoreCoord& msg_xy) {
+        const CoreCoord t = translated(s);
+        const uint32_t no_message = 0;
+        MetalContext::instance().get_cluster().write_core(
+            &no_message, sizeof(no_message), tt_cxy_pair(chip_, t.x, t.y), s.read_addr);
+        Sender with_record_addr = s;
+        std::get<DataMovementConfig>(with_record_addr.config).compile_args = {record_addr(s)};
+        const std::vector<uint32_t> record = record_words(s, msg_xy);
+        std::vector<uint32_t> args{s.local_addr};
+        args.insert(args.end(), record.begin() + 1, record.end());
+        run_kernel(with_record_addr, pmm_record_send_kernel, args);
+        uint32_t built = 0;
+        MetalContext::instance().get_cluster().read_core(
+            &built, sizeof(built), tt_cxy_pair(chip_, t.x, t.y), s.read_addr);
+        const uint32_t message = arc_pmm_record_message(msg_xy.x, msg_xy.y, record_addr(s));
+        EXPECT_EQ(built, message) << s.name << ": message built by arc_pmm_prepare_message()";
+        return message;
+    }
+
     static CoreCoord decode_noc_id(uint32_t reg) {
         return CoreCoord{reg & noc_id_mask, (reg >> noc_id_bits) & noc_id_mask};
     }
@@ -316,14 +339,20 @@ protected:
         EXPECT_EQ(logical0, t) << s.name << ": NOC0 NOC_ID_LOGICAL is not the translated coordinates";
     }
 
-    // Sends from s with its physical coordinates and expects the message in that mailbox word, and nowhere else.
+    using SendFn = std::function<uint32_t(const Sender&, const CoreCoord&)>;
+
     void expect_physical_coords_land(const Sender& s) {
+        expect_physical_coords_land(s, [this](const Sender& sender, const CoreCoord& xy) { return send(sender, xy); });
+    }
+
+    // Sends from s with its physical coordinates and expects the message in that mailbox word, and nowhere else.
+    void expect_physical_coords_land(const Sender& s, const SendFn& send_fn) {
         const CoreCoord t = translated(s);
         const CoreCoord p = noc0(s);
         ASSERT_TRUE(in_pmm_grid(p)) << s.name << " physical (" << p.x << ", " << p.y << ") is outside the PMM grid";
         clear_slot(p);
         const std::vector<uint32_t> before = snapshot();
-        const uint32_t sent = send(s, p) & arc_pmm_mailbox_mask;
+        const uint32_t sent = send_fn(s, p) & arc_pmm_mailbox_mask;
         const bool taken = arc_handles_pmm_ && arc_took_record(s, p);
         const uint32_t word = read_slot(p);
         const uint32_t magic = read_record_magic(s);
@@ -492,6 +521,20 @@ TEST_F(ArcPmmCoreTypeTest, TensixPhysicalCoordsLand) {
         }
     }
     log_info(tt::LogTest, "Every Tensix in row 0 has the same physical and translated coordinates");
+}
+
+// A kernel raising its own event through arc_pmm_prepare_message(), from NCRISC over each NOC.
+TEST_F(ArcPmmCoreTypeTest, TensixKernelSendsWithHelper) {
+    if (!noc_translation_) {
+        GTEST_SKIP() << "NOC translation is off, so arc_pmm_prepare_message() sends nothing";
+    }
+    for (const NOC noc : {NOC::NOC_0, NOC::NOC_1}) {
+        Sender s = tensix_sender();
+        s.name += noc == NOC::NOC_0 ? " NCRISC on NOC0" : " NCRISC on NOC1";
+        s.config = DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = noc};
+        expect_physical_coords_land(
+            s, [this](const Sender& sender, const CoreCoord& xy) { return send_with_helper(sender, xy); });
+    }
 }
 
 TEST_F(ArcPmmCoreTypeTest, EthPhysicalCoordsLand) {

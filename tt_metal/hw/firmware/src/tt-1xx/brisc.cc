@@ -24,6 +24,9 @@
 #include "hostdev/dev_msgs.h"
 #include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
+#if defined(L1_ECC_HALT)
+#include "arc_pmm.h"
+#endif
 #include "internal/risc_attribs.h"
 #include "internal/circular_buffer_interface.h"
 #include "internal/circular_buffer_init.h"
@@ -234,18 +237,9 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
 inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
     const uint32_t noc = noc_index;
     constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
-    // ARC takes tile records only with NOC translation on, and without it ARC is not at (8, 0) on NOC1.
-    if (((NOC_CMD_BUF_READ_REG(noc, 0, NOC_CFG(NIU_CFG_0)) >> NIU_CFG_0_NOC_ID_TRANSLATE_EN) & 0x1) == 0) {
+    if (!arc_pmm_prepare_message<MEM_L1_ECC_HALT_BASE>(noc, &slot->pmm_message)) {
         return;
     }
-    // The PMM picks the mailbox word from the NOC0 x/y in the message, whichever NOC carries it. These are the core's
-    // physical coordinates, NOC0's NOC_NODE_ID; my_x and my_y are translated.
-    const uint32_t node_id = NOC_CMD_BUF_READ_REG(0, 0, NOC_NODE_ID);
-    slot->pmm_message = arc_pmm_record_message(
-        node_id & NOC_NODE_ID_MASK, (node_id >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK, MEM_L1_ECC_HALT_BASE);
-    // Read back and fence so the record and message stores reach L1 before the NoC reads them.
-    (void)slot->pmm_message;
-    asm volatile("fence" ::: "memory");
     while (!noc_cmd_buf_ready(noc, cmd_buf));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, 0);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_MID, 0);
