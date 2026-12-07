@@ -4,7 +4,8 @@
 
 // MAGI-2 RMSNorm apply (eltwise_kernel.norm_apply): per position p = r * Ct + c (row-tile r, column-tile c) supplies
 //   CB_X: x[r, c] (bf16), CB_W: the weight tile of each row's modality (fp32; zeros for rows of no modality),
-// and per row-tile (once, before its first position) CB_RB: rs[r] broadcast over the 32 columns (fp32).
+// and per row-tile (once, before its first position) CB_RB: the row sums of squares ss[r] (column 0 of common arg 1)
+// broadcast over the 32 columns (fp32; the compute kernel makes the rsqrt), and CB_FLAG: 1 for a mixed row-tile.
 // The weight comes pre-broadcast ([32 * M, C] fp32, tile row k = modality k's weight in every row); a row-tile whose
 // rows all share one modality reads that tile directly, mixed row-tiles are built row by row. A row's modality is
 // the mask (fp32 [.., Rm, 1], row-tile r % RTM) that is nonzero there.
@@ -82,29 +83,10 @@ void kernel_main() {
     uint32_t ucode = 0;  // < M: every row modality ucode; M: no row has a modality; 0xFF: mixed
     uint32_t cur_r = 0xFFFFFFFFu;
 #if MIX_ROW_RUNS
-    A46RowRuns rr;
+    RowRuns rr;
     rr.n = 0;
 #endif
-#ifndef NA_BATCH
-#define NA_BATCH 1
-#endif
-    // a36 (NA_BATCH > 1): up to NA_BATCH positions of one row-tile per read barrier (CB_X / CB_W hold 2 batches)
-    const uint32_t end_pos = start_pos + num_pos;
-    uint32_t slot = 0;  // CB_X / CB_W write page (2 * NA_BATCH pages): a batch never wraps
-    for (uint32_t p0 = start_pos; p0 < end_pos;) {
-      uint32_t nb = NA_BATCH;
-      if (nb > end_pos - p0) {
-          nb = end_pos - p0;
-      }
-      if (nb > (p0 / Ct + 1) * Ct - p0) {
-          nb = (p0 / Ct + 1) * Ct - p0;
-      }
-      if (nb > 2 * NA_BATCH - slot) {
-          nb = 2 * NA_BATCH - slot;
-      }
-      slot = (slot + nb) % (2 * NA_BATCH);
-      for (uint32_t bi = 0; bi < nb; ++bi) {
-        const uint32_t p = p0 + bi;
+    for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / Ct;
         const uint32_t c = p - r * Ct;
 
@@ -141,7 +123,7 @@ void kernel_main() {
                 }
 #if MIX_ROW_RUNS
                 if (ucode == 0xFF) {
-                    a46_make_runs(code, rr);
+                    make_row_runs(code, rr);
                 }
 #endif
             } else {
@@ -166,10 +148,8 @@ void kernel_main() {
             cur_r = r;
         }
 
-        if (bi == 0) {
-            cbw.reserve_back(nb);
-        }
-        const uint32_t w_dst = get_write_ptr(cb_w) + bi * FP;
+        cbw.reserve_back(1);
+        const uint32_t w_dst = get_write_ptr(cb_w);
         // one modality (or none): only the weight row, row 0 of faces 0 and 1 (64 bytes each); compute broadcasts it
         if (ucode < M) {
             const uint32_t page = ucode * Ct + c;
@@ -178,8 +158,7 @@ void kernel_main() {
         } else if (ucode == M) {
             noc_async_read(zero_noc, w_dst, 64);
             noc_async_read(zero_noc, w_dst + 1024, 64);
-        } else
-        {
+        } else {
             for (uint32_t k = 0; k < M; ++k) {
                 noc.async_read(s_wb, cbraw, FP, {.page_id = k * Ct + c}, {.offset_bytes = (S_W + k) * FP});
             }
@@ -187,7 +166,7 @@ void kernel_main() {
 #if MIX_ROW_RUNS
             for (uint32_t i = 0; i < rr.n; ++i) {
                 const uint32_t k = rr.code[i];
-                a46_copy_run<64>(k < M ? raw + (S_W + k) * FP : raw + S_ZERO * FP, w_dst, rr.start[i], rr.end[i]);
+                copy_row_run<64>(k < M ? raw + (S_W + k) * FP : raw + S_ZERO * FP, w_dst, rr.start[i], rr.end[i]);
             }
             noc_async_read_barrier();
 #else
@@ -203,15 +182,11 @@ void kernel_main() {
             }
 #endif
         }
-        if (bi == 0) {
-            cbx.reserve_back(nb);
-        }
-        noc.async_read(s_x, cbx, x_page, {.page_id = p}, {.offset_bytes = bi * x_page});
-      }
-      noc.async_read_barrier();
-      noc_async_read_barrier();
-      cbw.push_back(nb);
-      cbx.push_back(nb);
-      p0 += nb;
+        cbx.reserve_back(1);
+        noc.async_read(s_x, cbx, x_page, {.page_id = p}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        noc_async_read_barrier();
+        cbw.push_back(1);
+        cbx.push_back(1);
     }
 }

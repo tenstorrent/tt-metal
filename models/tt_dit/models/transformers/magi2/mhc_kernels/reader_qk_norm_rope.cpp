@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36_kernels.qk_norm_rope, reader. Once: the 4 + 4 fp32 weight tiles of q and k (CB_W) and a zero face (CB_Z).
+// layer_kernels.qk_norm_rope, reader. Once: the 4 + 4 fp32 weight tiles of q and k (CB_W) and a zero face (CB_Z).
 // Per unit u of this core (u < UT: q row-tile u, else k row-tile u - UT; a row-tile = 32 rows x 4 tiles of D = 128):
 //   the 4 bf16 x tiles (CB_X), the cos and sin tiles of table row-tile (u mod UT) mod RTM (CB_CS: cos 0-3, sin 4-7),
 //   then the RoPE rotation of the compute kernel's normalised tiles (CB_NR -> CB_ROT), exactly as rope_apply's
@@ -68,10 +68,9 @@ void kernel_main() {
     noc.async_read_barrier();
     cbw.push_back(2 * DT);
 
-#if QK_RMAJ
-    // a42 "qkrm": the deal runs over idx = r * 2H + (is_k * H + head) (all heads of q and k of a row tile next to
-    // each other), so the row tile's cos / sin tiles are read from DRAM once and copied in L1 for its other units
-    // a73: with GQA k (QK_HK k heads, fewer than the HH q heads) the period is HH + QK_HK
+    // the deal runs over idx = r * (HH + QK_HK) + (is_k * HH + head) (all q and k heads of a row tile next to each
+    // other), so the row tile's cos / sin tiles are read from DRAM once and copied in L1 for its other units.
+    // QK_HK: the number of k heads (fewer than the HH q heads with GQA).
     constexpr uint32_t HH = UT / RTM;
 #ifndef QK_HK
 #define QK_HK (UT / RTM)
@@ -82,9 +81,6 @@ void kernel_main() {
         return (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + r;
     };
     uint32_t prev_tr = 0xFFFFFFFFu, prev_cs = 0;
-#else
-    auto unit_of = [&](uint32_t idx) -> uint32_t { return idx; };
-#endif
     // the inputs of unit u + 1 are read before unit u's rotation (CB_X and CB_CS hold two units)
     auto read_inputs = [&](uint32_t u) {
         const bool is_k = u >= UT;
@@ -99,19 +95,15 @@ void kernel_main() {
             }
         }
         cbcs.reserve_back(2 * DT);
-#if QK_RMAJ
         if (tr == prev_tr) {  // the previous unit's tables are still in CB_CS (not yet popped): local copy
             noc_async_read(get_noc_addr(prev_cs), get_write_ptr(cb_cs), 2 * DT * FP);
         } else
-#endif
         for (uint32_t c = 0; c < DT; ++c) {
             noc.async_read(s_cos, cbcs, FP, {.page_id = tr * DT + c}, {.offset_bytes = c * FP});
             noc.async_read(s_sin, cbcs, FP, {.page_id = tr * DT + c}, {.offset_bytes = (DT + c) * FP});
         }
-#if QK_RMAJ
         prev_tr = tr;
         prev_cs = get_write_ptr(cb_cs);
-#endif
         noc.async_read_barrier();
         cbx.push_back(DT);
         cbcs.push_back(2 * DT);
@@ -128,10 +120,7 @@ void kernel_main() {
         cbrot.reserve_back(DT);
         const uint32_t src = get_read_ptr(cb_nr);
         const uint32_t dst = get_write_ptr(cb_rot);
-#ifndef QK_DIAG
-#define QK_DIAG 0  // a42 timing diagnostics (wrong results): 8 no rotation copies
-#endif
-        for (uint32_t f = 0; f < ((QK_DIAG & 8) ? 0u : 2 * DT); ++f) {  // destination face column: tile f / 2, faces (f % 2, 2 + f % 2)
+        for (uint32_t f = 0; f < 2 * DT; ++f) {  // destination face column: tile f / 2, faces (f % 2, 2 + f % 2)
             const uint32_t dc = f >> 1, dw = f & 1;
             for (uint32_t h = 0; h < 2; ++h) {
                 const uint32_t d_addr = dst + dc * FP + (2 * h + dw) * FACE;

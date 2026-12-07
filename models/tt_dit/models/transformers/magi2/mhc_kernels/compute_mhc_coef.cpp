@@ -76,8 +76,8 @@ void kernel_main() {
         cbrs.wait_front(1);
         tile_regs_acquire();
 #if COEF_SEL
-        // a36 "coef3": select_rows: p = (p_0 * mask_0 + p_1 * mask_1) + p_2 * mask_2 (fp32 SFPU, the masks column-
-        // broadcast exactly), as layers_magi2.select_rows' multiplies and adds
+        // select_rows: p = (p_0 * mask_0 + p_1 * mask_1) + p_2 * mask_2 (fp32 SFPU, the masks column-broadcast
+        // exactly), as layers_magi2.select_rows' multiplies and adds
         for (uint32_t m = 0; m < M; ++m) {
             const uint32_t d = m == 0 ? 0 : 2;
             copy_c(CB_IN, 1 + m, d);
@@ -99,7 +99,7 @@ void kernel_main() {
         unary_bcast_uninit<BroadcastType::COL>(CB_RS);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);  // h = p * rs
-        // a36: the Sinkhorn logits h[:, 8:24] * scale + bias (MHCSinkhorn's multiply / add), in columns 8-23 of
+        // the Sinkhorn logits h[:, 8:24] * scale + bias (MHCSinkhorn's multiply / add), in columns 8-23 of
         // slot 3 (the writer moves them to 0-15 and zeros 16-31)
         copy_c(CB_C, C_SRES, 2);
         mul_binary_tile_init();

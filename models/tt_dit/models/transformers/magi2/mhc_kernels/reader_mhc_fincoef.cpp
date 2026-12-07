@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36 "fincoef" (mhc_stats.mhc_fincoef), reader: the NC constant tiles of mhc_coef once (reader_mhc_coef.cpp), then
+// mhc_stats.mhc_fincoef, reader: the NC constant tiles of mhc_coef once (reader_mhc_coef.cpp), then
 // per row tile r of this core the NQ chunks' U fp32 partial tiles of mhc_post_stats (reader_mhc_stats_fin.cpp).
 
 #include "api/dataflow/dataflow_api.h"

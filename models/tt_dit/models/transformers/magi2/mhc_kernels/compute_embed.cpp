@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36 "emb" (a36_kernels.embed_rows): Magi2PreviewTransformer.embed's elementwise tail, per tile, the same fp32 SFPU
+// layer_kernels.embed_rows: Magi2PreviewTransformer.embed's elementwise tail, per tile, the same fp32 SFPU
 // ops in the same order as its ttnn ops (binary_ng fp32 multiply / add, then the bf16 typecast):
 //   h  = (v * m0 + a * m1) + text                (select_rows, + text_rows)
 //   tr = noisy * e_t + m2 * e_0                  (time_rows)

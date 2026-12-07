@@ -188,7 +188,7 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
     hit = _PROGRAMS.get(key)
     if hit is None:
         _, cores = _plan(nq * j, grid)
-        wd = [("MHC_GRID_Y", str(grid.y)), ("MHC_PRB", "1")]
+        wd = [("MHC_GRID_Y", str(grid.y))]
         n_coef = n * n + n
         bf16 = lambda index, tiles: _cb(index, tiles, ttnn.bfloat16, BF16_TILE, cores)  # noqa: E731
         f32 = lambda index, tiles: _cb(index, tiles, ttnn.float32, F32_TILE, cores)  # noqa: E731
@@ -199,7 +199,9 @@ def mhc_post_stats(s: ttnn.Tensor, h_res: ttnn.Tensor, y: ttnn.Tensor, post: ttn
         for t in (s, y, h_res, post, phi):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct = [CB_OUT2, CB_PART, n, ct, cc, nq, wt, rt, j]
-        writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(part).get_compile_time_args()
+        writer_ct += (
+            ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(part).get_compile_time_args()
+        )
         compute_ct = [CB_X, CB_Y, CB_COL, CB_PHI2, CB_SN, CB_OUT2, CB_PART, n, cc, wt, rt, j, CB_BCAST]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         kernels = [
@@ -354,8 +356,11 @@ def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor, masks=None, w
     outs = _coef_outputs(p, width if nm else p.shape[-1])
     rt = rp // TILE
     mlist = (list(masks) * 3)[:3] if nm else []
-    key = ("coef", id(device), rt) + tuple(t.memory_config().buffer_type for t in (ss, p, consts) + outs) + (
-        (("sel", nm),) if nm else ())
+    key = (
+        ("coef", id(device), rt)
+        + tuple(t.memory_config().buffer_type for t in (ss, p, consts) + outs)
+        + ((("sel", nm),) if nm else ())
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -388,7 +393,8 @@ def mhc_coef(ss: ttnn.Tensor, p: ttnn.Tensor, consts: ttnn.Tensor, masks=None, w
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     kernels[0].common_runtime_args = [ss.buffer_address(), p.buffer_address(), consts.buffer_address()] + [
-        m.buffer_address() for m in mlist]
+        m.buffer_address() for m in mlist
+    ]
     kernels[1].common_runtime_args = [t.buffer_address() for t in outs]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash

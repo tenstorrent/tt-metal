@@ -7,7 +7,8 @@
 //     s = m @ K_k            (FPU matmul, HiFi4, fp32 dest; K = 0/1 column-sum / row-sum matrix, as ttnn.matmul)
 //     m = m / (s + eps)      (fp32 SFPU add and divide, m copied to dest exactly, as ttnn.add / ttnn.divide)
 // m lives in two fp32 CBs written together: *_MM feeds the matmul, *_CP the unpack-to-dest copy (fp32 exact).
-// The first step reads the reader's CBs (IN_*), the others this kernel's own (A_*); the last packs to OUT.
+// The reader's CBs (IN_*: logits and row maxima) feed logits_to_m, which writes this kernel's own CBs (A_*) for the
+// steps; the last step packs to OUT.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -40,7 +41,7 @@ constexpr uint32_t EPS_BITS = get_compile_time_arg_val(7);
 
 constexpr uint32_t D_M = 0, D_S = 1;
 
-// a36 "skq": a work unit is half a token-tile (16 token rows; the reader puts them in face 0, the other faces stay
+// A work unit is half a token-tile (16 token rows; the reader puts them in face 0, the other faces stay
 // zero), so the SFPU ops run on face 0 only (VectorMode::None) and twice the cores share the tiles. Rows are
 // independent (each row is one n x n matrix; K is block diagonal with zeros between the real columns and the pad).
 constexpr VectorMode SK_VM = VectorMode::None;
@@ -91,7 +92,7 @@ FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t
     tile_regs_release();
 }
 
-// a36 "hsk" (MHCSinkhorn.from_affine's ttnn ops before the steps): m = exp(h - mx), h (CB_IN_CP) and the row maxima
+// MHCSinkhorn.from_affine's ttnn ops before the steps: m = exp(h - mx), h (CB_IN_CP) and the row maxima
 // mx (CB_IN_MM, column 0, broadcast over the columns) unpacked to dest exactly, fp32 SFPU subtract and exp (as
 // ttnn.subtract / ttnn.exp on fp32), packed to both A CBs for the first step.
 FORCE_INLINE void logits_to_m() {
@@ -130,7 +131,7 @@ FORCE_INLINE void logits_to_m() {
 }  // namespace
 
 void kernel_main() {
-    // the matmul operands' formats (CB_A_MM: as CB_IN_MM without SK_LOGITS; with it CB_IN_MM unpacks to dest)
+    // the matmul operands' formats (CB_IN_MM only unpacks to dest)
     compute_kernel_hw_startup(CB_A_MM, CB_K, CB_OUT);
 #ifndef MHC_CORE_OFF
 #define MHC_CORE_OFF 0
@@ -141,14 +142,11 @@ void kernel_main() {
     cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
     for (uint32_t t = 0; t < count; ++t) {
         logits_to_m();
-        constexpr bool from_reader = false;
         for (uint32_t k = 0; k < STEPS; ++k) {
-            const uint32_t in_mm = k == 0 && from_reader ? CB_IN_MM : CB_A_MM;
-            const uint32_t in_cp = k == 0 && from_reader ? CB_IN_CP : CB_A_CP;
             if (k + 1 == STEPS) {
-                step(in_mm, in_cp, k & 1, CB_OUT, CB_OUT);
+                step(CB_A_MM, CB_A_CP, k & 1, CB_OUT, CB_OUT);
             } else {
-                step(in_mm, in_cp, k & 1, CB_A_MM, CB_A_CP);
+                step(CB_A_MM, CB_A_CP, k & 1, CB_A_MM, CB_A_CP);
             }
         }
     }

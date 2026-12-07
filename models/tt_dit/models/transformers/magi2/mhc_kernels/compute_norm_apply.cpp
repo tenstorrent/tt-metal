@@ -4,12 +4,12 @@
 
 // MAGI-2 RMSNorm apply (eltwise_kernel.norm_apply), the arithmetic of MultiModalityRMSNorm.exact's ttnn ops:
 //     out = round((x * rs) * w)
-// x bf16 (widened exactly to fp32 in dest), rs (row-broadcast tile) and w (the row's modality weight) fp32 unpacked
-// to dest exactly, two fp32 SFPU multiplies (mul_binary_tile, as ttnn.multiply on fp32), then with OUT_BF16 the
-// fp32 -> bf16 typecast in dest (as ttnn.multiply(..., dtype=bfloat16)'s post-op typecast).
-// NA_WROW: for row-tiles of one modality the reader sends only the weight row (row 0 of the tile), broadcast over
-// the rows here by the exact fp32 unpack-to-dest row broadcast; a per-row-tile flag (CB_FLAG, 1 = mixed rows)
-// selects the full-tile copy instead.
+// x bf16 (widened exactly to fp32 in dest), rs (made here from the row sums of squares) and w (the row's modality
+// weight) fp32 unpacked to dest exactly, two fp32 SFPU multiplies (mul_binary_tile, as ttnn.multiply on fp32), then
+// with OUT_BF16 the fp32 -> bf16 typecast in dest (as ttnn.multiply(..., dtype=bfloat16)'s post-op typecast).
+// For row-tiles of one modality the reader sends only the weight row (row 0 of the tile), broadcast over the rows
+// here by the exact fp32 unpack-to-dest row broadcast; a per-row-tile flag (CB_FLAG, 1 = mixed rows) selects the
+// full-tile copy instead.
 // Dest slots (fp32, half sync: 4 tiles): 0 = acc, 1 = operand.
 
 #include <cstdint>
@@ -36,14 +36,12 @@ constexpr uint32_t CT = get_compile_time_arg_val(4);
 constexpr bool OUT_BF16 = get_compile_time_arg_val(5) != 0;
 constexpr uint32_t CB_FLAG = get_compile_time_arg_val(6);
 constexpr uint32_t D_ACC = 0, D_OP = 1;
-// a36 "nrs": CB_RB carries ss (the row sums of squares, broadcast); rs = rsqrt(ss * INV + EPS) is made here once per
-// row-tile (MultiModalityRMSNorm.exact's scalar multiply with the +eps activation and precise rsqrt, the SFPU calls
-// of compute_a36_qknr.cpp) into CB_RS, which then plays CB_RB's part.
+// CB_RB carries ss (the row sums of squares, broadcast); rs = rsqrt(ss * INV + EPS) is made here once per row-tile
+// (MultiModalityRMSNorm.exact's scalar multiply with the +eps activation and precise rsqrt, the SFPU calls of
+// compute_qk_norm_rope.cpp) into CB_RS.
 constexpr uint32_t INV_BITS = get_compile_time_arg_val(7);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(8);
 constexpr uint32_t CB_RS = get_compile_time_arg_val(9);
-constexpr uint32_t CB_R = CB_RS;
-
 
 FORCE_INLINE void round_to_bf16() {
     constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
@@ -118,9 +116,9 @@ void kernel_main() {
         reconfig_data_format_srca(CB_X);
         copy_init(CB_X);
         copy_tile(CB_X, 0, D_ACC);
-        reconfig_data_format_srca(CB_R);
-        copy_init(CB_R);
-        copy_tile(CB_R, 0, D_OP);
+        reconfig_data_format_srca(CB_RS);
+        copy_init(CB_RS);
+        copy_tile(CB_RS, 0, D_OP);
         mul_binary_tile_init();
         mul_binary_tile(D_ACC, D_OP, D_ACC);
         if (mixed) {

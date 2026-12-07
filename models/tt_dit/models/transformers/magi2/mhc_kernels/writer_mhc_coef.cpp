@@ -28,7 +28,7 @@ void kernel_main() {
     const auto s_hp = TensorAccessor(hp_args, hp_addr);
     Noc noc;
     CircularBuffer cbh(cb_h), cbhp(cb_hp);
-    // a36: the Sinkhorn logits tile (fp32, columns 8-23) moved to columns 0-15, zeros in 16-31 (MHCSinkhorn's slice
+    // the Sinkhorn logits tile (fp32, columns 8-23) moved to columns 0-15, zeros in 16-31 (MHCSinkhorn's slice
     // and zero pad), written to hr page r
     constexpr uint32_t cb_hr = get_compile_time_arg_val(2);
     constexpr auto hr_args = TensorAccessorArgs<hp_args.next_compile_time_args_offset()>();

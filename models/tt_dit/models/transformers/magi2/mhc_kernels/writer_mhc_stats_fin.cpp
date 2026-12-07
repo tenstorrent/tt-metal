@@ -30,19 +30,10 @@ void kernel_main() {
     CircularBuffer cbo(cb_out);
     for (uint32_t r = start; r < start + count; ++r) {
         cbo.wait_front(1 + WT);
-#ifdef MHC_FIN_PARTIAL
-        // the 1 + WT unfolded tiles to one [R, (1 + WT) tiles] partial (pages r * (1 + WT) + i), the layout of one
-        // chunk of the stats kernels' partials (gathered over TP, then finished with NQ = tp)
-        (void)s_ss;
-        for (uint32_t i = 0; i < 1 + WT; ++i) {
-            noc.async_write(cbo, s_p, page, {.offset_bytes = i * page}, {.page_id = r * (1 + WT) + i});
-        }
-#else
         noc.async_write(cbo, s_ss, page, {.offset_bytes = 0}, {.page_id = r});
         for (uint32_t w = 0; w < WT; ++w) {
             noc.async_write(cbo, s_p, page, {.offset_bytes = (1 + w) * page}, {.page_id = r * WT + w});
         }
-#endif
         noc.async_write_barrier();
         cbo.pop_front(1 + WT);
     }

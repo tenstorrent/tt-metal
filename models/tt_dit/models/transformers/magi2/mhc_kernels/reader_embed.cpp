@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36 "emb" (a36_kernels.embed_rows), reader. Per position p = r * Ct + c (row-tile r, column-tile c):
+// layer_kernels.embed_rows, reader. Per position p = r * Ct + c (row-tile r, column-tile c):
 //   CB_IN: v, a, text tiles (fp32 page p of each), CB_RV: row 0 of the keep / e_t / e_0 vector tiles (page c; the
 //   compute kernel broadcasts row 0 exactly), and per row-tile (before its first position) CB_MB: the masks m0, m1,
 //   m2 and the noisy mask (fp32 [.., R, 1], column 0) broadcast over the 32 columns.

@@ -68,7 +68,8 @@ def _pair_op(op: int, a: ttnn.Tensor, b: ttnn.Tensor, ct: int, a_stride: int, a_
                                          a.memory_config())  # fmt: skip
     io = [a, out] if a is b else [a, b, out]
     key = ("pair", op, id(device), rt, ct, a_stride, a_off, b_stride, b_off, a.dtype, b.dtype) + tuple(
-        t.memory_config().buffer_type for t in (a, b, out))
+        t.memory_config().buffer_type for t in (a, b, out)
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -79,7 +80,9 @@ def _pair_op(op: int, a: ttnn.Tensor, b: ttnn.Tensor, ct: int, a_stride: int, a_
         cbs = [_cb(cores, EW_A, 2, a.dtype, page(a)), _cb(cores, EW_B, 2, b.dtype, page(b)),
                _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
         reader_ct = [EW_A, EW_B, ct, a_stride, a_off, b_stride, b_off]
-        reader_ct += ttnn.TensorAccessorArgs(a).get_compile_time_args() + ttnn.TensorAccessorArgs(b).get_compile_time_args()
+        reader_ct += (
+            ttnn.TensorAccessorArgs(a).get_compile_time_args() + ttnn.TensorAccessorArgs(b).get_compile_time_args()
+        )
         writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -150,7 +153,9 @@ def gate_mul_g(out: ttnn.Tensor, g: ttnn.Tensor, head_tiles: int) -> ttnn.Tensor
         cbs = [_cb(cores, EW_A, 2, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_B, 2, ttnn.float32, F32_TILE),
                _cb(cores, EW_G, 1, ttnn.bfloat16, BF16_TILE), _cb(cores, EW_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
         reader_ct = [EW_A, EW_B, EW_G, ct, head_tiles]
-        reader_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(g).get_compile_time_args()
+        reader_ct += (
+            ttnn.TensorAccessorArgs(out).get_compile_time_args() + ttnn.TensorAccessorArgs(g).get_compile_time_args()
+        )
         writer_ct = [EW_OUT, 1, ct] + ttnn.TensorAccessorArgs(res).get_compile_time_args()
         cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
@@ -253,7 +258,8 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
                         sin_s: ttnn.Tensor, *, eps: float, half: int) -> list[ttnn.Tensor]:  # fmt: skip
     """nlp_create_qkv_heads(qkv, heads, heads) -> q, k, v [1, H, R, 128]; q / k = qk_norm_rope(q, k, ...);
     then each sliced to the row segments [0, r0) and [r0, R) (r0 = R: one segment) as one op. qkv [1, 1, R, 3 H 128]
-    bf16 -> [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16 [1, H, R_s, 128]; the same values (qk_norm_rope's compute kernel)."""
+    bf16 -> [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16 [1, H, R_s, 128]; the same values (qk_norm_rope's compute kernel).
+    """
     for t in (wq, wk, cos, sin_s):
         assert _ok(t, ttnn.float32), (t.dtype, t.layout)
     assert _ok(qkv, ttnn.bfloat16), (qkv.dtype, qkv.layout)
@@ -275,7 +281,8 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
     q1, k1, v1 = outs[-1]  # one segment: the same tensors (never addressed: r < R0T always)
     io = [qkv, wq, wk, cos, sin_s] + [t for o in outs for t in o]
     key = ("qkh", id(device), rt, r0t, heads, half, f32_bits(eps)) + tuple(
-        t.memory_config().buffer_type for t in io[:6])
+        t.memory_config().buffer_type for t in io[:6]
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -385,21 +392,30 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
 
     assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
     idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
-    assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
-        not indices.memory_config().is_sharded(), (indices.dtype, indices.layout, indices.memory_config())
+    assert (
+        (indices.dtype == ttnn.uint16 or idx32)
+        and indices.layout == ttnn.TILE_LAYOUT
+        and not indices.memory_config().is_sharded()
+    ), (indices.dtype, indices.layout, indices.memory_config())
     E = scores.padded_shape[-1]
     assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and k <= TILE
-    assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (indices.padded_shape, scores.padded_shape)
+    assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (
+        indices.padded_shape,
+        scores.padded_shape,
+    )
     units, et = _rows(scores) // TILE, E // TILE
     device = scores.device()
     if pack:
         out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(scores.shape)[:-1] + [2 * k]), ttnn.bfloat16,
                                              ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     else:
-        out = ttnn.allocate_tensor_on_device(scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config())
+        out = ttnn.allocate_tensor_on_device(
+            scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config()
+        )
     io = [scores, indices, out]
     key = ("route", id(device), units, et, k, f32_bits(scale), idx32, pack) + tuple(
-        t.memory_config().buffer_type for t in io)
+        t.memory_config().buffer_type for t in io
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -412,7 +428,6 @@ def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: floa
                                          format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=RT_PK,
                                          data_format=ttnn.bfloat16, page_size=BF16_TILE)]))  # fmt: skip
         reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 else 2)]
-        wd = wd + [("RT_MODE", "3")]
         reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
         reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
         writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()

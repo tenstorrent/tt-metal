@@ -600,7 +600,9 @@ class MagiLinear(Module):
 
     def _video_weight(self) -> ttnn.Tensor:
         """The modality-0 (video) block of the weight, [in, n] per device."""
-        return self._derived_weight("_w0", lambda w: ttnn.slice(w, [0, 0], [w.shape[0], w.shape[-1] // self.num_modality]))
+        return self._derived_weight(
+            "_w0", lambda w: ttnn.slice(w, [0, 0], [w.shape[0], w.shape[-1] // self.num_modality])
+        )
 
     def _modsplit(self, x: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
         """y = x @ W_video on every row, then the tail row-tiles (`masks.tail`: the local row-tile ranges holding audio
@@ -709,7 +711,9 @@ class PartialRope:
         self.half = half
         self.cos = layout.rows(torch.cat([cos, cos, torch.ones(cos.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim))
         self.sin = layout.rows(torch.cat([sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim))
-        self.sin_s = layout.rows(torch.cat([-sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim))
+        self.sin_s = layout.rows(
+            torch.cat([-sin, sin, torch.zeros(sin.shape[0], pad)], dim=-1).view(1, 1, -1, head_dim)
+        )
         p = torch.zeros(head_dim, head_dim)
         j = torch.arange(half)
         p[j + half, j] = -1.0

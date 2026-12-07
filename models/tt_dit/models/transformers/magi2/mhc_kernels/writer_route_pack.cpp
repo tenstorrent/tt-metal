@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a68 "rtp": route_weights (mode 3) writer that packs instead of writing the dense fp32 weights: per unit u (a row tile
-// of one head) the compute kernel's ET weight tiles (CB_OUT) and the top-k index tile u (read here) -> one bf16 tile of
-// ring2.pack_routing's format (reader_r2_pack.cpp, R2_ROUND 1): columns 0 .. K - 1 the ids (exact in bf16), K .. 2K - 1
-// bf16 (round to nearest even) of each id's weight, the rest 0. The same bits as pack_kernel(indices, weights).
+// layer_kernels.route_weights(pack=True) writer: packs the routing instead of writing the dense fp32 weights. Per unit
+// u (a row tile of one head) the compute kernel's ET weight tiles (CB_OUT) and the top-k index tile u (read here) ->
+// one bf16 tile: per row, columns 0 .. K - 1 hold the K expert ids (as bf16 values), columns K .. 2K - 1 their weights
+// rounded to bf16 (round to nearest even), the rest 0.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"

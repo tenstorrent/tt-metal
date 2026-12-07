@@ -2,12 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 mHC Sinkhorn: the column-sum and row-sum matrices (one fp32 tile each) once, then per token-tile r of this
-// core the tile m[r] (exp of the logits) into both m CBs (one feeds the matmul, one the exact fp32 copy to dest).
-// SK_LOGITS (a36 "hsk"): m holds the logits h and common arg 3 the row maxima mx ([.., T, 1] fp32): h -> cb_cp,
-// mx -> cb_mm (the compute kernel makes exp(h - mx) itself).
-// SK_HALF (a36 "skq"): unit u = token-tile u / 2, its rows 16 * (u % 2) ... + 15 (face 2 * (u % 2)) read into face 0
-// of the CB page; the CB pages' other faces are zeroed once here and never written again.
+// MAGI-2 mHC Sinkhorn reader: the column-sum and row-sum matrices (one fp32 tile each) once, then per unit the logits
+// h (common arg 0) into cb_cp and the row maxima mx (common arg 3, [.., T, 1] fp32) into cb_mm; the compute kernel
+// makes exp(h - mx) itself. A unit is half a token-tile: unit u = token-tile u / 2, its rows 16 * (u % 2) ... + 15
+// (face 2 * (u % 2)) read into face 0 of the CB page; the CB pages' other faces are zeroed once here and never
+// written again.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"

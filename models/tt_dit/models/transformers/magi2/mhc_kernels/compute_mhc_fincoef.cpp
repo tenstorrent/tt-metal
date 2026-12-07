@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36 "fincoef" (mhc_stats.mhc_fincoef): compute_mhc_stats_fin.cpp then compute_mhc_coef.cpp per row tile, the
-// finished ss / p tiles passed through L1 (CB_IN, fp32, exact) instead of DRAM: the same tile ops, bit-identical.
+// mhc_stats.mhc_fincoef: compute_mhc_stats_fin.cpp then compute_mhc_coef.cpp per row tile, the finished ss / p
+// tiles passed through L1 (CB_IN, fp32, exact) instead of DRAM: the same tile ops, bit-identical.
 // U = 2 (one projection tile). Dest: full sync (8 fp32 tiles).
 
 #include <cstdint>

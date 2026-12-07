@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36_kernels.qk_norm_rope, writer: per unit u of this core the 4 bf16 output tiles to q' (u < UT) or k' (u - UT).
+// layer_kernels.qk_norm_rope, writer: per unit u of this core the 4 bf16 output tiles to q' (u < UT) or k' (u - UT).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -29,18 +29,14 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out);
     for (uint32_t ui = start; ui < start + count; ++ui) {
-#if QK_RMAJ
-        // a42 "qkrm": idx = r * 2H + (is_k * H + head) (reader_a36_qknr.cpp)
+        // unit index = r * (HH + QK_HK) + (is_k * HH + head), as reader_qk_norm_rope.cpp
         constexpr uint32_t HH = UT / QK_RTM;
 #ifndef QK_HK
 #define QK_HK (UT / QK_RTM)
 #endif
-        constexpr uint32_t PER = HH + QK_HK;  // a73: GQA k (QK_HK k heads)
+        constexpr uint32_t PER = HH + QK_HK;  // GQA: QK_HK k heads
         const uint32_t rr = ui / PER, rem = ui - rr * PER;
         const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * QK_RTM + rr;
-#else
-        const uint32_t u = ui;
-#endif
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;
         for (uint32_t c = 0; c < DT; ++c) {

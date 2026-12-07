@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36_kernels.gate_mul_g (a52): per position p = r * CT + c of this core, tile A[p] (out, bf16) into CB_A and into CB_B
+// layer_kernels.gate_mul_g: per position p = r * CT + c of this core, tile A[p] (out, bf16) into CB_A and into CB_B
 // the fp32 gate tile of head h = c / HT: element (t, j) = float(G[r](t, h)) for every column j (G: linear_g's bf16
 // [R, 32] output, one tile per row-tile; bf16 -> fp32 is exact). That is the expand matmul's output tile, made here.
 //
@@ -38,8 +38,8 @@ void kernel_main() {
     const uint32_t gl1 = get_write_ptr(cb_g);
     volatile tt_l1_ptr uint16_t* gt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(gl1);
     uint32_t cur_r = 0xFFFFFFFFu;
-    // a73: the previous position's gate tile (same row tile and head) is copied by a local NoC read instead of
-    // rebuilt with 1024 scalar stores (the head's HT column tiles share it)
+    // the previous position's gate tile (same row tile and head) is copied by a local NoC read instead of rebuilt
+    // with 1024 scalar stores (the head's HT column tiles share it)
     uint32_t prev_r = 0xFFFFFFFFu, prev_h = 0xFFFFFFFFu, prev_b = 0;
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / CT;
@@ -48,11 +48,8 @@ void kernel_main() {
         cba.reserve_back(1);
         cbb.reserve_back(1);
         noc.async_read(s_a, cba, BP, {.page_id = p}, {.offset_bytes = 0});
-#ifndef GEXP_COPY
-#define GEXP_COPY 0
-#endif
         const uint32_t b_l1 = get_write_ptr(cb_b);
-        if (GEXP_COPY && r == prev_r && h == prev_h) {
+        if (r == prev_r && h == prev_h) {
             noc_async_read(get_noc_addr(prev_b), b_l1, 2 * BP);  // the fp32 tile (4 KB)
             noc.async_read_barrier();
             prev_b = b_l1;

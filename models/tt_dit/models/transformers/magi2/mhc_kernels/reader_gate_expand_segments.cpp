@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a68 "gseg": reader_a52_gexp.cpp reading the attention output straight from the ring SDPA's per-segment outputs
-// [1, H, R_s, 128] (segment s: rows [0, R0T) and [R0T, RT) in row tiles) instead of their concat + nlp_concat_heads
-// [1, 1, R, H * 128]: position p = r * CT + c (head h = c / HT, column tile c % HT) is page
+// layer_kernels.gate_mul_gseg: reader_gate_expand.cpp reading the attention output straight from the ring SDPA's
+// per-segment outputs [1, H, R_s, 128] (segment s: rows [0, R0T) and [R0T, RT) in row tiles) instead of their
+// concat + nlp_concat_heads [1, 1, R, H * 128]: position p = r * CT + c (head h = c / HT, column tile c % HT) is page
 // (h * R_sT + r - r_s) * HT + c % HT of segment s. The gate tile of head h (fp32, from linear_g's bf16 [R, 32]) is
 // built once per (r, h) run of this core's positions and copied in L1 for the run's other positions.
 

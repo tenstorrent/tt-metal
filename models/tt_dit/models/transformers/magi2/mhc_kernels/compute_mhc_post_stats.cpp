@@ -48,7 +48,7 @@ constexpr uint32_t ONE = 0x3F800000u;
 constexpr uint32_t D_ACC = 0, D_X = 1;
 constexpr uint32_t D_COEF = 1, D_OPND = 2;
 }  // namespace
-// (file scope: inside kernel_main the anonymous-namespace F32 / BF16 names failed to parse as template arguments)
+// (file scope: inside kernel_main the anonymous-namespace F32 / BF16 names do not parse as template arguments)
 constexpr uint32_t TC_F32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 namespace {

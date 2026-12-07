@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a68 "qkh" writer (writer_a36_qknr.cpp with per-segment outputs): unit u (u < UT q, else k; ur = head * RT + r) ->
-// q_s / k_s [1, H, R_s, 128] of segment s (rows [0, R0T) and [R0T, RT) in row tiles), page (head * R_sT + r - r_s) * 4 + c.
+// layer_kernels.qkv_heads_norm_rope writer (writer_qk_norm_rope.cpp with per-segment outputs): unit u (u < UT q,
+// else k; ur = head * RT + r) -> q_s / k_s [1, H, R_s, 128] of segment s (rows [0, R0T) and [R0T, RT) in row tiles),
+// page (head * R_sT + r - r_s) * 4 + c.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -40,12 +41,8 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out);
     for (uint32_t ui = start; ui < start + count; ++ui) {
-#if QK_RMAJ
         const uint32_t rr = ui / (2 * HH), rem = ui - rr * (2 * HH);
         const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + rr;
-#else
-        const uint32_t u = ui;
-#endif
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;
         const uint32_t head = ur / RTM, r = ur - head * RTM;

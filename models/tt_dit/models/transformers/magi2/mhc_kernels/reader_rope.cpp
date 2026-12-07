@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 RoPE apply (eltwise_kernel.rope_apply): per position p = r * Ct + c the fp32 tiles x[p], rot[p] and the
-// table tiles cos / sin of row-tile r % RTM (page (r % RTM) * Ct + c), in that order, into CB_IN (4 tiles).
+// MAGI-2 RoPE apply (eltwise_kernel.rope_apply): per position p = r * Ct + c the fp32 tiles x[p], cos, rot and sin
+// (table tiles of row-tile r % RTM: page (r % RTM) * Ct + c) into CB_IN (4 tiles).
 //
-// RP_ROT = 1: no rot tensor; the rotation tile is built here from x's own row-tile, exactly (data movement only):
+// The rotation tile is built here from x's own row-tile, exactly (data movement only):
 // rot[:, k] = x[:, k + HALF] for k < HALF, x[:, k - HALF] for HALF <= k < 2 HALF, 0 past 2 HALF (the sign of the
 // first half is in the caller's sin table). HALF is a multiple of 16, so whole 16-wide face columns move: face
 // column f (= tile f / 2, face column f % 2 of faces (0, 1) / (2, 3); 1 KB per fp32 face) takes face column
@@ -18,7 +18,7 @@
 
 void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t rot_addr = get_common_arg_val<uint32_t>(1);
+    // common arg 1 / rot_args: the host passes x again in the rot slot (unused here)
     const uint32_t cos_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t sin_addr = get_common_arg_val<uint32_t>(3);
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
@@ -36,7 +36,6 @@ void kernel_main() {
     constexpr uint32_t FP = 4096, FACE = 1024;
 
     const auto s_x = TensorAccessor(x_args, x_addr);
-    const auto s_rot = TensorAccessor(rot_args, rot_addr);
     const auto s_cos = TensorAccessor(cos_args, cos_addr);
     const auto s_sin = TensorAccessor(sin_args, sin_addr);
 

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36_kernels._pair_op: per position p = r * CT + c of this core (the column-major deal of MHC_TOTAL), tile
+// layer_kernels._pair_op: per position p = r * CT + c of this core (the column-major deal of MHC_TOTAL), tile
 // A[r * A_STRIDE + A_OFF + c] into CB_A and B[r * B_STRIDE + B_OFF + c] into CB_B (A and B may be one tensor).
 
 #include "api/dataflow/dataflow_api.h"

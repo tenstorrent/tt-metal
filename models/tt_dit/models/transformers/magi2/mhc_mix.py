@@ -146,7 +146,9 @@ def _sk_build(device, T, io, iters, eps, split):
     """The Sinkhorn kernels of mhc_mix_sk on `split` = (ncores, first core), cached. Work units are half token-tiles
     (16 rows, SFPU ops on one face)."""
     m, col_sum, row_sum, out = io[0], io[-3], io[-2], io[-1]
-    key = ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + tuple(split)
+    key = (
+        ("sinkhorn", id(device), T, iters, float(eps)) + tuple(t.memory_config().buffer_type for t in io) + tuple(split)
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -185,8 +187,19 @@ def _sk_build(device, T, io, iters, eps, split):
     return hit
 
 
-def mhc_mix_sk(x: ttnn.Tensor, comb: ttnn.Tensor, n: int, h: ttnn.Tensor, mx: ttnn.Tensor, col_sum: ttnn.Tensor,
-               row_sum: ttnn.Tensor, iters: int, eps: float, nn: int, sk_cores: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+def mhc_mix_sk(
+    x: ttnn.Tensor,
+    comb: ttnn.Tensor,
+    n: int,
+    h: ttnn.Tensor,
+    mx: ttnn.Tensor,
+    col_sum: ttnn.Tensor,
+    row_sum: ttnn.Tensor,
+    iters: int,
+    eps: float,
+    nn: int,
+    sk_cores: int,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """The 4-stream pre mix mhc_mix(x, comb, n, n_out=1) and the Sinkhorn normalisation of the layer's h_res as ONE
     op, on disjoint cores (the Sinkhorn on the last `sk_cores` cores, the mix on the others).
     h [.., T, 32] fp32: the Sinkhorn logits (mhc_coef(res=True)), mx [.., T, 1] fp32 their row maxima; the Sinkhorn
@@ -233,7 +246,8 @@ def f32_bits(v: float) -> int:
 def _build(key, x, y_t, comb, post_t, out, n, n_out, has_y, mode, offs=(0, 0), split=None):
     """The kernel and CB descriptors of one configuration (everything but the buffer addresses), cached. mode 0: SFPU
     multiplies and adds per term; mode 4: the 4-stream pre mix as one SFPI pass per column tile from a compact
-    coefficient tile (the same per-element ops). split = (ncores, first core) (mhc_mix_sk): the deal over those cores."""
+    coefficient tile (the same per-element ops). split = (ncores, first core) (mhc_mix_sk): the deal over those cores.
+    """
     device = x.device()
     T, C = x.padded_shape[-2], x.padded_shape[-1] // n
     Ct = C // TILE

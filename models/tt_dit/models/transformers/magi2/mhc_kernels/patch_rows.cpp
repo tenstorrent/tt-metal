@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a46 (eltwise_kernel.patch_rows): copies the tiles of src [.., Rs, C] (row-tiles 0 .. N0-1 to dst row-tiles D0 ..,
+// eltwise_kernel.patch_rows: copies the tiles of src [.., Rs, C] (row-tiles 0 .. N0-1 to dst row-tiles D0 ..,
 // row-tiles N0 .. to D1 ..) into an existing dst [.., Rd, C] in place (same dtype, tiled, interleaved). Per position
 // p = rt * Ct + c of src (dealt over the cores as _plan). Data movement only, one RISC.
 

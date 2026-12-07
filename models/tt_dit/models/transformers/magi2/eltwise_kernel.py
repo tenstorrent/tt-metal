@@ -81,9 +81,20 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
     mlist = (mlist * 3)[:3]
     device = x.device()
     out = ttnn.allocate_tensor_on_device(x.shape, dtype, ttnn.TILE_LAYOUT, device, x.memory_config())
-    io = [x, rs, wb, *mlist[:M if has_masks else 0], out]
-    key = ("norm_apply", id(device), rows // TILE, C // TILE, M, rtm, has_masks, dtype == ttnn.bfloat16, xf32,
-           f32_bits(inv_dim), f32_bits(eps)) + tuple(t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
+    io = [x, rs, wb, *mlist[: M if has_masks else 0], out]
+    key = (
+        "norm_apply",
+        id(device),
+        rows // TILE,
+        C // TILE,
+        M,
+        rtm,
+        has_masks,
+        dtype == ttnn.bfloat16,
+        xf32,
+        f32_bits(inv_dim),
+        f32_bits(eps),
+    ) + tuple(t.memory_config().buffer_type for t in [x, rs, wb, mlist[0], out])
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -128,7 +139,8 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     kernels[0].common_runtime_args = [x.buffer_address(), rs.buffer_address(), wb.buffer_address()] + [
-        m.buffer_address() for m in mlist]
+        m.buffer_address() for m in mlist
+    ]
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
@@ -156,8 +168,7 @@ def rope_apply(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, half: int) ->
     device = x.device()
     out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, x.memory_config())
     io = [x, cos, sin, out]
-    key = ("rope", id(device), rows // TILE, D // TILE, rtm, half) + tuple(
-        t.memory_config().buffer_type for t in io)
+    key = ("rope", id(device), rows // TILE, D // TILE, rtm, half) + tuple(t.memory_config().buffer_type for t in io)
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -231,7 +242,8 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
                                          ttnn.TILE_LAYOUT, device, c.memory_config())  # fmt: skip
     io = [a, b, c, *masks, out]
     key = ("moe_kcat", id(device), H, dt, cb, cc, rt, M, rtm) + tuple(
-        t.memory_config().buffer_type for t in [a, b, c, masks[0], out])
+        t.memory_config().buffer_type for t in [a, b, c, masks[0], out]
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -255,7 +267,8 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address(), c.buffer_address()] + [
-        m.buffer_address() for m in mlist]
+        m.buffer_address() for m in mlist
+    ]
     kernels[1].common_runtime_args = [out.buffer_address()]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
@@ -286,8 +299,11 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tenso
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
                                          x.memory_config())  # fmt: skip
     io = [x, *masks, out]
-    key = ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm) + tuple(
-        t.memory_config().buffer_type for t in [x, masks[0], out]) + rkey
+    key = (
+        ("mask_kcat", id(device), rows // TILE, C // TILE, M, rtm)
+        + tuple(t.memory_config().buffer_type for t in [x, masks[0], out])
+        + rkey
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
@@ -331,7 +347,8 @@ def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) ->
     device = dst.device()
     batch = 8
     key = ("patch_rows", id(device), ct, rts, n0, d0, d1, str(dst.dtype)) + tuple(
-        t.memory_config().buffer_type for t in [src, dst])
+        t.memory_config().buffer_type for t in [src, dst]
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()

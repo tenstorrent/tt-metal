@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a68 "qkh": a36_kernels.qk_norm_rope's reader (reader_a36_qknr.cpp) reading q / k straight from the qkv matmul's
-// output [1, 1, R, 3 * H * 128] (q heads, k heads, v heads; what nlp_create_qkv_heads splits) instead of the head
-// split [1, H, R, 128] tensors. Unit u: u < UT q, else k; ur = head * RT + r (RT = R / 32 = RTM): qkv page
+// layer_kernels.qkv_heads_norm_rope: reader_qk_norm_rope.cpp reading q / k straight from the qkv matmul's output
+// [1, 1, R, 3 * H * 128] (q heads, k heads, v heads; what nlp_create_qkv_heads splits) instead of the head split
+// [1, H, R, 128] tensors. Unit u: u < UT q, else k; ur = head * RT + r (RT = R / 32 = RTM): qkv page
 // r * 12 H + (is_k ? 4 H : 0) + 4 head + c. The same tiles in the same order to the compute kernel (bit-identical).
 // v: this reader also copies the v head tiles (DRAM -> L1 -> DRAM, no compute) into the per-segment v outputs
 // [1, H, R_s, 128] (segment s = CFG sequence s: rows [0, R0T) and [R0T, RT) in row tiles), its share of the
@@ -104,15 +104,11 @@ void kernel_main() {
         }
     };
 
-#if QK_RMAJ
     auto unit_of = [&](uint32_t idx) -> uint32_t {
         const uint32_t r = idx / (2 * HH), rem = idx - r * (2 * HH);
         return (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + r;
     };
     uint32_t prev_tr = 0xFFFFFFFFu, prev_cs = 0;
-#else
-    auto unit_of = [&](uint32_t idx) -> uint32_t { return idx; };
-#endif
     auto read_inputs = [&](uint32_t u) {
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;
@@ -124,19 +120,15 @@ void kernel_main() {
             noc.async_read(s_qkv, cbx, BP, {.page_id = src + c}, {.offset_bytes = c * BP});
         }
         cbcs.reserve_back(2 * DT);
-#if QK_RMAJ
         if (tr == prev_tr) {
             noc_async_read(get_noc_addr(prev_cs), get_write_ptr(cb_cs), 2 * DT * FP);
         } else
-#endif
         for (uint32_t c = 0; c < DT; ++c) {
             noc.async_read(s_cos, cbcs, FP, {.page_id = tr * DT + c}, {.offset_bytes = c * FP});
             noc.async_read(s_sin, cbcs, FP, {.page_id = tr * DT + c}, {.offset_bytes = (DT + c) * FP});
         }
-#if QK_RMAJ
         prev_tr = tr;
         prev_cs = get_write_ptr(cb_cs);
-#endif
         noc.async_read_barrier();
         cbx.push_back(DT);
         cbcs.push_back(2 * DT);

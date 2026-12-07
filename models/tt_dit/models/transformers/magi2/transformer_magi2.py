@@ -216,7 +216,10 @@ class PreviewAttention(Module):
             ttnn.deallocate(k_h)
             k, v = self._kv(k, v)
             r = q.shape[2]
-            part = lambda t, a, b: t if (a, b) == (0, r) else ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM])  # noqa: E731
+
+            def part(t, a, b):
+                return t if (a, b) == (0, r) else ttnn.slice(t, [0, 0, a, 0], [1, hl, b, HEAD_DIM])
+
             outs = [self._ring(part(q, a, b), part(k, a, b), part(v, a, b), n) for a, b, n in segs]
             out = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
             gated = gate_mul_g(ttnn.experimental.nlp_concat_heads(out), g, head_tiles)

@@ -83,7 +83,7 @@ FORCE_INLINE void output_o(uint32_t) {
     }
     copy_tile(CB_COL, 0, N);
     MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, magi_pre_v3_mix, 0, VectorMode::RC_custom)));
+    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_pre_mix_sfpu, 0, VectorMode::RC_custom)));
     typecast_tile_init<F32, BF16>();
     typecast_tile<F32, BF16>(D_ACC);
 }

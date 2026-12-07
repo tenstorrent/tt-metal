@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a36_kernels._pair_op, the SFPU calls of the ttnn chains they replace (binary_ng fp32 SFPU multiply with its input
+// layer_kernels._pair_op: the SFPU calls of the ttnn chains they replace (binary_ng fp32 SFPU multiply with its input
 // activations as unary_op_utils emits them, then the bf16 output typecast), operands copied to dest exactly (bf16
 // widened, fp32 unpacked to dest):
 //   EW_OP 1 (swiglu7_halves, A = gate tile, B = up tile, both bf16):

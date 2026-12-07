@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 mHC Sinkhorn, a36 "skq" (half token-tiles): unit u's result sits in faces 0 / 1 of the CB page (rows 0-15);
+// MAGI-2 mHC Sinkhorn writer (half token-tiles): unit u's result sits in faces 0 / 1 of the CB page (rows 0-15);
 // written to faces 2 * (u % 2) and 2 * (u % 2) + 1 of output page u / 2 (rows 16 * (u % 2) ... + 15).
 
 #include "api/dataflow/dataflow_api.h"

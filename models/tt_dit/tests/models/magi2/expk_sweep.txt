@@ -1,1 +1,0 @@
-act=1+dnw=1+wcost=6+wauto=20+gallop=1+stamp=1/act=1+dnw=1+gallop=1+duo=1+wcost=0+stamp=1/act=1+dnw=1+gallop=1+duo=1+wcost=2+stamp=1/act=1+dnw=1+gallop=1+duo=1+wcost=0+mt=8+stamp=1/act=1+dnw=1+gallop=1+duo=1+wcost=1+stamp=1
