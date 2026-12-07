@@ -46,6 +46,14 @@ Orders: coordinator updates of 02:10 and 02:50 PST 12-07 (user msg #3618, verbat
   files than blx04, has computed one itself in under 154 min, is alive and has block rows in the next forward, it runs
   `ttp detach --stop tt-project/state/runs/5119/chain1420c.rc`, writes `/home/smarton/fasth3/data/t1420/blx04-s44-ended`
   and posts a note. blx04's forward files stay in `ref-s44/`.
+- First reads, 02:54-02:58 PST 12-07 (all three boxes): setup ok ("37 model files and the adapter equal blx04's sha256"),
+  render started 02:54 PST with 507-513 GB available, components loaded in 7 s, the three noise lines read "equal",
+  render process on CPUs 4-31 at about 2,820% CPU, 141 GB held. yyz2-d26u08: "forward00.pt is on disk but its input
+  differs from the loop's: computed again", so blx04's forward 1 is not reused and that box computes all 8 forwards
+  of seed 44 (the noise and the text conditioning are the same files; what differs between the hosts was not searched:
+  the start picture's VAE encode runs on each host). Block 4 of 50 after 144-147 s on each box: about 30 min a forward
+  from the blocks (an estimate until a forward ends), about 4.1 h for 8, last forward about 07:00 PST, decode after
+  (not measured on these hosts). blx04's forward 2 ends about 04:39 PST, so the hand-over should fall near 03:56 PST.
 - blx04 rate: forward 1 of 8 took 9,248.4 s (154.14 min), ended 02:05 PST 12-07 (12 threads on shared CPUs 48-63).
   Note `ROWS hyperflow-cpu blx04-rate` posted 02:36 PST.
 - Exabox in this run: `start1420.sh 44` at 02:32 PST picked bh-glx-120-b04u02; its CPU-only pre-check (Slurm job 260819,
