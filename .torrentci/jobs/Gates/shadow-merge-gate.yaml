@@ -26,6 +26,11 @@ dashboards:
       - job: ttnn-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: check-doc
+      - job: check-metal-kernel-count
+      - job: check-forbidden-imports
+      - job: check-symlinks-valid
+      - job: check-sweeps-workflow
       # triage-tests, one card per SKU; GitHub runs it with the build.
       - job: triage-merge-gate-n150
         when:
@@ -46,11 +51,6 @@ dashboards:
       - job: ttnn-merge-gate-moreh-ops-p150b
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
-      - job: check-doc
-      - job: check-metal-kernel-count
-      - job: check-forbidden-imports
-      - job: check-symlinks-valid
-      - job: check-sweeps-workflow
       - job: check-interleaved-addr-gen-usage
       - job: check-docker-bake-ci
       # build (Release, Ubuntu 22.04).
