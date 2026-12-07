@@ -421,6 +421,7 @@ def matmul(a, w, M, th, *, memory_config=None, output_tensor=None, plan=None):
             w.out_geo = (g_["mh"], g_["kw"], g_["ncol"], tuple(tuple(c) for c in g_["cores"]))
         except ValueError:  # a geometry GATHER cannot write (the conversion route takes it)
             w.out_geo = None
+    w._l1s_geo = w.out_geo  # what this call planned with (the conversion route's inner call resets w.out_geo)
     p = None
     if plan != "2D":
         # Two ways to run: GATHER (BANDS reading the shards, no conversion) or the interleaved planner's choice (2D at

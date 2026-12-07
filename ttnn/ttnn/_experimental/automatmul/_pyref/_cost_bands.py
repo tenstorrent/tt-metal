@@ -1241,8 +1241,163 @@ def channel_rates(w, pl, f, c=C):
         occ = sum(r["blk"] * r["nb"] * (ra / r["piece"] + 1.0 / c.REQ_B) for r in rs)
         eff = (tot / c.REQ_B) / occ / eff16
         ch_b[b] = base * eff
+    if pl["noc_w"] == 0 and pl["readers"]:
+        # ISR-6: a door whose responses cross a link held by other standing request queues streams slower there
+        ext = credit_extra(w, pl, ch_b, f, c)
+        for b, e in ext.items():
+            ch_b[b] = bank_b[b] / (bank_b[b] / ch_b[b] + e / f)
     act_dram = 0.0 if pl["in_l1"] else sum(g["m_valid"] * pl["kb"] * pl["NB"] * pl["act_tb"] for g in pl["agroups"])
     return ch_b, [b + act_dram / 8 for b in bank_b]
+
+
+CREDIT_NU = 32  # ISR-6: points of a door's stream at which its standing queues are evaluated (midpoint rule)
+
+
+def standing_requests(w, pl, c=C):
+    """ISR-6: the standing request queues of every door while its readers stream. A door accepts REQ_DOOR_ACC requests;
+    the rest of its readers' requests in flight (DEPTH blocks of blk / piece requests each, Q in all) wait in the request
+    network, in one REQ_VC_BUF FIFO per (link, VC, dateline), from the door backwards: its links in order of their
+    distance from the door (a door's request routes form a tree), each split equally among the readers behind it that
+    still have requests to place. Pass 2: a link pass 1 filled past NOC_LOW is in low-throughput mode while they stand
+    (a VC refills only from empty), so each of its VC slots holds at most NOC_LOW / slots and the queues reach further
+    back. The backlog B0 = Q - REQ_DOOR_ACC stands while the readers still have more than their in-flight requests to
+    issue and then shrinks with the door's remaining requests (R of them): B(u) = min(B0, R (1 - u) - REQ_DOOR_ACC) at a
+    fraction u of the door's stream; a link holds the part of B(u) beyond the flits placed nearer the door.
+    -> ({link: [(bank, (vc, dateline), flits nearer the door, flits here)]}, {bank: (B0, R)})"""
+    N_ = _c2._noc
+    die = geometry(w)
+    vcs = door_vcs(w, [(tuple(r["core"]), r["bank"]) for r in pl["readers"]], 0)
+    trees = []
+    for b in range(8):
+        rs = [r for r in pl["readers"] if r["bank"] == b]
+        if not rs:
+            continue
+        d = N_.EP_NOC0[b]
+        q = [max(1.0, min(c.DEPTH, r["nb"], r["D"]) * r["blk"] / max(1, r["piece"])) for r in rs]
+        R = 0.0
+        for r in rs:
+            R += r["blk"] * r["nb"] / r["piece"]
+        lks = {}
+        for i, r in enumerate(rs):
+            rt = N_.route(0, tuple(die.phys[r["core"]]), d)
+            dl = N_.req_dateline(0, rt)
+            hops = [(rt[k], dl[k]) for k in range(len(rt)) if rt[k][0] == 0][::-1]
+            for k, (l, dk) in enumerate(hops):
+                key = (k, l[1][0], l[1][1], l[2][0], l[2][1], dk)
+                if key not in lks:
+                    lks[key] = []
+                lks[key].append(i)
+        trees.append((b, vcs[b], q, R, sorted(lks.items())))
+    doors = {}
+    for b, vc, q, R, order in trees:
+        b0 = 0.0
+        for v in q:
+            b0 += v
+        doors[b] = (b0 - N_.REQ_DOOR_ACC, R)
+
+    def run(cap):
+        cred = {}
+        for b, vc, q, R, order in trees:
+            back = doors[b][0]
+            rem = list(q)
+            prior = 0.0
+            for (k, x1, y1, x2, y2, dk), us in order:
+                if back <= 0:
+                    break
+                l = (x1, y1, x2, y2)
+                room = min(cap(l), back)
+                act = [i for i in us if rem[i] > 0]
+                put = 0.0
+                while room > 0 and act:
+                    g = room / len(act)
+                    nxt = []
+                    for i in act:
+                        x = min(g, rem[i])
+                        rem[i] -= x
+                        put += x
+                        room -= x
+                        if rem[i] > 0:
+                            nxt.append(i)
+                    if len(nxt) == len(act):
+                        break
+                    act = nxt
+                back -= put
+                if put > 0:
+                    cred.setdefault(l, []).append((b, (vc, dk), prior, put))
+                    prior += put
+        return cred
+
+    c1 = run(lambda l: float(N_.REQ_VC_BUF))
+    cap2 = {}
+    for l, ents in c1.items():
+        tot, n = standing_at(ents, doors, 0.0)
+        if tot > N_.NOC_LOW:
+            cap2[l] = min(float(N_.REQ_VC_BUF), N_.NOC_LOW / n)
+    return run(lambda l: cap2.get(l, float(N_.REQ_VC_BUF))), doors
+
+
+def standing_at(ents, doors, u):
+    """ISR-6: (request flits, VC slots) a link holds at stream fraction u (standing_requests)."""
+    N_ = _c2._noc
+    sl = {}
+    for b, slot, prior, put in ents:
+        b0, R = doors[b]
+        back = min(b0, R * (1.0 - u) - N_.REQ_DOOR_ACC)
+        v = min(put, max(0.0, back - prior))
+        sl[slot] = min(float(N_.REQ_VC_BUF), sl.get(slot, 0.0) + v)
+    tot = 0.0
+    for _, v in sorted(sl.items()):
+        tot += v
+    return tot, len(sl)
+
+
+def credit_extra(w, pl, ch_b, f, c=C):
+    """ISR-6: extra AICLK cycles per bank from its responses' credit windows. A response crossing NoC0 link l can hold at
+    most W = NOC_LOW - (standing request flits on l) credits there before l turns to low-throughput mode, so it streams
+    at most W flits per credit loop (L_HOP + NOC_CREDIT); below the bank's own pace (flits(piece) per piece / channel
+    B per cycle) its time grows to flits / rate, and the door, which sends one response at a time, waits for it. The
+    standing flits are taken at CREDIT_NU points of the stream (standing_requests: the queues shrink as the door drains).
+    [M] Galaxy a08u20 (job 257710): q27_gateup c3 bank 2 ends 61 vs 53 us, and runs at 53 with bank 7's two row-9 / 10
+    readers or bank 6's row-9 readers not reading, or 4 / 2 blocks in flight (the cycle model with ttsim's router rules,
+    fp_model/isr6/rqsim, reproduces these within -4..+4 us). -> {bank: cycles}"""
+    N_ = _c2._noc
+    die = geometry(w)
+    sr = pl.get("_sreq")
+    if sr is None:  # independent of the clock: computed once per plan (channel_rates runs in the clock fixed point)
+        sr = pl["_sreq"] = standing_requests(w, pl, c)
+    cred, doors = sr
+    tl = N_.L_HOP + N_.NOC_CREDIT
+    out = {}
+    for b in range(8):
+        e = 0.0
+        chc = ch_b[b] / f  # B / AICLK
+        for r in pl["readers"]:
+            if r["bank"] != b:
+                continue
+            fl = N_.flits(r["piece"])
+            ln = r["piece"] / chc
+            pace = fl / ln
+            ents = []
+            for l in N_.route(0, N_.EP_NOC0[b], tuple(die.phys[r["core"]])):
+                if l[0] != 0:
+                    continue
+                el = cred.get((l[1][0], l[1][1], l[2][0], l[2][1]))
+                if el:
+                    ents.append(el)
+            if not ents:
+                continue
+            n = r["blk"] * r["nb"] / r["piece"]
+            for j in range(CREDIT_NU):
+                u = (j + 0.5) / CREDIT_NU
+                rate = pace
+                for el in ents:
+                    tot, _ = standing_at(el, doors, u)
+                    rate = min(rate, max(1.0, N_.NOC_LOW - tot) / tl)
+                if rate < pace:
+                    e += n / CREDIT_NU * (fl / rate - ln)
+        if e > 0:
+            out[b] = e
+    return out
 
 
 # ----------------------------------------------------------------------------------------------- engine model

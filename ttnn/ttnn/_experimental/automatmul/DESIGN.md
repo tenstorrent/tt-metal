@@ -4950,6 +4950,14 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   single 120-core chunk (pcm 7, pcn 10) 115.15, (pcm 8, pcn 10, 1 x 4) 115.58; an earlier run read 117.35 / 114.71 for
   the pick / the 120-core chunk. The 120-core chunk runs at 1.145 GHz against 1.20-1.23 for the 96-core ones; the
   differences are within the ±1-2 % run-to-run spread on this die, so the 2D planner is unchanged.
+- **The 75 W Galaxy contour, re-measured (round 4, item 4).** l70_wo_p1k: our 88-core 2D plan was priced at 0.859 GHz
+  and ran at 0.801 (Galaxy d05u08 and a08u02); tt's at 0.836-0.890. The cycle count was right (40.4 k priced, 40.5 k
+  measured): the clock was wrong. The 75 W record (a08u08, fw 19.16) had no point between 55 cores (0.900 GHz) and the
+  clamped 88-core one, and the contour interpolated across the gap. calibrate_clock on exabox bh-glx-110-a08u02 chip 0
+  (75 W, fw 19.17.1.0, job 257468) with 66 and 77 cores added: the probe sits on the 0.800 GHz clamp from 66 cores in
+  every precision (bf8 HiFi2 55 / 66 / 77 / 88: 0.864 / 0.799 / 0.799 / 0.800; bf16 HiFi2 from 55). GLX_DEFAULT and
+  die_contour.cpp carry the new record (clamped points stay measured points); calibrate_clock measures 66 / 77 from now on.
+  l70_wo_p1k is now priced at 0.800 GHz, 50.39 us (measured 50.42; tt on the same chip 52.95-53.15, so a win there).
 - **q27_gateup_p4k vs b87056f (round 3, item 5): no difference; the round-2 +3.5 % was the 10-call window locking.**
   The two trees run the same 2D program (prefill, interleaved weight). Interleaved A B B A over 8 passes, one fresh process
   per run (`fp_model/isr/isr_abba.sh`, `abba_stats.py`, data `fp_model/isr/out/abba/abba_gateup`, QB2 p04t01): 40-call
@@ -4967,6 +4975,57 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   36.41 -> 37.11, l8_o c1 11.82 -> 12.12; bank 4 alone on VC 1: 27.29, but q27_gateup c2 54.53 -> 57.64, q27_lmh c3
   95.83 -> 99.21; 2 or 4 blocks in flight: 27.32 / 27.18, but l8_o c1 +2 %, q27_lmh c3 +2-4 %. Choosing per plan needs
   the request head-of-line priced (§4 BSM-3, BSM2-1, ISR-1).
+- **ISR-6 decision (round 5, 2026-12-05): a door's responses are priced through the credit window that other doors'
+  standing request queues leave on their links (`_cost_bands.standing_requests` / `credit_extra`, C++
+  `cost_bands.cpp`; in `channel_rates`).** The Galaxy c3 loss (q27_gateup / glx_q27_gateup 63-67 us, g31_gateup 70 us
+  against c2 54.6 / 66.3) is bank 2's door (NoC0 (0, 9)) running ~15 % slow for the whole stream: its column readers,
+  whose requests never touch the congested rows, end 51-52 us instead of 43-45, so the door's output, not its input, is
+  throttled.
+  - Mechanism (ttsim-private `src/noc_perf.h`, the BH router "fitted to the BH RTL"): a link counts the credits in use
+    over all its VCs (flits in the next router's input buffers plus credits on their way back); from NOC_LOW (48) on it
+    sends on a VC only once all of that VC's credits are back, i.e. one flit per credit loop (L_HOP + NOC_CREDIT = 16
+    cycles) per VC. Every decode stream keeps DEPTH blocks of row requests in flight per reader (c3 q27_gateup: 64 per
+    reader, 768 per door), far more than the door's ~6.5 accepted, so each door's backlog stands in its request tree, one
+    REQ_VC_BUF (16) FIFO per (link, VC, dateline). On row 9 between x 1 and 8 three such queues meet: bank 2's own row
+    readers', bank 6's row-9 readers' (east along row 9, then south down column 9 to (9, 8)) and bank 7's row-9 reader
+    ((14, 9), south to (9, 6)): 3 x 16 = 48, and door 2's responses to its row-9 readers x 6 / 7 cross those links (a
+    door sends one response at a time, so the whole door waits). The chain: column 9's door backlogs (doors 4 / 5 / 7)
+    hold bank 6 / 7's column queues back into row 9 (VC-independent: the credit count is over all VCs).
+  - Evidence, Galaxy a08u20 (75 W, decode at 1.35 GHz, job 257710, `fp_model/isr6/exa/257710`): only bank 7's two
+    row-9 / 10 readers not reading 54.9 us, only bank 6's row-9 readers not reading 55.2, bank 6's row-10 readers not
+    reading 62.0 (no fix: they do not use row 9), 4 blocks in flight on every reader 55.0, on banks 6 / 7 only 55.0, 2
+    blocks 54.75 (c2 unchanged by depth: 54.74); g31_gateup c3 70.3 -> 66.6 / 66.5 (bank 7's readers off / 2 blocks).
+    Round 4's bisection and VC maps fit the same reading. A cycle model of the NoC0 request and response network with
+    ttsim's rules (per-VC 16-flit buffers, credit return 7, NOC_LOW 48, 64 credits per link at most, round-robin input /
+    output arbitration in RTL port order, VC allocation, datelines from a ring's node 0, the DRAM endpoint holding 8
+    reads until streamed; `fp_model/isr6/rqsim/rqsim2.cpp`) reproduces the 30 measured points of `fp_model/isr6/rqexp_ttsim.txt`: q27_gateup c3 67.1 (meas
+    63.3), every fix 55.7 (54.7-55.2), the bisection sets, bank 6's VC forced 0 / 1 / 2 / 3 81.0 / 63.6 / 66.8 / 67.1 (meas
+    81.2 / 63.7 / 67.4 / 66.7), c2 54.3 (54.7), q27_lmh / l8_lmh c3 no loss (32 / 8 requests in flight per reader);
+    with the credit rules off the same model runs q27_gateup c3 at 55.8. It misses most of g31_gateup's (67.8 vs 70.3).
+    Over every decode case and cs on the Galaxy and QB2 geometries the model shows the loss only for c3 layouts.
+  - Price (first order, from the same rules): pass 1 fills each door's backlog (requests in flight - REQ_DOOR_ACC) into
+    its request tree from the door backwards, links in order of distance, each split equally among the readers behind
+    it that still have requests to place; pass 2 caps a link pass 1 filled past NOC_LOW at NOC_LOW / slots per slot (a
+    low-throughput link refills a VC only from empty, so the queues reach further back). The backlog stands while the
+    readers still have more than their in-flight requests to issue and then shrinks with the door's remaining requests
+    (B(u) = min(B0, R (1 - u) - REQ_DOOR_ACC)); a link holds the part of B(u) beyond the flits placed nearer the door. A
+    response crossing link l can then hold W(u) = NOC_LOW - standing(l, u) credits there: it streams at
+    min(pace, max(1, W) / (L_HOP + NOC_CREDIT)) flits per cycle; the door's stream grows by the difference, evaluated at
+    32 points of the stream. Priced vs measured, Galaxy (estimate5, L1 I/O): q27_gateup / glx_q27_gateup c3 71.4
+    (63.3 on a08u20 / a08u02, 66.7 on a07u08), g31_gateup c3 67.4 (70.0-70.3), c1 / c2 unchanged everywhere. The
+    residual is the queue dynamics: the static fill takes a standing slot as full, the cycle model's time-averaged slot
+    occupancy on the throttling links is ~0.6 of it (q27 c3 over-priced), and g31's longer responses lose more than the
+    window rate gives (under-priced); only the cycle model has both. Every c3 case and the moved grid pick: ISR_HANDOVER
+    round 5.
+  - Picks (pyref call path, the parity grids: 964 signatures per grid): bf16_hifi4 K 3072 N 3072 M 64 (prepared strips)
+    moves c3 -> c2 (DRAM I/O, both grids) and c3 -> c1 (L1 I/O, QB2) / c2 (L1 I/O, Galaxy); nothing else. Measured
+    (Galaxy a09u20): c3 48.75 / 47.15 us vs c2 42.13 / 41.11 (DRAM / L1 I/O): the move is right (c3 priced 65.8 / 64.6). The in-place
+    CMP cases: q27_gateup / glx_q27_gateup / g31_gateup c3 -> c2 on Galaxy; every other CMP pick unchanged.
+  - Considered, not landed: capping a plan's blocks in flight by the same rule (wstream runtime arg 17 is per reader).
+    Fewer blocks remove the mechanism at its source (above: 4 / 2 blocks, c3 54.99 / 54.75 vs c2 54.66), but on these
+    cases a capped c3 is never faster than c2, and the static rule would pick 6 blocks for q27 / g31 c3 where g31 c3
+    still measures 67.17 at 4 blocks (c2 66.30, b87056f 66.64): the rule is not exact enough at the boundary to choose a
+    depth that is safe against b87056f. Needs the queue dynamics first (§4 ISR-8).
 
 ## 3. Rejected or removed: do not retry
 
@@ -5808,7 +5867,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   shared VC did no harm (g31_qkv_full, l8_gateup, l8_o, q27_o, q27_inproj; §2.24). The profiler cannot see it (zones
   invert it). Hypothesis: with the pair coupled, bank 4's farthest readers finish 4-6 us early and their output writes
   leave before the last blocks, shortening the final write burst. Pricing it needs the output tail per member.
-- **ISR-6 (open, round 3): a door row's reader chain under c3 (request-path round robin).** On Galaxy
+- **ISR-6 (resolved round 5, §2.24 "ISR-6 decision": link credit saturation by three standing request queues on
+  the row a door's responses use; the text below is the round 3-4 state): a door row's reader chain under c3 (request-path
+  round robin).** On Galaxy
   bh-glx-120-d09u02 chip 0 (130 W, fw 19.17.1.0) the planner picks c3 for q27_gateup / g31_gateup (priced within 0.2
   us of c2) and c3 measures 63.3 / 70.0 us against c2 54.6 / 66.2. L1 stamps (`fp_model/isr/out/c3_d09u02_*`,
   `c3bank.py`): every bank ends at ~54 us except bank 2 (door NoC0 (0, 9)), whose 7 door-row readers finish strictly
@@ -5820,6 +5881,111 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the row input; once the column input empties the starved few cannot keep the door busy. port_phases shares a door
   input equally among its readers and caps a reader only by its issue loop (~54 B/cycle at 1728 B pieces): price
   per-router shares along each input's request tree and a reader cap bound by bytes in flight / round trip.
+  Round 4 (exabox Galaxies a08u02 / a07u*, 75 W; decode at 1.35 GHz; `fp_model/isr/out/c3*_exa75*`): the same on every
+  Galaxy die (q27_gateup c3 63.3-66.7 us vs c2 54.6). Per-reader progress stamps (the time each eighth of a reader's blocks
+  lands): bank 2's door-row readers get almost nothing for the first 24-44 us, in route order; bank 7's two off-row
+  readers on the same rows likewise until ~46 us. Only some banks' readers reading DRAM (the others skip their reads):
+  bank 2 alone 54.7, every bank but 2 55.0, {2, 6} 54.9, {2, 4 / 5 / 7} 54.8-54.9, {2, 6, 4 / 5 / 7} 54.8-55.6, {2, 4,
+  5, 7} 55.0, {2, 4, 5, 6, 7} 65.6: bank 2 slows only when bank 6 AND at least two of banks 4 / 5 / 7 stream. Bank 6's
+  door-row-9 readers' requests run east along row 9 (with bank 2's door-row requests, through bank 2's door router) and
+  then south down column 9 through doors 4 / 5 / 7. Bank 6's request VC forced to 0 / 1 / 2 / 3: 81.2 / 63.7 / 67.4 /
+  66.7 (bank 2's: 62.9-67.3): no VC map removes it. Reading: column 9's door backlogs back bank 6's requests up into row
+  9, which bank 2's row requests share; a request-network congestion chain, not a single-VC head-of-line. The 4-reader-
+  per-input request model (REQ_TREE) and REQ_HOL with door_vcs both fail to reproduce it (offline, not landed). Open.
+- **ISR-7 (open, round 4): the 2D model's K-loop / output-phase split (l70_ff1_p2k at 75 W).** Galaxy a07u08 / a08u02
+  (75 W, fw 19.17.1.0, all on the 0.800 GHz floor): the planner's two M chunks (pcm 3 / 4, pcn 10, ibw 16, 96 / 120
+  cores) 171.2-173.6 us, one 120-core chunk (pcm 7) 161.2-162.3, tt 166.1-166.6: the pick loses to tt by 2.9-4.4 %.
+  Per-core L1 stamps on every core (`fp_model/isr/isr_2dstamp.py`: in0 kernels, in1 writers, the first output write;
+  `out/exa75_2dstamp2_a07u08.jsonl`): the output phase (first output write -> last writer end) is ~half the program:
+  one chunk 89 us for 14.7 MB, the two chunks 31 + 52 us for 5.5 + 9.2 MB, i.e. 165-180 GB/s = ~210-220 B/AICLK, the
+  all-cores DRAM write cap MEAS_dm s1 measured (BW_W_DRAM_BCLK 236). The model prices that phase from the writer table's
+  per-NoC caps (NoC0 and NoC1 writers each at their own column's aggregate): 71.8 / 24.6 + 41.5 us, 20-25 % short, and
+  the K loop long (one chunk: fill + 3 blocks 92 us priced, first write at ~71 measured). A floor of the output phase at
+  the last block's bytes / (8 banks x one page per WR_DOOR_CYC) was tried and is too fast (357 B/clk); at
+  BW_W_DRAM_BCLK it would rank the 120-core chunk first (priced 171.8 vs 174.4) but the K-loop term is still ~25 % high
+  for pcm 7 x pcn 10 x ibw 16 (bf4 LoFi, 1 x 2 subblocks): both terms need fixing together, against these stamps.
+- **ISR-8 (open, round 5): the credit window's queue dynamics.** The ISR-6 price takes the standing request slots as
+  full while they stand; the cycle model (`fp_model/isr6/rqsim/rqsim2.cpp`, ttsim's rules, within -4..+4 us of 30
+  measured points) shows the throttling links' slots at ~0.6 of that on average and the link in low-throughput mode 20-30 %
+  of the time: q27_gateup c3 is over-priced by ~8 us, g31_gateup c3 under-priced by ~3 us, QB2 c3 layouts (static fill
+  at NOC_LOW: one flit per credit loop) by more. A closed form for the time-averaged occupancy (or the cycle model in the
+  planner, C++ and pyref alike) would make the price exact and allow a per-plan request depth (measured to remove the
+  loss).
+- **ISR-9 (post-release pricing item, round 5; found by the ISR-6 grid probe, not from ISR-6): the 75 W clock of BANDS
+  streams on prepared strip weights.** bf16 HiFi4 K 3072 N 3072 M 64, Galaxy (stamped AICLK, jobs 257830 / 258068): c1
+  41.52 us at 1.188 GHz, priced 47.14 at 1.056; c2 42.26 at 1.177, priced 45.00 at 0.984. The cycle model is right at the
+  measured clock (simulate at 1.188 / 1.177: 43.7 / 42.6 us): the miss is the clock. The busy-cycle activity (busy_cyc +
+  DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) on the 75 W contour (GLX_DEFAULT, a compute-saturated probe)
+  gives 0.95 / 0.91 GHz at the measured activity; the measured clocks map back to 14-37 % less activity than priced
+  (bf8 LoFi M 64 +14 %, bf16 HiFi2 M 64 +37 %, HiFi4 M 64 +23 %; M 32 HiFi4 runs 1.346, priced 1.231; M 128 c1 1.152,
+  priced 1.113), and no single coefficient fits (the DRAM term would fit HiFi2 / HiFi4 and not LoFi). Not priced (no
+  fitted factor). Release impact checked (coordinator): nothing loses to tt on these shapes (tt best same I/O, DRAM,
+  pass a over ttnn's default and the interleaved families, job 258116: M 32 / 64 / 128 47.98 / 52.83 / 66.43 us vs amm
+  in place 39.92 / 41.97 / 57.42, 0.83 / 0.79 / 0.86; the DRAM-I/O 1D pick of the probe, 44.50, 0.84), and the 75 W
+  Galaxy CMP set shows no clock mis-pick (every decode pick priced within -4 / +4 % of its measured time at a measured
+  1.35 GHz, except kv512_bf4 (ISR-4) and l70_qkv (priced 15 % high, still the pick)).
+  - Measurement plan (needs the user's OK: it forces AICLK): the BANDS kernels' power per busy cycle and per DRAM byte at
+    75 W, by the forced-clock true-power method (tt_umd arc_msg 0x33 holds AICLK; telemetry power at 2-3 forced clocks
+    gives the dynamic power per GHz), on a Galaxy 75 W chip: the shapes above (bf16 HiFi4 / HiFi2, bf8 LoFi; K 3072 N 3072;
+    M 32 / 64 / 128; c1 / c2 / c3; DRAM and L1 I/O), plus the probe kernel itself at the same clocks for the ratio. The
+    price then takes per-kernel power coefficients (FPU busy cycles by fidelity, DRAM bytes, NoC bytes) instead of the
+    probe's.
+  - The same probe (`fp_model/isr6/exa/258068/isr6_grid_g3.jsonl`) also shows ISR-6's c3 price high on prepared strips
+    (c3 measured 47.44 / 42.62 / 25.86 / 43.32 for bf16 HiFi4 M 64 / M 32, bf8 LoFi M 64, bf16 HiFi2 M 64; the model at
+    the measured clock 51.85 / 49.25 / 36.47 / 50.09): ISR-8; no pick depends on it.
+- **ISR-10 (open, round 5, found by the ISR-9 check; from the ISR branch's BANDS pricing, not ISR-6): prepared strips,
+  bf16 HiFi4 K 3072 N 3072 M 32, DRAM I/O: the pick is c2 where c1 is faster; and M 128 c3 runs ~1 % slower than
+  b87056f.** Interleaved ABBA, b87056f vs this tree, same die (a08u02, job 258128, 8 pairs, fresh process each, P):
+  M 32 prepared strips c2 40.36 vs b87056f c1 39.82, +1.37 % (95 % CI +1.35 / +1.40 %); M 32 in place 0.973; M 64 in place
+  / strips 0.979 / 0.975; M 128 c3 (both trees) in place +0.80 % (CI +0.53 / +1.07), strips +1.07 % (CI +0.86 / +1.28) at
+  0.870 vs 0.826 GHz stamped (this tree ~6 % more cycles; mechanism open). Per-core L1 stamps of M 32 strips (job
+  258139, `fp_model/isr6/exa/258139`): c1 39.92 / c2 40.54 us; the weight streams end 38.0-38.6 (c1) and 38.3-39.1 us
+  (c2): c2's 768 requests of 2-4 KB per bank (c1: 144 of 16 KB) end ~0.4 us later (~0.9 cycles per request beyond
+  REQ_A_RD's 0.5); the tail from the last weight block to the last output write is ~1.1 us in both, where the model has
+  c1 1.35 / c2 0.97 (c1's output tail over-priced, c2's under). Priced (at the measured 1.346 GHz) c1 40.09 / c2 39.72 vs
+  measured 39.92 / 40.54. Both terms need their mechanism (per-request channel cost by request size in situ; the
+  output-write tail by writer count) before a price change; not changed this round.
+  - Kernel bisection (coordinator; Galaxy a08u02, jobs 258157 / 258164, 4 interleaved passes, fresh process each, forced
+    plans, P us @ GHz; b87 = the b87056f tree, door = this tree, bank3 = this tree with the request VC = bank & 3 as
+    b87056f, nofast = this tree without the fast row loop). M128 c3 in place: b87 62.09 @ 0.836, bank3 62.20 @ 0.842,
+    door 62.49 @ 0.880, nofast 63.04 @ 0.911; M128 c3 strips: 62.21 / 62.35 / 62.73 / 63.11. The cost is the per-program
+    VC map (door_vcs): +0.6 / +0.8 % against b87056f, +0.2 % with bank & 3 (inside the passes' spread); fast_rows is not it
+    (removing it costs more, also on strips where it is never taken: code layout). The same map is worth 4 % elsewhere
+    (M32 in place c1: door 39.59 vs bank3 41.31 vs b87 41.09), so it stays; choosing the map per plan needs its cost on
+    plans like this one priced (mechanism not found: the 75 W limiter runs the door_vcs program 5 % faster in AICLK and
+    still 0.6 % slower in time). M32 strips: c1 b87 / bank3 / door 39.87 / 39.89 / 39.90, c2 40.95 / 40.78 / 40.57: the
+    kernels are equal (c1) or faster (c2); the loss is the pick (b87056f's planner c1 39.87, this tree's c2 40.56,
+    +1.7 %), i.e. the c2 / c1 price. In-situ request-size probe (M32 c1 strips, generic loop, pieces capped, P): 16 / 8 / 4
+    / 2 KB 39.89 / 39.92 / 40.13 / 43.05 us (0.3 / 0.8 cycles per added request at 8 / 4 KB; 2 KB is issue-bound at the
+    generic loop's 238 cycles per piece, priced). The c2 / c1 decomposition from the stamps: weight stream +0.45 us (624
+    more requests per bank at ~0.7 cycles each beyond REQ_A_RD), last-block-to-last-write tail c1 1.05 / c2 0.88 us
+    (priced 1.35 / 0.97), launch / period gap c1 ~0.34 / c2 ~0.68 us (110 vs 120 cores; fixed_us has no core term). Not
+    priced this round.
+  - Repricing round (coordinator), own-clock analysis of the M32 strips stamps (the die's per-tile wall clocks differ by up
+    to ~600 cycles, so spans are taken in each core's own clock, BSM's rule): c1 / c2 slowest own span 39.06-39.13 /
+    39.48 us (+0.38), weight stream own span 37.99-38.11 / 38.59 (+0.54), tail (act-kernel end after its own stream end)
+    1.12-1.14 / 0.92-1.00 (priced 1.35 / 0.97). The earlier "launch gap 0.34 / 0.68 us" was a cross-core clock artefact:
+    no core-count term. The dispatcher mechanism agrees: the go signal is one multicast and each worker's completion is
+    one atomic increment at the dispatcher (ATOM_TGT 10.3 cycles each), +10 cores = ~100 cycles (0.08 us), and BSM measured
+    the launch gap 0.67-0.68 us flat over 20-110 cores (T_LAUNCH_CYC). Per-request cost: ttsim's per-access ceil of
+    16 x bytes / 759 AICLK cycles predicts the request-size probe (4 KB vs 16 KB pieces +0.21 us vs +0.24 measured) and
+    0.36 of c2's +0.54 us, but it cannot be the mechanism: every tile-multiple request is a whole number of 64 B channel
+    beats in the DRAM's own clock, and in-situ 1088 B rows lose ~0.9 cycles per request (44.7-45.5 of 46.9 B / clk)
+    where the ceil gives 0.06. The response header (one flit per response through the door's single response stream)
+    would add 1 cycle per response: fits c2 (+0.46 us) but over-predicts the probe (+0.53 vs +0.24). Neither is landed.
+    Needs: per-request cost vs request size x readers per bank x issue loop, stamped in own clocks (one bank's readers
+    alone), and the c1 tail per writer, before a price change.
+  - Campaign (coordinator option b; Galaxy a08u20, job 258167, `fp_model/isr6/exa/258167`, `fp_model/isr6/camp.py`): one
+    bank's readers alone (bank 2; every other reader skips its reads), the bank's slowest reader span in its own clock,
+    2 passes, M32 bf16 HiFi4 (2.36 MB per bank; at the channel rate 37.27 us). Request size, 4 readers, generic loop
+    (prepared strips c1, pieces capped): 16 / 8 / 4 KB 38.39 / 38.38 / 38.42 us (144 / 288 / 576 requests: no per-request
+    cost beyond the channel within 0.05 us; 2 KB 41.38 is the generic loop's issue bound, priced). Readers per bank, fast
+    row loop: prepared strips c1 / c2 / c3 (4 / 8 / 12 readers) 38.39 / 38.57 / 38.47; in place (6 KB / 2-4 KB / 2 KB rows)
+    37.82 / 38.29 / 38.71. So a bank on its own loses at most 0.2-0.9 us with 8-12 readers and nothing to request size;
+    the full program's c2 - c1 stream difference (+0.54 us, all banks reading) is an inter-bank effect on the request /
+    response network, the ISR-6 / ISR-8 family (the cycle model with ttsim's rules has c2 +1.3 us over c1, all of it
+    after the channels finish: responses still in flight), not a per-request channel cost. Nothing to land from it
+    without the queue dynamics (ISR-8); recorded, stopped (coordinator).
 - **ISR-4: the swap variant with small strided pieces.** kv512_bf4 k2 swap (weights on NoC1) measures 10.89 vs 9.05
   unswapped and the model priced it 8.14 with REQ_A_RD on NoC1; NoC1 reads keep REQ_A_CYC 5 (no NoC1 measurement).
 
