@@ -2204,3 +2204,91 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Per-chunk values (rule 20): none touched. The probe's variants only change who enqueues an upload, when, and in how
   many pieces, plus thread affinity. No runtime args, no host tables, no builds.
 - Re-run: results/HW.3_report.md "Re-run". Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate HW.3 --spec $BRINGUP_SPEC --check`.
+
+## WR.1 (perf, attempt 1, 2026-12-07): HOST_WORKER_REPIN, the dispatch workers off CPUs a foreign busy-poller holds (HW.3 wk, DS41-546)
+- Expected saving per chunk (written before any code): device 0 (no device input, no program). Host: the two workers
+  on the Weka CPUs 1 / 2 wait 28 ms a b2b run in the runqueue (0.9 ms after the move); every parallel_for (upload
+  enqueue, mesh-wide dispatch) waits for the slowest worker. HW.3 wk: resumed cells -2.5..-3.1 ms a round (5 chunks:
+  ~-0.5 ms a chunk), steady equal, pooled -0.15 %. Expect -0.0..-0.6 ms a chunk, at 131k and 1M alike (host only).
+- Needs layers 0-20 (BATCH_LAYERS executed of the walls' probe): the re-pin acts on every parallel_for, including the
+  engram uploads at L1 / L14 (HW.3); fewer layers would leave out the uploads the slow worker delays.
+- Done:
+  - Setting HOST_WORKER_REPIN (default on, call-time) and tt/worker_repin.py `ensure()`.
+  - ensure() is called at model load (TtDS41Model.__init__), at every begin_chunk / begin_packed and in
+    hooks.batch_call_apply. HOST_WORKER_REPIN is in batch_call_settings and the snapshot refresh.
+  - on (only when the value changes) reads the live box:
+    - contended CPUs: a foreign thread pinned to that one CPU and >= 50 % on-CPU over 0.25 s (schedstat);
+    - our pinned threads that have run, sitting on a contended CPU, are moved with sched_setaffinity;
+    - the destination is uncontended and its SMT sibling is uncontended. The least loaded by our pinned threads goes
+      first, one moved thread a CPU.
+  - off: back to the original CPU.
+  - Fail-soft: one RuntimeWarning, nothing moved, no retry.
+  - On this box: Weka on CPUs 1 / 2, workers moved to 58 / 39. The scan takes ~0.35 s at load.
+- Decision (DS41-548): the destination rule differs from HW.3's prototype.
+  - The process pins a thread to every CPU 0-63. Right after the mesh opens: workers 0.3 ms, the 32-63 threads
+    0.02-0.09 ms on-CPU.
+  - So neither "ticks > 50" nor "no pinned thread of ours on it" works at load. The rule is least-loaded and
+    uncontended instead.
+- Gotcha (DS41-547): after a resident reload, `from ..tt import X` returns the purged old module.
+  - The probes now use importlib.import_module: test_wr1_worker_repin._wr, test_hw3_stall,
+    test_iv1_interleave's `_pc` reload.
+- Probe (results/probes/WR.1.json, pays, small; results/WR.1_report.md):
+  - Op: an upload piece, +0.03 ms paired (10/21), no signal in an idle loop.
+  - Model (12 cells x 21 rounds, rpoff / rpon, one load, 0 builds):
+    - the moved workers' runqueue wait drops from 15-37 to 0 ms a run;
+    - all threads' wait drops 39 -> 8 ms (resumed) and 19 -> 3 ms (steady);
+    - steady cells are faster in 6/6 (-0.05..-0.77 ms a chunk, 78/126 rounds);
+    - resumed cells are neutral (61/126; 8x1k 131k +3.9 ms, single 131k -2.15);
+    - pooled median -0.13 %, 139/252 rounds faster, stall rate 21.0 -> 24.6 %.
+- For the overseer: add `WR.1#test_wr1_worker_repin` (ISOLATION_TEST) to WR.1's gate, as UC.1's (DS41-540).
+  - The shipped-on units never reach worker_repin's off path, restore or fail-soft.
+- Per-chunk values (rule 20): none. ensure() reads one setting and compares it. Nothing reaches the device, no program,
+  no runtime arg.
+- Core map (rule 18): no op added or changed.
+- Re-run: results/WR.1_report.md "Re-run". Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate WR.1
+  --spec $BRINGUP_SPEC --check`.
+
+## WR.1 (perf, attempt 2, 2026-12-07): resumed after the node loss
+- Attempt 1 was cut at 08:46 by a node loss during its gate check (supervision), not by its probe. Its edits are in
+  the tree unchanged: tt/worker_repin.py, the call sites, the Setting, and the tests.
+- Expected saving per chunk: as in attempt 1 (device 0; host -0.0..-0.6 ms a chunk).
+- Probe: not re-measured (owner 2026-12-06 reuse: same code). Attempt 1's record was re-written for attempt 2 with
+  core.probe write (results/probes/WR.1.json, pays).
+  - The box state was rechecked with a host-only scan: busy_foreign_cpus() = [1, 2] (wekanode 99 %).
+- results/WR.1_report.md was gone after the restart. It was rebuilt from attempt 1's raw records
+  (/scratch/$USER/wr1/wr1a.json.gz, tests/perf/wr1_tables.py) and its probe record.
+- The gate still lacks `test_wr1_worker_repin` (ISOLATION_TEST), unlike UC.1's. tasks.yaml is not ours to edit, so
+  this is repeated for the overseer.
+- Per-chunk values (rule 20): none (ensure() is one settings read and a compare a chunk).
+
+## WR.1 (perf, attempt 4, 2026-12-07): re-apply per owner, gate only
+- The overseer stopped attempt 3 (OV-131: host memory reserve lowered to 25 GB). The tree still holds attempt 2's
+  change unchanged (re-applied in attempt 3): tt/worker_repin.py, HOST_WORKER_REPIN (default on), the call sites in
+  tt/model.py / hooks.py, tests/perf/test_wr1_worker_repin.py (ISOLATION_TEST, BATCH_SHARED).
+- Expected saving per chunk: device 0; host -0.0..-0.6 ms (steady), as recorded in attempt 1.
+- Not re-measured (owner 2026-12-07): probes/WR.1.json re-written (pays) from attempt 3's record's numbers.
+- Fixed DS41-548 (lacked a Cause:; that failed attempt 3's knowledge check).
+- Per-chunk values (rule 20): none. Core map (rule 18): no op added or changed.
+- Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate WR.1 --spec $BRINGUP_SPEC --check`.
+- Gate (first try) failed only on F339 isolation reach: the per-chunk `worker_repin.ensure()` lines in
+  TtDS41Model.begin_chunk / begin_packed were reached by no isolation test (UC.1's gate had the packed suites; WR.1's
+  has only the unit test). Fix (test only, the call sites stay where they are): test_wr1_worker_repin.py calls the real
+  begin_chunk / begin_packed on a stand-in model that raises at its first attribute read (right after the ensure) and
+  checks each one applies on (moves the worker) and off (restores it). No model load.
+- Host memory: the safe runner's reserve defaults to 40 GiB (core/hostmem.py RESERVE_GB_DEFAULT); OV-131's 25 GB is
+  `BRINGUP_HOST_MEM_RESERVE_GB=25` on the gate command (39.7 GiB was left, so 40 refused the run).
+- Gate --check: PASS (determinism_max_abs_diff 0.0; isolation reach 21 changed functions, all reached). The unit's
+  upload piece in this run: enqueue off 0.558 / on 0.509 ms, paired -0.053, on faster 18/21 (not a probe record).
+
+## WR.1 (perf, attempt 5, 2026-12-07): re-apply per owner, gate only
+- The tree held attempt 2's change (tt/worker_repin.py, HOST_WORKER_REPIN default on, call sites in tt/model.py /
+  hooks.py, tests/perf/test_wr1_worker_repin.py ISOLATION_TEST + BATCH_SHARED); not redesigned, not re-measured.
+- Expected saving per chunk (recorded, attempt 1): device 0; host -0.05..-0.77 ms steady, resumed neutral.
+- probes/WR.1.json re-written (pays, attempt 5) from results/probes/WR.1.attempt1.json's numbers.
+  results/WR.1_report.md is not in the tree any more (the revert removed it); the attempt-1 record holds the numbers.
+- Attempt 4's agent process was still alive during this attempt. Its gate run (wr1gate4b) FAILED isolation reach
+  (DS41-549). It then changed the unit test (stand-in model through begin_chunk / begin_packed) and re-ran the gate
+  (wr1gate4c): PASS WR.1, determinism_max_abs_diff 0, isolation reach OK, 2 device opens. That run used the code now
+  in the tree and the attempt-5 probe record. This attempt started no device run of its own.
+- Per-chunk values (rule 20): none (ensure is a settings read + compare per chunk). Core map (rule 18): no op added.
+- Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate WR.1 --spec $BRINGUP_SPEC --check`.

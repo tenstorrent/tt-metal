@@ -1,0 +1,20 @@
+{
+  "used": [
+    {"id": "DS41-546", "how": "the shipped re-pin follows HW.3's wk (busy_foreign_cpus / free_cpus) as tt/worker_repin.py"},
+    {"id": "DS41-540", "how": "added tests/perf/test_wr1_worker_repin.py (ISOLATION_TEST) that reaches the off path, the restore and fail-soft; asked the overseer to add it to the gate"},
+    {"id": "DS41-534", "how": "affinity, unlike nice, is reversible within a load, so both sides run in one load through a call-time switch"},
+    {"id": "DS41-538", "how": "every cell and both variants run in one resident request (HW3_VARIANTS=rpoff,rpon)"},
+    {"id": "DS41-530", "how": "judged on 21 interleaved seeded rounds with the stall rate reported, not on ladder medians"},
+    {"id": "DS41-539", "how": "UC.1's pattern (ensure at load / begin / batch_call_apply, a compare when unchanged) reused for the call-time host switch"}
+  ],
+  "contradicted": [
+    {"id": "DS41-546", "evidence": "WR.1: the fix as stated (free CPU = no pinned worker of ours, workers = ticks > 50) finds no free CPU in a process right after the mesh opens: tt-metal pins a thread to every CPU 0-63 (CPUs 32-63 0.02-0.09 ms on-CPU vs 0.3 ms a worker), DS41-548. Its walls claim (resumed -2.5..-3.1 ms) replicated only in single 131k (-2.15, 16/21); across 12 cells resumed is neutral (61/126) and steady is -0.05..-0.77 ms (78/126); results/WR.1_report.md"}
+  ],
+  "missing": [
+    "the resident runner's purge leaves the package attribute, so `from pkg import mod` returns the old module after a reload (DS41-547)",
+    "the Galaxy model process pins a second thread a chip to CPUs 32-63 (DS41-548)"
+  ],
+  "overseer": [
+    {"id": "OV-3", "answer": "n/a", "evidence": "no kernel, fork or padding involved: host thread affinity only"}
+  ]
+}

@@ -26,6 +26,9 @@ Variants (HW3_VARIANTS; every round runs each once in a seeded order):
           process pinned to that one CPU and >= 50 % busy, e.g. the Weka client's frontends) moved to a free CPU
           (``free_cpus``) for the run, then back (sched_setaffinity, reversible);
     wkum  wk + um.
+    rpoff, WR.1: the shipped switch HOST_WORKER_REPIN (tt/worker_repin.py, call-time) = off / on for the whole run, the
+    rpon   untimed previous chunk included (its begin applies the value, so the timed chunks find it applied); upload
+           scheduling as off. They do not mix with wk / wkum.
 Per run: every thread's schedstat (on-CPU / runqueue-wait ns) before and after (``sched``).
 Raw: HW3_OUT (json.gz) + per cell <out>.<cell>.json.gz / .npz (hook records). Tables: tests/perf/hw3_tables.py.
 
@@ -57,7 +60,9 @@ from models.demos.common.bringup.testing.profile import PositionGolden, cache_en
 from models.demos.deepseek_v41_flash_d_p.tests.packed import packed_common as _pc
 from models.demos.deepseek_v41_flash_d_p.tests.perf import test_iv1_interleave as IV
 
-_pc = importlib.reload(_pc)  # (the resident runner keeps helper modules of an earlier request)
+_pc = importlib.reload(
+    importlib.import_module(_pc.__name__)
+)  # (the runner keeps helpers of an earlier request; DS41-547)
 CHUNK, packed = _pc.CHUNK, _pc.packed
 _wrap, _env_list = IV._wrap, IV._env_list
 
@@ -190,8 +195,11 @@ def test_hw3_stall(mesh_device, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tt.model import TtDS41Model
     from models.demos.deepseek_v41_flash_d_p.tt.packed import ChunkDescriptor, GluedChunk, Segment
 
-    L = importlib.reload(L)
-    HM = importlib.reload(HM)
+    L = importlib.reload(importlib.import_module(L.__name__))
+    HM = importlib.reload(importlib.import_module(HM.__name__))
+    importlib.import_module(
+        "models.demos.deepseek_v41_flash_d_p.tt.worker_repin"
+    )  # (DS41-547: rebinds tt.worker_repin)
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192"
     layers = batch.run_layers(S, list(S.layers()), last_chunk=False)
 
@@ -204,7 +212,8 @@ def test_hw3_stall(mesh_device, monkeypatch):
     seed = int(os.environ.get("HW3_SEED", "53"))
     thr_us = float(os.environ.get("HW3_THR_US", "20"))
     npieces = int(os.environ.get("HW3_PIECES", "8"))
-    assert set(variants) <= {"off", "um", "pm", "p8", "wk", "wkum"}, variants
+    assert set(variants) <= {"off", "um", "pm", "p8", "wk", "wkum", "rpoff", "rpon"}, variants
+    assert not ({"rpoff", "rpon"} & set(variants) and {"wk", "wkum"} & set(variants)), "rpoff / rpon do not mix with wk"
     n = L.b2b_n()
     deploy = int(S.get("deploy.seq") or S.get("target.seq"))
     cap = W._cap(deploy)
@@ -508,6 +517,17 @@ def test_hw3_stall(mesh_device, monkeypatch):
         }
 
     def one(cell, variant, level):
+        if variant not in ("rpoff", "rpon"):
+            return one_(cell, variant, level)
+        WR = importlib.import_module("models.demos.deepseek_v41_flash_d_p.tt.worker_repin")  # (DS41-547)
+
+        with _pc.switch("HOST_WORKER_REPIN", "on" if variant == "rpon" else "off"):
+            x, kept = one_(cell, variant, level)
+            x["repin"] = {"applied": WR.applied(), "moves": {str(t): v for t, v in WR.moves().items()}}
+            assert WR.applied() == ("on" if variant == "rpon" else "off"), (variant, WR.applied())
+        return x, kept
+
+    def one_(cell, variant, level):
         plan, base = cell.plan()
         cell.run += 1
         Mode.v = variant

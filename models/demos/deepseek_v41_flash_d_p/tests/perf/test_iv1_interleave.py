@@ -66,7 +66,9 @@ from models.demos.common.bringup.testing.harness import spec
 from models.demos.common.bringup.testing.profile import PositionGolden, cache_entries, misses_allowed
 from models.demos.deepseek_v41_flash_d_p.tests.packed import packed_common as _pc
 
-_pc = importlib.reload(_pc)  # (the resident runner keeps helper modules of an earlier request)
+_pc = importlib.reload(
+    importlib.import_module(_pc.__name__)
+)  # (the runner keeps helpers of an earlier request; DS41-547)
 CHUNK, packed = _pc.CHUNK, _pc.packed
 
 S = spec()

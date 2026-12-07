@@ -1,0 +1,59 @@
+{
+ "used": [
+  {
+   "id": "DS41-546",
+   "how": "the change applied is DS41-546's wk fix as the HOST_WORKER_REPIN setting",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-547",
+   "how": "the unit test imports tt.worker_repin through importlib.import_module (_wr), kept as is",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-549",
+   "how": "the isolation-reach failure of attempt 4 fixed by the stand-in begin_chunk / begin_packed calls in the unit test",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "what to do when an earlier attempt's agent process is still alive and running gates in the same tree (attempt 4's agent kept running during attempt 5)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "host thread-affinity change; nothing padded or inflated"
+  },
+  {
+   "id": "OV-131",
+   "answer": "done",
+   "evidence": "the gate ran with BRINGUP_HOST_MEM_RESERVE_GB=25 (wr1gate4c: PASS WR.1); nothing else changed"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WR.1",
+  "role": "perf",
+  "attempt": 5,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T09:49:09",
+  "head": "2e665c0abdf",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WR.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WR.1.perf.4.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WR.1.perf.5.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/WR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_wr1_worker_repin.py"
+  ]
+ }
+}

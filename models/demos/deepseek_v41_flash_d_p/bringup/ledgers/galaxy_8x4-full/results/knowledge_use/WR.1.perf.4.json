@@ -1,0 +1,28 @@
+{
+ "used": [
+  {
+   "id": "DS41-546",
+   "how": "the change it names (move the workers off the Weka-polled CPUs) is what is re-applied; HOST_WORKER_REPIN"
+  },
+  {
+   "id": "DS41-548",
+   "how": "completed its missing Cause:; free_cpus picks the least-loaded uncontended CPU because every CPU has a pinned thread"
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a host-only change whose call sites sit in begin_chunk / begin_packed needs an isolation test that enters those methods (F339): a mesh-only unit test does not, unless it calls them itself"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "host thread-affinity change; no padding or inflated work"
+  },
+  {
+   "id": "OV-131",
+   "answer": "done",
+   "evidence": "resumed attempt 3's tree; ran the gate with BRINGUP_HOST_MEM_RESERVE_GB=25 (the default 40 GiB refused it at 39.7 GiB left); gate --check PASS"
+  }
+ ]
+}

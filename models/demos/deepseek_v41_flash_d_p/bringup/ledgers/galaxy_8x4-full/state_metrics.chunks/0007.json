@@ -1604,5 +1604,8 @@
  "WD.2": {
   "selftest_failed": 0,
   "selftest_passed": 13
+ },
+ "WR.1": {
+  "determinism_max_abs_diff": 0.0
  }
 }

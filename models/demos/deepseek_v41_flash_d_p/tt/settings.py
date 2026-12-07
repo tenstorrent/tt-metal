@@ -1258,6 +1258,21 @@ TABLE = {
         "25.0 -> 17.9 %, lookup_pack 4.69 -> 3.61 ms. Host only: no device input, no program, no per-chunk value. "
         "Box alternative: the performance cpufreq governor (root; owner)",
     ),
+    "HOST_WORKER_REPIN": Setting(
+        "on",
+        ("on", "off"),
+        "WR.1 (HW.3 fix, DS41-546), read per chunk (CALL-TIME: tt/worker_repin.ensure at model load and at every "
+        "begin_chunk / begin_packed; a held model takes the run's value through hooks.batch_call_apply). tt-metal pins "
+        "one dispatch worker per chip to one CPU; a busy-poller of another process pinned to the same CPU (the Weka "
+        "client's frontends on CPUs 1 / 2) keeps that worker waiting in the runqueue (HW.3: 28 ms a b2b run), and every "
+        "mesh-wide parallel_for waits for it. on = read the live box when the value changes (load): the CPUs a foreign "
+        "thread pinned to that one CPU holds >= 50 % of a 0.25 s window, and this process's threads pinned to one CPU "
+        "that have run (the Galaxy host: one a chip on CPUs 0-31 and one a chip on 32-63); move each such thread on a "
+        "contended CPU to a free CPU (not contended, its SMT sibling not contended, the least loaded by our pinned "
+        "threads' on-CPU time first) with sched_setaffinity. off = every moved thread back (the old "
+        "path). Nothing box-specific hard-coded (no contended CPU = nothing moved); a refused move costs one warning. "
+        "Host only: no device input, no program, no per-chunk value. Box alternative: move the pollers' cores (root)",
+    ),
     "GATHER_ENGINE_ALWAYS": Setting(
         "off",
         ("on", "off"),

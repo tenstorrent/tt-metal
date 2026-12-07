@@ -1,0 +1,64 @@
+{
+ "used": [
+  {
+   "id": "DS41-546",
+   "how": "the shipped re-pin (tt/worker_repin.py) is HW.3's wk; rechecked the box's busy-poller CPUs [1, 2] with its scan before re-recording the probe",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-548",
+   "how": "kept the least-loaded uncontended destination rule (every CPU 0-63 holds a pinned thread of ours)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-540",
+   "how": "test_wr1_worker_repin is ISOLATION_TEST and reaches the off path / restore / fail-soft; asked again that the overseer add it to WR.1's gate",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-530",
+   "how": "the verdict rests on 21 interleaved seeded rounds with paired CIs and the stall rate, reported per cell in WR.1_report.md",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-546",
+   "evidence": "its walls claim (resumed -2.5..-3.1 ms) replicated only in single 131k (-2.15, 16/21); across 12 cells resumed is neutral (61/126) and steady is -0.05..-0.77 ms (78/126); results/WR.1_report.md",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "what an interrupted attempt leaves: the probe record is archived as <task>.attempt<n>.json and results/<task>_report.md can be gone; the raw probe data under /scratch survives, so the record can be re-written without re-measuring",
+  "the resident runner / gate refuse to start when MemAvailable minus the model's expected load (200.2 GiB) is under the 40 GiB reserve; after a node re-reservation without a reboot the 87 GiB driver leak stays, so every model-level run is blocked until a reboot"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "host thread affinity only: no kernel, fork, padding or device work"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WR.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T09:07:06",
+  "head": "5ba831ed885",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WR.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WR.1.perf.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/WR.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_wr1_worker_repin.py"
+  ]
+ }
+}

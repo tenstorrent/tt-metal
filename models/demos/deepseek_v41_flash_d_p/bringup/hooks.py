@@ -1159,6 +1159,7 @@ def batch_call_settings(env=None) -> tuple:
     # INDEXER_QK_FIDELITY (IL.0: tt/indexer.qk_lofi, read per indexer score call, refreshed likewise)
     # INDEXER_QK_LOFI (IL.1: tt/indexer.qk_mode, read per indexer score call, refreshed likewise)
     # HOST_UCLAMP (UC.1: tt/host_clamp.ensure, read per chunk and in batch_call_apply, refreshed likewise)
+    # HOST_WORKER_REPIN (WR.1: tt/worker_repin.ensure, read per chunk and in batch_call_apply, refreshed likewise)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1197,6 +1198,7 @@ def batch_call_settings(env=None) -> tuple:
         "INDEXER_QK_FIDELITY",
         "INDEXER_QK_LOFI",
         "HOST_UCLAMP",
+        "HOST_WORKER_REPIN",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1232,9 +1234,13 @@ def batch_call_apply(model) -> None:
         _settings.snap["INDEXER_QK_FIDELITY"] = _settings._read("INDEXER_QK_FIDELITY")  # IL.0: likewise
         _settings.snap["INDEXER_QK_LOFI"] = _settings._read("INDEXER_QK_LOFI")  # IL.1: likewise
         _settings.snap["HOST_UCLAMP"] = _settings._read("HOST_UCLAMP")  # UC.1: likewise
+        _settings.snap["HOST_WORKER_REPIN"] = _settings._read("HOST_WORKER_REPIN")  # WR.1: likewise
     from models.demos.deepseek_v41_flash_d_p.tt import host_clamp
 
     host_clamp.ensure()  # UC.1: the run's HOST_UCLAMP on every thread of the process (a no-op when unchanged)
+    from models.demos.deepseek_v41_flash_d_p.tt import worker_repin
+
+    worker_repin.ensure()  # WR.1: the run's HOST_WORKER_REPIN (a no-op when unchanged)
     # (CU.1: the WA.3 / QB.1 held-model copy uploads, woa_ensure / wqb_ensure, went with WOA_BANK=off and
     # WQB_BANK_COPIES=both)
     want = _settings.get("DECODER_SKIP")
