@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
+
 import pytest
 import torch
 from helpers.format_config import DataFormat
@@ -21,6 +23,7 @@ from helpers.param_config import (
     parametrize,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -36,6 +39,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
     VECTOR_MODE,
+    TemplateParameter,
 )
 from helpers.utils import passed_test
 
@@ -76,6 +80,19 @@ def get_valid_formats_dest_acc():
 PERF_SFPU_WHERE_VECTOR_MODES = [VectorMode.RC, VectorMode.None_]
 PERF_SFPU_WHERE_TEST_CASES = ["mixed"]
 
+# Dest tile (relative to DST_INDEX) that where writes and PACK reads when it is not in0.
+SFPU_WHERE_SEPARATE_OUT_TILE = 3
+
+
+@dataclass
+class SFPU_WHERE_OUT_TILE(TemplateParameter):
+    """Compile-time output tile; 0 keeps out == in0 and the generated code of the existing nodes."""
+
+    out_tile: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_WHERE_OUT_TILE {self.out_tile}u"
+
 
 def _build_condition_for_test_case(
     base: torch.Tensor, input_format: DataFormat, test_case: str
@@ -105,6 +122,7 @@ def test_sfpu_ternary_quasar(
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    out_tile=0,
 ):
     """
     Test ternary `where(condition, true_val, false_val) -> output` on Quasar.
@@ -112,7 +130,8 @@ def test_sfpu_ternary_quasar(
     The C++ test source packs 3 input tiles (condition, true_val, false_val)
     into `buffer_A`, datacopies them into DEST at tile indices 0, 1, 2, then
     runs the SFPU `where` kernel over the faces selected by `vector_mode`,
-    writing output to DEST tile 0. PACK writes DEST tile 0 out to `buffer_Res`.
+    writing output to DEST tile `out_tile` (0 = in place over the condition tile).
+    PACK writes that tile out to `buffer_Res`.
 
     Variants cover `mixed` / `all_ones` / `all_zeros` condition regimes — the
     last two pin the selector to a single branch so format issues on either
@@ -182,6 +201,7 @@ def test_sfpu_ternary_quasar(
             ),
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
+            SFPU_WHERE_OUT_TILE(out_tile),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -231,10 +251,26 @@ def test_sfpu_ternary_quasar(
 
 @pytest.mark.quasar
 @parametrize(
+    format_variant=get_valid_formats_dest_acc(),
+    test_case=runtime(["mixed", "all_ones", "all_zeros"]),
+    vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+)
+def test_sfpu_ternary_out_tile_quasar(format_variant, test_case, vector_mode):
+    """Same checks as `test_sfpu_ternary_quasar`, with where writing a separate Dest tile."""
+    test_sfpu_ternary_quasar(
+        format_variant,
+        test_case,
+        vector_mode,
+        out_tile=SFPU_WHERE_SEPARATE_OUT_TILE,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
     format_variant=get_valid_formats_dest_acc()[:3],
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
+def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
     """
     Deterministic where test — alternating 0/1 condition pattern with
     known true/false scalars (2 and 11) for easy debugging.
@@ -279,6 +315,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
             ),
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
+            compile_only(SFPU_WHERE_OUT_TILE(out_tile)),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -320,3 +357,15 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
     assert passed_test(
         golden_tensor[mask], res_tensor[mask], formats.output_format
     ), "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    format_variant=get_valid_formats_dest_acc()[:3],
+    vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+)
+def test_sfpu_where_mcw_out_tile_quasar(format_variant, vector_mode):
+    """Same checks as `test_sfpu_where_mcw_quasar` (half the lanes take the false branch), with where writing a separate Dest tile."""
+    test_sfpu_where_mcw_quasar(
+        format_variant, vector_mode, out_tile=SFPU_WHERE_SEPARATE_OUT_TILE
+    )
