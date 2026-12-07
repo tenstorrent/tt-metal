@@ -28,6 +28,7 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -129,17 +130,6 @@ def test_matmul(
     )
 
 
-def _hidden_from_report(*params):
-    """Keep the params in the generated C++ without adding their columns to the perf report.
-
-    perf_matmul's report has no dest index, block, tile-shape or partial-face columns; the shared kernel
-    reads them, and adding them would give every point a new key against the baseline.
-    """
-    for param in params:
-        param.perf_report_compile_only = True
-    return list(params)
-
-
 def _matmul_test_config_kwargs(
     math_fidelity,
     formats,
@@ -156,21 +146,20 @@ def _matmul_test_config_kwargs(
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
-            *_hidden_from_report(MATMUL_ROW_MOP()),
+            compile_only(MATMUL_ROW_MOP()),
             LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
             TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
-            *_hidden_from_report(
-                DEST_INDEX(),
-                UNPACK_TRANS_WITHIN_FACE(Transpose.No),
-                PARTIAL_FACE(),
-                IN_TILE_DIMS(),
-                NUM_BLOCKS(),
-                NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim),
-            ),
+            # The shared kernel reads these; perf_matmul's report has no columns for them.
+            compile_only(DEST_INDEX()),
+            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+            compile_only(PARTIAL_FACE()),
+            compile_only(IN_TILE_DIMS()),
+            compile_only(NUM_BLOCKS()),
+            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
         ],
         "variant_stimuli": variant_stimuli,

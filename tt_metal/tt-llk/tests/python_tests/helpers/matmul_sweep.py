@@ -169,12 +169,8 @@ def matmul_config_from_axes(
     )
 
 
-# Keep in sync with tests/helpers/include/perf.h (PERF_ADDRESS wrap).
-PERF_RING_TILES = 16
-
-
 def matmul_fits_l1(
-    formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int, num_blocks: int = 1
+    formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int
 ) -> bool:
     """True when A, B and the result of a ``matmul_test.cpp`` variant fit in L1 below the perf counters."""
     # test_config imports this module (via test_variant_parameters), so import it here
@@ -188,11 +184,9 @@ def matmul_fits_l1(
         formats.output_format,
         tile_count_A=rt_dim * kt_dim,
         tile_count_B=kt_dim * ct_dim,
-        tile_count_res=rt_dim * ct_dim * num_blocks,
+        tile_count_res=rt_dim * ct_dim,
     )
-    res_end = layout.buf_res_addr + layout.buf_res_tile_size * (
-        rt_dim * ct_dim * num_blocks
-    )
+    res_end = layout.buf_res_addr + layout.buf_res_tile_size * (rt_dim * ct_dim)
     return res_end <= TestConfig.PERF_COUNTERS_BASE_ADDR
 
 

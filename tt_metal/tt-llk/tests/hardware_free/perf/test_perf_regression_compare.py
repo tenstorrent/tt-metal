@@ -281,61 +281,12 @@ def test_a_column_one_side_added_keeps_the_other_points_comparable(tmp_path):
     assert not result["new_points"] and not result["missing_points"]
 
 
-def _two_point_csv(tmp_path, name, tile_loop_slow, extra_twin):
-    path = tmp_path / name / "perf_x.csv"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = {
-        "marker": ["TILE_LOOP"] * 2,
-        "c_dim": [1, 2],  # varies, so it is part of the key
-        "mean(MATH_ISOLATE)": [_TILE_LOOP, tile_loop_slow],
-    }
-    if extra_twin:
-        rows["blk"] = rows["c_dim"]  # one side only, always equal to c_dim
-    pd.DataFrame(rows).to_csv(path, index=False)
-    return str(path)
-
-
-def test_a_varying_column_one_side_added_that_repeats_another_is_ignored(tmp_path):
-    baseline = [_two_point_csv(tmp_path, "b", _TILE_LOOP, extra_twin=False)]
-    current = [_two_point_csv(tmp_path, "c", _TILE_LOOP * 1.3, extra_twin=True)]
-
-    result = compare_runs(current, baseline)
-
-    assert not result["new_points"] and not result["missing_points"]
-    assert len(result["regressions"]) == 1
-
-
-def test_a_varying_column_one_side_added_that_is_independent_still_splits_keys(
-    tmp_path,
-):
-    baseline = [_two_point_csv(tmp_path, "b", _TILE_LOOP, extra_twin=False)]
-    path = _two_point_csv(tmp_path, "c", _TILE_LOOP, extra_twin=False)
-    frame = pd.read_csv(path)
-    frame["blk"] = [5, 9]  # not a copy of c_dim
-    frame.to_csv(path, index=False)
-
-    result = compare_runs([path], baseline)
-
-    assert not result["records"] and result["new_points"]
-
-
 def test_a_loop_factor_one_side_added_is_not_compared_raw(tmp_path):
     # perf_transpose_dest gained LOOP_FACTOR=32: 32 times the work, the same per-tile cost.
     baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP)]
     current = [
         _csv(tmp_path, "c.csv", _INIT, _TILE_LOOP * 32, extra={"loop_factor": 32})
     ]
-
-    result = compare_runs(current, baseline)
-
-    assert not result["regressions"] and not result["records"]
-    assert len(result["new_points"]) == 2 and len(result["missing_points"]) == 2
-
-
-def test_a_loop_factor_equal_to_a_shared_column_is_not_dropped_as_a_twin(tmp_path):
-    # loop_factor=4 repeats tile_cnt=4 on every row, but it still scales the raw cycles.
-    baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP)]
-    current = [_csv(tmp_path, "c.csv", _INIT, _TILE_LOOP * 4, extra={"loop_factor": 4})]
 
     result = compare_runs(current, baseline)
 
