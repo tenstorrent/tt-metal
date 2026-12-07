@@ -64,13 +64,17 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 | 8 | https://github.com/tenstorrent/agentic-models/actions/runs/47816730483 | agentic | old image | FAIL | | p05t05 disk |
 | 9 | https://github.com/tenstorrent/agentic-models/actions/runs/47817394932 | evals | old image | FAIL | | p05t05 disk |
 | 10 | https://github.com/tenstorrent/agentic-models/actions/runs/47817400159 | agentic (DeepSWE-4) | old image 5a36e1ea308, tti 1f6b9914 | DeepSWE 3/4 (75%; card 61.8) | 51 min | p04t05, warm start: healthy at 10.5 min (persistent volume). abs-module-cache-flags, httpx-streaming-json-iteration and ts-pattern-match-each solved; wasmi-trap-coredumps f2p 0/22: its prompt reached 172033 tokens > max_model_len 172032, so the agent exited. Mean 603 s per task |
-| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | NEW: tt-metal c433b5e8f3b (qwen4-ab ecc36eca12c + PLE from ckpt + prefill cache w/o experts), am a5d420c7, tti 7774dfaa | running | | |
+| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | tt-metal c433b5e8f3b, am a5d420c7, tti 7774dfaa | PASS. 128/128 c1: TTFT 448 ms, 82.7 t/s/u, 64.5 tok/s (16-seat server, no buckets; local 153). 1-user decode 65-72 t/s/u from 128 to 131K ctx; served prefill 1550-3000 tok/s (32K 10.8 s, 131K 84.5 s; max_num_batched_tokens 2048); c16 prefill-heavy rows TPOT 160-760 ms | | p03t07. Full table: artifact reports_output/benchmarks. Perf row (tti e589a52a): theoretical 31 ms / 337 t/s/u (bf16, #5626) -> functional 308 ms / 33.7, complete 62 / 168.5: TTFT misses functional |
 | 12 | https://github.com/tenstorrent/agentic-models/actions/runs/47818208647 | evals (GPQA-198, 131072 new tokens) | same | FAIL: device hang after 16 min of GPQA, no score | | p02t02. 13:56:52Z, 16 running, ~760 tok/s, prefill of new prompts mixed in. read_tokens TT_THROW cq_backing.cpp:299 (5 s op watchdog), engine dead. triage: device 2 NOC0 CB active on workers 5-2 (3,0), 15-7 (10,5), 11-10 (6,8), "NoC is likely hung" (5-2 = run A's GR S7 x-feed leader multicast signature; QMK_MCAST_SAFE). Excerpt: logs/ci_47818208647_hang_triage.txt |
 | 13 | https://github.com/tenstorrent/agentic-models/actions/runs/47836965338 | evals (GPQA-198) re-run | same image, tti 5c7658e8 (op watchdog 300 s) | FAIL at server start | | p02t02 again: TT_FATAL control_plane.cpp:1779 connected_eth_cores (boards left wedged by #12; nothing reset them). Fix: workflow board reset step, am 3d630911 |
 | 2 (late) | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | old image 5a36e1ea308, am 00903087 | CANCELLED (by lead, old-image duplicate of #11) | | p04t07 |
 | 14 | https://github.com/tenstorrent/agentic-models/actions/runs/47837382686 | agentic (DeepSWE-4, wasmi retry) | NEW: tt-metal 19dab245412 (MCAST_SAFE default, 262K served), am 97b110f9, tti qwen4-ab-262k f61f4e52 | running | | p01t03 (built the image) |
-| 15 | https://github.com/tenstorrent/agentic-models/actions/runs/47841957221 | benchmarks (+256K 1-user row) | same, am 3d630911 (board reset) | running | | p03t02 |
-| 16 | https://github.com/tenstorrent/agentic-models/actions/runs/47841975179 | evals (GPQA-198) | same | running | | p04t07 |
+| 15 | https://github.com/tenstorrent/agentic-models/actions/runs/47841957221 | benchmarks (+256K 1-user row) | same, am 3d630911 | running | | p03t02 |
+| 16 | https://github.com/tenstorrent/agentic-models/actions/runs/47841975179 | evals (GPQA-198) | same | FAIL in the runner job-started hook (reset.sh cancelled after 15 s; runner-side abort) | | p04t07, first job after the cancel of #2 |
+| 17 | https://github.com/tenstorrent/agentic-models/actions/runs/47843312999 | evals (GPQA-198) | same | CANCELLED by me: landed on wedged p02t02 | | |
+| 18 | https://github.com/tenstorrent/agentic-models/actions/runs/47844610834 | evals (GPQA-198) | same | CANCELLED by me: landed on p05t05 (not used) | | |
+| 19 | https://github.com/tenstorrent/agentic-models/actions/runs/47844913586 | evals (GPQA-198) | same, am be6f0cd7 (host guard) | running | | p04t05 |
+| probe | https://github.com/tenstorrent/agentic-models/actions/runs/47845178397 | runner-label=qb2-120-p03t07 | | queued 7 min, cancelled: no per-host labels | | |
 
 Draft PR: https://github.com/tenstorrent/agentic-models/pull/393 (12:15Z).
 Runner disks (free on the 3.6 TB root disk, shared with other CI data): p05t05 61 GB, p02t02 204, p03t07 216, p01t03
@@ -88,3 +92,8 @@ Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id
       -f model=qwen4_35b_a3b -f workflow=release -f spec=catalog -f impl=qwen4-35b-a3b-qb2 \
       -f inference-server-ref=mvasiljevic/qwen4-ab
 (--ci-mode stays on: GPQA runs all 198 and DeepSWE the 4 tasks.)
+
+## Runner notes
+- Every QB2 job runs the admin job-started hook /opt/tt-forge-infra/scripts/reset.sh (tt-smi -r, ~43 s), so the workflow needs no reset step (3d630911 reverted in 9f1b4a73).
+- p02t02 after the #12 hang: the hook reset succeeds but fabric init fails (TT_FATAL "Expected 2 eth links from physical chip 2 to physical chip 3"); needs a power cycle. Excluded by the workflow guard step (am 75409419), with p05t05 (be6f0cd7).
+- No per-host runner labels (probe above); re-dispatch helper: re-dispatch when a run lands on an excluded host.
