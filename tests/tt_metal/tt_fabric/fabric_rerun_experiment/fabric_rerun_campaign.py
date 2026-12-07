@@ -16,6 +16,8 @@ saw); the next group starts with its validation. Cells whose ending is a failure
 import argparse
 import json
 import os
+import queue
+import threading
 import re
 import signal
 import socket
@@ -35,12 +37,17 @@ FABRIC_UP = re.compile(r"\[\d+,(\d+)\]<stdout>:.*Fabric Initialized with config"
 
 
 def ssh(host, script, timeout=120):
-    return subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, script],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+    """Run `script` on `host`: inside a Slurm allocation through srun (no keys needed), otherwise over ssh."""
+    job = os.environ.get("SLURM_JOB_ID")
+    cmd = (
+        ["srun", "--overlap", f"--jobid={job}", "-N1", "-n1", "-w", host, "bash", "-c", script]
+        if job
+        else ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, script]
     )
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0 or not r.stdout.strip():
+        r.stdout = (r.stdout.strip() + f" [rc={r.returncode} {r.stderr.strip()[:200]}]").strip()
+    return r
 
 
 def kill_ranks(host, pattern):
@@ -74,13 +81,27 @@ class Launched:
         )
 
     def run(self, on_trigger=None, trigger=None, settle=0.0):
-        """Read to the end; call on_trigger once, `settle` seconds after `trigger(lines)` first holds."""
+        """Read to the end; call on_trigger once, `settle` seconds after `trigger(lines)` first holds. The output
+        is read on a thread so the settle and the wall clock are checked twice a second even while the ranks are
+        silent (a W3 rank prints nothing during its 60 s of collectives)."""
         fired, armed_at = False, None
+        lines = queue.Queue()
+        reader = threading.Thread(
+            target=lambda: ([lines.put(x) for x in self.proc.stdout], lines.put(None)), daemon=True
+        )
+        reader.start()
         with self.log.open("w") as out:
-            for line in self.proc.stdout:
-                out.write(line)
-                out.flush()
-                self.lines.append(line)
+            while True:
+                try:
+                    line = lines.get(timeout=0.5)
+                except queue.Empty:
+                    line = ""
+                if line is None:
+                    break
+                if line:
+                    out.write(line)
+                    out.flush()
+                    self.lines.append(line)
                 now = time.monotonic()
                 if on_trigger and not fired:
                     if armed_at is None and trigger(self.lines):
