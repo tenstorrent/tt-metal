@@ -64,6 +64,17 @@ dashboards:
       - job: ttnn-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # ttnn-merge-gate-tests, simulator legs (CPU only).
+      - job: ttnn-sim-example-wh
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-example-bh
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # ttsim-quasar-merge-gate-tests (CPU only).
+      - job: ttsim-quasar-cpp-unit-tests
+        when:
+          changed: [cmake, tt-metalium, llk-quasar, tt-metalium-tests, tt-nn-tests, ttsim-ci, image]
       - job: check-doc
       - job: check-metal-kernel-count
       - job: check-forbidden-imports
