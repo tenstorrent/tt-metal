@@ -14,7 +14,7 @@ WT=$1 VARIANT=$2
 shift 2
 LOG_DIR=${OQIE22_LOG_DIR:-/home/mvasilijevic/repos/sparse-sdpa-orch/logs/oqie.22}
 RESULTS=${OQIE22_RESULTS:-/data/mvasilijevic/experiments/2026-12-07-oqie/oqie.22/runs}
-PRIO=${OQIE22_PRIO:-P0a-oqie22}
+PRIO=${OQIE22_PRIO:-P2a-oqie22}
 PDIR=${TT_DEVICE_PRIORITY_DIR:-}
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TEST=models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_real_data_perf
@@ -57,10 +57,10 @@ HB=$!
 TT_VISIBLE_DEVICES=2,3,6,7,10,11,14,15,18,19,22,23,26,27,30,31 \
 TT_MESH_GRAPH_DESC_PATH=$WT/models/demos/deepseek_v3_d_p/experimental_descriptors/single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto \
 TT_METAL_SHM_TRACKING_DISABLED=1 \
-TT_METAL_CACHE="$JIT" TT_METAL_HOME="$WT" \
+HF_HUB_OFFLINE=1 TT_METAL_CACHE="$JIT" TT_METAL_HOME="$WT" \
 PYTHONPATH="$HARNESS${PYTHONPATH:+:$PYTHONPATH}" \
 OQIE22_OUT_DIR="$RESULTS/$VARIANT" OQIE22_VARIANT="$VARIANT" \
-  scripts/run_safe_pytest.sh --run-all "${items[@]}" -p oqie22_opalone -s -vv 2>&1 \
+  scripts/run_safe_pytest.sh --run-all "${items[@]}" -p oqie22_opalone -s -vv --durations=0 2>&1 \
   | while IFS= read -r line; do echo "[$(ts)] $line"; done >> "$LOG"
 rc=${PIPESTATUS[0]}
 kill $HB 2>/dev/null
