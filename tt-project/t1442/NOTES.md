@@ -27,6 +27,14 @@ Read this first on a wake. Times are PST.
   L and Lo, three seeds) under `/home/smarton/fasth3/private/eros-adapters/vb/`. S and 50 rows are task 1422's:
   `/home/smarton/fasth3/private/fast-vs-full/vb/{srv-ex4fl-10-f4-eu,v1n-ex4fl-10-f49-eu}-s<seed>.{fast,ms}.log`.
   A rerun scores only what is new (H's clips once exported).
+  Table of all arms: `python3 -I -B tt-project/t1442/vbtable1442.py` (clips with no VB line print 'not scored yet').
+- Background-stability line of the acceptance (tool of task 990, `tt-project/t990/bgstab.py`): run at 12:41 PST as
+  the detached job `bgstab1442` of run 5296 on S, L and Lo against the 49-forward clip, three seeds; rows in
+  `/home/smarton/fasth3/private/eros-adapters/bgstab/rows.jsonl`, table `BGSTAB.txt` there (made by
+  `bgtable1442.py`), maps in `bgstab/viz/`. Three-seed ratio_own: S 1.61, L 1.30, Lo 1.29 (per seed 44/42/43:
+  S 1.56/1.22/2.06, L 1.16/1.08/1.65, Lo 1.07/0.81/1.98). The camera is still (0.004-0.010 px a frame), so by the
+  sheet's rule no pair counts on this scene: the rows order the arms, they are no verdict. The maps put the swim at
+  the animals' outline, not in the wall or the sign. H is added by a line in `bgstab/pairs.txt` and a rerun.
 - Disk at 12:35 PST: `/home/smarton/fasth3/data/t1442` 135G (L's and Lo's lossless frames deleted); /home 1.9T free.
 - Load keys of the arms (run1442.sh): both `MINIMAX_H3_MODEL_PATH=<hybrid folder v1n>`, the LightX2V file
   `minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors` x1.0 folded in, `H3_SOL_ATTN=0`,
@@ -113,3 +121,38 @@ Read this first on a wake. Times are PST.
   loads the single v1n file + LightX2V x1.0, shifts 6/3, 4 forwards. It is "never for a stream clip" today. Our base is
   the hybrid folder; whether the single-file route gives the same rows is not known (a follow-up arm).
 - HyperFlow arm: needs the hybrid folder (the tree refuses HyperFlow on a single transformer file).
+
+## State at 13:20 PST 12-07 (run 5296): the 12:52 PST order, steps a-d
+
+Order of 12:52 PST (wins over the spec): (a) arm H's one more try; (b) seed 44, L with each of the four
+speed defaults off one at a time; (c) L on the head-turn rule of task 1448; (d) hand-over to sulphur.
+Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about 420 s of device work each.
+
+- (a) DONE. Job 637 converted the HyperFlow weights for v1n but rendered no clip inside its 570 s. By the
+  12:10 PST update arm H stays unrendered (about 20 s a clip: no stream candidate). Note posted. `cH.done`.
+- (b) IN LINE. Labels in `run1442.sh`/`drive_t1442.py`: Ls (SDPA matmul hifi2), Lf (feed-forward matmul
+  hifi2), La (all-gather matmul accurate), Lv (decode overlap 64); every other key as L. `seqb1442.sh`
+  (detached, rc `state/runs/5296/seqb1442.rc`) runs chain cB1 = Ls+Lf, then cB2 = La+Lv, each one job
+  (`run1442b.sh`, plan warm clip + s44 + s42). Job 645 (cB1) was submitted 13:01 PST and was still queued at
+  13:12 PST (broker log /var/log/tt-device-broker/2026-12-07_210146_645.log).
+  `watchb1442.sh` (detached as watchb1442b) runs `postb1442.sh` when cB1 ends and again when the sequencer
+  ends: raw export, diff video, flicker rows, seed-44 pulse, 2x crops `R/crops/b-s44-<sig>-{sign,leaves}.jpg`,
+  `R/look/b-s44-<sig>-diffmean.jpg`, table `R/ROWS-b.txt` (`tableb1442.py`), `.yuv` deleted.
+  Wake probe: `bash tt-project/t1442/probeb1442.sh` (exit 0 when a post step is done and not judged).
+  A wake: look at the crops and the diff mean first, read `R/ROWS-b.txt`, post `ROWS eros-adapters one-switch ...`
+  (each arm beside L and Lo: sign text, leaves, pulse, seconds per clip, reconcile, gap to 8.0 s and 10.0 s),
+  post `du -sh` of the data folder, then `touch R/log/judged-cB1` (after cB1) or `R/log/judged-b` (after both).
+  A failed job: quote its last 20 log lines and first error line. `postb1442.sh` has not run yet: check
+  `R/log/postb.log` for a traceback before trusting the table.
+  `tableb1442.py` takes the lowest of forwards 2-4 as the steady forward (a median is a stalled value when
+  two of them stall, as in L-s44).
+- (c) DONE, posted 13:14 PST. `headturn1442.sh` -> `R/headturn/series.txt`, `R/headturn/dip.txt`, crops
+  `R/crops/eyes-move-s{44,42,43}.jpg`. Head-move dip (rule line H of task 1448, limit -14.4 %): S -11.4 %,
+  F -21.0 %, 49-forward -9.7 %, L -13.8 % (s44 -16.8, s42 -16.0, s43 -8.7), Lo -16.9 %. L passes on the mean.
+  Look (seeds 44, 43): the seed-44 gap to S is pose (head lifted at frames 48-56), not blur. Seed 42's sheet
+  was not opened. Task 1448's own arm named L (3+1, refine denoise 0.2) is another arm.
+- (d) DONE, sent 13:15 PST: note 81ebcd2436b2b142 to sulphur (text in `state/runs/5296/nd.txt`), ROWS note
+  posted. No ltx-rt code change. Open in it: serving's single-file twin h3-10eros-max-nt-lx against our
+  folder load; `DD/h3-layout/v1n` is named in the note, so it stays until the task ends.
+- VBench of L and Lo: `score1442` (detached) had no rc file at 13:12 PST; rows with `vbtable1442.py`.
+- The hand-off message draft is `state/runs/5296/message.md` (copy it into the next run's folder).

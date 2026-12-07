@@ -53,7 +53,7 @@ REF = False
 ADAPTER = os.environ.get("T1442_ADAPTER", "")
 # video shift, audio shift, forwards, the adapter file's sha256 start (the adapters' own settings; task 1123's table)
 ADAPTERS = {"hf": (12.0, 3.0, 8, "9297f4505bfd"), "lx": (6.0, 3.0, 4, "97b775707bb5")}
-KIND = {"L": "lx", "Lo": "lx", "H": "hf"}[LABEL]
+KIND = "hf" if LABEL == "H" else "lx"
 OWN = os.environ.get("T1442_OWN_LEAF") == "1"
 # serving's per-request H3_SOL_DENSE_JOB=1 cells (h3.py 875cd5289): (kind, forwards) -> over this many seconds (None: any)
 SERVED_DENSE = {
@@ -187,10 +187,10 @@ def test_t1442(mesh_device):
         assert k not in os.environ, f"{k} is a per-request switch here: unset it at load"
     for k in LOAD_KEYS:
         assert k in os.environ, f"load switch {k} is not set"
-    assert LABEL in ("L", "Lo", "H"), LABEL
+    assert LABEL in ("L", "Lo", "H", "Ls", "Lf", "La", "Lv"), LABEL
     assert os.environ.get("H3_SOL_ATTN") == "0", "every label loads with H3_SOL_ATTN=0: every forward dense"
-    assert os.environ.get("H3_VAE_TILE_OVERLAP") == {"L": "32", "Lo": "64", "H": None}[LABEL], \
-        "decode overlap: 32 as serving's ErosMax (L), 64 set (Lo), the VAE's own (H)"
+    assert os.environ.get("H3_VAE_TILE_OVERLAP") == {"Lo": "64", "Lv": "64", "H": None}.get(LABEL, "32"), \
+        "decode overlap: 32 as serving's ErosMax (L and its one-switch arms), 64 set (Lo, Lv), the VAE's own (H)"
     assert "MINIMAX_H3_LOWRES_UPSCALER" not in os.environ, "one pass only: no upscaler at this load"
     for k in ("H3_TRANSFORMER_FILE", "H3_TRANSFORMER_LAYOUT", "MINIMAX_H3_LORA_PATH", "MINIMAX_H3_LORA_STRENGTH"):
         assert k not in os.environ, f"{k} is set: the adapter is given to the pipeline, the base is the hybrid folder"

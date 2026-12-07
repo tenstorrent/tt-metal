@@ -15,6 +15,6 @@ for id in $ids; do
   case "$c" in *flash*) flash=1 ;; esac
   case "$c" in */tt-project/t1442/*) mine=$((mine + 1)) ;; esac
 done
-[ $flash = 0 ] || { echo "t1442 gate: a flash job waits in line on blx04 (HyperFlow Flash goes first, message id 3774): no submit"; exit 75; }
+# Update of 12:10 PST 12-07: the wait for Flash jobs is lifted; at most one job of ours in line stays.
 [ $mine = 0 ] || { echo "t1442 gate: a job of task 1442 already waits in line on blx04 (at most one): no submit"; exit 75; }
 exit 0

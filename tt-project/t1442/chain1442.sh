@@ -23,8 +23,8 @@ fi
 echo $$ > $PIDF
 # The task's cap is 10 jobs (loads L, Lo and H, each with its leaf job and a resume, and one spare), counted over
 # every chain's .ran file.
-CAP=10
-SHA=$(cat $R/tree-74d30a3909cd/COMMIT); RUN=run1442.sh; TREE="ltx-rt"
+CAP=14  # 10 until 12:52 PST 12-07; the coordinator's order of then adds the one-switch arms of L (two jobs and a resume each)
+SHA=$(cat $R/tree-74d30a3909cd/COMMIT); RUN=${RUN1442:-run1442.sh}; TREE="ltx-rt"
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
@@ -32,7 +32,7 @@ FAIL=0; nostart=0; FAULTS='fell off the PCIe bus|did NOT come back|did NOT verif
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
-state() { echo "$(ls $R/out/$LABEL/*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
+state() { local n=0 l; for l in ${LABEL//+/ }; do n=$((n + $(ls $R/out/$l/*.json 2>/dev/null | grep -c . || true))); done; echo "$n clips kept under $LABEL"; }
 ran() { sort -u $D/$N.ran 2>/dev/null | grep -c . || true; }
 ran_all() { cat $D/*.ran 2>/dev/null | sort -u | grep -c . || true; }
 device_fault_after() {

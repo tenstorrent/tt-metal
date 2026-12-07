@@ -15,6 +15,10 @@
 #   label Lo  LightX2V adapter with the four off, as task 1422's arm O set them: MINIMAX_H3_AGMM_MODE=accurate,
 #             MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2, MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 (QKV hifi2), H3_VAE_TILE_OVERLAP=64,
 #             MINIMAX_H3_STEP_CACHE=0, H3_VAE_ASSEMBLE_BESIDE_DECODE=0.
+#   labels Ls, Lf, La, Lv (coordinator's order of 12:52 PST 12-07: "L with each of the four speed defaults off one at
+#             a time"): label L with exactly one switch changed to Lo's value: Ls MINIMAX_H3_SDPA_MM_FIDELITY=hifi2
+#             (attention matmul), Lf MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 (feed-forward matmul), La
+#             MINIMAX_H3_AGMM_MODE=accurate (all-gather matmul), Lv H3_VAE_TILE_OVERLAP=64 (decode overlap).
 #   label H   HyperFlow adapter (8 forwards, shifts 12/3) as h3-hyperflow is served: no matmul switch (the tree's own
 #             for a regular folder: accurate all-gather, HiFi2 matmuls), the VAE's own decode overlap (64).
 # The cached transformer weights (a leaf per adapter, shared by L and Lo) are ours: the first job that misses a leaf
@@ -56,7 +60,7 @@ A=/home/smarton/models/lightx2v-h3-turbo
 export H3_SOL_ATTN=0 T1442_OWN_LEAF=1
 export T1442_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_DYNAMIC_LENGTH"
 case $LABEL in
-L | Lo)
+L | Lo | Ls | Lf | La | Lv)
   export T1442_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
   LEAFNAME=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 ;;
 H)
@@ -65,9 +69,15 @@ H)
 *) echo "T1442_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 case $LABEL in
-L)
+L | Ls | Lf | La | Lv)
   export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi \
     MINIMAX_H3_SDPA_MM_FIDELITY=lofi H3_VAE_TILE_OVERLAP=32
+  case $LABEL in  # one of the four at Lo's value
+  Ls) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 ;;
+  Lf) export MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 ;;
+  La) export MINIMAX_H3_AGMM_MODE=accurate ;;
+  Lv) export H3_VAE_TILE_OVERLAP=64 ;;
+  esac
   T1442_LOAD_KEYS="$T1442_LOAD_KEYS MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_AGMM_MODE MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_SDPA_MM_FIDELITY H3_VAE_TILE_OVERLAP" ;;
 Lo)
   export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 \
