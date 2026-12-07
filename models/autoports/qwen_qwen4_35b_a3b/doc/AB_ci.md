@@ -125,6 +125,9 @@ Agentic-profile dry run alone (single leg, no new wiring needed):
       -f model=qwen4_35b_a3b -f spec=catalog -f inference-server-ref=mvasiljevic/qwen4-ab-profiles \
       -f workflow=agentic -f impl=qwen4-35b-a3b-qb2-agentic [-f docker-image=<new image>]
 
+## min_ram_gb (to be measured)
+min_ram_gb 96 (tti 6fa4d4eb / 91263657) was set from a host (p03t02 offers 109 GB), not from the model: UNMEASURED. The host-RAM sampler (am 7bdb4d3f: MemTotal - MemAvailable every 10 s, peak and start value printed when Run tests ends) first runs in the DeepSWE-113 shards (am 8a60630c; server + 8 agent/verifier containers, the heaviest load). Rule: min_ram_gb = ceil(1.15 x max over the shards of (peak - start)); above 109 GB p03t02 drops out until rebooted. Runs before 7bdb4d3f (#14, #19, benchmarks 47847381192) logged no RAM reading beyond setup_host's free RAM at start.
+
 ## QB2 CI runners (bh-qb-ge), from job logs
 
 From every readable manual-qb2-vllm-test job log, 2026-11-30 .. 12-07 (57 test jobs, all actors; the runner list API
