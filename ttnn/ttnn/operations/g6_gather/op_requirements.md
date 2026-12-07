@@ -80,7 +80,7 @@ Pick and verify the split from `ttnn/ttnn/operations/examples/master.md` (`split
 - A short first group (F = 2/4) is still slower (23–26 µs). R = 16 is within noise (19.5 µs).
 - Next: finer landing signals inside a group (per-slot read barriers, e.g. by transaction id), so the select starts before a whole R = 8 group lands without shrinking the 512 B transfers. Also larger contiguous DRAM pieces to raise the stream above ~300 GB/s. The MATH TRISC as a 5th selector is worth ≤ ~1 µs (its firmware has no CB interfaces). Not done here: these change the read pipeline, not the select spread.
 
-### [ ] Refinement W1 — g6_gather answers every ttnn.gather call itself
+### [ ] Refinement 4 — g6_gather answers every ttnn.gather call itself
 
 **Type**: feature
 
