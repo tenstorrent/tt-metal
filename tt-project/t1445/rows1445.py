@@ -19,7 +19,7 @@ SERVED = {
     ("ex4s", "a", "44"): "hffs1-ex4s-n243-S-a-s44",
     ("mos", "t", "44"): "hffm1-mos-n243-S-t-s44",
 }
-COLS = [("text", "text", 3), ("leaves", "leaves", 3), ("pulse", "pulse", 3), ("held", "held%", 0), ("fur8", "fur8", 2),
+COLS = [("text", "text", 3), ("leaves", "leaves", 3), ("pulse", "pulse", 3), ("held", "held%", 0), ("furfl", "furfl", 2), ("fur8", "fur8", 2),
         ("fur24", "fur24", 2), ("fur120", "fur120", 2), ("Y0", "Y0", 1), ("Y8", "Y8", 1), ("Y24", "Y24", 1), ("Y120", "Y120", 1),
         ("max_over_median", "step", 2), ("kept_min", "kept", 3), ("psnr_first_vs_start_picture", "pFirst", 1),
         ("psnr_last_vs_last_picture", "pLast", 1), ("audio_rms", "aRms", 3), ("audio_clipped", "aClip", 0), ("audio_silent_share", "aSil", 2)]
@@ -53,8 +53,9 @@ def read(post, n, pulse):
         r["text"], r["leaves"] = m.get("static_text"), m.get("static_leaves")
     try:
         L = open(f"{post}/pf-fur/{n}-raw.txt").read().splitlines()
-        fr = [x for x in L if x.startswith("frame")][0].split(":", 1)[1].split()
-        de = [x for x in L if x.startswith("detail")][0].split(":", 1)[1].split()
+        fr = [x for x in L if x.strip().startswith("frame")][0].split(":", 1)[1].split()
+        de = [x for x in L if x.strip().startswith("detail")][0].split(":", 1)[1].split()
+        r["furfl"] = float(re.search(r"flicker ([\d.]+)", L[0]).group(1))
         dd = dict(zip(fr, map(float, de)))
         for f in ("8", "24", "120"):
             r["fur" + f] = dd.get(f)
@@ -106,7 +107,7 @@ def main():
         if m:
             clips[n] = m.groups()
     print("HyperFlow Flash rows (task #1445). served = the served 8-step HyperFlow clip of the same request and seed (task #1429).")
-    print("text, leaves: still-pixel flicker (method.py); pulse: pulse1432 still.amp; held%: cadence.py; fur8/24/120: perframe.py head-fur")
+    print("text, leaves: still-pixel flicker (method.py); pulse: pulse1432 still.amp; held%: cadence.py; furfl, fur8/24/120: perframe.py head-fur flicker and")
     print("detail against the start picture (TT Console 2.39 / 2.45 / 2.31); Y: mean luma (dark.py); step: largest frame step over")
     print("the median (limit 1.61); kept: bgkept kept_min; pFirst, pLast: luma PSNR of frame 0 / the last frame against the pictures;")
     print("aRms, aClip, aSil: sound level, clipped samples, silent share. '-' = not measured for this request.\n")
@@ -149,11 +150,18 @@ def main():
                 ("6 luma at 0, 8, 24, 120 (within 1.0)", all(abs(a[k] - s[k]) <= 1.0 for k in ("Y0", "Y8", "Y24", "Y120")) if num("Y0", "Y8", "Y24", "Y120") else None),
                 ("7 last frame and frame 0 (not over 1.0 dB under)", all(a[k] >= s[k] - 1.0 for k in ("psnr_last_vs_last_picture", "psnr_first_vs_start_picture"))
                  if num("psnr_last_vs_last_picture", "psnr_first_vs_start_picture") else None),
-                ("8 stream clip: step < 1.61, kept not lower by 0.02", (a["max_over_median"] < 1.61 and a["kept_min"] >= s["kept_min"] - 0.02) if num("max_over_median", "kept_min") else None),
+                ("8 stream clip: kept not lower by 0.02", (a["kept_min"] >= s["kept_min"] - 0.02) if num("kept_min") else None),
             ]
             for name, c in chk:
                 print(f"  line {name}: {ok(c)}")
             print("  lines 5 (thin lines) and 9 (by eye) and the tracking shot of line 8: CRISP-*.txt, BG-*.txt and the sheets")
+    sv = data.get(SERVED[("mos", "t", "44")]) or read(SV, SERVED[("mos", "t", "44")], ps)
+    for n, g in sorted(clips.items()):
+        if g[1] == "mos" and g[2] == "243":
+            st, k = data[n].get("max_over_median"), data[n].get("kept_min")
+            print(f"\ntracking shot {g[0]}{g[3]} s{g[5]}: line 8 step {fmt(st, 2)} (limit 1.61, served s44 {fmt(sv.get('max_over_median'), 2)}): "
+                  f"{'?' if st is None else 'holds' if st < 1.61 else 'MISS'}; kept {fmt(k, 3)} (served s44 {fmt(sv.get('kept_min'), 3)}): "
+                  f"{'?' if k is None or sv.get('kept_min') is None else 'holds' if k >= sv['kept_min'] - 0.02 else 'MISS'}; swim: BG-*.txt")
     # seconds, from each clip's own record
     print("\nseconds of each clip (its own record; forward = median gap between denoise events; sections from the pipeline's marks):")
     for n in sorted(clips):
