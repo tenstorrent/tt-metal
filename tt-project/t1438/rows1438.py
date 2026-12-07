@@ -58,6 +58,7 @@ def main(held, out, ranges=None):
             + (f"; too still to decide (mean step under {STILL}): {', '.join(still)}" if still else "")
         )
         text += ["", first, ""]
+        measured = [k for k in range(1, 10) if f"x0-f{k}" in rows]
         for w in "WM":
             mine = set(ref[w]["frames"])
             enters = None
@@ -72,7 +73,13 @@ def main(held, out, ranges=None):
                     f"R3 {w} after forward {k}: held {100 * r['held']:.1f} %, mean step {r['mean_step']:.2f}, "
                     f"{len(mine & set(r['frames']))} of the finished reference's {len(mine)} held frames"
                 )
-            text.append(f"R3 {w}: first forward with half or more of them: {enters if enters else 'none'}")
+            if not measured:
+                text.append(f"R3 {w}: no decode after a forward is measured yet")
+            else:
+                text.append(
+                    f"R3 {w}: first forward with half or more of them: {enters if enters else 'none'} "
+                    f"(measured after forwards {', '.join(str(k) for k in measured)})"
+                )
         if ranges:
             frames = sorted(set(twin["M"]["frames"]) | set(ref["M"]["frames"]))
             spans, covered = [], 0

@@ -129,3 +129,21 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
   videos show the same. Per forward: <R3 line>. Not known: other seeds, 8 and 10 s, start picture alone, HyperFlow and base
   H3 at this length, bf16 on a GPU. Files: /home/smarton/fasth3/private/pulse/held-ref/ (ROWS.txt, sheet-*.jpg,
   stack-ref.mp4, stack-twin.mp4, pair.mp4)."
+
+## Added 15:57 PST (run 5343: the watcher ended early, fixed and relaunched)
+- Chain go1438d ended rc 0 at 15:45 PST while the box still decodes x0 after each forward: `field "$st" done` in
+  `bean/watch1438.sh` matched inside `rdone=1`, so phase `all` broke out at RENDER-DONE. It posted two wrong notes
+  (15:30 PST "PER FORWARD ... none", 15:38 PST "all decodes ... on blx04") and an o569 progress line; ROWS.txt and
+  ROWS-box.txt got R3 lines made from zero rows. R1 and R2 (ROWS held-ref 1/2) do not use them and stand.
+- Fixed: `field()` (watcher) and `f()` (probe1438.sh) read a whole token of the `sig:` line; rows1438.py says "no decode
+  after a forward is measured yet" with no x0 rows and names the forwards measured. The two R3 lines of ROWS.txt and
+  ROWS-box.txt are corrected by hand until the watcher rewrites them. CORRECTION note posted 15:55 PST, o569 progress.
+- Relaunched 15:52 PST from run 5343: `ttp detach watch1438e ... env JOB=bean1438b DEC=25 bash bean/watch1438.sh
+  yyz2-c28u08 all` (state reset to perfwd=0; log and rc `tt-project/state/runs/5343/watch1438e.{log,rc}`); probe1438.sh
+  reads that job now. The box was not touched: render pid 850944 alive, nothing removed.
+- Box at 15:49 PST: x0 after forward 1 decoded in 24.50 min, held W 1.8 % (step 1.30), M 1.8 % (step 3.44), M mod 4
+  [0, 1, 0, 2]; the decode after forward 2 started 15:38 PST. Estimates: after forward 2 about 16:02 PST, after forward 3
+  about 16:27 PST, after forward 4 at once if x0 equals the final latents bit for bit, else about 16:52 PST; fetch and
+  post1438.sh about 15 min more. Cap of the `all` wait 18:00 PST (1796695200).
+- Next step: unchanged, "Next step at the wake after go1438 ended" above (ROWS.txt R3 lines, sheet-forwards, note
+  ROWS held-ref (2/2), box clean-up, change #7830 closed, Quad told, o569 receipt, result.json with `message`).

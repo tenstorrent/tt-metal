@@ -3,7 +3,7 @@
 #   probe1438.sh clip|all [CAP_EPOCH] [RATE_BY_EPOCH]
 # Exit 0: the wait is over, the reason is printed (the clip is posted, the chain ended or failed, the render's process
 # is gone, no block or no read of the box for too long, a time cap). Exit 1: not yet (one fixed line).
-D=/home/smarton/fasth3/data/t1438; RUN=/home/smarton/fasth3/tt-metal/tt-project/state/runs/5272; CH=go1438d
+D=/home/smarton/fasth3/data/t1438; RUN=/home/smarton/fasth3/tt-metal/tt-project/state/runs/5343; CH=watch1438e
 TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp; A=yyz2-c28u08; L=$D/watch-$A.last
 MODE=${1:-clip}; CAP=${2:-0}; RATEBY=${3:-0}; now=$(date +%s)
 pass() { echo "task 1438 wait is over: $*"; exit 0; }
@@ -14,7 +14,7 @@ timeout 30 "$TTP" detach --check $RUN/$CH.rc > /dev/null 2>&1; c=$?
 { [ $c = 0 ] || [ $c = 4 ]; } && pass "chain $CH ended or is gone (detach check $c)"
 if [ -f $L ]; then
   age=$((now - $(stat -c %Y $L)))
-  f() { grep -m1 '^sig:' $L | grep -o "$1=[0-9]*" | cut -d= -f2; }
+  f() { grep -m1 '^sig:' $L | tr ' ' '\n' | grep -m1 "^$1=" | cut -d= -f2; }
   fwd=$(f fwd); rdone=$(f rdone); dn=$(f done)
   alive=$(grep -m1 '^alive:' $L | cut -d' ' -f2)
   bu=$(grep -m1 '^blk:' $L | grep -o '"unix": [0-9]*' | grep -o '[0-9]*$')

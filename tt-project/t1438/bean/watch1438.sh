@@ -19,7 +19,8 @@ mkdir -p "$F" "$PO"
 say() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$LOG"; }
 pst_at() { TZ=America/Los_Angeles date -d "@$1" +"%H:%M PST %m-%d"; }
 rsh() { timeout 90 $SSH "$A" "$1" < /dev/null; }
-field() { echo "$1" | grep -o "$2=[^ ]*" | head -1 | cut -d= -f2; }
+# a whole token: "done=" also sits inside "rdone=1", which ended phase all at RENDER-DONE on 12-07 15:27 PST
+field() { echo "$1" | grep -m1 '^sig:' | tr ' ' '\n' | grep -m1 "^$2=" | cut -d= -f2; }
 note() { "$TTP" note "$1" > /dev/null 2>&1; say "note: $1"; }
 rate=0; seen=0; left=0; firstpass=0; perfwd=0; dead=0
 [ -f "$ST" ] && . "$ST"
