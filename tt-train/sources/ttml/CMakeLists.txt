@@ -24,7 +24,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/init/tensor_initializers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/common/transformer_common.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/llama.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/pipeline_parallel_llama.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/linear_regression.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/llama.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/mlp.cpp
@@ -47,7 +46,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/pipeline_parallel_comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_utils.cpp
@@ -88,7 +86,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/muon_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/muon_composite.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/optimizer_base.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/remote_optimizer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/sgd_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/adamw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/no_op.cpp

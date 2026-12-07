@@ -11,7 +11,7 @@
 
 namespace {
 
-// Like the tensor- and pipeline-parallel models, it doesn't implement load_from_safetensors.
+// Like the tensor-parallel Llama, it doesn't implement load_from_safetensors.
 class ModelWithoutSafetensorsLoader : public ttml::models::BaseTransformer {};
 
 }  // namespace
