@@ -260,6 +260,13 @@ class SFTTrainer:
     def optimizer(self):
         return self._optimizer
 
+    @property
+    def epoch(self) -> Optional[int]:
+        """The 0-based epoch of the training data the last step trained on (before the first step, of the data the
+        run starts on), as the train dataloader counts it (``InMemoryDataloader.epoch``); None for a dataloader that
+        counts no epochs. A step whose micro-batches run past the end of an epoch is in the next one."""
+        return getattr(self.train_dataloader, "epoch", None)
+
     def train(self) -> None:
         """Run the full training loop.
 

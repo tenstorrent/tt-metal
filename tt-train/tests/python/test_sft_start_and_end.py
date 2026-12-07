@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``SFTConfig.eval_on_start``, ``eval_on_end`` and ``save_on_end``: a validation before a run's first step, and a
-validation and a save after its last. And the validation pass itself: its loss, and the mode it leaves the model in."""
+validation and a save after its last. And the validation pass itself: its loss, and the mode it leaves the model in. And
+``SFTTrainer.epoch``, the epoch of the data the last step trained on."""
 
 from __future__ import annotations
 
@@ -72,6 +73,7 @@ def _trainer(
     loaders=None,
     compute_loss=_cross_entropy,
     resume_at=None,
+    callbacks=(),
     **flags,
 ):
     """A tiny Llama's trainer. *loaders* (train, eval) replace the random token loaders; *compute_loss* None is the
@@ -104,7 +106,7 @@ def _trainer(
         ),
         optimizer={"type": "AdamW", "lr": 1e-2},
         compute_loss_func=compute_loss,
-        callbacks=[record],
+        callbacks=[record, *callbacks],
         checkpoint_saver=lambda trainer, path: None,  # writes nothing; on_save reports the path
         checkpoint_loader=lambda trainer, path: resume_at,
     )
@@ -212,3 +214,44 @@ def test_a_validation_that_fails_leaves_the_model_in_train_mode(tmp_path, expect
         assert trainer.model.get_run_mode() == RunMode.TRAIN
     finally:
         ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+class _NoEpochs:
+    """A train dataloader that counts no epochs."""
+
+    def __init__(self, loader) -> None:
+        self.loader = loader
+
+    def __iter__(self):
+        return iter(self.loader)
+
+
+def test_the_epoch_is_that_of_the_data_the_last_step_trained_on(tmp_path):
+    class Epochs(TrainerCallback):
+        def __init__(self) -> None:
+            self.at_begin = None
+            self.by_step: list = []
+
+        def on_train_begin(self, trainer):
+            self.at_begin = trainer.epoch
+
+        def on_step_end(self, trainer, step, *args, **kwargs):
+            self.by_step.append(trainer.epoch)
+
+    # 4 batches an epoch. With 3 a step, step 2 ends on the first two of epoch 1 and step 3 on the first of epoch 2.
+    for accumulation, expected in [(1, [0, 0, 0, 0, 1, 1]), (3, [0, 1, 2])]:
+        epochs = Epochs()
+        trainer, _ = _trainer(
+            tmp_path,
+            max_steps=len(expected),
+            eval_interval=0,
+            gradient_accumulation_steps=accumulation,
+            callbacks=[epochs],
+        )
+        trainer.train()
+        assert (epochs.at_begin, epochs.by_step) == (0, expected), f"{accumulation} batches a step"
+
+    epochs = Epochs()
+    trainer, _ = _trainer(tmp_path, max_steps=1, loaders=(_NoEpochs(_loader(seed=0)), None), callbacks=[epochs])
+    trainer.train()
+    assert (epochs.at_begin, epochs.by_step) == (None, [None])
