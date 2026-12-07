@@ -32,6 +32,22 @@ H = 2048
 QSA_LAYERS = tuple(range(3, 40, 4))
 VERSION = 1
 
+# Routed experts (xp_gu / xp_dn, ~32 of the cache's ~36 GB) are left out of the build when the served prefill reads
+# the decode stack's expert banks (QWEN4_PREFILL_XP=kernel with QWEN4_PREFILL_XP_FROM_DECODE=1, the defaults): then
+# nothing loads them. QWEN4_PREFILL_CACHE_XP=1 / 0 forces them in / out. The manifest lists what was left out, and
+# load() refuses a run that needs it.
+XP_ITEMS = ("xp_gu", "xp_dn")
+
+
+def cache_xp() -> bool:
+    env = os.environ.get("QWEN4_PREFILL_CACHE_XP")
+    if env is not None:
+        return env == "1"
+    shared = os.environ.get("QWEN4_PREFILL_XP", "kernel") == "kernel" and os.environ.get(
+        "QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1"  # fmt: skip
+    return not shared
+
+
 # dtype names -> ttnn dtypes (resolved lazily: no ttnn import at module load)
 PREC = dict(dense="bf8", gr="bf16", router="bf16", experts="bf8", lm_head="bf8", ple="bf8")
 
@@ -98,8 +114,9 @@ def moe_chip(W: dict, c: int) -> dict:
     return dict(xp_gu=xp_gu, xp_dn=xp_dn, sh_gu=sh_gu, sh_dn=sh_dn)
 
 
-def layer_items(W: dict, L: int):
-    """-> list of (name, per-chip list of torch tensors | single replicated tensor, dtype name), small dict"""
+def layer_items(W: dict, L: int, xp: bool = True):
+    """-> list of (name, per-chip list of torch tensors | single replicated tensor, dtype name), small dict.
+    xp=False leaves the routed experts out (XP_ITEMS)."""
     items = []
     small = {}
     for gname, pre in (("attn", "attn_hyper_connection."), ("mlp", "mlp_hyper_connection.")):
@@ -118,9 +135,11 @@ def layer_items(W: dict, L: int):
     m = [moe_chip(W, c) for c in range(NCHIP)]
     items += [("router", pad_to(W["mlp.gate.weight"].float().t().contiguous(), 256), PREC["router"]),
               ("sh_gate", pad_to(W["mlp.shared_expert_gate.weight"].float().t().contiguous(), 32), PREC["router"]),
-              ("sh_gu", [d["sh_gu"] for d in m], PREC["dense"]), ("sh_dn", [d["sh_dn"] for d in m], PREC["dense"]),
-              ("xp_gu", [d["xp_gu"] for d in m], PREC["experts"]),
-              ("xp_dn", [d["xp_dn"] for d in m], PREC["experts"])]  # fmt: skip
+              ("sh_gu", [d["sh_gu"] for d in m], PREC["dense"]), ("sh_dn", [d["sh_dn"] for d in m], PREC["dense"])]  # fmt: skip
+    if xp:
+        items += [("xp_gu", [d["xp_gu"] for d in m], PREC["experts"]),
+                  ("xp_dn", [d["xp_dn"] for d in m], PREC["experts"])]  # fmt: skip
+    del m
     if L == 1:
         p = "ple."
         items += [("ple_key", W[p + "key_proj.weight"].float().t().contiguous(), PREC["ple"]),
@@ -152,7 +171,7 @@ def _to4(t):
     return t
 
 
-def dump_items(items, small, ldir, log=print):
+def dump_items(items, small, ldir, log=print, omitted=()):
     ttnn = _tt()
     os.makedirs(ldir, exist_ok=True)
     man = {}
@@ -170,13 +189,16 @@ def dump_items(items, small, ldir, log=print):
         man[name] = dict(files=files, rep=not per, dtype=dt, shape=list(_to4(vals[0]).shape))
         log(f"  {name} {dt} {list(vals[0].shape)} x{len(vals)} {time.time() - t0:.1f}s")
     torch.save(small, os.path.join(ldir, "small.pt"))
-    json.dump(dict(version=VERSION, items=man, prec=PREC), open(os.path.join(ldir, "manifest.json"), "w"), indent=1)
+    json.dump(dict(version=VERSION, items=man, prec=PREC, omitted=list(omitted)),
+              open(os.path.join(ldir, "manifest.json"), "w"), indent=1)  # fmt: skip
 
 
-def build(layers, head: bool, root: str = ROOT, force: bool = False):
+def build(layers, head: bool, root: str = ROOT, force: bool = False, xp: bool | None = None):
+    """xp: build the routed experts too (default cache_xp())."""
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 
     ck = Checkpoint()
+    xp = cache_xp() if xp is None else xp
     for L in layers:
         ldir = os.path.join(root, f"layer_{L:02d}")
         if not force and os.path.exists(os.path.join(ldir, "manifest.json")):
@@ -184,8 +206,8 @@ def build(layers, head: bool, root: str = ROOT, force: bool = False):
             continue
         t0 = time.time()
         W = ck.layer(L, dtype=None)
-        items, small = layer_items(W, L)
-        dump_items(items, small, ldir)
+        items, small = layer_items(W, L, xp=xp)
+        dump_items(items, small, ldir, omitted=() if xp else XP_ITEMS)
         print(f"layer {L} done {time.time() - t0:.0f}s", flush=True)
     if head:
         ldir = os.path.join(root, "head")
@@ -206,6 +228,10 @@ def load(mesh, L, root: str = ROOT, names=None, pool=None, skip=()):
     assert man["version"] == VERSION, (ldir, man["version"])
     pool = pool or ThreadPoolExecutor(8)
     nd = mesh.get_num_devices()
+    need = [k for k in man.get("omitted", []) if (names is None or k in names) and k not in skip]
+    if need:
+        raise RuntimeError(f"{ldir} was built without {need} (QWEN4_PREFILL_CACHE_XP); this run reads them: serve with "
+                           f"QWEN4_PREFILL_XP=kernel QWEN4_PREFILL_XP_FROM_DECODE=1 or rebuild the layer with them")  # fmt: skip
     want = {k: it for k, it in man["items"].items() if (names is None or k in names) and k not in skip}
     futs = {k: [pool.submit(ttnn.load_tensor, os.path.join(ldir, f)) for f in it["files"]] for k, it in want.items()}
     out = {}

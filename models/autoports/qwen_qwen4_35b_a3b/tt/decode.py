@@ -67,7 +67,9 @@ class _NoPool(dict):
 
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
-                 moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None):  # fmt: skip
+                 moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None,
+                 ple_table=None):  # fmt: skip
+        # ple_table: an existing PleTable (DRAM n-gram table) to share, e.g. between the decode bucket stacks
         self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
         # gdn_pos: GDN layers read the shared position tensor (idle slots, pos -1, keep their state); needs QSA layers'
         # DeviceState pos (state.shared_pos) and the PosSync program; default: on when the state has it
@@ -83,7 +85,7 @@ class DecodeStack:
         self.load_s = self.build_s = 0.0
         self.tid = None
         self.programs = []  # in run order (layer 1: PLE, then the layer)
-        self.ple_table = None
+        self.ple_table = ple_table
         self.cache_dir, self.probe, self.moe_ids, self.verbose = cache_dir, probe, moe_ids, verbose
         self.pools["ple"] = {}
         fns, keys = [], []
@@ -242,8 +244,14 @@ class DecodeStack:
 
     # ---------------------------------------------------------------------------------------------- L1 park / restore
     def l1_tensors(self) -> list:
-        """every L1 tensor the stack's programs use (programs' io, deduplicated; the pools are shared between programs)"""
+        """every L1 tensor the stack's programs use (programs' io, deduplicated; the pools are shared between programs).
+        keep_shared (set by the generator with several decode buckets): not the all-reduce lanes' sync block
+        (far_stage._SYNC), which every program of every stack shares (monotonic counters): it stays resident"""
         out, seen = [], set()
+        if getattr(self, "keep_shared", False):
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage
+
+            seen |= {id(t) for t in far_stage._SYNC.values()}
         for p in self.programs:
             for t in p.io:
                 try:

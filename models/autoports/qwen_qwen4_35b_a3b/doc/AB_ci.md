@@ -1,0 +1,70 @@
+# qwen4-ab CI (agentic-models "Manual QB2 vLLM Test", runner bh-qb-ge, p300x2)
+
+Agent: ci (host p06t04, worktree /home/ubuntu/bringup/wt/ci; clones of agentic-models and tt-inference-server in
+/home/ubuntu/bringup/wt/ci-repos). No device work on this host; CI runners do it.
+
+## Branches
+| repo | branch | content |
+|---|---|---|
+| tt-metal | mvasiljevic/qwen4-ab | the lead's local `qwen4-ab` HEAD (pushed as is) |
+| tt-metal | mvasiljevic/qwen4-ab-ci | qwen4-ab + the CI wiring commit (port of run-a-ci 20bca17: QWEN4_CKPT / QWEN4_CACHE_ROOT / TT_CACHE_PATH roots, tt/ensure_caches.py, QWEN4_BUILD_CACHES=1 builds missing caches at server start) |
+| tt-inference-server | mvasiljevic/qwen4-ab | dev catalog entry (impl `qwen4_35b_a3b_qb2`, `--impl qwen4-35b-a3b-qb2`), eval config (GPQA-198 + DeepSWE 4 tasks), benchmark rows |
+| agentic-models | mvasiljevic/qwen4-ab | package src/agentic_models/models/qwen4_35b_a3b/vllm (run A's package refreshed from qwen4-ab-ci by /home/ubuntu/bringup/wt/ci-repos/sync_pkg.py), pins.json tt_metal = qwen4-ab-ci, plugin 1c0ef11, vLLM 0.33.0, patch lists empty, qwen4_moe config shim entry point |
+
+Commits for the lead to cherry-pick onto qwen4-ab (tt-metal): 5a36e1ea308 (CI wiring; clean cherry-pick of run-a-ci
+20bca17 onto qwen4-ab 1ca509e9a03).
+
+## Cache persistence on the runners
+The stock workflow sets PERSISTENT_VOLUME_ROOT to the first writable of /mnt/MLPerf/tt-shield/persistent-volume
+(shared disk), /localdev/persistent-volume (per runner) and $PWD/persistent-volume. The last one is the workspace,
+which the workflow clears at the start and end of each job. Runs 46884358037 (p01t03), 46739437306 (p02t02) and
+47132502659 (p03t07), from 2-3 Dec, all fell back to the workspace volume. With it, every run downloads the checkpoint
+(~114 GB) and rebuilds the weight caches (~115 GB).
+Fix (CI-only commit 60dbae10 on agentic-models mvasiljevic/qwen4-ab): a `persistent-root` input, default
+~/qwen4-ci-persistent-volume, a per-runner directory outside the workspace, is tried first. The step also logs df.
+It is per runner, not the shared disk, so that concurrent runs never build the same cache directory at once.
+The Qwen4 caches live inside that volume (QWEN4_CACHE_IN_TT_CACHE_PATH=1). Their path is
+TT_CACHE_PATH = <volume>/volume_id_qwen4_35b_a3b_qb2-Qwen4-35B-A3B-v<tti VERSION>/tt_metal_cache/cache_Qwen4-35B-A3B/...
+The decode weight cache has a freshness check (weight_cache CAPTURE_VERSION). The PLE and prefill-v0 caches are only
+checked for existence, so a build that changes their format must rename its cache directory.
+The image is built once per key (VERSION-tt_metal-plugin-key) and every runner reuses it. Any change to
+tt-metal, src/, pins or patches gives a new key and a new build (~20 min, run A's first build), so pins move only for
+builds worth testing.
+
+## Recipe (tt-inference-server dev catalog)
+max_context / max_model_len 172032 (run A's served ceiling), max_num_seqs 16, KV pool override 567296 (A's measured
+pool at 16), block 32, max_num_batched_tokens 2048, prefix caching, async scheduling, top_k 20 default,
+reasoning_effort high + preserve_thinking as default chat-template kwargs, parsers qwen3 / qwen3_coder.
+To change when the combined build lands: max_context (262144 for DeepSWE, 1048576 for the 1M row), KV pool, env.
+
+Benchmark matrix = tt-inference-server's standard sweep (128..131072 in x 128/1024 out, at 1 user and the most users
+the pool allows) + Qwen4 rows: 4096/1024 and 32768/1024 (1 and 16 users), 256K / 512K / 1M at 1 user (enabled
+automatically when max_context reaches them).
+
+Evals: r1_gpqa_diamond all 198 also under --ci-mode (bring-up setup: 16 at once, 64536 new tokens, T 1.0 / top_p
+0.95 / top_k 20); deepswe CI_NIGHTLY = MiMo's 4 (abs-module-cache-flags, httpx-streaming-json-iteration,
+ts-pattern-match-each, wasmi-trap-coredumps), mini-swe-agent 2.4.6, 4 at once, no max_tokens, llm timeout 3600 s.
+Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release runs all three.
+
+## CI runs
+| # | run | workflow | builds | outcome | wall | notes |
+|---|---|---|---|---|---|---|
+| 1 | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | am 00903087, tt-metal 5a36e1ea308, tti 59a0a626 | expected FAIL (tokenizer check, as #3) | | image build 22 min (10:55-11:16Z); left running (not cancelled) |
+| 2 | https://github.com/tenstorrent/agentic-models/actions/runs/47805105661 | evals (GPQA) | same | FAIL at setup 12:00Z | 64 min | runner p03t07: image pull 41 min (11:19-12:00); then "Insufficient disk space: 216GB (Required: 260GB)" |
+| 3 | https://github.com/tenstorrent/agentic-models/actions/runs/47805110711 | agentic (DeepSWE) | same | FAIL at setup 11:36Z | 40 min | runner p04t05; workspace volume; image pull ~4 min; HF download 14.5 min (~114 GB); then run.py: "Pinned checkpoint download failed or is incomplete": setup_host requires tokenizer.json at the top level, Qwen4 has it in tokenizer-compat/. Fixed in tti 35249df4 (metadata checkpoint_tokenizer_file) |
+| 4 | https://github.com/tenstorrent/agentic-models/actions/runs/47812039021 | benchmarks | image ...5a36e1ea-1c0ef11-131639006698784 (docker-image input), am 60dbae10 workflow, tti 35249df4 | running | | persistent-root ~/qwen4-ci-persistent-volume |
+| 5 | https://github.com/tenstorrent/agentic-models/actions/runs/47812043920 | evals (GPQA-198) | same | running | | |
+| 6 | https://github.com/tenstorrent/agentic-models/actions/runs/47812048759 | agentic (DeepSWE-4) | same | running | | |
+| 7 | https://github.com/tenstorrent/agentic-models/actions/runs/47812266871 | benchmarks | same image, tti 522eab78 (+ tokenizer_trust_remote_code: vllm bench needs the remote-code tiktoken tokenizer; #4 lacks it) | queued 11:39Z (no free runner: ~5 bh-qb-ge runners busy) | | |
+
+tti 5a3df52b (after #7 was dispatched): setup_host's disk check counts what the model volume already holds toward
+min_disk_gb. Without it, a persistent volume that holds ~230 GB fails the next run on that runner, because the check
+wants 260 GB free on top of it. Runner disks differ: p03t07 had 216 GB free, below the ~230 GB the model needs.
+
+Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id instead of the impl_name.
+
+## Release run (how to trigger)
+    gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
+      -f model=qwen4_35b_a3b -f workflow=release -f spec=catalog -f impl=qwen4-35b-a3b-qb2 \
+      -f inference-server-ref=mvasiljevic/qwen4-ab
+(--ci-mode stays on: GPQA runs all 198 and DeepSWE the 4 tasks.)

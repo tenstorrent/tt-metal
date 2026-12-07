@@ -86,6 +86,20 @@ def ctx_buckets(Sp, max_ctx):
         b = ctx_bucket(b + 1, Sp)
 
 
+def _transient_over(Sp, Tc):
+    """a chunk of Sp > 1024 rows at context bucket Tc exceeds prefill.QSA_TRANSIENT_MAX, so prefill.chunk_at halves
+    every chunk that could produce the pair (Sp, Tc): QsaPrefill.warm skips it (at 1M: 784 -> 547 calls, and no
+    8192 x 1M transients)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import QSA_TRANSIENT_MAX, qsa_transient
+
+    return qsa_transient(Sp, Tc) > QSA_TRANSIENT_MAX
+
+
+# QSA_PF_LONG auto: the in-L1 selection scratch (12 gmax + 88 KB per RISC, 2 RISCs < 1200 KB) holds score rows up to
+# 43008 groups (172032 tokens); longer rows take the streamed path
+LONG_AUTO_GMAX = 43008
+
+
 def rup(a, b):
     return (a + b - 1) // b * b
 
@@ -131,7 +145,11 @@ class QsaPrefill:
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
         #                     (2 x scratch < 1200 KB; uint16 histogram counters at Gp >= 65536). Needs the split path
         #                     (mode 0 and the row-major _select keep the cap: asserted)
-        self.long = os.environ.get("QSA_PF_LONG", "0") == "1"
+        #                     Default "auto" (since the 262K / 1M gates, l1m_pflong262k / l1m_pflong1m): on exactly
+        #                     where the in-L1 path cannot run (score row > 43008 groups, contexts > 172032); "1" always,
+        #                     "0" never
+        _lg = os.environ.get("QSA_PF_LONG", "auto")
+        self.long = None if _lg == "auto" else _lg == "1"  # None: auto (per call, by the score row length)
         #   QSA_PF_KSLICE=1   (opt-in, timing: warm does not cover every pos0 yet) SDPA's K / V / mask columns cut to
         #                     the chunk's last key rounded up to a context bucket (keys past it are all masked)
         self.kslice = os.environ.get("QSA_PF_KSLICE", "0") == "1"
@@ -421,7 +439,12 @@ class QsaPrefill:
         `mask` = the output tensor (mode 1: the bits; its address is not read)"""
         nr = 2 * len(self.cores)
         sel2 = (self.fine and mode == 1) or (self.fastmask and mode == 2)
-        if self.long:
+        # the streamed layout exists for the split's modes 1 / 2 only; mode 0 (unsplit: rows without sparse groups, or
+        # a row count that does not split over the chips) keeps the in-L1 scratch, whose own assert bounds it (the
+        # served path's sparse chunks always split: row buckets are multiples of 32 x ndev). Forcing QSA_PF_LONG=1
+        # used to assert on every mode-0 call (warm-up buckets at small contexts)
+        lng = (self.long if self.long is not None else gmax > LONG_AUTO_GMAX) and sel2 and mode in (1, 2)
+        if lng:
             # qsa_pf_selt2.cpp QSA_PF_LONG layout: 2 score chunks + uint32 histogram + h8 + candidates (g, key) + one
             # chunk's bit words + the 32 rows' bit window + tile ring + dbg + constant tile (no gmax term)
             assert sel2 and mode in (
@@ -446,7 +469,7 @@ class QsaPrefill:
                     self.ndev]  # fmt: skip
 
         return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
-                                [("QSA_PF_LONG", "1")] if self.long else [])  # fmt: skip
+                                [("QSA_PF_LONG", "1")] if lng else [])  # fmt: skip
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
@@ -511,6 +534,8 @@ class QsaPrefill:
                 S = min(Sp, T)
                 pos0 = T - S
                 if ctx_bucket(T, Sp) != Tc:  # max_ctx inside a lower bucket's range: covered already
+                    continue
+                if Sp > 1024 and _transient_over(Sp, Tc):  # prefill.chunk_at never runs Sp rows at this context
                     continue
                 y = self(L, x, slot=slot, pos0=pos0, S=S)
                 ttnn.deallocate(y)
@@ -714,11 +739,13 @@ class QsaPrefill:
             self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
         self._mark("cache writes (kv, kc, tail)")
         # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
-        kvd = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
-        self._copy(st["kv"], kvd, P["kv_g"], 1024, 4096, 1024)
-        kvd = ttnn.to_layout(kvd, ttnn.TILE_LAYOUT)
+        kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
+        kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(kvr)
         K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
         V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+        ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
         any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)

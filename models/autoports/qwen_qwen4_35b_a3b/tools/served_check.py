@@ -26,6 +26,7 @@ ap.add_argument("--n", type=int, default=6)
 ap.add_argument("--max-tokens", type=int, default=64)
 ap.add_argument("--conc", type=int, default=32)
 ap.add_argument("--speed-tokens", type=int, default=256)
+ap.add_argument("--extra-conc", default="", help="comma list: more concurrency levels for the speed check")
 ap.add_argument("--long-words", type=int, default=2500, help="words of the session prompt (> 2 x 1024 tokens)")
 ap.add_argument("--skip", default="", help="comma list of checks to skip")
 ap.add_argument("--server-log", default=None, help="vLLM server log: the backend line the adapter logs at initialize")
@@ -156,14 +157,15 @@ if "seeds" not in skip:
 if "speed" not in skip:
     r1 = stream(msgs(TOPICS[0]), args.speed_tokens)
     rec("speed_b1", True, **r1)
-    with cf.ThreadPoolExecutor(args.conc) as ex:
-        t0 = time.time()
-        rs = list(ex.map(lambda i: stream(msgs(TOPICS[i % len(TOPICS)]), args.speed_tokens), range(args.conc)))
-        wall = time.time() - t0
-    tot = sum(r["n"] for r in rs)
-    per = sorted(r["tok_s"] for r in rs)
-    rec(f"speed_b{args.conc}", True, per_user_tok_s_median=per[len(per) // 2], total_tok_s=tot / wall,
-        ttft_median=sorted(r["ttft"] for r in rs)[len(rs) // 2], ttft_max=max(r["ttft"] for r in rs), wall=wall)  # fmt: skip
+    for conc in [int(c) for c in args.extra_conc.split(",") if c] + [args.conc]:
+        with cf.ThreadPoolExecutor(conc) as ex:
+            t0 = time.time()
+            rs = list(ex.map(lambda i: stream(msgs(TOPICS[i % len(TOPICS)]), args.speed_tokens), range(conc)))
+            wall = time.time() - t0
+        tot = sum(r["n"] for r in rs)
+        per = sorted(r["tok_s"] for r in rs)
+        rec(f"speed_b{conc}", True, per_user_tok_s_median=per[len(per) // 2], total_tok_s=tot / wall,
+            ttft_median=sorted(r["ttft"] for r in rs)[len(rs) // 2], ttft_max=max(r["ttft"] for r in rs), wall=wall)  # fmt: skip
 
 print(f"[served_check] {'ALL PASS' if not fails else 'FAIL: ' + ','.join(fails)}")
 sys.exit(1 if fails else 0)

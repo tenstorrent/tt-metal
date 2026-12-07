@@ -19,9 +19,8 @@ import time
 
 import numpy as np
 
-from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint, NgramTable
-
 from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint, NgramTable
 
 OUT = cache_dir("ple_cache", "/home/ubuntu/bringup/ple_cache")
 DIM, CHIPS, HPC = 128, 4, 4
@@ -34,34 +33,48 @@ def main():
     convert(args.out)
 
 
+def table_meta(ck=None):
+    """(sizes, offsets, rmax) of the 16 n-gram heads, from the checkpoint."""
+    ck = ck or Checkpoint()
+    pre = "layers.1.ple.ple_embedding."
+    sizes = ck.text(pre + "ngram_heads_vocab_sizes", None).tolist()
+    offs = ck.text(pre + "ngram_heads_offsets", None).tolist()
+    return sizes, offs, max(sizes)
+
+
+def fill_slot(out, j, tab, sizes, offs, log=None, t0=None):
+    """Copies head slot j (chip c = head HPC c + j) from the checkpoint's n-gram table into out [CHIPS, rmax, DIM]
+    uint16 (bf16 bits; a memmap or a host array); rows past a head's size are zeroed."""
+    rps, rmax = tab.rows_per_shard, out.shape[1]
+    for c in range(CHIPS):
+        h = HPC * c + j
+        r0, n = offs[h], sizes[h]
+        done = 0
+        while done < n:  # copy shard by shard
+            g = r0 + done
+            s, r = g // rps, g % rps
+            k = min(n - done, rps - r)
+            out[c, done : done + k] = tab.maps[s][r : r + k]
+            done += k
+        if n < rmax:
+            out[c, n:] = 0
+        if log:
+            log(f"slot {j} chip {c}: head {h} rows {n} ({time.time() - (t0 or 0):.0f}s)")
+    return out
+
+
 def convert(out_dir=OUT):
     """Writes the per-chip PLE table shards to out_dir (meta.json last: its presence marks a complete table)."""
     args = argparse.Namespace(out=out_dir)
     os.makedirs(args.out, exist_ok=True)
     ck = Checkpoint()
     tab = NgramTable(ck)
-    pre = "layers.1.ple.ple_embedding."
-    sizes = ck.text(pre + "ngram_heads_vocab_sizes", None).tolist()
-    offs = ck.text(pre + "ngram_heads_offsets", None).tolist()
-    rmax = max(sizes)
-    rps = tab.rows_per_shard
+    sizes, offs, rmax = table_meta(ck)
     t0 = time.time()
     for j in range(HPC):
         path = os.path.join(args.out, f"slot{j}.bin")
         out = np.lib.format.open_memmap(path + ".npy", mode="w+", dtype=np.uint16, shape=(CHIPS, rmax, DIM))
-        for c in range(CHIPS):
-            h = HPC * c + j
-            r0, n = offs[h], sizes[h]
-            done = 0
-            while done < n:  # copy shard by shard
-                g = r0 + done
-                s, r = g // rps, g % rps
-                k = min(n - done, rps - r)
-                out[c, done : done + k] = tab.maps[s][r : r + k]
-                done += k
-            if n < rmax:
-                out[c, n:] = 0
-            print(f"slot {j} chip {c}: head {h} rows {n} ({time.time() - t0:.0f}s)", flush=True)
+        fill_slot(out, j, tab, sizes, offs, log=lambda m: print(m, flush=True), t0=t0)
         out.flush()
         del out
         os.replace(path + ".npy", path)

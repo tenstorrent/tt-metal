@@ -1,4 +1,4 @@
-STATUS: current item: re-plan for USER-NOTE-1 (CI release on agentic-models, draft PR) + 9 workstreams | started at: 2026-12-07T10:48Z | next item: merge kv8 / long1m / buckets; first CI serve + draft PR (ci); pins gap verdict (pins) | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
+STATUS: current item: merging workstreams (long1m item 1 in: QSA 64 cores at long context) | started at: 2026-12-07T11:50Z | next item: kv8 / buckets merge; long1m QSA_PF_LONG gates + prefill times; first CI serve + draft PR | decode DRAM util b1 32K: 0.30 (6.52 ms, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -44,6 +44,17 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
 - New agents: ci (tt-metal mvasiljevic/qwen4-ab + CI wiring ported from the run-a-ci branch, agentic-models package,
   tt-inference-server spec / benchmark matrix / GPQA / DeepSWE-4 tasks, CI runs, the draft PR; doc/AB_ci.md), pins
   (doc/AB_pins.md).
+
+## Eval results on the way (newest first)
+- GPQA-10, A's release on p05t01 (same server as below, concurrency 8, card sampling, reasoning high): **9/10 (95 % CI
+  59.6-98.2)**; all stop, none capped; median 1239 completion tokens, max 17892; wall 216 s; median 77 tok/s per request.
+- DeepSWE 4-task set (MiMo's CI nightly tasks), A's release (3021c6a2eea) served on p05t01 (max_model_len 172032,
+  max_num_seqs 8, prefix caching), Pier 0.3.1 + mini-swe-agent 2.4.6, effort high, card sampling, no network in task
+  containers (deepswe agent, 12-07 ~12:10Z, p05t01:/home/ubuntu/bringup/evals_ab/jobs/ci4-arel1): **3/4 = 75 % (95 % CI
+  30-95)**, audited 3/4; run B 2/4 on the same tasks; card 61.8 (full set). abs-module-cache-flags, httpx-streaming-json-
+  iteration, ts-pattern-match-each solved; wasmi-trap-coredumps failed by ContextWindowExceededError at 172032 (B peaked
+  at 220K on it): needs a >= 256K server. Wall 25 min; ~190-216 tok/s total at 4 running, median 52.7 tok/s per user;
+  97.1 % of prompt tokens from the prefix cache; 0 preemptions, 0 server hangs.
 
 ## Workstreams (agents in detached worktrees /home/ubuntu/bringup/wt/<name>; commits cherry-picked onto qwen4-ab)
 | name | goal | estimate (agent h / board h) | deadline (UTC) | notes |

@@ -308,9 +308,21 @@ class QsaStage:
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
 
     def alloc(
-        self, w: R.Weights, kv=None, kc=None, tail=None, bt=None, pos=None, x=None, debug_sel=True, debug_ts=False
+        self,
+        w: R.Weights,
+        kv=None,
+        kc=None,
+        tail=None,
+        bt=None,
+        pos=None,
+        x=None,
+        debug_sel=True,
+        debug_ts=False,
+        rope_t=None,
     ):
-        """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device)."""
+        """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device). rope_t: an
+        existing rope table device tensor to share (the table is the same for every layer: [max_pos, 64] fp32, 268 MB
+        per chip at 1M context)"""
         n = self.ndev
         t = {}
         put = lambda v, shape, dt, lay: (
@@ -323,7 +335,8 @@ class QsaStage:
                             ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         t["pos"] = self._put(pos or [torch.full((1, 32), -1, dtype=torch.int32)] * n, ttnn.int32,
                              ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
-        t["rope"] = self._put([R.rope_table(self.max_pos)] * n, FP32, ttnn.ROW_MAJOR_LAYOUT)
+        t["rope"] = rope_t if rope_t is not None else self._put([R.rope_table(self.max_pos)] * n, FP32,
+                                                                ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         t["cst"] = self._put([const_tiles(w)] * n, FP32, ttnn.TILE_LAYOUT)
         t["x"] = put(x, (32, R.XW), FP32, ttnn.TILE_LAYOUT)
         t["out"] = self._zeros((32, 1024), BF16, ttnn.ROW_MAJOR_LAYOUT)
@@ -505,6 +518,23 @@ def qsa_max_tile_rows(B: int, NC: int) -> int:
     MAXTR per score core at the fewest score cores over the active spans. Over it, Plan::make caps the users' rows and
     the step's QSA outputs are NaN (qsa_common.hpp err)."""
     return MAXTR * min(qsa_score_cores(bh, B, NC) for bh in range(1, B + 1))
+
+
+def qsa_ctx_fits(B: int, NC: int, ctx_tokens: int) -> bool:
+    """Every step fits when at most ctx_tokens are in flight over B slots (each active user adds <= 1 partial row)."""
+    return -(-ctx_tokens // BLOCK_TOK) + B <= qsa_max_tile_rows(B, NC)
+
+
+def qsa_cores_for(B: int, ctx_tokens: int, nmin: int) -> int:
+    """QSA cores a layer asks for: nmin, raised to 64 (every core there is; the layer gets 59 at B=1) when ctx_tokens
+    in flight would exceed the tile-row limit on nmin cores (B=1 on 23 cores: ~688K tokens; on 59: ~1.87M), and at
+    B=1 from 131072 tokens (speed: l1m_dec262k / l1m_dec1m, B=1 262K 8.108 -> 7.499 ms/step, 32K 6.481 vs 6.521).
+    B > 16 is left at nmin (64 QSA cores never validated there): the generator's limit check refuses instead."""
+    if B == 1 and ctx_tokens >= 131072:
+        return max(nmin, 64)
+    if B <= 16 and not qsa_ctx_fits(B, nmin, ctx_tokens):
+        return max(nmin, 64)
+    return nmin
 
 
 def qsa_step_fits(pos, B: int, NC: int) -> bool:

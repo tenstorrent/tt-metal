@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir as _cache_dir  # noqa: E402
 
 from .builder import Call, Stage
 from .far_stage import ArOut, FabricAllReduceStage, FarMatvec
@@ -33,32 +34,74 @@ from .gr_stage import _mat_to_stream, _stream_to_mat
 from .head_stage import SplitOutMatvec, placement_weights
 from .matvec import Matvec, OutL1, XFeed
 
-from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir as _cache_dir  # noqa: E402
-
 CACHE = _cache_dir("ple_cache", "/home/ubuntu/bringup/ple_cache")
 EOS = 248044
 HPC, DIM = 4, 128
 MULS = (23703573157769, 20109073645365, 8052911324071)
 
 
-class PleTable:
-    """the 4 per-chip head-slot tensors in device DRAM (row-major [RMAX, 128] bf16, chip c slot j = head 4c + j)"""
+def ple_source() -> str:
+    """QWEN4_PLE_SOURCE: "cache" (default: per-chip shards converted once into CACHE by tools/ple_table_convert.py)
+    or "ckpt" (each head slot assembled in host RAM from the checkpoint's n-gram table at load; no ~39 GB copy on
+    disk, e.g. CI runners)."""
+    src = os.environ.get("QWEN4_PLE_SOURCE", "cache")
+    assert src in ("cache", "ckpt"), f"QWEN4_PLE_SOURCE={src!r}: expected cache or ckpt"
+    return src
 
-    def __init__(self, mesh, cache: str = CACHE):
-        self.meta = json.load(open(os.path.join(cache, "meta.json")))
-        self.sizes, self.offsets, self.rmax = self.meta["sizes"], self.meta["offsets"], self.meta["rmax"]
+
+class PleTable:
+    """the 4 per-chip head-slot tensors in device DRAM (row-major [RMAX, 128], chip c slot j = head 4c + j).
+
+    source: "cache" | "ckpt" (default ple_source()). fmt: the device format of the table; "bf16" (the only one
+    today). Both sources yield the same host bf16 slot [4, RMAX, 128]; a new device format converts it in
+    _device_slot, so it applies to either source."""
+
+    def __init__(self, mesh, cache: str = CACHE, source: str | None = None, fmt: str = "bf16"):
+        self.source, self.fmt = source or ple_source(), fmt
+        assert fmt == "bf16", f"PLE table format {fmt!r} not implemented"
+        if self.source == "ckpt":
+            from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
+            from models.autoports.qwen_qwen4_35b_a3b.tools import ple_table_convert as conv
+
+            ck = Checkpoint()
+            tab = ck.ngram_table()
+            self.sizes, self.offsets, self.rmax = conv.table_meta(ck)
+            self.meta = dict(rmax=self.rmax, sizes=self.sizes, offsets=self.offsets, source="ckpt")
+        else:
+            self.meta = json.load(open(os.path.join(cache, "meta.json")))
+            self.sizes, self.offsets, self.rmax = self.meta["sizes"], self.meta["offsets"], self.meta["rmax"]
         self.slots = []
         self.upload_s = []
+        # test only (timing at 1M context without 8-bit KV): QMK_PLE_DUMMY_ROWS=N keeps a zero table of N rows per head
+        # on the device (wrong n-gram embeddings, the same one-row-per-head reads): frees ~10 GB per chip
+        dummy = int(os.environ.get("QMK_PLE_DUMMY_ROWS", "0"))
+        if dummy:
+            print(f"[ple] QMK_PLE_DUMMY_ROWS={dummy}: zero n-gram table (timing only, output invalid)", flush=True)
+            self.sizes = [dummy] * len(self.sizes)
         for j in range(HPC):
+            if dummy:
+                self.slots.append(ttnn.from_torch(torch.zeros(4, dummy, DIM, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                                                  layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                                  memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                                  mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)))  # fmt: skip
+                self.upload_s.append(0.0)
+                continue
             t0 = time.time()
-            a = np.load(os.path.join(cache, f"slot{j}.bin"), mmap_mode="r")  # [4, RMAX, 128] uint16
-            host = torch.from_numpy(np.ascontiguousarray(a)).view(torch.bfloat16)
-            t = ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
-                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+            if self.source == "ckpt":
+                a = np.empty((4, self.rmax, DIM), dtype=np.uint16)
+                conv.fill_slot(a, j, tab, self.sizes, self.offsets)
+            else:
+                a = np.ascontiguousarray(np.load(os.path.join(cache, f"slot{j}.bin"), mmap_mode="r"))  # [4, RMAX, 128]
+            host = torch.from_numpy(a).view(torch.bfloat16)
+            self.slots.append(self._device_slot(mesh, host))
             del host, a
-            self.slots.append(t)
             self.upload_s.append(time.time() - t0)
+
+    def _device_slot(self, mesh, host: torch.Tensor):
+        """host bf16 [4, RMAX, 128] -> one DRAM tensor per chip (dim 0 sharded over the mesh)."""
+        return ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
 
     def heads(self, chip: int):
         return [HPC * chip + j for j in range(HPC)]
