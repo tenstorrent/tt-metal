@@ -35,6 +35,13 @@
     "remove_when": "The stable system mesh interface no longer requires the experimental fabric types header."
   },
   {
+    "source": "tt-metalium/discovery/metal_env.hpp",
+    "include": "tt-metalium/experimental/fabric/fabric_types.hpp",
+    "owner": "@tenstorrent/metalium-api-owners",
+    "reason": "MetalEnv::configure_fabric() and get_fabric_settings() expose the experimental FabricSettings type.",
+    "remove_when": "FabricSettings graduates to the stable API tier."
+  },
+  {
     "source": "tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp",
     "include": "internal/disaggregation/kv_chunk_address_table.hpp",
     "owner": "@tenstorrent/metalium-api-owners",
