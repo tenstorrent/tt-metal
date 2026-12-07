@@ -90,3 +90,17 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 - **Outcome**: The three golden-pinned refusals are restored as ValueError: bool scalar, start == end, and a uint32 value outside [0, 2**32). Every other form still matches stock. Full golden suite 22/22, unit dir 122/122. Cost: the ttnn test_creation arange shim run now counts 21 refusals out of 534 calls (empty ranges stock answers) instead of 0. The golden contract and the "zero refusals" goal cannot both hold while the golden suite pins these refusals.
+
+### [ ] Refinement 3 — g6_arange answers the calls that its first golden suite pinned as refusals
+
+**Type**: feature
+
+**Goal**: `ttnn.arange` takes these calls and returns a result; the first version of the golden suite pinned them as refusals, so `g6_arange` raised. The lead has changed the suite (see `test_stock_accepted_forms` / the new tests at the end of `test_regression.py`): `g6_arange` must now answer them with the result `ttnn.arange` returns, with its own device program or view and no native ttnn op, no host write of device data. Forms: arange(5, 5) (an empty range) returns a tensor of shape (0,); a Python bool start or end counts as the int 0 or 1 (arange(True, 64) is arange(1, 64)); a negative start with dtype uint32 gives the uint32 wrap of each value (arange(-1, 3) has shape (4,)).
+
+**Task**: remove the refusals for these forms in `validate()` and in the plan, implement them (a view where stock returns a view; a device program where data must be written; a zero-volume tensor where the result has no elements), keep the refusals for calls where stock raises (a step of 0 raises, as stock), and keep every case that passes today passing and as fast as it is (device kernel time per call, host time per call).
+
+**Done when**:
+- The golden suite (with the lead's new tests) passes; the unit tests of the op pass.
+- A new unit test replays the forms above against `ttnn.arange` on the same input and compares shape, dtype, layout, memory config and values.
+- ttnn's own unit tests that call `ttnn.arange` pass with the op switched in and every call answered by the op (zero refusals).
+- `grep -n "ttnn\.arange(" ttnn/ttnn/operations/g6_arange/*.py` finds no call of the native op; no host write of device data.
