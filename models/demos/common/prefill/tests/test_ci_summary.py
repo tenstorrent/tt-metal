@@ -64,7 +64,7 @@ def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
     )
     setup = _setup_from_logs(logs)
     assert setup == (
-        "8 stages x [4,4] (SP4 on mesh axis 1, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
+        "8 stages x [4,4] (SP4 on mesh axis 0, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
         "2560-token chunks, 4 per forward (packed), traced"
     )
     lines, rec = _perf_metrics(_packed_spans(40, 4, 0.2, tail_s=0.2), 2560, 8, {39}, chunks_per_forward=4, setup=setup)
