@@ -10,9 +10,7 @@
 //   [2]      POPCC   insn pops the CC stack
 //   [3]      LV      destination's prior value is (known to be) live
 //   [4]      MOD_UNKNOWN   MOD is not a compile-time constant
-//   [5]      DST_UNKNOWN   DST is not a compile-time constant
-//   [6]      SRC_UNKNOWN   SRC is not a compile-time constant
-//   [7]      unused
+//   [5-7]    unused
 //   [8-11]   MOD     instruction modifier (low 4 bits of the insn's MOD field)
 //   [12-19]  OP      the insn's 8-bit opcode
 #define TT_IP_FLAGS_SETCC_SHIFT        0
@@ -20,10 +18,9 @@
 #define TT_IP_FLAGS_POPCC_SHIFT        2
 #define TT_IP_FLAGS_LV_SHIFT           3
 #define TT_IP_FLAGS_MOD_UNKNOWN_SHIFT  4
-#define TT_IP_FLAGS_DST_UNKNOWN_SHIFT  5
-#define TT_IP_FLAGS_SRC_UNKNOWN_SHIFT  6
 #define TT_IP_FLAGS_MOD_SHIFT          8
 #define TT_IP_FLAGS_OP_SHIFT           12
+#define TT_IP_REGS_UNKNOWN_MASK        0x10000
 
 // DST_MASK and SRC_MASK are bitmaps of lregs (bit N is LReg[N]) that are
 // written / read.  LReg[8-15] are the read-only constants, and are only valid as sources.
@@ -38,11 +35,18 @@
         unsigned tt_ip_flags_ = TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV);                 \
         __builtin_constant_p(tt_ip_flags_) ? tt_ip_flags_ : TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC); \
     })
+#define TT_IP_REGS_MAYBE(REG_MASK)                                                 \
+    ({                                                                             \
+        unsigned tt_ip_regs_ = (REG_MASK);                                         \
+        __builtin_constant_p(tt_ip_regs_) ? tt_ip_regs_ : TT_IP_REGS_UNKNOWN_MASK; \
+    })
 
 // True if bit MOD is set in SYNDROME, i.e. if the MOD value is one of those selected by SYNDROME.
 #define TT_IP_IF(MOD, SYNDROME) bool((1u << unsigned(MOD)) & (SYNDROME))
 // Mask for an lreg, whether it is a source or a destination.
 #define TT_IP_REG(LREG) (1u << unsigned(LREG))
+// As TT_IP_REG, but yields TT_IP_REGS_UNKNOWN_MASK if LREG is not a compile-time constant.
+#define TT_IP_REG_MAYBE(LREG) TT_IP_REGS_MAYBE(TT_IP_REG(LREG))
 // Mask for LREG if MOD is selected by SYNDROME, otherwise nothing.
 #define TT_IP_REG_IF(LREG, MOD, SYNDROME) (TT_IP_IF(MOD, SYNDROME) << unsigned(LREG))
 
@@ -586,7 +590,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                          \
         TT_OP_SFPABS(imm12_math, lreg_c, lreg_dest, instr_mod1),     \
         TT_IP_FLAGS(0x7d, (instr_mod1), false, false, false, false), \
-        0 /*DST_MASK*/,                                              \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
         0 /*SRC_MASK*/)
 #define TT_SFPABS(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPABS(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPABS(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPABS(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -601,7 +605,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                         \
         TT_OP_SFPADD(lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x85, (instr_mod1), false, false, false, false),                \
-        0 /*DST_MASK*/,                                                             \
+        TT_IP_REG_MAYBE(lreg_dest) /*DST_MASK*/,                                    \
         0 /*SRC_MASK*/)
 #define TT_SFPADD(lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1) \
     TT_IP_SFPADD(::ckernel::instrn_buffer, lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1)
@@ -610,9 +614,13 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1) TT_OP(0x75, (((imm16_math) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
 #define TT_SFPADDI_VALID(imm16_math, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm16_math, 16) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
-#define TT_IP_SFPADDI(IP, imm16_math, lreg_dest, instr_mod1) \
-    TT_IP_INSN(                                              \
-        IP, TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1), TT_IP_FLAGS(0x75, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_IP_SFPADDI(IP, imm16_math, lreg_dest, instr_mod1)         \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPADDI(imm16_math, lreg_dest, instr_mod1),            \
+        TT_IP_FLAGS(0x75, (instr_mod1), false, false, false, false), \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
+        0 /*SRC_MASK*/)
 #define TT_SFPADDI(imm16_math, lreg_dest, instr_mod1)  TT_IP_SFPADDI(::ckernel::instrn_buffer, imm16_math, lreg_dest, instr_mod1)
 #define TTI_SFPADDI(imm16_math, lreg_dest, instr_mod1) TT_IP_SFPADDI(nullptr, imm16_math, lreg_dest, instr_mod1)
 
@@ -620,16 +628,25 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_SFPAND_VALID(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm12_math, 12) && ckernel::is_valid(lreg_c, 4) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
 #define TT_IP_SFPAND(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(IP, TT_OP_SFPAND(imm12_math, lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x7e, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+    TT_IP_INSN(                                                     \
+        IP,                                                         \
+        TT_OP_SFPAND(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x7e, 0, false, false, false, false),           \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                          \
+        0 /*SRC_MASK*/)
 #define TT_SFPAND(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPAND(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPAND(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPAND(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
 #define TT_OP_SFPCAST(lreg_src_c, lreg_dest, instr_mod1) TT_OP(0x90, (((lreg_src_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
 #define TT_SFPCAST_VALID(lreg_src_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(lreg_src_c, 16) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
-#define TT_IP_SFPCAST(IP, lreg_src_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(                                              \
-        IP, TT_OP_SFPCAST(lreg_src_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x90, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_IP_SFPCAST(IP, lreg_src_c, lreg_dest, instr_mod1)         \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPCAST(lreg_src_c, lreg_dest, instr_mod1),            \
+        TT_IP_FLAGS(0x90, (instr_mod1), false, false, false, false), \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
+        0 /*SRC_MASK*/)
 #define TT_SFPCAST(lreg_src_c, lreg_dest, instr_mod1)  TT_IP_SFPCAST(::ckernel::instrn_buffer, lreg_src_c, lreg_dest, instr_mod1)
 #define TTI_SFPCAST(lreg_src_c, lreg_dest, instr_mod1) TT_IP_SFPCAST(nullptr, lreg_src_c, lreg_dest, instr_mod1)
 
@@ -660,7 +677,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                           \
         TT_OP_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x76, (instr_mod1), false, false, false, false),  \
-        0 /*DST_MASK*/,                                               \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                            \
         0 /*SRC_MASK*/)
 #define TT_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPDIVP2(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPDIVP2(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPDIVP2(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -688,7 +705,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                   \
         TT_OP_SFPEXEXP(imm12_math, lreg_c, lreg_dest, instr_mod1),                            \
         TT_IP_FLAGS(0x77, (instr_mod1), TT_IP_IF((instr_mod1), 0xffcc), false, false, false), \
-        0 /*DST_MASK*/,                                                                       \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                                                    \
         0 /*SRC_MASK*/)
 #define TT_SFPEXEXP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPEXEXP(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPEXEXP(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPEXEXP(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -702,7 +719,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                           \
         TT_OP_SFPEXMAN(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x78, (instr_mod1), false, false, false, false),  \
-        0 /*DST_MASK*/,                                               \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                            \
         0 /*SRC_MASK*/)
 #define TT_SFPEXMAN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPEXMAN(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPEXMAN(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPEXMAN(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -716,7 +733,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                   \
         TT_OP_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1),                             \
         TT_IP_FLAGS(0x79, (instr_mod1), TT_IP_IF((instr_mod1), 0xff0f), false, false, false), \
-        0 /*DST_MASK*/,                                                                       \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                                                    \
         0 /*SRC_MASK*/)
 #define TT_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPIADD(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPIADD(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPIADD(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -730,7 +747,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                                              \
         TT_OP_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr),                                              \
         TT_IP_FLAGS_MAYBE(0x70, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0xc000), false /*ANY_SETCC*/), \
-        0 /*DST_MASK*/,                                                                                                  \
+        TT_IP_REG(lreg_ind) /*DST_MASK*/,                                                                                \
         0 /*SRC_MASK*/)
 #define TT_SFPLOAD(lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr) \
     TT_IP_SFPLOAD(::ckernel::instrn_buffer, lreg_ind, instr_mod0, sfpu_addr_mode, dest_reg_addr)
@@ -743,7 +760,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                  \
         TT_OP_SFPLOADI(lreg_ind, instr_mod0, imm16),                                         \
         TT_IP_FLAGS(0x71, (instr_mod0), false, false, false, TT_IP_IF((instr_mod0), 0x500)), \
-        0 /*DST_MASK*/,                                                                      \
+        TT_IP_REG(lreg_ind) /*DST_MASK*/,                                                    \
         0 /*SRC_MASK*/)
 #define TT_SFPLOADI(lreg_ind, instr_mod0, imm16)        TT_IP_SFPLOADI(::ckernel::instrn_buffer, lreg_ind, instr_mod0, imm16)
 #define TTI_SFPLOADI(lreg_ind, instr_mod0, imm16)       TT_IP_SFPLOADI(nullptr, lreg_ind, instr_mod0, imm16)
@@ -758,16 +775,25 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_OP_SFPLUT(lreg_ind, instr_mod0, dest_reg_addr) TT_OP(0x73, (((lreg_ind) << 20) + ((instr_mod0) << 16) + ((dest_reg_addr) << 0)))
 #define TT_SFPLUT_VALID(lreg_ind, instr_mod0, dest_reg_addr) \
     (ckernel::is_valid(lreg_ind, 4) && ckernel::is_valid(instr_mod0, 4) && ckernel::is_valid(dest_reg_addr, 16))
-#define TT_IP_SFPLUT(IP, lreg_ind, instr_mod0, dest_reg_addr) \
-    TT_IP_INSN(                                               \
-        IP, TT_OP_SFPLUT(lreg_ind, instr_mod0, dest_reg_addr), TT_IP_FLAGS(0x73, (instr_mod0), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_IP_SFPLUT(IP, lreg_ind, instr_mod0, dest_reg_addr)        \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPLUT(lreg_ind, instr_mod0, dest_reg_addr),           \
+        TT_IP_FLAGS(0x73, (instr_mod0), false, false, false, false), \
+        TT_IP_REG(lreg_ind) /*DST_MASK*/,                            \
+        0 /*SRC_MASK*/)
 #define TT_SFPLUT(lreg_ind, instr_mod0, dest_reg_addr)  TT_IP_SFPLUT(::ckernel::instrn_buffer, lreg_ind, instr_mod0, dest_reg_addr)
 #define TTI_SFPLUT(lreg_ind, instr_mod0, dest_reg_addr) TT_IP_SFPLUT(nullptr, lreg_ind, instr_mod0, dest_reg_addr)
 
 #define TT_OP_SFPLUTFP32(lreg_dest, instr_mod1)    TT_OP(0x95, (((lreg_dest) << 4) + ((instr_mod1) << 0)))
 #define TT_SFPLUTFP32_VALID(lreg_dest, instr_mod1) (ckernel::is_valid(lreg_dest, 20) && ckernel::is_valid(instr_mod1, 4))
-#define TT_IP_SFPLUTFP32(IP, lreg_dest, instr_mod1) \
-    TT_IP_INSN(IP, TT_OP_SFPLUTFP32(lreg_dest, instr_mod1), TT_IP_FLAGS(0x95, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_IP_SFPLUTFP32(IP, lreg_dest, instr_mod1)                  \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPLUTFP32(lreg_dest, instr_mod1),                     \
+        TT_IP_FLAGS(0x95, (instr_mod1), false, false, false, false), \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
+        0 /*SRC_MASK*/)
 #define TT_SFPLUTFP32(lreg_dest, instr_mod1)        TT_IP_SFPLUTFP32(::ckernel::instrn_buffer, lreg_dest, instr_mod1)
 #define TTI_SFPLUTFP32(lreg_dest, instr_mod1)       TT_IP_SFPLUTFP32(nullptr, lreg_dest, instr_mod1)
 
@@ -779,7 +805,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                   \
         TT_OP_SFPLZ(imm12_math, lreg_c, lreg_dest, instr_mod1),                               \
         TT_IP_FLAGS(0x81, (instr_mod1), TT_IP_IF((instr_mod1), 0xffcc), false, false, false), \
-        0 /*DST_MASK*/,                                                                       \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                                                    \
         0 /*SRC_MASK*/)
 #define TT_SFPLZ(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPLZ(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPLZ(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPLZ(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -794,7 +820,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                         \
         TT_OP_SFPMAD(lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x84, (instr_mod1), false, false, false, false),                \
-        0 /*DST_MASK*/,                                                             \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                                          \
         0 /*SRC_MASK*/)
 #define TT_SFPMAD(lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1) \
     TT_IP_SFPMAD(::ckernel::instrn_buffer, lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1)
@@ -808,7 +834,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                          \
         TT_OP_SFPMOV(imm12_math, lreg_c, lreg_dest, instr_mod1),     \
         TT_IP_FLAGS(0x7c, (instr_mod1), false, false, false, false), \
-        0 /*DST_MASK*/,                                              \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
         0 /*SRC_MASK*/)
 #define TT_SFPMOV(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPMOV(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPMOV(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPMOV(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -823,7 +849,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                         \
         TT_OP_SFPMUL(lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x86, (instr_mod1), false, false, false, false),                \
-        0 /*DST_MASK*/,                                                             \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                                          \
         0 /*SRC_MASK*/)
 #define TT_SFPMUL(lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1) \
     TT_IP_SFPMUL(::ckernel::instrn_buffer, lreg_src_a, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1)
@@ -832,9 +858,13 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1) TT_OP(0x74, (((imm16_math) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
 #define TT_SFPMULI_VALID(imm16_math, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm16_math, 16) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
-#define TT_IP_SFPMULI(IP, imm16_math, lreg_dest, instr_mod1) \
-    TT_IP_INSN(                                              \
-        IP, TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1), TT_IP_FLAGS(0x74, (instr_mod1), false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+#define TT_IP_SFPMULI(IP, imm16_math, lreg_dest, instr_mod1)         \
+    TT_IP_INSN(                                                      \
+        IP,                                                          \
+        TT_OP_SFPMULI(imm16_math, lreg_dest, instr_mod1),            \
+        TT_IP_FLAGS(0x74, (instr_mod1), false, false, false, false), \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
+        0 /*SRC_MASK*/)
 #define TT_SFPMULI(imm16_math, lreg_dest, instr_mod1)  TT_IP_SFPMULI(::ckernel::instrn_buffer, imm16_math, lreg_dest, instr_mod1)
 #define TTI_SFPMULI(imm16_math, lreg_dest, instr_mod1) TT_IP_SFPMULI(nullptr, imm16_math, lreg_dest, instr_mod1)
 
@@ -846,7 +876,12 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_SFPNOT_VALID(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm12_math, 12) && ckernel::is_valid(lreg_c, 4) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
 #define TT_IP_SFPNOT(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(IP, TT_OP_SFPNOT(imm12_math, lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x80, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+    TT_IP_INSN(                                                     \
+        IP,                                                         \
+        TT_OP_SFPNOT(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x80, 0, false, false, false, false),           \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                          \
+        0 /*SRC_MASK*/)
 #define TT_SFPNOT(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPNOT(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPNOT(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPNOT(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
@@ -854,7 +889,12 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_SFPOR_VALID(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm12_math, 12) && ckernel::is_valid(lreg_c, 4) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
 #define TT_IP_SFPOR(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(IP, TT_OP_SFPOR(imm12_math, lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x7f, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+    TT_IP_INSN(                                                    \
+        IP,                                                        \
+        TT_OP_SFPOR(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x7f, 0, false, false, false, false),          \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                         \
+        0 /*SRC_MASK*/)
 #define TT_SFPOR(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPOR(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPOR(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPOR(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
@@ -909,7 +949,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                            \
         TT_OP_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x82, (instr_mod1), false, false, false, false),   \
-        0 /*DST_MASK*/,                                                \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                             \
         0 /*SRC_MASK*/)
 #define TT_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSETEXP(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPSETEXP(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSETEXP(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -923,7 +963,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                            \
         TT_OP_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x83, (instr_mod1), false, false, false, false),   \
-        0 /*DST_MASK*/,                                                \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                             \
         0 /*SRC_MASK*/)
 #define TT_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSETMAN(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPSETMAN(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSETMAN(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -937,7 +977,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                            \
         TT_OP_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x89, (instr_mod1), false, false, false, false),   \
-        0 /*DST_MASK*/,                                                \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                             \
         0 /*SRC_MASK*/)
 #define TT_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSETSGN(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPSETSGN(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSETSGN(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -951,7 +991,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                          \
         TT_OP_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x7a, (instr_mod1), false, false, false, false), \
-        0 /*DST_MASK*/,                                              \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
         0 /*SRC_MASK*/)
 #define TT_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPSHFT(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPSHFT(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPSHFT(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
@@ -960,12 +1000,12 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
     TT_OP(0x94, (((imm12_math) << 12) + ((lreg_src_c) << 8) + ((lreg_dest) << 4) + ((instr_mod1) << 0)))
 #define TT_SFPSHFT2_VALID(imm12_math, lreg_src_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm12_math, 12) && ckernel::is_valid(lreg_src_c, 4) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
-#define TT_IP_SFPSHFT2(IP, imm12_math, lreg_src_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(                                                           \
-        IP,                                                               \
-        TT_OP_SFPSHFT2(imm12_math, lreg_src_c, lreg_dest, instr_mod1),    \
-        TT_IP_FLAGS(0x94, (instr_mod1), false, false, false, false),      \
-        0 /*DST_MASK*/,                                                   \
+#define TT_IP_SFPSHFT2(IP, imm12_math, lreg_src_c, lreg_dest, instr_mod1)       \
+    TT_IP_INSN(                                                                 \
+        IP,                                                                     \
+        TT_OP_SFPSHFT2(imm12_math, lreg_src_c, lreg_dest, instr_mod1),          \
+        TT_IP_FLAGS(0x94, (instr_mod1), false, false, false, false),            \
+        (TT_IP_IF(instr_mod1, 0x7) ? 0xfu : TT_IP_REG(lreg_dest)) /*DST_MASK*/, \
         0 /*SRC_MASK*/)
 #define TT_SFPSHFT2(imm12_math, lreg_src_c, lreg_dest, instr_mod1)  TT_IP_SFPSHFT2(::ckernel::instrn_buffer, imm12_math, lreg_src_c, lreg_dest, instr_mod1)
 #define TTI_SFPSHFT2(imm12_math, lreg_src_c, lreg_dest, instr_mod1) TT_IP_SFPSHFT2(nullptr, imm12_math, lreg_src_c, lreg_dest, instr_mod1)
@@ -994,7 +1034,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                              \
         TT_OP_SFPSWAP(imm12_math, lreg_src_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x92, (instr_mod1), false, false, false, false),     \
-        0 /*DST_MASK*/,                                                  \
+        (TT_IP_REG(lreg_dest) | TT_IP_REG(lreg_src_c)) /*DST_MASK*/,     \
         0 /*SRC_MASK*/)
 #define TT_SFPSWAP(imm12_math, lreg_src_c, lreg_dest, instr_mod1)  TT_IP_SFPSWAP(::ckernel::instrn_buffer, imm12_math, lreg_src_c, lreg_dest, instr_mod1)
 #define TTI_SFPSWAP(imm12_math, lreg_src_c, lreg_dest, instr_mod1) TT_IP_SFPSWAP(nullptr, imm12_math, lreg_src_c, lreg_dest, instr_mod1)
@@ -1004,7 +1044,8 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_SFPTRANSP_VALID(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm12_math, 12) && ckernel::is_valid(lreg_c, 4) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
 #define TT_IP_SFPTRANSP(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(IP, TT_OP_SFPTRANSP(imm12_math, lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x8c, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+    TT_IP_INSN(                                                        \
+        IP, TT_OP_SFPTRANSP(imm12_math, lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x8c, 0, false, false, false, false), 0xffu /*DST_MASK*/, 0 /*SRC_MASK*/)
 #define TT_SFPTRANSP(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPTRANSP(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPTRANSP(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPTRANSP(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
@@ -1012,7 +1053,12 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
 #define TT_SFPXOR_VALID(imm12_math, lreg_c, lreg_dest, instr_mod1) \
     (ckernel::is_valid(imm12_math, 12) && ckernel::is_valid(lreg_c, 4) && ckernel::is_valid(lreg_dest, 4) && ckernel::is_valid(instr_mod1, 4))
 #define TT_IP_SFPXOR(IP, imm12_math, lreg_c, lreg_dest, instr_mod1) \
-    TT_IP_INSN(IP, TT_OP_SFPXOR(imm12_math, lreg_c, lreg_dest, instr_mod1), TT_IP_FLAGS(0x8d, 0, false, false, false, false), 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
+    TT_IP_INSN(                                                     \
+        IP,                                                         \
+        TT_OP_SFPXOR(imm12_math, lreg_c, lreg_dest, instr_mod1),    \
+        TT_IP_FLAGS(0x8d, 0, false, false, false, false),           \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                          \
+        0 /*SRC_MASK*/)
 #define TT_SFPXOR(imm12_math, lreg_c, lreg_dest, instr_mod1)  TT_IP_SFPXOR(::ckernel::instrn_buffer, imm12_math, lreg_c, lreg_dest, instr_mod1)
 #define TTI_SFPXOR(imm12_math, lreg_c, lreg_dest, instr_mod1) TT_IP_SFPXOR(nullptr, imm12_math, lreg_c, lreg_dest, instr_mod1)
 
@@ -1026,7 +1072,7 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                                                         \
         TT_OP_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1),    \
         TT_IP_FLAGS(0x8e, (instr_mod1), false, false, false, false),                                \
-        0 /*DST_MASK*/,                                                                             \
+        TT_IP_REG(lreg_dest) /*DST_MASK*/,                                                          \
         0 /*SRC_MASK*/)
 #define TT_SFP_STOCH_RND(rnd_mode, imm8_math, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1) \
     TT_IP_SFP_STOCH_RND(::ckernel::instrn_buffer, rnd_mode, imm8_math, lreg_src_b, lreg_src_c, lreg_dest, instr_mod1)
