@@ -26,6 +26,7 @@ from jobs_test_helpers import (
     SEQ,
     KeepWeights,
     Record,
+    examples,
     job_config,
     provider,
     refused_before_device,
@@ -37,6 +38,7 @@ from jobs_test_helpers import (
 from ttml.jobs import (
     BuiltModel,
     CheckpointSettings,
+    InMemoryProvider,
     JobCallback,
     PreparedRun,
     TrainingJob,
@@ -1374,3 +1376,39 @@ def test_checkpoints_record_the_trainer_metrics_and_keep_the_best(hf_dir, tmp_pa
     assert last["val_loss"] == pytest.approx(evals[4]) and last["metrics"]["val_step"] == 4
     assert last["metrics"]["train_loss"] == last["train_loss"]
     assert dcp.read_header(str(tmp_path / "ckpt-step-4" / "state"))["metrics"] == last["metrics"]
+
+
+@pytest.mark.parametrize(
+    "keys, validation, why",
+    [
+        ({"eval_every": 0, "eval_on_end": False}, True, "it never validates"),
+        (
+            {"eval_every": 3, "eval_on_end": False},
+            True,
+            "none of the steps it saves in its 4 steps is one it validates",
+        ),
+        ({}, False, "the data has no validation examples"),
+    ],
+    ids=["never_validated", "validated_between_saves", "no_validation_data"],
+)
+def test_keep_best_by_val_loss_needs_a_saved_step_it_validates(hf_dir, tmp_path, keys, validation, why, expect_error):
+    cfg = job_config(hf_dir, tmp_path, **keys)
+    sft_block(cfg)["checkpoint"]["keep_best"] = 1
+    refused_before_device(
+        cfg,
+        ValueError,
+        rf"keep_best ranks checkpoints by val_loss, but no checkpoint this run saves is validated \({why}",
+        expect_error,
+        dataset=provider() if validation else InMemoryProvider(examples(8, seed=0)),
+    )
+
+
+@pytest.mark.requires_device
+def test_keep_best_by_a_metric_the_trainer_does_not_record_is_warned_about_once(hf_dir, tmp_path, caplog):
+    cfg = job_config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
+    sft_block(cfg)["checkpoint"].update(keep_best=1, best_metric="scroe")
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
+        run_job(TrainingJob(dataset=provider()), cfg)
+    warned = [r.getMessage() for r in caplog.records if "best_metric 'scroe' is not a metric" in r.getMessage()]
+    assert len(warned) == 1, warned
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-4"], "nothing ranks: only the newest stays"

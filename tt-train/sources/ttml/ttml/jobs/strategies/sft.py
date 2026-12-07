@@ -560,6 +560,7 @@ class SFTStrategy:
                 resume_path = checkpoints.find_resume(total_steps)
             elif resume_path is not None:
                 checkpoints.warn_if_finished(resume_path, total_steps)
+            checkpoints.check_ranking(config.run, bool(examples.validation), total_steps)
         return PreparedRun(
             strategy=self,
             config=config,
