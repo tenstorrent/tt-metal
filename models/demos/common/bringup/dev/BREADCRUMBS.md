@@ -3483,3 +3483,8 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   not carry TT_METAL_SHM_TRACKING_DISABLED (DS41-553: read once at device init; serving turns it off). Nothing in the
   framework set it; it depended on who started the runner. gate.gate_env now adds the spec's tests.gate_env
   (defaults.yaml: {}); DeepSeek-V4.1's spec sets TT_METAL_SHM_TRACKING_DISABLED: '1'. Selftest: test_gate_env_spec.py.
+
+## F351: DASHBOARD STALE only when the page's bytes changed (2026-12-07, DeepSeek-V4.1)
+- The watch compared file times: every re-export (same bytes) woke the overseer and a publish came back "unchanged".
+  dashboard/links.mark_published records the pages' content hash; stale() is quiet while the hash matches.
+  Selftest: test_links.py::test_a_re_export_with_the_same_bytes_is_not_stale.

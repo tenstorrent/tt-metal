@@ -72,3 +72,22 @@ def test_a_red_export_is_reported_before_publishing(tmp_path):
     assert line.startswith("DASHBOARD RED: 1 passed tasks") and "C.1" in line
     (d / "CHECK.txt").unlink()
     assert LK.stale(tmp_path) is None
+
+
+def test_a_re_export_with_the_same_bytes_is_not_stale(tmp_path):
+    """F351: the watch woke DASHBOARD STALE on file times; a page re-exported with the published bytes is not new."""
+    import os
+
+    led, rdir = tmp_path / "ledger", tmp_path / "run"
+    (led / "dashboard").mkdir(parents=True)
+    rdir.mkdir()
+    LK.save(led, {"links": {"standard": "https://x"}})
+    page = led / "dashboard" / "index.html"
+    page.write_text("<html>a</html>")
+    LK.mark_published(rdir, led)
+    later = os.path.getmtime(page) + 3600
+    os.utime(page, (later, later))
+    assert LK.stale(led, stale_after=0, now=later + 10, run_dir=rdir) is None
+    page.write_text("<html>b</html>")
+    os.utime(page, (later, later))
+    assert "DASHBOARD STALE" in (LK.stale(led, stale_after=0, now=later + 10, run_dir=rdir) or "")

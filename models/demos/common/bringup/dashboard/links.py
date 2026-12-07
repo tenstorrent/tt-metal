@@ -51,8 +51,27 @@ def published_at(run_dir: Path | None) -> float:
     return float(json.loads(p.read_text()).get("at", 0)) if p and p.exists() else 0.0
 
 
-def mark_published(run_dir: Path) -> dict:
+def pages_sha(ledger_dir: Path) -> str:
+    """F351: the content of the exported pages (a re-export with the same bytes is not new)."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for f in ("index.html", "teletext.html"):
+        p = Path(ledger_dir) / "dashboard" / f
+        if p.exists():
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def published_sha(run_dir: Path | None) -> str:
+    p = Path(run_dir) / PUBLISHED if run_dir else None
+    return str(json.loads(p.read_text()).get("sha") or "") if p and p.exists() else ""
+
+
+def mark_published(run_dir: Path, ledger_dir: Path | None = None) -> dict:
     rec = {"at": time.time(), "t": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if ledger_dir is not None:
+        rec["sha"] = pages_sha(ledger_dir)
     (Path(run_dir) / PUBLISHED).write_text(json.dumps(rec) + "\n")
     return rec
 
@@ -74,6 +93,8 @@ def stale(ledger_dir: Path, stale_after: float = STALE_AFTER, now: float | None 
     newest = max((f.stat().st_mtime for f in files if f.exists()), default=0)
     published = published_at(run_dir) if run_dir else float(d.get("published_at") or 0)
     now = now or time.time()
+    if run_dir and published_sha(run_dir) and published_sha(run_dir) == pages_sha(ledger_dir):
+        return None  # F351: re-exported with the same bytes as the publish (the watch woke on file times)
     if newest > published and now - max(published, 0) > stale_after:
         mins = (now - published) / 60 if published else float("inf")
         return (
@@ -107,7 +128,7 @@ def main(argv=None) -> int:
         d.setdefault("links", {})[a.style] = a.url
         save(bdir, d)
     elif a.cmd == "published":
-        print("published", mark_published(run_dir)["t"])
+        print("published", mark_published(run_dir, bdir)["t"])
     print(yaml.safe_dump(load(bdir), sort_keys=False).strip())
     return 0
 
