@@ -5,5 +5,5 @@ cd "$(dirname "$0")/../../../.." || exit 1
 T=models.autoports.qwen_qwen4_35b_a3b.tests.test_prefill_speed
 for n in ${PF_LENS:-150}; do
   echo "RUN len $n"
-  python -m $T --len $n --chunk 8192 --buckets --ple dev --reps 3 --cprofile 2>&1 | grep -v "^ *$" | grep -vE "DEBUG|Device\b.*init" | cut -c1-220 | head -150
+  python -m $T --len $n --chunk 8192 --buckets --ple dev --reps 3 --cprofile 2>&1 | grep -vE "warning|DEBUG|^ *$" | cut -c1-220
 done
