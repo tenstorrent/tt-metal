@@ -80,7 +80,7 @@ def router_scores(
     x_heads: ttnn.Tensor, gate_pieces_: ttnn.Tensor, bias: ttnn.Tensor
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """x_heads [1, H, R, d] bf16, gate_pieces(gate), bias [1, H, 1, E] fp32 TILE -> (sigmoid(x . g), sigmoid(x . g) +
-    bias), both [1, H, R, E] fp32 (mhc_kernels/*_router_fpu.cpp)."""
+    bias), both [1, H, R, E] fp32 (kernels/*_router_fpu.cpp)."""
     prs = _pairs()
     nx, ng = max(i for i, _ in prs) + 1, max(j for _, j in prs) + 1
     _, h, r, d = x_heads.shape

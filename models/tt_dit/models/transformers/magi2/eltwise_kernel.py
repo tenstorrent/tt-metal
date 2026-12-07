@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Elementwise chains of the MAGI-2 layers as one `ttnn.generic_op` each (kernels in `mhc_kernels/`), same
+"""Elementwise chains of the MAGI-2 layers as one `ttnn.generic_op` each (kernels in `kernels/`), same
 arithmetic as the ttnn ops they replace:
 
 - `norm_apply`: MultiModalityRMSNorm.exact after the row sums of squares, round((x * rsqrt(ss / dim + eps)) * w_row)
@@ -377,7 +377,7 @@ SQ_X, SQ_OUT = 0, 16
 
 
 def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
-    """sum over the last dim of x^2 in fp32 (one generic_op, kernels mhc_kernels/*sumsq*.cpp): x [..., R, W] bf16 or
+    """sum over the last dim of x^2 in fp32 (one generic_op, kernels kernels/*sumsq*.cpp): x [..., R, W] bf16 or
     fp32 (TILE, interleaved, W a multiple of 32) -> [..., R, 1] fp32 in x's memory config. Exact fp32 SFPU arithmetic
     (squares exact for bf16, rounded to fp32 as torch's x * x for fp32; sequential sums per column, then the 32
     columns pairwise), unlike ttnn.sum's FPU reduce."""

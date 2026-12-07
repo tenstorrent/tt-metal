@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The mHC statistics of a MAGI-2 preview layer's streams in one pass over them (kernels mhc_kernels/*mhc_stats*.cpp):
+"""The mHC statistics of a MAGI-2 preview layer's streams in one pass over them (kernels kernels/*mhc_stats*.cpp):
 
     ss[t] = sum_k s[t, k]^2          (fp32, exact squares: eltwise_kernel.row_sumsq's arithmetic)
     p[t, :] = s[t, :] @ phi          (fp32, ttnn.matmul's HiFi4 / fp32-dest arithmetic)

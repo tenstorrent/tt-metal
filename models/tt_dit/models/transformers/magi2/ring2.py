@@ -6,14 +6,14 @@
 
 Every SP device holds the expert weights of its own group (global experts 32 s ...) and of the previous device's
 group (s - 1 mod SP): local slot j < 32 of a head is own expert j, j >= 32 the previous group's expert j - 32. Per
-call, a ring flow over the groups' routed pairs (mhc_kernels/r2_common.hpp) says how many pairs of each group should
+call, a ring flow over the groups' routed pairs (kernels/r2_common.hpp) says how many pairs of each group should
 run on the next device; the group's largest experts that fit that share move there whole (each expert's weights are
 still read by one device only). The same experts compute the same rows; only which device computes a pair changes
 (and so the bf16 order of the reduce-scatter's sums).
 
 The routing goes around as a compact table: per row and head the top-k expert ids and their bf16 routing weights
 ([1, hl, n, 2k] bf16 TILE, ids in columns 0 .. k - 1), all-gathered over SP so that every device sees every row's
-routing and the owner and the helper compute the same cuts. Kernels (mhc_kernels/reader_r2_*.cpp):
+routing and the owner and the helper compute the same cuts. Kernels (kernels/reader_r2_*.cpp):
   routing_index: scan (per head and token chunk: counts per local slot and per group, tile prefixes, token lists of
     the 64 local slots), gather (the plan, then per local expert its token list -> x_row_index at the expert's output
     rows, the per-expert counts and output offsets, and the info table the combine reads);

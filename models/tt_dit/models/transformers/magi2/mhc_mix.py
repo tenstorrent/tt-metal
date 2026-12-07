@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The mHC stream mixes of a MAGI-2 preview layer as one `ttnn.generic_op` each (kernels in `mhc_kernels/`, after
+"""The mHC stream mixes of a MAGI-2 preview layer as one `ttnn.generic_op` each (kernels in `kernels/`, after
 models/demos/glm53_flash/custom_ops/mhc_post_mix v1, with bf16 io):
 
     out[t, o, c] = sum_i comb[t, o*n + i] * x[t, i, c]  (+ post[t, o] * y[t, c])
@@ -25,7 +25,7 @@ import zlib
 
 import ttnn
 
-KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mhc_kernels")
+KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TILE = 32
 BF16_TILE_BYTES = TILE * TILE * 2
 CB_X, CB_Y, CB_RAW, CB_COL, CB_BCAST, CB_OUT = 0, 1, 2, 3, 4, 16

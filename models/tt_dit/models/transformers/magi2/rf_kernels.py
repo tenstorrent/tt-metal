@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 refiner kernels, each one `ttnn.generic_op` with fp32 SFPU arithmetic (kernels in `mhc_kernels/`):
+"""MAGI-2 refiner kernels, each one `ttnn.generic_op` with fp32 SFPU arithmetic (kernels in `kernels/`):
 
 - `add_sumsq`: the residual add h = x + d (x fp32, d bf16 widened exactly) and the next norm's row sums of squares
   of h (eltwise_kernel.row_sumsq's order) in one pass, instead of typecast + add + row_sumsq reading h back.
