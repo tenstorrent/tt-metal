@@ -34,6 +34,9 @@ namespace ckernel {
  * Matmul and eltwise-binary re-establish the format-driven default themselves, so this preservation never
  * leaks into them.
  *
+ * transpose_within_16x16_face must be 0 when the CB is unpacked to DST (32-bit data with UnpackToDestEn);
+ * use transpose_init for a 32-bit transpose.
+ *
  * Return value: None
  *
  * | Argument                    | Description                                       | Type     | Valid Range                                                         | Required |
