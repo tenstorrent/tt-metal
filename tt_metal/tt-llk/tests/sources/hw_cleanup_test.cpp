@@ -133,14 +133,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES);
 
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
         formats.pack_src,
         formats.pack_dst,
         16 * 16 * HW_CLEANUP_NUM_FACES /*tile_size*/,
-        ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES));
+        tensor_shape);
     _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
-        formats.pack_dst, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
+        formats.pack_dst, tensor_shape, 1 /*num_tiles*/, false /*skip_bh_tilize_workaround*/);
     _llk_pack_dest_init_<HW_CLEANUP_DST_SYNC, is_fp32_dest_acc_en>();
 
     // Hardware teardown: pack thread's canonical cleanup runs BEFORE the pack so
@@ -155,9 +156,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats.pack_src,
         formats.pack_dst,
         16 * 16 * HW_CLEANUP_NUM_FACES /*tile_size*/,
-        ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES));
+        tensor_shape);
     _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
-        formats.pack_dst, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
+        formats.pack_dst, tensor_shape, 1 /*num_tiles*/, false /*skip_bh_tilize_workaround*/);
     _llk_pack_dest_init_<HW_CLEANUP_DST_SYNC, is_fp32_dest_acc_en>();
 
     _llk_packer_wait_for_math_done_();

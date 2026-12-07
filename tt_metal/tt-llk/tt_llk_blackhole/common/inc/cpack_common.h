@@ -597,8 +597,10 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
 }
 
-// Legacy-argument overload: kept for the experimental/ callers that still pass a flat
-// tile width and face count. New code passes a TensorShape.
+/**
+ * @brief Legacy-argument overload of @ref reconfig_packer_data_format, kept for the experimental/ callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_legacy_pack_geometry: num_faces=1 with tile_c_dim=32 becomes a 16-wide 1x1 shape.
+ */
 template <bool is_fp32_dest_acc_en>
 __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_src_format,
