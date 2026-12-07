@@ -8,7 +8,9 @@
 // (UInt16, or UInt32 with fp32 DEST + UnpackToDestFp32) so the standard (A2D datacopy) tilize moves
 // the bits unchanged; fast_tilize is never selected for them. A dtype change (output_dtype): the CBs
 // carry the real formats and the packer converts; Fp32Mode::Lossless keeps a Float32 input off the
-// tf32-truncating fast path.
+// tf32-truncating fast path. compute_kernel_hw_startup already configures unpack/pack for these two
+// CBs and nothing runs after the tilize, so the helper skips the format reconfig and the final uninit
+// (NoReconfigure + InitOnly: ~160 ns off a 2-tile shard, Refinement 3).
 
 #include <cstdint>
 
@@ -29,8 +31,8 @@ void kernel_main() {
         piece_tiles,
         cb_rows_in,
         cb_tiles_out,
-        InitUninitMode::InitAndUninit,
+        InitUninitMode::InitOnly,
         WaitMode::WaitBlock,
-        ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
+        ReconfigureRegisterDatatypeMode::NoReconfigure,
         Fp32Mode::Lossless>(num_pieces);
 }

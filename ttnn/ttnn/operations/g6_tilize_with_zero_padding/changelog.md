@@ -47,3 +47,51 @@
 - Golden test progress: 10/10 (unchanged code; last confirmed in Refinement 1)
 - Issues encountered: NPE CLI binary missing (needs `./build_metal.sh --build-tests`); used the measured clone bound instead.
 - Tests added: none
+
+## Refinement 3 — g6_tilize_with_zero_padding answers every ttnn.tilize_with_zero_padding call itself
+- Date: 2026-12-07
+- What was done:
+  - **Signature** = stock's: `(input_tensor, *, memory_config=None, output_dtype=None, use_multicore=True, sub_core_grids=None)`. Keyword `input_tensor` works. An extra positional argument raises TypeError. `use_multicore` is accepted; the op always spreads over the grid, which gives the same result and is never slower. `sub_core_grids` restricts the work split (`num_cores_to_corerangeset_in_subcoregrids`).
+  - **dtypes**: bf16, fp32, int32, uint32, uint16. When the dtype is kept, the bits are moved through an unsigned view: UInt16, or UInt32 with fp32 DEST + UnpackToDestFp32. That keeps NaN, -0 and subnormals, so the path is bit-exact. **output_dtype** to bf16, fp32, bfp8, bfp4, int32, uint32 or uint16: the input CB carries the input dtype and the output CB the output dtype. Each pair's DEST mode was picked so the output is bit-identical to stock, measured over all 35 in × out pairs: fp32 DEST + UnpackToDestFp32 for a Float32 input and for bf16→bfp8, 16-bit DEST otherwise (`engine_formats`).
+  - **Any rank** (leading dims folded, rank 1 = one row). **W padding**: the reader zero-fills the W-tail unit's whole slot and retires the zeros before its reads land. Read lengths are clipped per piece. **Width/block-sharded RM sources**: a row spans several pages and is read page segment by segment. **Image page stride** = the input's padded height.
+  - **Memory**: DRAM and L1, interleaved and sharded, in and out (TensorAccessor on both sides). The output memory config defaults to the input's. **New regime R-shard**: when input and output share one tile-aligned L1 shard spec and H and W are multiples of 32, both CBs are backed on the shards (`cb_descriptor_from_sharded_tensor`, zero-copy). Compute then tilizes each resident shard in place with no NoC traffic. New kernel `g6_tilize_with_zero_padding_local_shard.cpp` (reader/writer role by CT arg; the R-grid DM kernels are all NoC transfer, which this regime has none of). Knob `LOCAL_SHARD` (default True).
+  - **TILE input**: returned as is (stock answers it as a view; same buffer, no program). **Zero volume**: allocate only, no program. Stock's logical shape is copied: the last two extents are tile-padded, except rank 1.
+  - **Errors**: an untilizable dtype (uint8, …) raises UnsupportedAxisValue, a NotImplementedError and so a RuntimeError like stock's TT_FATAL. A host tensor raises RuntimeError; stock segfaults the process. A TILE output on a non-tile shard raises the same RuntimeError from the allocator.
+  - **L1 budget in `select_split`** (`CB_L1_BUDGET` = 1 MiB): the block width is capped so the two CBs fit. The `MIN_BLOCK_WIDTH_TILES` floor is dropped only when no divisor at or above it fits, e.g. a prime tile width such as W = 34976 → 1093 tiles.
+  - **Compute**: `Fp32Mode::Lossless`; `NoReconfigure` + `InitOnly`, because hw_startup already configures both CBs and nothing follows the tilize. That takes ~160 ns off a 2-tile shard.
+  - Reused: the R-grid descriptor, work split, CBs, reader/writer/compute kernels and the tilize helper call. Added: `geometry()`, `engine_formats()`, `local_shard_regime()` / `_build_local_shard()`, the reader's W-tail and multi-page row read, CT args `row_bytes`, `rows_per_image`, `row_pages`, `page_bytes`. The cache key adds the output dtype and memory config, `sub_core_grids` and the padded shape.
+- **Contract conflict (documented deviation)**: stock keeps the input's logical shape. The original g6 contract (op_requirements "Function Signature"; the golden suite compares `to_torch(out)` against the padded shape) returns the padded shape as the logical one. Both are honored: a rank-4 call with no keyword argument (the golden/g6 form) keeps logical = padded, and every other call form keeps stock's logical shape. ttnn's callers that need the logical shape (to_layout 1D/2D, tilize_pad_cb, group_norm) all pass. Other intended differences from stock: bf16 NaN / -0 / subnormal bits are kept (stock canonicalizes; golden `special_bits` demands the bits). For bf16 → uint16 stock is not deterministic run to run (5760 elements differed between two stock calls), so only metadata is compared there.
+- Accuracy achieved: bit-exact (PCC=1.0, relative RMS=0) against the torch reference on the golden shapes [(1,1,1000,512), (1,1,100,256), (1,1,33,64)] incl. special bits / -0 / stale buffers. Bit-identical to stock on every grid case of the new test (141 cases: dtypes × ranks 1–5, 35 dtype pairs, DRAM/L1/height/width/block-sharded in and out, sub_core_grids, TILE input, zero volume).
+- ttnn's own caller tests with the op shimmed in (`ttnn.tilize_with_zero_padding` replaced by the op, refusals counted): data_movement/test_tilize_with_zero_padding.py, test_tilize.py::test_tilize_with_zero_padding_fp32_lossless, test_tilize_untilize_2D.py::test_tilize_with_zero_padding_2D, test_tilize_pad_cb.py, test_to_layout.py (1D / 2D zero padding), fused/test_group_norm.py (2 non-tile-aligned sharded tests), fused/test_group_norm_DRAM.py -k non_tile_aligned. Results: 82 + 23 passed, 0 refusals.
+- A/B vs stock, device kernel ns, median of 11 launches each, same session (`test_g6_tilize_with_zero_padding_perf.py::test_ab_vs_stock`, G6_PERF_AB=1):
+
+  | case | stock | op | ratio |
+  |---|---|---|---|
+  | c1 (1,1,1000,512) | 16519 | 6614 | 0.40 |
+  | c2 (1,1,100,256) | 9815 | 2099 | 0.21 |
+  | c3 (1,1,33,64) | 3150 | 1751 | 0.56 |
+  | (1,1,1,50304) | 28893 | 12895 | 0.45 |
+  | (1,1,100,7104) | 43413 | 11306 | 0.26 |
+  | (3,1,315,384) | 7087 | 6682 | 0.94 |
+  | (17,32,1094) bf16 | 220224 | 8163 | 0.04 |
+  | (17,32,1094) fp32 | 233237 | 12643 | 0.05 |
+  | (1000,1000) | 33280 | 18021 | 0.54 |
+  | (98,1024) uint32 | 76636 | 3620 | 0.05 |
+  | (2,3,33,40) uint16 | 3780 | 2055 | 0.54 |
+  | (10,10) fp32 | 3127 | 1407 | 0.45 |
+  | (30,) fp32 | 3001 | 1167 | 0.39 |
+  | c1 bf16→bfp8 | 16344 | 5579 | 0.34 |
+  | c1 fp32→bf16 | 31995 | 8603 | 0.27 |
+  | (1,1,40,70) L1 | 4256 | 2056 | 0.48 |
+  | (2,3,64,96) height-sharded | 2892 | 547 | 0.19 |
+  | (1,1,1024,512) height-sharded | 8467 | 1246 | 0.15 |
+  | **(1,1,64,128) width-sharded (64,32)** | **447** | **494** | **1.11 (loses)** |
+  | **(1,1,256,1024) width-sharded (256,128)** | **1941** | **2024** | **1.04 (loses)** |
+  | (1,1,1024,512) block-sharded | 12777 | 869 | 0.07 |
+  | DRAM → block-sharded out | 7536 | 6103 | 0.81 |
+  | sub_core_grids (3,1,315,384) | 13196 | 8136 | 0.62 |
+
+  Ties (within ~6 %): (3,1,315,384) 0.94. Loses: the two width-sharded cases, both refused before this refinement, so no earlier number regressed. Ablation on (1,1,64,128): the R-shard program without compute takes 236 ns, so compute start-up (hw_startup + tilize init, ~250 ns for 2 tiles per core) is the gap. Fast tilize did not help (489 ns) and would break the bit-exact contract. Finding: stock's width-sharded path is ~40–80 ns leaner at start-up. The next lever is a cheaper compute start-up, not data movement.
+- Golden test progress: 10/10 (8 golden + 2 regression), unchanged.
+- Issues encountered: (1) `unpack_to_dest_mode` needs 64 entries (JIT build TT_FATAL with 32). (2) The first conversion configs differed from stock on 9 of 35 pairs; the per-pair sweep fixed it. (3) The first R-shard compute was 656 ns on (1,1,64,128); NoReconfigure + InitOnly brought it to 494 ns. (4) The acceptance test's `test_validation_rejects_rank` / `_rejects_l1` asserted refusals that this refinement removes; they were rewritten as `test_rank3_accepted` / `test_l1_accepted` (accepted, bit-exact). The host-tensor rejection stays.
+- Tests added: test_g6_tilize_with_zero_padding_ttnn_calls.py (refusal-file replay + grid vs stock, 141 cases); `test_ab_vs_stock` in test_g6_tilize_with_zero_padding_perf.py (env-gated A/B); test_rank3_accepted / test_l1_accepted in the acceptance file.

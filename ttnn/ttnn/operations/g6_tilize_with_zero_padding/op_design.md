@@ -263,3 +263,15 @@ Push/wait balance: reader pushes `block_width_tiles` per block = compute waits `
 | In-flight NoC writes at exit (BB-03) | another program follows immediately | writer ends with `noc_async_write_barrier()` |
 | Inactive cores | c3 uses 2 cores, c2 8 | kernels only on `all_cores` from `split_work_to_cores`; per-core RT args cover exactly the assigned units |
 | Program rebuild per call (BB-07) | host-side cost dominates c2/c3 | descriptor cache keyed by shape/dtype/layout/memcfg/grid; patch addresses only |
+
+## Refinement 3 addendum — every ttnn.tilize_with_zero_padding call form
+
+- Second regime **R-shard**: input and output carry the same tile-aligned L1 shard spec and need no
+  padding, so each core's shard *is* its block: zero-copy CBs over both shards, compute tilizes in
+  place, no NoC. Dataflow kernel `g6_tilize_with_zero_padding_local_shard.cpp` only announces /
+  retires the resident pages. Every other call form runs R-grid (TensorAccessor on both sides covers
+  L1 / sharded sources and destinations).
+- Engine formats per call (`engine_formats`): raw UInt16/UInt32 views for a kept dtype (bit-exact);
+  real formats + the stock-matched DEST mode for `output_dtype` conversions.
+- Reader generalizations: W-tail (whole-slot zero fill + barrier before the reads), rows split over
+  several pages (width / block sharded RM sources), image page stride = padded height, any rank.

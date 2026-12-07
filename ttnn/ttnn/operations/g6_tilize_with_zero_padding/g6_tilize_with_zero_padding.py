@@ -1,12 +1,19 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_tilize_with_zero_padding: ROW_MAJOR (d0, d1, H, W) -> TILE (d0, d1, Hp, Wp), padding = +0.0.
+"""g6_tilize_with_zero_padding: ROW_MAJOR (..., H, W) -> TILE (..., Hp, Wp), padding = +0.0.
 
-One device program per call (one ttnn.generic_op dispatch). Regime R-grid of op_design.md:
-(tile_row x column-block) units spread across the grid; the reader zero-fills the padding rows of
-each image's last tile row in L1; compute tilizes with UInt16 CBs (bit-exact); the writer stores
-whole tiles.
+Answers every call ttnn.tilize_with_zero_padding takes (Refinement 3): same signature, dtypes
+(bf16 / fp32 / int32 / uint32 / uint16, output_dtype conversions), any rank, W and H padding,
+DRAM / L1, interleaved / sharded, sub_core_grids, TILE input (returned as is), zero volume.
+
+One device program per call (one ttnn.generic_op dispatch), one of two regimes:
+- R-grid (op_design.md): (tile_row x column-block) units spread across the grid; the reader reads
+  each unit's row chunks through a TensorAccessor (interleaved or sharded source) and zero-fills the
+  padding rows / columns in L1; compute tilizes (raw UInt16 / UInt32 views when the dtype is kept:
+  bit-exact); the writer stores whole tiles through a TensorAccessor.
+- R-shard: input and output share one tile-aligned L1 shard spec and need no padding: each core
+  tilizes its resident shard in place (zero-copy CBs, no NoC traffic).
 """
 
 from __future__ import annotations

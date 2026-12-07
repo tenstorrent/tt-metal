@@ -64,3 +64,16 @@ pass over each block (read `cb_rows_in`, write `cb_tiles_out`).
 > same DRAM bytes (input once, output once) and none adds cross-core traffic. Implemented:
 > tile_row × column-block, which **is** the cheapest-traffic split; the column factor is chosen
 > for occupancy at the coarsest block (k = 1 is perf lamp L1, not a deferred regime).
+
+**Refinement 3 (every stock call form).** Page sizes are now per CB: `cb_rows_in` page = the input
+format's tile (2048 B for UInt16 / bf16, 4096 B for UInt32 / fp32 / int32), `cb_tiles_out` page = the
+output format's tile (2048 / 4096 / 1088 bfp8 / 576 bfp4). Same dtype in and out: both CBs use the raw
+view (UInt16 or UInt32, fp32 DEST + UnpackToDestFp32 for 32-bit); a dtype change uses the real formats.
+`select_split` caps the block width so `block_tile_rows * block_width_tiles * (IN_DEPTH_BLOCKS *
+in_tile + OUT_DEPTH_BLOCKS * out_tile) <= CB_L1_BUDGET` (1 MiB). The W-tail unit's `cb_rows_in`
+reservation is zero-filled whole before its reads (pack-into-destination, no extra CB).
+**Regime R-shard** (input and output on the same tile-aligned L1 shard spec, H and W multiples of 32):
+both CBs are zero-copy over the shards (`cb_descriptor_from_sharded_tensor`). Capacity = the shard
+(`sh/32 * sw/32` pages), live set = the whole shard, no L1 beyond the tensors themselves.
+Data-movement budget: R-grid unchanged (each input byte read once, each output tile written once).
+R-shard has 0 NoC bytes.
