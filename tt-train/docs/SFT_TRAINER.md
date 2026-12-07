@@ -124,6 +124,9 @@ last step trained on, as the train dataloader counts it (`InMemoryDataloader.epo
 the data position); a step whose micro-batches run past the end of an epoch is in the next one. `epoch` is `None` for
 a dataloader that counts no epochs.
 
+`trainer.metrics` holds the latest values: `train_loss` (each step), `val_loss` and the `val_step` it was measured at
+(each validation). A callback can add its own; checkpoints record them (see [Checkpoints](#checkpoints)).
+
 ---
 
 ## Optimizer
@@ -395,6 +398,11 @@ if (latest := io.latest("runs/a")) is not None:
     trainer.load_checkpoint(latest)
 trainer.train()
 ```
+
+Each header records the step, the tt-metal build and the trainer's `metrics` (`dcp.read_header(path)["metrics"]`).
+`keep_last=N` keeps the newest N checkpoints. `keep_best=N` also keeps the N with the best `best_metric` (`val_loss`
+by default, or a metric a callback sets; `best_mode="max"` when higher is better), each measured at its own step: a
+checkpoint saved between validations doesn't rank on the previous validation's loss. The newest is always kept.
 
 To run fine-tuning from one config, with HuggingFace models, PEFT adapters, plug-ins and a command line, see
 [Fine-tuning](TRAINING.md).

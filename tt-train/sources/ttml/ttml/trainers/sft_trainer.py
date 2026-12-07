@@ -225,6 +225,9 @@ class SFTTrainer:
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
         self._saved_step: Optional[int] = None  # the step of the newest checkpoint saved or loaded
+        # The latest values a checkpoint can record: train_loss (each step), val_loss and val_step (each validation).
+        # Callbacks may add their own.
+        self.metrics: dict[str, Any] = {}
         if self.config.max_grad_norm > 0:
             validate_clip_grad_norm(self.model)
 
@@ -348,6 +351,7 @@ class SFTTrainer:
             profiler_marker(None, "optimizer_step_done")
 
             step_loss = float(np.mean(micro_losses))
+            self.metrics["train_loss"] = step_loss
             if cfg.log_interval > 0 and self.step % cfg.log_interval == 0:
                 bar.set_postfix({"loss": f"{step_loss:.4f}", "lr": f"{lr:.2e}"}, refresh=False)
             for cb in list(self._callbacks):
@@ -441,7 +445,8 @@ class SFTTrainer:
         return ttml.ops.unary.mean(loss)
 
     def _eval(self, report: Optional[Callable[[float], None]] = None) -> float:
-        """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the loss.
+        """Run one pass over the eval dataloader, record it in ``metrics`` (``val_loss``, ``val_step``), fire
+        ``on_eval_end(step, loss)`` and return the loss.
 
         The loss is the mean over every token the eval data scores: each batch's mean loss weighs as many as the
         tokens it is the mean of (:meth:`_loss_tokens`), so a short or padded last batch counts for what it holds.
@@ -463,6 +468,7 @@ class SFTTrainer:
         finally:
             self.model.train()
         val_loss = total / tokens if tokens else float("nan")
+        self.metrics.update(val_loss=val_loss, val_step=self.step)
         if report is not None:
             report(val_loss)
         for cb in list(self._callbacks):
