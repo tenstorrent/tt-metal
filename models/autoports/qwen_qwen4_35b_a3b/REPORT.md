@@ -46,6 +46,8 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
   (doc/AB_pins.md).
 
 ## Eval results on the way (newest first)
+- GPQA-10, A's release on p05t01 (same server as below, concurrency 8, card sampling, reasoning high): **9/10 (95 % CI
+  59.6-98.2)**; all stop, none capped; median 1239 completion tokens, max 17892; wall 216 s; median 77 tok/s per request.
 - DeepSWE 4-task set (MiMo's CI nightly tasks), A's release (3021c6a2eea) served on p05t01 (max_model_len 172032,
   max_num_seqs 8, prefix caching), Pier 0.3.1 + mini-swe-agent 2.4.6, effort high, card sampling, no network in task
   containers (deepswe agent, 12-07 ~12:10Z, p05t01:/home/ubuntu/bringup/evals_ab/jobs/ci4-arel1): **3/4 = 75 % (95 % CI
