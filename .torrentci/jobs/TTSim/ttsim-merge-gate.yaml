@@ -339,6 +339,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 15m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-qsr]
     runs-on:
       kubernetes:
@@ -375,6 +376,22 @@ jobs:
         value: /workspace
       - name: TT_LOGGER_LEVEL
         value: warn
+      # The JIT kernel builds go through ccache, as GitHub's kernel ccache does, so a
+      # warm run skips the compiles that otherwise exceed the step limit.
+      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
+        value: '1'
+      - name: CCACHE_COMPILERCHECK
+        value: content
+      - name: CCACHE_NOHASHDIR
+        value: 'true'
+      - name: CCACHE_COMPRESS
+        value: 'true'
+      - name: CCACHE_COMPRESSLEVEL
+        value: '3'
+      - name: CCACHE_BASEDIR
+        value: /workspace
+      - name: CCACHE_TEMPDIR
+        value: /tmp/ccache
       - name: TT_METAL_SIMULATOR_HOME
         value: /workspace/sim
       - name: TT_METAL_SIMULATOR
@@ -391,6 +408,7 @@ jobs:
             - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
             - uv pip install /tmp/wheelhouse/*.whl
             - uv pip install pytest-xdist
+            - mkdir -p /tmp/ccache
       - id: install-ttsim
         kind: shell
         shell:
@@ -411,6 +429,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 15m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-qsr]
     runs-on:
       kubernetes:
@@ -447,6 +466,22 @@ jobs:
         value: /workspace
       - name: TT_LOGGER_LEVEL
         value: warn
+      # The JIT kernel builds go through ccache, as GitHub's kernel ccache does, so a
+      # warm run skips the compiles that otherwise exceed the step limit.
+      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
+        value: '1'
+      - name: CCACHE_COMPILERCHECK
+        value: content
+      - name: CCACHE_NOHASHDIR
+        value: 'true'
+      - name: CCACHE_COMPRESS
+        value: 'true'
+      - name: CCACHE_COMPRESSLEVEL
+        value: '3'
+      - name: CCACHE_BASEDIR
+        value: /workspace
+      - name: CCACHE_TEMPDIR
+        value: /tmp/ccache
       - name: TT_METAL_SIMULATOR_HOME
         value: /workspace/sim
       - name: TT_METAL_SIMULATOR
@@ -463,6 +498,7 @@ jobs:
             - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
             - uv pip install /tmp/wheelhouse/*.whl
             - uv pip install pytest-xdist
+            - mkdir -p /tmp/ccache
       - id: install-ttsim
         kind: shell
         shell:
@@ -483,6 +519,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 20m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-qsr]
     runs-on:
       kubernetes:
@@ -519,6 +556,22 @@ jobs:
         value: /workspace
       - name: TT_LOGGER_LEVEL
         value: warn
+      # The JIT kernel builds go through ccache, as GitHub's kernel ccache does, so a
+      # warm run skips the compiles that otherwise exceed the step limit.
+      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
+        value: '1'
+      - name: CCACHE_COMPILERCHECK
+        value: content
+      - name: CCACHE_NOHASHDIR
+        value: 'true'
+      - name: CCACHE_COMPRESS
+        value: 'true'
+      - name: CCACHE_COMPRESSLEVEL
+        value: '3'
+      - name: CCACHE_BASEDIR
+        value: /workspace
+      - name: CCACHE_TEMPDIR
+        value: /tmp/ccache
       - name: TT_METAL_SIMULATOR_HOME
         value: /workspace/sim
       - name: TT_METAL_SIMULATOR
@@ -535,6 +588,7 @@ jobs:
             - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
             - uv pip install /tmp/wheelhouse/*.whl
             - uv pip install pytest-xdist
+            - mkdir -p /tmp/ccache
       - id: install-ttsim
         kind: shell
         shell:
@@ -555,6 +609,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 15m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-qsr]
     runs-on:
       kubernetes:
@@ -591,6 +646,22 @@ jobs:
         value: /workspace
       - name: TT_LOGGER_LEVEL
         value: warn
+      # The JIT kernel builds go through ccache, as GitHub's kernel ccache does, so a
+      # warm run skips the compiles that otherwise exceed the step limit.
+      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
+        value: '1'
+      - name: CCACHE_COMPILERCHECK
+        value: content
+      - name: CCACHE_NOHASHDIR
+        value: 'true'
+      - name: CCACHE_COMPRESS
+        value: 'true'
+      - name: CCACHE_COMPRESSLEVEL
+        value: '3'
+      - name: CCACHE_BASEDIR
+        value: /workspace
+      - name: CCACHE_TEMPDIR
+        value: /tmp/ccache
       - name: TT_METAL_SIMULATOR_HOME
         value: /workspace/sim
       - name: TT_METAL_SIMULATOR
@@ -607,6 +678,7 @@ jobs:
             - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
             - uv pip install /tmp/wheelhouse/*.whl
             - uv pip install pytest-xdist
+            - mkdir -p /tmp/ccache
       - id: install-ttsim
         kind: shell
         shell:
