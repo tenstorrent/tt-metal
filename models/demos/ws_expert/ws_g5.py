@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 from models.demos.ws_expert.ws_group import GCfg
 
@@ -209,10 +209,6 @@ def build(device, cfg: G5Cfg, x_t, idx_t, counts_t, wgu_t, wd_t, out_t):
     )
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
         ("DN_LAG", str(cfg.dn_lag)),
     ]
     cbs = []
@@ -224,7 +220,7 @@ def build(device, cfg: G5Cfg, x_t, idx_t, counts_t, wgu_t, wd_t, out_t):
                 kernel_source=kpath("g5_compute.cpp"),
                 core_ranges=cs,
                 compile_time_args=[ksl, KTD, dc, DB, cnt_base, cfg.G, NW, cfg.FL, cfg.TL, int(own)],
-                named_compile_time_args=[("expert_activation", 0)],
+                named_compile_time_args=activation_named_args(),
                 defines=act_defs,
                 runtime_args=cp_rt[own],
                 config=ccfg,

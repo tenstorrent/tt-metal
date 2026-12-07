@@ -10,9 +10,9 @@ ws_x.py; weights resident. Ring sizes do not depend on M: h ring 4 rows, x ring 
 from dataclasses import dataclass
 
 import torch
-import ttnn
 
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+import ttnn
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 
 PRE_L, PRE_R, SEND_L, SEND_R, DN = 1, 2, 4, 8, 16
@@ -224,18 +224,13 @@ def build(device, cfg: DCfg, x_t, idx_t, counts_t, w_t, wd_t, out_t, XST):
     utd[6] = ttnn.UnpackToDestMode.UnpackToDestFp32
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     ccfg.unpack_to_dest_mode = utd
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     kernels.append(
         ttnn.KernelDescriptor(
             kernel_source=kpath("wd_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KT, NPAIR, BK, cfg.nexp, KTD, DC, planbuf.buffer_address(), NX, cfg.LOOK],
-            named_compile_time_args=[("expert_activation", 0)],
+            named_compile_time_args=activation_named_args(),
             defines=act_defs
             + lag
             + [("WC_GLU", str(cfg.glu))]

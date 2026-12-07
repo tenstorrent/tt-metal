@@ -38,6 +38,7 @@ import torch
 import ttnn
 from models.demos.weight_streaming.common import (
     TILE_BYTES,
+    activation_named_args,
     cb,
     crs,
     interleave_gu,
@@ -144,12 +145,6 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
     )
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=cfg.fidelity, fp32_dest_acc_en=True)
     cdefs = [("WC_GLU", str(cfg.glu))]
-    cdefs += [  # (expert_activation.hpp, which the GLU builds on)
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
     geo = []  # per cluster: rows, blocks, NOC1 multicast (sub-)rectangles (the hub's first) with their cores, feeders
     for c, (rect, act, fs) in enumerate(cl):
         rows = len(range(c, cfg.R, cfg.NCL))
@@ -255,7 +250,7 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
                 kernel_source=kernel("shared_compute.cpp"),
                 core_ranges=cs,
                 compile_time_args=[KT, NPAIR, BK, KTD, DC],
-                named_compile_time_args=[("expert_activation", 0)],
+                named_compile_time_args=activation_named_args(),
                 defines=cdefs,
                 runtime_args=cp_rt,
                 config=ccfg,

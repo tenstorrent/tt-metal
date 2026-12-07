@@ -15,9 +15,9 @@
 from dataclasses import dataclass, field
 
 import torch
-import ttnn
 
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+import ttnn
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 
 
@@ -297,12 +297,7 @@ def build(device, cfg: ClCfg, p: ClPlan, x_t, w_t, wd_t, out_t):
                 lft[1],
             ] + [pc[3] for pc in ps]
     # the writer's column rectangle is per cluster: compile-time, so one kernel per cluster
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     utd[5] = ttnn.UnpackToDestMode.UnpackToDestFp32
     utd[6] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -315,8 +310,10 @@ def build(device, cfg: ClCfg, p: ClPlan, x_t, w_t, wd_t, out_t):
             kernel_source=kpath("wc_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KT, NPAIR, p.XT, cfg.nexp, KTD, DC],
-            named_compile_time_args=[("expert_activation", 0)],
-            defines=act_defs + [(d, "1") for d in cfg.cdefs] + [("WC_GLU", str(cfg.glu)), ("DN_LAG", str(int(cfg.dn_lag)))],
+            named_compile_time_args=activation_named_args(),
+            defines=act_defs
+            + [(d, "1") for d in cfg.cdefs]
+            + [("WC_GLU", str(cfg.glu)), ("DN_LAG", str(int(cfg.dn_lag)))],
             runtime_args=cp_rt,
             config=ccfg,
         ),

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 
 COL_PAIRS = [(0, 1), (2, 3), (4, 5), (7, 8), (9, 10)]  # logical column pairs, contiguous in NoC x
@@ -191,18 +191,13 @@ def build(device, cfg: GCfg, x_t, idx_t, counts_t, wgu_t, wd_t, out_t, fab=None)
     utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
     ccfg.unpack_to_dest_mode = utd
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     kernels.append(
         ttnn.KernelDescriptor(
             kernel_source=kpath("wg_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KT, BK, KTD, DC, DB, NX, cfg.LOOK, cnt_base, cfg.G, cfg.GC],
-            named_compile_time_args=[("expert_activation", 0)],
+            named_compile_time_args=activation_named_args(),
             defines=act_defs
             + lag
             + [("WC_GLU", str(cfg.glu))]

@@ -11,6 +11,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.ws_expert.bench_util import (
+    activation_named_args,
     aiclk_mhz,
     cb,
     crs,
@@ -67,13 +68,9 @@ def run_fold(device, C, p_dt, out_dt, mode, passes):
                 kernel_source=kpath("fold_bench.cpp"),
                 core_ranges=grid,
                 compile_time_args=[C, NT, passes],
-                named_compile_time_args=[("expert_activation", 0)],
+                named_compile_time_args=activation_named_args(),
                 defines=[
                     ("FB_MODE", str(mode)),
-                    ("EXPERT_ACTIVATION_BETA", "1.0f"),
-                    ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-                    ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-                    ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
                 ],
                 runtime_args=cp,
                 config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True),
@@ -165,13 +162,9 @@ def run_row(device, mode, C, p_dt, passes):
                 kernel_source=kpath("row_bench.cpp"),
                 core_ranges=grid,
                 compile_time_args=[passes, C],
-                named_compile_time_args=[("expert_activation", 0)],
+                named_compile_time_args=activation_named_args(),
                 defines=[
                     ("RB_MODE", str(mode)),
-                    ("EXPERT_ACTIVATION_BETA", "1.0f"),
-                    ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-                    ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-                    ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
                 ],
                 runtime_args=cp,
                 config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True),

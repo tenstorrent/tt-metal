@@ -15,6 +15,7 @@ from loguru import logger
 import ttnn
 from models.demos.ws_expert.bench_util import (
     TILE_BYTES,
+    activation_named_args,
     aiclk_mhz,
     cb,
     crs,
@@ -75,13 +76,8 @@ def run_bench(device, rt, ct, kt, nbr, nbc, act, x_dt="bf16", w_dt="bfp4", out_d
         kernel_source=kpath("bench_mm_compute.cpp"),
         core_ranges=grid,
         compile_time_args=[rt, ct, kt, nbr, nbc, passes, int(act)],
-        named_compile_time_args=[("expert_activation", 0)],
-        defines=[
-            ("EXPERT_ACTIVATION_BETA", "1.0f"),
-            ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-            ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-            ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-        ],
+        named_compile_time_args=activation_named_args(),
+        defines=[],
         runtime_args=cp_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, dst_full_sync_en=full_sync

@@ -13,10 +13,10 @@ producer of the block that reuses a slot.
 from dataclasses import dataclass
 
 import torch
-import ttnn
 
-from models.demos.ws_expert.bench_util import TILE_BYTES, cb, crs, kpath, stamps_tensor
-from models.demos.ws_expert.ws_cluster import DN, SEND_L, SEND_R, ClCfg, cores, plan
+import ttnn
+from models.demos.ws_expert.bench_util import TILE_BYTES, activation_named_args, cb, crs, kpath, stamps_tensor
+from models.demos.ws_expert.ws_cluster import DN, ClCfg, cores
 from models.demos.ws_expert.ws_expert import noc, noc_rects, sharded_l1
 
 TIL, TIL_NEXT = 32, 64
@@ -182,18 +182,13 @@ def build(device, cfg: XCfg, p, x_t, idx_t, w_t, wd_t, out_t):
                 ),
             )
         )
-    act_defs = [
-        ("EXPERT_ACTIVATION_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LINEAR_BETA", "1.0f"),
-        ("EXPERT_ACTIVATION_LIMIT", "7.0f"),
-        ("EXPERT_ACTIVATION_ALPHA", "1.702f"),
-    ]
+    act_defs = []
     kernels.append(
         ttnn.KernelDescriptor(
             kernel_source=kpath("wx_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KT, NPAIR, BK, cfg.nexp, KTD, DC],
-            named_compile_time_args=[("expert_activation", 0)],
+            named_compile_time_args=activation_named_args(),
             defines=act_defs
             + dn_lag
             + [("WC_GLU", str(cfg.glu))]

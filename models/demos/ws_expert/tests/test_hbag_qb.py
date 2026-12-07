@@ -43,22 +43,26 @@ FORMATS = {
 }
 
 
-def _params(payload):
+def _params(payload, fabric=None):
     cfg = ttnn.FabricRouterConfig()
     cfg.max_packet_payload_size_bytes = payload
     return {
-        "fabric_config": getattr(ttnn.FabricConfig, os.environ.get("HBAG_FABRIC", "FABRIC_1D_RING")),
+        "fabric_config": fabric or getattr(ttnn.FabricConfig, os.environ.get("HBAG_FABRIC", "FABRIC_1D_RING")),
         "fabric_router_config": cfg,
         "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
         "l1_small_size": 2048,
     }
 
 
-def hbag_perf(mesh, fmt, rows):
-    """(median ns, receive GB/s a chip, link-direction GB/s, samples ms) of one all-gather on the mesh's axis 1."""
+def hbag_perf(mesh, fmt, rows, axis=AXIS, links=LINKS):
+    """(median ns, receive GB/s a chip, link-direction GB/s, samples ms) of one all-gather on the mesh's `axis` (None:
+    one ring over every chip, the fabric's snake)."""
     dtype, width, layout, page = FORMATS[fmt]
-    n = mesh.shape[AXIS]
-    shard = ttnn.ShardTensor2dMesh(mesh, dims=(2, None) if AXIS == 0 else (None, 2), mesh_shape=tuple(mesh.shape))
+    n = mesh.get_num_devices() if axis is None else mesh.shape[axis]
+    if axis is None:
+        shard = ttnn.ShardTensorToMesh(mesh, dim=2)
+    else:
+        shard = ttnn.ShardTensor2dMesh(mesh, dims=(2, None) if axis == 0 else (None, 2), mesh_shape=tuple(mesh.shape))
     x = ttnn.from_torch(
         torch.rand(1, 1, rows * n, width, dtype=torch.bfloat16),
         dtype=dtype,
@@ -76,7 +80,7 @@ def hbag_perf(mesh, fmt, rows):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     assert ttnn.get_device_tensors(x)[0].buffer_aligned_page_size() == page
-    run = lambda: ttnn.experimental.high_bw_all_gather(x, dim=2, output_tensor=out, cluster_axis=AXIS, num_links=LINKS)
+    run = lambda: ttnn.experimental.high_bw_all_gather(x, dim=2, output_tensor=out, cluster_axis=axis, num_links=links)
 
     def batch():
         ttnn.synchronize_device(mesh)
@@ -90,7 +94,7 @@ def hbag_perf(mesh, fmt, rows):
     ns = [batch() for _ in range(SAMPLES)]
     if os.environ.get("HBAG_CHECK") == "1":  # every chip's output is the concatenation of the shards, bit for bit
         want = torch.cat([ttnn.to_torch(t) for t in ttnn.get_device_tensors(x)], dim=2)
-        if AXIS == 1:
+        if axis == 1:
             want = torch.cat([ttnn.to_torch(t) for t in ttnn.get_device_tensors(x)[:n]], dim=2)
         for c, t in enumerate(ttnn.get_device_tensors(out)):
             got = ttnn.to_torch(t)
@@ -99,7 +103,7 @@ def hbag_perf(mesh, fmt, rows):
     med = statistics.median(ns)
     pages = rows * (width // 32) // 32 if layout == ttnn.TILE_LAYOUT else rows
     recv = pages * page * (n - 1) / med
-    return med, recv, recv / (2 * LINKS), [round(v / 1e6, 3) for v in ns]
+    return med, recv, recv / (2 * links), [round(v / 1e6, 3) for v in ns]
 
 
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
