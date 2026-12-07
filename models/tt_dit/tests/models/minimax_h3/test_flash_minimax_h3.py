@@ -193,13 +193,25 @@ def test_a_built_pipeline_adopts_flash_and_goes_back(tmp_path):
     assert (pipeline.video_shift, pipeline.audio_shift) == (VIDEO_SHIFT, AUDIO_SHIFT)
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
-    # The endpoint embedder of the device's two-time mix is read from Flash's folder, not the base weights.
-    key = "endpoint_time_embedder.linear_2.weight"
-    assert pipeline._read_checkpoint_tensors([key])[key].shape == (16, 40)
 
     pipeline.__class__ = MiniMaxH3Pipeline
     assert pipeline._partition_dir("transformer") == pipeline.weights_dir / "transformer"
     assert pipeline._lowres_weights() is None
+
+
+def test_endpoint_embedder_is_read_from_the_flash_folder_and_padded(tmp_path):
+    """What the device's two-time mix loads: Flash's own endpoint embedder, as wide as the padded time embedder."""
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    checkpoint = _toy_flash_state(freq=FL2VA_CONFIG["freq_dim"])
+
+    state = pipeline._endpoint_embedder_state()
+    assert set(state) == {"linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias"}
+    torch.testing.assert_close(state["linear_1.weight"], checkpoint["endpoint_time_embedder.linear_1.weight"])
+    for name in ("linear_2.weight", "linear_2.bias"):
+        assert state[name].shape[0] == pipeline.flash_layout.padded_time_embed_dim == 32
+        torch.testing.assert_close(state[name][:16], checkpoint[f"endpoint_time_embedder.{name}"])
+        assert not state[name][16:].any(), "the padding rows must leave every modulation as it was"
 
 
 def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_path, expect_error):

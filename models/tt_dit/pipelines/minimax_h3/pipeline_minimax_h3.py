@@ -1403,6 +1403,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
         """A few named tensors from the transformer partition, without reading the other 62 GB."""
+        from safetensors import safe_open
+
         directory = self._partition_dir(self.transformer_subfolder)
         index = directory / "diffusion_pytorch_model.safetensors.index.json"
         if index.is_file():

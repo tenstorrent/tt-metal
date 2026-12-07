@@ -258,8 +258,6 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         if transformer.two_time is None:
             # The device mixes both times, as for the 8-step HyperFlow. The endpoint embedder is read from the
             # checkpoint and not from the converted cache, so it is there on a cache hit too.
-            state = self._read_checkpoint_tensors([_ENDPOINT_PREFIX + key for key in _TIME_EMBEDDER_KEYS])
-            pad_time_embed_dim(state, self.flash_layout.padded_time_embed_dim)
             time = transformer.time_embedder
             endpoint = MiniMaxH3TimestepEmbedding(
                 in_channels=time.linear_1.in_features,
@@ -267,9 +265,15 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                 out_dim=time.linear_2.out_features,
                 mesh_device=self.mesh_device,
             )
-            endpoint.load_torch_state_dict({key[len(_ENDPOINT_PREFIX) :]: w.float() for key, w in state.items()})
+            endpoint.load_torch_state_dict(self._endpoint_embedder_state())
             transformer.two_time = MiniMaxH3TwoTime(embedder=endpoint, gate=self.flash_layout.gate)
         return transformer
+
+    def _endpoint_embedder_state(self) -> dict[str, torch.Tensor]:
+        """The endpoint embedder's float32 state, padded like the time embedder it is mixed with."""
+        state = self._read_checkpoint_tensors([_ENDPOINT_PREFIX + key for key in _TIME_EMBEDDER_KEYS])
+        pad_time_embed_dim(state, self.flash_layout.padded_time_embed_dim)
+        return {key[len(_ENDPOINT_PREFIX) :]: weight.float() for key, weight in state.items()}
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         if self._warming:
