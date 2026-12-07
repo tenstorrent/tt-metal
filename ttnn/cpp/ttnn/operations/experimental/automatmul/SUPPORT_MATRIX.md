@@ -92,6 +92,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
+* Round 4 QB2 single-die suite, one pytest process per file, reset first; test_automatmul_ccl one process per case (qb2-120-p06t01, tree 771ebed044b): test_automatmul 170 passed, 2 skipped; 1d 82 passed; act 127 passed; act_fast 242 passed; epi 118 passed; guard 22 passed; io 589 passed, 1 skipped; l1room 11 passed; l1s 81 passed, 2 skipped; mlp 17 passed; raw 114 passed, 1 skipped; ccl 49 / 49 cases passed, one process each
 * Round 4 Galaxy: the sub-device tests on the NAT-17 price (bh-glx-110-a08u02, tree 1b081c938ad): io_sub_device 22 passed, 564 deselected
 * Round 4 Galaxy: float32 DRAM weights as strips: the fp32 weight tests, test_automatmul_io (full file), test_automatmul_raw (bh-glx-110-a08u02, tree 771ebed044b): io_fp32_weights 25 passed, 565 deselected; io 589 passed, 1 skipped; raw 114 passed, 1 skipped
 * Round 4 Galaxy single-chip suite (75 W, chip 0), one pytest process per file, reset first; test_automatmul_ccl and test_automatmul_glxmesh one process per case [io 3 / raw 1 failures: test expectations and the block-float 16x32 output at M 16, fixed and re-run below] (bh-glx-110-a09u08, tree 08f9b1c4185): test_automatmul 169 passed, 2 skipped, 1 deselected; 1d 82 passed; act 127 passed; act_fast 242 passed; epi 118 passed; guard 22 passed; io 3 failed, 582 passed, 1 skipped; l1room 11 passed; l1s 81 passed, 2 skipped; mlp 17 passed; raw 1 failed, 113 passed, 1 skipped; ccl 49 / 49 cases passed, one process each; glxmesh 142 / 142 cases passed, one process each
@@ -111,26 +112,26 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## NAT: automatmul vs tt-metal on the same I/O (2026-12-05)
 
-CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); generated from the CMP data by `fp_model/nat/make_support_matrix.py` (per-cell numbers: `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4). QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02 / d09u02 chip 0; trees 7384e842ffa (I/O cells), 8a333705693 (bias), ed7b0c420f2 / 75bf58e1c54 / 2733e66d1db / 45b9eb39408 (tile-by-tile weights, decode re-check). Round 4: BH Galaxy bh-glx-110-a08u02 chip 0 (75 W), tree 9fe0a5f2a3d, every native cell again (`r4/results/glx_cmp`), the sub-device cells on the NAT-17 price (1b081c938ad, `r4/results/glx6`), the float32 / transpose_b cells on 771ebed044b (`r4/results/glx8`); the QB2 round-4 CMP is owed (bh_qb2 job 257975 never started).
+CMP protocol (ABBA processes, sustained 10-call and P, stamped AICLK; harness `qwen38-mm-bw/fp_model/nat/cmp/`): tt-metal main 21a3626's best program config over every family on the same input / weight / output placement and dtypes, against automatmul on the model's weight in place and on prepare_weight strips. Ratio = amm / tt (sustained us); generated from the CMP data by `fp_model/nat/make_support_matrix.py` (per-cell numbers: `qwen38-mm-bw/fp_model/NAT_HANDOVER.md` §4). QB2 qb2-120-p04t03 die 0, BH Galaxy bh-glx-120-d06u02 / d09u02 chip 0; trees 7384e842ffa (I/O cells), 8a333705693 (bias), ed7b0c420f2 / 75bf58e1c54 / 2733e66d1db / 45b9eb39408 (tile-by-tile weights, decode re-check). Round 4: BH Galaxy bh-glx-110-a08u02 chip 0 (75 W), tree 9fe0a5f2a3d, every native cell again (`r4/results/glx_cmp`), the sub-device cells on the NAT-17 price (1b081c938ad, `r4/results/glx6`), the float32 / transpose_b cells on 771ebed044b (`r4/results/glx8`); QB2 qb2-120-p06t01 die 0, tree 771ebed044b, every native cell again (`r4/results/qb2`), the same-tensor cells on qb2-120-p01t07 (`r4/results/qb2c/cmpS`). The 24 TDP-limited QB2 cells (AICLK < 1.33 GHz) were re-timed in 6 fresh processes per side with each process's lock band to the firmware's 1.0008 ms TDP loop (`r4/results/qb2c/lock_an.jsonl`): every one stays below 1.0 (0.77-0.96).
 
 | family (cells per machine) | QB2 in place: geomean (range) | QB2 best amm | GLX in place | GLX best amm |
 |---|---|---|---|---|
-| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.874 (0.77-0.98) | 0.796 | 0.750 (0.73-0.77) | 0.750 |
-| the same, prefill M 1024 (14) | 0.903 (0.87-0.95) | 0.888 | 0.856 (0.80-0.96) | 0.834 |
-| L1 block-sharded in and out, ROW_MAJOR / COL_MAJOR, M 256 / 1024 (4) | 0.500 (0.33-0.66) | 0.492 | 0.612 (0.45-0.80) | 0.597 |
-| L1 width-sharded in and out (1) | 0.425 (0.42-0.42) | 0.365 | 0.518 (0.52-0.52) | 0.460 |
-| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.918 (0.83-1.15) | 0.776 | 0.745 (0.66-0.89) | 0.745 |
-| plain interleaved weights read tile by tile (ceil(N/32) % 8 != 0) (4) | 0.959 (0.88-1.01) | 0.836 | 0.938 (0.83-0.98) | 0.802 |
-| [N, K] weights with transpose_b, read in place (5) | 0.960 (0.88-1.02) | 0.819 | 0.920 (0.82-1.06) | 0.830 |
-| fused bias (ttnn.linear bias=[N]) (3) | 0.811 (0.79-0.83) | 0.807 | 0.751 (0.71-0.78) | 0.751 |
-| round 4: transpose_a (tra_) and its transpose_b-free twins (notra_) (6) | - | - | 0.804 (0.71-0.93) | 0.794 |
-| round 4: weights in L1 (interleaved, WIDTH / BLOCK_SHARDED) (4) | - | - | 0.814 (0.75-0.85) | 0.798 |
-| round 4: float32 weights (DRAM interleaved; w32ds_: tt-metal's DS layout) (4) | - | - | 0.864 (0.74-0.97) | 0.864 |
-| round 4: activations in 16x32 tiles (bf16 / bf8 / bf4; th16_bf8o_: bf8 16x32 output) (4) | - | - | 0.696 (0.69-0.70) | 0.694 |
-| round 4: sub_device_id (8 x 4 at the origin, 8 x 6 at (2, 2)) (4) | - | - | 0.938 (0.91-0.97) | 0.898 |
-| all (73) | 0.843 | 0.780 | 0.797 | 0.775 |
+| dtype pairs bf16 / bf8 / bf4 / fp32 in x out, decode M 32, DRAM io (14) | 0.770 (0.74-0.80) | 0.770 | 0.750 (0.73-0.77) | 0.750 |
+| the same, prefill M 1024 (14) | 0.910 (0.86-0.96) | 0.898 | 0.856 (0.80-0.96) | 0.834 |
+| L1 block-sharded in and out, ROW_MAJOR / COL_MAJOR, M 256 / 1024 (4) | 0.477 (0.31-0.65) | 0.468 | 0.612 (0.45-0.80) | 0.597 |
+| L1 width-sharded in and out (1) | 0.414 (0.41-0.41) | 0.348 | 0.518 (0.52-0.52) | 0.460 |
+| Llama 70B Galaxy shapes, decode bf8 and prefill (6) | 0.758 (0.67-0.90) | 0.756 | 0.745 (0.66-0.89) | 0.745 |
+| plain interleaved weights read tile by tile (ceil(N/32) % 8 != 0) (4) | 0.951 (0.86-1.00) | 0.809 | 0.938 (0.83-0.98) | 0.802 |
+| [N, K] weights with transpose_b, read in place (5) | 0.923 (0.82-1.03) | 0.831 | 0.920 (0.82-1.06) | 0.830 |
+| fused bias (ttnn.linear bias=[N]) (3) | 0.771 (0.72-0.82) | 0.765 | 0.751 (0.71-0.78) | 0.751 |
+| round 4: transpose_a (tra_) and its transpose_b-free twins (notra_) (6) | 0.808 (0.66-0.94) | 0.790 | 0.804 (0.71-0.93) | 0.794 |
+| round 4: weights in L1 (interleaved, WIDTH / BLOCK_SHARDED) (4) | 0.778 (0.69-0.89) | 0.777 | 0.814 (0.75-0.85) | 0.798 |
+| round 4: float32 weights (DRAM interleaved; w32ds_: tt-metal's DS layout) (4) | 0.900 (0.81-0.99) | 0.900 | 0.864 (0.74-0.97) | 0.864 |
+| round 4: activations in 16x32 tiles (bf16 / bf8 / bf4; th16_bf8o_: bf8 16x32 output) (4) | 0.725 (0.71-0.73) | 0.723 | 0.696 (0.69-0.70) | 0.694 |
+| round 4: sub_device_id (8 x 4 at the origin, 8 x 6 at (2, 2)) (4) | 0.928 (0.88-0.99) | 0.886 | 0.938 (0.91-0.97) | 0.898 |
+| all (73) | 0.801 | 0.780 | 0.797 | 0.775 |
 
-Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (M 32, K 7168, N 1536): in place 34.01 / strips 26.50 us vs tt 31.98 (ds r3 ci56 ibw16 acc1); QB2 l70_qkv (M 32, K 2048, N 1280): in place 13.24 / strips 8.04 us vs tt 11.55 (1d_in0 g11x4 ibw8 pcn1); QB2 trb_n2k_m32 (M 32, K 2048, N 7168): in place 42.92 / strips 34.10 us vs tt 42.18 (ds r2 ci64 ibw4 acc1). l70_qkv in place: the in-place read of 5 tile columns per bank runs 64 % slower than priced (DESIGN §4 NAT-9; ISR's reader fixes it). trb_m32 / trb_n2k_m32 in place: tt-metal's best there is DRAMSharded on its own re-laid-out [K, N] copy of the weight; against tt-metal on the same [N, K] weight automatmul is 0.85-0.89 (trb_m32) and 0.97 (QB2) / 1.04 (GLX) (trb_n2k_m32: the [N, K] matmul_block path, NAT-11), and its own re-layout (strips) 0.76-0.84. Round 4 (Galaxy): trb_m32 / trb_n2k_m32 in place are 1.06 / 1.01 only against tt-metal's DS program on its own re-laid-out [K, N] copy; on that same copy automatmul is 0.83 / 0.82 (trbds_*), on the same [N, K] weight 0.92 / 0.89.
+Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (M 32, K 7168, N 1536): in place 34.01 / strips 26.50 us vs tt 31.98 (ds r3 ci56 ibw16 acc1); QB2 trb_m32 (M 32, K 7168, N 1536): in place 32.55 / strips 26.40 us vs tt 31.69 (ds r3 ci56 ibw16 acc1); QB2 trb_n2k_m32 (M 32, K 2048, N 7168): in place 43.27 / strips 34.12 us vs tt 42.15 (ds r2 ci64 ibw4 acc1). l70_qkv in place: the in-place read of 5 tile columns per bank runs 64 % slower than priced (DESIGN §4 NAT-9; ISR's reader fixes it). trb_m32 / trb_n2k_m32 in place: tt-metal's best there is DRAMSharded on its own re-laid-out [K, N] copy of the weight; against tt-metal on the same [N, K] weight automatmul is 0.85-0.89 (trb_m32) and 0.97 (QB2) / 1.04 (GLX) (trb_n2k_m32: the [N, K] matmul_block path, NAT-11), and its own re-layout (strips) 0.76-0.84. Round 4 (Galaxy): trb_m32 / trb_n2k_m32 in place are 1.06 / 1.01 only against tt-metal's DS program on its own re-laid-out [K, N] copy; on that same copy automatmul is 0.83 / 0.82 (trbds_*), on the same [N, K] weight 0.92 / 0.89.
 
 ### Batched weights (round 3): automatmul's batched mode against tt-metal
 
