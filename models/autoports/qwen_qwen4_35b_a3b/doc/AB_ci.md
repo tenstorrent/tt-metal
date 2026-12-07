@@ -116,6 +116,8 @@ the hook's /tmp/log/smi.log (p02t02's wedge showed 4 4 3 3); p02t02 stays exclud
 in seconds with the host and the reason.
 A rejected host no longer fails the run (am 41cf39b5): the precheck prints the reason, waits 60 s, re-dispatches the same
 inputs with attempt N+1 and cancels its own run (grey); at attempt 3 it fails with "no healthy runner after 3 attempts".
+12-07 15:47Z (am 8a60630c): p02t02's name exclusion dropped (hook snapshots eth 4 4 4 4 since 14:59Z, user repairing it); the
+generic precheck decides. Put back if a job there fails at fabric init or server start.
 
 Six dry-run dispatches 15:00-15:13Z (47848487234, 47848562497, 47848649438, 47849113710, 47849188868, 47849535828)
 all landed on p02t02 / p05t05, the only idle bh-qb-ge runners then (ours held p01t03, p03t02, p04t05; p03t07, p04t07
