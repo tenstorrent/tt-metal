@@ -422,3 +422,14 @@ def test_an_isolation_unit_run_by_gate_unit_counts_at_continue(sandbox):
     assert res.verdict == "PASS", res.summary()
     assert res.reused == ["A.1#test_iso_served"], res.summary()
     assert any("2 changed function(s)" in ln and "A.1#test_iso, A.1#test_iso_served" in ln for ln in res.lines)
+
+
+def test_test_files_under_the_model_roots_need_no_reach():
+    """F346 (DeepSeek-V4.1 IL.1): a fork's unit test under ttnn/ttnn/bringup/<ns>/ is test code, not serving code."""
+    from models.demos.common.bringup.core import isolation as I
+
+    assert I.is_test_code("ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py")
+    assert I.is_test_code("models/demos/x/tt/conftest.py")
+    assert I.is_test_code("models/demos/x/tt/test_helpers.py")
+    assert not I.is_test_code("ttnn/ttnn/bringup/ds41/indexer_score/indexer_score.py")
+    assert not I.is_test_code("models/demos/x/tt/indexer.py")

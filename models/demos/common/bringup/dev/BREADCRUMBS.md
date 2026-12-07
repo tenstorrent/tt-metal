@@ -3443,3 +3443,9 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   kept, F169) and commits. defaults.yaml perf.ab_off: reuse.
   Selftest: test_perf_ab.py::test_the_off_side_is_reused_by_default_no_device_ab (the on / off report tests set
   ab_off: measure).
+
+## F346: test files under the model-code roots need no isolation reach (DeepSeek-V4.1 IL.1, 2026-12-07)
+- IL.1 (exact LoFi, bit-identical to HiFi2) passed every metric, then F339 failed its accept gate on the fork's new unit
+  test ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py: "not reached" by the isolation tests.
+  core/isolation.plan now drops test code (a tests/ folder, test_*.py, conftest.py) from the changed files it judges.
+  Selftest: test_isolation_reach.py::test_test_files_under_the_model_roots_need_no_reach.

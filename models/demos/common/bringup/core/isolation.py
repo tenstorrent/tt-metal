@@ -67,6 +67,15 @@ def model_tests(spec) -> list[str]:
     )
 
 
+def is_test_code(path: str) -> bool:
+    """F346 (DeepSeek-V4.1 IL.1, 2026-12-07): a fork's own unit test (ttnn/ttnn/bringup/<ns>/<op>/tests/unit/test_*.py)
+    sits under the model-code roots; F339 asked the isolation tests to reach it and failed a bit-identical pick's accept
+    gate. Test files are not serving code."""
+    parts = Path(path).parts
+    name = parts[-1] if parts else ""
+    return "tests" in parts or name.startswith("test_") or name == "conftest.py"
+
+
 def plan(spec, task: dict) -> dict | None:
     """What this gate must reach, or None when the rule does not apply (no model-code change, or a model without
     isolation tests yet). {"py", "native", "reach", "trace", "tests"}."""
@@ -76,7 +85,8 @@ def plan(spec, task: dict) -> dict | None:
     if not paths:
         return None
     pre = tuple(roots(spec))
-    changed = [p for p in _dirty_under(Path(spec.repo), paths) if p.startswith(pre)]
+    # F346: test code (a fork's tests/ folder, a test_*.py, conftest.py) is not serving code: nothing to reach
+    changed = [p for p in _dirty_under(Path(spec.repo), paths) if p.startswith(pre) and not is_test_code(p)]
     py = [p for p in changed if p.endswith(".py")]
     native = [p for p in changed if p.endswith(NATIVE)]
     if not py and not native:
