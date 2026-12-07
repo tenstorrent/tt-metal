@@ -663,6 +663,43 @@ class TestStage(BusbarCase):
         self.assertIn("AICLK 1350 MHz", by["busbar_numeric"].details)
 
 
+class Clock:
+    """The poll's test clock: time moves only when the poll sleeps or waits, so a busy host cannot open a gap. Another
+    holder takes the real I2C lock while ``busy(now)``, writing ``who`` into it, and the poll stops at ``until``."""
+
+    def __init__(self, busy, who: str, until: float):
+        self.now, self.busy, self.who, self.until = 0.0, busy, who, until
+        self.f = open(os.environ["HSC_I2C_LOCK"], "a+")
+        self.held = False
+        self.sleep(0)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        self.now += s
+        if self.busy(self.now) != self.held:
+            self.held = not self.held
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB if self.held else fcntl.LOCK_UN)
+            if self.held:
+                self.f.truncate(0)
+                self.f.write(f"{self.who} pid 4242\n")
+                self.f.flush()
+
+    def is_set(self) -> bool:  # the poll's stop event
+        return self.now >= self.until
+
+    def wait(self, s: float) -> bool:
+        self.sleep(s)
+        return self.is_set()
+
+    def poll(self, period: float) -> sensors.Poll:
+        poll = sensors.Poll()
+        with mock.patch.object(sensors, "time", self), mock.patch.object(captures, "time", self), self.f:
+            captures.poll_hsc(sensors.Bmc(), poll, self, period)
+        return poll
+
+
 class TestPoll(SensorCase):
     def test_busbar_judges_the_captures_poller(self):
         self.assertIs(busbar.poll_hsc, captures.poll_hsc)
@@ -670,43 +707,12 @@ class TestPoll(SensorCase):
 
     def test_poll_gets_the_lock_between_other_holders(self):
         """Others' short holds (the brick reads, another tool) delay the poll by less than a period."""
-        bmc, poll, stop = sensors.Bmc(), sensors.Poll(), threading.Event()
-        done = threading.Event()
-
-        def other():
-            while not done.is_set():
-                with bmc.locked(who="other tool"):
-                    time.sleep(0.02)  # about one ipmitool raw call
-                time.sleep(0.01)
-
-        threads = [
-            threading.Thread(target=other),
-            threading.Thread(target=captures.poll_hsc, args=(bmc, poll, stop, 0.1)),
-        ]
-        for t in threads:
-            t.start()
-        time.sleep(1.0)
-        stop.set()
-        done.set()
-        for t in threads:
-            t.join(5)
+        poll = Clock(lambda t: round(t * 1000) % 30 < 20, "other tool", 1.0).poll(0.1)  # 20 ms holds, 10 ms apart
         self.assertEqual(poll.gaps, [])
         self.assertTrue(poll.steps["start"].peak_a)
 
     def test_a_long_hold_is_logged_naming_its_holder(self):
-        bmc, poll, stop = sensors.Bmc(), sensors.Poll(), threading.Event()
-        lock = os.environ["HSC_I2C_LOCK"]
-        poller = threading.Thread(target=captures.poll_hsc, args=(bmc, poll, stop, 0.05))
-        with open(lock, "a+") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            f.truncate(0)
-            f.write("caller pid 4242\n")
-            f.flush()
-            poller.start()
-            time.sleep(0.5)
-        time.sleep(0.3)
-        stop.set()
-        poller.join(5)
+        poll = Clock(lambda t: t < 0.5, "caller", 0.8).poll(0.05)
         self.assertTrue(poll.gaps)
         self.assertIn("caller pid 4242", poll.gaps[0])
 
