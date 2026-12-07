@@ -1,6 +1,6 @@
 # Task 1429 notes (fast HyperFlow for streaming)
 
-State at 11:00 PST 2026-12-07 (run 5256). Hand-off stays `no_push`: the branch holds notes and one code commit,
+State at 10:55 PST 2026-12-07 (run 5256). Hand-off stays `no_push`: the branch holds notes and one code commit,
 373ce7eeb9fa (a 7-step HyperFlow request = B6's six forwards), which is NOT to push (B6 does not hold; coordinator
 09:15 PST). Drivers live in the project root, `tt-project/t1429/` (last commit there: da33257e3882).
 
@@ -15,7 +15,7 @@ State at 11:00 PST 2026-12-07 (run 5256). Hand-off stays `no_push`: the branch h
 ## Done
 - Rows posted: S, arms (1-3/n), wave 2, wave 3 (1/2, 2/2), B6, wave 4 (1/2, 2/2), the Flash reuse note (10:21 PST).
   Tables: `/home/smarton/fasth3/private/fast-hyperflow/ROWS-arms.txt` (PARTs 1-7), `FLASH-REUSE.txt`, and the final
-  ranked table `/home/smarton/fasth3/private/fast-hyperflow/RANKED.txt` (written 10:58 PST; its last block waits for
+  ranked table `/home/smarton/fasth3/private/fast-hyperflow/RANKED.txt` (written 10:51 PST; its last block waits for
   the tracking-shot first + last rows).
 - Finding: no arm inside 8.0 s holds (R2 7.34 s broken; F31 7.52 s flicker +58 % | +79 %; C31 7.93 s; E31 7.21 s).
   Served (22.5-22.7 s) is the only arm holding both scenes. Closest: R5 15.0 s, B6 17.5 s, C62 12.9 s.
