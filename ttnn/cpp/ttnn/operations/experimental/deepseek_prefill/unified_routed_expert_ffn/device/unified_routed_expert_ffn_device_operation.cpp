@@ -54,10 +54,17 @@ void validate_compute_kernel_config(const std::optional<ttnn::DeviceComputeKerne
     if (!config.has_value()) {
         return;
     }
-    TT_FATAL(
-        config->math_fidelity == tt::tt_metal::MathFidelity::LoFi,
-        "unified_routed_expert_ffn runs at LoFi only; pass math_fidelity=LoFi");
-    TT_FATAL(!config->fp32_dest_acc_en, "unified_routed_expert_ffn needs fp32_dest_acc_en=False (bf16 DEST)");
+    if (config->fp32_dest_acc_en) {
+        TT_FATAL(
+            config->math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ||
+                config->math_fidelity == tt::tt_metal::MathFidelity::HiFi4,
+            "unified_routed_expert_ffn with fp32_dest_acc_en=True runs at HiFi2 or HiFi4");
+    } else {
+        TT_FATAL(
+            config->math_fidelity == tt::tt_metal::MathFidelity::LoFi,
+            "unified_routed_expert_ffn with bf16 DEST runs at LoFi only; pass math_fidelity=LoFi, or "
+            "fp32_dest_acc_en=True with HiFi2 / HiFi4");
+    }
     TT_FATAL(!config->math_approx_mode, "unified_routed_expert_ffn needs math_approx_mode=False");
 }
 }  // namespace
@@ -544,7 +551,10 @@ ttnn::Tensor unified_routed_expert_moe(
             .x_indexed = x_row_index.has_value(),
             .output_row_major = output.layout() == tt::tt_metal::Layout::ROW_MAJOR,
             .zero_output_row = zero_output_row,
-            .weights_tile_transposed = weights_tile_transposed},
+            .weights_tile_transposed = weights_tile_transposed,
+            .fp32_dest_acc_en = compute_kernel_config.has_value() && compute_kernel_config->fp32_dest_acc_en,
+            .math_fidelity = compute_kernel_config.has_value() ? compute_kernel_config->math_fidelity
+                                                               : tt::tt_metal::MathFidelity::LoFi},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,
