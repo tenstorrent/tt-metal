@@ -47,7 +47,7 @@ chips instead and is also the fallback if the probe fails.
 # 1. Build tt-metal from this branch and create the venv
 git clone -b sdawle/pi05_tiny_tile_integration --recurse-submodules https://github.com/tenstorrent/tt-metal.git
 cd tt-metal
-./install_dependencies.sh        # needs sudo
+sudo ./install_dependencies.sh   # must run as root
 ./build_metal.sh
 ./create_venv.sh                 # creates python_env/ (uv-managed)
 export TT_METAL_HOME=$PWD PYTHONPATH=$PWD
@@ -172,7 +172,7 @@ uv pip install "robosuite==1.4.0" "mujoco==3.2.3" bddl easydict cloudpickle gym 
 uv pip install --no-deps -e $PI05_SIM/libero_repo
 
 # 4. LIBERO's first import asks a Y/N question on stdin; answer it once (writes ~/.libero/config.yaml)
-echo n | python_env/bin/python -c "import libero.libero"
+echo n | PYTHONPATH=$PWD:$PI05_SIM/libero_repo python_env/bin/python -c "import libero.libero"
 ```
 
 ### Run
