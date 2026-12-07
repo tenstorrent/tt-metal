@@ -1418,7 +1418,7 @@ Where K and N are height and width of the weight tensor, DF is the data format m
 
 ##### 3.3.10 Exemplary parallelization scheme: Llama3
 
-For our [Llama3 family of models](/../../models/tt_transformers) we are using the following sharding schemes in our multi-device architectures:
+For our [Llama3 family of models](../../models/ttt_compat) we are using the following sharding schemes in our multi-device architectures:
 
 | Matmul            | N300            | T3000           | TG              |
 |-------------------|-----------------|-----------------|-----------------|
