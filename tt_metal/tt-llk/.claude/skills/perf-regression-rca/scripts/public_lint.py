@@ -24,7 +24,7 @@ RULES = [
     ("internal page", r"atlassian\.net|confluence"),
     (
         "microarchitecture detail",
-        r"\b(icache|instruction cache|branch predictor|predictor|BTB|LFSR|arbiter|crossbar|round[- ]robin|ptr_reg)\b",
+        r"\b(icaches?|instruction caches?|BTBs?|LFSRs?|arbiters?|crossbars?|round[- ]robin|ptr_reg)\b",
     ),
 ]
 
@@ -32,13 +32,14 @@ RULES = [
 CASELESS = ("simulator internals", "internal page", "microarchitecture detail")
 
 
+# Links that are public by definition; every other URL is checked like text.
+PUBLIC_URL = r"https://github\.com/tenstorrent/[^\s)>\]]*"
+
+
 def main():
-    text = open(sys.argv[1]).read()
-    text = re.sub(
-        r"https?://\S+",
-        lambda m: "" if "atlassian" not in m.group(0) else m.group(0),
-        text,
-    )
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    text = re.sub(PUBLIC_URL, "", open(sys.argv[1]).read())
     hits = []
     for n, line in enumerate(text.splitlines(), 1):
         for name, rx in RULES:
