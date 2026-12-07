@@ -219,12 +219,12 @@ inline void alt_pack_tile([[maybe_unused]] const std::uint32_t fmt, const std::u
 
 // llk_pack_block's form for the first block after a reconfigure, as it takes it in this kernel (LoFi, no matmul init, no
 // unpack to DEST): the effective forms after the form cells and the masks, not the raw llk_pack_reconf_form rows, for the pair
-// formats. Columns: half sync 16 and 32 bit DEST, full sync 16 and 32 bit.
+// formats; pinned against the form logic by test_pack_block_form.py. Columns: half sync 16 and 32 bit DEST, full sync 16 and 32 bit.
 constexpr char alt_reconf_form[2][3][4][17] = {
     {
         {"TTBTBTBTBBBBBBBB", "TTBTBBBBBBBBBBBB", "TTBBBBBBBBBBBBBB", "TTBBBBBBBBBBBBBB"}, // Bfp8_b
         {"TBBTBBBTBBBBBBBB", "TBBTBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB"}, // Float32
-        {"TBBBBTBTBBBBBBBB", "TBBBBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB"}, // Float16_b
+        {"TBBBBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB", "TBBBBBBBBBBBBBBB"}, // Float16_b
     },
     {
         {"TTBTBTBTBBBBBBBB", "TTBBBBBBBBBBBBBB", "TTBBBBBBBBBBBBBB", "TTTTBBBBBBBBBBBB"}, // Bfp8_b
