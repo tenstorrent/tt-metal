@@ -23,7 +23,8 @@ says what it rests on.
   most: −152 and −106 µs).
 - **The full-layer table (claim a) is not measured at the planned n ≥ 3** (round 1 only; rounds 2–3 follow in a
   separate commit). In round 1, one cell reproduces: K3.1 L11 256K traced, −104 µs ours against −103 µs his, with
-  ranges apart. No cell contradicts the owner beyond the stated spread (40 µs traced, 126 µs untraced).
+  ranges apart. Two cells have the opposite sign at the 40 µs traced threshold: K3.1 L31 512K traced and GLM 256K
+  traced, ±41 µs, n=1. No cell contradicts the owner clearly beyond the stated spread (40 µs traced, 126 µs untraced).
 - **Follow-ups, on the owner's prompt** (one prompt, see Not validated):
   - .19 (BS 10): close. BS 10 is clearly better than 11 on the 3 GLM cases; BS 7–8 were not tested.
   - .13 (ring 8): close. K3.1 now stages by default, and staged ring 4 is no better than 8. Ring 3 and the unstaged
@@ -31,11 +32,13 @@ says what it rests on.
   - .11 (sample array): close as **not needed**. The PR keeps total samples at 480, and the local-memory bound that
     .11 targets remains.
   - .20 (mla.py reservation): close. It frees 49,152 B (the owner says +94,464 B, which includes the missing
-    `l1_small_size`), equal to .20's measured hole. Its value is 18 µs against main's plan at the same free L1, and
-    60 µs against the PR's own planner without it.
+    `l1_small_size`), equal to .20's measured hole. Given the PR's other changes, the reservation is worth 60 µs at K3.1
+    L11 64K (467 → 407). Without it, those other changes are 42 µs slower than main at the same free L1. We infer
+    this is mostly the planner; that inference was handed to .18. Net: the PR gains 18 µs at a matched harness.
 - **New observation (not in scope here):** at main's free L1 (1,123,456 B), the PR's planner picks a 4-slab FIFO with
-  37 blocks. That runs 42 µs slower than main's planner, which picks 8 slabs and 7 blocks. Proposed to the
-  orchestrator as input to .18.
+  37 blocks. That runs 42 µs slower than main, whose planner picks 8 slabs and 7 blocks. We infer that the planner
+  causes most of the gap; BS, samples and ring were not varied at that free L1. Proposed to the orchestrator as input to
+  .18.
 
 ## Method
 
@@ -202,7 +205,9 @@ his.
 **Verdict (a): not measured at the planned n ≥ 3 (round 1 only).**
 
 - One cell reproduces: K3.1 L11 256K traced (−104 µs ours against −103 µs his, n=2, ranges apart).
-- No cell contradicts the owner beyond the stated spread (40 µs traced, 126 µs untraced).
+- Two cells have the opposite sign at the 40 µs traced threshold: K3.1 L31 512K traced (+41 µs against −105) and
+  GLM 256K traced (−41 µs against +17), both n=1. No cell contradicts the owner clearly beyond the stated spread
+  (40 µs traced, 126 µs untraced).
 - Rounds 2–3 of the two table jobs (4 lock acquisitions, about 17 lock-minutes) are running; their result replaces this
   table in a separate commit.
 
@@ -293,18 +298,27 @@ Reproduced: ring 4 is no better at 64K and 17 µs worse at 512K.
 - **Plan:**
   - Off: k_slabs 4, stage_pages 320, 37 blocks.
   - On: k_slabs 8, stage_pages 192, 22 blocks at 64K/128K; k_slabs 4, stage_pages 384, 44 blocks at 256K+.
-- **Time:** at K3.1 L11 64K the 60 µs (PR − v-nores) splits in two parts:
-  - The reservation's own value is **18 µs**: main's plan at 1,123,456 B gives 425 µs, and the PR at 1,172,608 B
-    gives 407 µs.
-  - The other **42 µs** come from the PR's planner choosing a worse plan at the lower free L1. v-nores gives 467 µs
-    against main's 425 at the same free L1.
+- **Time:** at K3.1 L11 64K the three measured points are:
+  - main, 1,123,456 B: 425 µs;
+  - v-nores, the PR without the reservation, at the same 1,123,456 B: 467 µs;
+  - PR, 1,172,608 B: 407 µs.
+
+  They give three differences:
+  - **The reservation, with everything else in the PR fixed:** PR − v-nores = 407 − 467 = **−60 µs**.
+  - **The PR's other changes at main's free L1:** v-nores − main = 467 − 425 = **+42 µs**. These are the planner,
+    BS 10, samples 32/8 and ring 8. We attribute the 42 µs mostly to the planner, which picks 4 slabs / 37 blocks
+    against main's 8 / 7. That is an inference, not a measurement: v-bs11, v-ring4 and v-samp4x16 each differ from
+    the PR by ≤ 4 µs, but they were measured at the PR's free L1, not at 1,123,456 B.
+  - **Net:** −60 + 42 = **−18 µs**, the PR's whole gain over main at a matched harness (425 → 407). This is not the
+    reservation's value alone.
   - Across the cases, PR − v-nores is 54–60 µs at 64K/128K and nothing measurable at 256K (+4.4 µs, at the spread).
 - **Hole match:** the measured reservation gain equals .20's measured hole on both models. On K3.1 the gain is
   1,172,608 − 1,123,456 = 49,152 B. On GLM, PR − main is 1,265,024 − 1,219,968 = 45,056 B, and .20's GLM hole is
   45,056 B. On GLM this is PR vs main, not a v-nores run; the reservation is the only change in free L1 between them,
   because K3.1's v-nores equals main's free L1 exactly.
 - **Planner observation:** at the same free L1 (1,123,456 B), v-nores (the PR's planner: 4 slabs, 37 blocks, 467 µs)
-  is 42 µs slower than main (main's planner: 8 slabs, 7 blocks, 425 µs) at K3.1 L11 64K. Observed, not understood.
+  is 42 µs slower than main (main's planner: 8 slabs, 7 blocks, 425 µs) at K3.1 L11 64K. The gap is observed; that the
+  planner causes it is an inference, and why is not understood.
   It is outside this item's scope and was reported to the orchestrator.
 
 ### Claim (d): .11, SAMPLES 32 / stride 8
@@ -341,7 +355,7 @@ The limit is 8 KiB, with a 256 B minimum stack.
 | .19 small blocks (BS 10) | **close** | Clearly beyond the spread on the 3 GLM cases: −14.7, −32.1, −12.3 µs against the owner's −14, −12, −5. On K3.1 the differences (+4.4, −5.2, −3.5 µs) are between n=1 values, at the spread. BS 9 gains nothing (within 2.4 µs). BS 7–8, which are in .19's scope, were not tested. The owner's bound is unchanged: MAX_BLOCKS cannot grow because the reader's local memory is full. |
 | .11 sample array (32/8) | **close as not needed** | .11 reads "Do only if oqie.8 selects SAMPLES>25 or stride<4"; nothing selected that. The PR keeps total samples at 480 (32 × stride 8, against 16 × stride 4 on main), builds and runs, with 544 B reader headroom. 8/32 vs 4/16 is within ±4.5 µs. The owner measured ≤ 49% vs ~40% hit with 8× samples. The local-memory bound remains (about 22–25 samples per sampler at stride 4); it is not resolved upstream. |
 | .13 trid ring per grid (8) | **close** | K3.1 now stages by default (stage_pages > 0 in every K3.1 plan). Staged, ring 4 is no better than 8 at 64K and 17 µs worse at K3.1 L31 512K. .13's finding was ring 3–4 on unstaged K3.1. Ring 3, and the unstaged case, were not measured. |
-| .20 L1 hole (mla.py reservation) | **close, with the number corrected** | Frees 49,152 B on K3.1, equal to .20's hole; on GLM, PR − main is 45,056 B, also equal to .20's hole. Not 94,464 B: the owner's baseline included the missing `l1_small_size`. Worth 18 µs against main's plan at the same free L1. PR − v-nores is 54–60 µs at K3.1 64K/128K, of which 42 µs is the PR planner's choice without the reservation, and 0 at 256K. |
+| .20 L1 hole (mla.py reservation) | **close, with the number corrected** | Frees 49,152 B on K3.1, equal to .20's hole; on GLM, PR − main is 45,056 B, also equal to .20's hole. Not 94,464 B: the owner's baseline included the missing `l1_small_size`. The reservation is worth 54–60 µs (PR − v-nores) at K3.1 64K/128K given the PR's other changes, and 0 at 256K. Without it, those changes are 42 µs slower than main at the same free L1 (K3.1 L11 64K); we infer this is mostly the planner, handed to .18. The PR's net gain at a matched harness is 18 µs. |
 
 The planner observation (v-nores vs main at equal free L1) and the claim-(a) layer cells are not grounds to reopen
 these four items. They concern the plan chooser (.18) and the layer table, and were handed to the orchestrator.
