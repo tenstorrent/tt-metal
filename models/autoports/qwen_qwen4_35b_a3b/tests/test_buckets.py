@@ -120,7 +120,7 @@ def main():
     ap.add_argument("--hyst", type=int, default=4)
     ap.add_argument("--tie", type=float, default=0.1)
     ap.add_argument("--nvb", type=int, default=64)
-    ap.add_argument("--cases", default="fixed,down,up,pup,speed")
+    ap.add_argument("--cases", default="fixed,down,up,pup,speed,switch")
     a = ap.parse_args()
     cases = a.cases.split(",")
     idx = json.load(open(f"{GROOT}/decode_P3000_T8/index.json"))
@@ -237,6 +237,34 @@ def main():
                 ms = 1e3 * speed(gen, bk, ra, fa, PA)
                 print(f"[buckets] speed bucket {bk}: {ms:.2f} ms/step ({1e3 / ms:.1f} tok/s, one active row)")
                 res[f"ms_b{bk}"] = ms
+        if "switch" in cases:  # switch cost, zeros uploaded vs scratch only allocated (QWEN4_RESTORE_NOZERO)
+            for nz in ("0", "1"):
+                os.environ["QWEN4_RESTORE_NOZERO"] = nz
+                ts = {}
+                for _ in range(3):
+                    for bk in bks[:-1] + [top]:
+                        t0 = time.time()
+                        gen._switch(bk, True)
+                        ts.setdefault(bk, []).append(1e3 * (time.time() - t0))
+                print(f"[buckets] switch NOZERO={nz}: ms to bucket " + ", ".join(
+                    f"{bk}: {min(v):.0f}-{max(v):.0f}" for bk, v in ts.items()))  # fmt: skip
+                res[f"switch_ms_nz{nz}"] = ts
+                if nz == "1":  # tokens after switches that allocated the scratch without zeros
+                    for bk in bks[:-1]:
+                        restore(gen, 0, ra, PA, ids_a)
+                        gen.hyst = 1
+                        t, l_ = run(gen, bk, {0: (ra, fa, PA)}, a.steps)
+                        ok = t[0] == ref_t[bk]
+                        print(f"[buckets] NOZERO bucket {bk} == fixed: {ok}")
+                        if not ok:
+                            fails.append(f"NOZERO bucket {bk} tokens differ")
+                        restore(gen, 0, ra, PA, ids_a)
+                        t, l_ = run(gen, top, {0: (ra, fa, PA)}, a.steps)
+                        ok = t[0] == ref_t[top]
+                        print(f"[buckets] NOZERO bucket {top} after {bk} == fixed: {ok}")
+                        if not ok:
+                            fails.append(f"NOZERO bucket {top} tokens differ")
+            os.environ["QWEN4_RESTORE_NOZERO"] = "0"
         print(f"[buckets] timing {gen.timing}")
         print("[buckets] RESULT " + json.dumps(res, default=str))
     finally:
