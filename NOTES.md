@@ -1,8 +1,8 @@
 # Task 1429 notes (fast HyperFlow for streaming)
 
-State at 06:40 PST 2026-12-07 (run 5196). No code change on the task branch (notes and drivers only: `no_push`).
+State at 06:50 PST 2026-12-07 (run 5196). No code change on the task branch (notes and drivers only: `no_push`).
 Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-opt: 7b1e481e79b9 wave-3 arms,
-10f780ab536b wave-3 waiter, plan and post step).
+10f780ab536b wave-3 waiter, plan and post step; aca28ac6696d, 045a4f966953, faeb7b3ed9e8 plan lines).
 
 ## Done
 - RULE: `/home/smarton/fasth3/private/fast-hyperflow/RULE.txt` (never edit).
@@ -28,6 +28,12 @@ Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-op
   diff videos say nothing there; crops `post/crops/hffm1-t-s44-{centre,left,right,ground}.jpg`: C31 and C32 are
   softer and mottled in the first second (frames 8, 24), C41 and C42 close to S. Cadence 8-frame beat: S x1.02,
   C31 x1.09, C32 x1.10, C41 and C42 x1.12, C62 x1.02 (`post/cadence/hffm1-*.txt`).
+- `ROWS fast-hyperflow arms (3/n)` sent 06:41 PST (1,082 characters; PART 3 of ROWS-arms.txt): the motion scene.
+  Blink at the chunk join (frames 112-128, max/median step): S 1.13, C31 1.32, C32 1.32, C41 1.28, C42 1.29,
+  C62 1.09. C41 first clip 7.72 s, warm repeat 8.12 s (hand-over forward 2.81 / 3.24 s). Line 3 and PSNR against S
+  say nothing on this scene for small-first arms (they paint another scene; PSNR 13.3-14.4 dB). The arm set
+  "arms" has its 3 parts: the next rows go out under a new arm-set name (e.g. `ROWS fast-hyperflow wave 2 (1/2)`).
+- Obligation o569 progress recorded 06:42 PST (the 06:29 PST record's text says "06:37 PST": wrong stamp).
 
 ## In flight (blx04 broker; each chain = one 600 s preemptable job; 6 of 14 jobs used)
 - chain hffe6 -> job 550: stream clip, hedgehog, seed 44: S, H32, C33, K32, C22, E31, E32, E22, E33, E42 (+ repeats).
@@ -41,8 +47,16 @@ Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-op
   hffm3 (motion scene) when `hffm2.done` exists; plans are read at that moment from
   `tt-project/t1429/wave3.plan` (delete a line there to cancel that chain), max 1 job each. Detached `post3`
   runs `after1429.sh hffe7 hffm3` once post2 has ended. Risk to judge on crops: a refine from 0.068 is weak,
-  so these arms may show the blur the user rejected.
-- Job count: 6 used + wave 3 (2) + follow-ups of wave 2 (0-3) = 8-11 of 14; keep 2 for seeds 42 and 43.
+  so these arms may show the blur the user rejected. hffe7 also holds one C41 clip on the still scene (optional);
+  hffm3 also holds B6 (+ warm repeat) and B5 on the motion scene (optional), which B6 needs before it can go to
+  serving as a candidate.
+- Seeds chain hffs1 (stream hedgehog, seeds 42 and 43: S, B6, B5; optional B6 warm repeat and the start-picture
+  clip of S, B6, B5 at seed 44): detached `w3s` starts it when `hffa1.done` exists; detached `post4` runs
+  `after1429.sh hffs1` once post3 has ended.
+- Job count: 6 used + wave 3 (2) + seeds (1) + follow-ups of wave 2 (0-3) = 9-12 of 14; 2-5 left for seeds 42 and
+  43 of any wave-2 or wave-3 arm that holds.
+- Broker line at 06:43 PST: job 540 (another tenant, 25 min) running, 7 jobs ahead of 550. Expected: 550 starts
+  about 07:50 PST, wave 2 read by about 08:40 PST, wave 3 and the seeds chain about 09:30-10:30 PST.
 
 ## Next step at the wake
 1. `tail -c 3000 /home/smarton/fasth3/data/t1429/post/TABLE.txt` (sections per chain); per-clip records
@@ -57,4 +71,4 @@ Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-op
    `fasth3-score --list` for arms that hold lines 1-5. A candidate goes to sulphur only with the motion scene
    beside the hedgehog (B6 and B5 have no motion clip yet: add them to a job). If nothing under 8.0 s holds,
    say so with the numbers and name the closest arm.
-6. `ttp obligation progress o569` every 2 h (last about 06:29 PST); receipt when the ranking is complete.
+6. `ttp obligation progress o569` every 2 h (last 06:42 PST); receipt when the ranking is complete.
