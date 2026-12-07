@@ -161,6 +161,12 @@ CASES = [
     BlockCase("kimi_k3", "xy4-sp1", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
     BlockCase("kimi_k3", "xy4-sp1", 10240),
     BlockCase("kimi_k3_1", "xy4-sp1", 2560),
+    # Mistral Large 4 on its 4x4 tray-half stage (SP on the axis-0 line, TP on the axis-1 ring; 8 routed experts a
+    # chip): the softmax router and I 6144 at H 6144 - one 2,560-token chunk as GLM-5.3's 4x4 stage runs, a partial
+    # chunk resumed mid-slab, and two chunks' tokens in one forward
+    BlockCase("mistral_large_4", "4x4-sp0", 2560),
+    BlockCase("mistral_large_4", "4x4-sp0", 2560, pad=(2560, 2560 + 1600)),
+    BlockCase("mistral_large_4", "4x4-sp0", 5120),
 ]
 
 
@@ -407,6 +413,7 @@ BLOCK_US = {
     "kimi_k3-xy4-sp1-5120": (695.5, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (693.8, 209.0, 2432.6, 219.0),
     "kimi_k3_1-xy4-sp1-2560": (394.5, 115.4, 2308.5, 126.4),
+    "mistral_large_4-4x4-sp0-2560": (284.0, 143.2, 1287.4, 63.5),  # (the mean of two local runs)
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
@@ -556,12 +563,14 @@ LANDING_CHUNKS = {
     "kimi_k3": (2560, 5120, 7680, 10240),
     "dsv41_flash": (2560, 5120, 7680, 10240),
     "minimax_m3": (2048, 2560, 4096, 5120, 7680, 10240),
+    "mistral_large_4": (2560, 5120, 7680, 10240),
 }
 LANDING_MESHES = {
     "glm53": ("8x4", "4x4-y", "4x4-sp1"),
     "kimi_k3": ("8x4", "4x4-y", "4x4-sp1"),
     "dsv41_flash": ("8x4", "4x4-y", "4x4-sp1"),
     "minimax_m3": ("8x4", "4x4-y", "4x4-sp1", "2x4", "4x2"),
+    "mistral_large_4": ("8x4", "4x4-sp0"),
 }
 
 

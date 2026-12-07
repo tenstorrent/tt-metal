@@ -60,6 +60,23 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
     ROUTED_EXPERT_ACTIVATION = "swigluoai"
 
 
+class MistralLarge4BlockConfig:
+    """Mistral Large 4's MoE as the block runs it (the checkpoint's config.json / params.json "moe"; HF
+    modeling_mistral_large4.py MistralLarge4TextTopkRouter / Experts / MoE): 128 routed experts, top-4 of the softmax
+    over every expert's fp32 logit (one group), the picks' scores renormalized x 1.0, no score correction bias; the
+    routed experts and the one shared expert I 6144 at H 6144, SiLU-GLU. The combine's rows split as GLM-5.3's, whose
+    path the model follows (same H: 6208 B a packet). Synthetic weights only."""
+
+    NUM_ROUTED_EXPERTS = 128
+    NUM_EXPERTS_PER_TOKEN = 4
+    EMB_SIZE = 6144
+    MOE_INTERMEDIATE_SIZE = 6144
+    NUM_SHARED_EXPERTS = 1
+    ROUTE_SCALE = 1.0
+    SCORE_FUNC = "softmax"
+    MOE_BLOCK_SPLIT_ROWS = 1
+
+
 def _bf16_experts(n, hidden, inter, g):
     """n experts, bf16, 1/sqrt(fan-in) (test_prefill_block's random MoE weights)."""
     hs, ds = hidden**-0.5, inter**-0.5
@@ -227,6 +244,52 @@ def _m3_reference(x, sd):
     return acc + glu(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
 
 
+ML4_GATE_SCALE = 3.0  # (the random router's logits: std 3 - softmax weights from one-hot-like to spread)
+
+
+def _ml4_weights(chips):
+    """Random bf16 weights; the routed experts one chip's worth repeated on every chip, as K3's (128 distinct experts of
+    3 x 6144 x 6144 would take the host ~29 GB); the router has no bias, its rows scaled so the tokens' softmax weights
+    range from nearly one-hot to spread over the picks."""
+    K = MistralLarge4BlockConfig
+    g = torch.Generator().manual_seed(17)
+    E, H = K.NUM_ROUTED_EXPERTS, K.EMB_SIZE
+    epc = E // chips
+    gate = {"weight": (torch.randn(E, H, generator=g) * (ML4_GATE_SCALE * H**-0.5)).to(torch.bfloat16)}
+    pool = _bf16_experts(epc, H, K.MOE_INTERMEDIATE_SIZE, g)
+    shared = _bf16_experts(1, H, K.MOE_INTERMEDIATE_SIZE * K.NUM_SHARED_EXPERTS, g)[0]
+    return {
+        "gate_weights": gate,
+        "routed_expert_weights": [pool[e % epc] for e in range(E)],
+        "shared_expert_weights": shared,
+    }
+
+
+def _ml4_reference(x, sd):
+    """Mistral Large 4's MoE in fp32, written from HF's modeling_mistral_large4.py (not from the block): the router -
+    scores = softmax(logits) over all experts (n_group 1: the group mask keeps every expert), top-4 of the scores,
+    weights = the picks' scores / (their sum + 1e-20) x routed_scaling_factor; the experts - down(silu(gate(x)) * up(x))
+    weighted and summed per token; plus the shared expert (the same MLP) on every token."""
+    K = MistralLarge4BlockConfig
+    gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd["shared_expert_weights"]
+    x = x.float()
+    scores = torch.nn.functional.linear(x, gate["weight"].float()).softmax(-1)
+    ids = torch.topk(scores, k=K.NUM_EXPERTS_PER_TOKEN, dim=-1, sorted=False)[1]
+    w = scores.gather(1, ids)
+    w = w / (w.sum(dim=-1, keepdim=True) + 1e-20) * K.ROUTE_SCALE
+
+    def mlp(p, v):
+        return (torch.nn.functional.silu(v @ p["gate_proj"].float().T) * (v @ p["up_proj"].float().T)) @ p[
+            "down_proj"
+        ].float().T
+
+    acc = torch.zeros_like(x)
+    for e in torch.unique(ids).tolist():
+        tok, kk = (ids == e).nonzero(as_tuple=True)
+        acc.index_add_(0, tok, mlp(routed[e], x[tok]) * w[tok, kk, None])
+    return acc + mlp(shared, x)
+
+
 # The last seeded state dict built, by (model, chips): GLM-5.3's 256 distinct experts take ~65 s of host randn, so the
 # cases of one process share it. Read-only after it is built: the adapter and the host references only read it.
 _STATE_DICT_CACHE: dict = {}
@@ -277,6 +340,7 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
+    "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4BlockConfig, _ml4_weights, _ml4_reference, pcc=0.98),
 }
 
 
@@ -293,6 +357,9 @@ MESHES = {  # id -> (mesh shape, device params maker, requires_mesh_topology's t
     # TT_MESH_GRAPH_DESC_PATH = experimental_descriptors/single_bh_galaxy_tray_half_sp1_graph_descriptor.textproto and
     # TT_VISIBLE_DEVICES = the half's 16 chips, gen_pipeline_binding.py --layout 4x4) - the block on the transposed mesh
     "4x4-sp1": ((4, 4), torus_x_device_params, "mesh-4x4"),
+    # The same tray half ([LINE, RING], the same descriptor and devices) with SP on the axis-0 line and TP on the axis-1
+    # ring: the 4x4 stage as the manifests now run it (PREFILL_SP_AXIS 0) - the block on the mesh as it is
+    "4x4-sp0": ((4, 4), torus_x_device_params, "mesh-4x4"),
     # The [RING, RING] 4x4 prefill stage: the sub-torus carve of one Galaxy (single_bh_galaxy_subtorus_xy4 descriptor, run
     # by run_subtorus_4x4_tests.sh), both axes rings, SP on the axis-1 ring and TP on the axis-0 ring
     "xy4-sp1": ((4, 4), torus_xy_device_params, "mesh-4x4"),
