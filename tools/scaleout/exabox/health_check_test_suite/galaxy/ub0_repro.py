@@ -11,11 +11,9 @@ A sysfs watchdog logs the first chip(s) lost with PCI address and tray, then exi
 (closing the device after a drop only hangs). Needs only tt-metal's python_env (ttnn, tt_umd) and sysfs.
 
 Before any load a preflight checks that all 32 chips of the 4 trays are enumerated and answer, and refuses (exit 2)
-otherwise: it never loads a galaxy with a tray missing. It logs KMD, firmware and BIOS versions
-and how cold the box is (a trip needs a cold start: the first open after a chassis power cycle, or >= 30 min with
-no process on the device), and warns loudly when the cold state is not confirmed.
+otherwise: it never loads a galaxy with a tray missing. It logs KMD, firmware and BIOS versions.
 
---load ub0: set_fabric_config(FABRIC_1D_RING) before the open, so the open starts the fabric
+The load: set_fabric_config(FABRIC_1D_RING) before the open, so the open starts the fabric
 routers on the ethernet cores and they stay up for the whole run, but no CCL op is ever issued: the burst is bf16
 matmuls only (2048x8192 @ 8192x16384, replicated, all 32 chips). It is "fabric up and idle + matmul".
 The result JSON's "traffic" block says what ran.
@@ -50,20 +48,12 @@ EXIT_HELP = """exit codes:
 The verdict, the first lost chip, timings, a clock/power summary and versions go to the --result JSON on every exit."""
 
 TRAYS, CHIPS_PER_TRAY = 4, 8
-CPLD_BUS = {1: 0x11, 2: 0x13, 3: 0x0D, 4: 0x0F}  # tray -> in-band tray CPLD I2C bus (addr 0x80); UBB0 0x11 and
-#                                                      UBB1 0x13 seen in drops, UBB2 0x0D, UBB3 0x0F
-CPLD_REGS = ("1e", "19")  # 0x1E alive byte (ff healthy, 00 dead), 0x19 VR power good (ff)
 LOSS_CAPTURE_MAX_S = 90  # on_loss captures (lspci), each bounded by a timeout
 TEARDOWN_MAX_S = 60  # clean-exit tt-metal teardown deadline
 LOST_AICLK = 100000  # tt_aiclk reads 0xFFFFFFFF (or fails) once a chip is gone
 IDLE_MHZ = 800  # cold idle AICLK; > 800 means the device ran recently
-COLD_S = 1800  # 30 min with no process on the device
 # no args; at a normal exit tt-metal's atexit ~Cluster -> UMD LocalChip::close_device -> BlackholeDeviceFirmware::
 MSG_AICLK_GO_LONG_IDLE = 0x54  # set_clock_state(IDLE) sends it
-# per-load settings: the 4x8 mesh, the 2048x8192 @ 8192x16384 bf16 matmul, a 30 s burst
-LOADS = {
-    "ub0": dict(m=2048, k=8192, n=16384, topo="ring", mesh="4x8"),
-}
 # sysfs and /dev roots
 SYS = "/sys"
 DEV = "/dev/tenstorrent"
@@ -256,7 +246,7 @@ def port_dir(rp, known):
 
 def aer_rose(now, pre):
     """AER counters of the port that are higher than at the start of the run. A port with no baseline (pre is None)
-    is unknown: no rise, so the loss is not a CHIP_HANG."""
+    is unknown: no rise."""
     if pre is None:
         return {}
     out = {}
@@ -268,68 +258,26 @@ def aer_rose(now, pre):
     return out
 
 
-def classify_loss(lost, ids, cpld, new_sel, sel_read, mmio, aer_up, lost_ports=None):
-    """CHIP_HANG, DROP or UNKNOWN. CHIP_HANG only when every sign of a single-chip
-    PCIe hang is there and nothing points at power: a UMD MMIO timeout, AER counters up on every lost chip's root
-    port, every tray CPLD alive (each lost tray reads ff/ff on reg 0x1E/0x19, no readable tray reads otherwise), the
-    SEL read both before the run and after the loss with no new FRB on a lost chip's UBB, and no whole tray lost.
-    DROP only when the evidence shows power or PCIe gone: a whole tray lost, a lost tray's CPLD reg 0x1E/0x19 read
-    not ff, or a new FRB on a lost chip's UBB. Everything else (an unread CPLD or SEL, no SEL baseline, a lost chip's
-    root port unknown or without an AER rise) is UNKNOWN: a chip that stopped answering is never called a drop for
-    want of a BMC read. All three are a loss: exit 3, and the ladder ends. aer_up: {root port: counters that rose};
-    lost_ports: {chip: root port or None}."""
-    trays = sorted({tray_of(ids[c]) for c in lost}, key=str)
+def classify_loss(lost, ids, mmio, aer_up, lost_ports=None):
+    """DROP or UNKNOWN. DROP only when the evidence shows power or PCIe gone: a whole tray lost. Everything else is
+    UNKNOWN: a chip that stopped answering is never called a drop for want of a BMC read (no CPLD or SEL is read here).
+    Both are a loss: exit 3, and the ladder ends. aer_up: {root port: counters that rose}; lost_ports: {chip: root
+    port or None}."""
     per_tray = {}
     for c in lost:
         per_tray[tray_of(ids[c])] = per_tray.get(tray_of(ids[c]), 0) + 1
     in_tray = {t: sum(1 for p in ids.values() if tray_of(p) == t) for t in per_tray}
     whole = sorted((t for t, n in per_tray.items() if t is not None and n >= max(in_tray[t], 1)), key=str)
-    ubbs = [f"UBB{t - 1}_ASIC" for t in trays if isinstance(t, int)]
-    cpld = cpld or {}
-    bad = {t: v for t, v in cpld.items() if any(x not in (None, "ff") for x in v.values())}
-    frb = [ln for ln in new_sel or [] if "FRB" in ln and any(u in ln for u in ubbs)]
-    alive_ff = bool(ubbs) and all(
-        cpld.get(t) and all(x == "ff" for x in cpld[t].values()) for t in trays if isinstance(t, int)
-    )
     aer_up = aer_up or {}
     lost_ports = lost_ports if lost_ports is not None else {c: None for c in lost}
-    no_aer = sorted(c for c in lost if not aer_up.get(lost_ports.get(c)))
     basis = dict(
         whole_trays_lost=whole,
-        cpld_not_ff={str(t): v for t, v in bad.items()},
-        lost_trays_cpld_ff=alive_ff,
-        sel_frb=frb,
-        sel_read=bool(sel_read),
         mmio_timeout=bool(mmio),
         root_port_aer_up=aer_up,
-        lost_chips_without_aer_up=no_aer,
+        lost_chips_without_aer_up=sorted(c for c in lost if not aer_up.get(lost_ports.get(c))),
+        drop_evidence=["whole_tray_lost"] if whole else [],
     )
-    hang = (
-        bool(mmio) and bool(aer_up) and not no_aer and alive_ff and not bad and bool(sel_read) and not frb and not whole
-    )
-    basis["missing_for_chip_hang"] = [
-        w
-        for w, ok in (
-            ("mmio_timeout", bool(mmio)),
-            ("root_port_aer_up", bool(aer_up) and not no_aer),
-            ("cpld_alive", alive_ff and not bad),
-            ("sel_read", bool(sel_read)),
-            ("no_sel_frb", not frb),
-            ("not_whole_tray", not whole),
-        )
-        if not ok
-    ]
-    lost_bad = sorted((t for t in bad if t in trays), key=str)
-    basis["drop_evidence"] = [
-        w
-        for w, ok in (
-            ("whole_tray_lost", bool(whole)),
-            ("lost_tray_cpld_not_ff", bool(lost_bad)),
-            ("sel_frb", bool(frb)),
-        )
-        if ok
-    ]
-    return ("CHIP_HANG" if hang else "DROP" if basis["drop_evidence"] else "UNKNOWN"), basis
+    return ("DROP" if whole else "UNKNOWN"), basis
 
 
 # ---------------------------------------------------------------- preflight (read-only: sysfs and /proc)
@@ -358,93 +306,6 @@ def preflight(ids):
             f"trays {sorted({tray_of(ids[c]) for c in gone}, key=str)}"
         )
     return problems
-
-
-def holders():
-    """pid -> command of processes holding a /dev/tenstorrent node open, and how many /proc entries were unreadable
-    (other users' processes, when not root)."""
-    found, hidden = {}, 0
-    prefix = os.path.realpath(DEV) + "/"
-    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
-        pid = int(fd_dir.split("/")[2])
-        if pid == os.getpid():
-            continue
-        try:
-            fds = os.listdir(fd_dir)
-        except (FileNotFoundError, ProcessLookupError):  # exited during the scan
-            continue
-        except OSError:
-            hidden += 1
-            continue
-        for fd in fds:
-            try:
-                target = os.readlink(os.path.join(fd_dir, fd))
-            except OSError:
-                continue
-            if target.startswith(prefix):
-                found[pid] = (read(f"/proc/{pid}/cmdline") or "").replace("\0", " ")[:120]
-                break
-    return found, hidden
-
-
-def uptime_s():
-    v = read("/proc/uptime")
-    return float(v.split()[0]) if v else None
-
-
-def load_state(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def save_state(path, **kw):
-    if not path:
-        return
-    st = load_state(path)
-    st.update(kw, host=os.uname().nodename)
-    try:
-        tmp = f"{path}.{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.replace(tmp, path)
-    except OSError:
-        pass
-
-
-def cold_state(clocks, holding, up_s, last_use_age_s, watched_s):
-    """How cold the box is. clocks: chip -> tt_aiclk now. holding: pid -> cmd. up_s: host uptime. last_use_age_s:
-    seconds since this tool last used the device (None: no record). watched_s: seconds every chip was seen at
-    <= 800 MHz in a row (--wait-quiet-min). Returns dict(status=cold|likely_cold|unconfirmed|warm, reasons=[...])."""
-    warm, notes = [], []
-    hot = sorted(c for c, v in clocks.items() if v is not None and IDLE_MHZ < v < LOST_AICLK)
-    if holding:
-        warm.append(f"processes hold the device now: {holding}")
-    if hot:
-        warm.append(f"chips {hot} run above the {IDLE_MHZ} MHz idle clock now (the device was used recently)")
-    if last_use_age_s is not None and last_use_age_s < COLD_S and (up_s is None or last_use_age_s < up_s):
-        warm.append(f"this tool used the device {last_use_age_s / 60:.1f} min ago (< {COLD_S // 60} min)")
-    if warm:
-        return dict(status="warm", reasons=warm)
-    if watched_s is not None and watched_s >= COLD_S:
-        return dict(status="cold", reasons=[f"all chips at <= {IDLE_MHZ} MHz for {watched_s / 60:.1f} min in a row"])
-    since_boot_only = last_use_age_s is None or (up_s is not None and last_use_age_s >= up_s)
-    if up_s is not None and up_s < COLD_S and since_boot_only:
-        return dict(
-            status="likely_cold",
-            reasons=[
-                f"host up {up_s / 60:.1f} min and no use of the device by this tool since boot: cold if the boot was a "
-                "chassis (BMC) power cycle and nothing else opened the device since"
-            ],
-        )
-    if watched_s:
-        notes.append(f"all chips at <= {IDLE_MHZ} MHz for only {watched_s / 60:.1f} min")
-    else:
-        notes.append(f"all chips at <= {IDLE_MHZ} MHz now, but how long they have been quiet is not known")
-    notes.append("use --wait-quiet-min 31, or power-cycle the chassis, to get a confirmed cold start")
-    return dict(status="unconfirmed", reasons=notes)
 
 
 def versions(ids):
@@ -789,7 +650,7 @@ class Run:
         """First chip(s) lost: log at once (the sentinel process prints it itself when it saw the loss), capture the
         lost chip's root port link and AER, wait --settle-s from the loss (the rest of the tray follows), re-check the
         chips, read the lost chips' root-port AER again,
-        classify the loss (CHIP_HANG / DROP / UNKNOWN), log every lost chip, exit 3. Any loss is a TRIP, exit 3, even when
+        classify the loss (DROP / UNKNOWN), log every lost chip, exit 3. Any loss is a TRIP, exit 3, even when
         every chip answers again after --settle-s (that is recorded as transient_chips, loss_confirmed false)."""
         t_loss = t_loss or time.time()
         with self.lock:
@@ -825,9 +686,6 @@ class Run:
                 f"TRANSIENT LOSS: chip(s) {transient} answer again {self.a.settle_s}s after the first loss "
                 f"(still a TRIP: any loss is a drop)"
             )
-        cap["cpld"] = {t: dict.fromkeys(CPLD_REGS) for t in CPLD_BUS}  # no CPLD read
-        cap["sel_new"] = None
-        sel_read = False  # no SEL read: unknown, never CHIP_HANG
         # root-port AER again after the settle (the AER can land seconds after the loss); a rise in either
         # sample counts, on every lost chip's root port
         link, pre = cap["link"], self.result.get("aer_pre") or {}
@@ -851,18 +709,12 @@ class Run:
                     for k, v in cnt.items():
                         d = aer_up.setdefault(rp, {}).setdefault(f, {})
                         d[k] = max(d.get(k, 0), v)
-        cls, basis = classify_loss(
-            lost, self.ids, cap["cpld"], cap["sel_new"], sel_read, self.result.get("mmio_timeout"), aer_up, ports
-        )
+        cls, basis = classify_loss(lost, self.ids, self.result.get("mmio_timeout"), aer_up, ports)
         mark(
-            f"loss class {cls}: whole trays lost {basis['whole_trays_lost'] or 'none'}, CPLD not ff "
-            f"{basis['cpld_not_ff'] or 'none'}, lost trays CPLD ff/ff {basis['lost_trays_cpld_ff']}, SEL FRB on lost "
-            "tray unread, MMIO timeout "
+            f"loss class {cls}: whole trays lost {basis['whole_trays_lost'] or 'none'}, MMIO timeout "
             f"{basis['mmio_timeout']}, root ports {sorted(set(filter(None, ports.values())))} AER up "
             f"{aer_up or 'none'} (at loss {'+'.join(rise_at_loss) or 'unread'}, after settle "
-            f"{'+'.join(rise_after) or 'unread'})"
-            + (f"; not CHIP_HANG for want of {basis['missing_for_chip_hang']}" if cls != "CHIP_HANG" else "")
-            + (f"; DROP on {basis['drop_evidence']}" if cls == "DROP" else "")
+            f"{'+'.join(rise_after) or 'unread'})" + (f"; DROP on {basis['drop_evidence']}" if cls == "DROP" else "")
         )
         mark(fail_line(lost, len(self.ids), trays, cls, [self.ids.get(c) for c in lost]))
         self.printed = True
@@ -917,8 +769,6 @@ class Run:
                 self.csv_f.flush()
         except (OSError, ValueError, RuntimeError):  # RuntimeError: reentrant, from a signal handler
             pass
-        if self.result.get("device_used"):
-            save_state(self.a.state_file, last_end_utc=utc(), last_end_epoch=time.time())
         write_result(self.a.result, r)
         if not self.printed:  # the caller reads RESULT PASS / RESULT FAIL
             if verdict == "TRIP":
@@ -1103,12 +953,6 @@ def parse_args(argv=None):
     ap = Parser(
         description=__doc__.split("\n\n")[0], epilog=EXIT_HELP, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument(
-        "--load",
-        choices=sorted(LOADS),
-        default="ub0",
-        help="ub0 (default, the tested repro: fabric ring up but idle, matmul-only burst)",
-    )
     ap.add_argument("--idle-s", type=int, default=60, help="open-mesh idle before the burst (default 60)")
     ap.add_argument("--burst-s", type=int, default=30, help="burst length in s (default 30)")
     ap.add_argument(
@@ -1116,7 +960,7 @@ def parse_args(argv=None):
         type=int,
         default=1,
         help="quiet + burst cycles in this one mesh open (default 1; "
-        "the bus-bar qb part's quiet-burst steps in one process; --load ub0 only)",
+        "the bus-bar qb part's quiet-burst steps in one process)",
     )
     ap.add_argument(
         "--heavy",
@@ -1149,18 +993,6 @@ def parse_args(argv=None):
     ap.add_argument("--telem", default="", help="CSV: per-chip aiclk and power every 1 s (sysfs only)")
     ap.add_argument(
         "--result", default=None, help="result JSON path (default ./ub0_result_<host>_<UTC>.json; '' = none)"
-    )
-    ap.add_argument(
-        "--wait-quiet-min",
-        type=float,
-        default=0,
-        help="before loading, wait until every chip has read <= 800 MHz for this many minutes in a row "
-        "(31 confirms a cold start); gives up (exit 2) after 2x this + 30 min",
-    )
-    ap.add_argument(
-        "--state-file",
-        default="/var/tmp/ub0_repro.state.json",
-        help="records when this tool last used the device, for the cold-state check ('' = none)",
     )
     g = ap.add_argument_group("timeouts and watchdog (a hung phase ends the run with exit 1, or 3 if chips are lost)")
     g.add_argument("--device-timeout-s", type=int, default=120, help="GO_LONG_IDLE at exit (default 120)")
@@ -1219,8 +1051,13 @@ def parse_args(argv=None):
     )
     a = ap.parse_args(argv)
     a.heavy_act = (a.sfpu_act or SFPU_ACT) if a.sfpu_par else None  # heavy_op's fused epilogue (as chunk_load.py)
-    for key, val in LOADS[a.load].items():
-        setattr(a, key, val)
+    a.m, a.k, a.n, a.topo, a.mesh = (
+        2048,
+        8192,
+        16384,
+        "ring",
+        "4x8",
+    )  # the 2048x8192 @ 8192x16384 bf16 matmul on the 4x8 mesh
     if a.cycles < 1:
         ap.error(f"--cycles {a.cycles}: 1 or more")
     if a.result is None:
@@ -1236,47 +1073,6 @@ def quiet_clock(run):
         run.qc = qcm.QuietClock(run.ids, say=mark)
         run.result["quiet_clock"] = run.qc.log
     return run.qc
-
-
-def wait_quiet(run, ids, minutes):
-    """Every chip at <= 800 MHz for `minutes` in a row; returns the seconds watched in a row. The clock check
-    first asks every chip above idle for its idle clock and waits for all to read <= 800 MHz, at most 5 min:
-    the quiet counts only from there. A chip it names in a QUIET FAIL (a finding) is not waited for again,
-    and the quiet goes on: no give-up, no refusal for a hot chip (the old minutes*2+30 min give-up is gone). A chip
-    that rises again during the count restarts it after a new clock check, once; a second rise is a QUIET WARN naming the
-    chips and the count goes on (so the wait is at most 2 clock checks and 2 counts)."""
-    RESTARTS = 1
-    need, qc = minutes * 60, quiet_clock(run)
-    mark(f"waiting for {minutes:g} min of every chip at <= {IDLE_MHZ} MHz in a row (cold state)")
-    qc.settle("cold quiet")
-    t0, restarts, last_log = time.monotonic(), 0, 0.0
-    while True:
-        clocks = {c: aiclk(c) for c in ids}
-        if any(not alive(c, clocks[c]) for c in ids):
-            return time.monotonic() - t0  # preflight re-checks and refuses
-        hot = [c for c, v in clocks.items() if v > IDLE_MHZ and c not in qc.stuck]
-        if hot and restarts < RESTARTS:
-            restarts += 1
-            mark(
-                f"chip(s) {hot} back above {IDLE_MHZ} MHz during the quiet: clock check again, quiet restarts "
-                f"({restarts}/{RESTARTS})"
-            )
-            qc.settle(f"cold quiet restart {restarts}")
-            t0 = time.monotonic()
-        elif hot and restarts == RESTARTS:
-            restarts += 1
-            named = ", ".join(f"{ids[c]} (tray {tray_of(ids[c])}) chip {c} {clocks[c]} MHz" for c in hot)
-            mark(
-                f"QUIET WARN cold quiet: chip(s) {named} rose above {IDLE_MHZ} MHz again after the restart; "
-                "the quiet goes on"
-            )
-        quiet = time.monotonic() - t0
-        if quiet >= need:
-            return quiet
-        if time.monotonic() - last_log >= 60:  # the broker reaps a job silent for 300 s
-            last_log = time.monotonic()
-            mark(f"quiet for {quiet / 60:.1f}/{minutes:g} min")
-        time.sleep(min(5.0, max(0.1, need - quiet)))
 
 
 def cyc_phase(name, cyc):
@@ -1343,9 +1139,7 @@ def guarded(run):
             run.result["mmio_timeout"] = dict(
                 utc=utc(), phase=run.phase, error=str(e)[:300], last_step=(run.result.get("steps") or [None])[-1]
             )
-            mark(
-                f"UMD MMIO timeout in phase {run.phase}: loss class (CHIP_HANG / DROP / UNKNOWN) follows if a chip is lost"
-            )
+            mark(f"UMD MMIO timeout in phase {run.phase}: loss class (DROP / UNKNOWN) follows if a chip is lost")
         if run.wd is not None and not run.trip_pending:
             time.sleep(a.settle_s + 1)  # the watchdog sees a loss within --poll-s and exits 3 itself
         if run.trip_pending:  # it is reporting one: let it exit
@@ -1449,7 +1243,6 @@ HEAVY_TFLOPS = {
 # (11.19 kW mean against 10.90 kW for 16), but another box measured 16 MB at 12.15 kW mean and
 # 48 MB at 11.89 kW. chunk_load.py's --heavy-pcie-mb sets it; heavy_op reads a.heavy_pcie_mb.
 HEAVY_PCIE_MB = 16
-SUSTAINED_PCIE_MB = 16
 BURST_STEPS = 8  # heavy ops per burst before a gap (bursts of 8 steps, then the gap)
 BURST_GAP_MS = 50.0  # pause after each burst (a gap, not a quiet: no clock check) (the best gap measured; --burst-gap-ms, 0 = back to back)
 # A minimal_matmul fallback runs ttnn.matmul: its measured 16k rate (the 16k_hifi4 fallback on one ttnn build, the
@@ -1927,14 +1720,12 @@ def traffic_plan(a):
 def body(run):
     a, ids = run.a, run.ids
     mark(
-        f"start host={os.uname().nodename} chips={len(ids)} load={a.load} m={a.m} k={a.k} n={a.n} "
+        f"start host={os.uname().nodename} chips={len(ids)} m={a.m} k={a.k} n={a.n} "
         f"idle={a.idle_s}s burst={a.burst_s}s topo={a.topo} mesh={a.mesh}"
     )
     mm = run.result["tt_mm_env"] = {k: v for k, v in sorted(os.environ.items()) if k.startswith("TT_MM_")}
     mark(f"mitigation env seen by this (the ttnn) process: {' '.join(f'{k}={v}' for k, v in mm.items()) or 'none'}")
-    tr = run.result["traffic"] = dict(
-        load=a.load, plan=traffic_plan(a), fabric_config=fabric_name(a), fabric_init=False, matmuls=0
-    )
+    tr = run.result["traffic"] = dict(plan=traffic_plan(a), fabric_config=fabric_name(a), fabric_init=False, matmuls=0)
     mark(f"traffic plan: {tr['plan']}")
     mark("trays: " + " ".join(f"{t}:{[c for c, p in ids.items() if tray_of(p) == t]}" for t in (1, 2, 3, 4)))
     v = run.result["versions"] = versions(ids)
@@ -1943,46 +1734,6 @@ def body(run):
     # preflight: refuse before any load if a chip or tray is missing
     run.set_phase("preflight")
     problems = preflight(ids)
-    watched = None
-    if not problems and a.wait_quiet_min > 0:
-        run.set_phase("wait_quiet")
-        watched = wait_quiet(run, ids, a.wait_quiet_min)
-        problems = preflight(ids)
-        mark(f"AICLK after the quiet: {clocks_line(ids)}")
-    holding, hidden = holders()
-    st = load_state(a.state_file) if a.state_file else {}
-    last_end = st.get("last_end_epoch") or st.get("last_start_epoch")
-    if st.get("last_start_epoch") and (not last_end or st["last_start_epoch"] > last_end):
-        last_end = st["last_start_epoch"]
-    up = uptime_s()
-    clocks = {c: aiclk(c) for c in ids}
-    cold = cold_state(clocks, holding, up, time.time() - last_end if last_end else None, watched)
-    cold.update(
-        uptime_s=up,
-        last_use_by_this_tool_utc=utc(last_end) if last_end else None,
-        holders_unreadable_procs=hidden,
-        aiclk_now=[
-            min((x for x in clocks.values() if x is not None), default=None),
-            max((x for x in clocks.values() if x is not None and x < LOST_AICLK), default=None),
-        ],
-    )
-    run.result["cold_state"] = cold
-    if cold["status"] == "cold":
-        mark(f"cold state: CONFIRMED ({'; '.join(cold['reasons'])})")
-    elif cold["status"] == "likely_cold":
-        mark(f"cold state: LIKELY ({'; '.join(cold['reasons'])})")
-    else:
-        bar = "!" * 100
-        mark(bar)
-        mark(
-            f"WARNING cold state {cold['status'].upper()}: a trip needs a cold start (first open after a chassis "
-            f"power cycle, or >= {COLD_S // 60} min with no process on the device). A NO TRIP here says little."
-        )
-        for r in cold["reasons"]:
-            mark(f"WARNING   {r}")
-        if hidden:
-            mark(f"WARNING   {hidden} processes could not be checked for open device handles (run as root to check)")
-        mark(bar)
     if problems:
         for p in problems:
             mark(f"PREFLIGHT REFUSED: {p}")
@@ -1997,7 +1748,6 @@ def body(run):
             run.result["aer_pre"][os.path.basename(up)] = aer_counts(up)
             run.root_ports[c], run.port_dirs[os.path.basename(up)] = os.path.basename(up), up
     run.result["device_used"] = True
-    save_state(a.state_file, last_start_utc=utc(), last_start_epoch=time.time())
     run.start_watchdog()
 
     # the load: unchanged from the validated ub0 sequence

@@ -201,11 +201,9 @@ def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
         return ("--parts", parts, "--cqs", "2", *n, *_BURST, *(("--calib-reps", "1") if mode == "smoke" else ()))
 
     def ub0(idle: int, burst: int, *extra: str) -> tuple[str, ...]:
-        quiet = ("--wait-quiet-min", "0", "--idle-s", str(idle), "--burst-s", str(burst))
+        quiet = ("--idle-s", str(idle), "--burst-s", str(burst))
         return (
             "ub0_repro.py",
-            "--load",
-            "ub0",
             *_BURST,
             *extra,
             *quiet,

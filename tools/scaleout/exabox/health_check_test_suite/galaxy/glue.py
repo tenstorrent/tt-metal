@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """glue.py: what a bus-bar part needs after its program: the readbacks, chunk_of, the CCL classification of
-h3/h3-ref, part_verdict and resolve_triage_python."""
+h3/h3-ref."""
 from __future__ import annotations
 
 import functools
@@ -14,7 +14,6 @@ import sys
 from pathlib import Path
 
 GALAXY_DIR = Path(__file__).resolve().parent  # this directory: the part programs
-READBACKS = ("chunk_sched.py", "numeric_report.py")  # the readback programs a galaxy_dir needs too
 READBACK_S = 60  # each readback report's own bound
 TAIL_LINES = 40  # the part's own last lines, where a CCL error shows
 ETH_TIMEOUT = r"Timed out while waiting for active ethernet core"
@@ -25,24 +24,8 @@ CCL_ERR = re.compile(
     re.I,
 )
 HANG_ERR = re.compile(r"device timeout|potential hang detected", re.I)
-HARDWARE_ERR = re.compile(
-    ETH_TIMEOUT + "|" + HANG_ERR.pattern, re.I
-)  # errors a crash of the test itself cannot produce
-# A step that could not run for want of a part of the install (an option or test the runtime lacks, a kernel build error).
-SETUP_ERR = re.compile(
-    r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
-    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*|No module named [^\n]*",
-    re.I,
-)
 FAIL_LINE = re.compile(r"\b[A-Z][A-Z0-9]* FAIL\b")  # from diag/end_open.py: a part's own failure line
 LOG_LEVEL = re.compile(r"\| *(info|warning|debug|trace) *\|", re.I)  # a logged line, not an error
-
-
-def resolve_triage_python(tt_metal: Path) -> str:
-    """The repo venv's python, where create_venv.sh installs the triage
-    requirements, else the one running the suite (the image's venv)."""
-    venv = tt_metal / "python_env" / "bin" / "python"
-    return str(venv) if venv.is_file() else sys.executable
 
 
 def readback_lines(argv: tuple[str, ...], out: Path, gdir: Path | None = None) -> list[str]:
@@ -114,12 +97,6 @@ def ccl_error(lines: list[str]) -> bool:
     return any((CCL_ERR.search(ln) or HANG_ERR.search(ln)) and not LOG_LEVEL.search(ln) for ln in lines)
 
 
-def hardware_error(lines: list[str]) -> bool:
-    """True when *lines* hold an ethernet timeout or a hang error (not a logged info line): evidence of a fault that a
-    crash of the test does not produce, unlike a traceback or a TT_THROW line, which a setup error comes with too."""
-    return any(HARDWARE_ERR.search(ln) and not LOG_LEVEL.search(ln) for ln in lines)
-
-
 def rows_link_fault(rows: Path, gdir: Path | None = None) -> bool:
     """True when chunk_sched's per-chip numeric over a failed part step's rows names CCL parts alone on every chip that
     mismatched. A chip that fails a chip-local part, or mismatches with no part named, is a numeric fault and spreads h3
@@ -128,12 +105,3 @@ def rows_link_fault(rows: Path, gdir: Path | None = None) -> bool:
     verifies = [r for r in _rows(rows) if r.get("event") == "verify"]
     bad = [c for c in sched.numeric(verifies).values() if c["parts"] or c["mismatched"]]
     return bool(bad) and all(c["parts"] and c["parts"] <= sched.CCL_PARTS for c in bad)
-
-
-def part_verdict(st, logs_dir: Path, data: dict, why: str, hung=False, link=False, fails=(), ok=False) -> None:
-    """A part step's verdict, busbar_<step>.json in the logs directory, written before the hook's after event reads it:
-    step, ok, hung, link_fault, fails (its FAIL lines), seconds, why and log. A step that is not a part writes none."""
-    if st.argv:
-        out = {"step": st.name, "ok": ok, "hung": hung, "link_fault": link, "fails": list(fails)[:20]}
-        out |= {"seconds": data["seconds"], "why": why, "log": str(logs_dir / f"busbar_{st.name}.log")}
-        (logs_dir / f"busbar_{st.name}.json").write_text(json.dumps(out) + "\n")

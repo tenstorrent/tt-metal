@@ -150,7 +150,7 @@ class TestGlueCopies(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("glue", SUITE_DIR / "galaxy" / "glue.py")
         glue = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(glue)
-        for name in ("TAIL_LINES", "ETH_TIMEOUT", "CCL_ERR", "HANG_ERR", "HARDWARE_ERR", "SETUP_ERR", "LOG_LEVEL"):
+        for name in ("TAIL_LINES", "ETH_TIMEOUT", "CCL_ERR", "HANG_ERR", "LOG_LEVEL"):
             mine, theirs = getattr(busbar, name), getattr(glue, name)
             with self.subTest(name):
                 self.assertEqual(getattr(mine, "pattern", mine), getattr(theirs, "pattern", theirs))

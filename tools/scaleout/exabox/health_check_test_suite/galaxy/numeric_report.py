@@ -6,7 +6,7 @@
 """numeric_report.py: the end-of-run numeric lines from the tries' --result JSONs (ub0_repro.py's
 result['numeric'], numeric_check.py). Standard library only. Never changes a run's result: exit 0 always.
 
-  numeric_report.py <file or dir> ...     dirs are searched for *.json with a 'numeric' section
+  numeric_report.py <result.json> ...     the files with a 'numeric' section
 
 Lines (one per mismatched chip, then one per clean tray; chips summed over every try):
   NUMERIC FAIL <BDF> (tray N) chip N: x/y mismatched, first at iter K in <try>, max abs err E, NaN count M
@@ -17,7 +17,6 @@ Lines (one per mismatched chip, then one per clean tray; chips summed over every
   NUMERIC ERROR <try>: <why>                a check that could not run (the chip is not blamed)
   NUMERIC: not checked (...)                no try wrote a numeric section (all-gather load, TRAY_NUMERIC=0, ...)
 """
-import glob
 import json
 import os
 import re
@@ -26,25 +25,11 @@ import sys
 UBBS = (0, 1, 2, 3)
 
 
-def natural(s):
-    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
-
-
 def find(paths):
-    out = []
-    for p in paths:
-        if os.path.isdir(p):
-            out += glob.glob(os.path.join(p, "**", "*.json"), recursive=True)
-        elif os.path.isfile(p):
-            out.append(p)
-    return sorted(set(out), key=natural)
+    return sorted({p for p in paths if os.path.isfile(p)})
 
 
-def label(path, roots):
-    for r in roots:
-        if os.path.isdir(r) and os.path.abspath(path).startswith(os.path.abspath(r) + os.sep):
-            rel = os.path.relpath(path, r)
-            return rel.split(os.sep)[0] if os.sep in rel else os.path.splitext(rel)[0]
+def label(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
@@ -63,7 +48,7 @@ def collect(paths):
         n = r.get("numeric") if isinstance(r, dict) else None
         if not isinstance(n, dict) or not n.get("enabled"):
             continue
-        t = label(f, paths)
+        t = label(f)
         tries.append((t, n.get("checks", 0)))
         if n.get("error"):
             errors.append(f"NUMERIC ERROR {t}: {n['error']}")
@@ -116,7 +101,7 @@ def skip_warns(paths, chips=None):
                 trays.setdefault(c.get("ubb"), []).append(bdf(c.get("pci")))
         why = (
             f"{b['numeric_skipped']} of {b.get('numeric_pending', '?')} burst checked outputs not read back in "
-            f"{label(f, paths)} (--numeric-budget-s spent or checks off; ops 2..n-1 unchecked, only op 1 and the last were read back; a mismatch in between goes unseen)"
+            f"{label(f)} (--numeric-budget-s spent or checks off; ops 2..n-1 unchecked, only op 1 and the last were read back; a mismatch in between goes unseen)"
         )
         for u in sorted(trays, key=lambda u: (u is None, u)) or [None]:
             bd = sorted(set(trays.get(u, [])))

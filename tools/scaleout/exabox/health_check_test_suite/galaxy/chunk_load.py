@@ -32,7 +32,7 @@ Utilization rows: "calib" (each part alone, synchronized: its measured device se
 launches/s, TFLOP/s per chip and DRAM/ETH/PCIe GB/s per chip derived from the measured launch rate and the parts'
 tensor sizes (not hardware counters). Beat protocol as h3shape_repro.py ("launch N", "done N", "verify K", "close").
 Each chunk row carries "load" (heavy op, run-ahead, checks queued, smaller heavy blocks, fallbacks);
-chunk_sched.report() makes one LOAD line per chunk from it and the tray power poll. Exit 0 clean, 4 numeric failure, 1 error (a chunk-end readback that raised too)."""
+chunk_sched.report() makes one LOAD line per chunk from it. Exit 0 clean, 4 numeric failure, 1 error (a chunk-end readback that raised too)."""
 import argparse
 import glob
 import json
@@ -145,8 +145,7 @@ ap.add_argument(
     "--heavy-pcie-mb",
     type=int,
     default=HEAVY_PCIE_MB,
-    help="lofi_all's PCIe write per step, MB per chip "
-    "(the sustained part passes ub0_repro.SUSTAINED_PCIE_MB; quick keeps the C4 burst's)",
+    help="lofi_all's PCIe write per step, MB per chip " "(quick keeps the C4 burst's)",
 )
 ap.add_argument(
     "--heavy-check-each",

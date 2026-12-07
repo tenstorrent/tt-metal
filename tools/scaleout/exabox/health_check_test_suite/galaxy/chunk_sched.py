@@ -21,19 +21,8 @@ step. Every window's epochs go to rows.jsonl (k counts chunks from 0; lines for 
 Pre-ramp: with pre_s, full load runs right before chunk 1 and is not counted in the
 chunks: pre_s s of load, then warm_s s more; chunk 1 follows with no sync and no quiet, so it starts at full power. Its launches are chunk 1's (step(0, i)): chunk 1's verify reads their counters too.
 
-  chunk_sched.py report <rows.jsonl> [power.txt [c8_telemetry.txt]]   the stage's lines (CHUNK, LOAD, CHIPS, QUIET, NUMERIC FAIL/PASS);
-                                                   with a power.txt, each window's BMC tray power
-  chunk_sched.py windows <rows.jsonl>              "<kind> <k> <start> <end>" per window (power analysis)
+  chunk_sched.py report <rows.jsonl>               the stage's lines (CHUNK, LOAD, QUIET, NUMERIC FAIL/PASS)
   chunk_sched.py sched                             "<chunks> <load s> <quiet s> <chunk minutes, comma-separated>"
-  chunk_sched.py where <rows.jsonl> <epoch> [bdf[@k]...]   where in the schedule <epoch> fell, naming each BDF's tray (and tt-smi k)
-  chunk_sched.py stalled <rows.jsonl>               a load hang's PINPOINT line (the chips that stopped, or the whole box), then
-                                                   the stopped chips' BDFs on line 2 (empty: the whole box)
-  chunk_sched.py live <rows.jsonl> <seen file>     while the load runs: one 'CHUNK k/N NUMERIC FAIL' line per chip that a chunk-end
-                                                   readback (or a G3/G3b/N1/N2 readback) found wrong since the last call, at once,
-                                                   not when the part ends; <seen file> keeps the readbacks already reported.
-                                                   Each line ends '(provisional: ...)': the part-end report decides. One call
-                                                   at a time per seen file (<seen file>.lock); the seen file is replaced only
-                                                   after the lines are printed, so no line is said twice or lost
 """
 import json
 import math
@@ -360,10 +349,6 @@ def load(path):
     return rows
 
 
-def windows(rows):
-    return [(r["event"], r["k"], r["start"], r["end"]) for r in rows if r.get("event") in ("chunk", "quiet", "verify")]
-
-
 CCL_PARTS = {"h3", "h3-ref"}  # chunk_load parts whose output mixes every chip's data (h3-ref: its launch-0 reference)
 
 
@@ -471,24 +456,6 @@ def first_bad_text(c):
         + (", chunk-end read" if f.get("seen") == "verify" else ", read")
         + f" {hms(f['t'])})"
     )
-
-
-def err_stats(out, ref):
-    """How wrong one launch's output is against the reference, both flat float lists: (max abs err, wrong elements,
-    any non-finite). A non-finite output element is wrong and has an infinite error."""
-    worst, wrong, nonfin = 0.0, 0, False
-    for o, r in zip(out, ref):
-        if o == r:
-            continue
-        wrong += 1
-        if not math.isfinite(o):
-            nonfin = True
-            worst = math.inf
-        elif not math.isfinite(r):
-            worst = math.inf
-        else:
-            worst = max(worst, abs(o - r))
-    return worst, wrong, nonfin
 
 
 def err_stats_torch(out, ref):
@@ -707,20 +674,6 @@ def loc_text(c):
     )
 
 
-def power_policy():
-    """The KMD power_policy parameter (TRAY_POWER_POLICY, exported from
-    /sys/module/tenstorrent/parameters/power_policy); 'unknown' when it is missing."""
-    return os.environ.get("TRAY_POWER_POLICY") or "unknown"
-
-
-def sys5430(banks):
-    """Tag for a numeric FAIL whose bad DRAM banks are all bank 3 (GDDR3 CA failure after
-    self-refresh exit with KMD power_policy enabled). banks: the per-bank histogram."""
-    if banks and sum(banks) and all(not b or i == 3 for i, b in enumerate(banks)):
-        return f" matches the bank-3 pattern (GDDR3 CA after self-refresh exit; power_policy={power_policy()})"
-    return ""
-
-
 def sfpu_text(c):
     """', SFPU vote core x,y X,Y (<op>, N elems); ...' for a chip whose heavy SFPU vote mismatched: the cores
     that computed the wrong rows of the height-sharded SFPU output, most wrong elements first; '' when none."""
@@ -893,194 +846,6 @@ def hms(epoch):
     return time.strftime("%H:%M:%S", time.localtime(epoch))
 
 
-def load_power(path):
-    """power.txt rows "<epoch> <UBB0..3 W> <HSC W> <vr_pg UBB0..3>" -> [(epoch, {tray: W})]; NA/ERR skipped."""
-    out = []
-    try:
-        with open(path, errors="replace") as f:
-            for line in f:
-                v = line.split()
-                if len(v) < 5:
-                    continue
-                try:
-                    t = float(v[0])
-                except ValueError:
-                    continue
-                out.append((t, {u + 1: int(v[1 + u]) for u in range(4) if v[1 + u].isdigit()}))
-    except OSError:
-        pass
-    return out
-
-
-def load_psu(path):
-    """power.txt's PSU columns 11-14 (Power_PSU0-3): [(epoch, [W x4])] for rows where all 4 read. The box kW
-    is their sum: the tray sensors cap at 2550 W each, so the trays' sum cannot show 12-14 kW."""
-    out = []
-    try:
-        with open(path, errors="replace") as f:
-            for line in f:
-                v = line.split()
-                if len(v) >= 14 and all(x.isdigit() for x in v[10:14]):
-                    try:
-                        out.append((float(v[0]), [int(x) for x in v[10:14]]))
-                    except ValueError:
-                        continue
-    except OSError:
-        pass
-    return out
-
-
-AICLK_MAX = float(
-    os.environ.get("FLEET_AICLK_MAX", "1350")
-)  # Blackhole AICLK at full speed; below it under load = limited
-
-
-def load_telem(path):
-    """C8's c8_telemetry.txt rows "<epoch> <bdf> <temp mC> <power uW> <aiclk MHz> <curr mA> <vcore mV> [curr max mA]"
-    -> [(epoch, bdf, W, MHz, A, A max or None)]; a row with no power or clock is skipped."""
-    out = []
-    try:
-        with open(path, errors="replace") as f:
-            for line in f:
-                v = line.split()
-                try:
-                    w, mhz = float(v[3]) * 1e-6, float(v[4])
-                    a = float(v[5]) * 1e-3 if len(v) > 5 and v[5] != "-" else None
-                    am = float(v[7]) * 1e-3 if len(v) > 7 and v[7] != "-" else None
-                except (ValueError, IndexError):
-                    continue
-                if 1 <= w <= 1000 and 100 <= mhz <= 3000:
-                    out.append((float(v[0]), v[1], w, mhz, a, am))
-    except OSError:
-        pass
-    return out
-
-
-def chips_in(telem, start, end):
-    """Per chip over [start, end] (the first 10 s skipped: the clock ramps): median W, MHz, A and whether the firmware
-    held it at a limit (median clock under AICLK_MAX - 20 MHz, or current within 2% of its max)."""
-    import statistics as st
-
-    by = {}
-    for t, b, w, mhz, a, am in telem:
-        if start + 10 <= t <= end:
-            by.setdefault(b, []).append((w, mhz, a, am))
-    out = {}
-    for b, xs in by.items():
-        w, mhz = st.median(x[0] for x in xs), st.median(x[1] for x in xs)
-        aa = [x[2] for x in xs if x[2] is not None]
-        a = st.median(aa) if aa else None
-        am = next((x[3] for x in xs if x[3]), None)
-        lim = mhz < AICLK_MAX - 20 or (a is not None and am is not None and a >= 0.98 * am)
-        out[b] = dict(w=w, mhz=mhz, a=a, am=am, limit=lim, tray=tray_of(b))
-    return out
-
-
-def chips_line(r, n, telem):
-    """CHIPS line per chunk: per-chip median power and clock, and the chips the firmware held at a limit."""
-    c = chips_in(telem or [], r["start"], r["end"])
-    if not c:
-        return f"CHIPS chunk {r['k'] + 1}/{n}: no chip telemetry in the chunk"
-    ws, ms = sorted(x["w"] for x in c.values()), sorted(x["mhz"] for x in c.values())
-    lim = sorted((b for b, x in c.items() if x["limit"]), key=lambda b: (c[b]["tray"] or 9, b))
-    order = sorted(c, key=lambda b: (c[b]["tray"] or 9, b))
-    return f"CHIPS chunk {r['k'] + 1}/{n}: {len(c)} chips, power min/median/max {ws[0]:.0f}/{ws[len(ws) // 2]:.0f}/{ws[-1]:.0f} W, " f"aiclk min/median/max {ms[0]:.0f}/{ms[len(ms) // 2]:.0f}/{ms[-1]:.0f} MHz, at firmware limit {len(lim)}/{len(c)}" + (
-        " ("
-        + ", ".join(f"{short(b)} tray {c[b]['tray'] or '?'}" for b in lim[:8])
-        + (" ..." if len(lim) > 8 else "")
-        + ")"
-        if lim
-        else ""
-    ) + "; per chip: " + ", ".join(
-        f"{short(b)} t{c[b]['tray'] or '?'} {c[b]['w']:.0f} W {c[b]['mhz']:.0f} MHz"
-        + (f" {c[b]['a']:.0f} A" if c[b]["a"] is not None else "")
-        + ("*" if c[b]["limit"] else "")
-        for b in order
-    )
-
-
-def peaks_line(r, n, power, psu, telem, fast=None):
-    """PEAK line per chunk (do the pauses between bursts shoot the chips over their limit?):
-    each chip's peak W and peak A over the whole chunk, by BDF and tray 1-4, next to the chunk's box kW (PSU0-3 sum, else
-    the trays' sum) and TFLOP/s per chip. Peaks are the highest C8 sample (sysfs hwmon, every FLEET_TELEM_S s), so a spike
-    shorter than one sample can be missed: a floor on the true peak, never above it. fast: rows of the fast window
-    FastPoll takes at each chunk start (every ~0.1 s for a few s); they join the peaks, never the CHIPS medians."""
-    u = r.get("util") or {}
-    s = f"PEAK chunk {r['k'] + 1}/{n}: "
-    full = [(t, sum(p)) for t, p in psu] if psu else [(t, sum(p.values())) for t, p in (power or []) if len(p) == 4]
-    kw = [w for t, w in full if r["start"] <= t <= r["end"]]
-    src = "box (PSU0-3 sum)" if psu else "trays' sum (capped 2550 W a tray)"
-    s += (
-        f"{src} peak {max(kw) / 1000:.2f} kW mean {sum(kw) / len(kw) / 1000:.2f} kW ({len(kw)} polls), "
-        if kw
-        else "box kW not read, "
-    )
-    s += f"{u['tflops_chip']:g} TFLOP/s per chip" if u.get("tflops_chip") is not None else "TFLOP/s not reported"
-    by = {}
-    nf = 0
-    for t, b, w, mhz, a, am in list(telem or []) + list(fast or []):
-        if r["start"] <= t <= r["end"]:
-            nf += (t, b, w, mhz, a, am) in (fast or [])
-            x = by.setdefault(b, [[], [], []])
-            x[0].append(w)
-            x[2].append(t)
-            if a is not None:
-                x[1].append(a)
-    if not by:
-        return s + "; chip peaks: no chip telemetry in the chunk"
-    order = sorted(by, key=lambda b: (tray_of(b) or 9, b))
-    ts = {b: sorted(set(by[b][2])) for b in by}
-    gaps = sorted(y - x for b in by for x, y in zip(ts[b], ts[b][1:]) if y - x >= 1)
-    every = f"every ~{gaps[len(gaps) // 2]:.0f} s" if gaps else "1 sample"
-    if nf:
-        fg = sorted(y - x for b in by for x, y in zip(ts[b], ts[b][1:]) if 0 < y - x < 1)
-        every += f" + {nf} fast samples" + (f" every ~{fg[len(fg) // 2] * 1000:.0f} ms" if fg else "")
-    nm = lambda b: f"{short(b)} (tray {tray_of(b) or '?'})"  # noqa: E731
-    wb = max(order, key=lambda b: max(by[b][0]))
-    ab = [b for b in order if by[b][1]]
-    ab = max(ab, key=lambda b: max(by[b][1])) if ab else None
-    return (
-        s
-        + f"; chip peaks ({len(by)} chips, C8 samples {every}): top {max(by[wb][0]):.0f} W {nm(wb)}"
-        + (f", top {max(by[ab][1]):.0f} A {nm(ab)}" if ab else ", A not read")
-        + "; per chip peak W/A: "
-        + ", ".join(
-            f"{nm(b)} {max(by[b][0]):.0f} W " + (f"{max(by[b][1]):.0f} A" if by[b][1] else "? A") for b in order
-        )
-    )
-
-
-def psu_drops(psu, rows, n):
-    """A PSU reading 0 W inside a chunk while the others read power: that PSU dropped out under load (a finding)."""
-    out = []
-    for r in rows:
-        if r.get("event") != "chunk":
-            continue
-        for u in range(4):
-            z = [t for t, p in psu if r["start"] <= t <= r["end"] and p[u] == 0 and sum(p) > 0]
-            if z:
-                out.append(
-                    f"POWER WARN PSU{u} read 0 W at {hms(z[0])} in chunk {r['k'] + 1}/{n} ({len(z)} polls) while the "
-                    f"box drew load: a PSU dropped out (SEL lines in c1_post)"
-                )
-    return out
-
-
-def power_in(power, start, end):
-    """BMC tray power of the polls inside [start, end]: "power tray 1-4 avg a/b/c/d W, total avg T min M W (n polls)"."""
-    rows = [p for t, p in power if start <= t <= end]
-    if not rows:
-        return "power: no poll in the window"
-    avg = [sum(p[t] for p in rows if t in p) / max(1, sum(1 for p in rows if t in p)) for t in (1, 2, 3, 4)]
-    tot = [sum(p.values()) for p in rows if len(p) == 4]
-    tr = "/".join(f"{a:.0f}" if any(t in p for p in rows) else "?" for t, a in zip((1, 2, 3, 4), avg))
-    return (
-        f"power tray 1-4 avg {tr} W"
-        + (f", total avg {sum(tot) / len(tot):.0f} min {min(tot)} W" if tot else "")
-        + f" ({len(rows)} poll{'s' if len(rows) != 1 else ''})"
-    )
-
-
 def timing_text(t):
     """The measured bursts (ub0_repro.BurstGap.timing()): mean and min-max on-time and pause in s,
     from the load's own timestamps, not the configured burst steps and gap."""
@@ -1122,50 +887,18 @@ def topup_text(t):
     )
 
 
-def load_line(r, n, power, quiet=None, psu=None, telem=None):
-    """One LOAD line per chunk row: the trays' summed kW at the step
-    (the first 10 s after the quiet), the chunk mean and the idle just before, from the BMC tray power poll; TFLOP/s per
-    chip from the launch rate (idle: the quiet row just before, if any); the heavy op, run-ahead and checks from the row's "load"; the heavy
-    ops on smaller minimal_matmul blocks ('heavy blocks:'); and every fallback.
+def load_line(r, n):
+    """One LOAD line per chunk row: TFLOP/s per chip from the launch rate; the heavy op, run-ahead and checks from the
+    row's "load"; the heavy ops on smaller minimal_matmul blocks ('heavy blocks:'); and every fallback.
     """
     u, ld = r.get("util") or {}, r.get("load")
     ln = f" ({mins(r['chunk_s'])} min)" if r.get("chunk_s") else ""
-    s = f"LOAD chunk {r['k'] + 1}/{n}{ln}: "
-    kw = lambda v: f"{v / 1000:.2f}"  # noqa: E731
-    full = [(t, sum(p.values())) for t, p in (power or []) if len(p) == 4]
-    src = "trays' sum (capped 2550 W a tray)"
-    if psu:  # the box's draw is the PSU sum; the trays' sum is only the fallback
-        full, src = [(t, sum(p)) for t, p in psu], "box (PSU0-3 sum)"
-    step = [w for t, w in full if r["start"] <= t <= r["start"] + 10]
-    mean = [w for t, w in full if r["start"] <= t <= r["end"]]
-    idle = [w for t, w in full if quiet and quiet["start"] <= t <= quiet["end"]]
-    if power is None or not mean:
-        s += f"box power not read ({len(mean)} polls in the chunk), "
-    else:
-        s += (
-            f"{src} step peak {kw(max(step)) if step else '-'} kW in the first 10 s, chunk mean "
-            f"{kw(sum(mean) / len(mean))} kW peak {kw(max(mean))} kW ({len(mean)} polls), idle before "
-            + (f"{kw(sum(idle) / len(idle))} kW, " if idle else "- (no quiet polled before it), ")
-        )
+    s = f"LOAD chunk {r['k'] + 1}/{n}{ln}: box power not read (0 polls in the chunk), "
     s += f"{u['tflops_chip']:g} TFLOP/s per chip" if u.get("tflops_chip") is not None else "TFLOP/s not reported"
     if isinstance(ld, dict) and ld.get("heavy"):  # the heavy part's bursts as they ran, next to TFLOP/s
         s += f", {timing_text(ld.get('timing'))}"
     if r.get("chunk_s"):
         s += f", ends {r['end'] - r['start'] - r['chunk_s']:+.1f} s after plan"
-    if mean and psu:  # 12-14 kW through each whole chunk
-        mk = sum(mean) / len(mean) / 1000
-        c = chips_in(telem or [], r["start"], r["end"])
-        nl = sum(1 for x in c.values() if x["limit"])
-        if os.environ.get("CHUNK_KW_TARGET", "1") == "0":  # the bus-bar stage: kW is not its target
-            s += f", no kW target (bus-bar stage; {mk:.2f} kW): " + (
-                f"chips at their firmware limit {nl}/{len(c)}" if c else "no chip telemetry"
-            )
-        elif mk < 12:
-            s += f", BELOW the 12-14 kW target ({mk:.2f} kW)"  # why: the kW-why line (95% of TDP rule), sustained chunks only
-        elif mk > 14:
-            s += f", above the 12-14 kW target ({mk:.2f} kW)"
-        else:
-            s += f", in the 12-14 kW target ({mk:.2f} kW)"
     if not isinstance(ld, dict):
         return s + "; fallback: load not reported (no per-launch-sync-free chunk_load)"
     if ld.get("heavy"):
@@ -1194,14 +927,11 @@ def nchunks(rows):
     )  # run()'s own rows
 
 
-def report(rows, power=None, psu=None, telem=None, fast=None):
-    """The stage's lines. NUMERIC FAIL keeps numeric_report.py's shape, naming the tray.
-    power: load_power()'s list; each chunk and quiet line then ends with its BMC tray power."""
+def report(rows):
+    """The stage's lines. NUMERIC FAIL keeps numeric_report.py's shape, naming the tray."""
     out = []
     n = nchunks(rows) or "?"
     legacy = not any(r.get("event") == "start" for r in rows)  # older rows: quiet k came before chunk k
-    last_quiet = None
-    pw = (lambda r: "; " + power_in(power, r["start"], r["end"])) if power is not None else (lambda r: "")
     st = next((r for r in rows if r.get("event") == "setup" and r.get("chips")), None)  # part_off rows come before it
     by_tray = {}
     for c in (st or {}).get("chips") or []:
@@ -1218,12 +948,8 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
                 f"CHUNK {r['k'] + 1}/{n}{ln}: {hms(r['start'])}-{hms(r['end'])}, {r['end'] - r['start']:.0f} s, "
                 f"{r['launches']} launches, {r['blocks']} blocks"
                 + "".join(f", {k} {v}" for k, v in sorted(u.items()) if not isinstance(v, (dict, list)))
-                + pw(r)
             )
-            out.append(load_line(r, n, power, last_quiet, psu, telem))
-            if telem is not None:
-                out.append(chips_line(r, n, telem))
-                out.append(peaks_line(r, n, power, psu, telem, fast))
+            out.append(load_line(r, n))
         elif r.get("event") == "quiet":
             at = (
                 f"before chunk {r['k'] + 1}/{n}"
@@ -1233,7 +959,7 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
                 else f"after chunk {r['k'] + 1}/{n}"
             )
             st = f", {r['settle_s']:.1f} s to idle clock before it" if r.get("settle_s") is not None else ""
-            out.append(f"QUIET {at}: {hms(r['start'])}-{hms(r['end'])}, {r['end'] - r['start']:.1f} s idle{st}" + pw(r))
+            out.append(f"QUIET {at}: {hms(r['start'])}-{hms(r['end'])}, {r['end'] - r['start']:.1f} s idle{st}")
             if r.get("never"):  # a chip above 800 MHz after the 5 min cap is a finding
                 out.append(
                     f"QUIET FAIL {at}: chip(s) not at idle clock (<= 800 MHz) after {r['settle_s']:.0f} s (cap "
@@ -1244,7 +970,6 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
                     )
                     + "; the quiet went on without them"
                 )
-            last_quiet = r
         elif r.get("event") == "start" and r.get("aiclk"):
             from quiet_clock import grouped
 
@@ -1268,12 +993,8 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
         elif r.get("event") == "preramp_end":  # the uncounted full-load pre-ramp and the top-up it chose
             out.append(
                 f"PRERAMP before chunk 1/{n} (not counted): {hms(r['start'])}-{hms(r['end'])}, "
-                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches"
-                + pw(r)
-                + "; "
-                + topup_text(r.get("topup"))
+                f"{r['end'] - r['start']:.0f} s, {r.get('launches', 0)} launches" + "; " + topup_text(r.get("topup"))
             )
-    out += psu_drops(psu or [], rows, n)
     chips = numeric(rows)
     checked = {t: 0 for t in (1, 2, 3, 4)}
     # a CCL part mixes every chip's data (all-gather, reduce-scatter): a chip that fails a chip-local part spreads its
@@ -1360,14 +1081,6 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
             + " through the CCL (all-gather/reduce-scatter); not counted as their fault"
         )
     out += group_lines(rows, chips, groups, n)
-    rw_bad = set()
-    for r in rows:
-        if r.get("event") in ("rw", "dbi", "l1", "noc", "rf"):
-            lines, bad = {"rw": rw_lines, "dbi": dbi_lines, "l1": l1_lines, "noc": noc_lines, "rf": rf_lines}[
-                r["event"]
-            ](r, n)
-            out += lines
-            rw_bad |= bad
     caps = [r for r in rows if r.get("event") == "capture"]
     if caps:  # the in-run capture's events (numeric_capture.py), one NUMERIC-CAPTURE line each
         import numeric_capture as nc
@@ -1399,11 +1112,9 @@ def report(rows, power=None, psu=None, telem=None, fast=None):
             )
     ld, ld_bad = linkdata_lines(rows)
     out += ld
-    bad_trays = (
-        {c["tray"] for k, c in chips.items() if (c["mismatched"] or c["parts"]) and k not in spread or c["errors"]}
-        | rw_bad
-        | ld_bad
-    )
+    bad_trays = {
+        c["tray"] for k, c in chips.items() if (c["mismatched"] or c["parts"]) and k not in spread or c["errors"]
+    } | ld_bad
     for t in (1, 2, 3, 4):
         if t in bad_trays:
             continue
@@ -1506,25 +1217,6 @@ def group_lines(rows, chips, groups, n):
     likely source, a member that also failed outside the CCL (a G3 [rw] mismatch, a chip-local part), else the group's
     first chip with 'source not isolated'. The line lists every member by BDF and tray 1-4."""
     nonccl = {}
-    for r in rows:
-        if r.get("event") == "rw":
-            for c in (r.get("chips") or {}).values():
-                if c.get("bad_checks") and c.get("pci"):
-                    nonccl.setdefault(c["pci"], []).append(
-                        f"G3 [rw] {c['bad_checks']}/{c.get('checks', 0)} checks mismatched after chunk {r['k'] + 1}/{n}"
-                    )
-        if r.get("event") == "dbi":
-            for c in (r.get("chips") or {}).values():
-                if c.get("bad_passes") and c.get("pci"):
-                    nonccl.setdefault(c["pci"], []).append(
-                        f"G3b [dbi] {c['bad_passes']}/{c.get('passes', 0)} DRAM pattern passes mismatched after chunk {r['k'] + 1}/{n}"
-                    )
-        if r.get("event") == "l1":
-            for c in (r.get("chips") or {}).values():
-                if c.get("bad_passes") and c.get("pci"):
-                    nonccl.setdefault(c["pci"], []).append(
-                        f"N1 [l1] {c['bad_passes']}/{c.get('passes', 0)} L1 pattern passes mismatched after chunk {r['k'] + 1}/{n}"
-                    )
     for k, c in chips.items():
         if c["parts"] - CCL_PARTS:
             nonccl.setdefault(k, []).append(f"[{','.join(sorted(c['parts'] - CCL_PARTS))}] mismatch")
@@ -1550,557 +1242,22 @@ def group_lines(rows, chips, groups, n):
     return out
 
 
-def rw_lines(r, n):
-    """An "rw" row (chunk_load.py --rw-after): G3, the C4n-size x/w/y-in-DRAM matmul readback (the same
-    shape) after chunk k. One NUMERIC FAIL per mismatched chip in the ledger shape, with "DRAM" in it so tray_why.py
-    names the chip's DRAM, then one summary line; a burst that raised is a NUMERIC WARN, never a pass. Returns (lines,
-    trays that failed)."""
-    at = f"after chunk {r['k'] + 1}/{n}"
-    cs_ = r.get("chips") or {}
-    order = lambda kv: (kv[1].get("tray") is None, kv[1].get("tray") or 0, str(kv[1].get("pci")))  # noqa: E731
-    out, bad = [], set()
-    for _, c in sorted(cs_.items(), key=order):
-        if not c.get("bad_checks"):
-            continue
-        bad.add(c.get("tray"))
-        ft = f" ({hms(c['first_t'])})" if c.get("first_t") else ""
-        lanes = c.get("per_lane") or [0, 0]
-        out.append(
-            f"NUMERIC FAIL {short(c.get('pci') or '?')} (tray {c.get('tray') or '?'}) chip {c.get('dev')} [rw]: G3 "
-            f"x/w/y-in-DRAM C4n-size matmul {at}: {c['bad_checks']}/{c.get('checks', 0)} checks mismatched, "
-            f"first at {c.get('first'):g} s of load{ft}, {c.get('bad', 0)} words, DRAM banks {c.get('per_bank')}, "
-            f"lanes even/odd {lanes[0]}/{lanes[1]}, Inf {c.get('inf', 0)} NaN {c.get('nan', 0)}"
-            + sys5430(c.get("per_bank"))
-        )
-    nbad = len(out)
-    if r.get("error"):
-        out.append(
-            f"NUMERIC WARN G3 x/w/y-in-DRAM readback {at} not checked"
-            + (f" past check {r.get('checks', 0)}" if r.get("checks") else "")
-            + f": {str(r['error'])[:200]}"
-        )
-    if r.get("checks") or not r.get("error"):
-        out.append(
-            f"NUMERIC G3 {at}: {hms(r['start'])}-{hms(r['end'])}, {r.get('checks', 0)} checks on {len(cs_)} "
-            f"chips, {r.get('load_s', 0):g} s of load in {r.get('wall_s', 0):g} s, {r.get('matmuls', 0)} matmuls, "
-            f"{r.get('tflops', 0):g} TFLOP/s per chip; "
-            + (
-                f"{nbad} chip(s) mismatched"
-                if nbad
-                else f"no chip mismatched in {r.get('checks')} checks before the error"
-                if r.get("error")
-                else "every chip matched"
-                if r.get("checks")
-                else "no check ran"
-            )
-        )
-    return out, bad
-
-
-GDDR = "ABCDEFGH"
-
-
-def dbi_lines(r, n, at=None, name="G3b"):
-    """A "dbi" row (chunk_load.py --dbi-wall-s): G3b, the DRAM byte/DBI pattern check right after G3.
-    One NUMERIC FAIL per chip with a bad byte, with "DRAM" and its worst bank (GDDR controller A-H) in it, the byte offset
-    in the 32-byte burst, the XOR of the flipped bits and the patterns; then one summary line. A check that raised is a
-    NUMERIC WARN, never a pass. at/name: another run of the same check (fabric_open.py's after the C9 reset). Returns (lines,
-    trays that failed)."""
-    at = at or f"after chunk {r['k'] + 1}/{n}"
-    cs_ = r.get("chips") or {}
-    order = lambda kv: (kv[1].get("tray") is None, kv[1].get("tray") or 0, str(kv[1].get("pci")))  # noqa: E731
-    out, bad = [], set()
-    for _, c in sorted(cs_.items(), key=order):
-        if not c.get("bad_passes"):
-            continue
-        bad.add(c.get("tray"))
-        pb = c.get("per_bank") or []
-        wb = max(range(len(pb)), key=lambda b: pb[b]) if pb else None
-        by = c.get("per_byte") or []
-        offs = ",".join(str(o) for o in sorted(range(len(by)), key=lambda o: -by[o]) if by[o])[:60]
-        pats = ", ".join(f"{p} {v}" for p, v in sorted((c.get("pats") or {}).items(), key=lambda kv: -kv[1])[:4])
-        ft = f" ({hms(c['first_t'])})" if c.get("first_t") else ""
-        out.append(
-            f"NUMERIC FAIL {short(c.get('pci') or '?')} (tray {c.get('tray') or '?'}) chip {c.get('dev')} [dbi]: {name} "
-            f"DRAM byte/DBI pattern readback {at}: {c['bad_passes']}/{c.get('passes', 0)} passes mismatched, first in "
-            f"pass {c.get('first_pass')}{ft}, {c.get('bad', 0)} bytes, "
-            + (f"worst DRAM bank {wb} (GDDR {GDDR[wb] if wb < len(GDDR) else wb}) " if wb is not None else "")
-            + f"banks {pb}, burst byte offsets {offs or '-'}, flipped bits 0x{int(c.get('xor', 0)):02x}, "
-            f"patterns {pats or '-'}"
-        )
-    wd = r.get("window") or {}
-    for c in (wd.get("chips") or {}).values():
-        if c.get("bad"):
-            bad.add(c.get("tray"))
-            fa = c.get("first_addr")
-            out.append(
-                f"NUMERIC FAIL {short(c.get('pci') or '?')} (tray {c.get('tray') or '?'}) chip {c.get('dev')} [dbi]: {name} "
-                f"DRAM 1 GB window {wd.get('window')} readback {at}: {c['bad']} bytes, first at DRAM bank "
-                f"{c.get('first_bank')} offset {'?' if fa is None else hex(fa)}, banks {c.get('per_bank')}, "
-                f"flipped bits 0x{int(c.get('xor', 0)):02x}"
-            )
-    nbad = len(out)
-    if wd.get("error"):
-        out.append(
-            f"NUMERIC WARN {name} DRAM 1 GB window {wd.get('window')} {at} not checked: {str(wd['error'])[:200]}"
-        )
-    if r.get("error"):
-        out.append(f"NUMERIC WARN {name} DRAM byte/DBI pattern readback {at} not checked: {str(r['error'])[:200]}")
-    else:
-        cp = (
-            f"{r.get('hops', 0)} device copies per pass"
-            if r.get("copy") == "clone"
-            else f"host write and readback only (ttnn.clone: {str(r.get('copy_error'))[:120]})"
-        )
-        out.append(
-            f"NUMERIC {name} {at}: {hms(r['start'])}-{hms(r['end'])}, {r.get('passes', 0)} passes of {r.get('patterns', 0)} "
-            f"byte/DBI patterns, {r.get('mb', 0):g} MB per chip on {len(cs_)} chips, {cp}, {r.get('wall_s', 0):g} s; "
-            + (f"{nbad} chip(s) mismatched" if nbad else "every chip matched" if r.get("passes") else "no pass ran")
-            + (
-                f"; 1 GB window {wd['window']} at DRAM bank offsets {hexa(wd.get('addr'))}-{hexa(wd.get('end'))}, "
-                f"filler {wd.get('filler_mb', 0)} MB"
-                if wd and not wd.get("error")
-                else ""
-            )
-        )
-    return out, bad
-
-
-L1_CAP = 8  # L1 FAIL lines per chip; the rest fold into one line
-L1_BASE = 5  # N1's base patterns (l1_march.BASE); full adds their inverses
-
-
-def calm(e, n=120):
-    """An error text (its first n characters) inside a WARN or NUMERIC line, with the words that make a stage or run FAIL
-    (FAIL, HANG, DROP, MISSING, LOST, lost: a caller's log scan) lowercased or reworded, so the line stays a WARN."""
-    e = re.sub(r"FAIL|HANG|DROP|MISSING|LOST", lambda m: m.group(0).lower(), str(e)[:n])
-    return re.sub(r"lost", "gone", e)
-
-
-def hexa(a):
-    """An L1 or DRAM address as hex, '?' when ttnn could not say."""
-    return "?" if a is None else f"0x{int(a):x}"
-
-
-def l1_lines(r, n):
-    """An "l1" row (chunk_load.py --l1-wall-s): the L1 march right after G3/G3b. One
-    'L1 FAIL <BDF> tray N core x,y pattern P words k' per chip, core and pattern (worst first, L1_CAP per chip, the rest
-    in one more line); then one NUMERIC summary line. A check that raised, or a mismatch most chips shared (the vote), is
-    an L1 WARN that names no chip, never a pass. Returns (lines, trays that failed)."""
-    at = f"after chunk {r['k'] + 1}/{n}"
-    cs_ = r.get("chips") or {}
-    order = lambda kv: (kv[1].get("tray") is None, kv[1].get("tray") or 0, str(kv[1].get("pci")))  # noqa: E731
-    out, bad = [], set()
-    for _, c in sorted(cs_.items(), key=order):
-        if not c.get("bad_passes"):
-            continue
-        bad.add(c.get("tray"))
-        who = f"{short(c.get('pci') or '?')} tray {c.get('tray') or '?'}"
-        hits = sorted(
-            ((xy, p, w) for xy, ps in (c.get("cores") or {}).items() for p, w in ps.items()),
-            key=lambda h: (-h[2], h[0], h[1]),
-        )
-        for xy, p, w in hits[:L1_CAP]:
-            out.append(f"L1 FAIL {who} core {xy} pattern {p} words {w}")
-        if len(hits) > L1_CAP:
-            more = hits[L1_CAP:]
-            out.append(
-                f"L1 FAIL {who} core {','.join(sorted({h[0] for h in more}))[:80]} and {len(more)} more "
-                f"core/pattern entries, words {sum(h[2] for h in more)}"
-            )
-        if not hits:
-            out.append(f"L1 FAIL {who} core ? pattern ? words {c.get('bad', 0)}")
-    nbad = len({c.get("pci") for c in cs_.values() if c.get("bad_passes")})
-    for t in r.get("test_side") or []:
-        out.append(
-            f"L1 WARN N1 L1 march {at}: pattern {t.get('pattern')} pass {t.get('pass_')}: {t.get('chips')} of "
-            f"{len(cs_)} chips mismatched the same way ({t.get('words')} words): test-side, not judged"
-        )
-    if r.get("error"):
-        out.append(f"L1 WARN N1 L1 march {at} not checked: {calm(r['error'], 200)}")
-    else:
-        # a weakened N1 shows in the findings, never as a quiet pass; WARN/INFO only
-        if r.get("copy") == "host":
-            out.append(
-                f"L1 WARN N1 L1 march {at}: L1-to-L1 copy unavailable: {calm(r.get('copy_error'))}; "
-                "host write and readback only"
-            )
-        k5 = len({p.lstrip("~") for p in r.get("done") or []})
-        if k5 < L1_BASE:
-            ps = r.get("wall_s", 0) / max(1, r.get("passes", 0))
-            out.append(
-                f"L1 {'INFO' if r.get('smoke') else 'WARN'} N1 L1 march {at}: covered {k5} of {L1_BASE} patterns "
-                f"in {r.get('wall_s', 0):g} s (pass {ps:.1f} s)"
-            )
-        cp = (
-            "copied L1 to L1 to the next core"
-            if r.get("copy") == "reshard"
-            else f"host write and readback only (ttnn.to_memory_config: {calm(r.get('copy_error'))})"
-        )
-        mg = f", {r['margin_kb']} KB left free" if r.get("margin_kb") is not None else ""
-        ad = "; ".join(
-            f"{w} source {hexa(a.get('src'))} copy {hexa(a.get('copy'))}"
-            for w, a in sorted((r.get("addrs") or {}).items())
-        )
-        out.append(
-            f"NUMERIC N1 L1 march {at}: {hms(r['start'])}-{hms(r['end'])}, {r.get('passes', 0)} passes, patterns "
-            f"{len(r.get('done') or [])} of {r.get('patterns', 0)} ({','.join(r.get('done') or []) or '-'}), "
-            f"{r.get('kb_per_core', 0)} KB per core{mg} on {r.get('cores', 0)} cores, {len(cs_)} chips, {cp}, "
-            + (f"L1 addresses {ad}, " if ad else "")
-            + f"{r.get('wall_s', 0):g} s; "
-            + (f"{nbad} chip(s) mismatched" if nbad else "every chip matched" if r.get("passes") else "no pass ran")
-        )
-    return out, bad
-
-
-def noc_lines(r, n):
-    """A "noc" row (chunk_load.py --noc-wall-s): N2, the on-chip network-on-chip
-    all-to-all check right after G3b (noc_a2a.a2a_check). One NUMERIC FAIL per chip with a bad word, naming the leg and
-    its source and destination (logical core x,y or DRAM bank) with the most bad words, the bad word count per leg and
-    the XOR of the flipped bits, and, for a wrong semaphore count in the multicast leg L1mc, the chip by tray, ASIC and
-    BDF, the receiver core, its senders, NOC and the counts it got; one NUMERIC WARN per mismatch most chips shared (the
-    op's or software's); then one summary line. A check that raised, or a multicast leg this ttnn could not run, is a
-    NUMERIC WARN, never a pass; a multicast leg that timed out or failed to dispatch is a NUMERIC FAIL. Returns (lines,
-    trays that failed)."""
-    at = f"after chunk {r['k'] + 1}/{n}"
-    cs_ = r.get("chips") or {}
-    order = lambda kv: (kv[1].get("tray") is None, kv[1].get("tray") or 0, str(kv[1].get("pci")))  # noqa: E731
-    out, bad = [], set()
-    for _, c in sorted(cs_.items(), key=order):
-        if not c.get("bad_passes"):
-            continue
-        bad.add(c.get("tray"))
-        pairs = sorted((c.get("pairs") or {}).items(), key=lambda kv: -kv[1])
-        top = "; ".join(f"{k.split('|')[0]} {k.split('|')[1]} -> {k.split('|')[2]} {v} words" for k, v in pairs[:3])
-        legs = ", ".join(f"{L} {v}" for L, v in (c.get("per_leg") or {}).items() if v)
-        ex = (c.get("examples") or [{}])[0]
-        exs = (
-            f", first word row {ex['row']} col {ex['col']} got 0x{ex['got']:08x} want 0x{ex['want']:08x}"
-            if "row" in ex
-            else ""
-        )
-        ft = f" ({hms(c['first_t'])})" if c.get("first_t") else ""
-        sm = ""
-        if c.get("sem"):
-            b, se = short(c.get("pci") or "?"), (c.get("sem_ex") or [{}])[0]
-            asic = int(b[:2], 16) & 0xF if re.match(r"[0-9a-f]{2}:", b) else "?"
-            sm = (
-                f"; semaphore count wrong at {c['sem']} receiver(s) on tray {c.get('tray') or '?'} ASIC {asic} / {b}, "
-                f"first {se.get('core')} on {se.get('noc')} in pass {se.get('k')}: row sender {se.get('row_sender')} "
-                f"{se.get('row')}, column sender {se.get('col_sender')} {se.get('col')} increments, "
-                f"want {se.get('want')}" + (" each (timed out waiting)" if se.get("timed_out") else " each")
-            )
-        out.append(
-            f"NUMERIC FAIL {short(c.get('pci') or '?')} (tray {c.get('tray') or '?'}) chip {c.get('dev')} [noc]: N2 "
-            f"network-on-chip all-to-all {at}: {c['bad_passes']}/{c.get('passes', 0)} passes mismatched, first in "
-            f"pass {c.get('first_pass')}{ft}, {c.get('bad', 0)} words; source -> destination: {top or '-'}; "
-            f"per leg {legs or '-'}; flipped bits 0x{int(c.get('xor', 0)):08x}{exs}{sm}"
-        )
-    nbad = len(out)
-    for cm in (r.get("common") or [])[:3]:
-        out.append(
-            f"NUMERIC WARN N2 network-on-chip all-to-all {at}: {cm.get('chips')} of {cm.get('of')} chips differ the "
-            f"same way in leg {cm.get('leg')} pass {cm.get('k')} ({cm.get('words')} words): the op's or "
-            f"software's, not a chip fault"
-        )
-    if r.get("mc_fail"):  # the mesh-wide op hung or did not dispatch: no chip named, so no tray of it passes
-        bad |= {c.get("tray") for c in cs_.values()}
-        out.append(
-            f"NUMERIC FAIL N2 network-on-chip multicast and semaphore leg L1mc {at}: timed out or failed to dispatch "
-            f"on the mesh of {len(cs_)} chips in pass {r.get('passes', 0)}, no chip named; N2 stopped there: "
-            f"{str(r['mc_fail'])[:200]}"
-        )
-    elif r.get("mc_error") and not r.get("error"):
-        out.append(
-            f"NUMERIC WARN N2 network-on-chip multicast and semaphore leg L1mc {at} not checked: "
-            f"{str(r['mc_error'])[:200]}"
-        )
-    if r.get("error"):
-        out.append(f"NUMERIC WARN N2 network-on-chip all-to-all {at} not checked: {str(r['error'])[:200]}")
-    else:
-        # rows written before mc_nocs existed: two passes or more cover both NOCs
-        legacy = "NOC0 and NOC1" if (r.get("mc_passes") or 0) >= 2 else "NOC0"
-        nocs = " and ".join(f"NOC{p}" for p in r["mc_nocs"]) if r.get("mc_nocs") else legacy
-        mc = f" and a 2D multicast with semaphore counts on {nocs}" if r.get("mc_passes") else ""
-        out.append(
-            f"NUMERIC N2 {at}: {hms(r['start'])}-{hms(r['end'])}, {r.get('passes', 0)} passes of "
-            f"{len(r.get('legs') or [])} legs (DRAM, height and width sharded L1{mc} over the {r.get('grid', '?')} "
-            "grid), "
-            f"{r.get('mb', 0):g} MB per chip on {len(cs_)} chips, {r.get('banks', 0)} banks, {r.get('wall_s', 0):g} s; "
-            + (f"{nbad} chip(s) mismatched" if nbad else "every chip matched" if r.get("passes") else "no pass ran")
-        )
-    return out, bad
-
-
-def bits(m):
-    """A flipped-bit mask's bit numbers, high first: '30,14'."""
-    return ",".join(str(b) for b in range(31, -1, -1) if int(m) >> b & 1) or "-"
-
-
-def rf_lines(r, n):
-    """An "rf" row (chunk_load.py --rf-wall-s): N7, the copy-only register-file walk right after N2 (rf_walk.rf_check).
-    One 'NUMERIC FAIL <BDF> (tray N) chip D [rf]: N7 register-file walk ...: core x,y leg L bits b,.. words k' per chip,
-    core and leg (worst first, L1_CAP per chip, the rest in one more line); one NUMERIC WARN per mismatch most chips
-    shared (test-side) and per leg that raised (not checked); then one summary line. Returns (lines, trays that
-    failed)."""
-    at = f"after chunk {r['k'] + 1}/{n}"
-    cs_ = r.get("chips") or {}
-    order = lambda kv: (kv[1].get("tray") is None, kv[1].get("tray") or 0, str(kv[1].get("pci")))  # noqa: E731
-    out, bad = [], set()
-    for _, c in sorted(cs_.items(), key=order):
-        if not c.get("bad_passes"):
-            continue
-        bad.add(c.get("tray"))
-        who = f"NUMERIC FAIL {short(c.get('pci') or '?')} (tray {c.get('tray') or '?'}) chip {c.get('dev')} [rf]: N7"
-        hits = sorted(
-            ((xy, L, v) for xy, ls in (c.get("cores") or {}).items() for L, v in ls.items()),
-            key=lambda h: (-h[2]["words"], h[0], h[1]),
-        )
-        for xy, L, v in hits[:L1_CAP]:
-            out.append(f"{who} register-file walk {at}: core {xy} leg {L} bits {bits(v['xor'])} words {v['words']}")
-        if len(hits) > L1_CAP:
-            more = hits[L1_CAP:]
-            out.append(
-                f"{who} register-file walk {at}: core {','.join(sorted({h[0] for h in more}))[:80]} and {len(more)} "
-                f"more core/leg entries, words {sum(h[2]['words'] for h in more)}"
-            )
-        if not hits:
-            out.append(f"{who} register-file walk {at}: core ? leg ? words {c.get('bad', 0)}")
-    nbad = len({c.get("pci") for c in cs_.values() if c.get("bad_passes")})
-    for t in (r.get("test_side") or [])[:3]:
-        out.append(
-            f"NUMERIC WARN N7 register-file walk {at}: leg {t.get('leg')} pass {t.get('pass_')}: {t.get('chips')} of "
-            f"{t.get('of')} chips mismatched the same way ({t.get('words')} words): test-side, not judged"
-        )
-    for L, e in (r.get("errors") or {}).items():
-        out.append(f"NUMERIC WARN N7 register-file walk {at}: leg {L} not checked: {calm(e, 200)}")
-    if r.get("error"):
-        out.append(f"NUMERIC WARN N7 register-file walk {at} not checked: {calm(r['error'], 200)}")
-    else:
-        out.append(
-            f"NUMERIC N7 register-file walk {at}: {hms(r['start'])}-{hms(r['end'])}, {r.get('passes', 0)} passes, "
-            f"legs {','.join(r.get('legs') or []) or '-'} (unpack -> Src -> Dest -> pack, walking 1/0), "
-            f"{r.get('tiles_per_core', 0)} tiles per core on {r.get('cores', 0)} cores, {len(cs_)} chips, "
-            f"{r.get('wall_s', 0):g} s; "
-            + (f"{nbad} chip(s) mismatched" if nbad else "every chip matched" if r.get("legs") else "no leg ran")
-        )
-    return out, bad
-
-
 def lost_chunks(rows):
     """Started chunks whose chunk-end verify never came (chunk_load died, a tray dropped): [(k, started)]."""
     done = {r["k"] for r in rows if r.get("event") == "verify" and r.get("k", -1) >= 0}
     return [(r["k"], r["start"]) for r in rows if r.get("event") == "start" and r["k"] not in done]
 
 
-def where(rows, epoch, bdfs=()):
-    """Where <epoch> fell in the schedule (a drop or a hang): the chunk and minute, then each BDF with its tray (a
-    "<bdf>@<k>" argument adds its tt-smi index k: "02:00.0 (tray 1, tt-smi 1)")."""
-    n = nchunks(rows) or "?"
-    last = None
-    for r in rows:
-        if (
-            r.get("event") in ("start", "verify", "rw", "dbi", "l1", "quiet", "preramp")
-            and r.get("start", epoch + 1) <= epoch
-        ):
-            last = r
-    if last is None:
-        at = "before chunk 1 (mesh open, compile, references)"
-    elif last["event"] == "preramp":
-        at = f"in the pre-ramp before chunk 1/{n} (not counted, started {hms(last['start'])}) at s {epoch - last['start']:.0f} of it"
-    elif last["event"] == "start":
-        m = (epoch - last["start"]) / 60
-        at = (
-            f"in chunk {last['k'] + 1}/{n} ({mins(last['chunk_s'])} min, started {hms(last['start'])}) "
-            f"at minute {m:.1f} of it"
-        )
-    elif last["event"] == "rw":
-        at = f"in the G3 numeric readback (x/w/y-in-DRAM matmul) after chunk {last['k'] + 1}/{n}"
-    elif last["event"] == "dbi":
-        at = f"in the G3b DRAM byte/DBI pattern readback after chunk {last['k'] + 1}/{n}"
-    elif last["event"] == "l1":
-        at = f"in the N1 L1 march after chunk {last['k'] + 1}/{n}"
-    elif last["event"] == "verify":
-        at = (
-            "before chunk 1 (reference readback)"
-            if last["k"] < 0
-            else f"in the readback after chunk {last['k'] + 1}/{n}"
-        )
-    else:
-        at = "in the lead quiet before chunk 1" if last["k"] < 0 else f"in the quiet after chunk {last['k'] + 1}/{n}"
-    chips = ", ".join(
-        (
-            f"{short(b)} (tray {tray_of(b) or '?'}{f', tt-smi {k}' if k else ''})"
-            if b != "?" or not k
-            else f"tt-smi {k} (BDF not in map)"
-        )  # never 'tray ?' for an index missing from RK_MAP
-        for b, _, k in (str(x).partition("@") for x in bdfs)
-    )  # <bdf>@<tt-smi index>
-    return at + (f": {chips}" if chips else "")
-
-
-def stalled(rows):
-    """A load hang's pinpoint from the per-chip readback rows: (line, [stopped BDFs]). The last readback names the chips that errored, or that launched fewer times than the rest; when
-    every chip errored or none lagged, the whole box stalled together (one mesh: launch counts move in lockstep)."""
-    n = nchunks(rows) or "?"
-    vs = [
-        r
-        for r in rows
-        if r.get("event") == "verify" and r.get("k", -1) >= 0 and isinstance(r.get("chips"), dict) and r["chips"]
-    ]
-    rates = [
-        r["util"]["launch_per_s"]
-        for r in rows
-        if r.get("event") == "chunk"
-        and isinstance(r.get("util"), dict)
-        and isinstance(r["util"].get("launch_per_s"), (int, float))
-    ]
-    rate = f"launch rate {rates[0]:g} -> {rates[-1]:g}/s per chunk" if len(rates) > 1 else ""
-    if not vs:
-        return "PINPOINT: not pinpointed: no per-chip readback before the hang (it came in chunk 1 or before)", []
-    r = vs[-1]  # the last readback: an earlier chip error is context, the box-wide hang after it is the stop
-    chips = r["chips"]
-    err = {i for i, c in chips.items() if c.get("errors") or c.get("error")}
-    lau = {i: c.get("launches") for i, c in chips.items() if isinstance(c.get("launches"), int)}
-    top = max(lau.values()) if lau else None
-    lag = {i for i, v in lau.items() if v < top}
-    txt = " ".join(str((chips[i].get("errors") or [chips[i].get("error")])[0]) for i in sorted(err))
-    why = "Metal device timeout" if "device timeout" in txt else (txt.split("\n")[0][:80] if txt else "")
-
-    def name(i):
-        b = chips[i].get("pci") or "?"
-        return f"{short(b)} (tray {chips[i].get('tray') or tray_of(b) or '?'})"
-
-    at = f"chunk {r['k'] + 1}/{n}"
-    stop = err if err and len(err) < len(chips) else (lag if lag and len(lag) < len(chips) else set())
-    if stop:
-        o = sorted(stop, key=lambda i: chips[i].get("pci") or "")
-        how = f"{why} at its readback" if stop == err else f"{min(lau[i] for i in o)} launches vs {top} on the rest"
-        return (
-            f"PINPOINT: chips stopped: {', '.join(name(i) for i in o)} in {at} ({how}); the other "
-            f"{len(chips) - len(o)} chips kept going",
-            [chips[i].get("pci") for i in o if chips[i].get("pci")],
-        )
-    trays = sorted({chips[i].get("tray") or tray_of(chips[i].get("pci")) for i in chips} - {None})
-    tr = ", ".join(f"tray {t}" for t in trays)  # each tray by name: tray_why.py files the line under every one
-    if err:
-        what = f"stalled together in {at} ({why} on every chip at its readback, {top} launches each{'; ' + rate if rate else ''})"
-    else:
-        what = (
-            f"stalled together after {at} (its readback clean on every chip, {top} launches each{'; ' + rate if rate else ''}); "
-            "no chip stopped before the others"
-        )
-    return f"PINPOINT: whole box: all {len(chips)} chips ({tr}) {what}", []
-
-
-# the mid-load readbacks (G3, G3b, N1, N2, N7): each row is its own check
-LIVE_EVENTS = ("rw", "dbi", "l1", "noc", "rf")
-LIVE_PROV = "(provisional: the part-end NUMERIC FAIL lines decide; a chip they put in a CCL spread is not a fault)"
-
-
-def live(rows, seen):
-    """The FAIL lines of the readbacks not in <seen> (a set it adds to): they are said while the load still runs, so a
-    wrong output is reported when the chunk that read it ends, not when the whole part ends. Each line is the part-end report's NUMERIC FAIL line for that chip on the rows up to that
-    readback, behind 'CHUNK k/N NUMERIC FAIL at <time of the read>: ', so the ledger readers that want '^NUMERIC FAIL <BDF>'
-    count only the part-end line, and the verdict, findings and exit codes stay those of the part-end report. Each line
-    ends with LIVE_PROV: a chip named here can still go into a CCL spread at the part's end, which then does not name it.
-    """
-    out = []
-    n = nchunks(rows) or "?"
-    for i, r in enumerate(rows):
-        ev, k = r.get("event"), r.get("k", -1)
-        if ev == "verify" and isinstance(k, int) and k >= 0:
-            key = f"verify:{k}"
-        elif ev in LIVE_EVENTS:
-            key = f"{ev}:{k}:{i}"
-        else:
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        at = f"CHUNK {k + 1 if isinstance(k, int) and k >= 0 else '?'}/{n} NUMERIC FAIL at {hms(r.get('start') or r.get('end') or 0)}{time.strftime(' %Z')}"
-        if ev in LIVE_EVENTS:
-            lines, _ = {"rw": rw_lines, "dbi": dbi_lines, "l1": l1_lines, "noc": noc_lines, "rf": rf_lines}[ev](r, n)
-            out += [f"{at}: {l[len('NUMERIC FAIL '):]} {LIVE_PROV}" for l in lines if l.startswith("NUMERIC FAIL ")]
-            continue
-        bad = {
-            c.get("pci") or f"metal{c.get('metal', cid)}"
-            for cid, c in (r.get("chips") or {}).items()
-            if c.get("mismatched") or c.get("bad_parts") or any((c.get("sfpu_mis") or {}).values())
-        }
-        if not bad:
-            continue
-        cut = [x for x in rows[: i + 1] if x.get("event") not in LIVE_EVENTS + ("capture",)]
-        for l in report(cut):
-            if l.startswith("NUMERIC FAIL ") and l[len("NUMERIC FAIL ") :].split(" ", 1)[0] in {short(b) for b in bad}:
-                out.append(f"{at} (chunk {k + 1} readback): {l[len('NUMERIC FAIL '):]} {LIVE_PROV}")
-    return out
-
-
-def live_main(rows_path, seen_path):
-    """chunk_sched.py live: one pass at a time per seen file, so the heartbeat's last pass (still running when hb_stop
-    TERMs or KILLs its shell) and a caller's pass after the load never both say a line. The seen file is replaced whole
-    (temp file, rename) before any line is printed: a pass cut while printing (hb_stop's TERM or KILL) has its lines
-    marked seen, so the next pass never says them twice; a line it did not get to print is still in the part's own
-    end-of-load numeric report. None is lost to a half-written seen file."""
-    import fcntl
-
-    with open(seen_path + ".lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        rows = load(rows_path)
-        try:
-            with open(seen_path, errors="replace") as f:
-                seen = {l.strip() for l in f if l.strip()}
-        except OSError:
-            seen = set()
-        old = set(seen)
-        lines = live(rows, seen)
-        if seen != old:
-            tmp = f"{seen_path}.tmp{os.getpid()}"
-            with open(tmp, "w") as f:
-                f.writelines(f"{x}\n" for x in sorted(seen))
-            os.replace(tmp, seen_path)
-        for line in lines:
-            print(line)
-        sys.stdout.flush()
-    return 0
-
-
 def main(argv):
-    if (
-        not argv
-        or argv[0] not in ("report", "windows", "sched", "where", "stalled", "live")
-        or (argv[0] == "live" and len(argv) < 3)
-        or (argv[0] != "sched" and len(argv) < 2)
-        or (argv[0] == "where" and len(argv) < 3)
-    ):
+    if not argv or argv[0] not in ("report", "sched") or (argv[0] == "report" and len(argv) < 2):
         print(__doc__, file=sys.stderr)
         return 2
     if argv[0] == "sched":
         chunks, gap = schedule()
         print(len(chunks), f"{sum(chunks):g}", f"{gap:g}", ",".join(mins(c) for c in chunks))
         return 0
-    if argv[0] == "live":
-        return live_main(argv[1], argv[2])
-    rows = load(argv[1])
-    if argv[0] == "windows":
-        for w in windows(rows):
-            print(*w)
-    elif argv[0] == "where":
-        print(where(rows, float(argv[2]), argv[3:]))
-    elif argv[0] == "stalled":
-        line, bdfs = stalled(rows)
+    for line in report(load(argv[1])):
         print(line)
-        print(" ".join(bdfs))
-    else:
-        for line in report(
-            rows,
-            load_power(argv[2]) if len(argv) > 2 else None,
-            load_psu(argv[2]) if len(argv) > 2 else None,
-            load_telem(argv[3]) if len(argv) > 3 else None,
-            load_telem(os.path.join(os.path.dirname(argv[1]), "fastpoll.txt")),
-        ):
-            print(line)
     return 0
 
 
