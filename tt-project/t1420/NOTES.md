@@ -9,6 +9,40 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
+## Run 5234 (08:35 PST 12-07 on, woken by "rows ready: s43"): seed 43 read and posted, yyz2-d35u02 freed
+
+- Seed 43 (yyz2-d35u02, 02:54-08:31 PST 12-07): run log checked, three noise lines "equal", forwards
+  29.92/42.14/50.58/49.63/49.93/38.24/30.27/30.35 min (2-6 shared the box with seed 44), decode 15.41 min (925 s),
+  pipeline 336.8 min. Posted by the watcher at 08:44 PST with bframes=0 (`post-yyz2-d35u02-s43`, ref-s43.mp4 sha256
+  370c474dd35cc7aa...). `ROWS hyperflow-cpu s43` (3 parts) posted 08:54 PST; texts in
+  `/home/smarton/fasth3/data/t1420/notes-out/s43-{1,2,3}.txt`; read1420.sh output in `read-s43.out` (its rc=1 was the
+  forward-file count while the watcher still fetched; all 8 are on blx04 now).
+- Seed 43 rows, encoded clips: ref D 1.67/1.89/3.21, FF 2.40, ST 0.200, LV 0.150; S D 1.84/2.03/2.90, FF 2.14,
+  ST 0.230, LV 0.210; O D 1.74/1.87/3.22, FF 2.35, ST 0.210, LV 0.190; M D 1.73/2.03/2.85, FF 2.73; V D 1.83/1.99/2.83,
+  FF 2.13. S: P1 1.10x/1.07x/0.90x MISS at frame 96; P2 FF 0.89x pass, ST 1.15x and LV 1.40x miss (1.011x and 1.050x
+  before the encode); P3 pass. O: P1 PASS (1.04x/0.99x/1.00x), FF 0.98x, ST 1.05x pass, LV 1.27x miss (1.027x before
+  the encode). M: P1 miss at 96 (0.89x), FF 1.14x miss. V: as S (0.88x at 96).
+- Frame 96 at seed 43, softer or another pose: `look-s43/f96-ref-s-o.png` (2x crops) shows S's quills as crisp as the
+  authors'; the head sits differently. `tt-project/t1420/dcurve1420.py` (new; per-frame window detail from the lossless
+  sources, twin / ref; output `more-s43/dcurve.txt`, `more-s42/dcurve.txt`): S mean over frames 80-106 0.886 (38 of 83
+  frames under 0.95), whole frame 0.977, fine detail per unit of coarser detail 0.993; O 0.984 / 1.013; M 0.870 /
+  0.936; V 0.869 / 0.986. Seed 42: S 1.019, O 1.017, M 1.001, V 1.001. So the P1 line is a MISS by the number and
+  the frame-96 picture line reads "not decided" (softer or pose); my read is pose. S, M and V take another motion path
+  at this seed (PSNR before the encode against ref: S 26.53 dB, lowest 21.30 at frame 65; O 28.96; M 25.47; V 26.54;
+  S against O 27.59, S against V 53.92).
+- Sound, its own quality (`tt-project/t1420/audio1420.py`, new; `more-s43/audio.txt`, `more-s42/audio.txt`; ref from
+  the authors' export, AAC, twins from the tree's waveform: not like for like in the codec): no clipped sample in any
+  clip. Seed 43 ref peak -3.1 dBFS, rms -19.4, floor -32.5, loud -15.5, over 8 kHz 0.73%; S -0.3 / -18.7 / -36.4 /
+  -14.5 / 0.80%, loudness-curve cosine to ref 0.819 (O 0.945). Seed 42 ref -3.1 / -18.9 / -38.2 / -14.4 / 1.04%;
+  S -3.1 / -18.7 / -39.9 / -14.4 / 0.79%, cosine 0.996.
+- VBench seed 43 (job `vb1420-s43` of this run, list `vb/list-s43.txt`), authors | S: subject 0.9796 | 0.9805,
+  background 0.9874 | 0.9896, imaging quality 0.7895 | 0.7899; motion smoothness: see `vb/*-s43-ms.log`.
+- yyz2-d35u02 freed at 08:58 PST: the 12 files of `ref-s43` compared by sha256 on both sides and 107 frames counted,
+  seed 44's first five forwards are in `move-s44/ref-s44/` (and on yyz2-d30u08), no process of ours left, folder
+  removed, change entry 7758 closed, Quad told (note a749e515010f40c0; it also says yyz2-d30u08 follows within the hour).
+- Seed 44 ended on yyz2-d30u08 at 08:56 PST (DONE, 107 frames, 8 forwards); its watcher (pid 142309) began the fetch
+  at 08:58 PST.
+
 ## Run 5216 (07:30-08:00 PST 12-07, woken by "rows ready: s42"): seed 42 read and posted; export corrected
 
 - Export correction. The first post (`post-yyz2-d30u08-s42`, made by the watcher) encoded the reference with x264's
