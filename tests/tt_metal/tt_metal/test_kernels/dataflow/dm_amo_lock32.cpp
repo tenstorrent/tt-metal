@@ -14,6 +14,8 @@ void kernel_main() {
 #if defined(ARCH_QUASAR) && !defined(COMPILE_FOR_TRISC)
     if (get_my_thread_id() == 0u) {
         invalidate_l2_cache_line(reinterpret_cast<uintptr_t>(word));
+        invalidate_l2_cache_line(reinterpret_cast<uintptr_t>(lock_word));
+        __atomic_store_n(lock_word, 0u, __ATOMIC_RELAXED);
     }
     sync_threads();
 #endif
