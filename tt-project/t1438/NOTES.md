@@ -106,7 +106,7 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
 - `tp-commit --check` lists tt-project/t1442/post1442.sh: task 1442's file, not ours, left alone.
 - Wait unchanged: `bash /home/smarton/fasth3/tt-metal/tt-project/t1438/probe1438.sh clip 1796693400 || exit 1`.
 
-## Added 15:40 PST (run 5339: the wake after CLIP-POSTED; R1 and R2 judged)
+## Added 15:29 PST (run 5339: the wake after CLIP-POSTED; R1 and R2 judged)
 - R1: present (reference W 8.5 %, M 9.8 %; twin W 6.1 %, M 11.6 %; M mean step 4.00 and 4.09, readable). M: the reference's
   16 held steps are all among the twin's 19; W: the twin's 10 are all among the reference's 14; reference M by t mod 4
   [0, 1, 0, 15], twin [0, 3, 0, 16].
