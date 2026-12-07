@@ -108,7 +108,7 @@ reset (healthy: 4 4 4 4). All seven run firmware bundle 19.11.0.0, eth fw 1.11.0
 | p03t07 | 12-07 12:39 | 8 (5) | 835 | 156 | 2.9.0 | 4 4 4 4 | ok (benchmarks #11) | disk (before the fix) |
 | p04t05 | 12-07 12:10 | 12 (5) | 228 | 146 | 2.9.0 | 4 4 4 4 | in use (GPQA 47844913586) | runner bash start errors (12-01), checkpoint download (fixed) |
 | p04t07 | 12-07 14:27 | 2 (0) | ? | ? | ? | ? | runner-side abort in the job-started hook (#16) | cancelled #2; hook abort |
-| p05t05 | 12-07 15:13 | 7 (0) | 46-61 | 202-208 | 2.9.0 | 4 4 4 4 | disk too small; user cleaning Docker data | disk |
+| p05t05 | 12-07 15:13 | 7 (0) | 2200 after the user's Docker cleanup (was 46-61) | 202-208 | 2.9.0 | 4 4 4 4 | healthy again (disk cleaned 12-07 ~15:30) | disk (before the cleanup) |
 
 Health precheck (am 99925294, "Check the runner host", before the image pull): free disk >= 260 GB less what the
 persistent volumes already hold, MemAvailable >= 96 GB, 4 chips in /dev/tenstorrent, >= 4 live eth links per chip in
