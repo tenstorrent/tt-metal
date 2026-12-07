@@ -50,11 +50,12 @@ void kernel_main() {
     const auto out_tile_shape = TensorTileShape(1, num_slots * NQH, Sqt, vDHt);
     const auto stats_tile_shape = TensorTileShape(1, num_slots * NQH, Sqt, 2);
 
+    DataflowBuffer dfb_identity_scale_in(cb_identity_scale_in);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
         ckernel::PoolType::MAX,
         ckernel::ReduceDim::REDUCE_ROW,
-        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
+        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_identity_scale_in);
     generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
     generate_lightweight_mask_tiles<0u, 0u, cb_mask_in, true, 0>(noc);
 

@@ -274,4 +274,7 @@ void kernel_main() {
                 use_zigzag_balancing);
         }
     }
+
+    cb_identity_scale_in_obj.wait_front(1);
+    cb_identity_scale_in_obj.pop_front(1);
 }

@@ -27,8 +27,8 @@ constexpr uint32_t CT_B = get_compile_time_arg_val(7);
 constexpr uint32_t HAS_B = get_compile_time_arg_val(8);
 
 template <uint32_t CT>
-FORCE_INLINE void untilize_then_tilize() {
-    compute_kernel_lib::untilize<CT, CB_TIN, CB_RM>(1);
+FORCE_INLINE void untilize_then_tilize(DataflowBufferAnyPattern& dfb_tin, DataflowBufferAnyPattern& dfb_rm) {
+    compute_kernel_lib::untilize<CT, CB_TIN, CB_RM>(dfb_tin, dfb_rm, 1);
     cb_wait_front(CB_RM2, CT);
     cb_reserve_back(CB_T, CT);
     tilize_init(CB_RM2, CT, CB_T);
@@ -40,10 +40,12 @@ FORCE_INLINE void untilize_then_tilize() {
 }  // namespace
 
 void kernel_main() {
+    DataflowBuffer dfb_tin(CB_TIN);
+    DataflowBuffer dfb_rm(CB_RM);
     compute_kernel_hw_startup(CB_TIN, CB_RM);
-    untilize_then_tilize<CT_A>();
+    untilize_then_tilize<CT_A>(dfb_tin, dfb_rm);
     if constexpr (HAS_B) {
-        untilize_then_tilize<CT_B>();
+        untilize_then_tilize<CT_B>(dfb_tin, dfb_rm);
         cb_wait_front(CB_T, CT_B);
         cb_wait_front(CB_SEL, 1);
         matmul_init(CB_SEL, CB_T);

@@ -82,6 +82,9 @@ void kernel_main() {
          args::table_word::NUM_HEADS_SHIFT) &
         args::table_word::FIELD_MASK;
 
+    DataflowBuffer dfb_attn_rm(cb_attn_rm);
+    DataflowBuffer dfb_attn_tiled(cb_attn_tiled);
+
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_attn_tiled, cb_weight, cb_out);
 
     for (uint32_t rb = 0; rb < row_blocks; ++rb) {
@@ -92,7 +95,7 @@ void kernel_main() {
                 {
                     // unpack: waits on the reader (cb_attn_rm); pack: on cb_attn_tiled space
                     MaybeDeviceZoneScope("compute_tilize");
-                    compute_kernel_lib::tilize<Kt, cb_attn_rm, cb_attn_tiled>(mt_rows);
+                    compute_kernel_lib::tilize<Kt, cb_attn_rm, cb_attn_tiled>(dfb_attn_rm, dfb_attn_tiled, mt_rows);
                 }
                 {
                     // unpack: waits on W (first block of a head) + the tiled block; pack: cb_out space

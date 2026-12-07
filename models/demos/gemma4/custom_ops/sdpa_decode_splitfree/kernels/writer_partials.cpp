@@ -37,12 +37,14 @@ void kernel_main() {
         pos[b] = pos_l1[b];
     }
 
+    DataflowBuffer dfb_scale(CB_SCALE);
+    DataflowBuffer dfb_zero(CB_ZERO);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         CB_SCALE,
         ckernel::PoolType::MAX,
         ckernel::ReduceDim::REDUCE_ROW,
-        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
-    dataflow_kernel_lib::prepare_zero_tile<CB_ZERO>();
+        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_scale);
+    dataflow_kernel_lib::prepare_zero_tile<CB_ZERO>(dfb_zero);
 
     CircularBuffer cb_o(CB_OUT_O);
     CircularBuffer cb_m(CB_OUT_M);

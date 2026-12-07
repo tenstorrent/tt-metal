@@ -158,11 +158,12 @@ void kernel_main() {
         }
         cb.push_back(1);
     }
+    DataflowBuffer dfb_identity_scale_in(cb_identity_scale_in);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_identity_scale_in,
         ckernel::PoolType::MAX,
         ckernel::ReduceDim::REDUCE_ROW,
-        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
+        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_identity_scale_in);
 
     // The core's unit table in cb_balance; the reader, not this kernel, pushes it to compute.
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;

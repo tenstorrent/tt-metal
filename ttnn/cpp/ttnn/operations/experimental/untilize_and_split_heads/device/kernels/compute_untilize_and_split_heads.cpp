@@ -16,6 +16,9 @@ constexpr uint32_t TILES_PER_PAGE = get_compile_time_arg_val(2);
 void kernel_main() {
     const uint32_t num_pages = get_arg_val<uint32_t>(0);
 
+    DataflowBuffer dfb_in(in_cb_index);
+    DataflowBuffer dfb_out(out_cb_index);
+
     compute_kernel_hw_startup(in_cb_index, out_cb_index);
     compute_kernel_lib::untilize<
         TILES_PER_PAGE,
@@ -23,5 +26,6 @@ void kernel_main() {
         out_cb_index,
         compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(num_pages);
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        dfb_in, dfb_out, num_pages);
 }

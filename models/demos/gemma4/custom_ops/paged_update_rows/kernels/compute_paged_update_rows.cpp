@@ -21,11 +21,17 @@ void kernel_main() {
     using namespace pur;
     const uint32_t n_units = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(CB_SRC, CB_UNT_SRC);
+    DataflowBuffer dfb_src(CB_SRC);
+    DataflowBuffer dfb_unt_src(CB_UNT_SRC);
+    DataflowBuffer dfb_cache(CB_CACHE);
+    DataflowBuffer dfb_unt_a(CB_UNT_A);
+    DataflowBuffer dfb_unt_b(CB_UNT_B);
+    DataflowBuffer dfb_out(CB_OUT);
     for (uint32_t u = 0; u < n_units; ++u) {
-        compute_kernel_lib::untilize<Wt, CB_SRC, CB_UNT_SRC>(N_SRC);
+        compute_kernel_lib::untilize<Wt, CB_SRC, CB_UNT_SRC>(dfb_src, dfb_unt_src, N_SRC);
         for (uint32_t j = 0; j < J; ++j) {
-            compute_kernel_lib::untilize<Wt, CB_CACHE, CB_UNT_A>(1);
-            compute_kernel_lib::tilize<Wt, CB_UNT_B, CB_OUT>(1);
+            compute_kernel_lib::untilize<Wt, CB_CACHE, CB_UNT_A>(dfb_cache, dfb_unt_a, 1);
+            compute_kernel_lib::tilize<Wt, CB_UNT_B, CB_OUT>(dfb_unt_b, dfb_out, 1);
         }
     }
 }

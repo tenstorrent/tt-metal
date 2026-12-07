@@ -33,6 +33,9 @@ void kernel_main() {
     }
 
     CircularBuffer(cb_ones).wait_front(1);
+    DataflowBuffer dfb_ringc(cb_ringc);
+    DataflowBuffer dfb_scaler_ring(cb_scaler_ring);
+    DataflowBuffer dfb_pooled(cb_pooled);
     for (uint32_t i = 0; i < lane_count; ++i) {
         CircularBuffer(cb_ring).wait_front(head_tiles);
         CircularBuffer(cb_ringc).reserve_back(head_tiles);
@@ -67,6 +70,9 @@ void kernel_main() {
             compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
             ReduceFp32Mode::Fast>(
+            dfb_ringc,
+            dfb_scaler_ring,
+            dfb_pooled,
             compute_kernel_lib::ReduceInputBlockShape::of(1, head_tiles, 1),
             compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
             compute_kernel_lib::NoAccumulation{},

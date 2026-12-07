@@ -74,13 +74,15 @@ void kernel_main() {
     // The head's W for the core's matmul.
     Gate::move_w(head);
 
+    DataflowBuffer dfb_scaler(cb_scaler);
+
     // The norm's scaler and weight.
     if (chunks != 0) {
         dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
             cb_scaler,
             ckernel::PoolType::AVG,
             ckernel::ReduceDim::REDUCE_ROW,
-            kt * tt::constants::TILE_WIDTH>();
+            kt * tt::constants::TILE_WIDTH>(dfb_scaler);
         const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(weight_arg));
         const uint32_t tile = get_tile_size(cb_weight);
         cb_reserve_back(cb_weight, kt);

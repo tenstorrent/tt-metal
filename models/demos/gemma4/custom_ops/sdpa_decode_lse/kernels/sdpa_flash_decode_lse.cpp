@@ -19,6 +19,7 @@
 #define LLK_ZEROFLAG_OUTLINE 1
 
 #include <cstdint>
+#include <optional>
 
 #define REDUCE_OP (PoolType::MAX)
 #define REDUCE_DIM (ReduceDim::REDUCE_ROW)
@@ -295,6 +296,14 @@ void kernel_main() {
         }
     }
 
+    std::optional<DataflowBufferAnyPattern> dfb_q_rm, dfb_q_in, dfb_out_acc, dfb_out_final;
+    if constexpr (tilize_q) {
+        dfb_q_rm.emplace(cb_q_rm);
+        dfb_q_in.emplace(cb_q_in);
+        dfb_out_acc.emplace(cb_out_accumulate_im);
+        dfb_out_final.emplace(cb_out_final);
+    }
+
     // We tilize input Q if it is in ROW MAJOR layout
     if constexpr (tilize_q) {
         compute_kernel_hw_startup(cb_q_rm, cb_q_in);
@@ -308,7 +317,7 @@ void kernel_main() {
             cb_q_in,
             compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
             compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(*dfb_q_rm, *dfb_q_in, 1);
         matmul_init(cb_q_in, cb_k_in);
         // #49266: the Q tilize runs on SrcA, and on galaxy Q is a half-tile (num_faces=2).
         // tilize_uninit leaves SrcA at Q's geometry, but the QK matmul reads operands reversed
@@ -777,7 +786,8 @@ void kernel_main() {
                     cb_out_final,
                     compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
                     compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-                    compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+                    compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                    *dfb_out_acc, *dfb_out_final, 1);
             } else {
                 // Move output to buffer for the writer
                 move_block_ool(cb_out_accumulate_im, cb_out_final, out_chunk_tiles);

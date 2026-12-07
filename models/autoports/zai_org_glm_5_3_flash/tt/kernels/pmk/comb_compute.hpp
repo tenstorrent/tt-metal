@@ -171,6 +171,10 @@ FORCE_INLINE void phase_main() {
     }
     return;
 #endif
+#if !defined(PMK_COMB_FAST_TILIZE) && !(defined(PMK_BW_STAGE) && PMK_BW_STAGE == 4)
+    DataflowBuffer dfb_crm(CB_CRM);
+    DataflowBuffer dfb_cout(CB_COUT);
+#endif
     for (uint32_t u = 0; u < nu; ++u) {
         reconfig_data_format(CB_CIN, CB_CW);
         pack_reconfig_data_format(CB_CRM);
@@ -224,7 +228,7 @@ FORCE_INLINE void phase_main() {
         // (cf3h-j, coordinator 2026-10-25T17:41:24Z: 14's Fp32Mode::Lossless tilize cbcd904f43d reverted -- the served
         // line's kernels = cf3h-i's; it returns only with a TP8 numerics row vs fp32 incl. the 512 bucket, ruling
         // 2026-10-24T23:00:27Z)
-        compute_kernel_lib::tilize<32 * PT, CB_CRM, CB_COUT>(1);
+        compute_kernel_lib::tilize<32 * PT, CB_CRM, CB_COUT>(dfb_crm, dfb_cout, 1);
 #endif
     }
 }

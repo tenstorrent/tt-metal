@@ -87,11 +87,12 @@ void kernel_main() {
     };
 
     // --- persistent compute-input tiles (built once) ---
+    DataflowBuffer dfb_scale(cb_scale);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         cb_scale,
         ckernel::PoolType::MAX,
         ckernel::ReduceDim::REDUCE_ROW,
-        /*reduce_factor=*/1>();
+        /*reduce_factor=*/1>(dfb_scale);
     generate_bcast_col_scalar(CircularBuffer(cb_col_identity), one_bf16_packed);
     {
         experimental::CB neginf_cb(cb_neginf);

@@ -907,4 +907,6 @@ void kernel_main() {
             }
         }
     }
+
+    cb_identity_scale_in_obj.pop_front(1);
 }

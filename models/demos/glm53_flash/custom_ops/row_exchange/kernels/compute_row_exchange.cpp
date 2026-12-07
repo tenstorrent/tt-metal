@@ -11,6 +11,7 @@
 //
 // compile-time: [MODE, CB_TIN, CB_RM, CB_RM2, CB_T, CB_SEL, CB_OUT, CT, OWNER, CB_OUT2, CB_RM3]
 #include <cstdint>
+#include <optional>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -33,10 +34,18 @@ void kernel_main() {
     constexpr uint32_t CB_RM3 = get_compile_time_arg_val(10);
     constexpr bool SUM = (MODE == 1) || (MODE == 2 && OWNER == 1);
 
+    DataflowBuffer dfb_tin(CB_TIN);
+    DataflowBuffer dfb_rm(CB_RM);
+    std::optional<DataflowBufferAnyPattern> dfb_out2, dfb_rm3;
+    if constexpr (SUM && MODE == 2) {
+        dfb_out2.emplace(CB_OUT2);
+        dfb_rm3.emplace(CB_RM3);
+    }
+
     compute_kernel_hw_startup(CB_TIN, CB_RM);
 
     // 1. the local chunk -> row-major rows (the helper waits CB_TIN, reserves / pushes CB_RM, pops CB_TIN)
-    compute_kernel_lib::untilize<CT, CB_TIN, CB_RM>(1);
+    compute_kernel_lib::untilize<CT, CB_TIN, CB_RM>(dfb_tin, dfb_rm, 1);
 
     // 2. the assembled rows -> tiles
     cb_wait_front(CB_RM2, CT);
@@ -71,7 +80,7 @@ void kernel_main() {
         cb_pop_front(CB_T, CT);
         if constexpr (MODE == 2) {
             // 4. the summed rows back to row-major for the phase-2 pieces
-            compute_kernel_lib::untilize<CT, CB_OUT2, CB_RM3>(1);
+            compute_kernel_lib::untilize<CT, CB_OUT2, CB_RM3>(*dfb_out2, *dfb_rm3, 1);
         }
     }
 }

@@ -18,6 +18,8 @@ using namespace main_tail;
 void kernel_main() {
     const uint32_t lane_count = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_stg, cb_ones, cb_stgc);
+    DataflowBuffer dfb_stgc(cb_stgc);
+    DataflowBuffer dfb_rm(cb_rm);
     CircularBuffer(cb_ones).wait_front(1);
     for (uint32_t i = 0; i < lane_count; ++i) {
         CircularBuffer(cb_stg).wait_front(pack_tiles);
@@ -50,6 +52,6 @@ void kernel_main() {
             cb_rm,
             compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
             compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-            compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+            compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(dfb_stgc, dfb_rm, 1);
     }
 }

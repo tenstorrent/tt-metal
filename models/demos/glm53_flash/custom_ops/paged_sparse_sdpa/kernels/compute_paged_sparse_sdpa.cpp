@@ -19,6 +19,7 @@
 // degenerates to a plain single-chunk softmax (no SALAD).
 
 #include <cstdint>
+#include <optional>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/bcast.h"  // add_tiles_bcast_rows (mask add)
@@ -152,6 +153,13 @@ void kernel_main() {
     CircularBuffer k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
     CircularBuffer latent_tile_cb(cb_k_latent_tile), rope_tile_cb(cb_k_rope_tile);
 
+    DataflowBuffer dfb_q_rm(cb_q_rm), dfb_q_in(cb_q_in), dfb_out_im(cb_out_im), dfb_out_rm(cb_out_rm);
+    std::optional<DataflowBufferAnyPattern> dfb_k_rm, dfb_k_in;
+    if constexpr (!scaled_kv && !PAGED_K) {
+        dfb_k_rm.emplace(cb_k_rm);
+        dfb_k_in.emplace(cb_k_in);
+    }
+
     const uint32_t tok_count = get_arg_val<uint32_t>(1);
 
     // Q tilize is the first operation, so startup must configure raw-Q -> tiled-Q.
@@ -161,7 +169,8 @@ void kernel_main() {
 
     for (uint32_t tok = 0; tok < tok_count; ++tok) {
         // tilize Q rows -> [Sqt, DHt]
-        compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
+        compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(
+            dfb_q_rm, dfb_q_in, /*num_blocks=*/Sqt, /*total_input_pages=*/H);
 
         // Per-token control from the reader: num_active_chunks (>=1; all-sentinel chunks are skipped) and
         // num_valid_keys (last chunk's mask boundary). read_tile_value mailbox-distributes the UNPACK read so
@@ -255,7 +264,7 @@ void kernel_main() {
             } else if constexpr (!PAGED_K) {
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
-                    /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
+                    *dfb_k_rm, *dfb_k_in, /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
             }  // PAGED_K: the reader pushed the tiled chunk into cb_k_in (waited on below)
             // fp8 K tilize leaves srcA in fp8. QK reads K (transposed -> srcA) and Q (srcB), so restore
             // srcA=cb_k_in (bfp8 for fp8 K), srcB=cb_q_in. Reconfigure the tiled descriptor geometry/strides;
@@ -534,6 +543,6 @@ void kernel_main() {
         q_in_cb.pop_front(Sqt * DHt);  // Q reused across all chunks; drop it so >1 token/core stays clean
 
         // cb_out_im was written by normalize_row_streaming; untilize -> row-major out for the writer.
-        compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);
+        compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(dfb_out_im, dfb_out_rm, /*num_blocks=*/Sqt);
     }
 }

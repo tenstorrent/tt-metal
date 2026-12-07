@@ -11,6 +11,7 @@
 #include "indexer_schedule.hpp"
 
 #include <cstdint>
+#include <optional>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
@@ -530,6 +531,13 @@ void kernel_main() {
     CircularBuffer k(cb_k);
     CircularBuffer acc(cb_acc_strip);
     CircularBuffer q(cb_q);
+    DataflowBuffer acc_strip_dfb(cb_acc_strip);
+    DataflowBuffer out_strip_dfb(cb_out_strip);
+    // cb_scaler is only allocated with block_pool; only construct an owning handle on that path.
+    std::optional<DataflowBufferAnyPattern> scaler_dfb;
+    if constexpr (block_pool) {
+        scaler_dfb.emplace(cb_scaler);
+    }
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
@@ -710,13 +718,17 @@ void kernel_main() {
                             cb_scaler,
                             cb_out_strip,
                             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
+                            acc_strip_dfb,
+                            *scaler_dfb,
+                            out_strip_dfb,
                             compute_kernel_lib::ReduceInputBlockShape::of(
                                 /*rows = blocks/row */ blocks_per_unit,
                                 /*cols = tiles/block */ block_tiles,
                                 /*batches = q-rows */ q_tiles_per_unit));
                     }
                 } else {
-                    compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
+                    compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(
+                        acc_strip_dfb, out_strip_dfb, q_tiles_per_unit);
                 }
             }
 

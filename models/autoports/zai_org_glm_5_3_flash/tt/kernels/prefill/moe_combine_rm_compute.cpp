@@ -30,6 +30,8 @@ void kernel_main() {
     }
 
     compute_kernel_hw_startup(CB_IN, CB_W, CB_RM);
+    DataflowBuffer dfb_rm(CB_RM);
+    DataflowBuffer dfb_out(CB_OUT);
     for (uint32_t u = 0; u < nu; ++u) {
         reconfig_data_format(CB_IN, CB_W);
         pack_reconfig_data_format(CB_RM);
@@ -56,6 +58,6 @@ void kernel_main() {
         }
         pack_reconfig_l1_acc(0);
         cb_push_back(CB_RM, 32 * PT);
-        compute_kernel_lib::tilize<32 * PT, CB_RM, CB_OUT>(1);
+        compute_kernel_lib::tilize<32 * PT, CB_RM, CB_OUT>(dfb_rm, dfb_out, 1);
     }
 }

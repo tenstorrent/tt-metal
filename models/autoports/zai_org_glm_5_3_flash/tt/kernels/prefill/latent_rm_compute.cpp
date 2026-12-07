@@ -22,11 +22,14 @@ void kernel_main() {
     if (n == 0) {
         return;
     }
+    DataflowBuffer dfb_in(CB_IN);
+    DataflowBuffer dfb_out(CB_OUT);
     compute_kernel_lib::untilize<
         TPR,
         CB_IN,
         CB_OUT,
         compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(n * TROWS);
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        dfb_in, dfb_out, n * TROWS);
 }

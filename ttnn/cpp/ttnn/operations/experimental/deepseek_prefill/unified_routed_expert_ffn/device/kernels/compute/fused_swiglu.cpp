@@ -53,6 +53,7 @@
 // three threads agree on `effective_chunks` without re-reading L1.
 
 #include <cstdint>
+#include <optional>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -478,6 +479,8 @@ template <
     uint32_t x_tilized_cb_id,
     bool tilize_x = false>
 FORCE_INLINE void matmul_phase_fused_gu(
+    std::optional<DataflowBufferAnyPattern>& x_rm_dfb,
+    std::optional<DataflowBufferAnyPattern>& x_tilized_dfb,
     uint32_t gate_cb_id,
     uint32_t up_cb_id,
     uint32_t partials_gu_cb_id,
@@ -551,36 +554,39 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // bf8_b format); then the partials packer + the L1_ACC state of mm_block, the
     // K-block whose matmul runs next.
     auto tilize_owned_block = [&](uint32_t mm_block) {
+        if constexpr (tilize_x) {
 #ifdef PACKER_L1_ACC
-        PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK((llk_pack_reconfig_l1_acc(0)));
 #endif
-        const uint32_t n_strips = x_block_tiles / in0_block_w;
-        compute_kernel_lib::tilize<
-            in0_block_w,
-            x_rm_cb_id,
-            x_tilized_cb_id,
-            compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
-            compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(n_strips);
-        // The helper consumed/produced only the runtime rows, but the reader pushed a
-        // full max cb_x_rm block and drains a full max staging block. Settle both
-        // with pointer-only bumps (no tilize work on the stale rows) so every CB
-        // moves a constant-size block.
-        const uint32_t x_pad = X_BLOCK_TILES_MAX - x_block_tiles;
-        if (x_pad > 0) {
-            CircularBuffer x_rm_cb(x_rm_cb_id);
-            CircularBuffer x_tilized_cb(x_tilized_cb_id);
-            x_rm_cb.wait_front(x_pad);
-            x_rm_cb.pop_front(x_pad);
-            x_tilized_cb.reserve_back(x_pad);
-            x_tilized_cb.push_back(x_pad);
+            const uint32_t n_strips = x_block_tiles / in0_block_w;
+            compute_kernel_lib::tilize<
+                in0_block_w,
+                x_rm_cb_id,
+                x_tilized_cb_id,
+                compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+                compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(
+                *x_rm_dfb, *x_tilized_dfb, n_strips);
+            // The helper consumed/produced only the runtime rows, but the reader pushed a
+            // full max cb_x_rm block and drains a full max staging block. Settle both
+            // with pointer-only bumps (no tilize work on the stale rows) so every CB
+            // moves a constant-size block.
+            const uint32_t x_pad = X_BLOCK_TILES_MAX - x_block_tiles;
+            if (x_pad > 0) {
+                x_rm_dfb->wait_front(x_pad);
+                x_rm_dfb->pop_front(x_pad);
+                x_tilized_dfb->reserve_back(x_pad);
+                x_tilized_dfb->push_back(x_pad);
+            }
+            reconfig_data_format_srca(gate_cb_id);
+            matmul_block_init(x_cb_id, gate_cb_id, kWeightsTranspose, out_subblock_w, out_subblock_h, in0_block_w);
+            pack_reconfig_data_format(x_tilized_cb_id, partials_gu_cb_id);
+#ifdef PACKER_L1_ACC
+            PACK((llk_pack_reconfig_l1_acc(mm_block == 0 ? 0 : 1)));
+#endif
+        } else {
+            (void)mm_block;
         }
-        reconfig_data_format_srca(gate_cb_id);
-        matmul_block_init(x_cb_id, gate_cb_id, kWeightsTranspose, out_subblock_w, out_subblock_h, in0_block_w);
-        pack_reconfig_data_format(x_tilized_cb_id, partials_gu_cb_id);
-#ifdef PACKER_L1_ACC
-        PACK((llk_pack_reconfig_l1_acc(mm_block == 0 ? 0 : 1)));
-#endif
     };
     constexpr uint32_t kAhead = adaptive_chunk::kXTilizeLookahead;
     const uint32_t x_period = adaptive_chunk::x_owner_period(grid_x, my_gy);
@@ -1088,6 +1094,12 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0_x, cb_in1_gate, cb_partials_gu);
 
     CircularBuffer counts_scratch_cb(cb_counts_scratch);
+    // Tilize-side handles for x; cb_x_rm is only allocated in row-major mode.
+    std::optional<DataflowBufferAnyPattern> x_tilized_dfb, x_rm_tilize_dfb;
+    if constexpr (x_is_row_major != 0) {
+        x_tilized_dfb.emplace(cb_x_tilized);
+        x_rm_tilize_dfb.emplace(cb_x_rm);
+    }
     CircularBuffer idx_scratch_cb(cb_idx_scratch);
 
     // Wait for the reader (NCRISC) to push the counts/idx into shared L1. They
@@ -1201,6 +1213,8 @@ void kernel_main() {
                 /*x_rm_cb_id=*/cb_x_rm,
                 /*x_tilized_cb_id=*/cb_x_tilized,
                 /*tilize_x=*/(x_is_row_major != 0)>(
+                x_rm_tilize_dfb,
+                x_tilized_dfb,
                 cb_in1_gate,
                 cb_in1_up,
                 cb_partials_gu,

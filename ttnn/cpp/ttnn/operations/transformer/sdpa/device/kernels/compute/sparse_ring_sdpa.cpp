@@ -266,4 +266,5 @@ void kernel_main() {
     if constexpr (balance) {
         CircularBuffer(cb_balance).pop_front(1);
     }
+    CircularBuffer(cb_identity_scale_in).pop_front(1);
 }

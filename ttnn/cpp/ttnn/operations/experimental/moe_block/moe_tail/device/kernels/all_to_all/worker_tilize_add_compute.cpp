@@ -28,6 +28,8 @@ void kernel_main() {
     // (without a shared expert the tilized tiles are the output)
     constexpr uint32_t tilize_output_cb = has_shared_expert ? CB_TILIZED : CB_OUTPUT;
     const uint32_t owned_row_tiles = get_arg_val<uint32_t>(0);
+    DataflowBuffer dfb_rows(CB_ROWS);
+    DataflowBuffer dfb_tilize_out(tilize_output_cb);
     compute_kernel_hw_startup(CB_ROWS, CB_SHARED_EXPERT, CB_OUTPUT);
     for (uint32_t block = 0; block < row_blocks; ++block) {
         uint64_t live_mask = 0;
@@ -42,7 +44,7 @@ void kernel_main() {
             }
             // one row tile: worker_columns tiles wide, one block (waits for / pops CB_ROWS, reserves / pushes the
             // output, reconfigures unpack and pack to the two CBs' formats)
-            compute_kernel_lib::tilize<worker_columns, CB_ROWS, tilize_output_cb>(1);
+            compute_kernel_lib::tilize<worker_columns, CB_ROWS, tilize_output_cb>(dfb_rows, dfb_tilize_out, 1);
             if constexpr (has_shared_expert) {
                 cb_wait_front(CB_TILIZED, worker_columns);
                 cb_wait_front(CB_SHARED_EXPERT, worker_columns);

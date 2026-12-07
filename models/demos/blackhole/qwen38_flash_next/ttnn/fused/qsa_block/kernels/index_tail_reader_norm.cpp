@@ -52,9 +52,12 @@ void kernel_main() {
     const auto row_hit = TensorAccessor(row_hit_args, row_hit_addr);
     const Noc noc;
 
-    dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
+    DataflowBuffer dfb_scaler(cb_scaler);
+    DataflowBuffer dfb_scaler_ring(cb_scaler_ring);
+    dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+        dfb_scaler, 1.0f);
     dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler_ring, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_COL>(
-        0.25f);
+        dfb_scaler_ring, 0.25f);
     generate_bcast_col_scalar(CircularBuffer(cb_eps), eps_bits);
     CircularBuffer(cb_ones).reserve_back(1);
     tile_rows::fill_words(CircularBuffer(cb_ones).get_write_ptr(), tile_bytes / 4, 0x3F803F80u);

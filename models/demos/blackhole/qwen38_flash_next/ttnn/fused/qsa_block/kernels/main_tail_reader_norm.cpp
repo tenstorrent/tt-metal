@@ -26,10 +26,11 @@ void kernel_main() {
     const auto projection = TensorAccessor(projection_args, projection_addr);
     const auto gamma = TensorAccessor(gamma_args, gamma_addr);
     const Noc noc;
+    DataflowBuffer dfb_scaler(cb_scaler);
 
     {
         dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
-            1.0f);
+            dfb_scaler, 1.0f);
         generate_bcast_col_scalar(CircularBuffer(cb_eps), eps_bits);
         CircularBuffer(cb_zero).reserve_back(1);
         tile_rows::fill_words(CircularBuffer(cb_zero).get_write_ptr(), tile_bytes / 4, 0);

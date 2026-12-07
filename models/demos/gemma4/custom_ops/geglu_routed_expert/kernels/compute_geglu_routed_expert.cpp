@@ -33,6 +33,7 @@
 // UNPACK thread to MATH and PACK so all three agree on `effective_chunks` without re-reading L1.
 
 #include <cstdint>
+#include <optional>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -267,6 +268,8 @@ template <
     uint32_t x_rm_cb_id,
     bool tilize_x = false>
 FORCE_INLINE void matmul_phase_fused_gu(
+    std::optional<DataflowBufferAnyPattern>& x_rm_dfb,
+    std::optional<DataflowBufferAnyPattern>& x_dfb,
     uint32_t gate_cb_id,
     uint32_t up_cb_id,
     uint32_t partials_gu_cb_id,
@@ -320,16 +323,16 @@ FORCE_INLINE void matmul_phase_fused_gu(
                 x_cb_id,
                 compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
                 compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(n_strips);
+                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(
+                *x_rm_dfb, *x_dfb, n_strips);
             // The helper consumed/produced only the runtime rows, but the reader pushed a full max
             // cb_x_rm block and the matmul below pops a full max cb_in0_x block. Settle both with
             // pointer-only bumps so every CB moves a constant-size block.
             {
                 const uint32_t x_pad = X_BLOCK_TILES_MAX - x_block_tiles;
                 if (x_pad > 0) {
-                    CircularBuffer x_rm_cb(x_rm_cb_id);
-                    x_rm_cb.wait_front(x_pad);
-                    x_rm_cb.pop_front(x_pad);
+                    x_rm_dfb->wait_front(x_pad);
+                    x_rm_dfb->pop_front(x_pad);
                     x_cb.reserve_back(x_pad);
                     x_cb.push_back(x_pad);
                 }
@@ -601,6 +604,11 @@ void kernel_main() {
 
     CircularBuffer counts_scratch_cb(cb_counts_scratch);
     CircularBuffer idx_scratch_cb(cb_idx_scratch);
+    std::optional<DataflowBufferAnyPattern> x_rm_dfb, x_dfb;
+    if constexpr (x_is_row_major != 0) {
+        x_rm_dfb.emplace(cb_x_rm);
+        x_dfb.emplace(cb_in0_x);
+    }
 
     // Wait for the reader (NCRISC) to push the counts/idx into shared L1: pushed ONCE, resident.
     counts_scratch_cb.wait_front(1);
@@ -670,6 +678,8 @@ void kernel_main() {
                 /*x_cb_id=*/cb_in0_x,
                 /*x_rm_cb_id=*/cb_x_rm,
                 /*tilize_x=*/(x_is_row_major != 0)>(
+                x_rm_dfb,
+                x_dfb,
                 cb_in1_gate,
                 cb_in1_up,
                 cb_partials_gu,

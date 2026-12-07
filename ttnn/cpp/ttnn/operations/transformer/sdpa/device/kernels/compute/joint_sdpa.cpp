@@ -106,4 +106,7 @@ void kernel_main() {
                 cb_out);
         }
     }
+
+    CircularBuffer(cb_identity_scale_in).wait_front(1);
+    CircularBuffer(cb_identity_scale_in).pop_front(1);
 }
