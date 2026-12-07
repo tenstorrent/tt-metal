@@ -96,6 +96,7 @@ TEST_P(RingJointSdpaProgramsTest, RingMergesLinearKeepsOneProgramPerChip) {
     const auto grid = mesh_device->compute_with_storage_grid_size();
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
     std::vector<GlobalSemaphore> semaphores;
+    semaphores.reserve(3);
     for (int i = 0; i < 3; ++i) {
         semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(mesh_device.get(), all_cores, 0));
     }
