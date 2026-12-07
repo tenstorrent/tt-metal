@@ -2,7 +2,8 @@
 # task 1446: the wait probe (read-only, under a minute, run from /home/smarton/fasth3/tt-metal).
 # Exit 0 with one line that names what is ready or broken; exit 1 with one constant line while nothing new is.
 # What a run has handled is listed by that run, one key a line, in /home/smarton/fasth3/data/t1446/pieces.seen
-# (keys: ref-s<S>, pair-s<S>, fail-<job>, fail-pair-s<S>, noise-s<S>, stall-s<S>, pairs-ended, late). The probe never writes.
+# (keys: ref-s<S>, pair-s<S>, fail-<job>, fail-pairs1446, fail-pair-s<S>, noise-s<S>, stall-s<S>, pairs-ended, late,
+# hitch-<tag>, end-gotrack-<box>, twinS-s42, twinO-s42, late-track). The probe never writes.
 #   wakes: a watcher or pairs1446 that failed, or a watcher that ended without its post step's DONE; a start-noise
 #   record of a twin that differs; the references' own reads (all three, or 30 min after the first); the pairs
 #   (all three with their VBench rows scored, or 60 min after the first pair and 90 min after the last for the scoring).
@@ -79,5 +80,13 @@ for a in yyz2-c28u02 yyz2-b20u20; do
     tk "end-gotrack-$a" || wake "gotrack-$a ended with code $(head -c 8 "$RUN2/gotrack-$a.rc" | tr -dc 0-9) and no rows (log $D/gotrack-$a.log)"
   fi
 done
-echo "t1446: waiting on the three Flash CPU reference renders (state $D/bean-*.state), on task 1445's 4 s twins (log $D/pairs1446.log) and on the tracking-shot references (logs $D/gotrack-*.log)"; exit 1
-exit 1
+# task 1445's 4 s twins of the port arms on seed 42 (update of 14:46 PST 12-07): shift and flicker rows beside the reference
+for arm in S O; do
+  f=$(ls /home/smarton/fasth3/data/t1445/out/*/flash$arm-ex4s-n107-*-s42.mp4 2> /dev/null | head -n 1)
+  [ -n "$f" ] && ! tk "twin$arm-s42" && wake "task 1445's 4 s twin of arm $arm on seed 42 exists: $f"
+done
+LATE2=${LATE2:-1796697000}  # 18:30 PST 12-07: the tracking-shot render was due about 17:05 PST
+if [ "$now" -ge "$LATE2" ] && ! tk hitch-44-124f-track && ! tk late-track; then
+  wake "18:30 PST 12-07 has passed without the tracking-shot rows ($(head -c 60 "$D/bean-yyz2-c28u02-s44-124f-track.state" 2> /dev/null | tr '\n' ' '); log $D/gotrack-yyz2-c28u02.log)"
+fi
+echo "t1446: waiting on the 124-frame tracking-shot reference on yyz2-c28u02 (log $D/gotrack-yyz2-c28u02.log) and on task 1445's 4 s twins of arms S and O on seed 42"; exit 1

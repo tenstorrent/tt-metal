@@ -1,4 +1,40 @@
-# Addendum 14:50 PST 12-07 (run 5325): read this first, it is the newest
+# Addendum 15:00 PST 12-07 (run 5334): read this first, it is the newest
+
+Orders in force: coordinator updates of 14:25, 14:40 and 14:46 PST (order o591: no VBench scoring starts on blx04).
+
+Done in this run:
+- VBench on blx04 (o591): the list had been put on blx04 by `pairs1446.sh` calling `fasth3-score --list
+  /home/smarton/fasth3/data/t1446/vb/list.run2.txt` (exabox job 262746 PENDING since 14:24 PST, so the driver scored on
+  blx04's places). Stopped at 14:52 PST with `ttp detach --stop-pids` (pids 142990, 3241262, 3241402 only); the running
+  clip (pid 755293) ended by itself. pairs1446 is over (rc 143, key `fail-pairs1446` in pieces.seen); all three pairs
+  were done before. NEVER rerun `fasth3-score --list` on that list while job 262746 is PENDING: it scores on blx04 again.
+  Left unscored: motion smoothness of ref and device for seeds 44 and 43 (4 rows); fetch only after job 262746 ended or
+  through the Beanfield route once task 1461 posts `ROWS scoring route beanfield`. No row waits for them.
+- Posted: the o591 note, `ROWS flash-cpu hitch half` (no rows: the half-size run was ended at 14:35 PST after 1 of 6
+  forwards, before the update said to let it end; nothing restarts on yyz2-b20u20), `VB flash-cpu 4 s` (8 lines).
+- probe1446.sh: wakes also on task 1445's 4 s twins of arms S and O on seed 42
+  (`/home/smarton/fasth3/data/t1445/out/*/flash[SO]-ex4s-n107-*-s42.mp4`, keys `twinS-s42`, `twinO-s42`) and at
+  18:30 PST 12-07 if the tracking rows are not there (key `late-track`).
+
+State at 14:54 PST: full-size 124-frame tracking reference on yyz2-c28u02 alive (remote pid 2364172, nice 19, 62 GB),
+forward 2 of 6 at block 36 of 50, 25.9 min a forward, end about 17:05 PST; guard alive (hard mode: a new process over
+6 GB or holding a chip file in two looks ends the render, forwards kept); no serving worker, no chip-file holder.
+Chain `gotrack-yyz2-c28u02` (run 5303) watches it and posts `ROWS flash-cpu hitch` through hitch1446.sh.
+Quad's file: c28u02 free, Quad holds its own runs off it; d30u08 busy with Quad #15286 run.sh since 14:52 PST
+(do not touch it: the home folder clean-up there, change entry 7905, waits for a free row).
+
+Next step for the waking run (one step per run):
+1. Tracking rows: `head -c 3000 /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s44-124f-track/rows.txt`; look at the
+   stack frames around 60, 84, 108 (52 and 76 beside); post the read; `echo hitch-44-124f-track >> pieces.seen`.
+2. Clean-up: /mnt/raid/smarton/fasth3-ref1446 on yyz2-c28u02 once the frames are on blx04 (hashes), close 7956; the
+   d30u08 home folder (nice 19, ionice -c 3) when Quad's row is free, close 7905; one note to Quad.
+3. Seed 42 twins of arms S and O (task 1445) when the probe names them: bgshift1446.py and the flicker rows beside the
+   reference (`split/bgshift-s42.json` is the A row to set them beside).
+4. Left-over 1.24x / 1.48x of seed 42: `not known` unless one cheap CPU read fits (a turn or zoom term in the fit).
+5. Then `ttp obligation receipt o569`.
+Money: the spec says hand off by $64; the task stood at about $61 when this run ended.
+
+# Addendum 14:50 PST 12-07 (run 5325)
 
 Posted in this run: `ROWS flash-cpu s43` (1/2, 2/2, luma), `ROWS flash-cpu 3seeds` (2 parts), `ROWS flash-cpu s42 split`
 (3 parts, 14:46 PST). All seven cells are done. Orders in force: coordinator updates of 14:26 PST and 14:39 PST.
