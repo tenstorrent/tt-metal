@@ -398,7 +398,8 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   - Logical x = 7 can sit physically east of the east DRAM column. Probe each die. [CAT NOC-20]
   - (N9) The anchor does not identify the harvest: measured dies p01t01 phys x {1-7, 10, 13, 14, 15} (anchor 7), p02t03
     {1, 2, 3, 5, 6, 7, 11-15} (anchor 6), p02t05 {1, 3, 4, 6, 7, 10-15} (anchor 5), from ENABLED_TENSIX_COL in UMD's bit
-    order (§2.18 N9). Offline pricing takes `die=`; the live planner keeps the anchor rule (hop latencies only). [M; N9]
+    order (§2.18 N9). Offline pricing takes `die=`. **Since HRV (§2.26) the live planner prices and places on the
+    probed columns (WeightLayout::phys_x); the anchor rule is only for records without them.** [M; N9; HRV]
 - **(GLX) BH Galaxy chips have 12 x 10 = 120 workers** (one disabled Tensix column, not two; dispatch keeps one column as
   on p300c); translated x 1-7, 10-14; DRAM anchors and doors as p300c (§2.21). [M; GLX]
 - **Mesh:** one SPMD program on every die. All dies must share the logical-to-NoC map (checked; otherwise NotImplementedError). [HW probe_coords line 434-442; R line 71-74; R17 Mesh]
@@ -5553,6 +5554,42 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     (1.037 on this die, tt's bf16-Dst plan at 0.925 GHz vs 0.823; 0.936 with the model's config); vs b87056f all <= 1.006
     except q27_o_p512 1.029 (die contour spread, ISR-7c; 0.946 on a08u02, the GLX_DEFAULT die, 258194). QB2 (suite, prefill CMP, moved-pick A/B, contour): not run (no
     free bh_qb2 node; queued as exabox 257756).
+
+### 2.26 The die's true physical columns: probed, priced and placed on (HRV, 2026-12-07)
+
+- **Why (release-blocking).** The INT release validation on exabox qb2-120-p01t06 die 0 measured il_q27_inproj_m32 at
+  1.077 of tt-metal and il_q27_inproj_m128 at 1.02 (in-process ABBA, 16 rounds, CI +-0.0005), on the same picks and the
+  same tt-metal program that gave 0.963 / 0.999 on p06t01. The INT and NAT-4 trees timed identically on that die (not a
+  merge regression). The die's harvest is not what the planner assumed: its physical columns came from the east DRAM
+  anchor (phys_columns: anchor 6 = missing {7, 14, 16}, 7 = {14, 15, 16}, else a west / east split), and the translated
+  coordinates hide the harvest.
+- **Per-die data** (tt-smi ENABLED_TENSIX_COL, UMD bit order (1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10); geo.py:
+  tt-metal's DRAM anchors; exabox job 262673):
+
+  | die | mask | harvested | logical x 0-10 -> physical column | anchor | anchor rule |
+  |---|---|---|---|---|---|
+  | p01t06 d0 | 0x3FEE | 1, 3 | 2, 4, 5, 6, 7, 10-15 | 5 | 1-5, 10-15: wrong for x 0-4 |
+  | p01t06 d1 | 0x3FF5 | 15, 16 | 1-7, 10-13 | 7 | right |
+  | p01t06 d2 | 0x3DDF | 12, 14 | 1-7, 10, 11, 13, 15 | 7 | 1-7, 10-13: wrong for x 9, 10 |
+  | p01t06 d3 | 0x35FF | 11, 12 | 1-7, 10, 13, 14, 15 | 7 | 1-7, 10-13: wrong for x 8-10 |
+  | p04t04 d0 | 0x3FCF | 3, 14 | 1, 2, 4-7, 10-13, 15 | 6 | missing {7, 14, 16}: wrong |
+
+- **Decision.** probe_geometry records each logical column's physical NoC0 column (WeightLayout::phys_x) from tt-metal's
+  public, harvest-aware `experimental::Device::get_worker_noc_hop_distance` on the mesh's first device: NoC0 runs east on
+  the 17-column torus, so the hops (0, 0) -> (x, 0) are phys(x) - phys(0); the Tensix column set {1-7, 10-16} and
+  ascending order fix phys(0) (tt-metal's east anchor breaks a tie). cost::Geometry (C++) and _cost_bands.Geometry
+  (_pyref) take it whenever present (the anchor follows from it: its west column count), so BANDS / GATHER / 1D / 2D
+  pricing and the 1D builder's placement use the die's real columns; the sub-device view carries its rectangle's
+  columns; the field is in the content hash. The anchor rule stays for weights without the field (offline records,
+  the parity sets without a die) and for a live device whose probe cannot decide: the op then warns (log_warning
+  "automatmul: ... inferred from the DRAM anchor"). (The soc descriptor's translated -> NOC0 map is the direct source,
+  but it is tt-metal-internal (MetalContext): ttnn ops include no internal headers.)
+- **Rows.** Blackhole p300c harvests whole Tensix columns only (rows 2-11 are never moved: translated row = physical
+  row, §1.9), so the columns are the whole correction. Galaxy chips: one column disabled (§1.9 GLX); their masks are
+  being captured (ISR-7) to confirm the same column-only harvest.
+- **Parity.** fp_model/hrv/parity (INT's harness + AMM_PARITY_DIE=<DIE_TENSIX_MASK key>: every record carries phys_x,
+  tt-metal's anchor following from it, on both sides); the base / d16 / Galaxy sets unchanged (no phys_x: inferred on
+  both sides).
 
 ## 3. Rejected or removed: do not retry
 
