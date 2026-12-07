@@ -17,6 +17,12 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
 
+// Stage markers in the counter word before the first packet: the host tells a sender that never opened from one
+// that opened and never sent.
+constexpr uint32_t STAGE_STARTED = 0xC0000001;
+constexpr uint32_t STAGE_BUILT = 0xC0000002;
+constexpr uint32_t STAGE_OPEN = 0xC0000003;
+
 void kernel_main() {
     constexpr uint32_t payload_bytes = get_compile_time_arg_val(1);
     constexpr uint32_t stop_flag_address = get_compile_time_arg_val(2);
@@ -33,15 +39,17 @@ void kernel_main() {
     size_t arg_idx = 0;
     const uint32_t dst_dev_id = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t dst_mesh_id = get_arg_val<uint32_t>(arg_idx++);
-    auto connection = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
-    connection.open();
-
-    auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
     volatile tt_l1_ptr uint32_t* stop = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stop_flag_address);
     volatile tt_l1_ptr uint32_t* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counter_address);
     volatile tt_l1_ptr uint32_t* scratch = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_address);
     *stop = 0;
-    *counter = 0;
+    *counter = STAGE_STARTED;  // the host reads the stage until packets flow, then the packet count
+    auto connection = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
+    *counter = STAGE_BUILT;
+    connection.open();
+    *counter = STAGE_OPEN;
+
+    auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
     const uint64_t target = get_noc_addr(target_noc_x, target_noc_y, remote_buffer_addr);
     const uint64_t router_status = get_noc_addr(connection.edm_noc_x, connection.edm_noc_y, router_status_address);
 
@@ -51,7 +59,7 @@ void kernel_main() {
         header->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{target}, payload_bytes);
         connection.wait_for_empty_write_slot();
         connection.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(header), payload_bytes);
-        *counter = ++sent;
+        *counter = ++sent;  // packets sent so far (below 0xC0000000)
         if constexpr (mode == 1) {
             if (sent >= packets_before_exit) {
                 return;  // the connection stays open: S4a

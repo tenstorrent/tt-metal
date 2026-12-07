@@ -193,10 +193,14 @@ TEST(FabricCloseStress, CloseUnderLoad) {
         if (mock) {
             continue;
         }
+        const char* stage = now == 0xC0000001 ? " (never built its connection)" : now == 0xC0000002 ? " (blocked in open())" : now == 0xC0000003 ? " (opened, never sent)" : now == 0 ? " (never ran)" : "";
+        if (now >= 0xC0000000) {
+            total -= now;
+        }
         if (mode == 1) {
-            EXPECT_GE(now, 64u) << "sender " << i << " on chip " << senders[i].device->id() << " did not send its packets";
+            EXPECT_GE(now, 64u) << "sender " << i << " on chip " << senders[i].device->id() << " did not send its packets" << stage;
         } else {
-            EXPECT_GT(now, first[i]) << "sender " << i << " on chip " << senders[i].device->id() << " is not sending";
+            EXPECT_GT(now, first[i]) << "sender " << i << " on chip " << senders[i].device->id() << " is not sending" << stage;
         }
     }
     log_info(LogTest, "[stress] rank {} {} senders, {} packets so far", my_rank, senders.size(), total);
