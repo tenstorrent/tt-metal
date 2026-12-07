@@ -13,6 +13,13 @@
 # Exit 0 = the clips are there; 7 = out of time, the next job goes on; 3 = an input is missing; else the pytest code.
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1419; D=$(cd "$(dirname "$0")" && pwd)
+# Slot swap (04:10 PST 12-07): a queued job of this task runs another arm of this task in its place when
+# $P/t1419/slot.<label> holds that arm's run script and arguments (used once: the file is renamed). The swapped arm
+# never ends with exit 0, so the chain that owns the slot goes on with its own arm in its next job.
+if [ -z "$T1419_SLOT" ] && [ "${3:-}" != check ] && [ -z "$T1419_MERGE" ] && [ -s "$P/t1419/slot.${2:-x}" ]; then
+  SW=$(head -1 "$P/t1419/slot.$2"); mv "$P/t1419/slot.$2" "$P/t1419/slot.$2.used"
+  echo "T1419 slot swap: the job of $2 runs: $SW"; export T1419_SLOT=$2; exec bash $SW
+fi
 C60=/home/smarton/fasth3/data/t1108/dit_cache/minimax-h3; PBASE=ef845e9eb28a370e7f7c19f3cba6dd46803dddc5
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:--}; START=$(date +%s)
 die() { echo "T1205 main: $*"; echo "T1205_EXIT=3"; exit 3; }
@@ -91,7 +98,7 @@ timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --
 prc=${PIPESTATUS[0]}
 ok=0; grep -aqE '(^|[^0-9])1 passed' run.last.log && ! grep -aqE '[0-9]+ (failed|error|skipped)' run.last.log && [ $prc = 0 ] && ok=1
 echo "T1205 main: pytest rc $prc ok $ok clips $(ls $O/*.json 2>/dev/null | grep -c .) done $([ -e $O/done ] && echo yes || echo no) stopped $(cat $O/stopped 2>/dev/null | cut -c1-120)"
-if [ $ok = 1 ] && [ -e $O/done ]; then echo "T1205_EXIT=0"; exit 0; fi
+if [ $ok = 1 ] && [ -e $O/done ]; then [ -z "$T1419_SLOT" ] || { echo "T1205_EXIT=7 (slot swap from $T1419_SLOT: this plan is kept; the owning chain goes on with its own arm)"; exit 7; }; echo "T1205_EXIT=0"; exit 0; fi
 # pytest's own timeout cutting the one test is out of time too: what a job compiles stays in the kernel cache, so the
 # next job goes on from there
 cut=0; grep -aqE 'Failed: Timeout \(>[0-9.]+s\) from pytest-timeout' run.last.log && grep -aqE '(^|[^0-9])1 failed' run.last.log && ! grep -aqE '[0-9]+ error' run.last.log && cut=1

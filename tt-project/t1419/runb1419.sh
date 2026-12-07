@@ -15,6 +15,13 @@ set -o pipefail
 SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:-}; [ "$OPT" != - ] || OPT=
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1419; S=$R; D=$P/t1419
+# Slot swap (04:10 PST 12-07): a queued job of this task runs another arm of this task in its place when
+# $P/t1419/slot.<label> holds that arm's run script and arguments (used once: the file is renamed). The swapped arm
+# never ends with exit 0, so the chain that owns the slot goes on with its own arm in its next job.
+if [ -z "$T1419_SLOT" ] && [ "${3:-}" != check ] && [ -s "$P/t1419/slot.b" ]; then
+  SW=$(head -1 "$P/t1419/slot.b"); mv "$P/t1419/slot.b" "$P/t1419/slot.b.used"
+  echo "T1419 slot swap: the job of chain b ($2) runs: $SW"; export T1419_SLOT=b; exec bash $SW
+fi
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build 2>/dev/null); JIT=$R/jit
 W=$S/tree-${SHA:0:12}
 [ -n "$BUILD" ] && [ -d "$B" ] || { echo "T1143_INPUT no recorded build for $B"; exit 3; }
