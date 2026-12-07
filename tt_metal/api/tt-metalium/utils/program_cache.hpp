@@ -54,9 +54,6 @@ public:
     // Creates a "proxy" `CachedProgram` that references `program` and `shared_variables`.
     // Used for adapting `CachedMeshWorkload` to `CachedProgram`, and interfacing with TTNN Ops in
     // `override_runtime_arguments` methods.
-    static CachedProgram proxy(tt::tt_metal::Program& program, shared_variables_t& shared_variables) {
-        return CachedProgram{program, shared_variables};
-    }
 
     CachedProgram(const CachedProgram&) = delete;
     CachedProgram& operator=(const CachedProgram&) = delete;
