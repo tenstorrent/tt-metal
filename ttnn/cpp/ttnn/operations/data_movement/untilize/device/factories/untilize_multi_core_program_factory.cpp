@@ -67,9 +67,6 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     constexpr const char* WRITER_INTERLEAVED_SRC =
         "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/dataflow/"
         "writer_unary_stick_layout_split_rows_runtime_rows.cpp";
-    constexpr const char* WRITER_THREADS_SRC =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/dataflow/"
-        "writer_unary_stick_layout_split_rows_multi_core_threads.cpp";
     constexpr const char* COMPUTE_SRC =
         "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/"
         "untilize_variable_num_blocks_metal2.cpp";
@@ -240,6 +237,12 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
         reader_spec.tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}};
         reader_spec.runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id"}};
         if (batched_reader) {
+            // The reader lays a batch out by stepping one address from the ring's write pointer.
+            TT_FATAL(
+                input_dfb_num_tiles % num_tiles_per_input_block == 0,
+                "The batched untilize reader needs an input ring of whole blocks: {} tiles in the ring, {} per block",
+                input_dfb_num_tiles,
+                num_tiles_per_input_block);
             constexpr uint32_t max_tiles_per_batch = 32;
             reader_spec.compile_time_args = {
                 {"tiles_per_batch", std::min(num_tiles_per_input_block, max_tiles_per_batch)},
@@ -272,8 +275,9 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     // budget. Every DM kernel a program launches delays the start of all of them, and the writer's work grows
     // with the blocks a core holds, not with their width, so the writer is threaded only from
     // min_blocks_per_core_for_writer_threads blocks up; below that the later start costs more than the threads
-    // save. WH/BH keep the single-hart writer, and so does runtime rows, whose writer derives its row range on
-    // device and has no threaded form.
+    // save. The writer kernel deals the rows by its thread id, so the same source serves one thread and four.
+    // WH/BH keep the single thread, and so does runtime rows, whose writer derives its row range on device and
+    // does not deal rows.
     constexpr uint32_t min_blocks_per_core_for_writer_threads = 3;
     const uint32_t blocks_on_busiest_core = std::max(num_input_blocks_per_full_core, num_input_blocks_per_cliff_core);
     const bool threaded_writer = device->arch() == tt::ARCH::QUASAR && !runtime_rows &&
@@ -281,9 +285,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     const uint32_t writer_threads = threaded_writer ? 4 : 1;
     KernelSpec writer_spec{
         .unique_id = WRITER,
-        .source =
-            std::filesystem::path{
-                runtime_rows ? WRITER_INTERLEAVED_SRC : (threaded_writer ? WRITER_THREADS_SRC : WRITER_SRC)},
+        .source = std::filesystem::path{runtime_rows ? WRITER_INTERLEAVED_SRC : WRITER_SRC},
         .num_threads = writer_threads,
         .dfb_bindings =
             {threaded_writer
