@@ -25,17 +25,18 @@
 //                         mean'*rstd*gamma - beta (rows 16..31), per channel; no affine: the group map, transposed
 //   normalize           : per chunk, folded y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per
 //                         DEST window), then DEST += x*a (ELWMUL, srcB a row broadcast); or, when centred_gate
-//                         fires (|mean|*rstd > 4, unless the pilot sits far from its group mean),
+//                         fires (|mean|*rstd > 4; Float32: unless the pilot sits far from its group mean),
 //                         centred y = (x - k)*a - b'' (centred_window); resident chunks
 //                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
-// Shift k: one sample per group, x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), first
-// channel of the group], identical on every core of a unit, so the shifted sums combine with no correction. With
-// mean' = S1'/n and Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
+// Shift k: per group, the median of x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), c]
+// over the group's first, middle and last channel c (reader extract_kv), identical on every core of a unit, so the
+// shifted sums combine with no correction. With mean' = S1'/n and Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32
+// truncation),
 //   var = Q2/n - mean'^2,
 // whose operands carry no |k| factor (the form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), loses
 // 2^-11 * |k| * |mean - k| to the tf32 collapse). Q2 / n ~ var + mean'^2 still cancels
 // by (var + mean'^2) / var for a pilot far from its group mean, so the moments (EXACT_MOMENTS) cross both matmuls
-// as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves. A single-sample pilot can sit tens of std
+// as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves. A pilot sample can sit tens of std
 // from its group mean on any input dtype (a conv output's image row 0 is the border), where a 2^-10 combine leaves
 // even a bf16 output's variance tens of percent off, or negative. The pilot (-k rows,
 // cb_pilot_rows) is held through pass 2 for the centred normalize.
@@ -1195,9 +1196,7 @@ NOINLINE_BLOCK_OP void centred_window(
 // |mean| * rstd above CENTRE_MR. The unpacker reads the waited page and hands the flag to the math thread (the
 // cb_api read_tile_value pattern; the packer gets it too, so all three threads take the same branches). Below the
 // gate the folded form's ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred
-// form wins, unless the pilot sits far from its group mean: the centred d reaches srcA as bf16 (MOVD2A), up to 2^-8 *
-// |mean'| * rstd off when x and k sit in different binades, against the folded form's ~2^-11 * |mean| * rstd. So
-// centred while max |mean| * rstd > CENTRE_MR and max |mean'| * rstd <= max |mean| * rstd / 8.
+// form wins.
 // Float32 (SFPU_SHIFT): both forms are compared, since either can be far above a Float32 output's rounding. The
 // folded form's error is ~2^-11 * (|mean| * rstd + 1) (x truncated to tf32 on srcA); the centred form's is about half
 // of ~2^-11 * (|mean - k| * rstd + 1) (d rounded, not truncated), which a pilot sample tens of std from its group mean
@@ -1223,15 +1222,10 @@ ALWI bool centred_gate([[maybe_unused]] uint32_t page) {
             const uint32_t mf2 = mf >= 0x7F000000u ? 0x7F800000u : mf + F32_EXP_ONE;
             flag = static_cast<uint32_t>(mc <= std::max(mf2, F32_CENTRE_FLOOR_BITS));
         } else {
-            uint32_t mf = 0, mc = 0;
             for (uint32_t j = 0; j < 16; ++j) {
-                mf = std::max(mf, v[j] & 0x7FFFFFFFu);
-                mf = std::max(mf, v[256 + j] & 0x7FFFFFFFu);
-                mc = std::max(mc, v[512 + j] & 0x7FFFFFFFu);
-                mc = std::max(mc, v[768 + j] & 0x7FFFFFFFu);
+                flag |= static_cast<uint32_t>((v[j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+                flag |= static_cast<uint32_t>((v[256 + j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
             }
-            // mc + 3 in the exponent field: mc x 8 (no wrap: mc <= 0x7FFFFFFF).
-            flag = static_cast<uint32_t>(mf > CENTRE_MR_BITS && mc + 3 * F32_EXP_ONE <= mf);
         }
         mailbox_write(ckernel::ThreadId::MathThreadId, flag);
         mailbox_write(ckernel::ThreadId::PackThreadId, flag);
