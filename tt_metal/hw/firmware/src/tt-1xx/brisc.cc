@@ -229,10 +229,8 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
     *ecc_ctrl = l1_ecc_ctrl_armed;
 }
 
-// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF. NCRISC uses that buffer only when both
-// kernels share one NOC (SHARED_DISJOINT_TRAFFIC) and NCRISC writes; a halt during one of its writes can then lose the
-// message or misdirect the write, and the waits' halt-record scan still finds the halt. The interrupted code may have
-// changed the MID registers and source coordinate, so they are reprogrammed.
+// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF. The interrupted code may have changed the
+// MID registers and source coordinate, so they are reprogrammed.
 inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
     const uint32_t noc = noc_index;
     constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
@@ -282,6 +280,13 @@ inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t 
     slot->record.reason = l1_dbe ? L1_ECC_HALT_REASON_DBE : L1_ECC_HALT_REASON_UNEXPECTED;
     slot->record.magic = tile_event_record_magic;
     WAYPOINT("ECCH");
+    // When both kernels share one NOC (SHARED_DISJOINT_TRAFFIC), NCRISC can write through the command buffer the PMM
+    // message borrows; left running, it could change the message or send its own stateful writes to ARC. NCRISC is in
+    // reset once the register reads back with its bit set. Register writes it sent before then reach the NIU ahead of
+    // BRISC's, since one region processes requests in order.
+    WRITE_REG(RISCV_DEBUG_REG_SOFT_RESET_0, READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) | RISCV_SOFT_RESET_0_NCRISC);
+    while ((READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) & RISCV_SOFT_RESET_0_NCRISC) == 0) {
+    }
     send_pmm_message(slot);
     while (true) {
     }

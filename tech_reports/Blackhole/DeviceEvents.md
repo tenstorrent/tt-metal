@@ -76,14 +76,20 @@ the tile kind; the halt listener decodes x, y only for a tile source.
 1. **Type**: add it to `DeviceEventType` in `device_events.h`, in `0x1000`–`0x1FFF`, with a range `static_assert`.
 2. **Device**: write the record with its magic last, read it back and fence, then send `arc_pmm_record_message()` on the
    core's NoC. Check the record address with `arc_pmm_record_addr_fits()`. Send only when the NoC has coordinate
-   translation on. For an example, see `send_pmm_message()` in `brisc.cc`.
+   translation on, and through a command buffer no other RISC is using: when both data movement kernels share one NoC
+   (`SHARED_DISJOINT_TRAFFIC`), BRISC and NCRISC write through the same one. For an example, see `send_pmm_message()`
+   and the NCRISC stop before it in `brisc.cc`.
 3. **Host**: add the handler to `device_event_handlers()`. Events can be lost, so whatever the event reports must also
    be findable without it, the way waits find a halted core's record. For an example, see
    `l1_ecc_halt_event_handler()` in `l1_ecc_halt.cpp`.
 4. **Test**: check the record, the mailbox word and the event end to end, as `ArcPmmCoreTypeTest` does for Tensix,
-   Ethernet and DRAM cores. What to expect depends on two things, checked separately by `device_event_test_utils.hpp`:
-   whether ARC takes the record (its telemetry `FW_ACTIVE_CONFIG_0` bit 3, and coordinate translation on), and whether
-   the host reads events (KMD delivers this chip's firmware events).
+   Ethernet and DRAM cores. What to expect depends on two things, which `device_event_test_utils.hpp` checks separately:
+   - **ARC takes the record**: ARC firmware 19.18 or later with device events on in its firmware table (telemetry
+     `FW_ACTIVE_CONFIG_0` bit 3), and coordinate translation on.
+   - **The host reads the event**: KMD 2.14.0 or later, delivering this chip's firmware events.
+
+   With both, the test checks the record, the mailbox word and the event. With ARC only, it checks the record and the
+   mailbox word.
 
 ## When an event does not arrive
 
@@ -92,8 +98,7 @@ the tile kind; the halt listener decodes x, y only for a tile source.
 | ARC's ring (64 events) fills before KMD drains it | ARC drops the newest; KMD adds a `0x8000` event with the count. The listener logs it. |
 | The listener falls 256 events behind on a chip | KMD drops the oldest and reports the count. The listener logs it. |
 | A chip without its own PCIe link | It gets no events. Every Blackhole chip tt-metal opens has one. |
-| Coordinate translation off on the core's NoC | ARC forwards no tile records, and the core skips its message. |
-| A BRISC halt while NCRISC writes on the same command buffer (both kernels on one NoC with `SHARED_DISJOINT_TRAFFIC`, NCRISC writing) | The message can be lost, and NCRISC's write misdirected. |
+| Coordinate translation off on the core's NoC | ARC reads tile records at translated coordinates, so without translation it does not take them, and the core skips its message (on NOC1 it would not reach ARC). |
 | KMD older than 2.14.0 | No listener starts. ARC still takes tile records (it clears the mailbox word and the magic), and drops them once its ring fills. |
 | ARC firmware without device events, or with them off in its firmware table | The listener runs but receives nothing. |
 
@@ -104,5 +109,6 @@ for 10 s.
 
 On an L1 double-bit error (or an unexpected IRQ 3), the BRISC handler writes `l1_ecc_halt_msg_t` at
 `MEM_L1_ECC_HALT_BASE`: the tile record header, then `ECC_CTRL`, the L1 error counts, both last-error words and the
-program ID. It sends its PMM message and spins. The host handler checks that the event came from a Tensix core, reads
-the whole record from it and reports the error with its location and program. The next device open releases the BRISC.
+program ID. It stops NCRISC, which may be writing through the command buffer the message uses, then sends its PMM
+message and spins. The host handler checks that the event came from a Tensix core, reads the whole record from it and
+reports the error with its location and program. The next device open releases the BRISC and restarts NCRISC.

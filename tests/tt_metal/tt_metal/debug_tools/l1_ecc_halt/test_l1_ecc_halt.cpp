@@ -13,6 +13,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -27,6 +28,8 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/device_events/device_event_reader.hpp>
 
@@ -51,6 +54,7 @@ constexpr const char* hang_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l
 constexpr const char* overread_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_overread.cpp";
 constexpr const char* mret_btb_alias_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_mret_btb_alias.cpp";
 constexpr const char* sbe_then_dbe_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_sbe_then_dbe.cpp";
+constexpr const char* shared_noc_kernel = "tests/tt_metal/tt_metal/test_kernels/misc/l1_ecc_halt_shared_noc.cpp";
 const CoreCoord test_core{0, 0};
 constexpr auto report_deadline = std::chrono::seconds(30);
 // Within the 10 s a wait stalls before it reads the halt records without an event.
@@ -72,13 +76,14 @@ protected:
             tt_cxy_pair(devices_[0]->get_device_ids()[0], devices_[0]->worker_core_from_logical_core(test_core));
     }
 
-    distributed::MeshWorkload single_core_workload(const char* kernel_path, const std::vector<uint32_t>& runtime_args) {
+    distributed::MeshWorkload single_core_workload(
+        const char* kernel_path,
+        const std::vector<uint32_t>& runtime_args,
+        DataMovementProcessor processor = DataMovementProcessor::RISCV_0) {
         Program program = CreateProgram(*devices_[0]);
-        KernelHandle kernel = CreateKernel(
-            program,
-            kernel_path,
-            test_core,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        const NOC noc = processor == DataMovementProcessor::RISCV_0 ? NOC::RISCV_0_default : NOC::RISCV_1_default;
+        KernelHandle kernel =
+            CreateKernel(program, kernel_path, test_core, DataMovementConfig{.processor = processor, .noc = noc});
         SetRuntimeArgs(program, kernel, test_core, runtime_args);
         distributed::MeshWorkload workload;
         auto zero = distributed::MeshCoordinate(0, 0);
@@ -452,5 +457,102 @@ TEST_F(L1EccHaltTest, WatchdogHaltIsReleasedOnReopen) {
     EXPECT_EQ(int_no, 0u) << "BRISC still in the interrupt handler after reopening";
     const uint32_t l1 = devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1);
     auto copy = single_core_workload(overread_kernel, {l1, l1 + 64, 64});
+    this->RunProgram(devices_[0], copy);
+}
+
+// With both kernels on one NOC (SHARED_DISJOINT_TRAFFIC), NCRISC writes through the command buffer the halt handler's
+// PMM message uses. The handler must stop NCRISC first: left running, NCRISC could change the message, and its
+// stateful writes would follow the message's coordinate to ARC.
+TEST_F(L1EccHaltTest, HaltStopsNcriscSharingTheNoc) {
+    auto& ctx = MetalContext::instance();
+    const auto chip = static_cast<ChipId>(test_target_.chip);
+    const std::unique_ptr<tt::umd::DeviceEventReader> events = create_firmware_event_reader(chip);
+    const bool host_gets_events = arc_handles_pmm(chip) && events != nullptr;
+
+    constexpr uint32_t min_ncrisc_writes = 1000;
+    const uint32_t l1 = devices_[0]->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const CoreCoord dst_virtual = devices_[0]->worker_core_from_logical_core(CoreCoord{1, 0});
+    const tt_cxy_pair dst_target(test_target_.chip, dst_virtual);
+    // Words 0 and 4: NCRISC's count and the count of its last issued write (l1_ecc_halt_shared_noc.cpp).
+    std::array<uint32_t, 8> count{};
+    ctx.get_cluster().write_core(count.data(), sizeof(count), test_target_, l1);
+    ctx.get_cluster().write_core(count.data(), sizeof(count), dst_target, l1);
+
+    const auto shared_noc0 = [](DataMovementProcessor processor) {
+        return DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = processor,
+                    .noc = NOC::NOC_0,
+                    .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+                    .dedicated_noc_sharing = DedicatedNocSharing::SHARED_DISJOINT_TRAFFIC,
+                },
+        };
+    };
+    const KernelSpecName brisc_name{"brisc_halt"};
+    const KernelSpecName ncrisc_name{"ncrisc_writer"};
+    ProgramSpec spec{
+        .name = "l1_ecc_halt_shared_noc",
+        .kernels =
+            {KernelSpec{
+                 .unique_id = brisc_name,
+                 .source = shared_noc_kernel,
+                 .compile_time_args = {{"count_addr", l1}, {"min_writes", min_ncrisc_writes}},
+                 .hw_config = shared_noc0(DataMovementProcessor::RISCV_0),
+             },
+             KernelSpec{
+                 .unique_id = ncrisc_name,
+                 .source = shared_noc_kernel,
+                 .compile_time_args =
+                     {{"count_addr", l1},
+                      {"dst_x", static_cast<uint32_t>(dst_virtual.x)},
+                      {"dst_y", static_cast<uint32_t>(dst_virtual.y)},
+                      {"dst_addr", l1}},
+                 .hw_config = shared_noc0(DataMovementProcessor::RISCV_1),
+             }},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {brisc_name, ncrisc_name},
+            .target_nodes = NodeCoord{test_core},
+        }},
+    };
+    distributed::MeshWorkload workload;
+    auto zero = distributed::MeshCoordinate(0, 0);
+    workload.add_program(distributed::MeshCoordinateRange(zero, zero), Program(*devices_[0], spec));
+    auto& cq = devices_[0]->mesh_command_queue();
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    const auto halt_start = std::chrono::steady_clock::now();
+    expect_halt_reported_by([&] { distributed::Finish(cq); });
+    // A lost message leaves the wait to the halt-record scan.
+    if (host_gets_events) {
+        EXPECT_LT(std::chrono::steady_clock::now() - halt_start, event_report_deadline);
+    }
+
+    // NCRISC is stopped: neither its count nor the copy on the destination core changes any more.
+    std::array<uint32_t, 4> dst{};
+    ctx.get_cluster().read_core(count.data(), sizeof(count), test_target_, l1);
+    ctx.get_cluster().read_core(dst.data(), sizeof(dst), dst_target, l1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::array<uint32_t, 8> count_later{};
+    std::array<uint32_t, 4> dst_later{};
+    ctx.get_cluster().read_core(count_later.data(), sizeof(count_later), test_target_, l1);
+    ctx.get_cluster().read_core(dst_later.data(), sizeof(dst_later), dst_target, l1);
+    log_info(
+        tt::LogTest, "NCRISC count {}, last issued write {}, the destination holds {}", count[0], count[4], dst[0]);
+    EXPECT_GE(count[0], min_ncrisc_writes);
+    EXPECT_EQ(count_later[0], count[0]) << "NCRISC still running after the halt";
+    EXPECT_EQ(dst_later[0], dst[0]) << "NCRISC still writing after the halt";
+    // Every write NCRISC issued has landed by now, so a destination behind the last one means a write went elsewhere.
+    // The destination can be one ahead: NCRISC stopped between issuing a write and recording it.
+    EXPECT_GE(dst[0], count[4]) << "a write NCRISC issued did not reach its destination";
+    EXPECT_LE(dst[0], count[0]);
+
+    // Reopening must start NCRISC again.
+    const uint32_t wdt_cntl = 0;
+    ctx.get_cluster().write_reg(&wdt_cntl, test_target_, ctx.hal().get_tensix_debug_reg_addr(TensixDebugReg::WDT_CNTL));
+    destroy_shared_devices();
+    create_shared_devices(l1_small_size_, trace_region_size_);
+    devices_ = get_shared_devices().devices;
+    auto copy = single_core_workload(overread_kernel, {l1, l1 + 64, 64}, DataMovementProcessor::RISCV_1);
     this->RunProgram(devices_[0], copy);
 }
