@@ -469,6 +469,8 @@ inline void _llk_unpack_A_uninit_()
  * @note With z_stride_per_tile false the operand's configure or srcA reconfig must have run and nothing since may have left the srcA Z stride
  *       non canonical (writers: the unpack A configure, the unpack common srcA reconfig, and the fast tilize, which restores it).
  * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (main's handshake); wait on UNPACK_TO_DEST instead.
+ * @tparam early_context_poll: Read the context semaphore before the counter reset and flip the context from a local copy (opt in).
+ *         The plain SrcA copy only (BType NONE, z_stride_per_tile false): it has no SrcB hand-off for a broadcast.
  * @param address: L1 address of the source tile.
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
@@ -486,10 +488,60 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest                          = false,
     bool z_stride_per_tile                       = false,
-    bool math_risc_ack                           = false>
+    bool math_risc_ack                           = false,
+    bool early_context_poll                      = false>
 inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpack_src_format = 0, const std::uint32_t unpack_dst_format = 0)
 {
     LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+
+    if constexpr (early_context_poll)
+    {
+        static_assert(BType == BroadcastType::NONE && !z_stride_per_tile, "early_context_poll is the plain SrcA copy only");
+        std::uint32_t contexts_in_use = semaphore_read(semaphore::UNPACK_SYNC);
+        TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
+        volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
+        std::uint32_t context                  = unp_cfg_context;
+        while (contexts_in_use >= 2)
+        {
+            contexts_in_use = semaphore_read(semaphore::UNPACK_SYNC);
+        }
+        if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
+        {
+            cfg[(context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        }
+        else
+        {
+            cfg[(context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32] = address;
+        }
+        semaphore_post(semaphore::UNPACK_SYNC);
+        if constexpr (unpack_to_dest)
+        {
+            if (is_32bit_input(unpack_src_format, unpack_dst_format))
+            {
+                set_dst_write_addr_keep_z(context);
+                if constexpr (math_risc_ack)
+                {
+                    wait_for_dest_available_unpack_to_dest_max();
+                }
+                else
+                {
+                    wait_for_dest_available();
+                }
+            }
+        }
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+        ckernel::ckernel_template::run();
+        if constexpr (unpack_to_dest)
+        {
+            if (is_32bit_input(unpack_src_format, unpack_dst_format))
+            {
+                unpack_to_dest_tile_done_keep_z(context);
+            }
+        }
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+        switch_config_context_from(context);
+        return;
+    }
 
     // Clear z/w start counters
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
