@@ -41,7 +41,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.golden i
     layer_weights,
 )
 
-K31_PLACEMENT = next(p for p in k31_stage.PLACEMENT if p.id == "4x4-sp1")
+K31_PLACEMENT = next(p for p in k31_stage.PLACEMENT if p.id == "4x4")
 K31_CHUNK = k31_stage.CHUNK_4X4
 
 

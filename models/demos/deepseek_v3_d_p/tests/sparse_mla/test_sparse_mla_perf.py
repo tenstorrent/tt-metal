@@ -70,7 +70,8 @@ MODES = ("untraced", "traced")
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
 # subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
 # the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
-# LoudBox by the Galaxy 8x4 ratios.
+# LoudBox by the Galaxy 8x4 ratios. The Galaxy 4x4 and Galaxy 4x4 subtorus values were taken with SP on mesh axis 1; the
+# boxes now run SP on axis 0 and the values are due a re-centre from CI.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.19, 1.82, 5.78, 5.47),

@@ -1,7 +1,7 @@
-# 2-stage intra-galaxy pipeline prefill at stage shape [4,4] with SP on mesh axis 1: one 8x4 galaxy
+# 2-stage intra-galaxy pipeline prefill at stage shape [4,4]: one 8x4 galaxy
 # carved into its top tray half (rows 0-3, mesh 0) and bottom tray half (rows 4-7, mesh 1), the
-# layout of the 4x4 SC4 stages. Inside a half only the 4-wide axis keeps its ring, so SP=4 runs on
-# axis 1 (ring) and TP=4 on axis 0 (line).
+# layout of the 4x4 SC4 stages. Inside a half only the 4-wide axis keeps its ring: SP=4 runs on
+# axis 0 (line) and TP=4 on axis 1 (ring).
 #
 # TT_VISIBLE_DEVICES is PER-GALAXY: another galaxy enumerates differently and a wrong map does not
 # error. The bottom half is listed with its rows reversed (asking for TP row t on physical row 7-t,
@@ -16,11 +16,10 @@ rank_bindings:
 mesh_graph_desc_path: models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto
 
 global_env:
-  # SP's ring is the X axis, matched by the descriptor's dim_types [LINE, RING].
+  # The ring is the X axis (TP's), matched by the descriptor's dim_types [LINE, RING].
   PREFILL_FABRIC_MODE: "2d_torus_x"
   PREFILL_SP: "4"
   PREFILL_TP: "4"
-  PREFILL_SP_AXIS: "1"
   # Dense TP dedup of the MLA KV cache (ring_mla split-KV, SP-major stripes down the mesh columns):
   # each chip holds 1/16 of a stage's KV, as an 8x4 stage's chip holds 1/32. Pinned, since tt-run's
   # global_env wins over a manifest. 16 stripes put the window on multiples of 16 x 256 = 4096 rows

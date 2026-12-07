@@ -113,22 +113,6 @@ def test_mesh_cache_key_separates_sp_axes():
     assert mesh_cache_key((4, 4), 1) == "4x4_sp1"
 
 
-def test_stage_sp_axis_is_the_knob_over_the_stage_default(monkeypatch, expect_error):
-    from models.demos.common.prefill.runners.runner_utils import SP_AXIS_ENV, default_sp_axis, stage_sp_axis
-
-    monkeypatch.delenv(SP_AXIS_ENV, raising=False)
-    # A 4x4 tray half rings only axis 1; every other stage keeps SP on axis 0.
-    assert (default_sp_axis((4, 4)), default_sp_axis((8, 4))) == (1, 0)
-    assert (stage_sp_axis((4, 4)), stage_sp_axis((8, 4))) == (1, 0)
-    monkeypatch.setenv(SP_AXIS_ENV, "0")
-    assert (stage_sp_axis((4, 4)), default_sp_axis((4, 4))) == (0, 1)
-    monkeypatch.setenv(SP_AXIS_ENV, "")
-    assert stage_sp_axis((4, 4)) == 1
-    monkeypatch.setenv(SP_AXIS_ENV, "2")
-    with expect_error(AssertionError, "must be 0 or 1"):
-        stage_sp_axis((4, 4))
-
-
 def test_kimi_k3_weight_cache_key_follows_the_sp_axis(monkeypatch, tmp_path):
     from models.demos.common.prefill.adapter import get_adapter
 
@@ -166,19 +150,17 @@ def test_kimi_k3_weight_cache_key_needs_the_checkpoint(monkeypatch, expect_error
 
 
 @pytest.mark.parametrize(
-    "fabric_mode, descriptor, sp_axis, expected",
+    "fabric_mode, descriptor, expected",
     [
         # An explicit mode wins over the descriptor.
-        ("2d_torus_y", "some_mgd.textproto", 0, "FABRIC_2D_TORUS_Y"),
-        # A descriptor: the control plane wraps its RING axes, on either SP axis.
-        ("", "some_mgd.textproto", 0, "MGD_DEFAULT"),
-        ("", "some_mgd.textproto", 1, "MGD_DEFAULT"),
-        # No descriptor: torus XY with SP on axis 0, torus X (the tray half's ring) with SP on axis 1.
-        ("", "", 0, "FABRIC_2D_TORUS_XY"),
-        ("", "", 1, "FABRIC_2D_TORUS_X"),
+        ("2d_torus_y", "some_mgd.textproto", "FABRIC_2D_TORUS_Y"),
+        # A descriptor: the control plane wraps its RING axes.
+        ("", "some_mgd.textproto", "MGD_DEFAULT"),
+        # No descriptor: torus XY.
+        ("", "", "FABRIC_2D_TORUS_XY"),
     ],
 )
-def test_open_mesh_device_fabric_follows_mode_then_descriptor(monkeypatch, fabric_mode, descriptor, sp_axis, expected):
+def test_open_mesh_device_fabric_follows_mode_then_descriptor(monkeypatch, fabric_mode, descriptor, expected):
     from models.demos.common.prefill.runners import runner_utils
 
     requested = []
@@ -187,5 +169,5 @@ def test_open_mesh_device_fabric_follows_mode_then_descriptor(monkeypatch, fabri
     monkeypatch.setattr(runner_utils.ttnn, "set_fabric_config", lambda config, *args: requested.append(config))
     monkeypatch.setattr(runner_utils.ttnn, "open_mesh_device", lambda **kwargs: "mesh")
     monkeypatch.setattr(runner_utils.ttnn, "get_fabric_config", lambda mesh_device: requested[-1])
-    assert runner_utils.open_mesh_device((4, 4), 4096, sp_axis=sp_axis) == "mesh"
+    assert runner_utils.open_mesh_device((4, 4), 4096) == "mesh"
     assert requested == [getattr(ttnn.FabricConfig, expected)]

@@ -40,7 +40,7 @@ import yaml
 sys.path.insert(0, os.environ.get("TT_METAL_HOME", "."))
 from models.demos.deepseek_v3_d_p.utils.gen_pipeline_binding import TOPO, fill_rank_bindings  # noqa: E402
 
-TEMPLATE = TOPO / "pipeline_prefill_request_sc4_8rank_4x4_sp1.yaml"
+TEMPLATE = TOPO / "pipeline_prefill_request_sc4_8rank_4x4.yaml"
 SC4_MAPPING = Path(
     "tt_metal/third_party/tt-cluster-descriptors/superclusters/blackhole/SC20_32x4_revC_subtorus_aisleC/"
     "SC4_32x4_revC_subtorus_aisleC_mapping.yaml"

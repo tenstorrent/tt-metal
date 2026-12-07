@@ -46,7 +46,7 @@ DEFAULT_TEMPLATE = TOPO / "pipeline_prefill_request_intragalaxy_4rank_8x1_torus_
 # first -- leaving an "e2e" binding that carries TT_METAL_PROFILER_DIR, so every matrix cell runs
 # instrumented and reports inflated times with no indication why.
 PROFILE_TEMPLATE = TOPO / "pipeline_prefill_request_intragalaxy_4rank_8x1_torus_y_profile.yaml"
-TEMPLATE_4X4 = TOPO / "pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.yaml"
+TEMPLATE_4X4 = TOPO / "pipeline_prefill_request_intragalaxy_2rank_4x4.yaml"
 
 # layout -> (submesh shape, number of submeshes)
 LAYOUTS = {"8x1": ((8, 1), 4), "4x4": ((4, 4), 2)}
