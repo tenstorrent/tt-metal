@@ -17,7 +17,8 @@ Env: DECFUSE_FLAGS (comma list of flags switched on in the ON arm, NAME or NAME=
 (when set: '<host> <DECFUSE_AGENT> <ts> TIMED start/end ...' lines around the timing loops), DECFUSE_PCC_MIN (for fusions that are not bit-exact: an ON arm passes
 on logits PCC >= this vs the first off arm, its packs are reported but not required; off arms stay bit for bit), DECFUSE_SETS ('name:FLAG,FLAG=V[:pcc_min];...',
 replaces DECFUSE_FLAGS / DECFUSE_PCC_MIN), DECFUSE_WALLS (traces timed, default M,A,B), DECFUSE_BUDGET_S (no new set starts after this many seconds
-from the test start; 0 = no limit), plus the FD_* variables of test_fusedec_round_prof.py.
+from the test start; 0 = no limit), plus the FD_* variables of test_fusedec_round_prof.py (FD_ROUTES: every runner's MoE layers take the
+same real routes in both arms).
 """
 
 import json
@@ -175,6 +176,15 @@ def test_decfuse_round_ab(mesh_device):
     spec = gen.spec
     runners = dict(spec.runners) if hasattr(spec, "runners") else {runner.k: runner}
     master = spec.seedr if hasattr(spec, "seedr") else runner
+    held = []
+    if RP.ROUTES:
+        # the same real routes in both arms: the MoE work then does not depend on the stream, so the time of a fusion that is not bit-exact is
+        # not mixed with the cost of a different routing
+        R = RP._load_routes(RP.ROUTES)
+        for k in sorted(runners):
+            r = runners[k]
+            held.append(RP._inject_routes(md, r.dec, R, r.U, r.n, int(os.environ.get("FD_ROUTE_SEED", "7"))))
+        _log(f"DECFUSE real routes injected from {RP.ROUTES}")
     Xw = torch.cat([X, X[:, :1].repeat(1, 8)], dim=1)[:, :8]
     _log(f"DECFUSE setup done: runners {sorted(runners)} base {base.tolist()} sets {SETS}")
     # ---- ON compile pass of every runner before ANY trace exists: fused programs compiled, and the persistent outputs (DSV41_FUSE_STEP_STATE=2,
