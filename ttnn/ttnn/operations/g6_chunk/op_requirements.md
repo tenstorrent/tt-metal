@@ -78,3 +78,18 @@ Keep every knob single-source in `plan_work()` / host constants.
   - NoC swap: writes on NoC0 took 106 µs and reads on NoC1 took 76.7 µs, so the default NoC assignment is the best one.
   - **Bottleneck**: the DRAM / NoC endpoint ceiling for the combined read+write stream, 439 GB/s (86% of spec).
   - **Not tried**: the read-trid window (L4). It is issue-side, the sibling op measured it flat, and the reader is not the binding half. Splitting writes over both NoCs would need DM_DYNAMIC_NOC, and NoC0 is already saturated by reads.
+
+### [ ] Refinement W1 — g6_chunk answers every ttnn.chunk call itself
+
+**Type**: feature
+
+**Goal**: `g6_chunk` must take every call that `ttnn.chunk` takes and return what `ttnn.chunk` returns (values, shape, padded shape, dtype, layout, memory config, tensor topology, the number and order of outputs), with its own device program(s) and never by running a native ttnn op. Today the op takes only what the production calls of the three models pass, and ttnn's own unit tests show calls it refuses (`ttnn_unit_test_refusals.md` in the op folder lists them, with the first call form of each). Rules that stay: no native ttnn op is called inside the op; no data of a device tensor is built on the host and uploaded (no `from_torch`, `to_device` or `copy_host_to_device_tensor` of values for a device output; the only host-side result allowed is what stock itself returns as a host tensor for a host-tensor input or a call without a device); a call stock answers as a view or without a program stays a view or launches no program (squeeze, empty, empty_like, move of an identity); the op never gets slower than stock in device kernel time on a case where stock launches a program.
+
+**Task**: (1) read `ttnn_unit_test_refusals.md` and the ttnn tests that call the op (`tests/ttnn/unit_tests/**/test_*.py` that mention `ttnn.chunk(`); (2) list every argument, default, dtype, layout, rank, memory config and call style of `ttnn.chunk` that its docstring (`help(ttnn.chunk)`) and black-box calls to it accept (calling the native op as a black box through its public API is allowed; do not open its implementation); (3) widen the op until none of those calls is refused: signature (positional and keyword forms, defaults), every dtype and layout the native op takes, every rank it takes, DRAM and L1, interleaved and sharded memory configs it takes, optional output arguments (`out`, `output_tensor`, `optional_tensor`), zero-volume shapes; where the native op raises an error for a call, the op raises the same kind of error. Add a new unit test `test_g6_chunk_ttnn_calls.py` that replays every call form of the refusal file and a systematic grid of the native op's documented forms against `ttnn.chunk` run on the same input and compares the outputs; it fails before the change and passes after. A form that needs a new kernel or plan gets one; a metadata-only form stays a view.
+
+**Done when**:
+- Every call form of `ttnn_unit_test_refusals.md` and of the grid is answered by `g6_chunk` with the same result as `ttnn.chunk`.
+- `grep -n "ttnn\.chunk(" ttnn/ttnn/operations/g6_chunk/*.py` finds no call of the native op; no host write of device data (see Goal).
+- The golden suite and the unit tests pass on a healthy chip; the golden suite's L1-capture exemptions (conftest) stay by test-name prefix.
+- ttnn's own unit tests that call `ttnn.chunk` pass with the op switched in and every call answered by the op (the shim counts refusals; zero allowed).
+- A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
