@@ -58,6 +58,9 @@ fi
 START=$(date -u +%FT%TZ); COMMIT=$(git -C $REPO rev-parse --short HEAD)
 echo "[devjob] start $NAME $START log=$LOG" >&2
 export TT_METAL_TRACE_ALLOC_TRACKING=${TT_METAL_TRACE_ALLOC_TRACKING:-1}
+# every descendant inherits DEVJOB_TAG, also those that setsid into their own session (vllm serve in serve_run.sh)
+export DEVJOB_TAG=$$-$NAME
+killjob() { for d in /proc/[0-9]*; do grep -qzx "DEVJOB_TAG=$DEVJOB_TAG" $d/environ 2>/dev/null && kill -$1 ${d#/proc/} 2>/dev/null; done; }
 setsid timeout -s INT --kill-after=60 $TO "$@" > >(tee $LOG) 2>&1 &
 PID=$!
 # watchdog
@@ -66,7 +69,7 @@ PID=$!
     sz=$(stat -c %s $LOG 2>/dev/null || echo 0)
     if [ "$sz" != "$prev" ]; then prev=$sz; last=$(date +%s); fi
     if [ $(( $(date +%s) - last )) -gt $HANG_S ]; then echo "[devjob] HANG: no output for ${HANG_S}s, killing" >> $LOG
-      pkill -INT -s $PID 2>/dev/null; sleep 20; pkill -KILL -s $PID 2>/dev/null; break; fi
+      pkill -INT -s $PID 2>/dev/null; killjob INT; sleep 20; pkill -KILL -s $PID 2>/dev/null; killjob KILL; break; fi
   done ) &
 WD=$!
 wait $PID; RC=$?
@@ -79,7 +82,7 @@ grep -q -E "TT_THROW|TT_FATAL|HANG: no output" $LOG && UNCLEAN=1
 sleep 2
 if [ $UNCLEAN = 1 ]; then
   echo "[devjob] unclean exit rc=$RC: resetting boards" >&2
-  pkill -KILL -s $PID 2>/dev/null; sleep 3
+  pkill -KILL -s $PID 2>/dev/null; killjob KILL; sleep 3
   tt-smi -r >> $LOG 2>&1; sleep 60
 fi
 # commits made by other agents while this job ran may have stashed files it read: flag them (rerun if results look odd)
