@@ -1408,6 +1408,12 @@ class TestConfig:
             return f'#include "{source}"\n'
         return f"#include  <{source}>\n"
 
+    # Instance fields a subclass keys through _variant_hash_inputs instead of their repr.
+    VARIANT_HASH_SKIP: ClassVar[tuple] = ()
+
+    def _variant_hash_inputs(self) -> List[str]:
+        return []
+
     def generate_variant_hash(self):
         NON_COMPILATION_ARGUMENTS = [
             "run_configs",
@@ -1445,7 +1451,8 @@ class TestConfig:
             )
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
+            and field_name not in self.VARIANT_HASH_SKIP
+        ] + self._variant_hash_inputs()
 
         # Header and source search dirs decide which copy of a given relative
         # include a driver compiles against, so they are compilation inputs.
