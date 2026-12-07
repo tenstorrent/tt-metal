@@ -31,6 +31,7 @@ from ttml.common.utils import (
     build_causal_mask,
     create_optimizer,
     deallocate_tensors,
+    get_tt_metal_runtime_root,
     no_grad,
     resolve_pad_token_id,
     resolve_stop_token_ids,
@@ -473,19 +474,24 @@ class GRPOConfig:
         return ROLLOUT_BACKENDS[self.rollout_backend]
 
 
-def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
+def get_grpo_config(yaml_config: dict) -> GRPOConfig:
     """Build a :class:`GRPOConfig` from a top-level YAML config dict.
 
     Looks for ``training_config.grpo_config`` in ``yaml_config`` and constructs
-    a :class:`GRPOConfig` from it. ``output_dir`` defaults to an empty string so
-    callers can fill it in once they have picked a run directory.
+    a :class:`GRPOConfig` from it. ``output_dir`` is ``grpo_config.output_dir`` when the YAML sets it; otherwise
+    ``<TT_METAL_RUNTIME_ROOT>/generated/tt-train/grpo_run/<UTC time>``.
     """
     tc = yaml_config.get("training_config", {})
     grpo_section = tc.get("grpo_config")
     if grpo_section is None:
         raise ValueError("training_config must contain a 'grpo_config' section")
     fields = dict(grpo_section)
-    fields.setdefault("output_dir", output_dir)
+    if not fields.get("output_dir"):
+        fields["output_dir"] = os.path.join(
+            get_tt_metal_runtime_root(),
+            "generated/tt-train/grpo_run",
+            datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
+        )
 
     # Backwards-compatibility shim for the transition period.
     # ``micro_batch_size`` was renamed to ``per_device_train_batch_size``. Accept

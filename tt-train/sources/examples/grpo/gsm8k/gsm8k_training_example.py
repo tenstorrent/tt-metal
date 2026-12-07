@@ -6,7 +6,6 @@
 import argparse
 import logging
 import os
-from datetime import datetime, timezone
 from typing import List
 
 from datasets import load_dataset
@@ -102,18 +101,12 @@ if __name__ == "__main__":
             remove_columns=ds.column_names,
         )
 
-    output_dir = os.path.join(
-        tt_metal_root,
-        "generated/tt-train/grpo_gsm8k_run",
-        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
-
     grpo_trainer = GRPOTrainer(
         transformer_config=get_model_config(training_config.model_config),
         device_config=device_config,
         model_source=raw["training_config"]["model_source"],
         dataset_func=make_dataset,
-        config=get_grpo_config(raw, output_dir=output_dir),
+        config=get_grpo_config(raw),
         reward_funcs=REWARD_FUNCS,
         optimizer_dict=raw["training_config"]["optimizer"],
     )

@@ -187,7 +187,7 @@ trainer = GRPOTrainer(
     device_config=DeviceConfig(raw),
     model_source=raw["training_config"]["model_source"],
     dataset_func=make_dataset,
-    config=get_grpo_config(raw, output_dir=output_dir),
+    config=get_grpo_config(raw),
     reward_funcs=[accuracy_reward, brevity_reward],
     optimizer_dict=raw["training_config"]["optimizer"],
 )
@@ -403,7 +403,7 @@ from ttml.trainers import GRPOConfig
 | `weight_sync_every` | `int` | `1` | *(no direct equivalent)* | `ttt_remote_sync` and `ttt_remote_async`: push the policy weights to the rollout rank at a generation-batch boundary once *N* optimizer steps have passed since the last push. On `ttt_remote_async`, must be a multiple of `num_iterations`. |
 | `remote_rollout` | `RemoteRolloutConfig \| None` | `None` | *(no direct equivalent)* | Rollout rank settings, required for `ttt_remote_sync` and `ttt_remote_async`. `get_grpo_config` reads it from the top-level `remote_rollout_config` YAML section: `mesh_shape`, `max_batch_size` (per tt-transformers model), `max_seq_len`, and optional `top_k` (default 32), `top_p` (default 1.0), `rollout_queue_capacity` (`ttt_remote_async` only, default 2). |
 | `multi_turn` | `MultiTurnConfig \| None` | `None` | `max_tool_calling_iterations` | Multi-turn tool-calling rollouts, `ttt_remote_sync` and `ttt_remote_async` only; needs `GRPOTrainer(tools=...)`. See [Multi-turn tool calling](#multi-turn-tool-calling). |
-| `output_dir` | `str` | — | `output_dir` | Directory for logs, metrics CSV, and checkpoints. |
+| `output_dir` | `str` | — | `output_dir` | Directory for logs, metrics CSV, and checkpoints. `get_grpo_config` takes it from the YAML; without it, `<TT_METAL_RUNTIME_ROOT>/generated/tt-train/grpo_run/<UTC time>`. |
 | `checkpointing` | `bool` | — | *(use `save_steps`)* | Whether to save checkpoints during training. |
 | `checkpoint_interval` | `int` | — | *(use `save_steps`)* | Save a checkpoint every *N* optimizer steps (when `checkpointing=True`). |
 | `logging_steps` | `int` | — | `logging_steps` | Cadence (in optimizer steps) at which the built-in `GRPOMonitor` emits a CSV row / wandb log. All callbacks fire every step; metrics are accumulated every step and emitted every *N* steps as an interval-mean (except `min_completion_len`, `max_completion_len`, `logprob_mismatch_max`, `rollout_staleness_max` and `tis_weight_max`, `lr` where minimum, maximum, last value is emitted respectively). Set to `0` or negative to disable emission. |
@@ -995,7 +995,7 @@ python3 boolq/boolq_plot_example.py <output_dir>/grpo_metrics.csv reward_mean
 [`reverse_text/reverse_text_plot_example.py`](../sources/examples/grpo/reverse_text/reverse_text_plot_example.py) —
 plots every reverse-text metric (reward, the three eval scores, completion
 length, and the step / generation times) as one grid. With no arguments it picks
-the newest run under `generated/tt-train/grpo_reverse_text_run/` and writes
+the newest run under `generated/tt-train/grpo_run/` and writes
 `grpo_metrics.png` beside its CSV.
 
 ```bash
