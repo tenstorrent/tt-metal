@@ -17,6 +17,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.minimax_m3_config import MiniMaxM3Config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     torus_x_device_params,
@@ -58,23 +59,6 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
     SWIGLU_LIMIT = 7.0
     SHARED_EXPERT_INTERMEDIATE_SIZE = MiniMaxM3Config.SHARED_INTERMEDIATE_SIZE
     ROUTED_EXPERT_ACTIVATION = "swigluoai"
-
-
-class MistralLarge4BlockConfig:
-    """Mistral Large 4's MoE as the block runs it (the checkpoint's config.json / params.json "moe"; HF
-    modeling_mistral_large4.py MistralLarge4TextTopkRouter / Experts / MoE): 128 routed experts, top-4 of the softmax
-    over every expert's fp32 logit (one group), the picks' scores renormalized x 1.0, no score correction bias; the
-    routed experts and the one shared expert I 6144 at H 6144, SiLU-GLU. The combine's rows split as GLM-5.3's, whose
-    path the model follows (same H: 6208 B a packet). Synthetic weights only."""
-
-    NUM_ROUTED_EXPERTS = 128
-    NUM_EXPERTS_PER_TOKEN = 4
-    EMB_SIZE = 6144
-    MOE_INTERMEDIATE_SIZE = 6144
-    NUM_SHARED_EXPERTS = 1
-    ROUTE_SCALE = 1.0
-    SCORE_FUNC = "softmax"
-    MOE_BLOCK_SPLIT_ROWS = 1
 
 
 def _bf16_experts(n, hidden, inter, g):
@@ -251,7 +235,7 @@ def _ml4_weights(chips):
     """Random bf16 weights; the routed experts one chip's worth repeated on every chip, as K3's (128 distinct experts of
     3 x 6144 x 6144 would take the host ~29 GB); the router has no bias, its rows scaled so the tokens' softmax weights
     range from nearly one-hot to spread over the picks."""
-    K = MistralLarge4BlockConfig
+    K = MistralLarge4Config
     g = torch.Generator().manual_seed(17)
     E, H = K.NUM_ROUTED_EXPERTS, K.EMB_SIZE
     epc = E // chips
@@ -270,7 +254,7 @@ def _ml4_reference(x, sd):
     scores = softmax(logits) over all experts (n_group 1: the group mask keeps every expert), top-4 of the scores,
     weights = the picks' scores / (their sum + 1e-20) x routed_scaling_factor; the experts - down(silu(gate(x)) * up(x))
     weighted and summed per token; plus the shared expert (the same MLP) on every token."""
-    K = MistralLarge4BlockConfig
+    K = MistralLarge4Config
     gate, routed, shared = sd["gate_weights"], sd["routed_expert_weights"], sd["shared_expert_weights"]
     x = x.float()
     scores = torch.nn.functional.linear(x, gate["weight"].float()).softmax(-1)
@@ -340,7 +324,9 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
-    "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4BlockConfig, _ml4_weights, _ml4_reference, pcc=0.98),
+    # Mistral Large 4 (synthetic weights): the floor is above the 0.9875 the reference gives with the picks' softmax
+    # scores left un-renormalized (the device measures 0.9931)
+    "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4Config, _ml4_weights, _ml4_reference, pcc=0.99),
 }
 
 
