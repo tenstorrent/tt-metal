@@ -332,3 +332,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 261693 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips were scored on blx04) | t1419 scoring 6 clips |
 | 262538 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1442 scoring 12 clips |
 | 262544 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1445 scoring 18 clips |
+| 262746 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1446 scoring 10 clips |
