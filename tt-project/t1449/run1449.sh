@@ -9,6 +9,8 @@
 #           v1to  the same with every speed default off (as task 1422's label off): all-gather matmul accurate, FF-up
 #                 and SDPA matmuls HiFi2, decode tile overlap 64, step cache off
 #           v1th  as served, on the commit named in HEAD.sha beside this script (the head to be pushed)
+#           v1ta, v1tf, v1ts  as served with one speed default off: the all-gather matmul accurate, the FF-up matmul
+#                 HiFi2, the SDPA matmul HiFi2
 # Load switches, as serving sets them for these modes (sulphur ltx_server/h3.py at github/main d0dc070d2):
 # H3_SOL_ATTN=0, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_AGMM_MODE=balanced, MINIMAX_H3_FF_UP_MM_FIDELITY=lofi,
 # MINIMAX_H3_SDPA_MM_FIDELITY=lofi, H3_VAE_TILE_OVERLAP=32, MINIMAX_H3_LOWRES_UPSCALER (task 1104's checked copy,
@@ -51,7 +53,7 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
-v1t | v1to | v1th) STEM=v1t; DRIVER=$D/drive_t1449.py; CASES=$R/cases.json ;;
+v1t | v1to | v1th | v1ta | v1tf | v1ts) STEM=v1t; DRIVER=$D/drive_t1449.py; CASES=$R/cases.json ;;
 *) echo "T1449_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors
@@ -63,6 +65,11 @@ if [ "$LABEL" = v1to ]; then
     H3_VAE_TILE_OVERLAP=64 MINIMAX_H3_STEP_CACHE=0 H3_VAE_ASSEMBLE_BESIDE_DECODE=0
   T1449_LOAD_KEYS="$T1449_LOAD_KEYS MINIMAX_H3_STEP_CACHE H3_VAE_ASSEMBLE_BESIDE_DECODE"
 fi
+case $LABEL in  # one speed default off at a time (coordinator, 13:40 PST 12-07); QKV is HiFi2 as served
+v1ta) export MINIMAX_H3_AGMM_MODE=accurate ;;
+v1tf) export MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 ;;
+v1ts) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 ;;
+esac
 E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32, the tree's default
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json

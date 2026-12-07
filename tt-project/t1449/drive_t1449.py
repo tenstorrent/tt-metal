@@ -137,6 +137,7 @@ MODEL = {
     "v1te": "v1t",
     "v1tb": "v1t",
     "v1to": "v1t",
+    "v1ta": "v1t",
     "v1th": "v1t",
     "mys": "v1tm025",
     "mysb": "v1tm025",
@@ -150,6 +151,7 @@ SERVED_DENSE = {
     "v1tm025": {("image", 8): None, ("text", 8): 6, ("text", 4): 6},
 }
 ARMS = {
+    "2i": "lcm",  # task 1449: the refine alone under this label, from another label's hand-off latent
     "eu": "euler",
     "2p": "lcm",
     "2e": "euler",  # task 1271: 2e = the two-pass keys under the Euler step
@@ -181,6 +183,7 @@ ARMS = {
     "2n": "euler",
 }  # task 1449; task 1324: one pass at full size under LCM; one pass at 1120x640
 TWO = (
+    "2i",
     "2p",
     "2e",
     "2b",
@@ -247,6 +250,8 @@ def _post(tag, z, a, k=None):
     return z - low(z) + low(a)
 
 
+INJECT = ("2i",)  # the hand-off latent is the .up.npy of the same token's 2x clip under label INJECT_FROM
+INJECT_FROM = "v1to" if LABEL == "v1t" else "v1t"
 PUTBACK = ("2f",)  # the clean full-size start-picture latent put back at latent frame 0 before the refine
 HOLD, HOLD_FULL, HOLD_SMALL = (
     ("sh", "2h", "2k"),
@@ -401,13 +406,14 @@ def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
     # task 1260: -w2 a second warm-up, -c1..-c4 the clips of a chain
     m = re.fullmatch(
-        r"(ex4|ex1|ex2)(s|fl)-10-f(3|4|6|8)(?:r(1|2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t|2j|2c|2g|2z|2y|2x|2w|2v|2n)-s(\d+)(-w2?|-wr|-c[1-4])?",
+        r"(ex4|ex1|ex2)(s|fl)-(10|5)-f(3|4|6|8)(?:r(1|2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t|2j|2c|2g|2z|2y|2x|2w|2v|2n|2i)-s(\d+)(-w2?|-wr|-c[1-4])?",
         token,
     )
     assert m, f"bad plan token {token}"
-    case, shape, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), m.group(5), int(m.group(6))
-    refine = int(m.group(4) or REFINE)
-    assert arm in TWO or not m.group(4), f"{token}: a refine count goes with the two-pass arm only"
+    case, shape, dur, forwards = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+    arm, seed = m.group(6), int(m.group(7))
+    refine = int(m.group(5) or REFINE)
+    assert arm in TWO or not m.group(5), f"{token}: a refine count goes with the two-pass arm only"
     fr = os.environ["T1449_FRAMES"]  # follow-up cells: the pictures of the token's case
     assert (shape == "r") == REF, f"{token}: a reference clip runs under a ...ref label only"
     files = {
@@ -415,15 +421,16 @@ def clip_of(token):
         "fl": {"image": f"{fr}/{case}-first.png", "last_image": f"{fr}/{case}-last.png"},
         "r": {"reference": os.environ.get("T1449_REFPIC")},
     }[shape]
-    tail = m.group(7) or ""
+    tail = m.group(8) or ""
+    assert dur == 10 or (arm in ("2x", "2p", "2i") and shape == "s" and not tail), f"{token}: 5 s is for 2x, 2p, 2i"
     chain = int(tail[2:]) if tail.startswith("-c") else 0
     base = token[: len(token) - len(tail)]
     assert not chain or shape == "fl", f"{token}: a chain is of first+last-frame clips"
     prev = f"{LABEL}-{base}-c{chain - 1}" if chain > 1 else None
     if prev:  # made from the previous clip's lossless frames just before the request
         files["image"] = str(ROOT / f"{LABEL}-{token}.start.png")
-    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "shape": shape, "dur": 10,
-            "kind": {"s": "image", "fl": "first+last", "r": "reference"}[shape], "frames": policy.get_num_frames(10),
+    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "shape": shape, "dur": dur,
+            "kind": {"s": "image", "fl": "first+last", "r": "reference"}[shape], "frames": policy.get_num_frames(dur),
             "forwards": forwards, "refine": refine, "arm": arm, "seed": seed, "files": files,
             "warmup": tail.startswith("-w"), "chain": chain, "base": base, "prev": prev}  # fmt: skip
 
@@ -569,6 +576,21 @@ def test_t1449(mesh_device):
             held["dims"] = tuple(int(args[i]) for i in (3, 4, 5, 6, 7, 8, 9))
         except Exception as e:  # noqa: BLE001  the record only
             req["up_error"] = repr(e)[:200]
+        if cur.get("arm") in INJECT:  # task 1449: this process runs the refine only on its own switches
+            src = (
+                ROOT.parent
+                / INJECT_FROM
+                / f"{INJECT_FROM}-{cur['name'][len(LABEL) + 1:].replace('-2i-', '-2x-')}.up.npy"
+            )
+            got = torch.from_numpy(np.load(src))
+            assert got.shape == out.shape, (list(got.shape), list(out.shape))
+            req["inject"] = {
+                "from": str(src),
+                "sha256": hashlib.sha256(got.numpy().tobytes()).hexdigest()[:16],
+                "mean_abs_diff_own": float((got - out.detach().float().cpu()).abs().mean()),
+                "mean_abs_own": float(out.detach().float().abs().mean()),
+            }
+            out = got.to(out.dtype)
         if cur.get("arm") in MATCH:
             n, hh, ww, ch, ps, lh, lw = held["dims"]
             a = pm.unpatchify_video_tokens(held["small_rows"], n, lh, lw, ch, ps)
@@ -1006,15 +1028,16 @@ def test_t1449(mesh_device):
     def need_of(c):
         # task 1249: a split changes no tensor shape, only the count of forwards; task 1324: nor does the sampler or
         # the upscaler, so the two-pass arms share one compiled set and the small arms another
-        shape = (c["shape"], FAMILY.get(c["arm"], c["arm"]))
+        shape = (c["shape"], c["dur"], FAMILY.get(c["arm"], c["arm"]))
         # task 1449: sized on task 1324's jobs 740, 754 and 795 (a warm 896x512 clip 7.9 s of wall and 27 s when the
         # process is cold, a warm two-pass clip 14 s and 36.5 s cold); an arm with the hold has shapes no job compiled
         cold = (
             0.0
             if shape in compiled
             else {"small": 25.0, "smallh": 80.0, "two": 30.0, "twoh": 110.0, "twoa": 110.0, "twom": 130.0}.get(
-                shape[1], 90.0
+                shape[2], 90.0
             )
+            + (0.0 if c["dur"] == 10 else 60.0)  # task 1449: the 5 s shapes, compiled by no earlier job
         )
         if c["arm"] in TWO:  # low-res forwards, the upscaler, the refine forwards
             return (
@@ -1046,7 +1069,7 @@ def test_t1449(mesh_device):
                 (ROOT / f"{name}.error").write_text(skipped[-1] + "\n")
                 logger.error(f"T1449 clip skipped: {skipped[-1]}")
                 continue
-            shape = (c["shape"], FAMILY.get(c["arm"], c["arm"]))
+            shape = (c["shape"], c["dur"], FAMILY.get(c["arm"], c["arm"]))
             if c["chain"] and not warmed.get(c["arm"]):  # a job after a preempt: the arm's warm-up again, untimed
                 w = clip_of(c["base"] + "-wr")
                 if out_of_time(name, need_of(w) + need_of(c) - (110.0 if c["arm"] in TWO else 45.0)):
