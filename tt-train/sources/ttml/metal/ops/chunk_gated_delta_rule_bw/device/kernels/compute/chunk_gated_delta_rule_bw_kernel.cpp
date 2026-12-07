@@ -540,6 +540,7 @@ void kernel_main() {
         for (uint32_t vb = 0; vb < NVB; ++vb) {
             cb_wait_front(cb_doin, CtVb);
             PCOPY(cb_doin, cb_vb, 0, CtVb, CtVb);
+            cb_pop_front(cb_doin, CtVb);
             mm(cb_ce, cb_vb, cb_vc, 0, 0, Ct, Ct, Vb);  // u = intra^T @ do
             egress_f32(cb_vc, 0, CtVb);
             mm(cb_ktr, cb_vb, cb_sa, 0, 0, Kt, Ct, Vb);  // c = Q^T @ do
@@ -548,7 +549,6 @@ void kernel_main() {
             cb_pop_front(cb_vb, CtVb);
             cb_pop_front(cb_vc, CtVb);
             cb_pop_front(cb_sa, KtVb);
-            cb_pop_front(cb_doin, CtVb);
         }
 
         cb_pop_front(cb_ka, CtKt);
@@ -631,6 +631,7 @@ void kernel_main() {
         build_L(cb_load_item, I_G);
 
         p_tr(cb_load_item, cb_ce, I_TINV, Ct, Ct, CtCt);
+        cb_pop_front(cb_load_item, LITEM);
 
         PCOPY(cb_kin, cb_kb, 0, CtKt, CtKt);
         p_mbc(cb_qin, cb_const, cb_ke, 0, CST_SCALE, Ct, Kt, 0, CtKt);
@@ -653,6 +654,8 @@ void kernel_main() {
 
             PCOPY(cb_vin, cb_vb, 0, CtVb, CtVb);
             PCOPY(cb_doin, cb_va, 0, CtVb, CtVb);
+            cb_pop_front(cb_vin, MAXV);
+            cb_pop_front(cb_doin, CtVb);
 
             // dv_beta = Tinv^T @ dv_new
             mm(cb_ce, cb_load_vb, cb_vc, 0, L_DVNEW, Ct, Ct, Vb);
@@ -685,8 +688,6 @@ void kernel_main() {
             cb_pop_front(cb_va, CtVb);
             cb_pop_front(cb_vb, CtVb);
             cb_pop_front(cb_vc, CtVb);
-            cb_pop_front(cb_vin, MAXV);
-            cb_pop_front(cb_doin, CtVb);
             cb_pop_front(cb_load_vb, LVB);
         }
 
@@ -832,6 +833,5 @@ void kernel_main() {
         cb_pop_front(cb_cc, CtCt);
         cb_pop_front(cb_cd, CtCt);
         cb_pop_front(cb_veca, VECA_BLOCKS * Ct);
-        cb_pop_front(cb_load_item, LITEM);
     }
 }

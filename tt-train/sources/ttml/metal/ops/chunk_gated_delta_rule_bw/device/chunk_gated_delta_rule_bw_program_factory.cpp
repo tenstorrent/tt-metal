@@ -9,7 +9,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -17,7 +16,6 @@
 
 #include "chunk_gated_delta_rule_bw_device_operation.hpp"
 #include "metal/common/program_utils.hpp"
-#include "metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_common.hpp"
 
 namespace {
 
@@ -30,8 +28,6 @@ constexpr auto kWriterKernelPath =
 constexpr auto kComputeKernelPath =
     "tt-train/sources/ttml/metal/ops/chunk_gated_delta_rule_bw/device/kernels/compute/"
     "chunk_gated_delta_rule_bw_kernel.cpp";
-
-using chunk_gated_delta_rule_common::kL1KernelConfigReserve;
 
 // Named-block counts inside the three multi-slot CBs; the kernels derive every slot offset from the
 // same values (chunk_gated_delta_rule_bw_common.hpp).
@@ -247,13 +243,14 @@ Geometry make_geometry(const operation_attributes_t& args, const tensor_args_t& 
         .in = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(tensor_args.q.dtype())),
         .gate = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(tensor_args.g.dtype())),
         .f32 = tt::tile_size(tt::DataFormat::Float32)};
-    const uint64_t budget = tt::tt_metal::hal::get_max_worker_l1_unreserved_size() - kL1KernelConfigReserve;
+    const auto* device = tensor_args.q.device();
+    const uint64_t budget = available_l1_bytes(*device);
     // The stage-S scan is a serial chain over the chunks of one value head, but its V-blocks are independent
     // (every step contracts over K and C, never over V), so the blocks are the unit of scan parallelism.  More
     // blocks shorten the chain each core runs, but every block re-reads the step's K-side operands and stage G
     // runs one pass per block, so splitting only pays while the scan units are few: V is split into as many
     // blocks as keep BH * NVB within kMaxScanUnits (and the grid); past that Vb is only L1-bound.
-    const auto grid = tensor_args.q.device()->compute_with_storage_grid_size();
+    const auto grid = device->compute_with_storage_grid_size();
     const uint32_t max_scan_units = std::min(kMaxScanUnits, static_cast<uint32_t>(grid.x * grid.y));
     uint32_t vb_start = geo.Vt;
     for (uint32_t nvb = geo.Vt; nvb > 1U; --nvb) {

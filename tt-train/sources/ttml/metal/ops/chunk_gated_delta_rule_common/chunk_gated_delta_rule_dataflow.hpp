@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Dataflow-kernel helpers shared by the forward and backward chunk_gated_delta_rule readers.  Kernel
-// only (it needs the dataflow API), unlike chunk_gated_delta_rule_common.hpp, which the host includes too.
+// Dataflow-kernel helpers for the chunk_gated_delta_rule_bw reader.  Kernel only: it needs the dataflow API.
 
 #pragma once
 

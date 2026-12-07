@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 import ttnn
 import ttml
@@ -29,6 +28,7 @@ from chunk_gated_delta_rule_reference import (  # noqa: E402
     QWEN_TP4_SHAPE,
     STRONG_GATE,
     WEAK_GATE,
+    build_inputs,
     reference_forward,
 )
 
@@ -92,24 +92,8 @@ def device():
 
 
 def _build_inputs(shape, with_h0, seed=42, gate_scale=WEAK_GATE, aligned_keys=False):
-    """Seeded inputs; q/k/v rounded to bf16, q/k L2-normalized along K (the caller's contract)."""
-    B, T, HK, HV, K, V = shape
     gen = torch.Generator().manual_seed(seed)
-    rn = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float64)
-    l2 = lambda x: x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    bf = lambda x: x.to(torch.bfloat16).double()
-    q, k = l2(rn(B, T, HK, K)), l2(rn(B, T, HK, K))
-    if aligned_keys:
-        base = l2(rn(B, 1, HK, K))
-        q, k = l2(base + 0.05 * rn(B, T, HK, K)), l2(base + 0.05 * rn(B, T, HK, K))
-    return {
-        "q": bf(q),
-        "k": bf(k),
-        "v": bf(rn(B, T, HV, V)),
-        "g": F.logsigmoid(rn(B, T, HV)) * gate_scale,
-        "beta": torch.rand(B, T, HV, generator=gen, dtype=torch.float64),
-        "h0": rn(B, HV, K, V) * 0.1 if with_h0 else None,
-    }
+    return build_inputs(shape, gen, with_h0=with_h0, gate_scale=gate_scale, aligned_keys=aligned_keys)
 
 
 def _tt(t, device, dtype, layout=ttnn.TILE_LAYOUT):

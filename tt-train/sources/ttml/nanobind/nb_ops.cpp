@@ -840,8 +840,8 @@ void py_module(nb::module_& m) {
             "Chunked gated delta rule backward on flat layouts.\n"
             "q, k [B,T,HK*K]; v [B,T,HV*V]; g, beta [B,T,HV] (each also accepted as [B,1,T,X]);\n"
             "d_out [B,T,HV*V] or head-major [B*HV,1,T,V];\n"
-            "h, v_new, a: the saved intermediates of chunk_gated_delta_rule_fw (required); a is the forward's\n"
-            "UT inverse, which the backward reads instead of recomputing;\n"
+            "h, v_new, a: the saved intermediates of chunk_gated_delta_rule_fw_composite (required);\n"
+            "a is the forward's UT inverse, which the backward reads instead of recomputing;\n"
             "initial_state, d_final_state [B,HV,K,V] (optional; initial_state only enables dh0).\n"
             "Returns [dq, dk, dv, dg, dbeta, dh0]; dh0 is None without initial_state.");
         py_metal.def(
