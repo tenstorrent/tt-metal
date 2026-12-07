@@ -56,17 +56,16 @@ BARS = {
     # NRMSE 1.30, gain 0.26.
     "layer.contribution": Bar(pcc=0.95, nrmse=0.2, gain=0.03),
     # --- pass-2 two-bank attention output (test_glm54_two_bank: chunked device vs single-shot reference) ---
-    # Measured over 2 x 2 two-slot schedules and 2 x 2 short ones (window scaled_fp8 / bf16), every chunk of both
-    # loop layers: NRMSE TBD_NRMSE_MIN .. TBD_NRMSE_MAX, PCC >= TBD_PCC_MIN; gain TBD_FP8_MIN .. TBD_FP8_MAX (scaled_fp8),
-    # TBD_BF16_MIN .. TBD_BF16_MAX (bf16). The device output is biased up against the reference, growing with position
-    # (cause not established; filed as the pass-2 output scale-bias issue). About +0.5% of it comes from ttMLA's fused
-    # all_to_all_matmul wkv_b2 path (uses_all_to_all_matmul): with that path off, every two-slot gain and NRMSE equals
-    # the earlier unfused values, gain 0.9991 .. 1.0038 (scaled_fp8), 1.0007 .. 1.0100 (bf16), NRMSE 0.030 .. 0.039; why
-    # the fused path scales the output is not understood. The gain bar is centred on the measured range (TBD_CENTER):
-    # clean chunks pass by >= TBD_CLEAN_MARGIN, and it catches a scale error of >= ~2.5% in every chunk (controls x1.03125
-    # gain TBD_UP_MIN .. TBD_UP_MAX and x0.96875 TBD_DOWN_MIN .. TBD_DOWN_MAX fail it by >= TBD_CONTROL_MARGIN); a 0.8% one
-    # stays inside the clean spread.
-    "two_bank.output": Bar(pcc=0.99, nrmse=0.05, gain=0.015, gain_center=1.0097),
+    # Measured over 2 x 2 two-slot schedules and 2 x 2 short ones (window scaled_fp8 / bf16), every chunk of both loop
+    # layers: NRMSE 0.032 .. 0.040, PCC >= 0.99922; gain 1.0043 .. 1.0091 (scaled_fp8), 1.0059 .. 1.0153 (bf16). The
+    # device output is biased up against the reference, growing with position (cause not established; filed as the
+    # pass-2 output scale-bias issue). About +0.5% of it comes from ttMLA's fused all_to_all_matmul wkv_b2 path
+    # (uses_all_to_all_matmul): with that path off, every two-slot gain and NRMSE equals the earlier unfused values,
+    # gain 0.9991 .. 1.0038 (scaled_fp8), 1.0007 .. 1.0100 (bf16), NRMSE 0.030 .. 0.039; why the fused path scales the
+    # output is not understood. The gain bar is centred on the measured range (1.0098): clean chunks pass by >= 0.0095,
+    # and it catches a scale error of >= ~2.5% in every chunk (controls x1.03125 gain 1.0355 .. 1.0468 and x0.96875
+    # 0.9730 .. 0.9836 fail it by >= 0.0107); a 0.8% one stays inside the clean spread.
+    "two_bank.output": Bar(pcc=0.99, nrmse=0.05, gain=0.015, gain_center=1.0098),
     # A chunk's first W rows read the carry (NRMSE <= 0.046 measured; a zeroed or misplaced carry fails the PCC);
     # an SP shard's first W rows read the halo (NRMSE <= 0.036 measured).
     "two_bank.carry_window": Bar(pcc=0.995, nrmse=0.07),
