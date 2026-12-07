@@ -303,14 +303,12 @@ inline void dbg_get_array_row(const std::uint32_t array_id, const std::uint32_t 
         */
     }
 
-    // Get actual row address and array id used in hw
+    // Get actual row address used in hw
     std::uint32_t hw_row_addr = (array_id == dbg_array_id::DEST) ? dest_offset + row_addr : row_addr & 0x1;
-
-    std::uint32_t hw_array_id = array_id;
 
     std::uint32_t hw_bank_id = 0;
 
-    bool sel_datums_15_8 = hw_array_id != dbg_array_id::DEST;
+    bool sel_datums_15_8 = array_id != dbg_array_id::DEST;
 
     dbg_array_rd_en_u dbg_array_rd_en;
     dbg_array_rd_en.val  = 0;
@@ -319,7 +317,7 @@ inline void dbg_get_array_row(const std::uint32_t array_id, const std::uint32_t 
 
     dbg_array_rd_cmd_u dbg_array_rd_cmd;
     dbg_array_rd_cmd.val        = 0;
-    dbg_array_rd_cmd.f.array_id = hw_array_id;
+    dbg_array_rd_cmd.f.array_id = array_id;
     dbg_array_rd_cmd.f.bank_id  = hw_bank_id;
 
     for (std::uint32_t i = 0; i < 8; i++)
