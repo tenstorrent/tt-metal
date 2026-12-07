@@ -1,0 +1,3 @@
+# task 1417, yyz2-c28u08: KEY SEED RECIPE UNET WANT_VIDEO16 WANT_AUDIO16 PYFILE (see bf1417.sh)
+ex4-s44-f107-card-olderos 44 card 10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors - - ref1412.py
+ex4-s43-f107-served4-olderos 43 served4 10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors 8507da4331f361f4 95aa470226dcbd33 ref1417.py

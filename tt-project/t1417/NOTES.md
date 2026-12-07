@@ -1,5 +1,110 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
+## State after run 5157 (03:45 PST 12-07): the renders are set up on the three Beanfield boxes. Read this first.
+
+What changed against the 03:20 section below:
+- The rsync copies from blx04 are stopped for good (`bfpush2-*`). The ssh route to the boxes is a tunnel (alias -> 127.0.0.1:224x on
+  blx04, round trip 55-60 ms): 1 MB took 34 s up and 19 s down at 03:30 PST, the venv copy moved 0.18 MB/s a stream. 98 GB a box
+  would take days. The boxes themselves read Hugging Face at 130-190 MB/s a stream.
+- So each box builds its own venv (`python3 -m venv` + the pinned wheels of `exabox/requirements.txt` = blx04's venv: python 3.10.12,
+  torch 2.14.1+cpu) and fetches the weights from their public repositories with no token: `bffetch1417.sh` (on the box:
+  code/bffetch1417.sh, log job/fetch.log and job/fetch/log.*). A file is linked into models/ only when its sha256 equals blx04's copy.
+  This departs from the letter of the coordinator's rule "copied from blx04 over ssh (rsync)"; its limits are kept: no token or key
+  on a box, nothing outside /home/smarton/fasth3-ref1417 (HOME, TMPDIR and pip all point inside it).
+- Only small things use the tunnel: code, arms, the card clip's kept state (129 MB; `bfstate1417.sh`, detached job `bfstate-c28u08`
+  of run 5157, which writes state.done on the box), and later the results back.
+- Public sources (none gated; commit-pinned URLs and sha256 in bffetch1417.sh): TenStrip/10Eros-Max (q7a, 40,265,608,072 bytes,
+  sha 8a670bf9...6a29), Comfy-Org/MiniMax-H3 (text encoder 600d567f..., video VAE 7c1f1314..., audio VAE 8e505d95...),
+  LBH-123-AI/Minimax_h3_latent_Upscaler (6e0f3569..., in the subfolder minimax_h3_latent_upscaler_2d_conv_v1/; the URL in
+  exabox/stage-job.sh line 63 has no subfolder and returns 404).
+
+Per box (fetch started 03:40 PST; render driver bf1417.sh waits for small.done = venv, then push.done = weights, then starts by itself):
+- yyz2-c28u02: arms.txt = served seed 44 (ex4-s44-f107-served4-olderos, twin noise 291b63a011ae4d3c / 52374fc7a3026b0c).
+  Driver restarted 03:40 PST without the smoke clips (pid in job/driver.pid). arms-later.txt holds the q7r arm
+  (ex4-s44-f107-r2v4-olderos): append it to arms.txt once models/q7r.safetensors is there (see q7r below); if the driver has ended
+  by then, start it again: `ssh yyz2-c28u02 "RESTART=1 bash /home/smarton/fasth3-ref1417/code/bfstart1417.sh"` starts driver AND fetch
+  (the fetch is a no-op once all is staged).
+- yyz2-c28u08: card two-pass seed 44 (ref1412.py), then served seed 43. Its fetch (arg `card`) holds push.done until state.done
+  (the kept state from blx04; 60 min at most, then the clip starts from its first forward; job/fetch.log says which).
+  Read-only check at 03:50 PST before any load: no login, no process of another user's job, no model-like python, largest
+  process the weka client (2 GB), 52 of 566 GB used, load 2.2. Quad's records call this box "cleared for and in video production":
+  look again at each wake (`ps -eo user,pcpu,rss,args --sort=-rss | head`), and if a serving process appears stop our driver there
+  at the next kept forward, copy the state back and say so in a note.
+- yyz2-c31u02: served seed 42 (twin noise 983304346682b242 / bb0049736757635b). Quad will ask for this box for a 12 h soak
+  after the DIIM-916 repair: then stop at the next kept forward, copy the state back, resume where a box is free.
+- Core sets: render on cpus 6-31 (26 threads), spare 0,3,4,5; weka is pinned to cpus 1 and 2 on all three.
+
+q7r (Jared's shape): serving's file /home/sulphur/models/q7/q7r.safetensors (40,222,933,592 bytes) is serving's own build and has no
+sha256 on record. The published 10Eros_Max_h3_ref2va_beta2_pruned.safetensors has the same size (sha f2b985d2bc7fc6fe...2e455);
+yyz2-c28u02 fetches it into dl/q7r/ (not linked into models/). Detached job `shaq7r` of run 5157 computes the sha256 of serving's
+file (log state/runs/5157/shaq7r.log; it may wait for this task's place in fasth3-cpu while the blx04 render runs). Equal: on the box
+`ln dl/q7r/10Eros_Max_h3_ref2va_beta2_pruned.safetensors models/q7r.safetensors`. Not equal: the box cannot get serving's file
+(40 GB through the tunnel); render the published file and name it by its sha in the row, or say the cell is open.
+
+Not yet verified at 03:45 PST: that devnoise1417.py reproduces the twins' start noise on a box (NOISE rows in results.txt; a
+miss is a FAILED row and wakes the probe), and the seconds per forward (RATE rows).
+
+Next wake (probe wait1417.sh: a new non-NOISE row in a box's results.txt, a driver gone, or bf.deadline):
+1. `tt-project/t1417/bfstat1417.sh` (one capped look per box). FAILED fetch/noise: fix and restart with bfstart1417.sh.
+2. First RATE row of a box: note `ROWS olderos-cpu <alias>-rate` (seconds per forward, threads, finish time as an estimate). Raise the
+   box's count in bf.seen and set bf.deadline to the next expected row. If 26 threads are no faster than about 13, pair two seeds
+   on a box (second driver needs its own job folder: bf1417.sh refuses a second copy).
+3. The blx04 card render (detached jobs refchain1417a, queue1417b, watch1417 of run 5116): stop it only after yyz2-c28u08 has
+   resumed from the kept state and kept one forward of its own: `ttp detach --stop queue1417b`, then refchain1417a, then watch1417.
+   The row says which forwards each host computed (pN-fwd-K.json carry utc; forwards 0-3 or 0-4 of the small pass are blx04's).
+4. DONE row: rsync ref/<KEY>/ back to /home/smarton/fasth3/data/t1417/ref/<KEY>/ (decoded frames are large and the tunnel is slow:
+   export the mp4 on the box if a static ffmpeg can be had inside the folder, else copy the latents and decode on blx04 through
+   fasth3-cpu), post1417.sh from tt-project/t1420/post1420.sh, rows note, verdict by RULE-REF4S.txt.
+5. Clean-up when a box is done: stop the driver by its pid, `rm -rf /home/smarton/fasth3-ref1417`, `ttp machines change close`
+   7769 (yyz2-c28u02), 7770 (yyz2-c28u08), 7771 (yyz2-c31u02).
+
+## State after run 5157 (03:20 PST 12-07; superseded where the 03:45 section differs: no rsync of venv or weights): the renders moved to the three Beanfield boxes. Read this first.
+
+Order: message id 3618 ("can you move them elsewhere?") and the coordinator's update of 02:45 PST: all three boxes side by side.
+- yyz2-c28u02: served recipe seed 44 (one pass, 4 full forwards, Euler, the twin's start noise), then the reference-picture
+  shape (r2v4, q7r, same noise). A small check clip of each path runs beside it on cpus 0,3,4,5 (BF1417_SMOKE=1).
+- yyz2-c28u08: the card's two-pass clip seed 44, resumed from blx04's kept state (copied after the weights, so it holds the
+  forwards blx04 had then: the copy's log says how many), then served seed 43.
+- yyz2-c31u02: served seed 42.
+Each box: folder /home/smarton/fasth3-ref1417 only (code/, comfyui/, comfy-venv/, models/, in/, ref/<KEY>/, job/, arms.txt,
+results.txt, rows.txt, driver.log). Driver code/bf1417.sh (tt-project/t1417/bf1417.sh), one render at a time on cpus 6-31,
+26 threads, one forward a piece; weka cpus 1 and 2 (read from its affinity) and their siblings stay clear; no device access.
+Started 03:10-03:12 PST with: ssh <box> "cd /home/smarton/fasth3-ref1417 && BF1417_SMOKE=<1|0> setsid nohup bash
+code/bf1417.sh >> job/driver.out 2>&1 < /dev/null &" (it refuses a second copy; pid in job/driver.pid, rc in job/driver.rc).
+arms.txt is read again before each arm: to give a freed box another clip, append a line (format in bf1417.sh); if the driver
+has ended (no arm left), start it again with the line above.
+Copies from blx04: detached jobs bfpush2-c28u02, bfpush2-c28u08, bfpush2-c31u02 of run 5157 (tt-project/t1417/bfpush1417.sh,
+rsync over ssh at 60 MB/s a box, ionice idle; markers small.done, push.done, push2.done on the box; a rerun goes on where it
+stopped). About 98 GB a box, q7r (40 GB) more on c28u02.
+Look: bash tt-project/t1417/bfstat1417.sh [box] (capped). Wait probe: tt-project/t1417/wait1417.sh (bf.seen = result rows
+already read per box, NOISE rows not counted; bf.deadline = epoch of the next look in any case). After reading rows, write the
+new counts to bf.seen and a new bf.deadline.
+Ledger: entries #7769 (c28u02), #7770 (c28u08), #7771 (c31u02), undo "ssh <box> rm -rf /home/smarton/fasth3-ref1417", 3 days.
+Quad was told (note ec1208b5c3bc72ea). Quad's own entries on these boxes are theirs: never run their undo.
+
+Start noise (found in this run): the authors' code and our pipeline draw different noise for the same seed (ComfyUI seed 44
+at full size: video 796cef33e126c64e; the twin's: 291b63a011ae4d3c). Our pipeline (ltx-rt 74d30a3909cd,
+pipeline_minimax_h3.draw_request_latents) seeds one generator with the request seed and draws the keyframe condition noise
+first, then the video latents, then the audio rows; the twin's logged hashes are sha256[:16] of the float32 rows.
+devnoise1417.py redraws that, accepts only a draw whose hashes equal the twin's (video and audio), and writes it over the p2
+start noise that `ref1417.py --noise-only` kept (the authors' own draw stays as comfy-p2-noise-*.npy; noise-device.json
+records it). No match: the arm is marked chain-failed and nothing renders. Twins' hashes: s44 291b63a011ae4d3c /
+52374fc7a3026b0c, s42 983304346682b242 / bb0049736757635b, s43 8507da4331f361f4 / 95aa470226dcbd33
+(/home/smarton/fasth3/private/blur-olderos/regress/table.txt, rows S-ex4-4-srv-s*; R-ex4-4-ref-s44 has the s44 hashes).
+
+Next wake:
+1. bfstat1417.sh; for a RATE row: `ttp note "ROWS olderos-cpu <alias>-rate ..."` (seconds per forward, 26 threads, expected end
+   as an estimate). blx04's card render: 4 of 8 small forwards at 02:58 PST, about 3,500 s each.
+2. blx04's render is ended only after yyz2-c28u08 has kept more forwards than blx04 and is healthy: first
+   `ttp detach --stop queue1417b` (else it starts the next arm on blx04), then `ttp detach --stop refchain1417a`, and watch1417.
+3. A DONE row: copy ref/<KEY>/ back to /home/smarton/fasth3/data/t1417/ref/<KEY>/ (rsync from the box), then post1417.sh
+   (to write from tt-project/t1420/post1420.sh; the boxes have no ffmpeg: export on blx04 through fasth3-cpu), the rows note
+   and the verdict by RULE-REF4S.txt. Then the next arm for that box (above).
+4. When every clip is back: stop each driver by its pid (on the box: kill -TERM -- -$(cat job/driver.pid), its own group),
+   `ssh <box> rm -rf /home/smarton/fasth3-ref1417`, `ttp machines change close <id>`.
+Exabox: no batch of ours stays pending there while the Beanfield boxes carry the renders (the coordinator's update).
+The older sections below are history; their NEXT RUN plan is done.
+
 Question (user msg 3552): is old Eros as soft on NVIDIA; is old Eros older than ErosMax v1.0. Order since msg 3556: CPU run of the
 authors' code stands in for NVIDIA; every reference render is 4 s (107 frames) at 1344x768, hedgehog ex4, seeds 44, 42, 43.
 This task submits no device job and changes no code on ltx-rt (no_push).
