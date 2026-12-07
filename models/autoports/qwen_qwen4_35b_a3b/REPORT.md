@@ -38,6 +38,9 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
   p05t01 = evals / soaks (deepswe agent sets up a build of our branch); p05t05 = CPU fp32 long reference only (ref131k;
   228 GB RAM). Not used: p05t06's boards (and p05t05's), because both run an active GitHub Actions runner service, so a
   CI job could take the boards mid-run; p05t06 also has only 124 GB disk (caches alone are ~114 GB).
+- CI runners (user, 12-07): the other bh-qb-ge QB2 runners of agentic-models CI are ours to use; the ci agent runs
+  GPQA-198, the DeepSWE 4-task set and the benchmark matrix as parallel CI runs, and A/B builds side by side; the full
+  113-task DeepSWE split over several runners if enough stay idle.
 - New agents: ci (tt-metal mvasiljevic/qwen4-ab + CI wiring ported from the run-a-ci branch, agentic-models package,
   tt-inference-server spec / benchmark matrix / GPQA / DeepSWE-4 tasks, CI runs, the draft PR; doc/AB_ci.md), pins
   (doc/AB_pins.md).
