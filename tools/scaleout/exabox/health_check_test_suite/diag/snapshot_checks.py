@@ -17,11 +17,14 @@ from .galaxy import (
     ETH_INTERNAL_BY_ASIC,
     EXPECTED_BDFS,
     EXPECTED_CHIP_COUNT,
+    REV_LABEL_SEP,
     TRAY_TO_UBB_NIBBLE,
     UBB_NIBBLE_TO_TRAY,
     expected_bdf,
     format_bdf,
     parse_bdf_physical,
+    rev_expectations,
+    rev_labels,
 )
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .naming import blamed, chip
@@ -65,9 +68,11 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
     """Classify chips by board ID prefix → revision.
 
     Returns (rev_label, per_rev_bdfs).
-    rev_label is a BOARD_REV_EXPECTATIONS key, or None when chips are mixed or any chip
-    has an unrecognised board_id (callers should treat None as indeterminate
-    and surface a FAIL on the board_rev check).
+    rev_label is a BOARD_REV_EXPECTATIONS key. When the chips carry several known revisions
+    whose expected values are identical (0x473 beside 0x474), it is their keys joined by
+    REV_LABEL_SEP in table order. It is None when any chip has an unrecognised board_id or
+    the known revisions expect different values: the caller reports that on the board_rev
+    check and skips the rev-dependent checks, as no baseline is safe to pick.
     per_rev_bdfs maps each observed bucket label (including 'unknown:<prefix>')
     to its list of BDFs, for diagnostic output.
     """
@@ -77,10 +82,23 @@ def detect_board_rev(devs: list[dict]) -> tuple[str | None, dict[str, list[str]]
         bdf = (d.get("board_info") or {}).get("bus_id", "?")
         rev = next((r for r, e in BOARD_REV_EXPECTATIONS.items() if bid.startswith(e["board_id_prefix"])), None)
         per_rev[rev or f"unknown:{bid[:8] or '<empty>'}"].append(bdf)
-    buckets = list(per_rev.keys())
-    if len(buckets) == 1 and buckets[0] in BOARD_REV_EXPECTATIONS:
-        return buckets[0], dict(per_rev)
+    known = [r for r in BOARD_REV_EXPECTATIONS if r in per_rev]
+    if known and len(known) == len(per_rev) and len(_expected_values(known)) == 1:
+        return REV_LABEL_SEP.join(known), dict(per_rev)
     return None, dict(per_rev)
+
+
+def _is_newer_ubb_rev(prefix: str) -> bool:
+    """True for a UBB board id prefix (0000047<digit>) whose revision digit is above every table entry's."""
+    newest = max(e["board_id_prefix"] for e in BOARD_REV_EXPECTATIONS.values())
+    return re.fullmatch(r"0000047[0-9a-f]", prefix) is not None and prefix > newest
+
+
+def _expected_values(labels: list[str]) -> set[tuple]:
+    """The distinct expected values (everything but the prefix) the given BOARD_REV_EXPECTATIONS keys carry."""
+    return {
+        tuple(sorted((k, v) for k, v in BOARD_REV_EXPECTATIONS[r].items() if k != "board_id_prefix")) for r in labels
+    }
 
 
 def pcie_enum_check(devs: list[dict], name: str = PCIE_ENUM_COUNT) -> Check:
@@ -220,8 +238,8 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
 
 def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     """Run all snapshot checks. Returns the detected board revision
-    (a BOARD_REV_EXPECTATIONS key) or None if indeterminate, so the caller can record it
-    on the report.
+    (a BOARD_REV_EXPECTATIONS key, or several joined by REV_LABEL_SEP) or None if indeterminate,
+    so the caller can record it on the report.
     """
     devs = snap.get("device_info") or []
 
@@ -236,33 +254,58 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
     # 1b. Board revision — gates GDDR speed + PCIe gen expectations below.
     # RevA/B (board_id 00000471xxxxxxxx): 14G GDDR, Gen4 PCIe.
     # RevC   (board_id 00000473xxxxxxxx): 16G GDDR, Gen5 PCIe.
-    # RevC-474 (board_id 00000474xxxxxxxx): 16G GDDR, Gen5 PCIe.
-    # Mixed-rev or unknown-prefix board_ids => FAIL here, downstream
-    # rev-dependent checks => SKIP.
+    # UBB-rev4 (board_id 00000474xxxxxxxx): 16G GDDR, Gen5 PCIe.
+    # Revisions that expect the same values (0x473 beside 0x474) pass as one galaxy.
+    # Revisions that expect different values, or a chip with no board_id => FAIL here.
+    # A UBB board_id (0x47) with a revision digit above every one in the table => WARN with its raw value,
+    # unless a RevA/B chip sits beside it (RevA/B expects other values) => FAIL. Any other prefix (zeros, a
+    # corrupt read) => FAIL. In every case the downstream rev-dependent checks => SKIP.
     rev, per_rev_bdfs = detect_board_rev(devs)
     rev_dist = {k: len(v) for k, v in per_rev_bdfs.items()}
     if rev is not None:
-        prefix = BOARD_REV_EXPECTATIONS[rev]["board_id_prefix"]
+        parts = ", ".join(
+            f"{r} {rev_dist[r]}/{n} chips, board_id prefix {BOARD_REV_EXPECTATIONS[r]['board_id_prefix']}"
+            for r in rev_labels(rev)
+        )
         phase.add(
             Check(
                 name="board_rev",
                 status=PASS,
-                details=f"Rev: {rev} ({rev_dist[rev]}/{n} chips, board_id prefix {prefix})",
+                details=f"Rev: {rev} ({parts})",
                 data={
                     "rev": rev,
                     "distribution": rev_dist,
                     "per_rev_bdfs": per_rev_bdfs,
-                    "expectations": BOARD_REV_EXPECTATIONS[rev],
+                    "expectations": rev_expectations(rev),
                 },
                 ip="board",
             )
         )
     else:
+        known = [k for k in per_rev_bdfs if k in BOARD_REV_EXPECTATIONS]
+        unknown = {k.removeprefix("unknown:"): v for k, v in rev_dist.items() if k not in BOARD_REV_EXPECTATIONS}
+        if "<empty>" in unknown:
+            status, why = FAIL, "a chip reports no board_id"
+        elif len(_expected_values(known)) > 1:
+            status, why = FAIL, "the board revisions on this galaxy expect different values"
+        elif not all(_is_newer_ubb_rev(k) for k in unknown):
+            status = FAIL
+            why = (
+                f"board_id prefix is not a known UBB revision: {sorted(k for k in unknown if not _is_newer_ubb_rev(k))}"
+            )
+        elif "RevA/B" in known:
+            status, why = FAIL, f"RevA/B beside a UBB revision newer than the table: {sorted(unknown)}"
+        else:
+            status = WARN
+            why = (
+                f"UBB board_id prefix newer than the revision table: {sorted(unknown)}; "
+                "GDDR speed and PCIe gen not judged"
+            )
         phase.add(
             Check(
                 name="board_rev",
-                status=FAIL,
-                details=f"indeterminate board revision: {rev_dist}",
+                status=status,
+                details=f"indeterminate board revision: {why} ({rev_dist})",
                 data={"rev": None, "distribution": rev_dist, "per_rev_bdfs": per_rev_bdfs},
                 ip="board",
             )
@@ -626,7 +669,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
     else:
-        expected_gen = BOARD_REV_EXPECTATIONS[rev]["pcie_gen"]
+        expected_gen = rev_expectations(rev)["pcie_gen"]
 
         # WARN only on chips trained *below* the rev's expected gen (the known
         # down-train bug). Above-expected is silicon-out-of-spec but not a
@@ -679,7 +722,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
     else:
-        expected_speed = BOARD_REV_EXPECTATIONS[rev]["gddr_speed"]
+        expected_speed = rev_expectations(rev)["gddr_speed"]
         gddr_speed_bad = [
             (d["board_info"]["bus_id"], d["board_info"].get("dram_speed"))
             for d in devs

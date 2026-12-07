@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .common import emit_result, emit_running, log, resolve_optional_tool, run_with_timeout, write_command_log
 from .external import normalize_external_check
+from .galaxy import rev_labels
 from .model import FAIL, PASS, SKIP, Check, Phase
 
 # `tt-bh-glx-cluster-debug` ships as a .deb built with PyInstaller, so it is one
@@ -82,7 +83,7 @@ def resolve_qsfp_tool(override: str | None) -> tuple[str | None, str]:
 QSFP_REV_EQUIVALENT = {
     "RevA/B": "BH_GALAXY_REV_AB",
     "RevC": "BH_GALAXY_REV_C",
-    "RevC-474": "BH_GALAXY_REV_C",
+    "UBB-rev4": "BH_GALAXY_REV_C",
 }
 
 # The ingest check this cross-check reads its half of the comparison from, after
@@ -131,7 +132,8 @@ def qsfp_rev_crosscheck(checks: list[Check], detected_rev: str | None, gating: b
             "ip": "board",
         }
     else:
-        expected = QSFP_REV_EQUIVALENT.get(detected_rev)
+        # A mixed galaxy (0x473 beside 0x474) agrees when every one of its revisions maps to the dump's.
+        expected = "/".join(sorted({QSFP_REV_EQUIVALENT[r] for r in rev_labels(detected_rev)}))
         agrees = expected == dump_rev
         payload = {
             "name": "board_rev_agrees",

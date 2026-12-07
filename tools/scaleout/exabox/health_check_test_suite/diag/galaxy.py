@@ -174,11 +174,23 @@ BOARD_ID_PREFIX_REVAB = "00000471"
 BOARD_ID_PREFIX_REVC = "00000473"
 # Revision digit 4 (board_id bits [35:32]) of the UBB board id: tools/scaleout/node/node.cpp
 # takes any digit >= 3 as BH_GALAXY_REV_C, and a galaxy whose UBB board ids start 0x474
-# runs its GDDR at 16G and trains its host links at Gen5, as RevC does. A label of its
-# own, so a galaxy mixing 0x473 and 0x474 boards is still indeterminate.
-BOARD_ID_PREFIX_REVC_474 = "00000474"
+# runs its GDDR at 16G and trains its host links at Gen5, as RevC does, so it gets its own label.
+BOARD_ID_PREFIX_UBB_REV4 = "00000474"
 BOARD_REV_EXPECTATIONS = {
     "RevA/B": {"gddr_speed": "14G", "pcie_gen": 4, "board_id_prefix": BOARD_ID_PREFIX_REVAB},
     "RevC": {"gddr_speed": "16G", "pcie_gen": 5, "board_id_prefix": BOARD_ID_PREFIX_REVC},
-    "RevC-474": {"gddr_speed": "16G", "pcie_gen": 5, "board_id_prefix": BOARD_ID_PREFIX_REVC_474},
+    "UBB-rev4": {"gddr_speed": "16G", "pcie_gen": 5, "board_id_prefix": BOARD_ID_PREFIX_UBB_REV4},
 }
+# A galaxy may carry boards of several revisions whose expectations are the same (0x473 and 0x474
+# trays side by side). Its label joins their table labels in table order.
+REV_LABEL_SEP = " + "
+
+
+def rev_labels(label: str) -> list[str]:
+    """The BOARD_REV_EXPECTATIONS keys a board_rev label names (one, or several for a mixed galaxy)."""
+    return label.split(REV_LABEL_SEP)
+
+
+def rev_expectations(label: str) -> dict:
+    """The expected values for a board_rev label. A mixed label only exists when its parts agree on all of them."""
+    return {k: v for k, v in BOARD_REV_EXPECTATIONS[rev_labels(label)[0]].items() if k != "board_id_prefix"}

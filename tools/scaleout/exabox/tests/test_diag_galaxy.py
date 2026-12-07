@@ -23,14 +23,16 @@ sys.path.insert(0, str(SUITE_DIR))
 from diag import resets  # noqa: E402
 from diag.aer import AerWindow, aer_check, aer_new, read_aer_totals  # noqa: E402
 from diag.galaxy import (  # noqa: E402
+    BOARD_ID_PREFIX_REVAB,
     BOARD_ID_PREFIX_REVC,
-    BOARD_ID_PREFIX_REVC_474,
+    BOARD_ID_PREFIX_UBB_REV4,
     TRAY_TO_UBB_NIBBLE,
     expected_bdf,
     format_bdf,
 )
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.naming import chip  # noqa: E402
+from diag.qsfp import qsfp_rev_crosscheck  # noqa: E402
 from diag.snapshot_checks import _thermal_and_telemetry, validate_snapshot  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 
@@ -174,15 +176,99 @@ class TestBoardRev(unittest.TestCase):
         rev = validate_snapshot({"device_info": devs}, snap)
         return {"rev": rev} | {c.name: c.status for c in snap.checks}
 
-    def test_a_galaxy_of_0x474_boards_is_revc_474(self):
-        got = self.snapshot([BOARD_ID_PREFIX_REVC_474] * 32)
+    def test_a_galaxy_of_0x474_boards_is_ubb_rev4(self):
+        got = self.snapshot([BOARD_ID_PREFIX_UBB_REV4] * 32)
         self.assertEqual(
-            (got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), ("RevC-474", PASS, PASS, PASS)
+            (got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), ("UBB-rev4", PASS, PASS, PASS)
         )
 
-    def test_mixed_0x473_and_0x474_boards_fail(self):
-        got = self.snapshot([BOARD_ID_PREFIX_REVC] * 8 + [BOARD_ID_PREFIX_REVC_474] * 24)
+    def snapshot_checks_by_name(self, prefixes) -> dict:
+        devs = [
+            {"board_info": {"bus_id": b, "board_id": p + "31831011", "dram_speed": "16G", "pcie_speed": 5}}
+            for b, p in zip(all_bdfs(), prefixes)
+        ]
+        snap = Phase(name="snapshot")
+        validate_snapshot({"device_info": devs}, snap)
+        return {c.name: c for c in snap.checks}
+
+    def test_a_galaxy_of_0x473_boards_is_revc(self):
+        got = self.snapshot([BOARD_ID_PREFIX_REVC] * 32)
+        self.assertEqual((got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), ("RevC", PASS, PASS, PASS))
+
+    def test_mixed_0x473_and_0x474_boards_pass(self):
+        got = self.snapshot([BOARD_ID_PREFIX_REVC] * 8 + [BOARD_ID_PREFIX_UBB_REV4] * 24)
+        self.assertEqual(
+            (got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]),
+            ("RevC + UBB-rev4", PASS, PASS, PASS),
+        )
+
+    def test_mixed_galaxy_names_both_prefixes_and_counts(self):
+        c = self.snapshot_checks_by_name([BOARD_ID_PREFIX_REVC] * 8 + [BOARD_ID_PREFIX_UBB_REV4] * 24)["board_rev"]
+        self.assertIn("RevC 8/32 chips, board_id prefix 00000473", c.details)
+        self.assertIn("UBB-rev4 24/32 chips, board_id prefix 00000474", c.details)
+
+    def test_mixed_galaxy_still_judges_gddr_speed(self):
+        devs = [
+            {"board_info": {"bus_id": b, "board_id": p + "31831011", "dram_speed": "16G", "pcie_speed": 5}}
+            for b, p in zip(all_bdfs(), [BOARD_ID_PREFIX_REVC] * 8 + [BOARD_ID_PREFIX_UBB_REV4] * 24)
+        ]
+        devs[3]["board_info"]["dram_speed"] = "14G"
+        snap = Phase(name="snapshot")
+        validate_snapshot({"device_info": devs}, snap)
+        self.assertEqual({c.name: c.status for c in snap.checks}["gddr_speed"], FAIL)
+
+    def test_revisions_that_expect_different_values_fail(self):
+        got = self.snapshot([BOARD_ID_PREFIX_REVAB] * 8 + [BOARD_ID_PREFIX_REVC] * 24)
         self.assertEqual((got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), (None, FAIL, SKIP, SKIP))
+
+    def test_an_unknown_future_prefix_warns_with_its_raw_value(self):
+        checks = self.snapshot_checks_by_name(["00000475"] * 32)
+        c = checks["board_rev"]
+        self.assertEqual(c.status, WARN)
+        self.assertIn("00000475", c.details)
+        self.assertIn("newer than the revision table", c.details)
+        self.assertEqual((checks["gddr_speed"].status, checks["pcie_gen"].status), (SKIP, SKIP))
+
+    def test_an_unknown_prefix_beside_a_known_one_warns_and_skips(self):
+        got = self.snapshot([BOARD_ID_PREFIX_REVC] * 24 + ["00000475"] * 8)
+        self.assertEqual((got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), (None, WARN, SKIP, SKIP))
+
+    def test_a_newer_ubb_prefix_beside_rev_ab_fails(self):
+        checks = self.snapshot_checks_by_name([BOARD_ID_PREFIX_REVAB] * 8 + ["00000475"] * 24)
+        self.assertEqual(checks["board_rev"].status, FAIL)
+        self.assertIn("RevA/B beside a UBB revision newer than the table", checks["board_rev"].details)
+        self.assertEqual((checks["gddr_speed"].status, checks["pcie_gen"].status), (SKIP, SKIP))
+
+    def test_a_prefix_that_is_not_a_ubb_revision_fails(self):
+        for prefix in ("00000000", "00000373", "ffffffff"):
+            got = self.snapshot([BOARD_ID_PREFIX_REVC] * 31 + [prefix])
+            self.assertEqual(
+                (got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), (None, FAIL, SKIP, SKIP), prefix
+            )
+
+    def test_a_chip_with_no_board_id_fails(self):
+        devs = [
+            {"board_info": {"bus_id": b, "board_id": BOARD_ID_PREFIX_REVC + "31831011", "dram_speed": "16G"}}
+            for b in all_bdfs()
+        ]
+        devs[5]["board_info"]["board_id"] = ""
+        snap = Phase(name="snapshot")
+        rev = validate_snapshot({"device_info": devs}, snap)
+        self.assertEqual((rev, {c.name: c.status for c in snap.checks}["board_rev"]), (None, FAIL))
+
+
+class TestQsfpRevCrosscheck(unittest.TestCase):
+    def crosscheck(self, detected, dump_rev):
+        from diag.model import Check
+
+        dump = Check(name="qsfp_board_rev", status=PASS, details="", data={"rev": dump_rev})
+        return qsfp_rev_crosscheck([dump], detected, gating=True).status
+
+    def test_a_mixed_galaxy_agrees_with_a_rev_c_dump(self):
+        self.assertEqual(self.crosscheck("RevC + UBB-rev4", "BH_GALAXY_REV_C"), PASS)
+
+    def test_a_mixed_galaxy_disagrees_with_a_rev_ab_dump(self):
+        self.assertEqual(self.crosscheck("RevC + UBB-rev4", "BH_GALAXY_REV_AB"), FAIL)
 
 
 class TestAer(unittest.TestCase):
