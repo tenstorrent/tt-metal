@@ -95,3 +95,49 @@ def test_pilot_outlier_bf16(device, kind, HW, where, sigma):
     print(f"\nrel RMS {err:.5f} (floor {floor:.5f}), max abs {max_abs:.4f}")
     assert err <= factor * floor, f"rel RMS {err:.5f} > {factor} x bf16 floor {floor:.5f}"
     assert max_abs <= MAX_ABS, f"max abs error {max_abs:.4f} > {MAX_ABS}"
+
+
+# A non-zero-mean group: Q accumulates x * (x - k), so an error in x - k is weighted by x, which a zero-mean group
+# averages away and a mean-1 group does not. With the pilot 36 std out, Q2 / n ~ var + mean'^2 cancels by ~1300, so the
+# variance is checked directly (the device's per-group rstd, from a least-squares fit of its output on the
+# reference's) against the fp64 reference; PCC stays ~0.9999 even when the variance is 30% off. The bound is about
+# native group_norm's on the same inputs; the elements other than the outlier must also stay close in absolute terms.
+NZ_VAR_ERR = 0.02
+NZ_MAX_ABS = 0.1
+
+
+def _nonzero_mean_input(HW, row, mean, std, z):
+    torch.manual_seed(0)
+    x = mean + std * torch.randn(1, 1, HW, C)
+    cg = C // G
+    for g in range(G):
+        x[0, 0, row, g * cg] = mean + z * std
+    return x.to(torch.bfloat16).float()
+
+
+@pytest.mark.parametrize("mean, std, z", [(1.0, 0.2, 36.0), (1.0, 0.2, -36.0), (3.0, 0.1, -36.0)])
+@pytest.mark.parametrize("kind", ["dram", "height", "block"])
+def test_pilot_outlier_nonzero_mean_bf16(device, kind, mean, std, z):
+    HW = 256
+    row = 0 if kind != "dram" else 32 * (HW // 64)
+    x = _nonzero_mean_input(HW, row, mean, std, z)
+    mem = _memory_config(kind, HW)
+    x_tt = ttnn.from_torch(x, dtype=BF16, layout=TILE, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    if kind != "dram":
+        x_tt = ttnn.to_memory_config(x_tt, mem)
+    out = ttnn.group_norm(x_tt, G, epsilon=EPS, memory_config=mem)
+    out = ttnn.to_torch(ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)).double()
+    ref = _reference(x, torch.ones(C), torch.zeros(C))
+    cg = C // G
+    yo = out.reshape(HW, G, cg).permute(1, 0, 2).reshape(G, -1)
+    yr = ref.reshape(HW, G, cg).permute(1, 0, 2).reshape(G, -1)
+    # y_dev ~ (rstd_dev / rstd_ref) * y_ref + c per group -> var_dev / var_ref = (rstd_ref / rstd_dev)^2
+    yr_c = yr - yr.mean(dim=1, keepdim=True)
+    ratio = (yr_c * (yo - yo.mean(dim=1, keepdim=True))).sum(dim=1) / yr_c.pow(2).sum(dim=1)
+    var_err = (1.0 / ratio.pow(2) - 1.0).abs().max().item()
+    outlier = torch.zeros(HW, C, dtype=torch.bool)
+    outlier[row, ::cg] = True
+    max_abs = (out.reshape(HW, C) - ref.reshape(HW, C)).abs()[~outlier].max().item()
+    print(f"\nmax |var err| {100 * var_err:.3f}%, max abs (non-outlier) {max_abs:.4f}")
+    assert var_err <= NZ_VAR_ERR, f"variance error {100 * var_err:.3f}% > {100 * NZ_VAR_ERR}%"
+    assert max_abs <= NZ_MAX_ABS, f"max abs error {max_abs:.4f} > {NZ_MAX_ABS}"

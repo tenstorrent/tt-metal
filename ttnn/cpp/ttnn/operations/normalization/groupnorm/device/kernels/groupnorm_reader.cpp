@@ -11,7 +11,8 @@
 // compute pops the map (its one collapse) and the map's ones are zeroed again.
 // Per block (one unit = image n, channel slice s, rows [row_start, row_start + rows_core)):
 //   pilot : image row PILOT_ROW (interleaved; sharded: row 0) of the slice -> staging -> cb_pilot_rows (row 0:
-//           -k, k the shift of each lane's group; pass 1 accumulates x + (-k)) and, on the unit root,
+//           -k, k the shift of each lane's group = the median of the group's first, middle and last channel in
+//           that row; pass 1 accumulates x + (-k)) and, on the unit root,
 //           cb_group_shift (lane g = +k of group g, row 0 only, pushed at once); read together with chunk 0, built
 //           after a pass-1 credit push
 //   pass 1: chunks 0..B-1 -> the input ring (TILE: both views, lockstep) or cb_input_rm sticks (RM);
@@ -90,6 +91,22 @@ constexpr uint32_t PILOT_SLOT_BYTES = gn_args::PILOT_SLOT_BYTES;
 // (face f row r at f * 16 + r) - then one sign | 7-bit magnitude byte per element (hidden bit at bit 6), face-major.
 constexpr uint32_t BFP8_EXP_BYTES = 64;
 constexpr uint32_t BFP8_FACE_BYTES = 256;
+
+// Median of three sign-magnitude float bit patterns (bf16 in the low halfword, or Float32 when SIGN = 1 << 31),
+// ordered through the usual monotone integer key: negative values flipped below the positives.
+template <uint32_t SIGN>
+FORCE_INLINE uint32_t float_bits_median3(uint32_t a, uint32_t b, uint32_t c) {
+    constexpr uint32_t MASK = SIGN | (SIGN - 1);
+    auto key = [](uint32_t u) { return (u & SIGN) ? (~u & MASK) : (u | SIGN); };
+    const uint32_t ka = key(a), kb = key(b), kc = key(c);
+    if ((ka <= kb) == (kb <= kc)) {
+        return b;
+    }
+    if ((kb <= ka) == (ka <= kc)) {
+        return a;
+    }
+    return c;
+}
 
 // bfloat8_b element m (sign | magnitude) at shared exponent e -> bf16 bits, exact (<= 7 significant bits): the
 // magnitude is normalized to its leading one (tt-metal's host decode, convert_bfp_to_u32).
@@ -661,6 +678,42 @@ void kernel_main() {
                 }
             }
         }
+        // The middle and last channel of each lane's group (k = the median of the three samples): one 16 B slot each
+        // in cb_pilot_rows, which nothing reads before build_shift_rows overwrites it (one block per kernel).
+        // (col, byte offset in the source shard, scratch slot) of sample j (0: middle, 1: last) of lane l.
+        [[maybe_unused]] auto extra_sample = [&](uint32_t l, uint32_t j, uint32_t& col) {
+            const uint32_t c = l * CG + (j == 0 ? CG / 2 : CG - 1);
+            col = c / P;
+            const uint32_t cl = c - col * P;
+            return IS_RM ? cl * IN_ELEM
+                         : (cl >> 5) * IN_TILE_BYTES + ((cl >> 4) & 1) * IN_FACE_BYTES + (cl & 15) * IN_ELEM;
+        };
+        [[maybe_unused]] uint32_t kscratch = 0;
+        if constexpr (CG > 1) {
+            static_assert(2 * MAX_LANES * PILOT_SLOT_BYTES <= 2048, "extra pilot slots fit one bf16 pilot page");
+            cb_reserve_back(cb_pilot_rows, W);
+            kscratch = get_write_ptr(cb_pilot_rows);
+            // Per sample j the source column only grows with l: one NoC state per column run (the unit root issues
+            // 2 * g_unit reads ahead of the pass-1 walk).
+            for (uint32_t j = 0; j < 2; ++j) {
+                uint32_t state_col = ~0u;
+                for (uint32_t l = la; l < lb; ++l) {
+                    uint32_t col;
+                    const uint32_t off = extra_sample(l, j, col);
+                    if (col != state_col) {
+                        noc_async_read_one_packet_set_state(
+                            get_noc_addr(
+                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col),
+                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1),
+                                in_addr),
+                            PILOT_SLOT_BYTES);
+                        state_col = col;
+                    }
+                    noc_async_read_one_packet_with_state(
+                        in_addr + (off & ~15u), kscratch + (2 * l + j) * PILOT_SLOT_BYTES);
+                }
+            }
+        }
 
         // Pass-1 credits: the chunks are resident in this core's shard, so a credit push is all compute needs.
         if constexpr (!IS_RM) {
@@ -675,11 +728,20 @@ void kernel_main() {
         }
 
         noc_async_read_barrier();
+        auto staged = [](volatile tt_l1_ptr uint16_t* h, uint32_t i) {
+            return F32_IN ? (static_cast<uint32_t>(h[i + 1]) << 16) | h[i] : static_cast<uint32_t>(h[i]);
+        };
         for (uint32_t l = la; l < lb; ++l) {
-            if constexpr (F32_IN) {
-                kv[l] = (static_cast<uint32_t>(sv[kv[l] + 1]) << 16) | sv[kv[l]];
-            } else {
-                kv[l] = sv[kv[l]];
+            kv[l] = staged(sv, kv[l]);
+            if constexpr (CG > 1) {
+                volatile tt_l1_ptr uint16_t* ks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(kscratch);
+                uint32_t s[2];
+                for (uint32_t j = 0; j < 2; ++j) {
+                    uint32_t col;
+                    const uint32_t off = extra_sample(l, j, col);
+                    s[j] = staged(ks, (2 * l + j) * (PILOT_SLOT_BYTES / 2) + ((off & 15) >> 1));
+                }
+                kv[l] = float_bits_median3<F32_IN ? 0x80000000u : 0x8000u>(kv[l], s[0], s[1]);
             }
         }
         build_shift_rows(sh_l0, sh_off0, sh_vc, g_unit, 0);
@@ -769,8 +831,11 @@ void kernel_main() {
         return;
     }
 
-    // k of group lane l < g_blk (the slice's groups; slices start on group boundaries) = the staged pilot sample of
-    // its first channel, as bf16: a Float32 sample's upper halfword. TILE staging holds 64 B of row 0 of faces 0 / 1
+    // k of group lane l < g_blk (the slice's groups; slices start on group boundaries) = the median of the staged
+    // pilot samples of its first, middle and last channel, as bf16: a Float32 sample's upper halfword. One sample
+    // can sit tens of std from its group mean, and pass 1's x + (-k) keeps ~11 bits of the larger operand, so a k
+    // far out drags the variance; the median needs two of three samples out. Every core reads the same row, so
+    // they all agree on k with no exchange. TILE staging holds 64 B of row 0 of faces 0 / 1
     // per tile. Lanes >= g_blk are never read: the pilot / k rows walk only the slice's vc valid channels and the
     // group shift writes k = 0 there (a partial last slice's spare lanes see zero sums, so finite statistics).
     // bfloat8_b: the sample decoded with its face row's shared exponent (exact in bf16). With HR != 0 every k is then
@@ -778,24 +843,29 @@ void kernel_main() {
     // may span several groups - with a single shared exponent and every k exactly; k is only a shift, so the
     // quantized k' is used everywhere k is (pilot rows, group shift, pad rows) and the moments stay exact.
     uint32_t k_exp = 0;
+    // The staged sample of slice channel c.
+    auto pilot_sample = [&](uint32_t c) -> uint32_t {
+        if constexpr (IN_BFP8) {
+            const uint32_t tb = staging + (c >> 5) * PILOT_TILE_STAGE;
+            const uint32_t f = (c >> 4) & 1;
+            volatile tt_l1_ptr uint8_t* b8 = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tb);
+            return bfp8_to_bf16(b8[f * ROW0_READ_BYTES + (c & 15)], b8[2 * ROW0_READ_BYTES + f * 16]);
+        } else {
+            const uint32_t byte =
+                IS_RM ? c * IN_ELEM
+                      : (c >> 5) * PILOT_TILE_STAGE + ((c >> 4) & 1) * ROW0_READ_BYTES + (c & 15) * IN_ELEM;
+            if constexpr (F32_IN) {
+                return (static_cast<uint32_t>(sv[(byte >> 1) + 1]) << 16) | sv[byte >> 1];
+            } else {
+                return sv[(byte + IN_ELEM - 2) >> 1];
+            }
+        }
+    };
     auto extract_kv = [&](uint32_t g_blk) {
         for (uint32_t l = 0; l < g_blk; ++l) {
             const uint32_t c = l * CG;
-            if constexpr (IN_BFP8) {
-                const uint32_t tb = staging + (c >> 5) * PILOT_TILE_STAGE;
-                const uint32_t f = (c >> 4) & 1;
-                volatile tt_l1_ptr uint8_t* b8 = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tb);
-                kv[l] = bfp8_to_bf16(b8[f * ROW0_READ_BYTES + (c & 15)], b8[2 * ROW0_READ_BYTES + f * 16]);
-            } else {
-                const uint32_t byte =
-                    IS_RM ? c * IN_ELEM
-                          : (c >> 5) * PILOT_TILE_STAGE + ((c >> 4) & 1) * ROW0_READ_BYTES + (c & 15) * IN_ELEM;
-                if constexpr (F32_IN) {
-                    kv[l] = (static_cast<uint32_t>(sv[(byte >> 1) + 1]) << 16) | sv[byte >> 1];
-                } else {
-                    kv[l] = sv[(byte + IN_ELEM - 2) >> 1];
-                }
-            }
+            kv[l] = float_bits_median3<F32_IN ? 0x80000000u : 0x8000u>(
+                pilot_sample(c), pilot_sample(c + CG / 2), pilot_sample(c + CG - 1));
         }
         if constexpr (IN_BFP8 && HR != 0) {
             k_exp = 0;
