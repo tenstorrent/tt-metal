@@ -440,6 +440,8 @@ def _add_ple(b: MkBuilder, stream: GrStream, ple: dict):
     lanes = [tuple(l) for l in DEFAULT_LANES]
     nw, nc = ple.get("nw", 32), ple.get("ncores", 4)
     wk = free_cores(b, [PRODUCER] + lanes)
+    if len(wk) < nw + nc and b.readers.rpb >= 4 and "nw" not in ple:
+        nw = 16  # rpb 4 leaves 27 free cores; the default sfpu glue does not use the workers (only NW in 16/32/64)
     if len(wk) < nw + nc:
         raise ValueError(f"PLE: {len(wk)} free cores, needs {nw} workers + {nc} cores")
     assert wk[: len(stream.cores)] == [tuple(c) for c in stream.cores], "the stream cores lead the PLE workers"

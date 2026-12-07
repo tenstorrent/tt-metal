@@ -74,6 +74,9 @@ def ensure_caches(mesh):
         except WC.StaleCache as e:
             logger.info(f"Qwen4 caches: decode weight cache not usable ({e}): building in {out}")
             fresh = False
+        if not fresh and os.environ.get("QWEN4_CACHE_NO_BUILD", "0") == "1":
+            # a shared host's cache that another tree built: fail instead of rebuilding it in place
+            raise RuntimeError(f"Qwen4 caches: decode weight cache {out} not usable and QWEN4_CACHE_NO_BUILD=1")
         if not fresh:
             t0 = time.time()
             WC.build_cache(out, mesh=mesh, log=logger.info)

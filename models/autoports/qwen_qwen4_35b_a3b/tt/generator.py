@@ -756,8 +756,15 @@ class Qwen4Generator:
         if park:
             self.ds.park_l1()
         try:
+            memlog = os.environ.get("QWEN4_WARM_MEMLOG", "0") == "1"
+            if memlog:
+                logger.info(
+                    f"QWEN4_WARM_MEMLOG before prefill warm (parked): DRAM {_alloc_bytes(self.mesh)[0] / 1e9:.3f} GB"
+                )
             if PF_BUCKETS:
                 self.pf.warm(slot=0)  # every bucket's programs
+            if memlog:
+                logger.info(f"QWEN4_WARM_MEMLOG after prefill warm: DRAM {_alloc_bytes(self.mesh)[0] / 1e9:.3f} GB")
             qp = self.pf.qsa_ext
             if qp is not None and hasattr(qp, "warm"):  # QSA programs per (row bucket, context bucket <= max_seq_len)
                 t1 = time.time()

@@ -48,8 +48,10 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
 ## Progress (2026-12-07 14:50Z)
 - CI, first real results: DeepSWE-4 47817400159 (A-based image, 172K): 3/4 = 75 %, must-eval PASS unwaived (wasmi out of
   context at 172033 > 172032). Benchmarks 47818202849 (image c433b5e8f3b, 16-seat server, no buckets): 128/128 at 1 user
-  TTFT 448 ms, 82.7 t/s/u; perf row per tti#5626 method: theoretical 31 ms / 337 t/s/u -> functional <= 310 ms / >= 33.7,
-  complete <= 62 ms / >= 168.5: decode functional, TTFT misses functional. GPQA-198 47818208647 hung at B=16 after ~45K
+  TTFT 448 ms, 82.7 t/s/u; perf row per tti#5626 method, roofline at the nominal 512 GB/s per chip (user decision
+  2026-12-07; QB2 hardware notes: 512 nominal, ~475-480 sustained; the other P300X2 rows use ~560): theoretical
+  34 ms / 308 t/s/u -> functional <= 340 ms / >= 30.8, complete <= 68 ms / >= 154: decode functional, TTFT misses
+  functional (tti qwen4-ab-profiles 7842b36f). GPQA-198 47818208647 hung at B=16 after ~45K
   steps (triage: core 5-2 NOC0 write cmd buf active = A's GR S7 x-feed multicast hang); the next job on that runner
   (p02t02) failed fabric init (eth links chip 2-3 down after tt-smi -r): host excluded by a workflow guard until fixed.
 - Served 262K works (long1m: QSA_PF_LONG mode-0 fix, QSA_PF_BITS_PAD for the L1_SMALL OOM, long cores at B=1 only;
@@ -237,6 +239,10 @@ Gap by stage at 32768 (profiled s | FPU floor; doc/PREFILL.md "32K FPU-util brea
 experts path 1.14 | 0.054 (21x; host plan 0.33), GR + inject 0.94 | 0.019 (49x), GDN 0.66 | 0.060 (11x; core 0.31 vs
 0.005), CCL 0.48, router + shared 0.25 | 0.008, PLE 0.08. Being built: MoE on-device plan + per-expert grouping +
 folded combine (bound -0.6 s, est 5-7 h), then GR + inject as one program (bound -0.6 s, est 5-6 h).
+
+Short-prompt TTFT, served 8 seats 262K release config (doc/PREFILL.md "Short-prompt TTFT"): 128 / 150 / 699 tokens
+0.466 / 0.484 / 0.494 s -> 0.243 / 0.256 / 0.282 s with lazy CB rebind + moe_dev_plan + gr_inj + descriptor cache (all
+default on; served_check ALL PASS), under the 340 ms functional line.
 
 ## 3. Served speed (vLLM)
 B=1 (serve_q4r_b1, before the park_l1 fix): 152 tok/s per user, TTFT 1.70 s (35-token prompt, park / restore and

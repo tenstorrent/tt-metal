@@ -40,6 +40,13 @@ def main():
     ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
                     "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--opcount", action="store_true", help="after timing, one run counting the ttnn calls by name "
+                    "(module-level ttnn.* functions wrapped for that run)")  # fmt: skip
+    ap.add_argument("--cmp-desc", action="store_true", help="after timing, rerun with QWEN4_PF_DESC_CACHE flipped; "
+                    "last-token logits must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
+    ap.add_argument("--cprofile", action="store_true", help="after timing, one run under cProfile: host time per "
+                    "function (is the short prefill host-bound? time blocked in reads / syncs vs dispatch)")  # fmt: skip
+    ap.add_argument("--buckets", action="store_true", help="served prefill buckets (gen_core.PREFILL_BUCKETS: Sp)")
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
@@ -87,6 +94,9 @@ def main():
             head=a.layers == 40,
             qsa=qsa,
             ple_dev=ple_dev,
+            buckets=__import__("models.autoports.qwen_qwen4_35b_a3b.tt.gen_core", fromlist=["x"]).PREFILL_BUCKETS
+            if a.buckets
+            else None,
             opts=PF.Opts(
                 xp_xrm=not a.no_xrm,
                 inject_kernel=not a.no_inject_kernel,
@@ -111,6 +121,23 @@ def main():
         res["tok_s"] = a.len / dt
         print(f"len {a.len} ctx {a.ctx} chunk {a.chunk}: {dt:.3f} s, {a.len / dt:.0f} tok/s, floor {fl:.4f} s, "
               f"FPU util {fl / dt:.4f}")  # fmt: skip
+        from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
+
+        print(f"pf_desc cache {'on' if pf_desc.ENABLED else 'off'}: {pf_desc.stats} entries {len(pf_desc._C)}")
+        if a.cmp_desc:
+            pf_desc.ENABLED = not pf_desc.ENABLED
+            carry2 = None
+            if a.ctx:
+                carry2, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
+            t0 = time.time()
+            carry2, lg2 = pf.run(ids[a.ctx :], carry=carry2, chunk=a.chunk)
+            t2 = time.time() - t0
+            pf_desc.ENABLED = not pf_desc.ENABLED
+            same = torch.equal(lg.float(), lg2.float())
+            res["cmp_desc"] = dict(equal=same, s_flipped=t2)
+            print(f"cmp-desc (cache flipped to {not pf_desc.ENABLED}, {t2:.3f} s): last-token logits bitwise equal "
+                  f"{same} (max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
+            print("PASS" if same else "FAIL", flush=True)
         if a.cmp_opt:
             k, v = a.cmp_opt.split("=")
             old = getattr(pf.o, k)
@@ -125,6 +152,66 @@ def main():
             print(f"cmp-opt {a.cmp_opt} vs {k}={old}: last-token logits bitwise equal {same} "
                   f"(max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
             print("PASS" if same else "FAIL", flush=True)
+        if a.opcount:
+            import collections
+
+            import ttnn
+
+            cnt, tms, saved = collections.Counter(), collections.Counter(), {}
+            for mod, pre in (
+                (ttnn, "ttnn."),
+                (ttnn.transformer, "ttnn.transformer."),
+                (ttnn.experimental, "ttnn.experimental."),
+            ):
+                for nm in dir(mod):
+                    f = getattr(mod, nm, None)
+                    if nm.startswith("_") or not callable(f) or isinstance(f, type):
+                        continue
+
+                    def wr(*args, _f=f, _n=pre + nm, **kw):
+                        cnt[_n] += 1
+                        t0_ = time.perf_counter()
+                        try:
+                            return _f(*args, **kw)
+                        finally:
+                            tms[_n] += time.perf_counter() - t0_
+
+                    saved[(mod, nm)] = f
+                    try:
+                        setattr(mod, nm, wr)
+                    except Exception:  # noqa: BLE001
+                        saved.pop((mod, nm))
+            try:
+                pf.run(ids[a.ctx :], chunk=a.chunk)
+            finally:
+                for (mod, nm), f in saved.items():
+                    setattr(mod, nm, f)
+            # host time per op name (wall around the call, nested calls counted in both; the device runs async)
+            print(f"opcount total {sum(cnt.values())} calls")
+            for k, v in tms.most_common(40):
+                print(f"opcount {k} n {cnt[k]} ms {v * 1e3:.1f} us/call {v * 1e6 / cnt[k]:.1f}")
+        if a.cprofile:
+            import cProfile
+            import pstats
+
+            cp = cProfile.Profile()
+            t0 = time.time()
+            cp.enable()
+            pf.run(ids[a.ctx :], chunk=a.chunk)
+            cp.disable()
+            ct = time.time() - t0
+            st = pstats.Stats(cp)
+            print(f"cprofile run {ct:.3f} s (wall, profiler on)")
+            # blocked on the device: reads / syncs / topk readbacks (C functions whose names say so)
+            blk = {
+                k: v
+                for k, v in st.stats.items()
+                if any(w in k[2] for w in ("to_torch", "synchronize", "from_device", "read_", "Event", "wait"))
+            }
+            print("cprofile blocked (tottime s): " + ", ".join(f"{k[2]} {v[2]:.3f} x{v[1]}" for k, v in
+                  sorted(blk.items(), key=lambda kv: -kv[1][2])[:8]))  # fmt: skip
+            for key, n in (("tottime", 30), ("cumulative", 40)):
+                st.sort_stats(key).print_stats(n)
         if a.prof:
             pf.prof = True
             pf.prof_t = {}

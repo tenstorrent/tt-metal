@@ -18,6 +18,7 @@ import types
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source  # noqa: E402
 
@@ -131,72 +132,95 @@ class PfExperts:
         else:
             per = self.items(plan)
             self.last_items = per
-        base = [
-            xg.buffer_address(),
-            wt.buffer_address(),
-            y.buffer_address(),
-            dst.buffer_address() if dst is not None else 0,
-        ]
-        rt = ttnn.RuntimeArgs()
-        if self.items_dram:
-            for i, c in enumerate(self.cores):
-                rt[c.x][c.y] = base + [items.buffer_address(), i]
-        else:
-            if max(len(p) for p in per) > MAX_ITEMS:
-                raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
-            for c, its in zip(self.cores, per):
-                # fixed arg count (the program cache keys on it): pad to MAX_ITEMS items
-                rt[c.x][c.y] = base + [len(its)] + [v for it in its for v in it] + [0] * (3 * (MAX_ITEMS - len(its)))
-        MB = self.mb
+        if not self.items_dram and max(len(p) for p in per) > MAX_ITEMS:
+            raise ValueError(f"pf_xp: {max(len(p) for p in per)} items on a core > {MAX_ITEMS} (raise mb)")
 
-        def cb(idx, fmt, page, n):
-            return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
+        # the descriptor is a function of (instance, shapes, buffer addresses, flags, item lists): QWEN4_PF_DESC_CACHE
+        def build():
+            base = [
+                xg.buffer_address(),
+                wt.buffer_address(),
+                y.buffer_address(),
+                dst.buffer_address() if dst is not None else 0,
+            ]
+            rt = ttnn.RuntimeArgs()
+            if self.items_dram:
+                for i, c in enumerate(self.cores):
+                    rt[c.x][c.y] = base + [items.buffer_address(), i]
+            else:
+                for c, its in zip(self.cores, per):
+                    # fixed arg count (the program cache keys on it): pad to MAX_ITEMS items
+                    rt[c.x][c.y] = (
+                        base + [len(its)] + [v for it in its for v in it] + [0] * (3 * (MAX_ITEMS - len(its)))
+                    )
+            MB = self.mb
 
-        if self.wtb != 1088:
-            raise ValueError("pf_xp: the L1-resident expert block (GU 512 + D 256 tiles) fits L1 only in bf8")
-        assert not rm or dst is not None
-        cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
-               cb(4, self.wfmt, self.wtb, 256), cb(6, ttnn.uint32, 256, 1)]  # fmt: skip
-        if self.items_dram:
-            cbs += [cb(2, ttnn.uint32, self.IW * 4, 1), cb(8, ttnn.uint32, self.IW * 4, 1)]
-        if xrm:  # row-major x chunks (32 rows x 16 tiles) + the reader's token-index scratch
-            cbs += [cb(9, ttnn.bfloat16, 2048, 32), cb(10, ttnn.uint32, 128, 1)]
-        if rm:
-            wact = self.split and xrm and self.wact  # 8-tile output groups, double-buffered
-            cbs += [cb(5, ttnn.bfloat16, 2048, 16 if wact else 8), cb(7, ttnn.float32, 4096, MB)]
-        else:
-            cbs += [cb(5, ttnn.float32, 4096, 16)]
-        defs = (
-            [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
-            + ([("PFXP_SCATTER", "1")] if dst is not None else [])
-            + ([("PFXP_RMOUT", "1")] if rm else [])
-            + [(d, "1") for d in os.environ.get("PFXP_PROBE", "").split(",") if d]  # timing probes (tests only)
-            + ([("PFXP_XRM", "1")] if xrm else [])
-            + ([("PFXP_SPLIT", "1")] if (self.split and xrm) else [])
-            + ([("PFXP_WACT", "1")] if (self.split and xrm and self.wact) else [])
-            + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
-            + ([("PFXP_GU_STREAM", "1")] if self.gu_stream else [])
+            def cb(idx, fmt, page, n):
+                return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
+
+            if self.wtb != 1088:
+                raise ValueError("pf_xp: the L1-resident expert block (GU 512 + D 256 tiles) fits L1 only in bf8")
+            assert not rm or dst is not None
+            cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
+                   cb(4, self.wfmt, self.wtb, 256), cb(6, ttnn.uint32, 256, 1)]  # fmt: skip
+            if self.items_dram:
+                cbs += [cb(2, ttnn.uint32, self.IW * 4, 1), cb(8, ttnn.uint32, self.IW * 4, 1)]
+            if xrm:  # row-major x chunks (32 rows x 16 tiles) + the reader's token-index scratch
+                cbs += [cb(9, ttnn.bfloat16, 2048, 32), cb(10, ttnn.uint32, 128, 1)]
+            if rm:
+                wact = self.split and xrm and self.wact  # 8-tile output groups, double-buffered
+                cbs += [cb(5, ttnn.bfloat16, 2048, 16 if wact else 8), cb(7, ttnn.float32, 4096, MB)]
+            else:
+                cbs += [cb(5, ttnn.float32, 4096, 16)]
+            defs = (
+                [("PFXP_MB", str(MB)), ("PFXP_WTB", str(self.wtb))]
+                + ([("PFXP_SCATTER", "1")] if dst is not None else [])
+                + ([("PFXP_RMOUT", "1")] if rm else [])
+                + [(d, "1") for d in os.environ.get("PFXP_PROBE", "").split(",") if d]  # timing probes (tests only)
+                + ([("PFXP_XRM", "1")] if xrm else [])
+                + ([("PFXP_SPLIT", "1")] if (self.split and xrm) else [])
+                + ([("PFXP_WACT", "1")] if (self.split and xrm and self.wact) else [])
+                + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
+                + ([("PFXP_GU_STREAM", "1")] if self.gu_stream else [])
+            )
+            kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+                kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
+            dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+            cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True,
+                                              dst_full_sync_en=True)  # fmt: skip
+            if rm:
+                modes = [ttnn.UnpackToDestMode.Default] * 64
+                modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
+                cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFXP_READER", "1")]),
+                    kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                    kd("pf_xp_compute.cpp", cc),
+                ],
+                semaphores=[],
+                cbs=cbs,
+            )  # fmt: skip
+            return prog
+
+        prog = pf_desc.get(
+            (
+                "pfxp",
+                id(self),
+                npad,
+                xg.buffer_address(),
+                wt.buffer_address(),
+                y.buffer_address(),
+                dst.buffer_address() if dst is not None else 0,
+                items.buffer_address() if self.items_dram else tuple(tuple(v for it in p for v in it) for p in per),
+                bool(rm),
+                bool(xrm),
+                os.environ.get("PFXP_PROBE", ""),
+            ),
+            build,
         )
-        kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True,
-                                          dst_full_sync_en=True)  # fmt: skip
-        if rm:
-            modes = [ttnn.UnpackToDestMode.Default] * 64
-            modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
-            cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFXP_READER", "1")]),
-                kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                kd("pf_xp_compute.cpp", cc),
-            ],
-            semaphores=[],
-            cbs=cbs,
-        )  # fmt: skip
         ttnn.generic_op([xg, wt] + ([dst] if dst is not None else []) + ([items] if self.items_dram else []) + [y],
                         prog)  # fmt: skip
         return y
@@ -218,36 +242,52 @@ class PfCombine:
         Sp = ysh.shape[-2]
         if out is None:
             out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        nu = (Sp // 32) * (64 // self.CG)
-        nc = len(self.cores)
-        rt = ttnn.RuntimeArgs()
-        base = [ys.buffer_address(), wt.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
-        for i, c in enumerate(self.cores):
-            u0, u1 = i * nu // nc, (i + 1) * nu // nc
-            rt[c.x][c.y] = base + [u0, u1 - u0]
 
-        def cb(idx, n):
-            return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=self.crs, format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
+        def build():
+            nu = (Sp // 32) * (64 // self.CG)
+            nc = len(self.cores)
+            rt = ttnn.RuntimeArgs()
+            base = [ys.buffer_address(), wt.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
+            for i, c in enumerate(self.cores):
+                u0, u1 = i * nu // nc, (i + 1) * nu // nc
+                rt[c.x][c.y] = base + [u0, u1 - u0]
 
-        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs) + [("PFC_CG", str(self.CG))], config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                          fp32_dest_acc_en=True)  # fmt: skip
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[0] = modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                kd("pf_comb_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFC_READER", "1")]),
-                kd("pf_comb_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                kd("pf_comb_compute.cpp", cc),
-            ],
-            semaphores=[],
-            cbs=[cb(0, 8), cb(1, 18), cb(2, 4)],
-        )  # fmt: skip
+            def cb(idx, n):
+                return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=self.crs, format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
+
+            kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+                kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs) + [("PFC_CG", str(self.CG))], config=cfg)  # fmt: skip
+            dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+            cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                              fp32_dest_acc_en=True)  # fmt: skip
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[0] = modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    kd("pf_comb_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFC_READER", "1")]),
+                    kd("pf_comb_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                    kd("pf_comb_compute.cpp", cc),
+                ],
+                semaphores=[],
+                cbs=[cb(0, 8), cb(1, 18), cb(2, 4)],
+            )  # fmt: skip
+            return prog
+
+        prog = pf_desc.get(
+            (
+                "pfcomb",
+                id(self),
+                Sp,
+                ys.buffer_address(),
+                wt.buffer_address(),
+                ysh.buffer_address(),
+                out.buffer_address(),
+            ),
+            build,
+        )
         ttnn.generic_op([ys, wt, ysh, out], prog)
         return out
 
@@ -287,41 +327,49 @@ class PfCombineRM:
         Sp = ysh.shape[-2]
         if out is None:
             out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        nu = (Sp // 32) * (64 // self.CG)
-        nc = len(self.cores)
-        rt = ttnn.RuntimeArgs()
-        base = [ys.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
-        for i, c in enumerate(self.cores):
-            u0, u1 = i * nu // nc, (i + 1) * nu // nc
-            rt[c.x][c.y] = base + [u0, u1 - u0]
 
-        def cb(idx, fmt, page, n):
-            return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
+        def build():
+            nu = (Sp // 32) * (64 // self.CG)
+            nc = len(self.cores)
+            rt = ttnn.RuntimeArgs()
+            base = [ys.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
+            for i, c in enumerate(self.cores):
+                u0, u1 = i * nu // nc, (i + 1) * nu // nc
+                rt[c.x][c.y] = base + [u0, u1 - u0]
 
-        defs = [("PFC_CG", str(self.CG))] + ([("PFC_SHG", "1")] if gate else [])
-        K = 9 if gate else 8
-        kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=inline_source(os.path.join(KDIR, src)),
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
-            runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                          fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
-        CG = self.CG
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                kd("pf_combr_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFC_READER", "1")]),
-                kd("pf_combr_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                kd("pf_combr_compute.cpp", cc),
-            ],
-            semaphores=[],
-            cbs=[cb(0, ttnn.bfloat16, 2048, 2 * CG), cb(1, ttnn.bfloat16, 2048, K * CG), cb(2, ttnn.float32, 4096, 2),
-                 cb(3, ttnn.float32, 4096, 2)],
-        )  # fmt: skip
+            def cb(idx, fmt, page, n):
+                return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
+
+            defs = [("PFC_CG", str(self.CG))] + ([("PFC_SHG", "1")] if gate else [])
+            K = 9 if gate else 8
+            kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+                kernel_source=inline_source(os.path.join(KDIR, src)),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
+                runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
+            dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+            cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                              fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+            CG = self.CG
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    kd("pf_combr_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFC_READER", "1")]),
+                    kd("pf_combr_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                    kd("pf_combr_compute.cpp", cc),
+                ],
+                semaphores=[],
+                cbs=[cb(0, ttnn.bfloat16, 2048, 2 * CG), cb(1, ttnn.bfloat16, 2048, K * CG), cb(2, ttnn.float32, 4096, 2),
+                     cb(3, ttnn.float32, 4096, 2)],
+            )  # fmt: skip
+            return prog
+
+        prog = pf_desc.get(
+            ("pfcombr", id(self), Sp, bool(gate), ys.buffer_address(), ysh.buffer_address(), out.buffer_address()),
+            build,
+        )
         ttnn.generic_op([ys, ysh, out], prog)
         return out
 
@@ -410,27 +458,46 @@ class PfPlan:
         assert Sp % 32 == 0 and Sp <= 8192, Sp  # pair indices / item counts sized for <= 8192 tokens per pass
         id16 = ids.dtype == ttnn.uint16
         assert id16 or ids.dtype == ttnn.uint32, ids.dtype
-        ncx = len(self.xpk.cores)
-        rt = ttnn.RuntimeArgs()
-        for i, c in enumerate(self.cores):
-            rt[c.x][c.y] = [ids.buffer_address(), w.buffer_address(), tab.buffer_address(), items.buffer_address(),
-                            S, Sp, i, self.NC, ncx]  # fmt: skip
-        sz = self.scratch(Sp, 2 if id16 else 4)
-        cbs = [ttnn.CBDescriptor(total_size=sz, core_ranges=self.crs, format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=sz)])]  # fmt: skip
-        defs = [("PFPLAN_MB", str(self.xpk.mb)), ("PFPLAN_IW", str(self.xpk.IW))]
-        defs += ([("PFPLAN_SHARED", "1")] if shared else []) + ([("PFPLAN_ID16", "1")] if id16 else [])
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                ttnn.KernelDescriptor(
-                    kernel_source=inline_source(os.path.join(KDIR, "pf_plan_dm.cpp")),
-                    source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs,
-                    compile_time_args=[], runtime_args=rt, defines=defs,
-                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
-                                                             noc=ttnn.NOC.RISCV_0_default))
-            ],
-            semaphores=[],
-            cbs=cbs,
-        )  # fmt: skip
+
+        def build():
+            ncx = len(self.xpk.cores)
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(self.cores):
+                rt[c.x][c.y] = [ids.buffer_address(), w.buffer_address(), tab.buffer_address(), items.buffer_address(),
+                                S, Sp, i, self.NC, ncx]  # fmt: skip
+            sz = self.scratch(Sp, 2 if id16 else 4)
+            cbs = [ttnn.CBDescriptor(total_size=sz, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=sz)])]  # fmt: skip
+            defs = [("PFPLAN_MB", str(self.xpk.mb)), ("PFPLAN_IW", str(self.xpk.IW))]
+            defs += ([("PFPLAN_SHARED", "1")] if shared else []) + ([("PFPLAN_ID16", "1")] if id16 else [])
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    ttnn.KernelDescriptor(
+                        kernel_source=inline_source(os.path.join(KDIR, "pf_plan_dm.cpp")),
+                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs,
+                        compile_time_args=[], runtime_args=rt, defines=defs,
+                        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                                 noc=ttnn.NOC.RISCV_0_default))
+                ],
+                semaphores=[],
+                cbs=cbs,
+            )  # fmt: skip
+            return prog
+
+        prog = pf_desc.get(
+            (
+                "pfplan",
+                id(self),
+                S,
+                Sp,
+                bool(shared),
+                bool(id16),
+                ids.buffer_address(),
+                w.buffer_address(),
+                tab.buffer_address(),
+                items.buffer_address(),
+            ),
+            build,
+        )
         ttnn.generic_op([ids, w, tab, items], prog)
         return tab, items

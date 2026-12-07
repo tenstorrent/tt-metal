@@ -20,13 +20,15 @@ import torch
 
 import ttnn
 
-from .builder import Call, Stage
+from .builder import DEFAULT_RPB, Call, Stage
 from .fabric_ar import TB, WORD, l1_shards
 
 MK_SYNC_WORDS = 64  # far_mk.hpp
 from .matvec import Matvec, OutL1
 
 DEFAULT_LANES = ((10, 8), (10, 9))  # outside the reader rectangles, at the end of the free-core order
+if DEFAULT_RPB >= 4:  # rpb 4 reader rectangles cover column 10 (QMK_RPB, builder.DEFAULT_RPB)
+    DEFAULT_LANES = ((6, 8), (6, 9))
 _SYNC: dict = {}
 
 

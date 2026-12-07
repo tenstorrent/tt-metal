@@ -398,6 +398,23 @@ served suffix most: the host plan is ~13% of a 2K suffix at 4K context), bound b
 | MoE combine kernel | 6.4 | 0.8 | ~2 | |
 | PLE (layer 1 only, per chunk) | 66 | 10 | | |
 
+## Short-prompt TTFT on the release config (speed agent, 2026-12-07)
+Served, p06t04, 8 seats, decode buckets, async read, prefix caching, max_model_len 262144, pool 563200, KV_LATE +
+PRESCALE; lone request after a 4-user wave (bucket switch included), TTFT median per prompt length (tools/ttft_short.sh):
+| job | levers | 128 | 150 | 699 |
+|---|---|---|---|---|
+| rel_base | none | 0.466 | 0.484 | 0.494 |
+| rel_lazy | lazy CB rebind (QWEN4_RESTORE_LAZY_CB) | 0.406 | 0.422 | 0.443 |
+| rel_dplan | + moe_dev_plan | 0.362 | 0.375 | 0.382 |
+| rel_stack | + gr_inj + descriptor cache (QWEN4_PF_DESC_CACHE, tt/pf_desc.py) | 0.243 | 0.256 | 0.282 |
+All four served_check ALL PASS (batched_equals_solo the known limit). Lazy: restore_l1 82 -> 11.7 ms, bucket switch 88
+-> 16 ms. Descriptor cache: last-token logits bitwise equal on vs off. dplan on longer prompts (dlong_off -> dlong_on,
+lazy + desc): 4K 0.875 -> 0.817 s, 32K 4.411 -> 4.302 s, 32K cached prefix + 1K suffix x12 0.433 -> 0.394 s, flat per
+rep. Same levers on p05t02 (512K, CI stack): base 0.489 / 0.521 / 0.538 s, gr_inj alone 0.485 / 0.506 / 0.524 s.
+What is left at 150 tokens (pf_opcount2, offline 0.264 s): host-bound, 8107 ttnn calls; generic_op 609 calls 96 ms,
+to_torch + from_device 329 each 48 ms, from_torch 12 ms, matmul 9 ms, slice 8 ms. QWEN4_DRAM_PEAK=1 (fit scripts) makes
+this ~2.5x slower: do not read TTFT from fit runs.
+
 ## Hours (estimated vs actual per attempt)
 | attempt | est h | actual h |
 |---|---|---|

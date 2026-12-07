@@ -44,6 +44,11 @@ KC = 32
 # prefill chunk lengths (tt/prefill.py buckets): every chunk runs at the smallest bucket >= its length, so every
 # prefill program exists before the decode trace capture (Qwen4Generator._warm_prefill -> Prefill.warm)
 PREFILL_BUCKETS = (128, 512, 1024, 2048, 4096, 8192)
+# QWEN4_PF_BUCKET_LIST="128,256,512,...": another bucket set (e.g. a 256 bucket for chat-template-padded 128-token
+# prompts, which otherwise run the 512 programs); every bucket's programs are warmed at start (warm time, program cache)
+if os.environ.get("QWEN4_PF_BUCKET_LIST"):
+    PREFILL_BUCKETS = tuple(sorted(int(v) for v in os.environ["QWEN4_PF_BUCKET_LIST"].split(",")))
+    assert PREFILL_BUCKETS[-1] == 8192 and all(b % 128 == 0 for b in PREFILL_BUCKETS), PREFILL_BUCKETS
 
 
 # ---------------------------------------------------------------------------------------------------------- blocks

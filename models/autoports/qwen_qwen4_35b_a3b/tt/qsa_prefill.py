@@ -54,6 +54,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill_weights import (  # noqa
 )
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc  # noqa: E402
 
 KDIR = os.path.join(ksrc.MODEL_DIR, "kernels", "prefill")
@@ -94,6 +95,13 @@ def _transient_over(Sp, Tc):
     from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import QSA_TRANSIENT_MAX, qsa_transient
 
     return qsa_transient(Sp, Tc) > QSA_TRANSIENT_MAX
+
+
+def _past_512(Tc):
+    """every chunk of context bucket Tc (> 8192: ends in (Tc - 8192, Tc]) ends past prefill.PF_512_ABOVE"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import PF_512_ABOVE
+
+    return bool(PF_512_ABOVE) and Tc > 8192 and Tc - 8192 >= PF_512_ABOVE
 
 
 # QSA_PF_LONG auto: the in-L1 selection scratch (12 gmax + 88 KB per RISC, 2 RISCs < 1200 KB) holds score rows up to
@@ -151,7 +159,8 @@ class QsaPrefill:
         self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
         #   QSA_PF_SDPA_PRESCALE=1 (opt-in until gated) q * SCALE and SDPA scale 1: no mask copy inside ttnn SDPA;
         #                     QSA_PF_SDPA_PRESCALE_CHECK=1 also runs the scaled SDPA and asserts the same output bits
-        self.sdpa_prescale = os.environ.get("QSA_PF_SDPA_PRESCALE", "0") == "1"
+        # default since l1m_serve1m: SDPA output bitwise equal at 32768 / 262144 / 100003 (permuted block table)
+        self.sdpa_prescale = os.environ.get("QSA_PF_SDPA_PRESCALE", "1") == "1"
         self.sdpa_prescale_check = os.environ.get("QSA_PF_SDPA_PRESCALE_CHECK", "0") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
@@ -318,9 +327,13 @@ class QsaPrefill:
             mpd[ttnn.MeshCoordinateRange(m, m)] = prog_fn(c)
         return mpd
 
-    def _dm_program(self, src, args_fn, scr_bytes, defines=()):
+    def _dm_program(self, src, args_fn, scr_bytes, defines=(), key=None):
         """one DM kernel source on BRISC and NCRISC of every core; args_fn(core_index, risc) -> runtime args;
-        CB 0 = scratch of 2 x scr_bytes (one half per RISC)"""
+        CB 0 = scratch of 2 x scr_bytes (one half per RISC). key: every input args_fn reads (QWEN4_PF_DESC_CACHE:
+        the descriptor built for the same key is reused, tt/pf_desc.py)"""
+        if key is not None:
+            return pf_desc.get(("dm", id(self), src, scr_bytes, tuple(defines)) + tuple(key),
+                               lambda: self._dm_program(src, args_fn, scr_bytes, defines))  # fmt: skip
         rts = []
         for risc in range(2):
             rt = ttnn.RuntimeArgs()
@@ -357,7 +370,8 @@ class QsaPrefill:
             return [src.buffer_address(), src_page, dst.buffer_address(), dst_page, unit, tdev.buffer_address(),
                     e0, e1, risc * COPY_SCR]  # fmt: skip
 
-        ttnn.generic_op([src, tdev, dst], self._dm_program("qsa_pf_copy.cpp", args, COPY_SCR))
+        key = (src.buffer_address(), src_page, dst.buffer_address(), dst_page, unit, tdev.buffer_address(), n)
+        ttnn.generic_op([src, tdev, dst], self._dm_program("qsa_pf_copy.cpp", args, COPY_SCR, key=key))
 
     def _kvtile(self, kv, btt, T, Tp):
         """qsa_pf_kvtile.cpp: paged kv rows 0 .. T-1 -> K, V [1, 1, Tp, 256] bf16 TILE (rows >= T zero)"""
@@ -371,7 +385,8 @@ class QsaPrefill:
             return [kv.buffer_address(), btt.buffer_address(), K.buffer_address(), V.buffer_address(), T,
                     min(ng, r * per), min(ng, (r + 1) * per), risc * KVTILE_SCR]  # fmt: skip
 
-        ttnn.generic_op([kv, btt, K, V], self._dm_program("qsa_pf_kvtile.cpp", args, KVTILE_SCR))
+        key = (kv.buffer_address(), btt.buffer_address(), K.buffer_address(), V.buffer_address(), T, Tp)
+        ttnn.generic_op([kv, btt, K, V], self._dm_program("qsa_pf_kvtile.cpp", args, KVTILE_SCR, key=key))
         return K, V
 
     def _select(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax):
@@ -387,7 +402,8 @@ class QsaPrefill:
                     p0, nvalid, nrows, Tp, 2 * i + risc, nr, risc * scr, gmax]  # fmt: skip
 
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
-        ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr))
+        key = (sca, gmax, mask.buffer_address(), Tp, dbg.buffer_address() if dbg is not None else 0, p0, nvalid, nrows)
+        ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr, key=key))
 
     def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, split=False):
         if split:  # chip c: tile-rows k = c (mod ndev)
@@ -405,6 +421,9 @@ class QsaPrefill:
         ntr = n // 32
         base = [NC, ntr, c0, pos0, S, G, iq.buffer_address(), Sp // 32, kc.buffer_address(), btd.buffer_address(),
                 nbt, scores.buffer_address(), Gp, chip, nchip]  # fmt: skip
+        return pf_desc.get(("score", id(self)) + tuple(base), lambda: self._score_build(base, nbt))
+
+    def _score_build(self, base, nbt):
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base
@@ -507,8 +526,11 @@ class QsaPrefill:
                     self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
                     self.ndev, bwp, rpc]  # fmt: skip
 
+        key = (sca, gmax, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid, nrows, Tp,
+               int(mask.dtype == ttnn.bfloat8_b), self.bound.get("selt_phase", 0), mode,
+               bits.buffer_address() if bits is not None else 0, chip, self.ndev, bwp, rpc)  # fmt: skip
         return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
-                                [("QSA_PF_LONG", "1")] if lng else [])  # fmt: skip
+                                [("QSA_PF_LONG", "1")] if lng else [], key=key)  # fmt: skip
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
@@ -520,41 +542,60 @@ class QsaPrefill:
         if self.debug:  # the k unit's 1 / rms per row (column 0): lets the test reproduce the device's arithmetic
             rk = ttnn.empty([1, 1, Sp, 32], FP32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
             self.dbg["rk"] = rk
-        NC = len(self.cores)
-        base = [NC, Sp // 32, xw.buffer_address(), rope.buffer_address(), wt.buffer_address(), q16.buffer_address(),
-                kv.buffer_address(), iq.buffer_address(), Sp // 32, rk.buffer_address() if rk is not None else 0]  # fmt: skip
-        rt = ttnn.RuntimeArgs()
-        for i, c in enumerate(self.cores):
-            rt[c.x][c.y] = [i] + base
-        cbd = lambda idx, dt, page, n: ttnn.CBDescriptor(
-            total_size=page * n,
-            core_ranges=self.crs,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)],
-        )  # noqa: E731 # fmt: skip
-        cbs = [cbd(0, FP32, 4096, 16), cbd(1, FP32, 4096, 20), cbd(2, FP32, 4096, 4), cbd(3, FP32, 4096, 8),
-               cbd(4, FP32, 4096, 1), cbd(5, BF16, 2048, 16), cbd(6, FP32, 4096, 8), cbd(7, FP32, 4096, 1)]  # fmt: skip
-        kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
-            kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
-        dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-                                          fp32_dest_acc_en=True)  # fmt: skip
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        for k in (0, 1, 2, 3, 4):
-            modes[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
-        prog = ttnn.ProgramDescriptor(
-            kernels=[
-                kd(
-                    "qsa_pf_pro_dm.cpp",
-                    dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
-                    [("QPRO_READER", "1")],
-                ),  # fmt: skip
-                kd("qsa_pf_pro_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                kd("qsa_pf_pro_compute.cpp", cc),
-            ],
-            semaphores=[],
-            cbs=cbs,
+
+        def build():
+            NC = len(self.cores)
+            base = [NC, Sp // 32, xw.buffer_address(), rope.buffer_address(), wt.buffer_address(), q16.buffer_address(),
+                    kv.buffer_address(), iq.buffer_address(), Sp // 32, rk.buffer_address() if rk is not None else 0]  # fmt: skip
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(self.cores):
+                rt[c.x][c.y] = [i] + base
+            cbd = lambda idx, dt, page, n: ttnn.CBDescriptor(
+                total_size=page * n,
+                core_ranges=self.crs,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)],
+            )  # noqa: E731 # fmt: skip
+            cbs = [cbd(0, FP32, 4096, 16), cbd(1, FP32, 4096, 20), cbd(2, FP32, 4096, 4), cbd(3, FP32, 4096, 8),
+                   cbd(4, FP32, 4096, 1), cbd(5, BF16, 2048, 16), cbd(6, FP32, 4096, 8), cbd(7, FP32, 4096, 1)]  # fmt: skip
+            kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
+                kernel_source=ksrc.inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs), config=cfg)  # fmt: skip
+            dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
+            cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                              fp32_dest_acc_en=True)  # fmt: skip
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            for k in (0, 1, 2, 3, 4):
+                modes[k] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+            prog = ttnn.ProgramDescriptor(
+                kernels=[
+                    kd(
+                        "qsa_pf_pro_dm.cpp",
+                        dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
+                        [("QPRO_READER", "1")],
+                    ),  # fmt: skip
+                    kd("qsa_pf_pro_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
+                    kd("qsa_pf_pro_compute.cpp", cc),
+                ],
+                semaphores=[],
+                cbs=cbs,
+            )
+            return prog
+
+        prog = pf_desc.get(
+            (
+                "pro",
+                id(self),
+                Sp,
+                xw.buffer_address(),
+                rope.buffer_address(),
+                wt.buffer_address(),
+                q16.buffer_address(),
+                kv.buffer_address(),
+                iq.buffer_address(),
+                rk.buffer_address() if rk is not None else 0,
+            ),
+            build,
         )
         ttnn.generic_op([xw, rope, wt, q16, kv, iq] + ([rk] if rk is not None else []), prog)
         return q16, kv, iq
@@ -566,6 +607,7 @@ class QsaPrefill:
         pair (ctx_bucket), so afterwards no QSA prefill call compiles a program. Overwrites `slot`'s QSA caches of
         layer L (positions < max_ctx); frees everything it allocated."""
         n = 0
+        memlog = os.environ.get("QWEN4_WARM_MEMLOG", "0") == "1"
         for Sp in sorted(buckets):
             x = self._zeros((1, 1, Sp, 2048), BF16, ttnn.TILE_LAYOUT)
             for Tc in ctx_buckets(Sp, max_ctx):
@@ -576,6 +618,12 @@ class QsaPrefill:
                     continue
                 if Sp > 1024 and _transient_over(Sp, Tc):  # prefill.chunk_at never runs Sp rows at this context
                     continue
+                if Sp == 1024 and _past_512(Tc):  # nor 1024 rows past QSA_PF_512_ABOVE
+                    continue
+                if memlog:  # QWEN4_WARM_MEMLOG=1: DRAM allocated per chip before each pair (the 1M warm-up's budget)
+                    v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+                    print(f"QSA_WARM_MEM Sp {Sp} Tc {Tc}: DRAM {int(v.num_banks) * int(v.total_bytes_allocated_per_bank) / 1e9:.3f} GB",
+                          flush=True)  # fmt: skip
                 y = self(L, x, slot=slot, pos0=pos0, S=S)
                 ttnn.deallocate(y)
                 n += 1

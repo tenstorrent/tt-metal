@@ -56,12 +56,19 @@ def qsa_transient(n, T):
     return n * ctx_bucket(T, n) * QSA_TRANSIENT_B_PER
 
 
+# QSA_PF_512_ABOVE=T (opt-in; 0 = off): chunks ending past context T run 512 rows instead of 1024 (QSA transient
+# halved at the longest contexts: the 1M warm-up's DRAM budget)
+PF_512_ABOVE = int(os.environ.get("QSA_PF_512_ABOVE", "0"))
+
+
 def chunk_at(pos, chunk):
     """rows of the next prefill chunk at context position pos: `chunk`, halved (down to 1024) while QSA's transient
-    exceeds QSA_TRANSIENT_MAX (contexts > 172032: 4096 rows up to ~344K, 2048 above)"""
+    exceeds QSA_TRANSIENT_MAX (contexts > 172032: 4096 rows up to ~344K, 2048 above); 512 past PF_512_ABOVE"""
     n = chunk
     while n > 1024 and qsa_transient(n, pos + n) > QSA_TRANSIENT_MAX:
         n //= 2
+    if PF_512_ABOVE and n == 1024 and pos + n > PF_512_ABOVE:
+        n = 512
     return n
 
 
@@ -134,12 +141,18 @@ class Opts:
         self.moe_overlap = False
         # MoE routing plan on device (kernels/prefill/pf_plan_dm.cpp, PfPlan): the top-8 ids all-gathered on device, the
         # experts table and item lists built there (bit-identical to the host's); the host only reads back the 8 top
-        # values for the routing weights (softmax, as before) and uploads them; implies moe_overlap (opt-in)
-        self.moe_dev_plan = False
+        # values for the routing weights (softmax, as before) and uploads them; implies moe_overlap. Default on: rel_dplan
+        # (TTFT -45 ms at 128-699 tokens, served_check ALL PASS) and dlong_on vs dlong_off (4K 0.875 -> 0.817 s, 32K
+        # 4.411 -> 4.302 s, 32K prefix + 1K suffix x12 0.433 -> 0.394 s median, flat per rep); QWEN4_PF_OPTS=moe_dev_plan=0
+        self.moe_dev_plan = True
+        # moe_dev_plan gates (0 = off): only chunks of <= moe_dev_plan_max_sp rows; moe_dev_plan_first: only chunks at
+        # position 0 (a fresh prompt's first chunk, not a cached-prefix suffix)
+        self.moe_dev_plan_max_sp = 0
+        self.moe_dev_plan_first = False
         # inject folded into the next GR head (kernels/prefill/pf_grh -DPFGH_INJ: r_b <- y c_b + r_b, then the norms on
         # it, one program): the inject before a GR is deferred into that GR (same fp32 op order; needs gr_head and
-        # inject_kernel; record runs and the PLE layer / last layer flush it with the inject kernel). Opt-in
-        self.gr_inj = False
+        # inject_kernel; record runs and the PLE layer / last layer flush it with the inject kernel). Default on
+        self.gr_inj = True  # p5_rel512_grinj: TTFT 150 tokens -15 ms, served_check ALL PASS (gr_inj=0 reverts)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -633,7 +646,9 @@ class Prefill:
         mc = max(128, self.o.moe_chunk // 128 * 128)
         o = self.o
         dplan = (o.moe_dev_plan and o.route_dev and rec is None and Sp <= mc and o.xp == "kernel" and o.xp_rm
-                 and o.xp_xrm and o.xp_items_dram)  # fmt: skip
+                 and o.xp_xrm and o.xp_items_dram
+                 and (not o.moe_dev_plan_max_sp or Sp <= o.moe_dev_plan_max_sp)
+                 and (not o.moe_dev_plan_first or getattr(self, "_pos0", 0) == 0))  # fmt: skip
         ovl = (o.moe_overlap or dplan) and o.route_dev and rec is None and not self.prof
         ids_g = None
         if ovl:  # read the top-8 back while the device runs the gather / shared gate / row-major x below
@@ -1006,6 +1021,7 @@ class Prefill:
         self._t_last = t
 
     def layer(self, L, r, ids, S, pos0, carry: Carry, slot=0, rec=None):
+        self._pos0 = pos0  # moe_dev_plan_first
         w = self.w[L]
         dtmp = self.dense.fill(L, w) if self.dense is not None else []
         kind = "qsa" if L in QSA_LAYERS else "gdn"

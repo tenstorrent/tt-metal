@@ -55,6 +55,20 @@ def glue_cores(mesh, B: int, tiny: bool = False):
     return cores
 
 
+def _check_rpb(cache_dir, B):
+    """the stack's builders place readers at builder.DEFAULT_RPB (QMK_RPB): the weight cache must be built at that rpb"""
+    import json
+
+    from models.autoports.qwen_qwen4_35b_a3b.tt.mk import builder, matvec
+
+    p = os.path.join(cache_dir, "manifest.json")
+    crpb = json.load(open(p)).get("rpb") if os.path.exists(p) else None
+    if crpb is not None and crpb != builder.DEFAULT_RPB:
+        raise ValueError(f"QMK_RPB={builder.DEFAULT_RPB} but the weight cache {cache_dir} was built at rpb {crpb}")
+    if builder.DEFAULT_RPB >= 4 and (B > 8 or not matvec.OUT_ALIGN):
+        raise ValueError(f"rpb {builder.DEFAULT_RPB} needs B <= 8 (got {B}) and QMK_MV_OUT_ALIGN=1")
+
+
 class _NoPool(dict):
     """pools stand-in: every lookup / assignment is None (use_l1_pool(None): no sharing)"""
 
@@ -150,6 +164,7 @@ class DecodeStack:
         self.gdn_pos = (getattr(state, "shared_pos", None) is not None) if gdn_pos is None else gdn_pos
         if self.gdn_pos and getattr(state, "shared_pos", None) is None:
             raise ValueError("gdn_pos needs the state's shared position tensor (a QSA layer in DeviceState(layers=))")
+        _check_rpb(cache_dir, B)
         self.stream = GrStream(mesh, B, glue_cores(mesh, B, tiny))
         self.shared_pool = {}
         self.pools = {"gdn": {}, "qsa": {}}
@@ -429,6 +444,9 @@ class DecodeStack:
                     return 0
 
             pt["scratch_kb"] = sum(_nb(r) for r in recs if r["host"] is None) // 1024
+            # the decode L1 floor: a prefill that kept the stack resident would need every static CB below it
+            pt["lowest_addr"] = min(r["addr"] for r in recs) if recs else 0
+            pt["lowest_persist_addr"] = min((r["addr"] for r in recs if r["host"] is not None), default=0)
             pt["persist_kb"] = sum(_nb(r) for r in recs if r["host"] is not None) // 1024
         for r in sorted(recs, key=lambda r: -r["addr"]):
             shape, dt, lay, mc, tile = r["spec"]
@@ -564,6 +582,10 @@ class DecodeStack:
         only (dict old id -> restored tensor): rebuild only the programs with a CB (any role: every cb_reqs entry)
         bound to a restored tensor, the descriptors built once per program; returns the number rebuilt"""
         nid = {id(t) for t in only.values()} if only is not None else None
+        # QWEN4_RESTORE_LAZY_CB (default on since rel_lazy: TTFT -60 ms, served_check ALL PASS; 0 reverts; with only): mark the programs instead; MkProgram.run() rebuilds a marked program's
+        # descriptors before its next launch. Decode replays its trace (no launch, the trace's commands hold the
+        # addresses, which restore_l1 asserts equal), so the served path pays the rebuild only at a re-capture
+        lazy = nid is not None and os.environ.get("QWEN4_RESTORE_LAZY_CB", "1") == "1"
         n = 0
         for p in self.programs:
             b = p.b
@@ -571,6 +593,10 @@ class DecodeStack:
                 p._rebound = any(r["tensor"] is not None and not isinstance(r["tensor"], str) and id(r["tensor"]) in nid
                                  for r in b.cb_reqs.values())  # fmt: skip
                 if not p._rebound:
+                    continue
+                if lazy:
+                    p._cb_dirty = True
+                    n += 1
                     continue
             cbs = b._cb_descriptors() if nid is not None else None
             mpd = ttnn.MeshProgramDescriptor()

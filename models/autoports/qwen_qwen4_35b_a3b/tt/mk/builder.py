@@ -139,6 +139,13 @@ def optimal_per_chip(mesh) -> list:
     return out
 
 
+# QMK_RPB: matvec readers per DRAM bank for builders that do not pass rpb (the decode stack). Default 3 (24 readers per
+# chip). 4 (32 readers) fits only at B <= 8: its reader rectangles leave 29 free cores, the GR glue needs 32 at B 16 / 32;
+# it moves the AR lanes (far_stage.DEFAULT_LANES), needs a weight cache built at rpb 4 (variants 1 / 8) and
+# QMK_MV_OUT_ALIGN=1 (CB_OUT NC-block overrun at nc > 1, fa830f81800).
+DEFAULT_RPB = int(os.environ.get("QMK_RPB", "3"))
+
+
 def place_readers(mesh, rpb: int = 3, mode: str = "row", noc1_every: int = 0) -> ReaderSet:
     g = mesh.compute_with_storage_grid_size()
     W, H = int(g.x), int(g.y)
@@ -223,7 +230,7 @@ class Stage:
 
 class MkBuilder:
     def __init__(self, mesh, *, batch: int = 1, tile_rows: int | None = None, readers: ReaderSet | None = None,
-                 rpb: int = 3, probe: bool = False, ring_kb: int = 400, chunk_bytes: int = 16384,
+                 rpb: int | None = None, probe: bool = False, ring_kb: int = 400, chunk_bytes: int = 16384,
                  max_tx: int = 16384, tiny: bool = False):  # fmt: skip
         self.mesh = mesh
         self.chips = int(mesh.shape[0]) * int(mesh.shape[1])
@@ -233,7 +240,7 @@ class MkBuilder:
         # tiny fp32 tile unpacked to DST comes back with its second face misplaced). A [TR, 32] matmul result packs
         # into a [16, 32] tile (rows >= TR junk) and a [16, 32] DST tile packs into a [TR, 32] tile (first TR rows)
         self.ptr = max(self.tr, 16)
-        self.readers = readers or place_readers(mesh, rpb)
+        self.readers = readers or place_readers(mesh, rpb or DEFAULT_RPB)
         self.ring_kb, self.chunk_bytes, self.max_tx = ring_kb, chunk_bytes, max_tx
         self.probe = probe
         g = mesh.compute_with_storage_grid_size()
@@ -779,7 +786,24 @@ class MkProgram:
     def run(self):
         if getattr(self.b, "arena_placeholder", False):
             raise RuntimeError("a program built against the L1 arena's placeholder (build_programs pass 1) never runs")
+        if getattr(self, "_cb_dirty", False):  # restore_l1 with QWEN4_RESTORE_LAZY_CB=1: rebind before any launch
+            self.rebind_cbs()
         ttnn.generic_op(self.io, self.mpd)
+
+    def rebind_cbs(self):
+        """rebuild the CB descriptors from the builder (its cb_reqs hold the current tensors) into a fresh
+        MeshProgramDescriptor (the descriptors of CBs on sharded tensors hold the tensor's buffer)"""
+        b = self.b
+        cbs = b._cb_descriptors()
+        mpd = ttnn.MeshProgramDescriptor()
+        for chip in range(b.chips):
+            m = ttnn.MeshCoordinate(chip // int(b.mesh.shape[1]), chip % int(b.mesh.shape[1]))
+            rng = ttnn.MeshCoordinateRange(m, m)
+            pd = self.mpd[rng]
+            pd.cbs = cbs
+            mpd[rng] = pd
+        self.mpd = mpd
+        self._cb_dirty = False
 
     @staticmethod
     def mark_word(risc: str, i: int) -> int:
