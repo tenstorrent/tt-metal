@@ -1,0 +1,24 @@
+#!/bin/bash
+# Task 1437 wait probe (read-only on the box, under a minute; run from /home/smarton/fasth3/tt-metal).
+# usage: probe1437.sh [render|twins]
+#   render (default): exit 0 once the reference render on yyz2-d26u02 ended (DONE, FAILED or YIELD in results.txt) or its
+#     driver is gone; 1 while it runs; 255 while ssh does not answer.
+#   twins: also exit 0 once the detached device-twin chain (run 5201, twins1437: arm S, then arm O) has ended.
+# Prints one line naming the wait (the same line while it waits); progress goes to $S/probe.txt (not tracked).
+ROOT=/home/smarton/fasth3/tt-metal; S=/home/smarton/fasth3/data/t1437/state; mkdir -p "$S" 2>/dev/null
+BOX=yyz2-d26u02; W="t1437 waits on the Mystic reference render on $BOX"
+if [ "${1:-render}" = twins ]; then
+  W="$W and on the device twins (blx04 broker)"
+  "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5201/twins1437" > /dev/null 2>&1; t=$?
+  if [ "$t" = 0 ] || [ "$t" = 4 ]; then echo "t1437: the device-twin chain ended (detach check $t)"; exit 0; fi
+fi
+r=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 "$BOX" 'B=/home/smarton/fasth3-ref1437; p=$(cat $B/job/driver.pid 2>/dev/null); a=gone; [ -n "$p" ] && grep -qa bf1437 /proc/$p/cmdline 2>/dev/null && a=alive; e=$(grep -c -E " (DONE|FAILED|YIELD) " $B/results.txt 2>/dev/null); f=$(ls $B/ref/mystic-s44 2>/dev/null | grep -c -- "-fwd-[0-9]*\.json$"); echo "driver=$a ended=${e:-0} forwards=$f"' 2> /dev/null | head -c 200)
+case "$r" in
+  driver=*) ;;
+  *) echo "$W"; exit 255 ;;
+esac
+echo "$(date -u +%FT%TZ) $r" >> "$S/probe.txt" 2>/dev/null
+case "$r" in
+  driver=gone*|*ended=[1-9]*) echo "t1437: the reference render ended or stopped ($r)"; exit 0 ;;
+esac
+echo "$W"; exit 1
