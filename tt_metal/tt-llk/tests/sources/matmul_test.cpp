@@ -21,6 +21,29 @@ std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
+#ifndef MATMUL_KEY_IN0
+#define MATMUL_KEY_IN0 DataFormat::Invalid
+#define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+#include "matmul_harness_forms.h"
+#if defined(MATMUL_TRUE_MAIN)
+// a cell that runs main's code (an exact main row, or init before every call): the table key is 0 whatever the block
+constexpr std::uint32_t matmul_kt_key = 0;
+#elif defined(MATMUL_BLOCK)
+// the forms table key: main's form (0) for the blocks llk_matmul_forms.h keeps on it
+constexpr std::uint32_t matmul_kt_key = ckernel::matmul_form_k<
+    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf ? 0 : 1, MATMUL_BLOCK_ACC, MATMUL_KT_PER_SECTION, MATMUL_BLOCK_KT, MATMUL_KEY_IN0, MATMUL_KEY_IN1, MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_CT, MATMUL_BLOCK_RT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB, MATMUL_BLOCK_R0, MATMUL_BLOCK_C1>();
+#else
+constexpr std::uint32_t matmul_kt_key = MATMUL_KT_PER_SECTION;
+#endif
+#ifdef MATMUL_FORCE_FORM_CHAR
+// a forced form does not apply to a block that keeps main's form
+constexpr bool matmul_force_form = !(matmul_kt_key == 0 && MATMUL_KT_PER_SECTION != 0);
+#endif
+#endif
+
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -133,6 +156,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 [[maybe_unused]] static auto* const matmul_init_switch_probe     = &_llk_math_matmul_init_switch_<MATH_FIDELITY, THROTTLE_LEVEL>;
 [[maybe_unused]] static auto* const matmul_init_switch_probe_thr = &_llk_math_matmul_init_switch_<MATH_FIDELITY, 1>;
 #endif
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, next_op_sets_base, false /*main_section_end*/
+#else
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -192,7 +220,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(/* dest_index */ 0, CT_DIM, RT_DIM);
                 }
-                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+// main's form: the fused post and the skipped base write are for the cells the table gives another form; every cell takes the single stall section end (main_section_end false)
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+                [[maybe_unused]] constexpr bool matmul_main_math_form =
+                    ckernel::matmul_default_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() == '.';
+#else
+                [[maybe_unused]] constexpr bool matmul_main_math_form = false;
+#endif
+                [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+                    _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }
         PROFILER_SYNC();

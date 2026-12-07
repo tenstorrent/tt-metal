@@ -19,12 +19,43 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_PHASE_ELIDE)
+#include "matmul_harness_forms.h"
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = ckernel::matmul_phase_fidelity<MATH_FIDELITY, MATMUL_IN0_FORMAT, MATMUL_IN1_FORMAT>();
+#else
+constexpr ckernel::MathFidelity MATMUL_FIDELITY = MATH_FIDELITY;
+#endif
+
 // reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir): 0 unless the test's python defines MATMUL_REUSE_DIR
 #ifdef MATMUL_REUSE_DIR
 constexpr std::uint32_t matmul_reuse_dir_k = MATMUL_REUSE_DIR;
 #else
 constexpr std::uint32_t matmul_reuse_dir_k = 0;
 #endif
+
+#ifndef MATMUL_KEY_IN0
+#define MATMUL_KEY_IN0 DataFormat::Invalid
+#define MATMUL_KEY_IN1 DataFormat::Invalid
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+#include "matmul_harness_forms.h"
+#if defined(MATMUL_TRUE_MAIN)
+// a cell that runs main's code (an exact main row, or init before every call): the table key is 0 whatever the block
+constexpr std::uint32_t matmul_kt_key = 0;
+#elif defined(MATMUL_BLOCK)
+// the forms table key: main's form (0) for the blocks llk_matmul_forms.h keeps on it
+constexpr std::uint32_t matmul_kt_key = ckernel::matmul_form_k<
+    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf ? 0 : 1, MATMUL_BLOCK_ACC, MATMUL_KT_PER_SECTION, MATMUL_BLOCK_KT, MATMUL_KEY_IN0, MATMUL_KEY_IN1, MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_CT, MATMUL_BLOCK_RT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB, MATMUL_BLOCK_R0, MATMUL_BLOCK_C1>();
+#else
+constexpr std::uint32_t matmul_kt_key = MATMUL_KT_PER_SECTION;
+#endif
+// main's form writes the address mods exactly as main does (the bias register too); the other forms skip that write
+constexpr bool matmul_bias_write = matmul_kt_key == 0;
+#else
+constexpr bool matmul_bias_write = false;
+#endif
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
@@ -63,7 +94,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 58
         START_PERF_MEASURE("INIT")
-#line 67
+#line 98
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src,
             formats.unpack_B_src,
@@ -81,7 +112,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 74
         START_PERF_MEASURE("TILE_LOOP")
-#line 85
+#line 116
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             return;
@@ -126,11 +157,41 @@ constexpr bool matmul_row_end_fold_k = true;
 constexpr bool matmul_row_end_fold_k = false;
 #endif
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+// production's section end class (matmul.h matmul_fe_main_section_end), for the keyed and the row MOP cells alike
+constexpr bool matmul_dd_l1_acc = false;
+constexpr bool matmul_dd_main_end = ckernel::matmul_main_section_end_class(
+    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, THROTTLE_LEVEL, matmul_dd_l1_acc);
+#else
+constexpr bool matmul_dd_main_end = false;
+#endif
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en, next_op_sets_base, matmul_dd_main_end
+#define MATMUL_RM_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, false, matmul_dd_main_end
+#else
+#define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en
+#define MATMUL_RM_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_MATH_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, matmul_tile_mop, matmul_reuse_dir_k, matmul_row_end_fold_k
+#define MATMUL_MATH_INIT_ARGS                                                                                                                     \
+    MATMUL_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, matmul_tile_mop, matmul_in1_order, !(dest_sync == DstSync::SyncHalf && is_fp32_dest_acc_en), \
+        (dest_sync == DstSync::SyncFull && !matmul_bias_write) || matmul_half_end_fold_k, matmul_reuse_dir_k, matmul_row_end_fold_k, 0, 0, matmul_bias_write
+#else
+#define MATMUL_MATH_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL
+#define MATMUL_MATH_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL
+#endif
 
 #ifdef LLK_TRISC_MATH
 
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
+#ifndef MATMUL_MAIN_ROW_MOP
+#define MATMUL_MAIN_ROW_MOP 0
+#endif
+#if MATMUL_MAIN_ROW_MOP
+#include "llk_math_matmul_main_rm_lib.h"
+#endif
 #ifdef MATMUL_SFPU_AFTER
 // an SFPU op after the matmul block in one kernel (init once at the start, as Metal's full inits do): a negation of every tile of the block
 #include "ckernel_sfpu.h"
@@ -151,6 +212,18 @@ inline void negate_on_sfpu_invariants(const int iterations)
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     }
 }
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORCE_FORM_CHAR)
+constexpr bool matmul_tile_mop = !(MATMUL_FORCE_FORM_CHAR == 'r' || MATMUL_FORCE_FORM_CHAR == 'R');
+#elif defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+constexpr bool matmul_tile_mop = !matmul_math_row_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>();
+#else
+constexpr bool matmul_tile_mop = false;
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && !defined(MATMUL_FORCE_FORM_CHAR)
+constexpr bool matmul_half_end_fold_k = matmul_tile_mop && matmul_half_end_fold<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT, MATMUL_KEY_IN0, MATMUL_KEY_IN1>();
+#else
+constexpr bool matmul_half_end_fold_k = false;
 #endif
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_IN1_ALT)
 constexpr int matmul_in1_order = 1;
@@ -192,13 +265,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 146
         START_PERF_MEASURE("INIT")
-#line 196
+#line 277
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-#ifdef ARCH_BLACKHOLE
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop, !matmul_row_mop /* tile_mop */, matmul_in1_order>(
+#ifdef MATMUL_SFPU_AFTER
+        _llk_math_eltwise_unary_sfpu_init_once_();
+#endif
+#if MATMUL_MAIN_ROW_MOP
+        mm_main_rm::_llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, true>(
 #else
-        _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(
+        _llk_math_matmul_init_<MATMUL_MATH_INIT_ARGS>(
 #endif
             in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         PROFILER_SYNC();
@@ -206,7 +282,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 153
         START_PERF_MEASURE("TILE_LOOP")
-#line 210
+#line 294
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -220,28 +296,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (matmul_row_mop)
-                    {
-                        // Row MOP: the block's KT_DIM K steps, one call each
-                        for (std::uint32_t k = 0; k < KT_DIM; k++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
-                    }
-                    else
-                    {
-#ifdef ARCH_BLACKHOLE
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, false /* row_mop */, true /* tile_mop */>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
+#if MATMUL_MAIN_ROW_MOP
+                    // main's row MOP (#65115): the block's KT_DIM K steps in one call
+                    mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, true>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
 #else
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
-#endif
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
+                    {
+                        _llk_math_matmul_<MATMUL_MATH_ARGS>(DST_INDEX, CT_DIM, RT_DIM);
                     }
+#endif
                 }
             }
         }
@@ -255,29 +318,34 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     LLK_ASSERT(
                         (NUM_TILES_IN_BLOCK <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                         "Matmul block exceeds destination capacity");
-                    if constexpr (matmul_row_mop)
-                    {
-                        // Row MOP: the block's KT_DIM K steps, one call each
-                        for (std::uint32_t k = 0; k < KT_DIM; k++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, matmul_row_mop>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
-                    }
-                    else
-                    {
-#ifdef ARCH_BLACKHOLE
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, false /* row_mop */, true /* tile_mop */>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
+#if MATMUL_MAIN_ROW_MOP
+                    // main's row MOP (#65115): the block's KT_DIM K steps in one call
+                    mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, true>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
 #else
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
-                        }
-#endif
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
+                    {
+                        _llk_math_matmul_<MATMUL_MATH_ARGS>(DST_INDEX, CT_DIM, RT_DIM);
                     }
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+#endif
+#ifdef MATMUL_SFPU_AFTER
+                    for (std::uint32_t sfpu_tile = 0; sfpu_tile < NUM_TILES_IN_BLOCK; sfpu_tile++)
+                    {
+                        _llk_math_eltwise_unary_sfpu_params_(negate_on_sfpu_invariants, DST_INDEX + sfpu_tile, VectorMode::RC, 8 /* iterations */);
+                    }
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+                    // main's form ends its section as main does: the fused post and the skipped base write are for the cells the table gives another form
+                    [[maybe_unused]] constexpr bool matmul_main_math_form =
+                        ckernel::matmul_default_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() == '.';
+#else
+                    [[maybe_unused]] constexpr bool matmul_main_math_form = false;
+#endif
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+#if MATMUL_MAIN_ROW_MOP
+                    _llk_math_dest_section_done_<MATMUL_RM_DEST_DONE_ARGS>();
+#else
+                    _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
+#endif
                 }
             }
         }
@@ -318,6 +386,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #else
 #define MATMUL_PR_LLK 0
 #endif
+#endif
+
+#ifndef MATMUL_PACK_FORM
+#define MATMUL_PACK_FORM 0
+#endif
+#if defined(ARCH_BLACKHOLE)
+#include "matmul_harness_forms.h"
+constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
+#else
+constexpr int matmul_pack_form_key = MATMUL_PACK_FORM;
 #endif
 
 // arm of the shim's pack_block: 0 the form tables (production), 'T', 'B' or 'W' one form
@@ -426,7 +504,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 242
         START_PERF_MEASURE("INIT")
-#line 442
+#line 536
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -456,7 +534,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 257
         START_PERF_MEASURE("TILE_LOOP")
-#line 472
+#line 566
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             return;
