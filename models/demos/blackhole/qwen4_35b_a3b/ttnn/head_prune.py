@@ -98,7 +98,7 @@ class HeadSet:
 
 def build_set(counts: torch.Tensor, size: int, vocab_size: int, always=(), devices: int = 4) -> HeadSet:
     """The ``size`` ids of the set: ``always`` (digits, specials, ASCII single characters, EOS ...: the caller's list) first, then by descending corpus count (ties: lower id), then -- the
-    corpus has fewer than ``size`` distinct ids -- by ascending id (BPE merges are ordered by frequency: a low id is a better prior than a random one).  ``counts`` [vocab_size] integer.
+    corpus has fewer than ``size`` distinct ids -- by ascending id (BPE merges are ordered by frequency: a low id is a better prior than a random one).  ``counts`` [vocab_size] (integer counts or float weights).
     """
     if counts.shape != (vocab_size,):
         raise ValueError(f"counts must be [{vocab_size}], got {tuple(counts.shape)}")
@@ -112,7 +112,7 @@ def build_set(counts: torch.Tensor, size: int, vocab_size: int, always=(), devic
     taken = torch.zeros(vocab_size, dtype=torch.bool)
     taken[always] = True
     need = size - int(taken.sum())
-    ranked = torch.argsort(-counts.long(), stable=True)  # descending count, ties by ascending id
+    ranked = torch.argsort(-counts, stable=True)  # descending count (int or float weights), ties by ascending id
     ranked = ranked[~taken[ranked]]
     seen = ranked[counts[ranked] > 0][:need]
     taken[seen] = True
