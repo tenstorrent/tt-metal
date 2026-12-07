@@ -1731,6 +1731,8 @@ class Orchestrator:
             stop = self.probe_gate(task, sorted(pending))  # F340: not without a probe that pays
             if stop is not None:
                 return stop
+            if self.ab_off_reuse(task):  # F345
+                return self.ab_reuse_off(task, sorted(set(pending) | set(self.changed_under(task))))
             rec = self.ab_report(task, sorted(set(pending) | set(self.changed_under(task))))
             self.led.update(tid, ab=rec, ab_pending=None, status="TODO", reason=[rec["why"]])
             return self._human(task, rec["why"])
@@ -1746,9 +1748,39 @@ class Orchestrator:
         stop = self.probe_gate(task, sorted(changed))  # F340: the probe decides whether the A/B runs at all
         if stop is not None:
             return stop
+        if self.ab_off_reuse(task):  # F345: the 'off' side is today's committed code, already measured: no carbon copy
+            return self.ab_reuse_off(task, sorted(set(changed) | set(self.changed_under(task))))
         rec = self.ab_report(task, sorted(set(changed) | set(self.changed_under(task))))
         self.led.update(tid, ab=rec, ab_pending=None, status="TODO", reason=[rec["why"]])
         return self._human(task, rec["why"])
+
+    def ab_off_reuse(self, task: dict) -> bool:
+        """F345 (owner 2026-12-06, binding: MAXIMIZE MEASUREMENT REUSE; "why are we running the full ladder for off"):
+        a pick's 'off' side is today's committed code, whose ladder is already measured (the last accepted pick's gate or
+        the last ladder): it is never measured again. tasks.yaml `ab_off: measure` (or spec perf.ab_off: measure) asks for
+        the old full on / off report; `ab: {before: true}` (a code drop without a switch) always measures 'before'.
+        DeepSeek-V4.1 IQ.1, IL.0, UC.1 (12-06 / 12-07): the A/B re-ran the whole off ladder three times; the overseer had
+        to kill it each time."""
+        if ab_before(task):
+            return False
+        mode = task.get("ab_off") or self.spec.get("perf.ab_off") or "reuse"
+        return mode != "measure"
+
+    def ab_reuse_off(self, task: dict, changed: list[str]) -> int:
+        """F345: no device A/B. The new side is the gate's own measurement (the agent's gate --check keeps its units; the
+        accept gate reuses them, F169); the old side is the committed ladder. The task waits for the decision with what
+        to compare; decide --accept runs the gate (its passed units kept) and commits, --reject reverts."""
+        tid = task["id"]
+        why = (
+            f"apply {tid} or not (F345: the 'off' side is not re-measured): compare the gate's new-side ladder "
+            f"(results/{tid}.json once its gate units ran; the agent's report and probe record) with today's committed "
+            f"ladder (the last accepted pick's results or the last ladder); then `orchestrator decide --task {tid} "
+            f"--accept|--reject` and resume"
+        )
+        rec = {"key": self.ab_key(task), "at": now(), "changed": changed, "off": "reused (F345)", "why": why}
+        self.led.update(tid, ab=rec, ab_pending=None, status="TODO", reason=[why])
+        self.echo(f"  [{tid}] A/B: off side reused (F345), no device run")
+        return self._human(task, why)
 
     def probe_gate(self, task: dict, changed: list[str]) -> int | None:
         """F340 (owner 2026-12-05: "There needs to be a probe before doing long accuracy runs and full perf ladders"):

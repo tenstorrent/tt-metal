@@ -82,6 +82,7 @@ perf:
   ab_mode: quick           # F304: a task may set ab_mode: none (gated only, no device A/B). F122: a perf pick's A/B: quick (one process a side: the last chunk after the golden
                            # prefix, every layer vs the golden, clean wall); full (frozen tests, ladder rungs,
                            # profile). Quick picks' full gates run once, merged, before the final task (X.3)
+  ab_off: reuse            # F345 (owner 2026-12-06): a pick's off side (today's committed code) is never measured again; measure = the old full on / off report
   full_prefill: false      # the full-target warm prefill in the profile
   profiler: rt             # F155 (owner): device time from the program real-time profiler (dispatch start to end per
                            # program, no syncs); device = the device profiler (kernel time only, a sync per section,

@@ -3432,3 +3432,14 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   core/isolation.judge now reports a changed hunk whose function the isolation tests entered (other lines hit) as
   "note: ... branch not run by the isolation tests"; a changed function they never enter still fails.
   Selftest: test_isolation_reach.py::test_an_unrun_branch_of_a_reached_function_is_a_note_not_a_failure.
+
+## F345: a perf pick's 'off' side is reused, never measured again (owner 2026-12-06, binding; DeepSeek-V4.1 IQ.1 / IL.0 / UC.1)
+- MAXIMIZE MEASUREMENT REUSE: the 'off' side is today's committed code, already measured (the last accepted pick's
+  gate or the last ladder). The A/B still re-ran the whole off ladder after every pick that paid; the overseer killed
+  it three times (IQ.1, IL.0, UC.1) and committed by hand through the kept gate units.
+- orchestrator.perf_step: after a probe that pays, `ab_off_reuse` (default; spec perf.ab_off / task ab_off: measure
+  restores the on / off report; `ab: {before: true}` always measures 'before') records ab = {off: "reused (F345)"}
+  and waits for the decision with what to compare; decide --accept runs the gate (the agent's gate --check units are
+  kept, F169) and commits. defaults.yaml perf.ab_off: reuse.
+  Selftest: test_perf_ab.py::test_the_off_side_is_reused_by_default_no_device_ab (the on / off report tests set
+  ab_off: measure).

@@ -52,6 +52,7 @@ def pick(**kw):
         "ab": {"env": {"TOY_FIDELITY": "hifi4"}, "change": {"TOY_FIDELITY": "hifi2"}},
         "gate": {"cmd": GATE, "metrics": {"device_ms_experts": "< 10"}},  # F138: accuracy only `limit` (tests below)
         "ab_mode": "full",  # F122: these tests cover the full A/B; the quick one has its own
+        "ab_off": "measure",  # F345: these tests cover the on / off report; the reused off side has its own
     }
     t.update(kw)
     return t
@@ -980,3 +981,19 @@ def test_an_ab_side_measures_timing_only_without_a_resident_runner_too(mk, sandb
     o.resident_serves = lambda: False
     kinds = {k for _, k, _, _ in o.ab_items(o.led.task("P.1"))}
     assert "determinism" not in kinds and "ladder" not in kinds and "profile" in kinds, kinds
+
+
+def test_the_off_side_is_reused_by_default_no_device_ab(mk):
+    """F345 (owner 2026-12-06, MAXIMIZE MEASUREMENT REUSE): a pick's 'off' side is today's committed code, already
+    measured: after a probe that pays, the pick waits for the decision with no A/B device run; accept runs the gate."""
+    p = pick()
+    del p["ab_off"]
+    o = mk([p], CHANGE)
+    assert o.run() == HUMAN
+    rec = o.led.state()["P.1"]["ab"]
+    assert rec.get("off") == "reused (F345)", rec
+    assert not (o.run_dir / "ab" / "P.1" / "old").exists()  # nothing measured for 'off'
+    assert any("off side reused (F345)" in line for line in mk.lines), mk.lines
+    decide(o, "P.1", "accept")
+    o.run()
+    assert o.led.status("P.1") in ("PASS", "FAIL"), o.led.status("P.1")  # the accept ran the gate
