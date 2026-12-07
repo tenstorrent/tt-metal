@@ -6,7 +6,7 @@
 #   item-suffix: the parameter id after "test_sparse_mla_real_data_perf[", e.g.
 #   galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k
 # Env: OQIE22_LOG_DIR (default the orchestrator's oqie.22 log dir), OQIE22_RESULTS (JSON root),
-#      OQIE22_PRIO (marker name, default P0b-oqie22), TT_DEVICE_PRIORITY_DIR.
+#      OQIE22_PRIO (marker name, default P2a-oqie22), TT_DEVICE_PRIORITY_DIR.
 # The job waits (host side) while a priority marker that sorts before its own exists; it never queues on the lock
 # for that. Each run writes a new log with timestamped lines and a heartbeat every 60 s.
 set -uo pipefail

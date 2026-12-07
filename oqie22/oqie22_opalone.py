@@ -8,11 +8,10 @@ Per test item it writes one JSON record to $OQIE22_OUT_DIR:
   * opalone: after the test's own measurement, one more untraced forward of the timed chunk (the chunk after the
     cache). At its sparse_sdpa call, before the call itself runs, the call is replayed alone on the same inputs and in
     the same L1 state (the q and output slots of the forward): one warm call with the plan readout enabled
-    (OQIE22_LOG_PLAN, printed by the patched factory between OQIE22_PLAN_BEGIN/END markers). Then traces of a tiny
-    op (ttnn.add on a 32x32 DRAM tensor), of 1 call and of 2 back-to-back calls are replayed in turn OQIE22_REPLAYS
-    times, each after a 2 ms idle gap. Per-call time = median(T2) - median(T1): the marginal cost of one more call in
-    a trace, in which launch and sync overhead cancel. T1 and a 10-call back-to-back trace (5 replays) are kept for
-    reference: under sustained back-to-back load the per-call time drifts up within tens of ms.
+    (OQIE22_LOG_PLAN, printed by the patched factory between OQIE22_PLAN_BEGIN/END markers). Then a trace of 1 call
+    and a trace of 2 back-to-back calls are replayed in turn OQIE22_REPLAYS times, each after a 2 ms idle gap.
+    Per-call time = median(T2) - median(T1): the marginal cost of one more call in a trace, in which launch and sync
+    overhead cancel.
 """
 
 import json
@@ -23,13 +22,10 @@ import time
 from pathlib import Path
 
 import pytest
-import torch
 
 import ttnn
 
-BATCH = int(os.environ.get("OQIE22_BATCH", "10"))
 REPLAYS = int(os.environ.get("OQIE22_REPLAYS", "30"))
-BATCH_REPLAYS = 5
 IDLE_S = 0.002
 OUT_DIR = Path(os.environ.get("OQIE22_OUT_DIR", "generated/oqie22"))
 
@@ -83,37 +79,23 @@ class _OpAlone:
         finally:
             os.environ.pop("OQIE22_LOG_PLAN", None)
         print("OQIE22_PLAN_END", flush=True)
-        # Launch + sync overhead of a trace: a traced tiny op on a small DRAM tensor (no L1 used).
-        small = ttnn.from_torch(
-            torch.zeros(1, 1, 32, 32),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
         tids = {}
         try:
-            tids["tiny"] = self._capture(lambda: ttnn.add(small, small, memory_config=ttnn.DRAM_MEMORY_CONFIG), 1)
             tids["one"] = self._capture(op, 1)
             tids["two"] = self._capture(op, 2)
-            tids["batch"] = self._capture(op, BATCH)
-            # Traces of 1 and 2 calls (and the tiny op), alternated, each after an idle gap: no sustained load.
-            tiny, one, two = [], [], []
+            # Traces of 1 and 2 calls, alternated, each after an idle gap: no sustained load.
+            one, two = [], []
             for _ in range(REPLAYS):
-                for key, acc in (("tiny", tiny), ("one", one), ("two", two)):
+                for key, acc in (("one", one), ("two", two)):
                     time.sleep(IDLE_S)
                     acc.append(self._replay_us(tids[key]))
-            time.sleep(IDLE_S)
-            batch = [self._replay_us(tids["batch"]) for _ in range(BATCH_REPLAYS)]  # back-to-back, for reference
         finally:
             for tid in tids.values():
                 ttnn.release_trace(dev, tid)
-            ttnn.deallocate(small)
-        m_tiny, m_one, m_two = statistics.median(tiny), statistics.median(one), statistics.median(two)
+        m_one, m_two = statistics.median(one), statistics.median(two)
         return {
             "replays": REPLAYS,
             "idle_s": IDLE_S,
-            "tiny_us": tiny,
             "t1_us": one,
             "t2_us": two,
             # The marginal cost of one more call in a trace: launch and sync overhead cancel.
@@ -121,11 +103,6 @@ class _OpAlone:
             "per_call_paired_us": [b - a for a, b in zip(one, two)],
             "t1_median_us": m_one,
             "t2_median_us": m_two,
-            "tiny_median_us": m_tiny,
-            "batch": BATCH,
-            "tbatch_us": batch,
-            "batch_first_mean_us": batch[0] / BATCH,
-            "batch_mean_us": statistics.median(batch) / BATCH,
         }
 
 

@@ -7,7 +7,7 @@ Usage: python oqie22/summarize.py <log-dir> [--variants a,b,...] [--json out.jso
 Runs are found through the OQIE22_RECORD lines of the run logs in <log-dir> (run-<variant>-*.log); each record gets
 the plan line (OQIE22_PLAN ...) printed between the preceding OQIE22_PLAN_BEGIN/END markers. Per run:
   untraced = fastest of the test's 10 timed forwards (ms), traced = the timed replay (ms),
-  op = op-alone per-call time (us), (median T_batch - median T_1) / (batch - 1).
+  op = op-alone per-call time (us), median(T_2) - median(T_1) (the record's per_call_us).
 Per (variant, case) over runs: median and range (min-max) of each, and the run count.
 """
 
