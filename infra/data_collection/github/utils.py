@@ -696,7 +696,7 @@ def create_json_with_github_benchmark_environment(
     assert "GITHUB_SHA" in os.environ
     git_commit_hash = os.environ["GITHUB_SHA"]
 
-    logger.warning("Hardcoded null for git_commit_ts")
+    logger.debug("Hardcoded null for git_commit_ts")
     git_commit_ts = None
 
     assert "GITHUB_REF_NAME" in os.environ
@@ -707,24 +707,24 @@ def create_json_with_github_benchmark_environment(
 
     github_pipeline_link = f"https://github.com/{git_repo_name}/actions/runs/{github_pipeline_id}"
 
-    logger.warning("Hardcoded null for github_job_id")
+    logger.debug("Hardcoded null for github_job_id")
     github_job_id = None
 
     assert "GITHUB_TRIGGERING_ACTOR" in os.environ
     user_name = os.environ["GITHUB_TRIGGERING_ACTOR"]
 
-    logger.warning("Hardcoded null for ")
+    logger.debug("Hardcoded empty docker_image")
     docker_image = ""
 
     assert "RUNNER_NAME" in os.environ
     device_hostname = os.environ["RUNNER_NAME"]
 
-    logger.warning("Hardcoded null for device_ip")
+    logger.debug("Hardcoded null for device_ip")
     device_ip = ""
 
     device_type = _get_device_type_from_runner_environment(sku_from_test=sku_from_test)
 
-    logger.warning("Hardcoded null for device_memory_size")
+    logger.debug("Hardcoded null for device_memory_size")
     device_memory_size = ""
 
     with open(github_partial_benchmark_data_filename, "rb") as f:
