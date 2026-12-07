@@ -96,6 +96,7 @@ The record names each picture, where it came from and why (picture_notes). A cha
 frames is skipped with an .error file. A process that has not yet rendered an arm (a job after a preempt) renders
 that arm's warm-up again (<base>-wr, untimed) before its first chain clip, so the times stay warm ones.
 """
+
 import hashlib
 import json
 import os
@@ -181,6 +182,10 @@ ARMS = {
     "2w": "euler",
     "2v": "euler",
     "2n": "euler",
+    "ch": "lcm",  # task 1449 fix arms: the two-pass keys plus MINIMAX_H3_REFINE_COLOR (COLOR_OF)
+    "cp": "lcm",
+    "eh": "euler",
+    "ep": "euler",
 }  # task 1449; task 1324: one pass at full size under LCM; one pass at 1120x640
 TWO = (
     "2i",
@@ -206,6 +211,10 @@ TWO = (
     "2w",
     "2v",
     "2n",
+    "ch",
+    "cp",
+    "eh",
+    "ep",
 )
 SMALL = (
     "se",
@@ -222,6 +231,7 @@ DENOISE_OF = {
     "2c": "0.2",
     "2g": "0.4",
 }  # the refine's denoise (policy: above 0 and at most 0.5; 0.3 when unset)
+COLOR_OF = {"ch": "handoff", "cp": "picture", "eh": "handoff", "ep": "picture"}  # MINIMAX_H3_REFINE_COLOR
 STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
 HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
 # task 1449 (colour): 2x = 2p and 2n = 2e, each with the extra decodes below; 2c, 2g = refine denoise 0.2, 0.4;
@@ -259,7 +269,7 @@ HOLD, HOLD_FULL, HOLD_SMALL = (
     ("2j",),
 )  # task 1449: the clean-keyframe switch; the first-latent hold  # the learned two-pass arms also decode their hand-off latent (the rule's U)
 SMALL_SIZE, SMALL_LATENT, FULL_LATENT = (896, 512), (32, 56), (48, 84)  # (width, height); latent (height, width)
-MID_SIZE, MID_LATENT = (1120, 640), (40, 70)  # task 1324, rule addition A1: the candidate size, 5/6 of the full size
+MID_SIZE, MID_LATENT = (1120, 640), (40, 70)
 SIZE_OF = {"se": (SMALL_SIZE, SMALL_LATENT), "sl": (SMALL_SIZE, SMALL_LATENT), "me": (MID_SIZE, MID_LATENT), "ml": (MID_SIZE, MID_LATENT),
            "sh": (SMALL_SIZE, SMALL_LATENT)}  # fmt: skip
 FAMILY = {
@@ -295,6 +305,7 @@ REQUEST_KEYS = (
     "MINIMAX_H3_LOWRES_SCALE",
     "MINIMAX_H3_REFINE_STEPS",
     "MINIMAX_H3_REFINE_DENOISE",
+    "MINIMAX_H3_REFINE_COLOR",
     "MINIMAX_H3_LOWRES_UPSCALE",
     "MINIMAX_H3_LOWRES_KEYFRAME_CLEAN",
     "MINIMAX_H3_FIRST_LATENT_HOLD",
@@ -406,7 +417,7 @@ def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
     # task 1260: -w2 a second warm-up, -c1..-c4 the clips of a chain
     m = re.fullmatch(
-        r"(ex4|ex1|ex2)(s|fl)-(10|5)-f(3|4|6|8)(?:r(1|2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t|2j|2c|2g|2z|2y|2x|2w|2v|2n|2i)-s(\d+)(-w2?|-wr|-c[1-4])?",
+        r"(ex4|ex1|ex2)(s|fl)-(10|5)-f(3|4|6|8)(?:r(1|2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t|2j|2c|2g|2z|2y|2x|2w|2v|2n|2i|ch|cp|eh|ep)-s(\d+)(-w2?|-wr|-c[1-4])?",
         token,
     )
     assert m, f"bad plan token {token}"
@@ -573,7 +584,7 @@ def test_t1449(mesh_device):
         try:  # task 1449 (colour): the upscaler's output and what the later matches need
             np.save(ROOT / f"{cur['name']}.up.npy", out.detach().float().cpu().numpy())
             held["small_rows"] = args[0].detach().float().cpu()
-            held["dims"] = tuple(int(args[i]) for i in (3, 4, 5, 6, 7, 8, 9))
+            held["dims"] = tuple(args[i] if i == 7 else int(args[i]) for i in (3, 4, 5, 6, 7, 8, 9))  # 7: patch size
         except Exception as e:  # noqa: BLE001  the record only
             req["up_error"] = repr(e)[:200]
         if cur.get("arm") in INJECT:  # task 1449: this process runs the refine only on its own switches
@@ -855,6 +866,8 @@ def test_t1449(mesh_device):
             env["MINIMAX_H3_LOWRES_SCALE"] = SCALE_OF[c["arm"]]
         if c["arm"] in DENOISE_OF:
             env["MINIMAX_H3_REFINE_DENOISE"] = DENOISE_OF[c["arm"]]
+        if c["arm"] in COLOR_OF:
+            env["MINIMAX_H3_REFINE_COLOR"] = COLOR_OF[c["arm"]]
         if c["arm"] in HOLD:
             env["MINIMAX_H3_FIRST_LATENT_HOLD"] = "1"
         if c["arm"] in HOLD_FULL:
@@ -935,6 +948,8 @@ def test_t1449(mesh_device):
             warnings.append(f"no decode of the hand-off latent: {req.get('u_error')}")
         if not two and low:
             warnings.append("a low-res stage ran in the one-pass clip")
+        if (c["arm"] in COLOR_OF) != any("latent frame means kept" in x for x in lines):
+            warnings.append("the log's frame-means line does not match the arm (a tree without the key ignores it)")
         if len(req.get("noise_sha256", [])) != (2 if two else 1):
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         if (ARMS[c["arm"]] == "lcm") != any("sampler: lcm" in x for x in lines):

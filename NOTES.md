@@ -4,7 +4,7 @@ Rule: /home/smarton/fasth3/private/erosmax-colour/RULE.txt (never rewritten; dat
 Scripts: tt-project/t1449/ (this worktree; the chain runs from here). Data: /home/smarton/fasth3/data/t1449
 (rows/, out/<label>/, tree-<sha>/; recorded as machine change #7928). Measure: tt-project/t1449/sat1449.py.
 
-## State (14:50 PST 12-07)
+## State (written about 14:35 PST 12-07; additions of 14:55 PST below)
 - Steps 1, 2 done. Step 3 (cause): CPU splits 1-3 posted. Device job A: broker job 652 (chain `ja`) failed in 1.0 s
   (first error line `T1449_INPUT missing .../worktrees/t1140-land/ttnn/ttnn/_ttnn.so`: another task was rebuilding the
   shared build tree). Resubmitted 14:15 PST as chain `ja2` = broker job 676 (label v1t); log and rc in the run folder
@@ -18,6 +18,26 @@ Scripts: tt-project/t1449/ (this worktree; the chain runs from here). Data: /hom
 - Nothing changed in the pipeline yet (no code commit).
 - Order o591 (14:14 PST: builds and precompile at nice 19 with a low job count; VBench to the Beanfield hosts): this
   task starts no build, precompile or scoring; the fix tree is a source copy over the shared build (prep1449.sh).
+
+- 14:45 PST: chain `jb` armed detached through `tt-project/t1449/next1449.sh` (it waits for `ja2.done` and for
+  out/v1t/v1t-ex4s-10-f8-2x-s44.up.npy, then runs chain1449.sh): label v1to, plan
+  `ex4s-10-f8-2x-s44,ex4s-10-f8-2i-s44`, optional `ex4s-5-f8-2x-s44`, 1 job. Log and rc: run 5322's `jb.log`, `jb.rc`.
+  If the file is missing it exits 4 and submits nothing.
+- 14:48 PST: job 676 started. The kernel cache /home/smarton/fasth3/data/t1449/jit was cold for the shared build
+  (its first job): about 4 min of kernel compiles before the first forward, so this job gets few optional clips.
+- Rule measure: `tt-project/t1449/rule1449.py` (post / table / motion; output under
+  /home/smarton/fasth3/private/erosmax-colour/t1449: clips/, stills/, rows/). It reuses #1431's export, difference
+  video, dip, flicker and detail tool, /home/smarton/chat-run/bgkept.py and sat1449.py. C1 and C2 are read against the
+  picture's TV-range copy sent through the same export (clips/picture-tv.mp4).
+- The card's two-pass workflow (read from tt-project/t1342/ref1342.py's header and tt-project/t1422/CARD.md): 8 LCM
+  forwards on the small latent, the learned latent upscaler, 3 LCM refines (linear_quadratic at denoise 0.3) with the
+  SAME noise node as pass 1 (ours draws seed + 1000), the start picture as a guide at frame 0 in both passes, then the
+  decode. No colour-match node anywhere. After the decode the card adds RTX video super resolution x1.3 and film grain
+  (we leave both out).
+- Fix design (not written): behind a request key, default off: keep the small pass's per-channel mean of each latent
+  frame at the hand-off (`_denoise_lowres` call site, pipeline_minimax_h3.py about line 4383) and after
+  `_denoise_refine` (about line 3225) shift each channel's frame mean of the target rows to it (driver variant `pm`;
+  `pk` also moves all frames by latent frame 0's offset from the clean picture latent). Mode chosen from job 676's rows.
 
 ## Findings so far (chroma magnitude / the picture's TV-range copy, frame minus a 16 px border)
 - Offset at frame 0 in every ErosMax arm, one pass too: 1.03-1.05 (HSV S reads about 1.10 on the same frames).
@@ -51,15 +71,60 @@ matched to the small pass's latent: mean / mean+std / low band / mean + frame-0 
 bicubic, 2c/2g denoise 0.2/0.4, f8r1/f8r2 1 and 2 refines, 2z/2y pre-refine match, the 5 s arm, 2x seeds 42 and 43,
 plain 2p.
 
-## Next
-1. When `ttp detach --check <run 5322>/ja2.rc` passes: read rows/dev-v1t.txt, latent statistics from
-   <name>.{small,up,lat}.npy (tt-project/t1449/lat1449.py), the renoise record in <name>.json; post
-   `ROWS erosmax-colour cause` (which part, frame-0 offset or rise, each arm removes; `du -sh` of the data folder).
-2. Next jobs, one in line at a time (chain1449.sh; T1449_CAP by env when more than 6 ran): label v1to with
-   `ex4s-10-f8-2x-s44,ex4s-10-f8-2i-s44` (2i needs out/v1t/v1t-ex4s-10-f8-2x-s44.up.npy); label v1t job B with the
-   fast first+last recipe (`ex4fl-10-f3r1-2n-s44`, 2w/2v) and the seeds left; v1ta / v1tf / v1ts with 2x + 2i only if
-   the all-off refine removes the points.
-3. Fix candidates: post-refine or pre-refine match of the latent to the small pass's per channel and latent frame
-   (no seconds); a fidelity switch on the refine alone (seconds: C7 allows 0.3 s). Fix in
-   models/tt_dit/pipelines/minimax_h3/, CPU test, `ttp checks`, device test under label v1th (prep1449.sh <sha>;
-   HEAD.sha beside the scripts), rows, landing, reply to sulphur (note e60ec25e985b0916).
+## State at 15:45 PST 12-07 (read this first; it is newer than the lines above)
+- Job A = broker job 676 ran 14:48-14:58 PST (label v1t, 6 clips of seed 44). Rows: /home/smarton/fasth3/data/t1449/rows/
+  dev-v1t.{txt,jsonl}; exports, difference videos, crops and rule rows of each clip:
+  /home/smarton/fasth3/private/erosmax-colour/t1449/{clips,stills,rows} (rule1449.py post; log run 5322 post676.log).
+  Chroma / picture at frames 0 1 2 4 8 16 24 48 120:
+  hand-off latent decoded (learned upscaler, no refine) 1.050 1.055 1.051 1.048 1.052 1.060 1.051 1.055 1.058;
+  as served 8+3 LCM 1.054 1.083 1.095 1.100 1.102 1.108 1.100 1.102 1.120; bicubic hand-off decoded 1.010 1.011 1.010
+  1.005 1.009 1.016 1.011 1.014 1.017; bicubic + 3 refines 1.047 1.136 1.147 1.146 1.144 1.145 1.129 1.131 1.145;
+  refine denoise 0.2: 1.060 1.106 1.116 1.121 1.121 1.124 1.115 1.115 1.128; denoise 0.4: 1.054 1.070 1.072 1.073
+  1.075 1.081 1.072 1.073 1.092; 1 refine 1.056 1.069 1.066 1.064 1.068 1.076 1.076 1.080 1.092 (9.97 s); 2 refines
+  1.049 1.066 1.066 1.065 1.071 1.079 1.071 1.073 1.091 (12.15 s). Re-noise record: sigma 0.187 of the hand-off, noise
+  std 1.0004 (the noise scale is right).
+- Cause: the refine pass itself. The hand-off decodes flat; the low-step refines lift frames 1 onward (frame 0 is held
+  by the start-picture guide): +5 points with the learned upscaler, +10 with bicubic (the upscaler is not the cause of
+  the rise; it carries 4 points of level). The lower the refine's start sigma the larger the rise (denoise 0.2 +6, 0.3
+  +5, 0.4 +2, 0.5 0); one pass never goes below sigma 0.63. The lofi matmul defaults add about half (task 1380 rows).
+- Driver bug found in job 676: `held["dims"]` did int() on the patch-size tuple, so no pm/ps/pw/pk decodes; fixed
+  (line 576). First run with the fix: job 686.
+- Linear latent-to-chroma fit (proxy1449.py; rows/proxy.txt): the gain is a shift of each latent frame's mean per
+  channel; putting the hand-off's mean back takes the fit's chroma from 1.13-1.15 to 1.08-1.09 (latent frames 15-50),
+  with the frame-0 offset to the clean picture latent taken off 1.05-1.07. A proxy: device decodes decide.
+- Fix written and committed: **52bb287080ce** `MINIMAX_H3_REFINE_COLOR=handoff|picture` (request key, default off;
+  policy.py `refine_color`, pipeline_minimax_h3.py `frame_color` / `keep_frame_color` / `_denoise_refine`): after the
+  refine pass each latent frame's mean per channel goes back to the one the pass started from (`handoff`), or to that
+  one moved so the first frame has the start picture's own (`picture`; only with a first-frame anchor). 99 added lines
+  with tests. CPU tests: 8 passed by exact id (3 new functions, 6 cases, and the existing refine test with the key
+  unset). The commit skipped one hook by name, `check-models-do-not-import-tests`: it fails on ltx-rt itself in
+  models/tt_dit/tools/diffvae_bench.py (an LTX tool; LTX work is stopped).
+  CPU test environment (the root python_env's ttnn is another build): from the worktree root
+  `B=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land; export LD_LIBRARY_PATH=$B/build_Release/lib
+  TT_METAL_HOME=$B PYTHONPATH=$PWD:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 TTP_NO_DEVICE=1`, then
+  `ttp clip -- /home/smarton/fasth3/tt-metal/python_env/bin/python -m pytest -q -p no:cacheprovider <ids>`.
+- Driver arms for the key: `ch` / `cp` (LCM two-pass + handoff / picture), `eh` / `ep` (Euler, the fast recipe);
+  the driver warns when the log's "latent frame means kept" line does not match the arm.
+- In blx04's line: chain `jb` = broker job 686 (label v1to = every speed default off; plan 2x + 2i refine-only from
+  v1t's hand-off; optional 5 s), submitted 14:58 PST. Behind it, armed 15:35 PST, chain `jc` (label v1th = the head
+  52bb287080ce with serving's switches; tt-project/t1449/HEAD.sha; tree copy data/t1449/tree-52bb287080ce): plan
+  tt-project/t1449/plan-jc.txt = 2p / ch / cp on the hedgehog start picture at seeds 44 42 43, the same three on the
+  motion scene ex2 seed 44, then 2e / eh / ep on the first+last fast recipe (f3r1) at seeds 44 42 43; up to 3 jobs,
+  T1449_CAP=8. next1449.sh starts it when `jb.done` exists. Log and rc: run 5322's `jc.log`, `jc.rc`.
+
+## Next (at the wake after chain jc)
+1. Read rows/dev-v1to.txt (job 686: 2x at full fidelity with its pm/ps/pw/pk decodes, 2i = the refine alone at full
+   fidelity from v1t's hand-off, the 5 s arm) and post it as an addendum to the cause note. Single-switch jobs
+   (v1ta / v1tf / v1ts) only if the all-off refine removes the points.
+2. Head job rows: `fasth3-cpu python -I tt-project/t1449/rule1449.py post /home/smarton/fasth3/data/t1449/out/v1th
+   <names>`, then `table BASE=FIX ...` for each seed (2p against ch and against cp; 2e against eh and ep) and
+   `motion BASE=FIX` on ex2 (T1449_PIC=.../frames/ex2-first.png). Open the crop sheets and the difference videos
+   before quoting a number. Check 2p-s44 of v1th against v1t's 2x-s44 (key unset = unchanged). Read task 1448's face
+   clips (read only) for the scene check. Delete the .yuv files once rows, crops and videos are written.
+3. Post `ROWS erosmax-colour fix` (C1-C7 per seed; TT Console LightX2V row; seconds; `du -sh` of the data folder).
+   Known risks: C2 (the hand-off decodes about 1.5 grey levels darker), C4 (a per-frame match can add flicker), C1 at
+   frame 120 (scene content reads 2 points over frame 24 in every arm).
+4. If a mode holds every line: new tests on the base commit (expected to fail by ImportError) for `self_check`,
+   `ttp checks --target origin/ltx-rt`, ponytail review (opus) on the diff, land branch from origin/ltx-rt with
+   52bb287080ce cherry-picked, `ttp push`, `landed:` note, reply to sulphur (`ttp note --reply e60ec25e985b0916`),
+   `ttp obligation receipt o569`. If a line misses: post the rows; the coordinator decides.
