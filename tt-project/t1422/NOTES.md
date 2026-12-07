@@ -48,6 +48,17 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
 - `probe1422.sh` wakes for stage srv, v1n and all (each measured and not judged), for the VBench read after
   `judged-all`, and at the epoch in `R/log/wake-by` (a check-in when the queue stalls; rewrite it at each wake).
 
+## State (00:05 PST 12-07, run 5128: an early wake, nothing measured yet)
+- blx04's broker went into its own recovery at about 23:51 PST 12-06 (health-gate reset, holds 463-466) and came
+  back at 23:57 PST ("device RECOVERED, hold ended"); nobody of ours touched it. Job 453 (task 1419) then started;
+  srv job 454 is first in the queue behind it at 00:01 PST. No t1422 clip exists yet.
+- `chain1422`, `postwatch1422` and `scorewatch1422` (detached from run 5121) all still run.
+- `CARD.md` (this folder) holds the model-card and sources block for the answer, from records.
+- The post step already runs the background-stability measure on ex6 (`R/bgstab.jsonl`); no artifact column is
+  missing against the memory records.
+- Not added: the card's 8+3 LCM two-pass on the stream request as a sixth arm (not in the spec; named in CARD.md as
+  the candidate follow-up arm).
+
 ## Next step for a wake
 1. `bash tt-project/t1422/probe1422.sh` names the stage that is measured and not judged.
 2. Read `R/TABLE.txt` and `R/rows-s<seed>.txt`; look at `R/crops/fur-s<seed>.jpg`, `sign-s<seed>.jpg` and frames of
