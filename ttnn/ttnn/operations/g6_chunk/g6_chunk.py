@@ -91,7 +91,7 @@ INPUT_TAGGERS = {
 # Every dtype / layout / placement ttnn.chunk takes (Refinement 2). The cells where ttnn.chunk
 # itself fails (a cut inside a tile of a bfloat4_b / uint8 / sharded TILE tensor) are not
 # refusals of this op: it raises the same RuntimeError ttnn.chunk raises (plan_chunk).
-_SHARDED = [f"{buf}_{lay}_sharded" for buf in ("l1", "dram") for lay in ("height", "width", "block")]
+_SHARDED = [f"{buf}_{lay}_sharded" for buf in ("l1", "dram") for lay in ("height", "width", "block", "nd")]
 SUPPORTED = {
     "dtype": [
         ttnn.bfloat16,

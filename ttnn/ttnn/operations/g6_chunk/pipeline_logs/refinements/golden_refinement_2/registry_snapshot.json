@@ -1,0 +1,35 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "FLOAT32",
+      "BFLOAT8_B",
+      "BFLOAT4_B",
+      "INT32",
+      "UINT32",
+      "UINT16",
+      "UINT8"
+    ],
+    "layout": [
+      "TILE",
+      "ROW_MAJOR"
+    ],
+    "memory_config": [
+      "dram_interleaved",
+      "l1_interleaved",
+      "l1_height_sharded",
+      "l1_width_sharded",
+      "l1_block_sharded",
+      "dram_height_sharded",
+      "dram_width_sharded",
+      "dram_block_sharded"
+    ],
+    "alignment": [
+      "tile_aligned",
+      "w_non_aligned",
+      "h_non_aligned"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}

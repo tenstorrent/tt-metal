@@ -308,3 +308,33 @@ def test_keyword_form(device):
 def test_host_tensor(device):
     x = ttnn.from_torch(torch.arange(12.0).reshape(4, 3))
     compare(x, 2, 0)
+
+
+# --- 5. Refinement 2b: ND-only sharded memory configs (no 2D shard spec) --------------------
+
+ND_CASES = [
+    # (shape, layout, nd shard shape, chunks, dim)
+    ((4, 8, 64), ttnn.ROW_MAJOR_LAYOUT, (2, 4, 32), 2, 0),
+    ((4, 8, 64), ttnn.ROW_MAJOR_LAYOUT, (2, 4, 32), 2, 1),
+    ((4, 8, 64), ttnn.ROW_MAJOR_LAYOUT, (2, 4, 32), 3, -1),
+    ((6, 8, 64), ttnn.ROW_MAJOR_LAYOUT, (2, 4, 32), 3, 0),
+    ((5, 3, 40, 70), ttnn.ROW_MAJOR_LAYOUT, (2, 2, 7, 32), 2, 0),
+    ((5, 3, 40, 70), ttnn.ROW_MAJOR_LAYOUT, (2, 2, 7, 32), 2, -2),
+    ((5, 3, 40, 70), ttnn.ROW_MAJOR_LAYOUT, (2, 2, 7, 32), 3, -1),
+    ((4, 64, 64), ttnn.TILE_LAYOUT, (2, 32, 64), 2, 0),
+    ((4, 64, 64), ttnn.TILE_LAYOUT, (2, 32, 64), 2, 1),
+    ((4, 64, 64), ttnn.TILE_LAYOUT, (2, 32, 64), 2, -1),
+    ((4, 64, 64), ttnn.TILE_LAYOUT, (2, 32, 64), 3, 1),  # stock fails (shard alignment)
+    ((6, 96, 64), ttnn.TILE_LAYOUT, (2, 64, 32), 3, 0),
+    ((5, 3, 40, 70), ttnn.TILE_LAYOUT, (2, 2, 32, 32), 2, 1),
+    ((5, 3, 40, 70), ttnn.TILE_LAYOUT, (2, 2, 32, 32), 2, -1),  # stock fails
+    ((4, 64, 64), ttnn.TILE_LAYOUT, (1, 64, 64), 2, 0),  # ND-created, 2D-convertible
+]
+
+
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["l1", "dram"])
+@pytest.mark.parametrize("shape, layout, shard, chunks, dim", ND_CASES, ids=lambda v: str(v).replace(" ", ""))
+def test_nd_sharded(device, buffer_type, shape, layout, shard, chunks, dim):
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))])
+    mem = ttnn.MemoryConfig(buffer_type, ttnn.NdShardSpec(ttnn.Shape(shard), grid))
+    compare(_make(device, shape, ttnn.bfloat16, layout, mem), chunks, dim)

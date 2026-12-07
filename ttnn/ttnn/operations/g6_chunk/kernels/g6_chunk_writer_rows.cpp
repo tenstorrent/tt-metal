@@ -16,10 +16,16 @@
 // (n_scratch slots of scratch_stride bytes) is flushed before a slot is reused.
 // Per block: one wait, the writes, ONE writes_flushed before the pop; one final barrier.
 //
+// Route mode (cut_last = 0, Refinement 2b): x cut on a dim d < rank-1 whose pieces page their
+// rows differently from x (an ND-sharded x re-derives the pieces' shard width). Each staged row
+// is ONE segment [0, W) of one piece: row r = (o*A_d + i)*inner + c (row grid around the cut dim)
+// goes to piece k = min(i div S, P-1) at row (o*L_k + i - k*S)*inner + c.
+//
 // CT args:  [0] cb_page_stage [1] cb_scratch [2] block_rows [3] n_pin [4] pw_in [5] es
 //           [6] in_stride [7] S [8] P [9] L_last [10] pw_main [11] np_main [12] pw_last
 //           [13] np_last [14] out_page_main [15] out_page_last [16] n_scratch [17] scratch_stride
-//           [18..] TensorAccessorArgs(piece_0), then TensorAccessorArgs(piece_{P-1})
+//           [18] cut_last [19] route_A_d [20] route_inner [21] row width W (route mode)
+//           [22..] TensorAccessorArgs(piece_0), then TensorAccessorArgs(piece_{P-1})
 // Common RT: [0..P-1] piece base addresses
 // Per-core RT: [0] start_row [1] num_rows
 
@@ -46,7 +52,11 @@ void kernel_main() {
     constexpr uint32_t out_page_last = get_compile_time_arg_val(15);
     constexpr uint32_t n_scratch = get_compile_time_arg_val(16);
     constexpr uint32_t scratch_stride = get_compile_time_arg_val(17);
-    constexpr auto main_args = TensorAccessorArgs<18>();
+    constexpr bool cut_last = get_compile_time_arg_val(18) != 0;
+    constexpr uint32_t route_A_d = get_compile_time_arg_val(19);
+    constexpr uint32_t route_inner = get_compile_time_arg_val(20);
+    constexpr uint32_t W = get_compile_time_arg_val(21);
+    constexpr auto main_args = TensorAccessorArgs<22>();
     constexpr auto last_args = TensorAccessorArgs<main_args.next_compile_time_args_offset()>();
 
     const uint32_t start_row = get_arg_val<uint32_t>(0);
@@ -92,6 +102,26 @@ void kernel_main() {
         noc_async_write(dst, dst_noc, n * es);
     };
 
+    // Row out_row of piece k <- elements [e_base, e_base + width) of the staged row.
+    auto write_piece_row = [&](uint32_t row_base, uint32_t k, uint32_t out_row, uint32_t e_base, uint32_t width) {
+        const uint32_t addr = get_common_arg_val<uint32_t>(k);
+        if (k + 1 < P) {
+            const auto acc = TensorAccessor(main_args, addr, out_page_main);
+            for (uint32_t jo = 0; jo < np_main; ++jo) {
+                const uint32_t e0 = jo * pw_main;
+                const uint32_t n = (width - e0) < pw_main ? (width - e0) : pw_main;
+                write_segment(row_base, e_base + e0, n, acc.get_noc_addr(out_row * np_main + jo));
+            }
+        } else {
+            const auto acc = TensorAccessor(last_args, addr, out_page_last);
+            for (uint32_t jo = 0; jo < np_last; ++jo) {
+                const uint32_t e0 = jo * pw_last;
+                const uint32_t n = (width - e0) < pw_last ? (width - e0) : pw_last;
+                write_segment(row_base, e_base + e0, n, acc.get_noc_addr(out_row * np_last + jo));
+            }
+        }
+    };
+
     const uint32_t num_blocks = (num_rows + block_rows - 1) / block_rows;
     uint32_t row = start_row;
     uint32_t left = num_rows;
@@ -101,24 +131,20 @@ void kernel_main() {
         const uint32_t l1_base = get_read_ptr(cb_page_stage);
         for (uint32_t r = 0; r < extent; ++r, ++row) {
             const uint32_t row_base = l1_base + r * n_pin * in_stride;
-            for (uint32_t k = 0; k < P; ++k) {
-                const uint32_t addr = get_common_arg_val<uint32_t>(k);
-                const uint32_t e_base = k * S;
-                if (k + 1 < P) {
-                    const auto acc = TensorAccessor(main_args, addr, out_page_main);
-                    for (uint32_t jo = 0; jo < np_main; ++jo) {
-                        const uint32_t e0 = jo * pw_main;
-                        const uint32_t n = (S - e0) < pw_main ? (S - e0) : pw_main;
-                        write_segment(row_base, e_base + e0, n, acc.get_noc_addr(row * np_main + jo));
-                    }
-                } else {
-                    const auto acc = TensorAccessor(last_args, addr, out_page_last);
-                    for (uint32_t jo = 0; jo < np_last; ++jo) {
-                        const uint32_t e0 = jo * pw_last;
-                        const uint32_t n = (L_last - e0) < pw_last ? (L_last - e0) : pw_last;
-                        write_segment(row_base, e_base + e0, n, acc.get_noc_addr(row * np_last + jo));
-                    }
+            if constexpr (cut_last) {
+                for (uint32_t k = 0; k < P; ++k) {
+                    write_piece_row(row_base, k, row, k * S, k + 1 < P ? S : L_last);
                 }
+            } else {
+                constexpr uint32_t slab = route_A_d * route_inner;
+                const uint32_t o = row / slab;
+                const uint32_t rem = row - o * slab;
+                const uint32_t i = rem / route_inner;
+                const uint32_t c = rem - i * route_inner;
+                uint32_t k = i / S;
+                k = k < P - 1 ? k : P - 1;
+                const uint32_t lt_k = k + 1 < P ? S : L_last;
+                write_piece_row(row_base, k, (o * lt_k + (i - k * S)) * route_inner + c, 0, W);
             }
         }
         noc_async_writes_flushed();

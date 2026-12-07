@@ -69,6 +69,8 @@ SCRATCH_SLOTS = 8
 MAX_PIECES = 256
 L1_BUDGET_BYTES = 1347776
 TILE_HW = 32
+# NoC source/destination alignment that is safe for DRAM and L1 alike (BH DRAM alignment).
+NOC_ALIGN = 64
 
 # CB indices (each single-producer / single-consumer; scratch is writer-private)
 CB_PAGE_STAGE = 0  # page_route / row_split: x pages staged between reader and writer
@@ -146,15 +148,49 @@ def geometry(shape, chunks, d, layout=ttnn.TILE_LAYOUT, n_pin=1):
     }
 
 
-def piece_memory_config(mem_cfg, piece_shape, layout):
+def _tile_padded(shape, layout):
+    """Shape with the tile axes rounded up to whole tiles for TILE (rank 1: the last dim only)."""
+    shape = [int(v) for v in shape]
+    if layout != ttnn.TILE_LAYOUT:
+        return shape
+    n = min(2, len(shape))
+    return shape[:-n] + [_round_up(v, TILE_HW) for v in shape[-n:]]
+
+
+def _piece_nd_memory_config(mem_cfg, x_shape, piece_shape, layout):
+    """ND-only sharded x (no 2D shard spec): ttnn.chunk keeps x's grid / orientation /
+    distribution and re-derives every dim of the shard from the piece's own shape:
+    shard_i = ceil(piece_i / n_i), n_i = ceil(x_i / x_shard_i) shards of x along dim i
+    (padded extents for TILE, the tile axes rounded up to the tile)."""
+    nd = mem_cfg.nd_shard_spec
+    x_pad = _tile_padded(x_shape, layout)
+    p_pad = _tile_padded(piece_shape, layout)
+    r = len(x_pad)
+    x_shard = [int(v) for v in nd.shard_shape]
+    x_shard = [1] * (r - len(x_shard)) + x_shard  # right-aligned
+    n_tile_axes = min(2, r) if layout == ttnn.TILE_LAYOUT else 0
+    shard = []
+    for i in range(r):
+        n_i = max(1, math.ceil(x_pad[i] / x_shard[i]))
+        v = max(1, math.ceil(p_pad[i] / n_i))
+        if i >= r - n_tile_axes:
+            v = _round_up(v, TILE_HW)
+        shard.append(v)
+    shard = shard[r - len(nd.shard_shape) :] if len(nd.shard_shape) < r else shard
+    spec = ttnn.NdShardSpec(ttnn.Shape(shard), nd.grid, nd.orientation, nd.shard_distribution_strategy)
+    return ttnn.MemoryConfig(mem_cfg.buffer_type, spec)
+
+
+def piece_memory_config(mem_cfg, piece_shape, layout, x_shape=None):
     """Memory config of a piece: interleaved -> x's; sharded -> same grid / strategy /
     orientation with the shard re-derived for the piece (ceil(extent / cores along the sharded
-    axis), rounded up to the tile for TILE) — what ttnn.chunk returns."""
+    axis), rounded up to the tile for TILE) — what ttnn.chunk returns. An ND-only sharded x
+    re-derives its ND shard per dim (_piece_nd_memory_config)."""
     if not mem_cfg.is_sharded():
         return mem_cfg
     spec = mem_cfg.shard_spec
     if spec is None:
-        raise RuntimeError("g6_chunk: an nd-sharded memory config without a 2D shard spec is not handled")
+        return _piece_nd_memory_config(mem_cfg, x_shape, piece_shape, layout)
     shape = [int(v) for v in piece_shape]
     if layout == ttnn.TILE_LAYOUT:
         shape = (
@@ -223,7 +259,7 @@ def plan_chunk(input_tensor, chunks, d):
         piece_shape = list(shape)
         piece_shape[d] = S if k < P - 1 else L_last
         piece_dtype = ttnn.bfloat16 if (convert and (all_pairs or (k * S) % TILE_HW != 0)) else dtype
-        pieces.append((piece_shape, piece_dtype, piece_memory_config(mem_cfg, piece_shape, layout)))
+        pieces.append((piece_shape, piece_dtype, piece_memory_config(mem_cfg, piece_shape, layout, shape)))
     return {
         "regime": regime,
         "S": S,
@@ -380,6 +416,12 @@ def _build_page_route(input_tensor, pieces, chunks, d, grid) -> CachedProgram:
     work = plan_work(geo["total_pages"], grid)
 
     page_size = input_tensor.buffer_aligned_page_size()
+    if layout != ttnn.TILE_LAYOUT and any(
+        (p.buffer_page_size(), p.buffer_aligned_page_size()) != (input_tensor.buffer_page_size(), page_size)
+        for p in pieces
+    ):
+        # ND-sharded RM: the pieces page their rows differently from x -> whole-row route mode.
+        return _build_row_split(input_tensor, pieces, chunks, d, grid, cut_last=False)
     for p in pieces:
         assert p.buffer_aligned_page_size() == page_size, "pieces must share x's page size"
 
@@ -421,8 +463,10 @@ def _build_page_route(input_tensor, pieces, chunks, d, grid) -> CachedProgram:
     return CachedProgram([reader_kernel, writer_kernel], reader_kernel, writer_kernel, cbs, geo["P"])
 
 
-def _build_row_split(input_tensor, pieces, chunks, d, grid) -> CachedProgram:
-    """Regime row_split: ROW_MAJOR x cut along its last dim -> every row fans out into P segments."""
+def _build_row_split(input_tensor, pieces, chunks, d, grid, cut_last=True) -> CachedProgram:
+    """Regime row_split: ROW_MAJOR x cut along its last dim -> every row fans out into P segments.
+    cut_last=False (route mode): x cut on a dim d < rank-1 whose pieces page rows differently
+    from x -> every row is one whole-row segment of one piece."""
     shape = [int(v) for v in input_tensor.shape]
     S, P, L_last = split_params(shape[d], chunks)
     assert P == len(pieces)
@@ -433,7 +477,8 @@ def _build_row_split(input_tensor, pieces, chunks, d, grid) -> CachedProgram:
     in_stride = input_tensor.buffer_aligned_page_size()
 
     def piece_pages(p):
-        return p.buffer_page_size() // es, max(1, p.buffer_num_pages() // rows), p.buffer_aligned_page_size()
+        p_rows = math.prod([int(v) for v in p.shape][:-1]) if len(p.shape) > 1 else 1
+        return p.buffer_page_size() // es, max(1, p.buffer_num_pages() // max(p_rows, 1)), p.buffer_aligned_page_size()
 
     pw_main, np_main, page_main = piece_pages(pieces[0])
     pw_last, np_last, page_last = piece_pages(pieces[-1])
@@ -475,6 +520,10 @@ def _build_row_split(input_tensor, pieces, chunks, d, grid) -> CachedProgram:
         page_last,
         SCRATCH_SLOTS,
         scratch_stride,
+        int(cut_last),
+        1 if cut_last else shape[d],
+        1 if cut_last else math.prod(shape[d + 1 : -1]),
+        shape[-1],
     ]
     writer_ct += _accessor_ct(pieces[0]) + _accessor_ct(pieces[-1])
 
