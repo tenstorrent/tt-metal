@@ -153,7 +153,7 @@ def _numbers(profile):
 
 def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
-    m = re.fullmatch(r"(ex4|ex1|ex6)(s|fl)-(4|6|10)-f(2|3|4|5|6|8|12|49)(?:r(1|2|3))?-(eu|lc|ga|gb|2p|2e|al|ah|bb|e8|f8|d|s1|s2|s3)-s(\d+)(-w|-b|-wb)?", token)
+    m = re.fullmatch(r"(ex4|ex1|ex6|mo)(s|fl|t)-(4|6|10)-f(2|3|4|5|6|8|12|49)(?:r(1|2|3))?-(eu|lc|ga|gb|2p|2e|al|ah|bb|e8|f8|d|s1|s2|s3)-s(\d+)(-w|-b|-wb)?", token)
     assert m, f"bad plan token {token}"
     case, shape, dur, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), m.group(6), int(m.group(7))
     refine = int(m.group(5) or REFINE)
@@ -165,9 +165,10 @@ def clip_of(token):
         "s": {"image": f"{fr}/{case}-first.png"},
         "fl": {"image": f"{fr}/{case}-first.png", "last_image": f"{fr}/{case}-last.png"},
         "r": {"reference": os.environ.get("T1422_REFPIC")},
+        "t": {},  # a text job (order of 08:07 PST 12-07: the motion scene mo): no picture
     }[shape]
     return {"name": f"{LABEL}-{token}", "token": token, "case": case, "shape": shape, "dur": dur,
-            "kind": {"s": "image", "fl": "first+last", "r": "reference"}[shape], "frames": policy.get_num_frames(dur),
+            "kind": {"s": "image", "fl": "first+last", "r": "reference", "t": "text"}[shape], "frames": policy.get_num_frames(dur),
             "forwards": forwards, "refine": refine, "arm": arm, "seed": seed, "files": files, "warmup": m.group(8) in ("-w", "-wb"), "repeat": m.group(8) in ("-b", "-wb")}  # fmt: skip
 
 
@@ -383,7 +384,7 @@ def test_t1422(mesh_device):
         low = next((re.search(r"low-res first stage: (\d+) of (\d+) forwards at latent (\d+x\d+)", x) for x in lines
                     if "low-res first stage" in x), None)  # fmt: skip
         schedule = getattr(pipeline, "_sol_schedule", None)
-        anchors = {"image": ("first",), "first+last": ("first", "last"), "reference": ()}[c["kind"]]
+        anchors = {"image": ("first",), "first+last": ("first", "last"), "reference": (), "text": ()}[c["kind"]]
         try:
             step_cache_default = policy.step_cache_default(asked, pm.video_latent_num_frames(c["frames"]), weights,
                                                            keyframe_anchors=anchors)  # fmt: skip
