@@ -44,6 +44,19 @@ device_fault_after() {
 }
 running_id() { tt-device-mcp status 2>/dev/null | awk '/^RUNNING/ { r = 1; next } /^QUEUED/ { r = 0 } r && $1 ~ /^[0-9]+$/ { print $1; exit }'; }
 place() { tt-device-mcp status 2>/dev/null | awk -v id="$1" '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && $2 == id { print $1; f = 1; exit } END { if (!f) print "0 (running or ended)" }'; }
+# Coordinator's rule (update of 12:10 PST 12-07): no job of ours is submitted while a `flash` job (task #1456's
+# job1456.sh) waits in blx04's line: the broker's job rows are read before each submit. A key whose job is in the
+# line already (a relaunched driver takes it up) passes. Nothing is submitted when the wait lasts 6 h.
+flash_wait() {
+  local n=0 q
+  grep -qE "^$N\.$k[[:space:]]+(job|pending)" $CHAIN_STATE 2>/dev/null && return 0
+  while q=$(tt-device-mcp status 2>/dev/null | awk '/^QUEUED/ { q = 1; next } /^RECENT/ { q = 0 } q && tolower($0) ~ /flash|t1456/ { print $2; exit }'); [ -n "$q" ]; do
+    [ $n != 0 ] || say "$N.$k: flash job $q waits in blx04's line: no submit of ours until it has left the line"
+    n=$((n + 1)); [ $n -le 360 ] || { say "$N.$k: a flash job still waits in the line after 6 h: nothing submitted"; FAIL=18; exit 0; }
+    sleep 60
+  done
+  return 0
+}
 submit() {  # the submit script, and a note the moment the broker has the job
   local out rc=0 id why
   out=$($D/blx04-submit.sh "$1" 2>&1) || rc=$?
@@ -79,6 +92,7 @@ while :; do
   while [ $t -lt 30 ]; do  # one job that starts; a cancel or an expiry in the queue is no try
     t=$((t + 1)); k=$((k + 1))
     bash $D/$RUN $LABEL check "$PLAN" "$OPT" >> $D/$N.log 2>&1 || { say "$N.$k input check failed (nothing submitted): $(tail -1 $D/$N.log)"; FAIL=13; exit 0; }
+    flash_wait
     rc=0; chain_job $N.$k submit $spec < /dev/null || rc=$?
     L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
     if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
