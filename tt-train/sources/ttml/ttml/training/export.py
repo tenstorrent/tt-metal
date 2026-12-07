@@ -5,11 +5,12 @@
 """A full fine-tune's checkpoint as a HuggingFace model directory, on the host with no device: what inference serves.
 
 A full fine-tune keeps the dcp state of every weight: each ``tt`` checkpoint is that state, and an ``hf`` one holds it
-too with ``resume_state``. ``export_hf_checkpoint(checkpoint, out_dir)`` writes it as the HuggingFace model directory
-an ``hf`` checkpoint of the same step holds, file for file. The state's header records the model the run trained
-(``resume_identity``): the export builds that model's provider again with no device (the plug-ins loaded), which finds
-the HuggingFace checkpoint the run started from, whose config and tokenizer files it copies, and the layout its
-weights are written by.
+too with ``resume_state``. ``export_training_checkpoint(checkpoint, out_dir)`` writes it as the HuggingFace model
+directory an ``hf`` checkpoint of the same step holds, file for file. The state's header records the model the run
+trained (``resume_identity``): the export builds that model's provider again with no device (the plug-ins loaded),
+which finds the HuggingFace checkpoint the run started from, whose config and tokenizer files it copies, and the layout
+its weights are written by. (The per-model ``export_hf_checkpoint(ckpt_dir, config, out_dir)`` of ``ttml.models.llama``
+and the others is the lower level: any trainer's dcp state, given the model's config.)
 
     python -m ttml.training.export runs/full/ckpt-step-100 exported/model [--plugin my_bringup.ttml_plugin]
 
@@ -48,7 +49,7 @@ def _provider(identity: dict) -> Any:
     return build_model_provider(settings, plan_mesh(DeviceConfig({})))
 
 
-def export_hf_checkpoint(
+def export_training_checkpoint(
     checkpoint: str | os.PathLike,
     out_dir: str | os.PathLike,
     *,
@@ -115,7 +116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default=None)
     args = parser.parse_args(argv)
-    print(export_hf_checkpoint(args.checkpoint, args.out_dir, plugins=args.plugin, dtype=args.dtype), flush=True)
+    print(export_training_checkpoint(args.checkpoint, args.out_dir, plugins=args.plugin, dtype=args.dtype), flush=True)
     return 0
 
 

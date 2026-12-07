@@ -253,11 +253,16 @@ def from_hf(
     *fsdp*, the patterns of parameters to keep replicated (``fully_shard``'s ``replicate``), shards the model over the
     open mesh's ``"fsdp"`` axis, as ``train.py`` does: it is built as metadata, each block and then the model are
     ``fully_shard``ed, its parameters are allocated already sharded, and each weight is written into its shards from
-    the checkpoint (``ttml.distributed_checkpointing.assign_canonical``). LoRA isn't supported with it yet."""
+    the checkpoint (``ttml.distributed_checkpointing.assign_canonical``). LoRA and tensor parallel aren't supported with
+    it yet."""
     from ttml.modules import LoraModel
 
     if fsdp is not None and lora is not None:
         raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
+    if fsdp is not None and tp_strategy is not None:
+        raise ValueError(
+            "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
+        )
     spec = check_hf(
         hf_dir,
         max_sequence_length=max_sequence_length,

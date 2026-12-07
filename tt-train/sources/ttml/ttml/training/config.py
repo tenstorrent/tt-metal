@@ -246,14 +246,15 @@ def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
 
 
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
-    """``device_config``, read with ``ttml.common.config.DeviceConfig``: data parallel (``enable_ddp``) or FSDP
-    (``enable_fsdp``, with ``fsdp_replicate_params``), each with tensor parallel (``enable_tp``) or not. The parallelism
-    ttml.training doesn't run yet is refused here, before a device opens."""
+    """``device_config``, read with ``ttml.common.config.DeviceConfig``: data parallel (``enable_ddp``), with tensor
+    parallel (``enable_tp``) or not, or FSDP (``enable_fsdp``, with ``fsdp_replicate_params``). The parallelism
+    ttml.training doesn't run yet is refused here, before a device opens: FSDP with tensor parallel has no test yet."""
     from ttml.common.config import DeviceConfig
 
     device = DeviceConfig(dict(yaml_config))
     refused = {
         "device_config.enable_ddp with enable_fsdp (HSDP)": device.enable_ddp and device.enable_fsdp,
+        "device_config.enable_tp with enable_fsdp": device.enable_tp and device.enable_fsdp,
         "device_config.enable_cp": device.enable_cp,
         "device_config.enable_sp": device.enable_sp,
         "device_config.moe_axis": device.moe_axis >= 0,

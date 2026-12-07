@@ -78,8 +78,9 @@ a from-scratch model) are not read.
 layers over a tensor-parallel one (`enable_tp`). FSDP also shards every weight but those `fsdp_replicate_params`
 matches, as `train.py` does: the model is built as metadata, each block and then the model are `fully_shard`ed, and its
 weights are allocated already sharded and loaded into their shards, so no device holds the whole model. It runs full
-fine-tunes (LoRA under FSDP isn't supported yet). `enable_ddp` with `enable_fsdp` (HSDP), `enable_cp`, `enable_sp`, a
-MoE axis and multihost runs are refused before a device opens.
+fine-tunes (LoRA under FSDP isn't supported yet). `enable_ddp` with `enable_fsdp` (HSDP), `enable_tp` with
+`enable_fsdp` (no test runs it yet), `enable_cp`, `enable_sp`, a MoE axis and multihost runs are refused before a
+device opens.
 
 ## Components
 
@@ -259,7 +260,7 @@ becomes the HuggingFace directory an `hf` checkpoint of its step holds:
 python -m ttml.training.export runs/full/ckpt-step-100 exported/model   # --plugin for a model from a plug-in
 ```
 
-`ttml.training.export.export_hf_checkpoint(checkpoint, out_dir)` finds the model the run trained in the state's
+`ttml.training.export.export_training_checkpoint(checkpoint, out_dir)` finds the model the run trained in the state's
 header and builds its provider again with no device, for the HF layout and the config and tokenizer files. A LoRA
 run's becomes a PEFT adapter with
 `ttml.models.peft.export_peft_from_checkpoint(<ckpt>/state, layout, out_dir, base_model, target_modules, lora_alpha)`,

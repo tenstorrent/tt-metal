@@ -15,7 +15,7 @@ import pytest
 import ttnn
 import ttml
 from ttml.training import Training, TrainingCallback, read_config
-from ttml.training.export import export_hf_checkpoint, main
+from ttml.training.export import export_training_checkpoint, main
 
 from test_training import _config, _provider, _run, _sft
 
@@ -66,11 +66,27 @@ def test_fsdp_is_read_and_what_it_does_not_run_is_refused(hf_dir, expect_error):
                 "device_config": {"mesh_shape": [2, 2], "enable_ddp": True, "enable_fsdp": True},
             }
         )
+    with expect_error(ValueError, "doesn't run device_config.enable_tp with enable_fsdp yet"):
+        read_config(
+            {
+                **_config(hf_dir, lora=False),
+                "device_config": {"mesh_shape": [2, 2], "enable_tp": True, "enable_fsdp": True},
+            }
+        )
+
+
+def test_from_hf_refuses_fsdp_with_tensor_parallel(hf_dir, expect_error):
+    """Refused before it reads the checkpoint or touches a device: the combination has no test yet."""
+    from ttml.models import from_hf
+    from ttml.parallel import TPStrategy
+
+    with expect_error(ValueError, "FSDP with tensor parallel isn't supported yet"):
+        from_hf(hf_dir, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR, fsdp=[])
 
 
 def test_a_checkpoint_without_a_dcp_state_is_refused(tmp_path, expect_error):
     with expect_error(FileNotFoundError, "holds no complete dcp state"):
-        export_hf_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
+        export_training_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
 
 
 # ── Device ──
@@ -122,7 +138,7 @@ def test_a_tt_checkpoint_exports_as_the_hf_checkpoint_of_its_step(hf_dir, tmp_pa
         raise AssertionError("the export opened a device")
 
     monkeypatch.setattr(ttml, "open_device_mesh", no_device)
-    exported = export_hf_checkpoint(checkpoint, tmp_path / "exported")
+    exported = export_training_checkpoint(checkpoint, tmp_path / "exported")
     written, read = _tensors(checkpoint), _tensors(exported)
     assert written.keys() == read.keys() and all(np.array_equal(written[n], read[n]) for n in written)
     assert json.loads((exported / "config.json").read_text()) == json.loads((checkpoint / "config.json").read_text())
@@ -144,4 +160,4 @@ def test_a_tt_checkpoint_exports_as_the_hf_checkpoint_of_its_step(hf_dir, tmp_pa
 def test_a_lora_runs_checkpoint_is_refused(hf_dir, tmp_path, expect_error):
     _run(Training(dataset=_provider()), _config(hf_dir, tmp_path, fmt="tt", max_steps=1))
     with expect_error(ValueError, "is a LoRA run's: its state holds the adapters, not the model"):
-        export_hf_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
+        export_training_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
