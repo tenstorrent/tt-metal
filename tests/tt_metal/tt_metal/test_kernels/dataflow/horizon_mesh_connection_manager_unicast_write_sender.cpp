@@ -10,8 +10,7 @@
 //   dst_l1_addr_a_1, dst_l1_addr_b_1,
 //   chunk_size_a, total_size, noc_pkt_type, with_state
 //
-// ConnectionManager RT args (indices 11-24):
-//   Appended by host via append_routing_plane_connection_manager_rt_args (2 slots).
+// ConnectionManager: opened from Metal 2.0 FabricConnectionBinding (accessor: fabric::conn).
 
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
@@ -34,8 +33,7 @@ void kernel_main() {
     const uint32_t noc_pkt_type = get_arg(args::noc_pkt_type);
     const uint32_t with_state = get_arg(args::with_state);
 
-    std::size_t cm_arg_idx = 11;
-    auto cm = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_args(cm_arg_idx, 2);
+    auto cm = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_binding(fabric::conn);
     PacketHeaderPool::allocate_header_n(1);  // route_id 0
     PacketHeaderPool::allocate_header_n(1);  // route_id 1
 
