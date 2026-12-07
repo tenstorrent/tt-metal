@@ -17,9 +17,9 @@ Numerics: NOT bit-exact with the stock chain (ttsim, oc6 kernels: PCC 1.0, max a
 the stock rms_norm keeps bf16 intermediates, the fused one fp32; the stock RoPE rounds lat * C to bf16 before the addcmul). Against float64 the
 fused output is never further off than the stock one (max abs 0.016 .. 0.031 vs 0.031 .. 0.047). Accuracy gate: see
 dsv4-logs/program/decode_fusion/INTEGRATION_oc_eg_kc.md.
-DSV41_FUSE_OWNER_CMP_EXACT=1 (with DSV41_FUSE_OWNER_CMP=1; ttsim case variant ok_x, not run yet): the bit-exact form. A 17th core runs the
-stock rms_norm in a 16-bit DST (tt/fused_norm16.py); the pooled addcmul / typecast and the RoPE multiply / addcmul round as the stock ops
-(OC_EXACT in oc16_*.cpp). No norm core in the grid: stock chain.
+DSV41_FUSE_OWNER_CMP_EXACT=1 (with DSV41_FUSE_OWNER_CMP=1; ttsim case variant ok_x): the bit-exact form, at every SUPPORTED shape on ttsim
+and on one chip. A 17th core runs the stock rms_norm in a 16-bit DST (tt/fused_norm16.py); the pooled addcmul / typecast and the RoPE
+multiply / addcmul round as the stock ops (OC_EXACT in oc16_*.cpp). No norm core in the grid: stock chain.
 
 Covers the served (U, n) of B=4 / 8 / 16 at k = 3 / 5 (``SUPPORTED``, each one ttsim-run); anything else, the RoPE flags that change the stock
 ``_rope_rows`` maths, or tensors in another layout fall back to the stock chain (logged once per reason).

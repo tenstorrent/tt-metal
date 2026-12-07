@@ -55,6 +55,23 @@
 #define OCZ(n)
 #endif
 
+#if defined(OC_EXACT) && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+// The stock bf16 addcmul (ckernel_sfpu_addcmul.h, fp32_dest_acc_en = false) rounds with SFPSTOCHRND nearest, which
+// takes ties away from zero; the typecast's RNE differs from it on exact bf16 midpoints.
+template <int ITERATIONS>
+inline void oc_round_bf16_nearest() {
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat v = sfpi::dst_reg[0];
+        // through a vFloat: a vFloat16b store is the 16-bit SFPSTORE, wrong for the fp32 DEST
+        v = sfpi::convert<sfpi::vFloat16b>(v, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = v;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 namespace {
 constexpr uint32_t CB_A = 0, CB_CS = 1, CB_X = 2, CB_SQ = 3, CB_E = 4, CB_PART = 5, CB_ZP = 6, CB_GAM = 7, CB_LAT = 8,
                    CB_C = 9, CB_S = 10, CB_P = 11, CB_PRE = 15, CB_OUT = 16, CB_I = 17, CB_R = 18;
@@ -98,6 +115,10 @@ constexpr uint32_t ONE_F32 = 0x3F800000u;  // the addcmul value 1.0
 ALWI void rne_bf16(uint32_t dst) {         // the stock typecast fp32 -> bf16 (SFPU RNE), the value kept in the fp32 DST
     typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Float16_b>();
     typecast_tile<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Float16_b>(dst);
+}
+ALWI void addcmul_round_bf16(uint32_t dst) {  // the value kept in the fp32 DST
+    MATH((SFPU_UNARY_INIT(unused)));          // plain SFPU address modes (the typecast init programs its own fast path)
+    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, oc_round_bf16_nearest, (8), dst, VM)));
 }
 #endif
 
@@ -324,7 +345,7 @@ void kernel_main() {
         ld(CB_S, 0, 1);
         addcmul_tile_init();
         addcmul_tile<DataFormat::Float32>(0, 2, 1, 0, ONE_F32);  // a + (1 * m) * S
-        rne_bf16(0);
+        addcmul_round_bf16(0);
     }  // j < 14: the stock m = 0 tile gives a + 0 * S = a (a is never -0 after the 0 * x rule)
 #else
     OC_MUL(0, 1, 0);  // lat * C

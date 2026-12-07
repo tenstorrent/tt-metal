@@ -13,9 +13,9 @@ Fused (tt/decfuse_kernels/kc_{reader,compute,writer}.cpp, the ttsim bench kernel
 Numerics: NOT bit-exact with the stock chain (ttsim: PCC 1.0, max abs diff 0.031 on 335 .. 1662 of 512 .. 3072 values; the stock rms_norm keeps
 bf16 intermediates, the fused one fp32; vs float64 fused 0.016 .. 0.031, stock 0.031 .. 0.047, never worse per shape). Accuracy gate:
 dsv4-logs/program/decode_fusion/INTEGRATION_oc_eg_kc.md.
-DSV41_FUSE_KEY_CHAIN_EXACT=1 (with DSV41_FUSE_KEY_CHAIN=1; ttsim case variant ok_x, not run yet): the bit-exact form. A 5th core runs the stock
-rms_norm in a 16-bit DST (tt/fused_norm16.py) and the RoPE multiply / addcmul round as the stock ops (KC_EXACT in kc_*.cpp). No norm core in
-the grid: stock chain.
+DSV41_FUSE_KEY_CHAIN_EXACT=1 (with DSV41_FUSE_KEY_CHAIN=1; ttsim case variant ok_x): the bit-exact form, at every SUPPORTED shape on ttsim
+and on one chip. A 5th core runs the stock rms_norm in a 16-bit DST (tt/fused_norm16.py) and the RoPE multiply / addcmul round as the
+stock ops (KC_EXACT in kc_*.cpp). No norm core in the grid: stock chain.
 
 Covers R in ``SUPPORTED`` (B=4 / 8 / 16 at k = 3 / 5, each one ttsim-run); anything else or tensors in another layout fall back to the stock
 chain (logged once per reason).
