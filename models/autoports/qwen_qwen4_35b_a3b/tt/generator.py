@@ -621,6 +621,7 @@ class Qwen4Generator:
         rings = st.ple_rings
         xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
         top = self.ds
+        logger.info(f"QWEN4_BUCKET_PLAIN_BELOW={int(os.environ.get('QWEN4_BUCKET_INVARIANT_MIN', '4'))}")
         # QWEN4_BUCKET_KEEP_SYNC=1 (old): the lanes' sync block stays resident, shared by every stack's programs; it broke
         # the B >= 16 stacks' restore (probe_park: B 16 park + restore FAIL with it, OK without). Default: every stack
         # parks its own sync blocks (saved and restored with their counters; far_sync gives a stack built while another
@@ -635,9 +636,11 @@ class Qwen4Generator:
                 t0 = time.time()
                 # QWEN4_BUCKET_ENV="K=V,...": build-time switches for the smaller stacks only (e.g. QMK_XP_IDDEAL=1)
                 extra = dict(kv.split("=", 1) for kv in os.environ.get("QWEN4_BUCKET_ENV", "").split(",") if "=" in kv)
-                # QWEN4_BUCKET_INVARIANT_MIN=k: stacks below k are built plain (their own fastest sums; not bitwise to
-                # the larger stacks), e.g. 2: a plain B 1 stack
-                inv_min = int(os.environ.get("QWEN4_BUCKET_INVARIANT_MIN", "1"))
+                # QWEN4_BUCKET_INVARIANT_MIN=k (default 4): stacks below k are built plain (their own fastest sums; not
+                # bitwise to the larger stacks). bk_plain (B 8 generator, one active row): invariance costs B 1 6.68 vs
+                # 5.98 ms, B 2 7.42 vs 7.03, B 4 / 8 nothing (IDDEAL is their default anyway). User decision: evals are
+                # the hard limit, so invariance stays only where it is free (1: every stack invariant, as before)
+                inv_min = int(os.environ.get("QWEN4_BUCKET_INVARIANT_MIN", "4"))
                 if os.environ.get("QWEN4_BUCKET_INVARIANT", "1") == "1" and bk >= inv_min:
                     # every row's sums in the order of the B >= 4 stacks (bk_t5: B 1 / 2 / 4 logits bitwise equal to
                     # B 8's): MoE experts dealt by id (IDDEAL, default for B > 1 only), GR / PLE glue at RB >= 4 and
