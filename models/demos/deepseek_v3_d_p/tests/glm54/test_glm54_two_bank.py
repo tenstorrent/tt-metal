@@ -75,6 +75,7 @@ NUM_SLOTS = 2
 SCALE_FAULTS = (1.03125, 0.96875)
 SCALE_REPORTED = 1.0078125
 SENTINEL = 0xFFFFFFFF
+RING_SENTINEL_BYTE = 0xFF  # every ring byte: NaN in bf16 and in the FP8 scales
 
 # (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
 SCHEDULES = {
@@ -390,6 +391,31 @@ class _Stage:
         nat[:, blockcyclic_positions(self.shape[0] * self.shape[1], CHUNK, flat.shape[1])] = flat
         return nat.view(NUM_SLOTS, len(LOOP_LAYERS), self.capacity, -1)
 
+    def fill_rings(self, byte: int) -> None:
+        """Overwrite every slot's window ring rows (natural positions >= RING_BASE, every layer) with ``byte``; bank A
+        is kept. The inverse of striped_cache_to_host: stripe s*tp + t goes back to chip (s, t)."""
+        storage = self.cache.storage
+        flat = striped_cache_to_host(storage, self.mesh, self.sp_axis)  # [slots*layers, CAPACITY, row], stripe order
+        ring = blockcyclic_positions(self.shape[0] * self.shape[1], CHUNK, flat.shape[1]) >= RING_BASE
+        flat = flat.contiguous()
+        flat.view(torch.uint8)[:, ring] = byte
+        sp, tp = self.shape[self.sp_axis], self.shape[self.tp_axis]
+        rows = flat.shape[1] // (sp * tp)
+        stripes = flat.view(flat.shape[0], sp, tp, rows, -1)  # stripe s*tp + t at [:, s, t]
+        host = stripes.permute(0, 2, 1, 3, 4).reshape(flat.shape[0], tp, sp * rows, -1)  # chip (s, t) at [:, t, s]
+        dims = [0, 0]
+        dims[self.sp_axis], dims[self.tp_axis] = 2, 1
+        src = ttnn.from_torch(
+            host,
+            device=self.mesh,
+            dtype=storage.dtype,
+            layout=storage.layout,
+            memory_config=storage.memory_config(),
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=self.shape, dims=tuple(dims)),
+        )
+        ttnn.copy(src, storage)
+        ttnn.deallocate(src)
+
     def logical(self, physical: torch.Tensor) -> torch.Tensor:
         """Physical cache rows [..., row] -> logical bf16 [..., 576]."""
         return self.cache.unpack_host(physical).to(torch.bfloat16)
@@ -610,10 +636,15 @@ def test_two_bank_traced(mesh_device, window_format):
     interleaved two-slot schedule: ring writes, index list, push slot and plan start all follow the metadata. Eager
     and traced passes run the same schedule from the same state (pass 1 rewrites bank A identically and every chunk
     rewrites the ring rows it reads before the next chunk of its slot), so every output matches and, after the last
-    chunk, the whole cache (both slots' bank A and window rings) equals the cache the eager pass left."""
+    chunk, the whole cache (both slots' bank A and window rings) equals the cache the eager pass left. Both passes start
+    with every ring row set to a sentinel (NaN bytes), so a replay that skips a ring write leaves the sentinel and
+    differs from eager, and a row that reads a ring row its chunk did not write turns NaN and fails the comparison."""
     stage = _Stage(mesh_device, window_format)
     L = LOOP_LAYERS[0]
     schedule = SCHEDULES["two_slots"]
+    ring = torch.zeros(stage.capacity, dtype=torch.bool)
+    ring[RING_BASE:] = True
+    stage.fill_rings(RING_SENTINEL_BYTE)
     eager = []
     for slot, start, end in schedule:
         sets = stage.pass1_chunk(slot, start, end)
@@ -622,7 +653,7 @@ def test_two_bank_traced(mesh_device, window_format):
         eager.append(stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets, hidden, metadata), start))
     ttnn.synchronize_device(mesh_device)
     eager_cache = _byte_rows(stage.cache_natural())
-    assert eager_cache.any(), "the eager schedule left the cache empty"
+    assert (eager_cache[:, :, ring] != RING_SENTINEL_BYTE).any(), "the eager schedule wrote no ring row"
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]
     p_meta = [_scalar(mesh_device, v) for v in (slot0, start0, end0)]
@@ -634,6 +665,10 @@ def test_two_bank_traced(mesh_device, window_format):
     out = stage.pass2_forward(L, None, None, None, p_sets, p_hidden, p_meta)
     ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     ttnn.synchronize_device(mesh_device)
+    stage.fill_rings(RING_SENTINEL_BYTE)  # the warm-up and capture forwards wrote ring rows: reset them
+    filled = _byte_rows(stage.cache_natural())
+    assert (filled[:, :, ring] == RING_SENTINEL_BYTE).all(), "the ring rows were not reset to the sentinel"
+    assert torch.equal(filled[:, :, ~ring], eager_cache[:, :, ~ring]), "resetting the rings changed bank A"
     try:
         for k, (slot, start, end) in enumerate(schedule):
             for src, dst in zip(stage.pass1_chunk(slot, start, end), p_sets):
