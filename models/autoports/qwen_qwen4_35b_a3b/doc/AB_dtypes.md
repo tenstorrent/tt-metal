@@ -111,3 +111,44 @@ fits, with a thin margin; the served pool must be re-measured (tools/dram_measur
 
   B 1: +14 us = the 4 rows' bf16 decode on the one data mover serving the single user (the PLE stage is on the step's
   critical path at B 1); at B >= 8 it is hidden in the run-to-run noise.
+
+## Item 1 verdict
+
+Long texts on CPU (p05t05, paired, same run): long2 (n 1555) KL -0.0036 [-0.0142, +0.0045], p95 -0.043 [-0.209,
++0.119], top-1 +0.06 [-0.89, +1.08] pt; model-written (n 1300) KL -0.0001 [-0.0008, +0.0006], top-1 +0.00 [-0.85,
++0.84]. long3 and the short-text rerun were lost when p05t05 stopped accepting SSH (~15:40Z); the CPU short-text
+logits went down with p05t01. CPU study jobs on shared hosts were stopped (they may have caused both outages: ~35 GB
+RSS, 8 threads).
+
+Device A/B (replaces the CPU rerun; dt_ple_acc / dt_ple_acc2, 16:19-16:45Z): served generator path, B 1,
+teacher-forced, every logit, QWEN4_PLE_FMT=bf16 (c6a9408ab4d) vs bfp8 (165b9d703ed; the two differ only in the bfp8
+path), cases reasoning, code, agentic (from the first assistant token), long, long2, long3, both against the fp32
+reference (/home/ubuntu/bringup/ref/accuracy_tt/dtypes_12071619). Paired bfp8 - bf16, block 32, 1000 resamples:
+
+| pool | n | KL mean bf16 -> bfp8, d [95%] | KL p95 d [95%] (bound) | top-1 bf16 -> bfp8, d [95%] |
+|---|---|---|---|---|
+| ALL | 9083 | 0.00978 -> 0.00992, +0.00014 [-0.00066, +0.00089] | +0.00064 [-0.00250, +0.00387] (0.00402) | 97.42 -> 97.25, -0.18 [-0.47, +0.10] |
+| model-written | 9060 | +0.00014 [-0.00066, +0.00089] | +0.00107 [-0.00240, +0.00402] (0.00397) | -0.18 [-0.48, +0.10] |
+| reasoning | 2324 | +0.00086 [-0.00020, +0.00240] | -0.0005 [-0.0040, +0.0062] | -0.69 [-1.33, -0.09] |
+| code | 3289 | -0.00012 [-0.00188, +0.00190] | +0.0026 [-0.0045, +0.0125] | +0.09 [-0.24, +0.43] |
+| agentic | 570 | -0.00113 [-0.00260, +0.00051] | -0.0037 [-0.0233, +0.0173] | -0.53 [-1.40, +0.53] |
+| long | 300 | -0.00269 [-0.00440, -0.00091] | -0.0123 [-0.0212, +0.0016] | -1.00 [-2.33, +0.31] |
+| long2 | 1300 | -0.00009 [-0.00078, +0.00061] | -0.0036 [-0.0080, +0.0023] | +0.46 [-0.39, +1.37] |
+| long3 | 1300 | +0.00091 [+0.00002, +0.00181] | +0.0021 [-0.0047, +0.0082] | -0.23 [-0.99, +0.47] |
+
+By position bucket the 32K-65K bucket (n 2897) is +0.0001 [-0.0005, +0.0006] KL, top-1 +0.00 [-0.52, +0.49] pt.
+Block 128 check: reasoning top-1 [-1.33, +0.00], long3 KL [-0.0001, +0.0020] (both touch 0).
+tools/accuracy_gate.py (unchanged bounds, vs v1b): every row of the bfp8 run is ok, the same rows as the bf16 run; the
+only DEFECT in both is the known `long` alone row (n 299; the pooled long + long2 + long3 row is ok).
+
+Against the rule: (a) passes (KL upper +0.0009 <= 0.005); (c) passes (-0.47 / -0.48 >= -0.5); (b) ALL passes
+(0.00387 <= 0.00402), model-written FAILS by 0.00005 (0.00402 > 0.00397); (d) FAILS on two texts: reasoning top-1
+-0.69 [-1.33, -0.09] pt and long3 KL +0.0009 [+0.00002, +0.0018] (both marginal; at block 128 both touch 0; 12
+per-text intervals were tested with no multiplicity correction, so one or two excluding 0 by chance is likely, but
+the rule as stated does not allow for that and is not loosened here). The CPU emulation (weights only) passed every
+criterion it could be scored on, ALL-pool p95 being inconclusive.
+
+Verdict by the rule: NOT ACCEPTED (marginal). The measured cost, if bfp8 is taken anyway for 1M (a decision for the
+lead / user as an accuracy-for-memory trade, accuracy skill "Changes"): top-1 -0.18 pt [-0.47, +0.10] and KL +1.4%
+[-7%, +9%] on the served path at B 1; all accuracy-gate rows within bounds; decode step +14 us at B 1, none at B 8 / 16;
+frees 4.80 GB per chip.
