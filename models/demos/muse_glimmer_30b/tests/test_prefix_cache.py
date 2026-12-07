@@ -4,8 +4,6 @@
 
 """Host-only tests of the prefix-cache bookkeeping: CPU mirrors of the ring and block-table logic (no device)."""
 
-import random
-
 import torch
 
 from models.demos.muse_glimmer_30b.tt import prefix_cache as pc
@@ -141,18 +139,22 @@ def test_resume_bucket_caps_to_rope_tables(expect_error):
 def test_ring_snapshot_restore_resume_reproduces_the_window_over_many_turns():
     """The claim behind the design: a ring copied at the end of a prefill holds [s - 2048, s) at the resume position
     s = floor(P / 256) * 256, for any P, and stays right after the resumed prefill and another snapshot."""
-    rng = random.Random(7)
+    gen = torch.Generator().manual_seed(7)
+
+    def randrange(lo, hi):  # test input generation only
+        return int(torch.randint(lo, hi, (1,), generator=gen))
+
     n_rings = 6
     cache = torch.full((n_rings * RING_BLOCKS, BLOCK), -2, dtype=torch.int64)
     live, retained = 0, 4
     # turn 0: from scratch
-    P = rng.randrange(300, 9000)
+    P = randrange(300, 9000)
     _prefill_into_ring(cache, live, 0, P)
     for _ in range(40):
         s = P // 256 * 256
         _copy_ring(cache, live, retained)  # snapshot at the end of the prefill
         # the live ring is then overwritten by decode of up to ~200 tokens (positions P ..)
-        for pos in range(P, P + rng.randrange(0, 200)):
+        for pos in range(P, P + randrange(0, 200)):
             cache[live * RING_BLOCKS + (pos // BLOCK) % RING_BLOCKS, pos % BLOCK] = pos
         # next turn resumes from the snapshot into a different live ring
         live = 1 - live
@@ -160,7 +162,7 @@ def test_ring_snapshot_restore_resume_reproduces_the_window_over_many_turns():
         segs = pc.history_segments(s, WINDOW, BLOCK, RING_BLOCKS, ring=live)
         hist = _gather(cache, segs)
         assert hist.tolist() == list(range(s - min(WINDOW, s), s)), (P, s)
-        m = rng.randrange(1, 12_000)
+        m = randrange(1, 12_000)
         _prefill_into_ring(cache, live, s, m)
         P = s + m
         # the new ring must hold the window of the new boundary
