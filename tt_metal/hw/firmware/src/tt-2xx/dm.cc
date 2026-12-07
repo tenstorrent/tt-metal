@@ -564,6 +564,12 @@ extern "C" uint32_t _start1() {
                 // Land the resets before DONE is reported.
                 asm volatile("fence w, w" ::: "memory");
                 g_remapper_configurator.reset_pair_high_watermark();
+#if defined(NOC_API_V1)
+                // The v1 command buffers are shared by every DM, and plain reads and writes reuse the transaction id
+                // left on them. With all DMs done, put back the 0 that firmware set at boot.
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, 0 /*trid*/);
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_WR_CMD_BUF, 0 /*trid*/);
+#endif
             }
 
             // Signal host/dispatcher completion after the DM0-FW zone above has finalized, so DM0's markers
