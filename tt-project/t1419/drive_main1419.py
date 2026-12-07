@@ -149,6 +149,166 @@ def _host():
     return {"load1": os.getloadavg()[0], "mem_available_mb": mem.get("MemAvailable"), "mem_free_mb": mem.get("MemFree")}
 
 
+# ---- the folded transformer weights on disk (task 1419) ------------------------------------------------------------
+# Jobs 458 and 460 spent 226 s of their 570 on the torch read of the base shards and the adapter fold, then 150 s on
+# the conversion, and rendered nothing. The fold is CPU work: test_t1419_fold (T1419_MERGE=1 runm1419.sh) runs the
+# tree's own `_read_safetensors` with no device and writes its product as safetensors shards under $T1419_FOLD/<id>;
+# a job whose tree folds with the same code and inputs (_fold_id) reads them back in place of the fold.
+
+FOLD = os.environ.get("T1419_FOLD", "")
+fold_rec = {}
+
+
+def _fold_id():
+    import inspect
+
+    import torch
+
+    from models.tt_dit.experimental.lora import h3_adapter_loader
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
+
+    src = [
+        inspect.getsource(f)
+        for f in (pm.MiniMaxH3Pipeline._read_safetensors, pt.MiniMaxH3TurboPipeline._read_safetensors, pt.MiniMaxH3TurboPipeline._add_delta, pt._round_bf16_stochastic)
+    ]
+    src += [Path(h3_adapter_loader.__file__).read_text(), repr(pt.HYPERFLOW_HOST_PREFIXES)]
+    wd = Path(weights_dir("transformer", "text_encoder", "vae", "audio_vae")) / "transformer"
+    index = wd / "diffusion_pytorch_model.safetensors.index.json"
+    shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
+    return {
+        "code": hashlib.sha256("\n".join(src).encode()).hexdigest(),
+        "torch": torch.__version__,
+        "lora": [Path(M["lora"]).name, pt._file_digest(Path(M["lora"]))],
+        "lora_strength": 1.0,
+        "base": hashlib.sha256(index.read_bytes() + json.dumps([[x, (wd / x).stat().st_size] for x in shards]).encode()).hexdigest(),
+    }
+
+
+def _fold_dir(ident):
+    return Path(FOLD) / hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _fold_write(state, ident, extra):
+    from safetensors.torch import save_file
+
+    d = _fold_dir(ident)
+    d.mkdir(parents=True, exist_ok=True)
+    shards, cur, size, total = [], {}, 0, 0
+
+    def flush():
+        nonlocal cur, size
+        if not cur:
+            return
+        name = f"fold-{len(shards):03d}.safetensors"
+        tmp = d / f".part-{os.getpid()}-{name}"
+        save_file(cur, str(tmp))
+        os.replace(tmp, d / name)
+        shards.append({"file": name, "keys": list(cur), "bytes": size})
+        cur, size = {}, 0
+
+    for k in list(state):
+        t = state.pop(k).contiguous()
+        n = t.numel() * t.element_size()
+        if cur and size + n > (2 << 30):
+            flush()
+        cur[k] = t
+        size += n
+        total += n
+    flush()
+    index = {"id": ident, "tensors": sum(len(x["keys"]) for x in shards), "bytes": total, **extra, "shards": shards}
+    tmp = d / f".part-{os.getpid()}-index.json"
+    tmp.write_text(json.dumps(index))
+    os.replace(tmp, d / "index.json")
+    return index
+
+
+def _fold_read():
+    """The folded state dict of this tree's code and inputs from $T1419_FOLD, or None when it is not there."""
+    if not FOLD:
+        return None
+    ident = _fold_id()
+    d = _fold_dir(ident)
+    if not (d / "index.json").is_file():
+        logger.info(f"T1419 fold: none at '{d}' for {json.dumps(ident)}")
+        return None
+    from safetensors.torch import load_file
+
+    index = json.loads((d / "index.json").read_text())
+    assert index["id"] == ident, f"{d}: folded for {index['id']}"
+    t0 = time.perf_counter()
+    state = {}
+    for x in index["shards"]:
+        part = load_file(str(d / x["file"]))
+        assert set(part) == set(x["keys"]), f"{d / x['file']}: keys differ from the index"
+        for k in x["keys"]:
+            state[k] = part[k]
+    assert len(state) == index["tensors"], f"{d}: {len(state)} tensors, the index names {index['tensors']}"
+    fold_rec.update(dir=str(d), tensors=len(state), gb=round(index["bytes"] / 1e9, 1), read_s=round(time.perf_counter() - t0, 1), merged=index.get("merged"))
+    logger.info(f"T1419 fold read: {json.dumps(fold_rec)} ({_left():.0f} s left)")
+    return state
+
+
+def test_t1419_fold():
+    """CPU only: the tree's own fold of the adapter into the base transformer, written under $T1419_FOLD."""
+    if os.environ.get("T1419_MERGE") != "1" or not FOLD:
+        pytest.skip("only under T1419_MERGE=1 with T1419_FOLD set")
+    ident = _fold_id()
+    d = _fold_dir(ident)
+    logger.info(f"T1419 fold: tree {TREE}, id {json.dumps(ident)}, dir '{d}'")
+    if (d / "index.json").is_file():
+        logger.info(f"T1419 fold: already there: {(d / 'index.json').read_text()[:400]}")
+        return
+    seen, times = [], {}
+
+    class _Stop(Exception):
+        pass
+
+    def base_init(self, *, mesh_device=None, weights_dir, task="t2va", vsa_config=None, **kw):
+        # only what `_read_safetensors` reads, set as main's constructor sets it; no device, no model built
+        self.mesh_device, self.vsa_config, self.weights_dir, self.task = None, vsa_config, Path(weights_dir), task
+        self.transformer_subfolder = "transformer_ref" if task == "ref2va" else "transformer"
+        seen.append(self)
+        raise _Stop
+
+    base_read = pm.MiniMaxH3Pipeline._read_safetensors
+
+    def timed_read(self, subfolder):
+        t = time.perf_counter()
+        out = base_read(self, subfolder)
+        times["read_s"] = round(time.perf_counter() - t, 1)
+        return out
+
+    orig_init = pm.MiniMaxH3Pipeline.__init__
+    pm.MiniMaxH3Pipeline.__init__ = base_init
+    pm.MiniMaxH3Pipeline._read_safetensors = timed_read
+    try:
+        try:
+            MiniMaxH3TurboPipeline(
+                mesh_device=None,
+                weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+                task="t2va",
+                lora_path=M["lora"],
+                lora_strength=1.0,
+                video_shift=M["video_shift"],
+                audio_shift=M["audio_shift"],
+            )
+        except _Stop:
+            pass
+        pipe = seen[0]
+        assert pipe.hyperflow is not None and pipe.vsa_config is None, (pipe.hyperflow, pipe.vsa_config)
+        t0 = time.perf_counter()
+        state = pipe._read_safetensors(pipe.transformer_subfolder)
+        times["fold_s"] = round(time.perf_counter() - t0 - times["read_s"], 1)
+    finally:
+        pm.MiniMaxH3Pipeline.__init__ = orig_init
+        pm.MiniMaxH3Pipeline._read_safetensors = base_read
+    merged = {"targets": pipe.merged_targets, "dense": pipe.merged_dense, "sets": pipe.merged_sets}
+    logger.info(f"T1419 fold: read and folded {len(state)} tensors: {json.dumps(times | merged)}")
+    t0 = time.perf_counter()
+    index = _fold_write(state, ident, {"tree": TREE, "sha": os.environ.get("T1205_SHA"), "merged": merged, **times})
+    logger.info(f"T1419 fold written: {index['tensors']} tensors, {index['bytes'] / 1e9:.1f} GB in {len(index['shards'])} shards, {time.perf_counter() - t0:.0f} s, '{d}'")
+
+
 # ---- the load: main's own paths, nothing large written ------------------------------------------------------------
 
 loads = []
@@ -179,8 +339,18 @@ def _load_model(tt_model, *, model_name, subfolder, parallel_config, mesh_shape,
     t0 = time.perf_counter()
     leaf = not on_disk and kind == "transformer" and cache_dir is not None and os.environ.get("T1419_LEAF", "1") != "0"
     logger.info(f"T1205 main load '{subfolder}': {'from its leaf' if on_disk else 'converted in memory, ' + ('its leaf written after' if leaf else 'no leaf written')} ({_left():.0f} s left)")
+    if kind == "transformer" and not on_disk:
+
+        def folded(orig=get_torch_state_dict):
+            state = _fold_read()
+            return orig() if state is None else state
+
+        kw["get_torch_state_dict"] = folded
     out = _orig_load_model(tt_model, **(kw if on_disk else kw | {"create_cache": False}))
     rec = {"kind": "load_model", "subfolder": subfolder, "cache_dir": str(cache_dir), "from_leaf": on_disk, "seconds": round(time.perf_counter() - t0, 1)}
+    if kind == "transformer" and fold_rec:
+        rec["fold"] = dict(fold_rec)
+        leaf = False  # the time goes to the clips: with the fold on disk a load fits beside them
     if leaf:
         rec["leaf"] = _save_leaf(tt_model, cache_dir)
     loads.append(rec)
