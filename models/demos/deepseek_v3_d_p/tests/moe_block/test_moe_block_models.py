@@ -413,7 +413,9 @@ BLOCK_US = {
     "kimi_k3-xy4-sp1-5120": (695.5, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (693.8, 209.0, 2432.6, 219.0),
     "kimi_k3_1-xy4-sp1-2560": (394.5, 115.4, 2308.5, 126.4),
-    "mistral_large_4-4x4-sp0-2560": (284.0, 143.2, 1287.4, 63.5),  # (the mean of two local runs)
+    # (Mistral Large 4: local runs on a 4x4 tray half; 2560's moe_tail measured 63-70 us in six runs and 85.7 in one)
+    "mistral_large_4-4x4-sp0-2560": (284.0, 143.2, 1287.4, 63.5),
+    "mistral_large_4-4x4-sp0-5120": (542.4, 245.6, 1723.9, 93.3),  # (the mean of four runs)
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
