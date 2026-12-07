@@ -144,6 +144,14 @@ void kernel_main() {
         for (uint32_t c = 0; c < head_tiles; ++c) {
             copy_tile_row(raw_key_l1 + c * tile_bytes, lane, ring_l1 + c * tile_bytes, slot, true);
         }
+        {  // audit F5 (read-back hardening): the RISC stores above are not ordered against push_back's CB-counter MMIO
+           // write by themselves; load the last stored element back and consume it in a real instruction so every store
+           // has landed before the compute sees the page
+            const CoreLocalMem<const volatile uint16_t> last(
+                ring_l1 + (head_tiles - 1) * tile_bytes + tile_rows::chunk_offset(slot, 1));
+            uint32_t readback = last[15];
+            asm volatile("mv %0, %0" : "+r"(readback)::"memory");
+        }
         CircularBuffer(cb_ring).push_back(head_tiles);
     }
 }
