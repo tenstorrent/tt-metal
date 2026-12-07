@@ -7,17 +7,22 @@
 # today's cache (dit_cache_1115), so the earlier tree writes nothing into the caches other jobs use. The
 # transformer's weights load as a cache hit or the job fails (drive_old1424.py).
 # Labels: T1115 = ltx-rt 6796f8d2b3e8, the last first-parent commit of 11-15 (19:55 PST).
+#   B11 = the same python tree on the oldest whole ttnn build still kept on blx04 (task #764's, of 11-26 PST).
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
 case $LABEL in
   T1115) SHA=6796f8d2b3e84f3a32e8d7f91db65ad39496d0b3 ;;
+  B11) SHA=6796f8d2b3e84f3a32e8d7f91db65ad39496d0b3 ;;  # the same python tree on the ttnn build kept from 11-26
   *) echo "T1424_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1424; D=$P/t1424
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1424_INPUT task 1140's build is not finished clean"; exit 3; }
+# B11: this task's reflink copy (b11/tree, no .git) of kept worktree t764, ltx-rt of 11-26 18:46 PST plus 4 commits
+# (head dd353bb06b04), built 11-26 20:18 PST, with a kernel cache of its own; worktree t764 itself is only read.
+[ $LABEL != B11 ] || { B=$R/b11/tree; BUILD=$(cat $R/b11/COMMIT.build 2>/dev/null); JIT=$R/jit-b11; }
 W=$R/tree-${SHA:0:12}
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1424_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ "$want" = "$SHA" ] || { echo "T1424_INPUT no tree copy of $SHA at $W"; exit 3; }
