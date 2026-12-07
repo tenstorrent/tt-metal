@@ -60,7 +60,7 @@ What binds is the DRAM / NoC-endpoint side. The ablation measured read-only (wri
 
 Next to try: per-core DRAM endpoint selection, so writes from different cores use different NoC ports of a bank, if the accessor ever exposes one. It was not tried here because the interleaved TensorAccessor fixes one endpoint per bank per NoC, and changing that is outside this op.
 
-### [ ] Refinement W1 — g6_split answers every ttnn.split call itself
+### [ ] Refinement 2 — g6_split answers every ttnn.split call itself
 
 **Type**: feature
 
