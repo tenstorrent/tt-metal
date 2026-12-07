@@ -9,6 +9,16 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
+## Run 5195 (06:02-06:15 PST 12-07, deep wake by a task update with no new text): state check only
+- No new update text reached this run (the three newest are 03:30, 03:50 and 04:30 PST, all handled by runs 5165-5180).
+- Read at 06:04 PST (one capped ssh per box): seed 42 on yyz2-d30u08 6 kept, forward 7 at block 12/50 (36 s a block
+  alone), last forward due about 06:56 PST; seed 43 on yyz2-d35u02 4 kept, forward 5 at block 16/50 (60 s a block
+  paired); seed 44 on yyz2-d35u02 3 kept, forward 4 at block 48/50, forward 5 due about 06:55 PST, so the mover
+  should take it over with 5 kept. Mover (pid 142286) and the three watchers alive (state files written 05:59-06:03 PST);
+  memory available 372 GB on yyz2-d30u08, 238 GB on yyz2-d35u02.
+- Estimates unchanged: rows of seed 42 about 07:20 PST, seed 43 about 08:40-09:05 PST, seed 44 about 09:00-09:25 PST.
+- Nothing judged: no clip has ended. Next step unchanged (section below).
+
 ## Run 5180 (05:07-05:35 PST 12-07, deep wake): the move of seed 44 is automated, the probe follows it
 Coordinator's decision of 04:30 PST: one render per host. When seed 42's last forward is kept on yyz2-d30u08
 (about 06:55 PST, estimate), seed 44 leaves yyz2-d35u02 for yyz2-d30u08 and seed 43 runs alone on yyz2-d35u02.
