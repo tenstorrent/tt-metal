@@ -21,6 +21,12 @@
 #include "api/dataflow/dfb_binding_token.h"
 #include "experimental/kernel_args.h"
 #include "swiglu_sfpu.hpp"
+#ifdef SWIGLU_OAI
+// gpt-oss's clamped SwiGLU (alpha 1.702, limit 7); runs on the MATH or the PACK thread
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
+#define SWIGLU_TILE_INIT() ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()
+#define SWIGLU_TILE(gate, up, out) ckernel::llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(gate, up, out)
+#endif
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 // Quasar: the packer's destination buffer descriptor (BFD) is baked in by the last PACK init;
@@ -119,10 +125,15 @@ void swiglu_block(
             copy_tile(in_dfb, gate_tile_id, GATE_DST);
             copy_tile(in_dfb, up_tile_id, UP_DST);
 #endif
+#ifdef SWIGLU_OAI
+            MATH((SWIGLU_TILE_INIT()));
+            MATH((SWIGLU_TILE(GATE_DST, UP_DST, GATE_DST)));
+#else
             silu_tile_init();
             silu_tile(GATE_DST);
             mul_binary_tile_init();
             mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
+#endif
             tile_regs_commit();
 
             tile_regs_wait();
@@ -528,7 +539,11 @@ void matmul_blocks_swiglu(
             for (uint32_t h = 0; h < subblock_h; h++) {
                 for (uint32_t w = 0; w < subblock_w; w += 2) {
                     const uint32_t gate = h * subblock_w + w;
+#ifdef SWIGLU_OAI
+                    PACK((SWIGLU_TILE(gate, gate + 1, gate)));
+#else
                     PACK((minimal_matmul_swiglu_tile<block_float_output>(gate, gate + 1, gate)));
+#endif
                 }
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
@@ -601,7 +616,12 @@ void kernel_main() {
     static_assert(!swiglu_in_k_loop, "fused SwiGLU (matmul_blocks_swiglu) is not ported to Quasar");
 #endif
     if constexpr (swiglu_in_k_loop) {
-        PACK((minimal_matmul_swiglu_tile_init()));  // once: nothing else on the pack thread reprograms the SFPU
+        // once: nothing else on the pack thread reprograms the SFPU
+#ifdef SWIGLU_OAI
+        PACK((SWIGLU_TILE_INIT()));
+#else
+        PACK((minimal_matmul_swiglu_tile_init()));
+#endif
     }
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
