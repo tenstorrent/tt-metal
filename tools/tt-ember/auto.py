@@ -34,6 +34,7 @@ from common import (
     run_settings,
     shell_join,
     subdir_name,
+    tt_metal_env_enabled,
     write_run_complete,
 )
 
@@ -363,7 +364,7 @@ def run_workflow(
             if device_profiler_csv.exists():
                 log(f"Device profiler csv found: {device_profiler_csv}")
                 parser_device_profiler_csv: Optional[Path] = device_profiler_csv
-            elif os.environ.get("TT_METAL_DEVICE_PROFILER", "0") not in ("", "0"):
+            elif tt_metal_env_enabled("TT_METAL_DEVICE_PROFILER"):
                 # The run would otherwise be recorded as a profiler run without its kernel data.
                 log(f"ERROR: TT_METAL_DEVICE_PROFILER is set, but there is no profiler csv at {device_profiler_csv}.")
                 return EXIT_PROFILER_CSV_MISSING
@@ -418,9 +419,11 @@ def raise_keyboard_interrupt(_signum, _frame):
 
 
 def main() -> int:
-    # Treat SIGTERM like Ctrl+C, so the cleanup in run_workflow's finally block still stops
-    # telemetry and the app.
+    # Treat SIGTERM and SIGHUP like Ctrl+C, so the cleanup in run_workflow's finally block still
+    # stops telemetry and the app. Telemetry runs in its own session and only writes to files, so
+    # a terminal hangup (an SSH drop) would otherwise leave it polling the device.
     signal.signal(signal.SIGTERM, raise_keyboard_interrupt)
+    signal.signal(signal.SIGHUP, raise_keyboard_interrupt)
 
     parser = argparse.ArgumentParser(
         description="Run telemetry, run TT-Metal app, save summary output, and invoke parser."

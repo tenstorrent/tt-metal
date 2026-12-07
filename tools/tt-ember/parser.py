@@ -679,7 +679,8 @@ def compute_kernel_utilization_rows(
                 }
             )
 
-    rows.sort(key=lambda r: (str(r["grid"]), str(r["kernel"]), r["core_x"], r["core_y"], str(r["risc"])))
+    # Grids by core count, as compare_runs.py orders them: as strings, 10x10 would sort before 3x2.
+    rows.sort(key=lambda r: (r["cores"], str(r["grid"]), str(r["kernel"]), r["core_x"], r["core_y"], str(r["risc"])))
     return rows
 
 
@@ -1050,19 +1051,25 @@ def drop_startup_transient(
     if budget_ms <= 0.0:
         return samples, 0.0
 
-    back_half = [s.tdc_a for s in samples[len(samples) // 2 :]]
-    steady = float(np.median(back_half))
-    mad = float(np.median([abs(c - steady) for c in back_half]))
-    # TDC is reported as whole amps, so MAD collapses to 0 on a flat window; the floor keeps
-    # the tolerance meaningful there and stops quantisation noise from looking like a spike.
-    tol = max(SETTLE_TOL_FLOOR_A, SETTLE_TOL_MADS * mad)
-
+    steady, tol = steady_level_and_tolerance(samples)
     settled_at = settled_index(samples, steady, tol, budget_ms, SETTLE_CONFIRM_MS)
     if settled_at is None or settled_at == 0:
         return samples, 0.0
 
     removed_ms = (samples[settled_at].ts - samples[0].ts).total_seconds() * 1000.0
     return samples[settled_at:], removed_ms
+
+
+def steady_level_and_tolerance(samples: List[Sample]) -> Tuple[float, float]:
+    """The settled level of a window (median of its back half, which a leading spike or ramp
+    does not reach) and the tolerance around it: SETTLE_TOL_MADS times the back half's MAD, but
+    at least SETTLE_TOL_FLOOR_A. TDC is reported as whole amps, so the MAD collapses to 0 on a
+    flat window; the floor keeps the tolerance meaningful there and stops quantisation noise
+    from looking like a spike."""
+    back_half = [s.tdc_a for s in samples[len(samples) // 2 :]]
+    steady = float(np.median(back_half))
+    mad = float(np.median([abs(c - steady) for c in back_half]))
+    return steady, max(SETTLE_TOL_FLOOR_A, SETTLE_TOL_MADS * mad)
 
 
 def settled_index(
@@ -1098,20 +1105,26 @@ def drop_pause_settling(samples: List[Sample]) -> Tuple[List[Sample], float]:
     Averaging the whole pause then puts the baseline several amps above idle, and every
     dynamic current reads low by that much. The idle level is the median of the back half of
     the pause; leading samples are dropped until the current stays within the tolerance of it
-    for PAUSE_SETTLE_CONFIRM_MS, at most PAUSE_SETTLE_MAX_FRACTION of the pause. If it never
-    settles inside that, nothing is dropped.
+    for PAUSE_SETTLE_CONFIRM_MS, at most PAUSE_SETTLE_MAX_FRACTION of the pause.
 
-    Returns the surviving samples and how many milliseconds were removed.
+    If it never settles inside that (a ramp longer than the cap, or an idle current that keeps
+    leaving the tolerance), averaging the whole pause would put the ramp back into the baseline
+    and look exactly like a pause with no ramp. Only the part of the pause after the cap is kept
+    instead (the least ramp that can be left in), and the removed time is reported as NaN so the
+    caller can flag it.
+
+    Returns the surviving samples and how many milliseconds were removed (NaN if it never settled).
     """
     if len(samples) < SETTLE_MIN_SAMPLES:
         return samples, 0.0
     span_ms = (samples[-1].ts - samples[0].ts).total_seconds() * 1000.0
-    back_half = [s.tdc_a for s in samples[len(samples) // 2 :]]
-    steady = float(np.median(back_half))
-    mad = float(np.median([abs(c - steady) for c in back_half]))
-    tol = max(SETTLE_TOL_FLOOR_A, SETTLE_TOL_MADS * mad)
-    settled_at = settled_index(samples, steady, tol, span_ms * PAUSE_SETTLE_MAX_FRACTION, PAUSE_SETTLE_CONFIRM_MS)
-    if settled_at is None or settled_at == 0:
+    budget_ms = span_ms * PAUSE_SETTLE_MAX_FRACTION
+    steady, tol = steady_level_and_tolerance(samples)
+    settled_at = settled_index(samples, steady, tol, budget_ms, PAUSE_SETTLE_CONFIRM_MS)
+    if settled_at is None:
+        cutoff = samples[0].ts + timedelta(milliseconds=budget_ms)
+        return [s for s in samples if s.ts > cutoff], float("nan")
+    if settled_at == 0:
         return samples, 0.0
     return samples[settled_at:], (samples[settled_at].ts - samples[0].ts).total_seconds() * 1000.0
 
@@ -1382,6 +1395,14 @@ def compute_interval_metrics(
     # and base_pause_settle_ms how much of its start was left out as ramp-down.
     reference_pause_samples = pause_sample_counts[0] if pause_sample_counts else 0
     reference_settle_ms = pause_settle_ms[0] if pause_settle_ms else 0.0
+    if np.isnan(reference_settle_ms):
+        print(
+            "WARNING: the current did not settle in the first "
+            f"{PAUSE_SETTLE_MAX_FRACTION:.0%} of the reference idle pause; the base current is the "
+            "mean of the rest of it, which may still hold some ramp-down, and base_pause_settle_ms is NaN. Check the telemetry "
+            "around the first pause.",
+            file=sys.stderr,
+        )
     for r in results:
         r["base_pause_samples"] = reference_pause_samples
         r["base_pause_settle_ms"] = reference_settle_ms
@@ -1949,14 +1970,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     # This parse replaces the run's results, so the run is not complete until auto.py records it
     # again after a successful parse (a re-parse with another --mode or --trim-ms included).
     (run_dir / RUN_COMPLETE_FILE).unlink(missing_ok=True)
-    fig_dir.mkdir(parents=True, exist_ok=True)
 
-    # The kernel outputs are written only when a profiler CSV is given, so an earlier run's would
-    # otherwise survive a re-run without one and sit next to this run's results. The copy of the
-    # profiler CSV is an input, not an output, and is kept (auto.py removes it for a new run).
-    for stale in (run_dir / "kernel_intervals.csv", run_dir / "kernel_utilization.csv"):
+    # Clear the previous parse's outputs. The program and kernel outputs are written only when a
+    # program log / profiler CSV is given and the parse gets that far, so an earlier parse's would
+    # otherwise survive a re-parse that stops early or runs without them, and compare_runs.py /
+    # compare_cases.py would chart them as current. Figures/ holds only this parse's figures. The
+    # copy of the profiler CSV is an input, not an output, and is kept (auto.py removes it for a
+    # new run).
+    program_csv = args.program_csv if args.program_csv is not None else run_dir / "program_intervals.csv"
+    for stale in (program_csv, run_dir / "kernel_intervals.csv", run_dir / "kernel_utilization.csv"):
         stale.unlink(missing_ok=True)
-    shutil.rmtree(run_dir / KERNEL_FIGURES_DIR, ignore_errors=True)
+    for stale_dir in (fig_dir, run_dir / KERNEL_FIGURES_DIR):
+        shutil.rmtree(stale_dir, ignore_errors=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
 
     copied_input = copy_input_file(args.input, run_dir)
     copied_program_log: Optional[Path] = None
@@ -2037,10 +2063,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             incomplete = True
 
         print_interval_report(interval_results, args.trim_ms)
-
-        program_csv = args.program_csv
-        if program_csv is None:
-            program_csv = run_dir / "program_intervals.csv"
 
         save_interval_csv(interval_results, program_csv)
         print(f"Program interval CSV written to: {program_csv}", file=sys.stderr)

@@ -106,6 +106,12 @@ WORKLOAD_ENV_VARS = (
 )
 
 
+def tt_metal_env_enabled(name: str) -> bool:
+    """Whether tt-metal treats the environment variable as on: like is_env_enabled in
+    tt_metal/llrt/rtoptions.cpp, only a value starting with "1" counts, so "true" or "on" is off."""
+    return os.environ.get(name, "").startswith("1")
+
+
 def exit_reason(rc: int) -> str:
     """The return code, plus what it means when it is one of the codes above."""
     reason = EXIT_REASONS.get(rc)
@@ -169,6 +175,11 @@ def reset_hardware(tt_smi_cmd: str, dry_run: bool = False) -> int:
     return 0
 
 
+# Bump when parser.py's math changes what a run reports (as drop_pause_settling did), so runs
+# parsed by an older version count as made with different settings and are not mixed in.
+ANALYSIS_VERSION = 1
+
+
 def run_settings(
     app_exe: Path,
     app_args: List[str],
@@ -178,9 +189,11 @@ def run_settings(
     slot_ms: int,
     device_id: Optional[int],
 ) -> Dict[str, object]:
-    """Everything that decides what a run measured, as recorded in RUN_COMPLETE_FILE. The app is
-    identified by its resolved path; a rebuild in place is not detected."""
+    """Everything that decides what a run measured, and the version of the analysis that parsed
+    it, as recorded in RUN_COMPLETE_FILE. The app is identified by its resolved path; a rebuild
+    in place is not detected."""
     return {
+        "analysis_version": ANALYSIS_VERSION,
         "app_exe": str(Path(app_exe).expanduser().resolve()),
         "app_args": [str(a) for a in app_args],
         "env": {k: env[k] for k in WORKLOAD_ENV_VARS if env.get(k)},

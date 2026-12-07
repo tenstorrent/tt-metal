@@ -67,6 +67,24 @@ def test_idle_baseline_leaves_out_the_ramp_down(legacy, expected):
         assert base[0] == pytest.approx(expected) and settle_ms[0] == pytest.approx(300.0, abs=2.0)
 
 
+def test_idle_baseline_when_the_ramp_outlasts_the_cap():
+    # 40 A for 700 ms of a 1 s pause, past the 60% cap, so it never settles inside it. Instead
+    # of averaging the whole pause (34 A, as if there were no ramp), only the part after the cap
+    # is kept: 100 ms at 40 A and 300 ms at 20 A. The settle time is NaN, so the run is flagged.
+    raw = samples(0, 100, 50.0) + samples(100, 800, 40.0) + samples(800, 1100, 20.0) + samples(1100, 1200, 50.0)
+    runs = [interval("3x2", 0, 100), interval("3x3", 1100, 1200)]
+    base, count, settle_ms = ember_parser.compute_pause_base_currents(raw, runs, trim_ms=1.0)
+    assert base[0] == pytest.approx(25.0, abs=0.5) and math.isnan(settle_ms[0])
+    assert count[0] == pytest.approx(400, abs=2)
+
+
+@pytest.mark.parametrize("value, enabled", [("1", True), ("1,2", True), ("", False), ("0", False), ("true", False)])
+def test_tt_metal_env_enabled_matches_tt_metal(monkeypatch, value, enabled):
+    # tt-metal turns a flag on only when its value starts with "1" (is_env_enabled in rtoptions.cpp).
+    monkeypatch.setenv("TT_METAL_DEVICE_PROFILER", value)
+    assert common.tt_metal_env_enabled("TT_METAL_DEVICE_PROFILER") == enabled
+
+
 @pytest.mark.parametrize("legacy, expected", [(False, -2.0), (True, 0.0)])
 def test_dynamic_current_keeps_its_sign_in_updated_mode(legacy, expected):
     row = {"avg_current_a": 18.0, "peak_current_a": 18.0, "window_s": 1.0}
@@ -111,3 +129,6 @@ def test_run_status_matches_settings(tmp_path):
     assert common.run_status(tmp_path, settings) == "done"
     other = common.run_settings(Path("/bin/false"), ["1", "2"], {"POWER_CASE": "1"}, 50, 1.0, 1, 0)
     assert common.run_status(tmp_path, other) == "different"
+    # A run parsed by an older analysis is not mixed in with new ones.
+    common.write_run_complete(tmp_path, {**settings, "analysis_version": common.ANALYSIS_VERSION - 1})
+    assert common.run_status(tmp_path, settings) == "different"

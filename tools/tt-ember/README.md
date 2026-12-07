@@ -216,7 +216,8 @@ Notes:
 - A run is skipped once it is complete: `auto.py` writes `run_complete.json` into the run
   directory only after the parser succeeded, recording the app arguments, the workload
   environment variables (including `TT_METAL_DEVICE_PROFILER`, `TT_METAL_WATCHER` and
-  `TT_METAL_DPRINT_CORES`) and the telemetry settings. The energy charts read only runs
+  `TT_METAL_DPRINT_CORES`), the telemetry settings and the analysis version (bumped when the
+  parser's math changes). The energy charts read only runs
   recorded with this sweep's settings. A run made with different settings stops
   the sweep instead of being mixed in; use another `--output-root`, or `--force` to re-run.
 - Pass `--dry-run` to print every `tt-smi -r` / `auto.py` / `compare_cases.py` command that

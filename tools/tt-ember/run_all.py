@@ -183,6 +183,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         check_long_matmul_device(args.app_exe, args.device_id)
     except ValueError as e:
         ap.error(str(e))
+    # auto.py resolves the root it writes to, so check and compare under the same path (a literal
+    # "~" in --output-root=~/out is not expanded by the shell).
+    args.output_root = args.output_root.expanduser().resolve()
     print(f"Output root: {args.output_root}", flush=True)
 
     # --- Runs: a run is done only if auto.py recorded it as complete with the same settings ---
