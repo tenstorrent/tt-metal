@@ -66,4 +66,16 @@ Served (tools/served_check.py via serve_run.sh, QWEN4_DECODE_BUCKETS=auto, defau
 | bk_b16 15:13 (e9d69d52b15) | 16: 1, 2, 4, 8, 16 | ALL PASS | 134.6, 0.45 s | 79.6 / 323, 3.14 s | 67.9 / 412, 6.18 s |
 Before buckets (pins, max 8): batched_equals_solo / solo_repeat FAIL with plain B=1 buckets; 1 user 84.8 tok/s on B=8.
 
+Accuracy of the B 16 stack (RB 16, ng32x, arena; not bitwise to B <= 8) vs the B <= 8 stacks, against fp32
+(tests/test_generator_accuracy.py, teacher-forced, cases reasoning / agentic / long; reference/accuracy/score.py;
+bk_acc8 15:32 and bk_acc16 15:38 at e9d69d52b15+1fb83d88331, p05t02 19.11; outputs p06t04:~/bringup/ref/accuracy_tt_bk):
+| case (n) | B 8: KL mean / p95 / top-1 | B 16: KL mean / p95 / top-1 | paired: top-1 only-B8 / only-B16 (z) | KL(B16)-KL(B8) (se) |
+|---|---|---|---|---|
+| reasoning 0-4K (2324) | 0.00735 / 0.0326 / 97.72 % | 0.00771 / 0.0319 / 97.12 % | 30 / 16 (+2.06) | +0.00037 (0.00051) |
+| agentic 0-4K (570) | 0.01678 / 0.0620 / 95.61 % | 0.02042 / 0.0546 / 94.74 % | 11 / 6 (+1.21) | +0.00364 (0.00353) |
+| long 32K-64K, prefill-built (300) | 0.01478 / 0.0467 / 92.67 % | 0.01434 / 0.0508 / 96.33 % | 2 / 13 (-2.84) | -0.00044 (0.00081) |
+Equal within noise: KL differences are below 1.1 se in every case, the top-1 discordances go opposite ways (pooled 43 /
+35, z +0.9). Not a defect of the B 16 stack. The long bucket stays under the long rule at both B (the known prefill-built
+long defect, REPORT.md / PRECISION.md); buckets do not change it.
+
 ## Hours: estimated vs actual
