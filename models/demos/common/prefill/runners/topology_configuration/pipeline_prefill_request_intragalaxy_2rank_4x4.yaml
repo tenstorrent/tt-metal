@@ -4,7 +4,7 @@
 # axis 0 (line) and TP=4 on axis 1 (ring).
 #
 # TT_VISIBLE_DEVICES is PER-GALAXY: another galaxy enumerates differently and a wrong map does not
-# error. The bottom half is listed with its rows reversed (asking for TP row t on physical row 7-t,
+# error. The bottom half is listed with its rows reversed (asking for mesh row t on physical row 7-t,
 # shorter D2D hops across the seam); the topology mapper currently ignores list order, so that needs
 # descriptor pinnings to take effect. Regenerate for your host with
 #   python models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4

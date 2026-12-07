@@ -80,7 +80,7 @@ graph_descriptors {
 }
 
 # --- Pinnings ---------------------------------------------------------------
-# D2D pairs the two halves by mesh coordinate, so the bottom half is mirrored: TP row t on physical
+# D2D pairs the two halves by mesh coordinate, so the bottom half is mirrored: mesh row t on physical
 # row 7-t, which puts each top/bottom pair 1, 3, 1, 1 hops apart instead of 4, 2, 2, 4. The mapper
 # does not take that from TT_VISIBLE_DEVICES order; pinning mesh chips 0 and 1 (row 0, cols 0 and
 # 1) fixes both axes, since row 0 must sit on an end row of the half. Rev C only: on Rev A/B the

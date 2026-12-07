@@ -24,7 +24,7 @@ The descriptor model is the Rev C one, read off the aisle C cabling: a host has 
 4 rows x 2 cols, ASIC a on row (a-1) % 4, col (a-1) // 4. Two trays cabled ASIC to ASIC on all 8
 make a 4x4 half, row r = [A(r+1), A(r+5), B(r+5), B(r+1)], the 4-wide X ring closing
 B(r+1) -> A(r+1). The half whose rows 0 and 1 cable to the previous host is the top; the bottom's
-physical rows 4..7 are ASICs 4..1, so the same formula lists it mirrored (TP row t on row 7-t).
+physical rows 4..7 are ASICs 4..1, so the same formula lists it mirrored (mesh row t on row 7-t).
 Anything that does not fit this model raises instead of guessing.
 """
 import argparse

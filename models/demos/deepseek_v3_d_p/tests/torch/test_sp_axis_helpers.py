@@ -121,22 +121,22 @@ def test_kimi_k3_weight_cache_key_follows_the_sp_axis(monkeypatch, tmp_path):
     (checkpoint / "model.safetensors.index.json").write_text("{}")
     monkeypatch.setenv("PREFILL_HF_MODEL", str(checkpoint))
     adapter = get_adapter("kimi_k3_1")
-    default, flipped = adapter.weight_cache_key((4, 4), 1), adapter.weight_cache_key((4, 4), 0)
+    sp1_key, sp0_key = adapter.weight_cache_key((4, 4), 1), adapter.weight_cache_key((4, 4), 0)
     # One checkpoint directory; the TP axis (the other one) picks the placement.
-    assert default.parent == flipped.parent and len(default.parent.name) == 16
-    assert (default.name, flipped.name) == ("mesh4x4.tpaxis0", "mesh4x4.tpaxis1")
+    assert sp1_key.parent == sp0_key.parent and len(sp1_key.parent.name) == 16
+    assert (sp1_key.name, sp0_key.name) == ("mesh4x4.tpaxis0", "mesh4x4.tpaxis1")
     assert adapter.weight_cache_key((8, 4), 0).name == "mesh8x4.tpaxis1"
     # A different checkpoint never shares a directory.
     other = tmp_path / "Kimi-K3.1-Other"
     other.mkdir()
     (other / "model.safetensors.index.json").write_text("{}")
     monkeypatch.setenv("PREFILL_HF_MODEL", str(other))
-    assert adapter.weight_cache_key((4, 4), 1).parent != default.parent
+    assert adapter.weight_cache_key((4, 4), 1).parent != sp1_key.parent
     # The key names the checkpoint missing pieces are built from (hf_model_path), also when only the model's own
     # env_var names it.
     monkeypatch.delenv("PREFILL_HF_MODEL")
     monkeypatch.setenv(adapter.env_var, str(checkpoint))
-    assert adapter.weight_cache_key((4, 4), 1) == default
+    assert adapter.weight_cache_key((4, 4), 1) == sp1_key
 
 
 def test_kimi_k3_weight_cache_key_needs_the_checkpoint(monkeypatch, expect_error):
