@@ -515,6 +515,26 @@ Measured on a single Blackhole chip (`--backend ttnn`, trace replay):
 | libero_10 | 9/10 |
 | **GRAND TOTAL** | **38/40 (95.0%)** |
 
+### LIBERO success rate, 400 episodes (10 inits/task × 40 tasks, N=5)
+
+Single chip of a BH Galaxy, `--backend ttnn`, `--steps-sweep 5 --replan-steps 5 --num-episodes 10`
+(2026-12-07). The upstream column uses `--action-horizon 10 --state-in-prompt false`:
+
+| suite | lerobot `pi05_libero_finetuned` | upstream openpi `pi05_libero` |
+|---|---|---|
+| libero_spatial | 100/100 | 99/100 |
+| libero_object | 95/100 | 98/100 |
+| libero_goal | 98/100 | 99/100 |
+| libero_10 | 95/100 | 93/100 |
+| **GRAND TOTAL** | **388/400 (97.0%)** | **389/400 (97.25%)** |
+| inference per chunk (median) | 50 ms | 45–50 ms |
+
+Every failure is a step-cap timeout. `libero_10` task 8 ("put both moka pots on the stove") is
+the hardest task for both checkpoints (3/10 and 7/10 lost). With the finetuned checkpoint about
+25% of chunks take ~340 ms instead of 50 ms: the robot state in the prompt changes the prompt's
+token count, and with `PI0_UPSTREAM_MASKS=1` that count is part of the trace key, so the trace
+is captured again.
+
 
 ---
 
