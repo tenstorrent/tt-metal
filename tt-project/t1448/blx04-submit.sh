@@ -21,13 +21,6 @@ ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live strea
 # A blx04 window of sulphur's (its state/window<msg>/hold_window.sh) cancels every FastH3 job still queued, and the
 # health and stream checks do not show it (unit mk10b's jobs 385, 392, 397, 09:00-09:11 PST 11-29): no submit meanwhile.
 ! [ -n "$(grep -lsa 'state/window[0-9]*/hold_windo[w]\.sh' /proc/[0-9]*/cmdline 2>/dev/null | head -1)" ] || { echo "blx04: a window of sulphur's is open (hold_window.sh runs): a queued job would be cancelled"; exit 75; }
-# Task 1448's update (12-07): jobs labelled flash go first: no submit of ours while one waits in the broker's queue
-# (job 634 was admitted at 12:17 PST behind the queued flash job 632; from then on this check holds the submit back).
-for qid in $(timeout 20 tt-device-mcp status 2>/dev/null | sed -n '/^QUEUED/,/^RECENT/p' | awk '$1 ~ /^[0-9]+$/ {print $2}'); do
-  if timeout 20 tt-device-mcp status -j "$qid" 2>/dev/null | grep -a -m1 'Command:' | grep -qi 'flash'; then
-    echo "blx04: job $qid labelled flash waits in the queue: it goes first"; exit 75
-  fi
-done
 LINT_CAP=$CAP $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 # The FastH3 queue check runs inside the lock (fasth3-blx04-locked-run, correction #1295): chains that start together
 # take the lock one at a time and each sees the jobs the ones before it queued.

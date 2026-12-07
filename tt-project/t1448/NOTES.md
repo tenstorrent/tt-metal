@@ -21,7 +21,7 @@ Spec was replaced at 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, c
   Clips: /home/smarton/fasth3/data/t1448/out/srv/srv-<token>.{json,yuv} (0.376 G per yuv).
   Slip to report in the hand-off: 634 was admitted at 12:17 PST while flash job 632 was still queued (the rule
   then said to submit none while a flash job waits; the broker is first-in first-out, 632 ran first; the wait for
-  flash jobs was lifted at 12:21 PST). A guard for it sits in blx04-submit.sh (may be removed now).
+  flash jobs was lifted at 12:21 PST). The guard added for it in blx04-submit.sh was removed at 12:31 PST.
 - `seq1448.sh` runs after the chain: `post1448.sh split` (CPU read step) and writes `seq-split.done`.
   Results: /home/smarton/fasth3/private/fast-vs-full/headturn/j1/ (ROWS.txt, rows.json, dip.txt, grain.txt,
   crops/eyes-s<seed>.jpg, crops/fur-s<seed>.jpg, diff/<clip>-diff.mp4, log/post.log, log/err.log).
