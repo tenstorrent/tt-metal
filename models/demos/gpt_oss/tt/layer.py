@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import ttnn
+from models.demos.gpt_oss.settings import flag
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name
 from models.demos.gpt_oss.utils.substate import substate
 
@@ -14,14 +13,17 @@ from .batched_prefill import gather_users
 from .fused_decode.boundary import PendingBoundary
 from .fused_decode.config import DECODE_BOUNDARY_FUSE_CONSUMER
 from .mlp import MLP
+from .rms_norm import RMSNorm
+
 
 # GPT_OSS_PREFILL_RESIDUAL_BF16=1 (gpt-oss-20b release settings): the prefill embedding in bf16 (model.py) and the
 # post-MoE residual add of the replicated prefill (DecoderLayer.__call__) in bf16. The sequence-parallel prefill
 # (_prefill_forward_sp: prompts of model.py PREFILL_SP_MIN_SEQ tokens and more on a single-row Blackhole mesh, QuietBox
 # 2 included) keeps its bf8 in-place post-MoE add, so the layers after the first read a bf8 residual and gather bf8
-# rows there, as when the release settings were evaluated.
-PREFILL_RESIDUAL_BF16 = os.environ.get("GPT_OSS_PREFILL_RESIDUAL_BF16") == "1"
-from .rms_norm import RMSNorm
+# rows there, as when the release settings were evaluated. Read when the model is built (settings.py), by the layers
+# and the model's embedding alike.
+def prefill_residual_bf16():
+    return flag("GPT_OSS_PREFILL_RESIDUAL_BF16")
 
 
 class DecoderLayer:
@@ -103,6 +105,7 @@ class DecoderLayer:
             fused_decode=self.mlp.indexed_decode,
         )
         self.mesh_device = mesh_device
+        self.prefill_residual_bf16 = prefill_residual_bf16()
         # Fused decode (one token per device, TP over mesh columns): between the projections the residual stream is
         # the flat replicated vector of fused_decode/boundary.py, and each boundary all-reduces the row-parallel partial
         # sums, adds them to the residual and applies the next RMSNorm in one op; the MoE computes only the routed
@@ -317,7 +320,7 @@ class DecoderLayer:
         x = self.post_attention_layernorm(residual)
         moe_rows = self.mlp.prefill_sequence_parallel(x, cluster_axis, batch_size)
         x.deallocate(True)
-        # bf8 in place whatever GPT_OSS_PREFILL_RESIDUAL_BF16 (PREFILL_RESIDUAL_BF16 above)
+        # bf8 in place whatever GPT_OSS_PREFILL_RESIDUAL_BF16 (prefill_residual_bf16 above)
         hidden = ttnn.add(residual, moe_rows, output_tensor=moe_rows)
         residual.deallocate(True)
         return hidden
@@ -394,7 +397,7 @@ class DecoderLayer:
 
         # TODO: replace all_reduce at end of MLP with reduce_scatter so we get [1, 1, global_batch//num_rows, hidden_size/num_columns]
         if (
-            PREFILL_RESIDUAL_BF16
+            self.prefill_residual_bf16
             and not is_decode
             and user_seqlen <= 32 * 1024
             and hidden_states.dtype == ttnn.bfloat8_b

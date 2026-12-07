@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only checks of models/demos/gpt_oss/tt/weight_source.py under HF_HUB_OFFLINE=1, as a tt-model container serves:
-a cache miss downloads from a child process with HF_HUB_OFFLINE cleared, and when that fails too the error names the
-repo, the revision and the `hf download` command. No network: the Hub endpoint is an unreachable local port."""
+"""Host-only checks of models/demos/gpt_oss/tt/weight_source.py under HF_HUB_OFFLINE=1 (CI, serving containers,
+air-gapped hosts): a location that is not in the cache is an error naming the repo, the revision and the `hf download`
+command, and nothing is downloaded; other errors are not turned into downloads. No network: the Hub endpoint is an
+unreachable local port."""
 
-import json
 import os
 import subprocess
 import sys
@@ -62,7 +62,7 @@ _RESOLVE_STDIN = textwrap.dedent(
         (f"hf://{REPO}@{REV}/kgptq_experts", f"hf download {REPO} --revision {REV} --include 'kgptq_experts/*'"),
     ],
 )
-def test_offline_cache_miss_error_names_the_download(tmp_path, location, command):
+def test_offline_cache_miss_is_an_error_naming_the_download(tmp_path, location, command):
     """A fresh process (huggingface_hub reads HF_HUB_OFFLINE at import) with an empty cache and no network."""
     proc = subprocess.run(
         [sys.executable, "-c", _RESOLVE_STDIN, weight_source.__file__],
@@ -75,48 +75,34 @@ def test_offline_cache_miss_error_names_the_download(tmp_path, location, command
     assert proc.returncode == 0, proc.stderr
     message = proc.stdout
     assert f"{REPO}@{REV}" in message
-    assert "HF_HUB_OFFLINE=1" in message
     assert str(tmp_path / "hf") in message
     assert command in message
+    assert not any((tmp_path / "hf").rglob("*.pt")), "nothing may be downloaded offline"
 
 
-def test_offline_cache_miss_downloads_in_child_then_reads_the_cache(monkeypatch):
-    """The child download runs once, with HF_HUB_OFFLINE cleared; the second offline lookup is the cache hit returned."""
-    calls, children = [], []
-
-    def fetch(repo, revision, path):
-        calls.append((repo, revision, path))
-        if len(calls) == 1:
-            raise OSError("not in the cache")
-        return "/cache/snapshots/x/" + path
-
-    def run(argv, env, input, **kwargs):
-        children.append((argv, env, input))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(weight_source, "_fetch", fetch)
-    monkeypatch.setattr(weight_source, "_hf_offline", lambda: True)
-    monkeypatch.setattr(weight_source.subprocess, "run", run)
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-
-    assert weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts") == "/cache/snapshots/x/kgptq_experts"
-    assert calls == [(REPO, REV, "kgptq_experts")] * 2
-    assert len(children) == 1 and "HF_HUB_OFFLINE" not in children[0][1]
-    # a fixed command line; the location goes to the child on stdin
-    assert children[0][0][1:] == ["-c", weight_source._CHILD, os.path.abspath(weight_source.__file__)]
-    assert json.loads(children[0][2]) == [REPO, REV, "kgptq_experts"]
-
-
-def test_online_errors_are_not_retried(monkeypatch):
-    """Online, a failed download raises as before; no child process."""
+def test_offline_resolve_starts_no_process(monkeypatch):
+    """The library never overrides HF_HUB_OFFLINE: no child process, whatever _fetch raises."""
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("a process was started"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
 
     def fetch(repo, revision, path):
-        raise OSError("401")
+        raise RuntimeError("not in the cache")
 
     monkeypatch.setattr(weight_source, "_fetch", fetch)
-    monkeypatch.setattr(weight_source, "_hf_offline", lambda: False)
-    monkeypatch.setattr(weight_source.subprocess, "run", lambda *a, **k: pytest.fail("child process started online"))
-    with pytest.raises(OSError, match="401"):
+    with pytest.raises(RuntimeError, match="not in the cache"):
+        weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts")
+
+
+def test_other_errors_are_not_cache_misses(monkeypatch):
+    """Only huggingface_hub's "not in the local cache" error becomes the download hint; a permission error, say,
+    raises as it is."""
+    import huggingface_hub
+
+    def denied(*a, **k):
+        raise PermissionError("cache not readable")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", denied)
+    with pytest.raises(PermissionError, match="not readable"):
         weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts")
 
 

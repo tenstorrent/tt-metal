@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 from models.demos.gpt_oss.config import MeshConfig, Mode
+from models.demos.gpt_oss.settings import setting
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name
 
 from ..weight_source import resolve
@@ -203,7 +204,7 @@ def dense_gptq_dir(layer, weight_dtype):
     batch-1 decode and prefill. Resolved (downloaded) only when the weights are loaded."""
     if weight_dtype != ttnn.bfloat4_b or layer is None:
         return ""
-    return os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip()
+    return setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip()
 
 
 def _dram_width_sharded(mesh_device, k, n, shard_tiles=None):
@@ -508,13 +509,13 @@ def _load_split_decode_expert_weights(
     stream_gate_up_layout and stream_down_layout, each column (down: each expert column segment) = [BFP4 part][BFP2
     part], + [rounded BFP4 part] with GPT_OSS_DECODE_SPLIT_RANKS. state_dict must hold the checkpoint values."""
     from ..fused_decode import mxfp4_split as ms
-    from ..fused_decode.config import DECODE_SPLIT_RANKS, DECODE_SPLIT_ROUND_ONLY, decode_split_dtype
+    from ..fused_decode.config import decode_split_dtype, decode_split_ranks_list, decode_split_round_only
     from ..fused_decode.stream import EXPERT_BANK_ROT, columns_per_bank
 
     E, H = config.num_experts, config.hidden_size
     tile = ttnn.TILE_SIZE
     kx, kd = H // tile, inter_pad // tile
-    with_round = DECODE_SPLIT_RANKS is not None  # + the BFP4 rounding read by the inexact routed ranks
+    with_round = decode_split_ranks_list() is not None  # + the BFP4 rounding read by the inexact routed ranks
     gu_col = (kx + 1) * ms.BFP4_BYTES * (2 if with_round else 1) + kx * ms.BFP2_BYTES
     dn_seg = (kd + 1) * ms.BFP4_BYTES * (2 if with_round else 1) + kd * ms.BFP2_BYTES
     P = inter_pad // tile // banks  # gate|up column pairs per bank
@@ -547,7 +548,7 @@ def _load_split_decode_expert_weights(
     # The source as given names the cache files: a pinned hf:// location includes its revision, so another revision
     # gets its own files (the directory's base name alone is the same for every revision). It is resolved, i.e.
     # downloaded, only when the streams are packed, so a complete cache needs no Hub access.
-    round_spec = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip() if with_round else ""
+    round_spec = setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip() if with_round else ""
     if round_spec:
         assert layer_idx is not None, "GPT_OSS_DECODE_SPLIT_ROUND_DIR needs the layer index"
         tag += "_g" + hashlib.sha1(round_spec.rstrip("/").encode()).hexdigest()[:10]
@@ -559,7 +560,7 @@ def _load_split_decode_expert_weights(
         )
 
     def round_only(s):  # GPT_OSS_DECODE_SPLIT_ROUND_ONLY: the stream keeps only its rounded parts ("_ro", below)
-        return DECODE_SPLIT_ROUND_ONLY and with_round and decode_split_dtype(layer_idx, s) == "split_r0"
+        return decode_split_round_only() and with_round and decode_split_dtype(layer_idx, s) == "split_r0"
 
     # a cached stream is loaded (a round-only one from its "_ro" cache, or cut from the cached full stream), so skip
     # the CPU packing
@@ -570,7 +571,7 @@ def _load_split_decode_expert_weights(
         dn, dnb = state_dict["down_proj"].float(), state_dict["down_proj_bias"].float()  # [E, I, H], [E, H]
         gu_r = dn_r = None
         if round_spec:
-            rw = torch.load(f"{resolve(round_spec)}/layer_{int(layer_idx)}.pt")
+            rw = torch.load(f"{resolve(round_spec)}/layer_{int(layer_idx)}.pt", weights_only=True)
             gu_r, dn_r = rw["gate_up_proj"].float(), rw["down_proj"].float()  # [E, H, 2I], [E, I, H]
         gu_dev, dn_dev = [], []
         half = inter_pad // tile
@@ -658,7 +659,7 @@ def load_decode_down_bal(
     native = _native_round_only(*ms.split_spec(dw.down_dtype))
     suffix = f"decode_i{inter_pad}_b{banks}_nb{NBIAS}_rot{EXPERT_BANK_ROT}"
     if native:  # transposed tiles, named by the rounded weights' source (as the decode stream's own cache)
-        src = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip().rstrip("/")
+        src = setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip().rstrip("/")
         suffix += "_t" + (("_g" + hashlib.sha1(src.encode()).hexdigest()[:10]) if src else "_rk")
     cache = get_cache_file_name(
         tensor_cache_path, f"down_bal_{suffix}_s{seg_inter}_" + "_".join(str(n) for _, n in bank_cols)
@@ -714,7 +715,7 @@ def load_decode_down_bal_split(mesh_device, config: ExpertConfig, mesh_config: M
     full_seg = 2 * (kd + 1) * B4 + kd * B2  # [p4: kd + bias][p2: kd][r4: kd + bias] (fused_decode/mxfp4_split.py)
     new_seg = 2 * (seg_inter + 1) * B4 + seg_inter * B2
     bank_bytes = E * C * new_seg
-    src = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip().rstrip("/")
+    src = setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip().rstrip("/")
     tag = f"down_bal_split_i{inter_pad}_b{banks}_rot{EXPERT_BANK_ROT}_s{seg_inter}_" + "_".join(
         str(n) for _, n in bank_cols
     )

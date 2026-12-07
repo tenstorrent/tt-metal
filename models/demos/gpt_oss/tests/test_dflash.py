@@ -6,7 +6,7 @@ decode, teacher-forced: the plain decode path is fed DFlash's tokens and its arg
 DFlash's next token. Greedy DFlash keeps only tokens the 8-row verify pass chose, so the two agree up to BF16 rounding
 differences between the verify pass's multi-row ops and the one-row decode (near-ties flip; a free-running comparison
 diverges at the first flip, here after ~100-180 tokens). Also checks the mean accepted tokens per round, which falls
-if the drafter's context or K / V cache is wrong. Runs with the release settings (models/demos/gpt_oss/__init__.py)
+if the drafter's context or K / V cache is wrong. Runs with the release settings (models/demos/gpt_oss/settings.py)
 as they are: on (QuietBox 2) or off (GPT_OSS_RELEASE_DEFAULTS=0).
 
     pytest models/demos/gpt_oss/tests/test_dflash.py

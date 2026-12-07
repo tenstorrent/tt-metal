@@ -80,7 +80,7 @@ class GptOssLazyStateDict(Mapping[str, torch.Tensor]):
                     break
             self._key_to_file[key] = filename
         self._mxfp4_keys = {k[: -len("_blocks")] for k in weight_map if k.endswith("_blocks")}
-        # GPT_OSS_DENSE_ROUNDED_DECODE (a release setting, models/demos/gpt_oss/__init__.py) = a file of GPTQ-rounded
+        # GPT_OSS_DENSE_ROUNDED_DECODE (a release setting, models/demos/gpt_oss/settings.py) = a file of GPTQ-rounded
         # dense weights (attention q / k / v / o, router, LM head; q / k in Meta order) on the bfloat8_b grid. Its values
         # replace the checkpoint ones for prefill and decode alike: each key is served under its own name and as
         # "<key>_decode" (the name the fused decode stream copies read). Both layouts hold those values exactly in
@@ -90,7 +90,7 @@ class GptOssLazyStateDict(Mapping[str, torch.Tensor]):
         self._decode_rounded_path = env_path("GPT_OSS_DENSE_ROUNDED_DECODE") if convert_to_meta_format else None
         self._decode_rounded = None
         if self._decode_rounded_path:
-            self._decode_rounded = torch.load(self._decode_rounded_path, mmap=True)
+            self._decode_rounded = torch.load(self._decode_rounded_path, mmap=True, weights_only=True)
             for key in self._decode_rounded:
                 self._key_to_file[f"{key}_decode"] = None
 
