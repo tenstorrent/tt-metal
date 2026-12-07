@@ -26,7 +26,7 @@ The four components:
 | Component | Source | What it contains |
 |-----------|--------|------------------|
 | `operation` | `op_name` | e.g. `"ttnn.concat"` |
-| `arguments` | `op_args` after `_normalize_for_hash` | All tensor args (`arg0`, `arg1`, …) with `original_shape`, `original_dtype`, `layout`, `storage_type`, `memory_config` (including `hash`), `tensor_placement`; all named kwargs (`dim`, `num_links`, etc.) |
+| `arguments` | `op_args` after `_normalize_for_hash` | All tensor args (`arg0`, `arg1`, …) with `original_shape`, `original_dtype`, `layout`, `storage_type`, `memory_config` (without its integer `hash`, which `_normalize_for_hash` drops), `tensor_placement`; all named kwargs (`dim`, `num_links`, etc.) |
 | `hardware` | `machine_info` | Tuple: `(board_type, device_series, card_count)` |
 | `mesh` | `machine_info.tensor_placements[0]` | `{mesh_shape, placement_type, shard_dim}` or `None` if no top-level `tensor_placements` |
 
@@ -41,7 +41,7 @@ For each pair of matched configs (sweep config_id → model config_id from valid
 For **both** model and sweep configs, build the normalized dict that would be hashed:
 
 1. **`operation`**: The operation name string (should be identical).
-2. **`arguments`**: The full `arguments` dict from the config entry after `_normalize_for_hash` — NOT stripped of the keys that validation ignores.
+2. **`arguments`**: The full `arguments` dict from the config entry after `_normalize_for_hash` (which drops `memory_config.hash` and applies the other normalizations above). Do not apply the ignored-key filtering of `validate-sweep-trace.mdc`: keys that validation ignores but normalization keeps still change the hash.
 3. **`hardware`**: Extract from `executions[0].machine_info`:
    - `board_type`, `device_series` (first element if list), `card_count` (default 1)
    - Produce tuple: `(board_type, device_series, card_count)`
@@ -107,7 +107,7 @@ Use the categories below to classify each difference.
 
 ### 6. Extra or missing keys in arguments
 
-**Symptom**: Model has a key (e.g., `"memory_config"`) that sweep doesn't, or vice versa. The validation rule ignores this via normalization, but the raw hash input includes it.
+**Symptom**: Model has a key (e.g., `"memory_config"`) that sweep doesn't, or vice versa. The validation rule ignores this via normalization, but the hash input includes it.
 
 **Why**: The sweep module passes extra/fewer kwargs to the op than the model did.
 
