@@ -1,4 +1,4 @@
-Recipe for arms L and L3 of task 1442 (ErosMax 50-step file + LightX2V), written 15:35 PST 12-07.
+Recipe for arms L and L3 of task 1442 (ErosMax 50-step file + LightX2V), written 15:32 PST 12-07.
 Everything below is read from the job script (run1442.sh), the driver (drive_t1442.py) and the clip
 records of the rendered clips (out/L/*.json, out/L3/*.json). Nothing here is on a serving box.
 

@@ -324,3 +324,39 @@ Arm L3 MISSES R3 and holds R1, R2, R4, R5, R6 (by the export), R7; R8 7.85-7.96 
   frames deleted). Arm L in the same table misses R3 on eyes f120 only.
 - The rule is not loosened; the coordinator decides. 3 forwards is not handed to sulphur.
 - Left: one-switch arms (job 682 = Ls+Lf, then cC2 = La+Lv), arm H once (cH2), sulphur's twin clips, exabox job 262538.
+
+### 15:38 PST 12-07 (run 5340): update of 15:22 PST, steps 1-2 done, step 3 half read
+
+Coordinator's update of 15:22 PST: L3 goes to sulphur as the stream candidate inside 8.0 s, beside L; RULE.txt is not
+rewritten; four steps, one note after each.
+- Step 1 done 15:32 PST: `RECIPE-L-L3.txt` (local commit 92bebb76add2 on fasth3-opt) and notes
+  `ROWS eros-adapters recipe L L3 (1/2)` and `(2/2)`. Task 1460 chain-tests both arms with it.
+- Step 2 done 15:33 PST: note to sulphur d26b61c5e5d44065 (3779 characters; text in `tmp/note-sulphur-L3.txt`): L3 as
+  second stream candidate beside arm L's note 81ebcd2436b2b142, its three R3 misses and seed 44's eye dip (-21.3 %) as
+  they are. `ttp note --status d26b61c5e5d44065` shows whether sulphur read it.
+- Step 3, first half (job 682 = Ls+Lf, post step wrote `eros-adapters/ROWS-b.txt` at 15:32 PST), note
+  `ROWS eros-adapters switch split (1/2)` posted 15:34 PST:
+  - sign flicker s44/s42: L 0.289/0.288, Ls 0.195/0.196, Lf 0.278/0.264, Lo 0.142/0.143 (S 0.541/0.547, 50 0.148/0.170).
+  - leaves: L 0.199/0.192, Ls 0.125/0.122, Lf 0.205/0.200, Lo 0.113/0.105.
+  - pulse amp s44 (of S): L 0.145 (0.45), Ls 0.104 (0.33), Lf 0.148 (0.46), Lo 0.109 (0.34), 50 0.106 (0.33).
+  - so the attention matmul at lofi (`MINIMAX_H3_SDPA_MM_FIDELITY=lofi`) is the default that costs L most of its shimmer:
+    Ls closes 63-64 % of the sign gap to Lo, 80-86 % of the leaves gap and all of the pulse gap. The feed-forward matmul
+    (Lf) closes 7-17 % of the sign gap and none of the rest.
+  - looks: `crops/b-s44-LsLf-sign.jpg` (stills alike in every arm: the flicker is temporal),
+    `look/b-s44-LsLf-diffmean.jpg` and my crop sheet `look/b-s44-LsLf-diffmean-signleaves.jpg` (panels S, 50, L, Lo, Ls,
+    Lf; made with `tmp/cropdm.py`): sign outline lit in S, L and Lf, near dark in 50, Lo and Ls. Looks and rows agree.
+  - seconds, clean warm clip (s42): L 9.74, Ls 11.24 (+1.50; forward 2.249 against 1.885 s), Lf 10.00 (+0.27; forward
+    1.939 s), Lo 12.65 (+2.91: forwards +2.64, decode +0.20). Ls-s44 16.02 s had a 4.83 s stall in forward 4 (left out).
+  - reconcile: Ls 2.249 x 4 + 0.10 + 0.38 + 0.16 + 0.38 + 1.11 + 0.09 = 11.23 against 11.24 (residue 0.01 s);
+    Lf 1.939 x 4 + 0.09 + 0.39 + 0.16 + 0.38 + 1.11 + 0.09 = 9.98 against 10.00 (residue 0.02 s).
+  - gap to 8.0 s: L +1.74, Lf +2.00, Ls +3.24, Lo +4.65; L3 inside (7.85-7.96 s). Ls at 3 forwards: about 8.99 s
+    (estimate, not rendered).
+  - estimates until job 690, if the costs add up: La about +0.96 s in the forwards, Lv about +0.20 s in the decode.
+  - no earlier A/B of these four switches on this request is in this task's records.
+  - lossless clips of Ls and Lf are deleted (out/Ls and out/Lf 22M each, records and audio); data folder 198G.
+- Running detached from run 5332: sequencer `seqc1442` pid 518137, watcher `watchc1442` pid 520108. Job 690 (chain cC2,
+  La+Lv) submitted 15:27:42 PST, queued at 15:37 PST. After it the sequencer starts cH2 (arm H once).
+- Next wake (probe `probec1442.sh`): read `ROWS-b.txt` again for La and Lv, look at `crops/b-s44-<sig>-{sign,leaves}.jpg`
+  and the diff mean first, post `ROWS eros-adapters switch split (2/2)` with reconcile and gap lines, confirm the
+  lossless clips are deleted and post `du -sh /home/smarton/fasth3/data/t1442`; then arm H's rows if cH2 rendered it,
+  else one line that it was not rendered.
