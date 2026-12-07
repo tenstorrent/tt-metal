@@ -58,7 +58,9 @@ manifest_env() {
 
 # The SC4 [RING,RING] carve (sc4_4x4_rr_mgd): 8 [4,4] stages, the odd (seam) ones on two hosts each, so 12 ranks; the 4x4
 # tray-half cache serves it (same mesh coordinates, only the fabric differs). Stages run SP on mesh axis 1, the placement
-# the [RING,RING] baselines were taken at; a caller's PREFILL_SP_AXIS still overrides it.
+# the [RING,RING] baselines were taken at; a caller's PREFILL_SP_AXIS still overrides it. The deployed SC4 manifests
+# (glm53_sc4_rr_mtp_*.json, kimi_k3_1_sc4_rr*.json) set every value exported here; test_run_multirank_pcc.py holds
+# them equal.
 sc4_rr_layout() {
   PP_RR=1
   PP_4X4_HOSTS=4
@@ -224,6 +226,12 @@ case "${MODEL}" in
         # The trunk runs that manifest; the MTP variants export its layout over their own, keeping their
         # slot counts.
         LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
+        if [ "${MTP}" -eq 1 ] && [ "${CONFIG}" = sc4_rr ]; then
+          # The deployed SC4 manifests (glm53_sc4_rr_mtp_*.json): the 4x4 layout and the [RING,RING] settings in one
+          # file, so the layout exports below and sc4_rr_layout's restate what it already sets.
+          MANIFEST="${MANIFEST_DIR}/glm53_sc4_rr${VARIANT}.json"
+          LAYOUT_MANIFEST="${MANIFEST}"
+        fi
         if [ "${MTP}" -eq 0 ] && [ -n "${VARIANT}" ]; then
           MANIFEST="${MANIFEST_DIR}/glm53_4x4${VARIANT}.json"  # glm53_4x4_packed.json: the layout, packed
         elif [ "${MTP}" -eq 0 ]; then
@@ -323,6 +331,9 @@ case "${MODEL}" in
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
     fi
+    # The deployed SC4 manifests (kimi_k3_1_sc4_rr*.json): the 4x4 stage and the [RING,RING] settings in one file, so
+    # sc4_rr_layout's exports restate what it already sets.
+    [ "${CONFIG}" = sc4_rr ] && MANIFEST="${MANIFEST_DIR}/kimi_k3_1_sc4_rr${VARIANT}.json"
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not
     # forward a caller's PREFILL_HF_MODEL to remote ranks).
@@ -367,6 +378,7 @@ esac
 
 if [ -n "${VARIANT}" ]; then
   [ "${MANIFEST##*/}" = "${RUN_NAME}.json" ] || [ "${MANIFEST##*/}" = "${MODEL}_4x4${VARIANT}.json" ] ||
+    [ "${MANIFEST##*/}" = "${MODEL}_${CONFIG}${VARIANT}.json" ] ||
     { echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2; }
   [ -f "${MANIFEST}" ] || { echo "no manifest for ${RUN_NAME} at ${MANIFEST}" >&2; exit 2; }
   export PIPELINE_DIR="${PIPELINE_DIR}${VARIANT}"

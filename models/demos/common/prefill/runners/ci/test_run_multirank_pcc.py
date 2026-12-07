@@ -31,6 +31,12 @@ from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 HARNESS = Path(__file__).with_name("run_multirank_pcc.sh")
 REPO = HARNESS.resolve().parents[6]
 MANIFESTS = "models/demos/deepseek_v3_d_p/tt/runners/manifests"
+# Runtime settings a deployed manifest sets, recorded by the stub alongside the PREFILL_* ones.
+DEPLOYED_TT_METAL_KEYS = (
+    "TT_METAL_FABRIC_DISABLE_INTERMESH_VC",
+    "TT_METAL_SOCKET_COOWNERS_MIRROR",
+    "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES",
+)
 STUB = r"""
 import json
 import os
@@ -44,12 +50,15 @@ args = sys.argv[1:]
 name = Path(sys.argv[0]).name
 root = Path(os.environ["TEST_ROOT"])
 
+DEPLOYED_TT_METAL_KEYS = __DEPLOYED_TT_METAL_KEYS__
+
 def record(kind):
     # Named by the host-wide monotonic clock, so the test reads the records back in the order they were written.
     prefix = f"{time.monotonic_ns():020d}-"
     with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
-                        if key.startswith(("PREFILL_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
+                        if key.startswith(("PREFILL_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))
+                        or key in DEPLOYED_TT_METAL_KEYS}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
 
 def shell_command():
@@ -236,6 +245,7 @@ elif args == ["-c", "import matplotlib"]:
 else:
     os.execv(os.environ["TEST_REAL_PYTHON"], [os.environ["TEST_REAL_PYTHON"], *args])
 """
+STUB = STUB.replace("__DEPLOYED_TT_METAL_KEYS__", repr(DEPLOYED_TT_METAL_KEYS))
 
 
 class MultirankPccHarnessTests(unittest.TestCase):
@@ -291,6 +301,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_4x4_packed.json",
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
+            "glm53_sc4_rr_mtp_kv_share.json",
+            "glm53_sc4_rr_mtp_kv_share_packed.json",
+            "kimi_k3_1_sc4_rr.json",
+            "kimi_k3_1_sc4_rr_packed.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
         checkpoint = root / "checkpoint"
@@ -805,7 +819,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_4x4_rr_mgd.textproto")
                 )
                 runner = self.one_record(records, "runner")["env"]
-                manifest = "kimi_k3_1_packed.json" if variant else "kimi_k3_1.json"
+                manifest = "kimi_k3_1_sc4_rr_packed.json" if variant else "kimi_k3_1_sc4_rr.json"
                 self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{manifest}"))
                 self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
                 self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
@@ -820,6 +834,47 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(producer["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
                 self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "410")
                 self.assertIn("PCC GATE PASS", result.stdout)
+
+    # The SC4 [RING,RING] legs and the manifests a deployment launches them from.
+    DEPLOYED_SC4_RR = (
+        ("glm53", ["--variant", "mtp_kv_share"], "glm53_sc4_rr_mtp_kv_share.json"),
+        ("glm53", ["--variant", "mtp_kv_share_packed"], "glm53_sc4_rr_mtp_kv_share_packed.json"),
+        ("kimi_k3_1", [], "kimi_k3_1_sc4_rr.json"),
+        ("kimi_k3_1", ["--variant", "packed"], "kimi_k3_1_sc4_rr_packed.json"),
+    )
+    # What the harness exports for its own run (paths, migration off, the stub's settings), not the configuration.
+    CI_ONLY_ENV = {
+        "PREFILL_MANIFEST",
+        "PREFILL_ENABLE_MIGRATION",
+        "PREFILL_MIGRATION_TABLE_PATH",
+        "PREFILL_MIGRATION_DEVICE_MAP_PATH",
+        "PREFILL_HF_MODEL",
+        "PREFILL_TTNN_CACHE",
+        "PREFILL_TRACE_DIR",
+        "PREFILL_SUMMARIES",
+        "PREFILL_REQUIRE_BASELINE",
+    }
+
+    def test_sc4_rr_legs_run_the_deployed_manifests_unchanged(self):
+        """A deployment launches SC4 [RING,RING] from the manifest alone, so CI's legs run that manifest, and nothing
+        the harness exports to a runner or producer (it wins over the manifest) may differ from it or be missing from
+        it. A layout change made only in the harness fails here."""
+        for model, variant, manifest in self.DEPLOYED_SC4_RR:
+            with self.subTest(model=model, variant=variant):
+                _, records = self.run_harness(model, config="sc4_rr", hosts=self.SC4_HOSTS, args=variant)
+                deployed = json.loads((REPO / MANIFESTS / manifest).read_text())["env"]
+                runner = self.one_record(records, "runner")["env"]
+                self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{manifest}"))
+                producer = self.one_record(records, "producer")["env"]
+                self.assertTrue(producer["PREFILL_PRODUCER_MANIFEST"].endswith(f"manifests/{manifest}"))
+                exported = {k: v for k, v in runner.items() if k not in self.CI_ONLY_ENV and not k.startswith("TEST_")}
+                for key in ("PREFILL_STAGE_HOSTS", "PREFILL_FABRIC_MODE", "PREFILL_SP_AXIS", *DEPLOYED_TT_METAL_KEYS):
+                    self.assertIn(key, exported)
+                for key, value in exported.items():
+                    self.assertEqual(deployed.get(key), value, f"{manifest} {key}")
+                for key in ("PREFILL_STAGE_HOSTS", "PREFILL_SP", "PREFILL_TP", "PREFILL_SP_AXIS", "PREFILL_CHUNK_SIZE"):
+                    if key in producer:
+                        self.assertEqual(deployed.get(key), producer[key], f"{manifest} {key} (producer)")
 
     def test_kimi_k3_1_packed_refuses_the_8x4_configs(self):
         """On the 8x4 layout's 5120-token chunks kimi_k3_1_packed.json's budget (10240) packs two, not the four
