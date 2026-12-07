@@ -73,6 +73,15 @@ def _parity_unused_dram(mesh, lc: LayerConfig, wr):
     return out
 
 
+def randn_bf16(*shape, chunk=32):
+    """torch.randn(*shape) / ... as bf16, drawn in fp32 chunks along dim 0 and cast (a bf16 draw is ~13x slower on the
+    host: 640 experts took ~54 s)."""
+    out = torch.empty(*shape, dtype=torch.bfloat16)
+    for i in range(0, shape[0], chunk):
+        out[i : i + chunk] = torch.randn(min(chunk, shape[0] - i), *shape[1:])
+    return out
+
+
 def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     """Weights (bf16 draws) and per-chip tokens; the layer's device state. Returns (state, host tensors)."""
     N = mesh.get_num_devices()
@@ -80,9 +89,9 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     torch.manual_seed(seed)
     H, I, E = lc.H, lc.I, lc.nexp
     wr = (torch.randn(H, E) / H**0.5).to(torch.bfloat16)
-    wg = torch.randn(E, H, I, dtype=torch.bfloat16) / H**0.5
-    wu = torch.randn(E, H, I, dtype=torch.bfloat16) / H**0.5
-    wd = torch.randn(E, I, H, dtype=torch.bfloat16) / I**0.5
+    wg = randn_bf16(E, H, I) / H**0.5
+    wu = randn_bf16(E, H, I) / H**0.5
+    wd = randn_bf16(E, I, H) / I**0.5
     w1 = (torch.randn(H, lc.IS) / H**0.5).to(torch.bfloat16)
     w3 = (torch.randn(H, lc.IS) / H**0.5).to(torch.bfloat16)
     w2 = (torch.randn(lc.IS, H) / lc.IS**0.5).to(torch.bfloat16)
@@ -452,7 +461,7 @@ def hash_outputs(lc, st, chips, tag):
 
 def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, hashes=False):
     """warm + meas eager layers: wall and device ms per phase (device: max over the first and last chip), the checks on
-    `chips`; hashes: the outputs' hashes logged (hash_outputs)."""
+    `chips` (none: timing only); hashes: the outputs' hashes logged (hash_outputs)."""
     N = mesh.get_num_devices()
     st, host = make_layer(mesh, lc, sc)
     clk_dev = first_visible()
@@ -467,7 +476,7 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
             logger.info(f"WSY {tag} layer {i - warm + 1}/{meas}: wall ms {ph}, device ms {dev}")
         if i < warm + meas - 1:
             del hd
-    ref = Ref(lc, host, st["rcfg"], st["scfg"])
+    ref = Ref(lc, host, st["rcfg"], st["scfg"]) if chips else None  # (no chips: timing only)
     res = [check_chip(lc, ref, c, hd, st, ntok, tag)[0] for c in chips]
     M = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(hd["counts_t"])[c]).long().reshape(-1) for c in range(N)])
     logger.info(
@@ -487,11 +496,12 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
         )
     if hashes:
         hash_outputs(lc, st, chips, tag)
-    ok = all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    logger.info(
-        f"WSY {tag} RESULT: min y pcc {min(r['y_pcc'] for r in res):.5f}, min rows pcc "
-        f"{min(r['rows_pcc'] for r in res):.5f}, head exact {ok}"
-    )
+    if res:
+        ok = all(r["counts"] and r["lists"] and r["dests"] for r in res)
+        logger.info(
+            f"WSY {tag} RESULT: min y pcc {min(r['y_pcc'] for r in res):.5f}, min rows pcc "
+            f"{min(r['rows_pcc'] for r in res):.5f}, head exact {ok}"
+        )
     return res
 
 

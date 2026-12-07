@@ -197,9 +197,18 @@ MEAS = int(os.environ.get("WS_MEAS", "5"))
 def lane_span_us(st, ci, clk):
     """A lane program's device time on chip ci: earliest compute start to latest compute end over the group cores."""
     s = ttnn.to_torch(ttnn.get_device_tensors(st)[ci]).to(torch.int64) & 0xFFFFFFFF
-    s = s.reshape(-1, 8 * 64)
+    s = s.reshape(-1, 8 * s.shape[-1])  # (a core's 8 x words stamps: 64 words the lane's, more the 5 x 5 lane's)
     rel = lambda v: ((v - int(s[0, 0]) + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
     return (int(rel(s[:, 63]).max()) - int(rel(s[:, 0]).min())) / clk
+
+
+def randn_bf16(*shape, chunk=32):
+    """torch.randn(*shape) / ... as bf16, drawn in fp32 chunks along dim 0 and cast (a bf16 draw is ~13x slower on the
+    host: 640 experts took ~54 s)."""
+    out = torch.empty(*shape, dtype=torch.bfloat16)
+    for i in range(0, shape[0], chunk):
+        out[i : i + chunk] = torch.randn(min(chunk, shape[0] - i), *shape[1:])
+    return out
 
 
 def make_layer(mesh, lc: LayerCfg, routed_lc: LCfg, seed=0):
@@ -209,9 +218,9 @@ def make_layer(mesh, lc: LayerCfg, routed_lc: LCfg, seed=0):
     torch.manual_seed(seed)
     H, I, E = lc.H, lc.I, lc.nexp
     wr = (torch.randn(H, E) / H**0.5).to(torch.bfloat16)
-    wg = torch.randn(E, H, I, dtype=torch.bfloat16) / H**0.5
-    wu = torch.randn(E, H, I, dtype=torch.bfloat16) / H**0.5
-    wd = torch.randn(E, I, H, dtype=torch.bfloat16) / I**0.5
+    wg = randn_bf16(E, H, I) / H**0.5
+    wu = randn_bf16(E, H, I) / H**0.5
+    wd = randn_bf16(E, I, H) / I**0.5
     w1 = (torch.randn(H, lc.IS) / H**0.5).to(torch.bfloat16)
     w3 = (torch.randn(H, lc.IS) / H**0.5).to(torch.bfloat16)
     w2 = (torch.randn(lc.IS, H) / lc.IS**0.5).to(torch.bfloat16)
@@ -576,7 +585,9 @@ def run_layer(mesh, lc: LayerCfg, routed_lc: LCfg, tag, chips, ntok, warm, meas)
     if drows:
         hs = {k: round(statistics.median(max(r[k]) for r in drows), 3) for k in drows[0]}
         logger.info(f"WSY {tag} SUMMARY head steps ms (median of {nd} layers, max over chips {span_chips}): {hs}")
-    ref = Ref(lc, host, st["rcfg"], st["scfg"])
+    if os.environ.get("WSY_CHECK", "1") == "0":  # (timing only: no torch checks)
+        chips = []
+    ref = Ref(lc, host, st["rcfg"], st["scfg"]) if chips else None
     res = [check_chip(lc, ref, c, hd, st, ntok, tag)[0] for c in chips]
     M = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(hd["counts_t"])[c]).long().reshape(-1) for c in range(N)])
     logger.info(
@@ -605,11 +616,12 @@ def run_layer(mesh, lc: LayerCfg, routed_lc: LCfg, tag, chips, ntok, warm, meas)
         for c in chips:
             rows = ttnn.to_torch(ttnn.get_device_tensors(st["res_t"])[c])[: lc.T * lc.S]
             logger.info(f"WSY {tag} HASH res_t chip {c} {sha(rows)}")
-    ok = all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    logger.info(
-        f"WSY {tag} RESULT: min y pcc {min(r['y_pcc'] for r in res):.5f}, min rows pcc "
-        f"{min(r['rows_pcc'] for r in res):.5f}, head exact {ok}"
-    )
+    if res:
+        ok = all(r["counts"] and r["lists"] and r["dests"] for r in res)
+        logger.info(
+            f"WSY {tag} RESULT: min y pcc {min(r['y_pcc'] for r in res):.5f}, min rows pcc "
+            f"{min(r['rows_pcc'] for r in res):.5f}, head exact {ok}"
+        )
     return res
 
 
@@ -636,7 +648,7 @@ def test_ws_layer_chip(mesh_device, nexp, T):
     )
     res = run_layer(mesh_device, lc, rlc, f"chip e{nexp} T {T}", [0], ntok, warm, meas)
     assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+    assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
     if not lc.fold:
         assert min(r["shared_rows_pcc"] for r in res) > 0.999
 
@@ -659,7 +671,7 @@ def test_ws_layer_glx(mesh_device):
         int(os.environ.get("WSY_MEAS", MEAS)),
     )
     assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+    assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
 
 
 QB_RING = dict(TORUS, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_X)
@@ -675,7 +687,13 @@ def test_ws_layer_qb(mesh_device):
     # WSY_QB_LANES: oneway (G 4, default) or bidir (G 2: the ring on each link, both directions - the tray's lanes)
     bidir = os.environ.get("WSY_QB_LANES", "oneway") == "bidir"
     lc = LayerCfg(T=int(os.environ.get("WSY_T", "31250")), nexp=640, fold=FOLD, G=2 if bidir else 4)
-    rlc = glx_lcfg([QB_CYCLE], ks=KS, oneway=not bidir)
+    if L5:  # (the 5 x 5 lane on the ring: test_ws_lane5_qb_oneway_ring's lane; one-way slots take direction 0 only)
+        rlc = l5_lcfg([QB_CYCLE])
+        rlc.oneway = not bidir
+        if not bidir:
+            rlc.slots = os.environ.get("WSY_ONEWAY_SLOTS", "d0,d0,any,any")
+    else:
+        rlc = glx_lcfg([QB_CYCLE], ks=KS, oneway=not bidir)
     chips = [int(c) for c in os.environ.get("WSY_CHIPS", "0,3").split(",")]
     res = run_layer(
         mesh_device,
@@ -688,7 +706,7 @@ def test_ws_layer_qb(mesh_device):
         int(os.environ.get("WSY_MEAS", MEAS)),
     )
     assert all(r["counts"] and r["lists"] and r["dests"] for r in res)
-    assert min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999
+    assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)

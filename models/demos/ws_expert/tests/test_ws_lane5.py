@@ -284,11 +284,14 @@ def test_ws_lane5_qb_oneway_ring(mesh_device, M, place):
     """The QuietBox (4 x p300c, a 1 x 4 X torus: TT_MESH_GRAPH_DESC_PATH a 1 x 4 RING descriptor, 2 links a pair) as one
     EP-4 Y ring: one-way lanes, 2 links x 2 directions = G 4, 160 experts (40 a lane, 3 hops), as
     test_ws_lane5_glx_oneway_cols on one 4-chip column. M 0: weights only. WS_L5 overrides L5Cfg fields."""
-    cfg, lc, l5 = configs(int(os.environ.get("WS_NEXP", "160")), 4, 8192)
-    lc.oneway = True
+    # (WS_QB_LANES=bidir: bidirectional lanes, G 2, the layer's default slots)
+    bidir = os.environ.get("WS_QB_LANES", "oneway") == "bidir"
+    cfg, lc, l5 = configs(int(os.environ.get("WS_NEXP", "160")), 2 if bidir else 4, 8192)
+    lc.oneway = not bidir
     lc.subcycles = True
     lc.cycles = [[(0, c) for c in range(4)]]
-    lc.slots = os.environ.get("WS_ONEWAY_SLOTS", "d0,d0,any,any")
+    if not bidir:
+        lc.slots = os.environ.get("WS_ONEWAY_SLOTS", "d0,d0,any,any")
     l5 = L5Cfg(hmc=2, place=place, **{k: int(v) for k, v in env_kv("WS_L5").items()})
     Ms = [M] * cfg.nexp
     rows, pcs = run5(mesh_device, cfg, lc, l5, Ms, f"qb one-way ring G 4 place {place} M {M}", warm=3, meas=3)
