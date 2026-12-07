@@ -329,3 +329,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 260819 | bh-glx-120-b04u02 | bh_wan_machines | cpu | 12-07 02:32:23 PST | 12-07 02:32:32 PST | FAILED rc=8 | task 1420 seconds-long CPU-only pre-check: the node answers, CPUs, memory, hugepages |
 | 261090 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-07 03:58:40 PST | 12-07 04:09:45 PST | COMPLETED rc=0 | t1422 scoring 4 clips |
 | 261097 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | 12-07 04:09:46 PST | 12-07 04:13:37 PST | COMPLETED rc=0 | t1427 scoring 16 clips |
+| 261693 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: its clips were scored on blx04) | t1419 scoring 6 clips |
