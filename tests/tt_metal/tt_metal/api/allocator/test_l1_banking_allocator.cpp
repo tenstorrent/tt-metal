@@ -106,7 +106,9 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, L1BanksAreInRowMajorOrderWithAtt) {
             << prev.str() << ") in row-major order";
     }
 
-    // End to end against the map itself: the ATT selectors of the banks' cores are consecutive and ascending.
+    // End to end against the map itself: the ATT selectors of the banks' cores ascend, and are consecutive when every
+    // worker of the map is a bank. A layout that takes workers for dispatch (TT_METAL_TENSIX_DISPATCH_CORES=1) leaves
+    // gaps, which the kernels are told about (JitDeviceConfig::l1_banks_form_selector_run).
     const std::string_view map_name =
         tt::tt_metal::MetalContext::instance().rtoptions().get_noc_att_map().value_or(std::string_view{});
     const noc_att::MapData* map = nullptr;
@@ -129,8 +131,13 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, L1BanksAreInRowMajorOrderWithAtt) {
         ASSERT_TRUE(tile.valid) << "bank " << bank << " core " << virtual_core.str() << " is not in the ATT map";
         selectors.push_back(tile.selector);
     }
-    for (uint32_t bank = 0; bank < num_banks; ++bank) {
-        EXPECT_EQ(selectors[bank], selectors[0] + bank) << "bank " << bank;
+    for (uint32_t bank = 1; bank < num_banks; ++bank) {
+        EXPECT_GT(selectors[bank], selectors[bank - 1]) << "bank " << bank;
+    }
+    if (num_banks == map->worker_selectors.size()) {
+        for (uint32_t bank = 0; bank < num_banks; ++bank) {
+            EXPECT_EQ(selectors[bank], selectors[0] + bank) << "bank " << bank;
+        }
     }
 }
 
