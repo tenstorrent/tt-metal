@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 refiner residual add + row sum of squares (rf_kernels.add_sumsq, a45): per row-tile,
+// MAGI-2 refiner residual add + row sum of squares (rf_kernels.add_sumsq): per row-tile,
 //     h[t, c] = x[t, c] + d[t, c]            (fp32 SFPU add; x fp32, d bf16 widened exactly)
 //     acc[t, c] = sum_k h[t, 32k + c]^2       (compute_sumsq.cpp's order: multiply, then addcmul)
 // then the 32 columns of acc folded pairwise as compute_sumsq.cpp (column 0 of the ss tile = the row's sum).

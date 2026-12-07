@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 refiner residual add + row sum of squares (rf_kernels.add_sumsq, a45): per row-tile r of this core, the WT
+// MAGI-2 refiner residual add + row sum of squares (rf_kernels.add_sumsq): per row-tile r of this core, the WT
 // tiles of x (fp32) and d (bf16) of row r (pages r * WT + k) in blocks of BLOCK.
 
 #include "api/dataflow/dataflow_api.h"

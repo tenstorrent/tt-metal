@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a66 rf_kernels.side_merge, reader. Input: the gathered side partials G [1, SP * H, TT * 32, (DT + 2) * 32] bf16
+// rf_kernels.side_merge, reader. Input: the gathered side partials G [1, SP * H, TT * 32, (DT + 2) * 32] bf16
 // (shard-major heads; per row of tiles DT output tiles, then the (max, sum) stats tiles). Per unit p = h * TT + r of
 // this core: the SP partials' DT output tiles into CB_O (partial s at s * DT) and their 2 stats tiles into CB_ST
 // (partial s: max at 2s, sum at 2s + 1).
