@@ -155,3 +155,29 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
 3. fourway-4s: A | O | S | task #1446's CPU clips at 107 frames, seed 44 (table and one stacked sheet).
 4. vbench-audio for S against served on three seeds; `ROWS flash verdict`. o569 progress every 2 h, receipt at the end.
 5. Final port head (task #1456 / #1457): one same-noise clip on it against the 8dd303a1 clip.
+
+## State at 14:09 PST 12-07 (run 5307, hand-off)
+
+- Posted and confirmed in the run's progress record: `ROWS flash grids` (3 parts, 14:00 PST) and `ROWS flash twin 124f` (2 parts,
+  14:08 PST). Note texts: /home/smarton/fasth3/data/t1445/scratch/notes/grids?.txt and twin?.txt.
+- 124-frame twin (arm A, 6 forwards, seed 44, job 654): the tracking shot hitches at frames 60, 84, 108 (step over the median
+  1.50 1.44 1.38; nothing at 28/52/76/100), sheet scratch/twin/mot-n124-s44-joins.jpg (script scratch/hitchsheet.py
+  `<clip.yuv> <out.jpg> <frame>...`). The hedgehog twin darkens 0.3 level by frame 24 against 1.8 at 10 s.
+- The post step of flasha4 ended 14:06 PST (seq1445c rc 0); post/ROWS.txt now holds the A4 three-seed rows and the twins.
+  Its "10 failed steps" are old lines of post/log/post.log (the `dark` step on 107-frame clips, `steps` before its fix).
+- VBench fast rows are scored for served and A6 on seeds 42/43/44 and the tracking shot (post/vb/*.fast.log); motion
+  smoothness was still being scored (post/vb/*.ms.log).
+- Wake probe (commit a3d302e39724): wakes at the end of arm S's post step (`post-s2.rc`, marker wake/seen-posts2), at the end
+  of the port sequencer (seq1445d.rc, marker wake/seen-seqd), on a failed build, a safety stop, or the time bound
+  (wake/bound = 16:10 PST). Chain ends alone no longer wake. Markers set: seen-a2, seen-a3, seen-seq, seen-a4, seen-seqc.
+- My build of the port head was at ninja step 1351 of 1687 at 14:07 PST; seq1445d puts chain flashS2 in line when it ends clean.
+- Budget: about $59 of the task's $90 spent at this hand-off; keep each later wake short (hand off by $82).
+
+## Next wake
+
+1. `touch` the marker of what woke you (wake/seen-posts2 or wake/seen-seqd) and write a later epoch to wake/bound.
+2. Arm S (out/flashs2, post/crops, post/ROWS.txt): looks first, hitch rows with scratch/look3.py and scratch/top.py on the
+   port's tracking shot (does the hitch of main go away on ltx-rt?), then `ROWS flash port` with seconds from my own job.
+3. Arm O when seq1445d has ended: O against A from the same noise, background stability S against O.
+4. fourway-4s, vbench-audio, `ROWS flash verdict`, the same-noise check on the final port head (tasks #1456 / #1457).
+5. o569: progress entry every 2 h (last at 14:09 PST), receipt once the verdict is posted and checked.
