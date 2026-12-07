@@ -54,6 +54,14 @@ if args.expect_backend is not None:  # no PASS from a server that runs another b
         raise SystemExit(1)
     print(f"[served_check] backend: {want[1]} ({want[0]}) reported by the server", flush=True)
 skip = set(args.skip.split(",")) if args.skip else set()
+# plain (not row-invariant) bucket stacks below PLAIN (the generator logs QWEN4_BUCKET_PLAIN_BELOW=k): requests that run
+# on them part of the time are not bitwise to the larger stacks (user decision: a recorded known limit, evals the gate)
+PLAIN = 1
+if args.server_log:
+    import re as _re
+
+    _pb = _re.findall(r"QWEN4_BUCKET_PLAIN_BELOW=(\d+)", open(args.server_log, errors="replace").read())
+    PLAIN = int(_pb[-1]) if _pb else 1
 cli = httpx.Client(base_url=args.url, timeout=3600)
 outf = open(args.out, "a")
 fails = []
@@ -130,14 +138,9 @@ if "batched" not in skip:
                 for i, p in enumerate(prompts)]  # fmt: skip
         batched = [f.result() for f in futs]
     bad = [i for i in range(args.n) if batched[i] != solo[i]]
-    # a plain (not row-invariant) B 1 bucket stack (the generator logs QWEN4_BUCKET_PLAIN_BELOW=k > 1): solo runs on
-    # it, batched on a larger stack; not bitwise by design, a recorded known limit (user decision), not a gate. The
-    # within-stack check below stays a gate
-    import re as _re
-
-    plain = args.server_log and _re.findall(r"QWEN4_BUCKET_PLAIN_BELOW=(\d+)", open(args.server_log, errors="replace").read())
-    (rec_limit if plain and int(plain[-1]) > 1 else rec)("batched_equals_solo", not bad, mismatched=bad,
-                                                         solo0=solo[0][:200], batched0=batched[0][:200])  # fmt: skip
+    # solo runs on a plain B 1 stack when PLAIN > 1, batched on a larger one: a recorded known limit then, not a gate
+    (rec_limit if PLAIN > 1 else rec)("batched_equals_solo", not bad, mismatched=bad, solo0=solo[0][:200],
+                                      batched0=batched[0][:200])  # fmt: skip
     # within one stack: the prompts sent at once (admitted in one scheduler step: every row decodes on the same bucket
     # from its first step), then again in reversed order (other neighbours, other slots): every row equal
     def at_once(ps):
@@ -226,8 +229,8 @@ if "cross" not in skip and args.conc > args.cross_first:
         (ties if max(gaps) < args.near_tie else bad).append(dict(i=i, at=k, tokens=[x[k][0], y[k][0]], gaps=gaps))
     # max_num_seqs > 8 with buckets: a miss across 8 <-> 16 is a recorded known limit (ruled acceptable by the user:
     # B 16 not bitwise to B <= 8); at max <= 8 (stacks bitwise to each other) it is a gate
-    (rec_limit if args.conc > 8 else rec)("cross_bucket_repeat_near_tie", not bad, gate="A's near-tie rule (as warm vs cold and bucket down-switches): "
-        f"equal, or top-1/2 gap < {args.near_tie} nat in both runs at the first difference; a miss fails at max <= 8, is a known limit across 8 <-> 16",
+    (rec_limit if args.conc > 8 or PLAIN > 1 else rec)("cross_bucket_repeat_near_tie", not bad, gate="A's near-tie rule (as warm vs cold and bucket down-switches): "
+        f"equal, or top-1/2 gap < {args.near_tie} nat in both runs at the first difference; a miss fails between bitwise stacks, is a known limit across 8 <-> 16 or plain B < PLAIN stacks",
         n=len(l1), equal=len(l1) - len(bad) - len(ties), accepted_near_tie=len(ties), rejected=len(bad),
         failed=bad, near_ties=ties)  # fmt: skip
 
