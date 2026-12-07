@@ -1068,7 +1068,8 @@ CoreRangeSet experimental::GetKernelCores(const Program& program, HalProgrammabl
 }
 
 CoreRangeSet ProgramImpl::kernel_cores(HalProgrammableCoreType core_type) const {
-    // The HAL maps a core type this architecture lacks to -1, past the end of kernels_.
+    // A core type this architecture lacks, such as DISPATCH on Wormhole and Blackhole, has no kernels. The HAL gives it
+    // index -1, which as a uint32_t is past the end of kernels_, so the check below returns no cores.
     const uint32_t index = MetalContext::instance(context_id_).hal().get_programmable_core_type_index(core_type);
     CoreRangeSet cores;
     if (index >= kernels_.size()) {
