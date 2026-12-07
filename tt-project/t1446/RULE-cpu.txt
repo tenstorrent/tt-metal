@@ -1,0 +1,85 @@
+RULE-cpu flash: HyperFlow Flash with the authors' code on CPU beside our device clips, hedgehog ex4, 4 s
+(FastH3 task #1446). Written 2026-12-07 11:15 PST, before any frame of a Flash clip of this task or of its device
+twins was opened by this task. Never rewritten: later facts come only as dated addenda below the last line.
+
+Question (user's words, verbatim, message id 3774): "get hyperflow flash in. verify quality as you have been."
+Shape (user's words, verbatim, message id 3556): "ok CPU is as good as nvidia, but let's compare the same shapes.
+let's say 4s."
+
+Request: hedgehog start-picture request ex4 (ex4-first.png 1344x768, ex4-prompt.txt), 4 s as serving renders it =
+107 frames at 24 fps, 1344x768, HyperFlow Flash at its default 6 forwards (grid 1.0, 0.825217, 0.471725, 0.147401,
+0.049626, 0.015517, 0.0; shift 12 video, 3 audio), seeds 44, 42, 43.
+
+Reference ("ref"): the authors' code (github.com/Video-Rebirth/hyperflow-h3-flash at dc67ea77de77, package
+hyperflow_h3_flash 1.0.0 on the official Diffusers MiniMax-H3 modular pipeline) with the weights
+VideoRebirthAI/hyperflow-h3-flash fl2va_bf16 (repo 6834923e1a9c), run on a Beanfield host's CPU cores (no chip) in
+float32, dense attention (backend "native"). It is NOT a run on an NVIDIA GPU: no project box has one; message id
+3556 takes the CPU run as the stand-in. Departures from the authors' code and defaults, each in the run's log or in
+tt-project/t1446/SETUP.md:
+  1. the 124-frame (5.2 s) lower limit is lifted, or 4 s cannot run; the authors state nothing below it;
+  2. attention is computed over the query rows in chunks (same arithmetic, less memory at once; the equality test
+     is task 1420's ADDENDUM-1420-sdpa.txt);
+  3. the start noise is the one our tree's own noise call (draw_request_latents, the same source text on the
+     author's branch 4bf18ea1f153 and on ltx-rt) makes for the seed and shape, handed in in place of the pipeline's
+     own draw; the log's noise lines must read "equal" against it, and its sha256 is set beside the twins' record;
+  4. float32 on CPU from the BF16 folder, where the authors generate with the INT8 folder run in bf16 on a GPU and
+     their card says the BF16 folders are for re-quantizing; the device twins also load fl2va_bf16;
+  5. the text state is task 1420's float32 state of the same prompt from the official conditioner, where the
+     authors run the text encoder in bf16 (or FP8);
+  6. 6 forwards are passed as a number (the authors' default grid).
+
+Ours ("twins"): task 1445's device clips of the same request, seed, 107 frames, 1344x768, 6 forwards, same start
+noise: A = the author's tt-metal branch as is, O = the ltx-rt port with our speed defaults off, S = the port as it
+would be served (RULE.txt in this folder names them). The verdict sentence is about S; O and A stand beside it.
+
+Export: every clip in a pass line is encoded once, the same way, task 1419's line word for word: lossless frames ->
+  -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p
+  -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24
+no filter, no sharpen. A twin clip whose file does not say this line is encoded again from its lossless frames, or
+is a context row. Under each colour video a difference video: |frame - the one before| per colour channel, x8,
+same encode. Still unlike and named in every table: ref's frames are RGB PNGs turned into yuv420p by swscale, the
+twins' frames are the tree's own YUV export. All measures read luma.
+
+Measures (the scripts of /home/smarton/chat-run, read only, python -I; task 1420's copies, which change only the
+frame list for a 107-frame clip, are used unchanged):
+  D8, D24, D96  head-fur detail: variance of the Laplacian of luma in the window BOX=100,330,320,240 MARGIN=16, as
+                a share of the start picture's same window (perframe.py);
+  FF            fur flicker on still pixels of that window, frames 24 to the end (perframe.py);
+  ST, LV        sign-text flicker (window 1150,300,192) and leaves flicker (window 0,270,192), frame 24 on (first.py);
+  L8, L24, L96  luma against the start picture on still pixels (dark.py).
+
+Pass lines, twin against ref, same seed, and on the mean over the seeds once all three exist (a verdict from one
+seed is labelled "one seed"):
+  P1 as sharp:        twin D8, D24 and D96 are each at least 0.95 x ref's.
+  P2 as flicker-free: twin FF, ST and LV are each at most 1.05 x ref's.
+  P3 luma:            twin L8, L24 and L96 are each within 2.0 grey levels of ref's.
+  P4 look:            the difference videos and the 2x crops of the head-fur window at frames 8, 24 and 96 show
+                      what the numbers say. The detail number rewards grain, so the crops decide: a number the
+                      pictures contradict is not quoted and that line reads "not decided".
+A missed line is posted with its numbers, never dropped; the coordinator decides. "Ref is sharper or steadier than
+ours" is said only where P1 or P2 is missed; "ours is as sharp and as flicker-free" only where P1, P2 and P4 pass.
+
+Shown beside the pass lines, deciding nothing by themselves:
+  first pass: luma PSNR and PCC of twin against ref, frame by frame (frames 0, 8, 24, 96 and the mean), set beside
+              the 8-step HyperFlow's same row from task 1420 (same rig, same request). Float32 dense on CPU against
+              bf16 on the device is not bit-equal and a few-step sampler spreads small differences, so a low value
+              is reported as a first-pass miss with its number, never a drop;
+  VBench (fasth3-score; subject_consistency, background_consistency, motion_smoothness, imaging_quality,
+              aesthetic_quality): twin not worse than ref by more than the seed spread of ref; a miss is named;
+  background: bgkept.py kept_min and bgstab.py of each clip (the standing background-stability measure), twin
+              beside ref;
+  audio:      RMS level, clipped samples and silence of ref's and the twins' tracks; no pass line.
+
+Like with like: a pass or miss is given only between clips of the same request, seed, frame count, size, forwards
+and export. Context rows (numbers shown, no pass or miss): the 8-step HyperFlow reference and twins of task 1420
+(another weight set), TT Console LightX2V (fur 2.39 / 2.45 / 2.31).
+
+Every table names: the reference's hardware (host, CPU cores, float32, no GPU), seeds, frames, size, forwards.
+Not known unless a later addendum says otherwise: what an NVIDIA GPU makes of this request (bf16, INT8 weights,
+the authors' attention kernels); how Flash behaves below its stated 124-frame minimum on the authors' hardware;
+audio quality beyond the three numbers. Nobody outside is asked.
+
+ADDENDUM 2026-12-07 11:06 PST: the header time was an estimate; the file was written at 11:04 PST (its sha256
+before this addendum: 9b38f220245a154d4c4f1e3ed9faeac908794c83f7b90a57498a023919282b00). No frame was opened in
+between. Paths of the background scripts: /home/smarton/chat-run/bgkept.py and tt-project/t990/bgstab.py (read
+only). No line changed.
