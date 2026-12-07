@@ -843,7 +843,7 @@ class Prefill:
             # bfp8 table: the rows' codes and exponent pages gathered on device (raw bits, row-major), decoded on the
             # host (tools/ple_bfp8.py, the decode kernel's arithmetic), then uploaded as the host-table path does
             emb = torch.zeros(Sp, H)
-            emb[:S] = self.ple_rows_bfp8(rows, S)
+            emb[:S] = self.ple_rows_bfp8(rows, S, Sp)
             e16 = up_shard(self.mesh, emb.reshape(NCHIP, 1, Sl, H), ttnn.bfloat16)
         elif self.ple_dev is not None:
             e16 = self.ple_emb_dev(rows, S, Sp)
@@ -924,8 +924,9 @@ class Prefill:
             rec["value"] = rows_of(val, S)
         return out
 
-    def ple_rows_bfp8(self, rows, S):
-        """n-gram rows [S, 16] -> [S, 16 * 128] fp32 (bf16 values) from the device's bfp8 table"""
+    def ple_rows_bfp8(self, rows, S, Sp):
+        """n-gram rows [S, 16] -> [S, 16 * 128] fp32 (bf16 values) from the device's bfp8 table. The gathers run
+        at the chunk's padded length Sp (a warmed prefill bucket: no new program after the warm-up)"""
         import numpy as np
 
         from models.autoports.qwen_qwen4_35b_a3b.tools import ple_bfp8 as PB
@@ -933,7 +934,7 @@ class Prefill:
         tab = self.ple_dev
         hpc = len(tab.slots)
         out = torch.zeros(S, NCHIP * hpc, 128)
-        Spad = -(-S // 32) * 32
+        Spad = Sp
         for j in range(hpc):
             idx = torch.zeros(NCHIP, 1, Spad, dtype=torch.int32)
             for c in range(NCHIP):
