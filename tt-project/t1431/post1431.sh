@@ -42,13 +42,14 @@ n=$(ls "$T"/rows/*.json 2>/dev/null | grep -c . || true)
 echo "POST1431 rows ok $L: $n clips"
 "$PY" -I "$D/measure1431.py" table $M > "$T/table-$M.log" 2>&1 || { echo "POST1431 table $M: rc $? ($(tail -1 "$T/table-$M.log" | cut -c1-200))"; exit 1; }
 echo "POST1431 table $M: $T/rows-$M.txt"
-# a short automatic note of the table's R1 column and verdict lines (the worker reads and judges the rows at its wake)
+# the table's R1 column and verdict lines go to this log under the prefix AUTO, never as a note (update of 12:28 PST
+# 12-07): the worker posts a ROWS note only after it has read the rows and the crops
 if [ -z "${T1431_NONOTE:-}" ]; then
   r1=$(awk '/^R1 dip/ { r = 1; next } /^$/ { r = 0 } r && !/^  arm/' "$T/rows-$M.txt" | awk -F '   +' '{ printf "%s: %s; ", $1, $2 }' | tr -s ' ')
   vd=$(awk '/^Verdict lines/ { r = 1; next } /^$/ { r = 0 } r' "$T/rows-$M.txt" | tr -s ' ' | tr '\n' ';')
   sd=$(head -1 "$T/rows-$M.txt" | sed -n 's/.*seeds \([0-9 ]*\);.*/\1/p')
-  msg="ROWS head-dip $M auto (1/1): automatic, after job label $L, not yet read by the worker of [task #1431](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1431). R1 dip D, px down in frames 1-8, seeds $sd (raw export | lossless | against the start picture):$r1 Verdict lines:${vd:- none yet} Table: $T/rows-$M.txt"
-  if [ -n "${T1431_NOTE_DRY:-}" ]; then printf '%s\n' "$msg" | head -c 1090; echo; else ttp note "$(printf '%s' "$msg" | head -c 1090)" > /dev/null 2>&1 || true; fi
+  msg="AUTO head-dip $M: automatic, after job label $L, not yet read by the worker. R1 dip D, px down in frames 1-8, seeds $sd (raw export | lossless | against the start picture):$r1 Verdict lines:${vd:- none yet} Table: $T/rows-$M.txt"
+  printf '%s\n' "$msg" | head -c 1090; echo
 fi
 if [ "$L" = v1ts ]; then
   # arm B6 (token 2j, MINIMAX_H3_FIRST_LATENT_HOLD=small) on the motion scene, against job v1td's S, B1 and dense
