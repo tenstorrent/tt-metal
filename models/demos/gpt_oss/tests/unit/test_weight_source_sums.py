@@ -46,19 +46,19 @@ def test_matching_files_load(hub):
     assert weight_source.resolve(f"hf://{REPO}@{REV}/experts") == str(hub / "experts")
 
 
-def test_changed_file_is_an_error(hub):
+def test_changed_file_is_an_error(hub, expect_error):
     (hub / "experts/layer_1.pt").write_bytes(b"something else")
-    with pytest.raises(ValueError, match="does not match SHA256SUMS"):
+    with expect_error(ValueError, "does not match SHA256SUMS"):
         weight_source.resolve(f"hf://{REPO}@{REV}/experts")
 
 
-def test_unlisted_file_is_an_error(hub):
+def test_unlisted_file_is_an_error(hub, expect_error):
     (hub / "experts/layer_2.pt").write_bytes(b"not in the sums")
-    with pytest.raises(ValueError, match="not listed"):
+    with expect_error(ValueError, "not listed"):
         weight_source.resolve(f"hf://{REPO}@{REV}/experts")
 
 
-def test_hashed_once(hub, monkeypatch):
+def test_hashed_once(hub, monkeypatch, expect_error):
     weight_source.resolve(f"hf://{REPO}@{REV}/dense/dense.pt")
     weight_source.resolve.cache_clear()
     calls = []
@@ -68,7 +68,7 @@ def test_hashed_once(hub, monkeypatch):
     assert not calls, "a checked file (same size and mtime) is not hashed again"
     (hub / "dense/dense.pt").write_bytes(b"dense weights!")  # changed after the check: hashed again, and fails
     weight_source.resolve.cache_clear()
-    with pytest.raises(ValueError, match="does not match"):
+    with expect_error(ValueError, "does not match"):
         weight_source.resolve(f"hf://{REPO}@{REV}/dense/dense.pt")
 
 
