@@ -4,15 +4,16 @@
 # First run on a box: the venv, then the public model files from Hugging Face without a token (the route from blx04
 # carries 0.5 MB/s, the 27 GB would take 15 h), each file checked against blx04's sha256 lists before anything reads it.
 # Then the render, pinned off the weka cores (CPUs 1-2 and their siblings). Resumable: ref1446.py keeps forwardNN.pt
-# after each forward and replays them.   job1446.sh SEED
+# after each forward and replays them.   job1446.sh SEED | job1446.sh 44-124f-track | 44-124f-trackhalf
+# (a tag: task 1445's tracking shot from text at 124 frames, full or half size; coordinator updates of 13:00 and 13:25 PST 12-07)
 # Exit 3 manifest, 4 venv, 5 download, 6 sha256 or memory, 7 a serving worker runs on the box, else the runner's code.
 set -uo pipefail
-T=$(cd "$(dirname "$0")/.." && pwd); SEED=${1:?seed}; OUT=$T/ref-s$SEED; CPUS=${CPUS:-4-31}; THREADS=${THREADS:-28}
+T=$(cd "$(dirname "$0")/.." && pwd); TAG=${1:?seed or tag}; SEED=${TAG%%-*}; OUT=$T/ref-s$TAG; CPUS=${CPUS:-4-31}; THREADS=${THREADS:-28}
 export PATH=/usr/local/bin:/usr/bin:/bin
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer vae"
 say() { echo "[1446 $(date -u +%FT%TZ)] $*"; }
 mkdir -p $T/home $T/run $T/model $OUT; cd $T/run
-say "$(hostname) nproc $(nproc) seed $SEED cpus $CPUS threads $THREADS; $(free -g | sed -n 2p)"
+say "$(hostname) nproc $(nproc) tag $TAG cpus $CPUS threads $THREADS; $(free -g | sed -n 2p)"
 if [ ! -e $T/setup.ok ]; then
   (cd $T && sha256sum -c --quiet MANIFEST.sha256) || { say "STOP: the staged files do not match MANIFEST.sha256"; exit 3; }
   if [ ! -e $T/venv.ok ]; then
@@ -53,10 +54,15 @@ avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 [ "$avail" -ge 170 ] || { say "refused: $avail GB available; the render is given 170 GB beside the page cache"; exit 6; }
 echo $$ > $OUT/pid; hostname -s > $OUT/node
 rm -f $T/stop
-setsid nohup bash $T/bin/guard1446.sh $SEED $$ > $T/guard-s$SEED.log 2>&1 < /dev/null &
+setsid nohup bash $T/bin/guard1446.sh $TAG $$ > $T/guard-s$TAG.log 2>&1 < /dev/null &
 say "render starts: $avail GB available"
+case "$TAG" in
+  *-124f-track) REQ=(--prompt-file $T/in/mo-prompt.txt --seed $SEED --height 768 --width 1344 --num-frames 124) ;;
+  *-124f-trackhalf) REQ=(--prompt-file $T/in/mo-prompt.txt --seed $SEED --height 384 --width 672 --num-frames 124) ;;
+  *-*) say "STOP: unknown tag $TAG"; exit 2 ;;
+  *) REQ=(--prompt-file $T/in/ex4-prompt.txt --image $T/in/ex4-first.png --seed $SEED --height 768 --width 1344 --num-frames 107 --lift-min-duration) ;;
+esac
 exec taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \
-  $T/venv/bin/python -I $T/bin/ref1446.py flash --out $OUT --prompt-file $T/in/ex4-prompt.txt \
+  $T/venv/bin/python -I $T/bin/ref1446.py flash --out $OUT "${REQ[@]}" \
   --hyperflow-src $T/src-flash/repo/src --model $T/model --weights $T/dl-flash/fl2va_bf16 \
-  --image $T/in/ex4-first.png --seed $SEED --height 768 --width 1344 --num-frames 107 --lift-min-duration \
-  --threads $THREADS --noise-dir $T/noise-s$SEED --block-progress 4 --yield-cmd "cat $T/stop"
+  --threads $THREADS --noise-dir $T/noise-s$TAG --block-progress 4 --yield-cmd "cat $T/stop"

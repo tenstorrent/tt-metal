@@ -68,5 +68,16 @@ fi
 if [ "$now" -ge "$LATE" ] && ! seen late && { [ $pairopen -gt 0 ] || [ -n "$newpair$newref" ]; }; then
   wake "21:30 PST 12-07 has passed with $pairopen seed(s) without a pair"
 fi
-echo "t1446: waiting on the three Flash CPU reference renders (state $D/bean-*.state) and on task 1445's 4 s twins (log $D/pairs1446.log)"
+# the 124-frame tracking-shot references (bean/gotrack1446.sh, started by run 5303); handled keys go into $SEEN
+RUN2=/home/smarton/fasth3/tt-metal/tt-project/state/runs/5303
+tk() { grep -qxF "$1" "$SEEN" 2> /dev/null; }
+for a in yyz2-c28u02 yyz2-b20u20; do
+  tg=; for g in 44-124f-track 44-124f-trackhalf; do [ -e "$D/s$g.started/owner-$a" ] && tg=$g; done
+  if [ -n "$tg" ] && [ -e "$D/post-$a-s$tg/DONE" ]; then
+    tk "hitch-$tg" || wake "the frame-step rows of the $tg reference are written: $D/post-$a-s$tg/rows.txt"
+  elif [ -s "$RUN2/gotrack-$a.rc" ]; then
+    tk "end-gotrack-$a" || wake "gotrack-$a ended with code $(head -c 8 "$RUN2/gotrack-$a.rc" | tr -dc 0-9) and no rows (log $D/gotrack-$a.log)"
+  fi
+done
+echo "t1446: waiting on the three Flash CPU reference renders (state $D/bean-*.state), on task 1445's 4 s twins (log $D/pairs1446.log) and on the tracking-shot references (logs $D/gotrack-*.log)"; exit 1
 exit 1

@@ -1,3 +1,37 @@
+# task 1446 notes
+
+## State at 14:05 PST 12-07 (run 5303): read this first
+D=/home/smarton/fasth3/data/t1446, E=tt-project/t1446.
+- 4 s hedgehog references (107 frames, 6 forwards): seed 44 on yyz2-d30u08 (/home/smarton/fasth3-ref1446, change 7905),
+  seed 42 on yyz2-c28u02 (/home/smarton/fasth3-ref1446, change 7906; done on the box at 13:52 PST), seed 43 on yyz2-b20u20
+  (/mnt/raid/smarton/fasth3-ref1446, change 7919). Watchers (run folder 5267: beanw-s44, beanw-s42, go43) fetch the frames
+  into $D/ref-<alias>-s<seed>, run post1446.sh into $D/post-<alias>-s<seed> (reference clip, dark.txt, pair inputs) and
+  post `ROWS flash-cpu box free <alias>` (marker $D/boxfree-<alias>.posted).
+- Left for them: looks first, then `ROWS flash-cpu s<seed>` by RULE-cpu.txt, `ROWS flash-cpu luma` (from each
+  post-*/dark.txt: mean Y at frames 0, 8, 24 and frame 0 against the start picture, the reference beside the device
+  twins), then the three-seed lines. Then remove the box folders and close 7905, 7906, 7919 (c28u02's home folder only
+  after seed 42's forward files are on blx04; a raid folder stays while a tracking render runs in it).
+- Tracking-shot references (coordinator updates of 13:00 and 13:25 PST): `bean/gotrack1446.sh <alias>` runs detached for
+  yyz2-c28u02 and yyz2-b20u20 (run folder 5303: gotrack-<alias>.log and .rc; own logs $D/gotrack-<alias>.log). The first
+  box whose 4 s clip is safe on blx04 takes tag 44-124f-track (1344x768), the other 44-124f-trackhalf (672x384, early
+  read, not like for like). Each reads both status files (boxok1446.py), tells Quad, adds the change entry, stages
+  (bean/stagetrack1446.sh), starts bean-s<tag> under /mnt/raid/smarton/fasth3-ref1446 and becomes the watcher
+  (watch1446.sh with POST=hitch1446.sh): RATE notes `flash-cpu 124f track[ half]`; at the end hitch1446.sh posts
+  `ROWS flash-cpu hitch`, deletes the box's lossless frames, tells Quad and touches $D/post-<alias>-s<tag>/DONE.
+- Start noise of 44-124f-track equals task 1445's twin record (video 1a393a2a2460ebc4, audio e2faa70494a35866):
+  $D/noise-s44-124f-track.cmp. Text-only request: prompt $D/in/mo-prompt.txt (sha256 30290e69f342cc43...).
+- hitch1446.py on task 1445's 243-frame device clip (its mp4): frame step over the median 1.32 at frame 28, 1.95 at 52,
+  1.88 at 76, 1.55 at 100; neighbours 1.03-1.38; limit 1.61. The reference's rows go beside these.
+- Left for the tracking references: read post-<alias>-s<tag>/rows.txt and stack-*.mp4, say whether the authors' code
+  shows the hitch (frames 28, 52, 76, 100); then `ssh <alias> rm -rf /mnt/raid/smarton/fasth3-ref1446` once nothing of
+  ours runs there, close the change entries, and add the handled keys to $D/pieces.seen (hitch-<tag>,
+  end-gotrack-<alias>).
+- Quad (note 371bd47f341ec75f): on its start note for the plain tray-test run on yyz2-d30u08, pause our render there if
+  one still runs (stop signal to our own process group, continue after its end note); nothing new there until the end
+  note; nothing long on yyz2-d35u02.
+- Wait probe: `bash tt-project/t1446/probe1446.sh || exit 1`.
+
+## Earlier state (12:35 PST 12-07)
 # task 1446: HyperFlow Flash CPU reference at 4 s (notes at 12:35 PST 12-07)
 
 Order: message id 3774 (obligation o569). No push: reference clips, rows and sheets only.
