@@ -159,6 +159,11 @@ class FakeV2(FakeModel):
     final_chip_check = (
         mtp_v2.MtpV2Model.final_chip_check
     )  # base (QWEN4_V2_READ0): the real method; a no-op without ``check_chips``
+    prefetch_feeds = (
+        mtp_v2.MtpV2Model.prefetch_feeds
+    )  # model branch (QWEN4_V2_FEED_THREAD): the real method; returns at once without the c2 / c3 levels
+    _drop_prefetch = mtp_v2.MtpV2Model._drop_prefetch
+    _prefetch = None
 
 
 def test_v2_entry_per_user_n_and_generate_mtp(expect_error):
