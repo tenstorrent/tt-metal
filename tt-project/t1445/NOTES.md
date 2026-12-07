@@ -193,7 +193,7 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
   list (`score1445b`), run `grep -c -i beanfield tt-project/harness/bin/fasth3-score`; never build a route of my own.
 - The wake bound is 16:10 PST; o569 progress was recorded at 14:17 PST (next due by 16:17 PST).
 
-## State at 14:50 PST 12-07 (run 5329): READ THIS FIRST, it replaces the "Next wake" sections above
+## State at 14:50 PST 12-07 (run 5329): superseded by the 15:45 PST section below, it replaces the "Next wake" sections above
 What the 14:25 PST update changed (acked):
 - Port arms now run on the head that is to land, 10155687b2b4 (task 1456, branch ttp/t1456-flash-land). No second build:
   the land head differs from my built commit 8dd303a1d6d0 only in Python files, so /home/smarton/fasth3/data/t1445/port/build
@@ -260,3 +260,42 @@ Scoring (no VBench scoring starts on blx04):
   started or ended. Never rerun the old list as is: a row claimed `local` on exabox would fall back to blx04's places.
 - Scores on disk (post/vb/*.log): fast dims for all 9 clips; motion_smoothness for flashA stream s42, s43 (s44 when the
   running clip ends). Missing motion_smoothness: flashA tracking shot s44, served hffe5 s44, hffs1 s42/s43/a-s44, hffm1.
+
+## State at 15:45 PST 12-07 (run 5336): READ THIS FIRST
+
+Cells done: rule, asis-s44, asis-3seeds, asis-motion, grids-4-8. Open: port-S, port-O, fourway-4s, vbench-audio, verdict.
+Task total at this hand-off about $71; hand off by $82.
+
+What ran in this run
+- blx04 job 681 (chain flashS3, arm S on land head 10155687b2b4) FAILED exit 6 at 15:21 PST after 489 s. First error line:
+  `RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture` (audio_vae/vocoder_ltx.py:497).
+  Cause: my plan put 107-frame and 243-frame clips in one traced process. Its 4 s twins on seeds 44/42 were kept (out/flashs3).
+  RULE FROM NOW ON: ONE CLIP LENGTH PER JOB. No driver change; seq1445f.sh's plans follow it.
+- seq1445f.sh runs detached (log state/runs/5336/seq1445f.log, rc seq1445f.rc): chain flashO3 (arm O 4 s twins s44/s42,
+  blx04 job 691, in line at 15:29 PST behind 684-690) -> post-o3.rc -> chain flashS5 (arm S stream request 10 s s42/s43 +
+  what task 1456 left out) -> post-s5.rc -> chain flashO4 (arm O tracking shot s44, ...) -> post-o4.rc.
+- Arm S 4 s twin on seed 42 (for task 1446), posted 15:3x PST: slow push-in (text +6.48/+0.05 px, leaves -9.14/+0.08 px at
+  frame 106; 0.06 px a frame), not arm A's sway (text -1.22/+4.77 at frame 32; 0.19 px a frame); CPU reference 0.01 px.
+  Flicker text/leaves/still: S 0.84/0.58/0.374, A 1.615/1.104/0.474. Seed 44: S still (0.01 px), 0.144/0.128/0.197.
+  Files: /home/smarton/fasth3/data/t1445/scratch/twin/{shift-S.jsonl,method-S-n107-s4?.json,text-s42-S-A-ref.jpg,leaves-s42-S-A-ref.jpg}.
+  Arm S warm device time at 4 s: 5.7 s a clip (job 681's log).
+- `ROWS flash-port hitch` posted 15:4x PST (arm S, task 1456's clips of job 684): 1.66 / 1.78 / 1.59 on seeds 44/42/43 against
+  limit 1.61, served 1.29, arm A 1.94/1.84/1.59. Misses on seeds 44 and 42. post/HITCH-s56.txt, post/hitch/. seen-hitch56 touched.
+- `ROWS flash fourway 4 s seed 44, three of four` posted: A, S, reference all still; flicker A 0.14/0.12/0.19, S 0.14/0.13/0.20,
+  reference 0.10/0.09/0.16. post/FOURWAY-s44.txt, post/fourway/.
+- fourway1445.sh [seed...] (new): A | O | S | CPU reference at 4 s: shift.py, method.py, two crop sheets; caches per arm, so
+  rerun it when arm O's twins exist: `bash tt-project/t1445/fourway1445.sh 44 42` (about 1 min).
+
+Next, by marker (wake1445.sh names the one that woke you; touch /home/smarton/fasth3/data/t1445/wake/seen-<stage> after reading)
+1. post-o3.rc (seen-posto3): run `fourway1445.sh 44 42`, look at post/fourway/text-s42.jpg and leaves-s42.jpg, then post
+   (a) for task 1446 the seed-42 row of arm O beside S, A and the reference: is the move also in the port with the speed
+   defaults off, and do the speed defaults matter (S against O); (b) `ROWS flash fourway 4 s` (seed 44 table, sheet). Cell fourway-4s.
+2. post-s56.rc (seen-posts56b) / post-s5.rc (seen-posts5): arm S rows by RULE.txt against served on the stream request
+   (seeds 44 from task 1456, 42/43 from flashS5): post/method, post/pf-fur, post/first, post/bgkept. Cell port-S.
+3. seq1445f.rc (seen-seqf): arm O rows against arm A, background stability S against O, `ROWS flash port`. Cell port-O.
+   rc 6 = a chain did not end clean: read its job's last 20 log lines and first error line before anything else.
+4. VBench (cell vbench-audio): no scoring on blx04 (order o591). List for S against served only through fasth3-score's
+   off-box route (`T1445_SCORE_OFFBOX=1`; Beanfield once task 1461 posted `ROWS scoring route beanfield`). No row waits for it.
+5. `ROWS flash verdict` by RULE.txt per line and per arm with what is not known; `ttp obligation receipt o569 "<evidence>"`.
+o569: a progress line at least every 2 h (`ttp obligation progress o569 "<evidence>"`); wake/bound is 17:20 PST for that.
+Chain job cap T1445_CAP=24; 7 used with job 691.
