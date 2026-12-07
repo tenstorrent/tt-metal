@@ -1,0 +1,62 @@
+VERDICT-EULER-RECHECK (task 1441, order o569). Written after every sheet and diff sheet was read and after the
+table rows/EULER-RECHECK.txt (10:18 PST 2026-12-07) was written. Rule: RULE-ADDENDUM-EULER-RECHECK.txt, 09:04 PST
+2026-12-07, before the job was submitted (sha256 120cb02d1a8802c44896eded5666bb4adf3065d687eb296eeb776d1b3b95e229).
+
+What ran. Mystic 8 as served (file v1tm025, 8 forwards, shift 12/3, tree f0920c13c067, every forward dense, one
+pass, 10 s 1344x768, raw export), the tree's Euler step (no sampler key), hedgehog scene of task 1418, seeds
+44 / 42 / 43, blx04 job 593 (exit 0). Cells: LK = Chili's locked text with first and last picture; LKs = the locked
+text from the start picture alone; LKN = LKs without the plant-shelving clause.
+Records: 9 of 9 clips judged (Euler, 8 forwards, 0 warnings, request text sha256 equal to task 1418's, start noise
+equal to task 1418's clip of the same cell and seed).
+
+Finding A (LK as steady as Chili's clips of the locked request): CARRIES OVER to the Euler step as served.
+  line                              Euler (as served)      res_multistep (1418)    Chili's clips     line           result
+  A1 sign flicker, mean             0.473                  0.517                   0.593             <= 0.593       holds
+  A2 leaves flicker, mean           0.340                  0.357                   0.433             <= 0.433       holds
+  A3 fur-window flicker, mean       0.883                  0.920                   1.617             <= 1.617       holds
+  A4 kept_min s44/s42/s43           0.754/0.756/0.754      0.752/0.754/0.753       0.625/0.629/0.625 >= Chili's     holds
+  A5 near-copy frames s44/s42/s43   0/0/0                  0/0/0                   4/0/4             0              holds
+  A6 eyes band c s44/s42/s43        1.404/1.502/1.362      1.554/1.497/1.440       1.397/1.466/1.400 >= 0.95 x      holds (ratio 1.01/1.02/0.97)
+  A7 looks                          holds: on all three seeds the sign, the flowers and the product board stay at
+                                    frames 24, 120, 200 and 242; no cut; the last frame meets the last picture as
+                                    res_multistep's and Chili's do; eye crops sharp with no ringing; the diff sheets
+                                    show change on the characters only. Largest whole-frame change 3.5 / 4.0 / 4.1 at
+                                    frames 230 / 234 / 210 = the move into the end pose.
+
+Finding B (the repaint follows the plant-shelving clause): CARRIES OVER to the Euler step as served.
+  B1 LKs repaints on at least one seed (kept_min < 0.50 or largest change > 10): holds, on seeds 44 and 43.
+     Euler         kept_min 0.400 / 0.669 / 0.238, largest change 16.7 @99 / 4.3 @119 / 4.6 @119
+     res_multistep kept_min 0.375 / 0.660 / 0.215, largest change 19.0 @99 / 4.7 @119 / 26.6 @116
+     Looks agree: s44 the wall and sign are replaced by plant shelves from about frame 99 under both steps;
+     s43 the sign turns into plant shelves around frame 119: a dissolve under Euler, a hard cut under res_multistep;
+     s42 keeps the sign under both steps, with a slow camera drift (1.17 px/s, sign flicker 1.48).
+  B2 LKN holds on all three seeds (kept_min >= 0.50 and largest change <= 10): holds.
+     Euler         kept_min 0.857 / 0.859 / 0.840, largest change 3.5 / 3.4 / 3.0
+     res_multistep kept_min 0.850 / 0.856 / 0.841, largest change 3.5 / 3.5 / 3.5
+     Looks agree: wall and sign kept at every frame read; change on the characters only.
+
+No look turned a hold into a miss. No miss: nothing is left for the coordinator to decide, nothing is rerun.
+
+Printed beside, no pass line (LK, means of three seeds; Euler / res_multistep / Chili):
+  luma against the start picture at frame 24    -7.3 / -6.2 / -5.4 grey levels
+  luma against the start picture at frame 120   -6.7 / -5.8 / -3.7
+  fur detail ratio at frame 8                   1.14 / 1.23 / 1.28   (frame 24: 1.36 / 1.45 / 1.38; frame 120: 1.41 / 1.48 / 1.40)
+  quill band c                                  0.90 / 0.93 / 0.98
+  pulse %                                       2.17 / 2.28 / 1.88   held frames %: 3.0 / 2.7 / 1.0 (seed 43: 8 / 8 / 3)
+  camera path px/s                              0.11 / 0.14 / 0.68
+  largest whole-frame change                    3.9 / 4.1 / 7.0 (Chili's s42 clip has 12.1 at frame 2)
+So under Euler the Mystic clip is about 1 grey level darker than under res_multistep and about 2 to 3 darker than
+Chili's, and a little softer in the fur at frame 8; it is steadier than Chili's on every flicker line.
+
+Not known.
+  1. One scene (the hedgehog shop front) and three seeds.
+  2. Chili's clips are the ones on disk from task 1418; nothing was rendered on Chili by us, and Chili's sampler,
+     passes and export are not ours to read.
+  3. LKs seed 42 does not repaint under either step: the clause does not repaint on every seed.
+  4. Whether the darker frames (luma line above) are visible to the user: no pass line was set for luma.
+
+Files: rows/EULER-RECHECK.txt (table), rows/euler/ (per-clip files, diff peaks, near-copy and crisp rows),
+look/lk-s44.png lk-s42.png lk-s43.png, look/lks-lkn-s44.png (s42, s43), look/lk-last.png, look/eyes-lk.png,
+look/quill-lk.png, look/sign-lk.png, look/diff-lk.png diff-lks.png diff-lkn.png,
+look/lk-euler-vs-chili-s44.mp4 (s42, s43), look/lk-euler-vs-res_multistep-s44.mp4 (s42, s43),
+look/lks-vs-lkn-euler-s44.mp4 (s42, s43), look/lks-euler-vs-res_multistep-*.mp4, look/lkn-euler-vs-res_multistep-*.mp4.

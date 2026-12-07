@@ -80,3 +80,15 @@ Euler recheck of task 1418's findings (coordinator update 2; open):
    miss: rows only, the coordinator decides, nothing is rerun.
 5. Post `ROWS mystic euler-recheck` (at most 3 parts under 1,100 characters; `ttp links --file` on each part
    first), write result.json (`message` = control2 verdict + recheck), `ttp obligation receipt o569`.
+
+## State at 10:26 PST 12-07 (run 5262): the Euler recheck is judged and posted; the task is done
+- blx04 job 593 ended clean at 10:05 PST; postk1441.sh finished 10:20 PST (9 of 9 Euler clips measured, 15 pair videos).
+- Records: 9 of 9 judged. Every sheet and diff sheet read before a number was quoted.
+- Verdict by RULE-ADDENDUM-EULER-RECHECK.txt: finding A (LK as steady as Chili's locked clips) carries over to Euler
+  (A1..A7 hold); finding B (the repaint follows the plant-shelving clause) carries over (LKs repaints on seeds 44 and
+  43, LKN holds on all three). No miss, nothing for the coordinator to decide.
+- Files: VERDICT-EULER-RECHECK.txt (here and in control2/), control2/rows/EULER-RECHECK.txt, rows-post/k1..k3.txt
+  (the posted parts).
+- Posted `ROWS mystic euler-recheck` 1/3-3/3 at 10:25 PST.
+- Nothing is left to run. The data folder /home/smarton/fasth3/data/t1441 is in blx04's change ledger (#7827, ends
+  2026-12-10 07:47 PST).
