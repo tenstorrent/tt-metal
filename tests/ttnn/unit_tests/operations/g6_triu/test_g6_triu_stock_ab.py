@@ -8,7 +8,8 @@ Profiling only. Run under `scripts/run_safe_pytest.sh --profile --no-py-zones` a
 tracy signposts `stock:<form>` / `ours:<form>`, each side runs REPS launches in the same session, and the report
 prints the median per-launch device kernel time (summed over every program one launch dispatches).
 Every launch of ours is also checked equal to stock.
-G6_AB_FORMS=comma list restricts the forms; G6_AB_SIDES=stock / ours restricts the side."""
+G6_AB_FORMS=comma list restricts the forms; G6_AB_SIDES=stock / ours restricts the side; G6_RM_TILIZE overrides
+the RM tilize knob."""
 
 import os
 
@@ -85,7 +86,14 @@ def _sel():
 
 
 @pytest.mark.parametrize("form", _sel())
-def test_ab(form, device):
+def test_ab(form, device, monkeypatch):
+    from ttnn.operations.g6_triu import g6_triu_program_descriptor as pd
+
+    if os.environ.get("G6_RM_TILIZE"):
+        monkeypatch.setattr(pd, "RM_TILIZE", os.environ["G6_RM_TILIZE"])
+    for key, val in os.environ.items():  # G6_PD_<KNOB>=<python literal> overrides any host knob
+        if key.startswith("G6_PD_"):
+            monkeypatch.setattr(pd, key[6:], eval(val))
     shape, dtype, layout, in_mc, d, out_mc = FORMS[form]
     torch.manual_seed(0)
     x = ttnn.from_torch(_make(shape, dtype), dtype=dtype, layout=layout, device=device, memory_config=in_mc)

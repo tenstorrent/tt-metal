@@ -4,3 +4,6 @@
 {"event":"test_run","status":"pass","detail":"split edge store bit-exact 144 combos; c1 3607->2870 (split), 2810 (split+nz2/4)","ts":"2026-12-05T04:22:53+01:00"}
 {"event":"test_run","status":"pass","detail":"R2 final: unit dir 45 pass, golden test_golden 11/11, c1 3570->2799, c4 3493->2693, c2 34.4->31.0us","ts":"2026-12-05T04:24:49+01:00"}
 {"event":"test_run","refinement":3,"status":"pass","tests":"unit dir 49 + golden test_golden 11/11","perf":"c1 2810->2809 flat, c4 -3.5%, c2 -2%, all-zero -12.6%; trid per-tile null on memcpy floor","ts":"2026-12-05T04:34:56+01:00"}
+{"event":"hypothesis","refinement":4,"detail":"RM bf16 path read-latency bound (32x64B reads/tile, few outstanding); RISC-V rearrange slower than NoC; HW tilize via uint16 CB keeps bits","ts":"2026-12-07T12:33:10+01:00"}
+{"event":"fix_applied","refinement":4,"detail":"RmMode::Compute: row-run reads into block-wide RM block + tilize<block_tiles> helper, uint16/uint32 CBs, fp32 dest + UnpackToDestFp32 for 4-byte","ts":"2026-12-07T12:33:10+01:00"}
+{"event":"test_run","status":"pass","tests":"unit dir (test_g6_triu*, ttnn_calls 360) + golden 23/23","ab":"all 25 forms faster than stock (0.21-0.81x)","ts":"2026-12-07T12:33:10+01:00"}

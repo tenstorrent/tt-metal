@@ -237,3 +237,16 @@ Helpers considered and rejected for the raw_api rows:
 | zero page read by many writes | all zero writes share one source page | the page is never modified after `prepare_zero_page` |
 | BB-07 rebuild | Python descriptor rebuilt per call | cache descriptor per key; patch only addresses and `d` |
 | aliasing (rule 5) | `d <= -(H-1)` is a copy | always allocate output and launch the program |
+
+## R4 addendum — every ttnn.triu call (see changelog.md Refinement 4)
+
+- Tile formats: `TileFmt<elem_bits, data_offset>` (bf16 16/0, f32/int32/uint32 32/0, bf8b 8/64, bf4b 4/64). An edge
+  mask clears data bits only, so kept elements stay a bit copy. Block-float formats do not use the split edge halves.
+- ROW_MAJOR input → TILE output. Default `RmMode::Compute`, using cb_rm_rows (slot 3) and a third kernel:
+  - reader: one read per row of each run of consecutive nonzero tiles into a row-major block `block_tiles` wide,
+    masked in row-major form;
+  - compute: the `tilize<block_tiles>` helper, through uint16 / uint32 CBs (a 32-bit DEST for 4-byte elements);
+  - writer: writes every tile (R1 write shape).
+- Mask: stock's `j >= int32(i + diagonal)`. The int32 wrap regime uses a row-split plan variant.
+- Placement: any memory config, through TensorAccessor on the flat-tile split. The output is in `memory_config`, else
+  the input's memory config.

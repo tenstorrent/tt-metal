@@ -53,7 +53,7 @@ BANK_STAGGER = True
 CB_INPUT_TILES = 0
 CB_ZERO_TILE = 1  # writer's zero page
 CB_ZERO_TILE_READER = 2  # reader's zero page (allocated only when READER_ZERO_SHARE > 0 or EDGE_MASK_RISC == "split")
-CB_RM_STAGING = 3  # R4: reader-private row-major staging pages (ROW_MAJOR input, Staged tilize only)
+CB_RM_STAGING = 3  # R4 ROW_MAJOR input: reader-private staging (Staged) or cb_rm_rows, reader -> compute (Compute)
 
 # R4 tile element formats: (elem_bits, data_offset). Block-float tiles carry 64 B of shared exponents before the
 # 4 faces of sign+mantissa data; zeroing an element = clearing its data bits (g6_triu_tile_class.hpp TileFmt).
@@ -67,9 +67,23 @@ TILE_FORMATS = {
 }
 # R4 ROW_MAJOR input tilize (kernel g6_triu::RmMode). Direct segment reads need the 16-element face-row segment to
 # keep source and destination congruent modulo the NoC read alignment (Blackhole DRAM: 64 B; L1: 16 B).
-RM_TILE, RM_DIRECT, RM_STAGED = 0, 1, 2
+RM_TILE, RM_DIRECT, RM_STAGED, RM_COMPUTE = 0, 1, 2, 3
 NOC_DRAM_READ_ALIGN = 64
 NOC_L1_READ_ALIGN = 16
+# R4 host knob, ROW_MAJOR input tilize (measured on device, see changelog.md):
+#   "compute" (default) = one read per row of each run of consecutive nonzero tiles into a row-major block, masked
+#            there; the tilize helper on a compute kernel turns it into tiles, through uint16 / uint32 CBs (and a
+#            32-bit DEST for 4-byte elements) so it stays a bit copy. bf16 512^2 6.6 us, 2048^2 33 us; f32 / int32
+#            512^2 8.2 us (stock 13.5 / 153 / 23-25 us);
+#   "direct" = 64 face-row-segment reads per tile straight into face order where the NoC read alignment allows
+#            (4-byte elements, or an L1 input), else compute (f32 / int32 512^2 18 us: read-latency bound);
+#   "staged" = row-run reads + RISC-V face rearrange (always legal; 1.4-1.9x stock: RISC-V L1 copies are slow).
+RM_TILIZE = "compute"
+_RM_TILIZE_MODES = ("compute", "direct", "staged")
+# R4: block width (tiles) of the compute-tilize path when BLOCK_TILES_REQUEST is None (None = the whole per-core
+# assignment, measured best: bf16 2048^2 33 us vs 38 / 43 / 58 us at 16 / 8 / 4; a block is also the tilize width
+# and bounds a row read's length, and longer row reads are what the read-latency-bound reader needs).
+RM_COMPUTE_BLOCK_TILES = None
 
 # Common runtime-arg slots (per-call values).
 _COMMON_ADDR = 0  # reader: input address, writer: output address
@@ -131,6 +145,7 @@ def compute_plan(
     in_page_bytes=0,
     in_pages_per_row=1,
     row_split=False,
+    rm_block_tiles=None,
 ) -> G6TriuPlan:
     if core_assignment not in _ASSIGNMENTS:
         raise ValueError(f"g6_triu: core_assignment must be one of {_ASSIGNMENTS}, got {core_assignment!r}")
@@ -140,6 +155,10 @@ def compute_plan(
         if not 0 <= share <= share_den:
             raise ValueError(f"g6_triu: reader shares must lie in [0, {share_den}], got {share}")
     elem_bits, data_offset = fmt
+    if rm_mode == RM_COMPUTE:
+        # the compute kernel owns cb_input_tiles' production: the reader masks row-major pages before tilize and
+        # the writer issues every write (the Phase-0 / R1 write shape)
+        edge_mask, reader_zero_share, reader_nz_share = "reader", 0, 0
     if (data_offset or row_split) and edge_mask == "split":
         # Split halves are contiguous byte ranges only without an exponent section, and the row-split mask is
         # not a diagonal: the RISC that writes an edge tile masks the whole tile instead.
@@ -156,8 +175,11 @@ def compute_plan(
     num_cores = max(1, min(grid_cores, _div_up(total_tiles, min_tiles_per_core)))
     core_tiles_max = _div_up(total_tiles, num_cores)
 
-    staged = int(rm_mode == RM_STAGED)  # one staging page per block slot
+    # RM_STAGED: one staging page per block slot; RM_COMPUTE: a row-major page per input-CB page
+    staged = {RM_STAGED: 1, RM_COMPUTE: cb_depth_blocks}.get(rm_mode, 0)
     block_tiles_cap = (L1_BUDGET - 2 * page_bytes) // (page_bytes * (cb_depth_blocks + staged))
+    if block_tiles_request is None and rm_mode == RM_COMPUTE:
+        block_tiles_request = rm_block_tiles
     block_tiles = core_tiles_max if block_tiles_request is None else block_tiles_request
     block_tiles = max(1, min(block_tiles, core_tiles_max, block_tiles_cap))
     num_blocks_max = _div_up(core_tiles_max, block_tiles)
@@ -166,7 +188,8 @@ def compute_plan(
     writer_zero_page = reader_zero_share < share_den or split
     reader_zero_page = reader_zero_share > 0 or split
     zero_pages = int(writer_zero_page) + int(reader_zero_page)
-    footprint = page_bytes * (block_tiles * (eff_depth + staged) + zero_pages)
+    rm_pages = {RM_STAGED: 1, RM_COMPUTE: eff_depth}.get(rm_mode, 0)
+    footprint = page_bytes * (block_tiles * (eff_depth + rm_pages) + zero_pages)
     if footprint > L1_BUDGET:
         raise ValueError(f"g6_triu: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
 
@@ -237,7 +260,11 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
     cores = _core_range_set(assignment)
     dtype = input_tensor.dtype
 
-    cbs = [_cb(CB_INPUT_TILES, plan.page_bytes, plan.block_tiles * plan.eff_depth, dtype, cores)]
+    # RM_COMPUTE moves 2-byte elements through the tilizer as raw 16-bit integers: a float format would canonicalize
+    # NaN / -0.0 / subnormals on unpack (stock's tilize does); uint16 keeps the bit copy. Same tile layout.
+    wide = plan.elem_bits == 32
+    tilize_dtype = (ttnn.uint32 if wide else ttnn.uint16) if plan.rm_mode == RM_COMPUTE else dtype
+    cbs = [_cb(CB_INPUT_TILES, plan.page_bytes, plan.block_tiles * plan.eff_depth, tilize_dtype, cores)]
     split = plan.edge_mask == "split"
     if plan.reader_zero_share < plan.share_den or split:
         cbs.append(_cb(CB_ZERO_TILE, plan.page_bytes, 1, dtype, cores))
@@ -245,6 +272,8 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
         cbs.append(_cb(CB_ZERO_TILE_READER, plan.page_bytes, 1, dtype, cores))
     if plan.rm_mode == RM_STAGED:
         cbs.append(_cb(CB_RM_STAGING, plan.page_bytes, plan.block_tiles, dtype, cores))
+    elif plan.rm_mode == RM_COMPUTE:  # cb_rm_rows: reader -> compute, same depth as cb_input_tiles
+        cbs.append(_cb(CB_RM_STAGING, plan.page_bytes, plan.block_tiles * plan.eff_depth, tilize_dtype, cores))
 
     geometry_ct = [plan.block_tiles, plan.tensor_w_tiles, plan.tensor_h_tiles, plan.tile_stride, plan.page_bytes]
     split_ct = [plan.reader_zero_share, plan.reader_nz_share, plan.share_den, _EDGE_MASK[plan.edge_mask]]
@@ -278,7 +307,32 @@ def _build_program_descriptor(plan: G6TriuPlan, input_tensor, output_tensor) -> 
         common_runtime_args=[0] * (_NUM_COMMON_ARGS - 1),  # no reader-only output address
         config=ttnn.WriterConfigDescriptor(),
     )
-    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+    kernels = [reader, writer]
+    if plan.rm_mode == RM_COMPUTE:
+        compute_rt = ttnn.RuntimeArgs()
+        for x, y, _, core_tiles, _ in assignment:
+            compute_rt[x][y] = [core_tiles]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "g6_triu_compute.cpp"),
+                core_ranges=cores,
+                compile_time_args=[CB_RM_STAGING, CB_INPUT_TILES, plan.block_tiles, int(wide)],
+                runtime_args=compute_rt,
+                config=_compute_config(wide),
+            )
+        )
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def _compute_config(wide):
+    """32-bit elements tilize through a 32-bit DEST (unpacked straight to DEST), so the copy is lossless."""
+    cfg = ttnn.ComputeConfigDescriptor()
+    if wide:
+        cfg.fp32_dest_acc_en = True
+        modes = [ttnn.UnpackToDestMode.Default] * 64  # one per CB slot
+        modes[CB_RM_STAGING] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+    return cfg
 
 
 # BB-07: built once per key (the frozen plan carries shape, page sizes, grid, tile format, tilize mode and every

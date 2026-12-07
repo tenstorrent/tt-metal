@@ -303,3 +303,32 @@ def test_memory_configs_rm_dtypes(device):
         for in_mem in ("l1", "hs", "ws"):
             x_dev = _device(_host(S, dtype), dtype, R, device, MEMS[in_mem])
             _compare(x_dev, device, f"rm {dtype} {in_mem}", diagonal=-9)
+
+
+# --- ROW_MAJOR tilize knob (host RM_TILIZE): the parked modes stay correct ---------------------------------------
+@pytest.mark.parametrize("mode", ["compute", "direct", "staged"])
+@pytest.mark.parametrize(
+    "dtype,shape,mem",
+    [
+        (ttnn.bfloat16, (2, 3, 64, 160), "dram"),
+        (ttnn.float32, (1, 1, 96, 128), "dram"),
+        (ttnn.int32, (1, 1, 64, 96), "dram"),
+        (ttnn.bfloat16, S, "ws"),
+        (ttnn.bfloat16, S, "l1"),
+    ],
+    ids=["bf16", "f32", "int32", "bf16-ws", "bf16-l1"],
+)
+@pytest.mark.parametrize("diagonal", [5, 2**31 - 70])
+def test_rm_tilize_knob(mode, dtype, shape, mem, diagonal, device, monkeypatch):
+    from ttnn.operations.g6_triu import g6_triu_program_descriptor as pd
+
+    monkeypatch.setattr(pd, "RM_TILIZE", mode)
+    x_dev = _device(_host(shape, dtype, special=dtype != ttnn.int32), dtype, R, device, MEMS[mem])
+    xin = ttnn.to_torch(x_dev)
+    ours = ttnn.to_torch(g6_triu(x_dev, diagonal=diagonal))
+    stock = ttnn.to_torch(ttnn.triu(x_dev, diagonal=diagonal))
+    bits = BIT_DTYPES[dtype]
+    if diagonal < 2**30:
+        assert torch.equal(ours.view(bits), torch.triu(xin, diagonal).view(bits)), f"{mode}: not a bit copy"
+    finite = torch.isfinite(xin.float()) & ((xin.float().abs() >= 1.2e-38) | (xin.view(bits) == 0))
+    assert torch.equal(ours.view(bits)[finite], stock.view(bits)[finite]), f"{mode}: differs from stock"

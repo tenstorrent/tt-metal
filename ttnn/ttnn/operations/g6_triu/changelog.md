@@ -156,3 +156,108 @@
   - `test_g6_triu_debug.py::test_bank_stagger` (4 cases).
   - `test_g6_triu_ablation.py` + `ablation_kernels/` (floor modes 0–9, profiling only).
   - `test_g6_triu_sweep.py`: new `G6_BS` axis and z512 / k512 shapes.
+
+## Refinement 4 — g6_triu answers every ttnn.triu call itself
+- Date: 2026-12-07
+- What was done:
+  - **Surface established (black box).** `ttnn_unit_test_refusals.md` lists 0 refused calls: no ttnn unit test calls
+    `ttnn.triu`. Stock's surface was therefore taken from its binding signature `(input_tensor, *, diagonal=0,
+    memory_config=None)`, its docstring and on-device probes (`probes/probe_001..005.py`):
+    - dtypes: bf16, f32, bf8b, bf4b, int32, uint32 (uint16 / uint8 raise RuntimeError);
+    - TILE: any rank (1-D upward), unaligned and zero-volume shapes;
+    - ROW_MAJOR: rank >= 2 with tile-aligned last two dims, or zero volume; it is tilized, so **the output is always
+      TILE**;
+    - placement: DRAM / L1, interleaved / height / width / block sharded inputs. The output takes `memory_config`, else
+      the input's memory config;
+    - `diagonal`: an int32, with bool taken as an int. It raises TypeError for float / None / out-of-int32 and for a
+      positional `diagonal`. A host-tensor input raises RuntimeError, a torch tensor TypeError;
+    - mask: stock keeps (i, j) iff `j >= int32(i + diagonal)`. For `diagonal > 2**31 - H`, the rows
+      `i >= 2**31 - diagonal` wrap and are kept whole, and every other row is zeroed.
+  - **Op file.**
+    - SUPPORTED dtype and layout widened to the six dtypes and to {TILE, ROW_MAJOR}.
+    - The new signature is `g6_triu(x, *args, diagonal=, memory_config=None)`. It allocates a TILE output and
+      launches no program for zero volume. `_mask_args` reproduces the int32 wrap with a row-split plan variant.
+    - Error kinds match stock. `DiagonalTypeError(TypeError, ValueError)`; `UnsupportedAxisValue` is a RuntimeError.
+    - **Two call contracts.** The stock forms (keyword or default `diagonal`) get stock's contract. The frozen Phase-0
+      positional form `g6_triu(x, d)`, which stock never accepts and the golden suite uses, keeps its Phase-0
+      contract: (1, 1, H, W) DRAM interleaved, any Python int clamped, ValueError for bool and everything else.
+      This keeps the golden suite's `test_validation` / `test_diagonal_extremes` rows green: they pin the old
+      refusals and 2**40 diagonals, which stock's keyword form treats differently.
+  - **Kernels.** Reused: the classifier and walk, the block loop, the R2 split/owner write paths, the plan and the
+    descriptor cache. Added:
+    - `TileFmt<elem_bits, data_offset>`. Edge masks clear data bits, including the bf8b mantissa bytes and the bf4b
+      nibbles after the 64 B exponent section, so kept elements stay a bit copy. Split edge halves are disabled for
+      block-float (the plan falls back to "owner").
+    - A row-split variant for the int32 wrap (`tile_delta<row_split>`, `mask_rows_tile`).
+    - The ROW_MAJOR input path (`RmMode`, host knob `RM_TILIZE`):
+      - **compute (default):** the reader issues one read per row of each run of consecutive nonzero tiles into a
+        row-major block `block_tiles` wide and masks it in row-major form. A new compute kernel
+        (`g6_triu_compute.cpp`) runs the `tilize<block_tiles>` helper. Both CBs are declared uint16 / uint32 (plus
+        `fp32_dest_acc_en` + UnpackToDestFp32 + Lossless for 4-byte elements) so the tilizer moves raw bits. With
+        float formats it canonicalized NaN → +inf, -0.0 → +0.0 and subnormal → 0, exactly as stock does.
+      - **direct** (parked knob): 64 face-row-segment reads per tile. Legal only where segment offsets keep
+        Blackhole's 64 B DRAM read alignment (4-byte elements) or for an L1 input.
+      - **staged** (parked knob): row-run reads plus a RISC-V face rearrange.
+    - Sharded and L1 tensors go through TensorAccessor on the existing flat-tile split.
+  - **Host.** The plan carries the format, RM mode, input page geometry and row split. The descriptor cache key adds
+    both memory configs and layouts. CB slot 3 is `cb_rm_rows`. `RM_COMPUTE_BLOCK_TILES` (None = the whole
+    assignment) is passed into the cached plan explicitly.
+- Accuracy achieved:
+  - **Kept elements are a bit copy** (PCC=1.0, relative RMS=0) for every dtype, layout, rank and memory config of the
+    grid, special values included. The bits are compared with `torch.triu`, and with stock on every position whose
+    value stock does not canonicalize.
+  - **Stock-only canonicalization** (its FPU multiply): NaN → +inf (bf16), -0.0 → +0.0, subnormal → 0. g6_triu keeps
+    torch.triu's bits, which the golden special-value cases require.
+- Golden test progress: 23/23 passing (with and without `EVAL_CAPTURE_L1=0`).
+- A/B vs stock (device kernel ns, median of 11 launches per side in one session; `test_g6_triu_stock_ab.py` +
+  `ab_report.py`). Stock is one BinaryNg program, plus a Tilize program for ROW_MAJOR:
+
+  | form | stock | g6_triu | ratio |
+  |---|---|---|---|
+  | c1 bf16 512² d1 | 5907 | 2817 | 0.48 |
+  | c4 bf16 512² d0 | 5960 | 2714 | 0.46 |
+  | c2 bf16 2048² d1 | 58408 | 30981 | 0.53 |
+  | c3 bf16 32² | 1971 | 1499 | 0.76 |
+  | batch (2,3,256,256) | 9119 | 3886 | 0.43 |
+  | rank3 (8,256,256) | 9933 | 5348 | 0.54 |
+  | rank2 1024² | 15884 | 8517 | 0.54 |
+  | unaligned (1,1,500,470) | 5778 | 2934 | 0.51 |
+  | f32 512² | 8173 | 4689 | 0.57 |
+  | bf8b 512² | 4580 | 3187 | 0.70 |
+  | bf4b 512² | 3791 | 3059 | 0.81 |
+  | int32 / uint32 512² | 10083 / 10077 | 4620 / 4606 | 0.46 |
+  | RM bf16 512² | 13488 | 6656 | 0.49 |
+  | RM bf16 2048² | 153775 | 32813 | 0.21 |
+  | RM f32 / int32 512² | 23288 / 25047 | 8181 / 8165 | 0.35 / 0.33 |
+  | L1 interleaved | 3515 | 2082 | 0.59 |
+  | DRAM → L1 out | 4142 | 2532 | 0.61 |
+  | height / width / block sharded | 9666 / 9656 / 9730 | 3160 / 3416 / 2255 | 0.33 / 0.35 / 0.23 |
+  | RM height sharded | 10587 | 6127 | 0.58 |
+  | sharded → DRAM / DRAM → sharded | 4685 / 5019 | 3239 / 2919 | 0.69 / 0.58 |
+
+  **No case ties or loses.** The prior-supported cases are unchanged within noise vs R3: c1 2809 → 2817, c4
+  2720 → 2714, c2 30.73 → 30.98 us. Zero-volume calls launch no program.
+- Issues encountered:
+  - **(1) Blackhole DRAM read alignment.** DRAM reads need source and destination congruent mod 64 B, so bf16
+    16-element segments cannot be read straight into face order.
+  - **(2) RM rearrange variants measured.** RISC-V word copies of the face rearrange measured 1.4–1.9x stock, and local
+    NoC rearranges 1.0–1.2x. Per-tile 64 B row reads were read-latency bound (bf16 2048² 138 us).
+    - Row-run reads into a block-wide tilize brought it to 33 us. Block width: whole assignment 33 us, 16 → 38, 8 → 43,
+      4 → 58.
+    - The 4-byte compute path is 8.2 us vs 18 us direct.
+  - **(3) Float tilize is lossy.** Fast and float tilize canonicalize special values, so the uint16 / uint32 CB formats
+    are used.
+  - **(4) Spec conflict.** The golden suite (frozen) pins Phase-0 refusals and clamped 2**40 diagonals; these are kept
+    only for the positional form, which stock refuses.
+  - **(5) Finding: sharded inputs are not consumed natively.** Sharded inputs are read through TensorAccessor on the
+    flat-tile split, not as zero-copy shards. It already beats stock 3–4x. A shard-local split would be a later perf
+    lever.
+- Tests added:
+  - `test_g6_triu_ttnn_calls.py` (360 cases): every stock call form of the grid is compared with `ttnn.triu` on the same
+    input (values or bits, shape, padded shape, dtype, layout, memory config, storage, new tensor), or with the same
+    error kind where stock raises. It covers:
+    - dtypes x layouts, ranks / shapes, zero volume;
+    - diagonals including the int32 wrap, bad types, special values;
+    - call styles, bad inputs, 5x6 memory configs x layouts, and the RM tilize knob modes.
+  - `test_g6_triu_stock_ab.py` + `ab_report.py`: the A/B harness.
+  - `probes/probe_001..005.py`: stock surface probes.

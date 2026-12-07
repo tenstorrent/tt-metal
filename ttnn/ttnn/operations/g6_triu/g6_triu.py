@@ -8,7 +8,7 @@ tiles are classified keep / edge / zero from their position and `diagonal`; zero
 read and are written from a core-local +0.0 page, edge tiles get their row prefixes cleared in L1
 by RISC-V stores, so no kept value passes through an engine. See op_design.md.
 
-R4: takes every call stock ttnn.triu takes (`ttnn.triu(input_tensor, *, diagonal=0, memory_config=None)`):
+R4: takes every call stock ttnn.triu takes (signature: input_tensor, *, diagonal=0, memory_config=None):
 any rank, any shape (TILE; ROW_MAJOR needs tile-aligned last two dims, as stock), the dtypes stock takes
 (bfloat16, float32, bfloat8_b, bfloat4_b, int32, uint32), DRAM / L1, interleaved / sharded inputs and output
 memory configs, zero-volume shapes. The output is always TILE (stock tilizes a ROW_MAJOR input), shaped like the
@@ -176,8 +176,16 @@ def _rm_tilize(input_tensor):
     row_bytes = int(input_tensor.shape[-1]) * elem_bytes
     seg = 16 * elem_bytes  # one face-row segment
     in_l1 = input_tensor.memory_config().buffer_type == ttnn.BufferType.L1
-    align = _pd.NOC_L1_READ_ALIGN if in_l1 else _pd.NOC_DRAM_READ_ALIGN
-    mode = _pd.RM_DIRECT if seg % align == 0 else _pd.RM_STAGED
+    aligned = seg % (_pd.NOC_L1_READ_ALIGN if in_l1 else _pd.NOC_DRAM_READ_ALIGN) == 0
+    knob = _pd.RM_TILIZE
+    if knob not in _pd._RM_TILIZE_MODES:
+        raise ValueError(f"g6_triu: RM_TILIZE must be one of {_pd._RM_TILIZE_MODES}, got {knob!r}")
+    if knob == "staged":
+        mode = _pd.RM_STAGED
+    elif knob == "direct" and aligned:
+        mode = _pd.RM_DIRECT
+    else:
+        mode = _pd.RM_COMPUTE
     return mode, in_page, row_bytes // in_page
 
 
@@ -206,6 +214,7 @@ def g6_triu_plan(input_tensor, output_tensor=None, row_split=False) -> G6TriuPla
         in_page,
         in_ppr,
         row_split,
+        _pd.RM_COMPUTE_BLOCK_TILES,
     )
 
 

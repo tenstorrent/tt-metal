@@ -290,14 +290,19 @@ FORCE_INLINE void mask_tile(uint32_t addr, const TileCursor& c, int32_t delta, u
 //   Tile: the input is tiled, one page read per tile.
 //   Direct: every 16-element face-row segment is read straight into its face position (source and destination
 //           offsets agree modulo the NoC read alignment: 4-byte elements, or an L1-resident input).
-//   Staged: each 32-element tile row (2 face-row segments, contiguous in the source) is read into a row-major
-//           staging page, then rearrange_rm_tile moves the 64 segments into face order with local L1 reads.
+//   Staged: the block's slots are grouped into row runs (consecutive tiles of one tile row); each of the 32 rows
+//           of a run's nonzero tiles is ONE read into a row-major staging area, then copy_rm_tile moves each
+//           tile into face order with RISC-V word copies (no per-segment NoC transaction).
 // A row of the matrix spans in_pages_per_row pages of in_page_bytes (one page when interleaved, the shard width
-// when width/block sharded); a 32-element tile row never straddles two pages (shard widths are tile multiples).
-enum class RmMode : uint32_t { Tile = 0, Direct = 1, Staged = 2 };
+// when width/block sharded); reads are split at page boundaries (shard widths are tile multiples).
+//   Compute: the block's cb_rm_rows pages form ONE row-major block block_tiles tiles wide (row r at
+//           r * block_tiles * 32 elements, slot s at column s * 32); each row of a run of consecutive nonzero
+//           tiles is one read; the reader masks it in row-major form and the compute kernel tilizes the block
+//           (tilize helper, block width block_tiles).
+enum class RmMode : uint32_t { Tile = 0, Direct = 1, Staged = 2, Compute = 3 };
 
 template <typename Fmt, RmMode mode, uint32_t in_page_bytes, uint32_t pages_per_row, uint32_t Wt, typename Accessor>
-FORCE_INLINE void read_tile_rm(const Accessor& in, const TileCursor& c, uint32_t slot, uint32_t stage) {
+FORCE_INLINE void read_tile_rm(const Accessor& in, const TileCursor& c, uint32_t slot) {
     constexpr uint32_t frb = Fmt::face_row_bytes;
     const uint32_t row0 = (c.t / Wt) * TILE_DIM;  // global (batch-folded) row of the tile's first row
     const uint32_t col_bytes = c.tc * 2 * frb;
@@ -305,25 +310,175 @@ FORCE_INLINE void read_tile_rm(const Accessor& in, const TileCursor& c, uint32_t
     const uint32_t off = col_bytes - page_col * in_page_bytes;
     for (uint32_t r = 0; r < TILE_DIM; ++r) {
         const uint32_t page = (row0 + r) * pages_per_row + page_col;
-        if constexpr (mode == RmMode::Direct) {
-            const uint32_t dst = slot + (r / FACE_DIM) * 2 * Fmt::face_bytes + (r % FACE_DIM) * frb;
-            noc_async_read(in.get_noc_addr(page, off), dst, frb);
-            noc_async_read(in.get_noc_addr(page, off + frb), dst + Fmt::face_bytes, frb);
+        const uint32_t dst = slot + (r / FACE_DIM) * 2 * Fmt::face_bytes + (r % FACE_DIM) * frb;
+        noc_async_read(in.get_noc_addr(page, off), dst, frb);
+        noc_async_read(in.get_noc_addr(page, off + frb), dst + Fmt::face_bytes, frb);
+    }
+}
+
+// Compute: mask one edge tile inside the row-major block (tile base = its column, rows row_stride apart):
+// row r keeps its elements from z(r) on.
+template <typename Fmt, bool row_split>
+FORCE_INLINE void mask_rm_tile(uint32_t base, uint32_t row_stride, const TileCursor& c, int32_t delta, uint32_t split) {
+    constexpr uint32_t eb = Fmt::elem_bits / 8;
+    for (uint32_t r = 0; r < TILE_DIM; ++r) {
+        uint32_t z;
+        if constexpr (row_split) {
+            z = r < rows_zeroed(c.tr, split) ? TILE_DIM : 0;
         } else {
-            noc_async_read(in.get_noc_addr(page, off), stage + r * 2 * frb, 2 * frb);
+            const int32_t zz = static_cast<int32_t>(r) - delta;
+            z = zz <= 0 ? 0 : (zz >= static_cast<int32_t>(TILE_DIM) ? TILE_DIM : static_cast<uint32_t>(zz));
+        }
+        if (z) {
+            dataflow_kernel_lib::fill_l1_range<eb>(base + r * row_stride, z * eb, 0);
         }
     }
 }
 
-template <typename Fmt>
-FORCE_INLINE void rearrange_rm_tile(uint32_t stage, uint32_t slot) {
-    constexpr uint32_t frb = Fmt::face_row_bytes;
-    for (uint32_t r = 0; r < TILE_DIM; ++r) {
-        const uint32_t dst = slot + (r / FACE_DIM) * 2 * Fmt::face_bytes + (r % FACE_DIM) * frb;
-        const uint64_t src = get_noc_addr(stage + r * 2 * frb);
-        noc_async_read(src, dst, frb);
-        noc_async_read(src + frb, dst + Fmt::face_bytes, frb);
+// Visit the block's n slots (walk from c) as row runs: maximal groups of consecutive slots holding consecutive
+// tiles of one tile row. f(s0, g, c0): first slot, run length, cursor of the first slot.
+template <uint32_t Wt, uint32_t Ht, uint32_t stride, typename F>
+FORCE_INLINE void for_each_row_run(Walk c, uint32_t n, F&& f) {
+    uint32_t s0 = 0;
+    Walk c0 = c;
+    for (uint32_t s = 1; s <= n; ++s) {
+        const uint32_t prev_t = c.t;
+        const uint32_t prev_tc = c.tc;
+        advance<Wt, Ht, stride>(c);
+        if (s == n || c.t != prev_t + 1 || c.tc != prev_tc + 1) {
+            f(s0, s - s0, c0);
+            s0 = s;
+            c0 = c;
+        }
     }
+}
+
+// Nonzero tiles of a run: [i0, i1) (i0 >= i1 when the run is all zero).
+template <uint32_t Wt, uint32_t Ht, uint32_t stride, bool row_split>
+FORCE_INLINE void run_nonzero_range(Walk c, uint32_t g, int32_t d, uint32_t split, uint32_t& i0, uint32_t& i1) {
+    i0 = g;
+    i1 = 0;
+    for (uint32_t i = 0; i < g; ++i) {
+        if (classify(tile_delta<row_split>(c, d, split)) != TileClass::Zero) {
+            if (i0 == g) {
+                i0 = i;
+            }
+            i1 = i + 1;
+        }
+        advance<Wt, Ht, stride>(c);
+    }
+}
+
+// Staged: issue the row reads of the block's nonzero tiles into the staging area (run s0 at stage + s0 * page,
+// row stride g * tile_row_bytes).
+template <
+    typename Fmt,
+    bool row_split,
+    uint32_t in_page_bytes,
+    uint32_t pages_per_row,
+    uint32_t Wt,
+    uint32_t Ht,
+    uint32_t stride,
+    typename Accessor>
+FORCE_INLINE void stage_block_rm(const Accessor& in, Walk c, uint32_t n, int32_t d, uint32_t split, uint32_t stage) {
+    constexpr uint32_t trb = 2 * Fmt::face_row_bytes;  // one tile row (32 elements)
+    for_each_row_run<Wt, Ht, stride>(c, n, [&](uint32_t s0, uint32_t g, const Walk& c0) {
+        uint32_t i0, i1;
+        run_nonzero_range<Wt, Ht, stride, row_split>(c0, g, d, split, i0, i1);
+        if (i0 >= i1) {
+            return;
+        }
+        const uint32_t row_stride = g * trb;
+        const uint32_t row0 = (c0.t / Wt) * TILE_DIM;
+        const uint32_t dst0 = stage + s0 * Fmt::page_bytes;
+        for (uint32_t r = 0; r < TILE_DIM; ++r) {
+            const uint32_t page_base = (row0 + r) * pages_per_row;
+            uint32_t i = i0;
+            while (i < i1) {
+                const uint32_t col = (c0.tc + i) * trb;
+                const uint32_t pc = col / in_page_bytes;
+                const uint32_t off = col - pc * in_page_bytes;
+                uint32_t cnt = (in_page_bytes - off) / trb;
+                cnt = cnt < (i1 - i) ? cnt : (i1 - i);
+                noc_async_read(in.get_noc_addr(page_base + pc, off), dst0 + r * row_stride + i * trb, cnt * trb);
+                i += cnt;
+            }
+        }
+    });
+}
+
+// Compute: the rows of the block's nonzero tiles into the row-major block at block_addr (row stride
+// row_stride = block_tiles * tile_row_bytes, slot s at column s): one read per row per run, split at pages.
+template <
+    typename Fmt,
+    bool row_split,
+    uint32_t in_page_bytes,
+    uint32_t pages_per_row,
+    uint32_t Wt,
+    uint32_t Ht,
+    uint32_t stride,
+    typename Accessor>
+FORCE_INLINE void read_block_rm_rows(
+    const Accessor& in, Walk c, uint32_t n, int32_t d, uint32_t split, uint32_t block_addr, uint32_t row_stride) {
+    constexpr uint32_t trb = 2 * Fmt::face_row_bytes;
+    for_each_row_run<Wt, Ht, stride>(c, n, [&](uint32_t s0, uint32_t g, const Walk& c0) {
+        uint32_t i0, i1;
+        run_nonzero_range<Wt, Ht, stride, row_split>(c0, g, d, split, i0, i1);
+        if (i0 >= i1) {
+            return;
+        }
+        const uint32_t row0 = (c0.t / Wt) * TILE_DIM;
+        const uint32_t dst0 = block_addr + s0 * trb;
+        for (uint32_t r = 0; r < TILE_DIM; ++r) {
+            const uint32_t page_base = (row0 + r) * pages_per_row;
+            uint32_t i = i0;
+            while (i < i1) {
+                const uint32_t col = (c0.tc + i) * trb;
+                const uint32_t pc = col / in_page_bytes;
+                const uint32_t off = col - pc * in_page_bytes;
+                uint32_t cnt = (in_page_bytes - off) / trb;
+                cnt = cnt < (i1 - i) ? cnt : (i1 - i);
+                noc_async_read(in.get_noc_addr(page_base + pc, off), dst0 + r * row_stride + i * trb, cnt * trb);
+                i += cnt;
+            }
+        }
+    });
+}
+
+// One tile from row-major staging (row stride row_stride) into face order at slot, by RISC-V word copies.
+template <typename Fmt>
+FORCE_INLINE void copy_rm_tile(uint32_t src, uint32_t row_stride, uint32_t slot) {
+    constexpr uint32_t words = Fmt::face_row_bytes / 4;
+    constexpr uint32_t face_words = Fmt::face_bytes / 4;
+    for (uint32_t r = 0; r < TILE_DIM; ++r) {
+        const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + r * row_stride);
+        uint32_t* d0 = reinterpret_cast<uint32_t*>(
+            slot + (r / FACE_DIM) * 2 * Fmt::face_bytes + (r % FACE_DIM) * Fmt::face_row_bytes);
+        uint32_t* d1 = d0 + face_words;
+#pragma GCC unroll 16
+        for (uint32_t w = 0; w < words; ++w) {
+            d0[w] = sp[w];
+        }
+#pragma GCC unroll 16
+        for (uint32_t w = 0; w < words; ++w) {
+            d1[w] = sp[words + w];
+        }
+    }
+}
+
+// Staged: after the staging reads landed, tilize every nonzero tile of the block into its CB slot.
+template <typename Fmt, bool row_split, uint32_t Wt, uint32_t Ht, uint32_t stride>
+FORCE_INLINE void unstage_block_rm(Walk c, uint32_t n, int32_t d, uint32_t split, uint32_t stage, uint32_t block_addr) {
+    constexpr uint32_t trb = 2 * Fmt::face_row_bytes;
+    for_each_row_run<Wt, Ht, stride>(c, n, [&](uint32_t s0, uint32_t g, const Walk& c0) {
+        uint32_t i0, i1;
+        run_nonzero_range<Wt, Ht, stride, row_split>(c0, g, d, split, i0, i1);
+        const uint32_t row_stride = g * trb;
+        const uint32_t src0 = stage + s0 * Fmt::page_bytes;
+        for (uint32_t i = i0; i < i1; ++i) {
+            copy_rm_tile<Fmt>(src0 + i * trb, row_stride, block_addr + (s0 + i) * Fmt::page_bytes);
+        }
+    });
 }
 
 }  // namespace g6_triu
