@@ -27,6 +27,9 @@ ap.add_argument("--max-tokens", type=int, default=64)
 ap.add_argument("--conc", type=int, default=32)
 ap.add_argument("--speed-tokens", type=int, default=256)
 ap.add_argument("--extra-conc", default="", help="comma list: more concurrency levels for the speed check")
+ap.add_argument("--cross-first", type=int, default=4, help="cross check: requests in the first wave")
+ap.add_argument("--cross-delay", type=float, default=2.0, help="cross check: s before the second wave joins")
+ap.add_argument("--cross-tokens", type=int, default=192, help="cross check: max tokens per request")
 ap.add_argument("--long-words", type=int, default=2500, help="words of the session prompt (> 2 x 1024 tokens)")
 ap.add_argument("--skip", default="", help="comma list of checks to skip")
 ap.add_argument("--server-log", default=None, help="vLLM server log: the backend line the adapter logs at initialize")
@@ -140,6 +143,33 @@ if "reuse" not in skip:
     cached_cold = ((jc.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
     rec("session_reuse_equals_cold", warm == cold, cached_warm=cached, cached_cold=cached_cold,
         prompt_tokens=(jw.get("usage") or {}).get("prompt_tokens"), warm=warm[:160], cold=cold[:160])  # fmt: skip
+
+# ---- a bucket boundary crossed mid-generation (decode buckets): a first wave of --cross-first requests starts, the
+# rest join --cross-delay s later (running count past 8: the B <= 8 stack -> the B 16 one mid-generation, and back as
+# requests finish). The same staggered pattern twice: every output coherent (distinct 4-gram ratio) and equal across
+# the two repeats. Only when --conc > 8 (a server whose max_num_seqs has a bucket past 8)
+if "cross" not in skip and args.conc > 8:
+
+    def wave():
+        n = min(args.conc, 12)
+        prompts = [msgs(TOPICS[i % len(TOPICS)] + (" in detail" if i >= len(TOPICS) else "")) for i in range(n)]
+        delays = [0.0 if i < args.cross_first else args.cross_delay + 0.2 * (i - args.cross_first) for i in range(n)]
+        with cf.ThreadPoolExecutor(n) as ex:
+            futs = [ex.submit(lambda p, d: (time.sleep(d), chat(p, args.cross_tokens)[0])[1], p, d)
+                    for p, d in zip(prompts, delays)]  # fmt: skip
+            return [f.result() for f in futs]
+
+    def coherent(t):
+        w = t.split()
+        grams = [tuple(w[i : i + 4]) for i in range(max(0, len(w) - 3))]
+        return len(w) >= 20 and (len(set(grams)) / max(1, len(grams))) > 0.5
+
+    o1, o2 = wave(), wave()
+    bad_rep = [i for i in range(len(o1)) if o1[i] != o2[i]]
+    bad_coh = [i for i in range(len(o1)) if not coherent(o1[i]) or not coherent(o2[i])]
+    rec("cross_bucket_repeat_equal", not bad_rep, mismatched=bad_rep, n=len(o1),
+        first=o1[bad_rep[0]][:160] if bad_rep else "", second=o2[bad_rep[0]][:160] if bad_rep else "")  # fmt: skip
+    rec("cross_bucket_coherent", not bad_coh, incoherent=bad_coh, sample=o1[-1][:200])
 
 # ---- seeds
 if "seeds" not in skip:
