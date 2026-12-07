@@ -610,7 +610,13 @@ class Qwen4Generator:
         rings = st.ple_rings
         xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
         top = self.ds
-        top.keep_shared = True  # the lanes' sync block stays resident: every stack's programs use it
+        # QWEN4_BUCKET_KEEP_SYNC=1 (old): the lanes' sync block stays resident, shared by every stack's programs; it broke
+        # the B >= 16 stacks' restore (probe_park: B 16 park + restore FAIL with it, OK without). Default: every stack
+        # parks its own sync blocks (saved and restored with their counters; far_sync gives a stack built while another
+        # is parked a fresh block, restore_l1 keeps far_stage._SYNC pointing at live blocks)
+        keep = os.environ.get("QWEN4_BUCKET_KEEP_SYNC", "0") == "1"
+        top.keep_shared = keep
+        top.park_arena = True
         top.park_l1()
         l1_0 = _l1_allocated(self.mesh)
         try:
@@ -641,7 +647,8 @@ class Qwen4Generator:
                             os.environ.pop(k, None)
                         else:
                             os.environ[k] = v
-                ds.keep_shared = True
+                ds.keep_shared = keep
+                ds.park_arena = True
                 ds.park_l1()
                 _free_host_copies()
                 l1 = _l1_allocated(self.mesh)
