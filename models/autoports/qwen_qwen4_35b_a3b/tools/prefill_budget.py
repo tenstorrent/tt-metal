@@ -88,7 +88,7 @@ for n, r in zip(lens, reps):
             time.sleep(0.3)
             st = [json.loads(x) for x in open(a.steps)]
             w = [s for s in st if q0 < s["t"] < q0 + t + 0.2]
-            d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s["ms"], 1), s.get("ends")) for s in w][:40]
+            d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s.get("ms", -1), 1), s.get("ends")) for s in w][:40]
         emit(d)
 
 if a.no_stall:
@@ -119,7 +119,7 @@ if a.steps:
     dec = [s["t"] for s in st if s["kind"] == "decode" and p0 - 1 < s["t"] < p1 + 1]
     pf = [s for s in st if s["kind"] == "prefill" and p0 < s["t"] < p1 + 1]
     g = [b - x for x, b in zip(dec, dec[1:])]
-    res["steps"] = dict(prefill_steps=len(pf), prefill_rows_ms=[round(s["ms"], 1) for s in pf][:80],
+    res["steps"] = dict(prefill_steps=len(pf), prefill_rows_ms=[round(s.get("ms", -1), 1) for s in pf][:80],
                         decode_steps=len(dec), max_decode_gap_ms=round(1e3 * max(g or [0]), 1),
                         median_decode_gap_ms=round(1e3 * statistics.median(g), 2) if g else None)  # fmt: skip
 emit(res)
