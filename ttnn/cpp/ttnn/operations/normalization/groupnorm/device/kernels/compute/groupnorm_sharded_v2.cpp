@@ -354,9 +354,9 @@ void kernel_main() {
         for (uint32_t g = 0; g < group; ++g) {
 #ifdef GN_SPLIT_GROUPS
             // Groups that span channel cores (#40280): segment g of this core = channels
-            // [seg_start, seg_start + seg_width), runtime args 2g and 2g + 1, in the host's processing order.
-            const uint32_t seg_start = get_arg_val<uint32_t>(2 * g);
-            const uint32_t seg_width = get_arg_val<uint32_t>((2 * g) + 1);
+            // [seg_start, seg_start + seg_width), varargs 2g and 2g + 1, in the host's processing order.
+            const uint32_t seg_start = get_vararg(2 * g);
+            const uint32_t seg_width = get_vararg((2 * g) + 1);
             index_g_offset = seg_start / tile_width;
             const uint32_t valid_block_w = ((seg_start % tile_width) + seg_width + tile_width - 1) / tile_width;
 #else

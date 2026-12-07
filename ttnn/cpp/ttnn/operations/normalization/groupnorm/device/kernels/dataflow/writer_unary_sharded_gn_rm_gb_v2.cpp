@@ -159,11 +159,11 @@ void kernel_main() {
             uint32_t l1_write_addr_input_mask = dfb_input_mask.get_write_ptr();
 #if defined(MASK_SYNTHESIZE) && defined(GN_SPLIT_GROUPS)
             // Groups that span channel cores (#40280): segment i of this core = channels [start, start + width),
-            // runtime args 10 + 2i and 11 + 2i.
+            // varargs 2i and 2i + 1.
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
                 l1_write_addr_input_mask,
-                get_arg_val<uint32_t>(10 + (2 * i)) % MASK_TILE_W,
-                get_arg_val<uint32_t>(11 + (2 * i)),
+                get_vararg(2 * i) % MASK_TILE_W,
+                get_vararg((2 * i) + 1),
                 block_w,
                 input_mask_single_tile_size_bytes,
                 MASK_TILE_W,
@@ -202,8 +202,8 @@ void kernel_main() {
             // Segment i's negative mask: 0s on [start, start + width), 1s elsewhere.
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
                 l1_write_addr_input_negative_mask,
-                get_arg_val<uint32_t>(10 + (2 * i)) % MASK_TILE_W,
-                get_arg_val<uint32_t>(11 + (2 * i)),
+                get_vararg(2 * i) % MASK_TILE_W,
+                get_vararg((2 * i) + 1),
                 block_w,
                 input_negative_mask_single_tile_size_bytes,
                 MASK_TILE_W,

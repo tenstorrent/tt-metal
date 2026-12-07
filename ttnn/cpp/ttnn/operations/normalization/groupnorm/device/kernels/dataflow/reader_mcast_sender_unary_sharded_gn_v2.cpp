@@ -169,21 +169,20 @@ void kernel_main() {
     // and copies the other's in, so both reduce the same 2 * num_mcast_cores slots: the left column's at [0, n), the
     // right column's at [n, 2n). Same values, same positions, so both get the same bits. Writes come before waits, so
     // there is no wait cycle.
-    constexpr uint32_t segs_per_batch = get_named_compile_time_arg_val("split_segments_per_batch");
+    constexpr uint32_t segs_per_batch = get_arg(args::split_segments_per_batch);
     constexpr uint32_t half_slots_bytes = num_mcast_cores * dfb_ex_external_slot_pitch_bytes;
     constexpr uint32_t region_bytes = 2 * half_slots_bytes;  // one round (mean or var) from one side
-    const uint32_t split_args = 7 + (2 * num_mcast_cores);
     // Step (segment position in this core's processing order) shared with the left / right column, or
     // 0xFFFFFFFF. The host orders segments so both columns of a pair reach it at the same step.
-    const uint32_t left_share_step = get_arg_val<uint32_t>(split_args);
-    const uint32_t right_share_step = get_arg_val<uint32_t>(split_args + 1);
-    const uint32_t left_noc_x = get_arg_val<uint32_t>(split_args + 2);
-    const uint32_t left_noc_y = get_arg_val<uint32_t>(split_args + 3);
-    const uint32_t right_noc_x = get_arg_val<uint32_t>(split_args + 4);
-    const uint32_t right_noc_y = get_arg_val<uint32_t>(split_args + 5);
-    Semaphore<> from_left_sem(get_named_compile_time_arg_val("split_from_left_sem_id"));
-    Semaphore<> from_right_sem(get_named_compile_time_arg_val("split_from_right_sem_id"));
-    const DataflowBuffer dfb_split_nbr(tt::CBIndex::c_24);
+    const uint32_t left_share_step = get_arg(args::left_share_step);
+    const uint32_t right_share_step = get_arg(args::right_share_step);
+    const uint32_t left_noc_x = get_arg(args::left_noc_x);
+    const uint32_t left_noc_y = get_arg(args::left_noc_y);
+    const uint32_t right_noc_x = get_arg(args::right_noc_x);
+    const uint32_t right_noc_y = get_arg(args::right_noc_y);
+    Semaphore<> from_left_sem(sem::split_from_left);
+    Semaphore<> from_right_sem(sem::split_from_right);
+    const DataflowBuffer dfb_split_nbr(dfb::split_nbr);
     const uint32_t nbr_from_left = dfb_split_nbr.get_write_ptr();        // [mean | var]
     const uint32_t nbr_from_right = nbr_from_left + (2 * region_bytes);  // [mean | var]
     uint32_t received_left = 0;   // monotonic, never reset: a fast neighbour's next round
