@@ -492,7 +492,9 @@ void py_module(nb::module_& m) {
                 &ttml::ops::rope),
             nb::arg("input"),
             nb::arg("rope_params"),
-            nb::arg("token_position") = 0);
+            nb::arg("token_position") = 0,
+            "RoPE for input rows at positions token_position, token_position + 1, ... "
+            "Throws if any of them is >= rope_params.sequence_length.");
         py_rope.def(
             "rope",
             nb::overload_cast<
