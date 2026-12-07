@@ -29,6 +29,7 @@ Tensor sparse_dispatch_2d(
     const Tensor& xbuf,
     const Tensor& route,
     MoEBlockResources& resources,
-    const std::optional<Tensor>& arena = std::nullopt);
+    const std::optional<Tensor>& arena = std::nullopt,
+    uint32_t row_offset = 0);
 
 }  // namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d

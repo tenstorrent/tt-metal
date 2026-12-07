@@ -16,6 +16,7 @@
 //   route_words         | route words per own row (1: mask | order << 16 |     | x      | x
 //                       |   link << 17; 2: mask, order | link << 1)            |        |
 //   wrap_x, wrap_y      | 0 / 1: the axis is a ring                            | x      | x
+//   row_offset          | xbuf row of slot 0                                   | x      | x
 //   manifest_cb         | the manifest CB                                      | x      | x
 //   rows_cb, meta_cb    | the CBs of the rows and of their 16-byte entries     | x      | x
 //   row_bytes           | bytes of a row (the page of xbuf)                    | x      | x
@@ -39,6 +40,7 @@ inline constexpr const char* kLastGeneration = "last_generation";
 inline constexpr const char* kRouteWords = "route_words";
 inline constexpr const char* kWrapX = "wrap_x";
 inline constexpr const char* kWrapY = "wrap_y";
+inline constexpr const char* kRowOffset = "row_offset";
 inline constexpr const char* kManifestCb = "manifest_cb";
 inline constexpr const char* kRowsCb = "rows_cb";
 inline constexpr const char* kMetaCb = "meta_cb";

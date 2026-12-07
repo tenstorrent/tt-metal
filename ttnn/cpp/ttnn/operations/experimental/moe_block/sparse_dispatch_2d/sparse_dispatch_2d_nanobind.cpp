@@ -30,7 +30,7 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
             every row sent to that chip has landed. Port placement, links and torus wrap come from ``resources``.
 
             Args:
-                xbuf: [1, 1, N * S, W] ROW_MAJOR, DRAM interleaved; filled in place and returned.
+                xbuf: [1, 1, >= row_offset + N * S, W] ROW_MAJOR, DRAM interleaved; filled in place and returned.
                 route: [1, 1, 1, RW * S] uint32 ROW_MAJOR, DRAM interleaved: the own rows' route words.
                 resources: the block's MoEBlockResources (port cores, semaphore words, plan key).
 
@@ -41,6 +41,8 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
                 arena: the block's L1 arena of the call (height-sharded over the worker grid): the dispatch's CBs go
                     in its first bytes on every port core (manifest first, then rows, meta, plan, stage) instead of
                     being static CBs. Default: static CBs.
+                row_offset: the xbuf row of slot 0 (a call on one piece of a larger xbuf: slot s at row row_offset +
+                    s). Default 0.
 
             Returns:
                 xbuf.
@@ -50,7 +52,8 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
         nb::arg("route").noconvert(),
         nb::arg("resources"),
         nb::kw_only(),
-        nb::arg("arena") = nb::none());
+        nb::arg("arena") = nb::none(),
+        nb::arg("row_offset") = 0);
 
     mod.def(
         "sparse_dispatch_2d_wiring",
