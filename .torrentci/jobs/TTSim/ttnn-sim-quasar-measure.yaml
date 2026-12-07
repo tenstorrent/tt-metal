@@ -60,12 +60,9 @@ jobs:
         value: '3'
       - name: CCACHE_BASEDIR
         value: /workspace
-      # The default cache home is per attempt and outside CCACHE_BASEDIR, so no compile
-      # line repeats across attempts; under /workspace the paths are rewritten to be stable.
-      # HOME rather than TT_METAL_CACHE: with TT_METAL_CACHE the cache root has no trailing
-      # slash and the kernel directories are named wrongly.
-      - name: HOME
-        value: /workspace/home
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      - name: TORRENTCI_RUNNER_STEP_HOME
+        value: stable
       - name: TT_METAL_SIMULATOR_HOME
         value: /workspace/sim
       - name: TT_METAL_SIMULATOR
@@ -93,7 +90,7 @@ jobs:
         timeout: 15m
         shell:
           run:
-            - mkdir -p /workspace/home
+            - echo "HOME=$HOME"
             - nproc
             - cat /sys/fs/cgroup/cpu.max
             - grep -m1 'model name' /proc/cpuinfo
@@ -106,5 +103,5 @@ jobs:
               models/demos/vision/classification/resnet50/quasar/tests/ops/test_linear.py
               models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py || true
             - ccache -sv
-            - find /workspace/home/.cache/tt-metal-cache -path '*tilize*' -name '*trisck*' | head -20
+            - find "$HOME/.cache/tt-metal-cache" -path '*tilize*' -name '*trisck*' | head -20
             - cat /sys/fs/cgroup/cpu.stat
