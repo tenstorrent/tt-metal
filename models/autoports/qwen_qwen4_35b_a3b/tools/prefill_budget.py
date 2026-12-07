@@ -34,6 +34,15 @@ ap.add_argument(
 ap.add_argument("--switch-conc", type=int, default=4)
 ap.add_argument("--idle", type=int, default=0, help="reps of: --idle-s quiet seconds, then one lone 150-token request")
 ap.add_argument("--idle-s", type=float, default=30.0)
+ap.add_argument(
+    "--suffix-reps",
+    type=int,
+    default=0,
+    help="agentic: one --suffix-ctx prefix (cached), then this many "
+    "requests of prefix + a fresh --suffix-len suffix; TTFT per rep (must not grow rep to rep)",
+)
+ap.add_argument("--suffix-ctx", type=int, default=32768)
+ap.add_argument("--suffix-len", type=int, default=1024)
 a = ap.parse_args()
 rng = random.Random(1234)
 fo = open(a.out, "a")
@@ -124,6 +133,25 @@ for i in range(a.switch):
     sw.append(t)
     emit(d)
 
+# agentic suffix: a cached prefix, a fresh suffix per request
+suf = []
+if a.suffix_reps:
+    reset_cache()
+    pre = prompt(a.suffix_ctx)
+    t, _ = stream(pre, 1)
+    emit(dict(kind="suffix_prefix", ctx=a.suffix_ctx, ttft_s=round(t, 3)))
+    for i in range(a.suffix_reps):
+        q0 = time.time()
+        t, _ = stream(pre + prompt(a.suffix_len), 1)
+        d = dict(kind="suffix", rep=i, ctx=a.suffix_ctx, len=a.suffix_len, ttft_s=round(t, 3))
+        if a.steps:
+            time.sleep(0.3)
+            st = [json.loads(x) for x in open(a.steps)]
+            w = [s for s in st if q0 < s["t"] < q0 + t + 0.2]
+            d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s.get("ms", -1), 1), s.get("ends")) for s in w][:20]
+        suf.append(t)
+        emit(d)
+
 # idle: a lone request after the server sat quiet (no request in flight) for --idle-s seconds
 idl = []
 for i in range(a.idle):
@@ -143,7 +171,7 @@ for i in range(a.idle):
     emit(d)
 
 if a.no_stall:
-    emit(dict(kind="summary", idle_ttft_s=[round(x, 3) for x in idl], switch_ttft_s=[round(x, 3) for x in sw],
+    emit(dict(kind="summary", suffix_ttft_s=[round(x, 3) for x in suf], idle_ttft_s=[round(x, 3) for x in idl], switch_ttft_s=[round(x, 3) for x in sw],
               ttft_median_s={n: round(statistics.median(v), 3) for n, v in ttfts.items()}))  # fmt: skip
     raise SystemExit(0)
 # stall: dec users decoding, then one long prompt
