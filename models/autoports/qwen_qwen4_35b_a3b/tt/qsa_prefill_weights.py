@@ -11,7 +11,9 @@ import torch
 NCHIP = 4
 # per-chip projection columns: q (4 heads x 256) | gate (4 x 256) | k | v (KV head c // 2) | q_idx (4 x 128) | k_idx
 C_Q, C_G, C_K, C_V, C_IQ, C_IK, C_END = 0, 1024, 2048, 2304, 2560, 3072, 3200
-DEFAULT_CACHE = "/home/ubuntu/bringup/cache/qsa_prefill"
+from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir as _cache_dir  # noqa: E402
+
+DEFAULT_CACHE = _cache_dir("qsa_prefill", "/home/ubuntu/bringup/cache/qsa_prefill")
 
 
 def host_weights(L: int, ckpt=None, cache_dir: str = DEFAULT_CACHE) -> dict:

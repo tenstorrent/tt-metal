@@ -51,7 +51,9 @@ import ttnn
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.abspath(os.path.join(MF, "..", "..", ".."))
-DEFAULT_ROOT = "/home/ubuntu/bringup/cache"
+from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_root as _cache_root  # noqa: E402
+
+DEFAULT_ROOT = _cache_root() or "/home/ubuntu/bringup/cache"
 CAPTURE_VERSION = 6  # bump when this file's capture recipe changes
 NLAYERS = 40
 VARIANTS = (

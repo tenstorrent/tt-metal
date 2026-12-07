@@ -21,7 +21,9 @@ import numpy as np
 
 from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint, NgramTable
 
-OUT = "/home/ubuntu/bringup/ple_cache"
+from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir  # noqa: E402
+
+OUT = cache_dir("ple_cache", "/home/ubuntu/bringup/ple_cache")
 DIM, CHIPS, HPC = 128, 4, 4
 
 
@@ -29,6 +31,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", default=OUT)
     args = p.parse_args()
+    convert(args.out)
+
+
+def convert(out_dir=OUT):
+    """Writes the per-chip PLE table shards to out_dir (meta.json last: its presence marks a complete table)."""
+    args = argparse.Namespace(out=out_dir)
     os.makedirs(args.out, exist_ok=True)
     ck = Checkpoint()
     tab = NgramTable(ck)
