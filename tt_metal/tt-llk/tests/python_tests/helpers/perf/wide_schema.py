@@ -163,6 +163,7 @@ DB_SCHEMA = [
     Column("partial_face_math", "bool", True, "configuration"),
     Column("partial_face_pack", "bool", True, "configuration"),
     Column("pack_block", "string", True, "configuration"),
+    Column("pack_block_alt", "string", True, "configuration"),
     Column("api_arm", "string", True, "configuration"),
     Column("api_tiles", "int64", True, "configuration"),
     Column("api_kt", "int64", True, "configuration"),
