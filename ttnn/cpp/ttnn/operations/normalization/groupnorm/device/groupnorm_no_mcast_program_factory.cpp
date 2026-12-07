@@ -584,6 +584,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     const std::string EX2{"ex2"};
     const std::string EX2PE{"ex2pe"};
     const std::string EX2PE_FP32{"ex2pe_fp32"};
+    const std::string ROW_STATS{"row_stats"};
 
     const bool has_group_2 = !all_cores_group_2_core_ranges.empty();
     const uint32_t num_core_groups = has_group_2 ? 2 : 1;
@@ -910,6 +911,12 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     if (fp32_sfpu_normalizer) {
         eltwise_binary_defines["FP32_SFPU_NORMALIZER"] = "1";
     }
+    // Welford normalizes every group in a tile at once through the row_stats buffer.
+    const bool row_stats_normalize =
+        groupnorm_uses_row_stats_cb(use_welford, fp32_sfpu_normalizer, num_channels_per_group, tile_width);
+    if (row_stats_normalize) {
+        eltwise_binary_defines["ROW_STATS_NORMALIZE"] = "1";
+    }
 
     auto make_compute_compile_time_args = [&](uint32_t g) {
         return KernelSpec::CompileTimeArgs{
@@ -1220,6 +1227,16 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         shared_dfb(EX2PE_FP32, ex2pe_DFB_size, single_tile_size, dfb_data_format, Kind::COMPUTE, Kind::COMPUTE);
         alias_group({DFBSpecName{EX2PE}, DFBSpecName{EX2PE_FP32}});
     }
+    // row_stats: per-channel mean and 1/std rows for each of the core's tile columns.
+    if (row_stats_normalize) {
+        shared_dfb(
+            ROW_STATS,
+            2 * per_core_Nt * single_tile_size,
+            single_tile_size,
+            dfb_data_format,
+            Kind::COMPUTE,
+            Kind::COMPUTE);
+    }
 
     // UnpackToDest only helps for DFBs whose only consumer is an op that supports the
     // unpack-to-DEST path (copy_tile or transpose_tile in fp32 mode):
@@ -1294,20 +1311,6 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     }
     if (input_mask.has_value()) {
         add_tensor(INPUT_MASK, input_mask.value());
-    }
-
-    // Welford row_stats_normalize: per-channel mean and 1/std rows for each of the core's tile columns.
-    if (groupnorm_uses_row_stats_cb(use_welford, fp32_sfpu_normalizer, num_channels_per_group, tile_width)) {
-        constexpr uint32_t row_stats_cb_index = tt::CBIndex::c_1;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = 2 * per_core_Nt * single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(row_stats_cb_index),
-                .data_format = cb_data_format,
-                .page_size = single_tile_size,
-            }}},
-        });
     }
 
     // Runtime Args
