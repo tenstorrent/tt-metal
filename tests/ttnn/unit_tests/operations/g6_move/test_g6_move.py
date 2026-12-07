@@ -151,19 +151,23 @@ def test_g6_move_rejects_released_input(device, expect_error):
 
 
 @pytest.mark.parametrize("placement", ["l1_interleaved", "dram_interleaved"])
-def test_g6_move_rejects_non_block_sharded(device, placement, expect_error):
+def test_g6_move_answers_non_block_sharded(device, placement):
+    """Refinement 2 widened the op to every ttnn.move call: interleaved placements are moved,
+    not refused (this case was `test_g6_move_rejects_non_block_sharded` before)."""
     mc = ttnn.L1_MEMORY_CONFIG if placement == "l1_interleaved" else ttnn.DRAM_MEMORY_CONFIG
+    torch.manual_seed(0)
     x = ttnn.from_torch(
-        torch.zeros(C1, dtype=torch.bfloat16),
+        torch.randn(C1, dtype=torch.bfloat16),
         dtype=ttnn.bfloat8_b,
         layout=ttnn.TILE_LAYOUT,
         device=device,
         memory_config=mc,
     )
+    expected = ttnn.to_torch(x)
+    out = g6_move(x)
     try:
-        with expect_error((ValueError, RuntimeError), ".*"):
-            g6_move(x)
-        assert x.is_allocated(), "a refused input must not be released"
+        assert not x.is_allocated(), "input_tensor must be released by the call"
+        assert out.memory_config() == mc
+        assert not bool((_bits(ttnn.to_torch(out)) != _bits(expected)).any())
     finally:
-        if x.is_allocated():
-            ttnn.deallocate(x)
+        ttnn.deallocate(out)

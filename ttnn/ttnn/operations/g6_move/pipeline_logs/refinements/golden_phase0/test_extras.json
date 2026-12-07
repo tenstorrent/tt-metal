@@ -1,0 +1,24 @@
+{
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L0-above_half-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "math_fidelity": null,
+    "gate": "exact",
+    "hole": "above_half"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L1-none-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "gate": "exact",
+    "hole": "none"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L2-above_full-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "gate": "exact",
+    "hole": "above_full"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L3-lowest-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "gate": "exact",
+    "hole": "lowest"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L4-repeat_d-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "gate": "exact",
+    "hole": "none",
+    "repeat_d": true
+  }
+}

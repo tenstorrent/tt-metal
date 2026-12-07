@@ -1,0 +1,12 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT8_B"
+    ],
+    "layout": [
+      "TILE"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}

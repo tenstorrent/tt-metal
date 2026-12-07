@@ -1,0 +1,38 @@
+{
+  "eval/golden_tests/g6_move/test_golden.py::test_op[1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L0-above_half-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L1-none-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L2-above_full-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L3-lowest-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_golden.py::test_op_loose[L4-repeat_d-1x1x2048x256-dtype=BFLOAT8_B-layout=TILE]": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_regression.py::test_stored_bytes": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_regression.py::test_repeat": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  },
+  "eval/golden_tests/g6_move/test_regression.py::test_input_released": {
+    "dtype": "BFLOAT8_B",
+    "layout": "TILE"
+  }
+}
