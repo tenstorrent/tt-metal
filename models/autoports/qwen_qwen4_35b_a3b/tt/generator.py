@@ -504,21 +504,26 @@ class Qwen4Generator:
         # ceil(floor(n / 4) / 32), must fit MAXTR per score core (min NS over the active count); beyond it the step's
         # QSA outputs are NaN. The running context is bounded by min(KV pool, B x max_seq_len): refuse to start when
         # that bound can exceed the limit on the QSA cores the layers got (layer.py: 64 when the context needs them).
-        # Every decode bucket's stack runs up to its B users: checked per stack
+        # Every decode bucket's stack runs up to its B users (and every built bucket is one the server switches to):
+        # checked per stack, all failures listed, raised (QWEN4_QSA_LIMIT_WARN=1: warn only, the pre-check behaviour of
+        # B 2-7, for a config known to never fill the pool). Capacity per stack: qsa_max_tile_rows x 128 tokens
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import qsa_ctx_fits, qsa_max_tile_rows
 
-        for bk, ds_ in self.stacks.items():
+        over = []
+        for bk, ds_ in sorted(self.stacks.items()):
             ctx_bound = min(nvb * GC.VB, bk * self.max_seq_len)
             qnc = [len(h.qsa.cores) for L, h in ds_.handles.items() if L in QSA_LAYERS]
-            if qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound) and 2 <= bk <= 7:
-                # B 2-7 were never checked (no measured min NS) and keep 23 cores: warn, as before the long1m change
-                logger.warning(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={bk} on "
-                               f"{min(qnc)} QSA cores can exceed {qsa_max_tile_rows(bk, min(qnc))} tile rows "
-                               f"(QSA outputs NaN beyond it): lower max_model_len or the pool")  # fmt: skip
-            elif qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound):
-                raise ValueError(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={bk} on "
-                                 f"{min(qnc)} QSA cores need {-(-ctx_bound // 128) + bk} tile rows > "
-                                 f"{qsa_max_tile_rows(bk, min(qnc))} (lower max_model_len or the pool)")  # fmt: skip
+            if qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound):
+                cap = qsa_max_tile_rows(bk, min(qnc))
+                over.append(f"B={bk} on {min(qnc)} QSA cores: up to {ctx_bound} context tokens in flight need "
+                            f"{-(-ctx_bound // 128) + bk} tile rows > {cap} (~{(cap - bk) * 128} tokens)")  # fmt: skip
+        if over:
+            msg = ("QSA batch-sum limit (QSA outputs NaN beyond it; lower max_model_len, the pool "
+                   "(QWEN4_KV_POOL_TOKENS) or drop the bucket): " + "; ".join(over))  # fmt: skip
+            if os.environ.get("QWEN4_QSA_LIMIT_WARN", "0") == "1":
+                logger.warning(msg)
+            else:
+                raise ValueError(msg)
         xp = None
         # QWEN4_PREFILL_XP=loop: v0 per-expert ttnn matmuls (own expert copy; no L1-resident expert block: the experts
         # kernel's ~1.2 MB of static CBs clash with the decode stack's live L1 tensors, see SERVING.md 10)
