@@ -88,9 +88,19 @@ repos:
       files: ^(tt_metal/api/|scripts/validate_api/|scripts/precommit_common\.py$)
       pass_filenames: true
       require_serial: true
+    - id: check-api-deprecations
+      name: check-api-deprecations
+      # Dependencies are pinned inline in the script (PEP 723); uv resolves them.
+      entry: uv run --quiet scripts/validate_api/check_deprecations.py
+      language: system
+      # Compares HEAD with the staged index (or PRE_COMMIT_FROM_REF..TO_REF) itself,
+      # so deletions are seen; it exits early when no changed path can matter.
+      always_run: true
+      pass_filenames: false
+      require_serial: true
     - id: test-metalium-api
       name: test-metalium-api
-      entry: python3 -m unittest discover -s scripts/validate_api -p 'test_*.py'
+      entry: uv run --quiet --no-project --with-requirements scripts/validate_api/test_check_deprecations.py python -m unittest discover -s scripts/validate_api -p 'test_*.py'
       language: system
       files: ^(scripts/validate_api/|scripts/precommit_common\.py$)
       pass_filenames: false

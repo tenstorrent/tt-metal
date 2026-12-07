@@ -33,8 +33,13 @@ Run from the repository root:
 
 ```sh
 python3 scripts/validate_api/validate_api.py tt_metal/api
-python3 -m unittest discover -s scripts/validate_api -p 'test_*.py'
+uv run --no-project --with-requirements scripts/validate_api/test_check_deprecations.py \
+    python -m unittest discover -s scripts/validate_api -p 'test_*.py'
 ```
+
+The test command uses uv because the deprecation checker's tests need the pinned
+dependencies declared inline in `test_check_deprecations.py`; see
+[Deprecation checker](#deprecation-checker).
 
 The `validate-metalium-api` pre-commit hook runs this command when a commit
 touches `tt_metal/api/` or `scripts/validate_api/`, including a deletion.
@@ -102,7 +107,140 @@ Preserve the old interface for downstream consumers for at least four weeks
 after the deprecation PR merges to `main`, and honor any longer promised
 deadline. Remove it in a separate PR. Extend `.github/deprecations.json` and its
 reaper as automated symbol-level validation is added. The lexical hygiene check
-does **not** yet enforce deprecation requirements.
+does not enforce these requirements; the deprecation checker below enforces the
+parts that local git history can prove.
+
+## Deprecation checker
+
+`check_deprecations.py` compares two snapshots of the repository against the
+Metalium policy above and the TTNN Python policy in
+`.github/instructions/ttnn-python-deprecation.instructions.md`. It is offline and
+self-contained: it parses with tree-sitter, exchanges Pydantic models between its
+stages, and declares pinned dependencies inline (PEP 723), so uv runs it without
+any environment setup:
+
+```sh
+uv run scripts/validate_api/check_deprecations.py                     # staged changes
+uv run scripts/validate_api/check_deprecations.py --target-commit HEAD
+uv run scripts/validate_api/check_deprecations.py --source-commit origin/main --target-commit HEAD \
+    --output-format json --report-path /tmp/report.json
+```
+
+The `check-api-deprecations` pre-commit hook runs it on every commit. It reads
+the diff itself, so deleted files count, and it exits immediately when no
+changed path is C++, Python, `.github/deprecations.json`, or `pytest.ini`.
+
+### Configuration
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `--source-commit` | see below | Base commit. Alone, it is compared with `HEAD`. |
+| `--target-commit` | see below | Proposed commit. Alone, it is compared with its first parent. |
+| `--mainline-ref` | `origin/main` | Ref whose first-parent history dates deprecations. Never fetched. |
+| `--clock` | target committer time; now when staged | Evaluation time for age checks. A value without a timezone is UTC. |
+| `--evidence-path` | none | JSON with authoritative PR-merge and PyPI-upload times. |
+| `--output-format` | `text` | `text` or `json` on standard output. |
+| `--report-path` | none | Also write the JSON report to this file. |
+| `--history` / `--no-history` | on | Walk git history for removed deprecated interfaces. |
+| `--always-run` | off | Check even when no changed path can affect the result. |
+| `--repo` | `.` | Any path inside the work tree. |
+
+Precedence, highest first: command-line flags, then `CHECK_DEPRECATIONS_*`
+environment variables (for example `CHECK_DEPRECATIONS_TARGET_COMMIT`), then
+pre-commit's `PRE_COMMIT_FROM_REF`/`PRE_COMMIT_TO_REF` (used only when neither
+commit is set), then the defaults. With no commit set, the checker compares
+`HEAD` with the staged index; unstaged working-tree edits are ignored, and
+unresolved merge entries are an execution failure. The exact endpoints are
+compared, never a merge base.
+
+Committed endpoints are materialized as detached, checker-owned temporary
+worktrees that check out only the files the check reads. They are removed on
+exit, including after failures, and the repository configuration is not
+modified. Git runs with hooks, LFS smudging, prompts, and non-file transports
+disabled, so a missing object fails instead of being fetched.
+
+Evidence file format (`version` must be 1):
+
+```json
+{
+  "version": 1,
+  "pr_merges": [{"pr": 12345, "merged_at": "2026-01-01T12:00:00Z", "merge_commit": "optional sha"}],
+  "pypi_uploads": [{"release": "0.84.0", "uploaded_at": "2026-02-01T12:00:00Z", "commit": "optional sha"}]
+}
+```
+
+### Outcomes and exit codes
+
+Each finding is **blocking** or **unverified**. A finding blocks only when the
+inputs prove the violation, such as a stable symbol removed with no deprecation
+in its history, or a removal earlier than even the deprecating commit's author
+time plus four weeks. Everything the checker cannot prove offline is
+unverified and carries its limitations: merge times, PyPI upload times, export
+resolution, overload resolution, and file moves it could not search. Commit and
+tag dates never stand in for PR-merge or upload times. Evidence dated after the
+clock is ignored.
+
+The exit code is 0 when there are no blocking findings (unverified findings may
+remain), 1 when at least one finding blocks, and 2 on an execution failure such
+as an absent ref, a missing blob, or invalid settings. The JSON report contains
+the compared endpoints, the clock, each finding with its timeline, evidence and
+limitations, any failures, and statistics. Rule descriptions are in `RULES` in
+the script. Diagnostic IDs are deterministic, so reports can be diffed and
+handed to an LLM for triage.
+
+### Coverage
+
+- **Metalium** (`tt_metal/api/**` headers): removal of stable or legacy
+  symbols, overloads, enumerators, and members; removal before the deprecation
+  window or a promised date ("will be removed after YYYY-MM-DD"); overloads for
+  which no remaining overload accepts the old argument count; tier downgrades;
+  specialization or constraint identity changes; `[[deprecated]]` messages
+  without a removal notice or migration instruction; remaining references to a
+  newly deprecated symbol; and added uses of deprecated symbols.
+- **TTNN Python** (`ttnn/ttnn/**.py`, nanobind registrations, package
+  re-exports): removal of public names and keyword arguments, deprecation
+  windows (four weeks after merge and a final release on PyPI, or the
+  manifest's longer `grace`), `warn_deprecated` argument contracts, ordering
+  and `try` placement, hand-written `warnings.warn`, `PyErr_WarnEx`, and log-only
+  deprecations, the docstring `.. deprecated::` note and its version, manifest
+  entries and fields, `-Wdeprecated-declarations` suppressions in bindings,
+  the C++ counterpart of a deprecated binding, and `pytest.ini` turning
+  `FutureWarning` into errors.
+- **History:** the start of an uninterrupted deprecation is found by blame,
+  then verified by parsing the parent commit; the walk continues while the
+  parent already had the deprecation, including across files and through
+  `warnings.warn`-to-helper migrations. Reverts restart the clock. A message
+  reword does not.
+
+Symbol identity is a qualified name plus specialization and constraint
+arguments: `template <Concept T> struct S` is `S[Concept]`, `template <> struct
+S<int>` is `S[int]`, and `template <typename T> struct Y` is `Y`. Partial
+specializations are treated like full ones. Overloads share an identity and are
+distinguished by parameter types and qualifiers.
+
+### Limitations
+
+The checker is lexical and syntactic. It does not run the preprocessor, so every
+`#if` alternative is parsed and recorded. It does not resolve overloads,
+implicit conversions, ADL, or using-directives, and it does not prove ABI
+compatibility. Files that tree-sitter cannot parse completely downgrade
+removals in them to unverified (`check.parse-incomplete` when added lines are
+affected). Python exports are resolved only for static `from … import …` in
+package `__init__` files and `register_python_operation`/`bind_function`
+names; dynamic exports remain unresolved. Reference and new-usage scans match
+names, not resolved symbols. Local tags may be stale, and without an evidence
+file, windows that have probably elapsed stay unverified.
+
+### Evaluation
+
+Behaviour on real history is measured by running the checker on the 15 latest
+first-parent `origin/main` commits plus 15 commits drawn with a recorded seed
+from the preceding three calendar months, one `--target-commit` run per commit.
+The raw JSON reports, commit SHAs, checker version, clock, and durations are kept
+outside the repository. A separate reviewer adjudicates every finding as a true
+or false positive and samples clean commits for missed violations. Fixes for
+checker errors gain regression tests, and the same cohort is rerun. Precision is
+TP / (TP + FP); the false-discovery rate is FP / (TP + FP).
 
 ## Next automation increments
 
