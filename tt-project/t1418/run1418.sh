@@ -20,6 +20,9 @@ LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - 
 SHA=f0920c13c0670a170ab52df4b971500092d69205
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1418; D=$P/t1418; RO=$R
+# Clips added to a job already in the broker line (update of 01:25 PST 12-07: the 4 + 3 Euler candidate H4x beside, from the
+# same seed, in no job of its own): optional, rendered after the plan's clips, before the other optional clips.
+X=$D/opt-extra-$LABEL.txt; [ ! -s $X ] || OPT=$(tr -d ' \n' < $X)${OPT:+,$OPT}
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$RO/jit
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1418_INPUT task 1140's build is not finished clean"; exit 3; }
 W=$R/tree-${SHA:0:12}

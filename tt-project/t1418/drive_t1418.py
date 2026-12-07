@@ -147,7 +147,7 @@ ARMS.update({
 })
 RES_ARMS = ("S", "Sk", "KS", "KSk")  # rendered inside h3_sampler.use(pipeline, RES_MULTISTEP)
 SHIFT_OF = {"KE": 10.0, "KEk": 10.0, "KL": 10.0, "KS": 10.0, "KSk": 10.0}  # pipeline.video_shift for the request
-CASE_ARMS = {"ex4": ("S", "E", "L", "KE", "KL", "KS"), "ex4fl": ("Sk", "Ek", "S", "E", "L", "KEk", "KE", "KL", "KSk", "KS")}
+CASE_ARMS = {"ex4": ("S", "E", "L", "KE", "KL", "KS", "H4x"), "ex4fl": ("Sk", "Ek", "S", "E", "L", "KEk", "KE", "KL", "KSk", "KS")}
 # Prompt arms (RULE-1418-ADDENDUM-PROMPTARMS): a case whose job is ex4's or ex4fl's and whose text alone differs.
 JOB_OF = {"ex4": "ex4", "ex4nc": "ex4", "ex4st": "ex4", "ex4ncst": "ex4", "ex4fl": "ex4fl", "ex4fs": "ex4fl"}
 WEIGHTS = {"mys": policy.EROS_MAX_V1_TURBO_MYSTIC_025, "m75": policy.EROS_MAX_V1_TURBO_MYSTIC}
