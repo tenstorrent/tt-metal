@@ -1140,8 +1140,9 @@
   fabric_profile: torus_xy
   cmd: |
     export MESH_DEVICE=TG
-    # The free-running test's CPU reference stack (~3 min) is cached here, keyed by everything it depends on
-    # (stack_floor.stack_reference_streams); a missing or unwritable directory only means it is computed.
+    # The free-running test reads its CPU reference stack (~3 min to compute) from this pre-filled cache, keyed by
+    # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
+    # directory computes the reference and writes nothing.
     export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
     timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)

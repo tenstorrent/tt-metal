@@ -8,6 +8,11 @@ perturbed input moves only that site's input; each fault leaves the steps before
 after it; the reference is restored afterwards. The expected-failure split (accuracy.expect_known_failures) passes
 exactly the named failures and fails on any other or on a named one that stopped failing."""
 
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
@@ -17,8 +22,10 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
     tiny_glm54_config,
     tiny_layer_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.glm54 import stack_floor
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import EXPECTED_FAILURES, expect_known_failures
 from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
+    STACK_REF_CACHE_ENV,
     STREAM_TAPS,
     _patch_steps,
     _patched,
@@ -141,3 +148,79 @@ def test_expected_failures_match_exactly_the_named_checks(expect_error):
     # An expected failure that stops failing fails, so its entry is removed when the gap closes.
     with expect_error(AssertionError, "no longer fail"):
         expect_known_failures(expected[1:])
+
+
+# --- The reference cache (stack_reference_streams): only ever a recompute, never a stale or failed result.
+
+
+@pytest.fixture
+def cached_reference(tmp_path, monkeypatch):
+    """stack_reference_streams on the tiny stack, outside CI, with a cache dir under tmp_path and a call counter."""
+    for var in ("CI", "TT_GH_CI_INFRA"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(STACK_REF_CACHE_ENV, str(tmp_path / "cache"))
+    layers = [tiny_layer_weights(CONFIG, i) for i in range(CONFIG.num_hidden_layers)]
+    gates = [tiny_gate_weights(CONFIG, k) for k in (1, 2)]
+    x = torch.randn(1, SEQ, CONFIG.hidden_size, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    weights = SimpleNamespace(provenance={"generator": "tiny", "seed": 3})
+    calls = []
+
+    def run_reference(config, weights, x, chunk):
+        calls.append(chunk)
+        return glm54_stack_reference(config, layers, gates, x, chunk_size=chunk)
+
+    monkeypatch.setattr(stack_floor, "run_reference", run_reference)
+    expected = reference_streams(glm54_stack_reference(CONFIG, layers, gates, x, chunk_size=CHUNK))
+
+    def streams():
+        got = stack_floor.stack_reference_streams(CONFIG, weights, x, CHUNK)
+        assert all(torch.equal(got[name], expected[name]) for name in STREAM_TAPS)
+        return len(calls)
+
+    return SimpleNamespace(streams=streams, x=x, weights=weights, entries=lambda d: sorted(Path(d).glob("*.pt")))
+
+
+def test_reference_cache_misses_then_hits_and_recomputes_a_corrupt_entry(cached_reference, tmp_path):
+    assert cached_reference.streams() == 1  # miss: computed and stored
+    (entry,) = cached_reference.entries(tmp_path / "cache")
+    assert cached_reference.streams() == 1  # hit: loaded, equal to the computed reference
+    entry.write_bytes(b"not a torch file")
+    assert cached_reference.streams() == 2  # corrupt: computed again and stored again
+    assert cached_reference.streams() == 2
+    assert not list((tmp_path / "cache").glob("*.tmp")), "a temp file was left behind"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into a read-only directory")
+def test_reference_cache_in_an_unwritable_directory_computes(cached_reference, tmp_path, monkeypatch):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)  # exists but is not writable: torch.save raises RuntimeError, not OSError
+    monkeypatch.setenv(STACK_REF_CACHE_ENV, str(locked))
+    try:
+        assert cached_reference.streams() == 1
+        assert cached_reference.streams() == 2
+        assert not list(locked.iterdir())
+    finally:
+        locked.chmod(0o755)
+
+
+def test_reference_cache_write_failure_computes(cached_reference, tmp_path, monkeypatch):
+    """torch.save fails with RuntimeError, not OSError, on a full disk or an unopenable file: still only a warning."""
+
+    def save(*args, **kwargs):
+        raise RuntimeError("[enforce fail at inline_container.cc] PytorchStreamWriter failed writing file")
+
+    monkeypatch.setattr(torch, "save", save)
+    assert cached_reference.streams() == 1
+    assert not cached_reference.entries(tmp_path / "cache")
+    assert not list((tmp_path / "cache").glob("*.tmp")), "the failed write left its temp file"
+
+
+def test_reference_cache_is_read_only_in_ci(cached_reference, tmp_path, monkeypatch):
+    monkeypatch.setenv("CI", "true")
+    assert cached_reference.streams() == 1  # a miss in CI computes and writes nothing
+    assert not (tmp_path / "cache").exists()
+    monkeypatch.delenv("CI")
+    assert cached_reference.streams() == 2  # outside CI the miss is stored (a pre-fill)
+    monkeypatch.setenv("CI", "true")
+    assert cached_reference.streams() == 2  # CI reads the pre-filled entry

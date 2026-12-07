@@ -30,6 +30,7 @@ import contextlib
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -359,10 +360,16 @@ def stack_reference_key(config, weights, x: torch.Tensor, chunk: int) -> str:
     return h.hexdigest()[:32]
 
 
+def _in_ci() -> bool:
+    """As conftest.py's is_ci_env / is_ci_v2_env."""
+    return os.getenv("CI") == "true" or "TT_GH_CI_INFRA" in os.environ
+
+
 def stack_reference_streams(config, weights, x: torch.Tensor, chunk: int) -> dict[str, torch.Tensor]:
-    """``reference_streams(run_reference(...))``, loaded from the cache when its key is present, else computed and
-    stored. The cache only saves time: a missing or unwritable directory, or an unreadable or inconsistent entry, is
-    logged and the reference is computed."""
+    """``reference_streams(run_reference(...))``, loaded from the cache when its key is present, else computed and,
+    outside CI, stored. CI only reads the cache (a pre-filled directory; a miss computes), as test_mla.py's reference
+    cache, so CI jobs never fill shared storage. The cache only saves time: a missing or unwritable directory, or an
+    unreadable or inconsistent entry, is logged and the reference is computed."""
     path = Path(os.environ.get(STACK_REF_CACHE_ENV, "/tmp/glm54_stack_ref_cache")) / (
         f"stack_ref_{stack_reference_key(config, weights, x, chunk)}.pt"
     )
@@ -384,16 +391,22 @@ def stack_reference_streams(config, weights, x: torch.Tensor, chunk: int) -> dic
         name: (result.output if key is None else result.checkpoints[key])[0].contiguous()
         for name, key in STREAM_TAPS.items()
     }
+    if _in_ci():
+        logger.info(f"stack reference cache miss, computed (CI reads the cache only): {path}")
+        return {name: t.float() for name, t in streams.items()}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        # A unique temp file per writer, so concurrent writers of one key on shared storage never share it.
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=".tmp")
+        os.close(fd)
+        tmp = Path(tmp)
         try:
             torch.save({"streams": streams, "digests": {n: _sha256(t) for n, t in streams.items()}}, tmp)
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
         logger.info(f"stack reference cache miss, stored: {path}")
-    except OSError as error:
+    except Exception as error:  # torch.save raises RuntimeError on an unwritable directory or a full disk
         logger.warning(f"stack reference cache not written to {path} ({error})")
     return {name: t.float() for name, t in streams.items()}
 
