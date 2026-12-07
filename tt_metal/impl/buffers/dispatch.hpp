@@ -106,8 +106,8 @@ struct ShardedBufferReadDispatchParams : BufferReadDispatchParams {
 
 // Returns true if pinned memory was used for the transfer
 // If logical_core_filter is non-null, only cores contained in the set are written (sharded buffers only).
-// A nonzero src_page_stride is the bytes from one page to the next in src (interleaved buffers only); such a write is
-// copied through the command queue page by page, never read from pinned memory.
+// A nonzero src_page_stride is the bytes from one page to the next in src (unpinned writes to interleaved buffers
+// only); such a write is copied through the command queue page by page.
 bool write_to_device_buffer(
     const void* src,
     Buffer& buffer,

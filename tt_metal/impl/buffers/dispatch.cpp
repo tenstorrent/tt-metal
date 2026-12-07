@@ -1183,9 +1183,9 @@ bool write_to_device_buffer(
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
     TT_FATAL(
-        src_page_stride == 0 || !is_sharded(buffer.buffer_layout()),
-        "A source page stride is supported for interleaved buffers only");
-    const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr && src_page_stride == 0);
+        src_page_stride == 0 || (!is_sharded(buffer.buffer_layout()) && pinned_memory == nullptr),
+        "A source page stride is supported for unpinned writes to interleaved buffers only");
+    const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
     uint32_t pinned_src_noc_xy = 0;
     uint64_t pinned_src_addr = 0;
     bool use_pinned_transfer = false;

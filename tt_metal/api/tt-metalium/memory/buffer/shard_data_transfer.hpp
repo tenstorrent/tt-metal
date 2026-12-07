@@ -49,8 +49,8 @@ public:
         region_ = region;
         return *this;
     }
-    // Bytes from the start of one page to the next in host_data; 0 means the pages are contiguous. Only for writes to
-    // interleaved buffers through fast dispatch, which then copy each page through the command queue.
+    // Bytes from the start of one page to the next in host_data; 0 means the pages are contiguous. Only for unpinned
+    // writes to interleaved buffers through fast dispatch, which then copy each page through the command queue.
     ShardDataTransfer& host_page_stride(uint64_t host_page_stride) {
         host_page_stride_ = host_page_stride;
         return *this;
