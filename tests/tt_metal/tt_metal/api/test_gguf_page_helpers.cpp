@@ -218,7 +218,7 @@ protected:
 
 TEST_F(GgufPageHelpersFixture, PreparePageAllFormats) {
     std::mt19937 rng(3);
-    for (std::uint32_t fmt = 1; fmt <= 25; fmt++) {
+    for (std::uint32_t fmt = 1; fmt <= 26; fmt++) {
         const PageLayout L = layout_of(fmt);
         const auto pages = random_pages(fmt, rng);
         for (const bool branch_free : {false, true}) {
@@ -237,7 +237,7 @@ TEST_F(GgufPageHelpersFixture, PreparePageAllFormats) {
 
 TEST_F(GgufPageHelpersFixture, LookupGridRvvMatchesScalar) {
     std::mt19937 rng(4);
-    for (std::uint32_t fmt = 1; fmt <= 25; fmt++) {
+    for (std::uint32_t fmt = 1; fmt <= 26; fmt++) {
         const PageLayout L = layout_of(fmt);
         if (table_of(fmt) == nullptr) {
             continue;
