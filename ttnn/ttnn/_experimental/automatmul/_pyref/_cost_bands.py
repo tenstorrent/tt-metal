@@ -66,6 +66,8 @@ DIE_TENSIX_MASK = {
     "p02t05": 0x3EFB, "p02t05:1": 0x3FF3, "p02t05:2": 0x3FED, "p02t05:3": 0x3FFC,  # N1 run1
     "p04t04": 0x3FCF,  # exabox 235958 (N10 physx: PHYS_X 1,2,4,5,6,7,10,11,12,13,15)
     "p03t08": 0x2FDF,  # TTOP N12 / N13 records (geo phys 1,2,3,4,5,6,10,11,12,13,15; column 16 assumed present)
+    # HRV: exabox p01t06, tt-smi ENABLED_TENSIX_COL (job 262673); tt-metal's east anchors 5 / 7 / 7 / 7 agree
+    "p01t06": 0x3FEE, "p01t06:1": 0x3FF5, "p01t06:2": 0x3DDF, "p01t06:3": 0x35FF,
 }
 # dies without a recorded mask: p04t03 (die S) from NOC-20's hop counts (mc2b/hops.log); p03t06 d0 (the old / new / rc2
 # sweeps' die) is the anchor-7 assumption [A]: its translated map and anchors are recorded, its harvest is not
