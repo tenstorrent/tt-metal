@@ -20,6 +20,7 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.mesh import close_mesh, open_mesh
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--bt-perm", action="store_true", help="permute slot 0's block table")
     ap.add_argument("--at", nargs="+", default=["262144:4096", "1048576:1024"], help="T:n (context end : chunk rows)")
     ap.add_argument("--reps", type=int, default=2)
     a = ap.parse_args()
@@ -42,6 +43,9 @@ def main():
         st.qsa_stage.write(t, "kv", [kv] * st.ndev)
         st.qsa_stage.write(t, "kc", [kc] * st.ndev)
         del kv, kc
+        if a.bt_perm:  # slot 0's blocks in a random order (exercises the block-table indexing of the gathers)
+            nb = st.bpu
+            st.bt[0, :nb] = st.bt[0, :nb][torch.randperm(nb, generator=g)]
         qp = QsaPrefill(mesh, st, layers=[3], host_w={3: hw})
         for T, n in pts:
             x = torch.randn(1, 1, n, 2048, generator=g)
