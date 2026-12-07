@@ -28,7 +28,7 @@ from outside during E4's rerun, so the reclaim on the next open and the endings 
 | H6 stale traffic from a dead peer dirties the next session | not run (E3 E5) | not run (E3 E5) |
 | H7 nothing survives any ending on either host | holds for the clean close: no device holder at any checkpoint; the UMD lock filenames that appear after the first close are benign | holds for the clean close and for E4's SIGTERM: no device holder, lock owner or process after any run on either host (the UMD CHIP_IN_USE files name the dead pids after E4) |
 | H8 repeated cycles do not degrade | holds: 50 idle opens, open time 3.25 s on cycle 1 and 0.13 s on cycle 50; a 30 min soak then a 0.14 s reopen | S5 ran 2 of its 10 cycles (the second ended the group, H1); open 14 s then 11 s, close 0.14 s; the soak as sized outran its job timeout at 40 min of traffic (resized, to rerun) |
-| H9 a clean close under traffic leaves Ethernet-side residue | partly: 128 all-gathers queued at close reopened fine; but TXQ Resends +7.1 M and RXQ Drops +907 M over the 50 idle opens, and corrected FEC +140 M in a 10 s interval with no workload, with no payload mismatch: the counters are not flat even idle, which the expectation did not foresee | as on one host: Corr CW 10^5..10^7 per cell, RXQ Drops / TXQ Resends 10^6..10^8 in round steps even idle, no retrain, CRC or uncorrected codeword from them; S1 S2 still need the close-stress gtest, not built |
+| H9 a clean close under traffic leaves Ethernet-side residue | partly: 128 all-gathers queued at close reopened fine; but TXQ Resends +7.1 M and RXQ Drops +907 M over the 50 idle opens, and corrected FEC +140 M in a 10 s interval with no workload, with no payload mismatch: the counters are not flat even idle, which the expectation did not foresee | as on one host: Corr CW 10^5..10^7 per cell, RXQ Drops / TXQ Resends 10^6..10^8 in round steps even idle, no retrain, CRC or uncorrected codeword from them; S1 S2 are the close-stress cells, queued |
 | H10 a clean close cannot complete under a dead link | not run (S11) | not built (mailbox port-down helper) |
 
 | cell | single host | two hosts |
@@ -41,7 +41,7 @@ from outside during E4's rerun, so the reclaim on the next open and the endings 
 | S9 1D vs 2D, mux | 1D mux, 2D mux: 2/2; native 2D: 1/1 | no two-host cell on main: 1D is single-mesh only, the mux is refused on a multi-mesh fabric with an inter-mesh VC |
 | S10 skew at close | not applicable | the two hosts' closes start within 0.1 s (4 s once: an open 4 s slower on one rank); close 0.02 to 0.14 s |
 | two MPI ranks on one host | 2 chips per rank 2/2, 1 chip per rank 1/1 | the campaign |
-| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | not built: the close-stress gtest (section 6.3) |
+| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | built (section 6.3): campaign cells S1-flood-all, S1-flood-all-tracked, S2-flood-remote, S2-flood-remote-oneway, S4-connect-no-close, S4-close-after-term, queued after the endings |
 | S11 link down under the close | not run | not built |
 | E1 to E6 the endings | not run | E4 run done (SIGTERM leaves every router kernel running on both hosts, nothing at base firmware); its rerun and E1 E3 E5 E6 E2 still to run (job cancelled) |
 
@@ -50,7 +50,7 @@ and the native fabric path, with or without the mux, in both ERISC modes, under 
 operation timeout. R6 holds on one host (45 of 45) and on two hosts except for one pair of cables that drops
 one-sidedly at times, which is a link event and not a teardown one. The counters that are not in R6 (corrected
 FEC, resends, drops) move on both. What is still open: the endings' reruns (E4's was cut off; E1 E3 E5 E6 E2 not run), the resized soak, the
-close under traffic (S1 to S4, not built) and the close under a dead link (S11, not built).
+close under traffic (S1 to S4: built, queued) and the close under a dead link (S11, not built).
 
 ## Single-host testing first
 
@@ -295,19 +295,31 @@ needs only tt-metal.
 - Read-only. Never opens a device through metal; tt-exalens reads L1 and the eth mailbox region without
   touching training.
 
-### 6.3 `test_fabric_close_stress` gtest (1.5 d)
+### 6.3 `test_fabric_close_stress` gtest (built)
 
-- `tests/tt_metal/tt_fabric/fabric_rerun_experiment/test_fabric_close_stress.cpp`, built into `fabric_unit_tests` and run through tt-run on both
-  hosts like `MultiHost.*`; a mesh fixture on the dual-galaxy MGD, slow dispatch.
-- Knob `TT_FABRIC_CLOSE_STRESS_CASE`: `flood_all` (S1), `flood_remote` (S2, targets only the other mesh;
-  `flood_remote_oneway` for one direction), `sink_stops` (S3, a receiver that consumes
-  `TT_FABRIC_CLOSE_STRESS_SINK_PAGES` then spins), `connect_no_close` (S4a), `close_after_term` (S4b: the worker
-  waits for the router's termination word in L1, then calls `close()`).
-- Senders reuse `edm_fabric_writer.cpp` / `fabric_traffic_generator.cpp` / the linear-API senders with a
-  termination flag the test never sets; the sink is a small new kernel. The test body returns with the kernels
-  running; the fixture's `close` does the teardown. The test asserts nothing after close (the census does);
-  it asserts only that the kernels were launched and traffic was flowing (a counter read before return).
-- Test code only; no change under `tt_metal/`.
+- `tests/tt_metal/tt_fabric/fabric_rerun_experiment/test_fabric_close_stress.cpp` (`FabricCloseStress.CloseUnderLoad`,
+  in `fabric_unit_tests`) and its kernel `kernels/close_stress_sender.cpp`. Run through tt-run on both hosts like
+  `MultiHost.*`: each rank opens its host's mesh under the job's mesh graph descriptor with FABRIC_2D, launches
+  senders on every chip that nobody stops, checks that every sender's packet counter moves, floods for
+  `TT_FABRIC_CLOSE_STRESS_SECONDS`, then closes the mesh with the senders running. It asserts nothing after the
+  close; the census does.
+- `TT_FABRIC_CLOSE_STRESS_CASE`: `flood_all` (S1: every chip floods a neighbour in its own mesh), `flood_remote`
+  (S2: every chip floods its twin in the other mesh, so the route leaves through the exit chips' Z links),
+  `flood_remote_oneway` (S2 from MPI rank 0 only), `connect_no_close` (S4a: senders send 64 packets and exit with
+  the connection open), `close_after_term` (S4b: senders poll the router's status word over the NOC and `close()`
+  only once it reads TERMINATED). `TT_FABRIC_CLOSE_STRESS_SENDERS` cores per chip (4), `TT_FABRIC_CLOSE_STRESS_SECONDS` (5).
+- `TT_FABRIC_CLOSE_STRESS_LAUNCH`: `untracked` (default) launches through the slow-dispatch path
+  (`slow_dispatch::LaunchProgramAsync`, as the host RDMA persistent kernels do), which the mesh command queue does
+  not track, so the close goes straight to the fabric teardown with the senders running; it needs
+  `TT_METAL_SLOW_DISPATCH_MODE=1`, since fast-dispatch firmware refuses a forced slow launch. `tracked` enqueues one
+  mesh workload non-blocking: the close then waits for every launched core to go idle, forever unless
+  `TT_METAL_OPERATION_TIMEOUT_SECONDS` bounds it (S8 meets S1: the command-queue destructor gives up with a
+  warning and the teardown proceeds). This order, command queues before routers, was not in the plan as written.
+- S3 (a backpressured receiver) has no separate case: a fabric unicast write is sunk by the destination router's
+  own NOC write, so the only backpressure a sender sees is a saturated link, which S1 and S2 apply.
+- The packet counter, the stop flag (never set) and the status scratch sit in each sender's unreserved L1.
+  Test code only; nothing under `tt_metal/` changes. Every case ran on the mock dual galaxy (the launch path,
+  the kernel build and the close; nothing executes there).
 
 ### 6.4 `tests/tt_metal/tt_fabric/fabric_rerun_experiment/fabric_rerun_experiment.py` (1 d)
 
@@ -398,7 +410,8 @@ one two-node Slurm job (a W0 `Cluster.ReportIntermeshLinks` first, so the pair's
   SIGKILLed), E2 (`TT_PROBE_FAULT=raise` on rank 1 after the op). Each is recorded as `expect: fail`.
 - The trigger for a mid-run ending is "both ranks reported their mesh open" (W3) or "Fabric Initialized" on
   both ranks (W1/W2), plus a settle of a few seconds so traffic is flowing.
-- Not in this campaign yet: S1 to S4 (the close-stress gtest, section 6.3) and S11 (the mailbox port-down).
+- W4 (`FabricCloseStress.CloseUnderLoad`, section 6.3) carries S1, S2 and S4, each its own group. Not in this
+  campaign: S11 (the mailbox port-down).
 
 ```sh
 E=tests/tt_metal/tt_fabric/fabric_rerun_experiment

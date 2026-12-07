@@ -25,12 +25,27 @@ workloads:
     command: [python3, tests/tt_metal/tt_fabric/fabric_rerun_experiment/dual_host_probe.py, --work-seconds, "{work_seconds}"]
     rank_success: "] exit t="
     pattern: dual_host_probe.py
+  W4:  # the close under load: senders nobody stops, then the mesh's close (test_fabric_close_stress.cpp; TT_FABRIC_CLOSE_STRESS_* knobs)
+    command: [./build/test/tt_metal/tt_fabric/fabric_unit_tests, --gtest_filter=FabricCloseStress.CloseUnderLoad]
+    rank_success: "[       OK ] FabricCloseStress.CloseUnderLoad"
+    pattern: fabric_unit_tests
 
 cells:
   # S0: the plain clean close, the baseline
   - {id: S0-W1, group: S0, workload: W1}
   - {id: S0-W2, group: S0, workload: W2}
   - {id: S0-W3, group: S0, workload: W3, repeat: 3}
+  # S1 to S4: the close under load, each a group of its own (the next group validates). Untracked launch (slow
+  # dispatch, which the forced launch needs): the close reaches the fabric teardown with the senders running. Tracked: the close waits for the cores, bounded
+  # by the 30 s operation timeout (S8 meets S1).
+  - {id: S1-flood-all, group: S1, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S1-flood-all-tracked, group: S1b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_FABRIC_CLOSE_STRESS_LAUNCH: tracked, TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}}
+  - {id: S2-flood-remote, group: S2, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_remote, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S2-flood-remote-oneway, group: S2b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_remote_oneway, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S4-connect-no-close, group: S4, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: connect_no_close, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S4-close-after-term, group: S4b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: close_after_term, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  # S3 (a backpressured receiver) has no separate cell: a fabric unicast write is sunk by the router's own NOC write,
+  # so the only backpressure a sender can see is a saturated link, which S1 and S2 already apply.
   # S5: open/close with no traffic, repeated
   - {id: S5-idle, group: S5, workload: W3, env: {TT_PROBE_CASE: idle}, repeat: 10}
   # S7: single-ERISC mode
