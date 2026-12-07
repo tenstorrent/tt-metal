@@ -414,3 +414,36 @@ def decode_buckets(max_b: int) -> list:
     if bad:
         raise ValueError(f"QWEN4_DECODE_BUCKETS {sorted(bad)}: each bucket must be in 1..{max_b - 1}")
     return sorted(extra | {max_b})
+
+
+# QSA batch-sum limit for the adapter's pool sizing (no ttnn import): pure copies of tt/mk/qsa_stage.py's
+# qsa_score_cores / qsa_max_tile_rows (the generator asserts they agree at init)
+QSA_MAXTR, QSA_BLOCK_TOK = 256, 128
+
+
+def qsa_score_cores(Bh: int, B: int, NC: int) -> int:
+    hlp = 2 if (8 * Bh <= NC and NC >= 2 * Bh + B) else (1 if (4 * Bh <= NC and NC >= Bh + B) else 0)
+    return NC - hlp * Bh
+
+
+def qsa_max_tile_rows(B: int, NC: int) -> int:
+    return QSA_MAXTR * min(qsa_score_cores(bh, B, NC) for bh in range(1, B + 1))
+
+
+def qsa_pool_cap(buckets, max_seqs: int, max_len: int):
+    """largest KV pool (tokens, VB multiple) every decode stack's QSA batch-sum limit admits, or None (no cap): the
+    generator refuses to start when min(blocks vLLM allocates x VB, B x max_len) can exceed it (tt/generator.py). Only
+    B 2-7 are capped here: they stay on QMK_QSA_MIN_CORES (23) cores whatever the context (layer.py); B 1 takes 64
+    cores for long context, B 8-16 have 64. vLLM allocates up to max_seqs (1 + N_GDN / N_QSA) + 1 state blocks on top
+    of the pool (mode none; prefix caching measured fewer, bk_agentic8: 8): left free under the cap"""
+    nc = int(os.environ.get("QMK_QSA_MIN_CORES", 23))
+    cap = None
+    for b in buckets:
+        if not 2 <= b <= 7 or b * max_len <= 0:
+            continue
+        lim = (qsa_max_tile_rows(b, max(b, nc)) - b) * QSA_BLOCK_TOK  # tokens in flight the stack admits
+        if b * max_len <= lim:
+            continue
+        blocks = lim // VB - (max_seqs * (1 + N_GDN // N_QSA) + 1)
+        cap = blocks * VB if cap is None else min(cap, blocks * VB)
+    return cap

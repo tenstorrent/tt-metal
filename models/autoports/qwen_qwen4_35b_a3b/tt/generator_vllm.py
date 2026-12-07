@@ -196,6 +196,11 @@ class Qwen4TTForCausalLM:
             if bb:  # the extra decode buckets' stacks come out of the pool
                 m["bucket_extra_gb"], m["buckets"] = bb / 1e9, bks
                 m["pool_tokens"] = max(0, (m["pool_tokens"] - bb // int(m["kv_bytes_per_token"])) // GC.VB * GC.VB)
+            # the QSA batch-sum limit of the B 2-7 stacks (23 QSA cores; the generator refuses to start past it):
+            # bk_agentic8b, max 8 at 262144 with the 8@262144 measurement: pool 687104 > B 4's ~622080 tokens
+            cap = GC.qsa_pool_cap(bks, seqs, int(max_model_len or 65536))
+            if cap is not None and m["pool_tokens"] > cap:
+                m["qsa_cap_tokens"], m["pool_tokens"] = cap, cap
             logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
             if max_model_len and m["pool_tokens"] < int(max_model_len):
                 raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
