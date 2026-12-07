@@ -1,5 +1,31 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
+## State after run 5231 (08:50 PST 12-07): card clip posted, yyz2-c28u08 freed; two served clips left. Read this first.
+
+- cpu-card-s44: rows read, crops and diff frames looked at, posted as `ROWS olderos-cpu card s44` (2 parts); table
+  /home/smarton/fasth3/data/t1417/post/cpu-card-s44/ROWS.txt; final latents copied to bf/ex4-s44-f107-card-olderos/; it is in
+  post.seen. Finding: softer than the device twin in frames 0-8 (fur 0.93 against 1.20 at 8; luma dip of 2-5 levels in
+  frames 2-6), sharper at 10-24 (1.62 against 1.39 at 24), background far steadier (sign text 0.44 against 3.48). Same seed,
+  not the same noise (the card recipe draws its own at 736x416).
+- yyz2-c28u08: cleaned at 08:48 PST with `ssh <alias> bash -s < tt-project/t1417/bfclean1417.sh` (guard stopped, folder
+  removed), change 7770 closed, bf.seen line dropped, Quad told (note b34fd92718eb96ab), `BOX-FREE yyz2-c28u08` posted.
+- Live read 08:44 PST (bfstat1417.sh): served seed 44 (yyz2-c28u02) and seed 42 (yyz2-c31u02) had 3 of 4 forwards kept
+  (07:21 PST). Estimate: the last piece (forward about 4,170 s + decode about 1,716 s) ends about 09:00 PST, post DONE about
+  09:05-09:15 PST. bfpost1417.sh (pid 2683937, pgid 2683473; rc file runs/5172/bfpost1417.rc) runs on blx04 and makes
+  post/<NAME>/ for both.
+- Wait: tt-project/t1417/wait2-1417.sh (both DONE or GIVEUP, one 20 min old, the post driver ended, or 09:55 PST).
+- Next wake, per clip (cpu-served-s44 on yyz2-c28u02, cpu-served-s42 on yyz2-c31u02; yyz2-c31u02 first):
+  (1) capped reads of pub.txt, first.txt, perframe.txt, dark.txt in post/<NAME>/; look at crops-<NAME>.png, crops-twin-s<seed>.png
+  and one diff sheet (through fasth3-cpu: ffmpeg select frames 8, 24, 60 of diff-<NAME>.mp4 and diff-twin-s<seed>.mp4,
+  scale 672, tile 3x1, vstack; top row = CPU clip); (2) write post/<NAME>/ROWS.txt, post `ROWS olderos-cpu served s<seed>`
+  (these clips carry the twin's start noise: say so), add NAME to post.seen, `ttp obligation progress o569`;
+  (3) rsync p2-latent-*.npy from the box's ref/<KEY>/ to bf/<KEY>/ (timeout 270), clean with bfclean1417.sh, close change
+  7771 (yyz2-c31u02) / 7769 (yyz2-c28u02), drop the bf.seen line, tell Quad, post `BOX-FREE <alias>`.
+- Then the final hand-off (done): cells cpu-card-s44, cpu-served-s44, cpu-served-s42; cells_unrunnable cpu-served-s43 and
+  cpu-q7r ("moved to task #1436 by the update of 05:55 PST"); `message` = the whole answer for the chat (per clip: is the
+  authors' code on CPU sharper than the device twin at the same shape; hardware, seeds, frames, size; what is not known).
+- A clip missing at the deadline: one `bfstat1417.sh <box>` read; a YIELD or FAILED row there decides.
+
 ## State after run 5193 (06:10 PST 12-07): seed 43 and q7r left this task; three clips are left. Read this first.
 
 - Update of 05:55 PST: the served seed-43 clip and the reference-picture clip (q7r) belong to a new task (task #1436 by the chat
