@@ -41,3 +41,23 @@ dashboards:
       - job: tsan-build
         when:
           changed: [any-code, image]
+      # Quasar perf tests compile, no card.
+      - job: llk-build-quasar-perf
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-perf, llk-ci, image]
+      # Full build across OS, compiler and stdlib combinations.
+      - job: build-sweep-2204-clang20-libstdcpp-debug
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2204-clang20-libcpp-release
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2204-gcc12-release
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2404-clang20-libstdcpp-release-lto
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2404-gcc14-release
+        when:
+          changed: [cmake, any-code, image]
