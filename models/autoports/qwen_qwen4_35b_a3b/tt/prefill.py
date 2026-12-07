@@ -56,12 +56,19 @@ def qsa_transient(n, T):
     return n * ctx_bucket(T, n) * QSA_TRANSIENT_B_PER
 
 
+# QSA_PF_512_ABOVE=T (opt-in; 0 = off): chunks ending past context T run 512 rows instead of 1024 (QSA transient
+# halved at the longest contexts: the 1M warm-up's DRAM budget)
+PF_512_ABOVE = int(os.environ.get("QSA_PF_512_ABOVE", "0"))
+
+
 def chunk_at(pos, chunk):
     """rows of the next prefill chunk at context position pos: `chunk`, halved (down to 1024) while QSA's transient
-    exceeds QSA_TRANSIENT_MAX (contexts > 172032: 4096 rows up to ~344K, 2048 above)"""
+    exceeds QSA_TRANSIENT_MAX (contexts > 172032: 4096 rows up to ~344K, 2048 above); 512 past PF_512_ABOVE"""
     n = chunk
     while n > 1024 and qsa_transient(n, pos + n) > QSA_TRANSIENT_MAX:
         n //= 2
+    if PF_512_ABOVE and n == 1024 and pos + n > PF_512_ABOVE:
+        n = 512
     return n
 
 

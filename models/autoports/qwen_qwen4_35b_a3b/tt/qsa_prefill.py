@@ -96,6 +96,13 @@ def _transient_over(Sp, Tc):
     return qsa_transient(Sp, Tc) > QSA_TRANSIENT_MAX
 
 
+def _past_512(Tc):
+    """every chunk of context bucket Tc (> 8192: ends in (Tc - 8192, Tc]) ends past prefill.PF_512_ABOVE"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import PF_512_ABOVE
+
+    return bool(PF_512_ABOVE) and Tc > 8192 and Tc - 8192 >= PF_512_ABOVE
+
+
 # QSA_PF_LONG auto: the in-L1 selection scratch (12 gmax + 88 KB per RISC, 2 RISCs < 1200 KB) holds score rows up to
 # 43008 groups (172032 tokens); longer rows take the streamed path
 LONG_AUTO_GMAX = 43008
@@ -572,6 +579,8 @@ class QsaPrefill:
                 if ctx_bucket(T, Sp) != Tc:  # max_ctx inside a lower bucket's range: covered already
                     continue
                 if Sp > 1024 and _transient_over(Sp, Tc):  # prefill.chunk_at never runs Sp rows at this context
+                    continue
+                if Sp == 1024 and _past_512(Tc):  # nor 1024 rows past QSA_PF_512_ABOVE
                     continue
                 if memlog:  # QWEN4_WARM_MEMLOG=1: DRAM allocated per chip before each pair (the 1M warm-up's budget)
                     v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
