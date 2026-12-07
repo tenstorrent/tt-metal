@@ -282,7 +282,9 @@ def create_program_artifacts(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tens
                     "gather_slot": {core: index for index, core in enumerate(cores)},
                 },
             ),
-        ]
+        ],
+        # The caller's io_tensors list is [input_tensor, output_tensor].
+        tensor_args={TP_IN: input_tensor, TP_OUT: output_tensor},
     )
 
     # The mean broadcast: root -> the whole shard row. sender_index=0 makes cores[0] the sender,
@@ -296,5 +298,4 @@ def create_program_artifacts(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tens
     )
     mcast.attach(spec, run_args, MCAST_PREFIX, kernels=[K_READER])
 
-    tensor_indices = {TP_IN: 0, TP_OUT: 1}
-    return spec, run_args, tensor_indices
+    return spec, run_args

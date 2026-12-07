@@ -221,9 +221,9 @@ def create_program_artifacts(
         ],
     )
 
-    run_args = ttnn.experimental.ProgramRunArgs(kernel_run_args=[])
-
-    # Bind each declared TensorParameter to its position in the caller's io_tensors list,
-    # which is [input_tensor, output_tensor].
-    tensor_indices = {TP_IN: 0, TP_OUT: 1}
-    return spec, run_args, tensor_indices
+    # Bind each declared TensorParameter to its tensor. The caller's io_tensors list is
+    # [input_tensor, output_tensor].
+    run_args = ttnn.experimental.ProgramRunArgs(
+        kernel_run_args=[], tensor_args={TP_IN: input_tensor, TP_OUT: output_tensor}
+    )
+    return spec, run_args

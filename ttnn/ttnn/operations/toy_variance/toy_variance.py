@@ -67,16 +67,14 @@ def toy_variance(
         output_memory_config,
     )
 
-    # Each factory owns every name it declares, so it hands back the tensor bindings alongside
-    # the spec and run args. Nothing here needs to know what those names are.
+    # Each factory owns every name it declares, so it binds the tensors in the run args it
+    # returns. Nothing here needs to know what those names are.
     io_tensors = [input_tensor, output_tensor]
 
     if input_tensor.memory_config().is_sharded():
         sharded.validate(input_tensor)
-        spec, run_args, tensor_indices = sharded.create_program_artifacts(input_tensor, output_tensor, std_dev=std_dev)
-        return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+        spec, run_args = sharded.create_program_artifacts(input_tensor, output_tensor, std_dev=std_dev)
+        return ttnn.experimental.generic_op(io_tensors, spec, run_args)
 
-    spec, run_args, tensor_indices = create_program_artifacts(
-        input_tensor, output_tensor, block_size=block_size, std_dev=std_dev
-    )
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    spec, run_args = create_program_artifacts(input_tensor, output_tensor, block_size=block_size, std_dev=std_dev)
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)

@@ -8,8 +8,8 @@
 - `toy_spec_square_`: true in-place. One TensorParameter is bound by the reader (read) and by the
   writer (write), so the same tensor is the input and the output.
 
-`ttnn.generic_op` requires only that io_tensors' LAST element is the output tensor, which both
-satisfy with a single element.
+`ttnn.experimental.generic_op` requires only that io_tensors' LAST element is the output tensor,
+and that each tensor parameter's tensor is in io_tensors. Both satisfy that with a single element.
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ K_FILL = "fill"
 K_READER = "reader"
 K_COMPUTE = "compute"
 K_WRITER = "writer"
-# Internal to this module: each factory returns the tensor bindings it built, so these names
-# never have to travel to the entry points.
+# Internal to this module: each factory binds its tensors in the run args it returns, so these
+# names never have to travel to the entry points.
 TP_OUT = "out"  # fill program: the generated output
 TP_T = "t"  # in-place program: read and written
 
@@ -123,12 +123,11 @@ def create_fill_artifacts(out: ttnn.Tensor, value: float):
                 kernel=K_WRITER,
                 runtime_arg_values={"num_tiles": num_tiles_by_core, "start_id": start_id_by_core},
             ),
-        ]
+        ],
+        # io_tensors is the single element [out].
+        tensor_args={TP_OUT: out},
     )
-
-    # io_tensors is the single element [out].
-    tensor_indices = {TP_OUT: 0}
-    return spec, run_args, tensor_indices
+    return spec, run_args
 
 
 def create_square_artifacts(t: ttnn.Tensor):
@@ -177,12 +176,11 @@ def create_square_artifacts(t: ttnn.Tensor):
             ttnn.experimental.KernelRunArgs(kernel=K_READER, runtime_arg_values=dm_args),
             ttnn.experimental.KernelRunArgs(kernel=K_COMPUTE, runtime_arg_values={"num_tiles": num_tiles_by_core}),
             ttnn.experimental.KernelRunArgs(kernel=K_WRITER, runtime_arg_values=dm_args),
-        ]
+        ],
+        # io_tensors is the single element [t] -- the same tensor is the input and the output.
+        tensor_args={TP_T: t},
     )
-
-    # io_tensors is the single element [t] -- the same tensor is the input and the output.
-    tensor_indices = {TP_T: 0}
-    return spec, run_args, tensor_indices
+    return spec, run_args
 
 
 def _check(t: ttnn.Tensor) -> None:
@@ -194,13 +192,13 @@ def toy_spec_fill(out: ttnn.Tensor, value: float) -> ttnn.Tensor:
     """Fill `out` with `value`. Write-only: io_tensors is just [out]."""
     _check(out)
     io_tensors = [out]
-    spec, run_args, tensor_indices = create_fill_artifacts(out, value)
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    spec, run_args = create_fill_artifacts(out, value)
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)
 
 
 def toy_spec_square_(t: ttnn.Tensor) -> ttnn.Tensor:
     """Square `t` in place. io_tensors is just [t]: it is both the input and the output."""
     _check(t)
     io_tensors = [t]
-    spec, run_args, tensor_indices = create_square_artifacts(t)
-    return ttnn.generic_op(io_tensors, spec, run_args, tensor_indices)
+    spec, run_args = create_square_artifacts(t)
+    return ttnn.experimental.generic_op(io_tensors, spec, run_args)

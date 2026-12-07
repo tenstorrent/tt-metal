@@ -116,13 +116,14 @@ def create_program_artifacts(inp: ttnn.Tensor, rows: int, cols: int):
                 kernel=K_WRITER,
                 runtime_arg_values={"out_page": {c: c.y * cols + c.x for c in cores}},
             ),
-        ]
+        ],
+        # io_tensors is [inp, out].
+        tensor_args={TP_IN: inp, TP_OUT: out},
     )
 
     mcast.attach(spec, run_args, MCAST_PREFIX, kernels=[K_READER])
 
-    # io_tensors is [inp, out].
-    return out, spec, run_args, {TP_IN: 0, TP_OUT: 1}
+    return out, spec, run_args
 
 
 def create_2d_program_artifacts(inp: ttnn.Tensor, rows: int, cols: int, sender=None):
@@ -215,33 +216,34 @@ def create_2d_program_artifacts(inp: ttnn.Tensor, rows: int, cols: int, sender=N
                 kernel=K_WRITER,
                 runtime_arg_values={"out_page": {c: i for i, c in enumerate(cores)}},
             ),
-        ]
+        ],
+        # io_tensors is [inp, out].
+        tensor_args={TP_IN: inp, TP_OUT: out},
     )
 
     mcast.attach(spec, run_args, MCAST_PREFIX, kernels=[K_READER])
 
-    # io_tensors is [inp, out].
-    return out, spec, run_args, {TP_IN: 0, TP_OUT: 1}
+    return out, spec, run_args
 
 
 # ---------------------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------------------
-# Both factories above return FOUR values, not the usual three. The output tensor's shape is
+# Both factories above return THREE values, not the usual two. The output tensor's shape is
 # derived from the mcast topology -- for the 2D program it is one tile per participating core,
 # which is only known once Mcast has resolved its node set -- so the factory allocates it
 # rather than making the entry point rebuild the channel just to learn the shape. Everything else
-# follows the template: the factory owns every name it declares and hands back the tensor
-# bindings, so nothing below names a TensorParameter.
+# follows the template: the factory owns every name it declares and binds the tensors in the run
+# args it returns, so nothing below names a TensorParameter.
 
 
 def toy_spec_mcast(inp: ttnn.Tensor, rows: int, cols: int) -> ttnn.Tensor:
     """`inp` is (1, 1, 32*rows, 32); returns (1, 1, 32*rows, 32*cols)."""
-    out, spec, run_args, tensor_indices = create_program_artifacts(inp, rows, cols)
-    return ttnn.generic_op([inp, out], spec, run_args, tensor_indices)
+    out, spec, run_args = create_program_artifacts(inp, rows, cols)
+    return ttnn.experimental.generic_op([inp, out], spec, run_args)
 
 
 def toy_spec_mcast_2d(inp: ttnn.Tensor, rows: int, cols: int, sender=None) -> ttnn.Tensor:
     """One 2D mcast of a single tile over a `cols` x `rows` rectangle at the grid origin."""
-    out, spec, run_args, tensor_indices = create_2d_program_artifacts(inp, rows, cols, sender)
-    return ttnn.generic_op([inp, out], spec, run_args, tensor_indices)
+    out, spec, run_args = create_2d_program_artifacts(inp, rows, cols, sender)
+    return ttnn.experimental.generic_op([inp, out], spec, run_args)
