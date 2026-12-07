@@ -99,7 +99,7 @@ inline void llk_unpack_AB_matmul_impl(
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
         stream_z,
         reuse_dir,
-        false>(
+        one_tile_key || llk_unpack_AB_matmul_named_1x1_long_k()>(
         base_address_a,
         base_address_b,
         tile_index_a,
