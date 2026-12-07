@@ -42,6 +42,7 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     bool transpose_core_grid,
     bool fabric_2d,
     bool mcast,
+    bool linear,
     uint32_t M_tiles,
     uint32_t M_block_tiles,
     uint32_t N_block_tiles,

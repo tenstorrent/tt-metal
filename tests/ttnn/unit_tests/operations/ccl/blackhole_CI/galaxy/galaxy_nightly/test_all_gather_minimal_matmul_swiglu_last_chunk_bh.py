@@ -7,8 +7,8 @@
 One op over [W_a (plain chunks) | W_b (tile-pair-interleaved gate/up)] must write the same bytes as the two ops it
 replaces: the chunked matmul over W_a and the fused-SwiGLU matmul over W_b. The shapes give each separate op one N
 block per core, so both sum K in the order the grouped split uses. The first fused call builds one program; calls on
-fresh activations take it from the cache. The grouped split runs on the 1D fabric unicast path only: Fabric2D and
-use_mcast are refused.
+fresh activations take it from the cache. The grouped split runs on the 1D fabric Ring unicast path only: Fabric2D,
+use_mcast and Linear are refused.
 """
 
 import pytest
@@ -97,7 +97,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
         compute_with_storage_grid_size=CORE_GRID,
     )
 
-    def agmm(weight, act=tt_x, config=default_config, **kwargs):
+    def agmm(weight, act=tt_x, config=default_config, topology=ttnn.Topology.Ring, **kwargs):
         return ttnn.experimental.all_gather_minimal_matmul_async(
             act,
             weight,
@@ -106,7 +106,7 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
             persistent_output_buffer=ag_buffer,
             multi_device_global_semaphore=[ttnn.create_global_semaphore(mesh_device, ccl_cores, 0) for _ in range(2)],
             num_links=2,
-            topology=ttnn.Topology.Ring,
+            topology=topology,
             cluster_axis=cluster_axis,
             force_transpose=True,
             num_workers_per_link=6,
@@ -165,8 +165,14 @@ def test_all_gather_minimal_matmul_swiglu_last_chunk(mesh_device, expect_error):
 
     with expect_error(RuntimeError, "swiglu_last_chunk"):
         agmm(tt_w_both, swiglu_last_chunk=True)
-    with expect_error(RuntimeError, "1D fabric unicast path only"):
+    with expect_error(RuntimeError, "1D fabric Ring unicast path only"):
         agmm(tt_w_both, use_mcast=True, **fused_args)
+    with expect_error(RuntimeError, "1D fabric Ring unicast path only"):
+        agmm(tt_w_both, topology=ttnn.Topology.Linear, **fused_args)
+    # Without a config the op takes the whole 12 x 10 grid and its default blocks: 72 tiles of each group do not split
+    # over 10 N cores, which validation refuses before any program is built
+    with expect_error(RuntimeError, "must split evenly over the 10 N cores"):
+        agmm(tt_w_both, config=None, **fused_args)
     with expect_error(RuntimeError, "needs the transposed core grid"):
         agmm(tt_w_both, transpose_core_grid=False, **fused_args)
     with expect_error(RuntimeError, "does not combine with fuse_swiglu"):

@@ -484,6 +484,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
             transpose_core_grid,
             fabric_2d,
             mcast,
+            topology == ttnn::ccl::Topology::Linear,
             M_tiles,
             M_block_tiles,
             N_block_tiles,
@@ -1970,13 +1971,14 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     bool transpose_core_grid,
     bool fabric_2d,
     bool mcast,
+    bool linear,
     uint32_t M_tiles,
     uint32_t M_block_tiles,
     uint32_t N_block_tiles,
     uint32_t in0_parallel_axis_cores,
     uint32_t in1_parallel_axis_cores) {
     TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
-    TT_FATAL(!(fabric_2d || mcast), "swiglu_last_chunk is proven on the 1D fabric unicast path only");
+    TT_FATAL(!(fabric_2d || mcast || linear), "swiglu_last_chunk is proven on the 1D fabric Ring unicast path only");
     AgmmGroupedNSplit split;
     for (size_t c = 0; c + 1 < chunk_sizes.size(); c++) {
         TT_FATAL(

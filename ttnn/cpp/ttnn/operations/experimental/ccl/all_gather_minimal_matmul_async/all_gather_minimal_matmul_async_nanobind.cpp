@@ -184,10 +184,10 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             [gate|up] block (models.tt_dit.utils.tensor.prepare_for_fused_swiglu) and its output is half as wide; the
             chunks before it are plain (e.g. QKV and a gated MLP input in one op). Each N core computes an equal share
             of the plain chunks and of the SwiGLU chunk. Needs chunks >= 2 with explicit chunk_sizes, the transposed
-            core grid, and the 1D fabric without use_mcast. In tiles, the plain chunks' total and the SwiGLU chunk must
-            each split evenly over the N cores; N_block_size must be even and divide every plain chunk and both
-            per-core shares; an odd SwiGLU block count per core needs a single M block per core. Does not combine with
-            fuse_swiglu, fused_activation, addcmul, bias or FSDP.
+            core grid, and a Ring on the 1D fabric without use_mcast. In tiles, the plain chunks' total and the SwiGLU
+            chunk must each split evenly over the N cores; N_block_size must be even and divide every plain chunk and
+            both per-core shares; an odd SwiGLU block count per core needs a single M block per core. Does not combine
+            with fuse_swiglu, fused_activation, addcmul, bias or FSDP.
 
         Returns
         -------
