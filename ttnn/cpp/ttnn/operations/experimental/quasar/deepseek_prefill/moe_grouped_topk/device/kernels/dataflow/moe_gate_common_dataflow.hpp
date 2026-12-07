@@ -10,6 +10,7 @@
 
 #include <cstdint>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
 
@@ -64,13 +65,17 @@ FORCE_INLINE void generate_reduce_scalar(
                 reduce_cb, score_tile::face_line_bytes, {.offset_bytes = score_tile::face_size_bytes});
         }
     }
-    uint32_t face_3_write_addr = write_addr + 2 * score_tile::face_size_bytes;
-    uint32_t face_4_write_addr = write_addr + 3 * score_tile::face_size_bytes;
     noc.write_zeros_l1_barrier();
-    noc_async_read(get_noc_addr(write_addr), face_3_write_addr, score_tile::face_line_bytes);
-    noc_async_read(
-        get_noc_addr(write_addr + score_tile::face_size_bytes), face_4_write_addr, score_tile::face_line_bytes);
-    noc_async_read_barrier();
+    const CoreLocalMem<uint32_t> scalar_tile(write_addr);
+    noc.async_read(
+        scalar_tile, reduce_cb, score_tile::face_line_bytes, {}, {.offset_bytes = 2 * score_tile::face_size_bytes});
+    noc.async_read(
+        scalar_tile,
+        reduce_cb,
+        score_tile::face_line_bytes,
+        {.offset_bytes = score_tile::face_size_bytes},
+        {.offset_bytes = 3 * score_tile::face_size_bytes});
+    noc.async_read_barrier();
 
     reduce_cb.push_back(1);
 }
