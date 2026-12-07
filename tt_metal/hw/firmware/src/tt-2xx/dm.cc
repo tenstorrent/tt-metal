@@ -161,7 +161,8 @@ overlay::RemapperAPI g_remapper_configurator __attribute__((used));
 volatile TxnDFBDescriptor g_txn_dfb_descriptor[32] __attribute__((used));
 volatile KernelBarrier g_kernel_barrier[NUM_KERNEL_BARRIERS] __attribute__((used));
 thread_local DFBImplicitProgress g_dfb_progress[dfb::NUM_DFBS] __attribute__((used));
-uint32_t g_dfb_exit_record[dfb::NUM_KERNEL_DM_HARTS][NUM_DFB_POOL_TXN_IDS] __attribute__((used));
+// Accessed only through the uncached alias, so it must not share a 64B cache line with cached data.
+alignas(64) uint32_t g_dfb_exit_record[dfb::NUM_KERNEL_DM_HARTS][NUM_DFB_POOL_TXN_IDS] __attribute__((used));
 
 void device_setup() {
     // instn_buf
@@ -337,6 +338,9 @@ extern "C" uint32_t _start1() {
         } while (READ_REG(NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_TRISC_RESET_PC_OVERRIDE_REG_ADDR) != 0b1111);
         extern uint32_t __ldm_data_start[];
         do_crt1(__ldm_data_start);
+        // do_crt1 cleared the records through the cache. Flush those lines now, so a later eviction cannot
+        // write the zeros over the NONE values stored below.
+        flush_l2_cache_range(reinterpret_cast<uintptr_t>(&g_dfb_exit_record[0][0]), sizeof(g_dfb_exit_record));
         volatile uint32_t* const exit_records =
             dfb_l1_uncached_u32_ptr(reinterpret_cast<uintptr_t>(&g_dfb_exit_record[0][0]));
         for (uint32_t i = 0; i < dfb::NUM_KERNEL_DM_HARTS * NUM_DFB_POOL_TXN_IDS; i++) {
@@ -550,7 +554,15 @@ extern "C" uint32_t _start1() {
                 // Need to ensure that Remapper state is cleared for next kernel launch
                 // Remapper initialization by DM1 tracks which pairs were configured. This will clear valid bits for all
                 // configured remappings.
-                g_remapper_configurator.clear_clientL_valid_up_to_high_watermark_hw();
+                // Once a pair is off, reset counters 0-15 of each of its ends so the DM and Neo copies agree again.
+                g_remapper_configurator.clear_clientL_valid_up_to_high_watermark_hw(
+                    [](uint32_t client_id, uint32_t counter) {
+                        if (counter < dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
+                            overlay::fast_llk_intf_reset(client_id % overlay::NEO_0, counter);
+                        }
+                    });
+                // Land the resets before DONE is reported.
+                asm volatile("fence w, w" ::: "memory");
                 g_remapper_configurator.reset_pair_high_watermark();
             }
 
