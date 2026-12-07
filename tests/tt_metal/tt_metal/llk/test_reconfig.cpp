@@ -1310,7 +1310,7 @@ bool single_core_reconfig_quasar(
         std::uint32_t mismatches = 0;
         for (std::uint32_t i = 0; i < num_elems; ++i) {
             const float golden = golden_at(i);
-            if (!is_close(device[i], golden, rtol, 0.01f)) {
+            if (!std::isfinite(device[i]) || !is_close(device[i], golden, rtol, 0.01f)) {
                 if (mismatches < 8) {
                     log_error(tt::LogTest, "{}[{}]: device {} vs golden {}", name, i, device[i], golden);
                 }
