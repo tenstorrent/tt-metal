@@ -1,5 +1,23 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
+## State after run 5243 (09:45 PST 12-07): all three clips posted, all Beanfield boxes freed. The task is done.
+
+- cpu-served-s44 (yyz2-c28u02) and cpu-served-s42 (yyz2-c31u02): rows read, crops and diff frames looked at, posted as
+  `ROWS olderos-cpu served s44` and `ROWS olderos-cpu served s42` (2 parts each); tables post/cpu-served-s44/ROWS.txt and
+  post/cpu-served-s42/ROWS.txt under /home/smarton/fasth3/data/t1417; diff sheets tmp/diff5243/. Both clips carry the device
+  twin's start noise (noise-device.json in bf/<KEY>/).
+- Read: same noise, same recipe. Fur detail at 8/24/96: CPU 1.18/1.52/2.85 against device 1.20/1.39/2.66 (seed 44),
+  1.22/1.37/2.45 against 1.00/1.22/2.00 (seed 42); crops alike at 2x. Background steadier on CPU at seed 44 only (sign text
+  1.24 against 3.48; 2.48 against 2.60 at seed 42).
+- Boxes: final latents copied to bf/<KEY>/. The lossless PNG frames were not copied (a 60 s rsync of the rest timed out
+  before the clean-up); they can be decoded again from p2-latent-video.npy. /home/smarton/fasth3-ref1417 removed on
+  yyz2-c31u02 (09:19 PST) and yyz2-c28u02 (09:21 PST); changes 7771 and 7769 closed; bf.seen empty; Quad told (note
+  186e27af796d17ad); `BOX-FREE` posted for both.
+- Obligation o569: progress and a milestone receipt (key olderos-cpu-reference) recorded.
+- Exabox: folder /data/smarton/fasth3/t1417 (88800 KB, no Slurm job of ours, nothing changed in 6 h) removed with the recorded undo at 09:25 PST; change 7725 closed.
+- Open on purpose: change 7712 (blx04 data folder /home/smarton/fasth3/data/t1417 with the clips and tables; ends 12-20).
+- Seed 43 and the reference-picture clip (q7r): task #1436. No process of this task is left (pgrep read, 09:35 PST).
+
 ## State after run 5231 (08:50 PST 12-07): card clip posted, yyz2-c28u08 freed; two served clips left. Read this first.
 
 - cpu-card-s44: rows read, crops and diff frames looked at, posted as `ROWS olderos-cpu card s44` (2 parts); table
