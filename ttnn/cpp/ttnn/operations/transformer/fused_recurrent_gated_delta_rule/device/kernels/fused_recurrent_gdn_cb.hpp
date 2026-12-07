@@ -199,6 +199,23 @@ static_assert(state_views_consistent(), "a state CB's utd id must be UnpackToDes
 // Byte size of an fp32 tile of the given dims.
 constexpr uint32_t tile_bytes(std::array<uint32_t, 2> dims) { return dims[0] * dims[1] * 4u; }
 
+// The L1 bytes of one unit's CBs, as the program factory allocates them (it checks its total against this, and the
+// op's pick of the slices skips a count whose buffers do not fit). Kt x Vs state tiles a unit; S holds s_nbuf states;
+// obf16 only with a bf16 o; raw64 only with a bf16 input; the ring's block-index page (0 without the ring).
+constexpr uint64_t tile_bytes_of(uint32_t id) { return tile_bytes(tile_dims[id]); }
+constexpr uint64_t unit_l1_bytes(
+    uint64_t Kt, uint64_t Vs, uint64_t s_nbuf, bool bf16_out, bool bf16_in, uint64_t blk_page_bytes) {
+    const uint64_t kvs = Kt * Vs;
+    const uint64_t nb = token_cb_nbuf;
+    return nb * Kt * (tile_bytes_of(qk16) + tile_bytes_of(kT16) + tile_bytes_of(qcol32)) +
+           nb * Vs * tile_bytes_of(v16) + nb * (tile_bytes_of(gcol32) + tile_bytes_of(bcol16)) +
+           s_nbuf * kvs * tile_bytes_of(S) + tile_bytes_of(ones32) + tile_bytes_of(zero32) + tile_bytes_of(ecol32) +
+           tile_bytes_of(craw16) + tile_bytes_of(ebc16) + tile_bytes_of(ncol16) + Vs * tile_bytes_of(u16) +
+           kvs * (tile_bytes_of(s2) + tile_bytes_of(s3)) + 2 * Vs * tile_bytes_of(out16) +
+           (bf16_out ? Vs * 2 * 32 : 0) + 2 * kvs * tile_bytes_of(state_out) +
+           (bf16_in ? ((2 * Kt + Vs) * 2 + 2) * 64 : 0) + blk_page_bytes;
+}
+
 // Byte offsets inside the tiles the reader builds (see the layout notes above).
 constexpr uint32_t face_bytes_16x16 = 16u * 16u * 4u;  // 1024
 constexpr uint32_t row_bytes = 16u * 4u;               // 64: one 16-element face row

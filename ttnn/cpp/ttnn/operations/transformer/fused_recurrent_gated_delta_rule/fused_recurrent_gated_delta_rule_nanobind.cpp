@@ -91,7 +91,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
            const tt::tt_metal::CoreCoord& grid_size,
            uint32_t num_tokens,
            std::optional<uint32_t> key_dim,
-           const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
+           const std::optional<FusedRecurrentGdnProgramConfig>& program_config,
+           std::optional<uint64_t> l1_size) {
             return ttnn::transformer::resolve_fused_recurrent_gdn_geometry(
                 batch_size,
                 num_value_heads,
@@ -100,7 +101,8 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
                 num_tokens,
                 grid_size.x,
                 grid_size.y,
-                program_config);
+                program_config,
+                l1_size);
         },
         nb::kw_only(),
         nb::arg("batch_size"),
@@ -110,6 +112,7 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         nb::arg("num_tokens") = 1,
         nb::arg("key_dim") = nb::none(),
         nb::arg("program_config") = nb::none(),
+        nb::arg("l1_size") = nb::none(),
         R"doc(The geometry ttnn.transformer.fused_recurrent_gated_delta_rule uses for a call of these shapes on a
         compute grid of `grid_size` (device.compute_with_storage_grid_size()), with the program config's rules
         checked, and the cost model's estimate of the program's device time. Host only: no device is touched.
@@ -125,6 +128,9 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
             num_tokens (int): T. Default 1.
             key_dim (int, optional): K, a multiple of 32. Default value_dim. It enters the time estimate only.
             program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): as the op takes it.
+            l1_size (int, optional): a core's L1 for buffers. The op's pick of the slices skips a count whose
+                buffers do not fit it; the op passes ttnn.get_max_worker_l1_unreserved_size(). Default: not
+                checked.
 
         Returns:
             ttnn.transformer.FusedRecurrentGdnGeometry)doc");

@@ -286,6 +286,29 @@ def test_batch_beyond_grid(device, B, T, mode, dtype, norm):
     assert_batch_beyond_grid(device, B, T, mode, dtype=dtype, norm=norm)
 
 
+def test_default_pick_fits_l1(device):
+    """K 512, HV 24: the estimates of whole heads, two and four slices tie (the state traffic is the bound), and a whole
+    head's buffers do not fit L1. The op's pick skips whole heads, and the call matches the golden."""
+    B, T, H, HV, key_dim, value_dim = 1, 1, 24, 24, 512, 128
+    geometry = dict(
+        batch_size=B,
+        num_value_heads=HV,
+        value_dim=value_dim,
+        key_dim=key_dim,
+        grid_size=device.compute_with_storage_grid_size(),
+    )
+    helper = ttnn.transformer.fused_recurrent_gated_delta_rule_geometry
+    assert helper(**geometry).num_slices == 1  # without L1, the tie goes to whole heads
+    assert helper(**geometry, l1_size=ttnn.get_max_worker_l1_unreserved_size()).num_slices > 1
+    x = make_inputs(B, T, H, HV, key_dim, value_dim, seed=zlib.crc32(b"k512-hv24"), with_state=True)
+    o, state = run_op(device, x, output_final_state=True)
+    o_ref, state_ref = ttnn.get_golden_function(OP)(
+        x["q"], x["k"], x["v"], x["g"], x["beta"], initial_state=x["initial_state"], output_final_state=True
+    )
+    assert_accuracy(o_ref, o, "o")
+    assert_accuracy(state_ref, state, "final state")
+
+
 @pytest.mark.parametrize("B", [1, 8])
 @pytest.mark.parametrize("K_draft", [3, 7, 11, MAX_TOKENS - 1])
 def test_multi_token_equals_chained_single_token(device, K_draft, B):

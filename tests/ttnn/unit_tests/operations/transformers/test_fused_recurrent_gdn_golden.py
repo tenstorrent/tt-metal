@@ -342,6 +342,33 @@ def test_geometry_wide_value_dim(value_dim, num_slices):
         assert geo.num_slices == 1
 
 
+# The pick and L1: (K, V, B * HV, l1_size) -> the pick. 1_400_000 B is about a Blackhole core's L1 for buffers. At K 512,
+# HV 24 the estimates tie and a whole head's buffers (about 1.65 MB) do not fit. At K = V = 512 no count fits, and the
+# pick is the most slices (the factory then reports the size).
+L1_PICKS = [
+    ((512, 128, 24, None), 1),
+    ((512, 128, 24, 1_400_000), 2),
+    ((512, 128, 24, 100_000), 4),
+    ((128, 128, 12, 1_400_000), 4),
+    ((128, 128, 384, 1_400_000), 1),
+    ((256, 256, 12, 1_400_000), 4),
+    ((512, 512, 12, 1_400_000), 4),
+    ((1024, 128, 8, 1_400_000), 4),
+    ((32, 1088, 1, 1_400_000), 1),
+]
+
+
+@pytest.mark.parametrize("case, num_slices", L1_PICKS, ids=[str(c) for c, _ in L1_PICKS])
+def test_geometry_pick_fits_l1(case, num_slices):
+    """The op's pick of NV skips a count whose buffers do not fit l1_size; the helper and the mirror agree."""
+    key_dim, value_dim, heads, l1_size = case
+    kwargs = dict(batch_size=1, num_value_heads=heads, value_dim=value_dim, key_dim=key_dim)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(11, 10), l1_size=l1_size)
+    ref = mirror(**kwargs, grid_size=(11, 10), l1_size=l1_size)
+    assert geo.num_slices == ref["num_slices"] == num_slices
+    assert geo.predicted_time_ns == ref["predicted_time_ns"]
+
+
 RULES = [
     ("num_slices", dict(num_slices=3), r"num_slices must be 1, 2 or 4"),
     ("num_slices divides", dict(value_dim=96, num_slices=2), r"must divide V / 32"),
