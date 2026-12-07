@@ -84,3 +84,30 @@ Release config (lead, from 2026-12-07 ~19Z):
 
 Jobs: rel_base, rel_prof, rel_b256, rel_dplan, rel_lazy (chain scripts in the speed agent's scratchpad; logs in
 /home/ubuntu/bringup/serve_logs/ttft128_rel_*).
+
+### Results on the release config (2026-12-07 evening)
+
+Base TTFT:
+- rel_base (p06t04, 8 seats, 262K, KV_LATE + PRESCALE): 128 / 150 / 699 tokens 0.466 / 0.484 / 0.494 s; lone 150-token request after a 4-user wave 0.47-0.49 s.
+- p5_rel512_base (p05t02, CI stack vllm 0.33 + plugin 1c0ef11, 512K): 0.489 / 0.521 / 0.538 s; after a wave 0.48-0.50 s.
+  Different host and firmware, so only same-host A/Bs are compared.
+
+Bucket switch: the B=4 -> 1 switch (park 6 + restore ~80 ms) lands on the lone user's first decode step (first token gap ~98 ms), not in TTFT.
+
+The fit tests' ~1.2 s short TTFT (bk_ci_512k8 35 tokens, fit8p 699, long1m 817) comes from QWEN4_DRAM_PEAK=1:
+- that switch starts a measurement thread that polls the allocator every 0.5 ms with the switch interval at 1e-4;
+- the host-bound prefill call becomes 1160-1200 ms (vs 470 ms without it). Traced decode is unaffected.
+
+L1 floor (lowest parked address):
+- 1180352 on one stack, 1370688 on the other;
+- prefill CB room ~1.03 / ~1.22 MB above the L1 base, vs B's 1033216 at W=8.
+
+Offline stage split (pf_short_prof, 150 tokens, Sp 512): plain 0.33-0.39 s; profiled 0.491 s.
+- MoE ~156 ms: experts 67, items 28, tables 19, route 19, combine 16.
+- GR ~114 ms: head 40, mid 23, tail 24, w_down 19, w_up 8.
+- GDN core ~73 ms.
+- QSA 68 ms.
+- inject 30 ms.
+- ccl 17 ms.
+
+GR / inject per-call costs are flat from Sp 128 to Sp 512. Cause: the per-call Python ProgramDescriptor build of each custom op (host-bound). Hence QWEN4_PF_DESC_CACHE (54c6983aa62).
