@@ -1785,7 +1785,38 @@
  },
  "PL.11": {
   "attempts": 0,
-  "status": "TODO"
+  "duration_s": 2047.2,
+  "history": [
+   {
+    "reused": [
+     "PL.11#test_determinism"
+    ],
+    "s": 2047.2,
+    "status": "PASS",
+    "t": "2026-12-07T13:08:06"
+   }
+  ],
+  "last_run": "2026-12-07T13:08:02",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.11.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "PL.11#test_determinism"
+   ],
+   "units": {
+    "PL.11#test_determinism": "993968f46ade591b",
+    "PL.11#test_packed_walls": "34beeaf9aac06a99",
+    "PL.11#test_skip_positions": "b204b18db1208551"
+   }
+  },
+  "started": "2026-12-07T12:33:55",
+  "status": "PASS",
+  "units": {
+   "PL.11#test_determinism": "PASS",
+   "PL.11#test_packed_walls": "PASS",
+   "PL.11#test_skip_positions": "PASS"
+  }
  },
  "PL.7": {
   "attempts": 0,
