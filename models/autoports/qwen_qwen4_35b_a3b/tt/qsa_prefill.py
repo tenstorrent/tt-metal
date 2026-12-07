@@ -86,6 +86,15 @@ def ctx_buckets(Sp, max_ctx):
         b = ctx_bucket(b + 1, Sp)
 
 
+def _transient_over(Sp, Tc):
+    """a chunk of Sp > 1024 rows at context bucket Tc exceeds prefill.QSA_TRANSIENT_MAX, so prefill.chunk_at halves
+    every chunk that could produce the pair (Sp, Tc): QsaPrefill.warm skips it (at 1M: 784 -> 547 calls, and no
+    8192 x 1M transients)"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import QSA_TRANSIENT_MAX, qsa_transient
+
+    return qsa_transient(Sp, Tc) > QSA_TRANSIENT_MAX
+
+
 def rup(a, b):
     return (a + b - 1) // b * b
 
@@ -511,6 +520,8 @@ class QsaPrefill:
                 S = min(Sp, T)
                 pos0 = T - S
                 if ctx_bucket(T, Sp) != Tc:  # max_ctx inside a lower bucket's range: covered already
+                    continue
+                if Sp > 1024 and _transient_over(Sp, Tc):  # prefill.chunk_at never runs Sp rows at this context
                     continue
                 y = self(L, x, slot=slot, pos0=pos0, S=S)
                 ttnn.deallocate(y)
