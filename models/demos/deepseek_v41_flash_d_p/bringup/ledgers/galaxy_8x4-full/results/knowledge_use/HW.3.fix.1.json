@@ -1,0 +1,87 @@
+{
+ "used": [
+  {
+   "id": "DS41-538",
+   "how": "put every variant of a question into one resident request (off/um/pm/p8, then off/um/wk/wkum) instead of a request per variant",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-530",
+   "how": "judged every candidate interleaved over 21 seeded rounds, paired per round, with the stall rate",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-537",
+   "how": "perf_event closed: timed MMIO / CQ calls with an in-process GOT hook (hw3_mmio.c) instead of a sampler",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-534",
+   "how": "used sched_setaffinity (reversible within the load) for the worker re-pin variant, not nice / SCHED_IDLE",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-532",
+   "how": "HW.1 had fenced the floating threads without gain, so the new variant moves the pinned dispatch workers off the contended CPUs instead",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-535",
+   "how": "kept HOST_UCLAMP on (the shipped value) for every run, as the brief asks",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-536",
+   "evidence": "HW.3 hw3a/hw3b (tests/perf/test_hw3_stall.py + hw3_mmio.c, every fetch_queue_write's uncached store timed in-process, 672 runs, 320 layer-level): main-thread stores q50 0.1 us, max 38 us, none >= 100 us; the whole fetch_queue_write call 0.19 us mean; slow L2 calls' summed store time 0.41 ms vs 0.28 ms in normal calls (+0.13 of a +7.6 ms excess), L14 0.287 vs 0.283; stores inside their chip's upload window q99 0.2-0.8 us. HW.2's 1.89 / 4.03 ms a slow call came from the signal sampler's attribution. New entry DS41-544.",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the host's own busy pollers (root wekanode frontends pinned to CPUs 1 and 2 at 99 %) share CPUs with tt-metal's pinned chip workers: no entry said which CPUs other processes hold (DS41-546)",
+  "SystemMemoryManager::issue_queue_reserve returns the reserved pointer (a GOT hook must keep exact signatures)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding, duplication or inflated work: probe-only test files, no kernel or fork touched"
+  }
+ ],
+ "cited_only": [
+  "DS41-359",
+  "DS41-527",
+  "DS41-544",
+  "DS41-545",
+  "DS41-546"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HW.3",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T07:10:07",
+  "head": "b05dd5342f8",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HW.3.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw3_mmio.c",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw3_mmio.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw3_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hw3_stall.py"
+  ]
+ }
+}

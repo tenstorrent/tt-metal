@@ -2166,3 +2166,41 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Re-run: results/IL.1_report.md "Re-run"; accuracy `PYTHONPATH=$PWD python -m models.demos.common.bringup.orchestrator
   measure --task IL.1 --part test`; gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IL.1 --spec
   $BRINGUP_SPEC --check`.
+
+## HW.3 (fix 1, investigation, 2026-12-07): MMIO back-pressure and the upload mutex (DS41-536 / DS41-527)
+- Report: results/HW.3_report.md. Test files only (no model change):
+  - tests/perf/hw3_mmio.c / hw3_mmio.py: an in-process GOT hook timing tt-metal / UMD MMIO and CQ calls;
+  - tests/perf/test_hw3_stall.py: HW.2's interleaved probe + the hook + device stamps around every upload;
+    variants off / um / pm / p8 / wk / wkum;
+  - tests/perf/hw3_tables.py.
+- Needs the held layers 0-20: the slow calls land in L0 / L2 / L6 / L8 / L14 while L1's and L14's engram uploads run
+  (HW.2). Two requests (hw3a, hw3b), one load each, 672 timed runs, 0 builds after warm-up. HOST_UCLAMP on.
+- Why a GOT hook: perf_event is closed (DS41-537), and the HW.2 sampler's attribution is what was in question. The
+  hook times each call directly, on the probe's clock.
+- Found:
+  - (1) Fetch-queue stores never stall (q99 0.2 us, max 38 us). DS41-536 was the sampler's attribution (DS41-544).
+  - (2) The worker's upload enqueue holds the mesh mutex and all 32 dispatch workers (0.88 ms a 26.8 MB piece, q99
+    3.8). It makes the L0 slow calls and, new, the L6 / L7 ones (L14's rows) (DS41-545).
+  - (3) L2 / L8 / L14 slow calls: neither MMIO nor uploads (open).
+  - (4) Weka's root busy pollers sit on CPUs 1 / 2, where tt-metal pins two chip workers: 28 ms a run of runqueue
+    wait (DS41-546).
+- Candidates (21 rounds, interleaved, seeded):
+  - um (main-thread enqueue at layer starts): removes class (2), slow-call runs 71 -> 29 %, walls +-0.5 %;
+  - pm / p8 (8 pieces): +1.0..+1.7 % (p <= 0.006);
+  - wk (re-pin the contended workers): their wait 28 -> 0.9 ms a run, resumed cells -2.5..-3.1 ms (14/21), steady
+    equal, pooled -0.15 %;
+  - wkum: pooled -0.61 % (48/84).
+  - Proposed perf task: wk as a Setting (live detection, reversible). Owner alternative: move the Weka cores.
+- Knowledge used:
+  - DS41-538: every variant in one request.
+  - DS41-530: >= 21 interleaved rounds, seeded.
+  - DS41-534: affinity is reversible within a load (nice is not).
+  - DS41-532: HW.1 had fenced the floating threads, so this targets the pinned workers.
+- Gotchas:
+  - `issue_queue_reserve` returns a pointer; a void hook segfaulted the first submit and the runner died.
+  - The resident runner wants `&&` between runs, not `;`.
+  - "dead after 0 s" after `resident start` can be stale (F286); check `resident status`.
+  - The hook's clock reads add 1-2 % to the absolute walls (paired comparisons unaffected).
+- Per-chunk values (rule 20): none touched. The probe's variants only change who enqueues an upload, when, and in how
+  many pieces, plus thread affinity. No runtime args, no host tables, no builds.
+- Re-run: results/HW.3_report.md "Re-run". Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate HW.3 --spec $BRINGUP_SPEC --check`.
