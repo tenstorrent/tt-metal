@@ -205,7 +205,7 @@ class TtGlm54LoopMLA(ttMLA):
         sub-device beside this attention, recorded in the planner's ``prefetched``. None when there is nothing to
         pre-send for."""
         explicit = isinstance(next_step, PresendStep) and next_step.layer_offset == 1 and next_step.indices is None
-        if not explicit or not (self._dispatch_next_layer or self._dispatch_own_layer) or not self._dispatch.presend:
+        if not explicit or not self._dispatch.presend:
             return None
         target_layer_idx = cache_layer_idx + 1
         if self.layer_num is None or target_layer_idx >= self.layer_num:
