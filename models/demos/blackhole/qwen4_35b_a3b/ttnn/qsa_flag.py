@@ -6,7 +6,7 @@
 ``post_tiles=2`` (post_attention on 32 cores), ``seg_mask`` (length mask applied by segment_rows, no separate add) and ``mt_live`` (main_tail writes only
 the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_SDPA_FID=HiFi2`` (default HiFi4): sparse_sdpa math fidelity (-3 us per layer, attn PCC -2e-5).
-``QWEN4_QSA_KSPLIT=1`` (default OFF; F-QSA a): sparse_sdpa K-split (ksplit.py: 544-wide KV row with a ones column, sink merge folded into post_attention);
+``QWEN4_QSA_KSPLIT=1`` (default OFF, except B = 4 in the V2 ring round where ``model.apply_lever_defaults`` sets it with X = 50, D-274; =0 opts out; F-QSA a): sparse_sdpa K-split (ksplit.py: 544-wide KV row with a ones column, sink merge folded into post_attention);
 ``QWEN4_QSA_KSPLIT_K`` overrides the per-lane-count K table.  Off = the chain options and every plain token are unchanged.
 ``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3) in ``QsaShard`` / ``QsaChipStock`` / ``StepInputs``.
 ``QWEN4_QSA_DRAFT_SCRATCH=1`` (default OFF; D-69 fix S): draft passes 2 .. k on the same caches without clobbering pass 1's KV / ring / compressed index rows.

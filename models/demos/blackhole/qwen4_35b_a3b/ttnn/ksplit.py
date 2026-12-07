@@ -41,7 +41,11 @@ SINK_X = 40.0  # sink logit (the op multiplies the sink value by scale: the tens
 MARGIN = 10.0  # required X - l_max
 MAX_ROWS = 2 * TILE
 VALID_K = (2, 4, 8, 16, 32)
-ENV, ENV_K, ENV_X = "QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_K", "QWEN4_QSA_KSPLIT_X"  # default OFF
+ENV, ENV_K, ENV_X = (
+    "QWEN4_QSA_KSPLIT",
+    "QWEN4_QSA_KSPLIT_K",
+    "QWEN4_QSA_KSPLIT_X",
+)  # default OFF, except B = 4 in the V2 ring round (D-274: model.STACK_LEVERS; =0 opts out)
 ENV_TRIPWIRE = (
     "QWEN4_QSA_KSPLIT_TRIPWIRE"  # N: eager K-split merge tripwire every N-th QsaShard.mixer call (default 0 = off)
 )

@@ -53,7 +53,7 @@ STREAM_ROWS_OK = (
 
 
 def moe_stream_on() -> bool:
-    """``QWEN4_MOE_STREAM=1`` (default OFF; b2-moeblock's K2 stream experts), read at layer build (never at import: see ``r_mem``)."""
+    """``QWEN4_MOE_STREAM=1`` (default OFF, except B = 4 in the V2 ring round: ``model.apply_lever_defaults``, D-274; b2-moeblock's K2 stream experts), read at layer build (never at import: see ``r_mem``)."""
     return os.environ.get("QWEN4_MOE_STREAM") == "1"
 
 

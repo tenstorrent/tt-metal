@@ -901,7 +901,8 @@ def _clear_levers(monkeypatch):
         "QWEN4_MTP_K",
         "QWEN4_GDN_P3",
         "QWEN4_V2_DEAD_ROWS",
-        "QWEN4_QSA_KSPLIT",
+        *(n for n, _ in M.STACK_LEVERS),
+        M.QSA_LL_LEVER[0],
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -930,7 +931,9 @@ def test_levers_are_off_for_the_raw_options_and_on_through_best(monkeypatch):
         all(_readers().values()) and _readers()["read0"] == 8
     )  # D-162: device-0 reads, full identity check every 8th round
     assert o.v2_dead_rows == "moe"  # GATE_ROWS needs the default dead-row mode
-    assert "QWEN4_QSA_KSPLIT" not in os.environ  # K-split is not bit-identical: stays off
+    assert (
+        "QWEN4_QSA_KSPLIT" not in os.environ
+    )  # K-split is not bit-identical: stays off (D-274 sets it for B = 4 in the V2 ring round only)
 
 
 def test_levers_env_zero_opts_out_and_overrides_win(monkeypatch):
@@ -1100,6 +1103,93 @@ def test_live_lanes_default_is_the_v2_round_at_k1_for_2_to_16(monkeypatch, capsy
     capsys.readouterr()
     M.apply_lever_defaults(4, v2=True)
     assert f"{name}=1" in capsys.readouterr().out  # the startup on-set print
+
+
+def test_stack_default_is_b4_v2_ring_k1_only(monkeypatch, capsys):
+    """D-274: K-split (X = 50) + the K2a stream are ON by default for B = 4 in the V2 ring round at k = 1 (the configuration the GSM8K relative gate covered) and nowhere else: B = 1 / 2 / 8 / 16 / 32, the slice mode
+    (no ring), plain decode and k = 2 | 3 keep them off; an explicit value (0 included) always wins; the readers see the defaults at call time (the modules are imported before they are applied, as in the demo).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit, model_build, moe_front_flag, qsa_flag
+
+    names = [n for n, _ in M.STACK_LEVERS]
+    assert names == ["QWEN4_QSA_KSPLIT", "QWEN4_QSA_KSPLIT_X", "QWEN4_MOE_STREAM"] and M.STACK_LIVE == 4
+    _clear_levers(monkeypatch)
+    assert not (qsa_flag.ksplit_on() or model_build.moe_stream_on())
+    M.apply_lever_defaults(4, v2=True, ring=True)
+    assert [os.environ[n] for n in names] == ["1", "50", "1"]
+    assert qsa_flag.ksplit_on() and ksplit.enabled() and model_build.moe_stream_on() and moe_front_flag.stream_enabled()
+    assert (
+        ksplit.pick_k(4) == 8 and float(os.environ[ksplit.ENV_X]) == 50.0
+    )  # K = 8 from the lane table, X = 50 as gated
+    assert (
+        model_build.stream_rows(M.ModelOptions(live=4, mtp_lanes=True)) == 8
+    )  # the stream path runs rows <= 8: B = 4 at k = 1
+    for kw in (
+        dict(live=1, v2=True, ring=True),
+        dict(live=2, v2=True, ring=True),
+        dict(
+            live=8, v2=True, ring=True
+        ),  # B = 8 / 16: K-split opt-in until their own relative gate, the stream is rows <= 8 only
+        dict(live=16, v2=True, ring=True),
+        dict(live=32, v2=True, ring=True),
+        dict(live=4, v2=True, ring=False),  # slice mode: never gated
+        dict(live=4, v2=False, ring=True),  # plain decode
+        dict(live=4, v2=False, ring=False),
+    ):
+        _clear_levers(monkeypatch)
+        M.apply_lever_defaults(**kw)
+        assert not any(n in os.environ for n in names), kw
+        assert not (qsa_flag.ksplit_on() or model_build.moe_stream_on()), kw
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_MTP_K", "2")  # the k = 2 | 3 rounds were never gated
+    M.apply_lever_defaults(4, v2=True, ring=True)
+    assert not any(n in os.environ for n in names)
+    # the reverse switches: each flag alone, explicit values are kept (X too)
+    for off, kept in (("QWEN4_QSA_KSPLIT", "QWEN4_MOE_STREAM"), ("QWEN4_MOE_STREAM", "QWEN4_QSA_KSPLIT")):
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(off, "0")
+        M.apply_lever_defaults(4, v2=True, ring=True)
+        assert os.environ[off] == "0" and os.environ[kept] == "1"
+        assert qsa_flag.ksplit_on() is (off == "QWEN4_MOE_STREAM") and model_build.moe_stream_on() is (
+            off == "QWEN4_QSA_KSPLIT"
+        )
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_QSA_KSPLIT", "0")
+    monkeypatch.setenv("QWEN4_MOE_STREAM", "0")
+    monkeypatch.setenv("QWEN4_QSA_KSPLIT_X", "40")
+    M.apply_lever_defaults(4, v2=True, ring=True)
+    assert [os.environ[n] for n in names] == ["0", "40", "0"] and not (
+        qsa_flag.ksplit_on() or model_build.moe_stream_on()
+    )
+    # through best(): ring_devices > 1 (the demo's ring options) reaches it, the raw V2 options (no ring) do not
+    _clear_levers(monkeypatch)
+    M.ModelOptions.best(live=4, mtp_lanes=True)
+    assert not any(n in os.environ for n in names)
+    M.ModelOptions.best(live=4, mtp_lanes=True, ring_devices=4)
+    assert [os.environ[n] for n in names] == ["1", "50", "1"]
+    # the startup print: the on-set, and the note with the reverse switches only where the defaults apply
+    for live, ring, noted in ((4, True, True), (8, True, False), (4, False, False)):
+        _clear_levers(monkeypatch)
+        M._PRINTED.clear()
+        capsys.readouterr()
+        M.apply_lever_defaults(live, v2=True, ring=ring)
+        out = capsys.readouterr().out
+        assert (
+            "D-274" in out
+            and "QWEN4_QSA_KSPLIT=0" in out
+            and "QWEN4_MOE_STREAM=0" in out
+            and "QWEN4_STREAM_CACHE=0" in out
+        ) is noted, (live, ring, out)
+        assert ("QWEN4_QSA_KSPLIT=1" in out and "QWEN4_MOE_STREAM=1" in out and "QWEN4_QSA_KSPLIT_X=50" in out) is noted
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_QSA_KSPLIT", "0")
+    M._PRINTED.clear()
+    capsys.readouterr()
+    M.apply_lever_defaults(
+        4, v2=True, ring=True
+    )  # opted out: the note still names the switches, the on-set no longer lists K-split
+    out = capsys.readouterr().out
+    assert "QWEN4_QSA_KSPLIT=0" in out and "QWEN4_QSA_KSPLIT=1" not in out and "QWEN4_MOE_STREAM=1" in out
 
 
 def test_read0_default_on_prints_and_skips_other_k(monkeypatch, capsys):

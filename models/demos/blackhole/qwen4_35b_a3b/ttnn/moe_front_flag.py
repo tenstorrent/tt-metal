@@ -73,10 +73,10 @@ def dead_fold_enabled() -> bool:
 
 
 def stream_enabled() -> bool:
-    """``QWEN4_MOE_STREAM=1`` (default OFF; needs the fused front): the routed experts run as the K2 stream path (``fused/experts_stream/block.py``: gate|up + down on
+    """``QWEN4_MOE_STREAM=1`` (default OFF, except B = 4 in the V2 ring round where ``model.apply_lever_defaults`` sets it, D-274; =0 opts out; needs the fused front): the routed experts run as the K2 stream path (``fused/experts_stream/block.py``: gate|up + down on
     the front's L1 routing shards, the shared partial folded into the down program) instead of moe_compute + tilize + the R1 tail.  Needs ``QWEN4_MOE_STREAM_ROWS``
     = the live rows (k + 1) B and LoFi experts + the R1 trim (like R1).  Only rows <= 8 run the stream path (D-253); rows 16 / 32 keep the stock block (``block_opts``).
-    No default-on before the audit and the in-situ A/B.
+    Default-on only for the gated B = 4 V2 ring round (D-274, GSM8K relative gate PASS); every other batch keeps it off until its own gate.
     """
     on = os.environ.get(ENV_STREAM, "0") == "1"
     if on and not enabled():  # never a silent stock fallback in a measured cell

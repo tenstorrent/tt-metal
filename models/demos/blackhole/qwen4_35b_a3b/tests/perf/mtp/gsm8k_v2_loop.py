@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GSM8K batch loop on the V2 MTP ring (D-254 relative gate; also the final-stack GSM8K regression check).
 
-One process = one build with the flags of ONE arm (the environment decides: nothing exported = the shipped default, ``QWEN4_QSA_KSPLIT=1 QWEN4_QSA_KSPLIT_X=50 QWEN4_MOE_STREAM=1`` = the K-split + K2a stack) that
+One process = one build with the flags of ONE arm (the environment decides: before D-274 nothing exported = the shipped default and ``QWEN4_QSA_KSPLIT=1 QWEN4_QSA_KSPLIT_X=50 QWEN4_MOE_STREAM=1`` = the K-split + K2a stack; since D-274 the stack is the B = 4 default, the OFF arm exports ``QWEN4_QSA_KSPLIT=0 QWEN4_MOE_STREAM=0``) that
 runs a list of equal-length batches of 0-shot GSM8K prompts (``Question: {q}\\nAnswer:``, B = 4 users, 271 generated tokens: the b6 / D-52 protocol) through ``MtpV2Model.generate_mtp`` and dumps the tokens of
 every batch (``<out>/b<k>.json``, written atomically, a re-run skips the dumped batches: resume).  The build is decode_demo's own (``--mtp --ring``): this script only swaps ``MtpV2Model.generate_mtp`` for a loop
 over the batches, so the lever defaults, the ring, the hooks, the traces and the final report are exactly the validated ones.

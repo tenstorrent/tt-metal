@@ -63,7 +63,7 @@ def _live_default() -> int:
 
 
 # D-148: the levers whose ring window (v2_0645, S1) was bit-identical to the plain-ring reference are ON by default through ``ModelOptions.best()`` and the demo (the demo / server path); the raw class
-# defaults, every test and every other script stay OFF.  Each is overridable to 0 by its env var.  K-split (``QWEN4_QSA_KSPLIT``) is NOT in the set: it is not bit-identical.
+# defaults, every test and every other script stay OFF.  Each is overridable to 0 by its env var.  K-split (``QWEN4_QSA_KSPLIT``) is NOT in the set: it is not bit-identical (it is a separate D-274 default at B = 4 in the V2 ring round, ``STACK_LEVERS``).
 LEVER_DEFAULTS = (
     ("QWEN4_GDN_SNAPOUT", "1"),
     ("QWEN4_GDN_COMMIT", "1"),
@@ -93,13 +93,23 @@ V2_ABSORB_LIVE = (2, HC_MAX_LIVE)
 # 2 <= B <= 16 at k = 1: D-85 ABBA B = 4 +168 us (estimate 105, gate 52), B = 8 +111 us (estimate 70, gate 35), tokens equal; at B = 16 every lane is live so the flag changes no program (host test), plain decode has no silicon evidence.
 QSA_LL_LEVER = ("QWEN4_QSA_LIVE_LANES", "1")
 QSA_LL_LIVE = (2, HC_MAX_LIVE)
+# D-274: K-split (K = 8 from the lane table, sink X = 50) + the K2a stream pair (rows <= 8) are ON by default for B = 4 in the V2 ring round at k = 1, the configuration the GSM8K relative gate (D-254; 1319 questions, both arms
+# the same 381 batches) covered: strict +1.14 pt CI [-1.29, +3.57], flexible -0.45 pt CI [-2.58, +1.67], McNemar p 0.39 / 0.72, OFF repeat bit-equal.  Not bit-identical to the old default (the tokens diverge from the stock ones), so the
+# reverse switches are ``QWEN4_QSA_KSPLIT=0`` / ``QWEN4_MOE_STREAM=0`` (an explicit value, 0 included, always wins).  Every other B keeps K-split and the stream OFF (opt-in: B = 8 / 16 need their own relative gate; the stream
+# path runs rows <= 8 only), the slice mode (no ring) and plain decode are untouched, K1 (``QWEN4_QSA_ONE_INDEX``) stays opt-in.  ``QWEN4_STREAM_CACHE`` (default on) is the stream weights' build cache, 0 = the legacy conversion.
+STACK_LEVERS = (("QWEN4_QSA_KSPLIT", "1"), ("QWEN4_QSA_KSPLIT_X", "50"), ("QWEN4_MOE_STREAM", "1"))
+STACK_LIVE = 4
+STACK_NOTE = (
+    "  [D-274: K-split (K = 8, X = 50) + K2a stream experts are ON by default at B = 4 in the V2 ring round (D-254 gate PASS); "
+    "QWEN4_QSA_KSPLIT=0 / QWEN4_MOE_STREAM=0 turn them off, QWEN4_STREAM_CACHE=0 = the legacy stream-weight conversion]"
+)
 _PRINTED: set = set()
 
 
-def apply_lever_defaults(live: int | None = None, v2: bool = False) -> tuple:
+def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool = False) -> tuple:
     """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
     ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  ``v2`` (the MTP V2 round: the demo's ``--mtp`` ring, ``best(mtp_lanes=True)``) also sets ``QWEN4_QSA_LIVE_LANES`` for 2 <= B <= 16 at k = 1 (D-245).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
-    (``QWEN4_GDN_P3=0``: packed taps need it).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
+    (``QWEN4_GDN_P3=0``: packed taps need it).  ``v2`` + ``ring`` (the demo's ``--mtp --ring`` / ``ModelOptions(ring_devices > 1)``) at B = 4, k = 1 also set ``STACK_LEVERS`` (K-split X = 50 + the K2a stream, D-274).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
     """
     env = os.environ
     live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
@@ -116,19 +126,23 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False) -> tuple:
         env.setdefault(*V2_ABSORB_LEVER)
     if v2 and k1 and QSA_LL_LIVE[0] <= live <= QSA_LL_LIVE[1]:
         env.setdefault(*QSA_LL_LEVER)
+    stack = v2 and ring and k1 and live == STACK_LIVE  # D-274: the gated configuration only
+    if stack:
+        for name, value in STACK_LEVERS:
+            env.setdefault(name, value)
     on = tuple(
         f"{n}={env[n]}"
-        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER)
+        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER, *STACK_LEVERS)
         if env.get(n, "0") != "0"
     )
-    key = (live, on)
+    key = (live, on, stack)
     if key not in _PRINTED:
         _PRINTED.add(key)
         note = (
             "  [HC_ABSORB / HC_R_L1: plain decode; on the MTP V2 round they act through QWEN4_V2_ABSORB (default on for 2 <= B <= 16 at k = 1, D-226)]"
             if any(n.startswith("QWEN4_HC_") and n.split("=")[0] in HC_LEVER_NAMES for n in on)
             else ""
-        )
+        ) + (STACK_NOTE if stack else "")
         print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}{note}", flush=True)
     return on
 
@@ -209,7 +223,7 @@ class ModelOptions:
         import os
 
         apply_lever_defaults(
-            kw.get("live"), v2=bool(kw.get("mtp_lanes"))
+            kw.get("live"), v2=bool(kw.get("mtp_lanes")), ring=(kw.get("ring_devices") or 1) > 1
         )  # D-148 / D-151: the bit-identical levers (``LEVER_DEFAULTS``; the HC pair for B <= 16) are on unless their env var says 0
         env = os.environ.get
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
