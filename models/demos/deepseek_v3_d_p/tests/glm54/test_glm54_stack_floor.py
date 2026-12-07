@@ -190,6 +190,7 @@ def cached_reference(tmp_path, monkeypatch):
 def test_reference_cache_misses_then_hits_and_recomputes_a_corrupt_entry(cached_reference, tmp_path):
     assert cached_reference.streams() == 1  # miss: computed and stored
     (entry,) = cached_reference.entries(tmp_path / "cache")
+    assert entry.stat().st_mode & 0o044 == 0o044, f"entry mode {oct(entry.stat().st_mode)}: CI's user cannot read it"
     assert cached_reference.streams() == 1  # hit: loaded, equal to the computed reference
     entry.write_bytes(b"not a torch file")
     assert cached_reference.streams() == 2  # corrupt: computed again and stored again

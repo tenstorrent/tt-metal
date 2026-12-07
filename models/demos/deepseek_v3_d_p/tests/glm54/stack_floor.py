@@ -416,6 +416,7 @@ def stack_reference_streams(config, weights, x: torch.Tensor, chunk: int) -> dic
         tmp = Path(tmp)
         try:
             torch.save({"streams": streams, "digests": {n: _sha256(t) for n, t in streams.items()}}, tmp)
+            os.chmod(tmp, 0o644)  # mkstemp makes it 0600: a pre-filled entry must be readable by CI's user
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
