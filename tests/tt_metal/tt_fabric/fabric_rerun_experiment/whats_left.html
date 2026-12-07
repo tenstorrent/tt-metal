@@ -54,18 +54,48 @@ a{color:var(--acc2)}
 </header>
 
 <section>
-<h2>Progress<small>how much is cleaned up, how much is tested</small></h2>
-<div class="tbl"><table>
-<tr><th>group</th><th>done</th><th>cleaned up (the code)</th><th>tested (the evidence)</th><th>left</th></tr>
-<tr><td>Launcher and rank side</td><td class="num ok">85 %</td><td>PR1 merged (#65121): tt-run, the per-rank wrapper, job stop, host guards, GitHub annotations. PR2 in review (#64546): every MPI wait polled, SIGTERM / excepthook / dead-peer hooks, <code>fail_rank</code> and <code>teardown()</code>, ULFM naming, host checks.</td><td>164 CPU-lane rows on the mock, the SC4 multi-host lane, the P-row litmus; 85 local gap runs.</td><td>land PR2; no collective in close after a failure; a stop is not a failure; the operation-timeout default. 2 wk.</td></tr>
-<tr><td>Fabric teardown: a complete close, on every ending</td><td class="num warn">30 %</td><td>The clean path exists and is right: barrier, command queues, termination word, ERISC return to base, UMD close.</td><td>45 of 45 single-host and 9 of 9 two-host clean reruns with no reset; after every clean close all 320 channels per host read base firmware; the close-stress gtest built (6 cells queued).</td><td>confirm TERMINATED; stop running kernels at close (today they block the close before the routers); verify eth cores at base; close from <code>teardown()</code> on every ending; cold exits. 4 wk.</td></tr>
-<tr><td>Fabric recovery: a dirty device at the next open</td><td class="num warn">40 %</td><td>The open already does most of it: an exit flag to every active Ethernet core, NOC cleared, every core returned to base with a heartbeat wait and held in reset, firmware reloaded, fabric rebuilt with the handshake. 316 of 320 cores per host came back after E1 E5 E6.</td><td>Measured: SIGTERM during init comes back; Ctrl-C with routers running does not (3 chips' cores stuck, "Try resetting the board"). E3 E5 E6 E2 running.</td><td>the termination word and a cross-host order at open (one host resets cores the other still sends into: the same four cores stick every time); the validation tool's forced return-to-base reused for the leftovers; a bounded retry with the stuck cores named. 2.5 wk.</td></tr>
-<tr><td>Dynamic Ethernet link retrain</td><td class="num bad">20 %</td><td>Init-time link health (relaxed mode routes around a missing cable); the validation tool's retrain (port down, barrier, MAC/PCS reinit); Piotr's start-time retrain in draft (#67080 #67092 #67098).</td><td>Measured: no ending touches link training; the links retrain by themselves after a drop; validation absorbs a marginal cable between groups.</td><td>land the start-time retrain; launch-time retry; a dead link ends the job named; the dead-link close cell (S11). 4 wk. Active-time recovery: fabric and ERISC FW teams.</td></tr>
-<tr><td>Blaze</td><td class="num bad">10 %</td><td>The pytest plugin's grace (#7013).</td><td>The H4 passthrough ring arrays ran once; the hang-watcher contract.</td><td>pin bump to PR2; symmetric terminate; socket waits; CLI close; hang watcher; exit codes. 4.5 wk.</td></tr>
-<tr><td>Topology mapper</td><td class="num warn">30 %</td><td>Phase-1 fatal aborts the job under the wrapper; every wait polled; under <code>--job-timeout</code>.</td><td>17 mock cases with log-line injection.</td><td>UNSAT without the wrapper; one clock; MGD hash; three verdicts; the cache. 2.5 wk, mock only.</td></tr>
-<tr><td>Verification</td><td class="num warn">55 %</td><td>The census, the single-host and two-host campaign drivers, the close-stress gtest, the report tooling.</td><td>The two campaigns above; E4 E1 done, E3 E5 E6 E2, S1 S2 S4 and the soak queued.</td><td>rerun the cells after each step lands; the link rows; a nightly galaxy row. 3 wk of galaxy time.</td></tr>
-<tr><th>all together</th><th class="num">≈ 48 %</th><th colspan="2">about 20 engineer-weeks done (PR1, PR2, the open's own recovery, the experiment) against 22 left</th><th>one engineer: 14 wk; two: 9 wk</th></tr>
-</table></div>
+<h2>Progress<small>by layer: how much is done, what is left</small></h2>
+<figure><div class="diagram"><svg viewBox="0 0 1000 400" role="img" aria-label="The stack from the blaze pipeline down to the Ethernet links, each layer with how much is done and what is left">
+<g font-family="IBM Plex Sans, system-ui, sans-serif" font-size="13" fill="currentColor">
+<text x="300" y="18" font-size="11" fill-opacity=".7">done</text><text x="690" y="18" font-size="11" fill-opacity=".7" text-anchor="end">left</text><text x="720" y="18" font-size="11" fill-opacity=".7">what is left</text>
+<rect x="8" y="30" width="984" height="50" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="51" font-weight="600">Blaze pipeline</text><text x="20" y="69" font-size="11.5" fill-opacity=".7">model runs on top</text>
+<rect x="250" y="44" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="44" width="44" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="288" y="59" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">10 %</text>
+<text x="720" y="55" font-size="12">terminate · sockets · CLI close</text><text x="720" y="71" font-size="11" fill-opacity=".7">4.5 wk</text>
+<rect x="8" y="86" width="984" height="50" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="107" font-weight="600">Launcher and rank side</text><text x="20" y="125" font-size="11.5" fill-opacity=".7">tt-run · MPI waits · teardown()</text>
+<rect x="250" y="100" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="100" width="374" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="618" y="115" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">85 %</text>
+<text x="720" y="111" font-size="12">land PR2 · close after a failure</text><text x="720" y="127" font-size="11" fill-opacity=".7">2 wk</text>
+<rect x="8" y="142" width="984" height="50" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="163" font-weight="600">Topology mapper</text><text x="20" y="181" font-size="11.5" fill-opacity=".7">the solve before any device</text>
+<rect x="250" y="156" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="156" width="132" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="376" y="171" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">30 %</text>
+<text x="720" y="167" font-size="12">UNSAT · clock · cache</text><text x="720" y="183" font-size="11" fill-opacity=".7">2.5 wk</text>
+<rect x="8" y="198" width="984" height="50" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="219" font-weight="600">Device close: fabric teardown</text><text x="20" y="237" font-size="11.5" fill-opacity=".7">the clean path, on every ending</text>
+<rect x="250" y="212" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="212" width="132" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="376" y="227" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">30 %</text>
+<text x="720" y="223" font-size="12">TERMINATED · kernels · eth at base · every ending</text><text x="720" y="239" font-size="11" fill-opacity=".7">4 wk</text>
+<rect x="8" y="254" width="984" height="50" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="275" font-weight="600">Device open: fabric recovery</text><text x="20" y="293" font-size="11.5" fill-opacity=".7">a dirty device comes back</text>
+<rect x="250" y="268" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="268" width="176" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="420" y="283" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">40 %</text>
+<text x="720" y="279" font-size="12">unblock · force · retry</text><text x="720" y="295" font-size="11" fill-opacity=".7">2.5 wk</text>
+<rect x="8" y="310" width="984" height="50" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="331" font-weight="600">Ethernet links: retrain</text><text x="20" y="349" font-size="11.5" fill-opacity=".7">the layer teardown never touches</text>
+<rect x="250" y="324" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="324" width="88" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="332" y="339" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">20 %</text>
+<text x="720" y="335" font-size="12">at start · at launch · named</text><text x="720" y="351" font-size="11" fill-opacity=".7">4 wk + ext.</text>
+<rect x="8" y="366" width="984" height="26" rx="6" style="fill:var(--code)"/><text x="20" y="383" font-weight="600">Verification on silicon · 55 %</text><text x="250" y="383" font-size="12">census · drivers · gtest · 2 campaigns done</text><text x="720" y="383" font-size="12">cells again after each step · link rows · CI row · 3 wk</text>
+</g></svg></div><figcaption>Green is done, orange is left. Teardown work sits in the two device layers; the links are their own layer; blaze and the mapper sit above and below. Overall about 48 % (20 engineer-weeks done, 22 left; one engineer 14 wk, two 9 wk).</figcaption></figure>
 </section>
 
 <section>
