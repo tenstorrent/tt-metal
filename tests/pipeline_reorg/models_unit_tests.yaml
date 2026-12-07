@@ -858,7 +858,7 @@
 
 - name: MiniMax-M3 media splice unit tests (1-card)
   cmd: |
-    pytest --timeout 180 models/demos/minimax_m3/tests/unit/test_media_splice_vs_ref.py -k "1x1 or one_batched_fetch or warm_media_reaches_packed_forwards or failed_fetch_frees_the_input"
+    pytest --timeout 180 models/demos/minimax_m3/tests/unit/test_media_splice_vs_ref.py -k "not (2x4 or 8x4)"
   model: minimax-m3
   skus:
     bh_p150:
