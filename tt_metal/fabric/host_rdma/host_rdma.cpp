@@ -215,8 +215,10 @@ HostRdmaService::HostRdmaService(
     const uint32_t routing_table_addr = tt::align(layout_addr_ + sizeof(sabi::Layout), sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_bytes = on_dram ? static_cast<uint32_t>(sizeof(routing_l1_info_t)) : 0;
     const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, sabi::LAYOUT_ALIGNMENT);
-    const uint32_t staging_stride =
-        tt::align(static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()), sabi::LAYOUT_ALIGNMENT);
+    // The kernel pads each slot's header so its payload is PAYLOAD_ALIGNMENT aligned.
+    const uint32_t staging_stride = tt::align(
+        static_cast<uint32_t>(fabric_context.get_fabric_channel_buffer_size_bytes()) + sabi::PAYLOAD_ALIGNMENT,
+        sabi::LAYOUT_ALIGNMENT);
     TT_FATAL(
         staging_addr + sabi::WINDOW * staging_stride <= l1_end,
         "The host_rdma service core's L1 cannot hold {} staging slots of {} B",

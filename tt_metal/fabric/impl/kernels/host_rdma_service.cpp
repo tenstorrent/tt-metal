@@ -22,6 +22,8 @@ namespace {
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
+// Puts each packet's payload on a PAYLOAD_ALIGNMENT boundary of its staging slot.
+constexpr uint32_t HEADER_PAD = (abi::PAYLOAD_ALIGNMENT - HEADER_BYTES % abi::PAYLOAD_ALIGNMENT) % abi::PAYLOAD_ALIGNMENT;
 
 #ifdef COMPILE_FOR_DRISC
 constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::DRAM;
@@ -69,7 +71,9 @@ uint32_t writes_issued = 0;
 uint32_t next_channel = 0;
 
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
-FORCE_INLINE uint32_t staging_of(uint32_t index) { return header->staging_addr + index * header->staging_stride; }
+FORCE_INLINE uint32_t staging_of(uint32_t index) {
+    return header->staging_addr + index * header->staging_stride + HEADER_PAD;
+}
 
 // Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request, so a poll of the
 // request's transaction ID could otherwise see nothing outstanding.
