@@ -17,19 +17,22 @@
 
 using namespace ckernel;
 
+inline bool bcast_col_dest_reuse_valid_shape(const ckernel::TensorShape& tensor_shape)
+{
+    if (tensor_shape.face_r_dim != FACE_R_DIM || tensor_shape.face_c_dim != FACE_C_DIM)
+    {
+        return false;
+    }
+    return (tensor_shape.num_faces_r_dim == 1 && tensor_shape.num_faces_c_dim == 1) ||
+           (tensor_shape.num_faces_r_dim == 1 && tensor_shape.num_faces_c_dim == 2) || (tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 2);
+}
+
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, std::uint32_t num_tiles, MathFidelity math_fidelity>
 inline void bcast_dest_reuse_configure_mop(const std::uint32_t num_faces = 4, const std::uint32_t acc_to_dest = 0)
 {
     static_assert(
         bcast_type == BroadcastType::SCALAR || bcast_type == BroadcastType::COL, "bcast_dest_reuse supports BroadcastType::SCALAR and BroadcastType::COL only");
-    if constexpr (bcast_type == BroadcastType::COL)
-    {
-        LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for BroadcastType::COL");
-    }
-    else
-    {
-        LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    }
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     constexpr bool high_fidelity  = is_high_fidelity(math_fidelity);
     constexpr auto broadcast_type = (bcast_type == BroadcastType::COL) ? p_elwise::SRCB_BCAST_COL : p_elwise::SRCB_BCAST_ALL;
@@ -147,8 +150,7 @@ inline void _llk_math_bcast_dest_reuse_(
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     if constexpr (bcast_type == BroadcastType::COL)
     {
-        LLK_ASSERT(tensor_shape.face_r_dim == FACE_R_DIM, "bcast_dest_reuse with BroadcastType::COL requires 16-row faces");
-        LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for BroadcastType::COL");
+        LLK_ASSERT(bcast_col_dest_reuse_valid_shape(tensor_shape), "bcast_dest_reuse with BroadcastType::COL: unsupported tensor_shape");
     }
     else
     {
@@ -292,8 +294,7 @@ inline void _llk_math_bcast_dest_reuse_init_(const ckernel::TensorShape tensor_s
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     if constexpr (bcast_type == BroadcastType::COL)
     {
-        LLK_ASSERT(tensor_shape.face_r_dim == FACE_R_DIM, "bcast_dest_reuse with BroadcastType::COL requires 16-row faces");
-        LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for BroadcastType::COL");
+        LLK_ASSERT(bcast_col_dest_reuse_valid_shape(tensor_shape), "bcast_dest_reuse with BroadcastType::COL: unsupported tensor_shape");
     }
     else
     {

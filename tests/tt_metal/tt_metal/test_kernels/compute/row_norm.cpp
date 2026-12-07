@@ -19,6 +19,7 @@ void kernel_main() {
     constexpr bool stats_is_fp32 = get_compile_time_arg_val(4) != 0;
     constexpr std::uint32_t inv_width_bits = get_compile_time_arg_val(5);
     constexpr std::uint32_t epsilon_bits = get_compile_time_arg_val(6);
+    constexpr std::uint32_t tile_w = get_compile_time_arg_val(7);
 
     CircularBuffer input(tt::CBIndex::c_0);
     CircularBuffer stats(tt::CBIndex::c_1);
@@ -27,7 +28,7 @@ void kernel_main() {
     compute_kernel_hw_startup(tt::CBIndex::c_0, tt::CBIndex::c_16);
     input.wait_front(num_tiles);
 
-    if constexpr (mode == 0 || mode == 1 || mode == 2) {
+    if constexpr (mode == 0 || mode == 1 || mode == 2 || mode == 4) {
         constexpr std::uint32_t out_tiles = (mode == 1) ? 1u : num_tiles;
         output.reserve_back(out_tiles);
         copy_init(tt::CBIndex::c_0);
@@ -39,9 +40,13 @@ void kernel_main() {
         if constexpr (mode == 0) {
             row_rmsnorm<num_rows, tile_h, num_tiles>(0, inv_width_bits, epsilon_bits);
         } else if constexpr (mode == 1) {
-            row_reduce_scale_add_rsqrt<num_rows, tile_h, num_tiles>(0, inv_width_bits, epsilon_bits);
-        } else {
+            row_reduce_scale_add_rsqrt<num_rows, tile_h, num_tiles, false, true, false, tile_w>(
+                0, inv_width_bits, epsilon_bits);
+        } else if constexpr (mode == 2) {
             row_layernorm<num_rows, tile_h, num_tiles>(0, inv_width_bits, epsilon_bits);
+        } else {
+            constexpr std::uint32_t halves_tile_h = (mode == 4) ? tile_h : 8u;
+            row_rmsnorm_halves<halves_tile_h, num_tiles>(0, inv_width_bits, epsilon_bits);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -50,6 +55,49 @@ void kernel_main() {
         }
         tile_regs_release();
         output.push_back(out_tiles);
+    } else if constexpr (mode == 5) {
+        // K-chunk RMSNorm: pack 3 partial stats through L1 stats CB, sum in two steps, finalize to inv_rms.
+        static_assert(mode != 5 || num_tiles == 3, "K-chunk RMSNorm test expects 3 tiles");
+        row_norm_init();
+        for (std::uint32_t c = 0; c < num_tiles; ++c) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(tt::CBIndex::c_0);
+            copy_init(tt::CBIndex::c_0);
+            copy_tile(tt::CBIndex::c_0, c, 0);
+            row_sum_to_stat<num_rows, tile_h, 1 /* num_tiles */, 0 /* stats_tile */, stats_is_fp32>(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(tt::CBIndex::c_1);
+            stats.reserve_back(1);
+            pack_tile(0, tt::CBIndex::c_1);
+            stats.push_back(1);
+            tile_regs_release();
+        }
+        stats.wait_front(num_tiles);
+        output.reserve_back(1);
+        tile_regs_acquire();
+        reconfig_data_format_srca(tt::CBIndex::c_1);
+        copy_init(tt::CBIndex::c_1);
+        for (std::uint32_t c = 0; c < num_tiles; ++c) {
+            copy_tile(tt::CBIndex::c_1, c, c);
+        }
+        stats.pop_front(num_tiles);
+        row_sum_stats<num_rows, 2 /* num_stats */, 3 /* out_tile */, false /* accumulate */, stats_is_fp32>(0);
+        row_sum_stats<num_rows, 1 /* num_stats */, 1 /* out_tile -> tile 3 */, true /* accumulate */, stats_is_fp32>(2);
+        row_stat_to_rsqrt_row<
+            num_rows,
+            tile_h,
+            3 /* stats_tile */,
+            false /* fast_approx */,
+            true /* scale_sum */,
+            false /* face0_only */,
+            stats_is_fp32>(0, inv_width_bits, epsilon_bits);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(tt::CBIndex::c_16);
+        pack_tile(0, tt::CBIndex::c_16);
+        tile_regs_release();
+        output.push_back(1);
     } else {
         // Wide-row 2-chunk LayerNorm with L1 stats CB pack/reload between every pass.
         static_assert(mode != 3 || num_tiles == 4, "wide-row test expects 4 tiles (2 chunks of 2)");

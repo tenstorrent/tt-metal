@@ -569,13 +569,22 @@ def test_bcast_scalar_dest_reuse_repeat_state():
 
 
 @pytest.mark.parametrize(
-    ("mathop", "math_fidelity", "num_tiles", "num_faces", "dest_sync", "dest_acc"),
+    (
+        "mathop",
+        "math_fidelity",
+        "num_tiles",
+        "tile_h",
+        "tile_w",
+        "dest_sync",
+        "dest_acc",
+    ),
     [
         (
             MathOperation.Elwmul,
             MathFidelity.LoFi,
             4,
-            4,
+            32,
+            32,
             DestSync.Half,
             DestAccumulation.No,
         ),
@@ -583,7 +592,8 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwmul,
             MathFidelity.HiFi4,
             4,
-            4,
+            32,
+            32,
             DestSync.Half,
             DestAccumulation.No,
         ),
@@ -591,7 +601,8 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwmul,
             MathFidelity.HiFi4,
             4,
-            4,
+            32,
+            32,
             DestSync.Half,
             DestAccumulation.Yes,
         ),
@@ -599,7 +610,8 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwmul,
             MathFidelity.LoFi,
             4,
-            2,
+            16,
+            32,
             DestSync.Half,
             DestAccumulation.No,
         ),
@@ -607,15 +619,53 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwmul,
             MathFidelity.HiFi4,
             4,
-            2,
+            16,
+            32,
             DestSync.Half,
+            DestAccumulation.Yes,
+        ),
+        (
+            MathOperation.Elwmul,
+            MathFidelity.LoFi,
+            1,
+            16,
+            16,
+            DestSync.Half,
+            DestAccumulation.No,
+        ),
+        (
+            MathOperation.Elwmul,
+            MathFidelity.LoFi,
+            5,
+            16,
+            16,
+            DestSync.Half,
+            DestAccumulation.No,
+        ),
+        (
+            MathOperation.Elwmul,
+            MathFidelity.HiFi4,
+            5,
+            16,
+            16,
+            DestSync.Half,
+            DestAccumulation.No,
+        ),
+        (
+            MathOperation.Elwmul,
+            MathFidelity.HiFi4,
+            5,
+            16,
+            16,
+            DestSync.Full,
             DestAccumulation.Yes,
         ),
         (
             MathOperation.Elwadd,
             MathFidelity.LoFi,
             4,
-            4,
+            32,
+            32,
             DestSync.Half,
             DestAccumulation.No,
         ),
@@ -623,7 +673,26 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwsub,
             MathFidelity.LoFi,
             4,
+            32,
+            32,
+            DestSync.Half,
+            DestAccumulation.No,
+        ),
+        (
+            MathOperation.Elwadd,
+            MathFidelity.LoFi,
             4,
+            16,
+            16,
+            DestSync.Half,
+            DestAccumulation.No,
+        ),
+        (
+            MathOperation.Elwsub,
+            MathFidelity.LoFi,
+            4,
+            16,
+            16,
             DestSync.Half,
             DestAccumulation.No,
         ),
@@ -631,7 +700,8 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwmul,
             MathFidelity.LoFi,
             16,
-            4,
+            32,
+            32,
             DestSync.Full,
             DestAccumulation.No,
         ),
@@ -639,7 +709,8 @@ def test_bcast_scalar_dest_reuse_repeat_state():
             MathOperation.Elwmul,
             MathFidelity.LoFi,
             16,
-            2,
+            16,
+            32,
             DestSync.Full,
             DestAccumulation.No,
         ),
@@ -649,23 +720,24 @@ def test_bcast_col_dest_reuse(
     mathop,
     math_fidelity,
     num_tiles,
-    num_faces,
+    tile_h,
+    tile_w,
     dest_sync,
     dest_acc,
 ):
-    """BroadcastType::COL dest-reuse across ELWMUL/ELWADD/ELWSUB, 2 & 4 faces, SyncHalf & SyncFull."""
+    """BroadcastType::COL dest-reuse across ELWMUL/ELWADD/ELWSUB, 16x16 / 16x32 / 32x32, SyncHalf & SyncFull."""
     torch.manual_seed(123)
     data_format = (
         DataFormat.Float32 if dest_acc == DestAccumulation.Yes else DataFormat.Float16_b
     )
     torch_dtype = torch.float32 if data_format == DataFormat.Float32 else torch.bfloat16
-    active_h = 16 if num_faces == 2 else 32
-    tile_dims = [active_h, 32]
-    tile_elems = active_h * 32
+    num_faces = (tile_h // 16) * (tile_w // 16)
+    tile_dims = [tile_h, tile_w]
+    tile_elems = tile_h * tile_w
 
-    a_tiles = torch.randn(num_tiles, active_h, 32).to(torch_dtype)
+    a_tiles = torch.randn(num_tiles, tile_h, tile_w).to(torch_dtype)
     col_vec = torch.empty(16).uniform_(0.25, 2.0).to(torch_dtype)
-    b_tile = torch.zeros(active_h, 32, dtype=torch_dtype)
+    b_tile = torch.zeros(tile_h, tile_w, dtype=torch_dtype)
     # Seed col 0 of Face 0 (rows 0..15, col 0); populate other columns with distinct noise.
     b_tile[:16, :] = -9.0
     b_tile[:16, 0] = col_vec
@@ -742,7 +814,7 @@ def test_bcast_col_dest_reuse(
                 tile_dimensions=tile_dims,
                 face_r_dim=16,
             )
-            .reshape(active_h, 32)
+            .reshape(tile_h, tile_w)
             .float()
             for t in range(num_tiles)
         ]
@@ -750,14 +822,14 @@ def test_bcast_col_dest_reuse(
 
     bcast = (
         col_vec.float()
-        .repeat(active_h // 16)
-        .view(1, active_h, 1)
-        .expand(num_tiles, active_h, 32)
+        .repeat(tile_h // 16)
+        .view(1, tile_h, 1)
+        .expand(num_tiles, tile_h, tile_w)
         .reshape(-1)
     )
     a_ref = a_tiles.float().reshape(-1)
     want = _expected(a_ref, bcast, mathop, math_fidelity, data_format).reshape(
-        num_tiles, active_h, 32
+        num_tiles, tile_h, tile_w
     )
 
     if dest_acc == DestAccumulation.Yes:
