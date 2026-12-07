@@ -207,12 +207,14 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   one-switch arm: gains, flicker %, warm seconds (seeds 42, 43; seed 44 is a job's first clip) and its share of O's
   gain, NAMED when at least half.
 - Ladder job 514: 8th of 15 waiting at 04:22 PST (job 504 running).
-- VBench of arm O is being scored (`score1422.sh`; s42 fast done 04:2x PST); `R/vb/scored-all` wakes the task.
+- VBench of arm O is being scored (`score1422.sh`; s42 fast done 04:2x PST); `R/vb/scored-all` wakes nothing alone
+  (probe changed after this note's first version): the rows are read at the next wake, whichever comes first
+  (ladder, bisect or the check-in in `R/log/wake-by`, 06:20 PST 12-07).
 
 ### Next step for a wake (after run 5173)
 
-1. `bash tt-project/t1422/probe1422.sh` names the stage. `scored-all`: read the VBench rows of O beside S, F, 5, 50
-   in `R/TABLE.txt`, `touch R/log/judged-vb`. `post-lad.done`: ladder look and note (see run 5166's list), `touch
+1. `bash tt-project/t1422/probe1422.sh` names the stage. At any wake, if `R/vb/scored-all` exists and `R/log/judged-vb` does not:
+   read the VBench rows of O beside S, F, 5, 50 in `R/TABLE.txt`, `touch R/log/judged-vb`. `post-lad.done`: ladder look and note (see run 5166's list), `touch
    R/log/judged-lad`. `post-bis1.done` / `post-bis2.done`: read the one-switch lines in `R/TABLE.txt`, make sheets
    like `tmp/look_off.sh` for the arm (rows S, arm, O), `touch R/log/judged-bis1` / `judged-bis2`; a switch is named
    only with its warm seconds beside it (follow-up 12782: at least half the gain for under 1.0 s a clip); it lands
