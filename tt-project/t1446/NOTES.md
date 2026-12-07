@@ -1,3 +1,22 @@
+# Addendum 14:10 PST 12-07 (run 5303): read this before the section below
+
+- Seed 42 is read and posted: notes `ROWS flash-cpu luma s42` and `ROWS flash-cpu s42` (1/2, 2/2). Against arm A
+  (task 1445's device clip of the author's branch): P1 PASS (1.02x/0.99x/0.96x), P2 MISS (FF 1.85x, ST 18.8x,
+  LV 11.7x; the difference video shows still edges and sign text shimmering on the device clip only), P3 PASS,
+  first pass 23.1 dB / PCC 0.902. Keys pair-s42 and ref-s42 are in /home/smarton/fasth3/data/t1446/pieces.seen.
+- How a seed is read in three cheap calls: `head -c 9000 $D/read-s<seed>.txt` (pairs1446 writes it: rows, pass
+  lines, first pass, sheets); Read `$D/look-s<seed>/crops-sheet-s<seed>.png`, `stack-ref-s<seed>.png`,
+  `stack-hfa-s<seed>.png`; post `ROWS flash-cpu s<seed>` in two notes under 1,100 characters; add `pair-s<seed>`
+  and `ref-s<seed>` to pieces.seen. The luma rows are in `$D/post-<alias>-s<seed>/dark.txt` (ref and twin).
+- Seed 44: 107 frames on blx04 at 14:06 PST (ref-yyz2-d30u08-s44); its post step and pair read were running.
+  Seed 43 (yyz2-b20u20): 5 of 6 forwards at 13:34 PST.
+- Tracking shot, full size: `bean-s44-124f-track` launched on yyz2-c28u02 at 14:07 PST (raid folder; Quad told;
+  change entry added by gotrack1446.sh). Half size: gotrack-yyz2-b20u20 waits for seed 43's clip on blx04.
+- Left: ROWS s44, s43, luma rows of 44 and 43 beside the twins, the three-seed lines (mean over seeds, hardware,
+  what is not known), VBench lines if scored, the hitch read, box folders and change entries 7905, 7906, 7919 and
+  the tracking entries (a folder stays while a render runs in it), `ttp obligation receipt o569`.
+- Budget: the task had about 59.5 of 70 dollars spent at this hand-off; the 64-dollar line leaves about 4.5.
+
 # task 1446 notes
 
 ## State at 14:05 PST 12-07 (run 5303): read this first
