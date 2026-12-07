@@ -304,3 +304,30 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   post the second half of the switch note, `touch R/log/judged-bis2`, then the final table and answer, the receipt
   for o569 and the hand-off `done` with every cell. At a check-in wake with bis2 still queued: rewrite `wake-by`,
   post `ttp obligation progress o569` (due by 08:45 PST), hand back `waiting`.
+
+### State of run 5218 (08:28 PST 12-07)
+
+- Posted in this run: `ROWS fast-vs-full erosmax speed-defaults` (the bisect), `ROWS fast-vs-full erosmax dip`,
+  `ROWS fast-vs-full erosmax adapters` (from clips on disk, start-picture request, not first+last).
+- Coordinator's decision (08:07 PST): bs (`MINIMAX_H3_SDPA_MM_FIDELITY=hifi2` at load) is the one switch carried
+  forward; no stream candidate (+1.5 s a clip); a candidate for start-picture and text jobs (served two passes:
+  8 LCM small, learned upscaler, 3 LCM full) only with rows on that shape and on a motion scene.
+- My motion-scene chain of before that order (`motion1422.sh`, jobs 574 and 575, first+last shape) was stopped by
+  pid and its two queued jobs cancelled as superseded; `R/log/judged-mot` is touched so the probe ignores it.
+- Driver: case `mo` and shape `t` (text job) added; two-pass tokens `ex4s-10-f8-2p-s<seed>`, `mot-10-f8-2p-s<seed>`.
+- Pass lines T1-T5: `R/RULE-addendum-twopass.txt` (read-only, sha256 cd7915b293aa...; written before any frame).
+- Hedgehog S is not rendered: task 1431's clips of blx04 job 537 (`/home/smarton/fasth3/data/t1431/out/v1t`, same
+  tree 74d30a3909cd, same load switches as my `srv`, same upscaler and start picture), exported with my encode.
+  `tpdip1422.py` reproduces its head dip D: 15 / 0 / 9 px for seeds 44 / 42 / 43.
+- Running: `ttp detach tp1422` = `tp1422.sh`: chain `tpbs` (label bs: hedgehog seeds 44/42/43 + motion seed 44,
+  optional motion 42/43; first job 585) and chain `tpsrv` (label srv: motion S; first submit refused while 12
+  FastH3 jobs wait, the chain retries), then the CPU post step into `R/tp/` and `R/log/mat-tp.done`.
+  Jobs used under my own cap of 12: 9 before + up to 3 here.
+- At the wake (`probe1422.sh` passes on `mat-tp.done`): read `R/tp/ROWS.txt` (from `tpsum1422.py`: same-request
+  check, T1-T5, seconds), look at the diff videos' rows and the 2x crops `R/crops/tp-{fur,sign,eyes,head}-s<seed>.jpg`
+  and `tp-mot-*`, post `ROWS fast-vs-full erosmax sdpa two-pass`, `touch R/log/judged-tp`. A missed line is
+  reported with numbers; the coordinator decides whether it goes to sulphur. If clips are missing (job preempted or
+  out of time), `bash tp1422.sh post` again after more clips exist; a re-run of the chains needs cap room.
+- Left after that: v1n under LightX2V 4 and HyperFlow 8 on the first+last request (a merged-weights build job and
+  a render job per arm; HyperFlow needs task 1123's 62 G hybrid folder again) - a follow-up; the head-move dip line
+  that F misses (5 full-size steps hold it) - the coordinator's call.

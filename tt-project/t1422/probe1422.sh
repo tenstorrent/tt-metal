@@ -15,6 +15,7 @@ for st in bis1 bis2; do
 done
 # (run 5218) the bisect's pick on the motion scene (motion1422.sh): its clips, bgstab rows and crops
 if [ -e "$R/log/mat-mot.done" ] && [ ! -e "$R/log/judged-mot" ]; then echo "t1422: the motion-scene clips of the pick are measured and wait for their look"; exit 0; fi
+if [ -e "$R/log/mat-tp.done" ] && [ ! -e "$R/log/judged-tp" ]; then echo "t1422: the two-pass clips of the pick are measured and wait for their look"; exit 0; fi
 # the VBench rows of arm O (vb/scored-all, judged-vb) wake nothing on their own: they are read at the next wake
 for rc in $T/state/runs/*/postwatch1422.rc; do
   if [ -e "$rc" ] && [ ! -e "$R/log/judged-all" ]; then echo "t1422: the post watch ended (rc $(cat "$rc"))"; exit 0; fi
