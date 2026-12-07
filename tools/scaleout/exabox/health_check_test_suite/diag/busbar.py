@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import sensors
-from .captures import SEL_POWER_RE, _read, capture_events, poll_hsc
+from .captures import SEL_POWER_RE, _read, _sel_since, capture_events, poll_hsc
 from .common import SUITE_DIR, call_hook, kill_process_group, log, run_group
 from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
@@ -505,7 +505,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             False,
             tt_metal,
         )
-        lost, sel0 = _after_step(phase, st.name, missing0, links0, sel0, sys_root)
+        lost, sel0 = _after_step(
+            phase, st.name, missing0, links0, sel0, sys_root, datetime.fromtimestamp(t0, timezone.utc)
+        )
         if lost:
             break
 
@@ -519,7 +521,7 @@ def part_verdict(st, logs_dir: Path, data: dict, why: str, hung=False, link=Fals
         (logs_dir / f"busbar_{st.name}.json").write_text(json.dumps(out) + "\n")
 
 
-def _after_step(phase, step, missing0, links0, sel0, sys_root) -> tuple[bool, list | None]:
+def _after_step(phase, step, missing0, links0, sel0, sys_root, since: datetime) -> tuple[bool, list | None]:
     """Recount, re-read links and SEL: (a chip is gone, so the loads end; the next SEL baseline)."""
     lost = [b for b in recount_chips(sys_root)[1] if b not in missing0]
     if lost:
@@ -532,9 +534,9 @@ def _after_step(phase, step, missing0, links0, sel0, sys_root) -> tuple[bool, li
         _add(phase, BUSBAR_PCIE_LINK, WARN, why, parts=down, ip="pcie")
         links0.update(now)
     sel = sel_power_lines(False)
-    # only power lines the start read did not have: a longer list need not hold a new one, and its last line may be old
+    # new: not in the step's start read, and not dated before the step (a start read can miss an old record)
     old = set(sel0 or [])
-    new = [] if sel0 is None or sel is None else [ln for ln in sel if ln not in old]
+    new = [] if sel0 is None or sel is None else [ln for ln in sel if ln not in old and _sel_since(ln, since)]
     if new:
         why = f"host power event during {step} -> POWER: PSU/feed, see SEL: {'; '.join(new)[:320]}"
         _add(phase, BUSBAR_REBOOT, FAIL, why, ip="other", cause="POWER")

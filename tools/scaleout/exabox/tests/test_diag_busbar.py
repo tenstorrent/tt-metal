@@ -522,20 +522,35 @@ class TestStage(BusbarCase):
         with mock.patch.object(busbar, "_after_step", after):
             return self.run_stage(STEPS)
 
+    # SEL power lines dated long before and long after any step's start
+    OLD_A = "5 | 01/02/2000 | 02:10:18 | Power Supply PSU_Redundancy | Redundancy Lost | Asserted"
+    OLD_B = "7b0 | 01/03/2000 | 19:49:37 | Power Unit PowerState | Power off/down | Deasserted"
+    NEW_C = "7c1 | 01/04/2099 | 11:20:00 | Power Supply PSU1_Input | Power Supply AC lost | Asserted"
+
     def test_a_longer_sel_with_no_new_power_line_is_no_fail(self):
-        a = "5 | 11/14/2026 | 02:10:18 | Power Supply PSU_Redundancy | Redundancy Lost | Asserted"
-        b = "7b0 | 12/02/2026 | 19:49:37 | Power Unit PowerState | Power off/down | Deasserted"
-        _, by = self.run_with_sel([a, b], [a, a, b])  # the list grew, but only by a line the start read had
+        a, c = self.OLD_A, self.NEW_C  # c is dated after the step start, but the start read had it
+        _, by = self.run_with_sel([a, c], [a, a, c])  # the list grew, but only by a line the start read had
+        self.assertNotIn("busbar_reboot", by)
+
+    def test_an_old_record_the_start_read_missed_is_no_fail(self):
+        _, by = self.run_with_sel([self.OLD_A], [self.OLD_A, self.OLD_B])
         self.assertNotIn("busbar_reboot", by)
 
     def test_a_sel_fail_quotes_the_new_line_not_the_last_one(self):
-        a = "5 | 11/14/2026 | 02:10:18 | Power Supply PSU_Redundancy | Redundancy Lost | Asserted"
-        b = "7b0 | 12/02/2026 | 19:49:37 | Power Unit PowerState | Power off/down | Deasserted"
-        c = "7c1 | 12/07/2026 | 11:20:00 | Power Supply PSU1_Input | Power Supply AC lost | Asserted"
+        a, b, c = self.OLD_A, self.OLD_B, self.NEW_C
         _, by = self.run_with_sel([a, b], [a, c, b])
         self.assertEqual(by["busbar_reboot"].status, FAIL)
         self.assertIn(f"see SEL: {c}", by["busbar_reboot"].details)
         self.assertNotIn(b, by["busbar_reboot"].details)
+
+    def test_an_undated_line_is_new_only_if_the_start_read_lacks_it(self):
+        u1 = "1 | Pre-Init | Power Unit PowerState | Power off/down | Asserted"
+        u2 = "2 | Pre-Init | Power Supply PSU1_Input | Power Supply AC lost | Asserted"
+        _, by = self.run_with_sel([u1], [u1])
+        self.assertNotIn("busbar_reboot", by)
+        _, by = self.run_with_sel([u1], [u1, u2])
+        self.assertEqual(by["busbar_reboot"].status, FAIL)
+        self.assertIn(f"see SEL: {u2}", by["busbar_reboot"].details)
 
     def test_sigterm_stops_the_load_cleanly(self):
         self.loads["didt"] = "import time; time.sleep(60)"
