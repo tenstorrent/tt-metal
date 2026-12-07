@@ -127,6 +127,11 @@ class TestTrayPower(SensorCase):
         self.assertAlmostEqual(before.bricks["U3"][0], 12.0)  # mux channel 1 only answers here
         self.assertEqual(before.bricks["U1"], (None, None))
         self.assertEqual(self.fake.mux, 0x00, "the brick mux is written back")
+        self.assertTrue(all(c[:3] == ["sudo", "-n", "ipmitool"] for c in self.fake.calls))
+        tps, rest, causes = self.judge(before)
+        self.assertEqual([c.status for c in tps], [PASS])
+        self.assertEqual(rest["hsc_latch_clear"].status, PASS)
+        self.assertEqual(causes, {})
 
     def test_bricks_are_read_through_a_mux_the_bmc_moves(self):
         """The BMC moves the mux between a select and the read: each read selects its channel again, and an answer
@@ -146,11 +151,6 @@ class TestTrayPower(SensorCase):
         self.assertEqual(before.bricks["U3"], (None, None))
         self.assertEqual(self.fake.brick_reads.count((0xC0, 0x20)), 6 * 4, "6 tries of VOUT_MODE on each channel")
         self.assertEqual(self.fake.mux, 0x00, "the brick mux is written back")
-        self.assertTrue(all(c[:3] == ["sudo", "-n", "ipmitool"] for c in self.fake.calls))
-        tps, rest, causes = self.judge(before)
-        self.assertEqual([c.status for c in tps], [PASS])
-        self.assertEqual(rest["hsc_latch_clear"].status, PASS)
-        self.assertEqual(causes, {})
 
     def test_uv_latch_set_during_the_run_fails_the_tray_then_is_cleared(self):
         before = self.power()
