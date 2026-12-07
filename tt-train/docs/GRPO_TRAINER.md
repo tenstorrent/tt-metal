@@ -97,8 +97,10 @@ Per generation batch the data flows as follows:
 
 1. The rollout batch source yields a `ScoredRolloutBatch`. Its rollout's
    `logprobs` array (`[B, max_completion_length]`) is `pi_old` for the whole
-   batch, as reported by the sampler that generated it; the trainer runs **no**
-   extra forward pass for it, and it stays fixed across `num_iterations` passes.
+   batch, as reported by the sampler that generated it, and it stays fixed across
+   `num_iterations` passes. With `importance_sampling: "ppo-is"` the trainer runs
+   **no** extra forward pass for it. With `"decoupled-tis"` the trainer runs one
+   forward pass with no gradient for each batch (see [Importance sampling](#importance-sampling)).
    Every batch passes `validate_rollout_batch` first: row counts, shape, dtype,
    and finite, non-positive log-probs on every real token.
 2. Group-relative advantages are computed on the host from the batch's rewards.
@@ -109,7 +111,9 @@ Per generation batch the data flows as follows:
    the clipped GRPO surrogate.
 
 **Run mode.** The trainer never calls `train()` / `eval()` on the model; it
-asserts that the model is in train mode before each optimization pass. A sampler
+asserts that the model is in train mode before each optimization pass. Only the
+`decoupled-tis` forward pass for `pi_prox` sets eval mode with
+`ttml.common.utils.run_mode`, which restores train mode after it. A sampler
 that shares the model with the trainer (as `TTMLRolloutSampler` does) must switch
 it to eval mode only for the duration of `generate()` and restore the previous
 mode afterwards — `ttml.common.utils.run_mode` does exactly that.
@@ -118,6 +122,49 @@ After the last optimizer step of each generation batch the trainer calls
 `rollout_batch_source.update_weights(model, step)`. The source decides whether
 that becomes a sampler `update_weights(weights, version=step)`, and returns the
 seconds spent pushing weights (`0.0` when no push was due or no weights moved).
+
+---
+
+## Importance sampling
+
+The rollout sampler and the trainer give different log-probs for the same token at the same weights. They use
+different kernels, precision and layouts. With `ttt_remote_async`, a batch can also come from older weights.
+`importance_sampling` selects how the loss corrects this gap. For background, read the verl page
+[Rollout Correction](https://verl.readthedocs.io/en/latest/algo/rollout_corr.html) and the blog
+[Your Efficient RL Framework Secretly Brings You Off-Policy RL Training](https://fengyao.notion.site/off-policy-rl).
+
+- `pi_rollout`: the log-prob that the sampler returns for the token.
+- `pi_prox`: the trainer's log-prob at the weights it has when the batch arrives, before an optimizer step on it.
+- `pi`: the trainer's log-prob in the forward pass with gradients.
+
+| `importance_sampling` | PPO ratio in the clip | Weight of each token | Extra forward pass | Matched verl preset |
+|---|---|---|---|---|
+| `"ppo-is"` (default) | `pi / pi_rollout` | none | none | `RolloutCorrectionConfig.bypass_ppo_clip()` |
+| `"decoupled-tis"` | `pi / pi_prox` | `min(pi_prox / pi_rollout, tis_cap)`, no gradient | one for each generation batch, no gradient | `RolloutCorrectionConfig.decoupled_token_is(threshold=tis_cap)` |
+
+The trainer computes `pi_prox` once for each generation batch, before the first of the `num_iterations` passes. All
+passes use the same `pi_prox` and the same weights. The trainer keeps only these log-probs, not a copy of the model
+weights. In a sync run, `pi_prox` uses the weights that generated the batch. In an async run, it uses newer weights,
+so the weight also corrects the staleness.
+
+- `"ppo-is"` puts the full gap into the PPO ratio and needs no extra forward pass. When the gap is large, the ratio
+  is not 1 at the first pass. Then the clip removes the gradient of many tokens. verl recommends this mode (bypass
+  mode) when the gap is negligible or when the compute cost is important.
+- `"decoupled-tis"` corrects the two gaps separately. The weight corrects the gap between the sampler and the
+  trainer. The clip limits only the change of the trainer's own policy. At the first pass `pi = pi_prox`, so
+  `clip_frac` is 0. `tis_cap` limits the variance from rare tokens with a large weight. In the blog, this method was
+  better than PPO-IS in its tests, most when the gap was large (FP8 and INT8 rollouts). The cost is one forward pass
+  with no gradient for each generation batch.
+
+`"decoupled-tis"` needs a rollout backend whose sampler is not the trainer's model (`ttt_remote_sync`,
+`ttt_remote_async`). Both methods differ from verl in three points:
+- There is no dual-clip (verl `clip_ratio_c`).
+- `loss_type` sets the token aggregation. verl uses a token mean.
+- The PPO ratio has no ±20 clamp on the log-ratio. verl has this clamp in its code, with no config key. The weight
+  of `"decoupled-tis"` uses the same ±20 clamp as verl.
+
+The metrics `ppo_kl`, `prox_time_s`, `prox_mismatch_mean`, `tis_weight_mean`, `tis_weight_max` and
+`tis_truncated_frac` show the gap and the cost (see [Built-in GRPOMonitor](#built-in-grpomonitor)).
 
 ---
 
@@ -342,6 +389,8 @@ from ttml.trainers import GRPOConfig
 | `epsilon` | `float` | — | `epsilon` | Clipping parameter for the GRPO surrogate loss (analogous to PPO clip range). |
 | `loss_type` | `str` | `"grpo"` | `loss_type` | How the surrogate loss sums the tokens. `"grpo"`: each completion's token sum is divided by its length, then averaged over completions. `"dr_grpo"`: the token sum of all completions is divided by `completions * max_completion_length`. Other TRL values are not supported; TRL's default is `"dapo"`. The advantages subtract the group mean and are not divided by the group std, as TRL `scale_rewards="none"` (TRL's default is `"group"`). |
 | `mask_truncated_completions` | `bool` | `False` | `mask_truncated_completions` | When `True`, a completion that does not end with a stop token (it reached `max_completion_length`) gets no loss. Its reward still counts in the group mean of the advantages. |
+| `importance_sampling` | `str` | `"ppo-is"` | — | `"ppo-is"` or `"decoupled-tis"`; see [Importance sampling](#importance-sampling). TRL has no PPO-IS. TRL's `vllm_importance_sampling_mode="token_truncate"` is `"decoupled-tis"`. TRL's default since v0.26.0 is `"sequence_mask"`, which is neither of the two. |
+| `tis_cap` | `float` | `2.0` | `vllm_importance_sampling_clip_max` | The cap C of the `"decoupled-tis"` weight `min(pi_prox / pi_rollout, C)`. Must be finite and > 0. Checked only with `"decoupled-tis"`. |
 | `prompts_to_train` | `int` | — | *(use `max_steps`)* | Total number of prompts to train on. Unlike TRL which uses `max_steps`, this directly specifies the data budget. Equivalent to `max_steps * (per_device_train_batch_size * num_devices * gradient_accumulation_steps / num_generations)`. **Currently, `prompts_to_train` must be divisible by the generation batch size in prompts (`per_device_train_batch_size * num_devices * gradient_accumulation_steps / num_generations`) to avoid a ragged final batch.** |
 | `temperature` | `float` | — | `temperature` | Sampling temperature for completion generation. |
 | `warmup_steps` | `int` | — | `warmup_steps` | Number of linear learning rate warmup steps. Must be a non-negative int; a fractional warmup ratio is rejected. |
@@ -357,7 +406,7 @@ from ttml.trainers import GRPOConfig
 | `output_dir` | `str` | — | `output_dir` | Directory for logs, metrics CSV, and checkpoints. |
 | `checkpointing` | `bool` | — | *(use `save_steps`)* | Whether to save checkpoints during training. |
 | `checkpoint_interval` | `int` | — | *(use `save_steps`)* | Save a checkpoint every *N* optimizer steps (when `checkpointing=True`). |
-| `logging_steps` | `int` | — | `logging_steps` | Cadence (in optimizer steps) at which the built-in `GRPOMonitor` emits a CSV row / wandb log. All callbacks fire every step; metrics are accumulated every step and emitted every *N* steps as an interval-mean (except `min_completion_len`, `max_completion_len`, `logprob_mismatch_max` and `rollout_staleness_max`, `lr` where minimum, maximum, last value is emitted respectively). Set to `0` or negative to disable emission. |
+| `logging_steps` | `int` | — | `logging_steps` | Cadence (in optimizer steps) at which the built-in `GRPOMonitor` emits a CSV row / wandb log. All callbacks fire every step; metrics are accumulated every step and emitted every *N* steps as an interval-mean (except `min_completion_len`, `max_completion_len`, `logprob_mismatch_max`, `rollout_staleness_max` and `tis_weight_max`, `lr` where minimum, maximum, last value is emitted respectively). Set to `0` or negative to disable emission. |
 | `log_completions` | `bool` | `False` | `log_completions` | When `True`, the built-in [`GRPOMonitor`](#built-in-grpomonitor) prints a sample of `(prompt, completion, reward)` triples every logging step (and, if `report_to == "wandb"`, logs them as a `wandb.Table`). |
 | `num_completions_to_print` | `int` | `0` | `num_completions_to_print` | Upper bound on how many completions per step the monitor prints when `log_completions=True`. `0` disables the sample dump even when `log_completions` is set (a warning is emitted). |
 | `report_to` | `str` | `"none"` | `report_to` | Where the built-in monitor forwards scalar metrics and the optional completions table. Only `"none"` and `"wandb"` are accepted in this framework (TRL takes a list; here it must be a single string). When `"wandb"` is set, the built-in `GRPOMonitor` calls `wandb.init(...)` itself in `on_train_begin` (matching the TRL / `transformers` `WandbCallback` convention); `project` / `entity` / `mode` come from the `WANDB_PROJECT` / `WANDB_ENTITY` / `WANDB_MODE` env vars, and `name` from `run_name` below. If the caller already opened a wandb run before constructing the trainer, the monitor logs into it and leaves its lifecycle alone. |
@@ -530,15 +579,23 @@ stale batches that rank 0 dropped before the step's batch (only
 `ttt_remote_async` drops batches; later mini-epochs report 0);
 `rollout_staleness_mean` / `rollout_staleness_max` are the optimizer steps
 between the policy and that weight version; `logprob_mismatch_mean` /
-`logprob_mismatch_max` are `|log π − log π_old|` over completion tokens;
-`clip_frac` is the fraction of completion tokens whose clipped term is the
-minimum, so they get no gradient.)
+`logprob_mismatch_max` are `|log π − log π_old|` over completion tokens, with the
+sampler's `π_old`; `clip_frac` is the fraction of completion tokens whose clipped
+term is the minimum, so they get no gradient. `clip_frac` uses the `π_old` of the
+PPO ratio, which is `π_prox` with `decoupled-tis`.)
 
 — followed by one `<CallbackClassName>_time_s` column per callback present at
 `on_train_begin` (**excluding `GRPOMonitor` itself**), followed by every extra
 numeric key populated on `trainer.metrics` before the first logging step
 fires. Once the header is on disk the column set is frozen for the rest of
 the run; keys that first appear later are dropped with a one-time warning.
+
+Extra loss columns: `ppo_kl` is the mean of `log π_old − log π` over completion
+tokens, with the `π_old` of the PPO ratio. `prox_time_s` is the time of the
+`π_prox` forward pass (about 0 with `ppo-is`, and 0 in later passes). With
+`decoupled-tis`, `prox_mismatch_mean` is the mean `|log π_prox − log π_rollout|`.
+`tis_weight_mean` and `tis_weight_max` are the mean and max of the token weight.
+`tis_truncated_frac` is the share of tokens whose weight reached `tis_cap`.
 
 Each `<Callback>_time_s` column is the callback's total wall-clock cost for
 the **current** step, accumulated across every hook the trainer fired for
@@ -562,7 +619,7 @@ and pushes every numeric scalar in `trainer.metrics` into constant-memory
 running stats. It only emits a CSV row / wandb log once every `logging_steps`
 steps, at which point each metric is aggregated as the interval-mean over the
 window, then the running stats are cleared. Two policy exceptions apply:
-`min_completion_len`, `max_completion_len`, `logprob_mismatch_max` and `rollout_staleness_max` are emitted as the min / max
+`min_completion_len`, `max_completion_len`, `logprob_mismatch_max`, `rollout_staleness_max` and `tis_weight_max` are emitted as the min / max
 across the window (a mean of per-step mins is meaningless), and `lr` is
 emitted as the current-step value (matching TRL's `_get_learning_rate`).
 Non-numeric payloads (`prompts` / `completions` / `rewards`) always snapshot
@@ -641,7 +698,7 @@ Two contracts are worth calling out:
 | Hook | Signature | When |
 |------|-----------|------|
 | `on_train_begin` | `(trainer)` | Before the first batch. |
-| `on_step_end` | `(trainer, step, **kwargs)` | Every optimizer step (matches the base `TrainerCallback.on_step_end` contract; not gated by `logging_steps`). Keyword args are the current step's `trainer.metrics`: `reward_mean`, `reward_std`, `mean_completion_len`, `min_completion_len`, `max_completion_len`, `lr`, `generation_time_s`, `reward_time_s`, `rollout_wait_s`, `weight_sync_time_s`, `rollouts_dropped`, `rollout_staleness_mean`, `rollout_staleness_max`, `logprob_mismatch_mean`, `logprob_mismatch_max`, `clip_frac`, and one `<CallbackClassName>_time_s` per non-monitor callback (accumulated for the current step across every hook fired so far — a callback later in the list sees the current-step total for every callback before it). `step_time_s` is only present for `GRPOMonitor`, which runs after the timer is sealed; other callbacks see `trainer.metrics` without it. When `log_completions=True`, truncated `prompts` / `completions` / `rewards` lists are also passed. The built-in `GRPOMonitor` accumulates these values across every step and only emits a CSV / wandb row every `logging_steps` steps (see [Built-in GRPOMonitor](#built-in-grpomonitor)). |
+| `on_step_end` | `(trainer, step, **kwargs)` | Every optimizer step (matches the base `TrainerCallback.on_step_end` contract; not gated by `logging_steps`). Keyword args are the current step's `trainer.metrics`: `reward_mean`, `reward_std`, `mean_completion_len`, `min_completion_len`, `max_completion_len`, `lr`, `generation_time_s`, `reward_time_s`, `rollout_wait_s`, `weight_sync_time_s`, `rollouts_dropped`, `rollout_staleness_mean`, `rollout_staleness_max`, `logprob_mismatch_mean`, `logprob_mismatch_max`, `clip_frac`, `ppo_kl`, `prox_time_s` (with `decoupled-tis` also `prox_mismatch_mean` and the `tis_*` metrics), and one `<CallbackClassName>_time_s` per non-monitor callback (accumulated for the current step across every hook fired so far — a callback later in the list sees the current-step total for every callback before it). `step_time_s` is only present for `GRPOMonitor`, which runs after the timer is sealed; other callbacks see `trainer.metrics` without it. When `log_completions=True`, truncated `prompts` / `completions` / `rewards` lists are also passed. The built-in `GRPOMonitor` accumulates these values across every step and only emits a CSV / wandb row every `logging_steps` steps (see [Built-in GRPOMonitor](#built-in-grpomonitor)). |
 | `on_before_optimizer_step` | `(trainer)` | After gradient sync, before gradient clipping and `optimizer.step()`, so callbacks see unclipped gradients. |
 | `on_save` | `(trainer, step, path)` | After a checkpoint is saved. `path` is the checkpoint directory. |
 | `on_train_end` | `(trainer)` | After the final batch. |
