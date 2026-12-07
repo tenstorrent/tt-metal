@@ -241,6 +241,13 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    was not reached, make an isolation test run that path (e.g. force the path at the test's sizes, as FIX.50's
    `*_engine` tests do); never move the change out of sight of the check.
 
+
+**Non-model changes (owner, 2026-12-07, binding).** The branch must stay mainline-able. Do not change anything outside the
+model's folder and its own fork folder (tt_metal/, stock ttnn ops, ttnn core, third_party / submodules, scripts, CMake,
+models/demos/common/) unless the brief names it. Solve it model-side or in the fork first. If a core change is the only
+way, make it minimal, and put a line `NON-MODEL CHANGE: <files>: <what, why, upstream PR or none>` in your report and
+knowledge-use report so the overseer tells the owner.
+
 ## Roles
 
 - **reference**: write the model's standalone CPU reference in `<model_dir>/reference/` against

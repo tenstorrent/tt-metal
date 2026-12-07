@@ -532,6 +532,11 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   new side. A ladder after a pick runs only the cells no run on the same code has measured. Before queueing any
   measurement, list what already ran on the same code and run only the delta (DeepSeek-V4.1, 12-06: IQ.1's A/B
   re-measured the whole 'off' ladder; PL.9 was queued in full although half its cells were measured an hour before).
+- Every non-model change is reported to the owner the same hour (owner, 2026-12-07, binding: "I need this code to be
+  mainline-able, I need to know about any non-model/op change"). A change outside the model's folder and its own fork
+  folder (tt_metal/, stock ttnn ops, ttnn core, third_party / submodules, scripts, CMake, models/demos/common/ glue) is
+  named to the owner in one line (what, why, whether an upstream PR exists) when it lands, and listed in
+  results/NONMODEL_inventory.md. Prefer a model-side or fork-side solution; a core change needs a mainline path.
 - Owner pages state current facts, not history (owner, 2026-12-06, binding; every page: perf, provenance, mainlining;
   put it in every page agent's brief). Before any page update, read the LIVE version with the Artifact tool and build on
   it, never on an older local copy. No task ids, commit shas, env-switch names or run dates in prose; no file:line

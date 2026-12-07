@@ -450,3 +450,5 @@ Open framework items: the A/B 'off' reuse (F-entry + selftest); the resident-run
 - 10:15 SB.1 model load (~10:06): 239 -> 44 GB available with the model held.
 - 10:2x SB.1: no change since 12-04 started the stalls; the per-chunk stall rate was 9-16 % synced every day since 11-22; they became visible when the ladder moved to b2b medians of multi-chunk runs (BB.1 12-06). Today's defaults have the lowest b2b stall rate (9.5 %); the 12-04 host path is 2.2-4.4 ms a chunk slower. Memory pressure does not separate stall runs. DS41-527 contradiction accepted.
 - 10:3x LC.1 gate trimmed to the change (owner: gates sized to the change): 8192 accuracy, packed fast tier, no-rebuild, served isolation; no deep sweep, no ladder (PL.11 follows on this code).
+- 10:45 LC.1 model load (~10:43): 43 GB available (loading / held).
+- 11:1x OWNER (binding): every non-model / non-op change must be known to the owner; the branch must stay mainline-able. Rule in the skill and bringup-engineer.md; inventory agent writing results/NONMODEL_inventory.md (every change vs main outside the model and its forks, origin, still needed, mainline path; PR 67337 on shm tracking).
