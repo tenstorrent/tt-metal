@@ -31,3 +31,56 @@ baselines only), ~2.5 h waiting for the lock.
 ## 2. Served prefill vs the chunked-prefill budget (--max-num-batched-tokens)
 Tool: tools/prefill_budget.{py,sh}. Jobs pfb_8192 (+ served_check), pfb_2048, pfb_4096; max_num_seqs 16, max_model_len
 172032; est ~45 min of board in total.
+
+Result (B=16, 172K, median TTFT; logs /home/ubuntu/bringup/serve_logs/pfb_*):
+
+| budget | 128 | 4K | 32K | 128K | decode stall during a 32K prefill (4 users) |
+|---|---|---|---|---|---|
+| 2048 | 0.478 s | 1.625 s | 11.7 s | 76.8 s | max gap 1.61 s, 12 tokens in 11.9 s |
+| 8192 | 0.477 s | 1.278 s | 5.59 s | 35.0 s | max gap 2.58 s, 6 tokens in 5.6 s; served_check ALL PASS |
+
+There is a fixed ~0.45 s per prefill call. Recommended budget: 8192 (accepted for CI). pfb_4096 was dropped.
+
+## 3. Short-prompt TTFT (CI 128/128: 481 ms; target <= 340 ms at 150 tokens, TPOT unchanged)
+CI sends 128 random tokens through the chat template (+22 tokens), so a request is ~150 tokens, in prefill bucket Sp 512.
+Tool: tools/ttft_short.sh (served, 128 and 150 tokens x10, QWEN4_PREFILL_PROFILE marks). Offline split:
+tools/pf_short_prof.sh.
+
+Breakdown (B=16 server, profiled, ms, at 128 / 150 tokens):
+- prefill call: 472 / 517
+  - GDN x29: 201 / 230
+  - PLE + GDN: 16 / 18
+  - QSA x10: 110 / 123
+  - logits: 14
+  - restore_l1: 110 / 113
+  - park + write_gdn_state + admit + checks: ~17
+- host outside the call: ~13
+- client TTFT: 485 / 531
+
+restore_l1 split (QWEN4_RESTORE_PROF, rprof), ~86 ms in total:
+- rebind_cbs ~72 ms (42 programs' CB descriptors rebuilt)
+- swap_refs ~9 ms
+- place ~4 ms
+- zeros 0.6 ms (so QWEN4_RESTORE_NOZERO is worthless)
+
+The lever counts only if the restore is hidden or shrunk, because CI TPOT includes the first decode step.
+
+Levers:
+
+| lever | measured | status |
+|---|---|---|
+| bk1 (B=1 bucket stack) | restore 78 ms; TTFT 464 / 504 | reference |
+| moe_overlap (ovl) | TTFT 491 / 500 | no gain |
+| moe_dev_plan | one sample 427 ms at 128 tokens; dplan2 pending | open |
+| traced prefill (lever 3) | A's probe: eager vs traced pre-route 2.01 vs 1.72 ms at Sp 512, i.e. at most 15% of device time | dropped |
+| 256 bucket (QWEN4_PF_BUCKET_LIST, 7c1d53e8faa) | estimated −20..30 ms at 150 tokens; warm-up +2-3 s | rel_b256 queued |
+| QSA dense short path (pos0 0, S <= 2048: SDPA is_causal on q/k/v, no mask/select/gathers) | bound from pf_short_prof | open |
+| QWEN4_RESTORE_LAZY_CB=1 (fa972949ebc) | predicted −70 ms (rebind_cbs moves to the next untraced launch, which traced decode never does) | rel_lazy queued with served_check |
+
+Release config (lead, from 2026-12-07 ~19Z):
+- 8 seats, buckets auto, ASYNC_READ, prefix caching
+- max_model_len 262144 (no dram entry for 524288 yet), pool 563200
+- QSA_PF_KV_LATE=1 + QSA_PF_SDPA_PRESCALE=1 (cherry-picked here from long1m)
+
+Jobs: rel_base, rel_prof, rel_b256, rel_dplan, rel_lazy (chain scripts in the speed agent's scratchpad; logs in
+/home/ubuntu/bringup/serve_logs/ttft128_rel_*).
