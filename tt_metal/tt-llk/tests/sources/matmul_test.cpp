@@ -227,7 +227,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #else
                 [[maybe_unused]] constexpr bool matmul_main_math_form = false;
 #endif
-                [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_BLOCK)
+                // the cells that keep main's whole section end: separate post and the base write of the DEST flip (matmul_harness_forms.h)
+                [[maybe_unused]] constexpr bool matmul_main_flip_cell = ckernel::matmul_main_flip(
+                    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_BLOCK_ACC, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, MATMUL_BLOCK_RT, MATMUL_BLOCK_CT,
+                    MATMUL_BLOCK_KT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB);
+#else
+                [[maybe_unused]] constexpr bool matmul_main_flip_cell = false;
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_BLOCK)
+                // the keep rule of the harness (matmul_harness_forms.h matmul_keep_flip_write): the python define is set only where the rule keeps the write (the modules also clear it for the blocks that keep main's form)
+                static_assert(
+                    ckernel::matmul_keep_flip_write(
+                        MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_BLOCK_ACC, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, MATMUL_BLOCK_RT, MATMUL_BLOCK_CT, MATMUL_BLOCK_KT,
+                        MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB) ||
+#ifdef MATMUL_KEEP_FLIP_WRITE
+                        false,
+#else
+                        true,
+#endif
+                    "the python keep_flip_write keeps a write that matmul_keep_flip_write drops");
+                #endif
+                #if defined(MATMUL_KEEP_FLIP_WRITE)
+                    [[maybe_unused]] constexpr bool next_op_sets_base = false;
+#else
+                [[maybe_unused]] constexpr bool next_op_sets_base =
+                    !is_fp32_dest_acc_en && !matmul_main_flip_cell && !matmul_main_math_form;
+#endif
                     _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }

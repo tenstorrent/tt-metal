@@ -353,11 +353,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     DYN_MATMUL(j);
                 }
-#ifdef MATMUL_NEXT_OP_BASE
+                #if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_BLOCK)
+                // the cells that keep main's whole section end: separate post and the base write of the DEST flip (matmul_harness_forms.h)
+                [[maybe_unused]] constexpr bool matmul_main_flip_cell = ckernel::matmul_main_flip(
+                    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_BLOCK_ACC, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, MATMUL_BLOCK_RT, MATMUL_BLOCK_CT,
+                    MATMUL_BLOCK_KT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB);
+                #else
+                [[maybe_unused]] constexpr bool matmul_main_flip_cell = false;
+                #endif
+#if defined(MATMUL_NEXT_OP_BASE)
                     // the test forces the flag (0 or 1) whatever the DEST width, to run both section ends
                     [[maybe_unused]] constexpr bool next_op_sets_base = MATMUL_NEXT_OP_BASE != 0;
+#elif defined(MATMUL_KEEP_FLIP_WRITE)
+                    [[maybe_unused]] constexpr bool next_op_sets_base = false;
 #else
-                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en;
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_flip_cell;
 #endif
                 _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
