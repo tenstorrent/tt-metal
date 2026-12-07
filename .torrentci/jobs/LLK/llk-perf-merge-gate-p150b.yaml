@@ -27,16 +27,11 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: blackhole
-      - name: SPEED_OF_LIGHT
-        value: 'false'
-      - name: LLK_PERF_RUN_TYPES
-        value: L1_TO_L1
-      - name: PIPELINE
-        value: merge_baseline
-      - name: TT_LLK_DISABLE_ASSERTS
-        value: '1'
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
     artifacts:
       publish:
         - name: llk-perf-data-blackhole-1
@@ -90,16 +85,11 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: blackhole
-      - name: SPEED_OF_LIGHT
-        value: 'false'
-      - name: LLK_PERF_RUN_TYPES
-        value: L1_TO_L1
-      - name: PIPELINE
-        value: merge_baseline
-      - name: TT_LLK_DISABLE_ASSERTS
-        value: '1'
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
     artifacts:
       publish:
         - name: llk-perf-data-blackhole-2
@@ -153,16 +143,11 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: blackhole
-      - name: SPEED_OF_LIGHT
-        value: 'false'
-      - name: LLK_PERF_RUN_TYPES
-        value: L1_TO_L1
-      - name: PIPELINE
-        value: merge_baseline
-      - name: TT_LLK_DISABLE_ASSERTS
-        value: '1'
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
     artifacts:
       publish:
         - name: llk-perf-data-blackhole-3
@@ -216,16 +201,11 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: blackhole
-      - name: SPEED_OF_LIGHT
-        value: 'false'
-      - name: LLK_PERF_RUN_TYPES
-        value: L1_TO_L1
-      - name: PIPELINE
-        value: merge_baseline
-      - name: TT_LLK_DISABLE_ASSERTS
-        value: '1'
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
     artifacts:
       publish:
         - name: llk-perf-data-blackhole-4
