@@ -75,3 +75,44 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
   post/ROWS.txt. (4) note `ROWS flash as-is` with seconds, stage split, gap to 8.0 s, host load, du of the data folder,
   and the time the first clip was read. (5) guidance and sampler from the first clip's record into CARD.md.
   (6) o569 progress entry. Port arms S and O: `ttp task FastH3 show 1444` for its head.
+
+## State at 12:49 PST 12-07 (run 5297)
+
+- Chain flashA1 ended clean at 12:26 PST: job 623 failed (exit 7, out of time while writing the leaf), job 632 rendered
+  the 5 clips (warm-up, hedgehog stream request seeds 44, 42, 43, tracking shot seed 44; 6 forwards, 10 s).
+- Notes posted (times as recorded in state/runs/5297/progress.md): `ROWS flash first-clips` 12:30 PST; `ROWS flash as-is`
+  in 3 parts 12:43 PST; its correction 12:45 PST (the note's own text says 12:58 PST: my clock label was wrong).
+  o569 progress entry 12:44 PST: the next one is due by 14:44 PST.
+- Arm A at 6 forwards against served 8 steps, table /home/smarton/fasth3/data/t1445/post/ROWS.txt:
+  hedgehog stream request (3 seeds) holds lines 1, 2, 4, 5, 8 and by eye; small misses on line 3 (held frames 9 % against
+  8 %), line 6 (1.6-1.7 grey levels darker at frames 8, 24, 120) and line 7 (last frame 34.1 against 35.9 dB: an offset
+  of 3.0 grey levels against the last picture, served 1.6; with the offset removed 36.1 against 36.7 dB).
+  Tracking shot seed 44: clear miss on line 8: a one-frame hitch every 24 frames from frame 52 (1.37-1.93 x the median),
+  kept 0.051 against 0.095, swim 1.24 x served.
+- Measured, not posted in a note yet: served's tracking shot has no peak at those frames (half-resolution frame steps at
+  frames 28, 52, ..., 220: served 0.86-1.2 x its median, the same as their neighbours; Flash 1.32-1.93 with neighbours
+  0.9-1.29). Script: /home/smarton/fasth3/data/t1445/scratch/look2.py (look1.py: frame steps and the last-frame offset).
+- Seconds, warm, job 632, host load 86-94: 15.9 and 16.1 s a 10 s stream clip (6 x 2.19 s); gap to 8.0 s 7.9-8.1 s.
+- Shorter grid named in the note (none rendered; the coordinator decides): the author's 4-forward grid on the stream
+  request, seeds 44, 42, 43; then 3 forwards.
+- Scoring: `tt-project/t1445/score1445.sh` runs detached as `score1445` (log and rc in state/runs/5297/score1445.{log,rc}):
+  VBench of the 10 s Flash raw exports and of the served clips of the same requests, logs
+  /home/smarton/fasth3/data/t1445/post/vb/<clip>.<fast|ms>.log (one `VB {json}` line each). A rerun scores only new clips:
+  `ttp detach score1445b --idle-ok "waits on exabox Slurm jobs" -- bash tt-project/t1445/score1445.sh`.
+- Lossless frames: out/flasha1/frames holds only flashA-ex4s-n243-f6-e-s44.yuv. Keep it and its noise record
+  (out/flasha1/noise/flashA-ex4e-n243-s44*) until the Beanfield smoke task has compared (update of 12:10 PST).
+- Sequencer seq1445 (run 5265) goes on by itself: chain flashA2 (job 638, first in blx04's line at 12:48 PST), the
+  `flash twins:` note (marker seq-twins.noted), chain flashA3, then `bash post1445.sh flasha2 flasha3`.
+- Port: task #1444 had named no head at 12:49 PST.
+
+## Next wake (probe: tt-project/t1445/wake1445.sh; it uses markers /home/smarton/fasth3/data/t1445/wake/seen-*)
+1. `touch /home/smarton/fasth3/data/t1445/wake/seen-<a2|a3|seq>` for each stage the probe named, so it waits for the next.
+2. Chain flashA2 ended: check the twins note went out (seq-twins.noted and the notes list); a failed job: last 20 log
+   lines and first error line. Tracking shot seeds 42, 43: `python3 -I scratch/look2.py` on their yuv for the hitch at
+   frames 52, 76, ... (seconds); look at the frames. The sequencer's post step of flasha2 runs only after chain flashA3;
+   `bash tt-project/t1445/post1445.sh flasha2` may run earlier only while no flashA3 job is running on the device.
+3. Post `ROWS flash as-is 3 seeds` (tracking shot seeds 42, 43; start-picture 10 s; the 4 s twins with the 124-frame
+   floor caveat), then `ROWS flash grids` after chain flashA3, each with seconds, the gap to 8.0 s and `du -sh`.
+4. Rerun score1445.sh for the new 10 s clips; read the VB lines (served against A) into the rows.
+5. Delete lossless frames once rows are written (not seed 44's stream clip; the 4 s ones only after task #1446 read them).
+6. `ttp task FastH3 show 1444` (narrow grep) for its head: then arms S and O, fourway-4s, verdict. o569 progress every 2 h.

@@ -1,14 +1,13 @@
 #!/bin/bash
-# Task #1445: read-only wake probe (run from the project root by the daemon). Exit 0 = there is something to read
-# and judge; 1 = not yet (one fixed line).
+# Task #1445 wake probe (read-only, run from the project root): exit 0 when a stage of arm A ended that no run has
+# read yet, 1 while not. A run that read a stage touches /home/smarton/fasth3/data/t1445/wake/seen-<stage>.
 D=/home/smarton/fasth3/tt-metal/tt-project/t1445; R=/home/smarton/fasth3/data/t1445
 RUN=/home/smarton/fasth3/tt-metal/tt-project/state/runs/5265
 ok() { echo "task 1445: $1"; exit 0; }
 ls $D/*.safety_stop > /dev/null 2>&1 && ok "a chain stopped for safety"
-if ls $R/post/clips/flashA-*-raw.mp4 > /dev/null 2>&1 && [ -s $R/post/ROWS.txt ] && { [ -s $D/seq-post-a1.rc ] || [ -s $D/seq-post-a1b.rc ]; }; then
-  ok "the first Flash clips have their rows"
-fi
-[ -e $RUN/seq1445.rc ] && [ -e $RUN/seq1445b.rc ] && ok "both sequencers ended"
-[ "$(date +%s)" -ge 1796684400 ] && ok "time bound 15:00 PST"
-echo "task 1445 waits on blx04 chains flashA1 / flashA1b and the post step of their clips"
+[ -s $D/flashA2.done ] && [ ! -e $R/wake/seen-a2 ] && ok "chain flashA2 ended"
+[ -s $D/flashA3.done ] && [ ! -e $R/wake/seen-a3 ] && ok "chain flashA3 ended"
+[ -e $RUN/seq1445.rc ] && [ ! -e $R/wake/seen-seq ] && ok "the sequencer ended"
+[ "$(date +%s)" -ge "$(cat $R/wake/bound 2>/dev/null || echo 1796683200)" ] && ok "time bound"
+echo "task 1445 waits on blx04 chains flashA2 / flashA3 and the post step of their clips"
 exit 1

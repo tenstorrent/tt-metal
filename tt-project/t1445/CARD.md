@@ -21,6 +21,6 @@
 | forwards | 6 default, 4, 8 | 6; 4 and 8 on seed 44 | none |
 | grid | the three raw grids | the same values (FLASH_SIGMA_GRIDS) | none |
 | shifts | video 12, audio 3 | video 12, audio 3 | none |
-| guidance | CFG 1.0, no negative prompt | to check in the record of the first clip | - |
-| sampler | Euler | the branch's own (to name from its pipeline) | - |
+| guidance | CFG 1.0, no negative prompt | none: the branch's pipeline takes no guidance scale and no negative prompt; one forward a step (6 denoise events for 6 forwards in the record of job 632) | none |
+| sampler | Euler | MiniMaxH3Scheduler.step: Euler, eta 0, on the grid under shift 12 (video) and 3 (audio); endpoint r = 1 - next sigma on every forward. The record's `sigmas` are 1 - shifted sigma at each step start: 0, 0.0173, 0.0854, 0.3252, 0.6148, 0.8409 = the card's 6-forward grid under shift 12 | none |
 | weights | BF16 / INT8 / GGUF | BF16 safetensors, rev 6834923e | INT8 not run: no INT8 path on the device |
