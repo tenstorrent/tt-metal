@@ -54,6 +54,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/compat/pin_compute.hpp"
 #endif
 
 namespace qmk::far {

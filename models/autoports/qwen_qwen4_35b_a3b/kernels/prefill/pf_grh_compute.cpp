@@ -16,6 +16,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/compat/pin_compute.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_grh.hpp"
 
 using namespace pfgh;

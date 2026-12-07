@@ -14,6 +14,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/compat/pin_compute.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/qsa_pf_score.hpp"
 
 using namespace qpf;
