@@ -167,7 +167,7 @@ def _common(fn=None, *, meshes=MESH_PARAMS):
 def _cache_path(mesh_device, weight_cache_path, num_layers=NUM_LAYERS):
     sp, tp = tuple(mesh_device.shape)
     path = weight_cache_path / f"{sp}x{tp}"
-    if (sp, tp) == (4, 4):  # the 4x4 stage's tensorbins, TP on axis 0, where its chunked-prefill tests keep them
+    if (sp, tp) == (4, 4):  # the 4x4 stage's tensorbins, TP on axis 1, where its chunked-prefill tests keep them
         path = cache_root(Path(resolve_checkpoint()), (sp, tp), _placement(mesh_device)[1])
     assert TtKimiK3Transformer.check_cache_complete(
         path,
