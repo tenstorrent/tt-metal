@@ -14,7 +14,7 @@ dit_fsdp=False, yuv420, warmup=False; HyperFlow (8 forwards, the adapter's own g
 num_inference_steps 5, video shift 6) through main's MiniMaxH3TurboPipeline. One clip a job: case ex4's video prompt
 (cases.json), the start picture T1205_FRAME (serving's ex4 start frame, cover-cropped to 1344x768: the picture the
 ltx-rt clips start from), seed 44, T1205_FRAMES frames (243 = 10 s, or 124), 1344x768, sound. The record says whether
-the start noise's sha256 is T1205_NOISE, the ltx-rt clip's of the same frame count (read from its record by runm1205.sh). A transformer with no converted leaf is converted in memory (no large leaf written).
+the start noise's sha256 is T1205_NOISE, the ltx-rt clip's of the same frame count (read from its record by runm1205.sh). A transformer with no converted leaf is converted in memory and then written to its leaf under this tree's own cache folder (task #1419, _save_leaf; T1419_LEAF=0 writes none).
 Kept per clip: frames/<clip>.yuv (lossless yuv420p), frames/<clip>.audio.npy, <clip>.mp4 by main's exporter and
 <clip>.json (written last). runm1205.sh copies it into the main worktree for one broker job and removes it; never on
 a code branch.
@@ -177,13 +177,70 @@ def _load_model(tt_model, *, model_name, subfolder, parallel_config, mesh_shape,
     if kind == "text_encoder" and not on_disk:
         raise RuntimeError(f"T1205 main: no complete text encoder leaf at '{cache_dir}'; this job writes no large leaf")
     t0 = time.perf_counter()
-    logger.info(f"T1205 main load '{subfolder}': {'from its leaf' if on_disk else 'converted in memory, no leaf written'} ({_left():.0f} s left)")
+    leaf = not on_disk and kind == "transformer" and cache_dir is not None and os.environ.get("T1419_LEAF", "1") != "0"
+    logger.info(f"T1205 main load '{subfolder}': {'from its leaf' if on_disk else 'converted in memory, ' + ('its leaf written after' if leaf else 'no leaf written')} ({_left():.0f} s left)")
     out = _orig_load_model(tt_model, **(kw if on_disk else kw | {"create_cache": False}))
     rec = {"kind": "load_model", "subfolder": subfolder, "cache_dir": str(cache_dir), "from_leaf": on_disk, "seconds": round(time.perf_counter() - t0, 1)}
+    if leaf:
+        rec["leaf"] = _save_leaf(tt_model, cache_dir)
     loads.append(rec)
     _append("prep.jsonl", rec)
     logger.info(f"T1205 main load: {json.dumps(rec)}")
+    if leaf and rec["leaf"].get("missing"):
+        raise OutOfTime(f"leaf of '{subfolder}': {rec['leaf']['missing']} of {rec['leaf']['tensors']} tensors still to write; the next job goes on from the files there")
     return out
+
+
+def _leaf_items(module, prefix=""):
+    # the walk of Module.save (layers/module.py): the children first, then the module's own parameters
+    for name, child in module.named_children():
+        yield from _leaf_items(child, f"{prefix}{name}.")
+    for name, parameter in module.named_parameters():
+        yield f"{prefix}{name}.tensorbin", parameter
+
+
+def _leaf_modules(module):
+    yield module
+    for _, child in module.named_children():
+        yield from _leaf_modules(child)
+
+
+def _save_leaf(tt_model, cache_dir):
+    """Task #1419: write the transformer this job converted to its leaf, so the next job loads it in about 100 s and
+    not 380 s (jobs 458 and 460 rendered nothing: the conversion left no time). The files are the ones
+    `tt_model.save(cache_dir)` writes, one tensor at a time under a temp name and then renamed, until 5 s before the
+    deadline: a job that runs out leaves whole files only and the next job writes the rest. The leaf is marked complete
+    only once every tensor is there. The tree's own weights and conversion: nothing of ltx-rt is read."""
+    from models.tt_dit.layers.module import Module
+
+    t0 = time.perf_counter()
+    odd = sorted({type(m).__name__ for m in _leaf_modules(tt_model) if type(m).save is not Module.save})
+    if odd:  # a module with its own save: its files are not ours to name
+        logger.warning(f"T1419 leaf: not written, {odd} save their own way")
+        return {"written": 0, "skipped": "own save: " + ",".join(odd)}
+    d = Path(cache_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    for stale in d.glob(".part-*"):
+        stale.unlink()
+    items = list(_leaf_items(tt_model))
+    wrote = had = size = missing = 0
+    for i, (fname, parameter) in enumerate(items):
+        if (d / fname).is_file():
+            had += 1
+            continue
+        if _left() < 5:
+            missing = sum(1 for f, _ in items[i:] if not (d / f).is_file())
+            break
+        tmp = d / f".part-{fname}"
+        parameter.save(tmp)
+        size += tmp.stat().st_size
+        os.replace(tmp, d / fname)
+        wrote += 1
+    if not missing:
+        cache._mark_cache_complete(d)
+    rec = {"tensors": len(items), "there": had, "written": wrote, "missing": missing, "gb": round(size / 1e9, 2), "seconds": round(time.perf_counter() - t0, 1), "complete": not missing}
+    logger.info(f"T1419 leaf '{d}': {json.dumps(rec)} ({_left():.0f} s left)")
+    return rec
 
 
 # ---- the clips ---------------------------------------------------------------------------------------------------

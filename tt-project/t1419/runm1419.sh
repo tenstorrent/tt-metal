@@ -7,7 +7,8 @@
 #         copy $R/tree-<commit 12> on the main build of worktrees/t1205-main (ef845e9eb28a), at its own defaults.
 # From tt-project/t1205/runm1205.sh. No file of main's is edited: the driver is copied in as an extra test file and
 # removed again. Kernels: $R/jit-main, $R/jit-p (both start empty: no main kernel cache is on this box). #1108's
-# converted leaves are read through links; the HyperFlow transformer has no leaf and is converted in memory each job.
+# converted leaves are read through links; the HyperFlow transformer is converted in memory by the first job of a tree,
+# which writes its leaf to $R/dit_cache-<main|p> (jobs 458 and 460 rendered nothing without it); later jobs load it.
 # Ends by itself before the 600 s job limit.
 # Exit 0 = the clips are there; 7 = out of time, the next job goes on; 3 = an input is missing; else the pytest code.
 set -o pipefail
