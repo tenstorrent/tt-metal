@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
                     "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--cprofile", action="store_true", help="after timing, one run under cProfile: host time per "
+                    "function (is the short prefill host-bound? time blocked in reads / syncs vs dispatch)")  # fmt: skip
     ap.add_argument("--buckets", action="store_true", help="served prefill buckets (gen_core.PREFILL_BUCKETS: Sp)")
     ap.add_argument("--out", default="")
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
@@ -129,6 +131,28 @@ def main():
             print(f"cmp-opt {a.cmp_opt} vs {k}={old}: last-token logits bitwise equal {same} "
                   f"(max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
             print("PASS" if same else "FAIL", flush=True)
+        if a.cprofile:
+            import cProfile
+            import pstats
+
+            cp = cProfile.Profile()
+            t0 = time.time()
+            cp.enable()
+            pf.run(ids[a.ctx :], chunk=a.chunk)
+            cp.disable()
+            ct = time.time() - t0
+            st = pstats.Stats(cp)
+            print(f"cprofile run {ct:.3f} s (wall, profiler on)")
+            # blocked on the device: reads / syncs / topk readbacks (C functions whose names say so)
+            blk = {
+                k: v
+                for k, v in st.stats.items()
+                if any(w in k[2] for w in ("to_torch", "synchronize", "from_device", "read_", "Event", "wait"))
+            }
+            print("cprofile blocked (tottime s): " + ", ".join(f"{k[2]} {v[2]:.3f} x{v[1]}" for k, v in
+                  sorted(blk.items(), key=lambda kv: -kv[1][2])[:8]))  # fmt: skip
+            for key, n in (("tottime", 30), ("cumulative", 40)):
+                st.sort_stats(key).print_stats(n)
         if a.prof:
             pf.prof = True
             pf.prof_t = {}
