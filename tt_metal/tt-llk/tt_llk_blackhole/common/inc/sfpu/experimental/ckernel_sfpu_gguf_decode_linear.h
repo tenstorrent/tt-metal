@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// GGUF SFPU decoders of the linear formats (Q4_*, Q5_*, Q8_0, Q*_K, TQ*, Q1_0, Q2_0): phase 1, the SFPLOADMACRO
+// GGUF SFPU decoders of the linear formats (Q4_*, Q5_*, Q8_0, Q*_K, TQ*, Q1_0, Q2_0, PQ2_0): phase 1, the SFPLOADMACRO
 // bodies with their compile-time issue scheduler, and TQ1_0.
 
 #pragma once
@@ -254,7 +254,7 @@ sfpi_inline void linear_params()
 #pragma GCC unroll 2
     for (int a = 0; a < 2; a++)
     {
-        if constexpr (FMT == TQ2_0 || FMT == Q2_0 || FMT == Q1_0 || FMT == TQ1_0)
+        if constexpr (FMT == TQ2_0 || FMT == Q2_0 || FMT == PQ2_0 || FMT == Q1_0 || FMT == TQ1_0)
         {
             // Row 0: d of columns n0 (low half) and n1 (high half); TQ1_0 row 2: d.
             vUInt r0, r1, r2, r3;
@@ -265,7 +265,7 @@ sfpi_inline void linear_params()
             {
                 vFloat d = b == 0 ? f16_at<0>(dw) : f16_at<1>(dw);
                 vFloat m = 0.0f;
-                if constexpr (FMT == TQ2_0 || FMT == Q2_0 || FMT == TQ1_0)
+                if constexpr (FMT == TQ2_0 || FMT == Q2_0 || FMT == PQ2_0 || FMT == TQ1_0)
                 {
                     m = -d;
                 }

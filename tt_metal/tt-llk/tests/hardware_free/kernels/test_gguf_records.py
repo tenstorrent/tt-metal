@@ -21,8 +21,8 @@ LEVEL_TABLE_BYTES = {
 
 
 def test_formats_from_header():
-    """FORMATS takes its ids and layouts from the header: one entry per format, ids 1 .. 25."""
-    assert sorted(f.id for f in FORMATS.values()) == list(range(1, 26))
+    """FORMATS takes its ids and layouts from the header: one entry per format, ids 1 .. 26."""
+    assert sorted(f.id for f in FORMATS.values()) == list(range(1, 27))
 
 
 @pytest.mark.parametrize("name", list(FORMATS))

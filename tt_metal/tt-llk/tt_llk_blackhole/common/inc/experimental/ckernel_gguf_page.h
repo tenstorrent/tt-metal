@@ -38,6 +38,7 @@ enum Format : std::uint32_t
     Q5_0    = 23,
     Q5_1    = 24,
     TQ1_0   = 25,
+    PQ2_0   = 26,
 };
 
 // A page is one K tile (two for the pair formats, eight for TQ1_0) of a 32-column N tile: a 32-bit tile of 16, 32 or 64
@@ -115,6 +116,7 @@ constexpr PageLayout page_layout(const Format fmt)
         case Q5_0:    return make_layout(2, 2, 1280, 2, 0);
         case Q5_1:    return make_layout(2, 2, 1280, 4, 0);
         case TQ1_0:   return make_layout(8, 8, 1536, 3, 0);
+        case PQ2_0:   return make_layout(4, 1, 256, 1, 0);
     }
     // clang-format on
     return {};
@@ -133,7 +135,7 @@ constexpr std::uint32_t code_lo_bits(const Format fmt)
     {
         return 8;
     }
-    if (fmt == Q3_K || fmt == Q2_K || fmt == TQ2_0 || fmt == Q2_0)
+    if (fmt == Q3_K || fmt == Q2_K || fmt == TQ2_0 || fmt == Q2_0 || fmt == PQ2_0)
     {
         return 2;
     }
