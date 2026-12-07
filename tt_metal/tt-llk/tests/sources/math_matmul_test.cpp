@@ -220,7 +220,11 @@ constexpr bool matmul_row_end_fold_k = false;
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
 // production's section end class (matmul.h matmul_fe_main_section_end), for the keyed and the row MOP cells alike
+#ifdef MATMUL_L1_FUNC
+constexpr bool matmul_dd_l1_acc = true;
+#else
 constexpr bool matmul_dd_l1_acc = false;
+#endif
 constexpr bool matmul_dd_main_end = ckernel::matmul_main_section_end_class(
     MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, THROTTLE_LEVEL, matmul_dd_l1_acc);
 #else
@@ -583,7 +587,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     [[maybe_unused]] constexpr bool matmul_const_count     = false;
     [[maybe_unused]] constexpr std::uint32_t matmul_ntiles = 0;
 #endif
+#ifdef MATMUL_L1_FUNC
+    // packer L1 accumulate: the blocks of a group pack onto the same result tiles, the first writes and the later ones accumulate (as the ttnn bmm kernels spill partials)
+    constexpr std::uint32_t result_block_stride = 0;
+#else
     const std::uint32_t result_block_stride = NUM_TILES_IN_BLOCK;
+#endif
 
     {
 #line 242
@@ -641,6 +650,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_packer_wait_for_math_done_();
                     }
+#ifdef MATMUL_L1_FUNC
+                    reconfigure_packer_l1_acc(block % MATMUL_L1_FUNC == 0 ? 0 : 1);
+#endif
 #if MATMUL_PACK_SHIM
                     matmul_pack_block<matmul_const_count, matmul_ntiles>(DST_INDEX, NUM_TILES_IN_BLOCK);
 #else
@@ -660,6 +672,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
                 }
             }
+#ifdef MATMUL_L1_FUNC
+            reconfigure_packer_l1_acc(0);
+#endif
         }
         PROFILER_SYNC();
     }
