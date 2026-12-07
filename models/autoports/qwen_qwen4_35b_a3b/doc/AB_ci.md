@@ -49,7 +49,14 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 ## CI runs
 | # | run | workflow | builds | outcome | wall | notes |
 |---|---|---|---|---|---|---|
-| 1 | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | am 00903087, tt-metal 5a36e1ea308, tti 59a0a626 | running | | first serve of qwen4-ab in CI |
+| 1 | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | am 00903087, tt-metal 5a36e1ea308, tti 59a0a626 | expected FAIL (tokenizer check, as #3) | | image build 22 min (10:55-11:16Z); left running (not cancelled) |
+| 2 | https://github.com/tenstorrent/agentic-models/actions/runs/47805105661 | evals (GPQA) | same | expected FAIL (as #3) | | |
+| 3 | https://github.com/tenstorrent/agentic-models/actions/runs/47805110711 | agentic (DeepSWE) | same | FAIL at setup 11:36Z | 40 min | runner p04t05; workspace volume; image pull ~4 min; HF download 14.5 min (~114 GB); then run.py: "Pinned checkpoint download failed or is incomplete": setup_host requires tokenizer.json at the top level, Qwen4 has it in tokenizer-compat/. Fixed in tti 35249df4 (metadata checkpoint_tokenizer_file) |
+| 4 | https://github.com/tenstorrent/agentic-models/actions/runs/47812039021 | benchmarks | image ...5a36e1ea-1c0ef11-131639006698784 (docker-image input), am 60dbae10 workflow, tti 35249df4 | running | | persistent-root ~/qwen4-ci-persistent-volume |
+| 5 | https://github.com/tenstorrent/agentic-models/actions/runs/47812043920 | evals (GPQA-198) | same | running | | |
+| 6 | https://github.com/tenstorrent/agentic-models/actions/runs/47812048759 | agentic (DeepSWE-4) | same | running | | |
+
+Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id instead of the impl_name.
 
 ## Release run (how to trigger)
     gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
