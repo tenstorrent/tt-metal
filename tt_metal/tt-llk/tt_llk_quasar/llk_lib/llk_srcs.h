@@ -150,3 +150,25 @@ inline void _llk_unpack_srcs_binary_()
 {
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
 }
+
+/**
+ * @brief Issues only the in0 UNPACR2 of the slice pair that @ref _llk_unpack_srcs_binary_ would unpack.
+ *
+ * Same operands as the MOP's first instruction. Must be followed by @ref _llk_unpack_srcs_binary_in1_ for the
+ * same slice before the next in0, so the unpack thread order matches the MOP.
+ */
+template <std::uint32_t BUF_DESC_ID_0>
+inline void _llk_unpack_srcs_binary_in0_()
+{
+    TTI_UNPACR2_TILE_INC(0b1 /*SrcS tile inc*/, 0b0 /*no L1 inc*/, BUF_DESC_ID_0, 0b0 /*no dvalid*/);
+}
+
+/**
+ * @brief Issues only the in1 UNPACR2 (L1 inc, dvalid) of the slice pair; second half of
+ *        @ref _llk_unpack_srcs_binary_in0_.
+ */
+template <std::uint32_t BUF_DESC_ID_1>
+inline void _llk_unpack_srcs_binary_in1_()
+{
+    TTI_UNPACR2_TILE_INC(0b0 /*no SrcS tile inc*/, 0b1 /*L1 inc*/, BUF_DESC_ID_1, 0b1 /*Set dvalid*/);
+}

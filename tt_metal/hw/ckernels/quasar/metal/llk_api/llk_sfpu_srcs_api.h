@@ -149,9 +149,8 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
     if constexpr (Op::split_release) {
         static_assert(Op::hw_clears_valids, "split_release ops release both SrcS banks with the done bits");
         static_assert(slices >= 2, "the prologue unpacks slices 0 and 1 of tile 0");
-        // Split read-bank release. Slice g's load phase (done=1 on its last SFPLOAD) frees the SrcS read bank, the
-        // unpack of slice g+2 is issued right after it, then the op+store phase runs; the unpack runs two slices
-        // ahead (two banks). g runs over num_tiles * slices.
+        // Split read-bank release: slice g's load phase (done=1 on its last SFPLOAD) frees the SrcS read bank. The in0
+        // unpack of slice g+2 goes before it (the SrcS write waits for the bank), the in1 unpack right after.
         const std::uint32_t total = num_tiles * slices;
 
         // Prologue: slices 0 and 1 of tile 0.
@@ -165,15 +164,19 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
             _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * slices);  // dvalid for SFPU to write
 
             for (std::uint32_t slice = 0; slice < slices; slice++, g++) {
-                Op::load();  // last SFPLOAD has done=1: SrcS read bank released
-                if (g + 2 < total) {
+                const bool unpack_ahead = g + 2 < total;
+                if (unpack_ahead) {
                     if ((g + 2) % slices == 0) {
                         // Slice g+2 is slice 0 of the next tile; follows the last UNPACR2 of the previous tile in
                         // order.
                         TT_SET_SRC_TILE_FACE_ROW_IDX(
                             p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + 2) / slices) * slices);
                     }
-                    _llk_unpack_srcs_binary_();  // slice g+2 into the bank just released
+                    _llk_unpack_srcs_binary_in0_<trisc::BFD_ID_UNP2_SLICE0>();  // slice g+2, bank still held
+                }
+                Op::load();  // last SFPLOAD has done=1: SrcS read bank released
+                if (unpack_ahead) {
+                    _llk_unpack_srcs_binary_in1_<trisc::BFD_ID_UNP2_SLICE1>();  // slice g+2 into the released bank
                 }
                 Op::op_store();  // last SFPSTORE has done=1: SrcS write bank handed to the packer
             }
