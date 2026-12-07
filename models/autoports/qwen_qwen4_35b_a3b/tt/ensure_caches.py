@@ -36,7 +36,9 @@ def ensure_caches(mesh):
 
     root = cache_root()
     if root is None:
-        raise RuntimeError("QWEN4_BUILD_CACHES=1 needs QWEN4_CACHE_ROOT (or QWEN4_CACHE_IN_TT_CACHE_PATH=1 + TT_CACHE_PATH)")
+        raise RuntimeError(
+            "QWEN4_BUILD_CACHES=1 needs QWEN4_CACHE_ROOT (or QWEN4_CACHE_IN_TT_CACHE_PATH=1 + TT_CACHE_PATH)"
+        )
     os.makedirs(root, exist_ok=True)
     logger.info(f"Qwen4 caches: root {root}, checkpoint {CKPT}")
     stop = threading.Event()
@@ -44,8 +46,9 @@ def ensure_caches(mesh):
     hb.start()
     t_all = time.time()
     try:
-        # 1. PLE n-gram table shards (~39 GB; numpy copy of the checkpoint's table)
-        if not os.path.exists(os.path.join(PS.CACHE, "meta.json")):
+        # 1. PLE n-gram table shards (~39 GB; numpy copy of the checkpoint's table), unless QWEN4_PLE_SOURCE=ckpt
+        # (QWEN4_PLE_SOURCE=ckpt: the decode stage reads the checkpoint's table at load; no copy on disk)
+        if PS.ple_source() == "cache" and not os.path.exists(os.path.join(PS.CACHE, "meta.json")):
             from models.autoports.qwen_qwen4_35b_a3b.tools import ple_table_convert
 
             t0 = time.time()
@@ -55,7 +58,8 @@ def ensure_caches(mesh):
         # 2. prefill v0 weights (~36 GB; host-side ttnn tensors; per layer, resumable)
         need = [L for L in range(40) if not os.path.exists(os.path.join(PW.ROOT, f"layer_{L:02d}", "manifest.json"))]
         need_head = not os.path.exists(os.path.join(PW.ROOT, "head", "manifest.json")) or not os.path.exists(
-            os.path.join(PW.ROOT, "head", "embed.pt"))
+            os.path.join(PW.ROOT, "head", "embed.pt")
+        )
         if need or need_head:
             t0 = time.time()
             logger.info(f"Qwen4 caches: building prefill weights in {PW.ROOT} (layers {need}, head {need_head})")
