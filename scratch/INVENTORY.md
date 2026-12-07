@@ -256,7 +256,8 @@ f7838db0744 or 2aa2c934a83 as landed commits were wrong (neither is on ltx-rt) a
 | #858 | 8e6243ba5e24 | 006e48b30d37 | the part review #852 cut |
 | #1071 | a798f72908fa | 9e567e88e474 | its own duplicate implementation (review passed with nothing pushed) |
 
-Left as they are: #840, #977 and #1369 read abandoned, and their code is not on ltx-rt.
+Left as they are: #840 reads abandoned and its record names 5cb1f0c2f2ef, the form its code landed in
+(through #767); #977 and #1369 read abandoned, and their code is not on ltx-rt.
 Class b (reviewed pass, code not on ltx-rt): none, so nothing was landed and no device job ran.
 
 ## Corrections after the self-check (23:25 PST 12-06)

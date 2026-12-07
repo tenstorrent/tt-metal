@@ -44,5 +44,7 @@ See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`
   (#791 138, #900 31, #901 336, #1039 15). Details: scratch/INVENTORY.md, last sections; scratch/percommit.py.
 - Coordinator's decision 23:35 PST: nothing of class c lands, except task #1405 part B (f1bfedcc79a4) if its hold
   no longer stood. It still stands: note ROWS part-b (scratch/note-part-b.txt). No commit, no device job, no push.
-- Nothing landed in this task; no device job ran. The notes branch could not be pushed (leak scan: its git fetch
-  ran past 180 s, twice); it is local, in this worktree.
+- Nothing landed in this task; no device job ran. The notes branch is on origin since 23:50 PST 12-06 (head
+  39b42930ecfd; two earlier tries failed in the leak scan, whose git fetch of main's tip ran past 180 s).
+- Hand-off written 23:55 PST 12-06 (scratch/mkresult.py makes result.json). Nothing is left to do in this task;
+  part B waits for the coordinator's decision.
