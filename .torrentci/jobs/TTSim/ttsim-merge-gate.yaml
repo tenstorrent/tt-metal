@@ -1,0 +1,485 @@
+---
+# Merge Gate simulator legs: Quasar on ttsim (ttsim_merge_gate_tests.yaml) and the
+# ttnn sim_* legs (ttnn_merge_gate_tests.yaml), CPU only. The library comes from the
+# pinned tenstorrent/ttsim release (tt_metal/ttsim-version) through
+# .torrentci/scripts/setup-ttsim.sh. The ttnn legs run the command GitHub runs, from the
+# Release wheel, through .torrentci/scripts/run-ttnn-ttsim.sh. The wheel's dependencies
+# the image lacks install from PyPI, so those jobs declare temporary-direct-egress until
+# the package mirror serves them (tenstorrent/torrentci#2835).
+jobs:
+  - id: ttsim-quasar-cpp-unit-tests
+    name: ttsim Quasar runtime C++ unit tests
+    description: "Run the Merge Gate Quasar runtime C++ unit tests on the ttsim simulator against the Release build"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      - name: ARCH_NAME
+        value: quasar
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /workspace
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: GTEST_OUTPUT
+        value: xml:/workspace/generated/test_reports/
+      - name: TTNN_CONFIG_OVERRIDES
+        value: '{"validate_program_args": true}'
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            # Over the checkout, as GitHub's setup-job does.
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+      - id: unit-tests
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - |
+              f=HostOnlyTest.Bfp8Conversion;
+              f=$f:UnitMeshFixture.InterleavedL1Buffer;
+              f=$f:UnitMeshFixture.UnalignedReadWriteCore;
+              f=$f:QuasarMeshDeviceSingleCardFixture.DmLoopback;
+              f=$f:QuasarMeshDeviceSingleCardFixture.MultiDmAddTwoInts;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarComputeKernelMultipleThreads;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarComputeKernelSingleThread;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarComputeKernelTLS;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarCreateMultipleComputeKernelsSingleCluster;
+              f=$f:QuasarMeshDeviceSingleCardFixture.SingleDmL1Write;
+              f=$f:RISCVAtomicsFixture.TestAtomicAddFetchRISCV;
+              f=$f:RISCVAtomicsFixture.TestAtomicLoadStoreRISCV;
+              ./build/test/tt_metal/unit_tests_legacy --gtest_filter=$f;
+  - id: ttnn-sim-example-wh
+    name: ttnn example tests on ttsim wormhole
+    description: "Run the Merge Gate ttnn example tests leg on the ttsim simulator against the Release wheel"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_wh.so
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh wormhole_b0 './tests/scripts/run_ttnn_examples.sh'
+  - id: ttnn-sim-example-bh
+    name: ttnn example tests on ttsim blackhole
+    description: "Run the Merge Gate ttnn example tests leg on the ttsim simulator against the Release wheel"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_bh.so
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh blackhole './tests/scripts/run_ttnn_examples.sh'
+  - id: ttnn-sim-quasar-resnet50
+    name: ttnn Quasar resnet50 ops smoke on ttsim
+    description: "Run the Merge Gate ttnn quasar resnet50 ops smoke leg on the ttsim simulator against the Release wheel"
+    # The test step's 5 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 15m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 5m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh quasar 'TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape_tiled.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_padded_slice.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reallocate.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_sharded_to_interleaved.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_slice_write.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_tilize.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_memory_config.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_untilize_with_unpadding.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_add.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_linear.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_avg_pool2d.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_global_avgpool.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer3_downsample_split.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer_conv2_modelcfg.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_1x3.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_strided_reduce.py'
+  - id: ttnn-sim-quasar-llama32-1b
+    name: ttnn Quasar llama32 1b graph ops smoke on ttsim
+    description: "Run the Merge Gate ttnn quasar llama32_1b graph ops smoke leg on the ttsim simulator against the Release wheel"
+    # The test step's 5 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 15m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 5m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh quasar 'TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" MESH_DEVICE=N150 pytest --timeout 600 -v -n 0 -m emulator models/experimental/llama32_1b_quasar/tests/graph_ops/'
+  - id: ttnn-sim-quasar-qwen3-vl
+    name: ttnn Quasar qwen3 vl ops smoke on ttsim
+    description: "Run the Merge Gate ttnn quasar qwen3_vl ops smoke leg on the ttsim simulator against the Release wheel"
+    # The test step's 10 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 20m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh quasar 'TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/qwen3_vl_ops/'
+  - id: ttnn-sim-quasar-yolo
+    name: ttnn Quasar yolo ops smoke on ttsim
+    description: "Run the Merge Gate ttnn quasar yolo ops smoke leg on the ttsim simulator against the Release wheel"
+    # The test step's 5 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 15m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: setup-ttsim
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 5m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh quasar 'TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/yolo_ops/ --ignore=models/experimental/ops/quasar/tests/yolo_ops/test_conv2d.py --ignore=models/experimental/ops/quasar/tests/yolo_ops/test_concat.py'
