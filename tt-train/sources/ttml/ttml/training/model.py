@@ -81,7 +81,10 @@ class ModelProvider(Protocol):
     Attributes:
         tokenizer: What the data is tokenized with; None when the model ships none.
         base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``).
-        exports_hf: Whether ``build()`` gives a ``layout``, which the ``peft`` and ``hf`` formats need.
+        exports_hf: Whether ``build()`` gives a ``layout``, which the ``peft`` and ``hf`` formats need. Such a provider
+            also gives, with no device, ``hf_source_dir`` (the HF directory whose config and tokenizer files an ``hf``
+            checkpoint copies) and ``hf_layout(parameter_names)``, which ``ttml.training.export`` writes a ``tt``
+            checkpoint by.
     """
 
     tokenizer: Any
@@ -156,8 +159,8 @@ def runner_overrides(settings: ModelSettings) -> dict:
 class HfModelProvider:
     """``hf``: a HuggingFace checkpoint, a local directory or a hub id (``name``, at ``revision``), built with
     ``ttml.models.from_hf`` by the implementation ``model_type`` names (by default the checkpoint's), with
-    ``runner_type``. Its checks (``check_hf``: the model type, the tensors, the TP split, the LoRA targets) run before
-    a device opens. It takes no ``options``."""
+    ``runner_type``, sharded as it is built under FSDP. Its checks (``check_hf``: the model type, the tensors, the TP
+    split, the LoRA targets) run before a device opens. It takes no ``options``."""
 
     exports_hf = True
 
@@ -187,6 +190,16 @@ class HfModelProvider:
         self.tokenizer = hf_tokenizer(self.directory)
         self.base_model = settings.name
 
+    @property
+    def hf_source_dir(self) -> str:
+        return self.directory
+
+    def hf_layout(self, parameter_names: Any) -> Mapping[str, Any]:
+        """The HF layout of the model's parameters named, from its config, with no device."""
+        from ttml.models import hf_architecture
+
+        return hf_architecture(self.spec.model_type).layout(self.spec.config, parameter_names)
+
     def build(self) -> BuiltModel:
         from ttml.models import from_hf
 
@@ -196,6 +209,7 @@ class HfModelProvider:
             tp_strategy=self.mesh.tp_strategy,
             lora=self.lora,
             model_type=self.settings.model_type,
+            fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None,
             **self.overrides,
         )
         return BuiltModel(built.model, built.base, built.layout, hf_source_dir=self.directory)

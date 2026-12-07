@@ -24,7 +24,7 @@
       model_type: llama           # the registered implementation that builds the model; by default the checkpoint's
       runner_type: default        # memory_efficient: gradient checkpointing
       max_sequence_length: 64
-    device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_tp: false}
+    device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_fsdp: false, enable_tp: false}
 
 ``training_config`` and ``device_config`` mean what they mean to every tool that reads them, defaults included:
 ``TrainingConfig`` and ``DeviceConfig`` read them. As in GRPO, the architecture comes from the model's HuggingFace
@@ -246,20 +246,21 @@ def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
 
 
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
-    """``device_config``, read with ``ttml.common.config.DeviceConfig``. The parallelism ttml.training doesn't run yet
-    is refused here, before a device opens."""
+    """``device_config``, read with ``ttml.common.config.DeviceConfig``: data parallel (``enable_ddp``) or FSDP
+    (``enable_fsdp``, with ``fsdp_replicate_params``), each with tensor parallel (``enable_tp``) or not. The parallelism
+    ttml.training doesn't run yet is refused here, before a device opens."""
     from ttml.common.config import DeviceConfig
 
     device = DeviceConfig(dict(yaml_config))
     refused = {
-        "device_config.enable_fsdp": device.enable_fsdp,
+        "device_config.enable_ddp with enable_fsdp (HSDP)": device.enable_ddp and device.enable_fsdp,
         "device_config.enable_cp": device.enable_cp,
         "device_config.enable_sp": device.enable_sp,
         "device_config.moe_axis": device.moe_axis >= 0,
         "training_config.multihost_config": _multihost_enabled(yaml_config),
     }
     if on := [key for key, value in refused.items() if value]:
-        raise ValueError(f"ttml.training doesn't run {', '.join(on)} yet: train on a data- or tensor-parallel mesh")
+        raise ValueError(f"ttml.training doesn't run {', '.join(on)} yet")
     shape = device.mesh_shape
     if not isinstance(shape, (list, tuple)) or len(shape) != 2:
         raise ValueError(f"device_config.mesh_shape must be two sizes, got {shape!r}")

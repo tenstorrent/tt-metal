@@ -13,7 +13,8 @@ adapter per projection on a fused layer, as PEFT has it.
 
 ``check_hf`` runs every check that needs no device (a supported model type, a valid config, every tensor present with
 the shape the config implies, LoRA targets the model has), so a job fails on a bad request before it opens a device.
-``from_hf`` runs them and builds the model.
+``from_hf`` runs them and builds the model; with ``fsdp=`` it shards the model over the mesh's ``"fsdp"`` axis as it
+builds it, so no device ever holds the whole model.
 
     spec = ttml.models.check_hf(path, max_sequence_length=1024, lora=ttml.models.HfLora(("q_proj", "v_proj")))
     built = ttml.models.from_hf(path, max_sequence_length=1024, lora=...)   # after opening the device
@@ -28,9 +29,9 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
-from .hf_layout import HfCheckpoint, HfTensors, load_hf
+from .hf_layout import HfCheckpoint, HfTensors, LoadResult, assemble_hf_tensors, load_hf
 
 _DEEPSEEK = ("deepseek_v3", "deepseek_v2", "deepseek")
 
@@ -241,14 +242,22 @@ def from_hf(
     tp_strategy: Any = None,
     lora: HfLora | None = None,
     model_type: str | None = None,
+    fsdp: Sequence[str] | None = None,
     **overrides: Any,
 ) -> HfModel:
     """Build the ttml model the HF checkpoint at *hf_dir* describes, load its weights, and wrap it with LoRA
     adapters on *lora*'s targets (all base weights frozen). Runs ``check_hf`` first; needs an open device. Every
     parameter of the base model must come from the checkpoint: a load that would leave one at its initial value
-    raises ``RuntimeError``. *model_type* picks the registered architecture that builds it, as in ``check_hf``."""
+    raises ``RuntimeError``. *model_type* picks the registered architecture that builds it, as in ``check_hf``.
+
+    *fsdp*, the patterns of parameters to keep replicated (``fully_shard``'s ``replicate``), shards the model over the
+    open mesh's ``"fsdp"`` axis, as ``train.py`` does: it is built as metadata, each block and then the model are
+    ``fully_shard``ed, its parameters are allocated already sharded, and each weight is written into its shards from
+    the checkpoint (``ttml.distributed_checkpointing.assign_canonical``). LoRA isn't supported with it yet."""
     from ttml.modules import LoraModel
 
+    if fsdp is not None and lora is not None:
+        raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
     spec = check_hf(
         hf_dir,
         max_sequence_length=max_sequence_length,
@@ -260,11 +269,15 @@ def from_hf(
     architecture = _ARCHITECTURES[spec.model_type]
     if tp_strategy is not None and architecture.check_tensor_parallel is not None:
         spec = replace(spec, config=replace(spec.config, tp_strategy=tp_strategy))
-    base = architecture.model(spec.config)
-    if architecture.load is not None:
-        loaded = architecture.load(base, hf_dir, spec.config)
+    if fsdp is not None:
+        base = _sharded(architecture, spec.config, fsdp)
+        loaded = _load_into_shards(base, architecture.layout(spec.config, base.parameters()), hf_dir)
     else:
-        loaded = load_hf(base, architecture.layout(spec.config, base.parameters()), hf_dir)
+        base = architecture.model(spec.config)
+        if architecture.load is not None:
+            loaded = architecture.load(base, hf_dir, spec.config)
+        else:
+            loaded = load_hf(base, architecture.layout(spec.config, base.parameters()), hf_dir)
     if loaded.left_at_init:
         names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
         raise RuntimeError(
@@ -274,6 +287,38 @@ def from_hf(
     spec = replace(spec, layout=architecture.layout(spec.config, base.parameters()))
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
+
+
+def _sharded(architecture: HfArchitecture, config: Any, replicate: Sequence[str]) -> Any:
+    """The model, its parameters allocated already sharded over the ``"fsdp"`` axis: built as metadata, each block
+    (``model.blocks``, when it has them) and then the model ``fully_shard``ed, then materialized."""
+    import ttml
+
+    with ttml.lazy_init():
+        model = architecture.model(config)
+    for block in getattr(model, "blocks", ()):
+        ttml.fsdp.fully_shard(block, replicate=list(replicate))
+    ttml.fsdp.fully_shard(model, replicate=list(replicate))
+    ttml.materialize_module(model)
+    return model
+
+
+def _load_into_shards(model: Any, layout: Mapping[str, HfTensors], hf_dir: str | os.PathLike) -> LoadResult:
+    """Write each weight of the checkpoint into *model*'s parameters as they are laid out, whatever their sharding: a
+    parameter's HF tensors assembled are its canonical array, which ``assign_canonical`` distributes. One weight is on
+    the host at a time. ``check_hf`` has checked every tensor's presence and shape."""
+    from ttml.distributed_checkpointing import assign_canonical
+
+    with HfCheckpoint(hf_dir) as checkpoint:
+        used: set[str] = set()
+        for name, held in layout.items():
+            values = {tensor.name: checkpoint[tensor.name] for tensor in held.tensors}
+            used.update(values)
+            assign_canonical(model, {name: assemble_hf_tensors(values, held)})
+        unused = tuple(sorted(checkpoint.names - used))
+    return LoadResult(
+        loaded=tuple(layout), left_at_init=tuple(sorted(set(model.parameters()) - set(layout))), unused=unused
+    )
 
 
 # ── The built-in architectures ──
