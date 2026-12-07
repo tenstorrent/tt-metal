@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Uploads a tensor file to every device of the system mesh, one slice per device, the way ttnn.load_tensor does, and
+// Uploads a tensor file to every device of the system mesh, one slice per device, the way load_tensor does, and
 // compares ways of getting the file's bytes to the devices:
 //   mmap     map the file fresh, copy-path write of each slice, unmap (what load_tensor does today)
 //   anon     the file already sits in anonymous memory, copy-path write (upper bound for the copy path)
