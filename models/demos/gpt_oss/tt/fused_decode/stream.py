@@ -935,7 +935,7 @@ class LinearStream(_BankStreamOp):
             assert (M > 1) == rope_kv.rows_mode, "multi-row QKV takes QKVRopeCache.rows (cos / sin tables)"
             order = qkv_column_order(self.n_tiles, self.heads[0], self.banks)
             # scratch + this core's cache tiles (multi-row: 3 scratch pages, up to two tiles per K / V column)
-            kv_pages = 1 + self.cols if M == 1 else 3 + 2 * self.cols
+            kv_pages = 1 + self.cols if M == 1 else 3 + 2 * rope_kv.users * self.cols
             cbs += [
                 self._cb(cb_y, ttnn.bfloat16, TINY_BYTES * M, 2, tiny=True, rows=M),
                 self._cb(cb_rot, ttnn.bfloat8_b, BFP8_TILE_BYTES, 2),
@@ -992,6 +992,9 @@ class LinearStream(_BankStreamOp):
             for core, bank, r, vc in self.assignments:
                 compute_rt[core.x][core.y] = self._slot_columns(bank, r, order)
             defines = [("QKV_ROPE_KV", "1")] + ([("QKV_ROPE_EXACT_LITE", "1")] if QKV_ROPE_EXACT_LITE else [])
+            if rope_kv.users > 1:  # users side by side, each with its own page-table row (QKVRopeCache.rows users)
+                assert rope_kv.paged and M % rope_kv.users == 0
+                defines += [("KV_USERS", str(rope_kv.users)), ("KV_PT_ROW", str(rope_kv.pt_row_bytes))]
         if M > 1:
             defines = (defines or []) + [("ROWS", str(M))]
         if self.gather_split:
@@ -1096,6 +1099,7 @@ class QKVRopeCache:
 
     def __init__(self, rot, cos, sin, pos, page_table, k_cache, v_cache):
         self.rows_mode = False
+        self.users = 1
         self.paged = page_table is not None
         self.num_kv_heads, self.block_size = k_cache.shape[1], k_cache.shape[2]
         # Unpaged: the page-table accessor slot holds the position tensor (never read).
@@ -1111,12 +1115,17 @@ class QKVRopeCache:
         return [t.buffer_address() for t in self.io]
 
     @classmethod
-    def rows(cls, rot, cos_table, sin_table, pos, page_table, k_cache, v_cache):
+    def rows(cls, rot, cos_table, sin_table, pos, page_table, k_cache, v_cache, users=1):
         """Multi-row QKV (LinearStream rows = M, one user, DFlash verify): pos is the [M] INT32 position tensor of the
         rows (consecutive); cos_table / sin_table the row-major [.., positions, head_dim] BF16 RoPE tables (one page per
-        position, RotarySetup.cos_matrix / sin_matrix)."""
+        position, RotarySetup.cos_matrix / sin_matrix). users > 1: the rows are users side by side (row r is user
+        r // (M / users)'s), each user's rows consecutive, and row u of page_table is user u's (DFlash two-user
+        verify)."""
         obj = cls(rot, cos_table, sin_table, pos, page_table, k_cache, v_cache)
         obj.rows_mode = True
+        obj.users = users
+        if users > 1:
+            obj.pt_row_bytes = page_table.shape[-1] * 4
         return obj
 
 

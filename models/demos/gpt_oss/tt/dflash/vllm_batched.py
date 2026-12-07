@@ -64,6 +64,9 @@ SEL = os.environ.get("DFLASH_TAP_SEL", "1") == "1"
 SEL_WARM = int(os.environ.get("DFLASH_SEL_WARM", "16384"))
 # batch-1 rounds from the inputs the previous round's verify pass wrote on the device skip the host writes of them
 B1_DEVIN = os.environ.get("DFLASH_B1_DEVIN", "1") == "1"
+# exactly 2 live requests: one round advances both (dflash/two_user.py: both users' drafts, then one 8-row verify pass of
+# their [last, 3 drafts] blocks) instead of alternating them on the batch-1 runner. Off by default (not yet validated)
+B2 = os.environ.get("DFLASH_B2", "0") == "1"
 # the KV cache's token budget over all users (the plugin's default is one 131K user, ~14 users at 8K + 1K: the rest
 # queue for blocks and wait seconds for their first token)
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
@@ -125,6 +128,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._stale = False
         self._fresh = set()  # slots prefilled since the round queued ahead was launched
         self._b1 = None  # the batch-1 runner (B1)
+        self._b2 = None  # the two-user runner on the batch-1 runner (B2)
+        self._b2_tables = None  # (target rows, drafter rings) last uploaded to it
         self._b1_dt = None  # the drafter cache the batch-1 drafter's page table points at
         self._b1_pt = None  # the target page table row last copied into the batch-1 verify pass
         # (row, token, position) the batch-1 runner's last queued round wrote on the device as its next round's inputs,
@@ -240,6 +245,23 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b1.compile()
         ttnn.synchronize_device(model.mesh_device)
         low("the batch-1 compile pass")
+        if B2:
+            from .two_user import TwoUserRunner
+
+            self._b2 = TwoUserRunner(self._b1)
+            self._seed_b2()
+            self._b2.round_pass()  # (compiles it, allocates its lazily built buffers before any capture)
+            ttnn.synchronize_device(model.mesh_device)
+            low("the two-user runner")
+
+    def _seed_b2(self):
+        """Two-user round inputs at position 0 on vLLM's null KV block and the spare drafter cache."""
+        zero = torch.zeros(self._dflash_pt_width, dtype=torch.int32)
+        self._b2_tables = None
+        self._b2.set_target_tables([zero, zero])
+        self._b2.set_draft_tables([self._spare, self._spare])
+        mask = int(self._b1.draft.mask_token_id)
+        self._b2.set_round([mask, mask], [0, 0])
 
     def _seed_b1(self):
         """Batch-1 round inputs at position 0 on vLLM's null KV block (an eager pass then writes nothing live)."""
@@ -283,6 +305,9 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if self._b1 is not None:
             self._b1.capture_traces()
             self._b1_dev = None  # (the capture's eager passes moved the inputs)
+        if self._b2 is not None:
+            self._seed_b2()
+            self._b2.capture()
 
     def warmup_model_decode(self, *args, enable_trace=True, **kwargs):
         if MAX_USERS < USERS:
@@ -318,6 +343,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         """Queue one traced round and non-blocking reads of its ids. rows: {row: (anchor token, anchor position)} of
         the live rows (the inputs are written from the host: the round does not depend on the device's own next
         inputs, so any other round may run in between)."""
+        if self._b2 is not None and len(rows) == 2:
+            return self._launch_b2(rows)
         if self._b1 is not None and len(rows) <= B1_ROWS:
             subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
             return dict(rows=dict(rows), subs=subs, event=subs[-1][2], users=1, b1=True)
@@ -361,12 +388,50 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             host, event = r.verify.result.cpu(), None
         return u, host, event, self._b1_seq
 
+    def _launch_b2(self, rows):
+        """Queue one two-user round of the 2 live rows (inputs from the host)."""
+        b2 = self._b2
+        us = sorted(rows)
+        tables = ([self._pt[u].clone() for u in us], [self._phys[u] for u in us])
+        old = self._b2_tables
+        if old is None or any(not torch.equal(a, b) for a, b in zip(tables[0], old[0])):
+            b2.set_target_tables(tables[0])
+        if old is None or tables[1] != old[1]:
+            b2.set_draft_tables(tables[1])
+        self._b2_tables = tables
+        b2.set_round([int(rows[u][0]) for u in us], [int(rows[u][1]) for u in us])
+        self._b1_dev = None
+        self._bstats["rounds"] += 1
+        self._bstats.setdefault("lane_rounds", {}).setdefault(2, 0)
+        self._bstats["lane_rounds"][2] += 1
+        mesh = self._b1.model.mesh_device
+        if b2.trace is not None:
+            ttnn.execute_trace(mesh, b2.trace, cq_id=0, blocking=False)
+            host, event = b2.v2.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
+        else:  # (before the warmup's capture)
+            b2.round_pass()
+            host, event = b2.v2.result.cpu(), None
+        return dict(rows=dict(rows), host=host, event=event, users=2, b2=us)
+
     def _collect(self, pending):
         """{row: RetainedProposal} of a launched round."""
         t = time.perf_counter()
         if pending["event"] is not None:
             ttnn.event_synchronize(pending["event"])
         self._bstats["t_wait"] += time.perf_counter() - t
+        if pending.get("b2"):
+            from .two_user import R
+
+            res = ttnn.to_torch(ttnn.get_device_tensors(pending["host"])[0]).reshape(-1).long().tolist()
+            out = {}
+            for s, u in enumerate(pending["b2"]):
+                anchor, pos = pending["rows"][u]
+                assert res[R * s] == anchor, f"two-user DFlash round anchor {res[R * s]} != {anchor} (row {u})"
+                # R - 1 drafts, padded to K with values no posterior matches (acceptance stops at R - 1)
+                drafts = res[R * s + 1 : R * s + R] + [-1] * (K + 1 - R)
+                post = res[2 * R + R * s : 2 * R + R * s + R] + [-2] * (K + 1 - R)
+                out[u] = RetainedProposal(anchor, pos, drafts, post)
+            return out
         if pending.get("b1"):
             M, out = self._b1.verify.M, {}
             for u, host, _, seq in pending["subs"]:

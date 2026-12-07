@@ -93,9 +93,17 @@ void kernel_main() {
     // 3. the result
     volatile tt_l1_ptr uint32_t* src_tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok);
     volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);  // reuse
+#ifdef ARGMAX_OUT_ROWS
+    const uint32_t out_off = get_arg_val<uint32_t>(7);  // (a runtime arg: the two users' programs are one program)
+#else
+#define ARGMAX_OUT_ROWS rows
+    constexpr uint32_t out_off = 0;
+#endif
     if constexpr (kind == 0) {
+        // ARGMAX_OUT_ROWS (two-user verify): [last, best[1] .. best[OUT_ROWS - 1]] into entries out_off (runtime
+        // arg 7) .. of the verify token input (one user's block rows)
         o[0] = src_tok[0];
-        for (uint32_t r = 1; r < rows; ++r) {
+        for (uint32_t r = 1; r < ARGMAX_OUT_ROWS; ++r) {
             o[r] = best_id[r];
         }
     } else {
@@ -108,7 +116,11 @@ void kernel_main() {
             o[rows + r] = best_id[r];
         }
     }
-    noc_async_write(scr, s_out.get_noc_addr(0), out_page);
+    if constexpr (kind == 0) {
+        noc_async_write(scr, s_out.get_noc_addr(0) + out_off * 4, ARGMAX_OUT_ROWS * 4);
+    } else {
+        noc_async_write(scr, s_out.get_noc_addr(0), out_page);
+    }
 #ifdef ACCEPT
     if constexpr (kind == 1) {
         constexpr uint32_t ROWS_D = 32;  // drafter input rows
@@ -127,6 +139,56 @@ void kernel_main() {
         const auto s_tb = TensorAccessor(tb_args, get_arg_val<uint32_t>(ab + 4), ROWS_D * 4);
         const auto s_cp = TensorAccessor(cp_args, get_arg_val<uint32_t>(ab + 5), ROWS_D * 4);
         const auto s_cr = TensorAccessor(cr_args, get_arg_val<uint32_t>(ab + 6), ROWS_D * 4);
+#if defined(ACCEPT_USERS) && ACCEPT_USERS == 2
+        // two users (dflash/verify.py users=2): user u's block is rows 4 u .. 4 u + 3 ([last, 3 drafts]); its
+        // acceptance k_u, its verify rows' next positions, and its drafter inputs (ACCEPT_DRAFT_ROWS drafter block
+        // rows) into its own tensors (user 1's: runtime args ab + 7 .., laid out like user 0's); its context rows
+        // are the verify rows 4 u .. 4 u + k_u (the others -1)
+        constexpr uint32_t R = rows / 2, D = ACCEPT_DRAFT_ROWS;
+        const uint32_t a = scr + 256;
+        noc_async_read(s_vp.get_noc_addr(0), a, rows * 4);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        int32_t start[2];
+        start[0] = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a)[0];
+        start[1] = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a)[R];
+        volatile tt_l1_ptr int32_t* vp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a);
+        for (uint32_t u = 0; u < 2; ++u) {
+            uint32_t k = 0;
+            while (k + 1 < R && o[u * R + 1 + k] == best_id[u * R + k]) {
+                ++k;
+            }
+            const int32_t s2 = start[u] + static_cast<int32_t>(k) + 1;
+            const uint32_t b = a + 128 + u * 768;  // 6 x 128 B per user
+            volatile tt_l1_ptr int32_t* tk = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b);
+            volatile tt_l1_ptr int32_t* tp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b + 128);
+            volatile tt_l1_ptr int32_t* tr = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b + 256);
+            volatile tt_l1_ptr int32_t* tb = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b + 384);
+            volatile tt_l1_ptr int32_t* cp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b + 512);
+            volatile tt_l1_ptr int32_t* cr = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b + 640);
+            for (uint32_t i = 0; i < R; ++i) {
+                vp[u * R + i] = s2 + static_cast<int32_t>(i);
+            }
+            for (uint32_t i = 0; i < ROWS_D; ++i) {
+                const bool blk = i < D;
+                tk[i] = i == 0 ? static_cast<int32_t>(best_id[u * R + k]) : static_cast<int32_t>(ACCEPT_MASK_ID);
+                tp[i] = blk ? s2 + static_cast<int32_t>(i) : -1;
+                tr[i] = blk ? s2 + static_cast<int32_t>(i) : 0;
+                tb[i] = blk ? s2 + static_cast<int32_t>(D) - 1 : -1;
+                const bool ctx = i >= u * R && i <= u * R + k;
+                cp[i] = ctx ? start[u] + static_cast<int32_t>(i - u * R) : -1;
+                cr[i] = ctx ? start[u] + static_cast<int32_t>(i - u * R) : 0;
+            }
+            const uint32_t ua = ab + 1 + u * 6;
+            noc_async_write(b, TensorAccessor(tk_args, get_arg_val<uint32_t>(ua), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(b + 128, TensorAccessor(tp_args, get_arg_val<uint32_t>(ua + 1), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(b + 256, TensorAccessor(tr_args, get_arg_val<uint32_t>(ua + 2), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(b + 384, TensorAccessor(tb_args, get_arg_val<uint32_t>(ua + 3), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(b + 512, TensorAccessor(cp_args, get_arg_val<uint32_t>(ua + 4), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(b + 640, TensorAccessor(cr_args, get_arg_val<uint32_t>(ua + 5), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+        }
+        noc_async_write(a, s_vp.get_noc_addr(0), rows * 4);
+#else
         const uint32_t a = scr + 256;  // 7 x 128 B staging after the result
         noc_async_read(s_vp.get_noc_addr(0), a, rows * 4);
         noc_async_read_barrier();
@@ -163,6 +225,7 @@ void kernel_main() {
         noc_async_write(a + 512, s_tb.get_noc_addr(0), ROWS_D * 4);
         noc_async_write(a + 640, s_cp.get_noc_addr(0), ROWS_D * 4);
         noc_async_write(a + 768, s_cr.get_noc_addr(0), ROWS_D * 4);
+#endif
     }
 #endif
     noc_async_write_barrier();

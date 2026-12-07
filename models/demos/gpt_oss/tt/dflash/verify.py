@@ -87,9 +87,12 @@ def _exact_split_stream(dtype):
 
 
 class FusedVerify:
-    def __init__(self, model, page_table, kv_cache, rows=8, capture_layers=(1, 6, 11, 16, 21)):
+    def __init__(self, model, page_table, kv_cache, rows=8, capture_layers=(1, 6, 11, 16, 21), users=1):
         """model: the fused-decode gpt-oss Model (one user); page_table: its [1, blocks] INT32 page table (torch);
-        kv_cache: per layer [k_cache, v_cache]."""
+        kv_cache: per layer [k_cache, v_cache]. users = 2 (rows = 8): two users side by side, rows 0-3 user 0's block
+        [last, d1 .. d3] and rows 4-7 user 1's, each with its own positions and page-table rows (set_users)."""
+        assert users in (1, 2) and (users == 1 or rows == 8), "two users of 4 rows"
+        self.U = users
         self.model = model
         mesh = self.mesh = model.mesh_device
         cfg = model.hf_config
@@ -193,6 +196,7 @@ class FusedVerify:
             kv_cache[full[0]][0].shape[2],
             free_cores(mesh, ba_taken, BlockAttention.cores_needed(self.nkv, M, S)),
             S,
+            tt_users=users == 2,
         )
         # the MoE's down weights in the balanced layout (experts/weights.py load_decode_down_bal: one more copy per
         # layer, ~57 MB per device)
@@ -354,6 +358,20 @@ class FusedVerify:
         r = ttnn.to_torch(ttnn.get_device_tensors(self.result)[0]).reshape(-1).long().tolist()
         return r[: self.M], r[self.M :]
 
+    def set_users(self, page_tables, starts, tokens):
+        """Two-user rounds (host inputs): page_tables[u] user u's [blocks] page table, starts[u] its first row's position,
+        tokens the M block tokens (user u's at rows 4 u .. 4 u + 3)."""
+        R = self.M // self.U
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        pt = torch.stack([page_tables[r // R].reshape(-1).int() for r in range(self.M)])
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt, dtype=ttnn.int32, mesh_mapper=rep), self.page_table)
+        pos = torch.tensor([starts[r // R] + r % R for r in range(self.M)], dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos, dtype=ttnn.int32, mesh_mapper=rep), self.pos)
+        tok = torch.tensor([tokens], dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(tok, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), self.tokens
+        )
+
     def set_positions(self, start):
         """The first round's row positions start .. start + M - 1 (later rounds: written on device)."""
         p = ttnn.from_torch(
@@ -366,7 +384,8 @@ class FusedVerify:
     def forward(self):
         """The verify pass on the current inputs: the argmax merge writes [block, target argmaxes] into self.result and
         the next round's inputs; the captured layer outputs go to the drafter's context buffer."""
-        assert self.ctx_buffer is not None and self.accept is not None, "set_context_buffer / set_accept first"
+        assert self.U > 1 or (self.ctx_buffer is not None and self.accept is not None), "set_context_buffer / set_accept"
+        # (two users, for now: host-set tokens / positions, no drafter context capture and no device acceptance)
         M, b = self.M, self.boundary
         ba = self.block_attn
         emb = ttnn.embedding(
@@ -378,7 +397,7 @@ class FusedVerify:
             attn = layer.self_attn
             k_cache, v_cache = self.kv_cache[i]
             rk = QKVRopeCache.rows(
-                self.rot, self.cos_table, self.sin_table, self.pos, self.page_table, k_cache, v_cache
+                self.rot, self.cos_table, self.sin_table, self.pos, self.page_table, k_cache, v_cache, users=self.U
             )
             sliding = bool(attn.config.sliding_window)
             wait = (QKV_WAIT_SEM, len(self.qkv.assignments))
@@ -414,7 +433,7 @@ class FusedVerify:
             res = pending.residual_out
             pending.x.deallocate(True)
             pending.residual.deallocate(True)
-            if i - 1 in self.capture_layers:  # layer i - 1's output = this layer's input residual
+            if i - 1 in self.capture_layers and self.ctx_buffer is not None:  # layer i - 1's output = layer i's input
                 self._capture(i - 1, res)
             # (the attention outputs are persistent: reused by every layer)
             self.o_proj(

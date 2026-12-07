@@ -492,9 +492,10 @@ class FusedDraft:
             self.w_down.append(put("down", self.down.weight_rows(S)))
         mark_cache_built(marker)
 
-    def forward(self):
+    def forward(self, tokens_out=None, out_rows=None, out_off=0):
         """The draft pass on the current inputs (d.t_toks / t_pos / t_rot / t_bound): [last token, 7 drafts] into the
-        verify pass's token input."""
+        verify pass's token input (tokens_out / out_rows / out_off: [last, out_rows - 1 drafts] at entries out_off ..
+        of tokens_out, one user's rows of a two-user verify block, dflash/two_user.py)."""
         d, v, b, M = self.d, self.v, self.b, self.M
         toks = ttnn.slice(d.t_toks, (0, 0), (1, M))  # the block's M rows only (the L1 embedding is 8 rows)
         emb = ttnn.embedding(
@@ -523,4 +524,4 @@ class FusedDraft:
         pending.x.deallocate(True)
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
-        self.gather(self.lists, d.t_toks, v.tokens)
+        self.gather(self.lists, d.t_toks, v.tokens if tokens_out is None else tokens_out, out_rows=out_rows, out_off=out_off)

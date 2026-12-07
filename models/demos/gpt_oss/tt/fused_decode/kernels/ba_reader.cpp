@@ -85,7 +85,16 @@ void kernel_main() {
     constexpr uint32_t tile = 2048;  // BF16 tile
     constexpr uint32_t Tt = BA_TQ;   // packed Q tiles per kv head (M / 4, 1 for M < 4: the tile's first M row groups)
     static_assert(Tt == (M + 3) / 4 && (M == 8 || M <= 4));
+#ifdef BA_TT_USERS
+    // BA_TT_USERS (DFlash two-user verify, M = 8): tile group t is user t: block rows 4 t .. 4 t + 3, positions
+    // pos[4 t ..], page-table row 4 t; the tile groups read their own K / V (no leader / partner)
+    static_assert(M == 8 && Tt == 2, "two users of 4 rows");
+    constexpr uint32_t Mp = 4;  // this core's user's rows
+    constexpr bool shared = false;
+#else
+    constexpr uint32_t Mp = M;
     constexpr bool shared = Tt == 2;  // the 2 tile groups' cores share the K / V reads (leader / partner)
+#endif
     constexpr uint32_t tpb = block / 32;
     const auto s_q = TensorAccessor(q_args, q_addr, tile);
     const auto s_k = TensorAccessor(k_args, k_addr, kv_tile_bytes);
@@ -114,19 +123,29 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
 #endif
+#ifdef BA_TT_USERS
+    pos += 4 * t;  // this core's user's positions
+    const uint32_t pt_row = 4 * t;
+#else
+    const uint32_t pt_row = user;
+#endif
     {
         // the positions to this core's writer (BA_CB_POS): one DRAM read of them per core, not two
         cb_reserve_back(BA_CB_POS, 1);
         volatile tt_l1_ptr int32_t* wp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(BA_CB_POS));
         for (uint32_t r = 0; r < M; ++r) {
-            wp[r] = pos[r];
+            wp[r] = pos[r < Mp ? r : Mp - 1];  // (BA_TT_USERS: the user's 4, the last repeated)
         }
         cb_push_back(BA_CB_POS, 1);
     }
     uint32_t p0 = static_cast<uint32_t>(pos[0]);  // the block's first position (its K / V rows written by QKV)
     // row group i of this core's tile is block row 4 t + i (M < 4: the rows past M take the last row's position; their
     // queries are zero and their outputs are not written)
+#ifdef BA_TT_USERS
+    auto rowp = [&](uint32_t i) -> int32_t { return pos[i]; };
+#else
     auto rowp = [&](uint32_t i) -> int32_t { return pos[4 * t + i < M ? 4 * t + i : M - 1]; };
+#endif
 #ifdef BA_UNIFORM
     // every row attends [lo, hi = pos[M - 1]] (the drafter; lo = 0, or hi + 1 - BA_WINDOW with a window): the last
     // chunk masked past hi (mask e = 0), with a window the first chunk before lo (mask e = 1, slice 0's chunk 0), no
@@ -148,10 +167,10 @@ void kernel_main() {
     // >= lo(4 t + i)) on the window's first 2 chunks lo(0) / 32 + e; the history starts at chunk lo(0) / 32
     static_assert(BA_SWIN >= 128, "the window's first 2 chunks lie before the block's chunks");
     const uint32_t w_lo = static_cast<uint32_t>(pos[0]) + 1 >= BA_SWIN ? pos[0] + 1 - BA_SWIN : 0;
-    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[M - 1]), s, S, min_chunks, w_lo / 32);
+    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S, min_chunks, w_lo / 32);
     constexpr bool has_sink = true;
 #else
-    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[M - 1]), s, S, min_chunks);
+    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S, min_chunks);
     constexpr bool has_sink = true;
 #endif
 #ifdef BA_SWIN
@@ -181,7 +200,7 @@ void kernel_main() {
     const uint32_t e0 = sl.c_lo * 32 / block, e1 = (sl.c_hi * 32 - 1) / block + 1;
     const uint32_t a0 = (e0 * 4) & ~63u;
     const uint32_t a1 = (e1 * 4 + 63) & ~63u;
-    noc_async_read(s_pt.get_noc_addr(user) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
+    noc_async_read(s_pt.get_noc_addr(pt_row) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
     noc_async_read_barrier();
     const uint32_t pt_first = a0 / 4;  // the first entry read (pt[] below indexes entries from it)
     const uint32_t nc = sl.c_hi - sl.c_lo;

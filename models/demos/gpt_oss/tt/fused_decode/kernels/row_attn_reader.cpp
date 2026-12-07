@@ -84,7 +84,8 @@ void kernel_main() {
     // 16 x the row at long context), read from the 64-byte boundary at or below the first
     const uint32_t a0 = (c0 / block * 4) & ~63u;
     const uint32_t a1 = ((static_cast<uint32_t>(p) / block + 1) * 4 + 63) & ~63u;
-    noc_async_read(s_pt.get_noc_addr(0) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
+    // page-table row r: the row's own user (DFlash verify fills one row per block row; one user: every row the same)
+    noc_async_read(s_pt.get_noc_addr(r) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
     const uint32_t pt_first = a0 / 4;
     noc_async_read_barrier();
     invalidate_l1_cache();

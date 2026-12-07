@@ -68,11 +68,13 @@ class ArgmaxGather:
 
     SEND_SEM = 1  # merge -> sender (same core)
 
-    def __call__(self, lists, tokens_src, out, accept=None):
+    def __call__(self, lists, tokens_src, out, accept=None, out_rows=None, out_off=0):
         """lists: the LM head's [1, n_lists * rows * 2] UINT32 lists; tokens_src: kind 0 the drafter's token input
         (element 0 = the block's first token), kind 1 the verify block tokens; out: kind 0 the verify token input
         [1, rows] UINT32, kind 1 a [1, 2 * rows] UINT32 result buffer; accept = (mask id, [verify pos, t_toks, t_pos,
-        t_rot, t_bound, t_cpos, t_crot]): device rounds (kind 1)."""
+        t_rot, t_bound, t_cpos, t_crot]): device rounds (kind 1); two users (rows 8: blocks of 4): accept = (mask id,
+        [verify pos, user 0's 6 drafter tensors, user 1's 6], draft rows). out_rows / out_off (kind 0): write
+        [last, drafts 1 .. out_rows - 1] at entries out_off .. of out (one user's rows of a two-user verify block)."""
         rows, mesh = self.rows, self.mesh_device
         lists_page = self.n_lists * rows * 8
         src_page = tokens_src.shape[-1] * 4
@@ -84,12 +86,19 @@ class ArgmaxGather:
         defines = [("ARGMAX_RING", str(self.ring)), ("ARGMAX_SEND_SEM", str(self.SEND_SEM))]
         acc_addrs = []
         if accept is not None:
-            mask_id, ts = accept
-            for t in ts:
+            mask_id, ts = accept[0], accept[1]
+            for t in ts[:7]:  # (user 1's tensors are laid out like user 0's: their addresses only)
                 ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
             acc_addrs = [t.buffer_address() for t in ts]
             io += list(ts)
             defines += [("ACCEPT", "1"), ("ACCEPT_MASK_ID", str(mask_id))]
+            if len(ts) == 13:
+                assert rows == 8 and len(accept) == 3
+                defines += [("ACCEPT_USERS", "2"), ("ACCEPT_DRAFT_ROWS", str(accept[2]))]
+        if out_rows is not None:
+            assert self.kind == 0 and (out_off * 4) % 16 == 0
+            defines += [("ARGMAX_OUT_ROWS", str(out_rows))]
+            acc_addrs = [out_off]  # (runtime arg 7; kind 0 has no accept tensors)
         scratch = max(lists_page, 64) + src_page + 2048
         fwd_hops = self.ring // 2
         bwd_hops = self.ring - 1 - fwd_hops

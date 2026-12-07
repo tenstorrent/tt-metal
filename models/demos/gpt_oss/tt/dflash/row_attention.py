@@ -45,7 +45,7 @@ class RowAttention:
 
     def parts(self, q, k_cache, v_cache, pos, page_table, sinks, scale, window, wait):
         """(kernels, cbs, io) of the op. q: [1, M, heads, 64] BF16 tiles (row r's heads in tile row r); pos: INT32 [M];
-        page_table: INT32 [*, blocks] (row 0 used); sinks: the heads' [heads, 32] BF16 sink tile (column 0 = sink /
+        page_table: INT32 [>= M, blocks] (row r used by row r: its user's); sinks: the heads' [heads, 32] BF16 sink tile (column 0 = sink /
         scale); wait = (semaphore id, count): the QKV writers' signal that q and the block's K / V rows are written
         (the reader reads the older chunks first, Q and the block's chunks after the count)."""
         NK = self.max_chunks

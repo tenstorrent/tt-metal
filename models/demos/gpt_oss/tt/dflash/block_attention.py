@@ -64,6 +64,7 @@ class BlockAttention:
         users=1,
         shared_mask_lib=False,
         io_buffers=True,
+        tt_users=False,
     ):
         """cores: cores_needed(n_kv, rows, slices) logical cores: (kv head g, tile group t, slice s) = cores[(g Tt + t)
         slices + s], each tile group (packed Q tile t, one per core) with its own slices and merge tree.
@@ -75,6 +76,8 @@ class BlockAttention:
         (cores_needed cores each).
         shared_mask_lib: one mask library per mesh for every instance asking for it (its contents are fixed); io_buffers:
         allocate the instance's packed Q / output tensors (False: the caller always passes q and out).
+        tt_users (M = 8, DFlash two-user verify): packed Q tile t is user t (block rows 4 t .. 4 t + 3, page-table row
+        4 t); the two tile groups read their own K / V.
         """
         assert head_dim == 64 and n_heads // n_kv == 8 and rows in (1, 2, 4, 8)
         assert uniform or not window
@@ -83,6 +86,8 @@ class BlockAttention:
         # Tt packed Q tiles per kv head (M < 4: one, its first M row groups real)
         self.block, self.S, self.Tt = block_size, slices, max(1, rows // 4)
         self.uniform, self.window, self.q_rows, self.swin = uniform, window, q_rows, swin
+        assert not tt_users or (rows == 8 and users == 1 and not uniform), "tt_users: one 8-row block, two users"
+        self.tt_users = tt_users
         # one DRAM read of each K / V group per (kv head, slice): the tile-group-1 core copies it from the tile-group-0
         # core's L1
         assert len(cores) == users * self.cores_needed(n_kv, rows, slices)
@@ -275,6 +280,8 @@ class BlockAttention:
         defines += [("BA_TQ", str(self.Tt)), ("BA_GX", str(gx)), ("BA_NKV", str(self.nkv))]
         defines += [("BA_NIDX", str(len(idx_words))), ("BA_CB_POS", str(cb_scr2))]
         defines += [("BA_LAND_SEM", str(LAND_SEM)), ("BA_COPY_SEM", str(COPY_SEM))]
+        if self.tt_users:
+            defines.append(("BA_TT_USERS", "1"))
         if self.uniform:
             defines.append(("BA_UNIFORM", "1"))
         if self.q_rows:

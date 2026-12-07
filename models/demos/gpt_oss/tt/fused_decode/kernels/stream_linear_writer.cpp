@@ -228,7 +228,16 @@ void kernel_main() {
     const auto s_ctab = TensorAccessor(cos_args, get_arg_val<uint32_t>(6), rope_row);
     const auto s_stab = TensorAccessor(sin_args, get_arg_val<uint32_t>(7), rope_row);
     constexpr uint32_t scr_pages = 3;
-    constexpr uint32_t off_cs = 192;  // [pos page | page-table chunk 0 | chunk 1 | cos rows | sin rows]
+#ifndef KV_USERS
+#define KV_USERS 1
+#endif
+    // KV_USERS users side by side (DFlash two-user verify): user u's rows are [u rpu, (u + 1) rpu), consecutive, with
+    // page-table row u rpu (one row per block row; KV_PT_ROW bytes per row); each user's rows land in at most two cache
+    // tiles per column
+    constexpr uint32_t kvu = KV_USERS;
+    constexpr uint32_t rpu = rows / kvu;
+    static_assert(rows % kvu == 0, "rows split evenly over the users");
+    constexpr uint32_t off_cs = 64 + 128 * kvu;  // [pos page | per user: page-table chunks 0, 1 | cos rows | sin rows]
     static_assert(off_cs + 2 * rows * rope_row <= scr_pages * kv_tile_bytes, "rope scratch");
     static_assert(rows <= 32 && rows <= block_size, "rows span at most two 32-row cache tiles");
     constexpr uint32_t rot_tiles = 2;  // [I, T]
@@ -246,11 +255,25 @@ void kernel_main() {
     for (uint32_t i = 0; i < rows; ++i) {
         row_pos[i] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kv_l1)[i];
     }
-    const uint32_t bi0 = row_pos[0] / block_size, bi1 = row_pos[rows - 1] / block_size;
-    uint32_t blk0 = 0, blk1 = 0;
+    uint32_t bi[2 * kvu];
+    for (uint32_t u = 0; u < kvu; ++u) {
+        bi[2 * u] = row_pos[u * rpu] / block_size;
+        bi[2 * u + 1] = row_pos[u * rpu + rpu - 1] / block_size;
+    }
+    uint32_t blk[2 * kvu];
+    for (uint32_t g = 0; g < 2 * kvu; ++g) {
+        blk[g] = 0;
+    }
     if constexpr (paged) {
-        noc_async_read(s_pt.get_noc_addr(0) + ((bi0 * 4) & ~63u), kv_l1 + 64, 64);
-        noc_async_read(s_pt.get_noc_addr(0) + ((bi1 * 4) & ~63u), kv_l1 + 128, 64);
+#if KV_USERS > 1
+        const auto s_ptr = TensorAccessor(pt_args, get_arg_val<uint32_t>(9), KV_PT_ROW);
+        for (uint32_t g = 0; g < 2 * kvu; ++g) {
+            noc_async_read(s_ptr.get_noc_addr((g / 2) * rpu) + ((bi[g] * 4) & ~63u), kv_l1 + 64 + 64 * g, 64);
+        }
+#else
+        noc_async_read(s_pt.get_noc_addr(0) + ((bi[0] * 4) & ~63u), kv_l1 + 64, 64);
+        noc_async_read(s_pt.get_noc_addr(0) + ((bi[1] * 4) & ~63u), kv_l1 + 128, 64);
+#endif
     }
     for (uint32_t i = 0; i < rows; ++i) {
         noc_async_read(s_ctab.get_noc_addr(row_pos[i]), kv_l1 + off_cs + i * rope_row, rope_row);
@@ -259,13 +282,22 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     if constexpr (paged) {
-        blk0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kv_l1 + 64)[bi0 & 15];
-        blk1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kv_l1 + 128)[bi1 & 15];
+        for (uint32_t g = 0; g < 2 * kvu; ++g) {
+            blk[g] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kv_l1 + 64 + 64 * g)[bi[g] & 15];
+        }
     }
-    const uint32_t tr0 = (row_pos[0] % block_size) / 32, tr1 = (row_pos[rows - 1] % block_size) / 32;
-    const bool two_groups = bi0 != bi1 || tr0 != tr1;
+    uint32_t tr[2 * kvu];
+    bool two_groups[kvu];
+    for (uint32_t u = 0; u < kvu; ++u) {
+        tr[2 * u] = (row_pos[u * rpu] % block_size) / 32;
+        tr[2 * u + 1] = (row_pos[u * rpu + rpu - 1] % block_size) / 32;
+        two_groups[u] = bi[2 * u] != bi[2 * u + 1] || tr[2 * u] != tr[2 * u + 1];
+    }
+    // cache-tile group of row i: 2 u (its user's first row's tile) or 2 u + 1 (the user's last row's)
     auto row_group = [&](uint32_t i) -> uint32_t {
-        return (row_pos[i] / block_size == bi0 && (row_pos[i] % block_size) / 32 == tr0) ? 0 : 1;
+        const uint32_t u = i / rpu;
+        return 2 * u +
+               ((row_pos[i] / block_size == bi[2 * u] && (row_pos[i] % block_size) / 32 == tr[2 * u]) ? 0 : 1);
     };
     // cos / sin rows -> [rows, 32] tiles: cos_t at cs page t, sin_t at page head_tiles + t.
     cb_reserve_back(cb_cs, 2 * head_tiles);
@@ -289,10 +321,8 @@ void kernel_main() {
     auto kv_cache_addr_g = [&](uint32_t n, uint32_t g) -> uint64_t {
         const bool is_k = n < q_cols + k_cols;
         const uint32_t m = is_k ? n - q_cols : n - q_cols - k_cols;
-        const uint32_t blk = g == 0 ? blk0 : blk1;
-        const uint32_t tr = g == 0 ? tr0 : tr1;
         const uint32_t tile =
-            ((blk * num_kv_heads + m / head_tiles) * (block_size / 32) + tr) * head_tiles + m % head_tiles;
+            ((blk[g] * num_kv_heads + m / head_tiles) * (block_size / 32) + tr[g]) * head_tiles + m % head_tiles;
         return is_k ? s_kc.get_noc_addr(tile) : s_vc.get_noc_addr(tile);
     };
     noc_async_read_barrier();
@@ -305,10 +335,13 @@ void kernel_main() {
         for (uint32_t c = 0; c < cols; ++c) {
             const uint32_t n = slot_column(c);
             if (n >= q_cols && n < n_tiles) {
-                const uint32_t t0 = kv_l1 + (scr_pages + 2 * c) * kv_tile_bytes;
-                noc_async_read(kv_cache_addr_g(n, 0), t0, kv_tile_bytes);
-                if (two_groups) {
-                    noc_async_read(kv_cache_addr_g(n, 1), t0 + kv_tile_bytes, kv_tile_bytes);
+                const uint32_t t0 = kv_l1 + (scr_pages + 2 * kvu * c) * kv_tile_bytes;
+                for (uint32_t u = 0; u < kvu; ++u) {
+                    noc_async_read(kv_cache_addr_g(n, 2 * u), t0 + 2 * u * kv_tile_bytes, kv_tile_bytes);
+                    if (two_groups[u]) {
+                        noc_async_read(
+                            kv_cache_addr_g(n, 2 * u + 1), t0 + (2 * u + 1) * kv_tile_bytes, kv_tile_bytes);
+                    }
                 }
             }
         }
@@ -637,7 +670,7 @@ void kernel_main() {
 #elif defined(QKV_ROPE_KV)
             else if (n >= q_cols) {
                 // K (rotated) / V rows -> their prefetched cache tiles (row pos % 32), written back.
-                const uint32_t t0 = kv_l1 + (scr_pages + 2 * c) * kv_tile_bytes;
+                const uint32_t t0 = kv_l1 + (scr_pages + 2 * kvu * c) * kv_tile_bytes;
                 invalidate_l1_cache();  // src was written by the packer
 #ifdef KV_SPLIT
                 // the first output column, when it is a K / V column (the reader's runtime arg 4 is then set): rows
@@ -669,9 +702,12 @@ void kernel_main() {
                     }
                 }
 #endif
-                noc_async_write(t0, kv_cache_addr_g(n, 0), kv_tile_bytes);
-                if (two_groups) {
-                    noc_async_write(t0 + kv_tile_bytes, kv_cache_addr_g(n, 1), kv_tile_bytes);
+                for (uint32_t u = 0; u < kvu; ++u) {
+                    noc_async_write(t0 + 2 * u * kv_tile_bytes, kv_cache_addr_g(n, 2 * u), kv_tile_bytes);
+                    if (two_groups[u]) {
+                        noc_async_write(
+                            t0 + (2 * u + 1) * kv_tile_bytes, kv_cache_addr_g(n, 2 * u + 1), kv_tile_bytes);
+                    }
                 }
             }
 #endif
