@@ -2,7 +2,7 @@
 
 Read this first on a wake. Times are PST.
 
-## State at 10:20 PST 12-07 (run 5240)
+## State at 10:35 PST 12-07 (run 5240)
 - Rule: `/home/smarton/fasth3/private/eros-adapters/RULE.txt` (written 09:02 PST before any render, sha256 11f8399d...),
   dated addenda in `ADDENDA.txt` beside it (arm definitions, pulse tool, dip reading, motion row).
 - Builds: no 12-02 build of v1n + adapter survives on blx04. Rebuilt by task 1123's recipe:
@@ -15,9 +15,15 @@ Read this first on a wake. Times are PST.
   mbtree=0: the same as task 1422, so its S clips (`srv-ex4fl-10-f4-eu-s{44,42,43}`) and 49-forward clips
   (`v1n-ex4fl-10-f49-eu-s{44,42,43}`) under `/home/smarton/fasth3/data/t1422/out` are reused, not rendered again.
 - Chains (detached, each `chain1442.sh <name> <label> <plan> - 3`; state in `<name>.state`, end code in `<name>.done`):
-  - cL: arm L, blx04 job 605 (started 10:15 PST; it converts the LightX2V leaf)
-  - cH: arm H, blx04 job 607 (in line)
-  - cLo: arm Lo, blx04 job 608 (in line; reads the leaf job 605 wrote)
+  - cL: arm L. Job 605 (10:15-10:25 PST) converted and wrote the LightX2V leaf (63 G, 535 entries, `cache_dict.json`
+    present) and used its whole clock on it (state read + adapter merge 219 s, convert 148 s, write 135 s): no clip,
+    `failed exit 7` = the planned clock end, as task 1123's leaf jobs 299 and 320 on 12-02. `cL.2` renders the clips;
+    the gate holds its submit while a job of this task waits in line.
+  - cH: arm H. Job 607 (started 10:29 PST) converts and writes the HyperFlow leaf: expect exit 7 and no clip, then
+    `cH.2`. Check after it: `ls /home/smarton/fasth3/data/t1442/dit_cache-v1n/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16 | wc -l`
+    says 535 and `cache_dict.json` is there. If not, the write was cut: the next job converts again (never a longer
+    timeout; say so in a note).
+  - cLo: arm Lo, job 608 (next in line after 607; reads the LightX2V leaf, so Lo's clips come first).
   A job that exits 7 hit its planned clock end: the chain submits one more job for the rest.
 - Submit gate (coordinator's update of 09:57 PST, message id 3774, HyperFlow Flash first): `blx04-submit.sh` calls
   `gate1442.sh` under a flock before each submit: none while a `flash` job waits in line, none while a job of this
@@ -26,6 +32,9 @@ Read this first on a wake. Times are PST.
   complete clip or a chain end shows: exports, diff videos, measures, crops, pairs, pulse rows, then `table1442.py`
   writes `TABLE.txt`, `ROWS-<arm>.txt`, `VERDICT.txt`, `table.json` under `/home/smarton/fasth3/private/eros-adapters`.
 - Wait probe: `probe1442.sh`.
+- Cards: `CARD.md` (10Eros-Max, HyperFlow, LightX2V cards read 10:21 PST; each difference is an arm or has a reason).
+- Post step test: `/home/smarton/fasth3/data/t1442/tmp/posttest` holds a scratch copy of the post step run on task
+  1422's arm-O clip under the name Lo (a stand-in, not a result): remove the folder when done.
 
 ## Next step on a wake
 1. `head -c 3000 /home/smarton/fasth3/private/eros-adapters/log/post.log` (FAILED lines), chain `.results` files.
