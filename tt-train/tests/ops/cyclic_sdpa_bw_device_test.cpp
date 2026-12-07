@@ -1867,9 +1867,10 @@ TEST(CyclicSdpaBwGqaTest, ConsumesTheRealForwardAndAgreesWithTheTwoPassBackward)
     }
 
     const auto [cq, ck, cv] = ttml::metal::cyclic_sdpa_bw_from_forward(q, k, v, dO, attn_output, intermediates, Bt);
-    const auto [tq, tk, tv] = ttml::metal::sdpa_bw(
+    const auto [tq, tk, tv, tgate] = ttml::metal::sdpa_bw(
         dO, attn_output, q, k, v, intermediates, ttml::metal::AttentionMaskType::Causal);
     ASSERT_EQ(tk.logical_shape()[1], kv_heads) << "the two-pass backward returns dK with the key's head count";
+    ASSERT_FALSE(tgate.has_value()) << "no gate was given";
     const auto cyclic = GqaOutputs{ttml::core::to_xtensor(cq), ttml::core::to_xtensor(ck), ttml::core::to_xtensor(cv)};
     const auto two_pass = GqaOutputs{ttml::core::to_xtensor(tq), ttml::core::to_xtensor(tk), ttml::core::to_xtensor(tv)};
 
