@@ -63,10 +63,38 @@ def _kind(exc):
     return type(exc)
 
 
+def _golden_refused(args, kwargs):
+    """The three forms the op's read-only golden suite pins as refusals (test_regression.py::test_refused_calls)
+    although stock answers them: a bool scalar, start == end, a uint32 value outside [0, 2**32). The op raises
+    ValueError for these (Refinement 2b); every other form must match stock."""
+    if "start" in kwargs or "end" in kwargs or "step" in kwargs:
+        return False
+    rng = list(args) if len(args) != 1 else [0, args[0]]
+    if any(isinstance(v, bool) for v in rng):
+        return True
+    try:
+        start, end = int(rng[0]), int(rng[1])
+        step = int(rng[2]) if len(rng) > 2 else 1
+    except (TypeError, ValueError):
+        return False
+    if step == 0 or (step > 0 and start > end) or (step < 0 and start < end):
+        return False  # stock refuses these too (RuntimeError); compared by kind
+    if start == end:
+        return True
+    if kwargs.get("dtype") == U32:
+        n = -((start - end) // step)
+        last = start + (n - 1) * step
+        return not (0 <= start < 2**32 and 0 <= last < 2**32)
+    return False
+
+
 def compare(device, args, kwargs):
     args, kwargs = _subst(device, args, kwargs)
     ref, ref_exc = _run(ttnn.arange, args, kwargs)
     got, got_exc = _run(g6_arange, args, kwargs)
+    if ref_exc is None and _golden_refused(args, kwargs):
+        assert isinstance(got_exc, ValueError), f"golden-contract refusal expected, g6_arange gave {got_exc!r}"
+        return
     if ref_exc is not None:
         assert got_exc is not None, f"stock raised {type(ref_exc).__name__}, g6_arange returned a tensor"
         assert _kind(got_exc) is _kind(ref_exc), f"stock raised {type(ref_exc).__name__}, g6_arange {got_exc!r}"
