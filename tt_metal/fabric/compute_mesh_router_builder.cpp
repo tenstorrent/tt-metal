@@ -384,8 +384,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         // The policy is a per-router fact: express enablement is mesh-wide, so it is selected once,
         // not per VC. Its facts arrive bound from the chip scope (the queries were bound in the
         // FabricBuilder constructor; the capabilities were classified at discovery).
-        const bool inter_domain_fabric = builder_context.get_intermesh_vc_config().inter_domain;
-        const NonExpressInjectionPolicy non_express_policy(topology, eth_direction, inter_domain_fabric);
+        const NonExpressInjectionPolicy non_express_policy(topology, eth_direction);
         const ExpressInjectionPolicy express_policy(
             chip_facts.protected_ring_queries,
             chip_facts.per_direction_capabilities,
@@ -396,18 +395,15 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
                                                       ? static_cast<const InjectionPolicy&>(express_policy)
                                                       : static_cast<const InjectionPolicy&>(non_express_policy);
         const auto worker_channel_injects = [&](uint32_t vc) {
-            return builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric) &&
-                   injection_policy.participates(vc) && injection_policy.worker_is_injection(vc);
+            return builder_config::bubble_flow_control_enabled_on_vc(vc, topology) && injection_policy.participates(vc) &&
+                   injection_policy.worker_is_injection(vc);
         };
 
         for (uint32_t vc = 0; vc < num_vcs; ++vc) {
             uint32_t num_channels_in_vc = vc_shape.sender_counts[vc];
             // A policy answers whether a slot acquires a protected ring; whether that acquisition is
-            // guarded is the separate question of which VCs realize bubble flow control. The express
-            // derivation classifies a VC1 intermesh landing's first protected egress as an acquisition,
-            // which is the correct classification, but VC1 runs unguarded today -- so emitting the flag
-            // there would demand a bubble the rest of the stack does not provide.
-            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric)
+            // guarded is the separate question of which VCs realize bubble flow control.
+            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, topology)
                                           ? compute_sender_channel_injection_flags(producer_slots, vc, injection_policy)
                                           : std::vector<bool>(producer_slots.sender_count(vc), false);
             if (vc == 0 && vc_shape.host_rdma_channel.has_value()) {

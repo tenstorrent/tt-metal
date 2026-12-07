@@ -1788,19 +1788,24 @@ class BLOCK_MAX8_PARAMS(RuntimeParameter):
 
 @dataclass
 class BLOCK_MAX8_FPU_PARAMS(RuntimeParameter):
-    """Number of FPU block-max calls per DST acquire and the optional DST denormal probe."""
+    """Number of FPU block-max calls per DST acquire, the optional DST denormal probe, and the out-of-place entry point."""
 
     calls: int
     inject_denormal: int
+    out_of_place: int = 0
 
     def convert_to_cpp(self):
         return (
             f"constexpr unsigned FPU_CALLS = {self.calls};"
             f"constexpr unsigned INJECT_DENORMAL = {self.inject_denormal};"
+            f"constexpr unsigned OUT_OF_PLACE = {self.out_of_place};"
         )
 
     def convert_to_struct_fields(self):
-        return "unsigned FPU_CALLS; unsigned INJECT_DENORMAL;", "II"
+        return (
+            "unsigned FPU_CALLS; unsigned INJECT_DENORMAL; unsigned OUT_OF_PLACE;",
+            "III",
+        )
 
 
 def generate_input_dim(
