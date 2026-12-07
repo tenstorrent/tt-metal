@@ -14,6 +14,11 @@ from helpers.llk_params import (
     DestSync,
     StochasticRounding,
 )
+from helpers.matmul_prod_census import (
+    is_production_key,
+    perf_gate_applies,
+    perf_gate_selection,
+)
 from helpers.matmul_sweep import (
     DEST_RT_CT_BLOCKS,
     MATMUL_CONFIG_AXES,
@@ -69,7 +74,7 @@ PERF_MATMUL_CONFIG_AXES = tuple(
 
 # Dest-fill RT x CT from dest capacity, dest occupancy blocks, and half-dest
 # mid-fill when they fit. KT 1 and 4 (long-K lives on perf_matmul).
-PERF_KT_DIMS = (1, 4)
+PERF_KT_DIMS = (1, 2, 4)
 THROTTLE_LEVELS = (0, 5)
 DEST_HANDOFF_NUM_BLOCKS = 4
 
@@ -212,19 +217,60 @@ ALL_TEST_PARAMS = list(
 )
 
 
-@pytest.mark.perf
-@parametrize(
-    **flat_axes(
-        (
-            "math_fidelity",
-            *PERF_MATMUL_CONFIG_AXES,
-            "throttle",
-            "num_blocks",
-            "row_mop",
-        ),
-        ALL_TEST_PARAMS,
-    )
+PERF_MATH_MATMUL_AXES = (
+    "math_fidelity",
+    *PERF_MATMUL_CONFIG_AXES,
+    "throttle",
+    "num_blocks",
+    "row_mop",
 )
+
+
+def _gate_key(row):
+    (in0_tile_r_dim, _), _ = row["input_tile_dimensions"]
+    return in0_tile_r_dim == TILE_DIM and is_production_key(
+        row["math_fidelity"],
+        row["dest_sync"] == DestSync.Half,
+        row["dest_acc"] == DestAccumulation.Yes,
+        row["formats"].input_format,
+        row["formats"].input_format,
+        row["formats"].output_format,
+        row["rt_dim"],
+        row["ct_dim"],
+        row["kt_dim"],
+    )
+
+
+def _gate_family(row):
+    return (
+        row["math_fidelity"],
+        row["dest_sync"],
+        row["dest_acc"],
+        row["formats"].input_format,
+        row["formats"].output_format,
+        row["input_tile_dimensions"],
+    )
+
+
+def _gate_ident(row):
+    return repr(tuple(row[axis] for axis in PERF_MATH_MATMUL_AXES))
+
+
+_PERF_GATE = perf_gate_selection(
+    (dict(zip(PERF_MATH_MATMUL_AXES, p)) for p in ALL_TEST_PARAMS),
+    _gate_key,
+    _gate_family,
+    _gate_ident,
+)
+
+
+def perf_gate_keep(params) -> bool:
+    """The perf CI runner's ids on Blackhole (helpers/matmul_prod_census.py)."""
+    return not perf_gate_applies() or _gate_ident(params) in _PERF_GATE
+
+
+@pytest.mark.perf
+@parametrize(**flat_axes(PERF_MATH_MATMUL_AXES, ALL_TEST_PARAMS))
 def test_perf_math_matmul(
     math_fidelity,
     formats,
