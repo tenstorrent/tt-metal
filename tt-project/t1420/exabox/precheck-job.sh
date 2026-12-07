@@ -21,4 +21,8 @@ env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 $T/venv/bin/python -I $T/bin
   --image $T/in/ex4-first.png --seed 44 --height 768 --width 1344 --num-frames 107 --lift-min-duration --threads 4 \
   --noise-dir $T/noise-s44 2>&1 | tail -8 | cut -c1-300
 rc=${PIPESTATUS[0]}; echo "dry rc $rc; weights not OK $bad"
-[ "$rc" = 0 ] && [ "$bad" = 0 ] && echo "PRECHECK PASS" || { echo "PRECHECK FAIL"; exit 8; }
+# the step-aside check as the render runs it (env -i, /bin/sh): 0 a job waits, 1 none; 2 = the queue cannot be read from here
+NODE=${SLURMD_NODENAME:-$(hostname -s)}
+who=$(env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 sh -c "env SQUEUE=$(command -v squeue) SINFO=$(command -v sinfo) SCONTROL=$(command -v scontrol) ${SLURM_CONF:+SLURM_CONF=$SLURM_CONF} bash $T/bin/yield1420.sh $NODE"); yrc=$?
+echo "yield check on $NODE: rc $yrc ${who:-nobody waits}"
+[ "$rc" = 0 ] && [ "$bad" = 0 ] && [ "$yrc" -le 1 ] && echo "PRECHECK PASS" || { echo "PRECHECK FAIL"; exit 8; }

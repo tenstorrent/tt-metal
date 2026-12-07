@@ -1,2 +1,10 @@
-bh-glx-120-a07u02
-bh-glx-120-a07u08
+# task 1420: the nodes this task may render on (coordinator update 00:50 PST 12-07: bh-glx-120-{a06,a08,a09,b02,b03,b04,b05}u{02,08}
+# in bh_wan_machines), without the ones held for others, on the toolkit's keep-off list or task 1417's (b04u08). Order = preference:
+# first the nodes the toolkit takes without a clearance of its own, then the cleared ones, then the rest.
+bh-glx-120-b03u08
+bh-glx-120-b04u02
+bh-glx-120-a06u08
+bh-glx-120-a09u08
+bh-glx-120-b05u08
+bh-glx-120-b05u02
+bh-glx-120-a09u02

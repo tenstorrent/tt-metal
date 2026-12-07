@@ -80,6 +80,11 @@ ap.add_argument("--sdpa-chunk-gb", type=float, default=8.0,
                      "(0: the authors' one call). Same arithmetic per row; see chunked_sdpa")
 ap.add_argument("--block-progress", type=int, default=0,
                 help="a progress line every N transformer blocks inside a forward (0: none); changes no arithmetic")
+ap.add_argument("--yield-cmd", default=None,
+                help="task 1420 on exabox: a command run before each forward this process computes after its first; "
+                     "exit 0 means a job of another tenant waits for this node: the run ends with exit 75 (every "
+                     "forward so far is on disk and is replayed by the next job). Any other exit, or a failure to "
+                     "run it: go on. A job always computes one forward, so a queue that never empties cannot stall it")
 ap.add_argument("--dry", action="store_true", help="build the blocks and read the files, load no model")
 ap.add_argument("--replay-only", action="store_true",
                 help="every forward is on disk (a run killed in its decode): the transformer is loaded as stored "
@@ -422,7 +427,24 @@ def forward_or_replay(*args, **kwargs):
         say(f"{saved.name} is on disk but its input differs from the loop's: computed again")
     if a.replay_only:
         raise SystemExit(f"--replay-only: {saved.name} is not on disk")
-    return _forward(*args, **kwargs)
+    if a.yield_cmd and forward.get("made", 0) >= 1:  # others first: a waiting job gets the node between two forwards
+        try:
+            asked = subprocess.run(a.yield_cmd, shell=True, capture_output=True, text=True, timeout=60)
+            waiting = asked.returncode == 0
+            who = (asked.stdout or "").strip()[:300]
+        except Exception as error:  # squeue not readable: the render goes on
+            waiting, who = False, f"yield check failed: {error!r}"[:300]
+        if waiting:
+            say(f"forward {forward['n'] + 1}: not started, stepping aside for a waiting job ({who}); "
+                f"{forward['n']} forwards are on disk")
+            progress(stage="yield", forward=forward["n"] + 1, waiting=who)
+            sys.stdout.flush()
+            os._exit(75)  # no decode, no cleanup of a 140 GB model: the job ends at once
+        if who:
+            say(f"forward {forward['n'] + 1}: yield check: {who}")
+    result = _forward(*args, **kwargs)
+    forward["made"] = forward.get("made", 0) + 1  # forwards computed by this process
+    return result
 
 
 transformer.forward = forward_or_replay

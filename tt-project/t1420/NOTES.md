@@ -76,6 +76,60 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
 - To start once a node is named: put its name in `exabox/nodes-allowed` and `exabox/node` (and `exabox/part`,
   `exabox/minutes` if the partition's limit is under 300 min), commit them with tp-commit, launch the chain.
 
+## Exabox arm, run 5139 (00:55-01:15 PST 12-07): no listed node is usable, nothing submitted
+Order (coordinator update 00:50 PST 12-07): one idle, undrained node of partition bh_wan_machines from
+bh-glx-120-{a06,a08,a09,b02,b03,b04,b05}u{02,08}; not a07u02/a07u08, not b03u02; b04u08 is task 1417's. Before the first
+sbatch read `ttp said exabox nodes --all-projects`; pre-check, staging batch, render with `--ref-render`; step aside for a
+waiting job before each forward.
+- `ttp said exabox nodes --all-projects` (00:5x PST): five user messages (ids 1108, 1050, 1042, 1027, 1014); none names
+  nodes or partitions that leave a listed node out.
+- Node read 00:56-00:57 PST and again 01:10 PST (sinfo, squeue over the shared connection): bh_wan_machines holds 8
+  nodes, all drained: b03u02, b04u02, b04u08, b05u08 (reason "slurm 25.05 upgrade"), b02u02 (diim-913-bus-bar), b02u08
+  (diim-963-bus-bar), b05u02 (diim-1207-smarton-bus-bar), b03u08 (system-lid-closing-hritwik). a06u02, a06u08, a07u02,
+  a07u08, a08u02, a08u08, a09u02, a09u08 are in partition bh_rev_c_sp4_A2A9 now, all drained
+  (dc-team-assignment-keep-drained, firmware update). The partition's time limit is `infinite` (a render piece gets 480 min).
+- So no Slurm job of this task was submitted in this run (none to record). Note posted 00:58 PST and a high notify to the
+  coordinator: wait for a listed node, or name one outside the list. Idle outside the list at 00:57 PST:
+  bh-glx-110-a09u20 and bh-glx-110-a08u20 (partition bh_110a_sc16, 6 h limit; the toolkit has a09u20 as a fallback node).
+  The cpu_only nodes have about 32 GB (the render holds about 141 GB). No answer by 01:12 PST.
+- Pending in bh_wan_machines at 01:10 PST: sosborne magi2-pr (2 jobs, no node named, "ReqNodeNotAvail, May be reserved
+  for other job"), nwoodall klein-w4-canvasdeep (held by its user), smarton-t14977 for b04u08, smarton t14835-tray3/4_alone
+  for b05u08, ci-provisioner fabric-health jobs for b05u08, b02u02, b02u08. When a node leaves drain these go first.
+- The toolkit's own rules for a node (`tt-project/exabox/remote/fh-submit.sh`, `usable`): keep-off list (a08u02, b02u02,
+  b02u08, b03u02, a07u08), held (a06u02, a08u08); a node of its FH_STAGED list (a09u08, a06u08, a09u02, b05u08, b04u08,
+  b05u02, ...) takes a job of ours only with `/data/smarton/fasth3/nodes/<node>.ok` (on exabox today: a06u08 only) or, for a
+  cpu job, when it is on FH_SCORE_OK (a09u08). b03u08 and b04u02 are on none of these lists: the toolkit takes a cpu job
+  there once the node is idle and its last fabric health check passed. `.ok` and `.fit` files are written only by the
+  toolkit's own node-check and stage jobs: nothing of task 1420 writes them. `exabox/pick1420.sh` asks the toolkit
+  (`fh-submit.sh --check`, read-only) and picks only a node it calls usable now.
+
+Scripts made ready in this run (none has run on exabox yet; self-tests on blx04 only):
+- `ref1420.py --yield-cmd CMD`: before each forward a process computes after its first, CMD is run; exit 0 = a job of
+  another tenant waits: the run ends with exit 75, every forward so far on disk. A job always computes one forward, so a
+  queue that never empties cannot stall the render. The blx04 render of seed 44 loaded the file before this edit and runs
+  without the option; without the option the code path is unchanged.
+- `exabox/yield1420.sh NODE` (read-only; squeue, sinfo): exit 0 and `job <id> of <user> (<name>, <reason>)` when a job
+  that is not FastH3's (name not `smarton-fasth3-*`) waits for the node: it names the node, or names none and sits in one
+  of the node's partitions with reason Resources, Priority or "ReqNodeNotAvail, May be reserved..."; held jobs and jobs
+  waiting on drained nodes do not count. Exit 0 too when the node is draining or in maintenance. 1 none, 2 queue unreadable
+  (the render goes on). Self-test: `YIELD_SQ=<rows file> YIELD_PARTS=<list> [YIELD_STATE=draining] exabox/yield1420.sh NODE`;
+  12 made-up and real rows of 01:10 PST gave the expected exits.
+- `exabox/seccheck-job.sh`: the charter's seconds-long CPU-only pre-check (node answers, CPUs, memory, hugepages; fails
+  with 0 free hugepages or under 170 GB available). `exabox/precheck-job.sh`: the staging batch (python, weights sha256,
+  dry run), now also runs the yield check from the render's own environment and fails when the queue cannot be read.
+- `exabox/render-job.sh`: passes `--yield-cmd`; logs one yield check at its start (not acted on: Slurm has just given the
+  node to this job). `exabox/sub1420.sh seccheck | precheck | render SEED`: partition bh_wan_machines unless
+  `exabox/part` says otherwise; node state must be idle, mixed or allocated in that partition; render time = min(480,
+  the partition's limit). `exabox/nodes-allowed`: b03u08, b04u02, a06u08, a09u08, b05u08, b05u02, a09u02 (order of preference).
+- `exabox/pick1420.sh [--dry]` picks the node into `/home/smarton/fasth3/data/t1420/exabox-state/node`;
+  `start1420.sh [SEED]` = pick + `ttp detach exa1420 --idle-ok "waits on exabox Slurm jobs" -- bash exa1420.sh SEED`;
+  `exa1420.sh`: seccheck job, node healthy, staging batch, node healthy, then up to 12 render pieces; a piece that
+  stepped aside (job rc 75) is queued again five minutes later; notes `ROWS hyperflow-cpu timing exabox (projected |
+  measured)`. `probe1420.sh`: the wait probe (below).
+- blx04 at 01:10 PST: render pid 1301453 alive, forward 1 running since 23:30 PST 12-06 (100 min), no forward file yet,
+  so no measured rate. The chain `chain1420c` (files in `tt-project/state/runs/5119/`) posts `ROWS ref-s44 projected`
+  when a forward ends.
+
 ## Device twins of seed 44 (task 1419, read only; coordinator 00:02 PST 12-07)
 - S, as served: `/home/smarton/fasth3/data/t1419/out/hfs/hfs-ex4s-n107-f8-a-s44.{yuv,json,rows.npy,aud.npy}` (blx04 job 450);
   O, speed defaults off: `/home/smarton/fasth3/data/t1419/out/hfo/hfo-ex4s-n107-f8-a-s44.*` (job 449). Tree 3170ed33b257.
@@ -95,16 +149,24 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   reuse, VAE decoder fidelity (see `arm_env` in the json). Both ran dense attention on all 8 forwards (pattern dddddddd).
 
 ## Next step (exact)
-1. Exabox: when the coordinator names a node, start the chain (above). When its rc file exists, read
-   `/home/smarton/fasth3/data/t1420/exa1420.log` and the pair inputs in `post-exabox-s44/`.
-2. blx04: when `/home/smarton/fasth3/data/t1420/ref-s44/DONE` exists the chain `chain1420c` runs `post1420.sh 44` by itself
-   into `/home/smarton/fasth3/data/t1420/post-s44/`. Pair with the twins:
+Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason: the blx04 render of
+seed 44 done, or ended without DONE, or a listed exabox node idle and usable; exit 1 until then).
+1. Probe line "exabox node free": inside a worker run, `bash tt-project/t1420/start1420.sh 44`; hand off `waiting` on the
+   retry_when that `ttp detach` prints. If the coordinator names a node outside `exabox/nodes-allowed`: add it as the
+   first line of that file with the coordinator's words, set `exabox/part` if it is not in bh_wan_machines (the toolkit
+   maps its fallback nodes itself), then the same command. The chain posts the timing notes and fetches the frames.
+2. Probe line "blx04 render done": `chain1420c` runs `post1420.sh 44` by itself into
+   `/home/smarton/fasth3/data/t1420/post-s44/`. Pair with the twins:
    `DIRECT=1 OUT=/home/smarton/fasth3/data/t1420/pairs-s44 tt-project/t1420/post1420.sh 44 hfs-s44=<S raw.mp4> hfo-s44=<O raw.mp4>`.
+   Probe line "ended without DONE" or "process gone": read the last 20 lines of `ref-s44/run.log` and of
+   `tt-project/state/runs/5119/chain1420c.log`, and its first error line, before naming a cause; a restart replays the
+   forwards on disk (`chain1420.sh`, `--resumable`).
 3. Check in the reference's `run.log`: the `noise ...: the tree's ... equal` lines, the `chunked attention:` line and the
    timesteps of each forward (they must be 1000 x the shifted video grid above).
 4. Look at the stacked videos and the 2x crops before any number is quoted (P4 of RULE-1420.txt), then judge P1-P3 and
    post `ROWS ref-s44 ...` with paths. If both boxes end seed 44, compare their frames and forward files.
-5. Seeds 42 and 43: only after seed 44's rate is known; if hours do not allow, say so.
+5. Seeds 42 and 43: only after seed 44's rate is known; on exabox `exabox/stage1420.sh 42` first (copy
+   `ref-s44/text-state.pt` to `ref-s42/` there), then `start1420.sh 42` on the same node; if hours do not allow, say so.
 
 ## Files
 - `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before
