@@ -41,3 +41,19 @@ Eight UMD shared-memory filenames appeared after the first close. Four mutex rec
 Two simulated Blackhole Galaxy ranks also passed the control-plane test in both jobs. The physical two-Galaxy case remains unverified.
 
 The [per-pair measurements](measurements.json) include timings, rank-to-device assignments, router status words for the native router test, and checkpoint counter deltas summed over the active endpoints. The [experiment instructions](../README.md#single-host-testing-first) reproduce the runs. The tested checkout was `2a2c0211d3d` with the local harness subsequently committed as `093ddb88912`.
+
+
+## Two-host campaign: the attempts so far (2026-12-07)
+
+Three submissions on the Exabox Slurm cluster, none reached a workload; each failed inside the cluster validation
+that the protocol runs before the first group (`recover-hosts`: reset plus validation of both hosts). The findings
+are operational, and they fix the job script:
+
+| job | pair | failed at | cause | fix |
+|---|---|---|---|---|
+| 260377 | bh-glx-110-a08u02, a08u08 | recover-hosts' MPI stress test, `MPI_Init` segfault (`PMIX_ERR_FILE_OPEN_FAILURE` in `pmix_shmem.c`) | the job's `TMPDIR` was on NFS (copied from an older job script); PMIx's shared-memory backing file cannot live there | node-local `/tmp` (or `/dev/shm` when short) |
+| 260386 | same pair | the cross-host port-down before the reset, 300 s timeout, then the cleanup reset: `ttop-ipmi-reset: command not found` | on a08u08 a process in another namespace held the KMD lock on `/dev/tenstorrent/0`; the helper's default reset command is not on a batch job's PATH | `--glx-reset-cmd 'tt-smi -glx_reset_auto'`; a different pair |
+| 260396 | bh-glx-110-a08u02, a08u20 | the same port-down timeout on a08u20, before and after a successful `tt-smi -glx_reset_auto` of both hosts | a `tt-media-inference-server` docker container up for 11 h on a08u20 (and on a08u08) holds the devices from its own namespace; Slurm shows the node idle | a pre-check in the job script that refuses a node with a foreign device holder or such a container; queued on another pair |
+
+What the three say about the protocol: cluster validation before a group is the right gate, and it found two
+nodes that Slurm would have handed to any job. The campaign is queued on `bh-glx-120-c06u02, c06u08`.
