@@ -114,6 +114,7 @@ def _check_frames(frames: np.ndarray, out_dir: str) -> float:
 
 
 def _write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray | None = None, sample_rate=None):
+    import imageio_ffmpeg
     from scipy.io import wavfile
 
     from models.tt_dit.utils.video import export_to_video
@@ -124,9 +125,9 @@ def _write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray
         return
     wav = os.path.join(out_dir, "magi2_t2v_audio.wav")
     wavfile.write(wav, sample_rate, np.clip(audio, -1, 1).astype(np.float32))
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-i", wav, "-map", "0:v:0", "-map", "1:a:0",
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", video, "-i", wav, "-map", "0:v:0", "-map", "1:a:0",
            "-c:v", "copy", "-c:a", "aac", os.path.join(out_dir, "magi2_t2v_av.mp4")]  # fmt: skip
-    subprocess.run(cmd, check=False)
+    subprocess.run(cmd, check=True)
 
 
 @MESH

@@ -524,9 +524,9 @@ def test_mhc_coef(mesh_device):
         res = _rep(mesh_device, torch.rand(r, n * n, generator=gen) ** 3 - 0.1)
         hps = _rep(mesh_device, torch.rand(r, w, generator=gen) * 2)
         phi = put(torch.randn(n * tm.HIDDEN, w, generator=gen) / 100)
-        _, pending = mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)
-        fused = mhc_fincoef(pending, consts)
-        _bitwise(fused, mhc_coef(*pending.finish(), consts))
+        # the finish op and mhc_fincoef both consume the partials: one deferred pass each
+        pending = [mhc_post_stats(xs, res, ys, hps, phi, post_off=n, n=n, defer=True)[1] for _ in range(2)]
+        _bitwise(mhc_fincoef(pending[0], consts), mhc_coef(*pending[1].finish(), consts))
 
 
 @GALAXY
@@ -584,7 +584,9 @@ def test_mhc_mix_sk(mesh_device):
         expected = ref_ops.sinkhorn_knopp_affine(hr_h[:, :16].view(t, n, n), 1.0, torch.zeros(n, n), 1.0)
         got = _host(h_res).float().reshape(t, -1)[:, :16].view(t, n, n)
         assert_quality(expected, got, **BF16)
-        assert (got.sum(-1) - 1).abs().max() < 2e-2 and (got.sum(-2) - 1).abs().max() < 2e-2
+        # rows end normalised; columns only as far as the reference's iterations take them
+        assert (got.sum(-1) - 1).abs().max() < 2e-2
+        assert (got.sum(-2) - expected.sum(-2)).abs().max() < 2e-2
 
 
 @GALAXY

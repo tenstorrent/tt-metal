@@ -697,8 +697,9 @@ class Magi2PreviewTransformer(Module):
             if isinstance(mod, MagiLinear) and mod.weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
                 mod.compute = linear
                 if mod.weight.dtype == ttnn.bfloat16:
-                    mod.weight.data = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
+                    w = ttnn.typecast(mod.weight.data, ttnn.bfloat8_b)
                     mod.weight.dtype = ttnn.bfloat8_b
+                    mod.weight.data = w
             elif isinstance(mod, CoreMultiHeadMoE):
                 mod.set_low_precision()
             elif isinstance(mod, MultiModalityRMSNorm):
