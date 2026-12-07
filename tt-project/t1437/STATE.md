@@ -1,5 +1,4 @@
 # Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 08:35 PST 12-07, run 5228. Times PST.
-Read this first; bounded reads only (tail -c, head -c, grep -m).
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
