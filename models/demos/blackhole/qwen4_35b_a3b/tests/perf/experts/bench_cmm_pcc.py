@@ -270,6 +270,15 @@ try:
         idx_l1 = l1_up(torch.zeros(1, 32, 8, dtype=torch.int32), ttnn.uint16)
         sc_l1 = l1_up(torch.zeros(1, 32, 8), ttnn.bfloat16)
         route = cmm.make_route(mesh, idx_l1, sc_l1, geo.local_lo)
+        # audit C2: the drain core is no op core and its virtual (NoC) coordinates are logged (a swapped x / y is only visible when x != y)
+        assert (drain.x, drain.y) not in busy, "the drain core must not be an op core"
+        rec(
+            ev="route_core",
+            drain_logical=[drain.x, drain.y],
+            drain_virtual=[route.drain_x, route.drain_y],
+            x_ne_y=route.drain_x != route.drain_y,
+            local_lo=geo.local_lo,
+        )
 
         def set_route(idx, scores, lo):
             """rows >= len(idx): junk picks (local, non-zero score): the kernels must read only the live rows"""
@@ -434,9 +443,12 @@ try:
                 if len(SAVED) == 1:  # audit 2 C6: the FIRST call after open vs the sim bits (DEST must start zero)
                     rec(ev="first_call_vs_sim", case=name, equal=bool(same))
             if a.time:
+                tk = (
+                    {"route": rt_case} if route else {}
+                )  # time the shipped form: device-side routing when there is a Route
                 for label, fn in (
-                    ("gate_up", lambda: gu(x_t, ids_t, sc_t, w_gu, ident, act_t)),
-                    ("down", lambda: dn(act_t, ids_t, w_dn, out_t)),
+                    ("gate_up", lambda: gu(x_t, ids_t, sc_t, w_gu, ident, act_t, **tk)),
+                    ("down", lambda: dn(act_t, ids_t, w_dn, out_t, **tk)),
                 ):
                     if label == "down" and a.stage != "both":
                         continue
