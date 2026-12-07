@@ -169,9 +169,14 @@ MeshCoordinate compute_system_mesh_offset(const MeshDeviceView& view, const Syst
 
 int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fabric::FabricNodeId& fabric_node_id) {
     // Resolve through the topology mapper, whose (mesh id, host rank) -> MPI rank lookup is what the control plane
-    // fills get_global_logical_bindings() from, so the two views cannot disagree about who owns a chip. For a host
-    // rank that no process declared, that lookup does not throw: it falls back to the rank of the first chip of the
-    // host rank's range, then to the rank of any mapped chip of the same mesh.
+    // fills get_global_logical_bindings() from.
+    //
+    // For a host rank that no process declared, that lookup does not throw: it falls back to the rank of the first
+    // chip of the host rank's range, then to the rank of any mapped chip of the same mesh, which on a mesh spanning
+    // several hosts can be another host's. So the answer is checked against the control plane's bindings, which hold
+    // one (mesh id, host rank) per MPI rank: a rank bound to another host rank throws. That accepts and rejects the
+    // same cases as inverting the bindings would. It cannot catch every fallback: the control plane fills the bindings
+    // from this same lookup, so when two host ranks resolve to one MPI rank, the one written last keeps it.
     //
     // Note the chip id, not a coordinate: get_host_rank_for_chip converts to a parent-mesh
     // coordinate internally, while a caller's coordinate may be submesh-local. Callers resolve
@@ -184,7 +189,17 @@ int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fa
         "Cannot determine the rank owning chip {} of mesh {}: it has no host rank.",
         fabric_node_id.chip_id,
         *fabric_node_id.mesh_id);
-    return topology_mapper.get_mpi_rank_for_mesh_host_rank(fabric_node_id.mesh_id, *host_rank);
+    const int mpi_rank = topology_mapper.get_mpi_rank_for_mesh_host_rank(fabric_node_id.mesh_id, *host_rank);
+    const auto& bindings = control_plane.get_global_logical_bindings();
+    const auto binding = bindings.find(distributed::multihost::Rank{mpi_rank});
+    TT_FATAL(
+        binding != bindings.end() && *binding->second.first == *fabric_node_id.mesh_id &&
+            *binding->second.second == **host_rank,
+        "Cannot determine the rank owning chip {} of mesh {}: its host rank {} is not bound to any MPI rank.",
+        fabric_node_id.chip_id,
+        *fabric_node_id.mesh_id,
+        **host_rank);
+    return mpi_rank;
 }
 
 }  // namespace
