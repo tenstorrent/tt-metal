@@ -29,6 +29,9 @@ ENV = "QWEN4_MOE_FRONT"
 ENV_R1 = "QWEN4_EXPERTS_R1"
 ENV_FOLD = "QWEN4_R1_FOLD"
 ENV_DEAD_FOLD = "QWEN4_MF_DEAD_FOLD"
+ENV_STREAM = "QWEN4_MOE_STREAM"
+ENV_STREAM_ROWS = "QWEN4_MOE_STREAM_ROWS"
+STREAM_ROWS_OK = (2, 4, 8, 16)
 FOLD_MAX_LIVE = 8
 OUTPUTS = (
     "idx",
@@ -63,17 +66,41 @@ def dead_fold_enabled() -> bool:
     return os.environ.get(ENV_DEAD_FOLD, "0") == "1" and enabled()
 
 
+def stream_enabled() -> bool:
+    """``QWEN4_MOE_STREAM=1`` (default OFF; needs the fused front): the routed experts run as the K2 stream path (``fused/experts_stream/block.py``: gate|up + down on
+    the front's L1 routing shards, the shared partial folded into the down program) instead of moe_compute + tilize + the R1 tail.  Needs ``QWEN4_MOE_STREAM_ROWS``
+    = the live rows (k + 1) B in (2, 4, 8, 16) and LoFi experts + the R1 trim (like R1).  No default-on before the audit and the in-situ A/B.
+    """
+    return os.environ.get(ENV_STREAM, "0") == "1" and enabled()
+
+
+def stream_rows(rows=None) -> int:
+    """Live rows of the stream ops: the caller's (the model derives (k + 1) B) or the ``QWEN4_MOE_STREAM_ROWS`` test override; a value the ops do not support raises
+    (never a silent stock fallback in a measured cell)."""
+    n = int(rows) if rows is not None else int(os.environ.get(ENV_STREAM_ROWS, "8"))
+    if n not in STREAM_ROWS_OK:
+        raise ValueError(f"stream rows {n}: the stream ops support {STREAM_ROWS_OK} live rows")
+    return n
+
+
 def experts_fidelity(requested: str) -> str:
     """R1 needs LoFi experts (the fused tail trims LoFi's 0.991 gain); an explicit non-default request is kept."""
     return "LoFi" if r1_enabled() and requested == "HiFi4" else requested
 
 
-def block_opts(live=None) -> mb.BlockOpts:
-    """The ``BlockOpts`` of one ``MoeShard``'s block (``live`` = the model's live users B, for ``QWEN4_R1_FOLD``)."""
+def block_opts(live=None, rows=None) -> mb.BlockOpts:
+    """The ``BlockOpts`` of one ``MoeShard``'s block (``live`` = the model's live users B, for ``QWEN4_R1_FOLD``; ``rows`` = the live rows (k + 1) B for ``QWEN4_MOE_STREAM``)."""
     kw = dict(r1=r1_enabled(), r1_fold=fold_live(live))
     if enabled():
         kw.update(
             fused_front=True, front_partial="fp32", front_keep_stock=os.environ.get(ENV + "_KEEP_STOCK", "0") == "1"
+        )
+    if stream_enabled():
+        kw.update(
+            stream=True,
+            stream_rows=stream_rows(rows),
+            stream_drop_xrm=os.environ.get(ENV_STREAM + "_DROP_XRM", "0") == "1",
+            stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
         )
     return mb.BlockOpts(**kw)
 
@@ -97,3 +124,8 @@ def share_outputs(build, blk) -> None:
         _alias(build.shared, "front_out", blk.front, OUTPUTS)
     if blk.tail is not None:
         _alias(build.shared, ("tail_out", build.chip), blk.tail, ("out",))
+    if (
+        getattr(blk, "stream", None) is not None
+    ):  # K2 stream experts: the block partial per chip, the scratch (act / ids / sc / identity) once (consumed inside a block call)
+        _alias(build.shared, ("stream_out", build.chip), blk.stream, ("out",))
+        _alias(build.shared, "stream_scratch", blk.stream, ("ids", "sc", "ident", "act"))

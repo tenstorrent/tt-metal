@@ -18,12 +18,20 @@
 //     the act tensor (bf16 ROW_MAJOR [MAX_ACTIVE * it, ROWS * 32]; one page = one tile = ROWS * 64 B).
 // A is clamped to XS_MAX_ACTIVE exactly like the readers (E5): a bad count cannot overrun cb_scr.
 //
+// NBLK > 1 (K2a-2, 16 live rows = 2 blocks of ROWS = 8): block m = rows 8m .. 8m + 7. x: cb_x holds NBLK * kx short
+// tiles, tile (m, k) at index m * kx + k (its two face pieces sit at byte face_off(m) / face_off(m) + 512 of the
+// standard 32 x 32 tile); NBLK scale tiles per expert (cb_sc); act tile (j, m, col) goes to page (j * NBLK + m) * it +
+// col of the act tensor [MAX_ACTIVE * NBLK * it, ROWS * 32].
+//
 // runtime args: [x_addr, act_addr, ids_addr, scores_addr, ident_addr, col0]
-// defines: ROWS (2, 4, 8), XS_MAX_ACTIVE.  compile args: see xg_cmm.py (GateUpStreamCmm).
+// defines: ROWS (2, 4, 8), NBLK (default 1), XS_MAX_ACTIVE.  compile args: see xg_cmm.py (GateUpStreamCmm).
 
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#ifdef XS_ROUTE_DEV
+#include "xs_route.h"
+#endif
 
 #ifndef ROWS
 #error "ROWS (the in0 tile height) must be defined"
@@ -37,6 +45,12 @@
 #ifdef COMPUTE_ONLY
 #error "COMPUTE_ONLY is not a pass 2 mode (audit 2 E7): operands would be stale L1"
 #endif
+
+#ifndef NBLK
+#define NBLK 1
+#endif
+static_assert(NBLK == 1 || ROWS == 8, "row blocks are 8 rows");
+constexpr uint32_t kLive = ROWS * NBLK;  // live rows
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -73,31 +87,49 @@ void kernel_main() {
     static_assert(
         ROWS == 2 || ROWS == 4 || ROWS == 8,
         "short in0 height: ROWS = 1 would make the x face pieces 32 B, not 64 B aligned (sim UndefinedBehavior)");
-    static_assert(score_row_bytes >= ROWS * 2, "a score row holds one weight per live row");
+    static_assert(score_row_bytes >= kLive * 2, "a score row holds one weight per live row");
+    // byte offset of rows 8m .. 8m + 7 (column face 0) inside a standard 32 x 32 tile: face (8m / 16) * 2, 32 B per row
+    auto face_off = [](uint32_t m) { return ((m * ROWS) / 16) * 1024 + ((m * ROWS) % 16) * 32; };
 
     const auto s_x = TensorAccessor(x_args, x_addr, x_tile_bytes);
     const auto s_act = TensorAccessor(act_args, act_addr, tiny_bytes);
+#ifndef XS_ROUTE_DEV
     const auto s_ids = TensorAccessor(ids_args, ids_addr, ids_page_bytes);
+#endif
+#ifndef XS_ROUTE_DEV
     const auto s_scores = TensorAccessor(scores_args, scores_addr, score_row_bytes);
+#endif
     const auto s_ident = TensorAccessor(ident_args, ident_addr, ident_bytes);
 
     cb_reserve_back(cb_ids, 1);
     const uint32_t ids_l1 = get_write_ptr(cb_ids);
+#ifdef XS_ROUTE_DEV  // K2a R-A1: ids + scale rows decoded on device from moe_front's idx / scores shards (xs_route.h);
+                     // ids_addr / scores_addr are the L1 shard addresses, extra runtime args [drain_x, drain_y,
+                     // local_lo]
+    xs_route::issue<kLive>(ids_l1, get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), ids_addr, scores_addr);
+#else
     noc_async_read(s_ids.get_noc_addr(0), ids_l1, ids_page_bytes);
+#endif
 
     cb_reserve_back(cb_id, 1);
     noc_async_read(s_ident.get_noc_addr(0), get_write_ptr(cb_id), ident_bytes);
 
-    cb_reserve_back(cb_x, kx);
+    cb_reserve_back(cb_x, NBLK * kx);
     const uint32_t x_l1 = get_write_ptr(cb_x);
-    for (uint32_t k = 0; k < kx; ++k) {
-        noc_async_read(s_x.get_noc_addr(k, 0), x_l1 + k * tiny_bytes, face_bytes);
-        noc_async_read(s_x.get_noc_addr(k, x_face1_offset), x_l1 + k * tiny_bytes + face_bytes, face_bytes);
+    for (uint32_t m = 0; m < NBLK; ++m) {
+        for (uint32_t k = 0; k < kx; ++k) {
+            const uint32_t dst = x_l1 + (m * kx + k) * tiny_bytes;
+            noc_async_read(s_x.get_noc_addr(k, face_off(m)), dst, face_bytes);
+            noc_async_read(s_x.get_noc_addr(k, face_off(m) + x_face1_offset), dst + face_bytes, face_bytes);
+        }
     }
     noc_async_read_barrier();
-    cb_push_back(cb_x, kx);
+    cb_push_back(cb_x, NBLK * kx);
     cb_push_back(cb_id, 1);
 
+#ifdef XS_ROUTE_DEV
+    xs_route::decode<kLive, XS_E_LOCAL>(ids_l1, get_arg_val<uint32_t>(8));
+#endif
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ids_l1);
     uint32_t num_sel = ids[0];
     if (num_sel > XS_MAX_ACTIVE) {
@@ -106,36 +138,43 @@ void kernel_main() {
 
     cb_reserve_back(cb_scr, 1);
     const uint32_t scr = get_write_ptr(cb_scr);
+#ifdef XS_ROUTE_DEV
+    xs_route::fill_scores<kLive, XS_E_LOCAL>(ids_l1, get_arg_val<uint32_t>(8), scr, score_row_bytes, num_sel);
+#else
     for (uint32_t j = 0; j < num_sel; ++j) {
         const uint32_t eid = ids[1 + j] < XS_E_LOCAL ? ids[1 + j] : 0;  // audit 2 E4 (the readers clamp the same way)
         noc_async_read(s_scores.get_noc_addr(eid), scr + j * score_row_bytes, score_row_bytes);
     }
     noc_async_read_barrier();
+#endif
     for (uint32_t j = 0; j < num_sel;
          ++j) {  // an out-of-range id contributes nothing: its scale is zero, so its act tiles are zero
         if (ids[1 + j] >= XS_E_LOCAL) {
             volatile tt_l1_ptr uint16_t* row =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr + j * score_row_bytes);
-            for (uint32_t r = 0; r < ROWS; ++r) {
+            for (uint32_t r = 0; r < kLive; ++r) {
                 row[r] = 0;
             }
         }
     }
 
-    // scale tile of expert j: row r = w[r] in all 32 columns (face 0 = columns 0..15, face 1 = columns 16..31)
+    // scale tiles of expert j (one per row block m): row r = w[8m + r] in all 32 columns (face 0 = columns 0..15, face
+    // 1 = columns 16..31)
     auto push_score = [&](uint32_t j) {
         volatile tt_l1_ptr uint16_t* row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr + j * score_row_bytes);
-        cb_reserve_back(cb_sc, 1);
-        volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
-        for (uint32_t r = 0; r < ROWS; ++r) {
-            const uint32_t w = row[r];
-            const uint32_t pair = w | (w << 16);
-            for (uint32_t c = 0; c < 8; ++c) {  // 16 bf16 = 8 words per face row
-                tile[r * 8 + c] = pair;
-                tile[ROWS * 8 + r * 8 + c] = pair;
+        for (uint32_t m = 0; m < NBLK; ++m) {
+            cb_reserve_back(cb_sc, 1);
+            volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                const uint32_t w = row[m * ROWS + r];
+                const uint32_t pair = w | (w << 16);
+                for (uint32_t c = 0; c < 8; ++c) {  // 16 bf16 = 8 words per face row
+                    tile[r * 8 + c] = pair;
+                    tile[ROWS * 8 + r * 8 + c] = pair;
+                }
             }
+            cb_push_back(cb_sc, 1);
         }
-        cb_push_back(cb_sc, 1);
     };
 
     for (uint32_t j = 0; j < num_sel && j < score_depth; ++j) {
@@ -143,10 +182,12 @@ void kernel_main() {
     }
     for (uint32_t j = 0; j < num_sel; ++j) {
         for (uint32_t p = 0; p < pairs; ++p) {
-            cb_wait_front(cb_act, 1);
-            noc_async_write(get_read_ptr(cb_act), s_act.get_noc_addr(j * it + col0 + p), tiny_bytes);
-            noc_async_writes_flushed();
-            cb_pop_front(cb_act, 1);
+            for (uint32_t m = 0; m < NBLK; ++m) {  // the compute emits (pair, block) in this order
+                cb_wait_front(cb_act, 1);
+                noc_async_write(get_read_ptr(cb_act), s_act.get_noc_addr((j * NBLK + m) * it + col0 + p), tiny_bytes);
+                noc_async_writes_flushed();
+                cb_pop_front(cb_act, 1);
+            }
         }
         if (j + score_depth < num_sel) {
             push_score(j + score_depth);
