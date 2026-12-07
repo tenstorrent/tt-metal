@@ -599,6 +599,14 @@ class Qwen4Generator:
                 t0 = time.time()
                 # QWEN4_BUCKET_ENV="K=V,...": build-time switches for the smaller stacks only (e.g. QMK_XP_IDDEAL=1)
                 extra = dict(kv.split("=", 1) for kv in os.environ.get("QWEN4_BUCKET_ENV", "").split(",") if "=" in kv)
+                if os.environ.get("QWEN4_BUCKET_INVARIANT", "1") == "1":
+                    # every row's sums in the order of the B >= 4 stacks (bk_t5: B 1 / 2 / 4 logits bitwise equal to
+                    # B 8's): MoE experts dealt by id (IDDEAL, default for B > 1 only), GR / PLE glue at RB >= 4 and
+                    # 4-row tiny tiles (RB < 4 folds lane groups in another order)
+                    extra.setdefault("QMK_XP_IDDEAL", "1")
+                    if bk < 4:
+                        extra.setdefault("QMK_GLUE_RB_MIN", "4")
+                        extra.setdefault("QMK_TINY_MIN", "4")
                 if xl and bk <= 8:
                     extra.setdefault("QMK_GR_XL", "1")
                 env_old = {k: os.environ.get(k) for k in extra}
