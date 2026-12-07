@@ -14,6 +14,11 @@ State at 2026-12-07 05:50 PST.
 - Review (ponytail lens, opus subagent, on 63765cc02ca7): pass, "Ship", one note (a stale "72: 10 s" test comment),
   fixed by the amend to 9ef37adb150f; nothing else differs between the two heads.
 
+## Wake of 06:13 PST (a task update asked for it; it carried no new text)
+- Nothing to judge yet: 9 FastH3 jobs waited on blx04 at 06:14 PST (launcher pid 406103 alive, `line.log`).
+- `ttp checks` on 9ef37adb150f passed (`tt-project/state/runs/5177/checks.rc` = 0). `ttp slop --diff origin/ltx-rt..9ef37adb150f`:
+  clean. origin/ltx-rt was still 74d30a3909cd. Progress on o569 recorded at 06:15 PST.
+
 ## Device (step 4): waiting
 - The only cell that keeps a low-res default is old Eros (h3-10eros, file q7a) 6 s 1344x768 at 4 forwards: another
   weights file. So (a) and (b) are two blx04 jobs, one model load each, `--preemptable`, 600 s.
