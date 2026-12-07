@@ -186,16 +186,17 @@ flowchart LR
     interpreter --> json(["JSON"])
 ```
 
-Each registered type has an `Interpreter<T>` that turns one value into what a person reads: an enum's name, a
-struct's members, a packet header's command and route. The walk builds the value's `ValueContext`, so an
+Each type has an `Interpreter<T>` that turns one value into what a person reads: an enum's name, a struct's members,
+a packet header's command and route. The primary template walks the value by its type's definition; a type whose
+encoding means more, or that the walk can't read, has its own specialization. The walk builds the value's `ValueContext`, so an
 interpreter that needs more than its value, such as which ERISC the value is from or the mesh a packet's route
 crosses, reads it from there and looks nothing up. The `RankContext` in it holds the facts and the `MeshGeometry`,
 which the analyses share.
 
 An interpreter sees one value. It never sees bytes, another region, another round or another router: anything that
 needs two values is analysis. It never throws, whatever the value holds. A `static_assert` over the manifest's
-registered types checks that every one of them has an interpreter, so a type added to the model fails to build until
-decode can show it.
+registered types checks that every one of them has an interpreter, so a type added to the model that the walk can't
+show fails to build until it has a specialization.
 
 **Why it's a boundary:** what a value means is kept apart from how it's read and where it goes. An interpreter can
 be tested with a value and a context built by hand.
@@ -288,7 +289,7 @@ results, and paths are turned into JSON pointers only here.
 | Change | Where |
 | --- | --- |
 | A new region of a router | The manifest's model (see its [MODEL.md](../manifest/docs/MODEL.md)). The walk reaches it, and typed read reads it, with no change in decode |
-| A new type of value | An `Interpreter<T>` in `fabric_decode_interpret` or beside its meaning. The build fails until it has one |
+| A new type of value | Nothing, when the walk can show it. Otherwise an `Interpreter<T>` in `fabric_decode_interpret` or beside its meaning; the build fails until it has one |
 | A new meaning for one value | That type's interpreter |
 | A check on one router | The router stage, as a region finding or a router analysis |
 | A check across routers | A new rank analysis, called from `decode_rank`, with its result placed by `make_decoded_json` |
@@ -344,8 +345,9 @@ hand, and write captures with capture's own `.bin` writer:
 - `test_decode_read.cpp`: typed read gives back each element at its stride, each round's read then the full read's,
 an inactive region's bytes, a stream register's word under its read mask, each ring buffer slot as the run's header,
 and the right `Unread` when the region, its router or the router's L1 wasn't read.
-- `test_decode_interpret.cpp`: interpreters that read their context, and the analyses beside them, such as a code
-profiling timer enabled by its ERISC, a slot's path starting at its own router, and a slot never written.
+- `test_decode_interpret.cpp`: the walk, interpreters that read their context, and the analyses beside them, such as
+a struct's every member by its name, a code profiling timer enabled by its ERISC, a slot's path starting at its own
+router, and a slot never written.
 - `test_decode_stream_registers.cpp`: a register's facts from where it sits, and uncredited at peer from two routers'
 captures.
 - `test_decode_mesh_geometry.cpp`: steps between chips, wrapping on a torus axis, and the router that receives from a

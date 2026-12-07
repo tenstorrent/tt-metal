@@ -12,16 +12,21 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
+#include <reflect>
+#include <tt_stl/concepts.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_enum_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
@@ -95,77 +100,140 @@ json make_enum_json(E value) {
 
 }  // namespace detail
 
-// How a registered type is shown. Each registered type specializes it with one of:
+// How a type is shown. The primary template walks the value (below); a type whose encoding means more than the walk
+// shows specializes it with one of:
 //
 //   // One element of a region.
 //   static json make_json(const T& value, const ValueContext& context);
 //   // The whole region at once, for a type that means nothing one element at a time (std::byte).
 //   static json make_region_json(std::span<const T> elements, const ValueContext& context);
-//
-// Each struct's interpreter names the members it shows, so a member added to the struct is left out until it's added
-// there, and one renamed or removed fails to build.
 template <typename T>
 struct Interpreter;
+
+// Whether T has an interpreter: a make_json for one element, or a make_region_json for the whole region.
+template <typename T>
+concept Interpretable = requires(const T& value, const ValueContext& context) {
+    { Interpreter<T>::make_json(value, context) } -> std::same_as<json>;
+} || requires(std::span<const T> elements, const ValueContext& context) {
+    { Interpreter<T>::make_region_json(elements, context) } -> std::same_as<json>;
+};
+
+namespace detail {
+
+// The type of an array's elements.
+template <typename T>
+using array_element_t = std::remove_cvref_t<decltype(*std::begin(std::declval<const T&>()))>;
+
+// A struct as an object of every member by its name, padding included, each through its own type's interpreter: the
+// walk's rule for a struct, which a specialization calls when it changes only some members.
+template <visualizer::is_reflectable_struct T>
+json make_struct_members_json(const T& value, const ValueContext& context) {
+    return visualizer::make_struct_members_json(value, [&](const auto& member) {
+        return Interpreter<std::remove_cvref_t<decltype(member)>>::make_json(member, context);
+    });
+}
+
+// Whether every member of the struct T has an interpreter.
+template <visualizer::is_reflectable_struct T>
+consteval bool are_members_interpretable() {
+    return []<size_t... Index>(std::index_sequence<Index...>) {
+        return (Interpretable<visualizer::member_type_t<Index, T>> && ...);
+    }(std::make_index_sequence<reflect::size<T>()>{});
+}
+
+}  // namespace detail
+
+// Whether the primary interpreter's walk can show T: an enum, an integer, an array of a type with an interpreter, or a
+// struct reflection can read whose members all have one. A union, a struct with bitfields or constructors, and a
+// float aren't: they need their own specialization.
+//
+// A struct with a C array member passes this check but can't be walked: reflection counts each of the array's elements
+// as a member, and the build fails inside the reflect library. Such a struct needs its own specialization too.
+template <typename T>
+concept Walkable = std::is_enum_v<T> || std::is_integral_v<T> ||
+                   (visualizer::is_array<T> && Interpretable<detail::array_element_t<T>>) ||
+                   (visualizer::is_reflectable_struct<T> && detail::are_members_interpretable<T>());
+
+// The walk, for any type without a specialization: what the type's definition says, with no meaning added.
+//
+//   enum      { value, name }, name null when no enumerator has the value
+//   integer   the number
+//   array     a list, each element through its own type's interpreter
+//   struct    an object of every member by its name, padding included, each through its own type's interpreter
+//
+// Each element and member goes back through Interpreter, so a specialization applies wherever its type appears. A
+// member added to a kernel struct appears in the decoded file, and a renamed one changes its key.
+template <typename T>
+struct Interpreter {
+    static json make_json(const T& value, const ValueContext& context)
+        requires Walkable<T>
+    {
+        if constexpr (std::is_enum_v<T>) {
+            return detail::make_enum_json(value);
+        } else if constexpr (std::is_integral_v<T>) {
+            return json(value);
+        } else if constexpr (visualizer::is_array<T>) {
+            return visualizer::make_range_elements_json(value, [&](const auto& element) {
+                return Interpreter<detail::array_element_t<T>>::make_json(element, context);
+            });
+        } else if constexpr (visualizer::is_reflectable_struct<T>) {
+            return detail::make_struct_members_json(value, context);
+        } else {
+            static_assert(ttsl::concepts::always_false_v<T>, "Walkable lets through a type the walk has no rule for");
+        }
+    }
+};
 
 // The bytes of a region shown as a whole: how many there are, and how many aren't zero. std::byte regions and
 // inactive regions are both shown this way.
 json summarize_bytes(std::span<const std::byte> bytes);
 
 template <>
-struct Interpreter<uint32_t> {
-    static json make_json(uint32_t value, const ValueContext& context);
-};
-
-template <>
 struct Interpreter<std::byte> {
     static json make_region_json(std::span<const std::byte> elements, const ValueContext& context);
 };
 
+// A worker's NOC coordinates. The walk can't read WorkerXY's members: it has constructors, so it isn't an aggregate.
 template <>
-struct Interpreter<EDMStatus> {
-    static json make_json(EDMStatus value, const ValueContext& context);
+struct Interpreter<WorkerXY> {
+    static json make_json(const WorkerXY& value, const ValueContext& context);
 };
 
-template <>
-struct Interpreter<TerminationSignal> {
-    static json make_json(TerminationSignal value, const ValueContext& context);
-};
-
-template <>
-struct Interpreter<connection_interface::ConnectionValue> {
-    static json make_json(connection_interface::ConnectionValue value, const ValueContext& context);
-};
-
-template <>
-struct Interpreter<CoordinatedEriscContextSwitchState> {
-    static json make_json(CoordinatedEriscContextSwitchState value, const ValueContext& context);
-};
-
-template <>
-struct Interpreter<erisc::datamover::handshake::handshake_info_t> {
-    static json make_json(const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& context);
-};
-
-template <>
-struct Interpreter<SenderChannelProducerCursor> {
-    static json make_json(const SenderChannelProducerCursor& value, const ValueContext& context);
-};
-
-template <>
-struct Interpreter<EDMChannelWorkerLocationInfo> {
-    static json make_json(const EDMChannelWorkerLocationInfo& value, const ValueContext& context);
-};
-
-template <>
-struct Interpreter<ChannelTrimmingOverrides> {
-    static json make_json(const ChannelTrimmingOverrides& value, const ValueContext& context);
-};
-
+// The walk, after the timer's name: element i of the region is timer bit i.
 template <>
 struct Interpreter<CodeProfilingTimerResult> {
     static json make_json(const CodeProfilingTimerResult& value, const ValueContext& context);
 };
 
+// A 64-bit timestamp or counter the kernel keeps as one word or two halves: the whole word. The walk can't read a
+// union.
+template <>
+struct Interpreter<RiscTimestampV2> {
+    static json make_json(const RiscTimestampV2& value, const ValueContext& context);
+};
+
+// A mask of statistics, such as StaticInfo's supported_stats: its number, the names of the one-bit statistics set in
+// it, and, only when some are set, the bits no statistic names. The walk would show it as one enumerator.
+template <>
+struct Interpreter<DynamicStatistics> {
+    static json make_json(DynamicStatistics value, const ValueContext& context);
+};
+
+// Every member by its name, padding included, listed by hand: the walk can't read its padding and scratch C arrays.
+template <>
+struct Interpreter<erisc::datamover::handshake::handshake_info_t> {
+    static json make_json(const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& context);
+};
+
+// Every member by its name, listed by hand: the walk can't read its erisc C array.
+template <>
+struct Interpreter<DynamicInfo> {
+    static json make_json(const DynamicInfo& value, const ValueContext& context);
+};
+
+// Every member by its name, listed by hand since the walk can't read its scratch C array, with postcode as an
+// EDMStatus, for this build's layout. A block of another version is another layout, so it's shown as its version and
+// raw words.
 template <>
 struct Interpreter<FabricTelemetry> {
     static json make_json(const FabricTelemetry& value, const ValueContext& context);
@@ -229,14 +297,6 @@ struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
     }
 };
 
-// Whether T has an interpreter: a make_json for one element, or a make_region_json for the whole region.
-template <typename T>
-concept Interpretable = requires(const T& value, const ValueContext& context) {
-    { Interpreter<T>::make_json(value, context) } -> std::same_as<json>;
-} || requires(std::span<const T> elements, const ValueContext& context) {
-    { Interpreter<T>::make_region_json(elements, context) } -> std::same_as<json>;
-};
-
 namespace detail {
 
 template <typename... Ts>
@@ -246,9 +306,11 @@ consteval bool are_interpretable(manifest::TypeList<Ts...> /*types*/) {
 
 }  // namespace detail
 
-// Ensures that every registered type has an Interpreter.
+// Ensures that every registered type has an Interpreter: the walk, or its own specialization where the walk can't
+// show it, such as a union.
 static_assert(
     detail::are_interpretable(manifest::RegisteredTypes{}),
-    "Every registered type needs an Interpreter (fabric_decode_interpret.hpp)");
+    "Every registered type needs an Interpreter: the walk can't show one, so give it a specialization "
+    "(fabric_decode_interpret.hpp)");
 
 }  // namespace tt::tt_fabric::decode

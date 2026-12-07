@@ -16,7 +16,23 @@ flowchart LR
 
 ### The contract
 
-Each type the manifest registers has an `Interpreter<T>` specialization, with one of:
+Every type is shown by `Interpreter<T>`. The primary template walks the value, by what the type's definition says:
+
+| `T` | JSON |
+| --- | --- |
+| An enum | `{ value, name }`, with `name` null when no enumerator has the value |
+| An integer | The number |
+| A C array or `std::array` | A list, each element through its own type's interpreter |
+| A struct reflection can read | An object of every member by its name, padding included, each through its own type's interpreter |
+
+Each element and member goes back through `Interpreter`, so a specialization applies wherever its type appears. The
+keys are the device struct's member names: a member added to a kernel struct appears in the decoded file, and a renamed
+one changes its key. The walk writes a struct and a list through `make_struct_members_json` and
+`make_range_elements_json` (`common/fabric_visualizer_reflect.hpp`), as the visualizer's serializer does
+([common/docs/SERIALIZE.md](../../common/docs/SERIALIZE.md)).
+
+A type whose encoding means more than the walk shows, or that the walk can't read, such as a union, a struct with
+constructors, or a struct with a C array member, specializes `Interpreter<T>` with one of:
 
 ```cpp
 // One element of a region.
@@ -30,13 +46,11 @@ An interpreter:
 - sees one value, already its type. It never sees bytes, another region, another round or another router. Anything
 that needs two values is analysis (see [ANALYSES.md](ANALYSES.md));
 - never throws, whatever the value holds. A value no enumerator names, or a telemetry block of another version, is
-shown as what it is;
-- names each member it shows. A member added to a struct is left out until it's added to the interpreter, and one
-renamed or removed fails to build.
+shown as what it is.
 
 A `static_assert` at the end of `fabric_decode_interpret.hpp` checks that every type in the manifest's
-`RegisteredTypes` has an interpreter, the packet header types included. A type added to the model fails to build until
-decode can show it.
+`RegisteredTypes` has an interpreter, the packet header types included. A type the walk can't show fails to build until
+it has its own specialization.
 
 ### The context
 
@@ -62,12 +76,14 @@ flowchart LR
 
 | Type | Shown as |
 | --- | --- |
-| `uint32_t` | The number |
+| `uint32_t`, the enums, `SenderChannelProducerCursor`, `EDMChannelWorkerLocationInfo`, `ChannelTrimmingOverrides` | The walk |
+| `handshake_info_t`, `DynamicInfo` | Every member by its name, as the walk would show it, listed by hand. Each has a C array member, which reflection counts as one member per element, so the walk can't read it |
+| `WorkerXY` | `{ x, y }`. It has constructors, so the walk can't read its members |
 | `std::byte` | The whole region: `size_bytes` and `nonzero_bytes` |
-| An enum (`EDMStatus`, `TerminationSignal`, `ConnectionValue`, `CoordinatedEriscContextSwitchState`) | `{ value, name }`, with `name` null when no enumerator has the value |
-| A struct (`handshake_info_t`, `SenderChannelProducerCursor`, `EDMChannelWorkerLocationInfo`, `ChannelTrimmingOverrides`) | Its members by name |
-| `CodeProfilingTimerResult` | Element `i` is timer bit `i`: the timer's name and its counts |
-| `FabricTelemetry` | Its static and dynamic info, each statistic as read. Which statistics the router's ERISCs write is the area's analysis. A block of another version than this build's is shown as its version and raw words |
+| `CodeProfilingTimerResult` | `timer`, then the walk. Element `i` is timer bit `i`, so `timer` is that bit's name |
+| `FabricTelemetry` | Every member by its name, listed by hand for its `scratch` C array, every statistic as read, with `postcode` as an `EDMStatus`. Which statistics the router's ERISCs write is the area's analysis. A block of another version than this build's is another layout, so it's shown as its version and raw words |
+| `RiscTimestampV2` | The whole 64-bit word. It's a union, which the walk can't read |
+| `DynamicStatistics` | A mask: `{ value, names, unnamed_bits }`, the name of each one-bit statistic set in it, and the bits none names when there are any |
 | `routing_l1_info_t` | Only `state_manager`, the router's own part. The rest is the chip's, written once per chip by the routing table analysis |
 | A packet header | Its members, its command and its route, for every slot as read. Whether a slot was ever written, and the path its route takes, are the ring buffer's analysis (see [PACKET_PATH.md](PACKET_PATH.md)) |
 
