@@ -20,6 +20,14 @@ CAP=600
 exec 9> /home/smarton/fasth3/data/t1442/tmp/submit.lock
 flock -w 45 9 || { echo "t1442 gate: another chain of task 1442 is submitting"; exit 75; }
 $P/t1442/gate1442.sh || exit 75
+# Coordinator's update of 11:05 PST 12-07 (message id 3815): the LightX2V arm is read and posted first. A submit of
+# chain cH waits while chain cL is alive (its pid file names a chain1442.sh cL process).
+case "$ID" in t1442-cH*)
+  p=$(cat $P/t1442/cL.pid 2>/dev/null || true)
+  if [ -n "$p" ] && tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q "chain1442.sh cL "; then
+    echo "t1442 gate: arm L goes first (update of 11:05 PST 12-07): no submit for arm H while chain cL runs"; exit 75
+  fi ;;
+esac
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 # No task-holds-a-device check in this script: FastH3 device tasks hold no blx04 tag (coordinator's
 # decision of 12-05; settled for tasks #1203, #1342, #1351, #1352, #1356, #1357): admission is the broker,

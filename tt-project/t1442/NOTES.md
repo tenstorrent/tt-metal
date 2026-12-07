@@ -2,49 +2,75 @@
 
 Read this first on a wake. Times are PST.
 
-## State at 10:35 PST 12-07 (run 5240)
-- Rule: `/home/smarton/fasth3/private/eros-adapters/RULE.txt` (written 09:02 PST before any render, sha256 11f8399d...),
-  dated addenda in `ADDENDA.txt` beside it (arm definitions, pulse tool, dip reading, motion row).
-- Builds: no 12-02 build of v1n + adapter survives on blx04. Rebuilt by task 1123's recipe:
-  `hybrid1442.sh` wrote `/home/smarton/fasth3/data/t1442/h3-layout/v1n` (SOURCE.json: 532 tensors from the file, 102
-  unfolded, time embedder from base H3, 51 AdaLN linears refit, worst relative error 8.0e-04) and the cache folder
-  `dit_cache-v1n`; the first device job of each adapter converts and writes its leaf (about 63 G each).
-- Files (sha256, size): `/home/smarton/fasth3/private/eros-adapters/FILES.txt` (v1n a4c8fcef..., v1t 204b9a5d...,
-  LightX2V 97b77570..., HyperFlow 9297f450...).
+## State at 11:45 PST 12-07 (run 5277)
+- Arm Lo (v1n + LightX2V, 4 forwards, four speed defaults off) is rendered (job 608), read and posted
+  (`ROWS eros-adapters Lo`, three notes at 11:40 PST; `log/judged-cLo` touched). It holds R1-R7 and fails the time
+  target. Three-seed means S / 50 / Lo: sign flicker 0.55 / 0.15 / 0.14, leaves 0.40 / 0.11 / 0.10, pulse amp
+  0.33 / 0.11 / 0.11, luma against the start picture about -6.5 / -1.6 / -3.6 grey levels, detail at or above S.
+  Looks made and viewed: 2x crops of all five windows (s44 all, s42 leaves, s43 eyes), diff means, look2 sheets
+  (motion and last frame, s44 and s42).
+- Times (addendum A7, `TIMES-Lo.txt`): clean warm clip 12.65 s = 4 x 2.55 s + decode 1.31 + other stages 1.15;
+  +4.65 s to 8.0 s, +2.47 s over one pass of 4 as served (10.18 s). Steady mean 13.48 s (s43 had a 1.68 s stall
+  after its last forward; s44, the first timed clip, is left out by A5: forward 2 stalled 4.07 s). Task 1422's arm O
+  (S with the four off) cost 12.63 s, so L (defaults on) is expected near S's 10.2 s: not measured.
+- New rows of the 11:05 PST update (message id 3815; addendum A6): `colour1442.py` writes `colour.jsonl`,
+  `colourtable1442.py` writes `COLOUR.txt` (saturation and chroma against frame 0 and the start picture at frames
+  2, 4, 8, 24, 48, 120; fur-window grain on moving, matched and still frames). `post1442.sh` runs both for each new
+  arm. Lo: no saturation ramp over frames 2-48 (0.995-0.999 of frame 0); fur grain at matched motion 0.94x S.
+- `table1442.py` now gives the warm clip by A5 and A7 (steady clips, stalls named) with the gap to 8.0 s and to S.
+- Lossless frames (message id 3804): Lo's three `.yuv` files are deleted. `post1442.sh` and `postwatch1442.sh` keep
+  a clip whose raw export exists; head-dip rows on lossless frames are appended once and kept in
+  `series/hd-s<seed>.jsonl`. Delete an arm's `.yuv` files only after its `ROWS-<arm>.txt` shows the lossless dip row.
+  The running watcher (pid 1322841, started by run 5240) still runs the older text of `postwatch1442.sh`; it works
+  with the new post step. Task 1422's lossless S and 49-forward clips may be deleted by that task: the rows of S and
+  50 are already in `series/` and `colour.jsonl`; a new measure on them reads their raw exports under
+  `/home/smarton/fasth3/private/fast-vs-full/clips/`.
+- Arms L and H: not rendered at 11:50 PST. Chains cL (pid 2442906, at `cL.2`) and cH (pid 2747176, at `cH.2`) retry
+  their submit every minute; the gate refuses while a `flash` job waits in line (job 623 of task 1445, queued since
+  11:15 PST behind job 622) or a job of this task waits. Since 11:50 PST `blx04-submit.sh` also refuses a cH submit
+  while chain cL is alive: L is read and posted first (update of 11:05 PST). The broker held the device 11:25-11:30
+  PST (eth-core heartbeat, hold 625, glx reset 626, recovered 628).
+- Leaves: the LightX2V leaf is complete (535 entries): job 605 read the state and merged the adapter in 219 s,
+  converted in 148 s and wrote the leaf in 136 s (about 510 s of its clock). The HyperFlow leaf folder is EMPTY:
+  job 607 read and merged in 230 s, converted in 137 s, began the write at 10:36:27 PST and was ended by the run
+  script's clock about 158 s into it (host load over 200). `cH.2` converts again and may again end with exit 7 and no
+  clip; the chain then submits `cH.3`, its last. The weight prep runs on the device (`models/tt_dit/utils/cache.py`),
+  so the leaf cannot be built on the host without a tree change, and the cache write has no switch to shorten it
+  (verify is already off). If cH ends without clips: say so; the fix is a calmer host (the same job fitted for
+  LightX2V) or a tree change that saves the leaf across two jobs, never a longer timeout. H at 8 dense forwards is a
+  quality arm only: about 8 x 2.55 s of forwards cannot meet 8.0 s.
+- Disk at 11:45 PST (`du -xs`, MB): dit_cache-v1n 63,814, h3-layout 63,211, jit 10,893, tree copy 254, out 26,
+  frames 5: 138,204 MB (135 G). The HyperFlow leaf adds about 63 G when it is written. The two 63 G folders are
+  needed until L and H have run; remove the whole data folder when the task ends (change ledger entries 7831 and
+  7832 on blx04, ending 12-10).
+- Wait probe: `probe1442.sh` reads the watcher's end code only in run folders 5240 and 5277 (the glob over every run
+  folder took minutes under host load). `log/wake-by` holds the next check-in time (a progress line every 2 h).
+- Rule: `/home/smarton/fasth3/private/eros-adapters/RULE.txt` (written 09:02 PST before any render, never rewritten),
+  dated addenda A1-A8 in `ADDENDA.txt`.
+- Builds: `hybrid1442.sh` wrote `/home/smarton/fasth3/data/t1442/h3-layout/v1n` (task 1123's recipe) and the cache
+  folder `dit_cache-v1n`. Files (sha256, size): `/home/smarton/fasth3/private/eros-adapters/FILES.txt`.
 - Tree and export: tree 74d30a3909cd, build worktree t1140-land at e73131f2687c, raw export x264 veryfast crf 17
-  mbtree=0: the same as task 1422, so its S clips (`srv-ex4fl-10-f4-eu-s{44,42,43}`) and 49-forward clips
-  (`v1n-ex4fl-10-f49-eu-s{44,42,43}`) under `/home/smarton/fasth3/data/t1422/out` are reused, not rendered again.
-- Chains (detached, each `chain1442.sh <name> <label> <plan> - 3`; state in `<name>.state`, end code in `<name>.done`):
-  - cL: arm L. Job 605 (10:15-10:25 PST) converted and wrote the LightX2V leaf (63 G, 535 entries, `cache_dict.json`
-    present) and used its whole clock on it (state read + adapter merge 219 s, convert 148 s, write 135 s): no clip,
-    `failed exit 7` = the planned clock end, as task 1123's leaf jobs 299 and 320 on 12-02. `cL.2` renders the clips;
-    the gate holds its submit while a job of this task waits in line.
-  - cH: arm H. Job 607 (started 10:29 PST) converts and writes the HyperFlow leaf: expect exit 7 and no clip, then
-    `cH.2`. Check after it: `ls /home/smarton/fasth3/data/t1442/dit_cache-v1n/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16 | wc -l`
-    says 535 and `cache_dict.json` is there. If not, the write was cut: the next job converts again (never a longer
-    timeout; say so in a note).
-  - cLo: arm Lo, job 608 (next in line after 607; reads the LightX2V leaf, so Lo's clips come first).
-  A job that exits 7 hit its planned clock end: the chain submits one more job for the rest.
-- Submit gate (coordinator's update of 09:57 PST, message id 3774, HyperFlow Flash first): `blx04-submit.sh` calls
-  `gate1442.sh` under a flock before each submit: none while a `flash` job waits in line, none while a job of this
-  task waits in line. This is the one change to the template copy beyond names. Later jobs of mine wait longer for it.
-- Post step: `postwatch1442.sh` (detached, `postwatch1442.rc` in the run folder) runs `post1442.sh` when a new
-  complete clip or a chain end shows: exports, diff videos, measures, crops, pairs, pulse rows, then `table1442.py`
-  writes `TABLE.txt`, `ROWS-<arm>.txt`, `VERDICT.txt`, `table.json` under `/home/smarton/fasth3/private/eros-adapters`.
-- Wait probe: `probe1442.sh`.
-- Cards: `CARD.md` (10Eros-Max, HyperFlow, LightX2V cards read 10:21 PST; each difference is an arm or has a reason).
-- Post step test: `/home/smarton/fasth3/data/t1442/tmp/posttest` holds a scratch copy of the post step run on task
-  1422's arm-O clip under the name Lo (a stand-in, not a result): remove the folder when done.
+  mbtree=0, the same as task 1422, whose S clips (`srv-ex4fl-10-f4-eu-s{44,42,43}`) and 49-forward clips
+  (`v1n-ex4fl-10-f49-eu-s{44,42,43}`) are reused.
+- Chains: each `chain1442.sh <name> <label> <plan> - 3`; state in `<name>.state`, end code in `<name>.done`. A job
+  that exits 7 hit its planned clock end: the chain submits one more job for the rest.
+- Submit gate (message id 3774): `blx04-submit.sh` calls `gate1442.sh` under a flock before each submit.
+- Post step: `postwatch1442.sh` (detached) runs `post1442.sh` when a new complete clip or a chain end shows.
+- Wait probe: `probe1442.sh`. Cards: `CARD.md`.
 
 ## Next step on a wake
-1. `head -c 3000 /home/smarton/fasth3/private/eros-adapters/log/post.log` (FAILED lines), chain `.results` files.
-2. Looks first: `crops/s<seed>-{sign,leaves,fur,eyes,head}.jpg`, `clips/<name>-diff.mp4`, `look/s<seed>-diffmean.jpg`,
-   `pairs/S-vs-<arm>-s<seed>.mp4`. Then the rows: `ROWS-<arm>.txt`, check the start-noise line says "same".
-3. One `ttp note "ROWS eros-adapters <arm>"` per finished arm; `touch log/judged-<chain>` (and `log/judged-all` at the end).
-4. Job 3 (motion scene, background-stability row, largest frame step) only for an arm that holds R1-R7; VBench through
-   `fasth3-score` only for a holding arm.
-5. Times: `fasth3_ab.py` reconcile on `out/<label>/renders.jsonl`; gap to 8.0 s.
-6. `ttp obligation progress o569` every 2 h; `ttp obligation receipt o569` once the answer is checked.
+1. `tail -c 1500 cL.log cH.log`, the chains' `.results` files, `head -c 3000 /home/smarton/fasth3/private/eros-adapters/log/post.log` (FAILED lines).
+2. L first (the 11:05 PST update: post L's rows as soon as it is read, do not wait for H). Looks first:
+   `crops/s<seed>-{sign,leaves,fur,eyes,head}.jpg`, `look/s<seed>-diffmean.jpg`, then the look2 sheets:
+   `fasth3-cpu python_env/bin/python -I -B look2_1442.py <R>/look2 <first> <last> <seed> S:<clip> 50:<clip> L:<clip> Lo:<clip>`.
+   Then `ROWS-L.txt`, `COLOUR.txt`, the times line of `VERDICT.txt` (clean warm clip, stalls named).
+3. `ttp note "ROWS eros-adapters L ..."` (at most 3 parts under 1,100 characters), `touch log/judged-cL`; the same for H.
+4. Delete the arm's `.yuv` files once its rows are written; post the data folder size.
+5. Job 3 (motion scene, background-stability row, largest frame step against the median with the served stream clip
+   as baseline) only for an arm that holds R1-R7; VBench through `fasth3-score` only for a holding arm.
+6. `ttp obligation progress o569` every 2 h; `ttp obligation receipt o569` once the answer with L and H is checked.
+7. At the end: remove `/home/smarton/fasth3/data/t1442` (after the rows are safe), close ledger entry 7831, stop the
+   watcher by its pid, `touch log/judged-all`.
 
 ## What a holding arm would need in serving (read only, github/main e2d0acf24)
 - LightX2V arm: serving's hidden twin `h3-10eros-max-nt-lx` (test key 'ntlx'; 'accmm' for the accurate twin) already

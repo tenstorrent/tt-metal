@@ -33,6 +33,7 @@ ARMS = {  # label, forwards, title, results folder, data folder, decode tile ove
 }
 MINE = ("L", "Lo", "H")
 TARGET = 8.0
+SERVED = 10.18  # S, one pass of 4 as served, warm (task 1422: 9.87 / 10.48 s)
 PULSE_REF = 0.12  # the pulse rule's P1 line for ErosMax (/home/smarton/fasth3/private/pulse/RULE.txt)
 
 
@@ -239,7 +240,7 @@ def times(out):
         p = f"{D}/out/{lab}/renders.jsonl"
         if not os.path.exists(p):
             continue
-        seen = {}
+        seen, timed = {}, {}
         for line in open(p):
             try:
                 r = json.loads(line)
@@ -250,6 +251,9 @@ def times(out):
             job = r.get("job")
             idx = seen.get(job, 0)
             seen[job] = idx + 1
+            tidx = timed.get(job, 0)  # place among the timed clips of the process (the warm-up clip is not one)
+            if not r.get("warmup"):
+                timed[job] = tidx + 1
             st = r.get("step_s") or []
             sec = r.get("sections_s") or {}
             med = statistics.median(st) if st else None
@@ -263,7 +267,15 @@ def times(out):
                    "vae_encode_s": parts[1], "audio_s": parts[2], "decode_s": parts[3], "residue_s": round(residue, 3),
                    "decode_device_s": dp.get("device"), "decode_blend_s": dp.get("blend"), "decode_steady": idx >= 2,
                    "leaf": ",".join(str(x) for x in r.get("leaf", [])), "load1": (r.get("host") or {}).get("load1"),
-                   "first_forward_s": st[0] if st else None}
+                   "first_forward_s": st[0] if st else None,
+                   "tail_s": round(den - sum(st), 3) if den is not None and st else None}
+            # addenda A5 and A7: steady = a timed clip after the first timed clip of its process; a stall no forward or
+            # stage explains (a forward over 1.5x the median, over 0.5 s after the last forward) is named
+            row["steady"] = bool(not row["warmup"] and tidx >= 1)
+            stall = [f"forward {i + 1} took {x:.2f} s" for i, x in enumerate(st) if i > 0 and med and x > 1.5 * med]
+            if row["tail_s"] is not None and row["tail_s"] > 0.5:
+                stall.append(f"{row['tail_s']:.2f} s after the last forward")
+            row["stall"] = "; ".join(stall)
             rows.setdefault(arm, []).append(row)
             f2 = lambda v: "-" if v is None else f"{v:.2f}"  # noqa: E731
             out.append(f"  {arm:<3}{r['name']:<28} job {job} #{idx + 1} {'warm' if row['warm'] else 'cold'}"
@@ -271,20 +283,30 @@ def times(out):
                        f" + set-up {f2(setup)} + prompt {f2(parts[0])} + picture {f2(parts[1])} + audio {f2(parts[2])}"
                        f" + decode {f2(parts[3])} (device {f2(dp.get('device'))}, joining {f2(dp.get('blend'))}"
                        f"{'' if row['decode_steady'] else ', not steady'}) + residue {residue:.2f}; leaf {row['leaf']};"
-                       f" host load {f2(row['load1'])}")
+                       f" host load {f2(row['load1'])}"
+                       f"{'; steady' if row['steady'] else ''}{'; STALL: ' + row['stall'] if row['stall'] else ''}")
     out.append("")
     summ = {}
     for arm in MINE:
         warm = [r for r in rows.get(arm, []) if r["warm"] and not r["warmup"]]
         if not warm:
             continue
-        w = mean([r["render_s"] for r in warm])
+        steady = [r for r in warm if r["steady"]] or warm
+        clean = [r for r in steady if not r["stall"]] or steady
+        w = mean([r["render_s"] for r in clean])
+        sm = mean([r["render_s"] for r in steady])
         fwd = mean([r["forward_s"] for r in warm])
         dec = mean([r["decode_s"] for r in warm if r["decode_steady"]]) or mean([r["decode_s"] for r in warm])
-        summ[arm] = {"warm_clip_s": w, "forward_s": fwd, "decode_s": dec, "clips": len(warm),
+        stalls = [f"{r['name']}: {r['stall']} ({r['render_s']:.2f} s)" for r in warm if r["stall"]]
+        summ[arm] = {"warm_clip_s": w, "steady_mean_s": sm, "forward_s": fwd, "decode_s": dec, "clips": len(clean),
+                     "steady_clips": len(steady), "stalls": stalls, "vs_served_s": round(w - SERVED, 2),
                      "leaf_written": sum("written" in r["leaf"] for r in warm), "gap_s": round(w - TARGET, 2)}
-        out.append(f"  {arm}: warm clip {w:.2f} s (mean of {len(warm)}; {summ[arm]['leaf_written']} of them from a process that wrote "
-                   f"the leaf), {fwd:.2f} s a forward x {ARMS[arm][1]}, decode {dec:.2f} s; gap to {TARGET:.1f} s: {w - TARGET:+.2f} s")
+        out.append(f"  {arm}: warm clip {w:.2f} s (the {len(clean)} steady clip(s) with no stall; steady mean {sm:.2f} s over "
+                   f"{len(steady)}; {summ[arm]['leaf_written']} of the timed clips from a process that wrote the leaf), "
+                   f"{fwd:.2f} s a forward x {ARMS[arm][1]}, decode {dec:.2f} s; gap to {TARGET:.1f} s: {w - TARGET:+.2f} s; "
+                   f"against one pass of 4 as served ({SERVED:.2f} s): {w - SERVED:+.2f} s")
+        for x in stalls:
+            out.append(f"      stall, named and left out of the warm clip (addendum A7): {x}")
     out.append("  S (task 1422, same tree, speed defaults as served): warm clip 10.18 s (9.87 / 10.48), 1.89 s a forward; "
                "O (S with the four off): 12.63 / 13.45 s; the 50-step file alone at 49 forwards: 134.5 s or more")
     out.append("")
@@ -338,7 +360,8 @@ def main():
                 state += "; not read: " + ", ".join(sorted(set(soft)))
             head = f"{a} ({ARMS[a][2]}), seeds {', '.join(map(str, seeds))}{'' if len(seeds) == 3 else ' (NOT all three)'}: {state}"
             if a in summ:
-                head += f"; warm clip {summ[a]['warm_clip_s']:.2f} s, {summ[a]['gap_s']:+.2f} s to {TARGET:.1f} s"
+                head += (f"; warm clip {summ[a]['warm_clip_s']:.2f} s, {summ[a]['gap_s']:+.2f} s to {TARGET:.1f} s, "
+                         f"{summ[a]['vs_served_s']:+.2f} s against one pass of 4 as served")
         verdicts[a] = {"head": head, "lines": lines, "miss": miss, "seeds": seeds}
         out.append(head)
         out.extend(lines)
@@ -357,7 +380,9 @@ def main():
         if a in summ:
             o.append("")
             o.append(f"warm clip {summ[a]['warm_clip_s']:.2f} s on the device ({summ[a]['forward_s']:.2f} s a forward x {ARMS[a][1]}, "
-                     f"decode {summ[a]['decode_s']:.2f} s); S 10.18 s; target {TARGET:.1f} s")
+                     f"decode {summ[a]['decode_s']:.2f} s; steady mean {summ[a]['steady_mean_s']:.2f} s over "
+                     f"{summ[a]['steady_clips']}); S {SERVED:.2f} s; target {TARGET:.1f} s")
+            o.extend("stall left out of the warm clip (addendum A7): " + x for x in summ[a]["stalls"])
         with open(f"{R}/ROWS-{a}.txt.tmp", "w") as f:
             f.write("\n".join(o) + "\n")
         os.replace(f"{R}/ROWS-{a}.txt.tmp", f"{R}/ROWS-{a}.txt")

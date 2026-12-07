@@ -10,7 +10,11 @@ mkdir -p $R/log
 clips() {  # the complete clips: a record beside its lossless frames
   for j in $DD/out/L/*-ex4fl-10-*.json $DD/out/Lo/*-ex4fl-10-*.json $DD/out/H/*-ex4fl-10-*.json; do
     [ -e "$j" ] || continue
-    y=${j%.json}.yuv; [ -e "$y" ] && [ "$(stat -c %s "$y")" = $YUV ] && basename "$j" .json
+    y=${j%.json}.yuv; n=$(basename "$j" .json)
+    # complete: the lossless frames at full size, or the export made from them (the frames are deleted once the rows
+    # are written, message id 3804)
+    { [ -e "$y" ] && [ "$(stat -c %s "$y")" = $YUV ]; } || [ -s "$R/clips/$n-raw.mp4" ] || continue
+    echo "$n"
   done
 }
 ended() { for N in $CHAINS; do [ -e $D/$N.done ] && printf '%s ' "$N"; done; }

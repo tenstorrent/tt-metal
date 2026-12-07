@@ -16,7 +16,7 @@ for N in cL cH cLo; do
   fi
 done
 if [ ! -e "$R/log/judged-all" ]; then
-  for rc in $T/state/runs/*/postwatch1442.rc; do
+  for rc in $T/state/runs/5240/postwatch1442.rc $T/state/runs/5277/postwatch1442.rc; do  # no glob over every run folder: it took minutes under host load
     if [ -e "$rc" ]; then echo "t1442: the post watch ended (rc $(head -c 8 "$rc" | tr -dc 0-9))"; exit 0; fi
   done
 fi

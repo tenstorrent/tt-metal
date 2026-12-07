@@ -14,6 +14,10 @@
 #      and held-step rows of task 1432's tool (pulse1432.py.used, one list per seed), PSNR/PCC pairs, side-by-side
 #      videos, 2x crop sheets at 8/24/120 and the mean of the difference video
 #   4. table1442.py -> TABLE.txt, ROWS-<arm>.txt, VERDICT.txt
+#   5. colour1442.py + colourtable1442.py -> colour.jsonl, COLOUR.txt (addendum A6: saturation and chroma against
+#      frame 0 and the start picture, fur grain on moving frames against as served)
+# A clip whose lossless frames were deleted after its rows were written (disk order, message id 3804) keeps its rows:
+# the steps that read lossless frames (export, extra1422.py, tpdip1422.py) run only for a clip that has no row yet.
 # Results: /home/smarton/fasth3/private/eros-adapters/. Every CPU step runs through fasth3-cpu.
 set -u
 T=/home/smarton/fasth3/tt-metal/tt-project
@@ -69,7 +73,7 @@ NAMES=
 for j in "$DD"/out/L/*.json "$DD"/out/Lo/*.json "$DD"/out/H/*.json; do
     [ -s "$j" ] || continue
     n=$(basename "$j" .json); y=${j%.json}.yuv
-    [ -s "$y" ] || continue
+    [ -s "$y" ] || [ -s "$R/clips/$n-raw.mp4" ] || continue   # lossless frames are deleted once the rows are written (message id 3804)
     grep -q '"error"' "$j" && continue
     case "$n" in *-ex4fl-10-*) first=$FR/ex4-first.png; last=$FR/ex4-last.png ;; *) continue ;; esac
     c=$R/clips/$n-raw.mp4
@@ -128,8 +132,9 @@ for seed in 44 42 43; do
                 && mv "$R/series/s$seed-${w%%:*}.txt.tmp" "$R/series/s$seed-${w%%:*}.txt" \
                 && "$PY" -I "$DIP" "$R/series/s$seed-${w%%:*}.txt" > "$R/series/dip-s$seed-${w%%:*}.txt" 2>> "$R/log/series.err" || { log "FAILED series $seed $w"; ok=0; }
         done
-        "$CPU" "$PY" -I "$TPD" "$FR/ex4-first.png" "${yu[@]}" > "$R/series/hd-s$seed.jsonl.tmp" 2>> "$R/log/tpdip.err" </dev/null \
-            && mv "$R/series/hd-s$seed.jsonl.tmp" "$R/series/hd-s$seed.jsonl" || { log "FAILED tpdip $seed"; ok=0; }
+        ya=(); for i in "${!nm[@]}"; do grep -qs "\"name\": \"${nm[$i]}\"" "$R/series/hd-s$seed.jsonl" || { [ -s "${yu[$i]}" ] && ya+=("${yu[$i]}") || { log "no lossless frames left for the head-dip row of ${nm[$i]}"; ok=0; }; }; done
+        [ ${#ya[@]} -eq 0 ] || { "$CPU" "$PY" -I "$TPD" "$FR/ex4-first.png" "${ya[@]}" > "$R/series/hd-s$seed.jsonl.tmp" 2>> "$R/log/tpdip.err" </dev/null \
+            && cat "$R/series/hd-s$seed.jsonl.tmp" >> "$R/series/hd-s$seed.jsonl" && rm -f "$R/series/hd-s$seed.jsonl.tmp" || { log "FAILED tpdip $seed"; ok=0; }; }
         # pulse and held steps: task 1432's tool, one list per seed (the still mask is shared by the list's clips)
         P=$R/pulse/s$seed
         { echo "$S|ErosMax low-step file as served|4|$R22/clips/$S-raw.mp4"; echo "$F|ErosMax 50-step file alone|49|$R22/clips/$F-raw.mp4"
@@ -150,6 +155,12 @@ for seed in 44 42 43; do
         [ $ok = 1 ] && echo "$sig" > "$R/log/seed-$seed.sig"
         log "seed $seed: rows and looks for arms '$sig'"
     fi
+    # colour and fur grain (addendum A6): one row per arm and seed, kept
+    co=(); for i in "${!nm[@]}"; do
+        case "${nm[$i]}" in srv-*) a=S ;; v1n-*) a=50 ;; *) a=${nm[$i]%%-*} ;; esac
+        grep -qs "\"arm\": \"$a\", \"seed\": $seed," "$R/colour.jsonl" || co+=("$a:$seed:${cl[$i]}")
+    done
+    [ ${#co[@]} -eq 0 ] || "$CPU" "$PY" -I -B "$D/colour1442.py" "$FR/ex4-first.png" "$R/colour.jsonl" "${co[@]}" >> "$R/log/colour.log" 2>&1 </dev/null || log "FAILED colour seed $seed"
     # same-noise pairs: PSNR and PCC against the 49-forward clip and against S; side-by-side videos
     for n in $mine; do
         a=${n%%-*}
@@ -163,4 +174,16 @@ for seed in 44 42 43; do
 done
 
 "$PY" -I "$D/table1442.py" > "$R/TABLE.txt.tmp" 2>> "$R/log/table.err" && mv "$R/TABLE.txt.tmp" "$R/TABLE.txt" || log "FAILED table"
+[ ! -s "$R/colour.jsonl" ] || { python3 -I -B "$D/colourtable1442.py" "$R/colour.jsonl" > "$R/COLOUR.txt.tmp" 2>> "$R/log/table.err" && mv "$R/COLOUR.txt.tmp" "$R/COLOUR.txt" || log "FAILED colour table"; }
+# the times rows in the harness's form (parts per clip), and the check that an arm's change against S sits in the parts it changes
+"$PY" -I "$D/ab1442.py" > "$R/ab.jsonl.tmp" 2>> "$R/log/table.err" && mv "$R/ab.jsonl.tmp" "$R/ab.jsonl" || log "FAILED ab rows"
+if [ -s "$R/ab.jsonl" ]; then
+    python3 "$T/harness/bin/fasth3_ab.py" table "$R/ab.jsonl" > "$R/TIMES-ab.txt" 2>> "$R/log/table.err" || log "FAILED ab table"
+    for a in L Lo H; do
+        ch="forwards,set-up"; [ "$a" = L ] || ch="forwards,set-up,decode device,decode joining,decode other"
+        grep -q "\"arm\": \"$a\"" "$R/ab.jsonl" || continue
+        python3 "$T/harness/bin/fasth3_ab.py" table "$R/ab.jsonl" --reconcile S "$a" "$ch" 2>> "$R/log/table.err" | "$T/harness/bin/fasth3-reconcile" > "$R/reconcile-$a.txt" 2>&1
+        echo "rc ${PIPESTATUS[*]} (0 0: the clip's change against S sits in: $ch)" >> "$R/reconcile-$a.txt"
+    done
+fi
 log "post step done: $(ls "$R/clips" 2>/dev/null | grep -c -- '-raw.mp4$') clips of ours exported"
