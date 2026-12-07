@@ -121,8 +121,8 @@ ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_pr
     const TensorParamName OUT_NUM_INDICES{"out_num_indices"};
     const TensorParamName OUT_INDICES{"out_indices"};
 
-    // All three DFBs are touched only by the reader, which both fills and drains each one, so each is
-    // self-looped (bound to the reader as both PRODUCER and CONSUMER).
+    // The reader is the only kernel that touches each of the three DFBs: it fills each one and is its only
+    // user. So each is self-looped (bound to the reader as both PRODUCER and CONSUMER).
 
     // Input DFB: single-buffered (barrier is issued after each read, no overlap benefit from double-buffering)
     DataflowBufferSpec input_dfb{

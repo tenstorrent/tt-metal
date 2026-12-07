@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/data_movement/non_zero_indices/device/non_zero_indices_device_operation_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 

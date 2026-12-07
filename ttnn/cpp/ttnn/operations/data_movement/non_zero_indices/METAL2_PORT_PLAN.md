@@ -6,7 +6,7 @@ Written during the inventory and planning steps; committed alongside the port fo
 ## Legacy Inventory
 
 ### Legacy factory shape
-- Concept: `ProgramDescriptorFactoryConcept` — `NonZeroIndicesProgramFactory::create_descriptor` (`device/non_zero_indices_program_factory.cpp:78`), in the one-alternative `program_factory_t` variant (`device/non_zero_indices_device_operation.hpp:222`). Not the direct-descriptor shape, so exception 3 does not apply.
+- Concept: `ProgramDescriptorFactoryConcept` — `NonZeroIndicesProgramFactory::create_descriptor` (`device/non_zero_indices_program_factory.cpp:78`), in the one-alternative `program_factory_t` variant (`device/non_zero_indices_device_operation.hpp:22`). Not the direct-descriptor shape, so exception 3 does not apply.
 - Variants: single factory. Inside it, two compile-time kernel variants chosen by the `INPUT_IS_TILE` define (ROW_MAJOR path and TILE path). Same kernel source, same CBs, same tensors; only the RTA list after slot 3 differs.
 - Custom `compute_program_hash`: none — default reflection-based hash (no `compute_program_hash`, `attribute_values` or `to_hash` in the op).
 
