@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import os
+import re
 
 import pytest
 import torch
@@ -59,6 +59,15 @@ def test_tilize_with_zero_padding_test(input_shapes, tilize_with_zero_padding_ar
     assert_equal(torch_golden, torch_output)
 
 
+def _docstring_quasar_dtypes(op, side):
+    """The dtypes the op docstring's Quasar sentence allows for the input or the output (``side``): "On Quasar, the
+    input must be a ``A``, ``B`` or ``C`` tensor, and the output must be ``A``, ``B`` or ``C``."."""
+    text = " ".join(op.__doc__.split())
+    match = re.search(r"On Quasar, the input must be an? (.+?) tensor, and the output must be (.+?)\.", text)
+    assert match, f"no Quasar dtype sentence in the {op} docstring"
+    return [getattr(ttnn.DataType, name) for name in re.findall(r"``(\w+)``", match.group(1 if side == "input" else 2))]
+
+
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.tilize_with_zero_padding))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.tilize_with_zero_padding))
 @pytest.mark.parametrize(
@@ -72,17 +81,16 @@ def test_tilize_with_zero_padding_test(input_shapes, tilize_with_zero_padding_ar
     ],
     ids=["height_and_width", "height", "wide", "rank5", "rank1"],
 )
-def test_tilize_with_zero_padding_docstring_supported_inputs(input_shape, dtype, layout, buffer_type, device):
+def test_tilize_with_zero_padding_docstring_supported_inputs(
+    input_shape, dtype, layout, buffer_type, device, expect_error
+):
     """Runs every dtype, layout and interleaved buffer type the ttnn.tilize_with_zero_padding docstring lists.
 
     The data must come back unchanged. For inputs of rank 2 or more, the padded shape must be the input's padded shape
     with the last two dimensions rounded up to multiples of 32, and the padding must hold zeros. BFLOAT16 inputs leave out NaN, as the
-    docstring requires, and -0.0 as well. An input that the docstring's Quasar rule leaves out is an xfail on
-    Quasar, without running.
+    docstring requires, and -0.0 as well. On Quasar, an input that the docstring's Quasar rule leaves out must raise.
     """
     check_readable(dtype, layout, buffer_type)
-    if is_quasar() and dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.int32):
-        pytest.xfail("the docstring lists only BFLOAT16, FLOAT32 and INT32 inputs on Quasar")
     memory_config = interleaved_memory_config(buffer_type)
     input_tensor = ttnn.from_torch(
         full_range_input(input_shape, dtype, nan=dtype != ttnn.bfloat16, negative_zero=dtype != ttnn.bfloat16),
@@ -91,6 +99,10 @@ def test_tilize_with_zero_padding_docstring_supported_inputs(input_shape, dtype,
         device=device,
         memory_config=memory_config,
     )
+    if is_quasar() and dtype not in _docstring_quasar_dtypes(ttnn.tilize_with_zero_padding, "input"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_zero_padding(input_tensor)
+        return
     output = ttnn.tilize_with_zero_padding(input_tensor)
 
     assert output.layout == ttnn.TILE_LAYOUT
@@ -113,15 +125,11 @@ def test_tilize_with_zero_padding_docstring_supported_inputs(input_shape, dtype,
 @pytest.mark.parametrize(
     "input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.tilize_with_zero_padding, "input", "output")
 )
-def test_tilize_with_zero_padding_docstring_dtype_conversions(input_dtype, output_dtype, device):
+def test_tilize_with_zero_padding_docstring_dtype_conversions(input_dtype, output_dtype, device, expect_error):
     """Runs each output dtype the ttnn.tilize_with_zero_padding docstring lists for an input of another dtype, with values that both
-    dtypes hold exactly and no NaN or -0.0. An output that the docstring's Quasar rule leaves out
-    is an xfail on Quasar, without running."""
+    dtypes hold exactly and no NaN or -0.0. On Quasar, an output that the docstring's Quasar rule leaves out must
+    raise."""
     check_readable(input_dtype, output_dtype)
-    if is_quasar() and output_dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.int32):
-        pytest.xfail("the docstring lists only BFLOAT16, FLOAT32 and INT32 outputs on Quasar")
-    if is_quasar() and os.getenv("TT_METAL_SIMULATOR") and (input_dtype, output_dtype) == (ttnn.bfloat16, ttnn.float32):
-        pytest.skip("Quasar ttsim does not model the BFLOAT16 to FLOAT32 packer conversion")
     shape = (2, 3, 50, 70)
     input_tensor = ttnn.from_torch(
         convertible_input(shape, input_dtype, output_dtype),
@@ -129,6 +137,10 @@ def test_tilize_with_zero_padding_docstring_dtype_conversions(input_dtype, outpu
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
     )
+    if is_quasar() and output_dtype not in _docstring_quasar_dtypes(ttnn.tilize_with_zero_padding, "output"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_zero_padding(input_tensor, output_dtype=output_dtype)
+        return
     output = ttnn.tilize_with_zero_padding(input_tensor, output_dtype=output_dtype)
 
     assert output.dtype == output_dtype
