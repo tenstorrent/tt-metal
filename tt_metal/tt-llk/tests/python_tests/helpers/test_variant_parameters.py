@@ -223,6 +223,31 @@ class MATMUL_DYN_SWITCH(TemplateParameter):
 
 
 @dataclass
+class MATMUL_DYN_SECTIONS(TemplateParameter):
+    """Blackhole matmul_dyn_switch_test: the LOOP_FACTOR sections are a functional run on the real buffers, section s packing onto the result tiles after section s - 1."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_DYN_SECTIONS"
+
+
+@dataclass(init=False, repr=False, eq=False)
+class MATMUL_NEXT_OP_BASE(TemplateParameter):
+    """Blackhole matmul_dyn_switch_test: next_op_sets_base of the half sync section end forced to 0 or 1, whatever the DEST width.
+
+    Kept out of the dataclass fields (a field would add a report column); the repr
+    still holds it, as the variant hash reads it."""
+
+    def __init__(self, next_op_sets_base: int = 0):
+        self.next_op_sets_base = int(next_op_sets_base)
+
+    def __repr__(self) -> str:
+        return f"MATMUL_NEXT_OP_BASE({self.next_op_sets_base})"
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_NEXT_OP_BASE {self.next_op_sets_base}"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul math with one MOP per reuse row (row_mop False: none)."""
 

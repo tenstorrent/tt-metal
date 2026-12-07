@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include "llk_size_mode.h"
+// the matmul marks of the kernel decide below whether the section end takes the early base write
+#include "api/compute/matmul_fe_mark.h"
 #include "sanitizer/api.h"
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -58,9 +61,24 @@ inline void llk_math_wait_for_dest_available() {
     WAYPOINT("MWDD");
 }
 
+// The single stall end (base write, one STALLWAIT(SYNC|CFG), post) is used only when the kernel calls matmul_block
+// (tags 7 and 8), is not LLK_SIZE_MODE and has no LoFi fp32 half sync bmm cell (tag 21): after RISC issued SFPU work
+// the MMIO pushed base write holds the post. Every other kernel keeps main's end (post, then flip). The probe reads the
+// marks of the whole kernel. The wrapper passes next_op_sets_base false: it cannot know the op that follows; the
+// library parameter stays for the tt-llk tests, which do.
 template <bool is_fp32_dest_acc_en>
 inline void llk_math_dest_section_done() {
-    _llk_math_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
+    using D = std::integral_constant<bool, is_fp32_dest_acc_en>;
+    // the tags are namespace scope constants: a function local constexpr for tag 21 moved moe_fused_swiglu's math
+    // register allocation
+    namespace fe_mark = ckernel::matmul_fe_mark;
+    constexpr bool matmul_block_kernel = fe_mark::is_used_d<fe_mark::tag_matmul_block_runtime, D>(0) ||
+                                         fe_mark::is_used_d<fe_mark::tag_matmul_block_constant, D>(0);
+    _llk_math_dest_section_done_<
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        false,
+        LLK_SIZE_MODE || !matmul_block_kernel || fe_mark::is_used_d<fe_mark::tag_lofi_fp32_flip_cell, D>(0)>();
 }
 
 template <bool is_fp32_dest_acc_en>
