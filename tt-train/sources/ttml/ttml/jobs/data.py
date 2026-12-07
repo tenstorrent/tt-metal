@@ -7,7 +7,8 @@
 A dataset provider turns the data settings into tokenized examples: dicts with ``input_ids`` and ``labels``
 (``-100`` where the loss is not taken), the format ``ttml.datasets.sft_collate_fn`` batches.
 ``training_config.sft_config.data.provider`` names one that ``register_dataset_provider`` registered; ``TrainingJob``
-can also be handed a provider object (a test, or a service with its own data).
+can also be handed a provider object (a test, or a service with its own data). A provider that declares the options it
+takes has ``sft_config.data.options`` checked before anything is downloaded: an unknown key is refused.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import numpy as np
 
 from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg
 
+from ._block import read_block
 from ._registry import Registry
 
 Example = dict  # {"input_ids": [...], "labels": [...]}
@@ -53,7 +55,9 @@ _DATASET_PROVIDERS: Registry = Registry("dataset provider", "data.provider")
 
 def register_dataset_provider(name: str, factory: Callable[..., DatasetProvider]) -> None:
     """Make ``sft_config.data.provider: <name>`` take its examples from ``factory(options, tokenizer,
-    max_sequence_length)``."""
+    max_sequence_length)``. A factory whose ``Options`` is a pydantic model of the options it takes (refusing unknown
+    keys, as ttml's own do) has ``sft_config.data.options`` checked against it before anything is downloaded; a
+    factory without one gets them unchecked."""
     _DATASET_PROVIDERS.register(name, factory)
 
 
