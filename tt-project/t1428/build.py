@@ -26,12 +26,14 @@ C = F.C
 STATUS = {
     "served": "fixed and served",
     "ltxrt": "on ltx-rt, not served",
+    "partial": "partial fix on ltx-rt, not served",
     "candidate": "candidate, no fix yet",
     "none": "no fix yet",
     "nofault": "no fault found",
 }
-COLOR = {"served": "#1a7f37", "ltxrt": "#9a6700", "candidate": "#bc4c00", "none": "#cf222e", "nofault": "#57606a"}
+COLOR = {"served": "#1a7f37", "ltxrt": "#9a6700", "partial": "#9a6700", "candidate": "#bc4c00", "none": "#cf222e", "nofault": "#57606a"}
 LOOKED = getattr(F, "LOOKED", {})
+NOTES_TOP = [getattr(F, "USER_READ", ""), getattr(F, "GRAIN_NOTE", ""), getattr(F, "CHILI_NOTE", "")]
 MADE = {}  # fault id -> {"diffs": [(path, label)], "crops": [(path, label)]}
 
 
@@ -53,11 +55,12 @@ def crops_of(f):
 
 
 def counts():
-    on = [f for f in F.FAULTS if f["status"] in ("served", "ltxrt")]
+    on = [f for f in F.FAULTS if f["status"] in ("served", "ltxrt", "partial")]
     pair = [f for f in on if f["pair"].get("like") and f["pair"].get("after") and not f.get("pair_is_not_the_fix")]
     return dict(
         faults=len(F.FAULTS),
         fix_on_ltxrt=len(on),
+        partial=len([f for f in F.FAULTS if f["status"] == "partial"]),
         fix_with_pair=len(pair),
         fix_served=len([f for f in F.FAULTS if f["status"] == "served"]),
         candidate=len([f for f in F.FAULTS if f["status"] == "candidate"]),
@@ -69,7 +72,7 @@ def counts():
 def verdict():
     c = counts()
     return (
-        "%(faults)d known faults: %(fix_on_ltxrt)d have a fix on ltx-rt (%(fix_served)d served), %(fix_with_pair)d of them "
+        "%(faults)d known faults: %(fix_on_ltxrt)d have a fix on ltx-rt (%(fix_served)d served, %(partial)d partial), %(fix_with_pair)d of them "
         "with a like-for-like before/after pair on disk; %(candidate)d have a candidate only; %(none)d have no fix; "
         "%(nofault)d showed no fault when checked." % c
     )
@@ -78,17 +81,17 @@ def verdict():
 def table_txt():
     L = ["Fix evidence: each known picture fault of the served H3 models, before and after its fix",
          "FastH3 task #1428. Built %s. Page: %s/index.html  Manifest: %s/MANIFEST.json" % (time.strftime("%H:%M %Z %m-%d"), OUT, OUT),
-         "", "VERDICT: " + verdict(), "",
+         "", "VERDICT: " + verdict(), ""] + [x for x in NOTES_TOP if x] + ["",
          "Every number below is copied from the record named beside it. A pair counts only with the same seed, shape,",
          "start noise and one export for both clips; otherwise the row says 'not like for like' and what differs.", ""]
-    L.append("%-16s %-24s %-14s %s" % ("fault", "status", "pair", "fix / candidate"))
+    L.append("%-16s %-34s %-14s %s" % ("fault", "status", "pair", "fix / candidate"))
     for f in F.FAULTS:
         p = f["pair"]
         pair = "none" if not p.get("after") else ("like for like" if p.get("like") else "not like")
         if f.get("pair_is_not_the_fix"):
             pair = "not of the fix"
         cm = ", ".join(c[0] for c in f["commits"]) or "-"
-        L.append("%-16s %-24s %-14s %s" % (f["id"], STATUS[f["status"]], pair, cm))
+        L.append("%-16s %-34s %-14s %s" % (f["id"], STATUS[f["status"]], pair, cm))
     for n, f in enumerate(F.FAULTS, 1):
         p = f["pair"]
         L += ["", "=" * 100, "%d. %s  [%s]" % (n, f["name"], f["id"]), "=" * 100,
@@ -210,6 +213,7 @@ def page(copy=True):
          '<a href="TABLE.txt">TABLE.txt</a>, the same fields with absolute paths in <a href="MANIFEST.json">MANIFEST.json</a>.</p>'
          % time.strftime("%H:%M %Z %m-%d"),
          "<p><b>%s</b></p>" % html.escape(verdict()),
+         "".join('<p class="note">%s</p>' % esc(x) for x in NOTES_TOP if x),
          '<table class="top"><tr><th>fault</th><th>models</th><th>status</th><th>fix or candidate</th><th>pair</th><th>what is still open</th></tr>']
     for f in F.FAULTS:
         p = f["pair"]
@@ -236,9 +240,9 @@ def page(copy=True):
                     (" " + esc(p["differs"])) if p.get("differs") else ""))
         H.append('<button onclick="playAll(\'%s\')">play all from the start</button> <button onclick="pauseAll(\'%s\')">pause</button>' % (fid, fid))
         H.append('<div class="row sync">')
-        H.append(tile(fid, p["before"], "BEFORE: " + p["before_label"], copy))
+        H.append(tile(fid, p["before"], ("BEFORE: " if p.get("after") else "NOW (no after clip): ") + p["before_label"], copy))
         if p.get("after"):
-            H.append(tile(fid, p["after"], ("AFTER: " if p.get("like") or f["status"] in ("served", "ltxrt") else "") + p["after_label"], copy))
+            H.append(tile(fid, p["after"], ("AFTER: " if p.get("like") or f["status"] in ("served", "ltxrt", "partial") else "") + p["after_label"], copy))
         else:
             H.append('<figure><div class="missing">no after clip: %s</div></figure>' % esc(p["after_label"]))
         H.append("</div>")
@@ -271,7 +275,7 @@ def page(copy=True):
 
 def manifest():
     out = dict(task="FastH3 task #1428", built=time.strftime("%Y-%m-%d %H:%M %Z"), page=OUT + "/index.html", table=OUT + "/TABLE.txt",
-               verdict=verdict(), counts=counts(), status_words=STATUS, console_row=F.CONSOLE_FUR, faults=[])
+               verdict=verdict(), counts=counts(), status_words=STATUS, console_row=F.CONSOLE_FUR, notes=[x for x in NOTES_TOP if x], faults=[])
 
     def ent(fid, path, label):
         rel = media(fid, path, copy=False)

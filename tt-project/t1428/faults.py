@@ -89,7 +89,7 @@ FAULTS = [
   models="old Eros (h3-10eros, the Q7 file), 4 forwards, streams and /v1",
   status="none", status_text="No fix yet. On the evidence so far the softness is the model's own (the card's own CPU clip is as smooth); task #1424 still hunts a regression.",
   fix="None passes. Best arm at more cost: 6 forwards (12.78 s a clip; short of the line by 0.32/0.03/0.76, task #1332). At served cost the grid 0 8 24 31 32 reads 1.59/1.81/1.55 and missed its line (task #1367). "
-      "1b602d8126be (3 forwards on nodes 0 8 24 32) is on ltx-rt but serving sends 5 steps, so it does not act; its fur is not sharper (1.14/1.36/1.28 against 1.16/1.39/1.25).",
+      "1b602d8126be (3 forwards on nodes 0 8 24 32) is on ltx-rt but serving sends 5 steps, so it does not act; its fur-detail number is not higher (1.14/1.36/1.28 against 1.16/1.39/1.25; that number rewards grain).",
   commits=[("1b602d8126be", "12-06 04:32 PST", "old Eros at 3 forwards on nodes 0 8 24 32 (not what serving sends; landed on a miss of RULE-2P line (iii) under the coordinator's go-ahead)")],
   switch="acts only when the request sends num_inference_steps 4",
   served="Serving runs one pass at 1344x768, 4 Euler forwards on nodes 0 8 16 24 32 (EROS_STEPS = 5, " + H3PY + " l.833-836), low-res and Sol off (l.172), no sharpen.",
@@ -442,3 +442,265 @@ LOOKED = {
  "chain-joins": "Not looked by this task: no new media made.",
  "hyperflow": "Not looked by this task yet: the fix's own before/after pair is not rendered.",
 }
+
+
+# =============================================================================================
+# Update of 02:23 PST 12-07 (coordinator update for order o569; user message ids 3613 and 3618).
+# Patches by fault id, so the rows above stay as they were first posted (01:58 PST).
+# =============================================================================================
+SC = P + "/sharp-chili"
+FHF = P + "/fast-hyperflow"
+MC = P + "/mystic-chili"
+OE = P + "/blur-olderos/regress"
+GRAIN = " [rewards grain]"
+GRAIN_NOTE = ("Fur detail is the Laplacian variance of the head window against the start picture. It rewards fine grain "
+              "(noise and serving's sharpen raise it) and it ranked Chili last, though the user reads Chili as the sharper "
+              "clip. So every fur-detail column is marked 'rewards grain', and no arm is called sharper on that number alone. "
+              "Task #1430 builds an edge measure to replace it.")
+CHILI_NOTE = ("Chili's camera does not stay still, so its diff videos and flicker numbers show camera motion, not shimmer "
+              "(user, message id 3613). They are shown here, but not compared with ours as shimmer.")
+USER_READ = ("The user's read of the chat agent's still-camera page (message id 3613, about 02:10 PST 12-07): the clips are "
+             "greatly improved and the darkening is mostly gone; HyperFlow looks great, better than Chili; LightX2V looks "
+             "good; the eros clips still blur, the fast mode most, and shimmer most on the old recipe; Chili is sharper. "
+             "Two rows follow from it: sharpness against Chili, and HyperFlow speed for streaming.")
+CONSOLE_FUR = CONSOLE_FUR + " The fur-detail number rewards grain: no arm is called sharper on it alone."
+
+_BY = {f["id"]: f for f in FAULTS}
+for _f in FAULTS:
+    if _f["numbers"]:
+        _h = _f["numbers"][0]
+        _f["numbers"][0] = tuple(c + GRAIN if ("detail" in c and GRAIN not in c) else c for c in _h)
+
+# --- stream clips at 4 forwards: the fast recipe against 5 full steps and against 50 steps -------------------
+_f = _BY["stream-blur"]
+_f["status_text"] = ("No fix yet. Candidate: 3 small + 1 refine (arm F). It misses its rule on flicker against 5 full steps, "
+                     "and on flicker, luma and background against the 50-step clip; the user reads the fast mode as the "
+                     "most blurred of the eros clips (message id 3613).")
+_f["numbers"].insert(4, ("50 steps (v1n, 49 forwards; seeds 44, 42)", "0.93/1.06/1.41", "0.66/0.16/0.11", "-1.43/-1.59/-1.56", "0.76", "-"))
+_f["rule_verdict"] = ("MISS. " + FVF + "/TABLE.txt l.197-204 (table of 02:04 PST 12-07): 'F against 5, mean of seeds 44,42,43: "
+                      "P1 detail holds (+0.04/+0.27/+0.21); P2 flicker MISSES (fur/sign/leaves +9.7%/-14.0%/+2.7%); P3 luma "
+                      "holds; P4 background holds'; 'F against 50, mean of seeds 44,42: P1 detail holds (+0.19/+0.44/+0.21); "
+                      "P2 flicker MISSES (+61.8%/+184.4%/+254.5%); P3 luma MISSES (+4.41/+4.48/+4.35); P4 background MISSES'. "
+                      "The look (P5) also misses on the eyes. P1 is the fur-detail number, which rewards grain: F's higher "
+                      "reading does not show it is sharper (the user reads it as the most blurred).")
+_f["seen"] = (_f["seen"] + " The user (message id 3613): 'the eros ones do have some blurring, especially fast mode'. The two reads "
+              "differ; the fur-detail number sides with the first and is not trusted for it.")
+_f["unknown"] = ("The speed-defaults-off arm (TABLE.txt's section 'speed defaults: O against S' is still empty) and VBench for F "
+                 "and 5; whether 3+2 or 4+1 removes the eye fringe; which serving boxes run 3+1; why the 4-forward clips sit "
+                 "4.4 grey levels under the 50-step clip and flicker 1.6 to 3.5 times as much.")
+WAITS["stream-blur"] = ("The candidate's clip exists. A fix waits for task #1422 (the speed-defaults-off arm, and an arm that "
+                        "removes the eye fringe: 3+2 or 4+1) and for task #1430's edge measure, since the fur number cannot "
+                        "judge the blur the user sees.")
+
+# --- ErosMax start-picture clips ------------------------------------------------------------------------
+_f = _BY["erosmax-soft"]
+_f["status_text"] = ("Fix on ltx-rt and served for one cell (8-step start-picture job, 1344x768, boxes f301 and f302). It removes "
+                     "the shimmer and the background repaint. It does not fix the softness: the user still reads the eros clips "
+                     "as blurred against Chili (message id 3613); that is the row 'sharpness against Chili'.")
+_f["unknown"] = ("Where the picture loses sharpness against Chili and TT Console (task #1430); the head dip is unchanged by it; "
+                 "768x1344 is not in the default.")
+
+# --- old Eros: as served against every speed switch off ------------------------------------------------------
+_f = _BY["olderos-soft"]
+_f["status_text"] = ("No fix yet. The speed switches do not soften it: as served and with every speed switch off read alike "
+                     "at 4 s on 3 seeds, both at about half of TT Console's fur detail at frames 8 and 24. The card's own CPU "
+                     "clip is as smooth, so on the evidence so far the softness is the model's own. The user reads it as the "
+                     "clip with the most shimmer (message id 3613).")
+_f["pair"]["after_label"] = "O: every speed switch turned off (not a fix: the test arm of task #1424)"
+_f["pair"]["differs"] = "only the speed switches"
+_f["numbers"] = [
+    ("arm", "fur detail" + GRAIN, "note"),
+    ("served, 10 s first+last, 10 seeds", "1.15/1.36/1.24 (f8/24/120)", "olderos-decision/BREAKDOWN.txt"),
+    ("S as served, 4 s start picture, 3 seeds", "1.146/1.298/2.481 (f8/24/96)",
+     "0.48 and 0.53 of TT Console at frames 8 and 24; flicker fur/sign/leaves on seed 44: 5.16/3.03/1.80"),
+    ("O every speed switch off, 4 s, 3 seeds", "1.194/1.390/2.622 (f8/24/96)",
+     "+0.05/+0.09/+0.14 on S: the switches do not soften it; flicker on seed 44: 5.40/3.05/1.94"),
+    ("S as served, 10 s start picture, seed 44", "0.75/0.88/1.35, f120 1.47", "O on the same noise: 0.67/1.00/1.42, f120 1.58; O against S 23.3 dB, PCC 0.922"),
+    ("card recipe on CPU", "1.00/1.52 (f8/24)", "cardref/table.txt"),
+    ("TT Console LightX2V, same 3 seeds (not like for like)", "2.39/2.45/2.69 (f8/24/96)", "another model and its own noise; flicker on seed 44: 1.00/0.15/0.16"),
+]
+_f["numbers_src"] = OE + "/table.txt (task #1424, the rows of 12-07); " + P + "/blur-olderos (tasks #1332, #1367, #1412)"
+_f["crops"] = [(OE + "/sheets/fur-s44-SO.png", "fur, seed 44: start picture, S, O, TT Console at frames 8, 24, 96 and one diff frame"),
+               (OE + "/sheets/fur-s42-SO.png", "the same, seed 42"), (OE + "/sheets/fur-s43-SO.png", "the same, seed 43")] + _f["crops"][1:]
+_f["extra"] = [(p, l.replace("; numbers not read yet", "")) for p, l in _f["extra"]]
+_f["unknown"] = ("Task #1424's verdict by its own rule (its crop judgement is not on record); whether the November encode explains "
+                 "the user's memory (same clip: 1.04/1.29/1.73 under ultrafast crf 20 against 0.745/0.897/1.337 today); the card's "
+                 "RTX x1.2 step was never run; whether an edge measure (task #1430) ranks it differently.")
+WAITS["olderos-soft"] = ("No 'after' clip: no arm sharpens it. The speed switches are ruled out (task #1424's rows of 12-07); it "
+                         "waits for task #1417's card render on exabox (stuck) and for task #1430's walk of the picture path.")
+LOOKED["olderos-soft"] = ("Looked (task #1424's sheet of seed 44, stills): S and O look the same at frames 8, 24 and 96, both with "
+                          "smooth fur; TT Console's chest shows separate strands. This agrees with the rows: the speed switches "
+                          "do not soften it. The diff frame (frame 9 minus 8) shows the animal moving in all three, no more.")
+
+# --- Mystic ----------------------------------------------------------------------------------------------
+_f = _BY["mystic-fur"]
+_f["status"] = "partial"
+_f["status_text"] = ("Partial, on ltx-rt, NOT served. The 4 + 3 Euler cell holds on seeds 42 and 43 but misses the first-second "
+                     "fur on seed 44 (chest fur over frames 6, 12, 24: 0.76 against Chili 0.93 and 0.92/1.40 on seeds 42/43). "
+                     "Serving runs Mystic as one pass (two passes were dropped for a near-copy frame, task #1407).")
+_f["numbers"] += [
+    ("chest fur, mean of frames 6/12/24 (task #1418, FUR-0200)" , "H4x seeds 44/42/43: 0.76/0.92/1.40", "", "H4x 0.386/0.522/0.382", "", "17.2/10.8/10.6 (seed 44 first, cold)"),
+    ("the same, references (not like for like)", "Chili 0.93; TT Console 2.00; served export 1.11", "", "Chili 0.477/0.312/0.292", "", ""),
+]
+_f["numbers_src"] = (P + "/mystic-twopass/rows (task #1407); " + MC + "/rows/FUR-0200.txt and JOB472-h4x-4s.txt "
+                     "(task #1418, blx04 job 472, tree f0920c13c067, rendered about 01:40-01:50 PST 12-07; chest window 290,530,100,80)")
+_f["rule_verdict"] = (_f["rule_verdict"] + " Task #1418's rows of 12-07 add: the first-second chest fur on seed 44 misses too "
+                      "(0.76 against 0.92 and 1.40 on seeds 42 and 43), so the row reads 'partial'.")
+_f["unknown"] = ("Why seed 44 loses the first-second fur; the near-copy frame on seed 44 keeps two passes out of serving. "
+                 "The chest-fur number is a detail number and rewards grain: it ranks Chili (0.93) under TT Console (2.00).")
+WAITS["mystic-fur"] = ("The pair is on disk. A full fix waits for seed 44: the first-second fur miss and the near-copy frame "
+                       "(task #1418 holds Mystic; task #1430 walks the picture path).")
+
+_f = _BY["mystic-bg"]
+_f["status_text"] = ("No fix yet, candidate in the line. Task #1418 (running) ruled out the sampler, Chili's 9-point grid and "
+                     "shift 10. Its job 472 is read: as served, seed 44 still cuts the wall away (whole-frame change 28.5 at "
+                     "frame 102, kept_min 0.187); the 4 + 3 Euler cell keeps more on seed 44 (0.386) but less on seed 43 (0.382 "
+                     "against 0.54). Its prompt arms (plant-shelving clause cut; a locked-off tripod sentence; both) still "
+                     "wait in blx04's device line (job 486).")
+_f["numbers"] = [
+    ("clip", "kept_min seeds 44/42/43", "note"),
+    ("Mystic as served (delivered)", "0.297/0.613/0.589", ""),
+    ("Mystic S raw (12-06)", "0.200/0.607/0.553", "cut at frame 101 to 102: whole-frame change 28.5"),
+    ("Mystic S raw (job 472, 12-07)", "0.187/0.598/0.540", "largest whole-frame change 28.5 at frame 102 (seed 44); 4.7 and 5.9 on seeds 42, 43"),
+    ("Mystic H4x 4+3 Euler (job 472, 12-07)", "0.386/0.522/0.382", "more kept on seed 44, less on seed 43"),
+    ("Mystic pinned first+last (arm Sk)", "0.752/0.667/0.748", "the last picture holds the wall"),
+    ("Chili", "0.477/0.312/0.292", "its camera moves, so its kept_min is low for that reason; largest whole-frame change 8.4"),
+]
+_f["numbers_src"] = MC + "/rows (task #1418): JOB472-h4x-4s.txt, JOB472-pinnedK.txt"
+_f["diffs"] = [(p, (l + " (camera motion, not shimmer)") if "Chili" in l else l) for p, l in _f["diffs"]]
+_f["unknown"] = "The cause. Whether a prompt arm removes it (job 486 not yet read)."
+WAITS["mystic-bg"] = "No 'after' clip: it waits for task #1418's prompt arms in blx04's device line (job 486)."
+
+_f = _BY["mystic-shimmer"]
+_f["status_text"] = ("No flicker fault found on the pinned clips. The earlier line 'ours flickers less than Chili's' is withdrawn: "
+                     "Chili's camera moves, so its diff video and flicker numbers show camera motion, not shimmer (user, message "
+                     "id 3613). What can be said: on the pinned first+last clips our still regions stay still (the diff is "
+                     "black outside the animal). The user still sees some shimmer on the eros clips and on Chili.")
+_f["rule_verdict"] = ("Task #1418's flicker lines hold against Chili on the first+last clips, but the comparison is not a fair "
+                      "shimmer test: Chili's numbers carry its camera motion.")
+_f["numbers"] = [
+    ("clip", "flicker sign/leaves/fur (3 seeds)"),
+    ("Chili first+last (camera motion, not shimmer)", "2.58/1.51/3.19"),
+    ("ours as delivered", "0.30/0.19/0.71"),
+    ("ours raw, pinned (arm Sk, job 472)", "2.46/1.18/1.84"),
+    ("TT Console LightX2V first+last (not like for like)", "text 0.31/0.24/0.36 (s42/43/44); fur s44 1.39"),
+]
+_f["diffs"] = [(p, "Chili diff (camera motion, not shimmer)" if "Chili" in l else l) for p, l in _f["diffs"]]
+_f["seen"] = (_f["seen"] + " The user (message id 3613): 'the diff view on chili is not shimmer, it's that the camera won't stay "
+              "still.' So the outlines in Chili's diff frame are its camera, not flicker.")
+_f["unknown"] = (_f["unknown"] + " Chili with a still camera (the user asked for it; not this task's work) is needed before "
+                 "its shimmer can be compared with ours.")
+WAITS["mystic-shimmer"] = ("Nothing for a pair. A fair comparison with Chili waits for a Chili clip whose camera stays still "
+                           "(asked by the user in message id 3613).")
+
+# --- no owner task yet ------------------------------------------------------------------------------------
+_f = _BY["pulse"]
+_f["status_text"] = "No fix yet, and no owner task yet. " + _f["status_text"][len("No fix yet. "):]
+_f["numbers"] = [(r[0] + " (its camera moves)" if r[0].startswith("Chili") else r[0],) + tuple(r[1:]) for r in _f["numbers"]]
+WAITS["pulse"] = ("No owner task yet. No 'after' clip and nothing in the line: every decode-side filter missed; it waits for a "
+                  "new idea on the model side.")
+_f = _BY["head-dip"]
+_f["status_text"] = "No fix yet, and no owner task yet. " + _f["status_text"][len("No fix yet. "):]
+WAITS["head-dip"] = ("No owner task yet. No 'after' clip that passes: the 5/6-size small pass was never rendered "
+                     "(odds low, +4.1 s).")
+
+# --- HyperFlow: what the fix changed, corrected -----------------------------------------------------------------
+_f = _BY["hyperflow"]
+_f["status_text"] = ("Fix on ltx-rt and served: every forward runs dense attention. The user reads HyperFlow as 'great, better "
+                     "than chili' (message id 3613). The fix changed start-picture clips of 6 s or less (and text clips); the "
+                     "10 s start-picture clip already ran dense before it, so the fix's own before/after pair is a 4 s clip, "
+                     "in blx04's device line now (job 503). What is left: the served arm flickers 5-6% more than every speed "
+                     "default off at 4 s (task #1419 holds it), and its speed (next row).")
+_f["fix"] = ("Every HyperFlow forward runs dense attention at full size. Before commit 81d383b479ef the HyperFlow preset ran "
+             "forwards 4-8 sparse (3 dense, then Sol attention without sinks) on start-picture clips up to 6 s and on text clips "
+             "up to 10 s, and a text clip's first 2 forwards ran at 2/3 size. A 10 s start-picture clip was dense before and after.")
+_f["switch"] = ("off (the old preset) on a start-picture clip of 6 s or less: H3_SOL_ATTN=1 (pattern dddsssss). The low-res "
+                "cell was text jobs only; this task's driver renders start-picture requests, so no text-job pair comes from it.")
+_f["numbers"] = [(r[0] + " (camera motion, not shimmer; the fur number ranks it last: rewards grain)" if r[0] == "Chili" else r[0],)
+                 + tuple(r[1:]) for r in _f["numbers"]]
+_f["unknown"] = (_f["unknown"] + " The fix's own pair at 4 s (blx04 job 503, not yet run). A text-job pair (the low-res cell): "
+                 "not rendered by any task.")
+WAITS["hyperflow"] = ("The fix's own before/after (4 s clip, H3_SOL_ATTN=1 against as served, seeds 44, 42, 43, same noise) "
+                      "waits for blx04 job 503 of this task, submitted 02:32 PST behind about 14 jobs. Main and Parshwa's branch "
+                      "wait for task #1419; the authors' code for task #1420.")
+LOOKED["hyperflow"] = ("Not looked by this task yet: the fix's own pair is not rendered (blx04 job 503). The pair shown is "
+                       "task #1419's as-served against every-speed-default-off clip, which is the gap left, not the fix.")
+
+_f = _BY["darkening"]
+_f["status_text"] = _f["status_text"] + " The user reads the darkening as 'mostly gone' (message id 3613)."
+WAITS["darkening"] = ("Seeds 42 and 43, and seed 44 on today's tree, wait for blx04 job 504 of this task (the encoder switch "
+                      "turned off, H3_VAE_ENCODER_BF16=1, against task #1419's as-served clips from the same noise), "
+                      "submitted 02:33 PST behind about 14 jobs.")
+
+# --- two new rows (user message id 3613) -----------------------------------------------------------------------
+FAULTS.append(dict(
+    id="sharp-chili",
+    name="Sharpness against Chili (edges and fur softer than Chili's)",
+    models="Mystic 0.25 and the ErosMax stream recipes (one pass of 4, fast 3+1), against Chili (NVIDIA)",
+    status="none",
+    status_text=("No fix yet. The user: 'Can we get the sharpness of chili back? something about our eros is losing sharpness.' "
+                 "Task #1430 (running) builds an edge measure and walks the picture path one change at a time from the same "
+                 "noise. The fur-detail number cannot show this fault: it ranks Chili last."),
+    fix="None. Task #1430 looks for the step of the picture path that loses the sharpness.",
+    commits=[],
+    switch="-",
+    served="-",
+    rule="Task #1430 writes it (an edge measure with 2x crops beside Chili); no rule file was on disk at 02:45 PST 12-07.",
+    rule_verdict="None yet.",
+    pair=dict(before=CB + "/stilldiff/diff-myl-s44.mp4", before_label="ours: Mystic first+last, seed 44 (diff video of the chat agent's page)",
+              after=None, after_label="", seeds="44", shape="1344x768, 10 s", tree="-", date="-", box="-", export="-", noise="-",
+              like=False, differs="no 'after' clip exists"),
+    diffs=[], crops=[], extra=[],
+    numbers=[
+        ("clip", "chest fur, mean of frames 6/12/24" + GRAIN, "note"),
+        ("Chili", "0.93 (pinned clip 0.88)", "the user reads it as the sharpest; this number ranks it last"),
+        ("Mystic as served (export)", "1.11 (pinned 1.20)", ""),
+        ("Mystic 4+3 Euler, seeds 44/42/43", "0.76/0.92/1.40", ""),
+        ("TT Console LightX2V (not like for like)", "2.00 (pinned 1.30)", ""),
+        ("ErosMax stream, head fur f8/24/120: S / F / 5 / 50 steps", "1.12/1.23/1.30; 1.19/1.54/1.55; 1.15/1.27/1.34; 0.93/1.06/1.41",
+         "the user reads F as the most blurred, yet it scores highest: serving's sharpen and grain raise the number"),
+    ],
+    numbers_src=MC + "/rows/FUR-0200.txt (task #1418); " + FVF + "/TABLE.txt (task #1422); task #1430's files will be under " + SC,
+    seen="The user (message id 3613): 'chili seems to have a bit of shimmer as well, but it's sharper.' No crops made by this task.",
+    seconds="-",
+    card="-",
+    unknown="Which step loses it (the fast recipe's small pass, the learned upscaler, the VAE decode, the export, or the weights).",
+))
+WAITS["sharp-chili"] = "No 'after' clip: it waits for task #1430 (edge measure, then one change at a time from the same noise)."
+LOOKED["sharp-chili"] = "Not looked by this task: no media made; the read is the user's."
+
+FAULTS.append(dict(
+    id="hyperflow-speed",
+    name="HyperFlow speed for streaming (not a picture fault: the clip the user likes best is too slow to stream)",
+    models="HyperFlow (h3-hyperflow, 8 forwards), 10 s clips, 1344x768",
+    status="none",
+    status_text=("No fix yet. As served a 10 s HyperFlow clip takes 20.7 s on the device against the 8.0 s line: 12.7 s over. "
+                 "The user: 'Can we get a fast hyperflow, with sol attention and other optimizations, that will stay sharp and "
+                 "be good for streaming?' Task #1429 (running) ranks the arms."),
+    fix="None. Task #1429 ranks Sol attention, fewer forwards and small-first + learned upscale + refine by device seconds against sharpness.",
+    commits=[],
+    switch="-",
+    served="Serving runs 8 full-size dense forwards (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0; " + H3PY + " l.171).",
+    rule="Task #1429 writes it; no rule file was on disk at 02:45 PST 12-07 (" + FHF + " did not exist yet).",
+    rule_verdict="None yet.",
+    pair=dict(before=D1419 + "/clips/hfs-ex4s-n243-f8-a-s44-raw.mp4", before_label="as served today: 20.7 s a clip (task #1419, blx04 job 450)",
+              after=None, after_label="", seeds="44", shape="1344x768, 243 frames, 24 fps", tree="3170ed33b257", date="23:10-23:25 PST 12-06",
+              box="blx04 job 450", export=RAW, noise="3cf73970d8b8d41b", like=False, differs="no 'after' clip exists"),
+    diffs=[], crops=[], extra=[],
+    numbers=[
+        ("clip (10 s)", "device s/clip", "against the 8.0 s line"),
+        ("HyperFlow as served (8 dense forwards)", "20.7", "12.7 s over"),
+        ("HyperFlow, every speed default off", "31.6", "23.6 s over"),
+        ("HyperFlow 4 s clip as served", "7.7-8.0", "a 4 s clip, not the 10 s stream clip"),
+        ("ErosMax fast 3+1 (for scale)", "6.5-6.8", "1.2-1.5 s under"),
+    ],
+    numbers_src=D1419 + "/note-stage0-n243.txt (task #1419); " + FVF + "/TABLE.txt (task #1422)",
+    seen="-",
+    seconds=("20.7 s against the 8.0 s line: gap 12.7 s. Open cuts, none measured yet (task #1429): Sol attention on forwards 4-8 "
+             "(the old preset; its picture cost at 4 s is this task's blx04 job 503), fewer forwards, a small first pass with the "
+             "learned upscaler and a refine."),
+    card="-",
+    unknown="Every arm's seconds and sharpness (task #1429). The old preset made the user's shimmer complaint, so Sol attention alone is not free.",
+))
+WAITS["hyperflow-speed"] = "No 'after' clip: it waits for task #1429's ranked arms (files under " + FHF + ")."
+LOOKED["hyperflow-speed"] = "Not looked by this task: a speed row, no media."
