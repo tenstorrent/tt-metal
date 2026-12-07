@@ -24,7 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-ROOT = "/home/ubuntu/bringup/cache/qwen4_prefill_v0"
+from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir as _cache_dir  # noqa: E402
+
+ROOT = _cache_dir("qwen4_prefill_v0", "/home/ubuntu/bringup/cache/qwen4_prefill_v0")
 NCHIP = 4
 H = 2048
 QSA_LAYERS = tuple(range(3, 40, 4))

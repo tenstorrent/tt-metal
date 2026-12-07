@@ -382,6 +382,10 @@ class Qwen4Generator:
 
         assert 1 <= max_batch_size <= 32
         self.mesh, self.B, self.max_seq_len = mesh, max_batch_size, max_seq_len
+        if os.environ.get("QWEN4_BUILD_CACHES", "0") == "1":  # served from a fresh host (CI): build missing caches
+            from models.autoports.qwen_qwen4_35b_a3b.tt.ensure_caches import ensure_caches
+
+            ensure_caches(mesh)
         self.cache_dir = cache_dir or os.environ.get("QWEN4_WEIGHT_CACHE") or default_dir("v1")
         self.prefill_chunk = prefill_chunk
         self.verbose = verbose

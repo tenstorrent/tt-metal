@@ -33,7 +33,9 @@ from .gr_stage import _mat_to_stream, _stream_to_mat
 from .head_stage import SplitOutMatvec, placement_weights
 from .matvec import Matvec, OutL1, XFeed
 
-CACHE = "/home/ubuntu/bringup/ple_cache"
+from models.autoports.qwen_qwen4_35b_a3b.reference.common import cache_dir as _cache_dir  # noqa: E402
+
+CACHE = _cache_dir("ple_cache", "/home/ubuntu/bringup/ple_cache")
 EOS = 248044
 HPC, DIM = 4, 128
 MULS = (23703573157769, 20109073645365, 8052911324071)
