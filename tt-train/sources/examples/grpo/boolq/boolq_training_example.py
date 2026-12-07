@@ -6,7 +6,6 @@
 import argparse
 import logging
 import os
-from datetime import datetime, timezone
 
 from datasets import load_dataset
 from transformers import AutoTokenizer
@@ -106,12 +105,7 @@ if __name__ == "__main__":
             .map(make_format_boolq(tokenizer, is_qwen3))
         )
 
-    output_dir = os.path.join(
-        tt_metal_root,
-        "generated/tt-train/grpo_run",
-        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
-    grpo_config = get_grpo_config(raw, output_dir=output_dir)
+    grpo_config = get_grpo_config(raw)
 
     grpo_trainer = GRPOTrainer(
         transformer_config=transformer_config,

@@ -841,6 +841,20 @@ _TRAINING_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "training_
 @pytest.mark.parametrize("path", sorted(_TRAINING_CONFIGS.glob("grpo_*.yaml")), ids=lambda path: path.name)
 def test_get_grpo_config_reads_the_committed_grpo_configs(path):
     assert get_grpo_config(yaml.safe_load(path.read_text())).rollout_backend in grpo_trainer_module.ROLLOUT_BACKENDS
+
+
+def test_get_grpo_config_output_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("TT_METAL_RUNTIME_ROOT", str(tmp_path))
+    section = {**_GRPO_CONFIG_FIELDS, "rollout_backend": "ttml_in_process_sync"}
+    made = get_grpo_config({"training_config": {"grpo_config": section}}).output_dir
+    assert os.path.dirname(made) == str(tmp_path / "generated/tt-train/grpo_run")
+    assert len(os.path.basename(made)) == len("20261207_220000")
+    run_dir = str(tmp_path / "run_a")
+    assert (
+        get_grpo_config({"training_config": {"grpo_config": {**section, "output_dir": run_dir}}}).output_dir == run_dir
+    )
+
+
 def _multi_turn_yaml(multi_turn):
     return {
         "training_config": {

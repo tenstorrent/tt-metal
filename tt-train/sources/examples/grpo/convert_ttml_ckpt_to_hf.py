@@ -21,7 +21,7 @@ Usage:
 Example (each GRPO checkpoint of a run):
     for step in 20 40 60 80 100; do
         python convert_ttml_ckpt_to_hf.py \\
-            generated/tt-train/grpo_gsm8k_run/<utc>/checkpoints/grpo_step_${step} \\
+            generated/tt-train/grpo_run/<utc>/checkpoints/grpo_step_${step} \\
             generated/tt-train/converted/grpo-ckpt-${step}
     done
 """

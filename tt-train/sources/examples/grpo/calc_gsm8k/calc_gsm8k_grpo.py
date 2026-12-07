@@ -10,7 +10,6 @@ import json
 import logging
 import math
 import os
-from datetime import datetime, timezone
 
 import ttnn
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
@@ -102,22 +101,18 @@ if __name__ == "__main__":
     training_config = TrainingConfig(raw)
     set_seed(training_config.seed)
 
-    output_dir = os.path.join(
-        tt_metal_root,
-        "generated/tt-train/grpo_calc_gsm8k_run",
-        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-    )
+    grpo_config = get_grpo_config(raw)
 
     grpo_trainer = GRPOTrainer(
         transformer_config=get_model_config(training_config.model_config),
         device_config=DeviceConfig(raw),
         model_source=raw["training_config"]["model_source"],
         dataset_func=lambda: load_calc_gsm8k("train").shuffle(seed=training_config.seed),
-        config=get_grpo_config(raw, output_dir=output_dir),
+        config=grpo_config,
         reward_funcs=[correctness_reward, tool_use_reward, no_answer_penalty, repeated_call_penalty],
         optimizer_dict=raw["training_config"]["optimizer"],
         tools=[CalculatorTool()],
-        callbacks=[CompletionsWriter(output_dir), WeightChange()],
+        callbacks=[CompletionsWriter(grpo_config.output_dir), WeightChange()],
     )
     grpo_trainer.train()
     logging.info("CALC-GSM8K GRPO TRAINING COMPLETE")
