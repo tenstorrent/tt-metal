@@ -1,0 +1,49 @@
+RULE of task #1427, written 2026-12-07 01:06 PST, before any clip of this task exists or is opened.
+Never rewritten after this commit. A miss is posted as rows with the pairs; the coordinator decides. Nothing lands.
+
+Set: 10Eros-Max v1.0 low-step (file key v1t), 10 s text job, 1344x768, 4 forwards, blx04, ltx-rt 74d30a3909cd.
+Two scenes (hedgehog ex4 prompt as text; the tracking-shot prompt track3 of the 11-29 pairs), seeds 44, 42, 43.
+Arms, each judged against D from the same start noise: L (first 2 of 4 forwards at 2/3 size), T (3 small + 1 refine).
+
+The rule is the 11-29 look's rule, unchanged (tt-project/t1022/NOTES.md lines 24-37, quoted whole):
+
+  The arm misses when any of:
+  - (w) on seed 1, 7, 8 or 16 the arm's background visibly swims (warps, breathes or shimmers against the fitted
+    camera; a different but coherent camera or scene motion does not count), or it shows bands or seams that the
+    dense clip of the same seed does not;
+  - (b) blind pass 2: the arm is the worse picture on at least 5 more pairs than dense is (first pass: 7 against 10,
+    so -3), or clearly worse on at least 3 more pairs than dense is clearly worse; pass 2m is reported beside it and
+    a pair counts as worse only when it is not the mirror image of a side preference (worse in both passes, or worse
+    in one and same in the other);
+  - (c) a rater names warping, seams, bands or garbled detail in the arm only on a pair and my own look at that pair's
+    clips confirms it (#1020's rule (iii)).
+  #1020's rules (i) and (ii) already hold for T on its 20 seeds (background +0.047 px against the 0.1 limit, imaging
+  +0.0131).
+
+with #1020's rules (i) and (ii) as that task wrote them (tt-project/t1020/NOTES.md lines 39-53):
+  (i) background, tt-project/t990/bgstab.py: miss when the mean of the per-pair ratios arm/dense is over
+      1 + 2 * 0.3275 / sqrt(n counted pairs) AND mean arm minus mean dense is over 0.1 px a frame; a pair counts when
+      both cameras move at least 0.5 px a frame, their speeds are within 3x and the mask is at least 5% of the frame.
+  (ii) VBench imaging_quality: miss when the mean of arm minus dense is -0.010 or lower AND the look shows the arm
+      visibly softer; -0.005 or above holds; between, the look decides.
+
+How each clause reads on this set (the clauses stay as written; this says which have data here):
+- (w) names seeds 1, 7, 8 and 16 of the 20-case set of 11-29. None of them is rendered here, so (w) has no clip on
+  this set. Its test (background swims, bands or seams the dense clip does not show) is still read on every pair and
+  falls under (c).
+- (b) no blind pass is run here (3 pairs per arm and scene; the look is by AI on the pairs and by Steve and the
+  user on the page). (b) is reported as "not run".
+- (c) applies as written, per arm and pair: warping, seams, bands or garbled detail in the arm only, confirmed on the
+  pair's clips, is a miss of that arm.
+- (i) applies to the pairs that count by its own conditions. With a still camera (the hedgehog scene) no pair counts;
+  the background number of such a pair is given as a row marked "not counted: camera still" and its background is
+  read from the still-region flicker row and under (c). With 3 pairs the line is 1 + 2 * 0.3275 / sqrt(3) = 1.378.
+- (ii) applies only if VBench rows exist (the scoring line is used only when free; the look does not wait for it).
+  Without rows (ii) is reported as "not scored".
+The spec's verdict line, kept beside the rule: PSNR/PCC/audio cosine as a first pass; video: VBench not worse than
+dense plus a side-by-side look; audio: its own quality (loudness, clipping, noise, speech and sync), dense and arm alike.
+
+Reported per clip, not part of the rule (they feed (c) and the pick, which is a proposal only): the diff video,
+flicker on still regions in grey levels a frame, detail at hair scale and edge scale at frames 8, 24 and 120 with 2x
+crops, luma against frame 0, a flicker step at decode joins, pulse, darkening after the first frames, blur of fine
+texture, shimmer, background repaint or drift, and the warm device seconds per arm.
