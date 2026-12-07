@@ -58,9 +58,6 @@ TT-Train CMake configuration, without a separate tokenization step.
 Training loss example from [wandb project](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt):
 ![NanoGPT training wandb chart](./images/nano-gpt-training-example.png)
 
-
-The [NanoGPT example directory](sources/examples/nano_gpt/) also has a Jupyter notebook for training and evaluation.
-
 More information on available configuration options can be found in the [configs directory](configs/README.md).
 
 ### Nightly only tests
