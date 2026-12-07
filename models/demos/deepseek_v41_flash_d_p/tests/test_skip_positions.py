@@ -66,7 +66,8 @@ steady chunks BACK TO BACK, next to the synced steady wall: the real previous ch
 LADDER_B2B_N (default 3) consecutive chunks of the same request in slot 0 (chunk j at base + j x chunk, base = p unless
 that passes the slot's capacity: tests/packed/ladder_common.b2b_base; every timed chunk at a new position, its window /
 engram tail carried from the chunk just before), every engine input made before the clock, through
-runtime.prefill_chunk with no sync between them, one sync at the end; wall / N (ladder_common.time_b2b: warm-up until a
+runtime.prefill_chunk with no sync between them but tt-d-gen's blocking metadata read before each (LS.1, below), one
+sync at the end; wall / N (ladder_common.time_b2b: warm-up until a
 run adds no program, B2B_RUNS (21, MS.1) timed runs with misses refused, the median): b2b_wall_ms_p<p>, b2b_tok_s_p<p>,
 b2b_wall_ms_runs_p<p>, b2b_wall_ms_spread_p<p>, b2b_new_programs_p<p> (0), b2b_first_start_p<p>; beside the median
 (MS.1) b2b_wall_ms_q25_p<p> and b2b_stall_rate_p<p> (runs above the lower quartile + 5 ms). Timing only.
@@ -77,13 +78,21 @@ device ms still from one profiled synced chunk. The RESUMED chunk back to back (
 right behind another request's chunk, no sync): the point's request in slot 0 and another request in the KV cache's
 last slot (its ids chunk / 2 further), each a chain of contiguous chunks whose kinds alternate; a timed run = slot 0's
 previous chunk (synced, untimed), then LADDER_B2B_N rounds [steady chunk of request j % 2, resumed chunk of the other],
-no sync between, one at the end, every timed run 64 x (run mod 16) rows lower; MS.1: then, timed apart in the same run,
+no sync between but the metadata read before each (LS.1), one at the end, every timed run 64 x (run mod 16) rows lower; MS.1: then, timed apart in the same run,
 LADDER_B2B_N more rounds continuing both chains with steady chunks only (the run's own steady chunk = wall / 2N); the
 resumed chunk's share = the median over runs of the per-run difference (round's wall - that run's steady chunk):
 resumed_b2b_wall_ms_p<p> (_runs, _q25), resumed_b2b_tok_s_p<p> (4992 new rows at 5120), resumed_b2b_pair_wall_ms_p<p>
 (_q25), resumed_b2b_stall_rate_p<p> (pair runs), resumed_b2b_steady_wall_ms_p<p> (the in-run steady chunk),
 resumed_b2b_new_programs_p<p> (0). The synced resumed wall stays (diagnostic).
 The private entry keeps its synced walls (no back-to-back path).
+
+LS.1 (OWNER 2026-12-07: time chunks as tt-d-gen runs them): every timed back-to-back chunk, steady and resumed, runs
+behind tt-d-gen's blocking chunk-metadata read (tests/packed/ladder_common.MetaRead: one ttnn.to_torch of a 28-byte
+uint32 tensor on the mesh, prefill_runner._socket_next -> _decode_metadata), so each forward starts on an idle device
+(the read waits for the previous forward) with its host prologue exposed; the chunks still chain. Every b2b_* /
+resumed_b2b_* / steady_* metric keeps its name and now means this runner pattern. shm_tracking: 1 when this process
+runs with tt-smi's memory-stats tracking on (tt-d-gen's runner sets TT_METAL_SHM_TRACKING_DISABLED=1; so does this
+module before the mesh opens, where it opens it).
 
 PB.9C (OWNER 2026-11-21, the ladder's serving column; LADDER_SERVING=0 turns it off): per point also the steady chunk
 through THE SERVING ENTRY (the adapter's runtime over the same loaded model, adapter.build_runtime -> load_model; its
@@ -125,6 +134,10 @@ import time
 from collections import defaultdict
 
 import pytest
+
+# LS.1 / OV-133: as tt-d-gen's prefill_runner (prefill_runner.py:274), before the mesh opens (a fresh process; the
+# resident runner takes it from its launch environment); recorded as shm_tracking
+os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")
 
 from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.testing import batch, profiler
@@ -281,6 +294,9 @@ def test_skip_positions(mesh_device, monkeypatch):
     else:
         model = batch.device_model(S, mesh_device, layers, lm_head=False)
     print(f"model ready in {time.time() - t0:.1f} s (load {getattr(model, 'load_seconds', 0.0):.1f} s)")
+    shm = LC.shm_tracking()  # LS.1 / OV-133: tt-smi memory-stats tracking in this process (tt-d-gen runs with it off)
+    metrics.record("shm_tracking", shm, env=os.environ.get("TT_METAL_SHM_TRACKING_DISABLED"))
+    print(f"SHM memory-stats tracking: {'ON' if shm == 1 else 'off' if shm == 0 else '?'} (tt-d-gen's runner: off)")
     loaded = model.skip_mode
     if loaded != "decode":
         model.use_decoder_skip("decode")
@@ -596,8 +612,9 @@ def _entry_kinds(
 
 def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fin) -> dict:
     """BB.1: the served entry's steady chunks back to back (module docstring): each timed run the previous chunk
-    (untimed, synced), then ``n`` chunks from ``base`` through ``go`` (runtime.prefill_chunk) with no sync between, one
-    at the end; wall / n. Records b2b_*_p<p>."""
+    (untimed, synced), then ``n`` chunks from ``base`` through ``go`` (runtime.prefill_chunk), each behind tt-d-gen's
+    blocking metadata read (LS.1: ladder_common.MetaRead), no other sync, one at the end; wall / n. Records b2b_*_p<p>.
+    """
     from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common as LC
 
     def one_run():
@@ -612,6 +629,7 @@ def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fi
             model.sync()
             t0 = time.time()
             for j, inp in enumerate(inps):
+                meta()  # LS.1: the runner's blocking metadata read before every forward
                 go(inp, base + j * chunk)
             model.sync()
             return round((time.time() - t0) * 1e3 / n, 1)
@@ -619,7 +637,11 @@ def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fi
             for inp in inps:
                 fin(inp)
 
-    t = LC.time_b2b(mesh, one_run)
+    meta = LC.MetaRead(mesh, 1)  # LS.1: one chunk record (28 B), the runner's persistent metadata buffer
+    try:
+        t = LC.time_b2b(mesh, one_run)
+    finally:
+        meta.close()
     metrics.record(f"b2b_wall_ms_p{p}", t["wall"])
     metrics.record(f"b2b_wall_ms_runs_p{p}", t["runs"])
     metrics.record(f"b2b_wall_ms_spread_p{p}", t["spread"])
@@ -630,7 +652,7 @@ def _b2b_single(model, mesh, p: int, chunk: int, n: int, base: int, make, go, fi
     metrics.record(f"b2b_tok_s_p{p}", round(chunk / (t["wall"] / 1e3), 1))
     LC.record_b2b_stats(metrics.record, "b2b", f"_p{p}", t)
     print(
-        f"POINT p{p} served back to back ({n} chunks from {base}, no sync between): {t['wall']} ms a chunk (q25 "
+        f"POINT p{p} served back to back ({n} chunks from {base}, the runner's metadata read before each): {t['wall']} ms a chunk (q25 "
         f"{t['q25']}, stall rate {t['stall_rate']}; runs "
         f"{t['runs']}, spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs), "
         f"{chunk / (t['wall'] / 1e3):.0f} tok/s",
@@ -646,7 +668,8 @@ def _b2b_resumed_single(
     request in slot 0 and another request in slot ``other`` (its ids ``off`` further), each a chain of contiguous chunks
     whose kinds alternate; each timed run: slot 0's previous chunk (untimed, synced), then ``n`` rounds [steady chunk
     of the request j % 2, resumed chunk (write_start = start + 128) of the other one] through runtime.prefill_chunk with
-    no sync between, one at the end; pair = wall / n; MS.1: then, timed apart in the same run, ``n`` more rounds
+    each behind tt-d-gen's blocking metadata read (LS.1: ladder_common.MetaRead), no other sync, one at the end; pair =
+    wall / n; MS.1: then, timed apart in the same run, ``n`` more rounds
     continuing both chains with steady chunks only, steady = wall / 2n; the resumed share = the median over runs of pair
     - that run's steady (ladder_common.resumed_share; ``steady_wall``, the point's back-to-back steady wall, kept for
     reference). Every timed run starts 64 x (run mod 16) rows lower. Records resumed_b2b_*_p<p>."""
@@ -676,6 +699,7 @@ def _b2b_resumed_single(
                 model.sync()
                 t0 = time.time()
                 for inp, s, ws, slot in part:
+                    meta()  # LS.1: the runner's blocking metadata read before every forward
                     go(inp, s, ws, slot=slot)
                 model.sync()
                 walls.append((time.time() - t0) * 1e3)
@@ -684,7 +708,11 @@ def _b2b_resumed_single(
             for inp, *_ in work:
                 fin(inp)
 
-    t = LC.resumed_share(LC.time_b2b(mesh, one_run), steady_wall, chunk - REPLAY)
+    meta = LC.MetaRead(mesh, 1)  # LS.1
+    try:
+        t = LC.resumed_share(LC.time_b2b(mesh, one_run), steady_wall, chunk - REPLAY)
+    finally:
+        meta.close()
     metrics.record(f"resumed_b2b_wall_ms_p{p}", t["wall"], steady_b2b=steady_wall, pair=t["pair"])
     metrics.record(f"resumed_b2b_tok_s_p{p}", t["tok_s"], new=t["new"])
     metrics.record(f"resumed_b2b_pair_wall_ms_p{p}", t["pair"])
@@ -697,7 +725,7 @@ def _b2b_resumed_single(
     LC.record_resumed_stats(metrics.record, "resumed_b2b", f"_p{p}", t)
     print(
         f"POINT p{p} served resumed back to back ({n} rounds [steady of the other request, resumed], slots 0 / {other},"
-        f" from {base0} (- 64 x run mod {nb}), then {n} rounds of steady chunks timed apart, no sync between): "
+        f" from {base0} (- 64 x run mod {nb}), then {n} rounds of steady chunks timed apart, the runner's metadata read before each): "
         f"{t['pair']} ms a round (q25 {t['pair_q25']}, stall rate {t['stall_rate']}; runs {t['pair_runs']}, "
         f"spread {t['spread']}, warm-up {t['warm_runs']}, timed runs built {t['new_programs']} programs); in-run steady "
         f"{t['steady_inrun']} ms a chunk (stall rate {t['steady_inrun_stall_rate']}); resumed share {t['wall']} ms "

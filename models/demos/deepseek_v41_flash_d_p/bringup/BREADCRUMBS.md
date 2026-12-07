@@ -2346,8 +2346,41 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   131072 scores differ 0 / 570425344, sha256 4081..eff8 both forms; 1024000 0 / 4227858432, block maxes 0, sha256
   86ce..402f both; exact deterministic; top-512 overlap vs native 0.8527 / 0.8143 (limits 0.5872 / 0.4966), as IL.1.
   Fork checks (test_il1_fork_check.py, held mesh): 7 passed (lofi == hifi2 bit for bit on 32 chips, refusals).
+- Gate --check: 4 of 5 units recorded PASS (determinism 0.0, no_rebuild, fast tier, chunk8192 reference); served
+  isolation PASSED in pytest but was recorded "not run" (DS41-551: the two one-process groups share one plan.json);
+  re-run alone with --unit: PASS. All 5 units now PASS on this code.
 - Per-chunk values (rule 20): none touched (an option removed; the score call's runtime args are unchanged).
 - Core map (rule 18): unchanged.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate LC.1 --spec $BRINGUP_SPEC --check`; the probe:
   resident submit --cmd "<walls env> IL1_N=1 scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_qk_probe.py models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_fork_check.py".
+
+## LS.1 (fix 1, OWNER 2026-12-07, harness only): the ladder times chunks as tt-d-gen runs them
+- What changed:
+  - `tests/packed/ladder_common.MetaRead` is tt-d-gen's per-forward metadata read: a uint32 ROW_MAJOR DRAM tensor
+    replicated on the mesh, read with `ttnn.to_torch(ttnn.get_device_tensors(t)[0])` as
+    `prefill_runner._decode_metadata` reads it.
+    - Its size is `prefill_chunk.metadata_size_bytes(segments, token_window=3, cached_prefix=True)`, from DS41-458's
+      runner settings: 28 B single, 120 B for 4x2k, 232 B for 8x1k.
+  - It is called before every timed forward in four loops: `packed_b2b`, `packed_resumed_b2b`, and
+    test_skip_positions' `_b2b_single` and `_b2b_resumed_single`. The tensor is made once per timing.
+  - Chains, resumed rounds, 21 runs, q25 and stall rate are unchanged. Every metric name is kept, and the b2b
+    metrics now mean the runner pattern (docstrings updated).
+- OV-133:
+  - The three test modules call `os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")`.
+  - New metric `shm_tracking` from `ladder_common.shm_tracking()`: the /tt_device_*_memory mapping in
+    /proc/self/maps.
+  - DS41-553: in the resident runner only the launch env counts. Export the variable when you submit or run the
+    gate; the runner then restarts once.
+- Results (131072; details in results/LS.1_report.md):
+  - Off runs, 4x2k steady q25: 88.9 / 88.6 / 90.2. 8x1k steady q25: 91.3 / 91.2 / 91.2.
+  - Pair q25: 4x2k 177.8-178.4, 8x1k 181.0-182.8.
+  - Runs 2 and 3 agree within 0.3 % on every q25, and within 1.0 % on the steady medians.
+  - The runner pattern is within ~1 ms of the old queued b2b (DS41-552). Tracking on vs off is not resolvable above
+    the run spread.
+- Gate: `gate LS.1 --check` PASS. determinism 0, 0 builds after warm-up, 3 device opens (F269 config, the SHM
+  restart, determinism's fresh process).
+- Per-chunk values (rule 20): none in the model. The harness adds one D2H read per timed chunk, on a buffer made
+  before the timing.
+- Re-run: `export TT_METAL_SHM_TRACKING_DISABLED=1; PYTHONPATH=$PWD python -m models.demos.common.bringup gate LS.1
+  --spec $BRINGUP_SPEC --check`.

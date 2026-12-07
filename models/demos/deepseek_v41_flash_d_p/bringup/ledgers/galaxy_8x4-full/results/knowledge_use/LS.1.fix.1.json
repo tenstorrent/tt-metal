@@ -1,0 +1,76 @@
+{
+ "used": [
+  {
+   "id": "DS41-458",
+   "how": "MetaRead sized as the runner's metadata with PREFILL_TOKEN_WINDOW=3 and PREFILL_CACHED_PREFIX=1 (28 B single, 4 x (2 + 7 n) B packed)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-526",
+   "how": "explains why the runner pattern lands near the queued b2b: the layer-1 engram wait goes away and the prologue is paid instead (DS41-552)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-531",
+   "how": "repeatability judged on the q25 as well as the median; resumed shares reported as scattering 2-4 %",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-541",
+   "how": "the runner has 1 CQ and its blocking metadata read leaves CQ 0 idle at every call: that is the pattern MetaRead reproduces",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-551",
+   "how": "checked that the two one-process groups of the gate check (walls + skip_positions, determinism) both recorded; they did",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "TT_METAL_SHM_TRACKING_DISABLED is captured at device init, so a test module cannot set it in the resident runner; only the request env (a restart) does (added DS41-553)",
+  "how the runner-pattern b2b compares with the queued b2b (added DS41-552)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "harness timing only; no padding or inflated work"
+  },
+  {
+   "id": "OV-133",
+   "answer": "done",
+   "evidence": "test_packed_walls / test_skip_positions / ladder_common setdefault TT_METAL_SHM_TRACKING_DISABLED=1 at import; the resident runner was restarted with it via the request env (runs 2-4 and the gate check, shm_tracking=0, verified via /proc/self/maps); nothing in the tests reads the tracking (grep). Effect at 131k measured over two loads (run 1 on vs run 2 off, both fresh): steady q25 -0.5..-1.4 ms, but the three off runs spread 1.6 ms on 4x2k by themselves and stall rates do not move, so no effect above run spread. Other pre-open differences: RELAXED_INIT vs STRICT_INIT fabric reliability (bring-up only, framework open, not matched); fabric, payload, l1_small, trace region, INTERMESH_VC (DS41 d2d_relay_default false) already equal. results/LS.1_report.md"
+  }
+ ],
+ "cited_only": [
+  "DS41-539",
+  "DS41-552",
+  "DS41-553"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "LS.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T12:14:52",
+  "head": "74cd2178e86",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LS.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LS.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/LS.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/ladder_common.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py"
+  ]
+ }
+}

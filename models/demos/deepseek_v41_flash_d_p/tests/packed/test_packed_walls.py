@@ -79,13 +79,18 @@ Metrics ladder_<path>_{steady,resumed}_wall_ms_p<h>, ladder_<path>_tok_s_p<h>, l
 ladder_<path>_host_exposed_ms_p<h>, ladder_<path>_serving_wall_ms_p<h>, fits_<path>_p<h>; the table: the metric
 ladder_<path>_table. BB.1 (OWNER 2026-12-05): the steady chunks BACK TO BACK (the
 engine's pattern: LADDER_B2B_N consecutive chunks of the same requests at their next positions through the serving
-entry, no sync between, one at the end, wall / N; ladder_common's docstring): ladder_<path>_b2b_wall_ms_p<h>,
+entry, no sync between but the runner's metadata read before each (LS.1), one at the end, wall / N;
+ladder_common's docstring): ladder_<path>_b2b_wall_ms_p<h>,
 ladder_<path>_b2b_tok_s_p<h>, ladder_<path>_b2b_new_programs_p<h> (0). RB.1 (OWNER 2026-12-06): steady = back to back
 only (the steady names carry the b2b wall; no synced steady timing), and the RESUMED chunk back to back: N rounds of
 [a steady chunk of the other requests (slots [n, 2n), the KV cache holds 2 x the segments' slots), the resumed chunk],
-no sync between, one at the end; the resumed share = round wall - the b2b steady wall:
+no sync between but the runner's metadata read before each (LS.1), one at the end; the resumed share = round wall
+- the b2b steady wall:
 ladder_<path>_resumed_b2b_wall_ms_p<h>, ladder_<path>_resumed_b2b_tok_s_p<h>, ladder_<path>_resumed_b2b_pair_wall_ms_p<h>,
-ladder_<path>_resumed_b2b_new_programs_p<h> (0); the synced resumed wall stays (diagnostic).
+ladder_<path>_resumed_b2b_new_programs_p<h> (0); the synced resumed wall stays (diagnostic). LS.1 (OWNER 2026-12-07):
+every b2b / resumed_b2b / steady metric keeps its name and now means tt-d-gen's pattern: each timed chunk behind the
+runner's blocking chunk-metadata read (ladder_common.MetaRead), so it starts on an idle device; shm_tracking records
+whether this process runs with tt-smi's memory-stats tracking on (tt-d-gen: off, TT_METAL_SHM_TRACKING_DISABLED=1).
 
 PB.9X (PACKED_ROUTE): the fresh lane cases (lanes4x2k; lanes4x1600: four ~1.6k requests, padded lanes) go through THE
 SERVING ENTRY: the adapter's runtime (adapter.build_runtime through the model's one load path), the engine-owned KV
@@ -103,6 +108,10 @@ import time
 from collections import defaultdict
 
 import pytest
+
+# LS.1 / OV-133: as tt-d-gen's prefill_runner (prefill_runner.py:274), before the mesh opens (a fresh process; the
+# resident runner takes it from its launch environment); recorded as shm_tracking
+os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")
 
 from models.demos.common.bringup.core import metrics
 from models.demos.common.bringup.testing import batch, profiler
@@ -208,6 +217,9 @@ def test_packed_walls(mesh_device, monkeypatch):
         return _fresh_walls(mesh_device, layers, monkeypatch)
     from models.demos.deepseek_v41_flash_d_p.tests.packed import ladder_common
 
+    shm = ladder_common.shm_tracking()  # LS.1 / OV-133: tt-smi memory-stats tracking here (tt-d-gen's runner: off)
+    metrics.record("shm_tracking", shm, env=os.environ.get("TT_METAL_SHM_TRACKING_DISABLED"))
+    print(f"SHM memory-stats tracking: {'ON' if shm == 1 else 'off' if shm == 0 else '?'} (tt-d-gen's runner: off)")
     if ladder_common.on():  # PB.9C: the ladder at real fixed histories (module docstring)
         return _ladder(mesh_device, layers, monkeypatch)
     cases = _cases()
