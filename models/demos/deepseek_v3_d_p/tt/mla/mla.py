@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import copy
 import math
 import os
 from pathlib import Path
@@ -76,6 +77,62 @@ class ttMLA:
         return names + (["g_proj"] if has_output_gate else [])
 
     @staticmethod
+    def is_nope_layer(config, layer_idx: int) -> bool:
+        """True for a layer the config's per-layer schedule marks NoPE (Mistral Large 4: ``no_rope_layers``, one
+        entry per layer, 1 = RoPE, the HF convention). A model-wide ``mla_use_nope`` (Kimi K3) is not a schedule."""
+        uses_rope = getattr(config, "no_rope_layers", None)
+        return uses_rope is not None and not uses_rope[layer_idx]
+
+    @staticmethod
+    def layer_config(config, layer_idx: int):
+        """The config layer ``layer_idx`` is built from: ``config`` itself, except for a per-layer NoPE layer.
+
+        Such a layer (HF MistralLarge4TextAttention with use_rope false) has no rotary part: all of q's
+        qk_nope + qk_rope columns go through kv_b_proj, and kv_a_proj_with_mqa gives the kv_lora_rank latent only.
+        It is built in Kimi K3's NoPE layout, which the forward already runs: the nope width is qk_nope + qk_rope,
+        the qk_rope "rope" columns stay as an unrotated channel, and the indexer has no RoPE. Those columns are zero
+        for this layer (pad_nope_layer_weights), so they add nothing to a score and the layer's KV record is as wide
+        as a RoPE layer's. The softmax scale is not this copy's qk width: ttMLA takes it from the model's config."""
+        if not ttMLA.is_nope_layer(config, layer_idx):
+            return config
+        layer = copy.copy(config)
+        layer.mla_use_nope = True
+        layer.qk_nope_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        layer.index_rope_dim = 0
+        layer.no_rope_layers = None  # resolved: the copy describes this one layer
+        return layer
+
+    @staticmethod
+    def pad_nope_layer_weights(config, state_dict: dict) -> dict:
+        """A per-layer NoPE layer's host weights in the layout of ``layer_config``: zero columns where a RoPE layer
+        has its rope part. q_proj [heads * qk, hidden] gets qk_rope zero rows after each head's qk rows, and
+        kv_a_proj_with_mqa [kv_lora_rank, hidden] gets qk_rope zero rows at the end. ``config`` is the model's.
+        Returns a new dict; a dict without these weights (a cache-only load) is returned as it is."""
+        if not state_dict or "q_proj.weight" not in state_dict:
+            return state_dict
+        num_heads = config.num_attention_heads
+        qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        rope = config.qk_rope_head_dim
+        q_proj = state_dict["q_proj.weight"]
+        kv_a_proj = state_dict["kv_a_proj_with_mqa.weight"]
+        hidden_size = q_proj.shape[-1]
+        assert q_proj.shape == (
+            num_heads * qk_head_dim,
+            hidden_size,
+        ), f"NoPE layer q_proj.weight {tuple(q_proj.shape)} is not [{num_heads} heads * {qk_head_dim}, hidden]"
+        assert kv_a_proj.shape == (config.kv_lora_rank, hidden_size), (
+            f"NoPE layer kv_a_proj_with_mqa.weight {tuple(kv_a_proj.shape)} is not [{config.kv_lora_rank}, hidden]: "
+            "a NoPE layer's latent has no rope part"
+        )
+        q_heads = q_proj.reshape(num_heads, qk_head_dim, hidden_size)
+        padded = dict(state_dict)
+        padded["q_proj.weight"] = torch.cat([q_heads, q_heads.new_zeros(num_heads, rope, hidden_size)], dim=1).reshape(
+            num_heads * (qk_head_dim + rope), hidden_size
+        )
+        padded["kv_a_proj_with_mqa.weight"] = torch.cat([kv_a_proj, kv_a_proj.new_zeros(rope, hidden_size)], dim=0)
+        return padded
+
+    @staticmethod
     def check_supported(config, layer_idx: int, has_indexer: bool, tp_factor: int) -> None:
         """Refuse a layer whose config asks for something this class does not compute, so it cannot run as a
         different layer without an error. Each refusal of a pending feature names the work item that adds it;
@@ -86,9 +143,14 @@ class ttMLA:
                 f"ttMLA layer {layer_idx}: {feature} is not implemented yet (tt_metal_tracker-5nmd.{item})"
             )
 
-        uses_rope = getattr(config, "no_rope_layers", None)
-        if uses_rope is not None and not uses_rope[layer_idx]:
-            raise pending("2.6", "a per-layer NoPE layer (no_rope_layers)")
+        if ttMLA.is_nope_layer(config, layer_idx):
+            if getattr(config, "mla_use_nope", False):
+                raise ValueError(
+                    f"ttMLA layer {layer_idx}: mla_use_nope (every layer NoPE, rope columns kept) and no_rope_layers "
+                    "(per-layer NoPE, no rope columns) are different layouts; a config states one"
+                )
+            if has_indexer:
+                raise pending("2.9", "a per-layer NoPE layer (no_rope_layers) with a DSA indexer")
         kv_source = getattr(config, "kv_source_layers", None)
         if kv_source is not None and kv_source[layer_idx] != layer_idx:
             raise pending("2.7", f"attending to layer {kv_source[layer_idx]}'s KV (kv_source_layers)")
@@ -227,6 +289,9 @@ class ttMLA:
         Returns:
             Dict of ttnn.Tensor if device is not None, else None
         """
+        if ttMLA.is_nope_layer(config, layer_idx):
+            state_dict = ttMLA.pad_nope_layer_weights(config, state_dict)
+            config = ttMLA.layer_config(config, layer_idx)
         num_heads = config.num_attention_heads
         kv_lora_rank = config.kv_lora_rank
         qk_nope_head_dim = config.qk_nope_head_dim
@@ -540,6 +605,10 @@ class ttMLA:
         # host weights / complete cache) — never from the mere presence of these keys — so cache-only
         # construction stays sparse instead of silently going dense.
         idx_host = TtIndexer.extract_host_weights(state_dict)
+        # A per-layer NoPE layer (no_rope_layers) is built from its own config, in Kimi K3's NoPE layout; for every
+        # other layer layer_config returns the model's config itself.
+        model_config = config
+        config = ttMLA.layer_config(model_config, layer_idx)
         self.config = config
         self.mesh_device = mesh_device
         self._is_blackhole = mesh_device.arch() == ttnn.Arch.BLACKHOLE
@@ -582,7 +651,7 @@ class ttMLA:
             weight_cache_path=self.weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.mla",
         )
-        ttMLA.check_supported(config, layer_idx, self._has_indexer, mesh_device.shape[tp_axis])
+        ttMLA.check_supported(model_config, layer_idx, self._has_indexer, mesh_device.shape[tp_axis])
 
         # The RoPE op is fixed by the configured mode. It is bound AFTER self._has_indexer is resolved
         # (below), because sparse always runs the block-cyclic path (single-shot is one full-seq chunk at
@@ -637,12 +706,15 @@ class ttMLA:
         # Applying DeepSeek's correction anyway multiplies the attention logits by mscale^2 (2.2058
         # at factor=128): no crash, just a wrong softmax temperature. Absent (-> False) on every
         # other variant, so those paths are byte-identical.
-        self.scale = self.qk_head_dim**-0.5
+        # The scale's width is the model's qk_nope + qk_rope on every layer: a per-layer NoPE layer keeps it (HF
+        # qk_head_dim), although its q rows are wider here by the zero rope columns. Same value for every other layer.
+        unscaled = (model_config.qk_nope_head_dim + model_config.qk_rope_head_dim) ** -0.5
+        self.scale = unscaled
         if rope_factor is not None and rope_factor > 1.0 and not getattr(config, "mla_disable_yarn_mscale", False):
             mscale = rope_scaling["mscale"]
             mscale = 0.1 * mscale * math.log(rope_factor) + 1.0
             self.scale = self.scale * mscale * mscale
-        assert not (self._use_nope and self.scale != self.qk_head_dim**-0.5), (
+        assert not (self._use_nope and self.scale != unscaled), (
             f"mla_use_nope=True but rope_scaling carries a YaRN factor ({rope_factor}) that scaled "
             f"softmax to {self.scale}; a NoPE model has no positional scaling to compensate for"
         )
@@ -810,7 +882,7 @@ class ttMLA:
         weights = self._convert_and_cache_weights(
             state_dict,
             mesh_device,
-            config,
+            model_config,  # a NoPE layer's host weights are padded to its layer config there
             layer_idx,
             sp_axis,
             tp_axis,

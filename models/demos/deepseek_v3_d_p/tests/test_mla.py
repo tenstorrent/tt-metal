@@ -7,8 +7,10 @@ chunked perf gate. ``run_mla_inference`` is the shared single-shot forward helpe
 tests/test_kv_cache_table.py and tests/sparse_mla/test_sparse_mla.py.
 """
 
+import copy
 import math
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -553,12 +555,14 @@ def _run_chunked_prefill(
     config_weights=None,
     has_indexer=None,
     check_chunk=None,
+    layer_idx=0,
 ):
     """Unified chunked-prefill scenario, decoupled from the reference.
 
     `config_weights` is a (config, weights) pair that replaces the variant fixtures', for a model with no
     registered variant weights; `has_indexer` is ttMLA's (None resolves it from the config); `check_chunk`
     is called as check_chunk(mla_tt, tt_h, chunk_in) before each forward, for a check on one step of it.
+    `layer_idx` is the layer the device and the CPU reference build, for a config with per-layer schedules.
 
     `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
     4x4-stage layout, where SP's ring is mesh axis 1.
@@ -681,7 +685,7 @@ def _run_chunked_prefill(
         elif reference == "cpu":
             torch.manual_seed(42 + u)
             hidden = torch.randn(total_len, hidden_size, dtype=torch.bfloat16)
-            ref_out, ref_kvpe = cpu_mla_reference(config, weights, hidden)
+            ref_out, ref_kvpe = cpu_mla_reference(config, weights, hidden, layer_idx)
         else:  # None -> functional / perf, no reference
             torch.manual_seed(100 + u)
             hidden = torch.randn(total_len, hidden_size, dtype=torch.bfloat16)
@@ -702,7 +706,7 @@ def _run_chunked_prefill(
         config,
         weights,
         mesh_device,
-        layer_idx=0,
+        layer_idx=layer_idx,
         seq_len=seq_len_cache,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
@@ -712,6 +716,7 @@ def _run_chunked_prefill(
         active_seq_len=chunk_size_global,
         slot_num=num_users,
         layer_num=1,
+        first_layer_idx=layer_idx,
         # None, not False: False would turn off a sparse variant's dedup.
         tp_shard_kv=True if tp_shard_kv else None,
         has_indexer=has_indexer,
@@ -971,7 +976,14 @@ def _run_chunked_prefill(
             if trace_pe_interleave:  # HF half-split -> device Meta basis
                 ref_pe = torch.stack([ref_pe[:, : d // 2], ref_pe[:, d // 2 :]], dim=-1).reshape(-1, d)
             _, nope_msg = assert_with_pcc(ref[:, :kv_lora], dev[:, :kv_lora], 0.98)
-            _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
+            if ref_pe.shape[-1] == 0:
+                # A per-layer NoPE layer: the reference latent has no rope part, and the device's record keeps
+                # the rope columns as zeros.
+                nonzero = int(dev[:, kv_lora:].count_nonzero())
+                assert nonzero == 0, f"user {u}: {nonzero} nonzero rope-column values in a NoPE layer's KV cache"
+                pe_msg = "no rope part, device columns all zero"
+            else:
+                _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
             basis = "Meta-aligned" if trace_pe_interleave else "direct"
             logger.info(f"  user {u} KV cache PCC -- k_nope: {nope_msg}  k_pe[{basis}]: {pe_msg}")
 
@@ -1483,9 +1495,11 @@ _DIRECT_Q_CASES = {
 DIRECT_Q_PROJECTION_MAX_REL_ERROR = 0.02
 
 
-def direct_q_config_weights(case):
-    """(config, weights) for a direct-Q case: Mistral Large 4's attention config reduced to its direct-Q
-    difference, and seeded random weights in the HF attention's key names."""
+def direct_q_config_weights(case, layer_idx=0):
+    """(config, weights) for a direct-Q case: Mistral Large 4's attention config without SSMax and LeRoPE, and
+    seeded random weights in the HF attention's key names and shapes for layer `layer_idx`. The config keeps the
+    model's per-layer schedules: layer 0 is a RoPE layer, layer 3 a NoPE layer, whose q is nope only and whose
+    latent has no rope part (HF MistralLarge4TextAttention)."""
     hidden_size, num_heads, _, _ = _DIRECT_Q_CASES[case]
     config = mistral_large_4_hf_config()
     config.hidden_size = hidden_size
@@ -1494,6 +1508,9 @@ def direct_q_config_weights(case):
     config.lerope = False
     config.attention_dropout = 0.0  # read by the reference attention only
     qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    uses_rope = config.no_rope_layers[layer_idx]
+    rope_dim = config.qk_rope_head_dim if uses_rope else 0
+    nope_dim = qk_head_dim - rope_dim
     generator = torch.Generator().manual_seed(4)
 
     def linear(out_features, in_features):
@@ -1501,9 +1518,9 @@ def direct_q_config_weights(case):
 
     weights = {
         "q_proj.weight": linear(num_heads * qk_head_dim, hidden_size),
-        "kv_a_proj_with_mqa.weight": linear(config.kv_lora_rank + config.qk_rope_head_dim, hidden_size),
+        "kv_a_proj_with_mqa.weight": linear(config.kv_lora_rank + rope_dim, hidden_size),
         "kv_a_layernorm.weight": torch.ones(config.kv_lora_rank, dtype=torch.bfloat16),
-        "kv_b_proj.weight": linear(num_heads * (config.qk_nope_head_dim + config.v_head_dim), config.kv_lora_rank),
+        "kv_b_proj.weight": linear(num_heads * (nope_dim + config.v_head_dim), config.kv_lora_rank),
         "o_proj.weight": linear(hidden_size, num_heads * config.v_head_dim),
     }
     return config, weights
@@ -1522,6 +1539,13 @@ def _check_direct_q_projection(mla_tt, tt_h, chunk_in, q_proj_weight):
     ).to(torch.float32)[0, 0]
     ttnn.deallocate(tt_q)
     expected = chunk_in.to(torch.float32) @ q_proj_weight.to(torch.float32).T
+    # A per-layer NoPE layer's device rows carry zero rope columns after each head's q (ttMLA.layer_config).
+    rows, heads = q.shape[0], mla_tt.num_heads
+    q = q.reshape(rows, heads, -1)
+    width = expected.shape[-1] // heads
+    nonzero = int(q[..., width:].count_nonzero())
+    assert nonzero == 0, f"{nonzero} nonzero values in the padded rope columns of q"
+    q = q[..., :width].reshape(rows, heads * width)
     assert q.shape == expected.shape, f"q {tuple(q.shape)} vs hidden @ q_proj^T {tuple(expected.shape)}"
     _, msg = assert_with_pcc(expected, q, 0.9999)
     rel = ((q - expected).norm() / expected.norm()).item()
@@ -1531,7 +1555,7 @@ def _check_direct_q_projection(mla_tt, tt_h, chunk_in, q_proj_weight):
 
 # One 4x4 prefill stage (a Galaxy tray half) as Mistral Large 4 lays it out: SP=4 on the axis-0 line,
 # TP=4 on the axis-1 ring, the fabric opened at the model's packet size.
-@pytest.mark.parametrize(
+_ML4_STAGE_4X4 = pytest.mark.parametrize(
     "mesh_device,device_params",
     [
         pytest.param(
@@ -1543,6 +1567,9 @@ def _check_direct_q_projection(mla_tt, tt_h, chunk_in, q_proj_weight):
     ],
     indirect=True,
 )
+
+
+@_ML4_STAGE_4X4
 @pytest.mark.parametrize(
     "case,check",
     [("reduced", "accuracy"), ("ml4", "accuracy"), ("ml4", "determinism")],
@@ -1577,6 +1604,104 @@ def test_mla_direct_q_chunked_prefill(request, mesh_device, device_params, case,
         check_chunk=check_first_chunk if accuracy else None,
     )
     assert checked or not accuracy, "the direct-Q projection check did not run"
+
+
+# ---------------------------------------------------------------------------------------------------
+# Per-layer NoPE (config.no_rope_layers, Mistral Large 4: every 4th layer). The layer under test is the
+# model's layer 3 from the same config as the direct-Q test above, whose layer 0 is the RoPE-layer row.
+# Built from the model's config and the layer index alone: ttMLA and MLAReference each read the schedule.
+# The reference builds HF's NoPE layer (no rope columns anywhere, a 512-wide latent); the device keeps
+# zero rope columns (ttMLA.layer_config), so its cache record and query rows are as wide as a RoPE layer's.
+_NOPE_LAYER = 3
+_MLA_PCC_GATE = 0.98  # _run_chunked_prefill's output and KV gate
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize(
+    "case,check",
+    [("reduced", "accuracy"), ("ml4", "accuracy"), ("ml4", "determinism")],
+    ids=["reduced-accuracy", "ml4-accuracy", "ml4-determinism"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_nope_layer_chunked_prefill(request, mesh_device, device_params, case, check):
+    """A per-layer NoPE layer on device against the CPU MLA reference: what the layer was built as, its q
+    projection (first chunk), the attention output of every chunk and the KV cache (latent against the
+    reference, rope columns zero); or, for `determinism`, repeated eager and replayed forwards."""
+    _, _, chunk, iters_isl = _DIRECT_Q_CASES[case]
+    config, weights = direct_q_config_weights(case, _NOPE_LAYER)
+    assert not config.no_rope_layers[_NOPE_LAYER] and config.kv_source_layers[_NOPE_LAYER] == _NOPE_LAYER
+    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    checked = []
+
+    def check_first_chunk(mla_tt, tt_h, chunk_in):
+        if checked:
+            return
+        # PCC cannot see a wrong softmax scale, so the scale is checked as a value: the model's qk width,
+        # not the padded rows' (qk_head_dim + qk_rope_head_dim).
+        assert mla_tt.scale == qk_head_dim**-0.5, f"softmax scale {mla_tt.scale} != {qk_head_dim}**-0.5"
+        assert mla_tt._use_nope and mla_tt._apply_rope == mla_tt._apply_rope_none, "the layer was built with a rotation"
+        assert (mla_tt.qk_nope_head_dim, mla_tt.qk_rope_head_dim) == (qk_head_dim, config.qk_rope_head_dim)
+        _check_direct_q_projection(mla_tt, tt_h, chunk_in, weights["q_proj.weight"])
+        checked.append(True)
+
+    accuracy = check == "accuracy"
+    _run_chunked_prefill(
+        request,
+        mesh_device,
+        iters_isl=iters_isl,
+        reference="cpu" if accuracy else None,
+        chunk_size_global=chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        determinism_check=not accuracy,
+        sp_axis=0,
+        config_weights=(config, weights),
+        has_indexer=False,
+        check_chunk=check_first_chunk,
+        layer_idx=_NOPE_LAYER,
+    )
+    assert checked, "the NoPE layer checks did not run"
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_rope_layer_built_without_rotation_fails_the_gate(
+    request, mesh_device, device_params, monkeypatch, expect_error
+):
+    """Mutation control for the rows above and the direct-Q rows: the RoPE layer's weights on a device layer
+    built without the rotation (same shapes, RoPE dropped) must fail the PCC gate against the RoPE reference.
+    (The reverse, a NoPE layer's weights on a RoPE layer, does not load: the shapes differ.)"""
+    _, _, chunk, iters_isl = _DIRECT_Q_CASES["reduced"]
+    config, weights = direct_q_config_weights("reduced")
+    unrotated = copy.copy(config)
+    unrotated.no_rope_layers = None
+    unrotated.mla_use_nope = True  # Kimi K3's flag: the rope columns stay, unrotated
+
+    reference = cpu_mla_reference  # the driver's name for it is replaced below
+
+    def rope_reference(device_config, weights, hidden, layer_idx):
+        rotated = copy.copy(device_config)  # as the driver sized it (max_seq_len)
+        rotated.mla_use_nope = False
+        return reference(rotated, weights, hidden, layer_idx)
+
+    monkeypatch.setattr(sys.modules[__name__], "cpu_mla_reference", rope_reference)
+    # assert_with_pcc's message is the PCC itself, so any other assertion does not match.
+    with expect_error(AssertionError, r"^-?\d\.\d+$") as failure:
+        _run_chunked_prefill(
+            request,
+            mesh_device,
+            iters_isl=iters_isl,
+            reference="cpu",
+            chunk_size_global=chunk,
+            topology=per_axis_topology(device_params["fabric_config"]),
+            sp_axis=0,
+            config_weights=(unrotated, weights),
+            has_indexer=False,
+        )
+    pcc = float(str(failure.value))
+    logger.info(f"RoPE layer without rotation: PCC {pcc:.4f} against the RoPE reference (gate {_MLA_PCC_GATE})")
+    assert pcc < _MLA_PCC_GATE
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 1)], ids=["8x1"], indirect=True)
