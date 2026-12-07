@@ -186,12 +186,17 @@ constexpr std::uint32_t CHUNK_BASE_LO16 = TOPK_XL_CHUNK_BASE & 0xFFFF;
 
 DataFormat math_format = DataFormat::Float16_b;
 
-// The topk_xl replays share the replay buffer with the datacopy MOP, and its init programs the MOV-ops ALU format, so
-// the copy restores its ALU format and is re-initialised before each chunk (as the metal datacopy init does).
+// The datacopy MOP, ADDR_MOD_0/1 and tile-shape GPR are untouched by the topk_xl phases (they use ADDR_MOD_6/7 and
+// the replay buffer), so the datacopy is initialised once per kernel.
+inline void copy_init()
+{
+    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+}
+
+// The topk_xl init programs the MOV-ops ALU format for its face transposes, so each copy restores the default format.
 inline void copy_chunk(const std::uint32_t slot)
 {
     _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
-    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
     for (std::uint32_t t = 0; t < TILES_PER_SEQ; ++t)
     {
         _llk_math_eltwise_unary_datacopy_(slot + t);
@@ -450,6 +455,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // dvalid client; the SFPU orders behind the FPU through the SFPU start stall.
     set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
     set_up_zero_dest_dvalid_handshake_for_sfpu();
+    copy_init();
 
     for (std::uint32_t row = 0; row < TOPK_XL_NUM_ROWS; ++row)
     {
