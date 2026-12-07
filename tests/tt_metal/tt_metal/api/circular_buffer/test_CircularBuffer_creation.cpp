@@ -83,7 +83,8 @@ bool test_cb_config_written_to_core(
 
 TEST_F(MeshDeviceFixture, TensixTestCreateCircularBufferAtValidIndices) {
     if (this->arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Not ported to Quasar: creates DataMovement and Compute kernels, which Quasar rejects";
+        GTEST_SKIP() << "legacy circular buffers are not usable on Quasar: legacy kernels are rejected and Metal 2.0 "
+                        "programs take DFBs";
     }
     CBConfig cb_config;
 
@@ -284,7 +285,7 @@ TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorMergesCoreRang
 // Each core must still receive its own group's config for index 0.
 TEST_F(MeshDispatchFixture, TensixTestCircularBufferFromDescriptorWithOverlappingCoreRanges) {
     if (this->arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Not ported to Quasar: creates a DataMovementKernel, which Quasar rejects";
+        GTEST_SKIP() << "Quasar has no legacy kernels; this tests ProgramDescriptor kernels (legacy kernel API)";
     }
     CoreRangeSet cores0(CoreRange({0, 0}, {2, 0}));
     CoreRangeSet cores1(CoreRange({3, 0}, {4, 0}));

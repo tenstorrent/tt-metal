@@ -34,7 +34,7 @@ protected:
     void SetUp() override {
         UnitMeshAnyDispatchFixture::SetUp();
         if (this->arch_ == tt::ARCH::QUASAR) {
-            GTEST_SKIP() << "Not ported to Quasar: creates DataMovementKernels, which Quasar rejects";
+            GTEST_SKIP() << "Quasar has no legacy kernels; this tests CreateKernelFromString (legacy kernel API)";
         }
     }
 };
