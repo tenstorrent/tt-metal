@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -2020,8 +2021,21 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
     return values;
 }
 
-std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
+RouterRoles FabricEriscDatamoverBuilder::get_router_roles(uint32_t risc_id) const {
+    const auto& sender_serviced = this->is_sender_channel_serviced_.at(risc_id);
+    const auto& receiver_serviced = this->is_receiver_channel_serviced_.at(risc_id);
+    return RouterRoles{
+        .sender = std::any_of(
+            sender_serviced.begin(),
+            sender_serviced.begin() + this->get_router_shape().max_sender_channels,
+            std::identity{}),
+        .receiver = std::ranges::any_of(receiver_serviced, std::identity{}),
+    };
+}
+
+std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args(uint32_t risc_id) const {
     const RouterShape shape = this->get_router_shape();
+    const RouterRoles roles = this->get_router_roles(risc_id);
     const RouterRuntimeArgValues values = this->get_runtime_arg_values();
     // The kernel reads N entries of each downstream block, one per connected downstream: the mask must have as many.
     const auto check_downstream_block = [](const RouterDownstreamBlockValues& block, uint32_t n, uint32_t vc) {
@@ -2040,7 +2054,7 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
     if (shape.vc2_forwards) {
         check_downstream_block(values.vc2_args, shape.downstreams_vc2, 2);
     }
-    return pack_router_runtime_args(values, shape);
+    return pack_router_runtime_args(values, shape, roles);
 }
 
 FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
