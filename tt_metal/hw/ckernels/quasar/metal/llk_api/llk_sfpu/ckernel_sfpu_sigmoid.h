@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include <cstdint>
-
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
@@ -21,35 +19,10 @@ namespace sfpu {
 
 // Two sigmoid implementations: the TTI SFPNONLINEAR sequence and the SFPI body `_sfpu_sigmoid_` (used by
 // `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent. The TTI sequence has two copies:
-// `_calculate_sigmoid_regs_` (one row pair, what `_calculate_silu_` composes with) and
-// `_calculate_sigmoid_group_` (`calculate_sigmoid` / `_calculate_sigmoid_`, up to four row pairs interleaved).
+// `_calculate_sigmoid_group_` (`calculate_sigmoid` / `_calculate_sigmoid_`, up to four row pairs interleaved) and
+// `_calculate_silu_group_` (ckernel_sfpu_silu.h, inlined into silu); keep their op sequences in sync.
 
-// Calculates SIGMOID for results already in registers, used as a helper function.
-// Keep the op sequence in sync with _calculate_sigmoid_group_.
-// Input of sigmoid is expected to already be in src_reg, and the result will be stored in dest_reg.
-// work_reg is an intermediate register used for calculations.
-inline void _calculate_sigmoid_regs_(
-    const std::uint32_t src_reg, const std::uint32_t work_reg, const std::uint32_t dest_reg) {
-    // ALthough SFPMUL/SFPADD are 2 cycle instructions, we don't need a TTI_NOP
-    // because the hardware implicitly stalls if the next instruction depends on results
-    TTI_SFPMOV(src_reg, work_reg, 1);  // Copy src_reg to work_reg and invert sign bit (take negative of input)
-    TTI_SFPNONLINEAR(
-        work_reg,
-        dest_reg,
-        p_sfpnonlinear::EXP_MODE);  // Read value from work_reg, take exponential, load back into dest_reg
-    TTI_SFPADD(
-        p_sfpu::LCONST_1,
-        dest_reg,
-        p_sfpu::LCONST_1,
-        work_reg,
-        0);  // Add 1 to dest_reg, store in work_reg, takes 2 cycles
-    TTI_SFPNONLINEAR(
-        work_reg,
-        dest_reg,
-        p_sfpnonlinear::RECIP_MODE);  // Read value from work_reg, approximate recip, load back into dest_reg
-}
-
-// Stage-ordered group of N row-pairs, pair j on LREG(2j)/LREG(2j+1); same per-element ops as _calculate_sigmoid_regs_.
+// Stage-ordered group of N row-pairs, pair j on LREG(2j)/LREG(2j+1); same sigmoid ops as _calculate_silu_group_.
 template <int N>
 inline void _calculate_sigmoid_group_() {
     static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
