@@ -2,12 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""``ttml.models.check_hf`` / ``from_hf`` against checkpoints ``transformers`` saves, and the SFT collate's padding and
-mesh mapper."""
+"""``ttml.models.check_hf`` / ``from_hf`` against checkpoints ``transformers`` saves, the registry of the model types
+they build, and the SFT collate's padding and mesh mapper."""
 
 from __future__ import annotations
 
+import importlib
 import json
+import re
+import shutil
 
 import numpy as np
 import pytest
@@ -15,7 +18,15 @@ import pytest
 import ttnn
 import ttml
 from ttml.datasets.hf_dataloader import sft_collate_fn
-from ttml.models import HfLora, check_hf, from_hf
+from ttml.models import (
+    HfArchitecture,
+    HfLora,
+    check_hf,
+    from_hf,
+    hf_architecture,
+    hf_model_types,
+    register_hf_model,
+)
 from ttml.modules import LoraBlocks, LoraModel
 from ttml.parallel import TPStrategy
 
@@ -33,6 +44,34 @@ def _qwen3(directory, tied=False):
     from test_qwen3_hf_io import hf_qwen3
 
     return hf_qwen3(directory, tied)
+
+
+@pytest.fixture
+def test_llama():
+    """A model type a bring-up would register from its own module: Llama's pieces as ``test_llama``, loaded by the
+    shared ``load_hf`` and with no tensor parallel. Unregistered afterwards."""
+    llama = hf_architecture("llama")
+    register_hf_model(
+        "test_llama",
+        HfArchitecture(
+            # LlamaConfig.from_hf reads a Llama config.json, whose model_type this one renames.
+            config=lambda hf_config, max_sequence_length, **overrides: llama.config(
+                {**hf_config, "model_type": "llama"}, max_sequence_length, **overrides
+            ),
+            model=llama.model,
+            layout=llama.layout,
+        ),
+    )
+    yield "test_llama"
+    importlib.import_module("ttml.models.from_hf")._ARCHITECTURES.pop("test_llama", None)
+
+
+def _renamed(source, directory, model_type):
+    """A copy of the HF checkpoint at *source* whose config.json names *model_type*."""
+    shutil.copytree(source, directory)
+    config = json.loads((directory / "config.json").read_text())
+    (directory / "config.json").write_text(json.dumps({**config, "model_type": model_type}))
+    return directory
 
 
 # ── Device-free: check_hf ──
@@ -77,6 +116,42 @@ def test_unsupported_models_are_refused(tmp_path, expect_error, model_type, erro
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     with expect_error(error, message):
         check_hf(tmp_path, max_sequence_length=64)
+
+
+def test_an_unregistered_model_type_is_refused_naming_the_registered_ones(tmp_path, expect_error):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "mamba"}))
+    assert {"llama", "qwen3"} <= set(hf_model_types())
+    with expect_error(ValueError, re.escape(f"from_hf builds {hf_model_types()} (ttml.models.register_hf_model")):
+        check_hf(tmp_path, max_sequence_length=64)
+
+
+def test_a_model_type_is_registered_once(expect_error):
+    with expect_error(ValueError, "'llama' is already registered"):
+        register_hf_model("llama", hf_architecture("llama"))
+    with expect_error(TypeError, "takes an HfArchitecture"):
+        register_hf_model("mamba", object())
+    with expect_error(ValueError, "no model_type 'mamba' is registered"):
+        hf_architecture("mamba")
+
+
+def test_a_registered_model_type_is_checked_like_a_built_in_one(tmp_path, test_llama, expect_error):
+    _llama(tmp_path / "llama")
+    directory = _renamed(tmp_path / "llama", tmp_path / test_llama, test_llama)
+    spec = check_hf(directory, max_sequence_length=64, lora=HfLora(("q_proj",)))
+    assert spec.model_type == "test_llama" and spec.lora_config.target_modules
+    with expect_error(ValueError, "the test_llama model runs on one device per data-parallel replica"):
+        check_hf(directory, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=2)
+
+
+def test_model_type_picks_another_registered_implementation_of_the_checkpoint(tmp_path, test_llama, expect_error):
+    """A Llama checkpoint, as it is, built by ``test_llama``: what a bring-up's second implementation of Llama does."""
+    _llama(tmp_path)
+    spec = check_hf(tmp_path, max_sequence_length=64, model_type=test_llama, lora=HfLora(("q_proj",)))
+    assert spec.model_type == "test_llama" and spec.lora_config.target_modules
+    with expect_error(ValueError, "the test_llama model runs on one device per data-parallel replica"):
+        check_hf(tmp_path, max_sequence_length=64, model_type=test_llama, tp_strategy=TPStrategy.TENSOR, tp_size=2)
+    with expect_error(ValueError, "model_type 'mamba' is not supported"):
+        check_hf(tmp_path, max_sequence_length=64, model_type="mamba")
 
 
 def test_a_missing_tensor_and_an_unknown_target_are_refused(tmp_path, expect_error):
@@ -159,6 +234,28 @@ def test_from_hf_builds_a_llama_with_lora_that_starts_as_the_base(tmp_path):
     plain.model.eval()
     # lora_B starts at zero, so the adapted model computes the base model's logits.
     np.testing.assert_array_equal(ttml_logits(built.model.model, ids), ttml_logits(plain.model, ids))
+
+
+@pytest.mark.requires_device
+def test_from_hf_builds_a_registered_model_type_with_the_shared_loader(tmp_path, test_llama):
+    """The same checkpoint as Llama and as ``test_llama``, which ``load_hf`` loads through the table alone, gives the
+    same logits."""
+    from test_llama_safetensors_loader import ttml_logits
+
+    ids, _ = _llama(tmp_path / "llama")
+    directory = _renamed(tmp_path / "llama", tmp_path / test_llama, test_llama)
+    built = from_hf(directory, max_sequence_length=64, lora=HfLora(("q_proj", "v_proj")))
+    assert built.spec.model_type == "test_llama" and built.loaded.left_at_init == ()
+    assert set(built.layout) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
+    llama = from_hf(tmp_path / "llama", max_sequence_length=64)
+    built.model.eval()
+    llama.model.eval()
+    np.testing.assert_array_equal(ttml_logits(built.model.model, ids), ttml_logits(llama.model, ids))
+    # The Llama checkpoint itself, built by test_llama.
+    picked = from_hf(tmp_path / "llama", max_sequence_length=64, model_type=test_llama)
+    assert picked.spec.model_type == "test_llama"
+    picked.model.eval()
+    np.testing.assert_array_equal(ttml_logits(picked.model, ids), ttml_logits(llama.model, ids))
 
 
 @pytest.mark.requires_device

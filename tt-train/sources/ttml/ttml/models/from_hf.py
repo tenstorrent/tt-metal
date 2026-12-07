@@ -4,10 +4,12 @@
 
 """Build a ttml model from a HuggingFace checkpoint directory.
 
-The architecture comes from ``config.json`` (``model_type`` picks Llama or Qwen3), the weights from its
-``.safetensors`` files through the model's HF table, and LoRA adapters go on the HF projections named
-(``q_proj``, ``v_proj``, ...): an adapter per projection on a fused layer when the model runs on one device per
-replica, as PEFT has it.
+The architecture comes from ``config.json``: its ``model_type`` picks a registered ``HfArchitecture`` (Llama and Qwen3
+are built in; ``register_hf_model`` adds one, from any module). ``model_type=`` picks another registered one instead:
+a second implementation of an architecture, registered under its own name, builds that architecture's checkpoints.
+The weights come from its ``.safetensors`` files
+through the architecture's HF table, and LoRA adapters go on the HF projections named (``q_proj``, ``v_proj``, ...): an
+adapter per projection on a fused layer, as PEFT has it.
 
 ``check_hf`` runs every check that needs no device (a supported model type, a valid config, every tensor present with
 the shape the config implies, LoRA targets the model has), so a job fails on a bad request before it opens a device.
@@ -26,12 +28,63 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Optional
 
-from .hf import HfCheckpoint, HfTensors
+from .hf import HfCheckpoint, HfTensors, load_hf
 
-SUPPORTED_MODEL_TYPES = ("llama", "qwen3")
 _DEEPSEEK = ("deepseek_v3", "deepseek_v2", "deepseek")
+
+
+@dataclass(frozen=True)
+class HfArchitecture:
+    """How ttml builds the models of one HF ``model_type``; ``register_hf_model`` makes ``check_hf`` and ``from_hf``
+    use it.
+
+    Attributes:
+        config: ``config(hf_config, max_sequence_length, **overrides)``: the ttml config of the model ``config.json``
+            (a dict) describes, for sequences up to *max_sequence_length*, with *overrides* (fields of that config)
+            applied. Raises ``ValueError`` for a model ttml can't build. Needs no device.
+        model: ``model(config)``: the model, built on the open device.
+        layout: ``layout(config, parameter_names=None)``: each parameter's HF tensors (``HfTensors``). The one table
+            the checks, the load and the HF and PEFT exports all read. Needs no device.
+        load: ``load(model, hf_dir, config)``: load the checkpoint into *model*, returning its ``LoadResult``. None
+            loads with ``ttml.models.hf.load_hf`` over ``layout``.
+        check_tensor_parallel: ``check_tensor_parallel(config, tp_size)``: raise ``ValueError`` unless *tp_size*
+            devices can split the model. None for a model with no tensor parallel, which ``check_hf`` then refuses.
+            With it, ``from_hf`` sets the config's ``tp_strategy`` (a dataclass field) before building.
+    """
+
+    config: Callable[..., Any]
+    model: Callable[[Any], Any]
+    layout: Callable[..., Mapping[str, HfTensors]]
+    load: Optional[Callable[[Any, str, Any], Any]] = None
+    check_tensor_parallel: Optional[Callable[[Any, int], None]] = None
+
+
+_ARCHITECTURES: dict[str, HfArchitecture] = {}
+
+
+def register_hf_model(model_type: str, architecture: HfArchitecture) -> None:
+    """Make ``check_hf`` and ``from_hf`` build the HF checkpoints whose ``config.json`` names *model_type* with
+    *architecture*. A type is registered once: registering it again raises ``ValueError``."""
+    if not isinstance(architecture, HfArchitecture):
+        raise TypeError(f"register_hf_model takes an HfArchitecture, not {type(architecture).__name__}")
+    if not model_type or model_type in _ARCHITECTURES:
+        raise ValueError(f"model_type {model_type!r} is already registered" if model_type else "model_type is empty")
+    _ARCHITECTURES[model_type] = architecture
+
+
+def hf_model_types() -> list[str]:
+    """The ``model_type``s ``from_hf`` builds."""
+    return sorted(_ARCHITECTURES)
+
+
+def hf_architecture(model_type: str) -> HfArchitecture:
+    """The architecture registered for *model_type*: its pieces build a model type like it."""
+    try:
+        return _ARCHITECTURES[model_type]
+    except KeyError:
+        raise ValueError(f"no model_type {model_type!r} is registered; there are {hf_model_types()}") from None
 
 
 @dataclass(frozen=True)
@@ -111,44 +164,46 @@ def check_hf(
     tp_strategy: Any = None,
     tp_size: int | None = None,
     lora: HfLora | None = None,
+    model_type: str | None = None,
     **overrides: Any,
 ) -> HfModelSpec:
     """Check, with no device, that the HF checkpoint at *hf_dir* builds a ttml model and loads into it.
 
     *tp_size* is the size of the mesh's ``"tp"`` axis a tensor-parallel *tp_strategy* will run on: with it, how the
     model splits over that axis is checked here too, rather than when the model is built on the open mesh.
-    *overrides* go to the model's config (``LlamaConfig`` fields, say ``runner_type``). Raises ``FileNotFoundError``
-    for a missing directory or file, ``NotImplementedError`` for DeepSeek, ``ValueError`` for an unsupported model
-    type, config, tensor-parallel split or LoRA target, and ``RuntimeError`` for a tensor that is missing, not the
-    shape the config implies, or not stored as a float (a quantized checkpoint).
+    *model_type* is the registered architecture that builds the checkpoint, by default the one its ``config.json``
+    names. *overrides* go to the model's config (``LlamaConfig`` fields, say ``runner_type``). Raises
+    ``FileNotFoundError`` for a missing directory or file, ``NotImplementedError`` for DeepSeek, ``ValueError`` for an
+    unregistered model type, a config, tensor-parallel split or LoRA target the model can't take, and
+    ``RuntimeError`` for a tensor that is missing, not the shape the config implies, or not stored as a float (a
+    quantized checkpoint).
     """
     from .peft import lora_targets
 
     hf_config = read_hf_config(hf_dir)
-    model_type = hf_config.get("model_type")
-    if model_type in _DEEPSEEK:
+    model_type = model_type or hf_config.get("model_type")
+    architecture = _ARCHITECTURES.get(model_type)
+    if architecture is None and model_type in _DEEPSEEK:
         raise NotImplementedError(
             "DeepSeek has no HuggingFace loader in tt-train yet; train it from a ttml.distributed_checkpointing "
             "checkpoint instead"
         )
-    if model_type not in SUPPORTED_MODEL_TYPES:
-        raise ValueError(f"model_type {model_type!r} is not supported; from_hf builds {list(SUPPORTED_MODEL_TYPES)}")
+    if architecture is None:
+        raise ValueError(
+            f"model_type {model_type!r} is not supported; from_hf builds {hf_model_types()} "
+            "(ttml.models.register_hf_model adds one)"
+        )
     tensor_parallel = bool(tp_strategy is not None and tp_strategy.tensor_parallel)
-    if model_type == "llama":
-        from .llama import LlamaConfig, hf_layout
-
-        # The TP strategy is set when the model is built: the config checks it against the open mesh.
-        config = LlamaConfig.from_hf(hf_config, max_position_embeddings=max_sequence_length, **overrides)
-        if tensor_parallel and tp_size is not None:
-            config.check_tensor_parallel(tp_size)
-        layout = hf_layout(config)
-    else:
-        from .qwen3 import hf_layout
-
-        if tensor_parallel:
-            raise ValueError("the Python Qwen3 runs on one device per data-parallel replica; it has no tensor parallel")
-        config = replace(_qwen3_config(hf_config, max_sequence_length), **overrides)
-        layout = hf_layout(config)
+    # The TP strategy is set when the model is built: the config checks it against the open mesh.
+    config = architecture.config(hf_config, max_sequence_length, **overrides)
+    if tensor_parallel:
+        if architecture.check_tensor_parallel is None:
+            raise ValueError(
+                f"the {model_type} model runs on one device per data-parallel replica; it has no tensor parallel"
+            )
+        if tp_size is not None:
+            architecture.check_tensor_parallel(config, tp_size)
+    layout = architecture.layout(config)
 
     with HfCheckpoint(hf_dir) as checkpoint:
         missing, mismatched = [], []
@@ -185,33 +240,71 @@ def from_hf(
     max_sequence_length: int,
     tp_strategy: Any = None,
     lora: HfLora | None = None,
+    model_type: str | None = None,
     **overrides: Any,
 ) -> HfModel:
     """Build the ttml model the HF checkpoint at *hf_dir* describes, load its weights, and wrap it with LoRA
     adapters on *lora*'s targets (all base weights frozen). Runs ``check_hf`` first; needs an open device. Every
     parameter of the base model must come from the checkpoint: a load that would leave one at its initial value
-    raises ``RuntimeError``."""
+    raises ``RuntimeError``. *model_type* picks the registered architecture that builds it, as in ``check_hf``."""
     from ttml.modules import LoraModel
 
-    spec = check_hf(hf_dir, max_sequence_length=max_sequence_length, tp_strategy=tp_strategy, lora=lora, **overrides)
-    if spec.model_type == "llama":
-        from .llama import Llama, hf_layout, load_from_safetensors
-
-        config = replace(spec.config, tp_strategy=tp_strategy) if tp_strategy is not None else spec.config
-        spec = replace(spec, config=config)
-        base = Llama(spec.config)
-        loaded = load_from_safetensors(base, hf_dir)
+    spec = check_hf(
+        hf_dir,
+        max_sequence_length=max_sequence_length,
+        tp_strategy=tp_strategy,
+        lora=lora,
+        model_type=model_type,
+        **overrides,
+    )
+    architecture = _ARCHITECTURES[spec.model_type]
+    if tp_strategy is not None and architecture.check_tensor_parallel is not None:
+        spec = replace(spec, config=replace(spec.config, tp_strategy=tp_strategy))
+    base = architecture.model(spec.config)
+    if architecture.load is not None:
+        loaded = architecture.load(base, hf_dir, spec.config)
     else:
-        from .qwen3 import Qwen3, hf_layout, load_from_safetensors
-
-        base = Qwen3(spec.config)
-        loaded = load_from_safetensors(base, hf_dir, spec.config)
+        loaded = load_hf(base, architecture.layout(spec.config, base.parameters()), hf_dir)
     if loaded.left_at_init:
         names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
         raise RuntimeError(
             f"{Path(hf_dir)} has no tensor for {len(loaded.left_at_init)} parameters of the model, which would "
             f"train from their initial values:{names}"
         )
-    spec = replace(spec, layout=hf_layout(spec.config, base.parameters()))
+    spec = replace(spec, layout=architecture.layout(spec.config, base.parameters()))
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
+
+
+# ── The built-in architectures ──
+
+
+def _llama() -> HfArchitecture:
+    from .llama import Llama, LlamaConfig, hf_layout, load_from_safetensors
+
+    return HfArchitecture(
+        config=lambda hf_config, max_sequence_length, **overrides: LlamaConfig.from_hf(
+            hf_config, max_position_embeddings=max_sequence_length, **overrides
+        ),
+        model=Llama,
+        layout=hf_layout,
+        load=lambda model, hf_dir, config: load_from_safetensors(model, hf_dir),
+        check_tensor_parallel=LlamaConfig.check_tensor_parallel,
+    )
+
+
+def _qwen3() -> HfArchitecture:
+    from .qwen3 import Qwen3, hf_layout, load_from_safetensors
+
+    return HfArchitecture(
+        config=lambda hf_config, max_sequence_length, **overrides: replace(
+            _qwen3_config(hf_config, max_sequence_length), **overrides
+        ),
+        model=Qwen3,
+        layout=hf_layout,
+        load=load_from_safetensors,
+    )
+
+
+register_hf_model("llama", _llama())
+register_hf_model("qwen3", _qwen3())
