@@ -20,7 +20,10 @@ Performance runs (tier 2) take every shared tensor from GLM-5.3's checkpoint and
 ``glm_5_4`` adapter (``tt/runners/adapters/glm_5_4.py``) with the synthetic damp gates; nothing here serves them.
 """
 
+import json
 from dataclasses import dataclass, field
+
+import torch
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import (
     GATE_BETA_CENTER,
@@ -94,16 +97,48 @@ def tier1_provenance(seed: int = GLM54_SYNTHETIC_SEED) -> dict:
     }
 
 
+# Config fields the weight generators do not read: tests size the same reduced stack for different sequence lengths
+# and window formats, and get the same weights.
+_NOT_WEIGHT_FIELDS = frozenset({"max_seq_len", "rope_scaling", "loop_window_format"})
+_tier1_last: tuple | None = None  # (key, weights, fingerprint) of the last generated set, reused within a process
+
+
+def _fingerprint(obj) -> list:
+    """Structure and every tensor's identity and in-place version counter (bumped by any in-place write)."""
+    if isinstance(obj, torch.Tensor):
+        return [id(obj), obj._version]
+    if isinstance(obj, dict):
+        return [[k, _fingerprint(v)] for k, v in obj.items()]
+    if isinstance(obj, (list, tuple)):
+        return [_fingerprint(v) for v in obj]
+    return [repr(obj)]
+
+
 def glm54_tier1_weights(config, seed: int = GLM54_SYNTHETIC_SEED) -> Glm54Weights:
     """Seeded random weights for ``glm54_reduced_config``: embedding, 4 layers (MoE layers share one expert set),
-    and the scalar synthetic gates. About 23 GB of host RAM, generated in about 80 s."""
+    and the scalar synthetic gates. About 23 GB of host RAM, generated in about 80 s.
+
+    The last set generated is kept and returned again (the same object) for a config that differs only in fields the
+    generators do not read, so the tests of one process generate it once. Callers must not change it: a reuse after
+    an in-place write or a changed container raises."""
+    global _tier1_last
     if config.num_hidden_layers != GLM54ReducedConfig.NUM_LAYERS:
         raise ValueError(f"tier 1 is the {GLM54ReducedConfig.NUM_LAYERS}-layer reduced stack, got {config}")
+    fields = {k: v for k, v in vars(config).items() if k not in _NOT_WEIGHT_FIELDS}
+    key = (seed, json.dumps(fields, sort_keys=True, default=str))
+    if _tier1_last is not None and _tier1_last[0] == key:
+        weights = _tier1_last[1]
+        if _fingerprint([weights.state_dict, weights.gates]) != _tier1_last[2]:
+            raise RuntimeError("the shared tier-1 weights were changed in place by an earlier user")
+        return weights
+    _tier1_last = None  # free the previous set before generating the next
     state_dict = glm_random_transformer_state_dict(
         config, GLM54ReducedConfig, config.num_hidden_layers, seed=seed, share_experts=True
     )
     gates = synthetic_gates(config.hidden_size, config.loop_count, seed=seed)
-    return Glm54Weights(state_dict, gates, tier1_provenance(seed))
+    weights = Glm54Weights(state_dict, gates, tier1_provenance(seed))
+    _tier1_last = (key, weights, _fingerprint([state_dict, gates]))
+    return weights
 
 
 __all__ = [
