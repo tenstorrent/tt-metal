@@ -37,6 +37,7 @@ target_sources(
         device/per_core_routed_expert_ffn_device_operation.cpp
         device/moe_routing_device_operation.cpp
         device/moe_routing_index_all_gather_device_operation.cpp
+        device/moe_routed_combine_reduce_scatter_device_operation.cpp
         device/per_core_routed_expert_ffn_program_factory.cpp
         moe_routing.cpp
         per_core_routed_expert_ffn.cpp

@@ -180,9 +180,26 @@ class Layer:
         )
         return index, x_all
 
-    def layer(self, x, pack_x=False, pack_routing=False, overlap=False):
+    def combine_reduce_scatter(self, y, index, w_all, num_batches=HEADS_PER_DEVICE):
+        """The combine and the reduce-scatter in one program, a batch (head) at a time."""
+        out = ops.moe_routed_combine_reduce_scatter(
+            [y],
+            index[3],
+            w_all,
+            RING_AXIS,
+            self.ccl.get_rs_ping_pong_semaphore(RING_AXIS),
+            barrier_semaphore=self.ccl.get_barrier_semaphore(RING_AXIS),
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
+            num_batches=num_batches,
+            **self.ccl.get_rs_hyperparams(None),
+        )
+        return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.rows, D])
+
+    def layer(self, x, pack_x=False, pack_routing=False, overlap=False, fuse_back=0):
         """pack_x: x's rows packed into tile pages before the all-gather (the experts read them, no untilize);
-        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels.
+        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels;
+        fuse_back: the combine and the reduce-scatter in one program, in that many batches of rows.
         """
         x_moved = ops.moe_pack_rows(x) if pack_x else x
         if pack_routing:
@@ -200,6 +217,8 @@ class Layer:
             x_all = self.gather_rows(x_moved)
             index = self.index(ids_all)
         y = self.experts(x_all if pack_x else self.untilize(x_all), index)
+        if fuse_back:
+            return self.combine_reduce_scatter(y, index, w_all, fuse_back)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
     def stage_times(self):
@@ -237,6 +256,7 @@ class Layer:
         routing4 = ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 2 * TOP_K])
         routing_all = self.gather_rows(routing4)
         index, x_all = self.index_gather_rows(routing_all, x_packed)
+        y = self.experts(x_all, index)
         t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
         return {
             "pack x": t(lambda: ops.moe_pack_rows(x)),
@@ -246,6 +266,11 @@ class Layer:
             "index (packed routing)": t(lambda: self.index(routing_all)),
             "index + x all-gather": t(lambda: self.index_gather_rows(routing_all, x_packed)),
             "experts (packed x)": t(lambda: self.experts(x_all, index)),
+            "combine (packed routing)": t(lambda: self.combine(y, index, routing_all)),
+            "combine, then reduce-scatter": t(lambda: self.reduce_scatter(self.combine(y, index, routing_all))),
+            "combine + reduce-scatter (one program, 3 batches)": t(
+                lambda: self.combine_reduce_scatter(y, index, routing_all)
+            ),
         }
 
     def to_host(self, out):
@@ -262,6 +287,7 @@ VARIANTS = {
     "overlap": lambda layer, x: layer.layer(x, pack_x=True, overlap=True),
     "pack_routing": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True),
     "all": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True),
+    "fuse_back": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=3),
 }
 
 
@@ -273,7 +299,9 @@ def pcc_rmse(got, want):
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
 @pytest.mark.parametrize(
-    "variants", ["base", "base,pack_x,overlap,pack_routing,all"], ids=["baseline_stages", "variants"]
+    "variants",
+    ["base", "base,pack_x,overlap,pack_routing,all,fuse_back"],
+    ids=["baseline_stages", "variants"],
 )
 @pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
 @pytest.mark.parametrize(

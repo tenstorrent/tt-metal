@@ -58,6 +58,7 @@ constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
 constexpr uint32_t DB = get_named_compile_time_arg_val("block_tiles");  // output tiles per acquire: dest 0 .. DB - 1
 constexpr uint32_t Q_MAX = get_named_compile_time_arg_val("max_choices");
 constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
+constexpr uint32_t num_batches = get_named_compile_time_arg_val("num_batches");
 constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t Y_PAGES = Q_MAX * DB;
@@ -68,7 +69,8 @@ constexpr uint32_t W_SLOT = DB, Y_SLOT = DB + 1;
 void kernel_main() {
     compute_kernel_hw_startup(cb_rows, cb_y);
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    const uint32_t count = num_units / num_cores + (me < num_units % num_cores ? 1 : 0);
+    constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
+    const uint32_t count = num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
 
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
     for (uint32_t u = 0; u < count; ++u) {

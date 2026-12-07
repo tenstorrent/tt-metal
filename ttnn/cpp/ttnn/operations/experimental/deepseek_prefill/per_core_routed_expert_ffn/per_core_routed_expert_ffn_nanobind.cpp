@@ -270,6 +270,45 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::kw_only(),
         nb::arg("dtype") = nb::none(),
         nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"moe_routed_combine_reduce_scatter", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        moe_routed_combine and a reduce-scatter of its output in one program (Blackhole), the way
+        matmul_reduce_scatter_async pairs a matmul with it: the combine's rows are num_batches equal batches
+        ([B, 1, T, d], T = rows / B), written batch after batch, and reduce_scatter_minimal_async's ring kernels
+        (on their own cores in the last rows of the grid) reduce-scatter each batch along T over cluster_axis while
+        the next one is combined.
+
+        Args:
+            expert_outputs, combine_row_index, weights: as moe_routed_combine.
+            cluster_axis (int): the mesh axis of the ring.
+            multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): as reduce_scatter_minimal_async.
+
+        Keyword Args:
+            barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link (default 2),
+                num_buffers_per_channel: as reduce_scatter_minimal_async.
+            num_batches (int, optional): batches of rows (default 1: the reduce-scatter starts after the combine).
+            dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
+
+        Returns:
+            ttnn.Tensor: TILE (num_batches, 1, T / ring, d), this device's part of the reduced rows.
+        )doc",
+        &per_core_routed_expert_ffn::moe_routed_combine_reduce_scatter,
+        nb::arg("expert_outputs"),
+        nb::arg("combine_row_index").noconvert(),
+        nb::arg("weights").noconvert(),
+        nb::arg("cluster_axis"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::kw_only(),
+        nb::arg("barrier_semaphore") = nb::none(),
+        nb::arg("num_links") = 1,
+        nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
+        nb::arg("num_batches") = 1,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("chunks_per_sync") = nb::none(),
+        nb::arg("num_workers_per_link") = 2,
+        nb::arg("num_buffers_per_channel") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::detail
