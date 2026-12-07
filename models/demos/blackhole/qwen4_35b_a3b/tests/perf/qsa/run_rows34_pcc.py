@@ -6,6 +6,7 @@ on the same inputs (positions n_u, n_u + 1, ...: the sequential decode).  Every 
 / 2 block edges) and its own advance (1 .. rpu rows per round: reject = the position is not advanced).  Per round and row r the chain rows must agree BIT-FOR-BIT with the plain run
 r: out rows, gated attention, selected token sets (``--ksplit 0``), KV rows, index cache, ring; dead lanes exactly 0; selections causal (row r never selects past n + r).
 ``--ksplit 1``: the rows chain is the K-split chain (lanes = users x rpu in {4, 8} -> K = 8): PCC vs the plain K = 1 rows (> 0.9995), KV / index / ring still bit-equal.
+``--oneindex 1`` (Stage C / K1, any rpu 2 / 3 / 4): the rows chain runs ONE index_tail4 program per round for all rows of a user (the launch count is checked); the same bit-for-bit comparison against the stock plain chain.
 ``--row-order 0,1`` (rpu 3: the last row's program dropped) / ``0,2,1`` ...: the deliberately BROKEN variants, the checks must FAIL.  One ``SUMMARY`` line per round (sim=1 on ttsim).
 """
 
@@ -46,7 +47,7 @@ def summary(**kw):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rpu", type=int, default=3, choices=(3, 4))
+    ap.add_argument("--rpu", type=int, default=3, choices=(2, 3, 4))
     ap.add_argument("--users", type=int, default=4)  # pool users (the pair's users)
     ap.add_argument("--live", type=int, default=0)  # live users (0 = all); the others are dead pool lanes
     ap.add_argument("--hist", type=int, default=64)  # multiple of 4
@@ -67,6 +68,12 @@ def main():
         default=0,
         help="D-116 (c): the ROWS chain with tail_fuse (index_tail4 row program 0 + main_tail_live in one program); the plain control stays unfused",
     )
+    ap.add_argument(
+        "--oneindex",
+        type=int,
+        default=0,
+        help="Stage C / K1: the ROWS chain runs ONE index_tail4 program for all rows of a user (QWEN4_QSA_ONE_INDEX); the plain control (stock chain) is unchanged; the launch count is checked",
+    )
     ap.add_argument("--save-dir", default=None, help="sim run: save the rows chain outputs of every round (.pt)")
     ap.add_argument(
         "--compare-dir", default=None, help="silicon run: bit-compare the rows chain outputs with the saved sim outputs"
@@ -74,7 +81,7 @@ def main():
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     assert a.hist % 4 == 0
-    torch.set_num_threads(4)
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 4)))
     rpu, U = a.rpu, a.users
     live = a.live or U
     w, cfg = qd.load_weights(a.layer)
@@ -88,10 +95,10 @@ def main():
     ok = True
     try:
 
-        def build(rows, split, fuse=False):
+        def build(rows, split, fuse=False, one=False):
             ch = QsaChipStock(
                 dev, ws, shape, 0, wdtype="bf8", sdpa_chunk=96, mask_out=False, kv_mode="row", rows_per_user=rows,
-                ksplit=bool(split), tail_fuse=fuse, **FAST,
+                ksplit=bool(split), tail_fuse=fuse, one_index=one, **FAST,
             )  # fmt: skip
             ch.tap = ("sparse", "flat")
             blocks = qd.pool_blocks(case["raw"], cos, sin, ws.index_k_norm, ws.eps)
@@ -106,7 +113,7 @@ def main():
 
         t0 = time.time()
         plain, rows = build(1, 0), build(
-            rpu, a.ksplit, bool(a.tailfuse)
+            rpu, a.ksplit, bool(a.tailfuse), bool(a.oneindex)
         )  # plain K = 1 control first, as in the K-split rungs
         if a.row_order:
             rows.row_order = tuple(int(x) for x in a.row_order.split(","))
@@ -120,6 +127,7 @@ def main():
             hist=a.hist,
             k=kk,
             row_order=a.row_order or "default",
+            one_index=int(rows.one_index),
             s=round(time.time() - t0, 1),
         )
         inp_m, inp_p = StepInputs(shape, 0, cos, sin, live, rpu), StepInputs(shape, 0, cos, sin, live, 1)
@@ -195,6 +203,11 @@ def main():
             if a.tailfuse:  # the merged program ran in every round (a silent fallback would make the check vacuous)
                 good &= rows.tail_fused_runs == t + 1
                 res["tail_fused_runs"] = rows.tail_fused_runs
+            if (
+                a.oneindex and not a.row_order
+            ):  # ONE index program per round (a silent fallback to the per-row programs would make the check vacuous)
+                good &= rows.one_index and rows.index_programs == t + 1
+            res["index_programs"] = rows.index_programs
             ok &= bool(good)
             res.update(pcc_rows_vs_plain=",".join(pccs), ok=int(good))
             if a.save_dir:
