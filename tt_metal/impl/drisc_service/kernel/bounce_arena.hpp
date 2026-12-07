@@ -40,6 +40,7 @@ public:
     // `alloc_bytes` must come from the oldest live allocation. The kernel frees only at retire, which goes in ring
     // order.
     void free(uint32_t alloc_bytes) { used_ -= alloc_bytes; }
+    uint32_t free_bytes() const { return size_ - used_; }
 
 private:
     uint32_t base_;
