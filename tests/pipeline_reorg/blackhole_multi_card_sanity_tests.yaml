@@ -23,6 +23,7 @@
   skus:
     bh_quietbox_2:
       timeout: 15
+      mock_warm: true
     # bh_p300:
     #   timeout: 15
   owner_id: U03BJ1L3LUQ # Mo Memarian

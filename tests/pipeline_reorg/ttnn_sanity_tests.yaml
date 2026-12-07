@@ -47,10 +47,13 @@
   skus:
     wh_n300_civ2:
       timeout: 5
+      mock_warm: true
     bh_p100:
       timeout: 5
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 5
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -64,10 +67,13 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -81,10 +87,13 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -98,10 +107,13 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -117,10 +129,13 @@
       # Was 40. Since 2026-11-12 the CI kernel cache is unreachable from these runners, so every kernel compiles
       # from scratch and the group takes about 50 minutes instead of 23. Back to 40 once the cache is restored.
       timeout: 55
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -134,8 +149,10 @@
   skus:
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 60
     sim_bh_p150:
@@ -149,8 +166,10 @@
   skus:
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -166,6 +185,7 @@
       timeout: 40
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 60
     sim_bh_p150:
@@ -181,6 +201,7 @@
       timeout: 50
     bh_p150b_civ2:
       timeout: 50
+      mock_warm: true
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -190,8 +211,10 @@
   skus:
     bh_p100:
       timeout: 50
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 50
+      mock_warm: true
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -246,10 +269,13 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -263,8 +289,10 @@
   skus:
     bh_p100:
       timeout: 15
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 15
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -296,8 +324,10 @@
   skus:
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -322,8 +352,10 @@
   skus:
     wh_n300_civ2:
       timeout: 20
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 20
+      mock_warm: true
   team: ttnn
   budget_type: sanity
   owner_id: U0BCCPS862F # Milan Alimpic
@@ -341,10 +373,13 @@
   skus:
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -375,10 +410,13 @@
   skus:
     wh_n300_civ2:
       timeout: 5
+      mock_warm: true
     bh_p100:
       timeout: 5
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 5
+      mock_warm: true
   team: ttnn
   budget_type: sanity
   owner_id: U08T3JQEB36 # stevendae
@@ -388,6 +426,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 5
+      mock_warm: true
   team: ttnn
   budget_type: sanity
   owner_id: U0976495SLU # Nikola Ostojic
