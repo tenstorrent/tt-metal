@@ -1,0 +1,11 @@
+RULE olderos-regress (task 1424), written 2026-12-06 22:35 PST before any frame of this task's clips is opened. Never rewritten.
+
+Request: old Eros (h3-10eros, file 10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors), hedgehog ex4 start picture (still camera), 4 s as serving sizes it, 1344x768, 4 forwards one pass, seeds 44, 42, 43, same start noise in every arm and tree (start latent / noise sha256 equal, else the pair is void).
+Export: raw frames from the device (yuv420), one encode for every clip: x264 veryfast crf 17 mbtree=0 bframes=0, no sharpen, no serving filter.
+Measures (read-only tools in /home/smarton/chat-run, python -I): perframe.py BOX=100,330,320,240 MARGIN=16 (head-fur detail against the start picture's same window at frames 8, 24, 96; fur flicker), first.py (sign text 1150,300,192 and leaves 0,270,192 change per frame), dark.py (luma fit on still pixels), bgkept.py (kept_min), cadence.py.
+
+Softer: an arm, switch or tree B counts as SOFTER than A when the three-seed mean of head-fur detail at ANY of frames 8, 24, 96 is lower in B than in A by 0.10 or more AND the 2x crops of the fur window at that frame show it. Level: every one of the three means within 0.10.
+Flicker: a change of fur, sign-text or leaves flicker (three-seed mean) counts from 3% of A's value; more flicker at level detail is worse, less flicker with detail lower by 0.10 or more is softer, not better.
+Background: kept_min (bgkept.py) of an arm must not be lower than A's by more than 0.02 on any seed; a cell that swims does not land.
+Fix lands only if the fixed arm is not softer than O (every speed default off) on these rows, its fur/sign/leaves flicker is not above S (as served) by 3% or more unless detail rose by 0.10 or more at the same time (then reported, coordinator decides), and its seconds per clip are stated.
+A number is quoted only after the difference video and 2x crops show the same thing. A missed line is reported with its numbers; the coordinator decides.
