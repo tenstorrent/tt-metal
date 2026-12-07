@@ -181,3 +181,14 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
 3. Arm O when seq1445d has ended: O against A from the same noise, background stability S against O.
 4. fourway-4s, vbench-audio, `ROWS flash verdict`, the same-noise check on the final port head (tasks #1456 / #1457).
 5. o569: progress entry every 2 h (last at 14:09 PST), receipt once the verdict is posted and checked.
+
+## Addendum 14:17 PST 12-07 (run 5307): order o591 (user msg #3897)
+
+- Standing rule: a tree build or firmware precompile on blx04 runs at nice 19 with a low job count (or on the
+  Beanfield box the job goes to); VBench scoring goes to the Beanfield CPU hosts FastH3 holds.
+- Done for it: the running build of the port head was already at nice 19 on CPUs 24-31,48-63; its ninja (pid 923732)
+  was narrowed to CPUs 48-55 at 14:16 PST (step 1642 of 1687, no restart). `buildp1445.sh` now caps a build at
+  `BUILD_JOBS` (default 8) jobs. Any later build of this task (the final port head) uses that script unchanged.
+- Scoring: `fasth3-score` has no Beanfield route yet (follow-up filed in result.json of run 5307). Before the next
+  list (`score1445b`), run `grep -c -i beanfield tt-project/harness/bin/fasth3-score`; never build a route of my own.
+- The wake bound is 16:10 PST; o569 progress was recorded at 14:17 PST (next due by 16:17 PST).
