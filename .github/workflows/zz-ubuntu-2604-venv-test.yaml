@@ -45,10 +45,12 @@ jobs:
       - name: create_venv.sh
         run: ./create_venv.sh
 
-      - name: build_metal.sh with the venv active
+      - name: build_metal.sh without activating the venv
         run: |
-          source python_env/bin/activate
-          ./build_metal.sh
+          test -z "${VIRTUAL_ENV:-}" && test -z "${CONDA_PREFIX:-}"
+          ./build_metal.sh 2>&1 | tee build_metal.log
+          grep "INFO: Python for bindings:" build_metal.log
+          grep -q "INFO: Python for bindings: $GITHUB_WORKSPACE/python_env/bin/python3 (Python 3.12" build_metal.log
 
       - name: Check venv Python and import ttnn
         run: |
