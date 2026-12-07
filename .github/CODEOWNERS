@@ -460,6 +460,7 @@ ttnn/cpp/ttnn/operations/experimental/gdn/ @tenstorrent/metalium-developers-gdn
 ttnn/cpp/ttnn/operations/experimental/gdn/**/CMakeLists.txt @tenstorrent/metalium-developers-gdn @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/gemma4/ @svuckovicTT @amilovanovicTT @sdjordjevicTT @kmabeeTT
 ttnn/cpp/ttnn/operations/experimental/gemma4/**/CMakeLists.txt @svuckovicTT @amilovanovicTT @sdjordjevicTT @kmabeeTT @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/**/CMakeLists.txt @tenstorrent/metalium-developers-sdpa @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/indexed_page_cache/ @tenstorrent/metallium-maintainers-llama-models
@@ -610,10 +611,10 @@ tests/ttnn/nightly/unit_tests/operations/sdpa/ @tenstorrent/metalium-developers-
 tests/ttnn/nightly/unit_tests/operations/transformers/ @tenstorrent/metallium-maintainers-llama-models
 tests/ttnn/unit_tests/operations/experimental/gemma4/ @svuckovicTT @amilovanovicTT @sdjordjevicTT @kmabeeTT
 tests/ttnn/unit_tests/operations/experimental/indexed_page_cache/ @tenstorrent/metallium-maintainers-llama-models
-tests/ttnn/unit_tests/operations/experimental/kda/ @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_dispatch.py @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/sdpa/ @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
@@ -623,6 +624,7 @@ tests/ttnn/unit_tests/operations/transformers/gdn_decode_test_utils.py @tenstorr
 tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
 tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
 tests/ttnn/unit_tests/operations/transformers/fused_recurrent_gdn_goldens.json @tenstorrent/metalium-developers-gdn
+tests/ttnn/perf_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/metalium-developers-gdn
 
 # OP docs examples
 tests/ttnn/docs_examples/test_backward_examples.py @tenstorrent/metalium-developers-eltwise
