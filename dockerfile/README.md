@@ -323,10 +323,18 @@ Every image build additionally needs `dockerfile-frontend` (the `# syntax=`
 frontend) and `syft-scanner` and `oras` (SBOM generation and enrichment),
 which are not layers in any image.
 
+Because those three are not layers, they are the only tools whose tags carry
+no `-<arch>` suffix. They run on the machine doing the build rather than
+inside the image being built - BuildKit pulls the frontend and the SBOM
+generator itself, and `manual-docker-bake.sh` extracts `oras` and executes it
+on the runner - so each is published as a single multi-platform tag and every
+consumer resolves the architecture it needs. That also keeps the frontend tag
+equal to the literal `# syntax=` line at the top of each Dockerfile, which
+cannot carry a suffix.
+
 riscv64 publishes `release` alone, so this is the difference between six tool
 layers and sixteen. The nine it does not need cost about 1h45m of emulation
-between them, and one of them - `iwyu` - cannot be built for riscv64 at all,
-because apt.llvm.org publishes no riscv64 packages. Wiring a layer into
+between them, and one of them - `iwyu` - used to fail outright there. Wiring a layer into
 `_main-common` rather than `_main-ci-common` therefore has a real cost: put
 each one on the narrowest target that copies it.
 
@@ -356,6 +364,7 @@ Where it is used today, and why:
 | `manylinux` base | `manylinux_2_34_x86_64` | `manylinux_2_34_aarch64` | `manylinux_2_39_riscv64` - the riscv64 baseline starts at 2_39, and that image is Rocky 10, not AlmaLinux 9 |
 | `wheelhouse` | empty | empty | eight prebuilt Python wheels, mirrored and pinned - see below |
 | `openmpi` | native, in manylinux | native, in manylinux | cross-built on an amd64 builder against a riscv64 sysroot - see below |
+| `iwyu` | jammy + apt.llvm.org | jammy + apt.llvm.org | noble + the distro archive - apt.llvm.org publishes no riscv64 for any codename, and jammy's own archive stops at clang-15 |
 
 A stage that only downloads and unpacks is pinned to
 `--platform=$BUILDPLATFORM`: there is nothing to gain from running it emulated.

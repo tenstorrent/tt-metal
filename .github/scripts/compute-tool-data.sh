@@ -84,8 +84,8 @@ TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$REPO" "$ARCH")
 #
 # This matters because the set is per-architecture in practice: riscv64
 # publishes `release` alone, which copies five layers. Demanding all sixteen
-# built nine layers nothing consumes and failed outright on iwyu, for which
-# apt.llvm.org publishes no riscv64 packages.
+# built nine layers nothing consumes and failed outright on iwyu, which at
+# the time could not be built for riscv64 at all.
 if [ -n "$TARGETS" ]; then
     TOOLS=$(
         {

@@ -120,6 +120,24 @@ done
 BASE="ghcr.io/${REPO}/tt-metalium/tools"
 SUFFIX="-${ARCH}"
 
+# ... except for the three tools that are not layers in any image. Those run
+# on the machine doing the build, not inside the image being built, so $ARCH
+# is the wrong question to ask of them:
+#
+#   dockerfile-frontend  BuildKit pulls it to parse the Dockerfile. It is
+#                        named by a literal `# syntax=` line, which cannot
+#                        carry a suffix, and it has to be the builder's
+#                        architecture in any case.
+#   oras                 manual-docker-bake.sh extracts /install/bin/oras out
+#                        of it and executes it on the runner.
+#   syft-scanner         BuildKit runs it as the SBOM generator.
+#
+# Each is published as one multi-platform tag instead, so every consumer
+# resolves the architecture it needs. Suffixing them with the *target*
+# architecture gave a riscv64 build an oras binary its amd64 runner cannot
+# execute, and a frontend tag the Dockerfiles never referenced.
+HOST_TOOL_SUFFIX=""
+
 jq -n \
   --arg ccache "${BASE}/ccache:${CCACHE_VERSION}-${CCACHE_HASH}${SUFFIX}" \
   --arg mold "${BASE}/mold:${MOLD_VERSION}-${MOLD_HASH}${SUFFIX}" \
@@ -133,10 +151,10 @@ jq -n \
   --arg curl "${BASE}/curl:${CURL_VERSION}-${CURL_HASH}${SUFFIX}" \
   --arg sfpi "${BASE}/sfpi:${SFPI_VERSION}-${SFPI_HASH}${SUFFIX}" \
   --arg openmpi "${BASE}/openmpi:${OPENMPI_VERSION}-${OPENMPI_HASH}${SUFFIX}" \
-  --arg oras "${BASE}/oras:${ORAS_VERSION}-${ORAS_HASH}${SUFFIX}" \
+  --arg oras "${BASE}/oras:${ORAS_VERSION}-${ORAS_HASH}${HOST_TOOL_SUFFIX}" \
   --arg wheelhouse "${BASE}/wheelhouse:${WHEELHOUSE_VERSION}-${WHEELHOUSE_HASH}${SUFFIX}" \
-  --arg syftscanner "${BASE}/syft-scanner:${SYFT_SCANNER_VERSION}${SUFFIX}" \
-  --arg dockerfilefrontend "${BASE}/dockerfile-frontend:${DOCKERFILE_FRONTEND_VERSION}${SUFFIX}" \
+  --arg syftscanner "${BASE}/syft-scanner:${SYFT_SCANNER_VERSION}${HOST_TOOL_SUFFIX}" \
+  --arg dockerfilefrontend "${BASE}/dockerfile-frontend:${DOCKERFILE_FRONTEND_VERSION}${HOST_TOOL_SUFFIX}" \
   '{
     "ccache-tag": $ccache,
     "mold-tag": $mold,

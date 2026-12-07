@@ -18,7 +18,11 @@ on:
         required: false
         type: string
         default: amd64
-        description: "Docker architecture to build for. Names the image repo (tt-metalium-<platform>-<image>-<arch>), selects the per-architecture tool layers, and must match the runner's native architecture: the wheel and the tool layers are built natively, not emulated."
+        description: >-
+          Docker architecture to build for. Names the image repo
+          (tt-metalium-<platform>-<image>-<arch>) and selects the
+          per-architecture tool layers, which are pulled here rather than
+          built. Set emulate when the runner is not of this architecture.
       runs-on:
         required: false
         type: string

@@ -313,8 +313,8 @@ target "_main-common" {
 # this target need?" answer is read off the contexts, by get-target-tools.sh
 # for the bake overrides and by compute-tool-data.sh for the preflight. An
 # over-broad list there made the riscv64 release build nine tool layers it
-# never copies - about 1h45m of emulation - and fail on iwyu, which cannot be
-# built for riscv64 at all because apt.llvm.org publishes no riscv64 packages.
+# never copies - about 1h45m of emulation - and fail outright on iwyu, which
+# at the time could not be built for riscv64 at all.
 target "_main-ci-common" {
   inherits = ["_main-common"]
   contexts = {

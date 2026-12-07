@@ -151,6 +151,24 @@ if want oras "$@"; then
 	echo ""
 fi
 
+# oras is pinned twice: as the ARGs above for the oras tool image, and again
+# in .github/scripts/manual-docker-bake.sh, which downloads it directly when
+# no tool image is passed. The hashes are the same tarballs, so the block
+# above covers both - paste them into each file.
+
+if want syft "$@"; then
+	# syft has no tool image, so its version lives in manual-docker-bake.sh
+	# rather than in an ARG - same situation as the ccache storage helper.
+	V="${SYFT_VERSION:-$(grep -E '^SYFT_VERSION=' \
+		.github/scripts/manual-docker-bake.sh | head -1 | sed -E 's/.*:-([^}]*)\}.*/\1/')}"
+	echo "# syft ${V}"
+	for a in "${ARCHES[@]}"; do
+		hash_url "SYFT_SHA256_$(echo "${a}" | tr '[:lower:]' '[:upper:]')" \
+			"https://github.com/anchore/syft/releases/download/${V}/syft_${V#v}_linux_${a}.tar.gz"
+	done
+	echo ""
+fi
+
 if want doxygen "$@"; then
 	V="$(arg_value DOXYGEN_VERSION)"
 	echo "# doxygen ${V}"

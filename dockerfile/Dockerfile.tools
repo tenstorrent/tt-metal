@@ -51,6 +51,11 @@ ARG CLANGBUILDANALYZER_SHA256=868a8d34ecb9b65da4e5874342062a12c081ce4385c7ddd6ce
 ARG IWYU_VERSION=0.24
 ARG IWYU_SHA256=897b4c864a983f493c8efef4a1a9a2d429fd7ead1011f7a41743ed7b6dbe8c2e
 ARG IWYU_LLVM_MAJOR=20
+# Ubuntu release for the architectures that take Clang from the distro archive
+# instead of apt.llvm.org - see the iwyu-builder stages. Named in an ARG so
+# compute-tool-tags.sh folds it into the iwyu hash, since changing it changes
+# the glibc the tool is built against.
+ARG IWYU_DISTRO_UBUNTU_VERSION=24.04
 
 ARG GDB_VERSION=14.2
 ARG GDB_SHA256=2d4dd8061d8ded12b6c63f55e45344881e8226105f4d2a9b234040efa5ce7772
@@ -297,7 +302,10 @@ COPY --from=clangbuildanalyzer-builder /install/ /install/
 # Outputs: /install/bin/include-what-you-use, /install/lib/clang/<major>/include
 #############################################################
 
-FROM ubuntu:22.04 AS iwyu-builder
+# Clang comes from apt.llvm.org here, on jammy, so the tool links against
+# glibc 2.35 and runs in both the 22.04 and 24.04 images. apt.llvm.org
+# publishes amd64 and arm64 for jammy and nothing else.
+FROM ubuntu:22.04 AS iwyu-builder-apt-llvm
 ARG IWYU_VERSION
 ARG IWYU_SHA256
 ARG IWYU_LLVM_MAJOR
@@ -320,6 +328,42 @@ RUN IWYU_VERSION=${IWYU_VERSION} \
     IWYU_LLVM_MAJOR=${IWYU_LLVM_MAJOR} \
     INSTALL_PREFIX=/install \
     /bin/bash /tmp/install-iwyu.sh
+
+# apt.llvm.org has no riscv64 for any codename, which is what made this the one
+# tool riscv64 could not build at all. Ubuntu itself ships the same Clang major
+# for riscv64 - noble-updates carries clang-20 1:20.1.2 - so take it from the
+# distro archive, exactly as install_dependencies.sh already does for the image
+# when apt.llvm.org has no repository for a codename.
+#
+# This means noble, because jammy's archive stops at clang-15, so the tool here
+# links against glibc 2.39 and will not run in a 22.04 image. That is safe only
+# because riscv64 images are 24.04: publish-release-image-wrapper.yaml rejects
+# riscv64 on 22.04 outright, since uv publishes no managed Python 3.10 for it.
+# Keep those two facts together - if riscv64 ever gets a 22.04 image, this stage
+# has to change with it.
+FROM ubuntu:${IWYU_DISTRO_UBUNTU_VERSION} AS iwyu-builder-distro-llvm
+ARG IWYU_VERSION
+ARG IWYU_SHA256
+ARG IWYU_LLVM_MAJOR
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    wget ca-certificates cmake build-essential \
+    clang-${IWYU_LLVM_MAJOR} libclang-${IWYU_LLVM_MAJOR}-dev llvm-${IWYU_LLVM_MAJOR}-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dockerfile/scripts/install-iwyu.sh /tmp/install-iwyu.sh
+RUN IWYU_VERSION=${IWYU_VERSION} \
+    IWYU_SHA256=${IWYU_SHA256} \
+    IWYU_LLVM_MAJOR=${IWYU_LLVM_MAJOR} \
+    INSTALL_PREFIX=/install \
+    /bin/bash /tmp/install-iwyu.sh
+
+FROM iwyu-builder-apt-llvm AS iwyu-builder-amd64
+FROM iwyu-builder-apt-llvm AS iwyu-builder-arm64
+FROM iwyu-builder-distro-llvm AS iwyu-builder-riscv64
+FROM iwyu-builder-${TARGETARCH} AS iwyu-builder
 
 FROM scratch AS iwyu
 ARG IWYU_VERSION
@@ -828,7 +872,12 @@ COPY --from=openmpi-builder /opt/openmpi-${OMPI_VERSION}-ulfm/ /install/openmpi-
 # Outputs: /install/bin/oras
 #############################################################
 
-FROM alpine:3.21 AS oras-builder
+# Pinned to $BUILDPLATFORM: this stage only wgets and unpacks a release
+# binary chosen by TARGETARCH, so there is nothing to gain from emulating it -
+# and the oras image is built for all three platforms at once (see
+# compute-tool-tags.sh), which without this pin would need QEMU for two of
+# them just to run tar.
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS oras-builder
 ARG ORAS_VERSION
 ARG ORAS_SHA256_AMD64
 ARG ORAS_SHA256_ARM64
