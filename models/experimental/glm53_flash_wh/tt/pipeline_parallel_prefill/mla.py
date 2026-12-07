@@ -42,6 +42,8 @@ from .common import (
 )
 
 INDEX_ROW_BLOCK = 256  # query rows per indexer-score block
+# sparse decode selection: the [P, P] 0 / 1 matrix in bfloat8_b from this pool width on (0 = always bf16)
+DSA_PAIRWISE_BFP8_FROM = int(os.environ.get("GLM_PP_DSA_PAIRWISE_BFP8_FROM", 4096))
 MLA_ABSORB_BF8 = os.environ.get("GLM_PP_MLA_ABSORB_BF8", "0") not in ("0", "", "false")  # off: costs ~1e-4 PCC
 
 
@@ -305,7 +307,10 @@ class MLAPrefill:
             score = ttnn.sum(ttnn.multiply(sc, w), dim=1, keepdim=True)  # [1, 1, 1, P]
         pv = ttnn.slice(info.pool_valid(), (0, 0, 0, 0), (1, 1, 1, width))
         score = ttnn.where(pv, score, -1e30)
-        higher = ttnn.gt(score, ttnn.transpose(score, -2, -1), dtype=ttnn.bfloat16)  # [P, P]: (i, j) = s_j > s_i
+        # [P, P]: (i, j) = s_j > s_i. 0 / 1 is exact in bfloat8_b: half the bytes of the (memory-bound) compare and
+        # count matmul once P is wide (P = 8224: 3.79 -> 2.63 ms; at P = 2080 bf16 is faster)
+        wide = DSA_PAIRWISE_BFP8_FROM and width >= DSA_PAIRWISE_BFP8_FROM
+        higher = ttnn.gt(score, ttnn.transpose(score, -2, -1), dtype=ttnn.bfloat8_b if wide else ttnn.bfloat16)
         count = ttnn.matmul(
             higher, self._consts["ones", width], dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
         )  # [P, 32], exact counts
