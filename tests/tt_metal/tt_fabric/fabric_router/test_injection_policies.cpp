@@ -9,6 +9,7 @@
 #include <enchantum/enchantum.hpp>
 #include <vector>
 
+#include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/injection_policy.hpp"
 
@@ -71,6 +72,16 @@ TEST(InjectionPoliciesTest, NonExpressVc1CarriesNoGuard) {
     EXPECT_EQ(
         compute_sender_channel_injection_flags(slots, /*vc=*/1, policy),
         std::vector<bool>({false, false, false, false}));
+}
+
+TEST(InjectionPoliciesTest, InterDomainVc1IsGuarded) {
+    // On an inter-domain fabric VC1 rides the domain torus, so its turn channels are guarded too.
+    const builder::RouterProducerSlots slots(NORTH, {4, 4, 0});
+    const NonExpressInjectionPolicy policy(Topology::Torus, NORTH, /*inter_domain=*/true);
+    EXPECT_EQ(
+        compute_sender_channel_injection_flags(slots, /*vc=*/1, policy), std::vector<bool>({true, true, false, true}));
+    EXPECT_TRUE(builder_config::bubble_flow_control_enabled_on_vc(1, /*inter_domain=*/true));
+    EXPECT_FALSE(builder_config::bubble_flow_control_enabled_on_vc(1, /*inter_domain=*/false));
 }
 
 TEST(InjectionPoliciesTest, NonExpressVc2WorkerIsGuarded) {
