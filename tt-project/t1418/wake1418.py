@@ -28,11 +28,11 @@ def nz(j):
 ref = {}
 for n, j in recs.items():
     if j.get("arm") in ("S", "Sk") and j.get("case") in ("ex4", "ex4fl") and n.startswith("mys-"):
-        ref[(j["seed"], j["seconds"])] = nz(j)
+        ref[(j["seed"], j["seconds"], j.get("kind"))] = nz(j)
 print("== records (noise= against the served arm of label mys, same seed and length; the first draw's video tensor)")
 print(f"{'clip':30s} {'arm':4s} fw low+ref noise        same prompt       warn render_s")
 for n, j in sorted(recs.items()):
-    r = ref.get((j["seed"], j["seconds"]))
+    r = ref.get((j["seed"], j["seconds"], j.get("kind")))
     same = "-" if r is None else ("yes" if r == nz(j) else "NO")
     print(f"{n:30s} {str(j.get('arm')):4s} {j.get('ran_forwards')!s:>2s} {j.get('lowres_forwards')!s:>2s}+{j.get('refine_forwards')!s:<2s}"
           f" {nz(j):12s} {same:4s} {str(j.get('prompt_sha256')):12s} {len(j.get('warnings') or []):4d} {j.get('render_s')}")
