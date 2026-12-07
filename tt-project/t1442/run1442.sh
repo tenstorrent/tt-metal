@@ -2,7 +2,7 @@
 # run1442.sh <label> <budget s, at most 570>|check <plan> [<optional plan>|-]
 # One blx04 broker job of task #1442 (user msgs 3552, 3613): one model load, then the plan's clips (drive_t1442.py) at
 # 1344x768 from the same start noise as task 1422's clips, kept as lossless yuv420p frames. Tree: the ltx-rt tip
-# 74d30a3909cd (task 1140's build worktree t1140-land, whose C++ sources match it; the tree copy, kernel cache and
+# 74d30a3909cd (this task's own build worktree t1442-build at that commit; the tree copy, kernel cache and
 # weights cache prep1442.sh staged). Rule: /home/smarton/fasth3/private/eros-adapters/RULE.txt.
 # Model under every label: the ErosMax 50-step file v1n as the regular H3 folder hybrid1442.sh built (task 1123's
 # recipe), with a step adapter merged by the tree's MiniMaxH3TurboPipeline at strength 1.0 (the adapter's card).
@@ -31,8 +31,8 @@ LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - 
 SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1442; D=$P/t1442; RO=$R
-B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$RO/jit
-[ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1442_INPUT task 1140's build is not finished clean"; exit 3; }
+B=$P/worktrees/t1442-build; BUILD=$(cat $D/COMMIT.build 2>/dev/null); JIT=$RO/jit   # this task's own build (build1442.sh): t1140-land was swept at 13:23 PST 12-07
+[ "$(cat $D/build1442.done 2>/dev/null)" = 0 ] && [ -n "$BUILD" ] || { echo "T1442_INPUT this task's build (build1442.sh) is not finished clean"; exit 3; }
 W=$R/tree-${SHA:0:12}
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || { echo "T1442_INPUT budget $BUDGET over 570"; exit 2; }
 want=$(cat $W/COMMIT 2>/dev/null); [ "$want" = "$SHA" ] || { echo "T1442_INPUT no tree copy of $SHA at $W"; exit 3; }
@@ -60,7 +60,7 @@ A=/home/smarton/models/lightx2v-h3-turbo
 export H3_SOL_ATTN=0 T1442_OWN_LEAF=1
 export T1442_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_DYNAMIC_LENGTH"
 case $LABEL in
-L | Lo | Ls | Lf | La | Lv)
+L | Lo | Ls | Lf | La | Lv | L3)
   export T1442_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
   LEAFNAME=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 ;;
 H)
@@ -69,7 +69,7 @@ H)
 *) echo "T1442_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 case $LABEL in
-L | Ls | Lf | La | Lv)
+L | Ls | Lf | La | Lv | L3)   # L3: label L's load, 3 forwards on the pipeline's own shift-6 grid (coordinator, 13:00 PST 12-07)
   export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi \
     MINIMAX_H3_SDPA_MM_FIDELITY=lofi H3_VAE_TILE_OVERLAP=32
   case $LABEL in  # one of the four at Lo's value
