@@ -513,7 +513,9 @@ try:
                 gu(x_t, ids_t, sc_t, w_gu, ident, act_t, route=rt_case)
                 ttnn.synchronize_device(mesh)
                 if a.probe_rewrite:  # N5: the shards change between the xg and the xd program
-                    set_route(idx.roll(1, 0), scores.roll(1, 0), lo)
+                    set_route(
+                        ((idx.to(torch.int64) - lo + 1) % geo.local_experts + lo).to(idx.dtype), scores, lo
+                    )  # every pick moves to the next local expert: the ACTIVE SET changes (a row roll keeps the union, i.e. A / ids: inert for xd)
                 act2 = ttnn.to_torch(act_t).float().reshape(xs.MAX_ACTIVE * NB * (I // 32), TL * 32)
                 same = torch.equal(act2[: A * NB * (I // 32)].to(torch.bfloat16).view(torch.int16), bits[0])
                 if a.stage == "both":
