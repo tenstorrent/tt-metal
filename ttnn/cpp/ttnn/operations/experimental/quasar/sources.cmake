@@ -33,7 +33,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     reallocate/reallocate.hpp
     reduction/generic/generic_reductions.hpp
     to_device/to_device.hpp
-    typecast/typecast.hpp
     padded_slice/padded_slice.hpp
     slice_write/slice_write.hpp
     op_slicing/op_slicing.hpp
@@ -274,13 +273,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     reduction/generic/device/welford_reduce_program_factory.cpp
     # to_device (thin host->device transfer wrapper; no device op / kernels)
     to_device/to_device.cpp
-    # typecast (copy of operations/copy/typecast; device op + 3 CB program factories; no nanobind,
-    # called only internally by quasar pad's BFLOAT8_B path. DFB/metal2 kernel port is a follow-up.)
-    typecast/typecast.cpp
-    typecast/device/typecast_device_op.cpp
-    typecast/device/typecast_program_factory.cpp
-    typecast/device/typecast_rm_chunked_program_factory.cpp
-    typecast/device/typecast_sharded_program_factory.cpp
     # softmax (Quasar-native, last dim, three-pass streamed)
     softmax/softmax.cpp
     softmax/device/softmax_device_operation.cpp
@@ -511,7 +503,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     to_layout/to_layout_nanobind.cpp
     reallocate/reallocate_nanobind.cpp
     to_device/to_device_nanobind.cpp
-    typecast/typecast_nanobind.cpp
     sharded_to_interleaved/sharded_to_interleaved_nanobind.cpp
     interleaved_to_sharded/interleaved_to_sharded_nanobind.cpp
     softmax/softmax_nanobind.cpp
