@@ -1798,6 +1798,13 @@ def _token_window(coverage_depth) -> int:
     return token_window(coverage_depth)
 
 
+def _window_depth(cov) -> int:
+    """One depth for one knob: layer_depth.window_depth owns the rule (the largest per-stack depth)."""
+    from agent.layer_depth import window_depth
+
+    return window_depth(cov)
+
+
 def _bridge_depth_env(
     repo_root: Path,
     mcp_env: dict,
@@ -1828,7 +1835,7 @@ def _bridge_depth_env(
         return {}
     full_op = int(full_hint)
     full_sp = int(full_blocks)
-    _cov_int = next(iter(cov.values())) if isinstance(cov, dict) else int(cov)
+    _cov_int = _window_depth(cov)
     if full_op <= 0:
         # ALL LAYERS FOR THE BASELINE. This measured the "uncapped" probe at _cov_int -- the CAP --
         # so both halves of the comparison ran at the same depth and were identical by construction:
@@ -3345,7 +3352,7 @@ def _coverage_layers(
         )
         # Cache stores the maximum depth across stacks (an int); the full per-stack dict is
         # reconstructed on the live path and not preserved in the on-disk cache.
-        _cache_val = max(_cov_dict.values()) if isinstance(_cov_repr, dict) else _cov_repr
+        _cache_val = _window_depth(_cov_repr)
         _coverage_cache_put(repo_root, node, case, _cache_val, ops_per_step=_work_signal(seq))
         return _cov_dict, facts
     k, n_kinds = _config_layer_kinds(config_ref or model_name)
@@ -6218,7 +6225,7 @@ def optimize_pipeline(
                 _cov_env["PERF_MCP_PROFILE_ENV"] = json.dumps(_ep2)
         else:
             # Single-stack (dict with 1 entry, or plain int): use existing TT_PERF_LAYERS convention.
-            _cov_single = next(iter(_cov.values())) if isinstance(_cov, dict) else _cov
+            _cov_single = _window_depth(_cov)
             _set_depth(_cov_env, _cov_single)
             print(
                 f"  [optimize/cc] coverage-sized profiling window: TT_PERF_LAYERS={_cov_single} (covers all block types)"

@@ -768,7 +768,14 @@ def before_loop(
     _last_exc = None
     for _attempt in range(3):
         try:
-            pathmap = read_model_files(model_root, model_runner, pcc_override=pcc_override)
+            pathmap = read_model_files(
+                model_root,
+                model_runner,
+                pcc_override=pcc_override,
+                # Only alongside --pcc-test: that is the branch below that pins --perf-test. Without
+                # a gate the explicit test is not consulted there, so discovery keeps its old behaviour.
+                keep_perf_test=bool(pcc_abs is not None and config.get("perf_test")),
+            )
             break
         except Exception as exc:  # noqa: BLE001 — glob/max-turns/transient: retry a fresh discover
             _last_exc = exc
@@ -1139,7 +1146,9 @@ def before_loop(
             # capped, so "before" and "after" described different models and any gain computed from
             # the pair was meaningless. Measured on Voxtral 2026-08-13: baseline 3977 ms over ~32700
             # device ops against a capped model of 2965 dispatched ops.
-            _bl_scalar = max(int(v) for v in _bl_cov.values()) if isinstance(_bl_cov, dict) else int(_bl_cov)
+            from .layer_depth import window_depth as _window_depth
+
+            _bl_scalar = _window_depth(_bl_cov)
             os.environ["TT_PERF_LAYERS"] = str(_bl_scalar)
         # The bridge exists to find an env spelling that makes a cap REACH the builder. With no cap
         # to apply there is nothing for it to search for, and calling it with a None depth would only

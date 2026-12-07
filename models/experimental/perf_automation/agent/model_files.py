@@ -241,12 +241,21 @@ def _find_perf_test_for_task(root: Path, task: str) -> str | None:
     return None
 
 
-def _enumerate_pipelines(root: Path) -> list[dict[str, Any]]:
+def _enumerate_pipelines(root: Path, pcc_node: str | None = None, keep_perf_test: bool = False) -> list[dict[str, Any]]:
     """DETERMINISTIC pipeline discovery. The perf test is ALWAYS generated from scratch off the demo,
     never an existing test reused. PRIMARY signal = demo/demo_<task>.py: each is ONE pipeline with its
     perf test auto-genned from that demo, plus its e2e PCC. FALLBACK (a single demo.py driving all
     tasks internally): ONE 'main' pipeline, perf test auto-genned from demo/demo.py. Returns [] only
-    when there is no demo to generate from (caller then uses the sub-agent's single perf_test)."""
+    when there is no demo to generate from (caller then uses the sub-agent's single perf_test).
+
+    WHAT THE OPERATOR SUPPLIED IS USED, NOT RE-GUESSED. `pcc_node` is the --pcc-test gate (model-root
+    relative): when the name search below finds no PCC test for a task, the stack survey walks that
+    gate instead of silently skipping -- a skipped survey writes a single-knob perf test for a
+    multi-stack model. `keep_perf_test` is set when --perf-test named the workload: nothing is
+    generated, because generation writes to the same tests/e2e path and overwrote the operator's
+    working test (GLM-5.3-Flash, 2026-12-07: a 3-hour agentic rewrite that hung, then a one-shot
+    fallback that read only TT_PERF_LAYERS). before_loop pins that test as the pipeline either way;
+    the entries returned here still carry each task's own PCC gate."""
     from .perf_test_gen import generate_perf_test
 
     out: list[dict[str, Any]] = []
@@ -299,8 +308,8 @@ def _enumerate_pipelines(root: Path) -> list[dict[str, Any]]:
             demo_rel = f"demo/demo_{task}.py"
             _pcc = _find_pcc_for_task(root, task)
             perf = (
-                generate_perf_test(root, task, demo_rel, force=True, stacks=_stacks_for(_pcc))
-                if (root / demo_rel).is_file()
+                generate_perf_test(root, task, demo_rel, force=True, stacks=_stacks_for(_pcc or pcc_node))
+                if (root / demo_rel).is_file() and not keep_perf_test
                 else None
             )
             out.append(
@@ -317,12 +326,18 @@ def _enumerate_pipelines(root: Path) -> list[dict[str, Any]]:
     demo_main = "demo/demo.py"
     if (root / demo_main).is_file():
         _pcc_main = _find_pcc_for_task(root, "main")
-        perf = generate_perf_test(root, "main", demo_main, force=True, stacks=_stacks_for(_pcc_main))
+        perf = (
+            None
+            if keep_perf_test
+            else generate_perf_test(root, "main", demo_main, force=True, stacks=_stacks_for(_pcc_main or pcc_node))
+        )
         return [{"task": "main", "demo": demo_main, "perf_test": perf, "pcc_test": _pcc_main}]
     return []
 
 
-def _validate(pathmap: dict[str, Any], model_root: Path) -> dict[str, Any]:
+def _validate(
+    pathmap: dict[str, Any], model_root: Path, pcc_node: str | None = None, keep_perf_test: bool = False
+) -> dict[str, Any]:
     if not isinstance(pathmap, dict):
         raise ModelFilesError("pathmap must be a JSON object")
 
@@ -450,7 +465,7 @@ def _validate(pathmap: dict[str, Any], model_root: Path) -> dict[str, Any]:
     # with its own end-to-end PCC. One => single-modal; many => multi-modal. This is what discovery is
     # FOR — find the pipeline(s) + per-pipeline PCC; optimize then runs each. Falls back to the single
     # discovered perf_test/end_to_end-PCC when no e2e perf tests exist (model-agnostic).
-    pipelines = _enumerate_pipelines(Path(model_root))
+    pipelines = _enumerate_pipelines(Path(model_root), pcc_node=pcc_node, keep_perf_test=keep_perf_test)
     if not pipelines:
         _pcc_node = pcc["end_to_end"]["path"] if "end_to_end" in pcc else perf["path"]
         pipelines = [{"task": "main", "perf_test": perf["path"], "pcc_test": _pcc_node}]
@@ -642,10 +657,12 @@ def read_model_files(
     model_root: str | Path,
     runner: Callable[[str], str] | None = None,
     pcc_override: dict[str, Any] | None = None,
+    keep_perf_test: bool = False,
 ) -> dict[str, Any]:
     """Run the discovery sub-agent and return the validated pathmap. pcc_override (a {path, threshold}
     e2e entry from --pcc-test) is injected as pcc.end_to_end and the other scattered tests are dropped:
-    discovery still maps the model, but the correctness gate is the one the user pinned."""
+    discovery still maps the model, but the correctness gate is the one the user pinned.
+    keep_perf_test (an explicit --perf-test) stops discovery regenerating the perf test over it."""
     if runner is None:
         raise ValueError("runner (sub-agent query) required")
     model_root = Path(model_root)
@@ -659,4 +676,4 @@ def read_model_files(
         pathmap["perf_test"] = None
         pathmap["perf_tests"] = None
         pathmap["components"] = {}
-    return _validate(pathmap, model_root)
+    return _validate(pathmap, model_root, pcc_node=(pcc_override or {}).get("path"), keep_perf_test=keep_perf_test)

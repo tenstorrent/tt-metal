@@ -237,6 +237,21 @@ def token_window(coverage_depth) -> int:
     return max(MIN_TOKEN_WINDOW, n)
 
 
+def window_depth(cov) -> int:
+    """The ONE depth a single knob must carry so every stack still reaches its deepest new op.
+
+    Coverage is per stack ({stack_id: depth}) or a plain number. A single variable (TT_PERF_LAYERS)
+    caps every stack at once, so it must be the LARGEST per-stack depth: anything smaller stops some
+    stack before the block where its last distinct op first appears. Taking whichever stack happened
+    to be listed first passed silently while every stack needed the same depth, and profiled
+    GLM-5.3-Flash (vision 2, text 4) at 2 text layers -- never reaching the first MoE layer.
+    """
+    if isinstance(cov, dict):
+        vals = [int(v) for v in cov.values()]
+        return max(vals) if vals else 0
+    return int(cov)
+
+
 def set_depth(env, depth, key: str | None = None) -> dict:
     """Express `depth` to a model builder through the mapping `env`.
 

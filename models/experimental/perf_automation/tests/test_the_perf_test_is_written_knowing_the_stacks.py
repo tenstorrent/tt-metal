@@ -244,7 +244,12 @@ def test_the_baseline_is_capped_at_the_same_depth_as_the_candidates():
     assert 'os.environ["TT_PERF_LAYERS"] = str(_bl_cov)' not in src, "a dict is still written to the depth knob"
     i = src.index('os.environ["TT_PERF_LAYERS"] = str(_bl_scalar)')
     window = src[max(0, i - 500) : i]
-    assert "max(int(v) for v in _bl_cov.values())" in window, "the per-stack dict is not reduced to a scalar"
+    # Reduced by the one shared rule (layer_depth.window_depth, the largest per-stack depth), which
+    # the depth bridge now uses too -- the bridge's own copy took the FIRST stack instead.
+    assert "_bl_scalar = _window_depth(_bl_cov)" in window, "the per-stack dict is not reduced to a scalar"
+    from agent.layer_depth import window_depth
+
+    assert window_depth({"s_b": 2, "s_a": 3}) == 3 and window_depth(2) == 2
 
 
 def test_the_baseline_records_the_depth_it_was_measured_at():
