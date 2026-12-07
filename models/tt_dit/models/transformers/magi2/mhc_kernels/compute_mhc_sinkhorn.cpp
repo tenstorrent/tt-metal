@@ -7,7 +7,8 @@
 //     s = m @ K_k            (FPU matmul, HiFi4, fp32 dest; K = 0/1 column-sum / row-sum matrix, as ttnn.matmul)
 //     m = m / (s + eps)      (fp32 SFPU add and divide, m copied to dest exactly, as ttnn.add / ttnn.divide)
 // m lives in two fp32 CBs written together: *_MM feeds the matmul, *_CP the unpack-to-dest copy (fp32 exact).
-// The first step reads the reader's CBs (IN_*), the others this kernel's own (A_*); the last packs to OUT.
+// The reader's CBs (IN_*: logits and row maxima) feed logits_to_m, which writes this kernel's own CBs (A_*) for the
+// steps; the last step packs to OUT.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -20,18 +21,14 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
-#if SK_LOGITS
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/reconfig_data_format.h"
-#endif
 
 namespace {
-#if SK_LOGITS
 constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
-#endif
 
 constexpr uint32_t CB_IN_MM = get_compile_time_arg_val(0);
 constexpr uint32_t CB_IN_CP = get_compile_time_arg_val(1);
@@ -44,14 +41,10 @@ constexpr uint32_t EPS_BITS = get_compile_time_arg_val(7);
 
 constexpr uint32_t D_M = 0, D_S = 1;
 
-#if SK_HALF
-// a36 "skq": a work unit is half a token-tile (16 token rows; the reader puts them in face 0, the other faces stay
+// A work unit is half a token-tile (16 token rows; the reader puts them in face 0, the other faces stay
 // zero), so the SFPU ops run on face 0 only (VectorMode::None) and twice the cores share the tiles. Rows are
 // independent (each row is one n x n matrix; K is block diagonal with zeros between the real columns and the pad).
 constexpr VectorMode SK_VM = VectorMode::None;
-#else
-constexpr VectorMode SK_VM = VectorMode::RC;
-#endif
 
 FORCE_INLINE void div_vm(uint32_t a, uint32_t b, uint32_t o) {
     // div_binary_tile's call with the vector mode as a parameter
@@ -78,25 +71,17 @@ FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t
     binop_with_scalar_tile_init();
     add_unary_tile(D_S, EPS_BITS, SK_VM);
     div_binary_tile_init();
-#if SK_HALF
     div_vm(D_M, D_S, D_M);
-#else
-    div_binary_tile(D_M, D_S, D_M);
-#endif
-#if SK_LOGITS
     if (out_a == CB_OUT) {  // the last step: rounded to bf16 in dest (as ttnn.typecast), packed to the bf16 output
         typecast_tile_init<F32, BF16>();
         typecast_tile<F32, BF16>(D_M);
     }
-#endif
     tile_regs_commit();
     cbmm.pop_front(1);
     cbcp.pop_front(1);
     tile_regs_wait();
     cba.reserve_back(1);
-#if SK_LOGITS
     pack_reconfig_data_format(out_a);
-#endif
     pack_tile(D_M, out_a);
     cba.push_back(1);
     if (out_b != out_a) {
@@ -107,8 +92,7 @@ FORCE_INLINE void step(uint32_t in_mm, uint32_t in_cp, uint32_t k_tile, uint32_t
     tile_regs_release();
 }
 
-#if SK_LOGITS
-// a36 "hsk" (MHCSinkhorn.from_affine's ttnn ops before the steps): m = exp(h - mx), h (CB_IN_CP) and the row maxima
+// MHCSinkhorn.from_affine's ttnn ops before the steps: m = exp(h - mx), h (CB_IN_CP) and the row maxima
 // mx (CB_IN_MM, column 0, broadcast over the columns) unpacked to dest exactly, fp32 SFPU subtract and exp (as
 // ttnn.subtract / ttnn.exp on fp32), packed to both A CBs for the first step.
 FORCE_INLINE void logits_to_m() {
@@ -143,12 +127,11 @@ FORCE_INLINE void logits_to_m() {
     cbb.push_back(1);
     tile_regs_release();
 }
-#endif
 
 }  // namespace
 
 void kernel_main() {
-    // the matmul operands' formats (CB_A_MM: as CB_IN_MM without SK_LOGITS; with it CB_IN_MM unpacks to dest)
+    // the matmul operands' formats (CB_IN_MM only unpacks to dest)
     compute_kernel_hw_startup(CB_A_MM, CB_K, CB_OUT);
 #ifndef MHC_CORE_OFF
 #define MHC_CORE_OFF 0
@@ -158,19 +141,12 @@ void kernel_main() {
     CircularBuffer cbk(CB_K);
     cbk.wait_front(2);  // tile 0: column sums, tile 1: row sums
     for (uint32_t t = 0; t < count; ++t) {
-#if SK_LOGITS
         logits_to_m();
-        constexpr bool from_reader = false;
-#else
-        constexpr bool from_reader = true;
-#endif
         for (uint32_t k = 0; k < STEPS; ++k) {
-            const uint32_t in_mm = k == 0 && from_reader ? CB_IN_MM : CB_A_MM;
-            const uint32_t in_cp = k == 0 && from_reader ? CB_IN_CP : CB_A_CP;
             if (k + 1 == STEPS) {
-                step(in_mm, in_cp, k & 1, CB_OUT, CB_OUT);
+                step(CB_A_MM, CB_A_CP, k & 1, CB_OUT, CB_OUT);
             } else {
-                step(in_mm, in_cp, k & 1, CB_A_MM, CB_A_CP);
+                step(CB_A_MM, CB_A_CP, k & 1, CB_A_MM, CB_A_CP);
             }
         }
     }

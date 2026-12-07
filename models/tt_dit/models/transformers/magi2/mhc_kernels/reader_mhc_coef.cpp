@@ -39,7 +39,7 @@ void kernel_main() {
     noc.async_read_barrier();
     cbc.push_back(NC);
 #if COEF_SEL
-    // a36 "coef3": p holds COEF_SEL modality blocks (one tile each, pages r * COEF_SEL + m) and the masks follow
+    // COEF_SEL: p holds COEF_SEL modality blocks (one tile each, pages r * COEF_SEL + m) and the masks follow
     // (fp32 [R, 1], common args 3 ...): CB_IN = ss, p_0 .. p_{M-1}, mask_0 .. mask_{M-1} per row tile
     constexpr uint32_t M = COEF_SEL;
     constexpr auto m0_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();

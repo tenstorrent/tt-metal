@@ -14,11 +14,7 @@ void kernel_main() {
     const uint32_t hp_addr = get_common_arg_val<uint32_t>(1);
     constexpr uint32_t cb_h = get_compile_time_arg_val(0);
     constexpr uint32_t cb_hp = get_compile_time_arg_val(1);
-#if COEF_RES
     constexpr auto h_args = TensorAccessorArgs<3>();
-#else
-    constexpr auto h_args = TensorAccessorArgs<2>();
-#endif
     constexpr auto hp_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
 
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
@@ -32,21 +28,18 @@ void kernel_main() {
     const auto s_hp = TensorAccessor(hp_args, hp_addr);
     Noc noc;
     CircularBuffer cbh(cb_h), cbhp(cb_hp);
-#if COEF_RES
-    // a36: the Sinkhorn logits tile (fp32, columns 8-23) moved to columns 0-15, zeros in 16-31 (MHCSinkhorn's slice
+    // the Sinkhorn logits tile (fp32, columns 8-23) moved to columns 0-15, zeros in 16-31 (MHCSinkhorn's slice
     // and zero pad), written to hr page r
     constexpr uint32_t cb_hr = get_compile_time_arg_val(2);
     constexpr auto hr_args = TensorAccessorArgs<hp_args.next_compile_time_args_offset()>();
     const uint32_t hr_addr = get_common_arg_val<uint32_t>(2);
     const auto s_hr = TensorAccessor(hr_args, hr_addr);
     CircularBuffer cbhr(cb_hr);
-#endif
     for (uint32_t r = start; r < start + count; ++r) {
         cbh.wait_front(1);
         noc.async_write(cbh, s_h, h_page, {.offset_bytes = 0}, {.page_id = r});
         cbhp.wait_front(1);
         noc.async_write(cbhp, s_hp, hp_page, {.offset_bytes = 0}, {.page_id = r});
-#if COEF_RES
         cbhr.wait_front(1);
         {
             // fp32 tile: faces (0, 1) = rows 0-15, (2, 3) = rows 16-31; face 0 / 2 = columns 0-15, 1 / 3 = 16-31
@@ -66,12 +59,9 @@ void kernel_main() {
             }
         }
         noc.async_write(cbhr, s_hr, h_page, {.offset_bytes = 0}, {.page_id = r});
-#endif
         noc.async_write_barrier();
         cbh.pop_front(1);
         cbhp.pop_front(1);
-#if COEF_RES
         cbhr.pop_front(1);
-#endif
     }
 }

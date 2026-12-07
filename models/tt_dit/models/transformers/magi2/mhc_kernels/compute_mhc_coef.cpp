@@ -30,10 +30,8 @@ constexpr uint32_t CB_H = get_compile_time_arg_val(3);
 constexpr uint32_t CB_HP = get_compile_time_arg_val(4);
 constexpr uint32_t NC = get_compile_time_arg_val(5);
 constexpr uint32_t C_INV = 0, C_EPS = 1, C_SCALE = 2, C_BIAS = 3, C_FACTOR = 4;
-#if COEF_RES
 constexpr uint32_t C_SRES = 5, C_BRES = 6;
 constexpr uint32_t CB_HR = get_compile_time_arg_val(6);
-#endif
 constexpr uint32_t TC_FP32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
@@ -78,8 +76,8 @@ void kernel_main() {
         cbrs.wait_front(1);
         tile_regs_acquire();
 #if COEF_SEL
-        // a36 "coef3": select_rows: p = (p_0 * mask_0 + p_1 * mask_1) + p_2 * mask_2 (fp32 SFPU, the masks column-
-        // broadcast exactly), as layers_magi2.select_rows' multiplies and adds
+        // select_rows: p = (p_0 * mask_0 + p_1 * mask_1) + p_2 * mask_2 (fp32 SFPU, the masks column-broadcast
+        // exactly), as layers_magi2.select_rows' multiplies and adds
         for (uint32_t m = 0; m < M; ++m) {
             const uint32_t d = m == 0 ? 0 : 2;
             copy_c(CB_IN, 1 + m, d);
@@ -101,8 +99,7 @@ void kernel_main() {
         unary_bcast_uninit<BroadcastType::COL>(CB_RS);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);  // h = p * rs
-#if COEF_RES
-        // a36: the Sinkhorn logits h[:, 8:24] * scale + bias (MHCSinkhorn's multiply / add), in columns 8-23 of
+        // the Sinkhorn logits h[:, 8:24] * scale + bias (MHCSinkhorn's multiply / add), in columns 8-23 of
         // slot 3 (the writer moves them to 0-15 and zeros 16-31)
         copy_c(CB_C, C_SRES, 2);
         mul_binary_tile_init();
@@ -110,7 +107,6 @@ void kernel_main() {
         copy_c(CB_C, C_BRES, 2);
         add_binary_tile_init();
         add_binary_tile(3, 2, 3);
-#endif
         copy_c(CB_C, C_SCALE, 2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 1);  // h * scale
@@ -134,13 +130,11 @@ void kernel_main() {
         pack_reconfig_data_format(CB_HP);
         pack_tile(1, CB_HP);
         cbhp.push_back(1);
-#if COEF_RES
         CircularBuffer cbhr(CB_HR);
         cbhr.reserve_back(1);
         pack_reconfig_data_format(CB_HR);
         pack_tile(3, CB_HR);
         cbhr.push_back(1);
-#endif
         tile_regs_release();
         cbrs.pop_front(1);
         cbin.pop_front(NIN);

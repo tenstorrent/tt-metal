@@ -15,9 +15,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
-#if A46_RUNS
-#include "a46_runs.hpp"
-#endif
+#include "row_runs.hpp"
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -26,10 +24,10 @@ FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
 constexpr uint32_t FP = 4096, BP = 2048;
 // scratch: masks (fp32) at 0 .. 2, then x (bf16) and a zero bf16 tile
 constexpr uint32_t OFF_X = 3 * FP, OFF_ZERO = 3 * FP + BP, RAW_TILES = 5;  // in fp32 pages (rounded up)
-// a52 (A52_REMAP): output row-tile r comes from source row-tile D0 + r (r < N0) or D1 + r - N0 (x and masks), i.e.
+// ROW_REMAP: output row-tile r comes from source row-tile D0 + r (r < N0) or D1 + r - N0 (x and masks), i.e.
 // the K-concat of two row-tile ranges of x without slicing them out first
-#ifdef A52_REMAP
-FORCE_INLINE uint32_t src_row(uint32_t r) { return r < A52_N0 ? A52_D0 + r : A52_D1 + (r - A52_N0); }
+#ifdef ROW_REMAP
+FORCE_INLINE uint32_t src_row(uint32_t r) { return r < ROW_REMAP_N0 ? ROW_REMAP_D0 + r : ROW_REMAP_D1 + (r - ROW_REMAP_N0); }
 #else
 FORCE_INLINE uint32_t src_row(uint32_t r) { return r; }
 #endif
@@ -69,20 +67,15 @@ void kernel_main() {
         zero[i] = 0;
     }
     const uint64_t zero_noc = get_noc_addr(raw + OFF_ZERO);
-    volatile tt_l1_ptr uint32_t* xs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw + OFF_X);
 
     uint8_t code[32] = {0};
     uint32_t ucode = 0;  // < M: every row modality ucode; M: none; 0xFF: mixed
     uint32_t cur_r = 0xFFFFFFFFu;
-#if A46_RUNS
-    A46RowRuns rr;
+    RowRuns rr;
     rr.n = 0;
-    (void)xs;
-    (void)zero;
-#endif
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
         const uint32_t r = p / Ct;
-        const uint32_t xp = src_row(r) * Ct + (p - r * Ct);  // x's page (p without A52_REMAP)
+        const uint32_t xp = src_row(r) * Ct + (p - r * Ct);  // x's page (p without ROW_REMAP)
         if (r != cur_r) {
             const uint32_t rm = src_row(r) % RTM;
             noc.async_read(s_m0, cbraw, FP, {.page_id = rm}, {.offset_bytes = 0});
@@ -109,11 +102,9 @@ void kernel_main() {
                     ucode = 0xFF;
                 }
             }
-#if A46_RUNS
             if (ucode == 0xFF) {
-                a46_make_runs(code, rr);
+                make_row_runs(code, rr);
             }
-#endif
             cur_r = r;
         }
 
@@ -132,28 +123,13 @@ void kernel_main() {
         } else {
             noc.async_read(s_x, cbraw, BP, {.page_id = xp}, {.offset_bytes = OFF_X});
             noc.async_read_barrier();
-#if A46_RUNS
             for (uint32_t k = 0; k < M; ++k) {
                 for (uint32_t i = 0; i < rr.n; ++i) {
-                    a46_copy_run<32>(rr.code[i] == k ? raw + OFF_X : raw + OFF_ZERO, out_base + k * BP, rr.start[i],
+                    copy_row_run<32>(rr.code[i] == k ? raw + OFF_X : raw + OFF_ZERO, out_base + k * BP, rr.start[i],
                                      rr.end[i]);
                 }
             }
             noc_async_read_barrier();
-#else
-            for (uint32_t k = 0; k < M; ++k) {
-                volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_base + k * BP);
-                for (uint32_t t = 0; t < 32; ++t) {
-                    // row t: two face rows of 8 words each
-                    const uint32_t b0 = (((t >> 4) * 2) * 256 + (t & 15) * 16) >> 1;
-                    volatile tt_l1_ptr uint32_t* src = code[t] == k ? xs : zero;
-                    for (uint32_t j = 0; j < 8; ++j) {
-                        dst[b0 + j] = src[b0 + j];
-                        dst[b0 + 128 + j] = src[b0 + 128 + j];
-                    }
-                }
-            }
-#endif
         }
         cbo.push_back(M);
     }

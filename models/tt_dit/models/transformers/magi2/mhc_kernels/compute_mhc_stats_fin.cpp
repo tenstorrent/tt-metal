@@ -54,9 +54,7 @@ void kernel_main() {
             }
             cbp.pop_front(U);
         }
-#ifndef MHC_FIN_PARTIAL
         // sum over the 32 lanes: transpose, then fold rows pairwise (compute_sumsq.cpp)
-        // (MHC_FIN_PARTIAL: no fold, the U summed tiles out as one partial: a TP device's share, summed over TP after)
         transpose_dest_init<true, true>();
         transpose_dest<true, true>(D_ACC);
         copy_dest_values_init();
@@ -80,7 +78,6 @@ void kernel_main() {
         add_scratch();
         transpose_dest_init<true, true>();
         transpose_dest<true, true>(D_ACC);
-#endif
         tile_regs_commit();
         tile_regs_wait();
         cbo.reserve_back(U);

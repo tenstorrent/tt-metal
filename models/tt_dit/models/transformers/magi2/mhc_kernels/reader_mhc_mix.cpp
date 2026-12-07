@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 mHC stream mix (after the GLM-5.3 mhc_post_mix v1 kernels, bf16 io). Per position p = r * Ct + c (token-tile
+// MAGI-2 mHC stream mix (bf16 io). Per position p = r * Ct + c (token-tile
 // r, column-tile c): streams the n stream tiles x[r, i, c] (page (r*n + i)*Ct + c) and, with HAS_Y, y[r, c]. Per
 // token-tile r (once, before its first position): fetches the bf16 coefficient tiles of r (comb [T, n_out*n], post
 // [T, n_out]) and builds the coefficient COLUMN tiles -- tile k holds coefficient k (comb columns o*n + i, then the
-// post columns) in column 0 of every row -- for the compute kernel's column-broadcast datacopy.
+// post columns) in column 0 of every row -- for the compute kernel's column-broadcast datacopy (MHC_MODE 0), or with
+// MHC_PRE_V3 one compact coefficient tile (MHC_MODE 4).
 //
 // bf16 tile layout (32x32, 4 faces of 16x16, row-major within a face): datum (t, c) sits at halfword
 // ((t / 16) * 2 + c / 16) * 256 + (t % 16) * 16 + c % 16.
@@ -23,8 +24,8 @@ FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
 }  // namespace
 
 void kernel_main() {
-    // buffer addresses: common runtime args (one set per launch); the per-core work range: runtime args (fixed per
-    // shape, so the host reuses one program descriptor and only rewrites the addresses)
+    // buffer addresses: common runtime args (one set per launch); the per-core work range: defines (fixed per shape,
+    // so the host reuses one program descriptor and only rewrites the addresses)
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t y_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t comb_addr = get_common_arg_val<uint32_t>(2);
@@ -34,13 +35,8 @@ void kernel_main() {
 #endif
     const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
     constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-#ifdef MHC_UNIT  // a36 "pmss": the deal is over units of MHC_UNIT consecutive positions
-    const uint32_t num_pos = (BASE + (core_i < REM ? 1 : 0)) * MHC_UNIT;
-    const uint32_t start_pos = (core_i * BASE + (core_i < REM ? core_i : REM)) * MHC_UNIT;
-#else
     const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
     const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
-#endif
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_y = get_compile_time_arg_val(1);
@@ -83,8 +79,8 @@ void kernel_main() {
         const uint32_t c = p - r * Ct;
 
 #if MHC_PRE_V3
-        // a42 "prev3" (compute MHC_MODE 4): one compact coefficient tile per row tile, element (t, c) = coefficient
-        // k = 2 (c / 16) + c % 2 of row t (magi_pre_v3_sfpu.hpp), written as 32-bit pairs (c even, c odd)
+        // compute MHC_MODE 4: one compact coefficient tile per row tile, element (t, c) = coefficient
+        // k = 2 (c / 16) + c % 2 of row t (mhc_pre_mix_sfpu.hpp), written as 32-bit pairs (c even, c odd)
         if (r != cur_r) {
             noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
             noc.async_read_barrier();
@@ -103,9 +99,6 @@ void kernel_main() {
             }
             cbcol.push_back(1);
             cur_r = r;
-            (void)col_zeroed;
-            (void)post_w;
-            (void)col_page;
         }
 #endif
         if (r != cur_r) {

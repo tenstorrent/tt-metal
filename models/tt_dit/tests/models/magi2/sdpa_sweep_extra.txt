@@ -1,1 +1,0 @@
-ring_q128k256_w8+ring_q128k512_w8+ring_q96k256_w10+ring_q96k512_w10+ring_q160k256_w6+ring_q96k256+ring_q128k256_w8_unc+ring_q96k256_w10_unc

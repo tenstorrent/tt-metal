@@ -2,12 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 mHC Sinkhorn: the column-sum and row-sum matrices (one fp32 tile each) once, then per token-tile r of this
-// core the tile m[r] (exp of the logits) into both m CBs (one feeds the matmul, one the exact fp32 copy to dest).
-// SK_LOGITS (a36 "hsk"): m holds the logits h and common arg 3 the row maxima mx ([.., T, 1] fp32): h -> cb_cp,
-// mx -> cb_mm (the compute kernel makes exp(h - mx) itself).
-// SK_HALF (a36 "skq"): unit u = token-tile u / 2, its rows 16 * (u % 2) ... + 15 (face 2 * (u % 2)) read into face 0
-// of the CB page; the CB pages' other faces are zeroed once here and never written again.
+// MAGI-2 mHC Sinkhorn reader: the column-sum and row-sum matrices (one fp32 tile each) once, then per unit the logits
+// h (common arg 0) into cb_cp and the row maxima mx (common arg 3, [.., T, 1] fp32) into cb_mm; the compute kernel
+// makes exp(h - mx) itself. A unit is half a token-tile: unit u = token-tile u / 2, its rows 16 * (u % 2) ... + 15
+// (face 2 * (u % 2)) read into face 0 of the CB page; the CB pages' other faces are zeroed once here and never
+// written again.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -47,13 +46,8 @@ void kernel_main() {
     noc.async_read_barrier();
     cbk.push_back(2);
 
-#if SK_LOGITS
     const auto s_mm = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
-#else
-    const auto& s_mm = s_m;
-#endif
 
-#if SK_HALF
     constexpr uint32_t FACE = 1024;  // fp32 face bytes
     cbmm.reserve_back(2);
     cbcp.reserve_back(2);
@@ -75,15 +69,4 @@ void kernel_main() {
         cbmm.push_back(1);
         cbcp.push_back(1);
     }
-#else
-    for (uint32_t r = start; r < start + count; ++r) {
-        cbmm.reserve_back(1);
-        cbcp.reserve_back(1);
-        noc.async_read(s_mm, cbmm, page, {.page_id = r}, {.offset_bytes = 0});
-        noc.async_read(s_m, cbcp, page, {.page_id = r}, {.offset_bytes = 0});
-        noc.async_read_barrier();
-        cbmm.push_back(1);
-        cbcp.push_back(1);
-    }
-#endif
 }
