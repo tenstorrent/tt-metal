@@ -188,48 +188,59 @@ FabricConnectionsBySpec RegisterFabricConnections(
         });
         ResolvedFabricConnection& resolved = connections[connection.unique_id];
         resolved.num_targets = static_cast<uint32_t>(targets_by_device.front().size());
-        resolved.words_per_target = is_2d_fabric ? FabricConnectionBindingHandle::kWordsPerTarget2D
-                                                 : FabricConnectionBindingHandle::kWordsPerTarget1D;
+        const bool is_flat_addr = control_plane.fabric_uses_flat_addressing();
+        resolved.words_per_target = is_flat_addr ? 2u
+                                                 : (is_2d_fabric ? FabricConnectionBindingHandle::kWordsPerTarget2D
+                                                                 : FabricConnectionBindingHandle::kWordsPerTarget1D);
         std::ranges::transform(coords, std::back_inserter(resolved.words_by_device), [](const auto& coord) {
             return std::make_pair(coord, std::unordered_map<NodeCoord, std::vector<uint32_t>>{});
         });
         for (const auto& [node, link] : connection.links) {
             for (uint32_t target_index = 0; target_index < resolved.num_targets; ++target_index) {
                 const ConnectionSemaphores semaphores =
-                    CreateConnectionSemaphores(program_impl, connection, node, target_index);
+                    is_flat_addr ? ConnectionSemaphores{}
+                                 : CreateConnectionSemaphores(program_impl, connection, node, target_index);
                 for (size_t device_index = 0; device_index < srcs.size(); ++device_index) {
                     const FabricNodeId& src = srcs[device_index];
                     const ResolvedFabricConnectionTarget& target = targets_by_device[device_index][target_index];
                     std::vector<uint32_t>& words = resolved.words_by_device[device_index].second[node];
-                    const size_t num_links =
-                        control_plane.get_active_fabric_eth_channels_in_direction(src, target.direction).size();
-                    TT_FATAL(
-                        link < num_links,
-                        "FabricConnectionsSpec '{}': node {} uses link {}, but direction {} of fabric node {} has {} "
-                        "links",
-                        connection.unique_id,
-                        node.str(),
-                        link,
-                        target.direction,
-                        src,
-                        num_links);
-                    TT_FATAL(
-                        used_links_by_device[device_index].emplace(target.direction, link).second || !exclusive_links,
-                        "FabricConnectionsSpec '{}': (direction {}, link {}) of fabric node {} is used by more than "
-                        "one "
-                        "fabric connection of the Program",
-                        connection.unique_id,
-                        target.direction,
-                        link,
-                        src);
-                    const auto eth_channel = tt::tt_fabric::get_worker_fabric_router_channel(
-                        control_plane, src, target.dst, target.direction, link);
-                    tt::tt_fabric::record_worker_fabric_connection_for_emule(src, target.dst, node, target.direction);
-                    words.insert(
-                        words.end(),
-                        {static_cast<uint32_t>(eth_channel), semaphores.teardown_id, semaphores.buffer_index_id});
-                    if (is_2d_fabric) {
+                    if (is_flat_addr) {
                         words.insert(words.end(), {static_cast<uint32_t>(target.dst.chip_id), *target.dst.mesh_id});
+                    } else {
+                        const size_t num_links =
+                            control_plane.get_active_fabric_eth_channels_in_direction(src, target.direction).size();
+                        TT_FATAL(
+                            link < num_links,
+                            "FabricConnectionsSpec '{}': node {} uses link {}, but direction {} of fabric node {} has "
+                            "{} "
+                            "links",
+                            connection.unique_id,
+                            node.str(),
+                            link,
+                            target.direction,
+                            src,
+                            num_links);
+                        TT_FATAL(
+                            used_links_by_device[device_index].emplace(target.direction, link).second ||
+                                !exclusive_links,
+                            "FabricConnectionsSpec '{}': (direction {}, link {}) of fabric node {} is used by more "
+                            "than "
+                            "one "
+                            "fabric connection of the Program",
+                            connection.unique_id,
+                            target.direction,
+                            link,
+                            src);
+                        const auto eth_channel = tt::tt_fabric::get_worker_fabric_router_channel(
+                            control_plane, src, target.dst, target.direction, link);
+                        tt::tt_fabric::record_worker_fabric_connection_for_emule(
+                            src, target.dst, node, target.direction);
+                        words.insert(
+                            words.end(),
+                            {static_cast<uint32_t>(eth_channel), semaphores.teardown_id, semaphores.buffer_index_id});
+                        if (is_2d_fabric) {
+                            words.insert(words.end(), {static_cast<uint32_t>(target.dst.chip_id), *target.dst.mesh_id});
+                        }
                     }
                 }
             }
