@@ -1,4 +1,4 @@
-STATUS: current item: CI on the new image 19dab245412 (MCAST_SAFE hang fix + 262K served): DeepSWE-4 @262K, GPQA-198, benchmarks; 1M via PLE bf8 + fused QSA K/V gather | started at: 2026-12-07T14:25Z | next item: buckets served checks -> default on; PLE bf8 verdict (~15:30Z) + 1@1048576 DRAM; short-prompt TTFT (448 ms in CI vs 308 functional) | decode DRAM utilization 30% (batch 1, context 32768; target 40%) (6.52 ms/step, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
+STATUS: decode DRAM utilization 30% (batch 1, context 32768; target 40%; 6.52 ms/step) | current item: release image 74953c65fbc (buckets, async read, KV gather) in CI: 8-seat benchmarks 47874139911, GPQA-198 next; DeepSWE-113 shards on 19dab245412 | started at: 2026-12-07T17:05Z | next item: buckets up to 16 seats; 1M served start (KV_LATE); short-prompt TTFT (481 ms CI vs 308 functional); B=1 decode ablations | 1M: 0.24 (9.66 ms/step B=1, traced device; long1m l1m_dec1m)
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -761,6 +761,10 @@ fixed 03:35Z so run_cost.py can attribute items).
   the release evals re-validate it. served_check keeps both lines every run: cross_bucket_repeat_equal and
   cross_bucket_repeat_near_tie, KNOWN-LIMIT at max > 8 (a gate at max <= 8). The RB 16 fix (bitwise 8 <-> 16, est.
   3-5 h, B 16 step +0.5-1.5 ms) is dropped.
+- Plain B 1 / B 2 bucket stacks (served default, same user rule): they sum rows in their own fastest order (B 1 5.98
+  vs 6.68 ms invariant, served 1 user 169 vs 151 tok/s), so a request's tokens depend on whether it ran alone or
+  with 1 vs >= 3 others: batched_equals_solo differs (bk_final: 5 / 6), reported as KNOWN-LIMIT; rows within one
+  stack stay equal (batched_equals_batched_reordered PASS). QWEN4_BUCKET_INVARIANT_MIN=1 restores bitwise B <= 8.
 - Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
   DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
   outlier-driven: every served interval contains its bound, and no paired served - v1 difference is
