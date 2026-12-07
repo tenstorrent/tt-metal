@@ -176,3 +176,13 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   R/log/judged-all` after its look), the ladder note `ROWS fast-vs-full erosmax ladder` (look at the sheets first;
   `touch R/log/judged-lad`), the VBench read (`judged-vb`), page clips F, S, 5, 50 with diff videos, the final table
   and answer, the obligation receipt.
+
+### Hand-off of run 5166 (04:00 PST)
+
+- `waiting` on the probe. The chat message carries seed 43 with arm 50, the three-seed lines, the pulse numbers of the
+  existing arms and the ladder's submit. Written by `tt-project/t1422/tmp/result5166.py` (untracked).
+- Arm O rendered in blx04 job 496 (03:47-03:52 PST, exit 0, 257.6 s): noise hashes equal S's on all three seeds.
+  Seconds from `D/out/off/renders.jsonl`: 2.53-2.57 s a forward against S's 1.89 s; 12.6 s (s42) and 13.4 s (s43) a
+  clip against S's 9.9 and 10.5 s; s44 is the first clip of the process (94.8 s). `postwatch1422` was exporting it at
+  03:55 PST; its rows and its look are the next wake's first step (stage all), then the bisect decision.
+- Job 514 (ladder) was eleventh in line at 03:54 PST: start likely 05:00-05:45 PST, rows about 10 min after its end.
