@@ -264,14 +264,36 @@ def test_reference_cache_key_changes_with_every_input(cached_reference, tmp_path
 
 # models/demos/** modules stack_floor loads that cannot change the reference result or the tier-1 weights: device code
 # and its infrastructure, the accuracy bars, and the chunk constant (the chunk itself is in the key). Modules outside
-# models/demos are shared infrastructure, not model references.
+# models/demos are shared infrastructure, not model references. The deepseek_v3_d_p tt/ and utils/ modules are listed
+# one by one, so a new import from there fails the test until it is classified as keyed (_KEY_SOURCES) or not.
+_DSP = "models/demos/deepseek_v3_d_p"
 NOT_REFERENCE_SOURCES = (
     "models/demos/common/prefill/",
     "models/demos/deepseek_v3_b1/",
-    "models/demos/deepseek_v3_d_p/tt/",
-    "models/demos/deepseek_v3_d_p/utils/",
-    "models/demos/deepseek_v3_d_p/tests/glm54/accuracy.py",
-    "models/demos/deepseek_v3_d_p/tests/kda/kda_test_utils.py",
+    f"{_DSP}/tt/dflash_prefill/__init__.py",
+    f"{_DSP}/tt/dflash_prefill/dflash_drafter_config.py",
+    f"{_DSP}/tt/kda/__init__.py",
+    f"{_DSP}/tt/kda/config.py",
+    f"{_DSP}/tt/kda/kda.py",
+    f"{_DSP}/tt/kda/recurrence.py",
+    f"{_DSP}/tt/kda/relay_chunk_scan.py",
+    f"{_DSP}/tt/kda/state_contract.py",
+    f"{_DSP}/tt/kda/weights.py",
+    f"{_DSP}/tt/mla/__init__.py",
+    f"{_DSP}/tt/mla/compressor.py",
+    f"{_DSP}/tt/mla/mla.py",
+    f"{_DSP}/tt/mla/mla_config.py",
+    f"{_DSP}/tt/mla/rope.py",
+    f"{_DSP}/tt/mla/sparse_kv_push.py",
+    f"{_DSP}/tt/mla/utils.py",
+    f"{_DSP}/tt/moe/init_helpers.py",
+    f"{_DSP}/tt/tt_ccl.py",
+    f"{_DSP}/utils/chunk_config.py",
+    f"{_DSP}/utils/fast_cache_checker.py",
+    f"{_DSP}/utils/kv_cache_utils.py",
+    f"{_DSP}/utils/weight_cache_dump.py",
+    f"{_DSP}/tests/glm54/accuracy.py",
+    f"{_DSP}/tests/kda/kda_test_utils.py",
 )
 
 
@@ -290,5 +312,5 @@ def test_reference_cache_key_covers_every_loaded_reference_module():
     keyed = {str(p.relative_to(root)) for p in stack_floor.key_source_files()}
     unkeyed = sorted(f for f in models - keyed if not f.startswith(NOT_REFERENCE_SOURCES))
     assert not unkeyed, f"modules the reference may depend on are not in the cache key (_KEY_SOURCES): {unkeyed}"
-    # The keyed tt modules are exceptions to the tt/ allow-list on purpose: each is read by the reference or weights.
+    # The tt modules the reference or the weights read are keyed, never listed in NOT_REFERENCE_SOURCES.
     assert {"models/demos/deepseek_v3_d_p/tt/moe_impl.py", "models/demos/deepseek_v3_d_p/tt/mla/indexer.py"} <= keyed
