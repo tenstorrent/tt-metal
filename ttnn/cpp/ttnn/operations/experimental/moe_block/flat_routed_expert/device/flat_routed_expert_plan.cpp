@@ -49,8 +49,12 @@ constexpr std::array<uint32_t, 3> kXRingBlocks = {24, 16, 12};
 // + 3 x 8); the fewest tiles a core that split evenly (the models' splits: the search's comment below).
 constexpr uint32_t kMaxGateUpTilesPerCore = 8;
 constexpr uint32_t kMaxGateUpCores = 64;
-// The gate/up weight ring holds two experts' gate/up weights (with pinning: the pinned expert's and one cycling).
+// The gate/up weight ring holds two experts' gate/up weights (with pinning: the pinned expert's and one cycling). Where
+// no split fits a core's arena with two (I 6144 at H 6144: 64 cores x 6 units, 1.33 MB of ring a core), the ring
+// holds one: every expert's weights then land only once the expert before has retired (the schedule's ring regions,
+// expert_schedule.hpp: no pinning, no weight stream under the expert before's compute).
 constexpr uint32_t kGateUpRingExperts = 2;
+constexpr uint32_t kGateUpRingExpertsFallback = 1;
 // The DST budget of a gate/up sub-block with row passes: 8 tiles - the sub-block's rows go in passes of
 // kDstFp32HalfSyncTiles - for blocks of at most 2 gate / up pairs (4 tiles a row); 16-column units of 3 / 4 pairs'
 // width run a sub-block of one row tile in a full-sync fp32 DST, 8 tiles too. Set with the op.
@@ -71,8 +75,9 @@ constexpr uint32_t kMaxDownCores = 32;
 constexpr uint32_t kMaxDownColumns = 16;
 constexpr std::array<uint32_t, 4> kDownKBlockTiles = {8, 4, 2, 1};
 constexpr uint32_t kMaxDownBlockTiles = 16;
-// The down weight ring holds 1.5 experts' down weights (2 with pinning: the pinned schedule's ring regions).
-constexpr float kDownRingExperts = 1.5f, kDownRingExpertsPinned = 2.0f;
+// The down weight ring holds 1.5 experts' down weights; with pinning the gate/up ring's experts (2, or the fallback's
+// 1): the pinned schedule's ring regions, one a gate/up region.
+constexpr float kDownRingExperts = 1.5f;
 // Each primary x relay has 2 landing rings, one a helper relay (the helpers feed both primaries).
 constexpr uint32_t kRelayLandingSlots = 2;
 // ---- What the op is built for
@@ -450,6 +455,30 @@ FlatRoutedExpertPlan make_plan(
             }
         }
     }
+    // No split fits with a two-expert ring: 16-column units (a width of 3 / 4 pairs runs in a full-sync DST, which
+    // whole pairs that wide have none for) on a one-expert ring. Tried only here, so every shape the search above
+    // plans keeps its plan.
+    uint32_t gate_up_ring_experts = kGateUpRingExperts;
+    for (uint32_t per = (tiles + kMaxGateUpCores - 1) / kMaxGateUpCores; per <= kMaxGateUpTilesPerCore && !found;
+         ++per) {
+        if (tiles % per != 0 || (tiles / per) % slots != 0) {
+            continue;
+        }
+        for (uint32_t xs : kXRingBlocks) {
+            const uint32_t mt_ = std::min(gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first / per, mt_max);
+            if (mt_ >= 1 && kGateUpRingExpertsFallback * p.hidden_tiles * per * p.weight_tile_bytes +
+                                    xs * mt_ * kKBlk * p.x_tile_bytes <=
+                                budget) {
+                p.gate_up_pairs_per_core = 0;
+                p.units_per_core = per;
+                p.half_width_gate_up = true;
+                p.x_ring_blocks = xs;
+                gate_up_ring_experts = kGateUpRingExpertsFallback;
+                found = true;
+                break;
+            }
+        }
+    }
     TT_FATAL(
         found,
         "flat_routed_expert: no even gate/up split for I {} ({} weight tiles a K row over at most 64 cores, a multiple "
@@ -522,8 +551,8 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t m_pad = (p.max_tokens_per_expert + sub_block_rows - 1) / sub_block_rows * sub_block_rows;
     p.helper_relays_per_primary = 1;
     p.relay_landing_slots = kRelayLandingSlots;
-    // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
-    p.down_weight_ring_experts = cfg.pin ? kDownRingExpertsPinned : kDownRingExperts;
+    // the down weight ring: with pinning the gate/up ring's whole experts (the pinned schedule's regions), else 1.5
+    p.down_weight_ring_experts = cfg.pin ? static_cast<float>(gate_up_ring_experts) : kDownRingExperts;
 
     // ---- layout ----
     p.bank_anchor_cores = opt;
@@ -676,8 +705,8 @@ FlatRoutedExpertPlan make_plan(
         "flat_routed_expert: {} gate/up column groups over {} weight slots",
         p.column_groups,
         p.gate_up_weight_slots);
-    // gate/up weight ring: 2 expert slices (with pinning: the pinned expert's and one cycling)
-    p.gate_up_weight_ring_blocks = kGateUpRingExperts * p.gate_up_k_blocks;
+    // gate/up weight ring: 2 expert slices (with pinning: the pinned expert's and one cycling), or the fallback's 1
+    p.gate_up_weight_ring_blocks = gate_up_ring_experts * p.gate_up_k_blocks;
     // each gate/up core writes its h slice to every chain head, the chains forward it
     p.down_chains = D_CHAINS;
     p.down_output_columns = p.hidden_tiles;
