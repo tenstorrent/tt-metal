@@ -72,12 +72,12 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 | 12 | https://github.com/tenstorrent/agentic-models/actions/runs/47818208647 | evals (GPQA-198, 131072 new tokens) | same | FAIL: device hang after 16 min of GPQA, no score | | p02t02. 13:56:52Z, 16 running, ~760 tok/s, prefill of new prompts mixed in. read_tokens TT_THROW cq_backing.cpp:299 (5 s op watchdog), engine dead. triage: device 2 NOC0 CB active on workers 5-2 (3,0), 15-7 (10,5), 11-10 (6,8), "NoC is likely hung" (5-2 = run A's GR S7 x-feed leader multicast signature; QMK_MCAST_SAFE). Excerpt: logs/ci_47818208647_hang_triage.txt |
 | 13 | https://github.com/tenstorrent/agentic-models/actions/runs/47836965338 | evals (GPQA-198) re-run | same image, tti 5c7658e8 (op watchdog 300 s) | FAIL at server start | | p02t02 again: TT_FATAL control_plane.cpp:1779 connected_eth_cores (boards left wedged by #12; nothing reset them). Fix: workflow board reset step, am 3d630911 |
 | 2 (late) | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | old image 5a36e1ea308, am 00903087 | CANCELLED (by lead, old-image duplicate of #11) | | p04t07 |
-| 14 | https://github.com/tenstorrent/agentic-models/actions/runs/47837382686 | agentic (DeepSWE-4, wasmi retry) | NEW: tt-metal 19dab245412 (MCAST_SAFE default, 262K served), am 97b110f9, tti qwen4-ab-262k f61f4e52 | success | DeepSWE-4 3/4 = 75% (PASS vs 61.8): abs-module-cache-flags, httpx-streaming-json-iteration, ts-pattern-match-each solved; wasmi-trap-coredumps 0 (graded): after 44 min / 23.7M input tokens the agent's prompt reached 262145 > 262144 (ContextWindowExceededError, model-side, not infra). Prefix cache hit 96-98% of input tokens per task; 44.5 min wall | p01t03 (built the image) |
+| 14 | https://github.com/tenstorrent/agentic-models/actions/runs/47837382686 | agentic (DeepSWE-4, wasmi retry; the 262K DeepSWE-4) | NEW: tt-metal 19dab245412 (MCAST_SAFE default, 262K served), am 97b110f9, tti qwen4-ab-262k f61f4e52 | success | DeepSWE-4 3/4 = 75% (PASS vs 61.8): abs-module-cache-flags, httpx-streaming-json-iteration, ts-pattern-match-each solved; wasmi-trap-coredumps 0 (graded): after 44 min / 23.7M input tokens the agent's prompt reached 262145 > 262144 (ContextWindowExceededError, model-side, not infra). Prefix cache hit 96-98% of input tokens per task; 44.5 min wall | p01t03 (built the image) |
 | 15 | https://github.com/tenstorrent/agentic-models/actions/runs/47841957221 | benchmarks (+256K 1-user row) | same, am 3d630911 | running | | p03t02 |
 | 16 | https://github.com/tenstorrent/agentic-models/actions/runs/47841975179 | evals (GPQA-198) | same | FAIL in the runner job-started hook (reset.sh cancelled after 15 s; runner-side abort) | | p04t07, first job after the cancel of #2 |
 | 17 | https://github.com/tenstorrent/agentic-models/actions/runs/47843312999 | evals (GPQA-198) | same | CANCELLED by me: landed on wedged p02t02 | | |
 | 18 | https://github.com/tenstorrent/agentic-models/actions/runs/47844610834 | evals (GPQA-198) | same | CANCELLED by me: landed on p05t05 (not used) | | |
-| 19 | https://github.com/tenstorrent/agentic-models/actions/runs/47844913586 | evals (GPQA-198) | same, am be6f0cd7 (host guard) | running | | p04t05 |
+| 19 | https://github.com/tenstorrent/agentic-models/actions/runs/47844913586 | evals (GPQA-198) | same, am be6f0cd7 (host guard) | success | FIRST GREEN GPQA-198: 88.89% (176/198, 95% Wilson CI 83.8-92.5), card 86.9, must PASS, 16 at once, no hang (MCAST_SAFE); eval 74.5 min (15:03:49-16:18:17), 22.6 s mean per question; job 87 min | p04t05 |
 | probe | https://github.com/tenstorrent/agentic-models/actions/runs/47845178397 | runner-label=qb2-120-p03t07 | | queued 7 min, cancelled: no per-host labels | | |
 
 Draft PR: https://github.com/tenstorrent/agentic-models/pull/393 (12:15Z).
@@ -127,6 +127,8 @@ Six dry-run dispatches 15:00-15:13Z (47848487234, 47848562497, 47848649438, 4784
 all landed on p02t02 / p05t05, the only idle bh-qb-ge runners then (ours held p01t03, p03t02, p04t05; p03t07, p04t07
 busy), and failed the guard in seconds; a fast fail frees the bad host for the next dispatch. Next dispatches wait for
 one of our runs to free a good host.
+
+Runs #14 and #19 ran on image tag ...-19dab24541298578648f7cec5fa42f7c0cd6adb6-1c0ef11-... (tt-metal 19dab245412, MCAST_SAFE, 262K served, tti qwen4-ab-262k f61f4e52). They are NOT the release build: the release waits for the buckets series / async read / 8-bit table image and the profiles ref.
 
 ## DeepSWE-113 in 3 shards (12-07 15:5xZ)
 Full DeepSWE at DEEPSWE_COMMIT 0b9fabbb (113 tasks, tti mvasiljevic/qwen4-ab-deepswe-full 2cb83e36): workflow input
