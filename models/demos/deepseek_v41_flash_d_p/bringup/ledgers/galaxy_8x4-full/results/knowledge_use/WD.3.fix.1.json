@@ -1,0 +1,72 @@
+{
+ "used": [
+  {
+   "id": "DS41-553",
+   "how": "exported TT_METAL_SHM_TRACKING_DISABLED=1 in the submit env (matching the held process's launch env) instead of inline; 0 restarts",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-506",
+   "how": "took the device ms as the median of 4 profiled runs in one request (WD1_PROF=4), not one per-call run",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-524",
+   "how": "re-checked the harness L1 engram wait it describes; found it gone (see contradicted)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "K-83",
+   "how": "kept the over-booked column and read WD.1's 1M mesh_partition 7.08 ms as booking, not work",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-524",
+   "evidence": "WD.3 (head 5722a6cfbb2, /scratch/dnijemcevic/wd3/wd3.json.gz): harness 4x2k 131k engram_wait_L1 0.01 ms (WD.2 2.94), L1 idle 0.10 (1.61), job end 7.29 ms (9.49); out of date since UC.1 / WR.1; new entry DS41-554",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "resident submit refuses TT_METAL_* variables inline in --cmd (only DS41-553's 'export it' says how); the error text does not name the variable"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement only: no model, kernel or test change; nothing padded"
+  }
+ ],
+ "cited_only": [
+  "DS41-368",
+  "DS41-499",
+  "DS41-504",
+  "DS41-505",
+  "DS41-527",
+  "DS41-535",
+  "DS41-546",
+  "DS41-554"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "WD.3",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T13:20:54",
+  "head": "5722a6cfbb2",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/WD.3_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/WD.3.fix.1.json"
+  ]
+ }
+}

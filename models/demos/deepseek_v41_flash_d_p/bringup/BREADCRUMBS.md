@@ -2384,3 +2384,25 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   before the timing.
 - Re-run: `export TT_METAL_SHM_TRACKING_DISABLED=1; PYTHONPATH=$PWD python -m models.demos.common.bringup gate LS.1
   --spec $BRINGUP_SPEC --check`.
+
+## WD.3 (fix 1, 2026-12-07, measurement only): WD.2's split and non-MoE op rows on the current head
+
+- Report: ledgers/galaxy_8x4-full/results/WD.3_report.md. 4x2k steady at 131072 and 1024000, harness + serving entry,
+  head 5722a6cfbb2 (IL.0/IL.1/LC.1 exact LoFi, UC.1, WR.1, LS.1 in). Raw: /scratch/dnijemcevic/wd3/wd3.json.gz;
+  printed tables /scratch/dnijemcevic/wd3/tables.md (vs WD.1), tables_vs_wd2.md.
+- Needs the full 21-layer model (the host / device interplay over the layers, as WD.1 / WD.2). It reused the
+  chunk-8192 model PL.11 left on the resident runner: 0 device opens, 0 loads, 89 s of device time. One request with
+  WD1_PROF=4 (WD.2 needed two requests: 1 + 3 profiled runs).
+- No code or test change. The probe and wd2_tables.py were used unchanged.
+- Results:
+  - Walls: 131k 89.4 harness / 88.9 serving (WD.2 91.3 / 90.4); 1M 105.3 / 106.9 (110.7 / 110.1).
+  - Device: 131k 80.8 / 80.5; 1M 96.0 / 95.7 (WD.2 99.8).
+  - Ring score: 826 / 5243 us a call (WD.2 957 / 6443).
+  - The harness L1 engram wait is gone: 2.94 -> 0.01 ms (DS41-554, replaces DS41-524's observation).
+  - Host prefix: 131k 6.31 / 5.16 ms.
+  - attn_residual mhc_post at 131k is 4.14 ms (WD.2 3.67). It has no code change and spreads 3.82-4.42 over runs.
+- Gotcha: `TT_METAL_*` inline in `resident submit --cmd` is refused ("not a command of runs that may share a
+  process"). Export it in the submit's env (DS41-553); it must match the held process's launch env, or the runner
+  restarts.
+- Per-chunk values (rule 20): none touched (measurement only).
+- Re-run: the report's "Re-run" block.

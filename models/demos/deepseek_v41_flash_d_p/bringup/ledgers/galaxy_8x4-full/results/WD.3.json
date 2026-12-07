@@ -1,0 +1,13 @@
+{
+ "metrics": {
+  "selftest_failed": {
+   "t": "2026-12-07T13:21:07",
+   "value": 0
+  },
+  "selftest_passed": {
+   "t": "2026-12-07T13:21:07",
+   "value": 13
+  }
+ },
+ "task": "WD.3"
+}
