@@ -41,6 +41,26 @@ ttnn::Tensor roll(
             num_dims - 1);
     }
 
+    // A BFLOAT8_B roll keeps its dtype and values only when it moves whole tiles in the last two dims.
+    if (input_tensor.dtype() == DataType::BFLOAT8_B) {
+        constexpr int tile_dim = 32;
+        for (size_t i = 0; i < shifts.size(); ++i) {
+            const int dim = input_dims[i] < 0 ? input_dims[i] + num_dims : input_dims[i];
+            if (dim < num_dims - 2) {
+                continue;
+            }
+            const int dim_size = static_cast<int>(size[dim]);
+            TT_FATAL(
+                dim_size % tile_dim == 0 && shifts[i] % tile_dim == 0,
+                "Roll of a BFLOAT8_B tensor needs each rolled dimension among the last two to have a size and a shift "
+                "that are multiples of {}; got size {} and shift {} for dimension {}",
+                tile_dim,
+                dim_size,
+                shifts[i],
+                input_dims[i]);
+        }
+    }
+
     if (input_tensor.logical_volume() == 0) {
         return memory_config.has_value() ? ttnn::to_memory_config(input_tensor, *memory_config, std::nullopt)
                                          : input_tensor;
@@ -188,6 +208,10 @@ ttnn::Tensor roll(
 }
 
 ttnn::Tensor roll(const ttnn::Tensor& input_tensor, const int shift, const std::optional<MemoryConfig>& memory_config) {
+    // Rolling the flattened tensor moves values across tile rows, which a BFLOAT8_B tensor can't keep.
+    TT_FATAL(
+        input_tensor.dtype() != DataType::BFLOAT8_B,
+        "Roll of a BFLOAT8_B tensor needs dim; roll without dim does not support BFLOAT8_B");
     // The flatten reshape to [1, total_elements] does not preserve sharding.
     TT_FATAL(
         !input_tensor.is_sharded(),

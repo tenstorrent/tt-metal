@@ -350,11 +350,11 @@ def test_roll_docstring_supported_inputs(dtype, layout, buffer_type, device):
     int shift and dim, lists of shifts and dims, and no dim."""
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
+    rolled = 0
     for shape, shifts, dims in _ROLLS:
         if dtype == ttnn.bfloat8_b and not _bfloat8_b_roll(shape, shifts, dims):
             continue
-        if dtype == ttnn.uint8 and dims is None:  # the docstring asks for `dim` with UINT8
-            continue
+        rolled += 1
         # With no dim, or with one of the last two dims rolled, a BFLOAT16 input leaves out NaN, as the docstring
         # requires, and -0.0 as well. Block-float values can then move into other blocks, so they get
         # one exponent.
@@ -372,6 +372,7 @@ def test_roll_docstring_supported_inputs(dtype, layout, buffer_type, device):
         assert output.memory_config() == input_tensor.memory_config()
         expected = _torch_roll(ttnn.to_torch(input_tensor), shifts, dims)
         assert_exact(expected, ttnn.to_torch(output))
+    assert rolled > 0, f"no roll in _ROLLS meets the docstring's rules for {dtype}"
 
     # A given memory_config sets the output's memory configuration.
     other_config = interleaved_memory_config(
@@ -383,6 +384,53 @@ def test_roll_docstring_supported_inputs(dtype, layout, buffer_type, device):
     assert output.memory_config().buffer_type == other_config.buffer_type
     assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
     assert_exact(_torch_roll(ttnn.to_torch(input_tensor), 1, 0), ttnn.to_torch(output))
+
+
+# Rolls of a (2, 3, 64, 96) or (2, 3, 50, 64) BFLOAT8_B tensor outside the docstring's BFLOAT8_B rule: a shift of a last
+# or second-to-last dim that is not a multiple of 32, a second-to-last dim whose size is not a multiple of 32, and no dim.
+_BFLOAT8_B_REJECTED_ROLLS = [
+    ((2, 3, 64, 96), 16, -1),
+    ((2, 3, 64, 96), 8, -2),
+    ((2, 3, 64, 96), [32, 5], [1, -1]),
+    ((2, 3, 50, 64), 32, -2),
+    ((2, 3, 64, 96), 3, None),
+]
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.roll))
+@pytest.mark.parametrize("shape, shifts, dims", _BFLOAT8_B_REJECTED_ROLLS, ids=str)
+def test_roll_bfloat8_b_outside_its_rule_raises(shape, shifts, dims, buffer_type, device, expect_error):
+    """A BFLOAT8_B roll outside the docstring's BFLOAT8_B rule raises instead of returning another dtype or values."""
+    check_readable(buffer_type)
+    assert _bfloat8_b_roll(shape, shifts, dims) is False
+    input_tensor = ttnn.from_torch(
+        _one_exponent_input(shape),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=interleaved_memory_config(buffer_type),
+    )
+    with expect_error(RuntimeError, "Roll of a BFLOAT8_B tensor needs"):
+        ttnn.roll(input_tensor, shifts) if dims is None else ttnn.roll(input_tensor, shifts, dims)
+
+
+def test_roll_bfloat8_b_sharded_outside_its_rule_raises(device, expect_error):
+    """The same rule holds for a sharded BFLOAT8_B input: a last-dim shift that is not a multiple of 32 raises."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, (64, 64), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    input_tensor = ttnn.from_torch(
+        _one_exponent_input((2, 2, 64, 64)),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded,
+    )
+    with expect_error(RuntimeError, "Roll of a BFLOAT8_B tensor needs"):
+        ttnn.roll(input_tensor, 5, -1)
 
 
 _SHARDINGS = ("HEIGHT_SHARDED", "WIDTH_SHARDED", "BLOCK_SHARDED")
@@ -445,9 +493,11 @@ def test_roll_docstring_sharded_inputs(dtype, layout, memory_layout, buffer_type
         memory_layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
     )
     rolls = [(s, d) for s, d in _SHARDED_ROLLS if _within_shard_height_rule(_SHARDED_SHAPE, d, shard_shape[0])]
+    rolled = 0
     for shifts, dims in rolls:
         if dtype == ttnn.bfloat8_b and not _bfloat8_b_roll(_SHARDED_SHAPE, shifts, dims):
             continue
+        rolled += 1
         # As in test_roll_docstring_supported_inputs: once one of the last two dims rolls, a BFLOAT16 input leaves out
         # NaN and -0.0, and block floats get values with one exponent.
         last_two = _rolls_last_two_dims(len(_SHARDED_SHAPE), dims)
@@ -466,3 +516,4 @@ def test_roll_docstring_sharded_inputs(dtype, layout, memory_layout, buffer_type
         assert output.layout == layout, case
         assert output.memory_config() == input_tensor.memory_config(), case
         assert_exact(expected, ttnn.to_torch(output))
+    assert rolled > 0, f"no roll in _SHARDED_ROLLS meets the docstring's rules for {dtype} and {memory_layout}"
