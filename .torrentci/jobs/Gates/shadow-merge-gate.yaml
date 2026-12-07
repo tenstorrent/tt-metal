@@ -27,6 +27,16 @@ dashboards:
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-doc
+      # ttnn-merge-gate-tests, the n300 hardware legs.
+      - job: ttnn-merge-gate-example-tests-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-codegen-ops-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-eltwise-infra-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-metal-kernel-count
       - job: check-forbidden-imports
       - job: check-symlinks-valid
