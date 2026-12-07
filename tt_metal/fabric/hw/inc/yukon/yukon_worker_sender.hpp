@@ -7,7 +7,7 @@
 // Yukon worker->router sender (owner decision R14). Stands in for WorkerToFabricEdmSender on Yukon (AllToAll) builds:
 // nothing is opened, closed or handshaken, and there are no stream-register credits or inline writes. Every sender DM
 // has a dedicated queue at its module's router; the addresses come from the host-filled record at
-// MEM_YUKON_WORKER_CONN_BASE(risc id).
+// MEM_T6_NEO_WORKER_CONN_BASE(risc id).
 //
 // Publish: write the header into the next dedicated slot, wait for the write to land, then NoC-atomic-increment this
 // sender's publish counter in router L1. Slot return: the router NoC-atomic-increments the record's free_slots.
@@ -19,7 +19,7 @@
 #include "api/debug/assert.h"
 #include "tt_metal/fabric/hw/inc/yukon/router_types.hpp"
 
-static_assert(sizeof(tt::tt_fabric::yukon::YukonWorkerConnectionL1) == MEM_YUKON_WORKER_CONN_STRIDE);
+static_assert(sizeof(tt::tt_fabric::yukon::YukonWorkerConnectionL1) == MEM_T6_NEO_WORKER_CONN_STRIDE);
 
 namespace tt::tt_fabric::yukon {
 
@@ -30,7 +30,7 @@ public:
 
     void init_from_connection_record() {
         conn_ = reinterpret_cast<volatile tt_l1_ptr YukonWorkerConnectionL1*>(
-            MEM_YUKON_WORKER_CONN_BASE(read_hartid()) + MEM_L1_UNCACHED_BASE);
+            MEM_T6_NEO_WORKER_CONN_BASE(read_hartid()) + MEM_L1_UNCACHED_BASE);
         ASSERT(conn_->valid == kYukonWorkerConnectionValid);
         router_noc_x_ = conn_->router_noc_x;
         router_noc_y_ = conn_->router_noc_y;

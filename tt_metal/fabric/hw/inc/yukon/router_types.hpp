@@ -61,7 +61,7 @@ struct WorkerRecord {
     uint32_t free_slots_addr;  // sender L1: its YukonWorkerConnectionL1::free_slots, bumped once per freed slot
 };
 
-// Static worker->router connection record, one per sender DM at MEM_YUKON_WORKER_CONN_BASE(risc id) in the worker's
+// Static worker->router connection record, one per sender DM at MEM_T6_NEO_WORKER_CONN_BASE(risc id) in the worker's
 // L1. The host fills every field but free_slots (zeroed) before launch; the router NoC-atomic-increments free_slots.
 struct YukonWorkerConnectionL1 {
     uint32_t valid;  // kYukonWorkerConnectionValid once filled
@@ -74,7 +74,7 @@ struct YukonWorkerConnectionL1 {
     uint32_t publish_counter;  // router L1, 16 B aligned: incremented once per published header
     uint32_t reserved;
 };
-static_assert(sizeof(YukonWorkerConnectionL1) == 32, "must match MEM_YUKON_WORKER_CONN_STRIDE");
+static_assert(sizeof(YukonWorkerConnectionL1) == 32, "must match MEM_T6_NEO_WORKER_CONN_STRIDE");
 static_assert(offsetof(YukonWorkerConnectionL1, free_slots) % 16 == 0, "TT-sim atomics need 16 B aligned targets");
 // Router-side publish counters, one per sender, each on its own 16 B NoC word (TT-sim atomics need word 0).
 constexpr uint32_t kPublishCounterStride = 16;

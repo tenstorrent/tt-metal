@@ -147,14 +147,14 @@ YukonRouterBuildResult build_yukon_router(
     // R14: every sender DM gets a dedicated router queue. The Metal 2.0 DM solver does not tell the host which DM a
     // worker kernel lands on, so each worker core gets one queue per DM (indexed by RISC id, like the per-RISC
     // transaction counter banks).
-    const uint32_t conn_region = tensix_l1_addr(tt::tt_metal::HalL1MemAddrType::YUKON_WORKER_CONNECTIONS);
-    const uint32_t txn_region = tensix_l1_addr(tt::tt_metal::HalL1MemAddrType::FABRIC_TXN_COUNTERS);
+    const uint32_t conn_region = tensix_l1_addr(tt::tt_metal::HalL1MemAddrType::T6_NEO_WORKER_CONNECTIONS);
+    const uint32_t txn_region = tensix_l1_addr(tt::tt_metal::HalL1MemAddrType::T6_NEO_WORKER_TXN_COUNTERS);
     const uint32_t dms_per_core =
-        tensix_l1_size(tt::tt_metal::HalL1MemAddrType::YUKON_WORKER_CONNECTIONS) / sizeof(YukonWorkerConnectionL1);
+        tensix_l1_size(tt::tt_metal::HalL1MemAddrType::T6_NEO_WORKER_CONNECTIONS) / sizeof(YukonWorkerConnectionL1);
     TT_FATAL(conn_region != 0 && txn_region != 0 && dms_per_core > 0, "Yukon: arch has no worker connection region");
     // Per-RISC counter bank size, derived from the HAL (MEM_FABRIC_TXN_COUNTERS_STRIDE): ids x 16 B each.
     const uint32_t txn_counters_stride =
-        tensix_l1_size(tt::tt_metal::HalL1MemAddrType::FABRIC_TXN_COUNTERS) / dms_per_core;
+        tensix_l1_size(tt::tt_metal::HalL1MemAddrType::T6_NEO_WORKER_TXN_COUNTERS) / dms_per_core;
     TT_FATAL(txn_counters_stride % kTxnCounterBytes == 0, "Yukon: txn counter bank is not a multiple of 16 B");
     const uint32_t num_worker_cores = per_module - 1;
     const uint32_t num_workers = num_worker_cores * dms_per_core;
@@ -182,7 +182,7 @@ YukonRouterBuildResult build_yukon_router(
     result.shared_addr = l.shared;
     result.worker_user_base = base + kWorkerUserOffset;
     result.worker_txn_counters_addr = txn_region;
-    result.worker_txn_counters_bytes = tensix_l1_size(tt::tt_metal::HalL1MemAddrType::FABRIC_TXN_COUNTERS);
+    result.worker_txn_counters_bytes = tensix_l1_size(tt::tt_metal::HalL1MemAddrType::T6_NEO_WORKER_TXN_COUNTERS);
 
     const AddressTable table = make_mock_address_table(num_modules);
 

@@ -51,7 +51,7 @@ class IDevice;
 namespace tt::tt_fabric::yukon {
 
 // A worker core of a mocked module. Its sender DMs find their router queues in the host-filled connection records
-// at MEM_YUKON_WORKER_CONN_BASE(risc id) (owner decision R14); kernels need only yukon_worker_defines().
+// at MEM_T6_NEO_WORKER_CONN_BASE(risc id) (owner decision R14); kernels need only yukon_worker_defines().
 struct YukonWorkerConnection {
     tt::tt_metal::CoreCoord logical;
     tt::tt_metal::CoreCoord noc;
