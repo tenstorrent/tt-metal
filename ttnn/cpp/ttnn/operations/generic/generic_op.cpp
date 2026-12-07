@@ -94,7 +94,8 @@ uint64_t compute_program_spec_hash(const ProgramSpec& spec) {
 ttnn::device_operation::CompiledProgram compile_generic_op(
     const std::vector<Tensor>& io_tensors,
     const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor) {
-    return ttnn::prim::compile_generic_op(io_tensors, mesh_program_descriptor);
+    return ttnn::prim::compile_generic_op(
+        io_tensors, ttnn::operations::generic::operation_attributes_t{.program = mesh_program_descriptor});
 }
 
 ttnn::device_operation::CompiledProgram compile_generic_op(
@@ -107,7 +108,11 @@ Tensor run_compiled_program(
     const std::vector<Tensor>& io_tensors,
     const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor,
     const tt::tt_metal::experimental::KernelConfigBuffer* kernel_config_buffer) {
-    return ttnn::prim::run_compiled_generic_op(compiled, io_tensors, mesh_program_descriptor, kernel_config_buffer);
+    return ttnn::prim::run_compiled_generic_op(
+        compiled,
+        io_tensors,
+        ttnn::operations::generic::operation_attributes_t{.program = mesh_program_descriptor},
+        kernel_config_buffer);
 }
 
 Tensor run_compiled_program(
