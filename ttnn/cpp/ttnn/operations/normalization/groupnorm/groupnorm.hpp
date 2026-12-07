@@ -118,6 +118,9 @@ ResolvedCall resolve_call(
     const std::optional<Tensor>& bias,
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output_tensor);
+    const std::optional<Tensor>& output_tensor,
+    // Whether the solved plan's budget is remembered for trace capture (planner::record_budget): off for a call that
+    // compiles no program, such as the plan probe.
+    bool learn_budget = true);
 
 }  // namespace ttnn::operations::normalization::group_norm

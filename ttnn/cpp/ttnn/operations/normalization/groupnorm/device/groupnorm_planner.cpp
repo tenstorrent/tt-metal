@@ -9,6 +9,7 @@
 #include <numeric>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -795,6 +796,124 @@ uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::B
         budget = std::min(budget, offset);
     }
     return budget;
+}
+
+namespace {
+
+// A warm-up's solve: the budget it ran under and the free L1 its plan occupies.
+struct BudgetSample {
+    uint64_t budget = 0;
+    uint64_t need = 0;
+};
+
+struct BudgetSignature {
+    PlanInputs inputs;  // l1_budget zeroed
+    uint64_t device_id = 0;
+    std::vector<BudgetSample> samples;  // oldest first
+};
+
+constexpr size_t MAX_SAMPLES_PER_SIGNATURE = 8;
+constexpr size_t MAX_SIGNATURES = 64;
+
+std::mutex& budget_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+// Most recently used first. Only warm-ups write it, so it stays small even in a long process.
+std::list<BudgetSignature>& budget_store() {
+    static std::list<BudgetSignature> store;
+    return store;
+}
+
+PlanInputs without_budget(const PlanInputs& in) {
+    PlanInputs key = in;
+    key.l1_budget = 0;
+    return key;
+}
+
+std::list<BudgetSignature>::iterator find_signature(
+    std::list<BudgetSignature>& store, const PlanInputs& key, uint64_t device_id) {
+    return std::find_if(store.begin(), store.end(), [&](const BudgetSignature& s) {
+        return s.device_id == device_id && s.inputs == key;
+    });
+}
+
+}  // namespace
+
+uint64_t plan_need(uint64_t budget, const Plan& plan) {
+    const uint64_t taken_by_output = budget > plan.l1_budget ? budget - plan.l1_budget : 0;
+    return plan.footprint + taken_by_output;
+}
+
+void record_budget(
+    const PlanInputs& key_inputs, uint64_t device_id, uint64_t budget, const Plan& plan, bool capturing) {
+    if (capturing) {
+        return;
+    }
+    const PlanInputs key = without_budget(key_inputs);
+    const BudgetSample sample{budget, plan_need(budget, plan)};
+    const std::lock_guard<std::mutex> lock(budget_mutex());
+    auto& store = budget_store();
+    auto it = find_signature(store, key, device_id);
+    if (it == store.end()) {
+        store.push_front(BudgetSignature{key, device_id, {sample}});
+        if (store.size() > MAX_SIGNATURES) {
+            store.pop_back();
+        }
+        return;
+    }
+    store.splice(store.begin(), store, it);
+    auto& samples = store.front().samples;
+    const auto same =
+        std::find_if(samples.begin(), samples.end(), [&](const BudgetSample& s) { return s.budget == sample.budget; });
+    if (same != samples.end()) {
+        same->need = sample.need;
+        return;
+    }
+    samples.push_back(sample);
+    if (samples.size() > MAX_SAMPLES_PER_SIGNATURE) {
+        samples.erase(samples.begin());
+    }
+}
+
+uint64_t stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id) {
+    if (!capturing) {
+        return live.l1_budget;
+    }
+    const PlanInputs key = without_budget(live);
+    std::vector<BudgetSample> samples;
+    {
+        const std::lock_guard<std::mutex> lock(budget_mutex());
+        auto& store = budget_store();
+        const auto it = find_signature(store, key, device_id);
+        if (it != store.end()) {
+            samples = it->samples;
+        }
+    }
+    if (samples.empty()) {
+        return live.l1_budget;
+    }
+    const BudgetSample* best = nullptr;
+    uint64_t least_need = samples.front().need;
+    for (const BudgetSample& s : samples) {
+        least_need = std::min(least_need, s.need);
+        if (s.need <= live.l1_budget && (best == nullptr || s.budget > best->budget)) {
+            best = &s;
+        }
+    }
+    TT_FATAL(
+        best != nullptr,
+        "group_norm: free L1 in trace capture ({} B) is below the warmed plan's need ({} B); warm up under the L1 "
+        "occupancy the capture will see",
+        live.l1_budget,
+        least_need);
+    return best->budget;
+}
+
+void reset_budget_store() {
+    const std::lock_guard<std::mutex> lock(budget_mutex());
+    budget_store().clear();
 }
 
 Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, const std::optional<Tensor>& beta) {

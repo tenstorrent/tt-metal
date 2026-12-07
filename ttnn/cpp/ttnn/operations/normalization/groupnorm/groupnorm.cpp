@@ -388,6 +388,28 @@ bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional
            !(output_layout.has_value() && *output_layout != input.layout());
 }
 
+namespace {
+
+bool trace_capture_active(const Tensor& input) {
+    return ttnn::core::current_mesh_command_queue(*input.device()).trace_id().has_value();
+}
+
+// Measures the free L1 for `params`' plan, sets params.l1_budget to it (held steady under trace capture, see
+// planner::stable_budget) and returns the plan inputs the budget was stabilized for.
+planner::PlanInputs measure_budget(
+    GroupNormParams& params,
+    const GroupNormInputs& tensors,
+    const std::optional<Tensor>& excluded_output,
+    bool capturing,
+    uint64_t device_id) {
+    params.l1_budget = l1_budget_before_output(tensors.input, excluded_output);
+    planner::PlanInputs live = plan_inputs(params, tensors);
+    params.l1_budget = planner::stable_budget(live, capturing, device_id);
+    return live;
+}
+
+}  // namespace
+
 ResolvedCall resolve_call(
     const Tensor& input,
     int num_groups,
@@ -396,7 +418,8 @@ ResolvedCall resolve_call(
     const std::optional<Tensor>& bias,
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output_tensor) {
+    const std::optional<Tensor>& output_tensor,
+    bool learn_budget) {
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
     // Native's default output memory config is the input's; the op's own default for an interleaved input is DRAM.
     const bool native_default = !memory_config.has_value() && !output_tensor.has_value() && !input.is_sharded();
@@ -430,10 +453,30 @@ ResolvedCall resolve_call(
     TT_FATAL(
         !(in_place && output_tensor.has_value()),
         "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");
+    const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+    const bool capturing = trace_capture_active(input);
+    const uint64_t device_id = input.device()->id();
     // The planner takes the output's own bytes off the budget itself, so the budget is measured before the prim
     // allocates the output.
-    call.params.l1_budget = l1_budget_before_output(input, output_tensor);
-    const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+    planner::PlanInputs budget_key = measure_budget(call.params, tensors, output_tensor, capturing, device_id);
+    // Recorded for the call's final plan under the signature the budget was stabilized for.
+    const auto record_plan_budget = [&]() {
+        if (capturing || !learn_budget) {
+            return;
+        }
+        planner::PlanInputs final_inputs = plan_inputs(call.params, tensors);
+        if (call.sharded_fallback.has_value()) {
+            // The prim runs on the input's interleaved DRAM copy.
+            final_inputs.sharded = final_inputs.height_sharded = final_inputs.col_major = final_inputs.shard_in_l1 =
+                false;
+            final_inputs.shard_h = final_inputs.shard_w = final_inputs.shard_x0 = final_inputs.shard_y0 = 0;
+            final_inputs.shard_bw = final_inputs.shard_bh = final_inputs.shard_num_cores = 0;
+        }
+        const std::optional<planner::Plan> final_plan = planner::try_solve_plan(final_inputs);
+        if (final_plan.has_value()) {
+            planner::record_budget(budget_key, device_id, call.params.l1_budget, *final_plan, capturing);
+        }
+    };
     if (padded_sticks) {
         call.sharded_fallback = ShardedFallback::PaddedSticks;
     } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
@@ -446,7 +489,8 @@ ResolvedCall resolve_call(
         call.params.in_place = false;
         call.params.output_memory_config = ttnn::DRAM_MEMORY_CONFIG;
         call.params.out_l1 = false;
-        call.params.l1_budget = l1_budget_before_output(input, std::nullopt);
+        budget_key = measure_budget(call.params, tensors, std::nullopt, capturing, device_id);
+        record_plan_budget();
         return call;
     }
     std::optional<planner::Plan> l1_plan;
@@ -476,6 +520,7 @@ ResolvedCall resolve_call(
             call.move_output_to = native_default ? input.memory_config() : *memory_config;
         }
     }
+    record_plan_budget();
     return call;
 }
 

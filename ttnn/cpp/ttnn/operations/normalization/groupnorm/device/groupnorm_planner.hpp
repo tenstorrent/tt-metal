@@ -147,6 +147,27 @@ struct CoreWork {
 // device->lowest_occupied_compute_l1_address(); the memory view's block table only when `exclude` is that buffer.
 uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::Buffer* exclude);
 
+// Free L1 for the plan, held steady while a trace is captured. A trace replays the programs the capture compiled, and
+// the plan the program cache holds for a call depends on the free L1 the planner was given: a capture that sees less or
+// more free L1 than the warm-up could land on another plan and compile inside the capture.
+//
+// Outside capture this returns `live` unchanged. Inside capture it returns the largest budget a warm-up solved with
+// whose plan still fits `live`, so the capture hits the warmed plan; TT_FATAL when none fits. A call signature no
+// warm-up recorded (the op never ran outside capture for it) gets `live`. `live` holds the budget as measured; the
+// signature is `live` with the budget zeroed, and the device.
+uint64_t stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id);
+
+// Bytes of free L1 the plan occupies on every worker core: its circular buffers plus the L1 output the solve took off
+// the budget first. A budget at least this large reproduces the plan.
+uint64_t plan_need(uint64_t budget, const Plan& plan);
+
+// Remembers that `plan` was solved under `budget` for `key_inputs`' signature, for stable_budget. A no-op while
+// capturing: a capture must not teach the store a budget the warm-up did not see.
+void record_budget(const PlanInputs& key_inputs, uint64_t device_id, uint64_t budget, const Plan& plan, bool capturing);
+
+// Empties the store (tests).
+void reset_budget_store();
+
 // Formats of the input / gamma / beta.
 Formats formats_of(const Tensor& input, const std::optional<Tensor>& gamma, const std::optional<Tensor>& beta);
 

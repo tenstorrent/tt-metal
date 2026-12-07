@@ -106,8 +106,8 @@ nb::dict plan_group_norm(
     const std::optional<MemoryConfig>& memory_config) {
     const std::optional<Tensor> no_output;
     const bool in_place = inplace.value_or(gn::default_in_place(input_tensor, false, std::nullopt));
-    const gn::ResolvedCall call =
-        gn::resolve_call(input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output);
+    const gn::ResolvedCall call = gn::resolve_call(
+        input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output, /*learn_budget=*/false);
     const gn::GroupNormInputs tensors{.input = input_tensor, .gamma = weight, .beta = bias, .output = no_output};
     gn::planner::PlanInputs plan_in = gn::plan_inputs(call.params, tensors);
     if (call.sharded_fallback.has_value()) {
