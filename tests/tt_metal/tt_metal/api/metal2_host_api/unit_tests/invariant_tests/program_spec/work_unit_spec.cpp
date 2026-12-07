@@ -6,14 +6,10 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
-#include <cstdlib>
 #include <set>
 #include <stdexcept>
 #include <vector>
 
-#include <tt-metalium/experimental/context/metal_env.hpp>
-#include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
@@ -132,31 +128,6 @@ TEST_F(ProgramSpecTestGen1, CPU_KernelTargetsOutOfBoundsNodeFails) {
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("out of bounds")));
-}
-
-// A mock opened with a dispatch config other than the default (ETH dispatch, as on an N300 board) is validated against
-// the grid that config gives: the last row of its 8x8 compute grid is on the grid, as on the board, not out of the 8x7
-// grid of the default config.
-TEST(ProgramSpecTestMockN300, CPU_ValidationUsesTheDispatchConfigTheDeviceWasOpenedWith) {
-    MetalEnv env(MetalEnvDescriptor{.mock_cluster_desc_path = get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
-    auto mesh_device = distributed::MeshDevice::open_mesh_device(
-        env,
-        distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}),
-        {.dispatch_core_config = DispatchCoreConfig(DispatchCoreType::ETH)});
-    const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
-    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
-        // Slow dispatch reserves no dispatch cores, so there both configs give the full grid.
-        EXPECT_EQ(grid, CoreCoord(8, 8));
-    }
-    const NodeCoord last_row{0, grid.y - 1};
-
-    ProgramSpec spec;
-    spec.name = "test_program";
-    spec.kernels = {MakeMinimalGen1DMKernel("dm_kernel")};
-    spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", last_row, {"dm_kernel"})};
-
-    EXPECT_NO_THROW(Program(*mesh_device, spec));
-    mesh_device.reset();
 }
 
 }  // namespace

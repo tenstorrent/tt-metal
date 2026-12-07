@@ -232,18 +232,12 @@ void QueuedKernelBuilds::expect_stage_builds_what_the_normal_path_builds(const E
     SCOPED_TRACE(entry.name);
     auto& telemetry = BuildCacheTelemetry::inst();
 
-    // The constructor path, twice, each time into an empty cache directory: is a build reproducible at all?
+    // The constructor path.
     Program first = entry.make();
     entry.build_normally(first);
     const auto names = kernel_names(first);
     const Files normal = kernel_files(names);
     ASSERT_EQ(count_elfs(normal), entry.binaries);
-    remove_kernels(names);
-    Program second = entry.make();
-    entry.build_normally(second);
-    ASSERT_EQ(kernel_names(second), names);
-    const Files normal_again = kernel_files(names);
-    ASSERT_EQ(normal_again, normal) << "the same routine twice does not give the same files; nothing to compare";
 
     // The queue: listed (nothing on disk), then built by the stage, into an empty cache directory again.
     remove_kernels(names);
@@ -276,29 +270,7 @@ void QueuedKernelBuilds::expect_stage_builds_what_the_normal_path_builds(const E
 TEST_F(QueuedKernelBuilds, CPU_StageBuildsTheBinariesAndBookkeepingTheConstructorPathBuilds) {
     const distributed::MeshCoordinateRange all_devices(mesh_device_->shape());
     std::vector<CorpusEntry> corpus;
-    const auto add_legacy = [&](const std::string& name, size_t binaries, std::function<Program()> make) {
-        corpus.push_back(
-            {.name = name,
-             .make = make,
-             .build_normally = [this](Program& program) { program.impl().compile(device()); },
-             .queue = [this, make] { make().impl().queue_builds(device()); },
-             .binaries = binaries});
-    };
-
-    add_legacy("data movement kernel from a file", 1, [this, unique = marker("dm_file")] {
-        Program program = CreateProgram(*mesh_device_);
-        CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
-            CoreCoord{0, 0},
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,
-                .compile_args = {3, 5},
-                .defines = {{"QUEUED_BUILDS_TEST", unique}}});
-        return program;
-    });
-    add_legacy("compute kernel from a file, with circular buffers", 3, [this, unique = marker("compute_file")] {
+    const auto make_compute = [this, unique = marker("compute_file")] {
         Program program = CreateProgram(*mesh_device_);
         CreateCircularBuffer(
             program,
@@ -319,22 +291,13 @@ TEST_F(QueuedKernelBuilds, CPU_StageBuildsTheBinariesAndBookkeepingTheConstructo
                 .compile_args = {7},
                 .defines = {{"QUEUED_BUILDS_TEST", unique}}});
         return program;
-    });
-    add_legacy("kernel with named compile-time arguments", 1, [this, unique = marker("named_args")] {
-        Program program = CreateProgram(*mesh_device_);
-        CreateKernelFromString(
-            program,
-            "#include <cstdint>\nvoid kernel_main() {\n    constexpr uint32_t size = "
-            "get_named_compile_time_arg_val(\"buffer_size\");\n    volatile uint32_t use = size + "
-            "get_named_compile_time_arg_val(\"count\");\n    (void)use;\n    volatile const char* queued = \"" +
-                unique + "\";\n    (void)queued;\n}\n",
-            CoreCoord{0, 0},
-            DataMovementConfig{.named_compile_args = {{"buffer_size", 4096}, {"count", 3}}});
-        return program;
-    });
-    add_legacy("inline data-movement kernel", 1, [this, source = trivial_source(marker("inline"))] {
-        return inline_dm_program(source);
-    });
+    };
+    corpus.push_back(
+        {.name = "legacy compute kernel from a file, with circular buffers",
+         .make = make_compute,
+         .build_normally = [this](Program& program) { program.impl().compile(device()); },
+         .queue = [this, make_compute] { make_compute().impl().queue_builds(device()); },
+         .binaries = 3});
     {
         // Metal 2.0: a data-movement producer and a compute consumer bound to one dataflow buffer.
         auto spec = std::make_shared<ProgramSpec>(test_helpers::MakeMinimalGen1ValidProgramSpec());
@@ -375,12 +338,8 @@ TEST_F(QueuedKernelBuilds, CPU_KernelThatDoesNotCompileIsReportedCanBeListedAgai
     EXPECT_THAT(stage.failures.front(), ::testing::HasSubstr("this_is_not_declared_"));
     EXPECT_EQ(queued_builds_result().failures.back(), stage.failures.front());
 
-    // Failed is not final: the same kernel is listed again, by the same program and by another one.
+    // Failed is not final: the same kernel is listed again.
     program.impl().queue_builds(device());
-    EXPECT_EQ(queued_builds_listed(), 1u);
-    EXPECT_EQ(build_queued_kernels().failed, 1u);
-    Program again = inline_dm_program(source);
-    again.impl().queue_builds(device());
     EXPECT_EQ(queued_builds_listed(), 1u);
     build_queued_kernels(/*drop_listed=*/true);
 

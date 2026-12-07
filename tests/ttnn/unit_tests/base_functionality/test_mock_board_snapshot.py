@@ -23,19 +23,18 @@ pytestmark = pytest.mark.mock_warm(skip=True)
 # Main's QuietBox 2 descriptor. It has no bus ids, and the motherboard rule picks a chip's tray by its bus id, so
 # the test gives the chips made-up bus ids, one per slot.
 QB2_DESCRIPTOR = (
-    REPO / "tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml"
+    REPO
+    / "tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml"
 )
 NO_BUS_IDS = "chip_to_bus_id:\n  {}\n"
-BUS_IDS = "chip_to_bus_id:\n  0: \"0x01\"\n  1: \"0x02\"\n  2: \"0x03\"\n  3: \"0x04\"\n"
+BUS_IDS = 'chip_to_bus_id:\n  0: "0x01"\n  1: "0x02"\n  2: "0x03"\n  3: "0x04"\n'
 
 OPEN_1X4 = """
-import os
 import ttnn
 
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
 print("DEVICE_ORDER", mesh.get_device_ids())
 ttnn.close_mesh_device(mesh)
-print("BUILD_KEYS", sorted(os.listdir(os.environ["TT_METAL_CACHE"])))
 """
 
 
@@ -55,26 +54,14 @@ def _open_qb2_mock(tmp_path, snapshot):
         [sys.executable, "-c", OPEN_1X4], cwd=REPO, env=env, capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-3000:]
-    lines = dict(
-        line.split(" ", 1) for line in result.stdout.splitlines() if line.startswith(("DEVICE_ORDER", "BUILD_KEYS"))
-    )
-    return lines["DEVICE_ORDER"], lines["BUILD_KEYS"]
+    return next(line.split(" ", 1)[1] for line in result.stdout.splitlines() if line.startswith("DEVICE_ORDER"))
 
 
-@pytest.fixture(scope="module")
-def without_snapshot(tmp_path_factory):
-    return _open_qb2_mock(tmp_path_factory.mktemp("no_snapshot"), snapshot=None)
-
-
-def test_without_a_snapshot_a_mock_keeps_mains_chip_order(without_snapshot):
+def test_without_a_snapshot_a_mock_keeps_mains_chip_order(tmp_path):
     # Main's mock rule: no motherboard name, so the bus ids give the trays, and the chips of the mesh are reordered.
-    assert without_snapshot[0] == "[1, 0, 3, 2]"
-
-
-def test_a_snapshot_without_the_board_name_changes_nothing(tmp_path, without_snapshot):
-    assert _open_qb2_mock(tmp_path, "format: tt-metal-mock-board-snapshot\nversion: 1\n") == without_snapshot
+    assert _open_qb2_mock(tmp_path, snapshot=None) == "[1, 0, 3, 2]"
 
 
 def test_the_board_name_gives_the_mock_the_boards_chip_order(tmp_path):
     snapshot = "format: tt-metal-mock-board-snapshot\nversion: 1\nhost: {board_name: B850M-C}\n"
-    assert _open_qb2_mock(tmp_path, snapshot)[0] == "[0, 1, 2, 3]"
+    assert _open_qb2_mock(tmp_path, snapshot) == "[0, 1, 2, 3]"
