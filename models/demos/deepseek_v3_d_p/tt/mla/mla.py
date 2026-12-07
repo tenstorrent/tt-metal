@@ -1897,8 +1897,9 @@ class ttMLA:
         Two ops. The chunk's position terms [S/sp, 2] = [ln(pos + 1), 1] are the same for every layer
         (_llama4_scale: one buffer per chunk, or the trace's metadata buffer); this layer's weight [2, H/tp * qk]
         holds each column's head scale and bias, so their matmul is the multiplier for every (row, column). HiFi4
-        with an fp32 accumulator: both products of bf16 values are exact and the sum is rounded once, to bf16,
-        where HF's bf16 arithmetic rounds the product and the sum.
+        with an fp32 accumulator, so the sum is formed before the result is rounded to bf16; HF's bf16 arithmetic
+        rounds the product and then the sum. The two differ where a head's factor nearly cancels (a negative
+        scale at ln(pos + 1) near bias / -scale): there HF's bf16 result is itself far from the exact sum.
         """
         multiplier = ttnn.matmul(
             self._llama4_scale(kv_actual_isl, seq_len_local, metadata),
