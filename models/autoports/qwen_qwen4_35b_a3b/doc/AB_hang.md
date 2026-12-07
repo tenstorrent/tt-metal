@@ -45,3 +45,10 @@ tt-smi -r, 60 s, restart with the same args, wait healthy, append a watchdog_res
   Checked off-board with a harness (fake server / metrics / tt-smi): idle after a read with metrics 0 -> no restart;
   prefill_start -> no restart at 12 s, restart at 20 s (prefill limit 20, stall 6); unread decode -> restart at 6 s;
   idle after a restart -> no restart; read + metrics running 2 -> restart.
+- wd_test2 (12-07 14:58Z, snapshot 299e2a757fd, B=8 server, SERVE_WATCHDOG_S=60, PREFILL_S=180): WDTEST ALL PASS.
+  No restart while idle 100 s; engine SIGSTOPped after a prefill_start: "in flight: a prefill chunk" note at 60 s, restart
+  at 182 s (not before the prefill limit); client retried and got a reply after 361 s; engine SIGSTOPped in decode:
+  restart after 70 s; reply after 331 s; short request after; idle 100 s: still exactly 2 restarts. One restart = kill
+  ~20 s + tt-smi -r + 60 s + server load ~215-250 s, i.e. ~6 min of lost service per hang.
+  Use: SERVE_WATCHDOG_S=300 (decode, > any decode step incl. a recapture) and SERVE_WATCHDOG_PREFILL_S above the longest
+  prefill chunk (default 3600); the eval client must retry connection errors (lm_eval's local-chat-completions does).
