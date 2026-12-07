@@ -14,6 +14,8 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include <array>
+
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 
 namespace abi = tt::tt_fabric::host_rdma::service_abi;
@@ -71,7 +73,15 @@ uint32_t writes_issued = 0;
 uint32_t next_channel = 0;
 
 static_assert(abi::TRANSACTION_IDS <= NOC_MAX_TRANSACTION_ID);
-FORCE_INLINE uint32_t trid_of(uint32_t index) { return index % abi::TRANSACTION_IDS + 1; }
+// Built at compile time, so the hot path looks a slot's ID up instead of dividing.
+constexpr auto TRID_OF_SLOT = [] {
+    std::array<uint8_t, abi::WINDOW> trids{};
+    for (uint32_t index = 0; index < abi::WINDOW; index++) {
+        trids[index] = static_cast<uint8_t>(index % abi::TRANSACTION_IDS + 1);
+    }
+    return trids;
+}();
+FORCE_INLINE uint32_t trid_of(uint32_t index) { return TRID_OF_SLOT[index]; }
 FORCE_INLINE uint32_t staging_of(uint32_t index) {
     return header->staging_addr + index * header->staging_stride + HEADER_PAD;
 }
