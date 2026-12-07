@@ -91,7 +91,11 @@ waiting job before each forward.
 - So no Slurm job of this task was submitted in this run (none to record). Note posted 00:58 PST and a high notify to the
   coordinator: wait for a listed node, or name one outside the list. Idle outside the list at 00:57 PST:
   bh-glx-110-a09u20 and bh-glx-110-a08u20 (partition bh_110a_sc16, 6 h limit; the toolkit has a09u20 as a fallback node).
-  The cpu_only nodes have about 32 GB (the render holds about 141 GB). No answer by 01:12 PST.
+  The cpu_only nodes have about 32 GB (the render holds about 141 GB). No answer by 01:14 PST.
+- Read 01:12 PST (the toolkit's own read-only `fh-submit.sh --check --mode cpu --ref-render`): neither of the two can
+  carry the render. bh-glx-110-a09u20: "only 60 G of free host memory (need 64 G)", and the render needs 170 GB
+  available. bh-glx-110-a08u20: allocated to another job now, and not cleared by a stage job of ours. So the pick of
+  the 00:58 PST notify (bh-glx-110-a09u20) is withdrawn: the exabox arm waits for a listed node to leave drain.
 - Pending in bh_wan_machines at 01:10 PST: sosborne magi2-pr (2 jobs, no node named, "ReqNodeNotAvail, May be reserved
   for other job"), nwoodall klein-w4-canvasdeep (held by its user), smarton-t14977 for b04u08, smarton t14835-tray3/4_alone
   for b05u08, ci-provisioner fabric-health jobs for b05u08, b02u02, b02u08. When a node leaves drain these go first.
