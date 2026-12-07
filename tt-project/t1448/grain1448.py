@@ -20,10 +20,17 @@ import numpy as np
 from scipy import ndimage as ndi
 
 W, H = 1344, 768
-FUR = (100, 330, 320, 240)
-SIGN = (1150, 300, 192, 192)
-LEAVES = (0, 270, 192, 192)
-EYES = (310, 395, 140, 70)
+
+
+def _box(name, default):  # GRAIN_<NAME>=x,y,w,h moves a window (face scene: FUR=cheek, SIGN=mouth, LEAVES=wall)
+    v = os.environ.get("GRAIN_" + name)
+    return tuple(int(x) for x in v.split(",")) if v else default
+
+
+FUR = _box("FUR", (100, 330, 320, 240))
+SIGN = _box("SIGN", (1150, 300, 192, 192))
+LEAVES = _box("LEAVES", (0, 270, 192, 192))
+EYES = _box("EYES", (310, 395, 140, 70))
 PAD = 12
 SAT_FRAMES = (2, 4, 8, 24, 48, 120)
 _M = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
@@ -120,6 +127,8 @@ def series(outdir, first, specs):
 def table(outdir, base, arms):
     pic = json.load(open(os.path.join(outdir, "picture.json")))
     seeds = sorted({f.split("-s")[1][:-4] for f in os.listdir(outdir) if f.startswith(base + "-s") and f.endswith(".npz")})
+    if os.environ.get("SEEDS"):  # the rule's seeds only (face lines: 44 and 42)
+        seeds = [sd for sd in seeds if sd in os.environ["SEEDS"].split(",")]
     res = {}
     for arm in arms:
         per = []

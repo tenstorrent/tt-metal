@@ -64,6 +64,8 @@ for d in dirs:
         a, s = arm_seed(n)
         if a is None or (d != OUT and a not in ("S", "Fc", "F")):
             continue
+        if os.environ.get("SEEDS") and s not in os.environ["SEEDS"].split(","):
+            continue
         if d != OUT and a == "Fc":
             a = "F"
         rec = json.load(open(j))
