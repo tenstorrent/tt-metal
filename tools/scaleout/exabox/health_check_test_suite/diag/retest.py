@@ -65,12 +65,13 @@ def run_retest(
     gate: str | None = None,
     hook: str | None = None,
     around_reset: Callable[[Callable[[], object]], object] = lambda reset: reset(),
+    gddr_mbytes: int | None = None,
 ) -> list[Phase]:
     """Reruns the `names` that passed on the first boot on more boots. A test runs on boots[test] boots in all
     (DEFAULT_BOOTS when absent), counting the first run. Round k resets with reset_flag (through the reset gate and
     hook, and around_reset, which is handed the reset to run), takes and validates a snapshot, then reruns every test
     that wants more than k boots. Rounds stop at a reset that leaves the unit degraded or that the gate refuses, and
-    after a round whose snapshot or tests failed.
+    after a round whose snapshot or tests failed. gddr_mbytes (--gddr-mbytes) reaches the reruns as on the first run.
 
     Returns the post-reset snapshot phases in order, named snapshot_after_* so normalize_health_report() judges the
     run on the last."""
@@ -134,7 +135,15 @@ def run_retest(
             snaps.append(snap_phase)
 
         before = len(phase.checks)
-        run_tests(tt_metal, round_names, phase, dry_run, logs_dir, name_suffix=_numbered(RETEST_SUFFIX, k))
+        run_tests(
+            tt_metal,
+            round_names,
+            phase,
+            dry_run,
+            logs_dir,
+            name_suffix=_numbered(RETEST_SUFFIX, k),
+            gddr_mbytes=gddr_mbytes,
+        )
         failed = [c.name for c in phase.checks[before:] if c.status == FAIL]
         if k < rounds and (failed or not snap_ok):
             left = {n: wanted[n] - 1 - k for n in passed if wanted[n] - 1 > k}

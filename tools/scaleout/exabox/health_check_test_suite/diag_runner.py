@@ -738,6 +738,7 @@ def run_diag(
                     hook=hook,
                     boots=dict(plan.retest_boots),
                     around_reset=aer_reset,
+                    gddr_mbytes=gddr_mbytes,
                 )
                 # In round order: normalize_health_report() judges the run on the last.
                 for snap_phase in snap_phases:

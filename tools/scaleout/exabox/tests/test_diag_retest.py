@@ -52,6 +52,7 @@ class TestRetest(unittest.TestCase):
         reset_statuses=(),
         failing=(),
         around_reset=lambda reset: reset(),
+        gddr_mbytes=None,
     ):
         """reset_statuses: per round, overriding reset_status. failing: (test, suffix) pairs whose rerun fails."""
         phase = Phase(name="retest")
@@ -63,7 +64,7 @@ class TestRetest(unittest.TestCase):
             status = reset_statuses[k - 1] if k <= len(reset_statuses) else reset_status
             ph.add(Check(name=f"reset_1_{plan[0].lstrip('-')}", status=status))
 
-        def fake_tests(tt_metal, test_names, ph, dry, logs_dir, name_suffix=""):
+        def fake_tests(tt_metal, test_names, ph, dry, logs_dir, name_suffix="", gddr_mbytes=None):
             for t in test_names:
                 ph.add(Check(name=f"{t}{name_suffix}", status=FAIL if (t, name_suffix) in failing else PASS))
 
@@ -96,6 +97,7 @@ class TestRetest(unittest.TestCase):
                 self.logs / "snap.json",
                 boots=boots,
                 around_reset=around_reset,
+                gddr_mbytes=gddr_mbytes,
             )
         return phase, snaps, reset, tests
 
@@ -112,6 +114,11 @@ class TestRetest(unittest.TestCase):
         self.assertEqual(snaps[0].status, PASS)
         ok = next(c for c in phase.checks if c.name == "retest_reset_ok")
         self.assertEqual(ok.status, PASS)
+
+    def test_gddr_mbytes_reaches_the_reruns(self):
+        _, _, _, tests = self._run(first_run(gddr_act_c3=PASS, gddr_act_all=PASS), gddr_mbytes=256)
+        tests.assert_called_once()
+        self.assertEqual(tests.call_args.kwargs["gddr_mbytes"], 256)
 
     def test_around_reset_wraps_every_round_reset(self):
         resets_seen = []
