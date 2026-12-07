@@ -139,8 +139,47 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     uint32_t num_batches_per_core = num_batches > num_shards_r ? num_batches / num_shards_r : 1;
     uint32_t num_groups_per_core = num_groups > num_shards_c ? num_groups / num_shards_c : 1;
 
+    // Groups that straddle channel cores (#40280): a channel core whose edges are not group edges. Each
+    // core takes its channels as segments (see GroupNormSplitLayout); a group cut by a core edge is
+    // reduced in two parts and the two column senders swap their gathered partials. These layouts were
+    // rejected before, so every other layout keeps the code path it had.
+    const bool split_groups = groupnorm_sharded_splits_groups(W, per_core_N, num_groups, is_height_sharding);
+    GroupNormSplitLayout split_layout;
+    if (split_groups) {
+        TT_FATAL(
+            !use_welford,
+            "group_norm: groups that span channel cores (num_groups={}, {} channels per core) are not supported with "
+            "use_welford=True yet; use use_welford=False",
+            num_groups,
+            per_core_N);
+        TT_FATAL(
+            shard_orientation == ShardOrientation::ROW_MAJOR,
+            "group_norm: groups that span channel cores need a ROW_MAJOR shard orientation");
+        TT_FATAL(
+            a.logical_shape()[3] == W,
+            "group_norm: groups that span channel cores need a tile-aligned channel count (C={}, padded {})",
+            a.logical_shape()[3],
+            W);
+        TT_FATAL(
+            !input_mask.has_value(),
+            "group_norm: groups that span channel cores need input_mask=None; the kernel builds the masks");
+        // The neighbour swap runs in the sender's gather loop, which only exists when a batch spans 2+ row cores.
+        // With one, compute uses the core's own partial as the statistic and a shared group would miss its other half.
+        TT_FATAL(
+            num_cores_per_batch > 1,
+            "group_norm: groups that span channel cores need at least 2 cores per batch along the height ({} row "
+            "cores for {} batches)",
+            num_shards_r,
+            num_batches);
+        split_layout =
+            make_groupnorm_split_layout(num_shards_c, per_core_N, num_datum_row_per_group, num_groups, tile_width);
+        num_groups_per_core = split_layout.segments[0].size();
+        num_cores_per_group = 1;  // every channel core is its own reduction column
+        TT_FATAL(per_core_Nt <= 32, "group_norm: at most 32 tiles per core when groups span channel cores");
+    }
+
     TT_FATAL(
-        per_core_N % num_datum_row_per_group == 0,
+        split_groups || per_core_N % num_datum_row_per_group == 0,
         "per_core_N ({}) must be divisible by num_datum_row_per_group ({})",
         per_core_N,
         num_datum_row_per_group);
@@ -201,18 +240,20 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
             num_shards_r,
             num_batches);
     }
-    if (num_groups >= num_shards_c) {
-        TT_FATAL(
-            num_groups % num_shards_c == 0,
-            "num_groups ({}) must be divisible by number of cores in a full row ({})",
-            num_groups,
-            num_shards_c);
-    } else {
-        TT_FATAL(
-            num_shards_c % num_groups == 0,
-            "number of cores in a full row ({}) must be divisible by num_groups ({})",
-            num_shards_c,
-            num_groups);
+    if (!split_groups) {  // split layouts are checked by make_groupnorm_split_layout
+        if (num_groups >= num_shards_c) {
+            TT_FATAL(
+                num_groups % num_shards_c == 0,
+                "num_groups ({}) must be divisible by number of cores in a full row ({})",
+                num_groups,
+                num_shards_c);
+        } else {
+            TT_FATAL(
+                num_shards_c % num_groups == 0,
+                "number of cores in a full row ({}) must be divisible by num_groups ({})",
+                num_shards_c,
+                num_groups);
+        }
     }
 
     TT_FATAL(
@@ -226,6 +267,10 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         get_compute_kernel_config_args(a.device()->arch(), compute_kernel_config);
     uint32_t num_rows_per_batch_per_core = per_core_M / num_batches_per_core;
     auto [block_wt, num_groups_per_reset] = find_max_tile_span(per_core_N, group_size);
+    if (split_groups) {
+        // The widest segment. compute_sharded_gn_static_cb_sizes builds the same layout and sizes the CBs for it.
+        block_wt = split_layout.block_width_tiles;
+    }
     uint32_t block_ht = per_core_Mt / num_batches_per_core;
     // FullBlock consumers must use the same physical block size as the dataflow kernels.
     // FP32 DEST has room for four tiles under half sync; do not let the chain shrink it.
@@ -261,7 +306,7 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         per_core_M,
         num_batches_per_core);
     TT_FATAL(W % num_groups == 0, "tensor width ({}) must be divisible by num_groups ({})", W, num_groups);
-    if (shard_orientation == ShardOrientation::ROW_MAJOR && num_groups_per_core == 1) {
+    if (!split_groups && shard_orientation == ShardOrientation::ROW_MAJOR && num_groups_per_core == 1) {
         TT_FATAL(
             num_cores_c % num_groups == 0,
             "for RM shard, when each group is split across cores, num_cores_c ({}) must be divisible by num_groups "
@@ -417,7 +462,8 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     uint32_t core_index_offset = 0;
     for (uint32_t i = 0; i < num_batches / num_batches_per_core; ++i) {
         uint32_t core_index = core_index_offset;
-        for (uint32_t j = 0; j < num_groups / num_groups_per_core; ++j) {
+        const uint32_t num_sender_cols = split_groups ? num_shards_c : num_groups / num_groups_per_core;
+        for (uint32_t j = 0; j < num_sender_cols; ++j) {
             mcast_sender_core_ranges.insert(CoreRange(core_coords[core_index]));
             core_index += num_cores_per_group;
             core_index_offset += num_cores_per_batch * num_cores_per_group;
@@ -488,9 +534,21 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         .core_type = tt::CoreType::WORKER,
         .core_ranges = all_cores,
         .initial_value = 0});
+    // Split groups: count of partial sets received from the left / right column sender (never reset).
+    constexpr uint32_t split_from_left_semaphore_id = 2;
+    constexpr uint32_t split_from_right_semaphore_id = 3;
+    if (split_groups) {
+        for (uint32_t id : {split_from_left_semaphore_id, split_from_right_semaphore_id}) {
+            desc.semaphores.push_back(SemaphoreDescriptor{
+                .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+        }
+    }
     // reader defines
     std::map<std::string, std::string> reader_mcast_sender_defines;
     std::map<std::string, std::string> reader_mcast_receiver_defines;
+    if (split_groups) {
+        reader_mcast_sender_defines["GN_SPLIT_GROUPS"] = "1";
+    }
     if (gamma.has_value()) {
         reader_mcast_sender_defines["FUSE_GAMMA"] = "1";
         reader_mcast_receiver_defines["FUSE_GAMMA"] = "1";
@@ -563,6 +621,13 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         .processor = DataMovementProcessor::RISCV_0,
         .noc = reader_noc,
     };
+    if (split_groups) {
+        reader_mcast_sender_desc.named_compile_time_args = {
+            {"split_from_left_sem_id", split_from_left_semaphore_id},
+            {"split_from_right_sem_id", split_from_right_semaphore_id},
+            {"split_segments_per_batch", num_groups_per_core},
+        };
+    }
 
     // reader receiver kernel (only when mcast is in use)
     KernelDescriptor reader_mcast_receiver_desc;
@@ -609,6 +674,14 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     if (synth_neg_mask) {
         writer_defines["NEGATIVE_MASK_SYNTHESIZE"] = "1";
     }
+    if (split_groups) {
+        TT_FATAL(
+            !pad.active, "group_norm: groups that span channel cores need a tile-aligned H*W (multiple of 32 rows)");
+        TT_FATAL(
+            !negative_mask.has_value(),
+            "group_norm: groups that span channel cores need negative_mask=None; the kernel builds the masks");
+        writer_defines["GN_SPLIT_GROUPS"] = "1";
+    }
     // writer compile time args
     std::vector<uint32_t> writer_mcast_sender_compile_time_args = {
         1,
@@ -631,9 +704,13 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     } else {
         writer_mcast_sender_compile_time_args.push_back(tile_hw * datum_size_bytes);
     }
+    // Split groups use the sum form: the local scaler divides by the whole batch's count (all row
+    // cores of the column) and the global combine is a plain sum, so unequal segments weigh right.
     writer_mcast_sender_compile_time_args.push_back(
-        num_rows_per_batch_per_core * num_datum_row_per_group);                                  // reduce_factor_w
-    writer_mcast_sender_compile_time_args.push_back(num_cores_per_batch * num_cores_per_group);  // reduce_factor_c
+        split_groups ? num_rows_per_batch_per_core * num_cores_per_batch * num_datum_row_per_group
+                     : num_rows_per_batch_per_core * num_datum_row_per_group);  // reduce_factor_w
+    writer_mcast_sender_compile_time_args.push_back(
+        split_groups ? 1u : num_cores_per_batch * num_cores_per_group);  // reduce_factor_c
 
     // Append TensorAccessorArgs for sharded writer kernel
     tt::tt_metal::TensorAccessorArgs(gamma.has_value() ? gamma.value().buffer() : nullptr)
@@ -684,6 +761,9 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     }
     if (negative_mask.has_value() || synth_neg_mask) {
         eltwise_binary_defines["FUSE_NEGATIVE_MASK"] = "1";
+    }
+    if (split_groups) {
+        eltwise_binary_defines["GN_SPLIT_GROUPS"] = "1";
     }
     // compute kernel compile time args
     std::vector<uint32_t> mcast_sender_compute_compile_time_args = {
@@ -1133,6 +1213,26 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         });
     }
 
+    // Split groups: neighbour-slot area on each column sender. Layout:
+    // [from left: mean | var][from right: mean | var], each 2 * num_cores_per_mcast_group slots.
+    if (split_groups) {
+        const uint32_t split_nbr_bytes = 4 * 2 * num_cores_per_mcast_group * 16;  // 16 = slot pitch
+        TT_FATAL(
+            split_nbr_bytes <= static_cb.split_nbr_CB_size,
+            "group_norm: {} cores per column is too many for the neighbour slots of groups that span channel cores",
+            num_cores_per_mcast_group);
+        constexpr uint32_t split_nbr_cb_index = tt::CBIndex::c_24;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = static_cb.split_nbr_CB_size,  // counted in GroupNormShardedStaticCbSizes::total
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(split_nbr_cb_index),
+                .data_format = cb_data_format,
+                .page_size = single_tile_size,
+            }}},
+        });
+    }
+
     // ex_global
     constexpr uint32_t ex_cb_index = tt::CBIndex::c_9;
     constexpr uint32_t ex_global_cb_index = tt::CBIndex::c_15;
@@ -1237,8 +1337,21 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     log_debug(tt::LogOp, "num_cores_per_batch: {}", num_cores_per_batch);
     log_debug(tt::LogOp, "num_cores_per_group: {}", num_cores_per_group);
 
+    // mcast_groups are built column by column (core_coords2D), one group per batch slice within a column, so
+    // for split groups group k is channel core k / groups_per_col, and the neighbour column's group for the
+    // same batch slice is k +- groups_per_col.
+    const uint32_t split_groups_per_col = split_groups ? mcast_groups.size() / num_shards_c : 1;
+    TT_FATAL(
+        !split_groups || split_groups_per_col * num_shards_c == mcast_groups.size(),
+        "group_norm: unexpected multicast group layout for groups that span channel cores");
+    uint32_t mcast_group_index = 0;
     for (auto group : mcast_groups) {
+        const uint32_t split_k = mcast_group_index++;
+        const uint32_t split_col = split_k / split_groups_per_col;
         bool rectangle_grid = is_rectangle_grid(group);
+        TT_FATAL(
+            !split_groups || rectangle_grid,
+            "group_norm: groups that span channel cores need each reduction column to be a rectangle of cores");
 
         for (size_t j = 0; j < group.size(); ++j) {
             CoreCoord core = group[j];
@@ -1339,6 +1452,29 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
                     mcast_noc_xy.push_back(coord.y);
                 }
                 mcast_sender_args.insert(mcast_sender_args.end(), mcast_noc_xy.begin(), mcast_noc_xy.end());
+                if (split_groups) {
+                    // [7 + 2 * cores]: step of the segment shared with the left / right column (or none),
+                    // left sender noc x/y, right sender noc x/y. The kernel reads them at that fixed offset, which
+                    // holds only for a rectangular column (7 base args + the cores' noc x/y, no first/last
+                    // sub-groups); split layouts require rectangle_grid above.
+                    const uint32_t left_step = split_layout.left_share_step[split_col];
+                    const uint32_t right_step = split_layout.right_share_step[split_col];
+                    const CoreCoord self_noc = device->worker_core_from_logical_core(core);
+                    const CoreCoord left_noc = left_step != kGroupNormNoShare
+                                                   ? device->worker_core_from_logical_core(
+                                                         mcast_groups[split_k - split_groups_per_col].front())
+                                                   : self_noc;
+                    const CoreCoord right_noc = right_step != kGroupNormNoShare
+                                                    ? device->worker_core_from_logical_core(
+                                                          mcast_groups[split_k + split_groups_per_col].front())
+                                                    : self_noc;
+                    mcast_sender_args.push_back(left_step);
+                    mcast_sender_args.push_back(right_step);
+                    mcast_sender_args.push_back(left_noc.x);
+                    mcast_sender_args.push_back(left_noc.y);
+                    mcast_sender_args.push_back(right_noc.x);
+                    mcast_sender_args.push_back(right_noc.y);
+                }
                 reader_mcast_sender_desc.runtime_args.emplace_back(core, std::move(mcast_sender_args));
 
             } else {  // mcast receiver
@@ -1362,8 +1498,9 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         // fast axis, so dividing by the number of N-shards recovers the M index.
         const uint32_t m_index = core_index / num_shards_c;
         tt::tt_metal::KernelDescriptor::RTArgList writer_mcast_sender_args;
-        // 8 base args plus the two #50682 pad-correction args pushed unconditionally below.
-        writer_mcast_sender_args.reserve(10);
+        // 8 base args plus the two #50682 pad-correction args pushed unconditionally below, then (split groups
+        // only) 2 per segment.
+        writer_mcast_sender_args.reserve(10 + (split_groups ? 2 * num_groups_per_core : 0));
         writer_mcast_sender_args.push_back(eps_u);
         if (gamma.has_value()) {
             writer_mcast_sender_args.push_back(gamma.value().buffer());
@@ -1395,6 +1532,22 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
         // rowvalid tile all-ones.
         const bool owns_pad_tile = pad.active && group_norm_core_owns_pad_tile(m_index, num_cores_per_batch);
         writer_mcast_sender_args.push_back(owns_pad_tile ? pad.rows_in_last_tile : tile_height);
+        if (split_groups) {
+            // [10 + 2 * s]: segment s start (core-local channel), width. Same table goes to compute at [2 * s].
+            std::vector<uint32_t> seg_args;
+            for (const auto& seg : split_layout.segments[core_index % num_shards_c]) {
+                seg_args.push_back(seg.start);
+                seg_args.push_back(seg.width);
+            }
+            for (uint32_t v : seg_args) {
+                writer_mcast_sender_args.push_back(v);
+            }
+            if (mcast_sender_core_ranges.contains(CoreRange(core))) {
+                compute_sender_desc.runtime_args.emplace_back(core, seg_args);
+            } else {
+                compute_receiver_desc.runtime_args.emplace_back(core, seg_args);
+            }
+        }
         writer_desc.emplace_runtime_args(core, writer_mcast_sender_args);
 
         if (gamma.has_value()) {
