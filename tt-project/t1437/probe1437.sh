@@ -21,6 +21,13 @@ if [ "${1:-render}" = final ]; then
   [ "$t" = 1 ] || { echo "t1437: the watcher is gone without FINAL or WAKE (detach check $t)"; exit 0; }
   seen=$(cat "$S/box.seen" 2>/dev/null || echo 0); now=$(date +%s)
   [ $((now - seen)) -lt 6000 ] || { echo "t1437: the watcher has not seen $BOX for $(( (now - seen) / 60 )) minutes"; exit 0; }
+  # stall: the newest forward row or result the watcher copied from the box is older than 125 minutes (a forward takes
+  # 70, the last piece also decodes): the driver may have died without a FAILED row. Named, not read as running.
+  last=$(cat "$S/rows.txt" "$S/results.txt" 2>/dev/null | grep -o '^20[0-9-]*T[0-9:]*Z' | sort | tail -n 1)
+  if [ -n "$last" ]; then
+    lt=$(date -u -d "$last" +%s 2>/dev/null || echo "$now")
+    [ $((now - lt)) -lt 7500 ] || { echo "t1437: no new forward or result from $BOX for $(( (now - lt) / 60 )) minutes (a forward takes 70): stalled or dead"; exit 0; }
+  fi
   echo "$W (watcher of run 5246: encode, copy, rows)"; exit 1
 fi
 r=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 "$BOX" 'B=/home/smarton/fasth3-ref1437; p=$(cat $B/job/driver.pid 2>/dev/null); a=gone; [ -n "$p" ] && grep -qa bf1437 /proc/$p/cmdline 2>/dev/null && a=alive; e=$(grep -c -E " (DONE|FAILED|YIELD) " $B/results.txt 2>/dev/null); f=$(ls $B/ref/mystic-s44 2>/dev/null | grep -c -- "-fwd-[0-9]*\.json$"); echo "driver=$a ended=${e:-0} forwards=$f"' 2> /dev/null | head -c 200)

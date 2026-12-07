@@ -16,6 +16,9 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
 - Started 06:50. Forwards 1 and 2 kept (4,165.6 s and 4,167.6 s; pieces about 4,181 s), forward 2 ended 09:10.
   Estimate: forward 8 ends about 16:15, clip on blx04 about 16:45; conservative 18:00.
 - Look: `bash tt-project/t1437/bfstat1437.sh`; wait probe: `bash tt-project/t1437/probe1437.sh render`.
+- Run 5258 (10:12): render alive (driver pid alive, forward 3 running since 09:10, 26 threads); watcher alive, saw the box
+  at 10:10. `probe1437.sh final` now also ends the wait when no forward row or result came for 125 minutes
+  (a forward takes 70): a driver that died without a FAILED row is named, not read as running.
 
 ## Device twins on blx04, cells dev-S-s44 and dev-O-s44: RENDERED, EXPORTED, READ BY EYE, ROWS POSTED (09:32)
 - dev-S-s44: label mys, job 563, Euler, serving's base matmul (AGMM balanced, FF_UP lofi, SDPA lofi, QKV hifi2).
