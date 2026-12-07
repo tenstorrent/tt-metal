@@ -286,17 +286,24 @@ _UINT_COMP_OPS = [
 
 
 def _extra_slice_run(
-    perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
+    perf_report,
+    formats,
+    mathop,
+    dest_acc,
+    unpack_to_dest,
+    input_dimensions,
+    approx_mode=ApproximationMode.No,
+    clamp_negative=False,
 ):
     eltwise_unary_sfpu(
         formats=formats,
         dest_acc=dest_acc,
-        approx_mode=ApproximationMode.No,
+        approx_mode=approx_mode,
         mathop=mathop,
         fast_mode=FastMode.No,
         input_dimensions=input_dimensions,
         dest_sync=DestSync.Half,
-        clamp_negative=False,
+        clamp_negative=clamp_negative,
         unpack_to_dest=unpack_to_dest,
         is_perf=True,
         perf_report=perf_report,
@@ -406,4 +413,31 @@ def test_perf_eltwise_unary_sfpu_erfinv_fp32(
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     _extra_slice_run(
         perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
+    )
+
+
+# clamp_negative changes the Exp and ExpWithBase kernels only with approx_mode=Yes
+# (sfpu_operations.h: `OPERATION == exponential && APPROX_MODE && CLAMP_NEGATIVE`),
+# and the main sweep builds them with clamp_negative=False. This slice measures the
+# approximate exponential with the clamp, as production calls it.
+@pytest.mark.perf
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.Exp, MathOperation.ExpWithBase],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=_EXTRA_SLICE_DIMS,
+)
+def test_perf_eltwise_unary_sfpu_exp_clamp_negative(
+    perf_report, formats, mathop, dest_acc, input_dimensions
+):
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc,
+        False,
+        input_dimensions,
+        approx_mode=ApproximationMode.Yes,
+        clamp_negative=True,
     )
