@@ -1697,3 +1697,26 @@ def test_reshape_host_tile_sharded_readback(device, op_name, readback):
     assert output.memory_config().is_sharded()
     assert_exact(torch_input.reshape(new_shape), ttnn.to_torch(output))
     assert_exact(torch_input.reshape(new_shape), ttnn.to_torch(ttnn.to_device(output, device)))
+
+
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+def test_reshape_host_tile_sharded_readback_chained(device, op_name):
+    """A sharded readback relabelled to a smaller logical shape inside its padded shape keeps its shard spec, which no
+    longer fits the standard padding of the smaller shape. Reshaping it again still re-tiles it."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [64, 32], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    torch_input = torch.randn((64, 64), dtype=torch.bfloat16)
+    host_input = ttnn.from_device(
+        ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    )
+    relabelled = _HOST_RESHAPE_OPS[op_name](host_input, ttnn.Shape([32, 64]), ttnn.Shape([64, 64]))
+    assert relabelled.memory_config().is_sharded()
+
+    output = _HOST_RESHAPE_OPS[op_name](relabelled, (64, 32))
+
+    assert list(output.shape) == [64, 32]
+    assert_exact(torch_input[:32].reshape(64, 32), ttnn.to_torch(output))
