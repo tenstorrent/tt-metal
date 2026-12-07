@@ -24,7 +24,9 @@ says what it rests on.
 - **The full-layer table (claim a) is not measured at the planned n ≥ 3** (round 1 only; rounds 2–3 follow in a
   separate commit). In round 1, one cell reproduces: K3.1 L11 256K traced, −104 µs ours against −103 µs his, with
   ranges apart. Two cells have the opposite sign at the 40 µs traced threshold: K3.1 L31 512K traced and GLM 256K
-  traced, ±41 µs, n=1. No cell contradicts the owner clearly beyond the stated spread (40 µs traced, 126 µs untraced).
+  traced, ±41 µs, n=1. One cell contradicts him beyond the spread: GLM 128K untraced, +301 µs against his −57
+  (n=1), more than twice the 126 µs untraced threshold. It is likely an outlier: the PR's traced time on the same case
+  is −57 µs, and the first round-2 PR run gives 3.040 ms untraced against round 1's 3.446. Rounds 2–3 settle it.
 - **Follow-ups, on the owner's prompt** (one prompt, see Not validated):
   - .19 (BS 10): close. BS 10 is clearly better than 11 on the 3 GLM cases; BS 7–8 were not tested.
   - .13 (ring 8): close. K3.1 now stages by default, and staged ring 4 is no better than 8. Ring 3 and the unstaged
@@ -206,8 +208,10 @@ his.
 
 - One cell reproduces: K3.1 L11 256K traced (−104 µs ours against −103 µs his, n=2, ranges apart).
 - Two cells have the opposite sign at the 40 µs traced threshold: K3.1 L31 512K traced (+41 µs against −105) and
-  GLM 256K traced (−41 µs against +17), both n=1. No cell contradicts the owner clearly beyond the stated spread
-  (40 µs traced, 126 µs untraced).
+  GLM 256K traced (−41 µs against +17), both n=1.
+- One cell contradicts him beyond the spread: GLM 128K untraced, +301 µs against −57 (n=1), more than twice the
+  126 µs untraced threshold. It is likely an outlier: the same case's traced Δ is −57 µs, and the first round-2 PR run
+  gives 3.040 ms untraced against round 1's 3.446. Rounds 2–3 settle it.
 - Rounds 2–3 of the two table jobs (4 lock acquisitions, about 17 lock-minutes) are running; their result replaces this
   table in a separate commit.
 
