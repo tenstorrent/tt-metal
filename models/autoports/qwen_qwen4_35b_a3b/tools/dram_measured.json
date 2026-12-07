@@ -66,5 +66,29 @@
   "steady_bytes": 31567787008,
   "tag": "prefill",
   "total_bytes": 33910295552
+ },
+ "8@262144": {
+  "async_read": true,
+  "buckets": [
+   1,
+   2,
+   4,
+   8
+  ],
+  "commit": "461d26f04ec",
+  "kv_bytes_per_token": 10880,
+  "max_model_len": 262144,
+  "min_free_bytes": 1894837248,
+  "min_largest_free_bytes": 1805763584,
+  "note": "pool as sized with prefix caching (align: extra state blocks) and buckets {1,2,4,8} (0.06 GB) already taken out; a server sized from this entry subtracts both again (conservative)",
+  "num_vblocks": 568,
+  "peak_alloc_bytes": 32053858304,
+  "pool_tokens": 573440,
+  "prefix_caching": true,
+  "samples": 440496,
+  "source": "bk_agentic8_20261207T1623",
+  "steady_bytes": 30098542592,
+  "tag": "prefill",
+  "total_bytes": 33948695552
  }
 }
