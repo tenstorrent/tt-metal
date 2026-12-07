@@ -8,6 +8,7 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/global_semaphore.hpp"
 
@@ -97,6 +98,27 @@ Fabric1DRoute fabric_1d_routing(
     }
     const auto next_fabric_id = get_neighbor_id(line_is_forward, MeshCoordinate::BoundaryMode::NONE);
     return {line_hops, !line_is_forward, next_fabric_id};
+}
+
+// Same resolution as legacy append_fabric_connection_rt_args (tt_metal/fabric/fabric.cpp): on a 1D fabric, the first
+// direction, in the order N, S, E, W, Z, in which the peer is an immediate neighbour.
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return tt::tt_metal::experimental::Fabric2DTargets{peer};
+    }
+    for (const auto direction :
+         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
+        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+        const auto it = neighbours.find(*peer.mesh_id);
+        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+            return tt::tt_metal::experimental::Fabric1DTargets{direction};
+        }
+    }
+    TT_THROW("Could not find any forwarding direction from {} to {}", self, peer);
 }
 }  // namespace detail
 

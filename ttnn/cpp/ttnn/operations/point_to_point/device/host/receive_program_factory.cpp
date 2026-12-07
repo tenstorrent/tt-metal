@@ -5,7 +5,6 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -29,27 +28,6 @@ const tt::tt_metal::TensorParamName RECEIVE_INTERMEDIATE{"intermediate"};
 const tt::tt_metal::TensorParamName RECEIVE_OUTPUT{"output"};
 
 const tt::tt_metal::GlobalSemaphoreParamName RECEIVE_HANDSHAKE{"handshake"};
-
-// Same resolution as legacy append_fabric_connection_rt_args (tt_metal/fabric/fabric.cpp): on a 1D fabric, the first
-// direction, in the order N, S, E, W, Z, in which the peer is an immediate neighbour.
-tt::tt_metal::experimental::FabricTargets fabric_target(
-    const tt::tt_metal::distributed::MeshDevice& mesh_device,
-    tt::tt_fabric::FabricNodeId self,
-    tt::tt_fabric::FabricNodeId peer) {
-    using tt::tt_fabric::RoutingDirection;
-    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
-        return tt::tt_metal::experimental::Fabric2DTargets{peer};
-    }
-    for (const auto direction :
-         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
-        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
-        const auto it = neighbours.find(*peer.mesh_id);
-        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
-            return tt::tt_metal::experimental::Fabric1DTargets{direction};
-        }
-    }
-    TT_THROW("Could not find any forwarding direction from {} to {}", self, peer);
-}
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
@@ -282,7 +260,7 @@ ttnn::device_operation::ProgramArtifacts receive_program_factory(
     const char* fabric_side = sender_is_forward ? "forward" : "backward";
     spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
         .unique_id = tt::tt_metal::experimental::FabricConnectionsSpecName{fabric_side},
-        .targets = fabric_target(*mesh_device, this_fabric_id, next_fabric_id),
+        .targets = detail::fabric_target(*mesh_device, this_fabric_id, next_fabric_id),
         .links = std::move(fabric_links),
     });
     reader.advanced_options.fabric_connection_bindings.push_back(tt::tt_metal::experimental::FabricConnectionBinding{

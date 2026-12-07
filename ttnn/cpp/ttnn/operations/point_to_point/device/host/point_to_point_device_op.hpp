@@ -102,6 +102,14 @@ Fabric1DRoute fabric_1d_routing(
     const MeshCoordinate& receiver_coord,
     ::ttnn::ccl::Topology topology);
 
+// The fabric connection target for a peer: the peer itself on a 2D fabric; on a 1D fabric, the first direction, in
+// the order N, S, E, W, Z, in which the peer is an immediate neighbour (the resolution legacy
+// append_fabric_connection_rt_args used).
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer);
+
 }  // namespace detail
 
 ttnn::device_operation::ProgramArtifacts send_program_factory(
