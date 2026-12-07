@@ -195,6 +195,7 @@ template <
 inline void _llk_pack_untilize_init_(
     const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_init_", tensor_shape);
     static_assert(block_ct_dim <= (dense ? 16 : 8), "block_ct_dim must be <= 8 when not dense, <= 16 when dense");
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
@@ -203,7 +204,6 @@ inline void _llk_pack_untilize_init_(
     const std::uint32_t num_faces  = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(!dense || (num_faces == 2), "num_faces must be 2 when dense");
-    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_init_", tensor_shape);
 
     if constexpr (narrow_row)
     {
@@ -280,6 +280,7 @@ template <
 inline void _llk_pack_untilize_(
     const std::uint32_t address, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t tile_dst_rt_offset = 0)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_", tensor_shape);
     static_assert(block_ct_dim <= (dense ? 16 : 8), "block_ct_dim must be <= 8 when not dense, <= 16 when dense");
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
@@ -287,7 +288,6 @@ inline void _llk_pack_untilize_(
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(!dense || (num_faces == 2), "num_faces must be 2 when dense");
-    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_", tensor_shape);
 
     /*
     full_ct_dim represents the number of input tiles.
