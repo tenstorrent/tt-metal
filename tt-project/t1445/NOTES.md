@@ -192,3 +192,43 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
 - Scoring: `fasth3-score` has no Beanfield route yet (follow-up filed in result.json of run 5307). Before the next
   list (`score1445b`), run `grep -c -i beanfield tt-project/harness/bin/fasth3-score`; never build a route of my own.
 - The wake bound is 16:10 PST; o569 progress was recorded at 14:17 PST (next due by 16:17 PST).
+
+## State at 14:50 PST 12-07 (run 5329): READ THIS FIRST, it replaces the "Next wake" sections above
+What the 14:25 PST update changed (acked):
+- Port arms now run on the head that is to land, 10155687b2b4 (task 1456, branch ttp/t1456-flash-land). No second build:
+  the land head differs from my built commit 8dd303a1d6d0 only in Python files, so /home/smarton/fasth3/data/t1445/port/build
+  serves the tree copy port/tree-10155687b2b4 (runp1445.sh check passed for both arms). Old sequencer seq1445d stopped,
+  old-head job 677 cancelled.
+- Task 1456's blx04 job (675, label flashx2, ran from 14:39 PST) renders arm S (stream request s44, tracking shot
+  s44/42/43) and arm O (stream request s44) on the land head. `adopt1445.sh` reflink-copies its finished row clips into
+  my own out/flashs56 and out/flasho56 (names flashS-/flashO-<token>; only clips whose record names the land head; the
+  record keeps `adopted_from`). Seconds in adopted records are task 1456's job, not mine: name them so or leave them out.
+- Sequencer `seq1445e.sh` (detached from run 5329 as seq1445e; log and rc in tt-project/state/runs/5329/):
+  1. watcher: when tt-project/state/runs/5317/chain1456.rc exists, adopt + `post1445.sh flashs56 flasho56`
+     -> /home/smarton/fasth3/data/t1445/post-s56.rc (.out beside it);
+  2. chain flashS3 (label flashs3; blx04 job 681 submitted 14:37 PST): 4 s twins s44, s42 and stream request s42, s43
+     (optional: 10 s start picture s44) -> post-s3.rc; then chain flashS4 only for tracking shots task 1456 left out;
+  3. chain flashO3 (label flasho3): 4 s twins s44, s42, tracking shot s44 (optional: stream request s42, s43; s44 too
+     when task 1456's is missing) -> final post over all port labels -> post-o3.rc; then seq1445e.rc.
+- Cap: T1445_CAP 24 jobs over all `.ran` files (5 used before job 681).
+
+Seed-42 split for task 1446 (posted 14:45 PST as note `ROWS flash twin s42 split`):
+- Arm A's 4 s twin on seed 42 has a camera sway that the CPU reference from the same noise does not have: whole-window
+  shift against frame 0 up to 4.8 px (sign and leaves windows move together), reference 0.01 px, arm A twin s44 0.01 px,
+  arm A 10 s stream clip s42 0.01 px. The sign is as sharp on both. method.py flicker on the 4 s twins: s42 1.61/1.10,
+  s43 0.15/0.14, s44 0.14/0.12. Files: /home/smarton/fasth3/data/t1445/scratch/twin/ (shift.py, series.py,
+  cropsheet.py, shift-A-ref.jsonl, series-A-ref.jsonl, text-s42-A-ref.jpg, method-A-n107-s4?.json).
+- Still owed to task 1446: the same shift row on the 4 s twins of arms S and O on seed 42 (flashS3 / flashO3):
+  `fasth3-cpu python_env/bin/python -I scratch/twin/shift.py <clip.mp4>` and method.py on the same clips.
+
+## Next wake (probe: tt-project/t1445/wake1445.sh; markers under /home/smarton/fasth3/data/t1445/wake/)
+- post-s56.rc there, no wake/seen-posts56: read arm S tracking shots s44/42/43 first (scratch/look3.py, top.py,
+  hitchsheet.py on out/flashs56/frames/flashS-mos-n243-f6-t-s4?.yuv; limit 1.61, served 1.29, arm A 1.94/1.84/1.59), look
+  at the sheets, then post `ROWS flash-port hitch` (does the once-a-second hitch stay on ltx-rt's decode?). Touch the marker.
+- post-s3.rc there, no wake/seen-posts3: arm S stream seeds 42/43 against served by RULE.txt, twins (shift row for
+  task 1446), start the VBench list for S against served (fasth3-score --list; check its Beanfield route first:
+  `grep -c -i beanfield tt-project/harness/bin/fasth3-score`). Touch the marker.
+- tt-project/state/runs/5329/seq1445e.rc there, no wake/seen-seqe: arm O against A, swim S against O, fourway-4s
+  (A | O | S | task 1446's CPU clip, 107 frames, seed 44), `ROWS flash port`, `ROWS flash verdict`, o569 receipt.
+- Time bound /home/smarton/fasth3/data/t1445/wake/bound (16:33 PST): o569 progress is due every 2 h (last 14:45 PST).
+- A failed job: last 20 log lines and the first error line before any cause is named.
