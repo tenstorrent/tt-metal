@@ -146,7 +146,7 @@ inline std::vector<uint32_t> transpose_tile_ranges(
             const uint32_t q = qs[i];
             if (o[2] == o[3]) {  // still in the first run
                 if (q == o[1]) {
-                    o[1] = q + 1U;
+                    o[1] = o[2] = o[3] = q + 1U;  // the empty second range stays at the first's end
                 } else {
                     o[2] = q, o[3] = q + 1U;
                 }

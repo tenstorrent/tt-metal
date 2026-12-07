@@ -13,6 +13,7 @@
 #include "core/compute_kernel_config.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/operations.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
@@ -1779,6 +1780,32 @@ TEST_F(SDPABackwardTest, KeyTileRangesMatchFullMaskAndReassignOnCacheHit) {
     }
 }
 
+TEST(SDPAKeyTileRanges, TransposeKeepsEmptySecondRangeOrdered) {
+    using namespace ttml::metal;
+    // Query tiles 0-3 all visit key tile 0 (one contiguous run); query tiles 0 and 2 visit key tile 1 (two runs).
+    const std::vector<uint32_t> q_ranges = {
+        0U,
+        2U,
+        2U,
+        2U,  // q0 -> k0, k1
+        0U,
+        1U,
+        1U,
+        1U,  // q1 -> k0
+        0U,
+        2U,
+        2U,
+        2U,  // q2 -> k0, k1
+        0U,
+        1U,
+        1U,
+        1U,  // q3 -> k0
+    };
+    const auto kv_ranges = transpose_tile_ranges(q_ranges, /*q_tiles=*/4U, /*k_tiles=*/2U);
+    EXPECT_EQ(kv_ranges, (std::vector<uint32_t>{0U, 4U, 4U, 4U, 0U, 1U, 2U, 3U}));
+    EXPECT_NO_THROW(validate_tile_ranges(kv_ranges, /*num_rows=*/2U, /*max_tiles=*/4U, "transpose_tile_ranges"));
+}
+
 TEST_F(SDPABackwardTest, Validation_KeyTileRangesRejectsMalformedSpans) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
@@ -1799,7 +1826,7 @@ TEST_F(SDPABackwardTest, Validation_KeyTileRangesRejectsMalformedSpans) {
         ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 32U}, 0.0F, 1.0F, 5U),
         device);
     const auto u_scaler = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
-        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 32U}, 0.0F, 1.0F, 6U),
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, 64U, 32U}, 0.0F, 1.0F, 6U),
         device);
 
     const std::array<std::vector<uint32_t>, 3> bad_q_ranges = {{
@@ -1832,6 +1859,20 @@ TEST_F(SDPABackwardTest, Validation_KeyTileRangesRejectsMalformedSpans) {
         {1U, 0U, 1U, 1U, 0U, 1U, 1U, 1U},  // reversed span
         {0U, 0U, 0U, 0U, 0U, 1U, 1U, 1U},  // both spans empty
     }};
+    // Valid ranges pass, so each malformed case below throws on its ranges alone.
+    EXPECT_NO_THROW(ttnn::prim::ttml_sdpa_kv_bw(
+        q,
+        q,
+        k,
+        v,
+        metal::AttentionMaskType::Arbitrary,
+        mask,
+        interm,
+        u_scaler,
+        0.0F,
+        std::nullopt,
+        std::nullopt,
+        std::vector<uint32_t>{0U, 1U, 1U, 1U, 0U, 1U, 1U, 1U}));
     for (const auto& bad : bad_kv_ranges) {
         EXPECT_ANY_THROW(ttnn::prim::ttml_sdpa_kv_bw(
             q,
