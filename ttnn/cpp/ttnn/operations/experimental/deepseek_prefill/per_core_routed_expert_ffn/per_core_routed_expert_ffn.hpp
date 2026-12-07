@@ -28,6 +28,8 @@ namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expe
 // block of an expert is then one contiguous run of pages, which spreads its reads over all DRAM banks (in [E, d, H]
 // a block's rows can fall on a few banks) and is the unit a caller can keep resident per core.
 //
+// x: bf16 rows, ROW_MAJOR [rows, d], or moe_pack_rows's TILE tensor (2 KB pages of 1024 / d rows, row-major; e.g. after
+// a tile all-gather of it), which needs no untilize after the transport.
 // The op does not move tokens between devices: x holds the rows as the caller's transport left them, and the expert
 // outputs go to the output rows the region offsets name. Local expert e is global expert
 // g = global_expert_idx_table[e]; its rows r < min(expert_token_counts[g], max_dispatched_tokens_per_expert) are

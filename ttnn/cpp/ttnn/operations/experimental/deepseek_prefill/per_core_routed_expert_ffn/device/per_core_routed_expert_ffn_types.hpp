@@ -36,7 +36,8 @@ struct PerCoreRoutedExpertFfnParams {
     }
 };
 
-// x [rows, d] ROW_MAJOR bf16: the rows the experts read (as the transport left them).
+// x [rows, d] ROW_MAJOR bf16, or moe_pack_rows's TILE packing of such rows: the rows the experts read (as the
+// transport left them).
 // gate_proj / up_proj [E, d, H] and down_proj [E, H, d] TILE: local expert e's weights at index e. Any memory
 // config a TensorAccessor reads (DRAM interleaved, DRAM or L1 sharded): a caller may keep slices resident.
 // counts / expert_region_offsets [G] (or [1, G]) UINT32 ROW_MAJOR over global experts, global_expert_idx_table [>= E]

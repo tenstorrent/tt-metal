@@ -280,3 +280,59 @@ def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
     rmse = ((a - b).pow(2).mean().sqrt() / b.std()).item()
     logger.info(f"hidden slices vs whole: PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
     assert pcc >= PCC_BAR and rmse <= RMSE_BAR, (pcc, rmse)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.parametrize("d", [64, 256, 1024])
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_moe_pack_rows(mesh_device, device_params, d):
+    """moe_pack_rows: the 2 KB pages hold the rows row-major, in order (each page's bytes as a row-major view)."""
+    x = torch.randn(2, 3, 96, d, generator=torch.Generator().manual_seed(2)).bfloat16()
+    x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    packed = ttnn.experimental.deepseek_prefill.moe_pack_rows(x_tt)
+    assert list(packed.shape) == [2, 3, 96 * d // 32, 32], packed.shape
+    # a TILE -> host conversion reorders each page's 1024 values from faces to rows: undo it per page
+    pages = ttnn.to_torch(packed).reshape(-1, 32, 32)
+    faces = pages.reshape(-1, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(-1, 1024)
+    assert torch.equal(faces.reshape(x.shape), x)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="per_core_routed_expert_moe is Blackhole-only")
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_per_core_routed_expert_packed_x(mesh_device, device_params):
+    """x as moe_pack_rows's packed rows gives the same output as row-major x, bit for bit."""
+    gen = torch.Generator().manual_seed(6)
+    experts, d, hidden, tokens, cap = 8, 256, 512, 320, 320
+    ids = zipf_routing(tokens, experts, 2, 1.0, gen)
+    counts = [int((ids == e).any(dim=-1).sum()) for e in range(experts)]
+    row_index = torch.zeros(experts * cap, dtype=torch.int64)
+    for e in range(experts):
+        tok = (ids == e).any(dim=-1).nonzero().flatten()
+        row_index[e * cap : e * cap + len(tok)] = tok
+    x = torch.randn(tokens, d, generator=gen).bfloat16()
+    w = [
+        (torch.randn(experts, d, hidden, generator=gen) * d**-0.5).bfloat16(),
+        (torch.randn(experts, d, hidden, generator=gen) * d**-0.5).bfloat16(),
+        (torch.randn(experts, hidden, d, generator=gen) * hidden**-0.5).bfloat16(),
+    ]
+
+    def dev(t, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
+        return ttnn.from_torch(t, dtype=dtype, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    rest = (
+        uint32_row(mesh_device, [e * cap for e in range(experts)]),
+        uint32_row(mesh_device, counts),
+        uint32_row(mesh_device, list(range(experts))),
+        *[dev(t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in w],
+        cap,
+    )
+    kw = dict(activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=uint32_row(mesh_device, row_index.tolist()))
+    packed = ttnn.experimental.deepseek_prefill.moe_pack_rows(dev(x, ttnn.bfloat16, ttnn.TILE_LAYOUT))
+    outs = [
+        ttnn.to_torch(ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(x_in, *rest, **kw))
+        for x_in in (dev(x, ttnn.bfloat16), packed)
+    ]
+    valid = torch.zeros(experts * cap, dtype=torch.bool)
+    for e in range(experts):
+        valid[e * cap : e * cap + counts[e]] = True
+    assert torch.equal(outs[0][valid], outs[1][valid])

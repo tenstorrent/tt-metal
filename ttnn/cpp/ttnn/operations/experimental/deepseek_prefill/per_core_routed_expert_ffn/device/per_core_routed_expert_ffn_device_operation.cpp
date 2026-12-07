@@ -41,11 +41,7 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         op.activation == RoutedExpertActivation::Silu || op.activation == RoutedExpertActivation::SwiGluOai,
         "per_core_routed_expert_moe supports the Silu and SwiGluOai activations, got {}",
         static_cast<int>(op.activation));
-    TT_FATAL(
-        t.x.dtype() == tt::tt_metal::DataType::BFLOAT16 && t.x.layout() == tt::tt_metal::Layout::ROW_MAJOR,
-        "x must be ROW_MAJOR BFLOAT16, got {} {}",
-        t.x.layout(),
-        t.x.dtype());
+    TT_FATAL(t.x.dtype() == tt::tt_metal::DataType::BFLOAT16, "x must be BFLOAT16, got {}", t.x.dtype());
 
     const auto& gate_shape = t.gate_proj.padded_shape();
     // [E, d, H], or blocked [E, H / B, d, B]: each B-column hidden block of an expert contiguous (B a multiple of 64)
@@ -59,7 +55,17 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     const uint32_t hidden = blocked ? gate_shape[1] * gate_shape[3] : gate_shape[2];
     // the hidden granularity: a block of the blocked layout, else two tiles
     const uint32_t granule = blocked ? gate_shape[3] : 2 * tt::constants::TILE_WIDTH;
-    TT_FATAL(t.x.logical_shape()[-1] == d, "x's last dim {} must equal gate_proj's d {}", t.x.logical_shape()[-1], d);
+    if (t.x.layout() == tt::tt_metal::Layout::TILE) {
+        // moe_pack_rows's layout: 2 KB pages of 1024 / d rows each
+        TT_FATAL(
+            t.x.logical_shape()[-1] == tt::constants::TILE_WIDTH && 1024 % d == 0,
+            "a TILE x must be moe_pack_rows's packed rows ([..., rows * d / 32, 32], d dividing 1024), got {} for d {}",
+            t.x.logical_shape(),
+            d);
+    } else {
+        TT_FATAL(
+            t.x.logical_shape()[-1] == d, "x's last dim {} must equal gate_proj's d {}", t.x.logical_shape()[-1], d);
+    }
     TT_FATAL(d % tt::constants::TILE_WIDTH == 0, "d ({}) must be a multiple of {}", d, tt::constants::TILE_WIDTH);
     TT_FATAL(
         granule % (2 * tt::constants::TILE_WIDTH) == 0 && hidden % granule == 0,

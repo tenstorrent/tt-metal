@@ -79,6 +79,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t hidden_tiles = hidden / TILE;
     const uint32_t num_global_experts = t.counts.logical_shape()[-1];
     const uint32_t x_rows = t.x.logical_shape().volume() / d;
+    // rows per page of x: one (ROW_MAJOR), or moe_pack_rows's 2 KB pages of 1024 / d rows (TILE)
+    const uint32_t x_page_rows = t.x.layout() == Layout::TILE ? 1024 / d : 1;
     const uint32_t row_index_bytes = op.x_indexed ? t.x_row_index->logical_shape()[-1] * 4 : 4;
 
     // Hidden tiles per weight block: an even count (the gate / up matmul fills dest with two hidden tiles' gate and up
@@ -173,6 +175,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"plan_capacity", capacity},
         {"max_rows", op.max_rows_per_expert},
         {"x_rows", x_rows},
+        {"x_page_rows", x_page_rows},
         {"x_indexed", op.x_indexed ? 1u : 0u},
         {"row_index_bytes", row_index_bytes},
         {"weight_tile_bytes", weight_tile_bytes},

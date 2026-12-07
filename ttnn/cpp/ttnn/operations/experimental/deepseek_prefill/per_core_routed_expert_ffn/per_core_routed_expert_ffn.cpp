@@ -33,7 +33,7 @@ ttnn::Tensor per_core_routed_expert_moe(
             "per_core_routed_expert_moe accumulates in an fp32 dest: fp32_dest_acc_en must be True");
         math_fidelity = compute_kernel_config->math_fidelity;
     }
-    const uint32_t d = dispatched_buffer.logical_shape()[-1];
+    const uint32_t d = down_proj.logical_shape()[-1];
     ttnn::Tensor out = output.has_value()
                            ? *output
                            : ttnn::empty(
