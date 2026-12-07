@@ -11,8 +11,7 @@ if [ -e "$R/log/post-lad.done" ] && [ ! -e "$R/log/judged-lad" ]; then echo "t14
 for st in bis1 bis2; do
   if [ -e "$R/log/post-$st.done" ] && [ ! -e "$R/log/judged-$st" ]; then echo "t1422: the one-switch clips of $st are measured and wait for their look"; exit 0; fi
 done
-if [ -e "$R/log/judged-all" ] && [ -e "$R/vb/scored-all" ] && [ ! -e "$R/log/judged-vb" ]; then echo "t1422: VBench is scored and waits for its read"; exit 0; fi
-if [ -e "$R/log/judged-all" ] && [ ! -e "$R/vb/scored-all" ]; then echo "t1422: waiting on the VBench scoring of the clips"; exit 1; fi
+# the VBench rows of arm O (vb/scored-all, judged-vb) wake nothing on their own: they are read at the next wake
 for rc in $T/state/runs/*/postwatch1422.rc; do
   if [ -e "$rc" ] && [ ! -e "$R/log/judged-all" ]; then echo "t1422: the post watch ended (rc $(cat "$rc"))"; exit 0; fi
 done
