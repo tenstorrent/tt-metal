@@ -5,22 +5,24 @@
 """CPU tests of the staging plan replica (no device). Run without the repository conftests, which open the device:
 python -m pytest --noconftest models/demos/deepseek_v3_d_p/tests/staging_tuning/test_replica.py"""
 
+import dataclasses
+
 import numpy as np
 import pytest
 
 from models.demos.deepseek_v3_d_p.tests.staging_tuning import replica as r
 
-# Small knobs for hand-checked plans: every core samples, 4 samples per token, 1024-row blocks.
+# Small knobs for hand-checked plans: every core samples, 4 samples per token, 1024-row blocks; one core (CORES) copies.
 SMALL = r.Knobs(
     SAMPLER_STRIDE=1,
     SAMPLES=4,
     BLOCK_SHIFT=10,
-    COPY_COST_PER_1K=25,
+    COPY_COST_PER_1K_CORE=25,
     MISS_COST=30,
     KNEE_PCT=65,
-    PLAN_LEVELS=64,
     MAX_RUN_ROWS=8,
 )
+CORES = 1
 
 
 def test_read_knobs_parses_the_header(tmp_path):
@@ -36,7 +38,7 @@ def test_read_knobs_parses_the_header(tmp_path):
 
 def test_read_knobs_of_this_checkout():
     knobs = r.read_knobs()
-    assert knobs.PLAN_LEVELS <= 256 and knobs.SAMPLES > 0 and knobs.SAMPLER_STRIDE > 0
+    assert knobs.SAMPLES > 0 and knobs.SAMPLER_STRIDE > 0 and knobs.COPY_COST_PER_1K_CORE > 0
 
 
 @pytest.mark.parametrize(
@@ -69,19 +71,19 @@ SLOTS = [[0, 0, 0, 1], [0, 1, 2, 3]]
 
 
 def test_plan_auto_stops_at_the_knee():
-    t = r.block_plan(SLOTS, nblocks=8, cap=10, shift=10, knobs=SMALL)
+    t = r.block_plan(SLOTS, nblocks=8, cap=10, shift=10, num_cores=CORES, knobs=SMALL)
     assert t.staged == [0, 1]
     assert t.total == 8
     assert t.costs == [(4, 1, 3800), (2, 2, 400), (1, 4, 800)]
 
 
 def test_plan_auto_respects_capacity():
-    assert r.block_plan(SLOTS, nblocks=8, cap=1, shift=10, knobs=SMALL).staged == [0]
+    assert r.block_plan(SLOTS, nblocks=8, cap=1, shift=10, num_cores=CORES, knobs=SMALL).staged == [0]
 
 
 def test_plan_copy_cost_scales_with_block_rows():
     # 2048-row blocks cost 400 each: {0}: 400 + 3600 = 4000; {0, 1}: 800; {0..3}: 1600.
-    assert r.block_plan(SLOTS, nblocks=8, cap=10, shift=11, knobs=SMALL).costs == [
+    assert r.block_plan(SLOTS, nblocks=8, cap=10, shift=11, num_cores=CORES, knobs=SMALL).costs == [
         (4, 1, 4000),
         (2, 2, 800),
         (1, 4, 1600),
@@ -99,31 +101,55 @@ def test_plan_copy_cost_scales_with_block_rows():
     ],
 )
 def test_plan_forced(force, staged):
-    assert r.block_plan(SLOTS, nblocks=8, cap=10, shift=10, knobs=SMALL, force=force).staged == staged
+    assert r.block_plan(SLOTS, nblocks=8, cap=10, shift=10, num_cores=CORES, knobs=SMALL, force=force).staged == staged
 
 
 def test_plan_forced_is_capped():
-    assert r.block_plan(SLOTS, nblocks=8, cap=2, shift=10, knobs=SMALL, force=6).staged == [0, 1]
+    assert r.block_plan(SLOTS, nblocks=8, cap=2, shift=10, num_cores=CORES, knobs=SMALL, force=6).staged == [0, 1]
 
 
 def test_plan_first_sampled_order_breaks_ties():
-    assert r.block_plan([[5, 3, 7, 3]], nblocks=8, cap=10, shift=10, knobs=SMALL, force=2).staged == [3, 5]
+    assert r.block_plan([[5, 3, 7, 3]], nblocks=8, cap=10, shift=10, num_cores=CORES, knobs=SMALL, force=2).staged == [
+        3,
+        5,
+    ]
 
 
 def test_plan_partial_block_and_past_ids_count_but_never_stage():
     # nblocks 2: block 5 and PAST_BLOCKS go to the sink. total 4, knee 260: {0} costs 25 * 4 + 30 * 160 = 4900 < 7800.
-    t = r.block_plan([[0, 5, 5, r.PAST_BLOCKS]], nblocks=2, cap=10, shift=10, knobs=SMALL)
+    t = r.block_plan([[0, 5, 5, r.PAST_BLOCKS]], nblocks=2, cap=10, shift=10, num_cores=CORES, knobs=SMALL)
     assert t.staged == [0] and t.total == 4 and t.counts[r.MAX_BLOCKS] == 3
-    assert r.block_plan([[2, 2]], nblocks=2, cap=10, shift=10, knobs=SMALL, force=5).staged == [0, 1]
+    assert r.block_plan([[2, 2]], nblocks=2, cap=10, shift=10, num_cores=CORES, knobs=SMALL, force=5).staged == [0, 1]
 
 
 def test_plan_counts_saturate():
-    t = r.block_plan([[0] * 300, [1]], nblocks=4, cap=10, shift=10, knobs=SMALL, force=2)
+    t = r.block_plan([[0] * 300, [1]], nblocks=4, cap=10, shift=10, num_cores=CORES, knobs=SMALL, force=2)
     assert t.counts[0] == 255 and t.staged == [0, 1]
 
 
+def test_plan_copy_cost_is_shared_by_the_cores():
+    # Two cores halve the copy (25 // 2 = 12 per 1K rows): {0}: 12 * 8 + 3600 = 3696; {0, 1}: 192; {0..3}: 384.
+    assert r.block_plan(SLOTS, nblocks=8, cap=10, shift=10, num_cores=2, knobs=SMALL).costs == [
+        (4, 1, 3696),
+        (2, 2, 192),
+        (1, 4, 384),
+    ]
+
+
+def test_copy_cost_of_the_model_grids():
+    knobs = dataclasses.replace(SMALL, COPY_COST_PER_1K_CORE=1200)
+    assert (r.copy_cost_per_1k(80, knobs), r.copy_cost_per_1k(120, knobs)) == (15, 10)  # GLM-5.3, Kimi K3.1
+
+
+def test_sample_row_rotates_the_phase():
+    knobs = dataclasses.replace(SMALL, SAMPLER_STRIDE=8)
+    # GLM-5.3: 2 rows per core, sampler cores 0, 8, ..., 72 start at rows 0, 16, ..., 144 and read rows 16 k + k % 8.
+    assert [r.sample_row(c, 2 * c, 160, knobs) for c in range(0, 80, 8)] == [0, 17, 34, 51, 68, 85, 102, 119, 128, 145]
+    assert r.sample_row(72, 159, 160, knobs) == 159  # row 160 is past the last: clamped
+
+
 def test_plan_nothing_without_blocks():
-    assert r.block_plan(SLOTS, nblocks=0, cap=10, shift=10, knobs=SMALL).staged == []
+    assert r.block_plan(SLOTS, nblocks=0, cap=10, shift=10, num_cores=CORES, knobs=SMALL).staged == []
 
 
 K31 = r.OpShape(H=96, S=160, topk=2048, k_chunk=256, num_cores=120, kv_rows=1_064_960)

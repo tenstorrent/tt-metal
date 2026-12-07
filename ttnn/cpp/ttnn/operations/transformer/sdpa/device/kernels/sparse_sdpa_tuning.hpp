@@ -16,20 +16,22 @@ constexpr uint32_t SCALED_K_TRID_RING = 8;  // scaled FP8 KV: smaller rows, scal
 // Landed rows whose scales the staged gather expands per fence (the fence drains the RISC's earlier stores).
 constexpr uint32_t LANDED_BATCH = 8;
 
-// KV staging. Every SAMPLER_STRIDE-th core sends SAMPLES evenly spaced picks of its first token to core 0. Fewer
-// samplers with more picks each rank blocks better at the same sample count.
+// KV staging. Every SAMPLER_STRIDE-th core sends SAMPLES evenly spaced picks of one token to core 0
+// (kv_stage::sample_row). Fewer samplers with more picks each rank blocks better at the same sample count.
 constexpr uint32_t SAMPLER_STRIDE = 8;
 constexpr uint32_t SAMPLES = 32;
 // Staged unit: 2^BLOCK_SHIFT logical rows (more for caches that would overflow the block table). Smaller blocks get
 // fewer samples each, so the plan overrates them.
 constexpr uint32_t BLOCK_SHIFT = 10;
-// The plan stages the hottest blocks minimizing, in 0.1 us: COPY_COST_PER_1K * rows / 1024 + MISS_COST *
-// max(0, KNEE_PCT - sampled coverage %). The copy runs before attention; misses slow attention only while fewer than
-// about KNEE_PCT of the sampled picks hit (above that the data-movement RISCs pace it).
-constexpr uint32_t COPY_COST_PER_1K = 25;
+// The plan stages the hottest blocks minimizing, in 0.1 us: COPY_COST_PER_1K_CORE / cores * rows / 1024 + MISS_COST *
+// max(0, KNEE_PCT - sampled coverage %) (kv_stage::copy_cost_per_1k). The copy runs before attention, each core
+// copying its share of every block, so it costs less on more cores. Misses slow attention only while fewer than about
+// KNEE_PCT of the picks hit; above that compute paces it. Measured op alone on Blackhole (forced block counts, 2048-row
+// blocks): the copy takes 3.1-3.5 us per block on 80 cores (GLM-5.3) and 1.7 us on 120 (Kimi K3.1), and the op turns
+// compute-bound at 45-50% hits (GLM-5.3) and 40% (K3.1).
+constexpr uint32_t COPY_COST_PER_1K_CORE = 1200;
 constexpr uint32_t MISS_COST = 30;
-constexpr uint32_t KNEE_PCT = 65;
-constexpr uint32_t PLAN_LEVELS = 64;  // sample counts the plan tells apart (hotter blocks rank with the top one)
+constexpr uint32_t KNEE_PCT = 50;
 // Copy: rows of one DRAM bank per read (fewer when a block-cyclic chunk is small).
 constexpr uint32_t MAX_RUN_ROWS = 8;
 

@@ -7,8 +7,8 @@
 It mirrors, for one chip's call:
 - the host's plan (``select_plan`` in sparse_sdpa_program_factory.cpp): split-K and the cores that get work, the K
   FIFO depth traded against the staging capacity, the staging CB pages, the staged block size (``kv_stage::block_shift``);
-- the per-core work split (``create_descriptor``) and each sampler core's first token;
-- the kernels: ``sample_picks``, ``BlockPlan::plan`` (8-bit saturating counts, count levels, the copy/miss cost with
+- the per-core work split (``create_descriptor``) and the token each sampler core samples (``kv_stage::sample_row``);
+- the kernels: ``sample_picks``, ``BlockPlan::plan`` (8-bit saturating counts, blocks per count, the copy/miss cost with
   integer arithmetic, the staged list in first-sampled order) and the forced override (``TT_SPARSE_SDPA_STAGE=<N>``);
 - the gathers: which of each core's picks read staged rows (``KvStage::staged_row``).
 
@@ -37,6 +37,7 @@ NOT_STAGED = 0xFF
 MAX_STAGED_BLOCKS = NOT_STAGED - 1
 PAST_BLOCKS = 0xFFFF
 BLOCK_ID_BYTES = 2
+COUNTS = 256  # BlockPlan::COUNTS: 8-bit sample counts 0..255
 
 # Op constants (sparse_sdpa_common.hpp, sparse_sdpa_program_factory.cpp).
 TILE = 32
@@ -64,10 +65,9 @@ class Knobs:
     SAMPLER_STRIDE: int
     SAMPLES: int
     BLOCK_SHIFT: int
-    COPY_COST_PER_1K: int
+    COPY_COST_PER_1K_CORE: int
     MISS_COST: int
     KNEE_PCT: int
-    PLAN_LEVELS: int
     MAX_RUN_ROWS: int
 
 
@@ -376,12 +376,24 @@ def sample_picks(row: np.ndarray, shift: int, knobs: Knobs) -> list[int]:
     return blocks
 
 
+def sample_row(core: int, first_tok: int, rows: int, knobs: Knobs) -> int:
+    """kv_stage::sample_row: row (core / SAMPLER_STRIDE) mod SAMPLER_STRIDE from the sampler's first token."""
+    return min(first_tok + (core // knobs.SAMPLER_STRIDE) % knobs.SAMPLER_STRIDE, rows - 1)
+
+
+def copy_cost_per_1k(num_cores: int, knobs: Knobs) -> int:
+    """kv_stage::copy_cost_per_1k: the plan's copy cost per 1K rows on num_cores cores."""
+    return knobs.COPY_COST_PER_1K_CORE // num_cores
+
+
 def sampler_slots(indices: np.ndarray, work: list[CoreWork], shift: int, knobs: Knobs) -> list[list[int]]:
-    """Each sampler core's slot (every SAMPLER_STRIDE-th core, in core order): its first token's sampled blocks."""
+    """Each sampler core's slot (every SAMPLER_STRIDE-th core, in core order): its sampled token's blocks (none for a
+    core without tokens)."""
     slots = []
     for core in range(0, len(work), knobs.SAMPLER_STRIDE):
         w = work[core]
-        slots.append(sample_picks(indices[w.first_tok], shift, knobs) if w.first_tok < w.end_tok else [])
+        row = sample_row(core, w.first_tok, len(indices), knobs)
+        slots.append(sample_picks(indices[row], shift, knobs) if w.first_tok < w.end_tok else [])
     return slots
 
 
@@ -397,11 +409,17 @@ class PlanTrace:
 
 
 def block_plan(
-    slots: list[list[int]], nblocks: int, cap: int, shift: int, knobs: Knobs | None = None, force: int = FORCE_AUTO
+    slots: list[list[int]],
+    nblocks: int,
+    cap: int,
+    shift: int,
+    num_cores: int,
+    knobs: Knobs | None = None,
+    force: int = FORCE_AUTO,
 ) -> PlanTrace:
-    """BlockPlan::plan (with the forced override): the staged block list."""
+    """BlockPlan::plan (with the forced override) of an op on num_cores cores: the staged block list."""
     knobs = knobs or read_knobs()
-    levels = knobs.PLAN_LEVELS
+    copy_cost = copy_cost_per_1k(num_cores, knobs)
     if nblocks == 0:
         return PlanTrace(staged=[])
     counts: dict[int, int] = {}
@@ -416,13 +434,12 @@ def block_plan(
                 seen.append(i)
             counts[i] = v + (v != 255)
 
-    def level_of(i: int) -> int:
-        return min(counts[i], levels - 1)
-
-    level = [0] * levels
+    level = [0] * COUNTS  # blocks per sample count; the searches start at the top count
+    top = 0
     for i in seen:
         if i != MAX_BLOCKS:
-            level[level_of(i)] += 1
+            level[counts[i]] += 1
+            top = max(top, counts[i])
 
     def list_blocks(cut: int, blocks: int) -> list[int]:
         out: list[int] = []
@@ -430,15 +447,15 @@ def block_plan(
             for b in seen:
                 if len(out) >= blocks:
                     break
-                if b != MAX_BLOCKS and (level_of(b) > cut if above else level_of(b) == cut):
+                if b != MAX_BLOCKS and (counts[b] > cut if above else counts[b] == cut):
                     out.append(b)
         return out
 
     trace = PlanTrace(staged=[], total=total, counts=counts)
     if force != FORCE_AUTO:
         want = min(force, cap, nblocks)
-        taken, best_level = 0, levels
-        for v in range(levels - 1, 0, -1):
+        taken, best_level = 0, COUNTS
+        for v in range(top, 0, -1):
             if taken >= want:
                 break
             if level[v] == 0:
@@ -455,9 +472,9 @@ def block_plan(
         return trace
     u32 = 0xFFFFFFFF
     knee = knobs.KNEE_PCT * total
-    best_cost, best_level, best_blocks = knobs.MISS_COST * knee, levels, 0
+    best_cost, best_level, best_blocks = knobs.MISS_COST * knee, COUNTS, 0
     taken = covered = 0
-    for v in range(levels - 1, 0, -1):
+    for v in range(top, 0, -1):
         if taken >= cap:
             break
         take = min(level[v], cap - taken)
@@ -467,7 +484,7 @@ def block_plan(
         covered += take * v
         cov = covered * 100
         miss = knee - cov if cov < knee else 0
-        cost = (knobs.COPY_COST_PER_1K * (taken << shift) // 1024) * total + knobs.MISS_COST * miss
+        cost = (copy_cost * (taken << shift) // 1024) * total + knobs.MISS_COST * miss
         assert cost <= u32, "the kernel's cost is a uint32"
         trace.costs.append((v, taken, cost))
         if cost < best_cost:
@@ -534,7 +551,8 @@ def replicate_call(
     if plan.stage_pages > 0:
         nblocks = shape.kv_rows >> shift
         slots = sampler_slots(indices, work, shift, knobs)
-        trace = block_plan(slots, nblocks, plan.cap, shift, knobs, FORCE_AUTO if mode == "auto" else int(mode))
+        force = FORCE_AUTO if mode == "auto" else int(mode)
+        trace = block_plan(slots, nblocks, plan.cap, shift, shape.num_cores, knobs, force)
         staged = trace.staged
     picks, hits = core_hits(indices, work, shape, staged, shift)
     return CallReplica(plan=plan, mode=mode, staged=staged, picks=picks, hits=hits, nblocks=nblocks, trace=trace)

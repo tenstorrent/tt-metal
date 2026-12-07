@@ -427,8 +427,8 @@ FORCE_INLINE uint32_t clamped_block(uint32_t v) {
     return v >> BlockShift < kv_stage::PAST_BLOCKS ? v >> BlockShift : kv_stage::PAST_BLOCKS;
 }
 
-// The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
-// then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
+// The blocks of one token's picks (kv_stage::sample_row) a sampler sends core 0 (a kv_stage::sample_slot_bytes slot):
+// [0] the count, then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
 template <uint32_t TopK, uint32_t BlockShift>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
@@ -446,11 +446,12 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
     slot[0] = n;
 }
 
-// Core 0's plan: stage the hottest blocks, as many as minimize COPY_COST_PER_1K * rows / 1024 + MISS_COST * max(0,
-// KNEE_PCT - sampled coverage %) (sparse_sdpa_tuning.hpp), at most CapBlocks. Pass 1 counts each block's samples and
-// notes the distinct blocks, then how many blocks have each count; whole count levels are taken from the top. Pass 2
-// lists the blocks above the cut level, then fills up from the cut level. Returns the staged block count. The counts
-// live in the RISC's local memory (zeroed at launch).
+// Core 0's plan: stage the hottest blocks, as many as minimize CopyCost * rows / 1024 + MISS_COST * max(0, KNEE_PCT -
+// sampled coverage %) (sparse_sdpa_tuning.hpp; CopyCost: kv_stage::copy_cost_per_1k), at most CapBlocks. Pass 1
+// counts each block's samples and notes the distinct blocks, then how many blocks have each count; whole count levels
+// are taken from the top. Pass 2 lists the blocks above the cut level, then fills up from the cut level. Returns the
+// staged block count. The counts live in the RISC's local memory (zeroed at launch).
+//
 // Force != kv_stage::FORCE_AUTO (tooling override) stages min(Force, CapBlocks, whole blocks) blocks instead: whole
 // count levels from the top, the cut level filled in first-sampled order, then the lowest-id unsampled whole blocks.
 template <
@@ -458,13 +459,13 @@ template <
     uint32_t SlotBytes,
     uint32_t CapBlocks,
     uint32_t BlockShift,
+    uint32_t CopyCost,
     uint32_t Force = kv_stage::FORCE_AUTO>
 struct BlockPlan {
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
-    static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
-    static_assert(LEVELS <= 256, "counts are 8-bit");
+    static constexpr uint32_t COUNTS = 256;                  // sample counts 0..255; also "above every count"
     static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];  // saturating at 255; [MAX_BLOCKS]: ids past the cache
-    static inline uint16_t level[LEVELS];                    // blocks per count (counts clamped to LEVELS - 1)
+    static inline uint16_t level[COUNTS];                    // blocks per sample count
     // Pass 1's distinct blocks, the MAX_BLOCKS sink included (an L1 load costs ~40 cycles here).
     static inline kv_stage::BlockId seen[Samplers * tuning::SAMPLES];
 
@@ -476,10 +477,6 @@ struct BlockPlan {
         seen[nseen] = i;
         nseen += v == 0;
         counts[i] = v + (v != 255);
-    }
-    static FORCE_INLINE uint32_t level_of(uint32_t i) {
-        const uint32_t v = counts[i];
-        return v < LEVELS ? v : LEVELS - 1;
     }
 
     static FORCE_INLINE uint32_t plan(uint32_t meta, uint32_t nblocks, volatile tt_l1_ptr kv_stage::BlockId* list) {
@@ -503,18 +500,21 @@ struct BlockPlan {
                 count(words[n / 2] & 0xffff, nblocks, nseen);
             }
         }
-        // The ids past the cache always miss: total keeps them, the levels do not.
+        // The ids past the cache always miss: total keeps them, the levels do not. The searches start at the top count.
+        uint32_t top = 0;
         for (uint32_t i = 0; i < nseen; ++i) {  // blocks per count
             if (seen[i] != kv_stage::MAX_BLOCKS) {
-                level[level_of(seen[i])]++;
+                const uint32_t v = counts[seen[i]];
+                level[v]++;
+                top = v > top ? v : top;
             }
         }
-        uint32_t best_level = LEVELS, best_blocks = 0;
+        uint32_t best_level = COUNTS, best_blocks = 0;
         if constexpr (Force != kv_stage::FORCE_AUTO) {
             const uint32_t cap = CapBlocks < nblocks ? CapBlocks : nblocks;
             const uint32_t want = Force < cap ? Force : cap;
             uint32_t taken = 0;
-            for (uint32_t v = LEVELS - 1; v >= 1 && taken < want; --v) {
+            for (uint32_t v = top; v >= 1 && taken < want; --v) {
                 if (level[v] == 0) {
                     continue;
                 }
@@ -534,17 +534,16 @@ struct BlockPlan {
         const uint32_t knee = tuning::KNEE_PCT * total;
         uint32_t best_cost = tuning::MISS_COST * knee;
         uint32_t taken = 0, covered = 0;
-        for (uint32_t v = LEVELS - 1; v >= 1 && taken < CapBlocks; --v) {
+        for (uint32_t v = top; v >= 1 && taken < CapBlocks; --v) {
             const uint32_t take = level[v] < CapBlocks - taken ? level[v] : CapBlocks - taken;
             if (take == 0) {
                 continue;
             }
             taken += take;
-            covered += take * v;  // the top level undercounts its hotter blocks: coverage errs low
+            covered += take * v;  // exact below the 255 saturation
             const uint32_t cov = covered * 100;
             const uint32_t miss = cov < knee ? knee - cov : 0;
-            const uint32_t cost =
-                tuning::COPY_COST_PER_1K * (taken << BlockShift) / 1024 * total + tuning::MISS_COST * miss;
+            const uint32_t cost = CopyCost * (taken << BlockShift) / 1024 * total + tuning::MISS_COST * miss;
             if (cost < best_cost) {
                 best_cost = cost, best_level = v, best_blocks = taken;
             }
@@ -559,7 +558,7 @@ struct BlockPlan {
         for (uint32_t pass = 0; pass < 2; ++pass) {  // above the cut level, then the cut level
             for (uint32_t i = 0; i < nseen && k < blocks; ++i) {
                 const uint32_t b = seen[i];
-                const uint32_t v = level_of(b);
+                const uint32_t v = counts[b];
                 if (b != kv_stage::MAX_BLOCKS && (pass == 0 ? v > cut_level : v == cut_level)) {
                     list[k++] = b;
                 }

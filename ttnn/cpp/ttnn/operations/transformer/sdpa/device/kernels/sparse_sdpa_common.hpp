@@ -132,7 +132,8 @@ enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_N
 // 10K-110K distinct rows. Before attention the op copies the hottest blocks of the picks' logical rows into
 // the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so the output
 // does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
-//   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of its first token to core 0 (COUNT_SEM).
+//   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of one token (sample_row) to core 0
+//      (COUNT_SEM).
 //   2. Core 0 picks the blocks (BlockPlan) and multicasts the staged block list with its length + 1 on the stage_mcast
 //      flag (kernel_lib mcast). Each RISC maps logical block -> staged block in its own memory (KvStage::table).
 //   3. Each core's reader and writer copy its runs of the staged blocks (KvStage), then count in on core 0
@@ -171,6 +172,15 @@ constexpr uint32_t sample_slot_bytes(Alignment a) {
     return div_up(sizeof(uint32_t) + tuning::SAMPLES * sizeof(BlockId), a.l1) * a.l1;
 }
 constexpr uint32_t sampling_cores(uint32_t num_cores) { return div_up(num_cores, tuning::SAMPLER_STRIDE); }
+// The token sampler `core` samples: row (core / SAMPLER_STRIDE) mod SAMPLER_STRIDE counted from its first token (of
+// `rows`), so the samplers' rows cover every phase of a row pattern whose period divides SAMPLER_STRIDE (GLM-5.3
+// pytorch L42: every 8th query row picks mostly recent blocks; first tokens alone all land on that phase).
+constexpr uint32_t sample_row(uint32_t core, uint32_t first_tok, uint32_t rows) {
+    const uint32_t r = first_tok + (core / tuning::SAMPLER_STRIDE) % tuning::SAMPLER_STRIDE;
+    return r < rows ? r : rows - 1;
+}
+// The plan's copy cost per 1K rows (tuning::COPY_COST_PER_1K_CORE): the op's cores split each block's copy.
+constexpr uint32_t copy_cost_per_1k(uint32_t num_cores) { return tuning::COPY_COST_PER_1K_CORE / num_cores; }
 // A sampler builds its slot in the scratch slot.
 constexpr uint32_t scratch_offset(uint32_t num_cores, Alignment a) {
     return sampling_cores(num_cores) * sample_slot_bytes(a);

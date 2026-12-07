@@ -156,7 +156,13 @@ __attribute__((cold, noinline)) void stage_kv(
     namespace ks = sparse_sdpa::kv_stage;
     constexpr uint32_t samplers = ks::sampling_cores(stage_num_cores);
     constexpr uint32_t sample_slot = ks::sample_slot_bytes(stage_align);
-    using Plan = sparse_sdpa::BlockPlan<samplers, sample_slot, stage_cap_blocks, stage_block_shift, stage_force>;
+    using Plan = sparse_sdpa::BlockPlan<
+        samplers,
+        sample_slot,
+        stage_cap_blocks,
+        stage_block_shift,
+        ks::copy_cost_per_1k(stage_num_cores),
+        stage_force>;
     const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
     const uint32_t nblocks = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS) >> stage_block_shift;
     const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
@@ -170,7 +176,8 @@ __attribute__((cold, noinline)) void stage_kv(
         volatile tt_l1_ptr uint32_t* slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
         slot[0] = 0;
         if (first_tok < end_tok) {  // this core has a token
-            noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = first_tok}, {.offset_bytes = 0});
+            const uint32_t row = ks::sample_row(core, first_tok, S);  // the main loop reads its own rows again
+            noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = row}, {.offset_bytes = 0});
             noc.async_read_barrier();
             sparse_sdpa::sample_picks<topk, stage_block_shift>(idx_ptr, slot);
         }
