@@ -1,0 +1,11 @@
+ROWS eros-card-samples: no number can be drawn. Neither card repository publishes a sample video or an output frame, so there is no authors' clip to measure for sharpness or flicker, on NVIDIA or anywhere.
+- https://huggingface.co/TenStrip/10Eros-Max (revision e2411fbe43, last changed 14:03 PST 12-02): no .mp4, .webm or .gif. One picture, beta6_sampling_example.png: a screenshot of ComfyUI nodes for the earlier beta6 file (shift 10 / 3, sparse attention VSA keeping 10% from 0.2, Euler, simple grid, 10 steps). Not an output frame.
+- https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned (revision c8d6992c43, changed 12-06): no video. Its pictures are tables of weight and activation error of the quantized files (beta7 fix1, v1.0 hybrid, v1.0 micro, v1.0 ref2va, the text encoder). The beta7 fix1 table says itself: "Different captures/objectives: no controlled perceptual A/B."
+- The card texts link no sample page. The only civitai links are download addresses of two slider LoRAs inside the workflow files, not samples.
+- What the v1.0 card says about its own samples (text only): "Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity on all blocks with start at 0.2. Using an upscale pass like in the workflows is still optimal but single pass is better than the beta7 version."
+So the level the published samples allow is none. What stands in is our CPU run of the authors' code on the hedgehog request (4 s, 1344x768, seed 44 running now).
+Fetched copies (checked 23:23 PST 12-06 from blx04, no login needed):
+/home/smarton/fasth3/data/t1417/card-still-eros-e2411fbe/beta6_sampling_example.png
+/home/smarton/fasth3/data/t1417/card-stills-lokken-c8d6992c/Older_ErosMax/beta7fix1/beta7-fix1-reconstruction-comparison.png
+/home/smarton/fasth3/data/t1417/card-stills-lokken-c8d6992c/ErosMax_v1_hybrid/erosmax-v1-reconstruction-comparison.png
+Card texts: /home/smarton/fasth3/data/t1417/card-v1-875036a9e9/README.md and /home/smarton/fasth3/data/t1417/card-b7fix1-96f1f9ed39/README.md

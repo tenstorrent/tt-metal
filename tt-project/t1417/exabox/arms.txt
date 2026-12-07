@@ -1,0 +1,4 @@
+ex4-s44-f107-served4-olderos 44 served4 /data/smarton/fasth3/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
+ex4-s44-f107-r2v4-olderos 44 r2v4 /data/smarton/fasth3/t1417/dl/r2v/10Eros_Max_h3_TURBO_ref2va_beta2.safetensors
+ex4-s42-f107-served4-olderos 42 served4 /data/smarton/fasth3/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
+ex4-s43-f107-served4-olderos 43 served4 /data/smarton/fasth3/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors

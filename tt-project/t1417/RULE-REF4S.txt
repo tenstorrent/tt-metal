@@ -1,0 +1,24 @@
+RULE-REF4S (task 1417). Written 22:50 PST 2026-12-06, before any frame of a 4 s reference render exists. Never rewritten; a missed line is reported with its numbers.
+
+What is compared
+- Reference: the authors' code (ComfyUI 89f6f3d5) run on blx04's CPU in fp32. It stands in for NVIDIA (user msg 3556); no NVIDIA card rendered anything here. Left out because they run only on NVIDIA cards: the 10% sparse attention (VSA), RTX Video Super Resolution x1.2 and film grain.
+- Request: hedgehog start picture ex4, 4 s = 107 frames, 1344x768, seeds 44, 42, 43.
+- Ours: the device clip of the same request, seed, length and recipe (named with date and tree), the clip as served, and the TT Console LightX2V row.
+- Export of every clip measured: lossless frames, then x264 veryfast crf 17 mbtree=0, no sharpen. Only like exports are compared.
+
+Measures (tools of /home/smarton/chat-run, python -I)
+- Head-fur detail at frames 8, 24, 96 against the start picture's same window (perframe.py BOX=100,330,320,240 MARGIN=16), and fur flicker.
+- Sign-text flicker (first.py 1150,300,192) and leaves flicker (0,270,192).
+- Luma fit on still pixels (dark.py).
+- A number is quoted only after the difference video and 2x crops show the same thing.
+
+Verdict per file and recipe, on fur detail (authors' render minus our device clip, same recipe, same seed)
+- (A) the authors' render is higher by more than 0.3 at any of frames 8, 24, 96: a port or recipe difference exists; the first differing cell is named as a follow-up.
+- (B) the two are within 0.3 at each of frames 8, 24, 96: the softness is the file's under this recipe.
+- Ours higher by more than 0.3 at a frame: reported as "ours sharper"; it counts as no port loss.
+- (C) cannot be told: the clip is not whole, or no device clip of the same request, seed, length and recipe exists. What is missing is named.
+- With three seeds the verdict is on the three-seed mean per frame, and each seed's row is shown.
+- Blur line (not rewritten): TT Console's fur detail at the same frame less 0.3, on the raw export. Each clip is marked over or under it.
+- Flicker and luma rows are shown beside the verdict. A flicker of the authors' render lower than ours by more than 25% is named as a miss of ours even under (B).
+
+What a verdict here does not say: what an NVIDIA user sees after the card's RTX Video Super Resolution step, and anything about seeds, lengths or sizes not rendered.
