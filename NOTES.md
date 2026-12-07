@@ -95,3 +95,48 @@ Code commit 0eeeb097b095 holds the edits for findings 1-3. No test has run on it
   arm O PSNR floor written before the compare; blx04 jobs on the land head (arm S, arm O, W1, W2, one case of
   the device test or cut the file); ttp checks --target origin/ltx-rt; the ponytail lane.
 - To check on the device: after W1 (Flash then HyperFlow) the rebuilt transformer must not keep Flash's two_time.
+
+## Task 1456, state at 14:20 PST 12-07 (run 5317) — read this first
+
+Heads: task branch `24f696f74b4d`; LAND head `10155687b2b4344e0a38b5d90be9de33b0a08162` (branch `ttp/t1456-flash-land`,
+worktree `tt-project/worktrees/t1456-land`, two code commits on origin/ltx-rt `9ef37adb150f`: `4bec3146c5a4` + `10155687b2b4`).
+Size: 719 added, 17 deleted, 6 files. No push by this task: the push stays with re-review 1457.
+why this size: a whole new model option (314-line pipeline file, 25 net lines of hooks in the base pipeline) with its CPU
+tests (270 lines, 17 tests) and device test (110); one model (HyperFlow H3 Flash, user msg 3774), no presets, no default-on
+switches, one env var MINIMAX_H3_FLASH_PATH.
+
+Done on the land head:
+- CPU tests by exact file: `test_flash_minimax_h3.py` 17 passed, `tests/unit/test_minimax_h3_hyperflow.py` 28 passed
+  (`W=<land worktree> fasth3-cpu bash /home/smarton/fasth3/data/t1456/tmp/cpu-flash-1456.sh <files>`, build worktrees/t926).
+  The 3 new tests of `10155687b2b4` fail without its pipeline change (3 failed, 14 deselected).
+- Review lane (ponytail): first head `4bec3146c5a4` failed on 2 blocks (file fields kept on a swap to Flash; a partial HF
+  cache taken as whole); both fixed in `10155687b2b4`; re-review passes it: `runs/5317/ponytail.json` (verdict pass, that head).
+  One note left for 1457: the two-time builder is written twice (Flash `:38,265-273`, Turbo `:52,258-267`); a shared base
+  helper `_attach_two_time` would edit Turbo's device path, which has no device run here.
+- `ttp checks --target origin/ltx-rt` passed on the OLD head only (182+126+750 passed). Rerun on `10155687b2b4` started
+  14:10 PST detached: `runs/5317/checks.out`, `checks.rc`; `ttp checks --result <runs/5317>` tells when it ended.
+- Expectation written before any device job: `/home/smarton/fasth3/private/flash/RULE-port-add-1456.txt` (true time 13:53 PST,
+  its header wrongly says 14:12) and `RULE-port-add-1456b.txt` (14:11 PST: head is now `10155687b2b4`, rules unchanged).
+
+Running: the ONE blx04 broker job (coordinator's update of 13:40 PST), started 14:17 PST as detached `chain1456`
+(`tt-project/t1456/launch1456.sh <sha> c1 flashx2 <S plan>+<O plan> 3`): input check, CPU collect, then chain c1
+(device-lint, 600 s, preemptable, at most 3 jobs if one ends 7). rc `runs/5317/chain1456.rc`, log `chain1456.log`,
+chain files `tt-project/t1456/c1.{state,log,results,collect.log}` (project root; commit them with tp-commit when it ended).
+Outputs: `/home/smarton/fasth3/data/t1444/out/flashs2` (arm S: ex4 s44, mos s44/42/43) and `flasho2` (arm O: ex4 s44).
+The kernel cache names the swept build path, so job 1 may compile cold and end 7; the chain resubmits (say so if it did).
+
+NEXT (one wake, standard tier), in this order:
+1. `cat runs/5317/chain1456.rc`; `tail -c 1500 tt-project/t1456/c1.results`. A failed job: quote its last 20 log lines and
+   first error line before naming a cause.
+2. Post rows on CPU (usage: head of `tt-project/t1445/post1445.sh`, `rows1445.py`; `tt-project/t1429/steps1429.py rows`;
+   `T1419=1 python /home/smarton/chat-run/dark.py /home/smarton/chat-run/chili/ex4-first.jpg <clip>`): rules 5.1-5.4 (arm O
+   against the author's `/home/smarton/fasth3/data/t1445/out/flasha1/`), 5.5 (S against O), row H (hitch on mos seeds
+   44/42/43 beside the author's 1.94/1.84/1.59, served 1.29), row Y (luma at frames 8, 24, 120 beside the author's clip and
+   served `data/t1429/post/clips/hffe5-ex4s-n243-S-e-s44-raw.mp4`), device seconds per 10 s clip from `times.json` beside
+   15.9-16.1 s (author's branch) and the 8.0 s target. A port that differs on H or Y has a port fault to fix before landing.
+3. `ROWS flash-port` note (at most 3 parts under 1,100 characters); `ttp obligation progress o569` (last 14:16 PST, due
+   every 2 h), receipt once the rows are checked.
+4. Read `checks.rc` (0 needed). tp-commit the c1.* files; `tp-commit --check`.
+5. Hand off done for re-review 1457 with: the size line, the open items (swaps W1/W2 with a render each way and one case of
+   the device test file were NOT run: the update allowed one job; the `_attach_two_time` note; landing, the `landed:` note
+   and the note to sulphur are 1457's), and the upstream fault (the daemon swept shared build worktree t1140-land at 13:23 PST).
