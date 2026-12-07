@@ -18,6 +18,10 @@
 #ifdef GATHER_IN1
 #include "api/compute/experimental/matmul_custom.h"
 #endif
+#if defined(FUSE_SWIGLU_SITU) && defined(TRISC_MATH)
+#include "ckernel_sfpu_situ_glu.h"
+#include "llk_math_eltwise_binary_sfpu_macros.h"
+#endif
 #include <type_traits>
 
 // Program factory options: Blackhole row MOP (one math MOP per reuse row of a subblock), in1 in column chunks of
@@ -25,6 +29,15 @@
 constexpr bool row_mop = get_named_compile_time_arg_val("row_mop");
 constexpr uint32_t in1_chunk_w = get_named_compile_time_arg_val("in1_chunk_w");
 constexpr bool direct_out = get_named_compile_time_arg_val("direct_out");
+
+#ifdef FUSE_SWIGLU_SITU
+// SiTU-GLU's betas (the program factory's situ_beta_bits / situ_linear_beta_bits, fp32 bit patterns), in the fields
+// ckernel::sfpu::calculate_situ_glu reads; compile-time, so the SFPU function never divides at run time.
+struct AgmmSituGluConfig {
+    static constexpr float beta_gate = __builtin_bit_cast(float, get_named_compile_time_arg_val("situ_beta_bits"));
+    static constexpr float beta_up = __builtin_bit_cast(float, get_named_compile_time_arg_val("situ_linear_beta_bits"));
+};
+#endif
 
 #ifdef FUSE_SWIGLU
 // Fused SwiGLU output stage. The matmul produced an interleaved gate/up block in `in_cb`:
@@ -36,6 +49,10 @@ constexpr bool direct_out = get_named_compile_time_arg_val("direct_out");
 //
 // With FUSE_BIAS: bias is interleaved identically (tile 2p = gate bias, 2p+1 = up bias)
 // and added via row-broadcast before silu/mul: out = silu(gate + bias_gate) * (up + bias_up).
+//
+// With FUSE_SWIGLU_SITU the pair's activation is SiTU-GLU instead (Kimi-K3's, api/compute/situ_glu.h):
+// out = beta tanh(gate / beta) sigmoid(gate) * linear_beta tanh(up / linear_beta), one binary SFPU call over the pair
+// with this op's betas (AgmmSituGluConfig).
 void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
 #ifdef FUSE_BIAS
     reconfig_data_format(in_cb, bias_cb);
@@ -66,10 +83,23 @@ void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_
             copy_tile(in_cb, gate_tile_id, GATE_DST);
             copy_tile(in_cb, up_tile_id, UP_DST);
 #endif
+#ifdef FUSE_SWIGLU_SITU
+            MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, ::ckernel::sfpu::situ_glu_init)));
+            MATH((SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_situ_glu,
+                (DST_ACCUM_MODE, 8 /* ITERATIONS */, AgmmSituGluConfig),
+                GATE_DST,
+                UP_DST,
+                GATE_DST,
+                VectorMode::RC)));
+#else
             silu_tile_init();
             silu_tile(GATE_DST);
             mul_binary_tile_init();
             mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
+#endif
             tile_regs_commit();
 
             tile_regs_wait();

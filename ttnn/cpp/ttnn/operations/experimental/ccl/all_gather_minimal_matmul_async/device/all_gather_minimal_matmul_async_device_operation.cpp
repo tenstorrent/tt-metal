@@ -305,6 +305,24 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             2 * tt::constants::TILE_WIDTH);
     }
 
+    if (attributes.situ_beta.has_value() || attributes.situ_linear_beta.has_value()) {
+        TT_FATAL(
+            attributes.fuse_swiglu,
+            "all_gather_minimal_matmul_async situ_beta / situ_linear_beta select the fused GLU and need fuse_swiglu");
+        TT_FATAL(
+            attributes.situ_beta.has_value() && attributes.situ_linear_beta.has_value(),
+            "all_gather_minimal_matmul_async SiTU-GLU needs both situ_beta and situ_linear_beta");
+        TT_FATAL(
+            *attributes.situ_beta > 0.0f && *attributes.situ_linear_beta > 0.0f,
+            "all_gather_minimal_matmul_async SiTU-GLU betas must be positive (got {}, {})",
+            *attributes.situ_beta,
+            *attributes.situ_linear_beta);
+        // The SiTU-GLU SFPU function builds on softcap, which exists on Blackhole only (api/compute/situ_glu.h).
+        TT_FATAL(
+            act_tensor.device()->arch() == tt::ARCH::BLACKHOLE,
+            "all_gather_minimal_matmul_async SiTU-GLU is Blackhole only");
+    }
+
     // FSDP fusion validation
     if (attributes.fsdp_cluster_axis.has_value()) {
         TT_FATAL(
@@ -741,7 +759,9 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     std::optional<bool> transpose_core_grid,
     bool use_mcast,
     bool gather_in1,
-    bool transpose_b) {
+    bool transpose_b,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
     using OperationType = ttnn::experimental::prim::AllGatherMinimalMatmulAsyncOp;
 
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -793,7 +813,9 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         transpose_core_grid,
         use_mcast,
         gather_in1,
-        transpose_b};
+        transpose_b,
+        situ_beta,
+        situ_linear_beta};
     // With gather_in1 the weight is the gathered operand and the activation the local one.
     auto tensor_args = OperationType::tensor_args_t{
         gather_in1 ? weight_tensor : input_tensor,
