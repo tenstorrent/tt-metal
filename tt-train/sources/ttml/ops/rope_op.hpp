@@ -59,6 +59,8 @@ private:
     uint64_t m_version = 0;
 };
 
+// The input's rows sit at positions token_position, token_position + 1, ...
+// Throws if any of them is >= rope_params.sequence_length.
 autograd::TensorPtr rope(
     const autograd::TensorPtr& input, const RotaryEmbeddingParams& rope_params, const uint32_t token_position);
 
