@@ -14,7 +14,9 @@ and dtype details are in [`README_full.md`](README_full.md).
 
 | | 16-chip pipeline |
 |---|---|
-| e2e latency, 5 steps (2CQ) | **24.05 ms** (2 cams) · **26.58 ms** (3 cams) · **24.07 ms** (3 cams, slot 3 padded, as LIBERO feeds it) |
+| e2e latency, 2 cams, 5 steps (2CQ) | **24.05 ms** |
+| e2e latency, 3 cams, 5 steps (2CQ) | **26.58 ms** |
+| e2e latency, 3 cams with slot 3 padded (what LIBERO feeds), 5 steps (2CQ) | **24.07 ms** |
 | PCC vs torch | prefill (TP=8) 0.994 · fused denoise layer 0.9999 |
 | LIBERO, 400 episodes | **388/400 (97.0%)**; single chip on the same checkpoint: 389/400 |
 
@@ -86,19 +88,28 @@ Every command below runs from the tt-metal root with `TT_METAL_HOME` and `PYTHON
 
 The perf test applies `_bench_runs/pi05_production.env` and the 16-chip flags (`PI0_TP=8`,
 `PI0_TP4_ATTN_HEADPAR=1`, `PI0_MLP_BS=1`, `PI0_MLP_FUSED_RS=0`, `PI0_KV_SOCKET=1`) itself, so
-only the checkpoint and camera count need setting. Start each run from a clean reset.
+only the checkpoint and camera count need setting. `PI0_VLM_CHUNK_SIZE` does not need setting:
+the env file's 1024 gives the same result at 2 cameras as 768 (24.07 vs 24.05 ms, within run-to-run
+noise). Reset once before the first run; back-to-back runs do not need a reset in between.
 
 ```bash
-export PI05_CHECKPOINT_DIR=$HOME/pi05_cache/pi05_libero_upstream
-T=models/experimental/pi0_5/tests/perf/test_perf_tt_bh_glx_16_e2e_trace_2cq.py
+export PI05_CHECKPOINT_DIR=$HOME/pi05_cache/pi05_libero_upstream   # without it the test skips
+tt-smi -glx_reset
 
-tt-smi -glx_reset && PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768  python_env/bin/pytest -sq $T
-tt-smi -glx_reset && PI0_NUM_CAMERAS=3 PI0_VLM_CHUNK_SIZE=1024 python_env/bin/pytest -sq $T
+# 3 cameras
+PI0_NUM_CAMERAS=3 python_env/bin/python -m pytest \
+  models/experimental/pi0_5/tests/perf/test_perf_tt_bh_glx_16_e2e_trace_2cq.py -x -q -s
+
+# 2 cameras
+PI0_NUM_CAMERAS=2 python_env/bin/python -m pytest \
+  models/experimental/pi0_5/tests/perf/test_perf_tt_bh_glx_16_e2e_trace_2cq.py -x -q -s
+
 # 3 cameras with slot 3 padded + masked, which is what LIBERO feeds (2 real cameras)
-tt-smi -glx_reset && PI0_NUM_CAMERAS=3 PI0_VLM_CHUNK_SIZE=1024 PI05_BENCH_PAD_LAST_CAMERA=1 python_env/bin/pytest -sq $T
+PI0_NUM_CAMERAS=3 PI05_BENCH_PAD_LAST_CAMERA=1 python_env/bin/python -m pytest \
+  models/experimental/pi0_5/tests/perf/test_perf_tt_bh_glx_16_e2e_trace_2cq.py -x -q -s
 ```
 
-The headline is the `2CQ mean` line (over `PERF_ITERS=20` chunks).
+The result is the `2CQ (20 iters)` line; the tables use its `mean`.
 
 | Config (5 steps) | 2CQ e2e |
 |---|---|
