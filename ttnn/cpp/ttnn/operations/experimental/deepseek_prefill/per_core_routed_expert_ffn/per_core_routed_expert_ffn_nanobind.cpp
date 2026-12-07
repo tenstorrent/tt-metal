@@ -6,8 +6,12 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
+#include "moe_routing.hpp"
 #include "per_core_routed_expert_ffn.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::detail {
@@ -73,6 +77,120 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("output") = nb::none(),
         nb::arg("hidden_offset") = 0,
         nb::arg("hidden_size") = 0);
+
+    ttnn::bind_function<"prepare_moe_router_gate", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        Splits a router gate into the bf16 pieces moe_router reads (once per gate, on the host).
+
+        Args:
+            gate (ttnn.Tensor): host FLOAT32 (d, experts) or (heads, d, experts).
+
+        Returns:
+            ttnn.Tensor: host TILE BFLOAT16 (heads, 7 * d, experts), to move to the device (or shard like the gate).
+        )doc",
+        &per_core_routed_expert_ffn::prepare_moe_router_gate,
+        nb::arg("gate"));
+
+    ttnn::bind_function<"moe_router", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        MoE router (Blackhole): exact fp32 routing logits on the matrix unit, scores, top-k and routing weights in
+        one call.
+
+        Per head h and token t: logits = x[h, t] @ gate[h] in fp32 (x and the gate in bf16 pieces whose products
+        the matrix unit sums exactly, fp32 accumulation: only the order of the fp32 adds differs from an fp32
+        reference); scores = sigmoid(logits) ("sigmoid") or the logits ("softmax"); the top n_activated_experts
+        experts by scores + bias (ties: the lower expert), in descending order; weights = route_scale * s_j / sum
+        s_j over the selected unbiased scores (softmax: s_j = exp(logit_j - logit_0), the softmax over the
+        selected experts).
+
+        Args:
+            x (ttnn.Tensor): TILE BFLOAT16 (tokens, d) or (heads, tokens, d).
+            gate (ttnn.Tensor): prepare_moe_router_gate's pieces on the device, TILE BFLOAT16.
+            bias (ttnn.Tensor): TILE FLOAT32 (1, experts) or (heads, 1, experts): added to the scores for the
+                selection only.
+            n_activated_experts (int): experts per token (at most 16).
+
+        Keyword Args:
+            route_scale (float, optional): scale of the normalized weights. Defaults to 1.
+            score_func (str, optional): "sigmoid" (default) or "softmax".
+
+        Returns:
+            Tuple[ttnn.Tensor, ttnn.Tensor]: weights (FLOAT32) and expert ids (UINT32), ROW_MAJOR
+            (tokens, n_activated_experts) or (heads, tokens, n_activated_experts). Head h's ids are
+            h * experts + e.
+        )doc",
+        &per_core_routed_expert_ffn::moe_router,
+        nb::arg("x").noconvert(),
+        nb::arg("gate").noconvert(),
+        nb::arg("bias").noconvert(),
+        nb::arg("n_activated_experts"),
+        nb::kw_only(),
+        nb::arg("route_scale") = 1.0f,
+        nb::arg("score_func") = "sigmoid");
+
+    ttnn::bind_function<"moe_routing_index", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        MoE routing index (Blackhole): from every token's top-k expert ids to per_core_routed_expert_moe's inputs
+        and the combine's row index, on device (no host sync).
+
+        Args:
+            indices (ttnn.Tensor): UINT32 ROW_MAJOR (..., k): row r is token row r of the experts' x. An id >=
+                num_experts is not routed.
+            global_expert_idx_table (ttnn.Tensor): UINT32 ROW_MAJOR, one row: local expert -> global expert.
+            num_experts (int): global experts.
+
+        Keyword Args:
+            ring_size (int, optional): > 1 balances the experts around a ring of that many devices. Global
+                expert g belongs to device (g // experts_per_device) % ring_size; each device's table lists its
+                own experts, then its ring predecessor's (whose weights it also holds), and indices hold every
+                row's routing. Per call the largest whole experts of an overloaded device move to its successor
+                (the same plan on every device). Defaults to 1 (off).
+            experts_per_device (int, optional): with ring_size > 1.
+
+        Returns:
+            Tuple of UINT32 ROW_MAJOR tensors: expert_token_counts (1, num_experts) and expert_region_offsets
+            (1, num_experts) (the rows each local expert computes here, its first output row; 16-row aligned
+            regions), x_row_index (1, entries) (per output row its token row), combine_row_index (..., k) (per
+            pair its output row, 0xFFFFFFFF if it is not computed here).
+        )doc",
+        &per_core_routed_expert_ffn::moe_routing_index,
+        nb::arg("indices").noconvert(),
+        nb::arg("global_expert_idx_table").noconvert(),
+        nb::arg("num_experts"),
+        nb::kw_only(),
+        nb::arg("ring_size") = 1,
+        nb::arg("experts_per_device") = 0);
+
+    ttnn::bind_function<"moe_routed_combine", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        MoE combine (Blackhole): per token row r, sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]]
+        over the pairs whose row index lies inside the expert outputs (others are not read). Reads the routed
+        rows only; fp32 fused multiply-adds (exact fp32 weights).
+
+        Args:
+            expert_outputs (List[ttnn.Tensor]): BFLOAT16 ROW_MAJOR (rows, d): one expert output, or the partial
+                outputs of hidden slices of the experts (same rows); each pair's partial rows get its weight.
+            combine_row_index (ttnn.Tensor): UINT32 ROW_MAJOR (..., k), as moe_routing_index returns it.
+            weights (ttnn.Tensor): FLOAT32 ROW_MAJOR (..., k).
+
+        Keyword Args:
+            dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
+            memory_config (ttnn.MemoryConfig, optional): defaults to DRAM interleaved.
+
+        Returns:
+            ttnn.Tensor: TILE (rows of combine_row_index, d).
+        )doc",
+        &per_core_routed_expert_ffn::moe_routed_combine,
+        nb::arg("expert_outputs"),
+        nb::arg("combine_row_index").noconvert(),
+        nb::arg("weights").noconvert(),
+        nb::kw_only(),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::detail

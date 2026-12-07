@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "moe_routing.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+#include <vector>
+
+#include "device/kernels/moe_router_split.hpp"
+#include "device/moe_routing_device_operation.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+
+namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+
+ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate) {
+    using namespace tt::tt_metal;
+    const auto& shape = gate.logical_shape();
+    TT_FATAL(gate.dtype() == DataType::FLOAT32, "gate must be FLOAT32, got {}", gate.dtype());
+    TT_FATAL(shape.rank() == 2 || shape.rank() == 3, "gate must be [d, E] or [heads, d, E], got {}", shape);
+    const uint32_t heads = shape.rank() == 3 ? shape[0] : 1;
+    const uint32_t d = shape[-2], experts = shape[-1];
+    TT_FATAL(d % moe_router::kGroup == 0, "d ({}) must be a multiple of {}", d, moe_router::kGroup);
+    constexpr uint32_t NG = moe_router::kGatePieces, KG = moe_router::kGroup;
+
+    // Per (head, group of KG k, expert): P = 2^floor(log2 max |g|); piece j is the rest rounded to the grid
+    // P * 2^(2 - kGateBits (j + 1)), so it has at most kGateBits significant bits (exact in bf16).
+    const std::vector<float> g = gate.to_vector<float>();
+    std::vector<float> pieces(static_cast<size_t>(heads) * NG * d * experts, 0.0f);
+    for (uint32_t h = 0; h < heads; ++h) {
+        for (uint32_t k0 = 0; k0 < d; k0 += KG) {
+            for (uint32_t e = 0; e < experts; ++e) {
+                double rest[KG];
+                double largest = 0.0;
+                for (uint32_t k = 0; k < KG; ++k) {
+                    rest[k] = g[(static_cast<size_t>(h) * d + k0 + k) * experts + e];
+                    largest = std::max(largest, std::abs(rest[k]));
+                }
+                if (largest == 0.0) {
+                    continue;
+                }
+                int exponent = 0;
+                std::frexp(largest, &exponent);
+                for (uint32_t j = 0; j < NG; ++j) {
+                    const double grid =
+                        std::ldexp(1.0, exponent - 1 + 2 - static_cast<int>(moe_router::kGateBits * (j + 1)));
+                    for (uint32_t k = 0; k < KG; ++k) {
+                        const double q = std::nearbyint(rest[k] / grid) * grid;
+                        pieces[((static_cast<size_t>(h) * NG + j) * d + k0 + k) * experts + e] = static_cast<float>(q);
+                        rest[k] -= q;
+                    }
+                }
+            }
+        }
+    }
+    return Tensor::from_vector(
+        std::move(pieces),
+        TensorSpec(
+            ttnn::Shape({heads, NG * d, experts}),
+            TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), MemoryConfig{})));
+}
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    float route_scale,
+    const std::string& score_func) {
+    TT_FATAL(
+        score_func == "sigmoid" || score_func == "softmax",
+        "score_func must be \"sigmoid\" or \"softmax\", got \"{}\"",
+        score_func);
+    const auto& xs = x.logical_shape();
+    TT_FATAL(xs.rank() == 2 || xs.rank() == 3, "x must be [tokens, d] or [heads, tokens, d], got {}", xs);
+    const uint32_t tokens = xs[-2];
+    const uint32_t experts = gate.logical_shape()[-1];
+    const bool single = xs.rank() == 2;
+    const ttnn::Tensor x3 = single ? ttnn::reshape(x, ttnn::Shape({1, tokens, xs[-1]})) : x;
+    const ttnn::Tensor bias3 =
+        bias.logical_shape().rank() == 2 ? ttnn::reshape(bias, ttnn::Shape({1, 1, experts})) : bias;
+    auto [scores, biased] = ttnn::prim::moe_router_scores(x3, gate, bias3, score_func == "sigmoid");
+    auto [weights, indices] =
+        ttnn::prim::moe_router_topk(scores, biased, n_activated_experts, tokens, route_scale, score_func == "softmax");
+    scores.deallocate();
+    biased.deallocate();
+    if (single) {
+        const ttnn::Shape rows({tokens, n_activated_experts});
+        return {ttnn::reshape(weights, rows), ttnn::reshape(indices, rows)};
+    }
+    return {weights, indices};
+}
+
+std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(
+    const ttnn::Tensor& indices,
+    const ttnn::Tensor& global_expert_idx_table,
+    uint32_t num_experts,
+    uint32_t ring_size,
+    uint32_t experts_per_device) {
+    return ttnn::prim::moe_routing_index(indices, global_expert_idx_table, num_experts, ring_size, experts_per_device);
+}
+
+ttnn::Tensor moe_routed_combine(
+    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& combine_row_index,
+    const ttnn::Tensor& weights,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    return ttnn::prim::moe_routed_combine(
+        expert_outputs,
+        combine_row_index,
+        weights,
+        dtype.value_or(tt::tt_metal::DataType::BFLOAT16),
+        memory_config.value_or(
+            tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
+}
+
+}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn

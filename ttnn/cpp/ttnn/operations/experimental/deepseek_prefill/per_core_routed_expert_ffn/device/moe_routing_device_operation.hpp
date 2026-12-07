@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <tuple>
+#include <vector>
+
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
+#include "ttnn/device_operation.hpp"
+#include "ttnn/tensor/tensor.hpp"
+
+// The routing ops around per_core_routed_expert_moe (moe_routing.hpp): router scores and top-k, routing index,
+// combine. One program each on the whole compute grid; buffer addresses are common runtime args bound to their
+// buffers, so a cache hit only patches addresses.
+namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+
+// x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
+// (scores, biased scores) [H, T, E] fp32 TILE.
+struct MoeRouterScoresDeviceOperation {
+    struct operation_attributes_t {
+        bool apply_sigmoid = true;
+
+        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid");
+        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid); }
+    };
+    struct tensor_args_t {
+        Tensor x;
+        Tensor gate;
+        Tensor bias;
+    };
+    using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
+    using tensor_return_value_t = std::tuple<Tensor, Tensor>;
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+};
+
+// (scores, biased scores) [H, T, E] fp32 TILE -> (weights fp32, indices uint32) [H, rows_per_head, top_k] ROW_MAJOR.
+struct MoeRouterTopkDeviceOperation {
+    struct operation_attributes_t {
+        uint32_t top_k = 0;
+        uint32_t rows_per_head = 0;
+        float route_scale = 1.0f;
+        bool softmax = false;
+
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("top_k", "rows_per_head", "route_scale", "softmax");
+        auto attribute_values() const { return std::forward_as_tuple(top_k, rows_per_head, route_scale, softmax); }
+    };
+    struct tensor_args_t {
+        Tensor scores;
+        Tensor biased_scores;
+    };
+    using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
+    using tensor_return_value_t = std::tuple<Tensor, Tensor>;
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+};
+
+// indices [..., top_k] uint32 ROW_MAJOR, global_expert_idx_table [L] -> (expert_token_counts [1, G],
+// expert_region_offsets [1, G], x_row_index [1, entries], combine_row_index [..., top_k]), uint32 ROW_MAJOR.
+struct MoeRoutingIndexDeviceOperation {
+    struct operation_attributes_t {
+        uint32_t num_experts = 0;
+        uint32_t ring_size = 1;
+        uint32_t experts_per_device = 1;
+
+        static constexpr auto attribute_names = std::forward_as_tuple("num_experts", "ring_size", "experts_per_device");
+        auto attribute_values() const { return std::forward_as_tuple(num_experts, ring_size, experts_per_device); }
+    };
+    struct tensor_args_t {
+        Tensor indices;
+        Tensor global_expert_idx_table;
+    };
+    using spec_return_value_t = std::
+        tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
+    using tensor_return_value_t = std::tuple<Tensor, Tensor, Tensor, Tensor>;
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+};
+
+// expert_outputs: S partial outputs [rows, d] bf16 ROW_MAJOR (same shape and memory config), combine_row_index /
+// weights [..., top_k] uint32 / fp32 ROW_MAJOR -> [N, d] TILE (bf16 or fp32).
+struct MoeRoutedCombineDeviceOperation {
+    struct operation_attributes_t {
+        tt::tt_metal::DataType output_dtype = tt::tt_metal::DataType::BFLOAT16;
+        tt::tt_metal::MemoryConfig output_memory_config;
+
+        static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "output_memory_config");
+        auto attribute_values() const { return std::forward_as_tuple(output_dtype, output_memory_config); }
+    };
+    struct tensor_args_t {
+        std::vector<Tensor> expert_outputs;
+        Tensor combine_row_index;
+        Tensor weights;
+    };
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
+    using tensor_return_value_t = Tensor;
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
+        const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+};
+
+}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+
+namespace ttnn::prim {
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
+    const ttnn::Tensor& x, const ttnn::Tensor& gate, const ttnn::Tensor& bias, bool apply_sigmoid);
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_topk(
+    const ttnn::Tensor& scores,
+    const ttnn::Tensor& biased_scores,
+    uint32_t top_k,
+    uint32_t rows_per_head,
+    float route_scale,
+    bool softmax);
+
+std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(
+    const ttnn::Tensor& indices,
+    const ttnn::Tensor& global_expert_idx_table,
+    uint32_t num_experts,
+    uint32_t ring_size,
+    uint32_t experts_per_device);
+
+ttnn::Tensor moe_routed_combine(
+    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& combine_row_index,
+    const ttnn::Tensor& weights,
+    tt::tt_metal::DataType output_dtype,
+    const tt::tt_metal::MemoryConfig& output_memory_config);
+
+}  // namespace ttnn::prim
