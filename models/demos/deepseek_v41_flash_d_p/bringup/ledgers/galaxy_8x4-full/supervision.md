@@ -504,3 +504,4 @@ RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_
 - 23:2x PL.13 PASS c26b6ab3aec: ladder walls with tracking off (shm_tracking 0); cells within +-1.5 % of MO.1/PL.12 (noise). Page agent re-updating perf + mainlining from PL.13, caveat removed.
 - 23:3x Pages: perf 1796685643-6d9c, mainlining 1796685653-7a73 from PL.13 (provenance unchanged, no ladder numbers). Served single-request cells still tracking-on: queued PL.14 (skip positions both entries, 6 positions, tracking off).
 - 23:40 PL.14 PASS 6382e597afe (single-request entries served+private, 6 positions, tracking off). Page agent finishing perf + mainlining (last caveat).
+- 23:4x Pages final: perf 1796686831-8be9, mainlining 1796686836-9208 (all 8192 cells tracking off: PL.13 packed + PL.14 single), provenance 1796683348-6657. Older-build items labelled: 5120 ladder, cross-branch 0/91, calculator constants. Box idle, queue empty.
