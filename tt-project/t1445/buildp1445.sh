@@ -24,7 +24,8 @@ ionice -c3 git -c protocol.file.allow=always -c submodule.tt_metal/third_party/t
   submodule update --init --recursive --jobs 3 \
   || { step "local submodule clones lack a commit: fetching from their own remotes"; ionice -c3 git submodule update --init --recursive --jobs 3; }
 step "build"
-ionice -c3 taskset -c 24-31,48-63 nice -n 19 ./build_metal.sh --enable-ccache
+# Order o591 (user msg #3897, 14:14 PST 12-07): a tree build on blx04 runs at nice 19 with a low job count.
+CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS:-8} ionice -c3 taskset -c 24-31,48-63 nice -n 19 ./build_metal.sh --enable-ccache
 step "build rc 0"
 ls build_Release/lib/libtt_metal.so build_Release/lib/_ttnncpp.so ttnn/ttnn/_ttnn.so > /dev/null
 git rev-parse HEAD > $R/port/COMMIT.build
