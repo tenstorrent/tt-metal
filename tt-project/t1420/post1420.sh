@@ -25,7 +25,7 @@ PY=$R/venv-ref/bin/python
 REFDIR=${REFDIR:-$D/ref-s$SEED}  # REFDIR, REFCLIP: another render of the same seed (the exabox one)
 REFCLIP=${REFCLIP:-$D/post-s$SEED/ref-s$SEED.mp4}
 O=${OUT:-$D/post-s$SEED}
-X264=(-c:v libx264 -preset veryfast -crf 17 -x264-params mbtree=0 -pix_fmt yuv420p -r 24)
+X264=(-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24)  # task 1419's line, word for word (ADDENDUM-1420-export.txt)
 mkdir -p "$D/post-s$SEED" "$O" "$D/home"
 
 MASK=(TT_VISIBLE_DEVICES="${TT_VISIBLE_DEVICES-}" TTP_NO_DEVICE="${TTP_NO_DEVICE-1}" TTP_DEVICE_MASK="${TTP_DEVICE_MASK-}")
@@ -111,7 +111,7 @@ run "$PY" -I "$T/pub1420.py" "$O/pub.tmp.json" "${CLIPS[@]}" > "$O/pub.tmp" 2> "
 
 {
   echo "post1420.sh seed $SEED, $(TZ=America/Los_Angeles date +'%Y-%m-%d %H:%M PST'), blx04, $(/usr/bin/ffmpeg -version | head -1 | cut -c1-40)"
-  echo "export: libx264 veryfast crf 17 mbtree=0 yuv420p 24 fps, no sharpen (reference: from the lossless frames)"
+  echo "export: libx264 veryfast crf 17 bframes=0 mbtree=0 yuv420p 24 fps tagged bt709/smpte170m/tv, no sharpen: task 1419's line (reference: from the lossless frames)"
   for i in "${!NAMES[@]}"; do echo "${NAMES[$i]} ${CLIPS[$i]} sha256 $(sha256sum "${CLIPS[$i]}" 2>/dev/null | cut -d' ' -f1)"; done
 } > "$O/FILES.txt"
 if [ "$bad" = 0 ]; then

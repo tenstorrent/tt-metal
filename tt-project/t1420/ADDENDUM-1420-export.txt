@@ -1,0 +1,23 @@
+ADDENDUM-1420-export: one x264 line for every clip in a pass line (FastH3 task 1420)
+Written 2026-12-07 about 07:50 PST by run 5216, AFTER the first post of seed 42 was read (its numbers and its 2x
+crops and difference frames were seen). RULE-1420.txt is not rewritten; its pass lines P1-P4 stand as written.
+
+Fact found at the first read: post1420.sh encoded the reference with libx264 veryfast crf 17 mbtree=0 and x264's
+default B-frames (the file says bframes=3 b_pyramid=2), while the device twins' clips of task 1419
+(/home/smarton/fasth3/data/t1419/post/clips/*-raw.mp4) were encoded by post1419.sh line 29 with bframes=0 (their
+files say bframes=0). B-frames are quantised coarser (pb_ratio 1.30), so the two exports are not the same, and the
+RULE's export line ("every clip in a pass line is encoded once, the same way") was not met by that first post.
+
+Correction: the pass lines are read only on clips made with one x264 line, task 1419's, word for word:
+  -c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p
+  -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24
+The reference is encoded again from its lossless frames with this line (post1420.sh carries it from now on, so
+seeds 43 and 44 get it at their first post). The first post of seed 42 (folder post-yyz2-d30u08-s42) is kept as it
+is; its numbers are shown beside the new ones as "first export (B-frames), context".
+
+Still unlike, named in every table: the reference's frames are RGB PNGs turned into yuv420p by ffmpeg's swscale;
+the twins' frames are the ltx-rt tree's own YUV export of the device run. All measures read luma.
+
+First pass added (context, no pass line): luma PSNR between the reference clip and each twin on these clips, set
+beside the model card's own run-to-run figures (a fixed seed repeats at 43-50 dB on one setup; about 34 and 27 dB
+across attention backends or GPU counts).
