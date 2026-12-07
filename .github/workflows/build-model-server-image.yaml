@@ -24,13 +24,18 @@ on:
         type: string
         default: "main"
       tt-weights-repo:
-        description: "Hugging Face repo for the converted weights: auto, none (image only) or ORG/NAME"
+        description: "Converted weights repo: auto (normal), none (image only) or ORG/NAME (shows in the run's UI)"
         required: false
         type: string
         default: "auto"
 
 permissions:
   contents: read
+
+# Two runs for one model and device type would share the volume folder.
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.model }}-${{ inputs.device-type }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -91,9 +96,9 @@ jobs:
           repository="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           server_sha="$(git -C tt-inference-server rev-parse HEAD)"
           version="$(tr -d '[:space:]' < tt-inference-server/VERSION)"
-          # The version comes first: run.py reads it from the tag.
-          tag="$version-$GITHUB_SHA-${server_sha:0:7}-$DEVICE_TYPE-$GITHUB_RUN_ID"
-          tag_re='^[0-9]+(\.[0-9]+)*-[0-9a-f]{40}-[0-9a-f]{7}-[a-z0-9_]+-[0-9]+$'
+          # The format run.py reads the version and the tt-metal commit from.
+          tag="$version-$GITHUB_SHA-${server_sha:0:7}-$GITHUB_RUN_ID"
+          tag_re='^[0-9]+(\.[0-9]+)*-[0-9a-f]{40}-[0-9a-f]{7}-[0-9]+$'
           [[ "$tag" =~ $tag_re ]] || fail "unexpected image tag: $tag"
           {
             echo "image=$repository/tt-media-inference-server-$slug:$tag"
@@ -201,6 +206,7 @@ jobs:
           HF_TOKEN: ${{ steps.hf-oidc.outputs.token }}
           HF_TT_WEIGHTS_TOKEN: ${{ secrets.HF_TT_WEIGHTS_TOKEN }}
           SERVER_SHA: ${{ needs.build-image.outputs.server-sha }}
+          TT_WEIGHTS_ORG: Tenstorrent
         run: |
           set -euo pipefail
           # The build and the server do not inherit the OIDC request variables.
@@ -209,32 +215,50 @@ jobs:
           JWT_SECRET="$("$python" -c 'import secrets; print(secrets.token_hex(32))')"
           echo "::add-mask::$JWT_SECRET"
           export JWT_SECRET
+          # The weights repo is private: its name stays out of the log.
+          case "$TT_WEIGHTS_REPO" in
+            none) ;;
+            auto)
+              "$python" scripts/prebuilt_artifacts.py model-info --model "$MODEL" --device "$DEVICE_TYPE" \
+                --dev-mode --out "$RUNNER_TEMP/model_info.json" > /dev/null
+              name="$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["weights_repo_name"])' \
+                "$RUNNER_TEMP/model_info.json")"
+              echo "::add-mask::$TT_WEIGHTS_ORG/$name"
+              echo "::add-mask::$name"
+              ;;
+            *)
+              echo "::add-mask::$TT_WEIGHTS_REPO"
+              echo "::add-mask::${TT_WEIGHTS_REPO#*/}"
+              ;;
+          esac
           mkdir -p "$HOST_VOLUME"
           "$python" scripts/prebuilt_artifacts.py build \
             --model "$MODEL" --device "$DEVICE_TYPE" --dev-mode --ci-mode \
             --base-image "$IMAGE" --server-sha "$SERVER_SHA" \
             --host-volume "$HOST_VOLUME" \
-            --tt-weights-repo "$TT_WEIGHTS_REPO" --tt-weights-org Tenstorrent \
+            --tt-weights-repo "$TT_WEIGHTS_REPO" --tt-weights-org "$TT_WEIGHTS_ORG" \
             --out-dir "$RUNNER_TEMP/build-out" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-      - name: Write the build record to the job summary
+      # The record names the private weights repo, so only this much of it is shown.
+      - name: Write the image and the state of the weights to the job summary
         run: |
-          {
-            echo "### Build record"
-            echo '```json'
-            cat "$RUNNER_TEMP/build-out/build_record.json"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/venv/bin/python" - "$RUNNER_TEMP/build-out/build_record.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, sys
 
-      - name: Upload the build record and the manifests
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: model-server-image-build
-          path: ${{ runner.temp }}/build-out
-          if-no-files-found: warn
+          record = json.load(open(sys.argv[1]))
+          weights = record["tt_weights"]
+          if weights is None:
+              state = "not published (image only)"
+          elif weights["uploaded"]:
+              state = "published"
+          else:
+              state = "unchanged (already published)"
+          print("### Model server image")
+          print(f"- image: `{record['image']['reference']}`")
+          print(f"- digest: `{record['image']['digest']}`")
+          print(f"- converted weights: {state}")
+          EOF
 
       - name: Remove the .env file and the local images
         if: always()
