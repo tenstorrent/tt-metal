@@ -100,8 +100,6 @@ FORCE_INLINE bool noc_took_requests(uint32_t cmd_buf) {
     asm volatile("fence" ::: "memory");
     return noc_cmd_buf_ready(noc_index, cmd_buf);
 }
-    asm volatile("fence" ::: "memory");
-}
 
 FORCE_INLINE abi::Endpoint load_endpoint(const volatile abi::Endpoint& e) {
     abi::Endpoint out;
