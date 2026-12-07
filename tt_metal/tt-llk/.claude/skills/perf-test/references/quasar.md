@@ -83,14 +83,24 @@ distinct MOPs. Where Blackhole measures only the tall matrix (`[:1]`, as in
 count, and add that matrix to the functional input set so it is
 golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 
-**Matmul.** Dest-full tall and wide output grids (`mt,nt` =
-`(1, max_tiles)` and `(max_tiles, 1)`) × `kt={1, 4}` cover both `ct>=rt` and
-`ct<rt` addr_mod branches and unpack-heavy versus math-heavy K. MX,
-Float16_b, and Int8 inputs are LoFi-only; Float16 still sweeps LoFi–HiFi4.
-`matmul_tile_dimensions()` in `quasar/test_matmul_quasar.py` sizes the grid
-from `max_dest_tiles(dest_acc, dest_sync)`, which halves when `dest_acc=Yes`, so the
-`dest_acc=No` grid is 8 tiles and `dest_acc=Yes` is 4: geometry is linked to
-`dest_acc` (see `perf-parameter-impact`).
+**Matmul.** `quasar/test_matmul_quasar.py` owns three shared case sets:
+`QUASAR_PERF_LONG_MATMUL_CASES` (`kt=32`), `QUASAR_PERF_MATH_MATMUL_CASES`
+(`kt={1,4}`, full and tiny tiles), and `QUASAR_DEST_HANDOFF_CASES` (four
+independent repeated outputs). The perf module selects those sets unchanged;
+do not reconstruct a second sweep there.
+
+The portable part follows Blackhole's Dest corners and short-K Dest-fill
+geometry, bounded by the real A/B/result L1 layout. Long K includes both
+`ct>=rt` and `ct<rt` unpack reuse directions when the buffers fit. Short K
+includes legal transpose and tiny-tile rows. QSR-only MX/2x, direct-index and
+integer configurations remain in the same functional/perf family without
+being presented as Blackhole parity.
+
+`NUM_BLOCKS` in this test means repeated independent outputs. It multiplies
+`tile_cnt`; the kernel's internal `dest_blocks` only partitions one tall
+output over Dest sections and does not multiply the divisor. Compare
+normalized `TILE_LOOP` results only when format, fidelity, Dest mode, tile
+shape, `rt/ct/kt`, transpose, and repeat count all agree.
 
 ## Kernel
 
