@@ -20,6 +20,51 @@ _ACTIVATIONS = {
 }
 
 
+def _largest_divisor(value: int, cap: int) -> int:
+    """The largest divisor of `value` no larger than `cap` (1 if none divides it below `cap`)."""
+    for divisor in range(min(value, cap), 0, -1):
+        if value % divisor == 0:
+            return divisor
+    return 1
+
+
+def _fit_2d_blocks(
+    blocks: Matmul2DBlocks,
+    device_grid_x: int,
+    device_grid_y: int,
+    row_tiles: int,
+    out_features_tiles: int,
+    in_features_tiles: int,
+) -> Matmul2DBlocks:
+    """`blocks` fit to a device's worker grid: the grid is capped to the device, and each per-core
+    block size shrinks to the largest value that still divides it. A grid at least as large as the
+    tuned one returns the tuned blocks unchanged."""
+    grid_x = min(blocks.grid_x, device_grid_x)
+    grid_y = min(blocks.grid_y, device_grid_y)
+    per_core_rows = -(-row_tiles // grid_y)
+    per_core_columns = -(-out_features_tiles // grid_x)
+    out_block_h = _largest_divisor(per_core_rows, blocks.out_block_h)
+    out_block_w = _largest_divisor(per_core_columns, blocks.out_block_w)
+    in0_block_w = _largest_divisor(in_features_tiles, blocks.in0_block_w)
+    subblock_h = _largest_divisor(out_block_h, blocks.subblock_h)
+    subblock_w = _largest_divisor(out_block_w, blocks.subblock_w)
+    # fp32 accumulation holds at most 4 subblock tiles in the destination register.
+    while subblock_h * subblock_w > 4 and (subblock_h > 1 or subblock_w > 1):
+        if subblock_w >= subblock_h and subblock_w > 1:
+            subblock_w = _largest_divisor(out_block_w, subblock_w - 1)
+        else:
+            subblock_h = _largest_divisor(out_block_h, subblock_h - 1)
+    return Matmul2DBlocks(
+        grid_x=grid_x,
+        grid_y=grid_y,
+        in0_block_w=in0_block_w,
+        subblock_h=subblock_h,
+        subblock_w=subblock_w,
+        out_block_h=out_block_h,
+        out_block_w=out_block_w,
+    )
+
+
 class Linear(Module):
     """`y = x @ W.T`, weight stored transposed as [in, out]; loads a torch `nn.Linear` state.
 
@@ -108,21 +153,27 @@ class Linear(Module):
         return self._cached_minimal_matmul_split_config
 
     def _linear_program_config(self, x: ttnn.Tensor) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
-        blocks = self.blocks
+        """The `ttnn.linear` 2D program config for `x`'s row count, with `blocks` fit to the device grid."""
         row_tiles = x.padded_shape[-2] // ttnn.TILE_SIZE
         if row_tiles not in self._linear_program_configs:
-            per_core_rows = -(-row_tiles // blocks.grid_y)
-            per_core_columns = -(-self.out_features // ttnn.TILE_SIZE // blocks.grid_x)
-            # The output block must divide the per-core rows; row counts other than production's
-            # get the largest divisor no larger than the tuned one.
-            out_block_h = max(h for h in range(1, blocks.out_block_h + 1) if per_core_rows % h == 0)
+            device_grid = self.mesh_device.compute_with_storage_grid_size()
+            fitted = _fit_2d_blocks(
+                self.blocks,
+                device_grid.x,
+                device_grid.y,
+                row_tiles,
+                -(-self.out_features // ttnn.TILE_SIZE),
+                -(-self.in_features // ttnn.TILE_SIZE),
+            )
+            per_core_rows = -(-row_tiles // fitted.grid_y)
+            per_core_columns = -(-self.out_features // ttnn.TILE_SIZE // fitted.grid_x)
             self._linear_program_configs[row_tiles] = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                compute_with_storage_grid_size=(blocks.grid_x, blocks.grid_y),
-                in0_block_w=blocks.in0_block_w,
-                out_subblock_h=blocks.subblock_h,
-                out_subblock_w=blocks.subblock_w,
-                out_block_h=out_block_h,
-                out_block_w=blocks.out_block_w,
+                compute_with_storage_grid_size=(fitted.grid_x, fitted.grid_y),
+                in0_block_w=fitted.in0_block_w,
+                out_subblock_h=fitted.subblock_h,
+                out_subblock_w=fitted.subblock_w,
+                out_block_h=fitted.out_block_h,
+                out_block_w=fitted.out_block_w,
                 per_core_M=per_core_rows,
                 per_core_N=per_core_columns,
                 transpose_mcast=False,
