@@ -45,7 +45,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from tree_sitter import Language as TreeSitterLanguage
 from tree_sitter import Node, Parser
 
-CHECKER_VERSION = "1.0.0"
+CHECKER_VERSION = "1.1.0"
 
 METALIUM_ROOT = "tt_metal/api/"
 TTNN_PYTHON_ROOT = "ttnn/ttnn/"
@@ -55,8 +55,6 @@ PYTEST_INI = "pytest.ini"
 PYTHON_HELPER_PATH = "ttnn/ttnn/_deprecation.py"
 CPP_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx")
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".inl")
-# Trees whose added lines are scanned for uses of deprecated interfaces.
-REFERENCE_ROOTS = ("tt_metal/", "ttnn/", "tt-train/", "tests/", "models/", "tools/")
 VENDORED_ROOTS = ("tt_metal/third_party/", "tt_metal/tt-llk/")
 FOUR_WEEKS = dt.timedelta(weeks=4)
 # Bounds the blame walk that looks for the start of an uninterrupted deprecation.
@@ -67,7 +65,6 @@ MANIFEST_FIELDS = {"id", "description", "files", "introduced_by_pr", "deprecated
 PYTHON_WARNING_SIGNALS = frozenset({"python_helper", "cpp_helper", "warnings_warn", "pyerr_warnex"})
 DEPRECATION_CATEGORIES = frozenset({"FutureWarning", "DeprecationWarning", "PendingDeprecationWarning"})
 EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-MEMBER_KINDS = frozenset({"method", "constructor", "destructor", "operator", "enumerator", "field"})
 # Specifier of a synthesized declaration for a re-export whose target was not parsed or not found.
 UNRESOLVED_EXPORT = "unresolved-export"
 # Per-name file limit when searching for a declaration that moved to another file.
@@ -85,8 +82,6 @@ RULES = {
     "metal.tier-change": "A stable Metalium symbol moved to a less stable tier.",
     "metal.removal-window": "A deprecated Metalium symbol is removed before its removal window opens.",
     "metal.deprecation-message": "A new [[deprecated]] message lacks a removal notice or migration instruction.",
-    "metal.same-change-migration": "References to a newly deprecated Metalium symbol remain in the repository.",
-    "metal.new-deprecated-usage": "An added line uses an already-deprecated Metalium symbol.",
     "ttnn.removal-without-deprecation": "A public TTNN Python name is removed without a prior deprecation.",
     "ttnn.argument-removed": "A keyword-capable argument of a public TTNN Python function is removed without deprecation.",
     "ttnn.signature-change": "A public TTNN Python signature changed in a way the policy may not allow.",
@@ -106,9 +101,6 @@ RULES = {
     "ttnn.manifest-entry": "A new TTNN deprecation has no .github/deprecations.json entry.",
     "ttnn.manifest-fields": "A new or changed manifest entry breaks the manifest contract.",
     "ttnn.manifest-not-removed": "A removed deprecated interface still has its manifest entry.",
-    "ttnn.cpp-counterpart": "The C++ function behind a newly deprecated binding is not [[deprecated]].",
-    "ttnn.same-change-migration": "References to a newly deprecated TTNN name remain in the repository.",
-    "ttnn.new-deprecated-usage": "An added line uses an already-deprecated TTNN interface.",
     "ttnn.pytest-ini-future-warning": "pytest.ini turns FutureWarning into an error.",
     "check.parse-incomplete": "A changed API file has syntax tree-sitter cannot parse; removals in it are unverified.",
 }
@@ -347,7 +339,6 @@ class Declaration(Model):
     deprecations: list[DeprecationSignal] = Field(default_factory=list)
     binding_target: str | None = Field(None, description="C++ callable text bound by a nanobind registration.")
     alias_target: str | None = None
-    calls: tuple[str, ...] = Field((), description="Callees of a binding-file function body, for C++ mapping.")
     public_names: tuple[str, ...] = Field((), description="Fully qualified names registered by decorators or bindings.")
 
     def is_deprecated(self, argument: str | None = None) -> bool:
@@ -400,9 +391,6 @@ class FileInventory(Model):
     exports: list[Export] = Field(default_factory=list)
     all_names: list[str] | None = Field(None, description="Literal __all__, when present.")
     suppressions: list[Suppression] = Field(default_factory=list)
-    warns_ranges: list[tuple[int, int]] = Field(
-        default_factory=list, description="Line ranges of `with pytest.warns(FutureWarning)` blocks."
-    )
 
     def has_errors(self) -> bool:
         return any(issue.kind != "missing" for issue in self.issues)
@@ -1090,11 +1078,6 @@ class Snapshot:
         """``(path, pattern)`` for every whole-word occurrence of a pattern."""
         return self.git.grep_output(self.revision, ["-o", "-w"], patterns, pathspecs)
 
-    def grep_lines(self, patterns: Sequence[str], pathspecs: Sequence[str], *, word: bool) -> list[tuple[str, int]]:
-        """``(path, line)`` for every line containing a pattern."""
-        lines = self.git.grep_output(self.revision, ["-n"] + (["-w"] if word else []), patterns, pathspecs)
-        return [(path, int(rest.split(":", 1)[0])) for path, rest in lines]
-
 
 class EmptySnapshot(Snapshot):
     """The side of an initial commit or an unborn branch: no files."""
@@ -1109,9 +1092,6 @@ class EmptySnapshot(Snapshot):
         return []
 
     def grep_matches(self, patterns: Sequence[str], pathspecs: Sequence[str]) -> list[tuple[str, str]]:
-        return []
-
-    def grep_lines(self, patterns: Sequence[str], pathspecs: Sequence[str], *, word: bool) -> list[tuple[str, int]]:
         return []
 
 
@@ -1218,8 +1198,6 @@ class Comparison:
     mainline: MainlineInfo
     clock: dt.datetime
     clock_source: str
-    target_text: dict[str, str] = field(default_factory=dict)
-    warns_ranges: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
 
     def info(self) -> ComparisonInfo:
         return ComparisonInfo(
@@ -1539,10 +1517,13 @@ class _Base:
             )
         ]
 
-    def collect_issues(self, root: Node) -> None:
+    def collect_issues(self, root: Node, opaque: frozenset[str] = frozenset()) -> None:
+        """Record ERROR and missing nodes, skipping subtrees of ``opaque`` node types."""
         stack = [root]
         while stack and len(self.issues) < 50:
             node = stack.pop()
+            if node.type in opaque:
+                continue
             if node.type == "ERROR":
                 self.issues.append(ParseIssue(kind="error", ref=self.ref(node), detail=_squash(_text(node))[:80]))
             elif node.is_missing:
@@ -1601,7 +1582,8 @@ class CppExtractor(_Base):
 
     def run(self) -> FileInventory:
         root = self.tree.root_node
-        self.collect_issues(root)
+        # Function bodies declare no API, except in binding files, whose registrations live in them.
+        self.collect_issues(root, frozenset() if is_binding_file(self.path) else frozenset({"compound_statement"}))
         self._visit_children(root, _CppContext())
         if self.path.startswith("ttnn/"):
             self._collect_calls(root)
@@ -2442,13 +2424,30 @@ class CppExtractor(_Base):
         return self._binding_vars[key].get(_text(identifier))
 
     def _doc_signals(self, call: Node, doc: Node | None) -> list[DeprecationSignal]:
-        """Notes in a literal docstring argument; for a computed docstring, notes anywhere in the function."""
+        """Notes in a literal or local-variable docstring; for a computed docstring, notes anywhere in the function."""
+        container = _ancestor(call, ("function_definition",))
+        if doc is not None and doc.type == "identifier" and container is not None:
+            doc = self._local_string(container, _text(doc)) or doc
         if doc is not None and doc.type in ("string_literal", "raw_string_literal", "concatenated_string"):
             return self.note_signals(doc.start_byte, doc.end_byte)
-        container = _ancestor(call, ("function_definition",))
         if container is None:
             return []
         return list(self._doc_notes.get((container.start_byte, container.end_byte), []))
+
+    def _local_string(self, function: Node, name: str) -> Node | None:
+        """String literal initializing the local variable ``name`` in ``function``."""
+        for node in _descendants(function):
+            if node.type == "init_declarator":
+                value = node.child_by_field_name("value")
+                declared = self._parameter_name(node.child_by_field_name("declarator"))
+                if (
+                    value is not None
+                    and value.type in ("string_literal", "raw_string_literal", "concatenated_string")
+                    and declared is not None
+                    and _text(declared) == name
+                ):
+                    return value
+        return None
 
     def _binding_decl(
         self,
@@ -2462,18 +2461,15 @@ class CppExtractor(_Base):
         public_name: str | None = None,
     ) -> None:
         signals: list[DeprecationSignal] = list(doc_signals)
-        calls: tuple[str, ...] = ()
         target_text = None
         if target is not None:
             target_text = _squash(_text(target))
             if target.type == "lambda_expression":
                 signals += self._containers.get((target.start_byte, target.end_byte), [])
-                calls = self._callees(target)
             else:
                 leaf = re.sub(r"^&", "", target_text).split("::")[-1].split("<")[0].strip()
-                for node, decl in self._functions.get(leaf, []):
+                for _, decl in self._functions.get(leaf, []):
                     signals += [s for s in decl.deprecations if s.kind != "cpp_attribute"]
-                    calls = self._callees(node)
         signature = self._nb_signature(nb_args) if nb_args is not None else None
         self.declarations.append(
             Declaration(
@@ -2486,21 +2482,7 @@ class CppExtractor(_Base):
                 signature=signature,
                 deprecations=signals,
                 binding_target=target_text,
-                calls=calls,
                 public_names=(public_name,) if public_name else (),
-            )
-        )
-
-    @staticmethod
-    def _callees(node: Node) -> tuple[str, ...]:
-        return tuple(
-            sorted(
-                {
-                    _squash(_text(call.child_by_field_name("function")))
-                    for call in _descendants(node)
-                    if call.type == "call_expression"
-                }
-                - _CPP_HELPERS
             )
         )
 
@@ -2591,7 +2573,6 @@ class PythonExtractor(_Base):
             signals=self.signals,
             exports=self.exports,
             all_names=self.all_names,
-            warns_ranges=self._warns_ranges(root),
         )
 
     def _block(self, node: Node, ctx: _PythonContext) -> None:
@@ -2944,18 +2925,6 @@ class PythonExtractor(_Base):
             ):
                 return False
         return True
-
-    def _warns_ranges(self, root: Node) -> list[tuple[int, int]]:
-        ranges = []
-        if not self.path.startswith(("tests/", "ttnn/", "models/", "tt-train/")):
-            return ranges
-        for node in _descendants(root):
-            body = node.child_by_field_name("body") if node.type == "with_statement" else None
-            if body is not None:
-                header = self.src[node.start_byte : body.start_byte].decode("utf-8", "replace")
-                if re.search(r"pytest\.warns\(\s*(?:\(\s*)?FutureWarning", header):
-                    ranges.append((node.start_point[0] + 1, node.end_point[0] + 1))
-        return ranges
 
 
 class Extractor:
@@ -3591,21 +3560,9 @@ class PolicyContext:
     manifest_before: list[dict] | None
     manifest_after: list[dict] | None
     manifest_error: str | None
-    reference_hits: dict[str, list[str]]
-    deprecated_names: list[DeprecatedName]
     latest_dev_minor: tuple[int, int] | None
+    pytest_ini: str | None = None
     unchecked_moves: set[tuple[str, str]] = field(default_factory=set)
-
-
-@dataclass
-class DeprecatedName:
-    """A fully deprecated interface whose name can be matched lexically in added lines."""
-
-    surface: Surface
-    display: str
-    pattern: re.Pattern
-    python: bool
-    declared_in: set[str]
 
 
 def subject_id(subject: RemovalSubject) -> str:
@@ -3745,7 +3702,6 @@ class Policy:
         self._parse_issues()
         self._added_signals()
         self._suppressions()
-        self._new_usages()
         self._manifest()
         self._pytest_ini()
         return self.diagnostics
@@ -3950,8 +3906,8 @@ class Policy:
                     start.mainline_commit.committer_time if start.mainline_commit else start.commit.committer_time
                 )
                 unknown.append(
-                    f"commit observation ({observed:%Y-%m-%d}) suggests {grace.days} days elapsed; the authoritative "
-                    "merge time is unavailable offline"
+                    f"commit observation ({observed:%Y-%m-%d}) suggests {(self.clock - observed).days} days elapsed "
+                    f"(window: {grace.days}); the authoritative merge time is unavailable offline"
                     if self.clock >= observed + grace
                     else f"the deprecation was observed on main {observed:%Y-%m-%d}; the authoritative merge time is unavailable"
                 )
@@ -4136,11 +4092,8 @@ class Policy:
                     if symbol.tier in ("internal", "experimental"):
                         continue
                     self._attribute_message(change, symbol, signal)
-                    if identity not in old:
-                        self._migration(change, symbol)
-                elif signal.kind in ("python_helper", "cpp_helper") and identity not in old:
+                elif signal.kind in PYTHON_WARNING_SIGNALS and identity not in old:
                     self._python_deprecation(change, symbol, signal)
-                    self._migration(change, symbol)
 
     def _attribute_message(self, change: SymbolChange, symbol: ApiSymbol, signal: DeprecationSignal) -> None:
         rule = "metal.deprecation-message"
@@ -4204,33 +4157,7 @@ class Policy:
                 limitations=[] if definite else ["binding docstrings and argument entries are located heuristically"],
                 detail=signal.argument or "",
             )
-        if change.surface == "ttnn_python" and decl.language == "binding":
-            self._cpp_counterpart(change, symbol, signal)
         self._manifest_entry(change, symbol, signal)
-
-    def _cpp_counterpart(self, change: SymbolChange, symbol: ApiSymbol, signal: DeprecationSignal) -> None:
-        decl = symbol.declaration
-        callees = list(decl.calls) + ([decl.binding_target.lstrip("&")] if decl.binding_target else [])
-        leaves = {callee.split("::")[-1].split("<")[0] for callee in callees if "::" in callee}
-        candidates = [
-            s
-            for s in self.ctx.after.symbols
-            if s.surface == "ttnn_cpp"
-            and s.declaration.qname.name in leaves
-            and s.declaration.kind in ("function", "method")
-        ]
-        if candidates and not any(c.declaration.is_deprecated() for c in candidates):
-            self.emit(
-                "ttnn.cpp-counterpart",
-                "unverified",
-                f"The binding warns, but the C++ function it calls ({candidates[0].declaration.display()}) is not "
-                "[[deprecated]]. Deprecate the C++ interface in the same PR when it is the bound counterpart.",
-                change=change,
-                symbol=symbol,
-                after=signal.ref,
-                limitations=["the binding-to-C++ mapping is lexical"],
-                detail=signal.argument or "",
-            )
 
     def _manifest_entry(self, change: SymbolChange, symbol: ApiSymbol, signal: DeprecationSignal) -> None:
         if self.ctx.manifest_after is None:
@@ -4240,6 +4167,13 @@ class Policy:
         if covering:
             return
         new_ids = {e.get("id") for e in self.ctx.manifest_after} - {e.get("id") for e in self.ctx.manifest_before or []}
+        leaf = symbol.declaration.qname.name.replace("-", "_")
+        if any(
+            leaf in f"{e.get('id', '')} {e.get('description', '')}".replace("-", "_")
+            for e in self.ctx.manifest_after
+            if e.get("id") in new_ids
+        ):
+            return
         self.emit(
             "ttnn.manifest-entry",
             "unverified" if new_ids else "blocking",
@@ -4253,25 +4187,6 @@ class Policy:
             symbol=symbol,
             after=signal.ref,
             detail=signal.argument or "",
-        )
-
-    def _migration(self, change: SymbolChange, symbol: ApiSymbol) -> None:
-        key = change.key.render("." if change.surface == "ttnn_python" else "::")
-        hits = self.ctx.reference_hits.get(f"{change.surface}|{key}")
-        if not hits:
-            return
-        rule = "metal.same-change-migration" if change.surface == "metalium" else "ttnn.same-change-migration"
-        listed = hits[:10]
-        self.emit(
-            rule,
-            "unverified",
-            f"Files still reference the newly deprecated {key}: {', '.join(listed)}"
-            + (f" and {len(hits) - len(listed)} more" if len(hits) > len(listed) else "")
-            + ". Migrate production callers in the same PR.",
-            change=change,
-            symbol=symbol,
-            after=symbol.declaration.name_ref,
-            limitations=["references are matched by name, not resolved; overloads and namesakes are not distinguished"],
         )
 
     # File-level lexical rules -------------------------------------------------------------------
@@ -4440,52 +4355,6 @@ class Policy:
                         after=suppression.ref,
                     )
 
-    def _new_usages(self) -> None:
-        for path, lines in sorted(self.ctx.comparison.added_lines.items()):
-            if not path.startswith(REFERENCE_ROOTS) or path.startswith(VENDORED_ROOTS):
-                continue
-            python = path.endswith(".py")
-            if not python and not path.endswith(CPP_SUFFIXES):
-                continue
-            names = [
-                n
-                for n in self.ctx.deprecated_names
-                if n.python == python
-                and path not in n.declared_in
-                and not (not python and is_binding_file(path))
-                and not any(_same_stem(path, declared) for declared in n.declared_in)
-            ]
-            if not names:
-                continue
-            text = self.ctx.comparison.target_text.get(path)
-            if text is None:
-                continue
-            warns = self.ctx.comparison.warns_ranges.get(path, [])
-            file_lines = text.splitlines()
-            for line_number in sorted(lines):
-                if line_number > len(file_lines) or any(start <= line_number <= end for start, end in warns):
-                    continue
-                code = re.split(r"#" if python else r"//", file_lines[line_number - 1], maxsplit=1)[0]
-                for name in names:
-                    if name.pattern.search(code):
-                        ref = SourceRef(
-                            path=path,
-                            revision=self.ctx.comparison.target.revision,
-                            start_byte=0,
-                            end_byte=0,
-                            start_line=line_number,
-                            end_line=line_number,
-                        )
-                        self.emit(
-                            "metal.new-deprecated-usage" if name.surface == "metalium" else "ttnn.new-deprecated-usage",
-                            "unverified",
-                            f"An added line uses the deprecated {name.display}. Use its replacement; only compatibility "
-                            "tests (pytest.warns(FutureWarning)), shims, and bindings may call it.",
-                            after=ref,
-                            limitations=["matched by name; overloads, namespaces, and shadowing are not resolved"],
-                            detail=f"{name.display}:{line_number}",
-                        )
-
     def _manifest(self) -> None:
         if MANIFEST_PATH not in {c.path for c in self.ctx.comparison.changes}:
             return
@@ -4567,7 +4436,7 @@ class Policy:
 
     def _pytest_ini(self) -> None:
         lines = self.ctx.comparison.added_lines.get(PYTEST_INI)
-        text = self.ctx.comparison.target_text.get(PYTEST_INI)
+        text = self.ctx.pytest_ini
         if not lines or text is None:
             return
         for number, line in enumerate(text.splitlines(), 1):
@@ -4595,11 +4464,6 @@ def _accepts(signature: Signature, low: int, high: int | None) -> bool:
     if new_high is None:
         return True
     return high is not None and high <= new_high
-
-
-def _same_stem(path: str, declared: str) -> bool:
-    """A source file sharing a declaring header's directory and stem defines it, not uses it."""
-    return Path(path).parent == Path(declared).parent and Path(path).stem == Path(declared).stem
 
 
 # --------------------------------------------------------------------------------------------------
@@ -4658,8 +4522,6 @@ class Checker:
         manifest_after, manifest_error = self._manifest(self.comparison.target)
         subjects = removal_subjects(changes, self.source_inventories, manifest_before)
         annotations = self._annotate(subjects)
-        deprecated_names = self._deprecated_names()
-        self._load_target_text(deprecated_names)
         ctx = PolicyContext(
             comparison=self.comparison,
             before=before,
@@ -4671,9 +4533,8 @@ class Checker:
             manifest_before=manifest_before,
             manifest_after=manifest_after,
             manifest_error=manifest_error,
-            reference_hits=self._references(changes),
-            deprecated_names=deprecated_names,
             latest_dev_minor=self._latest_dev_minor(),
+            pytest_ini=self._pytest_ini(),
             unchecked_moves=self.unchecked_moves,
         )
         diagnostics = Policy(ctx).evaluate()
@@ -4811,135 +4672,12 @@ class Checker:
             annotations[subject_id(subject)] = RemovalAnnotation(subject=subject, history=history, evidence=evidence)
         return annotations
 
-    def _load_target_text(self, names: Sequence[DeprecatedName]) -> None:
-        """Target text of files whose added lines are scanned: for deprecated names and pytest.ini."""
-        paths = [PYTEST_INI] if PYTEST_INI in self.comparison.added_lines else []
-        if names:
-            paths += [
-                p
-                for p in self.comparison.added_lines
-                if p.startswith(REFERENCE_ROOTS)
-                and p.endswith(CPP_SUFFIXES + (".py",))
-                and not p.startswith(VENDORED_ROOTS)
-            ]
-        for path, (blob, content) in self.comparison.target.load(paths).items():
-            text = content.decode("utf-8", "replace")
-            self.comparison.target_text[path] = text
-            if path.endswith(".py") and path not in self.comparison.warns_ranges:
-                ranges = []
-                if "pytest.warns" in text:
-                    ranges = PythonExtractor(path, content, blob, self.comparison.target.revision).run().warns_ranges
-                self.comparison.warns_ranges[path] = ranges
-
-    def _references(self, changes: Sequence[SymbolChange]) -> dict[str, list[str]]:
-        """Files still naming a newly deprecated interface after the change (lexical)."""
-        hits: dict[str, list[str]] = {}
-        for change in changes:
-            new = False
-            old = _signals_of(change.before)
-            for symbol in change.after:
-                for signal in symbol.declaration.deprecations:
-                    if (
-                        signal.identity() not in old
-                        and signal.argument is None
-                        and signal.kind
-                        in (
-                            "cpp_attribute",
-                            "python_helper",
-                            "cpp_helper",
-                        )
-                    ):
-                        new = True
-            if not new:
-                continue
-            separator = "." if change.surface == "ttnn_python" else "::"
-            key = change.key.render(separator)
-            declared = {s.declaration.path for s in change.after}
-            roots = [r.rstrip("/") for r in REFERENCE_ROOTS]
-            if change.surface == "ttnn_python":
-                lines = [
-                    (f, n) for f, n in self.comparison.target.grep_lines([key], roots, word=False) if f.endswith(".py")
-                ]
-            else:
-                lines = self.comparison.target.grep_lines([change.key.name], roots, word=True)
-                lines = [(f, n) for f, n in lines if f.endswith(CPP_SUFFIXES + (".py",))]
-            files = sorted(
-                {
-                    f
-                    for f, number in lines
-                    if f not in declared
-                    and not f.startswith(VENDORED_ROOTS)
-                    and not is_binding_file(f)
-                    and not any(_same_stem(f, d) for d in declared)
-                    and not any(start <= number <= end for start, end in self._warns_ranges(f))
-                }
-            )
-            owner = change.key.scope
-            if (
-                files
-                and change.surface != "ttnn_python"
-                and owner is not None
-                and change.after[0].declaration.kind in MEMBER_KINDS
-            ):
-                files = sorted(set(self.comparison.target.grep([owner.name], files)))
-            if files:
-                hits[f"{change.surface}|{key}"] = files
-        return hits
-
-    def _warns_ranges(self, path: str) -> list[tuple[int, int]]:
-        """Compatibility-test blocks of a target Python file, which may keep calling deprecated names."""
-        if not path.endswith(".py"):
-            return []
-        if path not in self.comparison.warns_ranges:
-            loaded = self.comparison.target.load([path]).get(path)
-            ranges: list[tuple[int, int]] = []
-            if loaded is not None and b"pytest.warns" in loaded[1]:
-                ranges = PythonExtractor(path, loaded[1], loaded[0], self.comparison.target.revision).run().warns_ranges
-            self.comparison.warns_ranges[path] = ranges
-        return self.comparison.warns_ranges[path]
-
-    def _deprecated_names(self) -> list[DeprecatedName]:
-        """Fully deprecated interfaces in the target, for the new-usage scan of added lines."""
-        candidates = [
-            p
-            for p in self.comparison.added_lines
-            if p.startswith(REFERENCE_ROOTS)
-            and p.endswith(CPP_SUFFIXES + (".py",))
-            and not p.startswith(VENDORED_ROOTS)
-        ]
-        if not candidates:
-            return []
-        files = self.comparison.target.grep(["[[deprecated", "warn_deprecated("], ["tt_metal/api", "ttnn"], word=False)
-        files = [f for f in files if parseable(f)]
-        if len(files) > MAX_SUPPORT_FILES:
-            files = files[:MAX_SUPPORT_FILES]
-        inventories = dict(self.target_inventories)
-        for path, (blob, content) in self.comparison.target.load(set(files) - set(inventories)).items():
-            inventories[path] = self.extractor.extract(path, content, blob, self.comparison.target.revision)
-        surface = self.filter.build({p: inventories[p] for p in files if p in inventories})
-        by_leaf: dict[tuple[str, str], list[ApiSymbol]] = defaultdict(list)
-        for symbol in surface.symbols:
-            separator = "." if symbol.surface == "ttnn_python" else "::"
-            leaf = symbol.key.render(separator) if symbol.surface == "ttnn_python" else symbol.key.name
-            by_leaf[(symbol.surface, leaf)].append(symbol)
-        names = []
-        for (kind, leaf), symbols in sorted(by_leaf.items(), key=lambda item: item[0]):
-            if not all(s.declaration.is_deprecated() or s.deprecated_scope for s in symbols):
-                continue
-            # Member names (begin, size, ...) cannot be told apart from namesakes without the receiver type.
-            if any(s.declaration.kind in MEMBER_KINDS for s in symbols):
-                continue
-            declared = {s.declaration.path for s in symbols}
-            if kind == "ttnn_python":
-                if not symbols[0].confidence == "export":
-                    continue
-                pattern = re.compile(re.escape(leaf) + r"\b")
-                names.append(DeprecatedName(surface=kind, display=leaf, pattern=pattern, python=True, declared_in=declared))  # type: ignore[arg-type]
-            elif len(leaf) >= 4:
-                pattern = re.compile(r"\b" + re.escape(leaf) + r"\b\s*[(<{]")
-                display = symbols[0].key.render()
-                names.append(DeprecatedName(surface=kind, display=display, pattern=pattern, python=False, declared_in=declared))  # type: ignore[arg-type]
-        return names
+    def _pytest_ini(self) -> str | None:
+        """Target pytest.ini text when the change adds lines to it."""
+        if PYTEST_INI not in self.comparison.added_lines:
+            return None
+        loaded = self.comparison.target.load([PYTEST_INI]).get(PYTEST_INI)
+        return loaded[1].decode("utf-8", "replace") if loaded else None
 
     def _latest_dev_minor(self) -> tuple[int, int] | None:
         tip = self.comparison.mainline.sha

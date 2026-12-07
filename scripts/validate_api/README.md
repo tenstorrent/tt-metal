@@ -108,7 +108,10 @@ after the deprecation PR merges to `main`, and honor any longer promised
 deadline. Remove it in a separate PR. Extend `.github/deprecations.json` and its
 reaper as automated symbol-level validation is added. The lexical hygiene check
 does not enforce these requirements; the deprecation checker below enforces the
-parts that local git history can prove.
+parts about adding, deprecating, and removing interfaces that local git history
+can prove. Migrating callers and avoiding new usages remain review
+responsibilities: name matching cannot tell a deprecated symbol from its
+namesakes without full overload and type resolution.
 
 ## Deprecation checker
 
@@ -194,18 +197,21 @@ handed to an LLM for triage.
   symbols, overloads, enumerators, and members; removal before the deprecation
   window or a promised date ("will be removed after YYYY-MM-DD"); overloads for
   which no remaining overload accepts the old argument count; tier downgrades;
-  specialization or constraint identity changes; `[[deprecated]]` messages
-  without a removal notice or migration instruction; remaining references to a
-  newly deprecated symbol; and added uses of deprecated symbols.
+  specialization or constraint identity changes; and `[[deprecated]]` messages
+  without a removal notice or migration instruction.
 - **TTNN Python** (`ttnn/ttnn/**.py`, nanobind registrations, package
   re-exports): removal of public names and keyword arguments, deprecation
   windows (four weeks after merge and a final release on PyPI, or the
   manifest's longer `grace`), `warn_deprecated` argument contracts, ordering
   and `try` placement, hand-written `warnings.warn`, `PyErr_WarnEx`, and log-only
-  deprecations, the docstring `.. deprecated::` note and its version, manifest
-  entries and fields, `-Wdeprecated-declarations` suppressions in bindings,
-  the C++ counterpart of a deprecated binding, and `pytest.ini` turning
-  `FutureWarning` into errors.
+  deprecations, the docstring `.. deprecated::` note and its version for every
+  new runtime warning, manifest entries and fields, `-Wdeprecated-declarations`
+  suppressions in bindings, and `pytest.ini` turning `FutureWarning` into
+  errors.
+- **Not covered:** uses of deprecated interfaces. The checker reports neither
+  callers left unmigrated by a deprecation nor new calls to deprecated
+  interfaces, and it does not check that a binding's C++ counterpart is
+  deprecated too.
 - **History:** the start of an uninterrupted deprecation is found by blame,
   then verified by parsing the parent commit; the walk continues while the
   parent already had the deprecation, including across files and through
@@ -227,9 +233,11 @@ compatibility. Files that tree-sitter cannot parse completely downgrade
 removals in them to unverified (`check.parse-incomplete` when added lines are
 affected). Python exports are resolved only for static `from … import …` in
 package `__init__` files and `register_python_operation`/`bind_function`
-names; dynamic exports remain unresolved. Reference and new-usage scans match
-names, not resolved symbols. Local tags may be stale, and without an evidence
-file, windows that have probably elapsed stay unverified.
+names; dynamic exports remain unresolved. Whole-header deprecations
+(`#warning`, `DEPRECATED-FORWARDING-HEADER`) are not tracked, so deleting a
+deprecated forwarding header is not checked against its window. Local tags may
+be stale, and without an evidence file, windows that have probably elapsed stay
+unverified.
 
 ### Evaluation
 

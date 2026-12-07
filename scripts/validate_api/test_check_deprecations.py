@@ -263,6 +263,12 @@ class CppExtractionTests(unittest.TestCase):
         self.assertEqual(decls(inventory, "B")[0].deprecations, [])
         self.assertEqual(decls(inventory, "after")[0].name_ref.start_line, 8)
 
+    def test_parse_errors_in_function_bodies_are_ignored_outside_bindings(self):
+        body = "struct P { int& get() { return *this->operator->(); } };\nvoid after();\n"
+        self.assertFalse(cpp(HEADER, header(body)).has_errors())
+        self.assertTrue(cpp("ttnn/cpp/ttnn/operations/x_nanobind.cpp", body).has_errors())
+        self.assertTrue(cpp(HEADER, header("void broken(int a) = = 1;", "void after();")).has_errors())
+
     def test_preprocessor_alternatives_are_recorded(self):
         inventory = cpp(HEADER, header("#ifdef FAST", "void h(int a);", "#else", "void h(float a);", "#endif"))
         conditions = [d.conditions for d in decls(inventory, "h")]
@@ -413,18 +419,6 @@ class PythonExtractionTests(unittest.TestCase):
         self.assertEqual(exported, {"ttnn.PublicShape", "ttnn.PublicShape.rank", "ttnn.visible"})
         unresolved = [s for s in surface.symbols if cd.UNRESOLVED_EXPORT in s.declaration.specifiers]
         self.assertEqual([s.key.render(".") for s in unresolved], ["ttnn.missing"])
-
-    def test_pytest_warns_ranges(self):
-        inventory = python(
-            "tests/ttnn/test_foo.py",
-            """
-            def test_compat():
-                with pytest.warns(FutureWarning):
-                    ttnn.foo(1)
-                ttnn.foo(2)
-            """,
-        )
-        self.assertEqual(inventory.warns_ranges, [(3, 4)])
 
 
 class SignalModelTests(unittest.TestCase):
@@ -715,44 +709,14 @@ class MetaliumPolicyTests(RepoTestCase):
         good = self.repo.commit("good", "2026-01-02", {HEADER: header(DEPRECATED_LEGACY, "void ModernCall(int a);")})
         self.assertEqual(self.rules(self.check(target_commit=good)), [])
 
-    def test_same_change_migration_and_new_usage(self):
+    def test_callers_of_deprecated_symbols_are_not_reported(self):
         caller = "tt_metal/impl/caller.cpp"
         self.repo.commit(
             "base", "2026-01-01", {HEADER: header("void LegacyCall(int a);"), caller: "void f() { LegacyCall(1); }\n"}
         )
         deprecated = self.repo.commit("deprecate", "2026-01-02", {HEADER: header(DEPRECATED_LEGACY)})
-        diagnostic = self.find(self.check(target_commit=deprecated), "metal.same-change-migration")
-        self.assertIn(caller, diagnostic.explanation)
+        self.assertEqual(self.rules(self.check(target_commit=deprecated)), [])
         usage = self.repo.commit("use", "2026-01-03", {"tests/new_test.cpp": "void g() {\n  LegacyCall(2);\n}\n"})
-        diagnostic = self.find(self.check(target_commit=usage), "metal.new-deprecated-usage")
-        self.assertEqual(diagnostic.after.start_line, 2)
-
-    def test_deprecated_member_names_are_not_matched_lexically(self):
-        view = header(
-            "class View {",
-            "public:",
-            '    [[deprecated("begin will be removed; use devices() instead.")]] int* begin();',
-            "    int* devices();",
-            "};",
-        )
-        caller = "tt_metal/impl/caller.cpp"
-        unrelated = "tt_metal/impl/unrelated.cpp"
-        self.repo.commit(
-            "base",
-            "2026-01-01",
-            {
-                HEADER: view.replace('[[deprecated("begin will be removed; use devices() instead.")]] ', ""),
-                caller: "void f(View& v) { v.begin(); }\n",
-                unrelated: "void g(std::vector<int>& x) { x.begin(); }\n",
-            },
-        )
-        deprecated = self.repo.commit("deprecate", "2026-01-02", {HEADER: view})
-        diagnostic = self.find(self.check(target_commit=deprecated), "metal.same-change-migration")
-        self.assertIn(caller, diagnostic.explanation)
-        self.assertNotIn(unrelated, diagnostic.explanation)
-        usage = self.repo.commit(
-            "use", "2026-01-03", {"tests/new_test.cpp": "void h(std::vector<int>& x) {\n  x.begin();\n}\n"}
-        )
         self.assertEqual(self.rules(self.check(target_commit=usage)), [])
 
     def test_device_kernels_are_not_parsed(self):
@@ -886,6 +850,16 @@ class TtnnPolicyTests(RepoTestCase):
         self.assertIn("grace must be at least 4w", diagnostic.explanation)
         self.assertIn("removal date", diagnostic.explanation)
 
+    def test_new_manifest_entry_naming_the_symbol_covers_it(self):
+        manifest = {"deprecations": []}
+        self.repo.commit("base", "2026-01-01", {OPS: ops(FOO, BAR), cd.MANIFEST_PATH: json.dumps(manifest)})
+        entry = {"id": "foo", "description": "ttnn.foo", "files": ["ttnn/cpp/ttnn/operations/foo.hpp"]}
+        manifest["deprecations"].append(entry)
+        target = self.repo.commit(
+            "deprecate", "2026-01-02", {OPS: ops(FOO_DEPRECATED, BAR), cd.MANIFEST_PATH: json.dumps(manifest)}
+        )
+        self.assertNotIn("ttnn.manifest-entry", self.rules(self.check(target_commit=target)))
+
     def test_hand_written_warning_and_log(self):
         self.repo.commit("base", "2026-01-01", {OPS: ops(FOO, BAR)})
         target = self.repo.commit(
@@ -960,16 +934,25 @@ class TtnnPolicyTests(RepoTestCase):
         self.assertEqual(diagnostic.outcome, "blocking")
         self.assertIn("alpha", diagnostic.explanation)
 
-    def test_new_usage_outside_compat_tests(self):
+    def test_new_usage_is_not_reported(self):
         self.repo.commit("base", "2026-01-01", {OPS: ops(FOO_DEPRECATED, BAR)})
-        test = "tests/ttnn/test_foo.py"
         target = self.repo.commit(
-            "test",
-            "2026-01-02",
-            {test: "def test_compat():\n    with pytest.warns(FutureWarning):\n        ttnn.foo(1)\n    ttnn.foo(2)\n"},
+            "test", "2026-01-02", {"tests/ttnn/test_foo.py": "def test_foo():\n    ttnn.foo(2)\n"}
         )
-        diagnostic = self.find(self.check(target_commit=target), "ttnn.new-deprecated-usage")
-        self.assertEqual(diagnostic.after.start_line, 4)
+        self.assertEqual(self.rules(self.check(target_commit=target)), [])
+
+    def test_pyerr_deprecation_requires_docstring_note(self):
+        binding = (
+            "void bind(nb::module_& mod) {\n"
+            '    ttnn::bind_function<"moreh_norm">(mod, "Norm.", [](int x) {{BODY}return x; }, nb::arg("x"));\n'
+            "}\n"
+        )
+        self.repo.commit("base", "2026-01-01", {BINDING: binding.replace("{BODY}", "")})
+        warn = 'PyErr_WarnEx(PyExc_FutureWarning, "moreh_norm is deprecated; use ttnn.norm", 1); '
+        target = self.repo.commit("warn", "2026-01-02", {BINDING: binding.replace("{BODY}", warn)})
+        report = self.check(target_commit=target)
+        self.assertEqual(self.rules(report, "blocking"), ["ttnn.pyerr-warning"])
+        self.assertEqual(self.find(report, "ttnn.docstring-note").outcome, "unverified")
 
     def test_binding_docstring_prose_deprecation_is_legacy(self):
         binding = (
@@ -984,6 +967,17 @@ class TtnnPolicyTests(RepoTestCase):
         report = self.check(target_commit=target)
         self.assertEqual(self.rules(report), ["ttnn.removal-legacy-deprecation"])
         self.assertEqual(report.diagnostics[0].symbol, "ttnn.moreh_bmm")
+
+    def test_binding_docstring_variable_deprecation_is_legacy(self):
+        binding = (
+            "void bind(nb::module_& mod) {\n"
+            '    const auto* doc = "Deprecated in favor of ttnn.matmul.";\n'
+            '    ttnn::bind_function<"moreh_dot">(mod, doc, &ttnn::moreh_dot, nb::arg("input"));\n'
+            "}\n"
+        )
+        self.repo.commit("base (#1)", "2025-10-01", {BINDING: binding})
+        target = self.repo.commit("remove (#20)", "2026-03-01", {BINDING: "void bind(nb::module_& mod) {}\n"})
+        self.assertEqual(self.rules(self.check(target_commit=target)), ["ttnn.removal-legacy-deprecation"])
 
     def test_experimental_removal_is_ignored(self):
         experimental = FOO.replace("ttnn.foo", "ttnn.experimental.foo")
