@@ -20,4 +20,4 @@ for N in "$@"; do
   line="$line $N job ${id:-none} $w;"
 done
 if [ $left = 0 ]; then echo "ended (broker read $at):$line"; exit 0; fi
-echo "waiting: broker read $at:$line"; exit 1
+echo "broker read $at:$line" > /home/smarton/fasth3/data/t1440/tmp/probe.last 2>/dev/null; echo "waiting: task 1440 chains $* on the blx04 broker (detail: /home/smarton/fasth3/data/t1440/tmp/probe.last)"; exit 1
