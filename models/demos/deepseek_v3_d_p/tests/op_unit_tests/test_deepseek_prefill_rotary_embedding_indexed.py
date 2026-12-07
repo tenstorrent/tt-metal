@@ -63,14 +63,13 @@ def _mesh_variants(mesh, **overrides):
     ],
     indirect=True,
 )
-@pytest.mark.parametrize("sp_axis", [0, 1])
-def test_rotary_embedding_indexed_sequence_subshards(mesh_device, sp_axis, expect_error):
+def test_rotary_embedding_indexed_sequence_subshards(mesh_device, expect_error):
     """Early TP partition must commute with RoPE, including rotated starts and metadata replay.
 
     Cos/sin retain the original SP slabs. Compare against full-slab RoPE then partition, and retain
-    one captured metadata program while changing chunk starts. Both mesh-axis orientations are used.
+    one captured metadata program while changing chunk starts.
     """
-    tp_axis = 1 - sp_axis
+    sp_axis, tp_axis = 0, 1
     sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
     chunk_local = 128 * tp
     chunk_global = chunk_local * sp

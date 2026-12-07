@@ -775,7 +775,7 @@ def _stage_topk(source, n):
 @pytest.mark.parametrize("source", ["random", "14", "62"], ids=["random", "glm_l14", "glm_l62"])
 def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
     """Traced time of the plan and the dispatch (all rows, prefix, rest; replayed, on the model's grid with SP on axis
-    1, the rest one program) at a 4x4 stage's 1M cache on the 16-chip [RING, RING] carve, each step gated by its
+    0, the rest one program) at a 4x4 stage's 1M cache on the 16-chip [RING, RING] carve, each step gated by its
     ceiling."""
     require_high_power("[RING, RING] 4x4 sparse KV dispatch perf")
     n = mesh_device.get_num_devices()
@@ -784,7 +784,7 @@ def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
     d = Dispatch(mesh_device, _STAGE_CACHE_ROWS, width, dtype)
     idx = _indices(mesh_device, natural)
     plan = d.plan(idx, chunk_start=_STAGE_CHUNK_START)
-    grid = dict(core_grid=_top_rows(mesh_device), sp_axis=1, batch_index=1)
+    grid = dict(core_grid=_top_rows(mesh_device), sp_axis=0, batch_index=1)
     rec = dict(replay_buffer=d.replay_buffer(), replay_generation=1)
     d(cache, plan, part=0, replay=1, **rec, **grid)  # (exchange and record once; every timed call replays)
     ttnn.synchronize_device(mesh_device)
@@ -811,14 +811,14 @@ def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
 
 
 # Tiers (test_dispatch_tier's smoke / full): the cases of one fabric in one mesh open, cheapest first. smoke: the
-# model's paths (PREFIX routed + record, REST replayed as one program on the model grid; replay with SP on axis 1),
+# model's paths (PREFIX routed + record, REST replayed as one program on the model grid; a plain replay),
 # determinism, one fabric with a line axis, and the 2D mesh fabric every box (Galaxy, LoudBox, QuietBox) has; full:
 # every exact / parts / patterns / traced / determinism case on torus XY, and the model paths, a bf16 exact case and the
 # routing patterns on the others.
 _SMOKE = {
     "torus_xy": [
         ("parts", dict(split_slabs=3, replay="replay_model", slabs=8, sp_axis=0)),
-        ("parts", dict(split_slabs=3, replay="replay", slabs=8, sp_axis=1)),
+        ("parts", dict(split_slabs=3, replay="replay", slabs=8, sp_axis=0)),
         ("determinism", dict(source="random")),
         ("determinism", dict(source="dense")),
         ("determinism", dict(source="routing_ties")),
@@ -835,12 +835,11 @@ _FULL = {
     + [("parts", dict(split_slabs=sp, replay="replay", slabs=4, sp_axis=0)) for sp in (0, 3)]
     + [("traced", {})]
     + [("determinism", dict(source=s)) for s in ("random", "dense", "routing_ties")]
-    + [("patterns", dict(pattern=p)) for p in ("one_owner", "local_only", "routing_ties", "edges", "duplicates")]
-    + [("parts", dict(split_slabs=sp, replay=r, slabs=8, sp_axis=1)) for sp in (3, 7) for r in ("no_replay", "replay")],
+    + [("patterns", dict(pattern=p)) for p in ("one_owner", "local_only", "routing_ties", "edges", "duplicates")],
     **{
         f: [
-            ("parts", dict(split_slabs=3, replay=r, slabs=8, sp_axis=a))
-            for r, a in (("no_replay", 0), ("replay_model", 0), ("replay", 1))
+            ("parts", dict(split_slabs=3, replay=r, slabs=8, sp_axis=0))
+            for r in ("no_replay", "replay_model", "replay")
         ]
         + [("exact", dict(kv_fmt="bf16", slabs=4, picks=300))]
         + [("patterns", dict(pattern=p)) for p in ("one_owner", "routing_ties", "edges")]

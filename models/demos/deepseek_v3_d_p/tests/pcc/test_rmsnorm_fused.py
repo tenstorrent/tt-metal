@@ -194,8 +194,8 @@ def test_kimi_fused_rmsnorm(mesh_device, device_params, topology, seq_len, emb_d
         clear_tt_ccl_cache()
 
 
-# GLM-5.3's two fused norms on the [RING, RING] 4x4 stage, one 2,560-token chunk (640 rows a SP chip on mesh axis 1, the
-# hidden width over the TP ring on axis 0): the attention norm writes L1, the FFN norm DRAM. Device time of one call
+# GLM-5.3's two fused norms on the [RING, RING] 4x4 stage, one 2,560-token chunk (640 rows a SP chip on mesh axis 0, the
+# hidden width over the TP ring on axis 1): the attention norm writes L1, the FFN norm DRAM. Device time of one call
 # (every program's slowest chip, summed). Ceilings in us: the slowest median over three runs on three 14 kW Galaxies (44-47.5 and
 # 48.5-53 us) plus 10%. Override with TT_METAL_RMSNORM_RING_RING_4X4_MAX_US
 # (every case).
@@ -212,7 +212,7 @@ RMSNORM_RING_RING_4X4_CEILING_US = {"attn-norm-l1": 53, "ffn-norm-dram": 59}
         pytest.param(
             (4, 4),
             dict(torus_xy_device_params(fabric_payload_size=6144, l1_small_size=768), trace_region_size=4194304),
-            id="torus-xy-4x4-tp0",
+            id="torus-xy-4x4",
         )
     ],
     indirect=["mesh_device", "device_params"],
@@ -233,14 +233,14 @@ def test_fused_rmsnorm_ring_ring_4x4_perf(mesh_device, device_params, case, outp
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(4, 4), dims=(3, 2)),
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(4, 4), dims=(2, 3)),
     )
     norm = TtDistributedRmsNorm(
         mesh_device,
         emb_dim=emb_dim,
         epsilon=1e-5,
         torch_weight=(torch.randn(emb_dim) * 0.2 + 1).to(torch.bfloat16),
-        cluster_axis=0,
+        cluster_axis=1,
         num_links=2,
         topology=ttnn.Topology.Ring,
         use_fused=True,

@@ -180,29 +180,29 @@ def test_the_block_kwargs_that_are_swept_through_are_genuinely_block_level():
     )
 
 
-@pytest.mark.parametrize("sp_axis,tp_axis", [(0, 1), (1, 0)])
-def test_kda_construction_passes_global_and_local_geometry(monkeypatch, sp_axis, tp_axis):
+@pytest.mark.parametrize("mesh_shape,summary_group_chunks", [((8, 4), 10), ((4, 4), 20)], ids=["8x4", "4x4"])
+def test_kda_construction_passes_global_and_local_geometry(monkeypatch, mesh_shape, summary_group_chunks):
     constructor = create_autospec(ttKDA)
     constructor.return_value.convolution_page_channels = KDA_CONVOLUTION_PAGE_CHANNELS
     monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.kda.kda.ttKDA", constructor)
     monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.tt_ccl.get_tt_ccl", lambda device: None)
     build_attention(
-        SimpleNamespace(shape=(8, 4)),
+        SimpleNamespace(shape=mesh_shape),
         None,
         None,
         {},
         1,
         SimpleNamespace(is_mla=lambda layer: False),
         seq_len=2560,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
+        sp_axis=0,
+        tp_axis=1,
         topology=(ttnn.Topology.Linear, ttnn.Topology.Linear),
     )
     kwargs = constructor.call_args.kwargs
     assert kwargs["active_seq_len"] == 2560
     assert kwargs["program_config"].convolution_page_channels == KDA_CONVOLUTION_PAGE_CHANNELS
     # SP8 owns 320 rows (10 chunks); SP4 owns 640 rows (20 chunks).
-    assert kwargs["program_config"].recurrence.summary_group_chunks == (10 if sp_axis == 0 else 20)
+    assert kwargs["program_config"].recurrence.summary_group_chunks == summary_group_chunks
 
 
 @pytest.mark.parametrize("host_start,host_end", [(None, None), (672, None), (672, 704), (0, 32)])
@@ -469,8 +469,8 @@ def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adap
         gate_mode_name="DEVICE_FP32",
         kv_only_last_layer=False,
         weight_cache_path=None,
-        sp_axis=1,
-        tp_axis=0,
+        sp_axis=0,
+        tp_axis=1,
         use_trace=True,
         forward_chunks=2,
     )
