@@ -156,8 +156,8 @@ if "reuse" not in skip:
 # ---- a bucket boundary crossed mid-generation (decode buckets): a first wave of --cross-first requests starts, the
 # rest join --cross-delay s later (running count past 8: the B <= 8 stack -> the B 16 one mid-generation, and back as
 # requests finish). The same staggered pattern twice: every output coherent (distinct 4-gram ratio) and equal across
-# the two repeats. Only when --conc > 8 (a server whose max_num_seqs has a bucket past 8)
-if "cross" not in skip and args.conc > 8:
+# the two repeats. When --conc > --cross-first (max 8: the B 4 stack -> B 8 and back; max 16: B <= 8 -> B 16)
+if "cross" not in skip and args.conc > args.cross_first:
 
     def wave(lp=False):
         n = min(args.conc, 12)
@@ -191,7 +191,7 @@ if "cross" not in skip and args.conc > 8:
     # run to run (B 16 is not bitwise to B <= 8; fix: RB 16 row invariance with B <= 8). Reported every run, not a pass
     diff = [i for i in range(len(o1)) if o1[i] != o2[i]]
     rec_limit("cross_bucket_repeat_equal", not diff, differ=len(diff), n=len(o1), mismatched=diff,
-              note="B 16 not bitwise to B <= 8: crossing requests are not reproducible run to run")  # fmt: skip
+              note="buckets crossing 8 -> 16: B 16 not bitwise to B <= 8, crossing requests not reproducible run to run")  # fmt: skip
     # repeats: the stack a step runs on depends on when the second wave arrives, and the B 16 stack is not bitwise to
     # the B <= 8 ones (top-1 agreement ~98 %, AB_buckets.md), so equal tokens are not expected across the crossing. A's
     # near-tie rule, with each run's own logprobs (top 2: these waves are host-sampled): every pair is equal, or its
