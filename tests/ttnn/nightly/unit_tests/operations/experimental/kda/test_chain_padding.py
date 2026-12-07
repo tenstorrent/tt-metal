@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepared terms, direct scan and summaries with actual_end match physically trimmed native execution."""
 
+import pytest
 import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 
-pytestmark = run_for_blackhole()
+pytestmark = [run_for_blackhole(), pytest.mark.use_module_device]
 
 
 def _valid(tensor: ttnn.Tensor, length: int) -> torch.Tensor:
