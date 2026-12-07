@@ -365,6 +365,10 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
+      # torch derives its cache directory from the user name, and the job's uid has no
+      # passwd entry.
+      - name: USER
+        value: tt
       - name: LOGURU_LEVEL
         value: INFO
       - name: PYTHONPATH
@@ -433,6 +437,10 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
+      # torch derives its cache directory from the user name, and the job's uid has no
+      # passwd entry.
+      - name: USER
+        value: tt
       - name: LOGURU_LEVEL
         value: INFO
       - name: PYTHONPATH
@@ -501,6 +509,10 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
+      # torch derives its cache directory from the user name, and the job's uid has no
+      # passwd entry.
+      - name: USER
+        value: tt
       - name: LOGURU_LEVEL
         value: INFO
       - name: PYTHONPATH
@@ -569,6 +581,10 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
+      # torch derives its cache directory from the user name, and the job's uid has no
+      # passwd entry.
+      - name: USER
+        value: tt
       - name: LOGURU_LEVEL
         value: INFO
       - name: PYTHONPATH
