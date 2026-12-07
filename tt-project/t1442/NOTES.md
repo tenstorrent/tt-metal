@@ -30,6 +30,9 @@ Read this first on a wake. Times are PST.
   11:15 PST behind job 622) or a job of this task waits. Since 11:50 PST `blx04-submit.sh` also refuses a cH submit
   while chain cL is alive: L is read and posted first (update of 11:05 PST). The broker held the device 11:25-11:30
   PST (eth-core heartbeat, hold 625, glx reset 626, recovered 628).
+- 11:56 PST: chain cL submitted `cL.2` as broker job 630 at 11:51 PST (next in line behind job 629, cap 12 min);
+  chain cH waits for it (one job of ours in line, L first). Run 5277 handed off `waiting` with the Lo answer as its
+  message; the wake reads L (probe: `log/post-cL.done` without `log/judged-cL`).
 - Leaves: the LightX2V leaf is complete (535 entries): job 605 read the state and merged the adapter in 219 s,
   converted in 148 s and wrote the leaf in 136 s (about 510 s of its clock). The HyperFlow leaf folder is EMPTY:
   job 607 read and merged in 230 s, converted in 137 s, began the write at 10:36:27 PST and was ended by the run
