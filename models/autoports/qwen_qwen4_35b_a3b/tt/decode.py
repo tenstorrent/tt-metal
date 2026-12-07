@@ -444,6 +444,9 @@ class DecodeStack:
                     return 0
 
             pt["scratch_kb"] = sum(_nb(r) for r in recs if r["host"] is None) // 1024
+            # the decode L1 floor: a prefill that kept the stack resident would need every static CB below it
+            pt["lowest_addr"] = min(r["addr"] for r in recs) if recs else 0
+            pt["lowest_persist_addr"] = min((r["addr"] for r in recs if r["host"] is not None), default=0)
             pt["persist_kb"] = sum(_nb(r) for r in recs if r["host"] is not None) // 1024
         for r in sorted(recs, key=lambda r: -r["addr"]):
             shape, dt, lay, mc, tile = r["spec"]
