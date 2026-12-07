@@ -10,6 +10,7 @@
 #   O     every matmul speed default of ours off: MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4
 #         MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_AGMM_MODE=accurate H3_VAE_DECODER_MM_FIDELITY=HiFi4
 #   sdpa, qkv, ffup, agmm, vaed   S with that one default off
+#   sdpa2 S with the SDPA matmul at HiFi2 (MINIMAX_H3_SDPA_MM_FIDELITY=hifi2)
 #   R     serving's reference-picture job (file q7r, task ref2va); R-off: R with O's five switches (arm RO)
 # The cached weights (norm weights folded, AdaLN tables precomputed) are the served ones in every label: a label
 # that would need other weights fails at the driver's cache check instead of building them.
@@ -64,6 +65,7 @@ S) ;;
 O) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 \
      MINIMAX_H3_AGMM_MODE=accurate H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
 sdpa) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 ;;
+sdpa2) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 ;;  # the SDPA matmul alone at HiFi2 on top of as served
 qkv) export MINIMAX_H3_QKV_MM_FIDELITY=hifi4 ;;
 ffup) export MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 ;;
 agmm) export MINIMAX_H3_AGMM_MODE=accurate ;;

@@ -74,7 +74,8 @@ OPT = [t for t in os.environ.get("T1424_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1424_LOAD_KEYS", "").split())
 DEFAULT_KEYS = tuple(os.environ.get("T1424_DEFAULT_KEYS", "").split())  # left at the tree's default by this label
 KIND = LABEL.split("-")[0]
-WANT = {"S": (), "O": ("ff1", "qkv", "sdpa"), "sdpa": ("sdpa",), "qkv": ("qkv",), "ffup": ("ff1",), "agmm": (), "vaed": (), "R": ()}[KIND]
+WANT = {"S": (), "O": ("ff1", "qkv", "sdpa"), "sdpa": ("sdpa",), "qkv": ("qkv",), "ffup": ("ff1",), "agmm": (), "vaed": (), "R": (), "sdpa2": ()}[KIND]
+HIFI2 = ("sdpa",) if KIND == "sdpa2" else ()  # arm sdpa2: the SDPA matmul alone at HiFi2
 REF = KIND == "R"  # serving's reference-picture job (h3-10eros-r2v): file q7r, task ref2va, no PDD heads
 MODEL = "q7r" if REF else "q7a"
 PDD = MODEL == "q7a"
@@ -366,7 +367,7 @@ def test_t1424(mesh_device):
         assert pipeline._pdd is not None, "the old-Eros file loaded without its PDD heads"
         assert weights == policy.EROS_MAX_BETA7_FIX1, weights
         applied = _applied(pipeline)
-        want = {f"{k}_fidelity": ("HiFi4" if k in WANT else "LoFi") for k in ("ff1", "qkv", "sdpa")}
+        want = {f"{k}_fidelity": ("HiFi4" if k in WANT else "HiFi2" if k in HIFI2 else "LoFi") for k in ("ff1", "qkv", "sdpa")}
         wrong = {k: applied.get(k) for k, v in want.items() if v.lower() not in str(applied.get(k)).lower()}
         _append("setup.jsonl", {"kind": "matmul check", "want": want, "applied": applied, "wrong": wrong})
         assert not wrong, f"T1424 label {LABEL}: the first block's matmul settings are not the label's: {wrong}"
