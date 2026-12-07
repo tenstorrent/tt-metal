@@ -430,12 +430,20 @@ def qsa_max_tile_rows(B: int, NC: int) -> int:
     return QSA_MAXTR * min(qsa_score_cores(bh, B, NC) for bh in range(1, B + 1))
 
 
-def qsa_pool_cap(buckets, max_seqs: int, max_len: int):
+def vllm_extra_blocks(max_seqs: int, prefix_caching: bool) -> int:
+    """blocks vLLM allocates on top of the attention pool (vllm-tt-plugin worker._mamba_hybrid_num_blocks): per running
+    request one output-reservation block per attention group (1) and its blocks in every Mamba group (N_GDN / N_QSA
+    groups; 2 each with prefix caching, mamba_cache_mode align: 1c0ef11, CI image), plus the null block. An upper bound:
+    the pins plugin f6fe76b allocated fewer (bk_agentic8: 8 for 8 seats). CI 47874139911 / 47879390601 failed at start
+    with B 4's limit when the cap counted the mode-none 4 per seat"""
+    return max_seqs * (1 + (2 if prefix_caching else 1) * (N_GDN // N_QSA)) + 1
+
+
+def qsa_pool_cap(buckets, max_seqs: int, max_len: int, prefix_caching: bool = True):
     """largest KV pool (tokens, VB multiple) every decode stack's QSA batch-sum limit admits, or None (no cap): the
     generator refuses to start when min(blocks vLLM allocates x VB, B x max_len) can exceed it (tt/generator.py). Only
     B 2-7 are capped here: they stay on QMK_QSA_MIN_CORES (23) cores whatever the context (layer.py); B 1 takes 64
-    cores for long context, B 8-16 have 64. vLLM allocates up to max_seqs (1 + N_GDN / N_QSA) + 1 state blocks on top
-    of the pool (mode none; prefix caching measured fewer, bk_agentic8: 8): left free under the cap"""
+    cores for long context, B 8-16 have 64. vLLM's blocks on top of the pool (vllm_extra_blocks) count against it"""
     nc = int(os.environ.get("QMK_QSA_MIN_CORES", 23))
     cap = None
     for b in buckets:
@@ -444,6 +452,6 @@ def qsa_pool_cap(buckets, max_seqs: int, max_len: int):
         lim = (qsa_max_tile_rows(b, max(b, nc)) - b) * QSA_BLOCK_TOK  # tokens in flight the stack admits
         if b * max_len <= lim:
             continue
-        blocks = lim // VB - (max_seqs * (1 + N_GDN // N_QSA) + 1)
+        blocks = lim // VB - vllm_extra_blocks(max_seqs, prefix_caching)
         cap = blocks * VB if cap is None else min(cap, blocks * VB)
     return cap
