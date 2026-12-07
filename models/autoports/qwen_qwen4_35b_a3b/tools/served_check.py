@@ -30,6 +30,7 @@ ap.add_argument("--extra-conc", default="", help="comma list: more concurrency l
 ap.add_argument("--cross-first", type=int, default=4, help="cross check: requests in the first wave")
 ap.add_argument("--cross-delay", type=float, default=2.0, help="cross check: s before the second wave joins")
 ap.add_argument("--cross-tokens", type=int, default=192, help="cross check: max tokens per request")
+ap.add_argument("--near-tie", type=float, default=0.1, help="cross check: top-1 / top-2 gap (nat) of a near tie")
 ap.add_argument("--long-words", type=int, default=2500, help="words of the session prompt (> 2 x 1024 tokens)")
 ap.add_argument("--skip", default="", help="comma list of checks to skip")
 ap.add_argument("--server-log", default=None, help="vLLM server log: the backend line the adapter logs at initialize")
@@ -150,13 +151,23 @@ if "reuse" not in skip:
 # the two repeats. Only when --conc > 8 (a server whose max_num_seqs has a bucket past 8)
 if "cross" not in skip and args.conc > 8:
 
-    def wave():
+    def wave(lp=False):
         n = min(args.conc, 12)
         prompts = [msgs(TOPICS[i % len(TOPICS)] + (" in detail" if i >= len(TOPICS) else "")) for i in range(n)]
         delays = [0.0 if i < args.cross_first else args.cross_delay + 0.2 * (i - args.cross_first) for i in range(n)]
+        kw = dict(logprobs=True, top_logprobs=2) if lp else {}
+
+        def one(p, d):
+            time.sleep(d)
+            text, j = chat(p, args.cross_tokens, **kw)
+            if not lp:
+                return text
+            return [
+                (t["token"], [x["logprob"] for x in t["top_logprobs"]]) for t in j["choices"][0]["logprobs"]["content"]
+            ]
+
         with cf.ThreadPoolExecutor(n) as ex:
-            futs = [ex.submit(lambda p, d: (time.sleep(d), chat(p, args.cross_tokens)[0])[1], p, d)
-                    for p, d in zip(prompts, delays)]  # fmt: skip
+            futs = [ex.submit(one, p, d) for p, d in zip(prompts, delays)]
             return [f.result() for f in futs]
 
     def coherent(t):
@@ -164,12 +175,27 @@ if "cross" not in skip and args.conc > 8:
         grams = [tuple(w[i : i + 4]) for i in range(max(0, len(w) - 3))]
         return len(w) >= 20 and (len(set(grams)) / max(1, len(grams))) > 0.5
 
+    # device-sampled (the served default): coherent across the crossing, twice
     o1, o2 = wave(), wave()
-    bad_rep = [i for i in range(len(o1)) if o1[i] != o2[i]]
     bad_coh = [i for i in range(len(o1)) if not coherent(o1[i]) or not coherent(o2[i])]
-    rec("cross_bucket_repeat_equal", not bad_rep, mismatched=bad_rep, n=len(o1),
-        first=o1[bad_rep[0]][:160] if bad_rep else "", second=o2[bad_rep[0]][:160] if bad_rep else "")  # fmt: skip
-    rec("cross_bucket_coherent", not bad_coh, incoherent=bad_coh, sample=o1[-1][:200])
+    rec("cross_bucket_coherent", not bad_coh, incoherent=bad_coh, sample=o1[-1][:200],
+        device_repeat_equal=sum(a == b for a, b in zip(o1, o2)), n=len(o1))  # fmt: skip
+    # repeats: the stack a step runs on depends on when the second wave arrives, and the B 16 stack is not bitwise to
+    # the B <= 8 ones (top-1 agreement ~98 %, AB_buckets.md), so equal tokens are not expected across the crossing. A's
+    # near-tie rule, with each run's own logprobs (top 2: these waves are host-sampled): every pair is equal, or its
+    # first differing token has a top-1 / top-2 gap < --near-tie nat in both runs
+    l1, l2 = wave(True), wave(True)
+    bad, ties = [], []
+    for i, (x, y) in enumerate(zip(l1, l2)):
+        k = next((k for k in range(min(len(x), len(y))) if x[k][0] != y[k][0]), None)
+        if k is None:
+            if len(x) != len(y):
+                bad.append(dict(i=i, why="length", lens=[len(x), len(y)]))
+            continue
+        gaps = [(r[k][1][0] - r[k][1][1]) if len(r[k][1]) > 1 else 99.0 for r in (x, y)]
+        (ties if max(gaps) < args.near_tie else bad).append(dict(i=i, at=k, tokens=[x[k][0], y[k][0]], gaps=gaps))
+    rec("cross_bucket_repeat_near_tie", not bad, failed=bad, near_ties=ties, n=len(l1),
+        equal=len(l1) - len(bad) - len(ties))  # fmt: skip
 
 # ---- seeds
 if "seeds" not in skip:
