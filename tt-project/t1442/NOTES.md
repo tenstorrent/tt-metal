@@ -192,7 +192,7 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   7963, ends 12-10 14:08 PST) and chain cC3 submitted broker job 673 (arm L3). The hand-off of run 5315 is
   `state/runs/5315/result.json`, built by `mk_result.py` there from `message.md` (copy both forward).
 
-## State at 14:35 PST 12-07 (run 5326)
+## State at 14:30 PST 12-07 (run 5326)
 
 - Rule of message 3897 applied (note `update: 3897 applied`, 14:27 PST): `build1442.sh` builds with
   `CMAKE_BUILD_PARALLEL_LEVEL=8` on CPUs 24-31 under `nice -n 19` and `ionice -c 3`, launched with
@@ -205,7 +205,7 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   (`ttp detach score1442 --idle-ok "waits on exabox Slurm jobs" -- bash tt-project/t1442/score1442.sh`) only
   when exabox job 262538 is no longer PENDING (one call:
   `tt-project/harness/bin/fasth3-exabox-conn ssh 'squeue -j 262538 -h -o %T; sacct -j 262538 -n -X -o State'`;
-  PENDING at 14:31 PST), or when the coordinator posts the Beanfield route. The driver then takes the job up
+  PENDING at 14:29 PST), or when the coordinator posts the Beanfield route. The driver then takes the job up
   and scores nothing here. Table: `fasth3-cpu python3 -I -B tt-project/t1442/vbtable1442.py`.
   Read so far, motion smoothness: L 0.9948 / 0.9944 (seeds 42, 43), served 0.9955 / 0.9952 / 0.9953,
   50-step 0.9947 / 0.9950 / 0.9934. Lo fast rows: subject 0.9775, background 0.9871, imaging 0.7826 (means).
