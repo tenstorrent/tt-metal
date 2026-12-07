@@ -122,10 +122,10 @@ template <
     typename PreK = NoPreKBlock,
     typename In1Offset = NoIn1Offset>
 ALWI void matmul_row_major(
-    CircularBuffer& in0,
-    CircularBuffer& in1,
-    CircularBuffer& out,
-    CircularBuffer& interm,
+    DataflowBuffer& in0,
+    DataflowBuffer& in1,
+    DataflowBuffer& out,
+    DataflowBuffer& interm,
     const MatmulShape& shape,
     uint32_t in1_width,
     uint32_t out_row_width,
@@ -133,10 +133,10 @@ ALWI void matmul_row_major(
     PreK pre_k = {},
     In1Offset in1_offset = {},
     uint32_t out_column_offset = 0) {
-    const uint32_t in0_cb = in0.get_cb_id();
-    const uint32_t in1_cb = in1.get_cb_id();
-    const uint32_t out_cb = out.get_cb_id();
-    const uint32_t interm_cb = interm.get_cb_id();
+    const uint32_t in0_cb = in0.get_id();
+    const uint32_t in1_cb = in1.get_id();
+    const uint32_t out_cb = out.get_id();
+    const uint32_t interm_cb = interm.get_id();
     const uint32_t in0_subblock_tiles = shape.subblock_h * shape.k_tiles;
     const uint32_t in0_block_tiles = shape.m_subblocks * in0_subblock_tiles;
     const uint32_t in1_block_tiles = in1_width * shape.k_tiles;
@@ -237,10 +237,10 @@ ALWI void matmul_row_major(
 }
 
 ALWI void add_silu_elementwise(
-    CircularBuffer& partials, CircularBuffer& bias, CircularBuffer& out, uint32_t tiles, uint32_t bias_offset) {
-    const uint32_t partials_cb = partials.get_cb_id();
-    const uint32_t bias_cb = bias.get_cb_id();
-    const uint32_t out_cb = out.get_cb_id();
+    DataflowBuffer& partials, DataflowBuffer& bias, DataflowBuffer& out, uint32_t tiles, uint32_t bias_offset) {
+    const uint32_t partials_cb = partials.get_id();
+    const uint32_t bias_cb = bias.get_id();
+    const uint32_t out_cb = out.get_id();
     reconfig_data_format_srca(partials_cb);
     reconfig_data_format_srcb(bias_cb);
     pack_reconfig_data_format(out_cb);
