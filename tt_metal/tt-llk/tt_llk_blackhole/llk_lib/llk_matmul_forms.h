@@ -93,11 +93,11 @@ constexpr bool matmul_format_is_32bit(const DataFormat f)
 // matmul kernels (other Float32 CBs of a kernel, as partials or flags, are not operands). Its plain calls at half sync take the run-time
 // direction (matmul_api_reuse_dir 3), which holds the wider operand.
 template <std::size_t N>
-constexpr bool matmul_kernel_lofi_mix(const std::uint8_t (&formats)[N])
+constexpr bool matmul_kernel_lofi_mix(const std::uint8_t (&formats)[N], const bool throttled = false)
 {
     static_assert(N >= 2);
-    const auto fast = [](const DataFormat d)
-    { return d == DataFormat::Float16 || d == DataFormat::Float16_b || d == DataFormat::Bfp8_b || d == DataFormat::Bfp4_b; };
+    const auto fast = [throttled](const DataFormat d)
+    { return d == DataFormat::Float16 || d == DataFormat::Float16_b || (!throttled && (d == DataFormat::Bfp8_b || d == DataFormat::Bfp4_b)); };
     const DataFormat a = static_cast<DataFormat>(formats[0]);
     const DataFormat b = static_cast<DataFormat>(formats[1]);
     return (a == DataFormat::Float32 && fast(b)) || (b == DataFormat::Float32 && fast(a));
@@ -1929,7 +1929,7 @@ constexpr bool matmul_kernel_ttsync_block(
     }
     // a LoFi call that pairs a 32-bit operand with a fast one polls at half sync: it holds its operand by run time (matmul_api_reuse_dir
     // 3), and where that resolves to direction 0 its ttsync unpack read slower than main
-    if (fidelity == MathFidelity::LoFi && !full_sync && matmul_kernel_lofi_mix(formats))
+    if (fidelity == MathFidelity::LoFi && !full_sync && matmul_kernel_lofi_mix(formats, throttle != 0))
     {
         return false;
     }

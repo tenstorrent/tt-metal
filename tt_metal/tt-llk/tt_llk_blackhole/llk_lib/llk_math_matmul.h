@@ -59,6 +59,8 @@ inline void matmul_row_mop_set_next_tile_addrmod(const std::uint32_t ct_dim, con
     TT_SETC16(addr_mod_t::addr_mod_dest_reg_addr[ADDR_MOD_6], next_tile.dest.val() | (next_tile.fidelity.val() << 13));
     TTI_SETC16(addr_mod_t::addr_mod_bias_reg_addr[ADDR_MOD_6], next_tile.bias.val());
 }
+// Reuse direction (ct_dim >= rt_dim) the math MOP was programmed for; written and read only under LLK asserts.
+inline bool math_matmul_init_reuse_a = true;
 
 /**
  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
@@ -367,7 +369,7 @@ inline void matmul_configure_addrmod(
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
  */
-template <MathFidelity math_fidelity, bool ROW_MOP>
+template <MathFidelity math_fidelity, bool ROW_MOP, std::uint32_t reuse_dir = 0>
 inline void matmul_configure_mop(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -386,7 +388,7 @@ inline void matmul_configure_mop(
     // if col major layout faces are ordered as f0,f2,f1,f3
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
 
-    const bool reuse_a        = ct_dim >= rt_dim;
+    const bool reuse_a        = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
     const std::uint32_t t_dim = reuse_a ? rt_dim : ct_dim;
 
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
@@ -740,7 +742,7 @@ inline constexpr bool matmul_row_mop_supports_tile(
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL, std::uint32_t reuse_dir = 0>
 inline void matmul_configure_mop_throttled(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -763,7 +765,7 @@ inline void matmul_configure_mop_throttled(
         matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face),
         "MM throttling only enabled for full 32x32 tile size");
 
-    const bool reuse_a = ct_dim >= rt_dim;
+    const bool reuse_a = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
 
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
@@ -867,6 +869,13 @@ inline void _llk_math_matmul_init_(
     const std::uint32_t ct_dim                  = 1,
     const std::uint32_t rt_dim                  = 1)
 {
+    // the block keys, when given, fold the dimension dependent work of the init (strides, MOP words) into constants
+    constexpr bool fold_keys   = key_ct != 0 && key_rt != 0 && !(key_ct == 1 && key_rt == 1);
+    const std::uint32_t blk_ct = fold_keys ? key_ct : ct_dim;
+    const std::uint32_t blk_rt = fold_keys ? key_rt : rt_dim;
+    LLK_ASSERT(key_ct == 0 || key_ct == ct_dim, "matmul: the ct_dim key differs from ct_dim");
+    LLK_ASSERT(key_rt == 0 || key_rt == rt_dim, "matmul: the rt_dim key differs from rt_dim");
+    static_assert(reuse_dir == 0 || (!ROW_MOP && (tile_mop || THROTTLE_LEVEL > 0)), "a forced reuse direction runs on the tile MOP");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_matmul_init_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_matmul_init_", in1_tensor_shape);
     LLK_ASSERT(matmul_supports_tensor_shapes(in0_tensor_shape, in1_tensor_shape), "matmul does not support this in0 x in1 tile-shape pair");
@@ -901,22 +910,22 @@ inline void _llk_math_matmul_init_(
     {
         if (matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
         {
-            matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL>(
-                ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL, reuse_dir>(
+                blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = THROTTLE_LEVEL;
         }
         else
         {
-            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/>(
-                ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = 0;
         }
     }
     else
     {
-        matmul_configure_mop<math_fidelity, row_mop>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        matmul_configure_mop<math_fidelity, row_mop, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
         math::matmul_mop_throttle_level = 0;
     }
+    LLK_ASSERT_BLOCK(math_matmul_init_reuse_a = matmul_reuse_a<reuse_dir>(blk_ct, blk_rt));
     math::reset_counters(p_setrwc::SET_ABD_F);
 
     // Matmul never sets the Src zero-substitution flag itself, so
@@ -961,7 +970,7 @@ inline void matmul_configure_mop_switch(
     const std::uint32_t in1_tile_c_dim,
     const bool partial_face)
 {
-    matmul_configure_mop<math_fidelity, false>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    matmul_configure_mop<math_fidelity, false, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
 /**
@@ -1010,6 +1019,8 @@ inline void _llk_math_matmul_init_switch_(
     static_assert(!matmul_runs_row_mop<THROTTLE_LEVEL, row_mop>(), "the throttle switch has no row MOP arm");
     // the tile forms do not read the transpose
     static_cast<void>(transpose);
+    const std::uint32_t blk_ct = ct_dim;
+    const std::uint32_t blk_rt = rt_dim;
     matmul_configure_addrmod_switch<math_fidelity, THROTTLE_LEVEL, false>();
     if constexpr (THROTTLE_LEVEL > 0)
     {
@@ -1017,13 +1028,13 @@ inline void _llk_math_matmul_init_switch_(
         // other geometry; throttling is only a throughput cap, so those tiles take the unthrottled MOP.
         if (matmul_throttle_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
         {
-            matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL>(
-                ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop_throttled<math_fidelity, THROTTLE_LEVEL, reuse_dir>(
+                blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = THROTTLE_LEVEL;
         }
         else
         {
-            matmul_configure_mop<math_fidelity, false>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop<math_fidelity, false, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = 0;
         }
     }
@@ -1032,6 +1043,7 @@ inline void _llk_math_matmul_init_switch_(
         matmul_configure_mop_switch<math_fidelity, in1_order, false, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
         math::matmul_mop_throttle_level = 0;
     }
+    LLK_ASSERT_BLOCK(math_matmul_init_reuse_a = matmul_reuse_a<reuse_dir>(blk_ct, blk_rt));
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
 
@@ -1054,9 +1066,15 @@ inline void _llk_math_matmul_uninit_()
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; must match the value used at init.
  * @tparam ROW_MOP: Whether init built the row MOP; must match the value used at init.
+ * @tparam reuse_dir: The reuse direction the init was built with (see llk_matmul_forms.h). 0 holds in0 in SrcB when ct_dim >= rt_dim, whichever
+ *         block dimension is larger decides only in this direction; the direction of a call must match the init's (asserted), and a forced
+ *         direction (not 0) runs on the tile MOP.
  * @param dst_index: Base tile index into the destination register for the output block.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
+ * @param held_a: Which operand the reuse row holds, read only with reuse_dir 3 (other directions fold it away): 0 holds in1 (SrcA),
+ *        1 holds in0 (SrcB), matmul_held_a_init (the default) the one the reuse_dir 3 init chose. The unpack thread must be given the same
+ *        value.
  * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one
  *        unpacked in0/in1 set (one @ref _llk_unpack_AB_matmul_ call) per step. Equivalent to k_steps calls with
  *        k_steps = 1; with the row MOP and a single reuse row the DEST offset is then written once for all steps.
@@ -1075,7 +1093,12 @@ template <
     std::uint32_t reuse_dir = 0,
     bool row_end_fold       = false,
     bool half_base          = false>
-inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1, const std::uint32_t k_steps = 1)
+inline void _llk_math_matmul_(
+    std::uint32_t dst_index,
+    const std::uint32_t ct_dim  = 1,
+    const std::uint32_t rt_dim  = 1,
+    const std::uint32_t k_steps = 1,
+    const std::uint32_t held_a  = matmul_held_a_init)
 {
     // Zero-flag leak guard. MVMUL reads ALU_ACC_CTRL_Zero_Flag_disabled_src, which for
     // denormal Src operands changes the result (flush vs keep — measured on WH n150 / BH p150b). Matmul is
@@ -1100,9 +1123,11 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
             .set(ADDR_MOD_6);
     }
 
-    const bool reuse_a          = ct_dim >= rt_dim;
+    static_assert(reuse_dir == 0 || (!ROW_MOP && (tile_mop || THROTTLE_LEVEL > 0)), "a forced reuse direction runs on the tile MOP");
+    const bool reuse_a          = matmul_call_reuse_a<reuse_dir>(ct_dim, rt_dim, held_a);
     const std::uint32_t t_dim   = reuse_a ? rt_dim : ct_dim;
     const std::uint32_t rut_dim = reuse_a ? ct_dim : rt_dim; // reuse-dim
+    LLK_ASSERT(reuse_a == math_matmul_init_reuse_a, "matmul: ct_dim >= rt_dim differs from the init's; re-init for a block of the other reuse direction");
 
     LLK_ASSERT(
         (math::matmul_mop_throttle_level == 0) || (math::matmul_mop_throttle_level == static_cast<std::uint32_t>(THROTTLE_LEVEL)),
