@@ -14,6 +14,9 @@ inline constexpr uint32_t QUEUE_DEPTH = 64;
 inline constexpr uint32_t WINDOW = 8;  // packets in flight, each on its own NoC transaction ID (1..WINDOW)
 inline constexpr uint32_t NOC_ALIGNMENT = 16;
 inline constexpr uint32_t LAYOUT_ALIGNMENT = 64;
+// A NoC read from DRAM takes the low address bits of its L1 destination, so a payload read out of DRAM lands at this
+// alignment in its staging slot.
+inline constexpr uint32_t PAYLOAD_ALIGNMENT = 64;
 
 static_assert((QUEUE_DEPTH & (QUEUE_DEPTH - 1)) == 0);
 
