@@ -48,7 +48,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import PushStep
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
     RING_PERIOD_CHUNKS,
     WINDOW_FORMATS,
@@ -441,7 +441,7 @@ def _byte_rows(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("schedule", list(SCHEDULES))
 @pytest.mark.parametrize("window_format", FORMATS)
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, push) are Blackhole-only")
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_two_bank_device(mesh_device, window_format, schedule):
     """Run the interleaved schedule; per chunk: pass 2 leaves every slot's pass-1 rows and the other slot's ring
@@ -601,11 +601,11 @@ def test_window_check_catches_a_wrong_carry():
 
 @pytest.mark.parametrize("window_format", FORMATS)
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, push) are Blackhole-only")
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_two_bank_traced(mesh_device, window_format):
     """One pass-2 forward captured at the first chunk replays bit-identically to eager (metadata path) over the whole
-    interleaved two-slot schedule: ring writes, index list, push slot and plan start all follow the metadata. Eager
+    interleaved two-slot schedule: ring writes, index list, dispatch slot and plan start all follow the metadata. Eager
     and traced passes run the same schedule from the same state (pass 1 rewrites bank A identically and every chunk
     rewrites the ring rows it reads before the next chunk of its slot)."""
     stage = _Stage(mesh_device, window_format)
@@ -644,77 +644,25 @@ def test_two_bank_traced(mesh_device, window_format):
         ttnn.release_trace(mesh_device, tid)
 
 
-def _dram_bytes_per_chip(mesh_device) -> int:
-    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
-    return view.total_bytes_allocated_per_bank * view.num_banks
-
-
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, push) are Blackhole-only")
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_two_bank_push_reuses_dense_buffer(mesh_device):
-    """At a cache in the production regime (70 chunks of pass-1 positions: the dense gather buffer holds more rows than
-    pass 2's push output needs, as at 1M), pass 2 pushes into the idle dense gather buffer: its outputs are
-    bit-identical to pushing into a buffer of its own, which costs exactly that buffer's bytes per chip."""
-    stage = _Stage(mesh_device, "scaled_fp8", positions=70 * CHUNK)
-    layers = [stage.pass2[L] for L in LOOP_LAYERS]
-    assert all(m._pass2_push_reuses_dense for m in layers), "pass 2 should reuse the dense gather buffer here"
-    schedule = [(0, 0, CHUNK), (0, CHUNK, 2 * CHUNK)]
-
-    def run():
-        outs = []
-        for slot, start, end in schedule:
-            sets = stage.pass1_chunk(slot, start, end)
-            for L in LOOP_LAYERS:
-                outs.append(stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets), start))
-            for t in sets:
-                ttnn.deallocate(t)
-        ttnn.synchronize_device(mesh_device)
-        return outs
-
-    reused = run()
-    in_use_reused = _dram_bytes_per_chip(mesh_device)
-    for m in layers:
-        m._pass2_push_reuses_dense = False  # the earlier placement: a push buffer of its own
-    own = run()
-    in_use_own = _dram_bytes_per_chip(mesh_device)
-    for k, (a, b) in enumerate(zip(reused, own)):
-        assert torch.equal(a, b), f"pass-2 output {k} differs between the dense buffer and a buffer of its own"
-    own_buffer = layers[0]._push.buffer_spec(layers[0]._sparse_kv_gather_buffer, **layers[0]._pass2_push_geometry)
-    expected = own_buffer.shape[2] * layers[0]._sparse_kv_gather_buffer.buffer_aligned_page_size()
-    saving = in_use_own - in_use_reused
-    logger.info(
-        f"pass-2 push output: dense buffer {layers[0]._sparse_kv_gather_buffer.shape[2]} rows, own buffer "
-        f"{own_buffer.shape[2]} rows; DRAM in use per chip {in_use_reused} (reused) vs {in_use_own} (own): "
-        f"saving {saving} B ({saving / 2**20:.1f} MiB), own buffer {expected} B"
-    )
-    assert saving >= expected, f"reusing the dense buffer saved {saving} B, less than the {expected} B buffer"
-
-
-@pytest.mark.parametrize("reuse_dense", [False, True], ids=["own_buffer", "dense_buffer"])
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, push) are Blackhole-only")
-@pytest.mark.timeout(0)
-def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
-    """Pass-2 pre-send: a layer whose successor reuses its top-k set pushes the successor's bank-A rows
-    beside its own attention into the second buffer, and the successor pushes only its ring rows. Both layers' outputs
-    are bit-identical to pushing every row in line, with the first buffer the dense gather buffer (as at 1M) or a buffer
-    of its own (small caches); the pushes split as PREFIX + REST exactly where expected."""
+def test_two_bank_presend_matches_inline_dispatch(mesh_device):
+    """Pass-2 pre-send: a layer whose successor reuses its top-k set sends the successor's bank-A rows beside its own
+    attention into the compact buffer it does not read, and the successor receives only its ring rows. The successor's
+    output is bit-identical to sending every row in line, the pre-sending layer's within its bar
+    (BARS["two_bank.presend_vs_inline"]); the dispatches split as PREFIX + REST exactly where expected."""
     stage = _Stage(mesh_device, "scaled_fp8")
-    first, second = (stage.pass2[L] for L in LOOP_LAYERS)
-    assert first._pass2_push_reuses_dense, "the dense gather buffer holds pass 2's push output at this cache"
-    for m in (first, second):
-        m._pass2_push_reuses_dense = reuse_dense
-    planner = first._push
+    planner = stage.pass2[LOOP_LAYERS[0]]._dispatch
     schedule = SCHEDULES["two_slots"]
 
     def run(presend: bool):
         planner.presend = presend
-        before = dict(planner.pushes)
+        before = dict(planner.dispatches)
         outs = []
         for slot, start, end in schedule:
             sets = stage.pass1_chunk(slot, start, end)
-            for L, next_step in zip(LOOP_LAYERS, (PushStep(layer_offset=1), None)):
+            for L, next_step in zip(LOOP_LAYERS, (PresendStep(layer_offset=1), None)):
                 out = stage.pass2[L].forward(
                     stage.to_device(_chunk_rows(slot, L, 2, start, end), start),
                     stage.rope,
@@ -731,16 +679,16 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
             for t in sets:
                 ttnn.deallocate(t)
         ttnn.synchronize_device(mesh_device)
-        return outs, {k: planner.pushes[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
+        return outs, {k: planner.dispatches[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
 
-    present, presend_pushes = run(True)
-    inline, inline_pushes = run(False)
+    present, presend_sends = run(True)
+    inline, inline_sends = run(False)
     planner.presend = True
     n = len(schedule)
-    assert presend_pushes == {"ALL": n, "PREFIX": n, "REST": n}, presend_pushes
-    assert inline_pushes == {"ALL": 2 * n, "PREFIX": 0, "REST": 0}, inline_pushes
-    # The successor reads the pre-sent + rest rows on the full grid: exactly what an in-line push gives it.
-    # The pre-sending layer's sparse_sdpa runs on the attention sub-device beside the push, whose core count changes
+    assert presend_sends == {"ALL": n, "PREFIX": n, "REST": n}, presend_sends
+    assert inline_sends == {"ALL": 2 * n, "PREFIX": 0, "REST": 0}, inline_sends
+    # The successor reads the pre-sent + rest rows on the full grid: exactly what an in-line dispatch gives it.
+    # The pre-sending layer's sparse_sdpa runs on the attention sub-device beside the dispatch, whose core count changes
     # its split-K plan (sparse_sdpa_program_factory), so its output is close but not bit-equal (as pass 1's pre-send).
     for k, (a, b) in enumerate(zip(present, inline)):
         layer = LOOP_LAYERS[k % 2]
@@ -748,6 +696,8 @@ def test_two_bank_presend_matches_inline_push(mesh_device, reuse_dense):
         diff = (a.float() - b.float()).abs().max().item()
         logger.info(f"[presend] output {k} (L{layer}): {metrics} max|diff| {diff:.3e} equal {torch.equal(a, b)}")
         if layer == LOOP_LAYERS[1]:
-            assert torch.equal(a, b), f"pass-2 output {k} of the pre-sent layer L{layer} differs from the in-line push"
+            assert torch.equal(
+                a, b
+            ), f"pass-2 output {k} of the pre-sent layer L{layer} differs from the in-line dispatch"
         else:
             assert not failures, failures

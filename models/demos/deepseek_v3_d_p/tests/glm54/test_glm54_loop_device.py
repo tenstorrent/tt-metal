@@ -448,17 +448,17 @@ def test_glm54_loop_on_device(mesh_device, device_params, num_links):
         ttnn.synchronize_device(mesh_device)
         return {k: natural(v) for k, v in out.items()}
 
-    planner = transformer.layers[config.loop_first_layer].mla._push
-    before = dict(planner.pushes)
+    planner = transformer.layers[config.loop_first_layer].mla._dispatch
+    before = dict(planner.dispatches)
     first = eager()
-    pushes = {k: planner.pushes[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
+    sends = {k: planner.dispatches[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
     _stage("eager forward done", t0)
     failures = []
-    # Sparse-KV pushes per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends L2's
-    # prefix and L2 pushes the rest; pass 2's L1 pushes all its rows and pre-sends L2's bank A, L2 pushes
+    # Sparse-KV dispatches per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends
+    # L2's prefix and L2 receives the rest; pass 2's L1 receives all its rows and pre-sends L2's bank A, L2 receives
     # its ring rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
-    if pushes != {"ALL": 1, "PREFIX": 2, "REST": 2}:
-        failures.append(f"sparse-KV pushes per forward {pushes}, expected ALL 1, PREFIX 2, REST 2")
+    if sends != {"ALL": 1, "PREFIX": 2, "REST": 2}:
+        failures.append(f"sparse-KV dispatches per forward {sends}, expected ALL 1, PREFIX 2, REST 2")
     for name, _ in [("embed", None)] + names:
         assert torch.isfinite(first[name]).all(), f"{name} not finite"
 
