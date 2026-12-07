@@ -1,6 +1,7 @@
 #!/bin/bash
 # chain1420.sh: task 1420's CPU references of HyperFlow with the authors' code, one seed after the other.
-# Launch: ttp detach chain1420 --cores 8 --mem-gb 220 --resumable --idle-ok "<why>" -- tt-project/t1420/chain1420.sh
+# Launch: ttp detach chain1420 --cores 8 --mem-gb 220 --resumable --results 'tt-project/state/runs/<run>/units/*' \
+#   --idle-ok "<why>" -- tt-project/t1420/chain1420.sh
 # Per seed (SEEDS, default "44 42 43"):
 #   1. the start noise with the ltx-rt tree's own call (noise1420.py), unless it is on disk;
 #   2. the render (refrun1420.sh <seed>): 107 frames, 1344x768, 8 forwards, into $D/ref-s<seed>;
@@ -22,10 +23,15 @@ last_note=$(date +%s)
 note() {
   say "$1"
   ( cd "$ROOT" && "$TTP" note "$1" ) >> "$D/notes.log" 2>&1 || true
-  ( cd "$ROOT" && "$TTP" obligation progress --task 1420 o569 "$1" ) >> "$D/notes.log" 2>&1 || true
+  ( cd "$ROOT" && "$TTP" obligation --task 1420 progress o569 "$1" ) >> "$D/notes.log" 2>&1 || true
   last_note=$(date +%s)
 }
 count() { local n; n=$(grep -c '"stage": "forward"' "$D/ref-s$1/progress.jsonl" 2>/dev/null); echo "${n:-0}"; }
+UNITS=${TTP_RUN_DIR:-$D}/units; mkdir -p "$UNITS"
+units() {  # one file per forward on disk: `ttp detach --results` counts each as a result of this job
+  local n i; n=$(count "$1")
+  for i in $(seq 1 "$n"); do [ -e "$UNITS/s$1-forward$i" ] || echo "seed $1 forward $i on disk $(now)" > "$UNITS/s$1-forward$i"; done
+}
 free_gb() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
 first_forward() {  # seconds of the first forward computed (not replayed) since <unix>, or nothing
   /usr/bin/python3 -I -c 'import json, sys
@@ -48,6 +54,7 @@ render() {  # <seed>: one render, one retry
     note "task #1420: CPU reference of HyperFlow with the authors' code started (try $try): hedgehog ex4, seed $seed, 107 frames (4 s), 1344x768, 8 forwards, fp32 on blx04's CPU, 8 threads; $(count "$seed") forwards on disk; log $D/$name.log ($(now))"
     while kill -0 "$ARM" 2>/dev/null; do
       sleep 30
+      units "$seed"
       if [ -z "$told" ]; then
         set -- $(first_forward "$seed" "$began")
         if [ $# -eq 2 ]; then
@@ -62,6 +69,7 @@ render() {  # <seed>: one render, one retry
       fi
     done
     wait "$ARM"; rc=$?; ARM=
+    units "$seed"; [ ! -f "$D/$name/DONE" ] || echo "seed $seed rendered $(now)" > "$UNITS/s$seed-clip"
     if [ $rc -eq 0 ] && [ -f "$D/$name/DONE" ]; then
       note "task #1420: seed-$seed CPU reference is rendered ($(count "$seed") forwards): $D/$name/frames, $D/$name/r1.mp4; its rows follow once the difference video and crops are read ($(now))"
       return 0
