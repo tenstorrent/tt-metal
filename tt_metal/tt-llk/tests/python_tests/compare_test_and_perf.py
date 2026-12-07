@@ -498,11 +498,7 @@ def normalize(name: str) -> str:
 
 # (left stem, left function) -> (right stem, right function), both normalized.
 # The same stem on both sides pairs two functions of one module under different names.
-CROSS_ARCH_FUNCTION_EXCEPTIONS: dict[tuple[str, str], tuple[str, str]] = {
-    # Quasar measures tiny-tile matmul in test_matmul_tiny; WH/BH sweep tiny tiles in
-    # test_math_matmul / test_perf_math_matmul (TINY_TILES_MATMUL_COMBINATIONS).
-    ("matmul", "matmul_tiny"): ("matmul", "math_matmul"),
-}
+CROSS_ARCH_FUNCTION_EXCEPTIONS: dict[tuple[str, str], tuple[str, str]] = {}
 
 
 def module_key(path: Path) -> str:

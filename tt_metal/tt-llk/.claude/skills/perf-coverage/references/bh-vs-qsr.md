@@ -94,6 +94,36 @@ before the SFPU, so the extra rows do not change the math kernel.
 Optional packaging: split a lumped Quasar family so it pairs with an existing
 Blackhole family name (`div`, `atan2`) when both have the kernel.
 
+### Matmul
+
+The matmul modules pair by name without a comparer exception:
+
+- `test_perf_matmul` is the real-buffer, L1-fitting `kt=32` family.
+- `test_perf_math_matmul` is the `kt={1,4}` full/tiny family.
+- `math_matmul_dest_handoff` is a separately named repeated-output check;
+  Quasar's automatic Dest sectioning of one tall output is not equivalent.
+
+For strict rows join `formats`, `math_fidelity`, `dest_acc`, `dest_sync`,
+`input_tile_dimensions`, `rt_dim`, `ct_dim`, `kt_dim`, and
+`unpack_transpose_faces`. Pin QSR `register_format_hint=None` and
+`enable_direct_indexing=False`. Exclude BH throttle/row-MOP/dst-index and
+Bfp8 rows rather than hiding them in the comparer. A portable row must also
+fit the real A/B/result L1 buffers on both architectures.
+
+Reproduce the static checks with:
+
+```bash
+LLK_HARDWARE_FREE=1 tests/.venv/bin/python -B \
+  tests/python_tests/compare_test_and_perf.py \
+  --cross-arch blackhole quasar --kind perf --blockers-detail \
+  tests/python_tests/perf_matmul.py \
+  tests/python_tests/quasar/perf_matmul_quasar.py
+```
+
+The history is [QSR perf introduction](https://github.com/tenstorrent/tt-metal/pull/49365),
+[BH/QSR sweep alignment](https://github.com/tenstorrent/tt-metal/pull/64893),
+and [module unification](https://github.com/tenstorrent/tt-metal/pull/67861).
+
 ## 5. CI check
 
 Workflow **LLK perf** (`llk-perf.yaml`) takes `architecture=all|blackhole|quasar`
