@@ -85,6 +85,9 @@ SWEEP_PARAMETERS: dict[str, dict[str, SweepParameter]] = {
         "unpack_to_dest": SweepParameter(
             value_type=bool, all_values=(False, True), node_types=("Fpu",)
         ),
+        "reduce_pool": SweepParameter(
+            all_values=("SUM", "AVG", "MAX"), node_types=("Fpu",)
+        ),
     },
     "pack": {
         "operation": _SFPU_OPERATION,
