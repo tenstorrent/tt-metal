@@ -179,7 +179,7 @@ function describeTopology(model, planes) {
             (wrappedAxes.length ? ` and wraps on ${wrappedAxes.join(" and ")}` : " and doesn't wrap");
     });
     const hostRanks = new Set([...model.chipsByPath.values()].map((chip) => chip.hostRank));
-    return `${model.fabric.config?.fabric_config ?? "Unknown config"}, topology ${model.fabric.topology}. ` +
+    return `${model.fabric.config ?? "Unknown config"}, topology ${model.fabric.topology}. ` +
         `${meshes.join("; ")}. ${formatCount(planes.length, "routing plane")}, ` +
         `with chips on ${formatCount(hostRanks.size, "host rank")}.`;
 }
@@ -220,7 +220,7 @@ function buildChipLinks(model, plane) {
 }
 
 function classifyLink(router, fromChip, toChip, link) {
-    const edgeCapability = router.data.link?.edge_capability;
+    const edgeCapability = router.link?.edgeCapability;
     if (edgeCapability === "intermesh" || (toChip && toChip.mesh !== fromChip.mesh)) return "intermesh";
     if (router.direction === "Z") return "z";
     if (edgeCapability === "intramesh_express") return "express";
@@ -533,7 +533,7 @@ function drawChip(layout, chip, plane, findingCount) {
     const loaded = chip.ownerRankNumber !== null;
     const counts = countVerdicts(routers);
     const worst = VERDICT_ORDER.find((verdict) => counts.has(verdict)) ?? null;
-    const allRead = routers.every((router) => router.data.analysis?.capture?.status === "complete");
+    const allRead = routers.every((router) => router.captureStatus === "complete");
     const classes = ["chip", loaded ? `verdict-${worst ?? "none"}` : "not-loaded"];
     if (!allRead) classes.push("partly-read");
     const status = !loaded ? "not loaded" : worst ? `${counts.get(worst)} ${worst.replace("_", " ")}` : "no routers";
@@ -557,8 +557,7 @@ function routersOnPlane(chip, plane) {
 function countVerdicts(routers) {
     const counts = new Map();
     for (const router of routers) {
-        const verdict = router.data.analysis?.activity?.verdict ?? "unknown";
-        counts.set(verdict, (counts.get(verdict) ?? 0) + 1);
+        counts.set(router.verdict, (counts.get(router.verdict) ?? 0) + 1);
     }
     return counts;
 }
@@ -614,7 +613,7 @@ function renderLegend(legend, model, chipLinks, viewState) {
     ].filter(([, , present]) => present).map(([className, text]) => element("span", {}, swatch(className), text));
     const extras = [];
     if (model.findings.length) extras.push(element("span", {}, element("span", { className: "badge-sample" }, "n"), "Findings on the chip"));
-    if ([...model.routersByPath.values()].some((router) => router.data.analysis?.capture?.status !== "complete")) {
+    if ([...model.routersByPath.values()].some((router) => router.captureStatus !== "complete")) {
         extras.push(element("span", {}, swatch("chip partly-read verdict-none"), "Not every router read"));
     }
     if ([...model.chipsByPath.values()].some((chip) => chip.ownerRankNumber === null)) {
@@ -632,27 +631,25 @@ function renderChipReadout(readout, model, chip, plane, pinned) {
             `Host rank ${chip.hostRank} owns this chip, and its decoded file isn't loaded, so its routers aren't known.`));
         return;
     }
-    const ownerRank = model.ranks.find((rank) => rank.number === chip.ownerRankNumber);
     const routers = routersOnPlane(chip, plane);
     const counts = countVerdicts(routers);
     const facts = [
-        ["Physical chip", String(chip.data.physical_chip_id ?? "unknown")],
-        ["ASIC", chip.data.asic_id ?? "unknown"],
-        ["Host", `rank ${chip.hostRank} on ${ownerRank?.decoded.run.host_name ?? "unknown host"}`],
+        ["Physical chip", String(chip.physicalChipId ?? "unknown")],
+        ["ASIC", chip.asicId ?? "unknown"],
+        ["Host", `rank ${chip.hostRank} on ${chip.hostName ?? "unknown host"}`],
         ["Verdicts", VERDICT_ORDER.filter((verdict) => counts.has(verdict))
             .map((verdict) => `${counts.get(verdict)} ${verdict.replace("_", " ")}`).join(", ") || "no routers"],
     ];
-    const notRunning = routers.filter((router) => ["stuck", "not_looping", "unknown"].includes(router.data.analysis?.activity?.verdict));
+    const notRunning = routers.filter((router) => ["stuck", "not_looping", "unknown"].includes(router.verdict));
     if (notRunning.length) {
         facts.push(["Not running", notRunning.map((router) => {
-            const activity = router.data.analysis.activity;
-            const stopped = (activity.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
-            return `${router.name} ${activity.verdict.replace("_", " ")}${stopped ? ` (${stopped} stopped)` : ""}`;
+            const stopped = (router.activity?.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
+            return `${router.name} ${router.verdict.replace("_", " ")}${stopped ? ` (${stopped} stopped)` : ""}`;
         }).join("; ")]);
     }
-    const notRead = routers.filter((router) => router.data.analysis?.capture?.status !== "complete");
+    const notRead = routers.filter((router) => router.captureStatus !== "complete");
     if (notRead.length) {
-        facts.push(["Not fully read", notRead.map((router) => `${router.name} ${router.data.analysis?.capture?.status ?? "unknown"}`).join(", ")]);
+        facts.push(["Not fully read", notRead.map((router) => `${router.name} ${router.captureStatus}`).join(", ")]);
     }
     facts.push(["Links", describeChipLinks(model, routers)]);
     readout.replaceChildren(title, element("dl", {}, facts.map(([label, value]) =>
@@ -664,7 +661,7 @@ function describeChipLinks(model, routers) {
     const byDirectionAndPeer = new Map();
     for (const router of routers) {
         const link = model.linkByRouterPath.get(router.path);
-        const peerPath = router.data.link?.peer;
+        const peerPath = router.link?.peerPath;
         if (!peerPath) continue;
         const peerChipPath = peerPath.split("/").slice(0, 2).join("/");
         const key = `${router.direction} ${peerChipPath}`;
@@ -673,8 +670,8 @@ function describeChipLinks(model, routers) {
         }
         const entry = byDirectionAndPeer.get(key);
         entry.planes.push(router.plane);
-        entry.wrap ||= Boolean(router.data.link.wrap);
-        entry.crossRank ||= Boolean(router.data.link.cross_host);
+        entry.wrap ||= router.link.wrap;
+        entry.crossRank ||= router.link.crossRank;
         entry.confirmed &&= link?.check === "both_ends";
     }
     if (byDirectionAndPeer.size === 0) return "none";

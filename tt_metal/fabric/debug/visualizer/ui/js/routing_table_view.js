@@ -31,9 +31,9 @@ function section(title, hint, ...children) {
 }
 
 export function renderRoutingTable(model, router, onSelectRouter) {
-    const area = router.data.l1_areas?.routing_table ?? null;
-    const routing = router.chip.data.analysis?.routing ?? null;
-    const copyIndex = router.data.analysis?.routing_table?.copy;
+    const area = router.l1Areas.routing_table ?? null;
+    const routing = router.chip.routing;
+    const copyIndex = router.routingTableCopy;
     const copy = copyIndex === undefined || copyIndex === null ? null : routing?.copies?.[copyIndex] ?? null;
     const parts = [renderRouterPart(model, router, area, routing, copyIndex, copy, onSelectRouter)];
     if (copy?.table) {

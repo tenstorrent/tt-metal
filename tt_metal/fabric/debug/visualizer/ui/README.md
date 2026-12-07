@@ -111,6 +111,17 @@ gzip-compressed when the browser accepts it.
 
 The server logs errors only, to stderr.
 
+## Reading a decoded file
+
+`js/capture_model.js` is the only code that knows how a decoded file is laid out. It joins every loaded rank's file
+into one model: meshes, chips, routers, their channels, edges, fields and credit counters, and the links between
+routers. The views read only the model's objects. So when the decoded file's layout changes, `capture_model.js` is
+the one file to change.
+
+Two kinds of value pass through the model as decode writes them, since their shapes are decode's: a region's
+`decoded`, such as a ring buffer slot's header or a routing table, and a router's analysis, such as its activity.
+Decode's docs describe both: `docs/INTERPRET.md` and `docs/ANALYSES.md` beside its README.
+
 ## Using the page
 
 ### Choosing a capture

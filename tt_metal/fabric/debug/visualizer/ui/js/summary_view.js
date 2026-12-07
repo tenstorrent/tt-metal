@@ -17,21 +17,20 @@ export function renderSummary(container, model) {
 
 function describeFacts(model) {
     const { capture, fabric } = model;
-    const startedAt = new Date(capture.started_at);
-    const finishedAt = new Date(capture.finished_at);
-    const rounds = capture.rounds;
+    const startedAt = new Date(capture.startedAt);
+    const finishedAt = new Date(capture.finishedAt);
     const routers = [...model.routersByPath.values()];
     return [
-        ["Capture", capture.capture_id, capture.cluster_id],
+        ["Capture", capture.id, capture.clusterId],
         ["Captured", formatUtcTime(startedAt),
             `took ${formatDuration(finishedAt - startedAt)}` +
-            (rounds ? `, ${formatCount(rounds.num_rounds, "round")} ${rounds.interval_ms} ms apart` : "")],
+            (capture.numRounds !== null ? `, ${formatCount(capture.numRounds, "round")} ${capture.roundIntervalMs} ms apart` : "")],
         ["Ranks", `${model.ranks.length} of ${model.worldSize} loaded`, describeHosts(model)],
         ["Build", describeBuildCommit(model), describeBuild(model)],
-        ["Fabric", fabric.config?.fabric_config ?? "unknown", `topology ${fabric.topology}`],
-        ["Packet header", fabric.packet_header,
-            `${formatCount(fabric.packet_header_size_bytes, "byte")} header in ` +
-            `${formatCount(fabric.channel_buffer_size_bytes, "byte")} slots`],
+        ["Fabric", fabric.config ?? "unknown", `topology ${fabric.topology}`],
+        ["Packet header", fabric.packetHeader,
+            `${formatCount(fabric.headerBytes, "byte")} header in ` +
+            `${formatCount(fabric.slotBytes, "byte")} slots`],
         ["Hardware", describeMeshes(model),
             `${formatCount(model.chipsByPath.size, "chip")}, ${formatCount(routers.length, "router")}, ` +
             formatCount(model.links.length, "link")],
@@ -42,20 +41,19 @@ function describeFacts(model) {
 }
 
 function describeHosts(model) {
-    const hostNames = [...new Set(model.ranks.map((rank) => rank.decoded.run.host_name))];
-    return hostNames.join(", ");
+    return model.hostNames.join(", ");
 }
 
 function describeBuildCommit(model) {
-    const build = model.ranks[0].decoded.run.build ?? {};
-    return `${build.git_sha_short ?? "unknown commit"}${build.git_dirty ? ", dirty" : ""}`;
+    const { build } = model;
+    return `${build.gitShaShort ?? "unknown commit"}${build.gitDirty ? ", dirty" : ""}`;
 }
 
 function describeBuild(model) {
-    const build = model.ranks[0].decoded.run.build ?? {};
-    const parts = [build.version, build.build_type];
-    if (model.decode?.git_sha && build.git_sha && model.decode.git_sha !== build.git_sha) {
-        parts.push(`decoded by ${model.decode.git_sha.slice(0, 10)}`);
+    const { build } = model;
+    const parts = [build.version, build.buildType];
+    if (model.decodeGitSha && build.gitSha && model.decodeGitSha !== build.gitSha) {
+        parts.push(`decoded by ${model.decodeGitSha.slice(0, 10)}`);
     }
     return parts.filter(Boolean).join(" · ");
 }
@@ -68,28 +66,28 @@ function describeMeshes(model) {
 }
 
 function describeRouterCoverage(coverage) {
-    return `${coverage.num_routers_complete ?? 0} of ${formatCount(coverage.num_routers ?? 0, "router")} complete`;
+    return `${coverage.routersComplete} of ${formatCount(coverage.routers, "router")} complete`;
 }
 
 function describeRegionCoverage(coverage) {
     const parts = [];
-    if (coverage.num_routers_partial) parts.push(`${coverage.num_routers_partial} partial`);
-    if (coverage.num_routers_not_read) parts.push(`${coverage.num_routers_not_read} not read`);
-    parts.push(`${coverage.num_regions_unread ?? 0} of ${formatCount(coverage.num_regions ?? 0, "region")} unread`);
+    if (coverage.routersPartial) parts.push(`${coverage.routersPartial} partial`);
+    if (coverage.routersNotRead) parts.push(`${coverage.routersNotRead} not read`);
+    parts.push(`${coverage.regionsUnread} of ${formatCount(coverage.regions, "region")} unread`);
     return parts.join(", ");
 }
 
 // Counts each verdict, in the order decode's vocabulary lists them.
 function describeActivity(model, routers) {
-    const counts = countBy(routers, (router) => router.data.analysis?.activity?.verdict ?? "unknown");
-    const order = model.analysisVocabulary?.router_activity ?? [...counts.keys()];
+    const counts = countBy(routers, (router) => router.verdict);
+    const order = model.verdictOrder ?? [...counts.keys()];
     return order.filter((verdict) => counts.has(verdict)).map((verdict) => `${counts.get(verdict)} ${verdict}`).join(", ") || "none";
 }
 
 function describeFindings(model) {
     if (model.findings.length === 0) return "none";
     const counts = countBy(model.findings, (finding) => finding.severity);
-    const order = model.analysisVocabulary?.finding_severity ?? [...counts.keys()];
+    const order = model.severityOrder ?? [...counts.keys()];
     return order.filter((severity) => counts.has(severity)).map((severity) => `${counts.get(severity)} ${severity}`).join(", ");
 }
 
@@ -110,10 +108,10 @@ function renderNotes(model) {
         notes.push(`${formatCount(linksByCheck.get("peer_not_loaded"), "link")} to routers on ranks that aren't loaded.`);
     }
     for (const skipped of model.discoverySkippedCores) {
-        const core = `ASIC ${skipped.asic_id} core (${skipped.core.x}, ${skipped.core.y})`;
+        const core = `ASIC ${skipped.asicId} core (${skipped.core.x}, ${skipped.core.y})`;
         const where = skipped.router
-            ? `${skipped.router.path} (${core}) was still read: ${skipped.router.data.analysis?.capture?.status ?? "unknown"}, ` +
-              `verdict ${skipped.router.data.analysis?.activity?.verdict ?? "unknown"}`
+            ? `${skipped.router.path} (${core}) was still read: ${skipped.router.captureStatus}, ` +
+              `verdict ${skipped.router.verdict}`
             : `${core} isn't a router in the capture`;
         notes.push(`UMD's discovery skipped a core whose Ethernet heartbeat didn't advance. ${where}. UMD said: ${skipped.reason}`);
     }

@@ -136,14 +136,13 @@ function describeHopRouter(model, node) {
         return { router: null, notes: [], aside: note };
     }
     const notes = [];
-    const directions = router.data.analysis?.directions?.find((entry) => entry.vc === node.vc);
+    const directions = router.directions?.find((entry) => entry.vc === node.vc);
     if (Array.isArray(node.action) && directions?.live) {
         const notLive = node.action.filter((direction) => PLANAR_DIRECTIONS.includes(direction) && !directions.live.includes(direction));
         if (notLive.length) notes.push(`${notLive.join(", ")} not live here`);
     }
-    for (const channel of Object.values(router.data.channels?.receivers?.[`vc${node.vc}`] ?? {})) {
-        const disabled = Object.values(channel.fields ?? {}).some((fields) => fields?.forwarding_disabled?.value === true);
-        if (disabled) { notes.push("forwarding disabled: delivers without reading the route"); break; }
+    if (router.receivers.some((channel) => channel.vc === `vc${node.vc}` && channel.forwardingDisabled)) {
+        notes.push("forwarding disabled: delivers without reading the route");
     }
     return { router, notes, aside: null };
 }
@@ -154,7 +153,7 @@ function renderPathList(model, path, onSelectRouter) {
     const term = (name, value) => element("span", { className: "hop-term" }, element("span", { className: "faint" }, `${name} `), value);
     return element("ol", { className: "hop-list", start: 0 }, path.map((node, index) => {
         const { router, notes, aside } = describeHopRouter(model, node);
-        const verdict = router?.data.analysis?.activity?.verdict;
+        const verdict = router?.verdict;
         const where = router ? routerLink(node.router, onSelectRouter) : element("span", {}, node.router ?? node.chip ?? "no chip");
         const problem = node.end && node.end !== "delivered";
         return element("li", { className: problem ? "path-problem" : "" },
