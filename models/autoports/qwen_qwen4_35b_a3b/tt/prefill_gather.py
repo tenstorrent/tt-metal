@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source  # noqa: E402
 
@@ -47,23 +48,40 @@ class Gather:
 
     def run(self, table, n_entries, page_bytes, tensors):
         """tensors: up to 4 of (tensor, kind 0 interleaved | 1 bank-sharded, shard_pages); the last is the output"""
-        targs = []
-        for t, kind, shp in tensors:
-            targs += [t.buffer_address(), kind, shp]
-        targs += [0, 0, 1] * (4 - len(tensors))
-        nc = len(self.cores)
-        rt = ttnn.RuntimeArgs()
-        for i, c in enumerate(self.cores):
-            e0, e1 = (i * n_entries // nc) // 8 * 8, ((i + 1) * n_entries // nc) // 8 * 8 if i + 1 < nc else n_entries
-            rt[c.x][c.y] = [table.buffer_address(), e0, e1 - e0, page_bytes] + targs
-        cbs = [ttnn.CBDescriptor(total_size=BATCH * page_bytes + 512, core_ranges=self.crs, format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=BATCH * page_bytes + 512)])]  # fmt: skip
-        kd = ttnn.KernelDescriptor(
-            kernel_source=inline_source(os.path.join(KDIR, "pf_gather.cpp")), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[],
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
-                                                     noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
-        prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=cbs)
+
+        def build():
+            targs = []
+            for t, kind, shp in tensors:
+                targs += [t.buffer_address(), kind, shp]
+            targs += [0, 0, 1] * (4 - len(tensors))
+            nc = len(self.cores)
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(self.cores):
+                e0, e1 = (i * n_entries // nc) // 8 * 8, (
+                    (i + 1) * n_entries // nc
+                ) // 8 * 8 if i + 1 < nc else n_entries
+                rt[c.x][c.y] = [table.buffer_address(), e0, e1 - e0, page_bytes] + targs
+            cbs = [ttnn.CBDescriptor(total_size=BATCH * page_bytes + 512, core_ranges=self.crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=BATCH * page_bytes + 512)])]  # fmt: skip
+            kd = ttnn.KernelDescriptor(
+                kernel_source=inline_source(os.path.join(KDIR, "pf_gather.cpp")), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[],
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                         noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+            prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=cbs)
+            return prog
+
+        prog = pf_desc.get(
+            (
+                "gather",
+                id(self),
+                table.buffer_address(),
+                n_entries,
+                page_bytes,
+                tuple((t.buffer_address(), kind, shp) for t, kind, shp in tensors),
+            ),
+            build,
+        )
         ttnn.generic_op([table] + [t for t, _, _ in tensors], prog)
         return tensors[-1][0]
 

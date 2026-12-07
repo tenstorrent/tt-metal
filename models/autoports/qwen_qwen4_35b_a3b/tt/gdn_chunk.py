@@ -21,6 +21,7 @@ import os
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source
 
@@ -185,7 +186,12 @@ class GdnChunkFp32:
         s0 = ttnn.reshape(S0, (BH, K, V))
         o = ttnn.empty([BH, NC * C, V], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         fs = ttnn.empty([BH, K, V], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.generic_op([q, k, v, g, beta, s0, o, fs], self._fused_program(geo, NC, Sp, q, k, v, g, beta, s0, o, fs))
+        ts = (q, k, v, g, beta, s0, o, fs)
+        key = ("gdnf", id(self), NC, Sp) + tuple(
+            (t.buffer_address(), tuple(t.shape), str(t.dtype), str(t.memory_config())) for t in ts
+        )
+        prog = pf_desc.get(key, lambda: self._fused_program(geo, NC, Sp, q, k, v, g, beta, s0, o, fs))
+        ttnn.generic_op([q, k, v, g, beta, s0, o, fs], prog)
         return o, ttnn.reshape(fs, (1, BH, K, V))
 
     def _fused_program(self, geo, NC, Sp, q, k, v, g, beta, s0, o, fs):

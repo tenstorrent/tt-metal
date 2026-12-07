@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
                     "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--cmp-desc", action="store_true", help="after timing, rerun with QWEN4_PF_DESC_CACHE flipped; "
+                    "last-token logits must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--cprofile", action="store_true", help="after timing, one run under cProfile: host time per "
                     "function (is the short prefill host-bound? time blocked in reads / syncs vs dispatch)")  # fmt: skip
     ap.add_argument("--buckets", action="store_true", help="served prefill buckets (gen_core.PREFILL_BUCKETS: Sp)")
@@ -117,6 +119,23 @@ def main():
         res["tok_s"] = a.len / dt
         print(f"len {a.len} ctx {a.ctx} chunk {a.chunk}: {dt:.3f} s, {a.len / dt:.0f} tok/s, floor {fl:.4f} s, "
               f"FPU util {fl / dt:.4f}")  # fmt: skip
+        from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
+
+        print(f"pf_desc cache {'on' if pf_desc.ENABLED else 'off'}: {pf_desc.stats} entries {len(pf_desc._C)}")
+        if a.cmp_desc:
+            pf_desc.ENABLED = not pf_desc.ENABLED
+            carry2 = None
+            if a.ctx:
+                carry2, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
+            t0 = time.time()
+            carry2, lg2 = pf.run(ids[a.ctx :], carry=carry2, chunk=a.chunk)
+            t2 = time.time() - t0
+            pf_desc.ENABLED = not pf_desc.ENABLED
+            same = torch.equal(lg.float(), lg2.float())
+            res["cmp_desc"] = dict(equal=same, s_flipped=t2)
+            print(f"cmp-desc (cache flipped to {not pf_desc.ENABLED}, {t2:.3f} s): last-token logits bitwise equal "
+                  f"{same} (max |d| {(lg.float() - lg2.float()).abs().max().item():.3g})")  # fmt: skip
+            print("PASS" if same else "FAIL", flush=True)
         if a.cmp_opt:
             k, v = a.cmp_opt.split("=")
             old = getattr(pf.o, k)
