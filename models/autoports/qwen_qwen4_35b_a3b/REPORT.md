@@ -1,4 +1,4 @@
-STATUS: current item: re-plan for USER-NOTE-1 (CI release on agentic-models, draft PR) + 9 workstreams | started at: 2026-12-07T10:48Z | next item: merge kv8 / long1m / buckets; first CI serve + draft PR (ci); pins gap verdict (pins) | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
+STATUS: current item: merging workstreams (long1m item 1 in: QSA 64 cores at long context) | started at: 2026-12-07T11:50Z | next item: kv8 / buckets merge; long1m QSA_PF_LONG gates + prefill times; first CI serve + draft PR | decode DRAM util b1 32K: 0.30 (6.52 ms, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
