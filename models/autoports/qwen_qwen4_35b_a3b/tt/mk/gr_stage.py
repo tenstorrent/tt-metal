@@ -43,8 +43,9 @@ def f32_bits(x: float) -> int:
 
 def glue_rows(B: int) -> int:
     """glue rows per half (B > 16: two halves of 16 rows)"""
-    for rb in (1, 2, 4, 8, 16):
-        if B <= rb:
+    lo = int(os.environ.get("QMK_GLUE_RB_MIN", "1"))  # decode buckets: B 1 / 2 stacks on the RB 4 glue (row sums in
+    for rb in (1, 2, 4, 8, 16):  # the order of the B >= 4 stacks)
+        if B <= rb and rb >= lo:
             return rb
     if B <= 32:
         return 16
