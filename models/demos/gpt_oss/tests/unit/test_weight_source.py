@@ -5,6 +5,7 @@
 a cache miss downloads from a child process with HF_HUB_OFFLINE cleared, and when that fails too the error names the
 repo, the revision and the `hf download` command. No network: the Hub endpoint is an unreachable local port."""
 
+import json
 import os
 import subprocess
 import sys
@@ -34,6 +35,23 @@ def _offline_env(tmp_path):
     return env
 
 
+# a fresh process (huggingface_hub reads HF_HUB_OFFLINE at import) that resolves the location it reads from stdin
+_RESOLVE_STDIN = textwrap.dedent(
+    """
+    import importlib.util, sys
+    spec = importlib.util.spec_from_file_location("weight_source", sys.argv[1])
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    try:
+        m.resolve(sys.stdin.read())
+    except RuntimeError as e:
+        print(e)
+    else:
+        raise SystemExit("resolve() succeeded offline with an empty cache")
+    """
+)
+
+
 @pytest.mark.parametrize(
     "location, command",
     [
@@ -46,22 +64,13 @@ def _offline_env(tmp_path):
 )
 def test_offline_cache_miss_error_names_the_download(tmp_path, location, command):
     """A fresh process (huggingface_hub reads HF_HUB_OFFLINE at import) with an empty cache and no network."""
-    script = textwrap.dedent(
-        f"""
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("weight_source", {weight_source.__file__!r})
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        try:
-            m.resolve({location!r})
-        except RuntimeError as e:
-            print(e)
-        else:
-            raise SystemExit("resolve() succeeded offline with an empty cache")
-        """
-    )
     proc = subprocess.run(
-        [sys.executable, "-c", script], env=_offline_env(tmp_path), capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", _RESOLVE_STDIN, weight_source.__file__],
+        input=location,
+        env=_offline_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stderr
     message = proc.stdout
@@ -81,8 +90,8 @@ def test_offline_cache_miss_downloads_in_child_then_reads_the_cache(monkeypatch)
             raise OSError("not in the cache")
         return "/cache/snapshots/x/" + path
 
-    def run(argv, env, **kwargs):
-        children.append((argv, env))
+    def run(argv, env, input, **kwargs):
+        children.append((argv, env, input))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(weight_source, "_fetch", fetch)
@@ -93,6 +102,9 @@ def test_offline_cache_miss_downloads_in_child_then_reads_the_cache(monkeypatch)
     assert weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts") == "/cache/snapshots/x/kgptq_experts"
     assert calls == [(REPO, REV, "kgptq_experts")] * 2
     assert len(children) == 1 and "HF_HUB_OFFLINE" not in children[0][1]
+    # a fixed command line; the location goes to the child on stdin
+    assert children[0][0][1:] == ["-c", weight_source._CHILD, os.path.abspath(weight_source.__file__)]
+    assert json.loads(children[0][2]) == [REPO, REV, "kgptq_experts"]
 
 
 def test_online_errors_are_not_retried(monkeypatch):
@@ -106,3 +118,18 @@ def test_online_errors_are_not_retried(monkeypatch):
     monkeypatch.setattr(weight_source.subprocess, "run", lambda *a, **k: pytest.fail("child process started online"))
     with pytest.raises(OSError, match="401"):
         weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts")
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"hf://o;x/r@{REV}/experts",  # owner
+        f"hf://o/r $(x)@{REV}/experts",  # repo name
+        f"hf://o/r@{REV}/../experts",  # a ".." part
+        f"hf://o/r@{REV}/a b",  # a space
+        f"hf://o/r@{REV}/experts;x",
+    ],
+)
+def test_location_must_be_a_plain_repo_and_path(location):
+    with pytest.raises(ValueError):
+        weight_source.resolve(location)

@@ -26,6 +26,8 @@ import subprocess
 import sys
 
 HUB_PREFIX = "hf://"
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_PATH = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
 def _parse(value):
@@ -37,7 +39,13 @@ def _parse(value):
         raise ValueError(f"{value!r}: expected hf://<owner>/<repo>@<revision>[/<path>]")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError(f"{value!r}: the revision must be a full commit hash (40 hex digits), not a branch or tag")
-    return f"{owner}/{name}", revision, path.strip("/")
+    path = path.strip("/")
+    # Hub repo ids and repo paths only: letters, digits, "-", "_", "." (and "/" between path parts), no ".." parts
+    if not (_NAME.fullmatch(owner) and _NAME.fullmatch(name)):
+        raise ValueError(f"{value!r}: the repo must be <owner>/<name> of letters, digits, '-', '_' and '.'")
+    if path and not (_PATH.fullmatch(path) and ".." not in path.split("/")):
+        raise ValueError(f"{value!r}: the path in the repo must be letters, digits, '-', '_', '.' and '/'")
+    return f"{owner}/{name}", revision, path
 
 
 def _fetch(repo, revision, path):
@@ -63,10 +71,11 @@ def _download_command(repo, revision, path):
     return f"hf download {repo} --revision {revision}{include}"
 
 
-# The child loads this file by path (stdlib and huggingface_hub only), not through the models package.
+# The child loads this file by path (stdlib and huggingface_hub only), not through the models package, and reads the
+# location ([repo, revision, path], validated by _parse) as JSON from stdin: its command line is fixed.
 _CHILD = (
     "import importlib.util, json, sys; spec = importlib.util.spec_from_file_location('weight_source', sys.argv[1]); "
-    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(m._fetch(*json.loads(sys.argv[2])))"
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); print(m._fetch(*json.load(sys.stdin)))"
 )
 
 
@@ -74,7 +83,8 @@ def _download_online(repo, revision, path):
     """Download one Hub location into the cache from a child process with HF_HUB_OFFLINE cleared."""
     env = {k: v for k, v in os.environ.items() if k not in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
     proc = subprocess.run(
-        [sys.executable, "-c", _CHILD, os.path.abspath(__file__), json.dumps([repo, revision, path])],
+        [sys.executable, "-c", _CHILD, os.path.abspath(__file__)],
+        input=json.dumps([repo, revision, path]),
         env=env,
         capture_output=True,
         text=True,
