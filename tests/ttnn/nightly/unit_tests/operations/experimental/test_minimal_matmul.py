@@ -773,10 +773,10 @@ def test_linear_swiglu_oai(device, out_N, N_block_size, subblock_h, subblock_w, 
     assert result["relative_rmse"] < (0.01 if fp32_dest else 0.02), f"relative RMSE {result['relative_rmse']:.5f}"
 
 
-def test_linear_swiglu_oai_needs_fuse_swiglu(device):
+def test_linear_swiglu_oai_needs_fuse_swiglu(device, expect_error):
     tt_input = ttnn.from_torch(torch.randn((32, 64)), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
     tt_weight = ttnn.from_torch(torch.randn((64, 64)), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
-    with pytest.raises(RuntimeError, match="swiglu_oai"):
+    with expect_error(RuntimeError, "swiglu_oai requires fuse_swiglu"):
         ttnn.experimental.minimal_matmul(tt_input, tt_weight, swiglu_oai=True)
 
 

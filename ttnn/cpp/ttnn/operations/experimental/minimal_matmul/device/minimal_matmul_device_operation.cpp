@@ -263,7 +263,7 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     // one tile (silu(gate)*up).
     TT_FATAL(
         !operation_attributes.swiglu_oai || operation_attributes.fuse_swiglu,
-        "minimal_matmul swiglu_oai selects the fused SwiGLU's variant: it needs fuse_swiglu=True");
+        "minimal_matmul swiglu_oai requires fuse_swiglu=True");
     if (operation_attributes.fuse_swiglu) {
         TT_FATAL(
             !operation_attributes.fused_activation.has_value(),

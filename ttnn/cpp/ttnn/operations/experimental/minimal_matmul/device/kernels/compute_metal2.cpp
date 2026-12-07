@@ -22,7 +22,7 @@
 #include "experimental/kernel_args.h"
 #include "swiglu_sfpu.hpp"
 #ifdef SWIGLU_OAI
-// gpt-oss's clamped SwiGLU (alpha 1.702, limit 7), drivable from the MATH or the PACK thread
+// gpt-oss's clamped SwiGLU (alpha 1.702, limit 7); runs on the MATH or the PACK thread
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
 #define SWIGLU_TILE_INIT() ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()
 #define SWIGLU_TILE(gate, up, out) ckernel::llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(gate, up, out)
