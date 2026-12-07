@@ -2,6 +2,25 @@
 
 Times are PST. Nothing lands on ltx-rt (`no_push`), nothing changes on a serving box, nothing goes to sulphur.
 
+## Wind-down, 11:30 PST 2026-12-07 (run 5276): the task is closed
+
+The user dropped old Eros at about 10:45 PST 12-07 (message id 3805, verbatim: "we can forget about old eros. it's
+blurry and shimmery."). No old Eros render, read or job starts from here. Everything below this section is history.
+
+- Jobs: blx04 job 612 (Job 1, label P) was already in line at the drop; it ran 10:59-11:04 PST and ended on its own
+  (completed, exit 0, "3 clips kept under P"). Nothing was left to withdraw: no job of this task was running or
+  queued at 11:20 PST (broker status), chain `c1443a` and the rows step `r1443a` had both ended (rc 0, 11:04 and
+  11:11 PST), no process of this task was alive. Job 2, Job 3 and Job L (the latent split) are cancelled: never
+  submitted.
+- Not read or judged in this run: the job's clips, `renders.jsonl`, the 2pL `.error`, the sheets, pairs and rows.
+  `judge1443.py` ended on `KeyError: 'name'` (tools/luma.jsonl) at 11:11 PST; it is left as it is.
+- Data: `/home/smarton/fasth3/data/t1443` (12 G by `du`: the reflink copy of tree 74d30a3909cd, kernel and weight
+  caches, raw frames) removed by its literal path; ledger entry 7845 on blx04 closed. Task 1424's and task 1431's own
+  copies of tree 74d30a3909cd and task 1140's build (e73131f2687c, `worktrees/t1140-land`) were not touched.
+- Stays on record: `/home/smarton/fasth3/private/blur-olderos/twopass/` (`RULE.txt`, the addendum, and `t1443/`
+  with `table.txt`, `rows.jsonl`, `head.jsonl`, sheets, pairs and the exported clips of Job 1). No verdict was
+  drawn from them.
+
 ## State at 10:15 PST 2026-12-07 (run 5247)
 
 - Rule: `/home/smarton/fasth3/private/blur-olderos/twopass/RULE.txt` (09:35 PST, read-only, sha256 beside it) and the
