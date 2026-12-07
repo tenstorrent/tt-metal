@@ -445,6 +445,10 @@ class Qwen4Generator:
         # whole request (no state blocks, so no prefix caching through vLLM)
         self.state_in_model = not any(is_mamba(e) for e in per_layer_specs)
         if self.state_in_model:
+            # the pinned plugin's single-group path makes one spec per layer vLLM counts as attention: vLLM 0.32 counts
+            # all 40 (it does not see the model as hybrid); the specs are uniform, keep the QSA layers' entries
+            if len(per_layer_specs) == 40 and len({tuple(e[0]) for e in per_layer_specs}) == 1:
+                per_layer_specs = [per_layer_specs[L] for L in QSA_LAYERS]
             assert len(per_layer_specs) == len(QSA_LAYERS), f"{len(per_layer_specs)} attention specs"
             attn = list(zip(QSA_LAYERS, per_layer_specs))
         else:
