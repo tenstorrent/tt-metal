@@ -58,3 +58,18 @@ Work one step per run, reads small (coordinator, 12:28): no read over 150 lines,
   swaps go on behind it); all four: `ttp detach --check tt-project/state/runs/5289/flashseq1.rc`.
 - Input checks passed 12:49 PST for all four labels on 8dd303a1d6d0 (build e73131f2687c, Flash leaf 914cbb9c38f9);
   the driver collects on CPU (1 test).
+- 12:52 PST update (coordinator): the push gate collects no HyperFlow or Flash unit test file; before the landing
+  run by exact id on the head to be pushed and give pass counts: `test_flash_minimax_h3.py` and
+  `models/tt_dit/tests/unit/test_minimax_h3_hyperflow.py`; never edit the gate script. Author's branch as is at
+  10 s on blx04: 15.9 / 16.1 s a clip (6 x 2.19 s + 0.2 s set-up, decode 1.6 s, sound 0.4 s, encodes 0.5 s).
+- 13:00 PST: code head is now `07854f93db9b` = `8dd303a1d6d0` + one test line
+  (`test_sol_schedule_minimax_h3.py`: its stub hands the config through `_read_config`, which `_build_transformer`
+  now calls). Runtime files equal the head the device jobs run (`git diff --stat 8dd303a1d6d0 07854f93db9b -- models`
+  = that test file only). CPU on 07854f93db9b: 51 passed (16 Flash + `unit/test_minimax_h3_hyperflow.py` + the
+  7 cases of the changed test), wrapper `/home/smarton/fasth3/data/t1444/tmp/cpu-flash.sh <ids>` through
+  `tt-project/harness/bin/fasth3-cpu`.
+- 13:00 PST: `ttp checks --target origin/ltx-rt --detach` on 07854f93db9b: output
+  `tt-project/state/runs/5289/checks.out`, exit code `checks.rc`; probe `ttp checks --result
+  /home/smarton/fasth3/tt-metal/tt-project/state/runs/5289` (`--passed` for pass only).
+- The landing head will need its own device run if runtime files change again (review fixes): one arm S job and
+  one swap job on that exact head.
