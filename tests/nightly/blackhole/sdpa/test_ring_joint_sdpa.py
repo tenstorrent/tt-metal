@@ -7851,7 +7851,9 @@ def run_ring_joint_non_causal(
 NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
 
 
-@pytest.mark.parametrize("local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"])
+@pytest.mark.parametrize(
+    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
+)
 @pytest.mark.parametrize(
     "kv_dtype, use_attention_sink",
     [(ttnn.bfloat16, True), (ttnn.bfloat8_b, False), (ttnn.bfloat8_b, True)],
@@ -7891,7 +7893,9 @@ def ring_joint_worker_cores(runtime, ccl_column_start):
     )
 
 
-@pytest.mark.parametrize("local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"])
+@pytest.mark.parametrize(
+    "local_seq, pad_rows, q_chunk_size, k_chunk_size", NON_CAUSAL_SHAPES, ids=["aligned", "padded"]
+)
 @pytest.mark.parametrize("use_attention_sink", [False, True], ids=["no_sink", "sink"])
 def test_ring_joint_attention_extra_worker_cores_accuracy(
     local_seq, pad_rows, q_chunk_size, k_chunk_size, use_attention_sink, expect_error
@@ -7910,7 +7914,10 @@ def test_ring_joint_attention_extra_worker_cores_accuracy(
         )
         free = 2 * runtime.num_links  # the all-gather takes 2 cores per link
         run_ring_joint_non_causal(
-            runtime, MESH_CONFIG, program_config_kwargs={"sub_core_grids": ring_joint_worker_cores(runtime, free)}, **case
+            runtime,
+            MESH_CONFIG,
+            program_config_kwargs={"sub_core_grids": ring_joint_worker_cores(runtime, free)},
+            **case,
         )
         with expect_error(RuntimeError, "overlaps the all-gather"):
             run_ring_joint_non_causal(
