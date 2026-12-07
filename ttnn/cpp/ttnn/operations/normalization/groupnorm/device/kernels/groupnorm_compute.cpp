@@ -25,7 +25,7 @@
 //                         mean'*rstd*gamma - beta (rows 16..31), per channel; no affine: the group map, transposed
 //   normalize           : per chunk, folded y = x*a - b': DEST seeded with 0 - b' (raw LLK, one unpacker context per
 //                         DEST window), then DEST += x*a (ELWMUL, srcB a row broadcast); or, when centred_gate
-//                         fires (|mean|*rstd > 4; Float32: unless the pilot sits far from its group mean),
+//                         fires (|mean|*rstd > 4, unless the pilot sits far from its group mean),
 //                         centred y = (x - k)*a - b'' (centred_window); resident chunks
 //                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
 // Shift k: one sample per group, x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), first
@@ -285,15 +285,13 @@ ALWI void skip_chunk(uint32_t cb) {
 //   vae_tile_16384x512    33.1 -> 23.0 us
 //   unet_rm_ip_16384x320  30.5 -> 24.3 us
 //   unet_rm_ip_1024x1280  13.2 -> 11.7 us
-// Output is bit-identical.
 //
 // Mechanism. The FPU accumulates the two moments ELEMENTWISE in fp32 DEST over every tile row of the window. The
 // 32 rows of each accumulator are collapsed once (SFPU column sum, fp32) at the end of the block:
 //   D   = x + (-k)        ELWADD, srcB = the pilot row (-k) broadcast, into a DEST scratch tile (AddDst = 0)
 //   S  += x + (-k)        same operands, AddDst = 1                                  (exact: bf16 operands)
-//   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at the user's fidelity. srcA = x, the same
-//                         unpacked bank. srcB = d, moved DEST -> srcB (MOVD2B, fp32 -> bf16-style srcB), exactly
-//                         the helper chain's x*(x - k) product.
+//   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH), all four fidelity phases. srcA = x, the same
+//                         unpacked bank. srcB = d, moved DEST -> srcB as tf32 (moments_fmt_begin).
 // S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k); the last window's finish step turns Q into
 // Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 (shift_correct_vector), the moment the finalize consumes.
 //
@@ -311,12 +309,15 @@ ALWI void skip_chunk(uint32_t cb) {
 //   - a ZEROACC of the scratch;
 //   - per-row-pair ELWADD / ELWMUL re-inits.
 // It also runs 2-block face programs that stall on every fidelity phase (pass 1 of vae_tile_16384x512:
-// 17.9 -> 7.8 us). Same instructions, operands and per-element accumulation order as the helper path, so the output is
-// bit-identical.
+// 17.9 -> 7.8 us).
 //
 // Why x*x stays out of the FPU: x*x at HiFi3 drops the srcA_lo x srcB_lo partial product. That is a ~1e-4 relative,
-// one-sided bias, which at |mean| >> std cancels catastrophically in T2 - mean'(mean' + k). x*d, with d = x - k a
-// short-mantissa value on srcB, is exact in that regime.
+// one-sided bias, which at |mean| >> std cancels catastrophically in T2 - mean'(mean' + k).
+// Why d crosses as tf32 at four phases: Q2 / n ~ var + mean'^2, so any relative error in x*d is amplified by
+// (var + mean'^2) / var, ~1300 for a pilot 36 std from its group mean. d = x - k needs up to 11 significant bits
+// when x and k sit in different binades: a bf16-style srcB truncates it to 8 (measured: variance tens of percent
+// off, or negative, for a non-zero-mean group), HiFi3 drops srcA_lo x srcB_lo (~2^-12 of x*d, one-sided). tf32 d at
+// four phases makes x*d exact whenever d fits 11 bits (|x - k| < ~8 |x|), and within 2^-10 of |x * d| otherwise.
 //
 // Why no helper or stock op expresses it: each stock binary op unpacks its own operands per call and owns its MOP,
 // so no API keeps one unpacked srcA / srcB bank across ELWADD + MOVD2B + ELWMUL. The stock dest-reuse multiply
@@ -358,8 +359,8 @@ inline void load_replay_buf(uint32_t start, uint32_t len, Callable&& callable) {
 }
 #endif
 #ifdef TRISC_MATH
-constexpr uint32_t MOM_PHASES =
-    ckernel::math::is_high_fidelity(MATH_FIDELITY) ? ckernel::to_underlying(MATH_FIDELITY) : 1;
+// Every phase of x * d, whatever the op's fidelity (see "Why d crosses as tf32" above).
+constexpr uint32_t MOM_PHASES = 4;
 
 inline void moments_math_program() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(AM_MOM_NONE);
@@ -415,6 +416,28 @@ inline void moments_math_program() {
     tmp.program();
 }
 
+// The walk's FPU format state: a tf32 SrcA style, so MOVD2B keeps d's 10 mantissa bits (a bf16-style SrcA truncates
+// them to 7, MOVD2B.md) and ELWMUL / ELWADD decode both banks as tf32. The unpacked bf16 x and pilot read the same
+// either way (their low mantissa bits are zero). Blackhole otherwise infers the style from the unpacked bank
+// (ImpliedSrcAFmt), so it is disabled for the walk. Set once per window, with the FPU drained on both sides; the next
+// stock init's data-format reconfig clears the override too.
+inline void moments_fmt_begin() {
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+#if !defined(ARCH_WORMHOLE)
+    TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
+#endif
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(1);
+}
+
+inline void moments_fmt_end() {
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
+#if !defined(ARCH_WORMHOLE)
+    TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
+#endif
+}
+
 // capture (once per channel tile of the last window): while srcB still holds the pilot, MOVB2D
 // broadcasts its row 0 (-k, cols 0..15) and row 16 (-k, cols 16..31) into 8 rows each of slot K (faces 0 / 1 lane
 // layout of the column sums). A move of a bf16 value is exact and independent of x. The slot is zero on entry (the
@@ -423,21 +446,10 @@ inline void moments_math_tile(const bool capture) {
     TTI_REPLAY(0, 16, 0, 0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);  // srcA ended at row 64
     if (capture) {
-#if defined(ARCH_WORMHOLE)
-        // Wormhole takes MOVB2D's DEST width from the SrcA format: with bf16 x on srcA it writes the 16-bit DEST view,
-        // which aliases other fp32 slots. A TF32 SrcA override makes it a full Dst32b write (exact for the bf16
-        // pilot). The FPU is drained around the format switch so the adds before and the multiplies after keep bf16.
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(1);
+        // MOVB2D takes its DEST width from the SrcA format; the window's tf32 override (moments_fmt_begin) makes it a
+        // full Dst32b write (exact for the bf16 pilot), not the 16-bit view that aliases other fp32 slots.
         TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
-#else
-        TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
-#endif
     }
     // D must be in DEST before the moves read it (the stock dest-reuse path stalls the same way; once per tile).
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
@@ -503,6 +515,7 @@ ALWI void moments_init(uint32_t x_cb) {
     MATH((moments_math_program()));
     MATH((math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(S_DST)));
     MATH((TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F)));
+    MATH((moments_fmt_begin()));
 }
 
 #ifdef TRISC_MATH
@@ -952,6 +965,9 @@ NOINLINE_BLOCK_OP void moments_rows(
                 MATH((moments_math_tile(last && r == 0)));
             }
         }
+        if constexpr (!SFPU_SHIFT) {
+            MATH((moments_fmt_end()));
+        }
         MATH((math::clear_dst_reg_addr()));
         if (last) {
             sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
@@ -1179,7 +1195,9 @@ NOINLINE_BLOCK_OP void centred_window(
 // |mean| * rstd above CENTRE_MR. The unpacker reads the waited page and hands the flag to the math thread (the
 // cb_api read_tile_value pattern; the packer gets it too, so all three threads take the same branches). Below the
 // gate the folded form's ~2^-11 * |mean| / std term stays under the bf16 output rounding; above it the centred
-// form wins.
+// form wins, unless the pilot sits far from its group mean: the centred d reaches srcA as bf16 (MOVD2A), up to 2^-8 *
+// |mean'| * rstd off when x and k sit in different binades, against the folded form's ~2^-11 * |mean| * rstd. So
+// centred while max |mean| * rstd > CENTRE_MR and max |mean'| * rstd <= max |mean| * rstd / 8.
 // Float32 (SFPU_SHIFT): both forms are compared, since either can be far above a Float32 output's rounding. The
 // folded form's error is ~2^-11 * (|mean| * rstd + 1) (x truncated to tf32 on srcA); the centred form's is about half
 // of ~2^-11 * (|mean - k| * rstd + 1) (d rounded, not truncated), which a pilot sample tens of std from its group mean
@@ -1205,10 +1223,15 @@ ALWI bool centred_gate([[maybe_unused]] uint32_t page) {
             const uint32_t mf2 = mf >= 0x7F000000u ? 0x7F800000u : mf + F32_EXP_ONE;
             flag = static_cast<uint32_t>(mc <= std::max(mf2, F32_CENTRE_FLOOR_BITS));
         } else {
+            uint32_t mf = 0, mc = 0;
             for (uint32_t j = 0; j < 16; ++j) {
-                flag |= static_cast<uint32_t>((v[j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
-                flag |= static_cast<uint32_t>((v[256 + j] & 0x7FFFFFFFu) > CENTRE_MR_BITS);
+                mf = std::max(mf, v[j] & 0x7FFFFFFFu);
+                mf = std::max(mf, v[256 + j] & 0x7FFFFFFFu);
+                mc = std::max(mc, v[512 + j] & 0x7FFFFFFFu);
+                mc = std::max(mc, v[768 + j] & 0x7FFFFFFFu);
             }
+            // mc + 3 in the exponent field: mc x 8 (no wrap: mc <= 0x7FFFFFFF).
+            flag = static_cast<uint32_t>(mf > CENTRE_MR_BITS && mc + 3 * F32_EXP_ONE <= mf);
         }
         mailbox_write(ckernel::ThreadId::MathThreadId, flag);
         mailbox_write(ckernel::ThreadId::PackThreadId, flag);
