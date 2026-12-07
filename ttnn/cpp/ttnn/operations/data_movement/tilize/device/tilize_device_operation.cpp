@@ -39,9 +39,9 @@ bool is_retile(
 }
 
 // A retile with more than one outer slice (the product of the dims above the last two) whose padded height differs
-// between the input tile and the output tile: each slice is padded to its own tile height on each side, so the rows
-// don't line up as one flattened matrix.
-bool retile_changes_slice_height(const Tensor& input, const Tile& output_tile) {
+// between the input and the output: each slice is padded to its own height on each side, so the rows don't line up
+// as one flattened matrix. output_slice_height is the padded height the output spec gives each slice.
+bool retile_changes_slice_height(const Tensor& input, uint32_t output_slice_height) {
     if (input.layout() != Layout::TILE || input.logical_shape().rank() < 2) {
         return false;
     }
@@ -50,7 +50,7 @@ bool retile_changes_slice_height(const Tensor& input, const Tile& output_tile) {
     if (slice_volume == 0 || input.physical_volume() / slice_volume <= 1) {
         return false;
     }
-    return padded_shape[-2] != tt::round_up(input.logical_shape()[-2], output_tile.get_height());
+    return padded_shape[-2] != output_slice_height;
 }
 
 bool can_use_sharded_optimized_factories(
@@ -166,6 +166,15 @@ bool can_use_sharded_optimized_factories(
     }
     return true;
 }
+
+// The legacy sharded optimized factory writes a sharded output with the input's shard spec and padded shape.
+bool output_keeps_input_padded_shape(
+    const TilizeDeviceOperation::operation_attributes_t& operation_attributes,
+    const TilizeDeviceOperation::tensor_args_t& tensor_args) {
+    const auto output_layout = operation_attributes.output_mem_config.memory_layout();
+    return output_layout != TensorMemoryLayout::INTERLEAVED && output_layout != TensorMemoryLayout::ND_SHARDED &&
+           can_use_sharded_optimized_factories(operation_attributes, tensor_args);
+}
 }  // namespace
 
 constexpr uint32_t WIDE_ROW_TILE_THRESHOLD = 32;
@@ -189,8 +198,14 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Retile tilize (changing tile shape) requires a tiled input");
         // The sharded retile works shard by shard on one flattened matrix and can't move rows across slices; the
         // interleaved retile splits its work per slice.
+        // The padded height compute_output_specs gives each slice: the input's padded height or the logical height,
+        // rounded up to the output tile.
+        const uint32_t output_slice_height = tt::round_up(
+            output_keeps_input_padded_shape(operation_attributes, tensor_args) ? input_tensor_a.padded_shape()[-2]
+                                                                               : input_tensor_a.logical_shape()[-2],
+            operation_attributes.tile.get_height());
         TT_FATAL(
-            !(input_tensor_a.is_sharded() && retile_changes_slice_height(input_tensor_a, operation_attributes.tile)),
+            !(input_tensor_a.is_sharded() && retile_changes_slice_height(input_tensor_a, output_slice_height)),
             "Retile of a sharded tensor with more than one outer slice needs a height ({}) that pads to the same "
             "height for the input tile ({}) and the output tile ({}); retile it from interleaved memory instead",
             input_tensor_a.logical_shape()[-2],
@@ -311,10 +326,7 @@ TilizeDeviceOperation::spec_return_value_t TilizeDeviceOperation::compute_output
     const auto& input_tensor = tensor_args.input_tensor;
     // The legacy shard-spec override only applies when the output is also sharded (same layout).
     // For the HEIGHT_SHARDED → INTERLEAVED path the output_mem_config is respected as-is.
-    const bool output_is_sharded =
-        operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-        operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::ND_SHARDED;
-    if (output_is_sharded && can_use_sharded_optimized_factories(operation_attributes, tensor_args)) {
+    if (output_keeps_input_padded_shape(operation_attributes, tensor_args)) {
         log_warning(
             tt::LogOp,
             "ttnn::tilize: Using input shard spec for output tensor because the legacy sharded optimized program "
