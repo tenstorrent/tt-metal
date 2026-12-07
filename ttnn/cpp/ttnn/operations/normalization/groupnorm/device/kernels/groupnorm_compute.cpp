@@ -28,14 +28,15 @@
 //                         fires (|mean|*rstd > 4; Float32: unless the pilot sits far from its group mean),
 //                         centred y = (x - k)*a - b'' (centred_window); resident chunks
 //                         first; sharded RM packs untilized straight into the output shard (pack_untilize_dest)
-// Shift k: one sample per group, x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), first
-// channel of the group], identical on every core of a unit, so the shifted sums combine with no correction. With
-// mean' = S1'/n and Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32 truncation),
+// Shift k: per group, the median of x[image row PILOT_ROW (interleaved: row 0 of the middle tile row; sharded: 0), c]
+// over the group's first, middle and last channel c (reader extract_kv), identical on every core of a unit, so the
+// shifted sums combine with no correction. With mean' = S1'/n and Q2 = Sigma (x - k)^2 (fp32, per lane, before any tf32
+// truncation),
 //   var = Q2/n - mean'^2,
 // whose operands carry no |k| factor (the form T2/n - mean'*(mean' + k), T2 = Sigma x*(x - k), loses
 // 2^-11 * |k| * |mean - k| to the tf32 collapse). Q2 / n ~ var + mean'^2 still cancels
 // by (var + mean'^2) / var for a pilot far from its group mean, so the moments (EXACT_MOMENTS) cross both matmuls
-// as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves. A single-sample pilot can sit tens of std
+// as hi + lo (split_hi_lo_vector): ~2^-20 instead of 2^-10 of themselves. A pilot sample can sit tens of std
 // from its group mean on any input dtype (a conv output's image row 0 is the border), where a 2^-10 combine leaves
 // even a bf16 output's variance tens of percent off, or negative. The pilot (-k rows,
 // cb_pilot_rows) is held through pass 2 for the centred normalize.
@@ -285,15 +286,13 @@ ALWI void skip_chunk(uint32_t cb) {
 //   vae_tile_16384x512    33.1 -> 23.0 us
 //   unet_rm_ip_16384x320  30.5 -> 24.3 us
 //   unet_rm_ip_1024x1280  13.2 -> 11.7 us
-// Output is bit-identical.
 //
 // Mechanism. The FPU accumulates the two moments ELEMENTWISE in fp32 DEST over every tile row of the window. The
 // 32 rows of each accumulator are collapsed once (SFPU column sum, fp32) at the end of the block:
 //   D   = x + (-k)        ELWADD, srcB = the pilot row (-k) broadcast, into a DEST scratch tile (AddDst = 0)
 //   S  += x + (-k)        same operands, AddDst = 1                                  (exact: bf16 operands)
 //   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at the user's fidelity. srcA = x, the same
-//                         unpacked bank. srcB = d, moved DEST -> srcB (MOVD2B, fp32 -> bf16-style srcB), exactly
-//                         the helper chain's x*(x - k) product.
+//                         unpacked bank. srcB = d, moved DEST -> srcB as tf32 (moments_fmt_begin).
 // S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k); the last window's finish step turns Q into
 // Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 (shift_correct_vector), the moment the finalize consumes.
 //
@@ -311,12 +310,15 @@ ALWI void skip_chunk(uint32_t cb) {
 //   - a ZEROACC of the scratch;
 //   - per-row-pair ELWADD / ELWMUL re-inits.
 // It also runs 2-block face programs that stall on every fidelity phase (pass 1 of vae_tile_16384x512:
-// 17.9 -> 7.8 us). Same instructions, operands and per-element accumulation order as the helper path, so the output is
-// bit-identical.
+// 17.9 -> 7.8 us).
 //
 // Why x*x stays out of the FPU: x*x at HiFi3 drops the srcA_lo x srcB_lo partial product. That is a ~1e-4 relative,
-// one-sided bias, which at |mean| >> std cancels catastrophically in T2 - mean'(mean' + k). x*d, with d = x - k a
-// short-mantissa value on srcB, is exact in that regime.
+// one-sided bias, which at |mean| >> std cancels catastrophically in T2 - mean'(mean' + k).
+// Why d crosses as tf32: Q2 / n ~ var + mean'^2, and T2 = Sigma x*d weighs each d's error by |x| ~ |mean|, so a
+// one-sided error in d reaches the variance multiplied by ~|mean| / std. d = x - k needs up to 11 significant bits
+// when x and k sit in different binades; a bf16-style srcB truncates it to 8 (measured: 2% variance error at
+// |mean| = 5 std even with the median pilot). HiFi3's dropped srcA_lo x srcB_lo (~2^-12 of x*d) stays well under
+// that once the median pilot keeps |mean'| within a few std.
 //
 // Why no helper or stock op expresses it: each stock binary op unpacks its own operands per call and owns its MOP,
 // so no API keeps one unpacked srcA / srcB bank across ELWADD + MOVD2B + ELWMUL. The stock dest-reuse multiply
@@ -415,6 +417,43 @@ inline void moments_math_program() {
     tmp.program();
 }
 
+// The walk's FPU format state: a tf32 SrcA style, so MOVD2B keeps d's 10 mantissa bits (a bf16-style SrcA truncates
+// them to 7, MOVD2B.md) and ELWMUL / ELWADD decode both banks as tf32. The unpacked bf16 x and pilot read the same
+// either way (their low mantissa bits are zero). Blackhole otherwise infers the style from the unpacked bank
+// (ImpliedSrcAFmt), so it is disabled for the walk. Wormhole also drops the low three tf32 mantissa bits of d in srcB
+// unless the SrcB format is tf32 as well (the same pair of overrides as _llk_math_sub_bcast_cols_compensated_); the
+// SrcB override also retargets SFPLOAD / SFPSTORE's default format, and the walk runs no SFPU. Set once per window,
+// with the FPU drained on both sides; the next stock init's data-format reconfig clears the overrides too.
+#if defined(ARCH_WORMHOLE)
+constexpr uint32_t MOM_SRC_FMT_MASK = ALU_FORMAT_SPEC_REG_SrcA_val_MASK | ALU_FORMAT_SPEC_REG_SrcA_override_MASK |
+                                      ALU_FORMAT_SPEC_REG_SrcB_val_MASK | ALU_FORMAT_SPEC_REG_SrcB_override_MASK;
+constexpr uint32_t MOM_SRC_FMT_TF32 = (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcA_val_SHAMT) |
+                                      (1u << ALU_FORMAT_SPEC_REG_SrcA_override_SHAMT) |
+                                      (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcB_val_SHAMT) |
+                                      (1u << ALU_FORMAT_SPEC_REG_SrcB_override_SHAMT);
+#endif
+
+inline void moments_fmt_begin() {
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+#if defined(ARCH_WORMHOLE)
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, MOM_SRC_FMT_MASK>(MOM_SRC_FMT_TF32);
+#else
+    TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(1);
+#endif
+}
+
+inline void moments_fmt_end() {
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+#if defined(ARCH_WORMHOLE)
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, MOM_SRC_FMT_MASK>(0);
+#else
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
+    TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
+#endif
+}
+
 // capture (once per channel tile of the last window): while srcB still holds the pilot, MOVB2D
 // broadcasts its row 0 (-k, cols 0..15) and row 16 (-k, cols 16..31) into 8 rows each of slot K (faces 0 / 1 lane
 // layout of the column sums). A move of a bf16 value is exact and independent of x. The slot is zero on entry (the
@@ -423,21 +462,10 @@ inline void moments_math_tile(const bool capture) {
     TTI_REPLAY(0, 16, 0, 0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_AB);  // srcA ended at row 64
     if (capture) {
-#if defined(ARCH_WORMHOLE)
-        // Wormhole takes MOVB2D's DEST width from the SrcA format: with bf16 x on srcA it writes the 16-bit DEST view,
-        // which aliases other fp32 slots. A TF32 SrcA override makes it a full Dst32b write (exact for the bf16
-        // pilot). The FPU is drained around the format switch so the adds before and the multiplies after keep bf16.
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_RMW>(to_underlying(DataFormat::Tf32));
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(1);
+        // MOVB2D takes its DEST width from the SrcA format; the window's tf32 override (moments_fmt_begin) makes it a
+        // full Dst32b write (exact for the bf16 pilot), not the 16-bit view that aliases other fp32 slots.
         TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_override_RMW>(0);
-#else
-        TTI_MOVB2D(p_mov::DEST_NORM, 0, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 16, AM_MOM_NONE, p_movb2d::MOV_8_ROW_BRCST, MOM_K_ROW + 16);
-#endif
     }
     // D must be in DEST before the moves read it (the stock dest-reuse path stalls the same way; once per tile).
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
@@ -503,6 +531,7 @@ ALWI void moments_init(uint32_t x_cb) {
     MATH((moments_math_program()));
     MATH((math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(S_DST)));
     MATH((TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F)));
+    MATH((moments_fmt_begin()));
 }
 
 #ifdef TRISC_MATH
@@ -951,6 +980,9 @@ NOINLINE_BLOCK_OP void moments_rows(
                 UNPACK((llk_unpack_AB<BroadcastType::ROW>(x_cb, cb_pilot_rows, (row0 + r) * W + c, c)));
                 MATH((moments_math_tile(last && r == 0)));
             }
+        }
+        if constexpr (!SFPU_SHIFT) {
+            MATH((moments_fmt_end()));
         }
         MATH((math::clear_dst_reg_addr()));
         if (last) {
