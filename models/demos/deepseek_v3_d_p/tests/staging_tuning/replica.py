@@ -367,7 +367,8 @@ def sample_step(topk: int, knobs: Knobs) -> int:
 
 def sample_offset(core: int, topk: int, knobs: Knobs) -> int:
     """kv_stage::sample_offset: sampler k = core / SAMPLER_STRIDE starts k * OFFSET_MUL steps' worth into its row,
-    OFFSET_MUL = step * 5 / 8 | 1 (odd, so the offsets reach every position of the step)."""
+    OFFSET_MUL = step * 5 / 8 | 1 (odd, so coprime with a power-of-two step: the offsets then reach every position
+    of it)."""
     step = sample_step(topk, knobs)
     return (core // knobs.SAMPLER_STRIDE) * ((step * 5 // 8) | 1) % step
 
