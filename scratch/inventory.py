@@ -134,6 +134,23 @@ REF_OVERRIDE = {
         "held by the coordinator's decision of 05:15 PST 12-06, never reviewed",
     ),
     "ttp/t1039-held-v1t-8f-default": ("c", "held default, no pass"),
+    # corrected after the self-check (23:25 PST 12-06): these four are not decision items
+    "ttp/t916-lightx2v-full-h3-at-10-s-lofi-ring-atten": (
+        "a",
+        "LightX2V LoFi ring default 54ca1fdc3976: a narrower form landed as c5ee48578d76 (11-29) and ltx-rt withdrew "
+        "every LoFi default on 12-02 (e1d48ddcc360, 8b988449e157): nothing to land",
+    ),
+    "ttp/t1003-lightx2v-image-jobs-lofi-ring-attention-": (
+        "a",
+        "same head as ttp/t916: a narrower form landed as c5ee48578d76 (11-29) and ltx-rt withdrew every LoFi default "
+        "on 12-02 (e1d48ddcc360, 8b988449e157): nothing to land",
+    ),
+    "ttp/t916-measure-tree": ("notes", "notes, drivers or marks only: no code to land"),
+    "archive/t932-4625c3e968c": ("a", "its one code commit is on ltx-rt (same patch)"),
+    "ttp/t1327-default-on-of-video-decode-tile-overlap-": (
+        "a",
+        "its code commit 108694ac626c is on ltx-rt (same patch; landed as 91179de6a1, 97b1dfc1ca)",
+    ),
     "archive/t900-candidate-with-904-c1": ("c", "sparse-ring candidate that did not land; no review pass"),
     "archive/t900-measured-head": ("c", "sparse-ring candidate that did not land; no review pass"),
     "archive/t974-draft": ("c", "draft copy; the reviewed version is on ltx-rt"),

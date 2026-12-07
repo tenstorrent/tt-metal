@@ -29,3 +29,11 @@ State at 23:15 PST 12-06, against origin/ltx-rt 74d30a3909cd. Finished; nothing 
 
 ## Left for the coordinator (class c, nothing with a passed review) and held (class d)
 See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`.
+
+## Correction to the landing-done note (23:25 PST 12-06)
+- Task #916's LightX2V LoFi ring default (head b797970ec7f1, commit 54ca1fdc3976) is not a decision
+  item. A narrower form landed as c5ee48578d76 on 11-29 and ltx-rt withdrew the LoFi defaults on
+  12-02 (e1d48ddcc360, 8b988449e157). `scratch/INVENTORY.md` has it as class a now, with three
+  rows that had no code off ltx-rt (see its last section). Tally of the 117 refs: a 51, c 31, d 5,
+  main 13, notes 17.
+- Posted as `scratch/note-correction.txt`.

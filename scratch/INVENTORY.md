@@ -52,13 +52,13 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | ttp/t908-sol-hyperflow-10s-text | ac57a6b78a3d | 74 | a | landed through #971 |
 | ttp/t912-continue-per-step-marks-for-the-k-q-wait | c076546c5a26 | 236 | notes | notes, drivers or marks only: no code to land |
 | ttp/t913-h3-vae-decode-same-output-cuts-matmul-bl | 6fdbdc48e5e3 | 70 | c | 368a2b431739 is not bit-identical (max diff 12, PSNR 57.8 dB); no pass |
-| ttp/t916-lightx2v-full-h3-at-10-s-lofi-ring-atten | b797970ec7f1 | 88 | c | LightX2V LoFi ring default 54ca1fdc397: text cells fail the VBench background verdict |
-| ttp/t916-measure-tree | 3d02500fd168 | 0 | c | LightX2V LoFi ring default 54ca1fdc397: text cells fail the VBench background verdict |
+| ttp/t916-lightx2v-full-h3-at-10-s-lofi-ring-atten | b797970ec7f1 | 88 | a | LightX2V LoFi ring default 54ca1fdc3976: a narrower form landed as c5ee48578d76 (11-29, LightX2V text jobs at 10 s) and ltx-rt withdrew every LoFi default on 12-02 (e1d48ddcc360, 8b988449e157): nothing to land, landing this head would undo that |
+| ttp/t916-measure-tree | 3d02500fd168 | 0 | notes | notes, drivers or marks only: no code to land |
 | ttp/t924-port-sol-h3-vae-s-decoder-to-the-4x8-bla | d7e8ba504161 | 749 | c | stopped study (message id 1371) |
 | ttp/t925-find-the-0-7-1-0-s-missing-to-3-7-s-beyo | e3b45f9da457 | 124 | c | stopped study (message id 1371) |
 | ttp/t926-sparse-ring-attention-plan-per-head-on-t | 97d36a86b4ab | 445 | c | stopped study (message id 1371) |
 | archive/t932-0df39c0fb75 | 0df39c0fb755 | 60 | c | 6 s default landed (cc5324750d, 2a13c065d65); its 10 s text default failed the camera VBench gate |
-| archive/t932-4625c3e968c | 4625c3e968cb | 0 | c | 6 s default landed (cc5324750d, 2a13c065d65); its 10 s text default failed the camera VBench gate |
+| archive/t932-4625c3e968c | 4625c3e968cb | 0 | a | its one code commit is on ltx-rt (same patch); the 10 s text default is on the other archive/t932 refs |
 | archive/t932-4d008de8e4b | 4d008de8e4bf | 61 | c | 6 s default landed (cc5324750d, 2a13c065d65); its 10 s text default failed the camera VBench gate |
 | archive/t932-97f57a50f21 | 97f57a50f212 | 11 | c | 6 s default landed (cc5324750d, 2a13c065d65); its 10 s text default failed the camera VBench gate |
 | archive/t932-df93981487e | df93981487e7 | 11 | c | 6 s default landed (cc5324750d, 2a13c065d65); its 10 s text default failed the camera VBench gate |
@@ -80,7 +80,7 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | ttp/t979-sol-on-mystic-and-10eros-max-reference-j | ddbf1d1b3840 | 97 | a | on ltx-rt under another sha |
 | ttp/t983-continue-50-step-h3-step-cache-10-s-verd | ee34d4af0031 | 0 | notes | notes, drivers or marks only: no code to land |
 | ttp/t999-lightx2v-image-jobs-cut-the-host-side-im | e2686f090b6a | 0 | a | every code commit is on ltx-rt (same patch) |
-| ttp/t1003-lightx2v-image-jobs-lofi-ring-attention- | b797970ec7f1 | 88 | a | on ltx-rt under another sha |
+| ttp/t1003-lightx2v-image-jobs-lofi-ring-attention- | b797970ec7f1 | 88 | a | same head as ttp/t916: a narrower form landed as c5ee48578d76 (11-29, LightX2V text jobs at 10 s) and ltx-rt withdrew every LoFi default on 12-02 (e1d48ddcc360, 8b988449e157): nothing to land, landing this head would undo that |
 | ttp/t1006-sol-on-the-full-resolution-step-after-th | 9583325e85f5 | 81 | a | on ltx-rt under another sha |
 | ttp/t1007-sol-on-15-s-mystic-clips-rows-against-de | e8c556364e45 | 0 | notes | notes, drivers or marks only: no code to land |
 | archive/t1013-eval-b8512e3204a | b8512e3204a0 | 19 | c | no cell holds on 20 seeds |
@@ -112,7 +112,7 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | ttp/t1253-learned-latent-upscaler-5-s-clips-the-we | 8966e0fbc3a8 | 0 | notes | notes, drivers or marks only: no code to land |
 | ttp/t1284-land-on-ltx-rt-the-8-bit-chunk-join-fade | 323246dd7e5e | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t1290-fix-a-transformer-swapped-into-the-h3-pi | 788cec4042e4 | 178 | a | on ltx-rt under another sha |
-| ttp/t1327-default-on-of-video-decode-tile-overlap- | ad1d36bf5d86 | 0 | c | real change landed (91179de6a1, 97b1dfc1ca); the head left, switch MINIMAX_H3_FIRST_LATENT_HOLD=full (08197d982817), fails R1 on 5 seeds (#1369) |
+| ttp/t1327-default-on-of-video-decode-tile-overlap- | ad1d36bf5d86 | 0 | a | its code commit 108694ac626c is on ltx-rt (same patch; landed as 91179de6a1, 97b1dfc1ca); the `=full` switch is on ttp/t1327-hold-full-forwards |
 | ttp/t1327-hold-full-forwards | 08197d982817 | 58 | c | real change landed (91179de6a1, 97b1dfc1ca); the head left, switch MINIMAX_H3_FIRST_LATENT_HOLD=full (08197d982817), fails R1 on 5 seeds (#1369) |
 | archive/t1355-upscaler-trace | dca74c60578d | 241 | c | a7c3172462d0 (177 lines), the learned upscaler as a trace: rejected by its own task, no gain measured (clip 6.81 to 6.87 s); its other commit landed as 5a0f0eada81f |
 | ttp/t1355-trace-the-learned-upscaler-of-the-two-pa | 23ef9097eb55 | 0 | a | landed as 5a0f0eada81f; the archive tag is the copy before the landing |
@@ -126,7 +126,7 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | archive/t1405-lengths-narrowing | f1bfedcc79a4 | 14 | c | f1bfedcc79a4 (14 lines): ErosMax 8+3 text-only default narrowed to 5, 10, 15 s; held by the coordinator's decision of 05:15 PST 12-06, never reviewed |
 | ttp/t1408-speed-up-the-landing-checks-under-5-0-mi | 0358f3c62f37 | 0 | notes | notes, drivers or marks only: no code to land |
 
-tally: a 48, c 35, d 5, main 13, notes 16
+tally: a 51, c 31, d 5, main 13, notes 17 (corrected 23:25 PST 12-06: 4 rows left class c, see the last section)
 
 ## Finished code tasks whose landing record does not read as on ltx-rt
 
@@ -258,3 +258,21 @@ f7838db0744 or 2aa2c934a83 as landed commits were wrong (neither is on ltx-rt) a
 
 Left as they are: #840, #977 and #1369 read abandoned, and their code is not on ltx-rt.
 Class b (reviewed pass, code not on ltx-rt): none, so nothing was landed and no device job ran.
+
+## Corrections after the self-check (23:25 PST 12-06)
+
+Each class a row was checked again with `scratch/holds.py <head> origin/ltx-rt`. Four rows of the first table changed class:
+
+- `ttp/t916-lightx2v-full-h3-at-10-s-lofi-ring-atten` (b797970ec7f1), c to a: it is the same head as `ttp/t1003-...`, which the
+  table already had as a. A narrower form landed as c5ee48578d76 on 11-29; on 12-02 ltx-rt withdrew the LoFi defaults on
+  purpose (e1d48ddcc360 "LightX2V runs full attention at HiFi2 unless a request asks", 8b988449e157 "drop the LoFi and
+  one-dense-step default tables"). Nothing to land. It is not an item for the coordinator's decision.
+- `ttp/t916-measure-tree` (3d02500fd168), c to notes: no code commit off ltx-rt.
+- `archive/t932-4625c3e968c` and `ttp/t1327-default-on-of-video-decode-tile-overlap-`, c to a: their code commits are on
+  ltx-rt with the same patch. The parts of #932 and #1327 that stay off are on their other refs (rows unchanged).
+
+Class a heads that the tip does not hold by line count, and why each is still a: 0d058e4ed4ca and ac57a6b78a3d (#908: on
+ltx-rt as c4776d4f357a and 38401be12e31, landed through #971); 079cd686f16b (#974's draft: the reviewed form landed as
+ee7659400135 and was withdrawn on 12-02 by 8b988449e157); 814a22463987 (#1136: landed as 07d96d4d2f21); a21f0b7bbd02
+(#1187: only two draft notes files are off); cbfd1b181c06 (#1385's version before its rebase; the narrower reviewed form
+landed); c9a6bddb721d (#1388: only notes files at the repo root are off).
