@@ -3,28 +3,36 @@
 Work item `tt_metal_tracker-oqie.22`. Owner sources (read as data): PR #68547 (`db8ee377fb2` on main `03012cc5c28`),
 its description's tables, and the follow-ups page PBeuoamiB5raxLiprgJuRy, version 1796470804-9f61.
 
-STATUS: round 1 complete (2026-12-07). Rounds 2 and 3 were held by the orchestrator because device time for P2 work
-on this host is short; the user decides whether they run. So most cells below rest on one run per side. Each verdict
+STATUS: round 1 complete (2026-12-07), revised after review r1. Rounds 2–3 of the two 12-case table jobs are running
+on the orchestrator's default (no variant rounds); their result updates claim (a) in a separate commit. Each verdict
 says what it rests on.
 
 ## Summary
 
-- **The PR's op-alone values reproduce; the owner's K3.1 "main" values reproduce only without `l1_small_size`.**
-  With main's own perf test (no `l1_small_size`), the sparse_sdpa semaphores sit in general L1. Main then sees
-  1,078,144 B free L1 and stages 3 blocks, which are exactly the owner's figures, and the K3.1 L11 64K timed call
-  takes 563 µs (owner 615). With the model's `l1_small_size`, which the PR's table says both sides use, main has
-  1,123,456 B and 7 blocks, and takes 425 µs. So at K3.1 L11 64K, 138 of the owner's 212 µs come from the test
-  harness and 18 µs from the PR itself. The remaining 56 µs are the gap between his 615 and our 563, a difference
-  between his op server and our in-situ replay.
+- **The PR's op-alone values reproduce. The owner's K3.1 "main" value of 615 µs reproduces under neither harness.**
+  - **Plan match:** his main *plan* (1,078,144 B free L1, 3 staged blocks) matches main run with main's own perf test,
+    which does not pass `l1_small_size`, so the sparse_sdpa semaphores sit in general L1. That he took his main values
+    this way is an inference from this plan match, not an observation.
+  - **Time:** the same run measures 563 µs at K3.1 L11 64K (n=3), not 615. With the model's `l1_small_size`, which
+    the PR's table says both sides use, main has 1,123,456 B and 7 blocks, and takes 425 µs.
+  - **Decomposition** of his 212 µs at K3.1 L11 64K (615 → ~403): 138 µs harness (563 → 425), 18 µs PR at a matched
+    harness (425 → 407), 52 µs unexplained gap between his main and ours (615 vs 563), and 4 µs PR-side gap (~403 vs
+    407).
+  - **Not measured:** his other K3.1 main value (L31 512K, 653 µs) was not measured without `l1_small_size`.
 - **At a matched harness the PR is faster on every case:** op alone by 14–152 µs (K3.1 L11 128K and 256K gain the
   most: −152 and −106 µs).
-- **The full-layer table (claim a) does not reproduce case by case.** Some deltas match the owner's sign and size,
-  for example K3.1 L11 256K traced: −104 µs ours against −103 µs his. Others have the opposite sign, for example
-  K3.1 L11 64K untraced: +19 µs ours (n=2, ranges apart) against −22 µs his. Most cells have n=1, and the layer metric's run-to-run
-  spread (below) is as large as most of the deltas. A verdict needs rounds 2–3.
-- **Follow-ups:** .19 (BS 10), .11 (samples 32/stride 8), and .13 (ring 8) are all reproduced as the right settings:
-  close. .20 (mla.py reservation) is worth 54–60 µs at K3.1 64K/128K, but its free-L1 gain is +49,152 B, not the
-  owner's +94,464 B: close, with the number corrected.
+- **The full-layer table (claim a) is not measured at the planned n ≥ 3** (round 1 only; rounds 2–3 follow in a
+  separate commit). In round 1, one cell reproduces: K3.1 L11 256K traced, −104 µs ours against −103 µs his, with
+  ranges apart. No cell contradicts the owner beyond the stated spread (40 µs traced, 126 µs untraced).
+- **Follow-ups, on the owner's prompt** (one prompt, see Not validated):
+  - .19 (BS 10): close. BS 10 is clearly better than 11 on the 3 GLM cases; BS 7–8 were not tested.
+  - .13 (ring 8): close. K3.1 now stages by default, and staged ring 4 is no better than 8. Ring 3 and the unstaged
+    case were not measured.
+  - .11 (sample array): close as **not needed**. The PR keeps total samples at 480, and the local-memory bound that
+    .11 targets remains.
+  - .20 (mla.py reservation): close. It frees 49,152 B (the owner says +94,464 B, which includes the missing
+    `l1_small_size`), equal to .20's measured hole. Its value is 18 µs against main's plan at the same free L1, and
+    60 µs against the PR's own planner without it.
 - **New observation (not in scope here):** at main's free L1 (1,123,456 B), the PR's planner picks a 4-slab FIFO with
   37 blocks. That runs 42 µs slower than main's planner, which picks 8 slabs and 7 blocks. Proposed to the
   orchestrator as input to .18.
@@ -83,7 +91,8 @@ says what it rests on.
     4. Replay T1 and T2 30 times each through a device sync, with a 2 ms idle gap before each replay.
     5. Per-call time = median(T2) − median(T1). This removes trace launch and sync overhead.
   - An earlier draft (trace of 10 calls, (T10 − T1)/9) drifted upward along the trace and was dropped; see the
-    bd notes.
+    bd notes. Round 1 also captured, between the T1 and T2 replays, a traced tiny op and a 10-call trace that fed no
+    reported number. They were removed after round 1 (`ad58d5f3797`), so rounds 2–3 replay T1 and T2 only.
   - **Differences from the owner's server:**
     - In-situ L1: the replay sees the forward's own free L1, with q in L1 and the output slot taken, i.e. the model's
       capacity, which is what the PR's mla.py reservation targets.
@@ -164,50 +173,46 @@ his.
 
 | Case | metric | owner main → PR (Δ) | our main | our PR | our Δ | verdict |
 |---|---|---|---|---|---|---|
-| K3.1 L31 64K | untraced | 2.317 → 2.300 (−17) | 2.486 (n=1) | 2.429 (n=1) | −56 | within spread (n=1) |
-| | traced | 2.097 → 2.087 (−10) | 2.144 (n=1) | 2.111 (n=1) | −33 | within spread (n=1) |
-| K3.1 L31 128K | untraced | 2.852 → 2.837 (−15) | 3.072 (n=1) | 3.036 (n=1) | −36 | within spread (n=1) |
-| | traced | 2.626 → 2.601 (−25) | 2.664 (n=1) | 2.635 (n=1) | −29 | within spread (n=1) |
-| K3.1 L31 256K | untraced | 3.990 → 3.921 (−69) | 4.303 [4.281–4.325] n=2 | 4.369 [4.306–4.432] n=2 | +66 | not reproduced (ranges overlap) |
-| | traced | 3.757 → 3.689 (−68) | 3.764 [3.744–3.784] n=2 | 3.758 [3.750–3.765] n=2 | −7 | not reproduced (ranges overlap) |
-| K3.1 L31 512K | untraced | 6.161 → 6.005 (−156) | 6.909 (n=1) | 6.944 (n=1) | +35 | not reproduced (n=1; opposite sign, within spread) |
-| | traced | 5.860 → 5.755 (−105) | 5.966 (n=1) | 6.007 (n=1) | +41 | not reproduced (n=1; opposite sign) |
-| K3.1 L11 64K | untraced | 2.368 → 2.346 (−22) | 2.496 [2.489–2.503] n=2 | 2.515 [2.514–2.516] n=2 | +19 | not reproduced (opposite sign, ranges apart) |
-| | traced | 2.135 → 2.104 (−31) | 2.165 [2.163–2.168] n=2 | 2.175 [2.159–2.191] n=2 | +10 | not reproduced (ranges overlap) |
-| K3.1 L11 128K | untraced | 3.036 → 2.859 (−177) | 3.086 (n=1) | 3.062 (n=1) | −24 | not reproduced (n=1; sign matches, size 1/7) |
-| | traced | 2.818 → 2.637 (−181) | 2.744 (n=1) | 2.676 (n=1) | −68 | sign and direction reproduced, size 0.4× (n=1) |
-| K3.1 L11 256K | untraced | 4.145 → 4.014 (−131) | 4.454 [4.446–4.463] n=2 | 4.388 [4.348–4.428] n=2 | −66 | reproduced in sign (ranges apart), size 0.5× |
+| K3.1 L31 64K | untraced | 2.317 → 2.300 (−17) | 2.486 (n=1) | 2.429 (n=1) | −56 | not measured (round 1 only, n < 3) |
+| | traced | 2.097 → 2.087 (−10) | 2.144 (n=1) | 2.111 (n=1) | −33 | not measured (round 1 only, n < 3) |
+| K3.1 L31 128K | untraced | 2.852 → 2.837 (−15) | 3.072 (n=1) | 3.036 (n=1) | −36 | not measured (round 1 only, n < 3) |
+| | traced | 2.626 → 2.601 (−25) | 2.664 (n=1) | 2.635 (n=1) | −29 | not measured (round 1 only, n < 3) |
+| K3.1 L31 256K | untraced | 3.990 → 3.921 (−69) | 4.303 [4.281–4.325] n=2 | 4.369 [4.306–4.432] n=2 | +66 | not measured (round 1 only, n < 3) |
+| | traced | 3.757 → 3.689 (−68) | 3.764 [3.744–3.784] n=2 | 3.758 [3.750–3.765] n=2 | −7 | not measured (round 1 only, n < 3) |
+| K3.1 L31 512K | untraced | 6.161 → 6.005 (−156) | 6.909 (n=1) | 6.944 (n=1) | +35 | not measured (round 1 only, n < 3) |
+| | traced | 5.860 → 5.755 (−105) | 5.966 (n=1) | 6.007 (n=1) | +41 | not measured (round 1 only, n < 3) |
+| K3.1 L11 64K | untraced | 2.368 → 2.346 (−22) | 2.496 [2.489–2.503] n=2 | 2.515 [2.514–2.516] n=2 | +19 | not measured (round 1 only, n < 3) |
+| | traced | 2.135 → 2.104 (−31) | 2.165 [2.163–2.168] n=2 | 2.175 [2.159–2.191] n=2 | +10 | not measured (round 1 only, n < 3) |
+| K3.1 L11 128K | untraced | 3.036 → 2.859 (−177) | 3.086 (n=1) | 3.062 (n=1) | −24 | not measured (round 1 only, n < 3) |
+| | traced | 2.818 → 2.637 (−181) | 2.744 (n=1) | 2.676 (n=1) | −68 | not measured (round 1 only, n < 3) |
+| K3.1 L11 256K | untraced | 4.145 → 4.014 (−131) | 4.454 [4.446–4.463] n=2 | 4.388 [4.348–4.428] n=2 | −66 | not measured (round 1 only, n < 3) |
 | | traced | 3.893 → 3.790 (−103) | 3.917 [3.910–3.925] n=2 | 3.813 [3.803–3.823] n=2 | −104 | **reproduced** |
-| K3.1 L11 512K | untraced | 6.246 → 6.227 (−19) | 7.054 (n=1) | 7.052 (n=1) | −2 | within spread (n=1) |
-| | traced | 6.028 → 5.968 (−60) | 6.117 (n=1) | 5.963 (n=1) | −155 | sign reproduced, size 2.6× (n=1) |
-| GLM L42 64K | untraced | 2.425 → 2.378 (−47) | 2.511 (n=1) | 2.556 (n=1) | +45 | within spread (n=1) |
-| | traced | 2.076 → 2.062 (−14) | 2.127 (n=1) | 2.113 (n=1) | −14 | within spread (n=1) |
-| GLM L42 128K | untraced | 3.013 → 2.956 (−57) | 3.145 (n=1) | 3.446 (n=1) | +301 | outlier: PR traced is −57, and v-bs11 untraced is 3.046 |
-| | traced | 2.681 → 2.678 (−3) | 2.689 (n=1) | 2.632 (n=1) | −57 | not reproduced (n=1; larger gain than claimed) |
-| GLM L42 256K | untraced | 4.212 → 4.215 (+3) | 4.457 (n=1) | 4.477 (n=1) | +20 | within spread (n=1) |
-| | traced | 3.867 → 3.884 (+17) | 3.932 (n=1) | 3.892 (n=1) | −41 | at spread; opposite sign (n=1) |
-| GLM L42 512K | untraced | 6.997 → 7.018 (+21) | 7.684 (n=1) | 7.618 (n=1) | −66 | within spread (n=1) |
-| | traced | 6.634 → 6.605 (−29) | 6.621 (n=1) | 6.650 (n=1) | +29 | within spread (n=1) |
+| K3.1 L11 512K | untraced | 6.246 → 6.227 (−19) | 7.054 (n=1) | 7.052 (n=1) | −2 | not measured (round 1 only, n < 3) |
+| | traced | 6.028 → 5.968 (−60) | 6.117 (n=1) | 5.963 (n=1) | −155 | not measured (round 1 only, n < 3) |
+| GLM L42 64K | untraced | 2.425 → 2.378 (−47) | 2.511 (n=1) | 2.556 (n=1) | +45 | not measured (round 1 only, n < 3) |
+| | traced | 2.076 → 2.062 (−14) | 2.127 (n=1) | 2.113 (n=1) | −14 | not measured (round 1 only, n < 3) |
+| GLM L42 128K | untraced | 3.013 → 2.956 (−57) | 3.145 (n=1) | 3.446 (n=1) | +301 | not measured (round 1 only, n < 3) |
+| | traced | 2.681 → 2.678 (−3) | 2.689 (n=1) | 2.632 (n=1) | −57 | not measured (round 1 only, n < 3) |
+| GLM L42 256K | untraced | 4.212 → 4.215 (+3) | 4.457 (n=1) | 4.477 (n=1) | +20 | not measured (round 1 only, n < 3) |
+| | traced | 3.867 → 3.884 (+17) | 3.932 (n=1) | 3.892 (n=1) | −41 | not measured (round 1 only, n < 3) |
+| GLM L42 512K | untraced | 6.997 → 7.018 (+21) | 7.684 (n=1) | 7.618 (n=1) | −66 | not measured (round 1 only, n < 3) |
+| | traced | 6.634 → 6.605 (−29) | 6.621 (n=1) | 6.650 (n=1) | +29 | not measured (round 1 only, n < 3) |
 
-**Verdict (a): not reproduced as a table.**
 
-- One cell reproduces: K3.1 L11 256K traced.
-- Cells that contradict it in sign beyond the spread:
-  - K3.1 L11 64K untraced, with ranges apart;
-  - K3.1 L31 512K traced, +41 µs at n=1 against −105 µs, at the spread.
-  - GLM 256K traced, −41 µs at n=1 against +17 µs, also at the spread, has the opposite sign the other way.
-- Most cells sit inside the layer metric's spread at n=1.
+**Verdict (a): not measured at the planned n ≥ 3 (round 1 only).**
 
-The layer deltas are small next to the layer's run-to-run noise. Rounds 2–3 of the two table jobs (4 lock
-acquisitions, about 16 lock-minutes) would turn the n=1 cells into verdicts.
+- One cell reproduces: K3.1 L11 256K traced (−104 µs ours against −103 µs his, n=2, ranges apart).
+- No cell contradicts the owner beyond the stated spread (40 µs traced, 126 µs untraced).
+- Rounds 2–3 of the two table jobs (4 lock acquisitions, about 17 lock-minutes) are running; their result replaces this
+  table in a separate commit.
 
 ### Claim (b): op alone, timed call
 
-Main is shown both ways; the owner's "main" matches main-nol1small (see Summary).
+Main is shown both ways. The owner's main *plan* matches main-nol1small; his main *time* matches neither (see Summary).
 
 | Case | owner main → PR | main-nol1small | main (l1_small) | PR | verdict |
 |---|---|---|---|---|---|
-| K3.1 L11 64K | 615 → ~403 | 563.3 [562.6–564.0] n=3 | 425.1 [423.1–427.1] n=2 | 407.0 [406.7–407.3] n=2 | PR value reproduced (+4 µs). Owner's main: closer to main-nol1small (−52 µs), not main (l1_small). Gain at matched harness: −18 µs, not −212 |
+| K3.1 L11 64K | 615 → ~403 | 563.3 [562.6–564.0] n=3 | 425.1 [423.1–427.1] n=2 | 407.0 [406.7–407.3] n=2 | PR value **reproduced** (+4 µs, at the spread). Owner's main **not reproduced** under either harness: −52 µs without l1_small, −190 µs with it. Gain at matched harness: −18 µs, not −212 |
 | K3.1 L31 512K | 653 → ~491 | not measured (only the owner's 64K case was asked for) | 543.5 (n=1) | 495.4 (n=1) | PR value reproduced (+4 µs, n=1). Owner's main not reproduced with l1_small (−110 µs). Gain −48 µs, not −162 |
 | GLM L42 512K | 560 → ~541 | not measured | 569.6 (n=1) | 551.0 (n=1) | **reproduced** (+10/+10 µs; gain −19 µs against the owner's −19; n=1) |
 
@@ -288,7 +293,16 @@ Reproduced: ring 4 is no better at 64K and 17 µs worse at 512K.
 - **Plan:**
   - Off: k_slabs 4, stage_pages 320, 37 blocks.
   - On: k_slabs 8, stage_pages 192, 22 blocks at 64K/128K; k_slabs 4, stage_pages 384, 44 blocks at 256K+.
-- **Time:** the reservation is worth 54–60 µs at 64K/128K and nothing measurable at 256K (+4.4 µs, at the spread).
+- **Time:** at K3.1 L11 64K the 60 µs (PR − v-nores) splits in two parts:
+  - The reservation's own value is **18 µs**: main's plan at 1,123,456 B gives 425 µs, and the PR at 1,172,608 B
+    gives 407 µs.
+  - The other **42 µs** come from the PR's planner choosing a worse plan at the lower free L1. v-nores gives 467 µs
+    against main's 425 at the same free L1.
+  - Across the cases, PR − v-nores is 54–60 µs at 64K/128K and nothing measurable at 256K (+4.4 µs, at the spread).
+- **Hole match:** the measured reservation gain equals .20's measured hole on both models. On K3.1 the gain is
+  1,172,608 − 1,123,456 = 49,152 B. On GLM, PR − main is 1,265,024 − 1,219,968 = 45,056 B, and .20's GLM hole is
+  45,056 B. On GLM this is PR vs main, not a v-nores run; the reservation is the only change in free L1 between them,
+  because K3.1's v-nores equals main's free L1 exactly.
 - **Planner observation:** at the same free L1 (1,123,456 B), v-nores (the PR's planner: 4 slabs, 37 blocks, 467 µs)
   is 42 µs slower than main (main's planner: 8 slabs, 7 blocks, 425 µs) at K3.1 L11 64K. Observed, not understood.
   It is outside this item's scope and was reported to the orchestrator.
@@ -308,26 +322,38 @@ The limit is 8 KiB, with a 256 B minimum stack.
 | main, no split-K | 8084–8096 | 3216 | 3684 | 1280 | 1024 |
 | v-samp4x16 (4/16), both | as PR | 3216 | 4164 / 3684 | 800 / 1280 | 544 / 1024 |
 
-- **The sample array uses no local memory beyond main's or 4/16's:** the kernel bss is the same in all three. The
-  largest items in the K3.1 reader's bss are: counts 1025 B, table 1024 B, seen 960 B, fp16 512 B, coord 480 B,
+- **The PR keeps the total sample count at 480; the sample array is still in reader local memory.** The kernel
+  bss is the same in all three builds because `seen` (480 samples × 2 B = 960 B) is the same size:
+  - the PR's stride 8 × 32 samples on 120 cores gives 15 samplers × 32 = 480;
+  - main's stride 4 × 16 gives 30 × 16 = 480.
+
+  The largest items in the K3.1 reader's bss are: counts 1025 B, table 1024 B, seen 960 B, fp16 512 B, coord 480 B,
   level 128 B.
+- **The local-memory bound that .11 targets remains.** At stride 4 (30 samplers), the 544 B of headroom gives at most
+  about (960 + 544) / (2 × 30) ≈ 25 samples per sampler. That drops to about 22 if `coord` also scales with the sample
+  count. This is .11's own "SAMPLES>~25 / SAMPLER_STRIDE<4" limit.
 - **Verdict (d):** reproduced. Builds and runs; reader headroom is 544 B (K3.1) and 1024 B (GLM).
 
 ## Follow-up verdicts
 
 | Item | Verdict | Evidence |
 |---|---|---|
-| .19 small blocks (BS 10) | **close** | BS 10 vs 11 matches the owner's sign in all 6 cases, and is beyond the spread in 4 (GLM 64K −14.7 against his −14). BS 9 gains nothing (within 2.4 µs). |
-| .11 sample array (32/8) | **close** | Builds and runs; 8/32 vs 4/16 within ±4.5 µs; reader headroom 544 B, same bss as 4/16. |
-| .13 trid ring per grid (8) | **close** | Ring 4 is no better at 64K and 17 µs worse at K3.1 L31 512K. |
-| .20 L1 hole (mla.py reservation) | **close, with the number corrected** | Worth 54–60 µs at K3.1 64K/128K and 0 at 256K. Frees 49,152 B, not 94,464 B; the owner's baseline included the missing `l1_small_size`. |
+| .19 small blocks (BS 10) | **close** | Clearly beyond the spread on the 3 GLM cases: −14.7, −32.1, −12.3 µs against the owner's −14, −12, −5. On K3.1 the differences (+4.4, −5.2, −3.5 µs) are between n=1 values, at the spread. BS 9 gains nothing (within 2.4 µs). BS 7–8, which are in .19's scope, were not tested. The owner's bound is unchanged: MAX_BLOCKS cannot grow because the reader's local memory is full. |
+| .11 sample array (32/8) | **close as not needed** | .11 reads "Do only if oqie.8 selects SAMPLES>25 or stride<4"; nothing selected that. The PR keeps total samples at 480 (32 × stride 8, against 16 × stride 4 on main), builds and runs, with 544 B reader headroom. 8/32 vs 4/16 is within ±4.5 µs. The owner measured ≤ 49% vs ~40% hit with 8× samples. The local-memory bound remains (about 22–25 samples per sampler at stride 4); it is not resolved upstream. |
+| .13 trid ring per grid (8) | **close** | K3.1 now stages by default (stage_pages > 0 in every K3.1 plan). Staged, ring 4 is no better than 8 at 64K and 17 µs worse at K3.1 L31 512K. .13's finding was ring 3–4 on unstaged K3.1. Ring 3, and the unstaged case, were not measured. |
+| .20 L1 hole (mla.py reservation) | **close, with the number corrected** | Frees 49,152 B on K3.1, equal to .20's hole; on GLM, PR − main is 45,056 B, also equal to .20's hole. Not 94,464 B: the owner's baseline included the missing `l1_small_size`. Worth 18 µs against main's plan at the same free L1. PR − v-nores is 54–60 µs at K3.1 64K/128K, of which 42 µs is the PR planner's choice without the reservation, and 0 at 256K. |
 
 The planner observation (v-nores vs main at equal free L1) and the claim-(a) layer cells are not grounds to reopen
 these four items. They concern the plan chooser (.18) and the layer table, and were handed to the orchestrator.
 
 ## Not validated
 
-- Claim (a) layer cells at n ≥ 3. Rounds 2–3 were held for device time.
+- **One prompt.** Every case uses one prompt, InfiniteBench code_debug. The K3.1 trace is "on the same prompt
+  (InfiniteBench code_debug ...)" (`perf_cases.py:84`), and GLM uses the 517k trace of the same prompt. Staging hit
+  rates depend on the prompt, and so do the BS, sampling, ring and reservation deltas. This is enough to verify the
+  owner's claims, which use the same prompt, but not to generalize them.
+- Claim (a) layer cells at n ≥ 3, until the rounds 2–3 commit lands.
+- Variant cells (claim c) at n ≥ 3: only round 1 was run for them, on the orchestrator's default.
 - main-nol1small at K3.1 L31 512K and GLM L42 512K. Only the owner's 64K case was run, to test the hypothesis.
 - Our op-alone path is not the owner's op server. The PR values agree within 4–10 µs; the 615 vs 563 µs main-nol1small
   gap (52 µs) is unexplained.
