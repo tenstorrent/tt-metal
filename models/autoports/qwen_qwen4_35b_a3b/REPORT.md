@@ -1,4 +1,4 @@
-STATUS: current item: merging workstreams (long1m item 1 in: QSA 64 cores at long context) | started at: 2026-12-07T11:50Z | next item: kv8 / buckets merge; long1m QSA_PF_LONG gates + prefill times; first CI serve + draft PR | decode DRAM util b1 32K: 0.30 (6.52 ms, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
+STATUS: current item: CI on the new image 19dab245412 (MCAST_SAFE hang fix + 262K served): DeepSWE-4 @262K, GPQA-198, benchmarks; 1M via PLE bf8 + fused QSA K/V gather | started at: 2026-12-07T14:25Z | next item: buckets served checks -> default on; PLE bf8 verdict (~15:30Z) + 1@1048576 DRAM; short-prompt TTFT (448 ms in CI vs 308 functional) | decode DRAM util b1 32K: 0.30 (6.52 ms, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -45,6 +45,28 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
   tt-inference-server spec / benchmark matrix / GPQA / DeepSWE-4 tasks, CI runs, the draft PR; doc/AB_ci.md), pins
   (doc/AB_pins.md).
 
+## Progress (2026-12-07 14:50Z)
+- CI, first real results: DeepSWE-4 47817400159 (A-based image, 172K): 3/4 = 75 %, must-eval PASS unwaived (wasmi out of
+  context at 172033 > 172032). Benchmarks 47818202849 (image c433b5e8f3b, 16-seat server, no buckets): 128/128 at 1 user
+  TTFT 448 ms, 82.7 t/s/u; perf row per tti#5626 method: theoretical 31 ms / 337 t/s/u -> functional <= 310 ms / >= 33.7,
+  complete <= 62 ms / >= 168.5: decode functional, TTFT misses functional. GPQA-198 47818208647 hung at B=16 after ~45K
+  steps (triage: core 5-2 NOC0 write cmd buf active = A's GR S7 x-feed multicast hang); the next job on that runner
+  (p02t02) failed fabric init (eth links chip 2-3 down after tt-smi -r): host excluded by a workflow guard until fixed.
+- Served 262K works (long1m: QSA_PF_LONG mode-0 fix, QSA_PF_BITS_PAD for the L1_SMALL OOM, long cores at B=1 only;
+  needle 214K pass, TTFT 96 s, decode 60.6 tok/s, DRAM 33.49 / 33.91 GB; dram_measured 16@262144).
+- Hang: QMK_MCAST_SAFE default on (bitwise equal, B1 +0.2 %, B8 noise) for the 5-2 multicast signature. B=4 served on
+  p05t01 hung 3/3 at 59 QSA cores (gated to B=1 in 4617d07e97d); not re-tested because p05t01 went offline at ~13:40Z
+  (no ping) after a hung server was stopped without a board reset (devjob now resets on harness-stopped hangs).
+- kv8 (e4m3): parked. Same-commit paired deltas: KL +20 % short (2 sigma), +16 % at 32K (4 sigma), long3 top-1 below
+  bound. Series kept unmerged in wt/kv8 (eeff1e619a0). 1M goes via the PLE table in bf8 (frees 4.80 GB/chip; CPU study:
+  no harm on short texts, long texts pending) with bf16 KV.
+- Buckets: B=1/2/4 bitwise equal to B=8 (QWEN4_BUCKET_INVARIANT: IDDEAL + RB-4 glue); B=1 6.55 ms (153 tok/s device),
+  +0.71 ms for invariance; served checks on p05t02 at the pins in progress.
+- Pins: serves at tt-metal 37178622 + ci patches, plugin f6fe76b, vLLM 0.32 with no tt-metal patch (state-in-model,
+  compat header); equal outputs and speed. Missing at the pins: prefix caching; code still imported from tt-metal.
+- 1M prefill: ~86 min today (K/V gather 59 min); fused K/V gather approved (~29 min expected). 1M QSA selection gate PASS.
+- 131K fp32 reference built (long131: 131200-token prompt + 2048 response); device scoring queued.
+
 ## Eval results on the way (newest first)
 - GPQA-10, A's release on p05t01 (same server as below, concurrency 8, card sampling, reasoning high): **9/10 (95 % CI
   59.6-98.2)**; all stop, none capped; median 1239 completion tokens, max 17892; wall 216 s; median 77 tok/s per request.
@@ -59,7 +81,7 @@ full 113-task DeepSWE is dropped as the target (only if time allows). GitHub acc
 ## Workstreams (agents in detached worktrees /home/ubuntu/bringup/wt/<name>; commits cherry-picked onto qwen4-ab)
 | name | goal | estimate (agent h / board h) | deadline (UTC) | notes |
 |---|---|---|---|---|
-| kv8 | bfp8 QSA K/V (decode + prefill + paging), pool ~2x | 6 / 2 | 12-07 23:00 | doc/AB_kv8.md |
+| kv8 | bfp8 QSA K/V (decode + prefill + paging), pool ~2x | 6 / 2 | 12-07 23:00 | PARKED 14:20Z (e4m3 loses accuracy); doc/AB_kv8.md |
 | long1m | QSA decode tile-row limit lifted, QSA prefill long path at 256K / 1M, served 1M at B 1 | 8 / 3 | 12-08 02:00 | doc/AB_long1m.md |
 | buckets | decode batch buckets in one server (one user near B=1 speed on a multi-user server) | 7 / 2 | 12-08 01:00 | doc/AB_buckets.md |
 | hang | decode hang fix (GR multicast) at <= 1 % cost + served watchdog | 4 / 3 | 12-08 01:00 | doc/AB_hang.md |
