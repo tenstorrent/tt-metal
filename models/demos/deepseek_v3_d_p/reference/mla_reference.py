@@ -6,6 +6,7 @@ Reference CPU implementation of DeepSeek V3 Multi-Latent Attention (MLA) module.
 This module can run with both downloaded weights from HuggingFace or random weights for testing.
 """
 
+import copy
 from typing import Optional, Tuple
 
 import torch
@@ -39,9 +40,21 @@ class MLAReference(nn.Module):
         self.config = config
         self.layer_idx = layer_idx
 
+        # Per-layer NoPE (Mistral Large 4: config.no_rope_layers, one entry per layer, 1 = RoPE). As HF's
+        # MistralLarge4TextAttention builds such a layer: no rope columns at all, so q is nope only
+        # (qk_nope + qk_rope wide), kv_a_proj_with_mqa gives the kv_lora_rank latent alone and kv_b_proj maps it
+        # to heads * (qk_nope + qk_rope + v). The softmax scale's width is unchanged.
+        uses_rope = getattr(config, "no_rope_layers", None)
+        nope_layer = uses_rope is not None and not uses_rope[layer_idx]
+        attention_config = config
+        if nope_layer:
+            attention_config = copy.copy(config)
+            attention_config.qk_nope_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+            attention_config.qk_rope_head_dim = 0
+
         # Initialize the attention module for its weights and sub-modules (projections, rope, layernorms).
         # forward() is overridden below to use memory-efficient F.scaled_dot_product_attention.
-        self.attention = DeepseekV3Attention(config, layer_idx=layer_idx)
+        self.attention = DeepseekV3Attention(attention_config, layer_idx=layer_idx)
 
         # Mistral Small 4 carries a full YaRN block but applies NO mscale to the softmax scale --
         # `Mistral4Attention` sets `self.scaling = qk_head_dim ** -0.5` unconditionally and its
@@ -62,8 +75,9 @@ class MLAReference(nn.Module):
         if self.llama4_beta is not None and not self.llama4_orig_max:
             raise ValueError("llama_4_scaling_beta is set but rope_scaling has no original_max_position_embeddings")
 
-        # Kimi-K3 deltas; both absent (-> False) on every other variant.
-        self.use_nope = bool(getattr(config, "mla_use_nope", False))
+        # Kimi-K3 deltas; both absent (-> False) on every other variant. A per-layer NoPE layer has no rotation
+        # either (and, unlike Kimi-K3's, no rope columns: q_pe / k_pe below are zero wide).
+        self.use_nope = bool(getattr(config, "mla_use_nope", False)) or nope_layer
         self.use_output_gate = bool(getattr(config, "mla_use_output_gate", False))
         if self.use_output_gate:
             # On self.attention so the "model.layers.N.self_attn.*" state dict reaches it.

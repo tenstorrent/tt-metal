@@ -24,6 +24,8 @@ from models.demos.common.prefill.adapter import (
 )
 from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
+from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
@@ -317,17 +319,69 @@ def _direct_q_only_config():
     [
         (0, lambda c: setattr(c, "ssmax_scaling", True), "5nmd.2.8"),
         (0, lambda c: setattr(c, "lerope", True), "5nmd.2.8"),
-        (3, lambda c: None, "5nmd.2.6"),  # a NoPE layer
         # Layer 39 reads layer 35's KV; marked as a RoPE layer here so only that refusal is left.
         (39, lambda c: setattr(c, "no_rope_layers", [1] * MistralLarge4Config.NUM_LAYERS), "5nmd.2.7"),
     ],
-    ids=["ssmax", "lerope", "nope_layer", "kv_shared_layer"],
+    ids=["ssmax", "lerope", "kv_shared_layer"],
 )
 def test_tt_mla_refuses_each_pending_feature(expect_error, layer_idx, edit, item):
     config = _direct_q_only_config()
     edit(config)
     with expect_error(NotImplementedError, item):
         ttMLA.check_supported(config, layer_idx, has_indexer=False, tp_factor=4)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Per-layer NoPE: ttMLA picks each layer's layout from no_rope_layers when the layer is built.
+# ---------------------------------------------------------------------------------------------------
+def test_tt_mla_layer_config_follows_the_no_rope_schedule():
+    config = mistral_large_4_hf_config()
+    nope_layers = []
+    for layer_idx in range(MistralLarge4Config.NUM_LAYERS):
+        layer = ttMLA.layer_config(config, layer_idx)
+        if layer is config:  # a RoPE layer is built from the model's config itself
+            assert not ttMLA.is_nope_layer(config, layer_idx)
+            continue
+        nope_layers.append(layer_idx)
+        assert ttMLA.is_nope_layer(config, layer_idx)
+        # Kimi K3's NoPE layout: q is nope only (64 + 64), the 64 rope columns stay in the record, unrotated;
+        # the layer's indexer has no RoPE.
+        assert (layer.mla_use_nope, layer.qk_nope_head_dim, layer.qk_rope_head_dim) == (True, 128, 64)
+        assert layer.index_rope_dim == 0
+        assert (layer.kv_lora_rank, layer.num_attention_heads, layer.q_lora_rank) == (512, 64, None)
+        assert ttMLA.layer_config(layer, layer_idx) is layer  # already this layer's config
+    assert nope_layers == list(range(3, 72, 4))
+    # The model's config is not edited.
+    assert (config.qk_nope_head_dim, config.index_rope_dim, len(config.no_rope_layers)) == (64, 64, 72)
+    assert not hasattr(config, "mla_use_nope")
+
+
+def test_tt_mla_layer_config_leaves_models_without_a_schedule_alone():
+    """Kimi K3 / K3.1 (model-wide mla_use_nope) and GLM-5.3 have no no_rope_layers: every layer is built from the
+    model's config object itself."""
+    for config in (kimi_k3_hf_config(), kimi_k3_1_hf_config(), glm_5_3_hf_config()):
+        for layer_idx in (0, 3, 7):
+            assert not ttMLA.is_nope_layer(config, layer_idx)
+            assert ttMLA.layer_config(config, layer_idx) is config
+
+
+def test_tt_mla_accepts_a_dense_nope_layer_and_refuses_its_indexer(expect_error):
+    config = _direct_q_only_config()
+    ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
+    with expect_error(NotImplementedError, "5nmd.2.9"):
+        ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
+    # With a q latent (so direct Q's own indexer refusal is out of the way) the NoPE layer's indexer is still refused.
+    config.q_lora_rank = 2048
+    with expect_error(NotImplementedError, "NoPE layer \\(no_rope_layers\\) with a DSA indexer"):
+        ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
+    ttMLA.check_supported(config, 2, has_indexer=True, tp_factor=4)  # a RoPE layer of the same config
+
+
+def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
+    config = _direct_q_only_config()
+    config.mla_use_nope = True
+    with expect_error(ValueError, "different layouts"):
+        ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
 
 
 def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
