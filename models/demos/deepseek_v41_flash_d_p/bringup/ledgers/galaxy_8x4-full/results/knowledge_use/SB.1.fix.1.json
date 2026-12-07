@@ -1,0 +1,75 @@
+{
+ "used": [
+  {
+   "id": "DS41-530",
+   "how": "judged every variant interleaved over 21 seeded rounds, paired per round, with the stall rate (q25 + 5 ms) beside the median",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-538",
+   "how": "put all 6 variants x 2 modes x 4 cells in one resident request (one load), no request per variant",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-547",
+   "how": "imported host_clamp / worker_repin / ids_read with importlib.import_module in the probe (resident reload)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-534",
+   "how": "no nice / SCHED_IDLE variant; only call-time switches that are reversible within the load",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-528",
+   "how": "recorded MemAvailable / swap / driver-unaccounted / PSI / swap-ins per run to test the swap class against the 5-ms stalls",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-527",
+   "evidence": "SB.1 (tests/perf/test_sb1_stall.py, /scratch/dnijemcevic/sb1/sb1.json.gz): at today's defaults the b2b stall-run rate is 9.5 % (84 runs over 4 cells), not 23-30 %; synced chunks 9.5 %. The 23-30 % was the pre-UC.1/WR.1 rate and the 2-6-chunk runs of IV.1; the windows' share is a per-chunk 6-16 % that predates 12-05 (ledger results 11-22..12-06).",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the date the ladder's steady wall switched from synced medians to back-to-back runs (BB.1, 12-06) next to the stall entries, so a 'stalls started' question checks the measurement first"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement and report only; no kernel, op or padding touched"
+  }
+ ],
+ "cited_only": [
+  "DS41-359",
+  "DS41-550"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SB.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T10:23:45",
+  "head": "b0ab89937fe",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SB.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SB.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SB.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/sb1_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sb1_stall.py"
+  ]
+ }
+}

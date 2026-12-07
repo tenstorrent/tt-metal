@@ -2292,3 +2292,30 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   in the tree and the attempt-5 probe record. This attempt started no device run of its own.
 - Per-chunk values (rule 20): none (ensure is a settings read + compare per chunk). Core map (rule 18): no op added.
 - Gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate WR.1 --spec $BRINGUP_SPEC --check`.
+
+## SB.1 (fix 1, OWNER 2026-12-07, measurement only): why the host stalls started (interleaved on / off of every host-threading change since 12-04)
+- Needs the held layers 0-20 (one load) because the stall windows land in layer calls 2 / 8 / 14 while layer 1's and
+  layer 14's engram jobs run (HW.2 / HW.3); a smaller piece would not run the code the switches change.
+- Report: ledgers/galaxy_8x4-full/results/SB.1_report.md. Test files only: tests/perf/test_sb1_stall.py (probe),
+  tests/perf/sb1_tables.py (offline tables). No model change.
+- Probe: 6 variants (def; ida = IDS_READ_ASYNC off; cpp = HOST_SETUP_CPP off; uc = HOST_UCLAMP off; rp =
+  HOST_WORKER_REPIN off; old = all four off) x {b2b, sync}. Cells 4x2k / single x 131072 / 1024000, 21 seeded rounds.
+  1,008 timed runs, 0 builds. Resident runner: 1 device open, 1 model load (smoke, then the full request, 9 min held).
+- Result (DS41-550): no change since 12-04 raises the stall rate.
+  - b2b stall (own q25): def 9.5 %; ida 19.0, cpp 16.7, uc 10.7, rp 16.7, old 14.3 %.
+  - sync: 5.6-9.5 % in every variant.
+  - old is +2.2..+4.4 ms a chunk (76 / 84 rounds slower).
+  - History: synced walls stall 9-16 % a day since 11-22. b2b timing began with BB.1 (12-06).
+- Box: MemAvailable 42-45 GiB in runs, swap 7.8-8.0 / 8 GiB, driver unaccounted 91 GiB, MemTotal 377 GiB (566 until
+  11-23). Memory PSI / swap-ins do not mark the stall runs (b2b 22 vs 17 %; clean runs have more swap-ins).
+  - The Weka pollers started 12-05 21:00. HS.2's 14:29 probe already stalled 26 % b2b on the pre-12-05 code.
+- (c) = (b): HOST_HIDE has no setting (always on since P.78), and the chain thread exists only under IDS_READ_ASYNC=on.
+  Unswitched code: HS.3's glued_core refactor. Rebuild-free test: CPU bench of the pre-HS.3 engram_host.cpp (report).
+- Knowledge used:
+  - DS41-530: interleaved, 21 seeded rounds, stall rate beside the median.
+  - DS41-538: every variant in one request.
+  - DS41-547: importlib.import_module for host_clamp / worker_repin / ids_read in a resident process.
+  - DS41-534: no nice / SCHED_IDLE variant (cannot be undone in a load).
+- Gotcha: the run was ~0.5 s a timed run (9 min for 1,008), much shorter than HW.2-style probes with stamps.
+- Per-chunk values (rule 20): none touched (test files only).
+- Re-run: the report's "Re-run" block.
