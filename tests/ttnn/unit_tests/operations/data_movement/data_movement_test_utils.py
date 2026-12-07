@@ -80,12 +80,18 @@ def block_shards(shard_shape, grid_y, grid_x):
     )
 
 
-def contiguous_1d_shards(shard_shape, num_cores):
-    """An L1 ND-sharded config with ``shard_shape`` shards placed CONTIGUOUS_1D on a column of ``num_cores`` cores.
+def contiguous_1d_shards(shard_shape, num_cores=None, grid_end=None):
+    """An L1 ND-sharded config with ``shard_shape`` shards placed CONTIGUOUS_1D.
+
+    Pass ``num_cores`` for a column of that many cores starting at (0, 0), or ``grid_end`` (x, y) for the
+    rectangle from (0, 0) to ``grid_end``.
 
     A ROW_MAJOR ``[..., 1, w]`` shard narrower than the row folds its page grid the same way as a one-row BLOCK shard.
     """
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, num_cores - 1))])
+    assert (num_cores is None) != (grid_end is None), "pass exactly one of num_cores and grid_end"
+    if grid_end is None:
+        grid_end = (0, num_cores - 1)
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))])
     spec = ttnn.NdShardSpec(
         ttnn.Shape(shard_shape), grid, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D
     )
