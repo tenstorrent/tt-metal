@@ -314,6 +314,7 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("gx", &prim::WeightLayout::gx)
         .def_ro("gy", &prim::WeightLayout::gy)
         .def_ro("readers", &prim::WeightLayout::readers)
+        .def_ro("phys_x", &prim::WeightLayout::phys_x)  // HRV: the probed die's physical column per logical x
         .def_prop_ro(
             "co",
             [](const prim::WeightLayout& w) {

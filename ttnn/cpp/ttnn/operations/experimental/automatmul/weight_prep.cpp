@@ -8,6 +8,7 @@
 #include <set>
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 #include <tt_stl/assert.hpp>
@@ -22,6 +23,9 @@
 #else
 #include <tt-metalium/allocator.hpp>
 #endif
+#include <tt-metalium/experimental/device.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+
 #include "device/amm_hw.hpp"
 #include "device/arg_tables.hpp"
 #include "die_contour.hpp"
@@ -166,6 +170,52 @@ std::vector<float> pair_columns(const std::vector<float>& g, const std::vector<f
     return out;
 }
 
+// HRV: the true physical NoC0 column of each logical column of the planner's die (the mesh's first device), from
+// tt-metal's harvest-aware hop distances: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
+// to (x, 0) are (phys(x) - phys(0)) mod 17. Tensix columns are 1-7 and 10-16 (0 and 9: DRAM, 8: L2CPU / ARC), so the
+// offsets fix phys(0) once every column must be a Tensix column and the columns ascend; when more than one phys(0)
+// fits, the one whose west count equals tt-metal's east DRAM anchor (the logical x of its first east worker). Empty
+// when the API is not available or no single answer exists: the model then infers from the anchor (as before).
+static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t gx, std::optional<uint32_t> east_anchor) {
+    namespace ed = tt::tt_metal::experimental::Device;
+    std::vector<int> d(gx, 0);
+    try {
+        const auto first = distributed::MeshCoordinate::zero_coordinate(device->shape().dims());
+        for (uint32_t x = 1; x < gx; ++x) {
+            d[x] = int(ed::get_worker_noc_hop_distance(device, first, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0));
+        }
+    } catch (const std::exception&) {
+        return {};
+    }
+    auto tensix = [](int c) { return (c >= 1 && c <= 7) || (c >= 10 && c <= 16); };
+    std::vector<std::vector<int>> fits;
+    for (int p0 = 1; p0 <= 16; ++p0) {
+        if (!tensix(p0)) {
+            continue;
+        }
+        std::vector<int> px;
+        bool ok = true;
+        for (uint32_t x = 0; x < gx && ok; ++x) {
+            const int c = (p0 + d[x]) % 17;
+            ok = tensix(c) && (px.empty() || c > px.back());
+            px.push_back(c);
+        }
+        if (ok) {
+            fits.push_back(px);
+        }
+    }
+    if (fits.size() > 1 && east_anchor) {
+        std::vector<std::vector<int>> keep;
+        for (const auto& px : fits) {
+            if (uint32_t(std::count_if(px.begin(), px.end(), [](int c) { return c < 9; })) == *east_anchor) {
+                keep.push_back(px);
+            }
+        }
+        fits = keep;
+    }
+    return fits.size() == 1 ? fits[0] : std::vector<int>{};
+}
+
 void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
     const auto g = device->compute_with_storage_grid_size();
     w.gx = g.x;
@@ -187,6 +237,12 @@ void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
             w.readers.push_back({uint32_t(a.x + j), uint32_t(a.y), b, j});
         }
     }
+    // HRV: the die's true physical columns (the east anchor: banks 4-7's reader column, as cost::east_anchor_of)
+    std::optional<uint32_t> east;
+    if (anchors.size() > 4) {
+        east = uint32_t(anchors[4].x);
+    }
+    w.phys_x = probe_phys_x(device, g.x, east);
 }
 
 std::pair<Tensor, LayoutPtr> prepare_weight(

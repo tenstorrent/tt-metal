@@ -70,6 +70,12 @@ struct WeightLayout {
     bool subdev = false;  // NAT-4: a sub-device view (1D / 2D plans only: BANDS / ROWS / GATHER place by bank anchors)
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
     std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
+    // HRV: the die's true physical NoC0 column of each logical column x (Blackhole harvests whole Tensix columns, so a
+    // logical core (x, y) sits at physical (phys_x[x], y + 2)), probed from the opened device (probe_geometry: tt-metal's
+    // harvest-aware NoC hop distances). The translated coordinates in co hide the harvest. Empty: not probed (an offline
+    // record): the model then infers the columns from the east DRAM anchor (cost::phys_columns). A sub-device view
+    // carries its rectangle's columns.
+    std::vector<int> phys_x;
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major
 
     std::vector<Strip> live() const {  // the computed strips (AutoMatmulWeight.G)

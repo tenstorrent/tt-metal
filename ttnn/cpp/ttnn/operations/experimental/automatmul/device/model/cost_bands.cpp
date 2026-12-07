@@ -101,7 +101,9 @@ std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std:
     return r;
 }
 
-Geometry::Geometry(int east_anchor_, int gx_, int gy_, const std::map<Core, std::array<uint32_t, 4>>& co_) : co(co_) {
+Geometry::Geometry(int east_anchor_, int gx_, int gy_, const std::map<Core, std::array<uint32_t, 4>>& co_,
+                   const std::vector<int>& phys_x_)
+    : co(co_) {
     std::set<uint32_t> xs, ys;
     for (const auto& [c, v] : co) {
         xs.insert(c.first);
@@ -109,7 +111,12 @@ Geometry::Geometry(int east_anchor_, int gx_, int gy_, const std::map<Core, std:
     }
     gx = xs.empty() ? gx_ : std::max<int>(gx_, xs.size());
     gy = ys.empty() ? gy_ : std::max<int>(gy_, ys.size());
-    phys_x = phys_columns(east_anchor_, gx, co);
+    if (int(phys_x_.size()) >= gx) {  // HRV: the probed die (_cost_bands.Geometry phys_x): the anchor follows from it
+        phys_x.assign(phys_x_.begin(), phys_x_.begin() + gx);
+        east_anchor_ = int(std::count_if(phys_x.begin(), phys_x.end(), [](int c) { return c < 9; }));
+    } else {
+        phys_x = phys_columns(east_anchor_, gx, co);
+    }
     east_anchor = east_anchor_;
     for (int x = 0; x < gx; ++x) {
         for (int y = 0; y < gy; ++y) {
@@ -177,7 +184,7 @@ int east_anchor_of(const WeightLayout& w) {
     return best.value_or(6);
 }
 
-Geometry geometry(const WeightLayout& w) { return Geometry(east_anchor_of(w), w.gx, w.gy, w.co); }
+Geometry geometry(const WeightLayout& w) { return Geometry(east_anchor_of(w), w.gx, w.gy, w.co, w.phys_x); }
 
 std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
                                       int noc_w) {

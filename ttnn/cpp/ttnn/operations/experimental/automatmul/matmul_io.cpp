@@ -194,6 +194,9 @@ std::shared_ptr<const prim::WeightLayout> sub_view(const std::shared_ptr<const p
             v->co[{x, y}] = base->co.at({x + x0, y + y0});
         }
     }
+    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV: the rectangle's physical columns
+        v->phys_x.assign(base->phys_x.begin() + x0, base->phys_x.begin() + x1 + 1);
+    }
     v->readers.clear();  // (bank anchors: BANDS / ROWS only, not planned on a sub-device)
     for (const auto& r : base->readers) {
         if (r[0] >= x0 && r[0] <= x1 && r[1] >= y0 && r[1] <= y1) {

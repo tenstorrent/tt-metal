@@ -100,6 +100,9 @@ uint64_t WeightLayout::content_hash() const {
             combine(h, x);
         }
     }
+    for (int x : phys_x) {  // HRV: the die's true physical columns (they move the planner's placement and prices)
+        combine(h, uint64_t(x));
+    }
     for (const auto& r : readers) {
         for (auto x : r) {
             combine(h, x);

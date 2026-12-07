@@ -40,7 +40,10 @@ struct Geometry {
     std::map<Core, XY> phys;
     std::map<XY, Core> inv;  // translated NoC0 (x, y) -> logical core
 
-    Geometry(int east_anchor, int gx, int gy, const std::map<Core, std::array<uint32_t, 4>>& co);
+    // phys_x: the die's true physical column of each logical column (WeightLayout::phys_x, probed); empty: inferred
+    // from east_anchor (phys_columns), as offline records without the field are
+    Geometry(int east_anchor, int gx, int gy, const std::map<Core, std::array<uint32_t, 4>>& co,
+             const std::vector<int>& phys_x = {});
     XY ph(const Core& c) const { return phys.at(c); }
     static int hops0(XY s, XY d);
     static int hops1(XY s, XY d);

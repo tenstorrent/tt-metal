@@ -227,10 +227,13 @@ def geometry(w):
     its probed translated map and its readers' east anchor."""
     g = w.__dict__.get("_geom")
     if g is None:
+        # HRV: the die's true physical columns when the weight carries them (WeightLayout.phys_x, probed in C++ from the
+        # opened device; a parity record's phys_x); else inferred from the east anchor (phys_columns)
+        px = getattr(w, "phys_x", None) or None
         try:
-            g = Geometry(east_anchor_of(w), w.g.x, w.g.y, co=w.co)
+            g = Geometry(east_anchor_of(w), w.g.x, w.g.y, co=w.co, phys_x=px)
         except Exception:  # never fail the planner on an unrecorded die: price on the translated map
-            g = Geometry(None, w.g.x, w.g.y, co=w.co)
+            g = Geometry(None, w.g.x, w.g.y, co=w.co, phys_x=px)
         w.__dict__["_geom"] = g
     return g
 
