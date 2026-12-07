@@ -667,7 +667,8 @@ class MkBuilder:
                       '#include "api/compute/pack.h"', '#include "api/compute/reconfig_data_format.h"',
                       '#include "api/compute/tile_move_copy.h"', '#include "api/compute/eltwise_binary_sfpu.h"',
                       '#include "api/compute/eltwise_unary/eltwise_unary.h"',
-                      '#include "api/compute/sfpu_binary_bcast.h"', '#include "api/compute/cb_api.h"']  # fmt: skip
+                      '#include "api/compute/sfpu_binary_bcast.h"', '#include "api/compute/cb_api.h"',
+                      '#include "models/autoports/qwen_qwen4_35b_a3b/kernels/compat/pin_compute.hpp"']  # fmt: skip
         else:
             lines += ['#include "api/dataflow/dataflow_api.h"']
         headers = ["mk/qmk_common.hpp"]

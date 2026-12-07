@@ -38,6 +38,7 @@
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/compat/pin_compute.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_cbs.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/qsa_common.hpp"
 
