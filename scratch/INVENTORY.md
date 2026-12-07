@@ -23,28 +23,28 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | ttp/t752-continue-745-confirm-the-minimax-h3-sdpa | 57a777682a0b | 68 | main | branch of draft PR 66861 to main; this task changes no PR |
 | ttp/t754-continue-745-confirm-the-minimax-h3-sdpa | fdee1aa99e3e | 76 | main | branch of draft PR 66861 to main; this task changes no PR |
 | ttp/t756-pr-66861-fast-forward-its-branch-to-fix- | fdee1aa99e3e | 76 | main | branch of draft PR 66861 to main; this task changes no PR |
-| ttp/t767-sparse-ring-sdpa-kernel-efficiency-user- | 43c58ec30684 | 113 | c | failed: 2.4% gain, under its minimum |
+| ttp/t767-sparse-ring-sdpa-kernel-efficiency-user- | 43c58ec30684 | 113 | a | on ltx-rt as 5cb1f0c2f2ef (111 of 113 lines held; record of #767 already reads on ltx-rt) |
 | ttp/t772-sol-land | 2de4abecc017 | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t772-sol-on-h3-as-served-user-971-975-dense-s | b3024f6026f4 | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t773-sol-mask-reuse-across-calls-and-steps-or | a4f6de01d8ea | 0 | notes | notes, drivers or marks only: no code to land |
-| ttp/t791-h3-non-attention-step-time-beyond-769-o9 | 6fd88f06fc8b | 827 | c | row-parallel to_out: review #809 failed, no verdict |
+| ttp/t791-h3-non-attention-step-time-beyond-769-o9 | 6fd88f06fc8b | 827 | c | row-parallel to_out: review #809 failed, no verdict; really off ltx-rt: bf45446d3774 (73 lines) and 8fc086b52ca4 (65 lines), the rest landed in other forms |
 | archive/t792-overlap32-packing | 663e216688ca | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t809-land-791-to-out-rp | e3cdf8f2589c | 78 | c | landing try of #791; its review failed |
 | ttp/t809-land-791-to-out-rp-r2 | 33316b3dd06c | 78 | c | landing try of #791; its review failed |
 | ttp/t833-babysit-draft-pr-66703-review-825-s-two- | 1b93111a0417 | 34 | main | branch of draft PR 66703 to main; this task changes no PR |
 | ttp/t834-babysit-draft-pr-66680-current-title-and | 80b3cbcb1f3e | 202 | main | branch of draft PR 66680 to main; this task changes no PR |
-| ttp/t840-sparse-ring-attention-call-device-profil | 43c58ec30684 | 113 | c | study on #767's head 43c58ec30684; no review |
+| ttp/t840-sparse-ring-attention-call-device-profil | 43c58ec30684 | 113 | a | study on #767's head; its code is on ltx-rt as 5cb1f0c2f2ef |
 | archive/t847-sa1-notes | b827c30bccdd | 0 | notes | notes, drivers or marks only: no code to land |
 | ttp/t857-land-769-s-matmul-gains-on-ltx-rt-balanc | f9ea9c0cda55 | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t858-10eros-max-non-attention-matmuls-user-97 | 8e6243ba5e24 | 846 | a | landed as 048cb852138d and 006e48b30d37 |
-| ttp/t865-wip | 790e9c7bbd0d | 102 | c | work-in-progress copy, never reviewed |
+| ttp/t865-wip | 790e9c7bbd0d | 102 | a | work-in-progress draft; #865's reviewed form landed as 2bf2a954ea51 |
 | ttp/t871-land-main-s-66705-faster-pooled-entry-bi | 19957a5968bc | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t871-rowmax-cut | 9d0f210cb201 | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t884-low-res-first-steps-on-by-default-where- | 4449c4257af4 | 115 | a | on ltx-rt under another sha |
-| archive/t900-candidate-with-904-c1 | 6a23d8a3e789 | 317 | c | sparse-ring candidate that did not land; no review pass |
-| archive/t900-measured-head | b662fa9ea97e | 314 | c | sparse-ring candidate that did not land; no review pass |
+| archive/t900-candidate-with-904-c1 | 6a23d8a3e789 | 317 | c | sparse-ring candidate, no review pass; really off ltx-rt: the kept-bits plan read (28 lines) and a 3-line assert, the rest landed (702f3483ef0a) |
+| archive/t900-measured-head | b662fa9ea97e | 314 | c | sparse-ring candidate, no review pass; really off ltx-rt: the kept-bits plan read (28 lines) and a 3-line assert |
 | ttp/t900-10eros-max-sol-at-10-kept-on-10-s-clips- | d4a76091299b | 0 | a | landed through #946 |
-| ttp/t901-sparse-ring-attention-keep-each-layer-s- | 824b7a46bf0f | 489 | c | stopped study (ship-don't-study, message id 1371) |
+| ttp/t901-sparse-ring-attention-keep-each-layer-s- | 824b7a46bf0f | 489 | c | stopped study (ship-don't-study, message id 1371); really off ltx-rt: a99641907335 (309 lines) and 11b30934a98c (27 lines) |
 | ttp/t903-h3-vae-readback-find-and-reuse-the-host- | ea0253eaaa5e | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t906-ref2va-refiner-setup | 2c7b7eb1d588 | 0 | a | every code commit is on ltx-rt (same patch) |
 | ttp/t908-hf-rebased | 6bf3c4b5ed03 | 78 | a | landed through #971 |
@@ -85,7 +85,7 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | ttp/t1007-sol-on-15-s-mystic-clips-rows-against-de | e8c556364e45 | 0 | notes | notes, drivers or marks only: no code to land |
 | archive/t1013-eval-b8512e3204a | b8512e3204a0 | 19 | c | no cell holds on 20 seeds |
 | archive/t1013-unlanded-defaults-6a9cb0b21cf | 6a9cb0b21cf0 | 19 | c | no cell holds on 20 seeds |
-| ttp/t1039-held-v1t-8f-default | 2c43806c270c | 193 | c | held default, no pass |
+| ttp/t1039-held-v1t-8f-default | 2c43806c270c | 193 | c | held default, no pass; really off ltx-rt: the 15-line LCM default only (the sampler landed as 044720054576) |
 | ttp/t1039-lcm-sampler-for-10eros-max-v1-turbo-and- | 90e2f2d0e469 | 202 | a | landed as 0447200545 |
 | ttp/t1046-base-50-step-h3-step-cache-the-6-s-start | 18abdd84a358 | 0 | notes | notes, drivers or marks only: no code to land |
 | ttp/t1046-base-50-step-h3-step-cache-the-6-s-start-land | 2c2dfb95ca8a | 0 | notes | notes, drivers or marks only: no code to land |
@@ -126,7 +126,7 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | archive/t1405-lengths-narrowing | f1bfedcc79a4 | 14 | c | f1bfedcc79a4 (14 lines): ErosMax 8+3 text-only default narrowed to 5, 10, 15 s; held by the coordinator's decision of 05:15 PST 12-06, never reviewed |
 | ttp/t1408-speed-up-the-landing-checks-under-5-0-mi | 0358f3c62f37 | 0 | notes | notes, drivers or marks only: no code to land |
 
-tally: a 51, c 31, d 5, main 13, notes 17 (corrected 23:25 PST 12-06: 4 rows left class c, see the last section)
+tally: a 54, c 28, d 5, main 13, notes 17 (corrected 23:25 PST and again 23:55 PST 12-06, see the last two sections)
 
 ## Finished code tasks whose landing record does not read as on ltx-rt
 
@@ -182,7 +182,7 @@ tally: a 51, c 31, d 5, main 13, notes 17 (corrected 23:25 PST 12-06: 4 rows lef
 | #833 | branch not on ltx-rt | main | branch of draft PR 66703 to main; this task changes no PR |
 | #834 | no commits | main | branch of draft PR 66680 to main; this task changes no PR |
 | #837 | no landing, no branch | notes | notes, drivers or marks only: no code to land |
-| #840 | dropped | c | study on #767's head 43c58ec30684; no review |
+| #840 | abandoned (record names 5cb1f0c2f2ef) | a | study with no code of its own; #767's code it sat on is on ltx-rt as 5cb1f0c2f2ef |
 | #842 | branch not on ltx-rt | main | branch of draft PR 66703 to main; this task changes no PR |
 | #847 | abandoned | notes | notes, drivers or marks only: no code to land |
 | #858 | branch not on ltx-rt | a | landed as 048cb852138d and 006e48b30d37 |
@@ -230,7 +230,7 @@ tally: a 51, c 31, d 5, main 13, notes 17 (corrected 23:25 PST 12-06: 4 rows lef
 | #1369 | abandoned | c | arm A 9c0abb1b68b5 fails R1 on 5 seeds; coordinator 16:34 PST 12-05: nothing of arm A goes to ltx-rt |
 | #1408 | branch not on ltx-rt | notes | notes, drivers or marks only: no code to land |
 
-tally: a 12, c 14, d 16, main 21, notes 34
+tally: a 13, c 13, d 16, main 21, notes 34 (corrected 23:55 PST 12-06: #840 left class c)
 
 ## Records fixed in this task (12-06, 22:50 to 23:10 PST)
 
@@ -276,3 +276,23 @@ ltx-rt as c4776d4f357a and 38401be12e31, landed through #971); 079cd686f16b (#97
 ee7659400135 and was withdrawn on 12-02 by 8b988449e157); 814a22463987 (#1136: landed as 07d96d4d2f21); a21f0b7bbd02
 (#1187: only two draft notes files are off); cbfd1b181c06 (#1385's version before its rebase; the narrower reviewed form
 landed); c9a6bddb721d (#1388: only notes files at the repo root are off).
+
+## Second correction (23:55 PST 12-06), from the commit-by-commit check (scratch/percommit.py)
+
+- ttp/t767 and ttp/t840 (head 43c58ec30684) are class a: the code is on ltx-rt as 5cb1f0c2f2ef (11-28).
+- ttp/t865-wip (790e9c7bbd0d) is class a: a draft of the AdaLN schedule rows that landed as 2bf2a954ea51.
+- Line counts of four class c rows were too high: the table counts every line of the head, most of which landed in
+  other forms. Really off ltx-rt: #791 138 lines (bf45446d3774, 8fc086b52ca4), #900 31 lines, #901 336 lines
+  (a99641907335, 11b30934a98c), #1039 15 lines.
+- The first correction note carries the time 23:25 PST; it was posted at 23:21 PST.
+
+## The coordinator's decisions on class c (23:35 PST 12-06)
+
+- Nothing of class c lands: each item failed its own rule or review, showed no gain, or is study work paused by
+  message id 1371.
+- The one exception named was task #1405 part B (f1bfedcc79a4, 14 lines), to be taken through if the reason for its
+  hold of 05:15 PST 12-06 no longer stood. It still stands (note ROWS part-b, 23:39 PST, scratch/note-part-b.txt):
+  the hold was the coordinator's own decision on the same rows (text alone misses the leaves-flicker line at 4, 6
+  and 8 s by about 0.014 grey levels, has 7 to 22% less fur flicker, same background), no clip was rendered since,
+  and serving sets the prompt key itself on every H3 job, so the tree default changes nothing served. Not committed,
+  not pushed; the coordinator decides.

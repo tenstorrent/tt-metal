@@ -37,3 +37,12 @@ See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`
   rows that had no code off ltx-rt (see its last section). Tally of the 117 refs: a 51, c 31, d 5,
   main 13, notes 17.
 - Posted as `scratch/note-correction.txt`.
+
+## Second correction and part B (23:55 PST 12-06)
+- Three more refs are class a, not c: ttp/t767 and ttp/t840 (code on ltx-rt as 5cb1f0c2f2ef), ttp/t865-wip (landed
+  form 2bf2a954ea51). First table: a 54, c 28. Four class c rows hold fewer lines off ltx-rt than the table said
+  (#791 138, #900 31, #901 336, #1039 15). Details: scratch/INVENTORY.md, last sections; scratch/percommit.py.
+- Coordinator's decision 23:35 PST: nothing of class c lands, except task #1405 part B (f1bfedcc79a4) if its hold
+  no longer stood. It still stands: note ROWS part-b (scratch/note-part-b.txt). No commit, no device job, no push.
+- Nothing landed in this task; no device job ran. The notes branch could not be pushed (leak scan: its git fetch
+  ran past 180 s, twice); it is local, in this worktree.
