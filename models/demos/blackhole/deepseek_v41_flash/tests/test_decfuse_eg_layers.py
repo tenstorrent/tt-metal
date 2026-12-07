@@ -92,7 +92,14 @@ def _real_block(gen, runner):
     from models.tt_transformers.tt.common import preprocess_inputs_prefill
 
     args, B = gen.fd_args, RP.B
-    prompts, _ = load_inputs(RP.PROMPTS, B, instruct=True)
+    # load_inputs makes its context cache dir under the working directory (the model tree is mounted read-only)
+    cwd = os.getcwd()
+    os.makedirs("/tmp/decfuse_real", exist_ok=True)
+    os.chdir("/tmp/decfuse_real")
+    try:
+        prompts, _ = load_inputs(RP.PROMPTS, B, instruct=True)
+    finally:
+        os.chdir(cwd)
     toks, _, pos, _ = preprocess_inputs_prefill(
         prompts[:B], args.tokenizer, [args], instruct=True, max_generated_tokens=64, max_prefill_len=RP.MAX_CTX
     )
