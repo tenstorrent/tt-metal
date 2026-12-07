@@ -27,6 +27,9 @@ ttp occupancy blx04 --step test >/dev/null || { echo "blx04 held by a live strea
 # with `flash`) go first among FastH3's: no submit of this task's while one of them waits in the broker's line.
 fl=$(tt-device-mcp status 40 2>/dev/null | grep -E ' queued +- ' | grep -E -i -c 'flash|t144[456]') || true
 [ "${fl:-0}" = 0 ] || { echo "blx04: $fl job(s) of the HyperFlow Flash tasks wait in line: no submit of task 1431's meanwhile"; exit 75; }
+# Host load: job 620 (load 204 at its start) spent its 570 s on the model load and made no clip; jobs at 69-123 made 7-15.
+ld=$(cut -d. -f1 /proc/loadavg)
+[ "${ld:-0}" -lt 150 ] || { echo "blx04: host load $ld (1 min) is over 150: a job now would make no clip (job 620)"; exit 75; }
 LINT_CAP=$CAP $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" ${NEEDS:+--needs "$NEEDS"} "$TASK" $CMD
 # The FastH3 queue check runs inside the lock (fasth3-blx04-locked-run, correction #1295): chains that start together
 # take the lock one at a time and each sees the jobs the ones before it queued.

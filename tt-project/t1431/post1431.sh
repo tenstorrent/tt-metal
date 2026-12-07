@@ -71,6 +71,8 @@ if [ "$L" = v1ts ]; then
       echo "POST1431 $L scene: failed ($(tail -1 "$T/scene-ErosMax-small.log" | cut -c1-200))"
     echo "POST1431 $L: near-copy count -> $T/rows-copies-ErosMax-motion-small.txt; scene rows (B6 in the B1 column) -> $T/rows-motion-$L.txt"
   fi
+  # saturation rows of message id 3815 (every ErosMax clip under clips/, B6 with them): rows-sat-ErosMax.txt
+  "$PY" -I "$D/sat1431.py" > "$T/sat-ErosMax.log" 2>&1 || echo "POST1431 $L saturation: failed ($(tail -1 "$T/sat-ErosMax.log" | cut -c1-200))"
 fi
 ttp progress report result --key "post-$L-$n" "task 1431 post step $L: $n clips measured, table $T/rows-$M.txt" > /dev/null 2>&1 || true
 exit 0
