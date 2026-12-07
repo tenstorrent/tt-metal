@@ -343,6 +343,11 @@ void init_unary_sfpu_operation_quasar()
         // What SFPU_UNARY_INIT(<op>) expands to in the Compute API's *_tile_init, so the bare init's dispatch to isinf_isnan_init is what runs.
         ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>();
     }
+    else if constexpr (OPERATION == SfpuType::sigmoid || OPERATION == SfpuType::silu)
+    {
+        // What SFPU_UNARY_INIT(<op>) expands to in the Compute API's *_tile_init, so the bare init's dispatch to sigmoid_silu_addr_mod_init is what runs.
+        ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>();
+    }
     else if constexpr (OPERATION == SfpuType::typecast)
     {
         init_typecast();

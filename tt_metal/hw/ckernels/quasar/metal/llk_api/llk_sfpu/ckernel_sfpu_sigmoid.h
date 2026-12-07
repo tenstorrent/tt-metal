@@ -22,10 +22,50 @@ namespace sfpu {
 // `_calculate_sigmoid_group_` (`calculate_sigmoid` / `_calculate_sigmoid_`, up to four row pairs interleaved) and
 // `_calculate_silu_group_` (ckernel_sfpu_silu.h, inlined into silu); keep their op sequences in sync.
 
+#ifndef DISABLE_SFPLOADMACRO
+// Sequence 0 of every pair: SFPLOADMACRO loads x into VD, then the MAD slot runs VD = -1*x (delay 0) and the SIMPLE slot
+// VD = EXP(VD) (delay 2); an op with delay d issues d+1 cycles after its load. Programmed by sigmoid_silu_addr_mod_init.
+constexpr std::uint32_t SIGMOID_MACRO_SEQ_ID = 0;
+// Group of 4 macros: the last MAD slot fires in cycle 4, so the first thread SFPADD waits one slot.
+constexpr int SIGMOID_MACRO_PAD = 1;
+#endif
+
 // Stage-ordered group of N row-pairs, pair j on LREG(2j)/LREG(2j+1); same sigmoid ops as _calculate_silu_group_.
 template <int N>
 inline void _calculate_sigmoid_group_() {
     static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
+#ifndef DISABLE_SFPLOADMACRO
+    // Pair j: the macro leaves exp(-x) in LREG(j); the sum goes to LREG(4+j), the result back to LREG(j).
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPLOADMACRO(
+            SIGMOID_MACRO_SEQ_ID,
+            j,
+            p_sfpu::sfpmem::DEFAULT,
+            ADDR_MOD_7,
+            0 /*done*/,
+            (j * ckernel::math::SFP_ROWS) >> 1,
+            0);
+    }
+    // No thread MAD/SIMPLE op while a macro slot fires: pair 0's EXP issues in cycle 3, the last macro's MAD in cycle N.
+#pragma GCC unroll 4
+    for (int j = N; j < 4 + (N == 4 ? SIGMOID_MACRO_PAD : 0); j++) {
+        TTI_SFPNOP(0, 0, 0);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0 + j, p_sfpu::LCONST_1, p_sfpu::LREG4 + j, 0 /*instr_mod1*/);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(p_sfpu::LREG4 + j, p_sfpu::LREG0 + j, p_sfpnonlinear::RECIP_MODE);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPSTORE(p_sfpu::LREG0 + j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
+    }
+    ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
+#else
 #pragma GCC unroll 4
     for (int j = 0; j < N; j++) {
         TT_SFPLOAD(p_sfpu::LREG0 + 2 * j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
@@ -51,6 +91,7 @@ inline void _calculate_sigmoid_group_() {
         TT_SFPSTORE(p_sfpu::LREG0 + 2 * j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
     }
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
+#endif
 }
 
 template <int ITERATIONS = SFPU_ITERATIONS>
@@ -91,6 +132,25 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
     }
 
     return result;
+}
+
+// Programs the SFPLOADMACRO sequence the sigmoid and silu group bodies use. Run by the bare
+// llk_math_eltwise_unary_sfpu_init<sigmoid|silu>(), the route sigmoid_tile_init/silu_tile_init take.
+inline void sigmoid_silu_addr_mod_init() {
+#ifndef DISABLE_SFPLOADMACRO
+    // Template 4 = EXP (VC = VD), template 5 = MAD -1*x+0 (VB = VD, bit 7 of the slot byte).
+    TTI_SFPNONLINEAR(p_sfpu::LREG0 /*VC = VD*/, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpnonlinear::EXP_MODE);
+    TTI_SFPMAD(p_sfpu::LCONST_neg1, p_sfpu::LREG0 /*VB = VD*/, p_sfpu::LCONST_0, p_sfpu::MACRO_CAPTURE_INSTR5, 0);
+    constexpr std::uint32_t simple_bits = (2 << 3) | 4;
+    constexpr std::uint32_t mad_bits = 0x80 | (0 << 3) | 5;
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);
+    TTI_SFPCONFIG(0, p_sfpconfig::MACRO_SEQ0 + SIGMOID_MACRO_SEQ_ID, 0);
+    TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
+    // [9:8] WaitForElapsedInstructions, so a stall cannot let a later macro overtake an earlier one.
+    TTI_SFPCONFIG((0x3 << 4) | (0x3 << 8), p_sfpconfig::MACRO_CTRL, 1);
+    TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
+#endif
 }
 
 template <bool APPROXIMATION_MODE>

@@ -19,6 +19,7 @@ void heaviside_init();
 void i0_init();
 void isinf_isnan_init();
 void power_init();
+void sigmoid_silu_addr_mod_init();
 void softcap_init();
 void threshold_init();
 void tiled_prod_init();
@@ -60,6 +61,9 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         // calculate_unary_power_iterative advances Dest through the ADDR_MOD_6 power_init programs
         // (power_iterative_tile_init reaches it here; power_tile_init passes its own init).
         sfpu::power_init();
+    } else if constexpr (sfpu_op == SfpuType::sigmoid || sfpu_op == SfpuType::silu) {
+        // The sigmoid / silu group bodies issue the SFPLOADMACRO sequence this init programs.
+        sfpu::sigmoid_silu_addr_mod_init();
     } else if constexpr (sfpu_op == SfpuType::softcap) {
         sfpu::softcap_init();
     } else if constexpr (sfpu_op == SfpuType::threshold) {
