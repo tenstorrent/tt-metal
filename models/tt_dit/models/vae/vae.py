@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 import torch
@@ -28,6 +28,41 @@ from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import ALIGNMENT, aligned_channels, get_conv3d_config
 from models.tt_dit.utils.substate import rename_substate
+
+
+@dataclass
+class VaeKeyPadding:
+    """The extension of a flat attention's q, k and v, [1, 1, H * W, TILE_SIZE] each, that keeps padding
+    tokens out as keys: q gets ones, k a bias of ``PADDING_KEY_BIAS`` per column at a padding token and zero
+    elsewhere, v zeros. A padding key then scores ``TILE_SIZE * PADDING_KEY_BIAS / sqrt(channels)`` lower
+    than it would, and its softmax weight is zero; a real key scores as before."""
+
+    query: ttnn.Tensor
+    key: ttnn.Tensor
+    value: ttnn.Tensor
+
+
+@dataclass
+class VaePadding:
+    """Zero padding at the bottom and right of an image beyond its real extent, for one call.
+
+    ``masks`` maps the local (H, W) of an activation to its [1, H, W, 1] mask, one where the pixel is real
+    and zero in the padding; ``zero_padding`` applies it before every conv and norm, so a conv reads zeros past
+    the real edge and a norm sums zeros. ``padded_to_real_ratio``, the padded / real pixel count of every
+    level, keeps the zeros out of the group norm statistics. ``keys`` maps the full (H, W) of an attention to
+    its ``VaeKeyPadding``. Both empty for an image without padding.
+    """
+
+    masks: dict[tuple[int, int], ttnn.Tensor]
+    keys: dict[tuple[int, int], VaeKeyPadding]
+    padded_to_real_ratio: float
+
+    def deallocate(self) -> None:
+        for mask in self.masks.values():
+            ttnn.deallocate(mask)
+        for keys in self.keys.values():
+            for t in (keys.query, keys.key, keys.value):
+                ttnn.deallocate(t)
 
 
 @dataclass
@@ -59,6 +94,14 @@ class VaeContext:
     # conv3d blockings of this model, looked up before the shared tables: (h_factor, w_factor, C_in, C_out,
     # kernel) -> (C_in_block, C_out_block, T_out_block, H_out_block, W_out_block), with each device's channels.
     conv3d_blockings: Mapping[tuple, tuple[int, int, int, int, int]] = field(default_factory=dict)
+    # conv3d only: every conv also holds its kernel with rows and columns swapped, so the transpose of an image
+    # runs the same programs: conv(xᵀ, kᵀ) = conv(x, k)ᵀ. ``transposed`` selects that kernel at call time.
+    transposable: bool = False
+    transposed: bool = False
+    # The zero padding of the current call, read at call time (see ``build_padding``).
+    padding: VaePadding | None = None
+    # Each device's position along a mesh axis, by axis, for the padding masks; built on first use.
+    mesh_positions: dict[int, ttnn.Tensor] | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +138,102 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     if ctx.w_factor > 1:
         x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True)
     return x
+
+
+# A padding key's bias per extension column; with TILE_SIZE columns and at most 1024 channels its scaled score
+# is at least 1000 lower than a real key's, so its softmax weight underflows to zero.
+PADDING_KEY_BIAS = -1000.0
+
+
+def zero_padding(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
+    """``x`` [N, H, W, C] with the padding of ``ctx.padding`` set to zero; ``x`` itself without padding."""
+    if ctx.padding is None:
+        return x
+    mask = ctx.padding.masks.get((x.shape[1], x.shape[2]))
+    return x if mask is None else ttnn.multiply(x, mask)
+
+
+def _mesh_positions(ctx: VaeContext, mesh_axis: int) -> ttnn.Tensor:
+    """[1, 1, 1, 1] float32 holding each device's position along ``mesh_axis``, uploaded once per context."""
+    if ctx.mesh_positions is None:
+        ctx.mesh_positions = {}
+    if mesh_axis not in ctx.mesh_positions:
+        factor = ctx.device.shape[mesh_axis]
+        ctx.mesh_positions[mesh_axis] = tensor.from_torch(
+            torch.arange(factor, dtype=torch.float32).reshape(1, factor, 1, 1),
+            device=ctx.device,
+            dtype=ttnn.float32,
+            mesh_axes=[None, mesh_axis, None, None],
+        )
+    return ctx.mesh_positions[mesh_axis]
+
+
+def _real_indices(ctx: VaeContext, size: int, real: int, *, dim: int, mesh_axis: int | None) -> ttnn.Tensor:
+    """[1, size, 1, 1] (``dim`` 1) or [1, 1, size, 1] (``dim`` 2) bfloat16, one at the first ``real`` global
+    indices and zero after them, the local part of ``size`` split over ``mesh_axis``. Built on the device from
+    an index count, so nothing is uploaded per call and ``real`` is a runtime scalar of the compare."""
+    factor = ctx.device.shape[mesh_axis] if mesh_axis is not None else 1
+    local = size // factor
+    shape = [1, 1, 1, 1]
+    shape[dim] = local
+    index = ttnn.cumsum(tensor.full(shape, 1.0, dtype=ttnn.float32, device=ctx.device), dim)
+    if factor > 1:
+        index = ttnn.add(index, ttnn.multiply(_mesh_positions(ctx, mesh_axis), float(local)))
+    # index counts from 1, so an index i is real when i <= real.
+    return ttnn.typecast(ttnn.le(index, float(real)), ttnn.bfloat16)
+
+
+def _real_mask(
+    ctx: VaeContext, height: int, width: int, real_height: int, real_width: int, *, split: bool
+) -> ttnn.Tensor:
+    """[1, H, W, 1] bfloat16, one on the real pixels; local to each device's split when ``split``."""
+    h_axis = ctx.h_mesh_axis if split and ctx.h_factor > 1 else None
+    w_axis = ctx.w_mesh_axis if split and ctx.w_factor > 1 else None
+    rows = _real_indices(ctx, height, real_height, dim=1, mesh_axis=h_axis)
+    cols = _real_indices(ctx, width, real_width, dim=2, mesh_axis=w_axis)
+    mask = ttnn.multiply(rows, cols)
+    ttnn.deallocate(rows)
+    ttnn.deallocate(cols)
+    return mask
+
+
+def build_padding(
+    ctx: VaeContext,
+    *,
+    height: int,
+    width: int,
+    real_height: int,
+    real_width: int,
+    scales: Sequence[int],
+    attention_scales: Sequence[int],
+    mask_always: bool = False,
+) -> VaePadding:
+    """The ``VaePadding`` of an input of ``height`` x ``width`` pixels whose top-left ``real_height`` x
+    ``real_width`` are real, at every resolution ``scales`` times the input's, and the attention key padding at
+    ``attention_scales``. Without padding, ``mask_always`` still builds them, as a warm-up must; otherwise an
+    image without padding runs the same ops as with no ``VaePadding``."""
+    assert 0 < real_height <= height and 0 < real_width <= width
+    masks = {}
+    keys = {}
+    if (real_height, real_width) == (height, width) and not mask_always:
+        return VaePadding(masks=masks, keys=keys, padded_to_real_ratio=1.0)
+    for s in scales:
+        local = (height * s // ctx.h_factor, width * s // ctx.w_factor)
+        masks[local] = _real_mask(ctx, height * s, width * s, real_height * s, real_width * s, split=True)
+    for s in attention_scales:
+        h, w = height * s, width * s
+        mask = _real_mask(ctx, h, w, real_height * s, real_width * s, split=False)
+        columns = tensor.full([1, 1, 1, ttnn.TILE_SIZE], 1.0, device=ctx.device)
+        bias = ttnn.multiply(ttnn.multiply(ttnn.subtract(mask, 1.0), -PADDING_KEY_BIAS), columns)
+        ttnn.deallocate(mask)
+        ttnn.deallocate(columns)
+        key = ttnn.reshape(bias, [1, 1, h * w, ttnn.TILE_SIZE])
+        keys[(h, w)] = VaeKeyPadding(
+            query=tensor.full([1, 1, h * w, ttnn.TILE_SIZE], 1.0, device=ctx.device),
+            key=key,
+            value=tensor.full([1, 1, h * w, ttnn.TILE_SIZE], 0.0, device=ctx.device),
+        )
+    return VaePadding(masks=masks, keys=keys, padded_to_real_ratio=(height * width) / (real_height * real_width))
 
 
 def _partition_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
@@ -240,6 +379,7 @@ class _VaeConv2dConv3d(Module):
         self._kernel_3d = (1, kernel_size, kernel_size)
         self._stride_3d = (1, stride, stride)
         self._ctx = ctx
+        self._transposable = ctx.transposable and kernel_size > 1
 
         # The weight is prepared for the C_in_block of this blocking; others must keep it.
         self.conv_config = self._lookup_conv_config(ctx.h_factor, ctx.w_factor)
@@ -252,6 +392,13 @@ class _VaeConv2dConv3d(Module):
             device=ctx.device,
             pad_value=0,
         )
+        if self._transposable:
+            self.weight_t = Parameter(
+                total_shape=[in_mesh_axis_size * d, out_channels],
+                mesh_axes=[in_mesh_axis, out_mesh_axis],
+                device=ctx.device,
+                pad_value=0,
+            )
         # Under input-channel TP every device adds its bias to a partial sum, so only the first holds it.
         self.bias = Parameter(
             total_shape=[in_mesh_axis_size, out_channels],
@@ -316,12 +463,14 @@ class _VaeConv2dConv3d(Module):
             if w.dim() == 2:
                 w = w.reshape(w.shape[0], w.shape[1], 1, 1)
             w = torch.nn.functional.pad(w, (0, 0, 0, 0, 0, self._aligned_in_channels - w.shape[1]))
-            state["weight"] = torch.cat(
-                [
-                    _prepare_conv3d_weight(shard, c_in_block=self.conv_config.C_in_block)
-                    for shard in w.chunk(self._in_mesh_axis_size, dim=1)
-                ]
-            )
+            kernels = {"weight": w, "weight_t": w.transpose(2, 3)} if self._transposable else {"weight": w}
+            for name, kernel in kernels.items():
+                state[name] = torch.cat(
+                    [
+                        _prepare_conv3d_weight(shard, c_in_block=self.conv_config.C_in_block)
+                        for shard in kernel.chunk(self._in_mesh_axis_size, dim=1)
+                    ]
+                )
         if "bias" in state:
             bias = state["bias"].reshape(1, -1)
             state["bias"] = torch.cat([bias, bias.new_zeros(self._in_mesh_axis_size - 1, bias.shape[1])])
@@ -348,9 +497,10 @@ class _VaeConv2dConv3d(Module):
         n, h, w, c = x.shape
         x = ttnn.reshape(x, (n, 1, h, w, c))
 
+        weight = self.weight_t if self._transposable and self._ctx.transposed else self.weight
         x = ttnn.experimental.conv3d(
             input_tensor=x,
-            weight_tensor=self.weight.data,
+            weight_tensor=weight.data,
             bias_tensor=self.bias.data,
             device=self._ctx.device,
             config=self._conv_config(),
@@ -509,9 +659,11 @@ class VaeUpsampler(Module):
     def __init__(self, *, in_channels: int, out_channels: int, ctx: VaeContext) -> None:
         super().__init__()
         self.conv = VaeConv2d(in_channels, out_channels, kernel_size=3, padding=1, ctx=ctx)
+        self._ctx = ctx
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        x = tensor.upsample(x, scale_factor=2)
+        # The padding of the upsampled image is the upsampled padding, zero as well.
+        x = tensor.upsample(zero_padding(self._ctx, x), scale_factor=2)
         return self.conv.forward(x)
 
 
@@ -535,19 +687,22 @@ class VaeResnetBlock(Module):
             if in_channels != out_channels
             else None
         )
+        self._ctx = ctx
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "conv_shortcut.weight" in state:
             state["conv_shortcut.weight"] = state["conv_shortcut.weight"].squeeze(2, 3)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        h = x
+        """With ``ctx.padding``, the padding is zero in what each norm and conv reads, not in the output."""
+        ctx = self._ctx
+        h = zero_padding(ctx, x)
 
         h = self.norm1.forward(h)
-        h = self.conv1.forward(h)
+        h = self.conv1.forward(zero_padding(ctx, h))
 
-        h = self.norm2.forward(h)
-        h = self.conv2.forward(h)
+        h = self.norm2.forward(zero_padding(ctx, h))
+        h = self.conv2.forward(zero_padding(ctx, h))
 
         if self.conv_shortcut is not None:
             x = self.conv_shortcut.forward(x, use_persistent_buffer=False)
@@ -584,10 +739,9 @@ class VaeAttention(Module):
 
         linear_args = dict(mesh_axis=ctx.tp_axis, mesh_device=ctx.device, ccl_manager=ctx.ccl_manager)
 
-        # Norm runs on the AG'd full-spatial tensor inside forward(), so the inner norm should NOT
-        # AG/partition again. Bypass the _VaeSpatialGroupNorm wrap by handing _norm a TP-only ctx.
-        norm_ctx = replace(ctx, h_factor=1, w_factor=1, h_mesh_axis=None, w_mesh_axis=None)
-        self.norm = _norm(norm, num_channels=num_channels, ctx=norm_ctx)
+        # The norm runs on the local spatial shard before the H+W all-gather, so a group norm takes the fused
+        # distributed path like the other VAE norms.
+        self.norm = _norm(norm, num_channels=num_channels, ctx=ctx)
         # Fused QKV: one ColParallelLinear with chunks=3 replaces three RowParallelLinear+RS+AG
         # round-trips. Each output is fractured on out_dim (channels) and gets AG'd before SDPA.
         self.to_qkv = ColParallelLinear(num_channels, 3 * num_channels, chunks=3, **linear_args)
@@ -670,7 +824,10 @@ class VaeAttention(Module):
         return qkv.squeeze(-1) if is_1d else qkv
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """With ``ctx.padding``, the padding is zero in the norm's input and left out as keys (``VaeKeyPadding``)."""
         identity = x  # [N, H/h, W/w, C/tp] when SP+TP active; identity captured pre-AG
+
+        x = self.norm.forward(zero_padding(self._ctx, x))
 
         # SDPA over the full spatial extent → AG H+W once (no-op when SP inactive).
         x = _all_gather_hw(self._ctx, x)
@@ -679,8 +836,6 @@ class VaeAttention(Module):
 
         # convert to 1d sequence and insert head dimension; there is only one head
         x = x.reshape([n, 1, h * w, -1])
-
-        x = self.norm.forward(x)
 
         # ColParallelLinear expects replicated input on K. AG manually here (rather than
         # passing parallel_config and letting the linear gather) because on Ring topology
@@ -725,14 +880,27 @@ class VaeAttention(Module):
                     exp_approx_mode=program_config.exp_approx_mode,
                 )
 
+        key_padding = None if self._ctx.padding is None else self._ctx.padding.keys.get((h, w))
+        channels = q.shape[-1]
+        scale = None
+        if key_padding is not None:
+            assert not local, "key padding needs the full query"
+            q = ttnn.concat([q, key_padding.query], dim=-1)
+            k = ttnn.concat([k, key_padding.key], dim=-1)
+            v = ttnn.concat([v, key_padding.value], dim=-1)
+            scale = 1.0 / math.sqrt(channels)
+
         x = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
             v,
             is_causal=False,
+            scale=scale,
             program_config=program_config,
             compute_kernel_config=self._sdpa_compute_kernel_config,
         )
+        if key_padding is not None:
+            x = x[:, :, :, :channels]
 
         if local:
             if tp_split:
@@ -930,13 +1098,13 @@ class _VaeSpatialGroupNorm(Module):
             assert self._ctx.ccl_manager is not None
             x = self._ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=self._ctx.w_mesh_axis, use_hyperparams=True)
 
+        ratio = 1.0 if self._ctx.padding is None else self._ctx.padding.padded_to_real_ratio
         # With no split every chip holds the same activation; the fused op merges identical stats exactly.
         if x.shape[1] * x.shape[2] % ttnn.TILE_SIZE == 0:
-            x = self.inner.forward(x, compute_kernel_config=self._compute_kernel_config)
-        elif split:
-            x = self._forward_gathered(x)
+            x = self.inner.forward(x, compute_kernel_config=self._compute_kernel_config, padded_to_real_ratio=ratio)
         else:
-            x = self._masked_group_norm(x)
+            assert ratio == 1.0, "padded_to_real_ratio needs the fused group norm (whole tiles per device)"
+            x = self._forward_gathered(x) if split else self._masked_group_norm(x)
 
         if gather_w:
             original_layout = x.layout

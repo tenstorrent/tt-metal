@@ -26,7 +26,9 @@ from .vae import (
     VaeUpBlock,
     _all_gather_hw,
     _norm,
+    build_padding,
     fold_quant_conv_mean,
+    zero_padding,
 )
 
 if TYPE_CHECKING:
@@ -59,6 +61,10 @@ class Flux2VaeDecoder(Module):
     ``parallel_config`` and ``wide_context`` the same with H and W swapped; ``use_context`` copies
     the spatial fields of either into the shared context, and every block reads them at call time.
     The caller picks one per decode, e.g. to shard whichever side of the image divides evenly.
+
+    ``set_padding`` makes a decode leave zero padding at the bottom and right of its latent out of the math
+    (see ``VaePadding``); with ``transposable`` (conv3d), ``use_transposed_kernels`` decodes a transposed
+    latent with the programs of the untransposed shape.
     """
 
     _PATCH_SIZE = 2
@@ -75,8 +81,13 @@ class Flux2VaeDecoder(Module):
         ccl_manager: CCLManager | None,
         use_conv3d: bool = False,
         local_query_attention: bool = False,
+        transposable: bool = False,
     ) -> None:
         super().__init__()
+
+        if transposable and not use_conv3d:
+            msg = "transposable needs use_conv3d"
+            raise ValueError(msg)
 
         ctx = VaeContext(
             tp_axis=parallel_config.tp_parallel.mesh_axis if parallel_config.tp_parallel is not None else None,
@@ -88,6 +99,7 @@ class Flux2VaeDecoder(Module):
             w_factor=parallel_config.w_parallel.factor if parallel_config.w_parallel is not None else 1,
             use_conv3d=use_conv3d,
             local_query_attention=local_query_attention,
+            transposable=transposable,
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -163,6 +175,40 @@ class Flux2VaeDecoder(Module):
         """
         _use_spatial(self._ctx, preset)
 
+    def use_transposed_kernels(self, transposed: bool) -> None:
+        """Run later calls with every conv kernel's rows and columns swapped, for a transposed latent: the
+        output is the transpose of the untransposed latent's. Eager only, like ``use_context``."""
+        assert not transposed or self._ctx.transposable, "the decoder was built without transposable"
+        self._ctx.transposed = transposed
+
+    def set_padding(
+        self, *, height: int, width: int, real_height: int, real_width: int, mask_always: bool = False
+    ) -> None:
+        """Make the next ``forward`` decode a latent of ``height`` x ``width`` pixels whose top-left
+        ``real_height`` x ``real_width`` are real and the rest zero padding, as an unpadded latent of the real
+        size would be decoded; the caller crops. The masks are built on the device for every level from index
+        counts compared against the real size, so no program depends on it. ``mask_always`` masks also without
+        padding, as a warm-up must. Eager only; ``clear_padding`` frees them."""
+        ctx = self._ctx
+        assert ctx.h_factor > 1 or ctx.w_factor > 1, "padding needs the fused group norm of a spatial split"
+        self.clear_padding()
+        num_upsamples = sum(block.upsampler is not None for block in self.up_blocks)
+        ctx.padding = build_padding(
+            ctx,
+            height=height,
+            width=width,
+            real_height=real_height,
+            real_width=real_width,
+            scales=[2**i for i in range(num_upsamples + 1)],
+            attention_scales=[1],
+            mask_always=mask_always,
+        )
+
+    def clear_padding(self) -> None:
+        if self._ctx.padding is not None:
+            self._ctx.padding.deallocate()
+            self._ctx.padding = None
+
     def _inv_normalize(self, z: ttnn.Tensor) -> ttnn.Tensor:
         s = ttnn.sqrt(self.bn_running_var.data + self.bn_eps)
         m = self.bn_running_mean.data
@@ -197,18 +243,18 @@ class Flux2VaeDecoder(Module):
         # Linear) and the SP-aware conv pyramid below.
         z = self.post_quant_conv.forward(z)
 
-        z = self.conv_in.forward(z)
+        z = self.conv_in.forward(zero_padding(self._ctx, z))
         z = self.mid_block.forward(z)
 
         for block in self.up_blocks:
             z = block.forward(z)
 
-        z = self.conv_norm_out.forward(z)
+        z = self.conv_norm_out.forward(zero_padding(self._ctx, z))
 
         if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
             z = self._ctx.ccl_manager.all_gather(z, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
 
-        z = self.conv_out.forward(z)
+        z = self.conv_out.forward(zero_padding(self._ctx, z))
         return _all_gather_hw(self._ctx, z)
 
 
