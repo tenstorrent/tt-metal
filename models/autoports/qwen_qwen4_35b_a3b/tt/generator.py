@@ -36,6 +36,7 @@ from loguru import logger
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import decode_buckets  # noqa: F401  (re-export)
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,18 +64,6 @@ def _pf_opts():
 
 PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
-
-
-def decode_buckets(max_b: int) -> list:
-    """the decode batch buckets of a generator with max_batch_size max_b: QWEN4_DECODE_BUCKETS (comma list of sizes
-    below max_b, e.g. "1" or "1,4"; empty / unset = one bucket, max_b) plus max_b. Each bucket is its own DecodeStack
-    (and trace) over the one DeviceState (doc/SERVING.md 11, doc/AB_buckets.md)"""
-    env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
-    extra = {int(x) for x in env.split(",") if x.strip()} if env else set()
-    bad = [b for b in extra if not 1 <= b < max_b]
-    if bad:
-        raise ValueError(f"QWEN4_DECODE_BUCKETS {sorted(bad)}: each bucket must be in 1..{max_b - 1}")
-    return sorted(extra | {max_b})
 
 
 def _layer_of(name: str) -> int:
@@ -590,6 +579,14 @@ class Qwen4Generator:
                 t0 = time.time()
                 # QWEN4_BUCKET_ENV="K=V,...": build-time switches for the smaller stacks only (e.g. QMK_XP_IDDEAL=1)
                 extra = dict(kv.split("=", 1) for kv in os.environ.get("QWEN4_BUCKET_ENV", "").split(",") if "=" in kv)
+                if os.environ.get("QWEN4_BUCKET_INVARIANT", "1") == "1":
+                    # every row's sums in the order of the B >= 4 stacks (bk_t5: B 1 / 2 / 4 logits bitwise equal to
+                    # B 8's): MoE experts dealt by id (IDDEAL, default for B > 1 only), GR / PLE glue at RB >= 4 and
+                    # 4-row tiny tiles (RB < 4 folds lane groups in another order)
+                    extra.setdefault("QMK_XP_IDDEAL", "1")
+                    if bk < 4:
+                        extra.setdefault("QMK_GLUE_RB_MIN", "4")
+                        extra.setdefault("QMK_TINY_MIN", "4")
                 if xl and bk <= 8:
                     extra.setdefault("QMK_GR_XL", "1")
                 env_old = {k: os.environ.get(k) for k in extra}
@@ -1242,7 +1239,8 @@ class Qwen4Generator:
         self.idle_at = {i: self.idle_at[j] for i, j in enumerate(remap) if j in self.idle_at}
         if self.ple_slot:
             self.ple_slot = {i: self.ple_slot[j] for i, j in enumerate(remap) if j in self.ple_slot} | {
-                s_: v for s_, v in self.ple_slot.items() if s_ >= n}
+                s_: v for s_, v in self.ple_slot.items() if s_ >= n
+            }
         self.timing["remaps"] += 1
         self.timing["state_copy_s"] += time.time() - t0
 
