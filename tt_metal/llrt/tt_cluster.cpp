@@ -558,7 +558,12 @@ void Cluster::set_hal(const tt_metal::Hal* hal) {
     umd::BarrierAddressParams barrier_params;
     barrier_params.tensix_l1_barrier_base =
         hal->get_dev_addr(tt_metal::HalProgrammableCoreType::TENSIX, tt_metal::HalL1MemAddrType::BARRIER);
-    barrier_params.dram_barrier_base = hal->get_dev_addr(tt_metal::HalDramMemAddrType::BARRIER);
+    // The HAL gives the DRAM barrier as a bank offset; like every other DRAM address tt-metal hands to UMD, it is
+    // reached through a DRAM view, so add that view's address offset (0 on architectures whose views start at 0).
+    // UMD takes one DRAM barrier for all chips, so view 0 of the first chip's descriptor stands for all of them.
+    const uint64_t dram_view_offset =
+        this->sdesc_per_chip_.empty() ? 0 : this->sdesc_per_chip_.begin()->second.get_address_offset(0);
+    barrier_params.dram_barrier_base = hal->get_dev_addr(tt_metal::HalDramMemAddrType::BARRIER) + dram_view_offset;
 
     barrier_params.eth_l1_barrier_base =
         hal->get_dev_addr(tt_metal::HalProgrammableCoreType::ACTIVE_ETH, tt_metal::HalL1MemAddrType::BARRIER);
