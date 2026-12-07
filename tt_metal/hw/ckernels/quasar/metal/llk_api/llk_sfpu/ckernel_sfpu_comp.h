@@ -109,11 +109,14 @@ inline constexpr bool _zero_comp_tests_negative_() {
 /**
  * @brief Lanes of @c v that receive the written (non-default) result for COMP_MODE, tested against zero.
  *
+ * Serves the default + predicated store modes of @ref calculate_zero_comp: eqz/nez/ltz/gtez. gtz/ltez
+ * are a lane mask there and never reach this.
+ *
  * Every format has its sign in bit 31, so zero is the two words +0 and -0. The sign modes are integer
  * compares of the raw word, where -0 (0x80000000) is INT32_MIN, below every negative element.
  *
- * gtez/ltez return their strict complement (ltz/gtz) predicate; the loop defaults those lanes' result
- * to 1 and writes 0 here (see @ref _zero_comp_writes_zero_).
+ * gtez returns its strict complement (ltz) predicate; the loop defaults those lanes' result to 1 and
+ * writes 0 here (see @ref _zero_comp_writes_zero_).
  *
  * @note Do NOT use @c abs(vInt) for the magnitude — that is two's-complement abs and leaves
  *       sign-magnitude -0 (0x80000000) unchanged (nonzero), breaking eqz(-0). Clearing the sign bit
@@ -123,7 +126,7 @@ inline constexpr bool _zero_comp_tests_negative_() {
  *       tt-metal#55273 tracks returning 0 for it.
  *
  * @tparam COMP_MODE: Comparison-to-zero mode, values =
- *         <equal_zero/not_equal_zero/less_than_zero/greater_than_zero/greater_than_equal_zero/less_than_equal_zero>
+ *         <equal_zero/not_equal_zero/less_than_zero/greater_than_equal_zero>
  * @param v: The element's raw word.
  * @param neg_zero: The word 0x80000000 in every lane; read only by the strict-negative modes
  *        (see @ref _zero_comp_tests_negative_).
@@ -132,10 +135,9 @@ template <SfpuType COMP_MODE>
 inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v, [[maybe_unused]] sfpi::vInt neg_zero) {
     static_assert(
         COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
-            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
-            COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
-        "_zero_comp_pred_: COMP_MODE must be one of the six comparison-to-zero SfpuType modes "
-        "(equal_zero/not_equal_zero/less_than_zero/greater_than_zero/less_than_equal_zero/greater_than_equal_zero)");
+            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
+        "_zero_comp_pred_: COMP_MODE must be equal_zero, not_equal_zero, less_than_zero or greater_than_equal_zero "
+        "(greater_than_zero/less_than_equal_zero take the lane-mask path of calculate_zero_comp)");
 
     if constexpr (COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero) {
         // Clear bit 31 (sign) -> magnitude (±0 -> 0) in a single SFPSETSGN; the vInt<->vSMag
@@ -146,12 +148,9 @@ inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v,
         } else {
             return mag != 0;
         }
-    } else if constexpr (_zero_comp_tests_negative_<COMP_MODE>()) {
+    } else {
         // ltz lanes; for gtez the loop defaults 1 and writes 0 here.
         return (v < 0) && (v > neg_zero);
-    } else {
-        // gtz lanes; for ltez the loop defaults 1 and writes 0 here.
-        return v > 0;
     }
 }
 
@@ -159,23 +158,17 @@ inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v,
  * @brief Whether COMP_MODE's loop defaults the result to 1 and writes 0 on its predicate (vs the
  * default 0 / write 1).
  *
- * gtez/ltez are the lane-wise complement of ltz/gtz, so @ref _zero_comp_pred_ returns their strict
- * (ltz/gtz) predicate and the loop inverts the default+write — costing one fewer SFPU op than an
- * explicit OR-combine. ±0 (magnitude 0) is in neither strict set, so it keeps the default 1 (true)
- * for both, matching IEEE.
+ * gtez is the lane-wise complement of ltz, so @ref _zero_comp_pred_ returns the strict (ltz) predicate
+ * and the loop inverts the default+write — costing one fewer SFPU op than an explicit OR-combine.
+ * ±0 (magnitude 0) is not in the strict set, so it keeps the default 1 (true), matching IEEE.
  */
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_writes_zero_() {
-    return COMP_MODE == SfpuType::greater_than_equal_zero || COMP_MODE == SfpuType::less_than_equal_zero;
+    return COMP_MODE == SfpuType::greater_than_equal_zero;
 }
 
 /**
  * @brief Whether COMP_MODE is a single integer compare of the raw word (gtz, and ltez as its complement).
- *
- * Those two take the compare as a lane mask (SFPGT/SFPLE writing all ones or all zeros to an LREG)
- * instead of as a condition for a predicated store: one Dest store per row and no lane-flag state.
- * eqz/nez (a zero test that ignores the sign) and ltz/gtez (two compares, -0 excluded) keep the
- * default + predicated store.
  */
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_is_single_compare_() {
@@ -207,8 +200,9 @@ inline void init_zero_comp() {
  * gtz/ltez are one integer compare, so they take it as a lane mask (all ones or all zeros, see
  * @ref _zero_comp_is_single_compare_), AND it with the bits of 1 and store once.
  *
- * The other modes default each result lane and write the opposite into the lanes matching COMP_MODE
- * (eqz/nez/ltz default 0 and write 1; gtez defaults 1 and writes 0 — see @ref _zero_comp_writes_zero_).
+ * The other modes default each result lane and write the opposite into the lanes of
+ * @ref _zero_comp_pred_ (eqz/nez/ltz default 0 and write 1; gtez defaults 1 and writes 0 — see
+ * @ref _zero_comp_writes_zero_).
  * The default is stored to Dest and the other value stored over it on the predicate's lanes.
  *
  * Either way the result is in FMT's native encoding (see @ref zero_comp_traits), and the last SFPSTORE
@@ -242,34 +236,33 @@ inline void calculate_zero_comp() {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             const sfpi::vInt bits = traits::load();
-            // Same integer compare of the raw word as _zero_comp_pred_; ltez is the complement of gtz,
-            // so -0 (INT32_MIN) reads as <= 0.
+            // Integer compare of the raw word; ltez is the complement of gtz, so -0 (INT32_MIN)
+            // reads as <= 0.
             const sfpi::vUInt lanes =
                 COMP_MODE == SfpuType::greater_than_zero ? sfpi::mask(bits > 0) : sfpi::mask(bits <= 0);
             traits::store(sfpi::as<typename traits::result_t>(lanes & one_bits));
         }
-        return;
-    }
+    } else {
+        // gtez defaults to 1 and writes 0 on its (strict-sign) predicate; eqz/nez/ltz default to 0
+        // and write 1 (see @ref _zero_comp_writes_zero_).
+        constexpr bool writes_zero = _zero_comp_writes_zero_<COMP_MODE>();
 
-    // gtez/ltez default to 1 and write 0 on their (strict-sign) predicate; the other modes default
-    // to 0 and write 1 (see @ref _zero_comp_writes_zero_).
-    constexpr bool writes_zero = _zero_comp_writes_zero_<COMP_MODE>();
+        const typename traits::result_t default_result = writes_zero ? traits::one() : traits::zero();
+        const typename traits::result_t taken_result = writes_zero ? traits::zero() : traits::one();
 
-    const typename traits::result_t default_result = writes_zero ? traits::one() : traits::zero();
-    const typename traits::result_t taken_result = writes_zero ? traits::zero() : traits::one();
-
-    // -0 as a raw word, one SFPLOADI per call; the modes that do not read it leave it at 0, which
-    // emits nothing.
-    const sfpi::vInt neg_zero =
-        _zero_comp_tests_negative_<COMP_MODE>() ? sfpi::as<sfpi::vInt>(sfpi::vFloat(-0.0f)) : sfpi::vInt(0);
+        // -0 as a raw word, one SFPLOADI per call; the modes that do not read it leave it at 0, which
+        // emits nothing.
+        const sfpi::vInt neg_zero =
+            _zero_comp_tests_negative_<COMP_MODE>() ? sfpi::as<sfpi::vInt>(sfpi::vFloat(-0.0f)) : sfpi::vInt(0);
 
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        const sfpi::vInt bits = traits::load();
+        for (int d = 0; d < ITERATIONS; d++) {
+            const sfpi::vInt bits = traits::load();
 
-        traits::template store<false /*INCR*/>(default_result);
-        v_if(_zero_comp_pred_<COMP_MODE>(bits, neg_zero)) { traits::store(taken_result); }
-        v_endif;
+            traits::template store<false /*INCR*/>(default_result);
+            v_if(_zero_comp_pred_<COMP_MODE>(bits, neg_zero)) { traits::store(taken_result); }
+            v_endif;
+        }
     }
 }
 
@@ -342,14 +335,7 @@ inline void _calculate_comp_unary_int_(int scalar) {
 /**
  * @brief 1 in the lanes of the two's-complement Int32 @c x that satisfy COMP_MODE against zero, else 0.
  *
- * Zero is a single word in two's complement, so nothing here needs the default + predicated select of
- * @ref calculate_zero_comp:
- * - gtz/ltez are one integer compare against zero, taken as a lane mask (all ones or all zeros) and
- *   ANDed with 1;
- * - ltz is the sign bit shifted down, gtez its complement;
- * - eqz is ltez without the negative lanes, nez is gtz plus them (sfpi's vInt == compares
- *   sign-magnitude, where INT_MIN reads as -0).
- * Every compare is against zero, so no operand pair can be 2^31 or more apart.
+ * eqz/nez take the sign bit separately because the sfpi vInt == compare reads INT_MIN as sign-magnitude -0.
  *
  * @param x: The element, two's complement.
  * @param one: Integer 1 in every lane; not read by ltz.

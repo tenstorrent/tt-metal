@@ -780,11 +780,6 @@ def prepare_comp_inputs(
         values = (src_A.to(torch.int64) % big) * signs
 
         seeds = [0, 1, -1, big, -big, 2]
-        if input_format == DataFormat.Int32:
-            # Two's complement end to end: both ends of the range, where a compare that subtracts
-            # its operands would overflow.
-            info = torch.iinfo(torch.int32)
-            seeds += [info.min, info.min + 1, info.max]
         flat = values.flatten()
         for i, seed in enumerate(seeds):
             if i < flat.numel():
@@ -1976,6 +1971,10 @@ def run_eltwise_unary_sfpu_quasar(
         spec_B=spec,
     )
 
+    if int32_case is not None and int32_case.plant_int_min:
+        face_size = src_A.numel() // (tile_cnt_A * MAX_NUM_FACES)
+        src_A.view(-1, face_size)[:, len(int32_case.values)] = _INT32_MIN
+
     if is_typecast:
         src_A = _prepare_typecast_input(
             src_A, src_B, formats.input_format, formats.output_format
@@ -2543,10 +2542,13 @@ def test_unary_max_min_scalar_quasar(
 
 
 # Two's-complement Int32 entry points of float ops: negative_tile_int32, relu_tile_int32,
-# relu_min/relu_max_tile_int32 and clamp_tile_int32. The fuser stages Int32 in L1 as sign-magnitude,
-# so their negative inputs and results are only reachable here. Each golden is an exact integer
-# reference, so a wrong compare shows up as a wrong value rather than a tolerance miss.
+# relu_min/relu_max_tile_int32 and clamp_tile_int32, plus the six comparison-to-zero ones
+# ({eqz,nez,ltz,gtz,lez,gez}_tile_int32). The fuser and the comp sweep stage Int32 in L1 as
+# sign-magnitude, so their two's-complement negative inputs and results are only reachable here.
+# Each golden is an exact integer reference, so a wrong compare shows up as a wrong value rather
+# than a tolerance miss.
 _INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
 
 
 @dataclass(frozen=True)
@@ -2558,13 +2560,15 @@ class Int32TwosComplementCase:
     values: tuple
     reference: object
     templates: tuple = ()
+    # StimuliSpec clamps Int32 at INT_MIN + 1, so the runner writes INT_MIN after *values* in each face.
+    plant_int_min: bool = False
 
     def __str__(self) -> str:
         return self.name
 
 
 def _int32_straddle(*centres: int) -> tuple:
-    """Values straddling each centre, plus both ends of int32 (INT_MIN is not stageable)."""
+    """Values straddling each centre, plus both ends of int32 (INT_MIN only via plant_int_min)."""
     offsets = (-1000, -100, -10, -2, -1, 0, 1, 2, 10, 100, 1000)
     candidates = [c + d for c in centres for d in offsets] + [-_INT32_MAX, _INT32_MAX]
     return tuple(sorted({v for v in candidates if -_INT32_MAX <= v <= _INT32_MAX}))
@@ -2582,6 +2586,17 @@ _CLAMP_INT32_BOUNDS = (
     (5, 100000),
     (-_INT32_MAX, _INT32_MAX),
     (10, -10),
+)
+
+
+# INT_MIN is the word a sign-magnitude reader takes for -0: nonzero and negative here.
+_INT32_ZERO_COMP_REFERENCES = (
+    ("eqz", MathOperation.EqualZero, lambda x: int(x == 0)),
+    ("nez", MathOperation.NotEqualZero, lambda x: int(x != 0)),
+    ("ltz", MathOperation.LessThanZero, lambda x: int(x < 0)),
+    ("gtz", MathOperation.GreaterThanZero, lambda x: int(x > 0)),
+    ("lez", MathOperation.LessThanEqualZero, lambda x: int(x <= 0)),
+    ("gez", MathOperation.GreaterThanEqualZero, lambda x: int(x >= 0)),
 )
 
 
@@ -2628,6 +2643,16 @@ def _int32_twos_complement_cases() -> List[Int32TwosComplementCase]:
                 _int32_straddle(lo, hi, 0),
                 lambda x, lo=lo, hi=hi: min(max(x, lo), hi),
                 (SFPU_CLAMP_INT32_BOUNDS(lo, hi),),
+            )
+        )
+    for name, mathop, reference in _INT32_ZERO_COMP_REFERENCES:
+        cases.append(
+            Int32TwosComplementCase(
+                name,
+                mathop,
+                _int32_straddle(0),
+                reference,
+                plant_int_min=True,
             )
         )
     return cases
