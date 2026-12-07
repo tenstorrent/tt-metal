@@ -78,12 +78,13 @@ SENTINEL = 0xFFFFFFFF
 
 # (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
 SCHEDULES = {
-    # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the ring period 10240).
+    # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the ring period 10240) whose
+    # end 11999 is ragged (not a multiple of the 32-row tile): its last tile is part real rows, part padding.
     # Slot 1: a 96-token chunk, then chunks starting mid-slab (rotated layout, partial carry at 96).
     # Slot 1's last chunk (5216, 10336) starts at 5216 mod P and is a full chunk: its second ring copy is clipped.
     # Short windows and top-k are in it too: slot 1's 96-token chunk has every row < W, and every first chunk's rows
     # below index_topk have a short top-k.
-    "two_slots": [(0, 0, 5120), (1, 0, 96), (0, 5120, 10240), (1, 96, 5216), (0, 10240, 12000), (1, 5216, 10336)],
+    "two_slots": [(0, 0, 5120), (1, 0, 96), (0, 5120, 10240), (1, 96, 5216), (0, 10240, 11999), (1, 5216, 10336)],
 }
 FORMATS = list(WINDOW_FORMATS)
 
