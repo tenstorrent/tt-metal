@@ -9,6 +9,8 @@ around it and carries them, in tt-llk layout, under ``tt_llk_harness/llk_home``.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 from pathlib import Path
 
 # A file every harness has; its presence is what tells a root apart from a directory that merely exists.
@@ -19,6 +21,10 @@ _PYTHON_ROOT = Path(__file__).resolve().parents[1]
 _CHECKOUT_ROOT = Path(__file__).resolve().parents[3]
 # tt_llk_harness is installed beside helpers.
 _INSTALLED_ROOT = _PYTHON_ROOT / "tt_llk_harness" / "llk_home"
+
+# The include directories an installed harness compiles with from its own copy, first and last in the search order.
+BUNDLED_HELPERS_INCLUDE = "tests/helpers/include"
+BUNDLED_TOOLS_INCLUDE = "tools/include"
 
 
 def harness_files_root() -> Path:
@@ -43,3 +49,32 @@ def build_helpers_tree(llk_home: Path) -> Path:
     tool runs one harness on two trees), the wheel's own copy when installed."""
     root = harness_files_root() if harness_is_installed() else Path(llk_home)
     return root / "tests" / "helpers"
+
+
+@functools.cache
+def _tree_digest(directory: Path) -> str:
+    """One digest over the names and bytes of the files under ``directory``."""
+    digest = hashlib.sha256()
+    for file in sorted(p for p in directory.rglob("*") if p.is_file()):
+        data = file.read_bytes()
+        digest.update(
+            f"{file.relative_to(directory).as_posix()}\0{len(data)}\0".encode()
+        )
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def bundled_include_ids() -> dict[str, str]:
+    """For an installed harness, each ``-I`` flag of its own headers and what a variant id hashes in its place.
+
+    The flag carries the path of the installation, which is not a compilation input; the
+    id names the directory by its place in the wheel and by its contents, so a consumer
+    in another environment finds a producer's ELFs when the headers are the same.
+    """
+    if not harness_is_installed():
+        return {}
+    root = harness_files_root()
+    return {
+        f"-I{root / relative}": f"-I<harness>/{relative}@{_tree_digest(root / relative)}"
+        for relative in (BUNDLED_HELPERS_INCLUDE, BUNDLED_TOOLS_INCLUDE)
+    }

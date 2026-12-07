@@ -396,6 +396,45 @@ def test_a_checkout_harness_builds_with_the_helpers_of_llk_home(tmp_path, monkey
     assert TestConfig.LINKER_SCRIPTS == helpers / "ld"
 
 
+def _installed_harness(site: Path, monkeypatch, counters: str = "") -> None:
+    """An installed harness under ``site``, with ``INCLUDES`` as ``setup_compilation_options`` orders them."""
+    root = site / "tt_llk_harness/llk_home"
+    for relative, name in (
+        (harness_files.BUNDLED_HELPERS_INCLUDE, "counters.h"),
+        (harness_files.BUNDLED_TOOLS_INCLUDE, "perf_counters/perf.h"),
+    ):
+        header = root / relative / name
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text(counters)
+    monkeypatch.setattr(harness_files, "_CHECKOUT_ROOT", site / "no-checkout")
+    monkeypatch.setattr(harness_files, "_INSTALLED_ROOT", root)
+    monkeypatch.setattr(
+        TestConfig,
+        "INCLUDES",
+        [
+            f"-I{root / harness_files.BUNDLED_HELPERS_INCLUDE}",
+            "-I../common",
+            f"-I{root / harness_files.BUNDLED_TOOLS_INCLUDE}",
+        ],
+    )
+
+
+def test_the_variant_id_does_not_follow_the_installation(
+    isolated_search_dirs, tmp_path, monkeypatch
+):
+    """A consumer in another environment must find the ELFs a producer built with the same wheel."""
+    _installed_harness(tmp_path / "producer", monkeypatch)
+    assert harness_files.harness_is_installed()
+    produced = variant_id()
+
+    _installed_harness(tmp_path / "consumer", monkeypatch)
+    assert variant_id() == produced
+
+    # Another wheel is another build: the id follows the headers, not their path.
+    _installed_harness(tmp_path / "other-wheel", monkeypatch, counters="// changed\n")
+    assert variant_id() != produced
+
+
 @_IN_TREE_REGIMES
 def test_linker_script_dirs_change_the_variant_id(
     isolated_search_dirs, tmp_path, in_tree
