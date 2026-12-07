@@ -692,6 +692,18 @@ ALWI void reduce_init_short_with_dt(uint32_t old_dfb_id, uint32_t input_dfb_id, 
     // Skip packer reconfiguration - it remains valid from initial reduce_init call
 }
 
+// A post_reduce_op that runs an SFPU op (sqrt, recip, ...) leaves the math thread's reduce configuration in a
+// state the next reduce_tile cannot use: on Blackhole the next output tile of a multi-tile REDUCE_ROW comes back
+// all zero. Re-run the math-side reduce init after it so the next output tile reduces correctly. The default NoOp
+// and the SFPU reduce path (which re-inits per output) are unaffected.
+template <PoolType reduce_type, ReduceDim reduce_dim, bool is_sfpu, typename PostReduceOp>
+ALWI void restore_reduce_after_post_op(uint32_t input_dfb_id, uint32_t scaler_dfb_id) {
+    if constexpr (!is_sfpu && !std::is_same_v<PostReduceOp, NoOp>) {
+        MATH((
+            llk_math_reduce_init<reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>(input_dfb_id, scaler_dfb_id)));
+    }
+}
+
 template <typename AccumulateT>
 ALWI constexpr uint32_t get_dst_index(const AccumulateT& accumulate) {
     if constexpr (is_accumulate_v<AccumulateT>) {
@@ -1092,6 +1104,7 @@ ALWI void reduce(
             // Call post-reduce operation on the single accumulated DST register.
             // No-op when PostReduceOp is the default NoOp.
             post_reduce_op(dst_idx);
+            restore_reduce_after_post_op<reduce_type, reduce_dim, is_sfpu, PostReduceOp>(input_dfb_id, scaler_dfb_id);
 
             output_dfb.reserve_back(onetile);
             tile_regs_commit();
@@ -1194,6 +1207,8 @@ ALWI void reduce(
                 // Call post-reduce operation (e.g., recip_tile for softmax)
                 // User's lambda can include reduce_uninit() if needed before custom ops
                 post_reduce_op(dst_idx);
+                restore_reduce_after_post_op<reduce_type, reduce_dim, is_sfpu, PostReduceOp>(
+                    input_dfb_id, scaler_dfb_id);
 
                 output_dfb.reserve_back(onetile);
                 tile_regs_commit();
@@ -1326,6 +1341,8 @@ ALWI void reduce(
                 for (uint32_t i = 0; i < current_chunk; ++i) {
                     post_reduce_op(base_dst + i);
                 }
+                restore_reduce_after_post_op<reduce_type, reduce_dim, is_sfpu, PostReduceOp>(
+                    input_dfb_id, scaler_dfb_id);
 
                 tile_regs_commit();
                 tile_regs_wait();
