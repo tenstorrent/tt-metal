@@ -25,6 +25,13 @@ ap.add_argument("--steps", default=None)
 ap.add_argument("--out", default="prefill_budget.jsonl")
 ap.add_argument("--tag", default="")
 ap.add_argument("--no-stall", action="store_true")
+ap.add_argument(
+    "--switch",
+    type=int,
+    default=0,
+    help="reps of: --switch-conc users decode together (bucket up), then one lone 150-token request",
+)
+ap.add_argument("--switch-conc", type=int, default=4)
 a = ap.parse_args()
 rng = random.Random(1234)
 fo = open(a.out, "a")
@@ -91,8 +98,33 @@ for n, r in zip(lens, reps):
             d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s.get("ms", -1), 1), s.get("ends")) for s in w][:40]
         emit(d)
 
+# bucket switch: after a burst of concurrent users ends, does a lone request pay the decode-bucket switch (park /
+# restore of the other stack) in its TTFT or in its first decode steps? Server log: "decode bucket -> B=..."
+sw = []
+for i in range(a.switch):
+    reset_cache()
+    th = [threading.Thread(target=stream, args=(prompt(150), 64)) for _ in range(a.switch_conc)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    time.sleep(1.0)
+    times = []
+    q0 = time.time()
+    t, _ = stream(prompt(150), 8, times)
+    d = dict(kind="switch", rep=i, conc=a.switch_conc, ttft_s=round(t, 3),
+             tok_gaps_ms=[round(1e3 * (b - x), 1) for x, b in zip(times, times[1:])])  # fmt: skip
+    if a.steps:
+        time.sleep(0.3)
+        st = [json.loads(x) for x in open(a.steps)]
+        w = [s for s in st if q0 - 1.0 < s["t"] < (times[-1] if times else q0 + t) + 0.2]
+        d["steps"] = [(s["kind"], round(s["t"] - q0, 3), round(s.get("ms", -1), 1), s.get("ends")) for s in w][:60]
+    sw.append(t)
+    emit(d)
+
 if a.no_stall:
-    emit(dict(kind="summary", ttft_median_s={n: round(statistics.median(v), 3) for n, v in ttfts.items()}))
+    emit(dict(kind="summary", switch_ttft_s=[round(x, 3) for x in sw],
+              ttft_median_s={n: round(statistics.median(v), 3) for n, v in ttfts.items()}))  # fmt: skip
     raise SystemExit(0)
 # stall: dec users decoding, then one long prompt
 reset_cache()

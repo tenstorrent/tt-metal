@@ -10,6 +10,8 @@ export OUT=/home/ubuntu/bringup/serve_logs/ttft128_${TAG}_$(date -u +%Y%m%dT%H%M
 export MAXSEQS_REAL=${MAXSEQS_REAL:-16} MAX_BATCHED=$N EXTRA_SERVER_ARGS="--max-num-batched-tokens $N"
 export QWEN4_PREFILL_PROFILE=${QWEN4_PREFILL_PROFILE:-1}
 export EVAL_CMD="python $HERE/prefill_budget.py --url http://127.0.0.1:8000 --model Qwen/Qwen4-35B-A3B --tag $TAG \
-  --steps $OUT/steps.jsonl --out $OUT/prefill_budget.jsonl --lens ${TTFT_LENS:-128,150,699} --reps ${TTFT_REPS:-10,10,5} --no-stall"
+  --steps $OUT/steps.jsonl --out $OUT/prefill_budget.jsonl --lens ${TTFT_LENS:-128,150,699} --reps ${TTFT_REPS:-10,10,5} --no-stall --switch ${TTFT_SWITCH:-3}"
+# afterwards: grep "decode bucket ->" $OUT/server.log (the switches and their park / restore ms)
 bash $HERE/serve_run.sh --profile qwen4
 grep -o "QWEN4_PREFILL_PROF .*" $OUT/server.log | tail -12
+grep -o "decode bucket ->.*" $OUT/server.log | tail -12
