@@ -9,6 +9,7 @@
   speed           : streaming TTFT and decode tok/s per user at concurrency 1 and --conc (total tok/s)
 Writes one json line per check to --out (and prints a summary). Exit 1 on any mismatch.
 """
+
 import argparse
 import concurrent.futures as cf
 import json
@@ -67,6 +68,13 @@ def rec(name, ok, **kw):
     print(f"[served_check] {name}: {'PASS' if ok else 'FAIL'} {json.dumps(kw)[:400]}", flush=True)
     if not ok:
         fails.append(name)
+
+
+def rec_limit(name, ok, **kw):
+    """a known limit: reported every run (KNOWN-LIMIT when it does not hold), not a pass and not counted as a failure"""
+    outf.write(json.dumps(dict(check=name, ok=ok, known_limit=True, t=time.time(), **kw)) + "\n")
+    outf.flush()
+    print(f"[served_check] {name}: {'PASS' if ok else 'KNOWN-LIMIT'} {json.dumps(kw)[:400]}", flush=True)
 
 
 def chat(messages, max_tokens, temperature=0.0, seed=None, top_k=None, top_p=None, **extra):
@@ -178,8 +186,12 @@ if "cross" not in skip and args.conc > 8:
     # device-sampled (the served default): coherent across the crossing, twice
     o1, o2 = wave(), wave()
     bad_coh = [i for i in range(len(o1)) if not coherent(o1[i]) or not coherent(o2[i])]
-    rec("cross_bucket_coherent", not bad_coh, incoherent=bad_coh, sample=o1[-1][:200],
-        device_repeat_equal=sum(a == b for a, b in zip(o1, o2)), n=len(o1))  # fmt: skip
+    rec("cross_bucket_coherent", not bad_coh, incoherent=bad_coh, sample=o1[-1][:200])
+    # strict repeat equality (device-sampled): a request that crosses the 8 -> 16 switch under load is not reproducible
+    # run to run (B 16 is not bitwise to B <= 8; fix: RB 16 row invariance with B <= 8). Reported every run, not a pass
+    diff = [i for i in range(len(o1)) if o1[i] != o2[i]]
+    rec_limit("cross_bucket_repeat_equal", not diff, differ=len(diff), n=len(o1), mismatched=diff,
+              note="B 16 not bitwise to B <= 8: crossing requests are not reproducible run to run")  # fmt: skip
     # repeats: the stack a step runs on depends on when the second wave arrives, and the B 16 stack is not bitwise to
     # the B <= 8 ones (top-1 agreement ~98 %, AB_buckets.md), so equal tokens are not expected across the crossing. A's
     # near-tie rule, with each run's own logprobs (top 2: these waves are host-sampled): every pair is equal, or its
@@ -194,8 +206,10 @@ if "cross" not in skip and args.conc > 8:
             continue
         gaps = [(r[k][1][0] - r[k][1][1]) if len(r[k][1]) > 1 else 99.0 for r in (x, y)]
         (ties if max(gaps) < args.near_tie else bad).append(dict(i=i, at=k, tokens=[x[k][0], y[k][0]], gaps=gaps))
-    rec("cross_bucket_repeat_near_tie", not bad, failed=bad, near_ties=ties, n=len(l1),
-        equal=len(l1) - len(bad) - len(ties))  # fmt: skip
+    rec("cross_bucket_repeat_near_tie", not bad, gate="A's near-tie rule (as warm vs cold and bucket down-switches): "
+        f"equal, or top-1/2 gap < {args.near_tie} nat in both runs at the first difference; every miss fails",
+        n=len(l1), equal=len(l1) - len(bad) - len(ties), accepted_near_tie=len(ties), rejected=len(bad),
+        failed=bad, near_ties=ties)  # fmt: skip
 
 # ---- seeds
 if "seeds" not in skip:

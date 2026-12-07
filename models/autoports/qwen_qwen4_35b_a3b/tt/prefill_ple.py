@@ -28,6 +28,15 @@ class _View:
 class PleTableView(_View):
     def __init__(self, pt):
         self.slots, self.offsets, self._t2 = pt.slots, pt.offsets, {}
+        # bfp8 table (tt/mk/ple_stage.py PleTable fmt "bfp8"): slots = codes, exps = block exponents
+        self.bfp8, self.exps = getattr(pt, "bfp8", False), getattr(pt, "exps", [])
+
+    def exps2d(self, j):
+        k = ("e", j)
+        if k not in self._t2:
+            t = self.exps[j]
+            self._t2[k] = ttnn.reshape(t, (t.shape[-2], t.shape[-1]))
+        return self._t2[k]
 
     def local(self, h, rows):
         return rows.long() - int(self.offsets[h])

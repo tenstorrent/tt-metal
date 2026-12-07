@@ -1,4 +1,4 @@
-STATUS: current item: CI on the new image 19dab245412 (MCAST_SAFE hang fix + 262K served): DeepSWE-4 @262K, GPQA-198, benchmarks; 1M via PLE bf8 + fused QSA K/V gather | started at: 2026-12-07T14:25Z | next item: buckets served checks -> default on; PLE bf8 verdict (~15:30Z) + 1@1048576 DRAM; short-prompt TTFT (448 ms in CI vs 308 functional) | decode DRAM util b1 32K: 0.30 (6.52 ms, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
+STATUS: current item: CI on the new image 19dab245412 (MCAST_SAFE hang fix + 262K served): DeepSWE-4 @262K, GPQA-198, benchmarks; 1M via PLE bf8 + fused QSA K/V gather | started at: 2026-12-07T14:25Z | next item: buckets served checks -> default on; PLE bf8 verdict (~15:30Z) + 1@1048576 DRAM; short-prompt TTFT (448 ms in CI vs 308 functional) | decode DRAM utilization (batch 1, context 32768): 0.30 of the DRAM floor, target 0.40 (6.52 ms/step, long1m 12-07) | 1M: 0.24 (9.66 ms/step B=1, traced device, random-key fill, test-only zero PLE table; long1m l1m_dec1m)
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -742,6 +742,14 @@ fixed 03:35Z so run_cost.py can attribute items).
     kind of marks and measured 0.17 ms/step traced, so the traced gain may be several times smaller.
 
 ## Known limits
+- Decode buckets with max_num_seqs > 8 (QWEN4_DECODE_BUCKETS on; not the shipped default, which is one bucket, until
+  the RB 16 fix lands): a request that crosses the 8 -> 16 bucket switch under load is not reproducible run to run
+  (bk_cross16: 9 / 12 staggered greedy outputs differ between repeats, all coherent); the 16-seat server without
+  buckets is. Cause: the B 16 stack is not bitwise to B <= 8 (GR glue NG 32 vs 16, top-1 agreement 97.9 %), and the
+  switch step depends on arrival times. served_check reports it every run when buckets cross 8 -> 16
+  (cross_bucket_repeat_equal, KNOWN-LIMIT) and gates on A's near-tie rule (cross_bucket_repeat_near_tie: FAILS today,
+  0 accepted / 4-5 rejected per run). Fix: RB 16 row invariance with B <= 8, est. 3-5 h (6-10 h if NG 16 does not fit
+  L1), expected B 16 step +0.5-1.5 ms (not measured).
 - Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
   DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
   outlier-driven: every served interval contains its bound, and no paired served - v1 difference is

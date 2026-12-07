@@ -380,7 +380,8 @@ def dram_plan(slots: int = 32, prefill_weights_gb: float | None = None, reserve_
     decode_w = float(
         os.environ.get("QWEN4_DECODE_W_GB", "11.1")
     )  # measured (serve 2026-12-04): 40 layers ~10.0 + head 1.02
-    ple = 10.24
+    # PLE n-gram table per chip: bf16 10.24 GB; bfp8 (QWEN4_PLE_FMT=bfp8, tools/ple_bfp8.py) 136 of 256 B per row
+    ple = 5.44 if os.environ.get("QWEN4_PLE_FMT", "bf16") == "bfp8" else 10.24
     # prefill v0 cache: 36 GB = ~9 GB/chip, of which routed experts ~8.6 (moe_xp 859 MB per layer over 4 chips); with
     # QWEN4_PREFILL_XP_FROM_DECODE=1 prefill uses the decode bank tensors and keeps only ~0.5 GB/chip of its own
     xp_shared = os.environ.get("QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1"

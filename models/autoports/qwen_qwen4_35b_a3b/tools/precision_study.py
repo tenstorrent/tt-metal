@@ -117,6 +117,9 @@ VARIANTS["same"] = dict(only="none", fmt="bf16", head="fp32")
 # PLE n-gram table rows in bf8 (16 values along the 128-dim share an exponent), alone and on top of v1
 VARIANTS["ple_tab8"] = dict(only="none", fmt="bf16", head="fp32", ple_tab="bf8")
 VARIANTS["v1_ple_tab8"] = dict(VARIANTS["dense8_exp8_gr16"], ple_tab="bf8")
+# dtypes study (doc/AB_dtypes.md): GR bf8 with the bf8 table, and bf4 routed experts on top of both
+VARIANTS["v1_ple_tab8_gr8"] = dict(VARIANTS["dense8_exp8_gr8"], ple_tab="bf8")
+VARIANTS["v1_ple_tab8_gr8_exp4"] = dict(VARIANTS["dense8_exp4_gr8"], ple_tab="bf8")
 # v1 with the GDN in_proj (qkvz + a/b) at bf16: the GDN recurrence's sensitivity to in_proj rounding over long prompts
 VARIANTS["v1_gdnin16"] = dict(VARIANTS["dense8_exp8_gr16"], bf16_fine=("gdn_qkvz", "gdn_ab"))
 

@@ -47,8 +47,9 @@ def ensure_caches(mesh):
     t_all = time.time()
     try:
         # 1. PLE n-gram table shards (~39 GB; numpy copy of the checkpoint's table), unless QWEN4_PLE_SOURCE=ckpt
-        # (QWEN4_PLE_SOURCE=ckpt: the decode stage reads the checkpoint's table at load; no copy on disk)
-        if PS.ple_source() == "cache" and not os.path.exists(os.path.join(PS.CACHE, "meta.json")):
+        # (QWEN4_PLE_SOURCE=ckpt: the decode stage reads the checkpoint's table at load; no copy on disk) or
+        # QWEN4_PLE_FMT=bfp8 (encoded from the checkpoint at load unless its own optional cache exists)
+        if PS.FMT == "bf16" and PS.ple_source() == "cache" and not os.path.exists(os.path.join(PS.CACHE, "meta.json")):
             from models.autoports.qwen_qwen4_35b_a3b.tools import ple_table_convert
 
             t0 = time.time()

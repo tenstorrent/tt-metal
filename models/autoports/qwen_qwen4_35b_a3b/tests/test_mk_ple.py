@@ -4,7 +4,8 @@
 the head-sharded DRAM table -> all-gather of the embedding over the fabric -> key / value projections (bf8) -> glue
 (norms, gate, dilated conv with the per-user ring, silu) -> r += PLE out, vs the fp32 goldens (decode_P200_T8
 layer_01.pt, 8 decode steps, conv ring from cache_after_prefill carried on device; B users = the golden user):
-  rows == golden ple.ngram_rows (exact), emb == golden ple.emb (exact, bf16 table), on all chips; value vs golden
+  rows == golden ple.ngram_rows (exact), emb == golden ple.emb (exact, bf16 table; QWEN4_PLE_FMT=bfp8: == its bfp8
+  rounding, tools/blockfloat.quantize_rows16), on all chips; value vs golden
   ple.value, key vs emb @ key_proj.T (pcc); gate vs golden ple.gate; out = r_after - r_in vs golden ple.out (pcc,
   gain); identical on all chips and users; stage end times.
   tools/devjob.sh ple 1800 python models/autoports/qwen_qwen4_35b_a3b/tests/test_mk_ple.py --B 1 8
@@ -22,6 +23,7 @@ import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_gr import set_y, worker_cores, x_landed
 from models.autoports.qwen_qwen4_35b_a3b.tests.test_mk_head import pcc, stage_times
+from models.autoports.qwen_qwen4_35b_a3b.tools.blockfloat import quantize_rows16
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
@@ -182,8 +184,11 @@ def main():
                         print(f"  FAIL t{t} chip {c} rows {r[0].tolist()} vs {g_rows[4 * c : 4 * c + 4].tolist()}")
                         ok = False
                     e = PS.read_emb(pl, B, c)
-                    if not torch.equal(e, gold["ple.emb"][t].expand(B, -1)):
-                        print(f"  FAIL t{t} chip {c} emb: max|err| {float((e - gold['ple.emb'][t]).abs().max())}")
+                    ge = gold["ple.emb"][t]
+                    if table.bfp8:  # the bfp8 table's values: exactly the precision study's emulation
+                        ge = quantize_rows16(ge.reshape(1, -1), 7).reshape(ge.shape)
+                    if not torch.equal(e, ge.expand(B, -1)):
+                        print(f"  FAIL t{t} chip {c} emb: max|err| {float((e - ge).abs().max())}")
                         ok = False
                 if with_gr:
                     xd, _ = x_landed(b, B)

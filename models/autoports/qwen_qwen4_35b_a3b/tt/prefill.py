@@ -839,7 +839,13 @@ class Prefill:
         ctx = carry.ple_ctx if carry.ple_ctx is not None else torch.full((2,), self.cfg.eos, dtype=torch.long)
         rows = M.ngram_ids(self.cfg, ids, ctx, sm)  # [S, 16]
         carry.ple_ctx = torch.cat([ctx, ids.long()])[-2:].clone()
-        if self.ple_dev is not None:
+        if self.ple_dev is not None and getattr(self.ple_dev, "bfp8", False):
+            # bfp8 table: the rows' codes and exponent pages gathered on device (raw bits, row-major), decoded on the
+            # host (tools/ple_bfp8.py, the decode kernel's arithmetic), then uploaded as the host-table path does
+            emb = torch.zeros(Sp, H)
+            emb[:S] = self.ple_rows_bfp8(rows, S)
+            e16 = up_shard(self.mesh, emb.reshape(NCHIP, 1, Sl, H), ttnn.bfloat16)
+        elif self.ple_dev is not None:
             e16 = self.ple_emb_dev(rows, S, Sp)
             emb = None
         else:
@@ -917,6 +923,36 @@ class Prefill:
             rec["gate"] = torch.cat([rows_of(g_, S)[:, :1] for g_ in gates], 1)
             rec["value"] = rows_of(val, S)
         return out
+
+    def ple_rows_bfp8(self, rows, S):
+        """n-gram rows [S, 16] -> [S, 16 * 128] fp32 (bf16 values) from the device's bfp8 table"""
+        import numpy as np
+
+        from models.autoports.qwen_qwen4_35b_a3b.tools import ple_bfp8 as PB
+
+        tab = self.ple_dev
+        hpc = len(tab.slots)
+        out = torch.zeros(S, NCHIP * hpc, 128)
+        Spad = -(-S // 32) * 32
+        for j in range(hpc):
+            idx = torch.zeros(NCHIP, 1, Spad, dtype=torch.int32)
+            for c in range(NCHIP):
+                idx[c, 0, :S] = tab.local(hpc * c + j, rows[:, hpc * c + j]).to(torch.int32)
+            it = up_shard(self.mesh, idx, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            ie = up_shard(self.mesh, idx // 8, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            cd = ttnn.embedding(it, tab.table2d(j), layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)  # [1,Spad,64]
+            ex = ttnn.embedding(ie, tab.exps2d(j), layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=DRAM)  # [1,Spad,32]
+            cds, exs = ttnn.get_device_tensors(cd), ttnn.get_device_tensors(ex)
+            for c in range(NCHIP):
+                cb = ttnn.to_torch(cds[c]).reshape(Spad, 64)[:S].contiguous().view(torch.uint8).numpy()
+                eb = ttnn.to_torch(exs[c]).reshape(Spad, 32)[:S].contiguous().view(torch.uint8).numpy()
+                sub = (idx[c, 0, :S].numpy() % 8).astype(np.int64)
+                e8 = eb.reshape(S, 8, 8)[np.arange(S), sub]  # [S, 8]: this row's 8 block exponents
+                u16 = PB.decode(cb, e8)
+                out[:, hpc * c + j] = torch.from_numpy(u16.astype(np.int32) << 16).view(torch.float32)
+            for t_ in (it, ie, cd, ex):
+                ttnn.deallocate(t_)
+        return out.reshape(S, -1)
 
     def ple_emb_dev(self, rows, S, Sp):
         """n-gram rows [S, 16] -> token-split e16 [1, 1, Sl, 2048] bf16 from the device table sharded by head (chip c

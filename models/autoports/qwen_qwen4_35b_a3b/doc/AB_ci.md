@@ -38,8 +38,12 @@ reasoning_effort high + preserve_thinking as default chat-template kwargs, parse
 To change when the combined build lands: max_context (262144 for DeepSWE, 1048576 for the 1M row), KV pool, env.
 
 Benchmark matrix = tt-inference-server's standard sweep (128..131072 in x 128/1024 out, at 1 user and the most users
-the pool allows) + Qwen4 rows: 4096/1024 and 32768/1024 (1 and 16 users), 256K / 512K / 1M at 1 user (enabled
-automatically when max_context reaches them).
+the pool allows) + Qwen4 rows: 4096/1024 and 32768/1024 (1 and 16 users), and 256K / 512K / 1M with 1024 output
+tokens so each also measures decode at that context (input = window - 1024 - 128 template: 260992 / 523136 / 1047424;
+tti 01028510 qwen4-ab, 5c982eb7 -262k, 9d11abe0 -profiles, 928b48cb -deepswe-full). Each is kept by max_context
+(checked with build_benchmark_config, MODEL_SPECS_ENV=dev): the 16-seat 262K profile (pool 589824) runs 256K at
+1 and 2 users; the 1M profile runs 256K, 512K and 1M at 1 user. No extra concurrency rows: 1 user and the most
+the pool fits is what we report (the 1-32 user curve was dropped).
 
 Evals: r1_gpqa_diamond all 198 also under --ci-mode (bring-up setup: 16 at once, 64536 new tokens, T 1.0 / top_p
 0.95 / top_k 20); deepswe CI_NIGHTLY = MiMo's 4 (abs-module-cache-flags, httpx-streaming-json-iteration,
@@ -64,9 +68,17 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 | 8 | https://github.com/tenstorrent/agentic-models/actions/runs/47816730483 | agentic | old image | FAIL | | p05t05 disk |
 | 9 | https://github.com/tenstorrent/agentic-models/actions/runs/47817394932 | evals | old image | FAIL | | p05t05 disk |
 | 10 | https://github.com/tenstorrent/agentic-models/actions/runs/47817400159 | agentic (DeepSWE-4) | old image 5a36e1ea308, tti 1f6b9914 | DeepSWE 3/4 (75%; card 61.8) | 51 min | p04t05, warm start: healthy at 10.5 min (persistent volume). abs-module-cache-flags, httpx-streaming-json-iteration and ts-pattern-match-each solved; wasmi-trap-coredumps f2p 0/22: its prompt reached 172033 tokens > max_model_len 172032, so the agent exited. Mean 603 s per task |
-| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | NEW: tt-metal c433b5e8f3b (qwen4-ab ecc36eca12c + PLE from ckpt + prefill cache w/o experts), am a5d420c7, tti 7774dfaa | running | | |
+| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | tt-metal c433b5e8f3b, am a5d420c7, tti 7774dfaa | PASS. 128/128 c1: TTFT 448 ms, 82.7 t/s/u, 64.5 tok/s (16-seat server, no buckets; local 153). 1-user decode 65-72 t/s/u from 128 to 131K ctx; served prefill 1550-3000 tok/s (32K 10.8 s, 131K 84.5 s; max_num_batched_tokens 2048); c16 prefill-heavy rows TPOT 160-760 ms | | p03t07. Full table: artifact reports_output/benchmarks. Perf row (tti e589a52a): theoretical 31 ms / 337 t/s/u (bf16, #5626) -> functional 308 ms / 33.7, complete 62 / 168.5: TTFT misses functional |
 | 12 | https://github.com/tenstorrent/agentic-models/actions/runs/47818208647 | evals (GPQA-198, 131072 new tokens) | same | FAIL: device hang after 16 min of GPQA, no score | | p02t02. 13:56:52Z, 16 running, ~760 tok/s, prefill of new prompts mixed in. read_tokens TT_THROW cq_backing.cpp:299 (5 s op watchdog), engine dead. triage: device 2 NOC0 CB active on workers 5-2 (3,0), 15-7 (10,5), 11-10 (6,8), "NoC is likely hung" (5-2 = run A's GR S7 x-feed leader multicast signature; QMK_MCAST_SAFE). Excerpt: logs/ci_47818208647_hang_triage.txt |
-| 13 | https://github.com/tenstorrent/agentic-models/actions/runs/47836965338 | evals (GPQA-198) re-run | same image, tti 5c7658e8 (op watchdog 300 s) | running | | second hang-rate sample |
+| 13 | https://github.com/tenstorrent/agentic-models/actions/runs/47836965338 | evals (GPQA-198) re-run | same image, tti 5c7658e8 (op watchdog 300 s) | FAIL at server start | | p02t02 again: TT_FATAL control_plane.cpp:1779 connected_eth_cores (boards left wedged by #12; nothing reset them). Fix: workflow board reset step, am 3d630911 |
+| 2 (late) | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | old image 5a36e1ea308, am 00903087 | CANCELLED (by lead, old-image duplicate of #11) | | p04t07 |
+| 14 | https://github.com/tenstorrent/agentic-models/actions/runs/47837382686 | agentic (DeepSWE-4, wasmi retry) | NEW: tt-metal 19dab245412 (MCAST_SAFE default, 262K served), am 97b110f9, tti qwen4-ab-262k f61f4e52 | running | | p01t03 (built the image) |
+| 15 | https://github.com/tenstorrent/agentic-models/actions/runs/47841957221 | benchmarks (+256K 1-user row) | same, am 3d630911 | running | | p03t02 |
+| 16 | https://github.com/tenstorrent/agentic-models/actions/runs/47841975179 | evals (GPQA-198) | same | FAIL in the runner job-started hook (reset.sh cancelled after 15 s; runner-side abort) | | p04t07, first job after the cancel of #2 |
+| 17 | https://github.com/tenstorrent/agentic-models/actions/runs/47843312999 | evals (GPQA-198) | same | CANCELLED by me: landed on wedged p02t02 | | |
+| 18 | https://github.com/tenstorrent/agentic-models/actions/runs/47844610834 | evals (GPQA-198) | same | CANCELLED by me: landed on p05t05 (not used) | | |
+| 19 | https://github.com/tenstorrent/agentic-models/actions/runs/47844913586 | evals (GPQA-198) | same, am be6f0cd7 (host guard) | running | | p04t05 |
+| probe | https://github.com/tenstorrent/agentic-models/actions/runs/47845178397 | runner-label=qb2-120-p03t07 | | queued 7 min, cancelled: no per-host labels | | |
 
 Draft PR: https://github.com/tenstorrent/agentic-models/pull/393 (12:15Z).
 Runner disks (free on the 3.6 TB root disk, shared with other CI data): p05t05 61 GB, p02t02 204, p03t07 216, p01t03
@@ -84,3 +96,52 @@ Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id
       -f model=qwen4_35b_a3b -f workflow=release -f spec=catalog -f impl=qwen4-35b-a3b-qb2 \
       -f inference-server-ref=mvasiljevic/qwen4-ab
 (--ci-mode stays on: GPQA runs all 198 and DeepSWE the 4 tasks.)
+
+## QB2 CI runners (bh-qb-ge), from job logs
+
+From every readable manual-qb2-vllm-test job log, 2026-11-30 .. 12-07 (57 test jobs, all actors; the runner list API
+is 403 for us). Disk = "Free space after cleanup" at the job's end (the root disk; varies with other users' data),
+RAM = setup_host's available RAM, eth = live ethernet links per chip from the runner hook's tt-smi snapshot after its
+reset (healthy: 4 4 4 4). All seven run firmware bundle 19.11.0.0, eth fw 1.11.0.
+
+| Host | Last seen | Jobs (ok) | Free disk GB | RAM GB | KMD | eth | Last result | Failure causes seen |
+|---|---|---|---|---|---|---|---|---|
+| p01t03 | 12-07 12:29 | 8 (5) | 208 | 186 | 2.9.0 | 4 4 4 4 | in use (DeepSWE #14) | disk (before the min_disk fix), checkpoint download (tokenizer, fixed), runner bash start error |
+| p02t02 | 12-07 15:13 | 11 (2) | 218 | 224 | 2.11.0 | 4 4 3 3 at 12-01 10:47 and 12-07 14:01; 4 4 4 4 from 14:59 | excluded by name (being repaired) | device hang (#12), eth links chip 2-3 down after it (fabric init TT_FATAL; also on 12-01), disk |
+| p03t02 | 12-07 14:27 | 7 (3) | 1184 | 109 | 2.9.0 | 4 4 4 4 | in use (benchmarks 47847381192) | RAM 109 < 128 (min_ram_gb now 96), bad --impl (other agent) |
+| p03t07 | 12-07 12:39 | 8 (5) | 835 | 156 | 2.9.0 | 4 4 4 4 | ok (benchmarks #11) | disk (before the fix) |
+| p04t05 | 12-07 12:10 | 12 (5) | 228 | 146 | 2.9.0 | 4 4 4 4 | in use (GPQA 47844913586) | runner bash start errors (12-01), checkpoint download (fixed) |
+| p04t07 | 12-07 14:27 | 2 (0) | ? | ? | ? | ? | runner-side abort in the job-started hook (#16) | cancelled #2; hook abort |
+| p05t05 | 12-07 15:13 | 7 (0) | 2200 after the user's Docker cleanup (was 46-61) | 202-208 | 2.9.0 | 4 4 4 4 | healthy again (disk cleaned 12-07 ~15:30) | disk (before the cleanup) |
+
+Health precheck (am 99925294, "Check the runner host", before the image pull): free disk >= 260 GB less what the
+persistent volumes already hold, MemAvailable >= 96 GB, 4 chips in /dev/tenstorrent, >= 4 live eth links per chip in
+the hook's /tmp/log/smi.log (p02t02's wedge showed 4 4 3 3); p02t02 stays excluded by name until repaired. It fails
+in seconds with the host and the reason.
+A rejected host no longer fails the run (am 41cf39b5): the precheck prints the reason, waits 60 s, re-dispatches the same
+inputs with attempt N+1 and cancels its own run (grey); at attempt 3 it fails with "no healthy runner after 3 attempts".
+12-07 15:47Z (am 8a60630c): p02t02's name exclusion dropped (hook snapshots eth 4 4 4 4 since 14:59Z, user repairing it); the
+generic precheck decides. Put back if a job there fails at fabric init or server start.
+
+Six dry-run dispatches 15:00-15:13Z (47848487234, 47848562497, 47848649438, 47849113710, 47849188868, 47849535828)
+all landed on p02t02 / p05t05, the only idle bh-qb-ge runners then (ours held p01t03, p03t02, p04t05; p03t07, p04t07
+busy), and failed the guard in seconds; a fast fail frees the bad host for the next dispatch. Next dispatches wait for
+one of our runs to free a good host.
+
+## DeepSWE-113 in 3 shards (12-07 15:5xZ)
+Full DeepSWE at DEEPSWE_COMMIT 0b9fabbb (113 tasks, tti mvasiljevic/qwen4-ab-deepswe-full 2cb83e36): workflow input
+deepswe-shard=k/3 exports QWEN4_DEEPSWE_SHARD; eval_config takes a contiguous chunk of the sorted names (38/38/37),
+n_concurrent_trials 8, 262K spec.
+
+| shard | tasks | run | runner | result |
+|---|---|---|---|---|
+| 1/3 | abs-module-cache-flags .. happy-dom-abort-pending-body-reads (38) | 47858433549 | p02t02 (first job after the exclusion was dropped) | running |
+| 2/3 | happy-dom-deterministic-intersectionobserver .. participle-grammar-conflict-analysis (38) | 47858451882 | queued | |
+| 3/3 | pebble-durability-wait-apis .. ytt-jsonpath-query-api (37) | 47858472224 | queued | |
+
+Merged score: solved / (113 - infra errors) with a 95% Wilson CI; infra-errored tasks listed apart.
+
+## Runner notes
+- Every QB2 job runs the admin job-started hook /opt/tt-forge-infra/scripts/reset.sh (tt-smi -r, ~43 s), so the workflow needs no reset step (3d630911 reverted in 9f1b4a73).
+- p02t02 after the #12 hang: the hook reset succeeds but fabric init fails (TT_FATAL "Expected 2 eth links from physical chip 2 to physical chip 3"); needs a power cycle. Excluded by the workflow guard step (am 75409419), with p05t05 (be6f0cd7).
+- No per-host runner labels (probe above); re-dispatch helper: re-dispatch when a run lands on an excluded host.

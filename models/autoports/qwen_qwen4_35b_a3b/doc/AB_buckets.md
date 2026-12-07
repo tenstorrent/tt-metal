@@ -64,6 +64,20 @@ Served (tools/served_check.py via serve_run.sh, QWEN4_DECODE_BUCKETS=auto, defau
 |---|---|---|---|---|---|
 | bk_b8 13:57 (2949861ba96) | 8: 1, 2, 4, 8 | ALL PASS | 142.6, 0.47 s | 78.8 / 318, 3.19 s | |
 | bk_b16 15:13 (e9d69d52b15) | 16: 1, 2, 4, 8, 16 | ALL PASS | 134.6, 0.45 s | 79.6 / 323, 3.14 s | 67.9 / 412, 6.18 s |
+| bk_cross16 15:46 (ffcd8b4f8bf) | 16, strict cross check | cross repeat-equal FAIL (9 / 12 differ), rest PASS | 134.2, 0.47 s | 78.2 / 313, 3.28 s | 67.0 / 402, 6.39 s |
+| bk_ar16 leg 1 15:54 (3c23ceb4ff7), ASYNC_READ=0 | 16 | near-tie gate FAIL (8 equal, 0 accepted, 4 rejected; device strict 10 / 12 differ), rest PASS | 135.0, 0.47 s | 78.8 / 314, 3.28 s | 67.4 / 409, 6.22 s |
+| bk_ar16 leg 2 15:59, ASYNC_READ=1 | 16 | near-tie gate FAIL (7 equal, 0 accepted, 5 rejected; device strict 11 / 12 differ), rest PASS | 151.3, 0.45 s | 84.0 / 325, 3.26 s | 71.6 / 427, 6.02 s |
+
+Host gap (step b): the served step log (QWEN4_STEP_LOG) at max 16, 1 user: submit N+1 -> read N 6.53 ms, read N -> submit
+N+2 0.58-0.88 ms. The blocking read of step N queued behind trace N+1 on CQ0, so the device idled through the read and
+the plugin's host work. QWEN4_DECODE_ASYNC_READ=1 (efc8b6f8dee default on) queues a non-blocking read right behind
+step N: 1 user 135.0 -> 151.3 tok/s (6.61 ms per token, about the B 1 device step), 8 and 16 users +5-7 %.
+
+Near-tie gate misses: rejected first-difference gaps (nat, run 1 / run 2) 0.32 / 0.36, 0.32 / 0.63, 0.21 / 0.29,
+0.33 / 0.30 (leg 1); 0.21 / 0.50, 0.02 / 0.83, 0.03 / 0.34, 2.24 / 0.65, 0.05 / 0.76 (leg 2). The B 8 vs B 16 top-1
+flips in the teacher-forced accuracy runs have max(gap B 8, gap B 16) median 0.13-0.18, p90 0.39-0.45, max 0.88, and
+only 21-38 % are < 0.1 nat: the gate cannot pass while B 16 is not bitwise to B <= 8 (the 2.24 is past even that
+range: state built on different stacks before the difference).
 Before buckets (pins, max 8): batched_equals_solo / solo_repeat FAIL with plain B=1 buckets; 1 user 84.8 tok/s on B=8.
 
 Accuracy of the B 16 stack (RB 16, ng32x, arena; not bitwise to B <= 8) vs the B <= 8 stacks, against fp32
@@ -77,5 +91,19 @@ bk_acc8 15:32 and bk_acc16 15:38 at e9d69d52b15+1fb83d88331, p05t02 19.11; outpu
 Equal within noise: KL differences are below 1.1 se in every case, the top-1 discordances go opposite ways (pooled 43 /
 35, z +0.9). Not a defect of the B 16 stack. The long bucket stays under the long rule at both B (the known prefill-built
 long defect, REPORT.md / PRECISION.md); buckets do not change it.
+
+Known limit (cross_bucket, tools/served_check.py): with buckets, a request that crosses the 8 -> 16 switch under load is
+not reproducible run to run; the 16-seat server without buckets (one B 16 stack) was. Cause: the B 16 stack is not
+bitwise to B <= 8 (GR glue NG 32 at RB 16 vs NG 16 at RB <= 8: a different fold / reduction order; top-1 agreement
+97.9 %), and the step at which a request moves to it depends on when the other requests arrive. bk_cross16 15:46
+(e9d69d52b15 + ffcd8b4f8bf): 9 / 12 staggered greedy outputs differ between two repeats, all 24 coherent.
+served_check reports both lines every run:
+- cross_bucket_repeat_equal (device-sampled, strict): KNOWN-LIMIT line, not a pass.
+- cross_bucket_repeat_near_tie: the gate. A's near-tie rule, the same established rule A uses for warm vs cold and for
+  bucket down-switches: each pair equal, or a top-1 / top-2 gap < 0.1 nat in both runs at the first differing token
+  (each run's own logprobs; these waves are host-sampled). Every miss is a FAIL; accepted / rejected counts reported.
+Fix: RB 16 row invariance with B <= 8, e.g. the B 16 stack as two RB 8 halves on NG 16 (the HV = 2 path B 32 uses
+with RB 16). Estimate 3-5 h (L1 fit of the halves uncertain; 6-10 h if NG 16 does not fit and the folds need a new
+order); expected B 16 step +0.5-1.5 ms (11.68 -> ~12.2-13.2 ms, 16-seat total ~ -4 to -11 %), not measured.
 
 ## Hours: estimated vs actual

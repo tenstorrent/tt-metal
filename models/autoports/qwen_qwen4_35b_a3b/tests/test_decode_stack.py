@@ -475,6 +475,7 @@ def run(args):
             raise _Done
         worst = [0.0, 1.0, 0.0]
         kls = []
+        saved = []
         traced = False
         for t in range(args.steps):
             # QSA positions: the stack's first program copies them from the decode rows (no host write per step)
@@ -494,6 +495,7 @@ def run(args):
             ttnn.synchronize_device(mesh)
             if args.head:  # the head overwrote the stream (next embedding): its logits vs the golden's
                 out = torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1)
+                saved.append(out.clone())
                 gl = fin["logits"][t + 1]
                 m = metrics(out, gl[None].expand(B, -1))
                 top1 = [int(out[u].argmax()) for u in range(B)]
@@ -516,6 +518,8 @@ def run(args):
                   f"{m[1]:.6f} gain {m[2]:.5f} | chips differ {dm:.3g}", flush=True)  # fmt: skip
             ok &= dm == 0  # NaN compares unequal: fails
             ok &= bool(torch.isfinite(out).all())  # also under --fill (no golden there)
+        if args.save_logits and saved:
+            torch.save(torch.stack(saved), args.save_logits)
         if args.fill:
             print("golden: not compared (--fill: random QSA caches past the prefill); checks kept: finite, chips agree",
                   flush=True)  # fmt: skip
@@ -596,6 +600,7 @@ def main():
     p.add_argument("--min-pcc", type=float, default=0.999)
     p.add_argument("--cache", default=None)
     p.add_argument("--json", default=None)
+    p.add_argument("--save-logits", default=None, help="--head: every step's logits [steps, B, V] to this file")
     p.add_argument("--tie-out", default="/tmp/qwen4_tie_dev.pt", help="--tie-e2e: device experts / logits file")
     p.add_argument(
         "--tie-e2e",
