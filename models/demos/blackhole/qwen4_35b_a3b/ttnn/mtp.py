@@ -32,7 +32,8 @@ MTP_LAYER_INDEX = 40  # the Seam layer id of the MTP layer (backbone layers are 
 
 
 class MtpDraft:
-    def __init__(self, build, parts):
+    def __init__(self, build, parts, head_set=None):
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.head_prune import env_set
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import LayerSpec
 
         mesh, cfg, ld = build.mesh, build.cfg, build.loader
@@ -59,7 +60,13 @@ class MtpDraft:
             mbd.mixer_host_weights(unit, chip),
             eh.MIXER_P1 if build.opts.mixer == "p1" else eh.MIXER_P0,
         )
-        self.head = mbd.FileHead(mesh, mix, parts.head.w, lm_dtype=build.opts.lm_dtype)
+        hs = (
+            head_set if head_set is not None else env_set(cfg.vocab_size, parts.devices)
+        )  # K5 (QWEN4_K5_SET): draft-only pruned head
+        self.prune = mbd.PrunedDraftHead(build, parts, mix, hs) if hs is not None else None
+        self.head = (
+            self.prune.head if self.prune else mbd.FileHead(mesh, mix, parts.head.w, lm_dtype=build.opts.lm_dtype)
+        )
         self.next_row = (
             parts.alloc_token_row()
         )  # fp32 [1,1,1,32]: x_{t+1} of every lane (host upload or the verify's own resolve)
@@ -125,7 +132,7 @@ class MtpDraft:
         gathered = yield _seam("candidate_gather", -1, "", cand)
         self.cand = gathered
         if self.parts.can_resolve(gathered):
-            self.parts.resolve(gathered, into=self.draft_row)
+            (self.prune or self.parts).resolve(gathered, into=self.draft_row)
         self.R_out = R  # the chained 4H state (a second draft would start from it)
         return R
 
@@ -142,9 +149,19 @@ class MtpDraft:
     def reset(self):
         self.layer.reset()
 
+    def read_rows(self, chip: int = 0) -> torch.Tensor:
+        """The resolved draft row of every lane as the device holds it (int64): global ids, else this chip's shard winner offset by the chip (slice mode); with a pruned head (K5) PRUNED rows."""
+        return self.parts.read_tokens(
+            self.draft_row, self.cand, chip, per_chip=self.prune.hs.per_chip if self.prune else None
+        )
+
+    def ids_of(self, rows: torch.Tensor) -> torch.Tensor:
+        """Token ids of ``read_rows`` (identity unless the draft head is pruned)."""
+        return self.prune.ids_of(rows) if self.prune else rows
+
     def read_draft(self, chip: int = 0) -> torch.Tensor:
-        """Draft id of every lane (int64 [32]): the resolved global ids, else this chip's shard winner offset by the chip (slice mode)."""
-        return self.parts.read_tokens(self.draft_row, self.cand, chip)
+        """Draft id of every lane (int64 [32])."""
+        return self.ids_of(self.read_rows(chip))
 
 
 def _seam(kind, layer, block, payload):

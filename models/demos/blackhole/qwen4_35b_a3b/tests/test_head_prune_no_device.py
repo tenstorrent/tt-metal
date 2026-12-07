@@ -6,9 +6,11 @@ import pytest
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.head_prune import (
+    ENV,
     HeadSet,
     build_set,
     coverage,
+    env_set,
     masked_argmax,
     resolve_reference,
 )
@@ -169,3 +171,97 @@ def test_pruned_shard_is_the_selected_columns_of_the_full_shard():
     assert torch.allclose(
         pruned, full_logits[:, hs.ids], rtol=1e-5, atol=1e-5
     )  # column j of the pruned logits = token ids[j] (the rows are the same bytes; the dot order of a differently shaped matmul is not pinned on the host)
+
+
+# ---- the draft-only wiring (host side of ``MtpDraft`` / ``MtpV2Model._read_verdict_rows`` / ``FileHead`` / ``FileParts.read_tokens``) ----------------------------------
+def test_ids_of_maps_pruned_rows_and_rejects_rows_outside_the_set(expect_error):
+    hs = _set(size=512)
+    rows = torch.tensor([0, 5, 511, 128])
+    assert torch.equal(hs.ids_of(rows), hs.ids[rows]) and torch.equal(hs.ids_of(rows.float()), hs.ids[rows])
+    assert hs.ids_of(torch.empty(0, dtype=torch.long)).numel() == 0
+    for bad in (-1, 512):
+        with expect_error(ValueError, match="outside"):
+            hs.ids_of(torch.tensor([3, bad]))
+
+
+def test_env_set(tmp_path, monkeypatch, expect_error):
+    monkeypatch.delenv(ENV, raising=False)
+    assert env_set(V) is None
+    hs = _set()
+    path = tmp_path / "s.pt"
+    hs.save(path)
+    monkeypatch.setenv(ENV, str(path))
+    assert env_set(V).digest == hs.digest
+    with expect_error(ValueError, match="set is for vocab"):
+        env_set(V + 1)
+    with expect_error(ValueError, match="set is for vocab"):
+        env_set(V, devices=2)
+
+
+@pytest.mark.parametrize("B", BS)
+def test_draft_read_maps_rows_in_every_read_path(B):
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
+
+    hs = _set(size=512)
+    rows = (torch.arange(32) * 7) % hs.size  # the resolved pruned row of every lane
+    seen = {}
+
+    def read_tokens(row, cand, chip, per_chip=None):
+        seen["per_chip"] = per_chip
+        return rows.clone()
+
+    d = MtpDraft.__new__(MtpDraft)
+    d.parts, d.draft_row, d.cand, d.prune = SimpleNamespace(read_tokens=read_tokens), "row", "cand", None
+    assert torch.equal(d.read_draft(), rows) and seen["per_chip"] is None  # no K5: today's path, ids untouched
+    d.prune = SimpleNamespace(hs=hs, ids_of=hs.ids_of)
+    assert torch.equal(d.read_draft(), hs.ids[rows]) and seen["per_chip"] == hs.per_chip
+    assert torch.equal(d.read_rows(), rows)  # the raw row: what the chip-identity check compares
+
+    m = MtpV2Model.__new__(MtpV2Model)  # the verify round's reader: verdict untouched, draft mapped, both read paths
+    m.check_chips, m.token_row, m._cand, m.chip, m.draft = False, "verdict", "vc", 0, d
+    verdict = torch.arange(32) + 1000
+    m.parts = SimpleNamespace(read_tokens=lambda row, cand, chip: verdict)
+    y, dd = m._read_verdict_rows()
+    assert torch.equal(y, verdict) and torch.equal(dd, hs.ids[rows])
+    m.check_chips, m.read0, m.stats = True, 0, dict(steps=5)
+    m._read_rows_checked = lambda pending=None: (verdict, rows)
+    m.async_read = False
+    m.parts = SimpleNamespace(read_all_async=lambda t: None)
+    y, dd = m._read_verdict_rows()
+    assert torch.equal(y, verdict) and torch.equal(dd, hs.ids[rows])
+
+
+def test_file_head_takes_the_rows_per_chip_from_the_shard(expect_error):
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import FileHead
+
+    w = lambda n: SimpleNamespace(shape=(1, 1, eh.HIDDEN, n))  # noqa: E731
+    with expect_error(
+        ValueError, match=f"must be \\({eh.HIDDEN}, {eh.VOCAB_PER_CHIP}\\)"
+    ):  # the default: the full shard
+        FileHead(None, None, w(4096))
+    with expect_error(
+        ValueError, match=f"must be \\({eh.HIDDEN}, 4096\\)"
+    ):  # a pruned head: its own width, never the full one
+        FileHead(None, None, w(eh.VOCAB_PER_CHIP), vocab_per_chip=4096)
+
+
+def test_read_tokens_slice_mode_offsets_by_the_pruned_rows_per_chip():
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.model_build import FileParts
+
+    p = FileParts.__new__(FileParts)
+    p.users, p.cfg = 4, SimpleNamespace(per_chip=lambda n: SimpleNamespace(vocab_per_chip=62080))
+    p.devices, p.multi = 4, False
+    packed = torch.zeros(4, 16)
+    packed[:, 1] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    p._t0 = lambda t: packed  # slice mode: ``cand`` is one chip's packed candidates (width 16 != devices * 16)
+    p.can_resolve = lambda cand: False
+    assert p.read_tokens(None, "cand", 2).tolist() == [1 + 2 * 62080, 2 + 2 * 62080, 3 + 2 * 62080, 4 + 2 * 62080]
+    assert p.read_tokens(None, "cand", 2, per_chip=4096).tolist() == [1 + 8192, 2 + 8192, 3 + 8192, 4 + 8192]

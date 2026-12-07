@@ -115,7 +115,8 @@ def read0_cadence() -> int:
 
 
 def v2_absorb_on() -> bool:
-    """``QWEN4_V2_ABSORB=1`` (default OFF until the ring G1' + A/B): the V2 round's HC writes ride on the next HC read (``hc_chain.HcChain``) when ``QWEN4_HC_ABSORB`` is on too."""
+    """``QWEN4_V2_ABSORB=1``: the V2 round's HC writes ride on the next HC read (``hc_chain.HcChain``) when ``QWEN4_HC_ABSORB`` is on too.  The raw flag is OFF; ``ModelOptions.best()`` / the demo turn it on for
+    2 <= B <= 16 at k = 1 (``model.apply_lever_defaults``, D-226; ``QWEN4_V2_ABSORB=0`` opts out)."""
     return os.environ.get("QWEN4_V2_ABSORB", "0") == "1"
 
 
@@ -793,8 +794,8 @@ class MtpV2Model(Qwen4Model):
                 y, dd = self._read_rows_checked(pending)
             else:
                 y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
-                dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
-        return y, dd
+                dd = self.draft.read_rows(self.chip)
+        return y, self.draft.ids_of(dd)  # K5: a pruned draft head resolves PRUNED rows (identity without QWEN4_K5_SET)
 
     read0 = (
         0  # QWEN4_V2_READ0 cadence N (0 = off); a class default: the Vk subclass and host-test fakes never run __init__

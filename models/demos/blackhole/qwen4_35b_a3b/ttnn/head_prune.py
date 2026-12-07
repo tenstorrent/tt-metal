@@ -12,11 +12,13 @@ full head (lowest chip wins an exact bf16 tie, lowest local index inside a chip 
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 
 import torch
 
 TILE = 32
+ENV = "QWEN4_K5_SET"  # path of a saved HeadSet: the MTP DRAFT head runs on that set (default unset: full head); the verify head stays full
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,13 @@ class HeadSet:
     def to_global(self, chip: int, local: torch.Tensor) -> torch.Tensor:
         """Token id of local row ``local`` of ``chip`` (the pruned ``resolve`` / slice-mode ``read_tokens`` rebase; the full head adds ``chip * 62080``)."""
         return self.chip_ids(chip)[local.long()]
+
+    def ids_of(self, rows: torch.Tensor) -> torch.Tensor:
+        """Token ids of pruned-head rows (the draft row the device resolved: global pruned index = chip * per + local).  A row outside the set is a bug (stale / junk draft row): it raises."""
+        r = rows.long()
+        if r.numel() and (int(r.min()) < 0 or int(r.max()) >= self.size):
+            raise ValueError(f"pruned draft row outside [0, {self.size}): min {int(r.min())} max {int(r.max())}")
+        return self.ids[r]
 
     def contains(self, tokens: torch.Tensor) -> torch.Tensor:
         t = tokens.long()
@@ -148,3 +157,16 @@ def resolve_reference(pruned_logits: torch.Tensor, hs: HeadSet) -> torch.Tensor:
     owner = (val == val.max(dim=-1, keepdim=True).values).long().argmax(dim=-1)  # lowest chip among the ties
     local = loc.gather(1, owner[:, None])[:, 0]
     return hs.ids[owner * per + local]
+
+
+def env_set(vocab_size: int, devices: int = 4) -> HeadSet | None:
+    """The set of ``QWEN4_K5_SET`` (None when unset); the file must match the model's vocabulary and the ring's chip count."""
+    path = os.environ.get(ENV)
+    if not path:
+        return None
+    hs = HeadSet.load(path)
+    if (hs.vocab_size, hs.devices) != (vocab_size, devices):
+        raise ValueError(
+            f"{ENV}={path}: set is for vocab {hs.vocab_size} x {hs.devices} chips, the model has {vocab_size} x {devices}"
+        )
+    return hs
