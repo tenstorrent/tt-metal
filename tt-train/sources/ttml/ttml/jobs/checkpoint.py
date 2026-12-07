@@ -7,7 +7,9 @@
 Checkpoints go to ``<training_config.checkpoint_dir>/ckpt-step-<N>``, every ``training_config.model_save_interval``
 steps, in the format ``checkpoint.format`` names: a PEFT adapter (``peft``, a LoRA run), a HuggingFace model directory
 (``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a ``trainer_state.json``: the step, its
-epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable).
+epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable);
+and a ``dataset_metadata.json`` with what the data provider records (the prompt template the data was rendered with,
+which a server applies at inference), when it records anything.
 
 A checkpoint with the dcp state (``state/``: every ``tt`` one, and a ``peft`` or ``hf`` one with ``resume_state``) is
 one a run resumes from. Its header records the strategy's ``resume_identity``: a run resumes from the newest such
@@ -35,12 +37,14 @@ from ttml.trainers import DcpCheckpointing, TrainerCallback
 if TYPE_CHECKING:
     from ttml.modules import LoraConfig
 
+    from .data import DatasetProvider
     from .model import BuiltModel, ModelProvider
 
 logger = logging.getLogger(__name__)
 
 STATE_DIR = "state"
 TRAINER_STATE = "trainer_state.json"
+DATASET_METADATA = "dataset_metadata.json"
 STEP_PREFIX = "ckpt-step-"
 IDENTITY = "job"  # the state header's record of resume_identity
 
@@ -290,7 +294,7 @@ class _RunLosses(TrainerCallback):
 class Checkpoints:
     """Strategy-agnostic checkpoint manager: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader``
     (``load``), and the state to resume from (``find_resume``). Made with no device open: it refuses a format the
-    model can't be saved in. ``built`` is set once the model is."""
+    model can't be saved in. ``built`` is set once the model is, and ``dataset`` to the data provider."""
 
     def __init__(
         self,
@@ -349,6 +353,7 @@ class Checkpoints:
         elif self.base_model is not None:
             validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
+        self.dataset: Optional["DatasetProvider"] = None
         self.losses = _RunLosses()
         self._dcp_io: Optional[DcpCheckpointing] = None
 
@@ -465,6 +470,9 @@ class Checkpoints:
         }
         directory.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(directory / TRAINER_STATE, state)
+        metadata = getattr(self.dataset, "metadata", None)
+        if callable(metadata) and (metadata := metadata()):
+            _write_json_atomic(directory / DATASET_METADATA, metadata)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
             complete = [(s, p) for s, p in self.checkpoints() if self._is_complete_checkpoint(p)]
