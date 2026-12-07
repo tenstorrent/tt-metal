@@ -20,7 +20,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr bool IS_SWAPPED_REDUCE_ROW = (REDUCE_DIM == ckernel::ReduceDim::REDUCE_ROW) && (POOL_TYPE != ckernel::PoolType::MAX);
 
-// Every reduce path posts one SrcA/SrcB handoff per tile.
+// On Blackhole every reduce path posts one SrcA/SrcB handoff per tile.
 // Must match _llk_unpack_AB_reduce_mop_config_: the isolate-mode dvalid mocks are sized from it.
 inline std::uint32_t reduce_src_dvalids_per_tile([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
 {
