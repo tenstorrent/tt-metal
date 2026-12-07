@@ -1,28 +1,38 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_chunk — torch.chunk(x, chunks, dim) as one device program.
+"""g6_chunk — ttnn.chunk(x, chunks, dim) as one device program.
 
-P >= 2: one program reads every tile page of x once and writes it once into the piece
-(and page) it belongs to; returns the P new pieces as a list.
-P == 1: returns [input_tensor] itself — no program, no allocation.
+Answers every call ttnn.chunk answers, with the same result (values, shape, padded shape,
+dtype, layout, memory config, number and order of outputs), and raises the same kind of error
+where ttnn.chunk raises:
+  P >= 2: one program (regime page_route / row_split / tile_shift, see the program descriptor)
+          writes the P new pieces; returns them as a list.
+  P == 1: returns [input_tensor] itself — no program, no allocation.
+  dim == -(rank + 1): ttnn.chunk answers with views of x itself (P = number of chunks of the
+          last dim); so does this op — no program.
+  N_d == 0: [] (as ttnn.chunk); any other zero-volume shape: P empty pieces, no program.
 """
 
 from __future__ import annotations
+
+import math
+import operator
 
 import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .g6_chunk_program_descriptor import (
-    BLOCK_TILES,
-    CB_DEPTH_BLOCKS,
-    L1_BUDGET_BYTES,
     MAX_PIECES,
+    REGIME_PAGE_ROUTE,
+    REGIME_ROW_SPLIT,
+    REGIME_TILE_SHIFT,
     build_program,
     canonical_dim,
     geometry,
-    l1_footprint_bytes,
+    plan_chunk,
     plan_work,
+    shift_geometry,
     split_params,
 )
 
@@ -49,19 +59,19 @@ def tag_layout(inputs, axes):
 
 
 def tag_memory_config(inputs, axes):
-    mem = str(inputs[0]["memory"]).upper()
-    if mem == "DRAM/INTERLEAVED":
-        return "dram_interleaved"
-    return mem.lower()
+    # "DRAM/INTERLEAVED" -> "dram_interleaved", "L1/HEIGHT_SHARDED" -> "l1_height_sharded"
+    return str(inputs[0]["memory"]).lower().replace("/", "_")
 
 
 def tag_alignment(inputs, axes):
     scenario = inputs[0]
     shape = list(scenario["shape"])
     r = len(shape)
-    d = scenario["dim"] % r
+    d = scenario["dim"] % r if r else 0
+    if not r or shape[d] == 0:
+        return "tile_aligned"
     S, P, _ = split_params(shape[d], scenario["chunks"])
-    if P == 1 or d < r - 2 or S % 32 == 0:
+    if P == 1 or (r > 1 and d < r - 2) or S % 32 == 0:
         return "tile_aligned"
     return "w_non_aligned" if d == r - 1 else "h_non_aligned"
 
@@ -78,11 +88,24 @@ INPUT_TAGGERS = {
 # 2. SUPPORTED
 # ---------------------------------------------------------------------------
 
+# Every dtype / layout / placement ttnn.chunk takes (Refinement 2). The cells where ttnn.chunk
+# itself fails (a cut inside a tile of a bfloat4_b / uint8 / sharded TILE tensor) are not
+# refusals of this op: it raises the same RuntimeError ttnn.chunk raises (plan_chunk).
+_SHARDED = [f"{buf}_{lay}_sharded" for buf in ("l1", "dram") for lay in ("height", "width", "block")]
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
-    "layout": [ttnn.TILE_LAYOUT],
-    "memory_config": ["dram_interleaved"],
-    "alignment": ["tile_aligned"],
+    "dtype": [
+        ttnn.bfloat16,
+        ttnn.float32,
+        ttnn.bfloat8_b,
+        ttnn.bfloat4_b,
+        ttnn.int32,
+        ttnn.uint32,
+        ttnn.uint16,
+        ttnn.uint8,
+    ],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
+    "memory_config": ["dram_interleaved", "l1_interleaved"] + _SHARDED,
+    "alignment": ["tile_aligned", "w_non_aligned", "h_non_aligned"],
 }
 
 
@@ -104,8 +127,22 @@ PROPERTIES = {
 # ---------------------------------------------------------------------------
 
 
-def _is_int(v):
-    return isinstance(v, int) and not isinstance(v, bool)
+class ChunkArgumentTypeError(TypeError, ValueError):
+    """ttnn.chunk rejects a non-int / negative chunks or a non-int dim at its binding (TypeError)."""
+
+
+class ChunkRuntimeError(RuntimeError, ValueError):
+    """ttnn.chunk fails the call at run time (TT_FATAL -> RuntimeError)."""
+
+
+def _as_index(value, what, non_negative=False):
+    try:
+        v = operator.index(value)
+    except TypeError:
+        raise ChunkArgumentTypeError(f"g6_chunk: {what} must be an int, got {value!r}") from None
+    if non_negative and v < 0:
+        raise ChunkArgumentTypeError(f"g6_chunk: {what} must be a non-negative int, got {value!r}")
+    return v
 
 
 def _name(value):
@@ -127,22 +164,25 @@ def _scenario(input_tensor, chunks, dim):
 
 
 def validate(input_tensor, chunks, dim=0):
-    # 1-5: structural checks (ValueError), in the design's order.
+    """Argument checks in ttnn.chunk's order and error kinds, then the registry gate.
+
+    Returns (chunks, dim) as ints."""
+    chunks = _as_index(chunks, "chunks", non_negative=True)
+    dim = _as_index(dim, "dim")
+    if chunks == 0:
+        raise ChunkRuntimeError("g6_chunk: num_chunks > 0 failed (chunks = 0)")
     shape = [int(v) for v in input_tensor.shape]
     r = len(shape)
-    if not (2 <= r <= 4):
-        raise ValueError(f"g6_chunk: rank must be 2..4, got shape {shape}")
-    if not _is_int(chunks) or chunks < 1:
-        raise ValueError(f"g6_chunk: chunks must be an int >= 1, got {chunks!r}")
-    if not _is_int(dim) or not (-r <= dim <= r - 1):
-        raise ValueError(f"g6_chunk: dim must be an int in [{-r}, {r - 1}], got {dim!r}")
-    if any(v == 0 for v in shape):
-        raise ValueError(f"g6_chunk: zero-size dim in {shape}")
+    if r == 0:
+        raise ChunkRuntimeError("g6_chunk: a rank-0 tensor has no dim to chunk")
+    if dim >= r or dim < -(r + 1):
+        # dim == -(r + 1) is answered by ttnn.chunk (views of x); anything further out fails.
+        raise ChunkRuntimeError(f"g6_chunk: dim {dim} out of range for rank {r}")
     if input_tensor.storage_type() != ttnn.StorageType.DEVICE:
-        raise ValueError("g6_chunk: input must be on device")
+        raise ChunkRuntimeError("g6_chunk: is_device_tensor(input_tensor) failed (host tensor)")
 
     # Registry gate.
-    d = canonical_dim(dim, r)
+    d = canonical_dim(dim, r) % r
     scenario = _scenario(input_tensor, chunks, d)
     axes = {}
     for axis_name, tagger in INPUT_TAGGERS.items():
@@ -153,15 +193,7 @@ def validate(input_tensor, chunks, dim=0):
     for exc in EXCLUSIONS:
         if all(axes.get(k) == v for k, v in exc.items()):
             raise ExcludedCell(f"g6_chunk: unsupported combination (refinement candidate): {exc}")
-
-    # Mechanism caps.
-    _, P, _ = split_params(shape[d], chunks)
-    if P > MAX_PIECES:
-        raise ValueError(f"g6_chunk: P={P} pieces exceeds MAX_PIECES={MAX_PIECES}")
-    # BB-05: block_tiles <= BLOCK_TILES, so the knob ceiling bounds every shape.
-    footprint = l1_footprint_bytes(BLOCK_TILES, CB_DEPTH_BLOCKS, input_tensor.buffer_page_size())
-    if footprint > L1_BUDGET_BYTES:
-        raise ValueError(f"g6_chunk: L1 footprint {footprint} B exceeds {L1_BUDGET_BYTES} B")
+    return chunks, dim
 
 
 # ---------------------------------------------------------------------------
@@ -169,19 +201,25 @@ def validate(input_tensor, chunks, dim=0):
 # ---------------------------------------------------------------------------
 
 
-def g6_chunk_plan(x_shape, chunks, dim, device):
+def g6_chunk_plan(x_shape, chunks, dim, device, layout=ttnn.TILE_LAYOUT):
     r = len(x_shape)
     d = canonical_dim(dim, r)
-    geo = geometry(x_shape, chunks, d)
-    if geo["P"] == 1:
+    S, P, _ = split_params(int(x_shape[d]), chunks)
+    if P == 1:
         return {"regime": "identity", "num_cores": 0, "core_pages_max": 0, "block_tiles": 0, "P": 1}
-    work = plan_work(geo["total_pages"], device.compute_with_storage_grid_size())
+    if layout == ttnn.TILE_LAYOUT and not (d < r - 2 and r > 1) and S % 32 != 0:
+        regime, total = REGIME_TILE_SHIFT, shift_geometry(x_shape, chunks, d)["total"]
+    elif layout != ttnn.TILE_LAYOUT and d == r - 1:
+        regime, total = REGIME_ROW_SPLIT, (math.prod(x_shape[:-1]) if r > 1 else 1)
+    else:
+        regime, total = REGIME_PAGE_ROUTE, geometry(x_shape, chunks, d, layout)["total_pages"]
+    work = plan_work(total, device.compute_with_storage_grid_size())
     return {
-        "regime": "staged_copy",
+        "regime": regime,
         "num_cores": work["num_cores"],
         "core_pages_max": work["core_pages_max"],
         "block_tiles": work["block_tiles"],
-        "P": geo["P"],
+        "P": P,
     }
 
 
@@ -193,30 +231,50 @@ _PROGRAM_CACHE = {}
 
 
 def g6_chunk(input_tensor: ttnn.Tensor, chunks: int, dim: int = 0) -> list:
-    validate(input_tensor, chunks, dim)
+    chunks, dim = validate(input_tensor, chunks, dim)
 
     shape = [int(v) for v in input_tensor.shape]
-    d = canonical_dim(dim, len(shape))
-    S, P, L_last = split_params(shape[d], chunks)
+    r = len(shape)
+    if dim == -(r + 1):
+        # ttnn.chunk: views of x itself, as many as chunks of the last dim. No program.
+        if shape[-1] == 0:
+            return []
+        _, P, _ = split_params(shape[-1], chunks)
+        return [input_tensor] * P
+
+    d = canonical_dim(dim, r)
+    if shape[d] == 0:
+        return []
+    S, P, _ = split_params(shape[d], chunks)
     if P == 1:
         return [input_tensor]
+    if P > MAX_PIECES:
+        raise ChunkRuntimeError(f"g6_chunk: P={P} pieces exceeds MAX_PIECES={MAX_PIECES}")
 
+    plan = plan_chunk(input_tensor, chunks, d)
     device = input_tensor.device()
-    mem_cfg = input_tensor.memory_config()
-    pieces = []
-    for k in range(P):
-        piece_shape = list(shape)
-        piece_shape[d] = S if k < P - 1 else L_last
-        pieces.append(
-            ttnn.allocate_tensor_on_device(
-                ttnn.Shape(piece_shape), input_tensor.dtype, input_tensor.layout, device, mem_cfg
-            )
-        )
+    layout = input_tensor.layout
+    pieces = [
+        ttnn.allocate_tensor_on_device(ttnn.Shape(piece_shape), piece_dtype, layout, device, piece_mem)
+        for piece_shape, piece_dtype, piece_mem in plan["pieces"]
+    ]
+    if math.prod(shape) == 0:
+        return pieces  # zero-volume pieces: nothing to copy, no program
 
-    key = (tuple(shape), input_tensor.dtype, input_tensor.layout, str(mem_cfg), S, d, P, device.id())
+    key = (
+        tuple(shape),
+        input_tensor.dtype,
+        layout,
+        str(input_tensor.memory_config()),
+        plan["regime"],
+        S,
+        d,
+        P,
+        device.id(),
+    )
     program = _PROGRAM_CACHE.get(key)
     if program is None:
-        program = build_program(input_tensor, pieces, chunks, d)
+        program = build_program(input_tensor, pieces, chunks, d, plan=plan)
         _PROGRAM_CACHE[key] = program
 
     # One dispatch; generic_op's return value (the last io tensor) is not the result.

@@ -19,7 +19,6 @@ import torch
 import ttnn
 
 from ttnn.operations.g6_chunk import g6_chunk
-from ttnn.operations._op_contract import UnsupportedAxisValue
 
 C1 = (1, 1, 512, 18432)
 C2 = (1, 1, 2048, 18432)
@@ -123,10 +122,12 @@ def test_g6_chunk_one_piece(device):
 # --- validation (host-side, no program)
 
 
+# Refinement 2: dim = -5 (= -(rank + 1)) moved out of this list — ttnn.chunk answers it (with
+# views of x), so g6_chunk must too (test_g6_chunk_dim_minus_rank_minus1). dim = -6 still fails.
 @pytest.mark.parametrize(
     "chunks, dim",
-    [(0, -1), (-2, -1), (2.0, -1), (2, 4), (2, -5)],
-    ids=["chunks0", "chunks_neg", "chunks_float", "dim4", "dim_minus5"],
+    [(0, -1), (-2, -1), (2.0, -1), (2, 4), (2, -6)],
+    ids=["chunks0", "chunks_neg", "chunks_float", "dim4", "dim_minus6"],
 )
 def test_g6_chunk_invalid_args(device, expect_error, chunks, dim):
     _, tt_x = _make_input(C3, device)
@@ -134,8 +135,18 @@ def test_g6_chunk_invalid_args(device, expect_error, chunks, dim):
         g6_chunk(tt_x, chunks, dim=dim)
 
 
-def test_g6_chunk_refuses_non_aligned(device, expect_error):
-    # dim -2 of 32 rows in 2 -> S = 16, a cut inside a tile: "h_non_aligned".
+def test_g6_chunk_dim_minus_rank_minus1(device):
+    # Refinement 2: like ttnn.chunk, dim = -(rank + 1) returns views of x itself, as many as the
+    # chunks of the last dim (2560 in 2 -> 2), and launches no program.
     _, tt_x = _make_input(C3, device)
-    with expect_error(UnsupportedAxisValue, ""):
-        g6_chunk(tt_x, 2, dim=-2)
+    out = g6_chunk(tt_x, 2, dim=-5)
+    assert len(out) == 2 and all(p is tt_x for p in out)
+
+
+def test_g6_chunk_non_aligned(device):
+    # Refinement 2 (was test_g6_chunk_refuses_non_aligned): dim -2 of 32 rows in 2 -> S = 16, a
+    # cut inside a tile ("h_non_aligned"). ttnn.chunk answers it, so g6_chunk answers it too:
+    # two (1, 1, 16, 2560) pieces (padded to 32 rows), bit-exact.
+    torch_x, tt_x = _make_input(C3, device)
+    out = g6_chunk(tt_x, 2, dim=-2)
+    _check(out, pytorch_g6_chunk(torch_x, 2, dim=-2), tt_x)

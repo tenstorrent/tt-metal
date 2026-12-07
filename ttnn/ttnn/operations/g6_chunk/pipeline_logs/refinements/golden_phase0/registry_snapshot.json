@@ -1,0 +1,18 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16"
+    ],
+    "layout": [
+      "TILE"
+    ],
+    "memory_config": [
+      "dram_interleaved"
+    ],
+    "alignment": [
+      "tile_aligned"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}

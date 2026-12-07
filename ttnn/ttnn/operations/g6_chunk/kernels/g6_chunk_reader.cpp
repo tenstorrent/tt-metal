@@ -15,7 +15,8 @@
 // Raw dataflow API: kernel_lib has no "stream interleaved DRAM pages through a CB" helper
 // (op_design.md, "Helpers considered and rejected").
 //
-// CT args:     [0] cb_page_stage, [1] block_tiles, [2..] TensorAccessorArgs(x)
+// CT args:     [0] cb_page_stage, [1] block_tiles, [2] page_size (x's aligned page size = CB
+//              slot stride; a TILE page or a ROW_MAJOR row/shard-row), [3..] TensorAccessorArgs(x)
 // Common RT:   [0] x base address
 // Per-core RT: [0] start_page, [1] core_pages, [2] walk_rot (< core_pages, or 0)
 
@@ -25,14 +26,14 @@
 void kernel_main() {
     constexpr uint32_t cb_page_stage = get_compile_time_arg_val(0);
     constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-    constexpr auto x_args = TensorAccessorArgs<2>();
+    constexpr uint32_t page_size = get_compile_time_arg_val(2);
+    constexpr auto x_args = TensorAccessorArgs<3>();
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start_page = get_arg_val<uint32_t>(0);
     const uint32_t core_pages = get_arg_val<uint32_t>(1);
     const uint32_t walk_rot = get_arg_val<uint32_t>(2);
 
-    const uint32_t page_size = get_tile_size(cb_page_stage);
     const auto x_accessor = TensorAccessor(x_args, x_addr, page_size);
     const uint32_t num_blocks = (core_pages + block_tiles - 1) / block_tiles;
     const uint32_t end_page = start_page + core_pages;

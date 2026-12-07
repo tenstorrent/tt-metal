@@ -21,7 +21,9 @@
 // Raw dataflow API: kernel_lib has no DRAM page-stream helper (op_design.md).
 //
 // CT args:     [0] cb_page_stage, [1] block_tiles, [2] inner, [3] A_d, [4] T, [5] P,
-//              [6] lt_last, [7] write_rot, [8..] TensorAccessorArgs(piece_0) (shared by every piece)
+//              [6] lt_last, [7] write_rot, [8] page_size (aligned page size, shared by x and
+//              every piece), [9..] TensorAccessorArgs(piece_0) (shared by pieces 0..P-2),
+//              then TensorAccessorArgs(piece_{P-1}) (differs only for a sharded, shorter last piece)
 // Common RT:   [0..P-1] piece base addresses
 // Per-core RT: [0] start_page, [1] core_pages, [2] walk_rot
 
@@ -87,13 +89,13 @@ void kernel_main() {
     constexpr uint32_t P = get_compile_time_arg_val(5);
     constexpr uint32_t lt_last = get_compile_time_arg_val(6);
     constexpr uint32_t write_rot = get_compile_time_arg_val(7);
-    constexpr auto out_args = TensorAccessorArgs<8>();
+    constexpr uint32_t page_size = get_compile_time_arg_val(8);
+    constexpr auto out_args = TensorAccessorArgs<9>();
+    constexpr auto last_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     const uint32_t start_page = get_arg_val<uint32_t>(0);
     const uint32_t core_pages = get_arg_val<uint32_t>(1);
     const uint32_t walk_rot = get_arg_val<uint32_t>(2);
-
-    const uint32_t page_size = get_tile_size(cb_page_stage);
 
     PageCursor<inner, A_d, T, P, lt_last> cur;
     cur.range_start = start_page;
@@ -102,8 +104,13 @@ void kernel_main() {
 
     auto write_run = [&](PageCursor<inner, A_d, T, P, lt_last>& cr, uint32_t l1_addr, uint32_t count) {
         for (uint32_t n = 0; n < count; ++n) {
-            const auto piece_accessor = TensorAccessor(out_args, cr.piece_addr, page_size);
-            noc_async_write_page(cr.out_page(), piece_accessor, l1_addr);
+            if (cr.k + 1 < P) {
+                const auto piece_accessor = TensorAccessor(out_args, cr.piece_addr, page_size);
+                noc_async_write_page(cr.out_page(), piece_accessor, l1_addr);
+            } else {
+                const auto piece_accessor = TensorAccessor(last_args, cr.piece_addr, page_size);
+                noc_async_write_page(cr.out_page(), piece_accessor, l1_addr);
+            }
             l1_addr += page_size;
             cr.advance();
         }
