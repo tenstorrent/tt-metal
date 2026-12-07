@@ -494,7 +494,10 @@
   category: ccl
 
 - name: BH Galaxy CCL tests
-  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
+  cmd: |
+    pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
+    pytest tests/nightly/tg/ccl/test_minimal_matmul_strided_reduce_scatter_async.py -k 4x2_submesh_pair
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     bh_galaxy:
       timeout: 40

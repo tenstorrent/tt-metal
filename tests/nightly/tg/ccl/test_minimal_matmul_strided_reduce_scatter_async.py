@@ -858,27 +858,15 @@ def test_minimal_matmul_strided_reduce_scatter_fused_concat_non_aligned(mesh_dev
     )
 
 
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
-@pytest.mark.parametrize("rs_mode", ["fused", "separate_strided"])
-@pytest.mark.parametrize(
-    "device_params, topology",
-    [
-        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring),
-    ],
-    indirect=["device_params"],
-    ids=["fabric_ring"],
-)
-def test_minimal_matmul_strided_reduce_scatter_ring_on_a_2_device_pair(mesh_device, rs_mode, topology):
-    """Ring on a 1x2 pair carved from the mesh: the axis does not wrap, so each device has one neighbour and both ring
-    directions target it, one per link (num_links=1). The fused op and the standalone strided reduce-scatter."""
+def _run_on_pair(mesh, cluster_axis, num_links, rs_mode, topology):
     mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
     run_minimal_matmul_strided_reduce_scatter_impl(
-        mesh_device.create_submesh(ttnn.MeshShape((1, 2))),
+        mesh,
         M=128,
         K=256,
         N=1024,
         dim=3,
-        num_links=1,
+        num_links=num_links,
         input_dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         mem_config_input=mem_config,
@@ -893,8 +881,86 @@ def test_minimal_matmul_strided_reduce_scatter_ring_on_a_2_device_pair(mesh_devi
         mm_core_grid=ttnn.CoreCoord(8, 2),
         chunk_width_in_mm_blocks=1,
         rs_mode=rs_mode,
-        cluster_axis=1,
+        cluster_axis=cluster_axis,
     )
+
+
+def _pair(mesh_device, cluster_axis):
+    """A 2-device submesh along cluster_axis, and the number of fabric links that forward between its devices."""
+    pair = mesh_device.create_submesh(ttnn.MeshShape((2, 1) if cluster_axis == 0 else (1, 2)))
+    other = ttnn.MeshCoordinate(1, 0) if cluster_axis == 0 else ttnn.MeshCoordinate(0, 1)
+    links = ttnn.get_forwarding_link_indices(
+        pair, pair.get_fabric_node_id(ttnn.MeshCoordinate(0, 0)), pair.get_fabric_node_id(other)
+    )
+    logger.info(f"cluster_axis {cluster_axis} pair: {len(links)} forwarding links {list(links)}")
+    assert len(links) >= 2, f"a ring pair needs a link per direction, the pair has {len(links)}"
+    return pair, len(links)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
+@pytest.mark.parametrize("links_used", ["one", "most", "too_many"])
+@pytest.mark.parametrize("rs_mode", ["fused", "separate_strided"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+def test_minimal_matmul_strided_reduce_scatter_ring_on_a_2_device_pair(
+    mesh_device, cluster_axis, links_used, rs_mode, topology, expect_error
+):
+    """Ring on a pair carved from the mesh: the axis does not wrap, so each device has one neighbour and both ring
+    directions target it, each on its own links (the backward mux takes link + num_links). num_links is 1, or the
+    most the pair's forwarding links allow (half of them), or one more, which is refused. The fused op and the
+    standalone strided reduce-scatter."""
+    pair, links = _pair(mesh_device, cluster_axis)
+    if links_used == "most" and links // 2 == 1:
+        pytest.skip(f"the pair has {links} forwarding links, so the most it splits is the 'one' case")
+    num_links = {"one": 1, "most": links // 2, "too_many": links // 2 + 1}[links_used]
+    if links_used == "too_many":
+        with expect_error(RuntimeError, "A 2-device ring pair runs each direction on its own links"):
+            _run_on_pair(pair, cluster_axis, num_links, rs_mode, topology)
+    else:
+        _run_on_pair(pair, cluster_axis, num_links, rs_mode, topology)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_2D, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_1d", "fabric_2d"],
+)
+def test_minimal_matmul_strided_reduce_scatter_ring_on_a_2_device_pair_other_fabrics(
+    mesh_device, cluster_axis, topology
+):
+    """The fused op on a pair under a linear 1D fabric and a 2D fabric, which resolve the pair's forwarding links
+    through the control plane's forwarding direction."""
+    pair, _ = _pair(mesh_device, cluster_axis)
+    _run_on_pair(pair, cluster_axis, 1, "fused", topology)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_Y, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_2d_torus_y"],
+)
+@pytest.mark.skipif(is_wormhole_b0(), reason="this serving group runs on Blackhole Galaxy")
+def test_minimal_matmul_strided_reduce_scatter_ring_on_a_4x2_submesh_pair_axis(mesh_device, topology):
+    """The fused op on the 2-device axis 1 of a (4, 2) submesh under FABRIC_2D_TORUS_Y with num_links 1: a 4x2
+    serving group's tensor-parallel axis, which wraps on axis 0 only."""
+    _run_on_pair(mesh_device.create_submesh(ttnn.MeshShape((4, 2))), 1, 1, "fused", topology)
 
 
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
