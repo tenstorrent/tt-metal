@@ -80,7 +80,7 @@ def test_offline_cache_miss_is_an_error_naming_the_download(tmp_path, location, 
     assert not any((tmp_path / "hf").rglob("*.pt")), "nothing may be downloaded offline"
 
 
-def test_offline_resolve_starts_no_process(monkeypatch):
+def test_offline_resolve_starts_no_process(monkeypatch, expect_error):
     """The library never overrides HF_HUB_OFFLINE: no child process, whatever _fetch raises."""
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("a process was started"))
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
@@ -89,11 +89,11 @@ def test_offline_resolve_starts_no_process(monkeypatch):
         raise RuntimeError("not in the cache")
 
     monkeypatch.setattr(weight_source, "_fetch", fetch)
-    with pytest.raises(RuntimeError, match="not in the cache"):
+    with expect_error(RuntimeError, "not in the cache"):
         weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts")
 
 
-def test_other_errors_are_not_cache_misses(monkeypatch):
+def test_other_errors_are_not_cache_misses(monkeypatch, expect_error):
     """Only huggingface_hub's "not in the local cache" error becomes the download hint; a permission error, say,
     raises as it is."""
     import huggingface_hub
@@ -102,7 +102,7 @@ def test_other_errors_are_not_cache_misses(monkeypatch):
         raise PermissionError("cache not readable")
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", denied)
-    with pytest.raises(PermissionError, match="not readable"):
+    with expect_error(PermissionError, "not readable"):
         weight_source.resolve(f"hf://{REPO}@{REV}/kgptq_experts")
 
 
@@ -116,6 +116,6 @@ def test_other_errors_are_not_cache_misses(monkeypatch):
         f"hf://o/r@{REV}/experts;x",
     ],
 )
-def test_location_must_be_a_plain_repo_and_path(location):
-    with pytest.raises(ValueError):
+def test_location_must_be_a_plain_repo_and_path(location, expect_error):
+    with expect_error(ValueError, ""):
         weight_source.resolve(location)

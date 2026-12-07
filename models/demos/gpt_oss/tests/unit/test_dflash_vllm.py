@@ -216,11 +216,11 @@ def test_batched_greedy_step_keeps_the_sampler_current(dflash, monkeypatch):
     assert "sampling" in m.calls and "plain" not in m.calls
 
 
-def test_batched_slot_remap_must_be_a_permutation(dflash):
+def test_batched_slot_remap_must_be_a_permutation(dflash, expect_error):
     m, batched = _batched(dflash)
     m._note_step({"slot_remap": torch.tensor([1, 0, 2])}, 3)
     assert m._phys[:3] == [1, 0, 2]
-    with pytest.raises(RuntimeError, match="not a permutation"):
+    with expect_error(RuntimeError, "not a permutation"):
         m._note_step({"slot_remap": torch.tensor([1, 1, 2])}, 3)
 
 

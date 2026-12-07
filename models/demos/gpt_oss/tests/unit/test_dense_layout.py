@@ -248,8 +248,8 @@ def test_dense_page_table_gpt_oss_20b():
         assert all(len(set(ge[e, :, 0].tolist())) == BANKS for e in range(E20))
 
 
-def test_dense_page_table_rejects_partial_tiles():
-    with pytest.raises(AssertionError, match="not whole tiles"):
+def test_dense_page_table_rejects_partial_tiles(expect_error):
+    with expect_error(AssertionError, "not whole tiles"):
         sp.dense_page_table(E20, I20 // TP20, H20, 90, 12, sp.BFP4_BYTES)
 
 
@@ -265,7 +265,7 @@ def test_dram_shard_tiles_fit_the_dram_sharded_matmul():
     assert dl.dram_shard_tiles(E20 * 720 // TILE, BANKS, 3) == 90  # the unpadded layout's shard (unchanged)
 
 
-def test_core_split_covers_736_tiles():
+def test_core_split_covers_736_tiles(expect_error):
     c = _config_constants()
     il_pad = dl.padded_expert_width(I20 // TP20)
     split = dl.dense_core_split(
@@ -279,5 +279,5 @@ def test_core_split_covers_736_tiles():
     assert split["act"] % 8 == 0 and (c["DENSE_MOE_CORES"] - 1) * split["act"] // 8 < 256
     # the DRAM-sharded matmuls' in0 blocks (DenseDecodePlan dram_sharded: largest divisor of the shard <= 16)
     assert 736 % split["act"] == 0 and (H20 // TILE) % split["hidden"] == 0
-    with pytest.raises(AssertionError, match="do not split"):
+    with expect_error(AssertionError, "do not split"):
         dl.dense_core_split(H20, il_pad, E20, 45, 45, 90, 110)

@@ -229,8 +229,8 @@ def test_dense_page_table():
         assert torch.equal(tile_id(down, de, k, sp.dense_down_k_stride(E, dn_w, tb)), want)
 
 
-def test_dense_page_table_needs_whole_tiles():
-    with pytest.raises(AssertionError, match="not whole tiles"):
+def test_dense_page_table_needs_whole_tiles(expect_error):
+    with expect_error(AssertionError, "not whole tiles"):
         sp.dense_page_table(32, 720, 2880, 90, 12, 576)
 
 
@@ -273,15 +273,15 @@ def test_check_page_table_accepts_model_tables():
         (lambda t: t.__setitem__((0, -1), int(t[0, -1]) + (1 << 30)), "bank bytes"),  # down column past the bank
     ],
 )
-def test_check_page_table_rejects_bad_entries(corrupt, match):
+def test_check_page_table_rejects_bad_entries(corrupt, match, expect_error):
     for table, args, kw in _model_tables():
         bad = table.clone()
         corrupt(bad)
-        with pytest.raises(ValueError, match=match):
+        with expect_error(ValueError, match):
             sp.check_page_table(bad, *args, **kw)
 
 
-def test_check_page_table_checks_up_against_its_own_buffer():
+def test_check_page_table_checks_up_against_its_own_buffer(expect_error):
     table, args, kw = _model_tables()[-1]
-    with pytest.raises(ValueError, match="weight_pages up entry"):
+    with expect_error(ValueError, "weight_pages up entry"):
         sp.check_page_table(table, *args, up_delta=0)  # up offsets read as gate offsets: far past the bank
