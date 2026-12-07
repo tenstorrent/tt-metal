@@ -23,12 +23,15 @@ import quiet_clock as qc  # noqa: E402
 class FakeChips:
     """The firmware's rule: full clock while the driver holds a max-clock vote or the last clock message was busy."""
 
-    def __init__(self, n, no_fd=()):
+    def __init__(self, n, no_fd=(), throttled=()):
         self.vote_on = {c: c not in no_fd for c in range(n)}  # an open mesh holds the vote
         self.msg_busy = {c: c in no_fd for c in range(n)}
-        self.no_fd, self.sent = set(no_fd), []
+        self.no_fd, self.throttled, self.sent = set(no_fd), set(throttled), []
 
     def read(self, c):
+        if c in self.throttled:  # still throttled after the load at the first read, then back to its vote
+            self.throttled.discard(c)
+            return 800
         return 1350 if self.vote_on[c] or self.msg_busy[c] else 800
 
     def send(self, cids, code):
@@ -67,6 +70,12 @@ class QuietClockTest(unittest.TestCase):
         clocks = q.busy("q1")
         self.assertEqual(set(clocks.values()), {1350})
         self.assertEqual(chips.sent[-1], (qc.MSG_GO_BUSY, [3]))  # only the chip with no vote to restore
+
+    def test_a_chip_throttled_at_the_first_read_that_rises_later_reaches_idle(self):
+        chips = FakeChips(4, throttled=(0,))
+        rec = self.quiet(chips).settle("q1")
+        self.assertEqual((rec["at_idle"], rec["never"]), (4, []))
+        self.assertLess(rec["settle_s"], 1)
 
     def test_kmd_vote_sets_only_the_read_write_fds_of_the_chips_asked(self):
         with tempfile.TemporaryDirectory() as d:
