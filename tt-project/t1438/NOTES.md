@@ -96,3 +96,12 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
   post1438.sh: CLIP-POSTED about 15:40 PST; the decodes after each forward and the chain's end about 18:45-19:00 PST.
   Cap for the `clip` wait 17:30 PST (1796693400); for the `all` wait about 20:00 PST (1796702400).
 - Notes posted: the false alarm and restart, `RATE:` with these estimates, Quad (ded058e5d3e2ec59), o569 progress.
+
+## Added 11:22 PST (run 5278: a wake by a task update, no new update text found; check only)
+- Render on yyz2-c28u08 advances: forward 2, block 12 of 50 at 11:13 PST (1118 s into the forward, 93 s a block, as in
+  forward 1); process alive at the watcher's 11:14 PST read; chain go1438d running; probe1438.sh prints its not-yet line.
+- Small dry run on blx04: 4 forwards, final decode, held row and the x0 decodes after forwards 1 and 2 done (20 min each
+  at 4 threads); forward 3's decode running; no DRY-FAILED. prep.ok expected about 12:00 PST.
+- Estimates unchanged: forwards 2-4 end about 14:50 PST, CLIP-POSTED about 15:40 PST, chain end about 18:45-19:00 PST.
+- `tp-commit --check` lists tt-project/t1442/post1442.sh: task 1442's file, not ours, left alone.
+- Wait unchanged: `bash /home/smarton/fasth3/tt-metal/tt-project/t1438/probe1438.sh clip 1796693400 || exit 1`.
