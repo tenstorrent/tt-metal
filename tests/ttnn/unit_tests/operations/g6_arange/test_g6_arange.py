@@ -196,9 +196,8 @@ def test_g6_arange_new_storage(device):
 
 # --- refused calls (Validation section) ----------------------------------------------
 # Refinement 2 (g6_arange answers every ttnn.arange call): the op refuses exactly what stock ttnn.arange
-# refuses, with the same kind of error, plus the three forms the read-only golden suite pins as refused
-# (bool start, empty range, uint32 outside [0, 2**32)) although stock answers them (Refinement 2b). Forms the
-# Phase-0 contract refused but stock answers (bfloat16, device=None) are in test_g6_arange_now_answered below;
+# refuses, with the same kind of error. Forms an earlier contract refused but stock answers (bfloat16,
+# device=None, and — Refinement 3 — bool start, empty range, uint32 wrap) are in test_g6_arange_now_answered below;
 # the full stock comparison is test_g6_arange_ttnn_calls.py.
 
 
@@ -209,11 +208,6 @@ def test_g6_arange_new_storage(device):
         pytest.param((0, 64.0), {"dtype": F32, "layout": TILE}, id="float_end"),
         pytest.param((0, 64, 1.0), {"dtype": F32, "layout": TILE}, id="float_step"),
         pytest.param((0, 64, 0), {"dtype": F32, "layout": TILE}, id="step_zero"),
-        # golden-contract refusals (stock answers these; the read-only golden suite pins them as refused)
-        pytest.param((True, 64), {"dtype": F32, "layout": TILE}, id="bool_start"),
-        pytest.param((5, 5), {"dtype": F32, "layout": TILE}, id="empty_result"),
-        pytest.param((-1, 31), {"dtype": U32}, id="uint32_negative"),
-        pytest.param((2**32 - 1, 2**32 + 1), {"dtype": U32}, id="uint32_overflow"),
         pytest.param((64, 0, 1), {"dtype": F32, "layout": TILE}, id="wrong_sign"),
         pytest.param((0, 64, -1), {"dtype": F32, "layout": TILE}, id="wrong_sign_negative_step"),
         pytest.param((0, 64), {"dtype": ttnn.bfloat8_b, "layout": TILE}, id="bad_dtype"),
@@ -229,6 +223,11 @@ def test_g6_arange_refused(device, expect_error, args, kwargs):
     "args, kwargs",
     [
         pytest.param((0, 64), {"dtype": ttnn.bfloat16, "layout": TILE}, id="bfloat16"),
+        # Refinement 3: forms the first golden suite pinned as refusals; stock answers them, so does the op
+        pytest.param((True, 64), {"dtype": F32, "layout": TILE}, id="bool_start"),
+        pytest.param((5, 5), {"dtype": F32, "layout": TILE}, id="empty_result"),
+        pytest.param((-1, 31), {"dtype": U32}, id="uint32_negative"),
+        pytest.param((2**32 - 1, 2**32 + 1), {"dtype": U32}, id="uint32_overflow"),
     ],
 )
 def test_g6_arange_now_answered(device, args, kwargs):

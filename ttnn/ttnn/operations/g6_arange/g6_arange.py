@@ -7,9 +7,8 @@ Takes every call ttnn.arange takes (Refinement 2): `arange(end)`, `arange(start,
 forms, dtype (bfloat16 default, float32, uint16, uint32, int32), layout (ROW_MAJOR default, TILE),
 memory_config (DRAM/L1, interleaved or sharded), device (None -> a host tensor, as stock returns),
 Errors are the kind stock raises: TypeError for an argument stock's binding rejects, RuntimeError for a
-value its checks reject. Three exceptions, pinned by the read-only golden suite although stock answers them
-(Refinement 2b): a bool scalar, an empty range (start == end) and a uint32 value outside [0, 2**32) raise
-ValueError.
+value its checks reject. Refinement 3: a bool scalar counts as int 0/1, an empty range (start == end) returns a
+zero-volume (0,) tensor, a uint32 value outside [0, 2**32) wraps to its low 32 bits — all as stock.
 
 One device program per non-empty device call (ttnn.generic_op, SPMD over the whole mesh): a single
 data-movement kernel per used core makes its column units' values in L1 and writes them to the
@@ -126,32 +125,15 @@ def _check_arguments(start, end, step, dtype, layout, memory_config, device):
     return n
 
 
-def _check_golden_contract(start, end, step, dtype):
-    """The three refusals the op's golden suite pins (test_regression.py::test_refused_calls, read-only).
-
-    Stock ttnn.arange answers these, so here the op knowingly differs from stock (the golden contract wins;
-    see changelog Refinement 2 / 2b): a bool scalar, an empty range (start == end), and a uint32 value outside
-    [0, 2**32). The bool check runs first (a bool passes __index__); the other two run after stock's
-    argument checks, once N is known. All raise ValueError.
-    """
-    for name, value in (("start", start), ("end", end), ("step", step)):
-        if isinstance(value, bool):
-            raise ValueError(f"g6_arange: {name} must be an int, not bool")
-
-
 def validate(start, end, step=1, *, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=None, memory_config=None):
     """Argument checks (stock's error kinds), then the registry gate. Returns N."""
     if memory_config is None:
         memory_config = ttnn.DRAM_MEMORY_CONFIG
-    _check_golden_contract(start, end, step, dtype)
     start, end, step = _as_int64("start", start), _as_int64("end", end), _as_int64("step", step)
+    # Refinement 3: every value stock answers is answered — a bool counts as int 0/1 (operator.index), an empty
+    # range gives a zero-volume (0,) tensor (no program launched), a uint32 value outside [0, 2**32) is the
+    # low 32 bits of the int64 ramp (the kernel's ENCODE_INT32 path), exactly as stock.
     n = _check_arguments(start, end, step, dtype, layout, memory_config, device)
-    if n == 0:
-        raise ValueError("g6_arange: start == end gives an empty result")
-    if dtype == ttnn.uint32:
-        last = start + (n - 1) * step
-        if not (0 <= start < _UINT32_EXCL and 0 <= last < _UINT32_EXCL):
-            raise ValueError(f"g6_arange: uint32 values must lie in [0, 2**32), got [{start}, {last}]")
 
     inputs = ({"start": start, "end": end, "step": step, "dtype": dtype, "layout": layout},)
     axes = {}

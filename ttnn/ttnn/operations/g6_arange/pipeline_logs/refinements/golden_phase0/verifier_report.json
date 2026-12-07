@@ -146,24 +146,24 @@
         "status": "passed"
       },
       {
-        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[empty_result]",
-        "test_name": "test_refused_calls[empty_result]",
-        "status": "passed"
-      },
-      {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[step_zero]",
         "test_name": "test_refused_calls[step_zero]",
         "status": "passed"
       },
       {
-        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[bool_start]",
-        "test_name": "test_refused_calls[bool_start]",
-        "status": "passed"
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_empty_range_is_empty_tensor",
+        "test_name": "test_empty_range_is_empty_tensor",
+        "status": "failed"
       },
       {
-        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[uint32_negative]",
-        "test_name": "test_refused_calls[uint32_negative]",
-        "status": "passed"
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_bool_start_counts_as_int",
+        "test_name": "test_bool_start_counts_as_int",
+        "status": "failed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_uint32_negative_start_wraps_like_stock",
+        "test_name": "test_uint32_negative_start_wraps_like_stock",
+        "status": "failed"
       }
     ]
   }

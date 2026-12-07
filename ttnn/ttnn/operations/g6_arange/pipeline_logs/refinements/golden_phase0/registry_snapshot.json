@@ -1,8 +1,11 @@
 {
   "supported": {
     "dtype": [
+      "BFLOAT16",
       "FLOAT32",
-      "UINT32"
+      "UINT16",
+      "UINT32",
+      "INT32"
     ],
     "layout": [
       "TILE",

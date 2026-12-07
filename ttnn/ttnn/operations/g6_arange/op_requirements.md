@@ -91,7 +91,7 @@ Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (respons
 **Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
 - **Outcome**: The three golden-pinned refusals are restored as ValueError: bool scalar, start == end, and a uint32 value outside [0, 2**32). Every other form still matches stock. Full golden suite 22/22, unit dir 122/122. Cost: the ttnn test_creation arange shim run now counts 21 refusals out of 534 calls (empty ranges stock answers) instead of 0. The golden contract and the "zero refusals" goal cannot both hold while the golden suite pins these refusals.
 
-### [ ] Refinement 3 — g6_arange answers the calls that its first golden suite pinned as refusals
+### [x] Refinement 3 — g6_arange answers the calls that its first golden suite pinned as refusals
 
 **Type**: feature
 

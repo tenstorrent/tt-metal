@@ -123,3 +123,17 @@ Summary: 5 ideas measured. 4 graduated (incremental f32 encode, tight u32 loop, 
 - Golden test progress: 22/22 (full suite).
 - Issues encountered: a contract conflict, not a bug. Refinement 2's goal (answer every call stock answers) and the golden refusal cases cannot both hold. With the op switched in, `data_movement/test_creation.py -k arange` now counts **21 refusals out of 534 calls** (511 pass, 21 fail; these are the empty-range calls) instead of 0. To restore 0, the golden suite must drop or flip those three `test_refused_calls` ids (a human change to `eval/golden_tests/g6_arange/test_regression.py`).
 - Tests added/changed: `test_g6_arange_ttnn_calls.py::compare` expects a ValueError on golden-pinned forms (`_golden_refused`) and compares every other form with stock as before. `test_g6_arange.py`: bool_start / empty_result / uint32_negative / uint32_overflow moved from `test_g6_arange_now_answered` to `test_g6_arange_refused`. Unit dir 122/122.
+
+## Refinement 3 — g6_arange answers the calls that its first golden suite pinned as refusals
+- Date: 2026-12-07
+- What was done: removed `_check_golden_contract` and the two post-check refusals from `validate()`. The three forms are now answered as stock answers them, all on existing code paths:
+  - empty range (`arange(5, 5)`) → `_dispatch`'s zero-volume branch: allocates a `(0,)` tensor, launches no program (as stock); host path gives an empty host tensor.
+  - bool start/end/step → `_as_int64` / `operator.index` turns it into 0 / 1; the validated-signature memo keys on argument types, so a bool call never reuses an int entry (and vice versa).
+  - uint32 with a negative start or a value ≥ 2**32 → the kernel's ENCODE_INT32 path already writes the low 32 bits of the int64 ramp (host path: `ramp.to(torch.int32)`), which is stock's wrap.
+  Step 0 and wrong-direction ranges still raise RuntimeError, as stock. Kernels and program descriptor unchanged → device kernel time unchanged; host path one cheaper (one bool loop less on a validate miss, and validate is memoized).
+  Reused: the whole device/host path. Added: nothing on the op side, only deletions.
+- Accuracy achieved: bit-exact vs stock ttnn.arange (shape, padded shape, dtype, layout, storage, memory config, every word) on all 20 replay forms.
+- Golden test progress: `test_regression.py` all passing incl. the lead's new `test_empty_range_is_empty_tensor`, `test_bool_start_counts_as_int`, `test_uint32_negative_start_wraps_like_stock`, and `test_refused_calls[step_zero]`.
+- ttnn's own unit tests with the op switched in (shim, no fallback): `data_movement/test_creation.py -k arange` 532 passed, 534 calls, **0 refusals**; `reduce/test_manual_seed.py -k mapping_functionality` 2 passed, 4 calls, 0 refusals.
+- Issues encountered: None.
+- Tests added: `test_g6_arange_stock_forms.py` (20 cases: empty ranges incl. negative step / L1 / end-only / host, bool start/end/step incl. host, uint32 negative / crossing-zero / past 2**32 / multi-core L1 / TILE / host, plus step-0 refusals — each replayed against ttnn.arange via `test_g6_arange_ttnn_calls.compare`). `test_g6_arange.py`: the four former golden-contract refusals moved from `test_g6_arange_refused` to `test_g6_arange_now_answered` (compared to stock). `test_g6_arange_ttnn_calls.py`: `_golden_refused` exemption removed — every form must now match stock.
