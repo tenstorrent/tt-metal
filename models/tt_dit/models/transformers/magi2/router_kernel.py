@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MAGI-2 generic_ops with exact fp32 sums: the MoE router scores and the row sum of squares.
+"""MAGI-2 MoE router scores at fp32 accuracy as a generic_op.
 
 Router: logits x . g (x bf16 [1, H, R, d], gate fp32 [H, d, E]) on the matrix unit at fp32 accuracy, then sigmoid and
 the expert bias. Plain split-bf16 matmuls are not fp32: the matrix unit sums each lane of 8 consecutive k after
@@ -143,73 +143,3 @@ def router_scores(
     program.custom_program_hash = phash
     ttnn.generic_op(io, program)
     return out, out2
-
-
-SQ_X, SQ_OUT = 0, 16
-
-
-def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
-    """sum over the last dim of x^2 in fp32 (one generic_op, kernels mhc_kernels/*sumsq*.cpp): x [..., R, W] bf16
-    (TILE, interleaved, W a multiple of 32) -> [..., R, 1] fp32 in x's memory config. Exact fp32 SFPU arithmetic
-    (squares exact, sequential sums per column, then the 32 columns pairwise), unlike ttnn.sum's FPU reduce.
-    x may also be fp32 (the refiner's residual): unpacked to dest exactly, the squares rounded to fp32 as torch's
-    x * x."""
-    f32 = x.dtype == ttnn.float32
-    assert x.dtype in (ttnn.bfloat16, ttnn.float32) and x.layout == ttnn.TILE_LAYOUT
-    assert not x.memory_config().is_sharded()
-    w = x.padded_shape[-1]
-    assert w % TILE == 0 and w == x.shape[-1], (x.shape, x.padded_shape)
-    rows = 1
-    for s in list(x.padded_shape)[:-1]:
-        rows *= s
-    assert rows % TILE == 0, x.padded_shape
-    wt, rt = w // TILE, rows // TILE
-    block = next(b for b in (8, 4, 2, 1) if wt % b == 0)  # tiles per read barrier
-    device = x.device()
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [1]), ttnn.float32, ttnn.TILE_LAYOUT, device,
-                                         x.memory_config())  # fmt: skip
-    io = [x, out]
-    key = (
-        ("sumsq", id(device), rt, wt) + tuple(t.memory_config().buffer_type for t in io) + ((("f32",),) if f32 else ())
-    )
-    hit = _PROGRAMS.get(key)
-    if hit is None:
-        grid = device.compute_with_storage_grid_size()
-        _, cores = _plan(rt, grid)
-        ncores = min(rt, grid.x * grid.y)
-        wd = [("MHC_TOTAL", str(rt)), ("MHC_NCORES", str(ncores)), ("MHC_GRID_Y", str(grid.y))]
-
-        def cb(index, tiles, dtype, page):
-            return ttnn.CBDescriptor(
-                total_size=tiles * page,
-                core_ranges=cores,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
-            )
-
-        cbs = [cb(SQ_X, 2 * block, x.dtype, F32_TILE if f32 else BF16_TILE), cb(SQ_OUT, 2, ttnn.float32, F32_TILE)]
-        reader_ct = [SQ_X, wt, block] + ttnn.TensorAccessorArgs(x).get_compile_time_args()
-        writer_ct = [SQ_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-        if f32:
-            modes = [ttnn.UnpackToDestMode.Default] * 64
-            modes[SQ_X] = ttnn.UnpackToDestMode.UnpackToDestFp32
-            compute_cfg.unpack_to_dest_mode = modes
-        kernels = [
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_sumsq.cpp"), core_ranges=cores,
-                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.ReaderConfigDescriptor(), defines=wd),
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
-                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_sumsq.cpp"), core_ranges=cores,
-                                  compile_time_args=[SQ_X, SQ_OUT, wt, block], runtime_args=ttnn.RuntimeArgs(),
-                                  config=compute_cfg, defines=wd),
-        ]  # fmt: skip
-        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686303 << 32)
-        hit = _PROGRAMS[key] = (kernels, cbs, phash)
-    kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [x.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)

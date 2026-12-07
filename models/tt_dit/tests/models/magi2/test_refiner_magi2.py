@@ -37,7 +37,7 @@ from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
 )
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
-from models.tt_dit.tests.models.magi2.checks_magi2 import BF16_PCC, BF16_RMSE, FLOOR_PCC, FLOOR_RMSE, check
+from models.tt_dit.tests.models.magi2.common import BF16_PCC, BF16_RMSE, FLOOR_PCC, FLOOR_RMSE, check
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 

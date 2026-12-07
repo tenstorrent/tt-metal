@@ -25,8 +25,8 @@ import ttnn
 
 from ....layers.module import Module, ModuleList
 from ....utils import tensor
-from .a36_kernels import gate_mul_g, qk_norm_rope
-from .eltwise_kernel import norm_apply
+from .eltwise_kernel import norm_apply, row_sumsq
+from .layer_kernels import gate_mul_g, qk_norm_rope
 from .layers_magi2 import (
     MagiLinear,
     MeshLayout,
@@ -44,7 +44,6 @@ from .layers_magi2 import (
 from .reference_magi2 import RefinerWindowGeometry
 from .refiner_rows import RowWeights, all_to_all, linear, rs_axes, rs_download, rs_upload, up_gate_swiglu
 from .rf_kernels import add_sumsq
-from .router_kernel import row_sumsq
 from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention
 
 HIDDEN, HEAD_DIM, Q_HEADS, KV_HEADS = 4096, 128, 32, 8
@@ -63,7 +62,7 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
     if ss is None:
         ss = row_sumsq(x)
     mk = list(masks)[: norm.num_modality] if norm.num_modality > 1 else None
-    out = norm_apply(x, ss, norm._weight_bcast(), mk, dtype=ttnn.bfloat16, ss=(1.0 / x.shape[-1], norm.eps))
+    out = norm_apply(x, ss, norm._weight_bcast(), mk, dtype=ttnn.bfloat16, inv_dim=1.0 / x.shape[-1], eps=norm.eps)
     ttnn.deallocate(ss)
     return out
 
@@ -96,8 +95,8 @@ class RefinerAttention(Module):
             q, k = qk_norm_rope(q_h, k_h, self.q_norm._weight_bcast(), self.k_norm._weight_bcast(), rope.cos,
                                 rope.sin_s, eps=self.q_norm.eps, half=rope.half)  # fmt: skip
         else:
-            q = rope.apply(self.q_norm.exact(q_h, seq.head_masks), dtype=ttnn.bfloat16)
-            k = rope.apply(self.k_norm.exact(k_h, seq.head_masks), dtype=ttnn.bfloat16)
+            q = rope.apply(self.q_norm.exact(q_h, seq.head_masks))
+            k = rope.apply(self.k_norm.exact(k_h, seq.head_masks))
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         v = v_h

@@ -10,7 +10,7 @@ beside a shared expert and a per-modality shared expert (1280 each). Mesh: heads
 experts over SP (32 per device, plus a copy of the previous SP device's 32 for balancing, see ring2.py). Per call
 every device:
   1. routes its own rows: router scores on the matrix unit at fp32 accuracy (router_kernel.router_scores), top-6, and
-     the normalised weights packed with the expert ids (a36_kernels.route_weights);
+     the normalised weights packed with the expert ids (layer_kernels.route_weights);
   2. all-gathers its head group's x rows and packed routing over SP;
   3. builds the routing index of the experts that run on it this call (ring2.routing_index);
   4. runs those experts on their rows (ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe);
@@ -27,8 +27,8 @@ import ttnn
 
 from ....layers.module import Module, Parameter
 from . import ring2
-from .a36_kernels import route_weights
 from .eltwise_kernel import moe_kcat
+from .layer_kernels import route_weights
 from .layers_magi2 import (
     MagiLinear,
     MeshLayout,
@@ -169,7 +169,7 @@ class CoreMultiHeadMoE(Module):
         scores, biased = router_scores(x_heads, self._gate_pieces, bias)
         _, indices = ttnn.topk(biased, k=k, dim=-1, sorted=True)
         self.last_indices = indices
-        packed = route_weights(scores, indices, k, self.route_scale, mode=3, pack=True)  # [1, hl, R, 2k] bf16
+        packed = route_weights(scores, indices, k, self.route_scale, pack=True)  # [1, hl, R, 2k] bf16
         ccl, sa = lay.ccl_manager, lay.sp_axis
         x_all = all_gather(ccl, x_heads, dim=2, mesh_axis=sa, use_hyperparams=True)
         r2_all = all_gather(ccl, packed, dim=2, mesh_axis=sa, use_hyperparams=True)

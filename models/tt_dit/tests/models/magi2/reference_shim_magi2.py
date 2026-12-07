@@ -33,7 +33,6 @@ import types
 from types import SimpleNamespace
 
 import torch
-import torch.nn.functional as F
 
 _IDENTITY = lambda *a, **k: (lambda f: f)  # noqa: E731
 
@@ -85,6 +84,7 @@ def _install_stubs(code_root: str) -> None:
     try:
         import einops  # noqa: F401
     except ImportError:  # only the RoPE table repeat is used on CPU
+
         def repeat(t, pattern, **_):
             assert pattern in ("... d -> ... 1 (2 d)", "... d -> ... 1 (d 2)"), pattern
             t = t.unsqueeze(-2)
@@ -182,7 +182,7 @@ def _mh_moe_fwd(x, gather_ids, probs, expert_offsets, W_gate, W_up, W_down):
         xs = x[tok, h].float()
         gate = xs @ W_gate[g].float()
         up = xs @ W_up[g].float()
-        act = (gate.clamp(max=7.0) * torch.sigmoid(1.702 * gate.clamp(max=7.0)) * (up.clamp(-7.0, 7.0) + 1))
+        act = gate.clamp(max=7.0) * torch.sigmoid(1.702 * gate.clamp(max=7.0)) * (up.clamp(-7.0, 7.0) + 1)
         hidden = act.to(W_down.dtype).float()
         out[:, h].index_add_(0, tok, (hidden @ W_down[g].float()) * probs[a:b].float().unsqueeze(-1))
     return out.to(x.dtype)
