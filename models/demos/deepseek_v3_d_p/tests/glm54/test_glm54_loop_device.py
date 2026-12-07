@@ -26,7 +26,7 @@ so the CPU reference needs only those rows):
   free-running bar is ``test_glm54_stack_free_running_on_device``'s, against ``glm54_stack_reference``.
 
 This is the one owner of layer loading on device. Determinism and trace replay of the looped stack are
-``test_glm54_loop_chunks_on_device``'s (its first chunk is this test's chunk).
+``test_glm54_stage_device``'s (the stages and the undivided runtime, eager and traced).
 """
 
 import time
@@ -72,11 +72,8 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_reduced_config,
     glm54_tier1_weights,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
-from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
@@ -222,8 +219,8 @@ def _layer_check(dev_in, dev_out, ref_out) -> tuple[dict, list]:
     return {"contribution": metrics}, failures
 
 
-def _build(mesh_device, device_params, num_links, config, weights, num_slots: int = 1, max_seq: int = CHUNK):
-    """The stack and its caches: num_slots user slots of max_seq pass-1 positions (the cache adds the window ring)."""
+def _build(mesh_device, device_params, num_links, config, weights, max_seq: int = CHUNK):
+    """The stack and its caches: one user slot of max_seq pass-1 positions (the cache adds the window ring)."""
     sp_axis, tp_axis = 0, 1
     n = config.num_hidden_layers
     transformer = TtGlm54Transformer(
@@ -240,7 +237,7 @@ def _build(mesh_device, device_params, num_links, config, weights, num_slots: in
         tp_axis=tp_axis,
         gate_fallback_mode=GateComputeMode.DEVICE_FP32,
         is_chunked=True,
-        slot_num=num_slots,
+        slot_num=1,
         max_seq_len=max_seq,
         routing_use_l1_small_for_semaphores=GLM53Adapter.routing_use_l1_small_for_semaphores,
         tp_shard_kv=True,
@@ -256,7 +253,7 @@ def _build(mesh_device, device_params, num_links, config, weights, num_slots: in
         sp_axis=sp_axis,
         tp_axis=tp_axis,
         num_kvpe_cache_layers=n,
-        num_users=num_slots,
+        num_users=1,
     )
     index_kv_cache = init_kvpe_cache(
         kvpe_cache_head_dim=config.index_head_dim,
@@ -266,31 +263,10 @@ def _build(mesh_device, device_params, num_links, config, weights, num_slots: in
         sp_axis=sp_axis,
         tp_axis=tp_axis,
         num_kvpe_cache_layers=full_indexer_rank(config, n),
-        num_users=num_slots,
+        num_users=1,
         dtype=ttnn.bfloat8_b,
     )
     return transformer, kvpe_cache, index_kv_cache
-
-
-def _scalar(mesh_device, val: int) -> ttnn.Tensor:
-    return ttnn.from_torch(
-        torch.tensor([val], dtype=torch.int64).reshape(1, 1, 1, 1),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
-
-
-def _cache_tensors(kvpe_cache, index_kv_cache) -> list[ttnn.Tensor]:
-    """Every device tensor the forward writes caches into (KVPE storage and the index-key cache)."""
-    return [kvpe_cache.storage, index_kv_cache]
-
-
-def _raw_host(t: ttnn.Tensor) -> list[torch.Tensor]:
-    """Per-device host copies, bit-exact (no composition or dtype conversion beyond to_torch)."""
-    return [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
 
 
 def _loop_config(max_seq: int):
@@ -464,166 +440,6 @@ def test_glm54_loop_on_device(mesh_device, device_params, num_links):
 
     # --- accuracy on rows < ROWS: teacher-forced on the device's own step inputs (``loop_accuracy``).
     failures += loop_accuracy(config, weights, {k: v[:ROWS] for k, v in first.items()})
-    assert not failures, failures
-
-
-# (slot, start, end) of a two-slot, multi-chunk request mix: boundaries at 5120 (slot 0) and 96 (slot 1, rotated).
-CHUNKS_SCHEDULE = [(0, 0, CHUNK), (1, 0, 96), (0, CHUNK, 2 * CHUNK), (1, 96, 96 + CHUNK)]
-
-
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM54ReducedConfig), l1_small_size=GLM53Adapter.l1_small_size
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        )
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.timeout(0)
-def test_glm54_loop_chunks_on_device(mesh_device, device_params, num_links):
-    """The looped stack with real pass 2 over several chunks of two user slots (CHUNKS_SCHEDULE): every step finite;
-    one capture on the trace-safe metadata path, replayed chunk by chunk across the boundaries and slots, matches the
-    same metadata forward run eagerly bit for bit on every block output and on the whole KVPE and index caches; and
-    the last chunk's forward is deterministic (check_determinism: eager repeats, replays, replay vs eager). Accuracy
-    across chunks (the carried window vs a single-shot reference) is test_glm54_two_bank's."""
-    if not is_blackhole():
-        pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
-    t0 = time.perf_counter()
-    sp = mesh_device.shape[0]
-    chunk_local = PREFILL_CHUNK_TOKENS_PER_CHIP
-    max_seq = 3 * CHUNK
-    config = _loop_config(max_seq)
-    weights = glm54_tier1_weights(config)
-    _stage("weights ready", t0)
-    transformer, kvpe_cache, index_kv_cache = _build(
-        mesh_device, device_params, num_links, config, weights, num_slots=2, max_seq=max_seq
-    )
-    names = [name for name, _ in _step_names(config)]
-    _stage("transformer built", t0)
-
-    g = torch.Generator().manual_seed(TOKEN_SEED)
-    prompts = {slot: torch.randint(0, config.vocab_size, (2 * CHUNK,), generator=g) for slot in (0, 1)}
-
-    def tokens(slot, start, end):
-        chunk = torch.zeros(CHUNK, dtype=torch.int64)
-        chunk[: end - start] = prompts[slot][start:end]
-        return ttnn.from_torch(
-            torch.tensor(pack_forward_tokens([chunk.tolist()], [start], sp), dtype=torch.int64).reshape(
-                sp, 1, chunk_local
-            ),
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, 0)
-            ),
-        )
-
-    def eager_schedule():
-        outs = []
-        for slot, start, end in CHUNKS_SCHEDULE:
-            out = transformer.forward(
-                tokens(slot, start, end),
-                kvpe_cache,
-                actual_isl=end - start,
-                actual_start=start,
-                actual_end=end,
-                cache_user_id=slot,
-                return_intermediates=True,
-                index_kv_cache=index_kv_cache,
-            )
-            ttnn.synchronize_device(mesh_device)
-            outs.append(out)
-        return outs
-
-    failures = []
-    for (slot, start, end), out in zip(CHUNKS_SCHEDULE, eager_schedule()):
-        for name in ["embed"] + names:
-            assert torch.isfinite(out[name]).all(), f"slot {slot} chunk {start}: {name} not finite"
-    _stage("eager schedule done", t0)
-
-    metadata = ChunkMetadata(*(_scalar(mesh_device, v) for v in CHUNKS_SCHEDULE[0]))
-    p_tokens = tokens(*CHUNKS_SCHEDULE[0])
-    taps: list[ttnn.Tensor] = []
-
-    def set_chunk(slot, start, end):
-        for dst, v in zip(metadata.scalars, (slot, start, end)):
-            ttnn.copy(_scalar(mesh_device, v), dst)
-        ttnn.copy(tokens(slot, start, end), p_tokens)
-
-    def meta_forward():
-        taps.clear()
-        transformer.forward(
-            p_tokens,
-            kvpe_cache,
-            # As TtPrefillRuntime's traced forward: the full chunk turns the MoE's padding awareness on, and the real
-            # bound comes from the metadata on device. None would capture a padding-unaware MoE.
-            actual_isl=CHUNK,
-            actual_start=None,
-            actual_end=None,
-            cache_user_id=0,
-            index_kv_cache=index_kv_cache,
-            metadata=metadata,
-            on_layer_hidden=lambda _layer, x: taps.append(x),
-        )
-        return list(taps)
-
-    def snapshot(blocks):
-        return [_raw_host(t) for t in blocks], [_raw_host(t) for t in _cache_tensors(kvpe_cache, index_kv_cache)]
-
-    # One metadata pass first, so the reference pass and the traced pass start from a state the same path wrote: rows
-    # of chunks later in the schedule are still the previous pass's when a chunk's caches are compared.
-    for chunk in CHUNKS_SCHEDULE:
-        set_chunk(*chunk)
-        meta_forward()
-    meta_eager = []
-    for chunk in CHUNKS_SCHEDULE:
-        set_chunk(*chunk)
-        meta_eager.append(snapshot(meta_forward()))
-    ttnn.synchronize_device(mesh_device)
-    _stage("metadata eager schedule done", t0)
-    set_chunk(*CHUNKS_SCHEDULE[0])
-    with TracedStep(
-        mesh_device,
-        meta_forward,
-        attach=transformer.set_trace_controller,
-        detach=lambda: transformer.set_trace_controller(None),
-    ) as traced:
-        traced.capture()
-        _stage(f"trace captured ({traced.controller.num_segments} segments)", t0)
-        for chunk, expect in zip(CHUNKS_SCHEDULE, meta_eager):
-            set_chunk(*chunk)
-            traced.replay()
-            got = snapshot(traced.output)
-            for kind, a, b in (("block output", got[0], expect[0]), ("cache", got[1], expect[1])):
-                if len(a) != len(b) or not all(all(torch.equal(x, y) for x, y in zip(p, q)) for p, q in zip(a, b)):
-                    failures.append(f"traced replay of slot {chunk[0]} chunk {chunk[1]}: {kind}s differ from eager")
-            logger.info(f"traced replay slot {chunk[0]} chunk {chunk[1]}-{chunk[2]} checked")
-    _stage("traced replays checked", t0)
-    # Determinism of one chunk's forward (the schedule's last, which rewrites its own rows with the same values):
-    # eager repeats, trace replays and replay vs eager, every block output.
-    set_chunk(*CHUNKS_SCHEDULE[-1])
-    determinism = check_determinism(
-        mesh_device,
-        meta_forward,
-        lambda: TracedStep(
-            mesh_device,
-            meta_forward,
-            attach=transformer.set_trace_controller,
-            detach=lambda: transformer.set_trace_controller(None),
-        ),
-    )
-    if determinism:
-        failures.append(f"last chunk {CHUNKS_SCHEDULE[-1]}: {determinism}")
-    _stage("determinism checked", t0)
     assert not failures, failures
 
 

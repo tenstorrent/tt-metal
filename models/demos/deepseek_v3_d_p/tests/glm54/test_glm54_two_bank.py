@@ -608,7 +608,8 @@ def test_two_bank_traced(mesh_device, window_format):
     """One pass-2 forward captured at the first chunk replays bit-identically to eager (metadata path) over the whole
     interleaved two-slot schedule: ring writes, index list, push slot and plan start all follow the metadata. Eager
     and traced passes run the same schedule from the same state (pass 1 rewrites bank A identically and every chunk
-    rewrites the ring rows it reads before the next chunk of its slot)."""
+    rewrites the ring rows it reads before the next chunk of its slot), so every output matches and, after the last
+    chunk, the whole cache (both slots' bank A and window rings) equals the cache the eager pass left."""
     stage = _Stage(mesh_device, window_format)
     L = LOOP_LAYERS[0]
     schedule = SCHEDULES["two_slots"]
@@ -618,6 +619,9 @@ def test_two_bank_traced(mesh_device, window_format):
         metadata = [_scalar(mesh_device, v) for v in (slot, start, end)]
         hidden = stage.to_device(_chunk_rows(slot, L, 2, start, end), start)
         eager.append(stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets, hidden, metadata), start))
+    ttnn.synchronize_device(mesh_device)
+    eager_cache = _byte_rows(stage.cache_natural())
+    assert eager_cache.any(), "the eager schedule left the cache empty"
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]
     p_meta = [_scalar(mesh_device, v) for v in (slot0, start0, end0)]
@@ -641,6 +645,11 @@ def test_two_bank_traced(mesh_device, window_format):
             got = stage.output_to_torch(out, start)
             assert torch.equal(got, eager[k]), f"traced replay of slot {slot} chunk {start} differs from eager"
             logger.info(f"[{window_format}] traced replay slot {slot} chunk {start}-{end}: bit-identical to eager")
+        traced_cache = _byte_rows(stage.cache_natural())
+        differ = (traced_cache != eager_cache).any(-1)  # [slots, layers, CAPACITY]
+        assert (
+            not differ.any()
+        ), f"cache rows after the traced schedule differ from eager: {differ.nonzero()[:4].tolist()}"
     finally:
         ttnn.release_trace(mesh_device, tid)
 

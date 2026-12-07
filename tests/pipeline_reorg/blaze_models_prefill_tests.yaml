@@ -1122,8 +1122,8 @@
 # ===== GLM-5.4-744B ====================================================================================
 
 # GLM-5.4's device tests on one 8x4 Galaxy (tier-1 random weights, so no checkpoint): the damp gates, the two-bank
-# pass-2 attention with its window ring, the looped stack (accuracy teacher-forced per step, then determinism and
-# trace replay over chunks of two slots, then free-running against the CPU stack reference), the perf-only leg's
+# pass-2 attention with its window ring, the looped stack (accuracy teacher-forced per step, then free-running against
+# the CPU stack reference; its determinism and trace replay are the stage placement's), the perf-only leg's
 # output check, the four-stage placement chained in process, and the G1 -> G2 loop
 # handoff over D2D, with the device-time gate of its KV read (read_padded_kv_cache, real-time profiler: this pool runs
 # with host IOMMU, the op leg's bh_galaxy pool does not). Plus the synthetic gates' beta range on GLM-5.3 activations,
@@ -1153,7 +1153,6 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_push[blackhole-8x4-torus-xy-own_buffer]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_push[blackhole-8x4-torus-xy-dense_buffer]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_loop_on_device[blackhole-torus-xy-8x4]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_loop_chunks_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \

@@ -28,7 +28,10 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
 Traced: each stage rebuilt with use_trace alone on the mesh (one traced runtime per mesh, as on a rank), captured,
 replayed twice for the same two chunks (records as the runner forwards them), fed the previous stage's outputs;
 G0-G2 outputs equal to the eager chain's on the valid rows, G0-G2
-repeat-identical and G2 finite, G1's traced send of the KVPE rows bit-exact against its cache, acks as above.
+repeat-identical and G2 finite, G1's traced send of the KVPE rows bit-exact against its cache, acks as above, and every
+stage's caches (KVPE and index) after both chunks bit-identical to the eager chain's.
+
+This is the looped stack's owner of determinism and trace replay; pass 2 across user slots is test_glm54_two_bank's.
 """
 
 import gc
@@ -90,6 +93,11 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
 
 def _same(a: list, b: list) -> bool:
     return len(a) == len(b) and all(torch.equal(_bits(x), _bits(y)) for x, y in zip(a, b))
+
+
+def _cache_bits(caches: MlaKvCaches) -> list[torch.Tensor]:
+    """Every device's copy of a stage's caches: KVPE, then the index cache if the stage has one."""
+    return _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
 
 
 def _host(mesh_device, t: ttnn.Tensor) -> torch.Tensor:
@@ -371,6 +379,9 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
             failures.append(f"eager {key} differs between two chains")
         if key.startswith("G2.") and not all(torch.isfinite(t.float()).all() for t in val):
             failures.append(f"{key} not finite")
+    # Each stage's caches after both chunks, for the traced runs to match.
+    eager_caches = {name: _cache_bits(rig.caches[name]) for name in STAGES}
+    assert all(any(t.any() for t in c) for c in eager_caches.values()), "an eager stage left its caches empty"
     _stage(f"eager checks done ({len(failures)} failures so far): {failures}", t0)
     rig.release()
     del rig, rt, shadow
@@ -381,7 +392,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     # the previous stage's outputs, held on host: a device buffer allocated after a capture can sit on the trace's
     # scratch, which the next replay overwrites. The next stage's prefill_chunk copies an upload into its persistent
     # buffers before its replay.
-    traced, traced_acks = {}, {}
+    traced, traced_acks, traced_caches = {}, {}, {}
     feed = {}  # chunk -> the next stage's inputs
 
     def _upload(host: ttnn.Tensor) -> ttnn.Tensor:
@@ -401,6 +412,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                     nxt[c] = [ttnn.from_device(t) for t in out]
                 ttnn.synchronize_device(mesh_device)
         traced_acks[name] = list(rig.sinks[name].layers)
+        traced_caches[name] = _cache_bits(rig.caches[name])
         rig.release()
         feed.clear()
         feed.update(nxt)
@@ -472,6 +484,9 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 failures.append(f"traced {name} chunk {c} differs between two replays")
         if not all(torch.isfinite(t.float()).all() for t in traced[f"G2.{c}.0"]):
             failures.append(f"traced G2 chunk {c} not finite")
+    for name in STAGES:
+        if not _same(traced_caches[name], eager_caches[name]):
+            failures.append(f"traced {name} caches after both chunks differ from the eager chain's")
     for name, ids in ACKS.items():
         if name != "U" and traced_acks[name] != ids * 2 * len(CHUNKS):
             failures.append(f"traced {name} acked {traced_acks[name]}, expected {ids} per chunk")
