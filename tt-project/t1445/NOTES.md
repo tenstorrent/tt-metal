@@ -32,3 +32,22 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
 - steps1429.py reads sound from `<name>.aud.npy`; the driver writes `<name>.audio.npy`: post1445.sh links one to the other.
 - Served tracking shot exists on seed 44 only: seeds 42, 43 are set beside that one (measures, not pixels).
 - The weights folder holds the authors' python file: never imported here (safetensors only, through the branch's loader).
+
+## State at 11:55 PST 12-07 (run 5265)
+
+- Chain flashA1: blx04 job 623 accepted 11:15 PST, started 11:46:38 PST; 133 s before its test started (host load average
+  248, other projects' check runs); Flash weights read 11:51 PST, converted in memory with 279 s left. Expect exit 7 and no
+  clip; the chain submits the next job (up to 3).
+- Sequencer `seq1445.sh` (commit 069d66cb4fb1) runs detached as `seq1445` (log and rc in state/runs/5265/seq1445.{log,rc}):
+  waits for `flashA1.done`, runs `post1445.sh flasha1` in the background (rc in `seq-post-a1.rc`, output
+  /home/smarton/fasth3/data/t1445/post-a1.out, rows /home/smarton/fasth3/data/t1445/post/ROWS.txt), chain flashA2 (4 s twins
+  first; it posts the `flash twins:` note itself, marker `seq-twins.noted`; check the notes list that it went out), chain
+  flashA3 (grids), then `post1445.sh flasha2 flasha3`.
+- Model card read: CARD.md here. Still to name from the first clip's record: guidance and the sampler the branch runs.
+- At the next wake: (1) job logs: /home/smarton/fasth3/data/t1445/out/flasha1/batch/run.log (grep T1205; never cat it);
+  (2) post.log FAILED lines (/home/smarton/fasth3/data/t1445/post/log/post.log): the post step has not run on real clips before;
+  (3) looks first: pages /home/smarton/fasth3/data/t1445/post/clips/*-page.mp4 and the sheets, then ROWS.txt;
+  (4) note `ROWS flash as-is` with device seconds, the gap to 8.0 s, the time the first clip was read, du -sh of the data folder;
+  (5) delete lossless frames (out/<label>/frames/*.yuv) of clips whose rows are written and that no later sheet needs.
+- o569 progress entry due by about 13:35 PST (the chain reports each job with `ttp progress report result`).
+- Port arms S and O wait on task #1444's first-clips note (`ttp task FastH3 show 1444`, narrow read) naming its head.
