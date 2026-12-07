@@ -362,3 +362,43 @@ ACCURACY_CASES = {
     "code": code_chat,
     "agentic": agentic_chat,
 }
+
+
+LONG131_RESPONSE = os.path.join(os.path.dirname(__file__), "data", "long131_response.json")
+LONG131_Q = (
+    "Here is the source of the huggingface_hub package. Explain how a file download flows through these modules "
+    "(which functions call which), then point out the bugs and design problems you see, citing file and function names."
+)
+LONG131_N = 131200  # prompt tokens: every response position is >= 131072 (run_spec accuracy_long)
+
+
+def long131_prompt(n_prompt=LONG131_N):
+    """accuracy_long text (disjoint from long / long2 / long3): the user pastes huggingface_hub's download path
+    (file_download, snapshot, local folder, constants, errors, http / headers / validators / xet / cache utils,
+    hf_file_system) then hf_api.py, with a call-flow + review request; exactly n_prompt tokens, the tail with the
+    generation prompt kept (as long2: hf_api.py is cut where the budget ends)."""
+    names = ("file_download _snapshot_download _local_folder constants errors utils/_http utils/_headers "
+             "utils/_validators utils/_xet utils/_cache_manager hf_file_system hf_api").split()  # fmt: skip
+    files = [f"{SITE}/huggingface_hub/{n}.py" for n in names]
+    body = ""
+    for p in files:
+        if len(body) > 6 * n_prompt:
+            break
+        body += ("\n\n" if body else "") + f"### {os.path.relpath(p, SITE)}\n```python\n{_read(p)}\n```"
+    prompt, pcats = encode_chat([{"role": "user", "content": LONG131_Q + "\n\n" + body}], add_generation_prompt=True)
+    assert len(prompt) >= n_prompt, len(prompt)
+    tail = 8
+    head = n_prompt - tail
+    return prompt[:head] + prompt[-tail:], pcats[:head] + pcats[-tail:]
+
+
+def long131_chat(n_prompt=LONG131_N, n_resp=None):
+    """long131_prompt + the port's own greedy continuation (frozen in reference/data/long131_response.json by
+    tools/acc131k.py gen)"""
+    import json
+
+    ids, cats = long131_prompt(n_prompt)
+    fr = json.load(open(LONG131_RESPONSE))
+    assert fr["prompt_ids"] == ids, "long131 prompt changed since the response was frozen"
+    resp = fr["response_ids"][:n_resp]
+    return ids + resp, cats + [2] * len(resp)
