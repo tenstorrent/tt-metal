@@ -135,6 +135,7 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    MINIMAX_H3_DEFAULT_ASPECT_RATIO,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -149,7 +150,13 @@ from .policy import (
     served_reference_image_sizes,
     validate_request,
 )
-from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
+from .references import (
+    MINIMAX_H3_AUDIO_HOP,
+    encode_references,
+    prepare_references,
+    reference_condition_shapes,
+    split_condition_blocks,
+)
 from .scheduler import MiniMaxH3Scheduler
 from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
@@ -661,6 +668,193 @@ _PROMPT_WARM_LAYERS = 4
 def _tqdm_spacer() -> None:
     sys.stderr.write("\n")
     sys.stderr.flush()
+
+
+def build_ref2va_presentation_inputs(tokenizer, image_processor, video_processor, prompt: str, references: Sequence):
+    """H3's token presentation of a `ref2va` request, and the vision patches behind it.
+
+    Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
+    with the vision inputs concatenated in **presentation order** -- which is the whole reason this
+    is not two separate tower calls. `merge_vision` consumes the tower's merged rows *in run
+    order*, so image and video patches batched separately (images first, then videos) would land in
+    the wrong rows for any request whose video reference precedes an image. Concatenating both here,
+    in reference order, makes the tower's output already correct and removes the reordering step
+    that could disagree with the layout.
+
+    Two taggings come out of this and conflating them is silent:
+
+    - `token_tags` is **H3's** per-row modality for the DiT's AdaLN, and the *whole vision block*
+      including its `<|vision_start|>` / `<|vision_end|>` sentinels is video-tagged.
+    - `mm_token_type_ids` is **Qwen3-VL's**, feeding its own 3-D rotary grid, and marks only the pad
+      runs -- `1` for `<|image_pad|>` and `2` for `<|video_pad|>`, with the sentinels counting as
+      text.
+
+    A video reference's `block_timestamps` are filled in here, because they come from the same 2 fps
+    sampling that produces the frames the processor sees.
+    """
+    import numpy as _np
+
+    image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+
+    def split(patches, grids):
+        """Per-grid-entry patch rows, in the order the processor produced them."""
+        counts = [int(grid.prod()) for grid in grids]
+        assert sum(counts) == patches.shape[0], f"{sum(counts)} patches expected, processor gave {patches.shape[0]}"
+        out, cursor = [], 0
+        for count in counts:
+            out.append(patches[cursor : cursor + count])
+            cursor += count
+        return out
+
+    merge = image_processor.merge_size**2
+
+    images = [reference.image for reference in references if reference.kind == "image"]
+    image_patches, image_grids, image_token_counts = [], [], []
+    if images:
+        vision = image_processor(images=images, return_tensors="pt")
+        image_grids = list(vision["image_grid_thw"])
+        image_patches = split(vision["pixel_values"], image_grids)
+        image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
+
+    videos = [reference for reference in references if reference.kind == "video"]
+    video_patches, video_grids, video_block_token_counts = [], [], []
+    if videos:
+        sampled = [sample_reference_video_frames(reference.frames) for reference in videos]
+        for reference, (_, block_timestamps) in zip(videos, sampled):
+            reference.block_timestamps = block_timestamps
+        vision = video_processor(
+            videos=[_np.stack(frames) for frames, _ in sampled], do_sample_frames=False, return_tensors="pt"
+        )
+        video_grids = list(vision["video_grid_thw"])
+        video_patches = split(vision["pixel_values_videos"], video_grids)
+        # One vision block per merged frame pair, each labelled with a timestamp. A
+        # processor that merged differently than the sampling predicted leaves the labels
+        # and the blocks off by one.
+        for reference, grid in zip(videos, video_grids):
+            if int(grid[0]) != len(reference.block_timestamps):
+                raise ValueError(
+                    f"the processor merged a reference video into {int(grid[0])} vision blocks but H3 "
+                    f"labels {len(reference.block_timestamps)} of them"
+                )
+        video_block_token_counts = [int(grid[1]) * int(grid[2]) // merge for grid in video_grids]
+
+    prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    if not prompt_ids:
+        raise ValueError("prompt tokenized to zero tokens")
+    if len(prompt_ids) > MINIMAX_H3_MAX_TEXT_TOKENS:
+        raise ValueError(f"prompt is {len(prompt_ids)} tokens, over the {MINIMAX_H3_MAX_TEXT_TOKENS}-token budget")
+
+    token_ids, token_tags = build_ref2va_presentation(
+        tokenizer, prompt, references, image_token_counts, video_block_token_counts
+    )
+    if not token_ids:
+        raise ValueError("the ref2va presentation tokenized to zero tokens")
+
+    # Vision inputs in presentation order: the same walk the presentation used. `kinds`
+    # comes along because a grid entry cannot say which modality it is -- a one-block video
+    # has `t == 1` like an image -- and the rotary grid needs them separated by modality.
+    ordered_patches, ordered_grids, kinds = [], [], []
+    image_index = video_index = 0
+    for reference in references:
+        if reference.kind == "image":
+            ordered_patches.append(image_patches[image_index])
+            ordered_grids.append(image_grids[image_index])
+            kinds.append("image")
+            image_index += 1
+        elif reference.kind == "video":
+            ordered_patches.append(video_patches[video_index])
+            ordered_grids.append(video_grids[video_index])
+            kinds.append("video")
+            video_index += 1
+
+    input_ids = torch.tensor([token_ids], dtype=torch.long)
+    type_ids = torch.zeros_like(input_ids)
+    type_ids[input_ids == image_pad] = 1
+    type_ids[input_ids == video_pad] = 2
+    return (
+        input_ids,
+        torch.tensor(token_tags, dtype=torch.long),
+        type_ids,
+        torch.cat(ordered_patches) if ordered_patches else None,
+        torch.stack(ordered_grids) if ordered_grids else None,
+        kinds,
+    )
+
+
+def ref2va_layout_from_inputs(
+    prompt: str,
+    references: Sequence,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    tokenizer,
+    image_processor,
+    video_processor,
+    spatial_compression_ratio: int,
+    latent_channels: int,
+    audio_sampling_rate: int,
+    audio_latent_channels: int,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+) -> tuple[MiniMaxH3PackedSequence, tuple[int, int, int], tuple[int, ...]]:
+    """The packed layout a ``ref2va`` request gets, computed on the host from its inputs alone.
+
+    Same steps and order as ``MiniMaxH3Pipeline.__call__`` for ref2va -- ``prepare_references``, the token presentation,
+    ``encode_references``, ``build_ref2va_packed_sequence`` -- except that the three encoders are shape-only stand-ins:
+    a reference's latent geometry is a function of its pixel and sample counts (``encode_references`` reads it off the
+    encoder outputs' shapes), and the layout depends on nothing else. No device, no VAE weights; the tokenizer and the
+    Qwen3-VL image / video processors decide the conditioner rows exactly as in the pipeline.
+
+    Returns ``(layout, video_grid, prefix_segments)``: the packed sequence, the target video's ``(t, h, w)`` token grid,
+    and the 1D prefix segments VSA lays out (``prefix_segments_from_layout``).
+    """
+    height, width = resolve_canvas_size(width, height)
+    prepared, num_frames = prepare_references(
+        references,
+        num_frames,
+        audio_sampling_rate,
+        reference_resize_mode=MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+        target_height=height,
+        target_width=width,
+    )
+    latent_height, latent_width = height // spatial_compression_ratio, width // spatial_compression_ratio
+    num_latent_frames = video_latent_num_frames(num_frames)
+    num_audio_latents = audio_latent_num_frames(num_frames)
+    _, text_token_tags, *_ = build_ref2va_presentation_inputs(
+        tokenizer, image_processor, video_processor, prompt, prepared
+    )
+
+    def video_moments(pixels: torch.Tensor) -> torch.Tensor:
+        # 17n + 5 frames encode to 5n + 2 latent frames; a single frame (the image path) to one.
+        frames = pixels.shape[2]
+        latent_frames = 1 if frames == 1 else 5 * ((frames - 5) // 17) + 2
+        h, w = pixels.shape[3] // spatial_compression_ratio, pixels.shape[4] // spatial_compression_ratio
+        return torch.zeros(1, 2 * latent_channels, latent_frames, h, w)
+
+    def audio_mean(waveform: torch.Tensor) -> torch.Tensor:
+        # The padded encode length; encode_references trims to ceil(samples / hop) itself.
+        return torch.zeros(waveform.shape[0], audio_latent_channels, waveform.shape[-1] // MINIMAX_H3_AUDIO_HOP)
+
+    encode_references(
+        prepared,
+        encode_clip=video_moments,
+        encode_video=video_moments,
+        encode_audio=audio_mean,
+        latents_mean=[0.0] * latent_channels,
+        latents_std=[1.0] * latent_channels,
+        audio_latents_mean=[0.0] * audio_latent_channels,
+        audio_latents_std=[1.0] * audio_latent_channels,
+        patch_size=patch_size,
+        audio_latent_channels=audio_latent_channels,
+        raw_pixels=True,
+    )
+    layout = build_ref2va_packed_sequence(
+        text_token_tags, prepared, num_latent_frames, latent_height, latent_width, num_audio_latents, patch_size
+    )
+    p_t, p_h, p_w = patch_size
+    video_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
+    return layout, video_grid, prefix_segments_from_layout(layout, video_grid)
 
 
 class MiniMaxH3Pipeline(PipelineAPIMixin):
@@ -1226,115 +1420,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return self._video_processor
 
     def _build_ref2va_presentation(self, prompt: str, references: Sequence):
-        """H3's token presentation of a `ref2va` request, and the vision patches behind it.
-
-        Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
-        with the vision inputs concatenated in **presentation order** -- which is the whole reason this
-        is not two separate tower calls. `merge_vision` consumes the tower's merged rows *in run
-        order*, so image and video patches batched separately (images first, then videos) would land in
-        the wrong rows for any request whose video reference precedes an image. Concatenating both here,
-        in reference order, makes the tower's output already correct and removes the reordering step
-        that could disagree with the layout.
-
-        Two taggings come out of this and conflating them is silent:
-
-        - `token_tags` is **H3's** per-row modality for the DiT's AdaLN, and the *whole vision block*
-          including its `<|vision_start|>` / `<|vision_end|>` sentinels is video-tagged.
-        - `mm_token_type_ids` is **Qwen3-VL's**, feeding its own 3-D rotary grid, and marks only the pad
-          runs -- `1` for `<|image_pad|>` and `2` for `<|video_pad|>`, with the sentinels counting as
-          text.
-
-        A video reference's `block_timestamps` are filled in here, because they come from the same 2 fps
-        sampling that produces the frames the processor sees.
-        """
-        import numpy as _np
-
-        tokenizer = self.tokenizer
-        image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
-
-        def split(patches, grids):
-            """Per-grid-entry patch rows, in the order the processor produced them."""
-            counts = [int(grid.prod()) for grid in grids]
-            assert sum(counts) == patches.shape[0], f"{sum(counts)} patches expected, processor gave {patches.shape[0]}"
-            out, cursor = [], 0
-            for count in counts:
-                out.append(patches[cursor : cursor + count])
-                cursor += count
-            return out
-
-        merge = self.image_processor.merge_size**2
-
-        images = [reference.image for reference in references if reference.kind == "image"]
-        image_patches, image_grids, image_token_counts = [], [], []
-        if images:
-            vision = self.image_processor(images=images, return_tensors="pt")
-            image_grids = list(vision["image_grid_thw"])
-            image_patches = split(vision["pixel_values"], image_grids)
-            image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
-
-        videos = [reference for reference in references if reference.kind == "video"]
-        video_patches, video_grids, video_block_token_counts = [], [], []
-        if videos:
-            sampled = [sample_reference_video_frames(reference.frames) for reference in videos]
-            for reference, (_, block_timestamps) in zip(videos, sampled):
-                reference.block_timestamps = block_timestamps
-            vision = self.video_processor(
-                videos=[_np.stack(frames) for frames, _ in sampled], do_sample_frames=False, return_tensors="pt"
-            )
-            video_grids = list(vision["video_grid_thw"])
-            video_patches = split(vision["pixel_values_videos"], video_grids)
-            # One vision block per merged frame pair, each labelled with a timestamp. A
-            # processor that merged differently than the sampling predicted leaves the labels
-            # and the blocks off by one.
-            for reference, grid in zip(videos, video_grids):
-                if int(grid[0]) != len(reference.block_timestamps):
-                    raise ValueError(
-                        f"the processor merged a reference video into {int(grid[0])} vision blocks but H3 "
-                        f"labels {len(reference.block_timestamps)} of them"
-                    )
-            video_block_token_counts = [int(grid[1]) * int(grid[2]) // merge for grid in video_grids]
-
-        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-        if not prompt_ids:
-            raise ValueError("prompt tokenized to zero tokens")
-        if len(prompt_ids) > MINIMAX_H3_MAX_TEXT_TOKENS:
-            raise ValueError(f"prompt is {len(prompt_ids)} tokens, over the {MINIMAX_H3_MAX_TEXT_TOKENS}-token budget")
-
-        token_ids, token_tags = build_ref2va_presentation(
-            tokenizer, prompt, references, image_token_counts, video_block_token_counts
-        )
-        if not token_ids:
-            raise ValueError("the ref2va presentation tokenized to zero tokens")
-
-        # Vision inputs in presentation order: the same walk the presentation used. `kinds`
-        # comes along because a grid entry cannot say which modality it is -- a one-block video
-        # has `t == 1` like an image -- and the rotary grid needs them separated by modality.
-        ordered_patches, ordered_grids, kinds = [], [], []
-        image_index = video_index = 0
-        for reference in references:
-            if reference.kind == "image":
-                ordered_patches.append(image_patches[image_index])
-                ordered_grids.append(image_grids[image_index])
-                kinds.append("image")
-                image_index += 1
-            elif reference.kind == "video":
-                ordered_patches.append(video_patches[video_index])
-                ordered_grids.append(video_grids[video_index])
-                kinds.append("video")
-                video_index += 1
-
-        input_ids = torch.tensor([token_ids], dtype=torch.long)
-        type_ids = torch.zeros_like(input_ids)
-        type_ids[input_ids == image_pad] = 1
-        type_ids[input_ids == video_pad] = 2
-        return (
-            input_ids,
-            torch.tensor(token_tags, dtype=torch.long),
-            type_ids,
-            torch.cat(ordered_patches) if ordered_patches else None,
-            torch.stack(ordered_grids) if ordered_grids else None,
-            kinds,
+        """H3's token presentation of a `ref2va` request; see `build_ref2va_presentation_inputs`."""
+        return build_ref2va_presentation_inputs(
+            self.tokenizer, self.image_processor, self.video_processor, prompt, references
         )
 
     def _prepare_text_encoder(self):
@@ -1902,6 +1990,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "mesh_shape": tuple(self.mesh_device.shape),
                 "mesh_device": self.mesh_device,
                 "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(self.weights_dir / "text_encoder"),
+                "create_cache": False,
             },
         )
         if self._audio_encoder is not None:
@@ -2180,7 +2269,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         last_image: Image.Image | None = None,
         references: Sequence[MiniMaxH3Reference] | None = None,
         num_frames: int | None = 124,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         height: int | None = None,
         width: int | None = None,
         reference_resize_mode: str = "match",
@@ -2238,7 +2327,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             height, width = self._resolve_explicit_canvas(height, width)
         else:
             # A keyframe's own dimensions decide the canvas; `aspect_ratio` only applies to t2va.
-            height, width = resolve_canvas_size(*(sources[0].size if sources else aspect_ratio))
+            height, width = resolve_canvas_size(
+                *(sources[0].size if sources else aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO)
+            )
         ratio = self.vae_config.spatial_compression_ratio
         num_frames = align_num_frames(num_frames)
         latent_height, latent_width = height // ratio, width // ratio
@@ -2338,7 +2429,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         *,
         references: Sequence[MiniMaxH3Reference],
         num_frames: int | None,
-        aspect_ratio: tuple[int, int],
+        aspect_ratio: tuple[int, int] | None,
         height: int | None,
         width: int | None,
         reference_resize_mode: str,
@@ -2366,7 +2457,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if height is not None:
             height, width = self._resolve_explicit_canvas(height, width)
         else:
-            height, width = resolve_canvas_size(*aspect_ratio)
+            height, width = resolve_canvas_size(*(aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO))
         ratio = self.vae_config.spatial_compression_ratio
 
         prepared, num_frames = prepare_references(
@@ -2655,7 +2746,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_frames: int | None = 124,
         height: int | None = None,
         width: int | None = None,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         rung_requests: Mapping[int, dict] | None = None,
     ) -> None:
         """

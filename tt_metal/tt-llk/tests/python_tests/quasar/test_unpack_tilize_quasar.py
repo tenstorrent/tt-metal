@@ -219,13 +219,7 @@ PERF_UNPACK_TILIZE_COMBINATIONS = generate_unpack_tilize_combinations(
 )
 
 
-@pytest.mark.quasar
-@parametrize(
-    **flat_axes(UNPACK_TILIZE_FLAT_NAMES, ALL_UNPACK_TILIZE_COMBINATIONS),
-    run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
-)
-def test_unpack_tilize_quasar(
+def run_unpack_tilize(
     formats,
     dest_acc,
     dest_sync,
@@ -348,6 +342,78 @@ TILIZE_THEN_UNARY_CASES = [
         ([2, 128], (2, 32), None),
     )
 ]
+
+
+_FLOAT_COMBINATIONS = [
+    combo
+    for combo in ALL_UNPACK_TILIZE_COMBINATIONS
+    if not combo[0].input_format.is_integer()
+]
+_INT_COMBINATIONS = [
+    combo
+    for combo in ALL_UNPACK_TILIZE_COMBINATIONS
+    if combo[0].input_format.is_integer()
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(UNPACK_TILIZE_FLAT_NAMES, _FLOAT_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_unpack_tilize_float_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    unpacker_sel,
+    input_dimensions,
+    tile_dimensions,
+    block_ct_dim,
+    run_types,
+    loop_factor,
+):
+    run_unpack_tilize(
+        formats,
+        dest_acc,
+        dest_sync,
+        unpacker_sel,
+        input_dimensions,
+        tile_dimensions,
+        block_ct_dim,
+        run_types,
+        loop_factor,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(UNPACK_TILIZE_FLAT_NAMES, _INT_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_unpack_tilize_int_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    unpacker_sel,
+    input_dimensions,
+    tile_dimensions,
+    block_ct_dim,
+    run_types,
+    loop_factor,
+):
+    run_unpack_tilize(
+        formats,
+        dest_acc,
+        dest_sync,
+        unpacker_sel,
+        input_dimensions,
+        tile_dimensions,
+        block_ct_dim,
+        run_types,
+        loop_factor,
+    )
 
 
 @pytest.mark.quasar

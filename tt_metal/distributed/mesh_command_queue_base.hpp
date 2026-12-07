@@ -62,6 +62,8 @@ protected:
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) = 0;
     virtual void invalidate_prefetcher_cache_after_pinned_write() {}
+    // Runs on the calling thread before read_shard_from_device calls, which may run on dispatch_thread_pool_ workers.
+    virtual void prepare_shard_reads() {}
 
     tt::TargetDevice get_target_device_type() const;
 
@@ -159,6 +161,10 @@ public:
         uint32_t id,
         std::shared_ptr<ThreadPool> dispatch_thread_pool,
         std::function<std::lock_guard<std::mutex>()> lock_api_function);
+
+    // Whether a tensor upload into `buffer` should pin its host buffers instead of copying them. local_bytes sums the
+    // shards this host writes and max_shard_bytes is the largest of them.
+    virtual bool should_pin_write(const MeshBuffer& buffer, size_t local_bytes, size_t max_shard_bytes) const;
 
     // While one is alive, buffer writes made on this thread count as kernel binary uploads in host transfer stats.
     class ScopedProgramBinaryUpload {

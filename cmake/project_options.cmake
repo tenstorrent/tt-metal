@@ -28,6 +28,11 @@ option(TT_INSTALL "Define installation rules" ON)
 option(TT_USE_SYSTEM_SFPI "Use system path for SFPI. SFPI is used to compile firmware." OFF)
 option(TT_METAL_USE_EMULE "Build with tt-emule software emulation (no hardware required)" OFF)
 set(TT_EMULE_PATH "" CACHE PATH "Path to a tt-emule checkout providing the tt-emule runtime")
+option(
+    TT_METAL_DEPRECATION_WARNINGS
+    "Report uses of deprecated declarations as warnings (never errors) instead of suppressing them"
+    OFF
+)
 
 if(TT_METAL_USE_EMULE)
     set(TT_UMD_BUILD_EMULE ON)

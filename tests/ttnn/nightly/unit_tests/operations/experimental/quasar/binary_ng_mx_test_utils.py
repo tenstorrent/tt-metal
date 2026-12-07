@@ -22,16 +22,14 @@ matches an Inf of its own sign. The sign of a zero does not count.
 
 A tensor here has any rank. Its last two dims are whole tiles, and its tiles lie in row-major tile order over the
 rows of all the outer dims, as in a 2D tensor of (all rows, columns). decode and encode take a padded shape, so a
-tensor of another logical shape goes through them by its padded shape; the tensor-level helpers need whole tiles.
+tensor of another logical shape goes through them by its padded shape. mx_operand takes any logical shape; the other
+tensor-level helpers need whole tiles.
 """
 
 import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar import mx_reference_codec as ref
-from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
-    bound_kernel_sources,
-)
 from tt_py_test_utils_common.utils_for_testing import ulp_distance
 
 # The reference codec's name of each ttnn MX dtype.
@@ -139,11 +137,12 @@ def as_bf16(values):
 
 
 def mx_operand(device, host, memory_config):
-    """(device tensor, bfloat16 values) of an MX host tensor: the device gets its bytes, and the values are the
-    reference decoding of the same bytes, as the unpacker gives them."""
+    """(device tensor, bfloat16 values of its logical shape) of an MX host tensor: the device gets its bytes, and the
+    values are the reference decoding of the same bytes, as the unpacker gives them. The bytes hold whole tiles, so
+    the reference decoder reads them over the padded shape: a (1, 64) operand is row 0 of a (32, 64) pair of tiles."""
     raw = host_bytes(host)
-    values = as_bf16(decode(raw, host.dtype, tuple(host.shape)))
-    return ttnn.to_device(host, device, memory_config=memory_config), values
+    values = as_bf16(decode(raw, host.dtype, tuple(host.padded_shape)))
+    return ttnn.to_device(host, device, memory_config=memory_config), values[tuple(slice(0, n) for n in host.shape)]
 
 
 def expected_mx(golden, dtype):
@@ -181,24 +180,3 @@ def mx_output_wrong(t, golden):
 def bf16_output_wrong(t, golden):
     """The elements of the bfloat16 device tensor `t` that differ from the bfloat16 result `golden`."""
     return wrong_elements(ttnn.to_torch(t), golden)
-
-
-def _binary_ng_since(before):
-    """The binary_ng kernel sources bound since `before`, a list of bound_kernel_sources(). kernels.yaml grows as ops
-    build programs, so the sources after a recorded length are those of the ops that ran since."""
-    return [s for s in bound_kernel_sources()[len(before) :] if "/binary_ng/device/kernels" in s]
-
-
-def assert_native(before, what):
-    """The op that ran since `before` bound binary_ng kernels from kernels_qsr/ only: the native factory ran it.
-    The deprecated Metal 2.0 factory (kernels_dfb/) is not a valid path for MX."""
-    bound = _binary_ng_since(before)
-    qsr = [s for s in bound if "/kernels_qsr/" in s]
-    assert qsr and len(qsr) == len(bound), f"{what}: not on the native factory, the op bound {bound}"
-
-
-def assert_not_native(before, what):
-    """The op that ran since `before` bound no kernels_qsr/ source. Returns the binary_ng sources that it bound."""
-    bound = _binary_ng_since(before)
-    assert not [s for s in bound if "/kernels_qsr/" in s], f"{what}: the native factory ran it, the op bound {bound}"
-    return bound
