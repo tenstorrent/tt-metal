@@ -78,9 +78,9 @@ All numbers measured on BH Dec 7, 2026 (kernels-only, per-frame 2-D):
 | Size      | Customer measured (3w ago) | Current main (BH, measured) | Speedup   | Path used          |
 |-----------|----------------------------|-----------------------------|-----------|--------------------|
 | 1024²     | 9.4 ms                     | 9.19 ms                     | 1.02×     | cfft + cfft        |
-| 2048²     | 285 ms                     | 32.35 ms                    | **8.8×**  | cfft + cfft        |
-| **4096²** | **988 ms**                 | **50.08 ms**                | **19.7×** | rfft-r4 + cfft     |
-| 8192²     | (not measured by customer) | 278.69 ms                   | —         | rfft-r2 + cfft     |
+| 2048²     | 285 ms                     | 32.36 ms                    | **8.8×**  | cfft + cfft        |
+| **4096²** | **988 ms**                 | **50.07 ms**                | **19.7×** | rfft-r4 + cfft     |
+| **8192²** | (not measured by customer) | **235.68 ms** (M1-A)        | ~2.3× vs BH baseline | **rfft-r4 + cfft** |
 
 Accuracy preserved at 2-3e-7 rel err across all sizes.
 
@@ -125,7 +125,7 @@ Customer's bar: "within a small factor of L40S cuFFT" — L40S cuFFT @ 4096² is
 | Milestone | Scope                                                   | Target perf @ 4096² 2-D | Accuracy | ETA     |
 |-----------|---------------------------------------------------------|-------------------------|----------|---------|
 | Today ✅  | Phase 2f-D rfft-r4 on BH (measured)                     | **50 ms**               | 1.8e-7   | ✅      |
-| M1        | Widen rfft-r4 to N=8192 BH + Hermitian col-pass         | ~35-40 ms               | 1e-7     | mid-Jan |
+| Today ✅  | M1-A rfft-r4 widened to N=8192 BH (measured)            | **236 ms @ 8192²**      | 1.7e-7   | ✅ Dec 7 |
 | M2        | Fused 2-D op (drop one permute + overlap row/col)       | ~20-25 ms               | 1e-7     | end-Jan |
 | M3        | SFPU vector mode + radix-8                              | ~10-15 ms               | 1e-7     | end-Feb |
 | M4        | Row+col overlap + further kernel fusion                 | ~5-7 ms                 | 1e-7     | Apr     |

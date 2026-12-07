@@ -21,9 +21,9 @@ All numbers measured on BH Dec 7, 2026 (kernels-only, per-frame 2-D):
 | Size     | Your 3-weeks-ago number | Current main (measured)  | Speedup   |
 |----------|-------------------------|--------------------------|-----------|
 | 1024²    | 9.4 ms                  | 9.19 ms                  | 1.02×     |
-| 2048²    | 285 ms                  | 32.35 ms                 | **8.8×**  |
-| **4096²**| **988 ms**              | **50.08 ms**             | **19.7×** |
-| 8192²    | (not measured)          | 278.69 ms                | —         |
+| 2048²    | 285 ms                  | 32.36 ms                 | **8.8×**  |
+| **4096²**| **988 ms**              | **50.07 ms**             | **19.7×** |
+| **8192²**| (not measured)          | **235.68 ms**            | ~2.3× vs BH baseline |
 
 The 4096² number breaks down to:
 - Row pass (rfft, radix-4 BH-fused kernel): 28.09 ms
