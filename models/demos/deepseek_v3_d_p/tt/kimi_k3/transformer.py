@@ -500,8 +500,9 @@ class TtKimiK3Transformer(LightweightModule):
         return self.traced_media
 
     def warm_media(self, refs, chunk_size: int, n_chunks: int) -> None:
-        """Compile the splice for one table height: embed zeros, splice zero rows, free. Does not run the layers or
-        read the store: the program cache keys on shapes only.
+        """Compile the splice for the table shape ``refs`` need: embed zeros, splice zero rows, free the result. Does
+        not run the layers or read the store: the program cache keys on shapes only. The splice's buffers stay
+        allocated for serving.
 
         The id block is ``[sp, 1, n * chunk_size / sp]``, sharded on dim 0, the same upload as
         ``input_prep._upload_ids``.

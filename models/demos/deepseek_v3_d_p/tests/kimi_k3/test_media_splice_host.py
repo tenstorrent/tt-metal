@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from models.common.multimedia_store.reader import StoreUnavailable
-from models.demos.common.prefill.media.plan import plan_media_splice, warm_media_refs
+from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
@@ -279,42 +279,40 @@ def test_runtime_pops_media_refs_and_refuses_them_off_the_first_rank(monkeypatch
     assert runtime.model.media_refs_hook is None
 
 
-def test_warm_media_walks_every_table_height_without_a_device():
+def test_warm_media_splices_one_image_row_once_without_a_device():
     from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 
     runtime = object.__new__(TtKimiK3Runtime)
-    runtime.config = SimpleNamespace(
-        is_first_rank=True, use_trace=False, sp_factor=SP, chunk_size=128, forward_chunks=1
-    )
-    runtime.hf_config = SimpleNamespace(hidden_size=16)
     runtime.media_embedding_reader = object()
     calls = []
 
     class Model:
-        media_embedding_reader = None
-        _media_splice = None
-
         def warm_media(self, refs, chunk, n):
-            calls.append(len(refs))
+            calls.append((list(refs), chunk, n))
 
     runtime.model = Model()
-    runtime._warm_media()
-    heights = [h for h, _ in warm_media_refs(SP, 128, 1, True)]
-    assert len(calls) == len(heights) > 0
-    # The media manifest's packed shape: four chunks a forward, so more heights, up to a table that holds a whole
-    # SP rank's image rows plus the zero row.
-    runtime.config = SimpleNamespace(
-        is_first_rank=True, use_trace=False, sp_factor=SP, chunk_size=128, forward_chunks=4
-    )
-    calls.clear()
-    runtime._warm_media()
-    packed_heights = [h for h, _ in warm_media_refs(SP, 128, 4, True)]
-    assert len(calls) == len(packed_heights) > len(heights)
-    assert packed_heights[-1] >= 4 * CHUNK_LOCAL + 1
-    runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True, sp_factor=SP, chunk_size=128, forward_chunks=1)
-    calls.clear()
-    runtime._warm_media()
-    assert calls == []
+    one_row = MediaRef(0, 0, 1, stub_media_key(1, 0))
+    # One chunk a forward, and the media manifest's packed shape of four: one warm either way, over the whole forward.
+    for n_chunks in (1, 4):
+        runtime.config = SimpleNamespace(is_first_rank=True, use_trace=False, chunk_size=128, forward_chunks=n_chunks)
+        calls.clear()
+        runtime._warm_media()
+        assert calls == [([one_row], 128, n_chunks)]
+    # The row plans to table slot 1 of the first SP rank, over a lookup of the forward's whole shape.
+    chunks = [PrefillChunk(k, 0, 128) for k in range(4)]
+    plan = plan_media_splice([one_row], chunks, _rows, SP, 128 // SP, by_position=True)
+    assert [(rank, slot, len(rows)) for rank, slot, rows in plan.runs] == [(0, 1, 1)]
+    assert tuple(plan.lookup.shape) == (SP, 4 * 128 // SP) and int(plan.is_img.sum()) == 1
+    # Traced (compile()'s warm passes cover its one table), off the first rank, or without a reader: no eager warm.
+    for cfg, reader in (
+        (SimpleNamespace(is_first_rank=True, use_trace=True, chunk_size=128, forward_chunks=4), object()),
+        (SimpleNamespace(is_first_rank=False, use_trace=False, chunk_size=128, forward_chunks=4), object()),
+        (SimpleNamespace(is_first_rank=True, use_trace=False, chunk_size=128, forward_chunks=4), None),
+    ):
+        runtime.config, runtime.media_embedding_reader = cfg, reader
+        calls.clear()
+        runtime._warm_media()
+        assert calls == []
 
 
 def test_kimi_adapters_take_media():
@@ -680,10 +678,8 @@ def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect
         traced_media = None
         kda_states = None
 
-        _media_splice = None
-
         def warm_media(self, refs, chunk, n):
-            pass
+            order.append(("warm", n))
 
         def enable_traced_media(self, s_total):
             order.append(("enable", s_total))
@@ -703,7 +699,7 @@ def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect
     runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=1, sp_factor=SP)
     with expect_error(ValueError, "packed forwards"):
         runtime.compile(SimpleNamespace(kda_states=None))
-    # Eager, or off the first rank, or without a reader: nothing allocated.
+    # Eager, or off the first rank: nothing allocated. Eager warms the splice once, after the shared compile.
     order.clear()
     for cfg in (
         SimpleNamespace(is_first_rank=True, use_trace=False, chunk_size=32, forward_chunks=2, sp_factor=SP),
@@ -711,7 +707,7 @@ def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect
     ):
         runtime.config = cfg
         runtime.compile(SimpleNamespace(kda_states=None))
-    assert ("enable", 64) not in order
+    assert order == [("compile", None), ("warm", 2), ("compile", None)]
 
 
 def test_only_k31_takes_traced_media():

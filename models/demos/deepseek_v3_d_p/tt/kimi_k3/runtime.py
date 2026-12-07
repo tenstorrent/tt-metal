@@ -20,8 +20,8 @@ import inspect
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.media.plan import warm_media_refs
-from models.demos.common.prefill.prefill_chunk import validate_chunks, validate_media_refs
+from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.prefill_chunk import MediaRef, validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
@@ -177,22 +177,18 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         return True
 
     def _warm_media(self) -> None:
-        """Compile every splice-table height an eager forward can reach, as MiniMax-M3's runtime does: zero rows, so
-        the store need not be reachable at compile time. Each height's tables are released once warmed. A traced
-        runtime has one fixed table, which compile()'s warm passes already ran."""
+        """Compile the eager splice once, with one image row over a whole forward, as MiniMax-M3's runtime does: the
+        row is zeros, so the store need not be reachable at compile time. The splice's buffers stay allocated for
+        serving. This compiles the table shape one image row needs: a table sized for the whole forward covers every
+        forward, while a table that grows with the image count compiles each taller shape on its first forward. A
+        traced runtime has one fixed table, which compile()'s warm passes already ran."""
         cfg = self.config
         if self.media_embedding_reader is None or not cfg.is_first_rank:
             return
         if cfg.use_trace:
             return
-        warmed = []
-        for height, refs in warm_media_refs(cfg.sp_factor, cfg.chunk_size, cfg.forward_chunks, True):
-            self.model.warm_media(refs, cfg.chunk_size, cfg.forward_chunks)
-            splice = self.model._media_splice
-            if splice is not None and splice.buffers is not None:
-                splice.buffers.release_tables()
-            warmed.append(height)
-        logger.info(f"Kimi media splice warmed table heights {warmed}")
+        self.model.warm_media([MediaRef(0, 0, 1, stub_media_key(1, 0))], cfg.chunk_size, cfg.forward_chunks)
+        logger.info(f"Kimi media splice warmed: one image row over {cfg.forward_chunks} x {cfg.chunk_size} tokens")
 
     def release_trace(self) -> None:
         """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent.

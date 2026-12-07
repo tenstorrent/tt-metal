@@ -116,7 +116,7 @@ class KimiMediaSplice:
 def traced_table_height(s_local: int) -> int:
     """Rows of a traced splice table: every position of one SP rank, plus the zero row, in whole tiles. A trace
     replays one table shape at one address, so the table is sized once for the most image rows a forward can give
-    one SP rank (by_position: its s_local) instead of the eager path's ladder of heights."""
+    one SP rank (by_position: its s_local)."""
     return math.ceil((s_local + 1) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
 
 
