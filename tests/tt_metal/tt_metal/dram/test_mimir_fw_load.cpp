@@ -271,7 +271,6 @@ TEST(MimirFwLoad, ImageManifest) {
     for (uint32_t hart = 0; hart < hal.get_processor_types_count(dram_core_type_index, kDramDmProcessorClass); ++hart) {
         const HalJitBuildConfig& hart_config =
             hal.get_jit_build_config(dram_core_type_index, kDramDmProcessorClass, hart);
-        EXPECT_EQ(hart_config.fw_launch_addr, jit_build_config.fw_launch_addr) << "hart " << hart;
         EXPECT_EQ(hart_config.fw_launch_addr_value, jit_build_config.fw_launch_addr_value) << "hart " << hart;
     }
 }

@@ -101,10 +101,11 @@ HalCoreInfoType create_dram_mem_map(uint64_t cce_l1_noc_offset) {
     dram_dm_names.reserve(MEM_CCE_LOCAL_HARTS);
     for (uint32_t hart = 0; hart < MEM_CCE_LOCAL_HARTS; hart++) {
         // One shared firmware binary. All CCE harts enter the same image; crt0/TLS are per mhartid.
+        // fw_launch_addr is unused: the launch value goes through Cluster::set_cce_reset_vector, not a write to
+        // an address.
         dram_dm_processors.push_back(
             {.fw_base_addr = MEM_CCE_FIRMWARE_BASE,
              .local_init_addr = MEM_CCE_INIT_LOCAL_L1_BASE_SCRATCH,
-             .fw_launch_addr = CCE_BOOT_HART_RESET_VECTOR,
              .fw_launch_addr_value = MEM_CCE_SRAM_LOCAL_BASE + MEM_CCE_FIRMWARE_BASE,
              .memory_load = ll_api::memory::Loading::CONTIGUOUS,
              .l1_noc_offset = cce_l1_noc_offset != 0 ? cce_l1_noc_offset : MEM_CCE_L1_NOC_OFFSET});

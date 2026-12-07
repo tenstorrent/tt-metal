@@ -143,6 +143,8 @@ public:
     void deassert_risc_reset_at_core(
         const tt_cxy_pair& core, const tt::umd::RiscType& soft_resets, bool staggered_start = true) const;
     void assert_risc_reset_at_core(const tt_cxy_pair& core, const tt::umd::RiscType& soft_resets) const;
+    // Sets the address every hart of a CCE starts from when released.
+    void set_cce_reset_vector(const tt_cxy_pair& core, uint64_t reset_vector) const;
 
     void write_dram_vec(
         const void* mem_ptr,

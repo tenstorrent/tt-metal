@@ -1549,11 +1549,16 @@ void RiscFirmwareInitializer::initialize_firmware(
                 tt_cxy_pair(device_id, virtual_core),
                 fw_shared_globals_ready_addr);
 
-            // Write reset PC (register address, no L1 NOC offset needed)
-            cluster_.write_reg(
-                &jit_build_config.fw_launch_addr_value,
-                tt_cxy_pair(device_id, virtual_core),
-                jit_build_config.fw_launch_addr);
+            if (hal_.has_cce_dram_cores()) {
+                cluster_.set_cce_reset_vector(
+                    tt_cxy_pair(device_id, virtual_core), jit_build_config.fw_launch_addr_value);
+            } else {
+                // Write reset PC (register address, no L1 NOC offset needed)
+                cluster_.write_reg(
+                    &jit_build_config.fw_launch_addr_value,
+                    tt_cxy_pair(device_id, virtual_core),
+                    jit_build_config.fw_launch_addr);
+            }
             break;
         }
         case HalProgrammableCoreType::DISPATCH: {

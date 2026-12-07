@@ -935,6 +935,12 @@ void Cluster::assert_risc_reset_at_core(const tt_cxy_pair& core, const tt::umd::
     this->driver_->assert_risc_reset(core.chip, core_coord, soft_resets);
 }
 
+void Cluster::set_cce_reset_vector(const tt_cxy_pair& core, uint64_t reset_vector) const {
+    const metal_SocDescriptor& soc_desc = this->get_soc_desc(core.chip);
+    tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
+    this->driver_->set_cce_reset_vector(core.chip, core_coord, reset_vector);
+}
+
 void Cluster::write_dram_vec(
     const void* mem_ptr,
     uint32_t sz_in_bytes,
