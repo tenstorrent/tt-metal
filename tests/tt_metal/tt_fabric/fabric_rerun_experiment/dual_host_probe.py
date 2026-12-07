@@ -11,6 +11,7 @@ Knobs through the environment (tt-run forwards TT_* variables to every rank):
   TT_PROBE_SHAPE     rows,cols of the local mesh (default 4,8)
   TT_PROBE_FAULT     none (default) | raise | exit1 | sigkill | hang: injected on the victim after the op
   TT_PROBE_VICTIM    the MPI rank that injects the fault (default 1)
+  TT_PROBE_CHECK     1 (default): compare the gathered tensor with the host input; 0 on a mock (nothing computes)
 Prints `[probe r=R] <event> t=<unix>` lines so the driver can time the open, the op and the close per rank.
 """
 
@@ -29,14 +30,16 @@ def say(rank, event, **fields):
     print(f"[probe r={rank}] {event} t={time.time():.3f} {extra}".rstrip(), flush=True)
 
 
-def check_collective(mesh, iteration, rows, cols):
+def check_collective(mesh, iteration, rows, cols, check=True):
     shape = (1, 1, 32, 32 * cols)
     golden = ((torch.arange(shape[-1] * 32).reshape(shape) + iteration) % 97).to(torch.bfloat16)
     mapper = ttnn.ShardTensor2dMesh(mesh, dims=(None, 3), mesh_shape=(rows, cols))
     local = ttnn.from_torch(golden, device=mesh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
     gathered = ttnn.all_gather(local, dim=3, cluster_axis=1)
     shards = ttnn.get_device_tensors(gathered)
-    if len(shards) != rows * cols or not all(torch.equal(ttnn.to_torch(s), golden) for s in shards):
+    if len(shards) != rows * cols:
+        raise AssertionError(f"all-gather returned {len(shards)} shards, expected {rows * cols}")
+    if check and not all(torch.equal(ttnn.to_torch(s), golden) for s in shards):
         raise AssertionError("all-gather readback differs from the host input")
 
 
@@ -62,6 +65,7 @@ def main():
     case = env("TT_PROBE_CASE", "collective")
     rows, cols = (int(x) for x in env("TT_PROBE_SHAPE", "4,8").split(","))
     fault, victim = env("TT_PROBE_FAULT", "none"), int(env("TT_PROBE_VICTIM", "1"))
+    check = env("TT_PROBE_CHECK", "1") == "1"
     config = getattr(ttnn.FabricConfig, env("TT_PROBE_FABRIC", "FABRIC_2D"))
     mux = ttnn.FabricTensixConfig.MUX if env("TT_PROBE_MUX", "0") == "1" else ttnn.FabricTensixConfig.DISABLED
     say(rank, "start", case=case, fabric=config.name, mux=int(mux == ttnn.FabricTensixConfig.MUX), fault=fault)
@@ -74,7 +78,7 @@ def main():
         if case != "idle":
             started = time.monotonic()
             while True:
-                check_collective(mesh, iterations, rows, cols)
+                check_collective(mesh, iterations, rows, cols, check)
                 iterations += 1
                 if time.monotonic() - started >= args.work_seconds:
                     break

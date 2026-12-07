@@ -21,6 +21,13 @@ E=tests/tt_metal/tt_fabric/fabric_rerun_experiment
 OUT="${FABRIC_RESULTS_DIR:-/data/rsong/jobs/fabric_rerun}/job-$SLURM_JOB_ID"
 echo "hosts ${nodes[*]} out $OUT commit $(git rev-parse --short HEAD) $(date -u +%FT%TZ)"
 srun --nodes=2 --ntasks=2 --ntasks-per-node=1 bash -c 'echo "$(hostname): $(ls /dev/tenstorrent | wc -l) devices; holders: $(fuser /dev/tenstorrent/* 2>/dev/null | tr -s " " | cut -c1-60)"'
+echo "=== cluster validation before anything (recover-hosts: reset + validation of both hosts) $(date -u +%FT%TZ)"
+mkdir -p "$OUT"
+HOSTS="${nodes[0]},${nodes[1]}" bash -ic "${FABRIC_VALIDATE_COMMAND:-recover-hosts}" > "$OUT/validate-initial.log" 2>&1; vrc=$?
+if [[ $vrc -ne 0 ]] || grep -qE "Unhealthy|FAULTY LINKS" "$OUT/validate-initial.log"; then
+    echo "initial validation failed (rc=$vrc): see $OUT/validate-initial.log"; tail -30 "$OUT/validate-initial.log"; exit 3
+fi
+echo "initial validation passed"; grep -E "Healthy links|Success Rate|All Detected Links are healthy" "$OUT/validate-initial.log" | tail -3
 echo "=== W0: intermesh links as the cluster reports them"
 tt-run --mesh-graph-descriptor "$E/../custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto" \
     --hosts "${nodes[0]},${nodes[1]}" --tcp-interface "${FABRIC_TCP_INTERFACE:-ens5f0np0}" --job-timeout 600 \
@@ -28,7 +35,7 @@ tt-run --mesh-graph-descriptor "$E/../custom_mesh_descriptors/dual_bh_galaxy_exp
 echo "=== campaign"
 python "$E/fabric_rerun_campaign.py" "$E/fabric_rerun_campaign.yaml" --validate-command "${FABRIC_VALIDATE_COMMAND:-recover-hosts}" \
     --hosts "${nodes[0]},${nodes[1]}" --tcp-interface "${FABRIC_TCP_INTERFACE:-ens5f0np0}" \
-    --output "$OUT" ${FABRIC_CAMPAIGN_ARGS:-}
+    --output "$OUT/campaign" --skip-first-validation ${FABRIC_CAMPAIGN_ARGS:-}
 rc=$?
 echo "=== campaign rc=$rc $(date -u +%FT%TZ)"
 srun --nodes=2 --ntasks=2 --ntasks-per-node=1 bash -c 'echo "$(hostname): holders after: $(fuser /dev/tenstorrent/* 2>/dev/null | tr -s " " | cut -c1-60); procs: $(pgrep -u $USER -a "tt-run-rank|prted|fabric_unit_tests|test_tt_fabric|dual_host_prob[e]" | cut -c1-80 | tr "\n" ";")"'

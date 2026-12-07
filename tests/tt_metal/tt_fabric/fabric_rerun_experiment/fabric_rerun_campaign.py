@@ -57,12 +57,20 @@ def kill_ranks(host, pattern):
 class Launched:
     """tt-run as a child in its own session, its output streamed to a log and scanned for the cell's trigger."""
 
-    def __init__(self, cmd, log, timeout):
+    def __init__(self, cmd, log, timeout, env=None):
         self.cmd, self.log, self.timeout = cmd, log, timeout
         self.lines = []
         self.t0 = time.monotonic()
+        # The cell's TT_* variables go through tt-run's own environment: it forwards every exported TT_* variable
+        # to every rank's app context (a -x in --mpi-args lands only in the first one).
         self.proc = subprocess.Popen(
-            cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+            cmd,
+            cwd=ROOT,
+            env={**os.environ, **(env or {})},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
         )
 
     def run(self, on_trigger=None, trigger=None, settle=0.0):
@@ -117,8 +125,6 @@ def probe_times(lines):
 def launcher(config, args, cell, env, job_timeout):
     cmd = ["tt-run", "--mesh-graph-descriptor", config["mesh"], "--job-timeout", str(job_timeout)]
     mpi = []
-    for k, v in env.items():
-        mpi += ["-x", f"{k}={v}"]
     if args.mock:
         cmd += ["--mock-cluster-rank-binding", config["mock_binding"]]
         mpi.append("--oversubscribe")
@@ -226,6 +232,8 @@ def main():
             folder = out / cid.replace("#", "-")
             folder.mkdir()
             env = {**config.get("env", {}), **cell.get("env", {})}
+            if args.mock:
+                env["TT_PROBE_CHECK"] = "0"  # mock devices compute nothing
             rec = {
                 "workload": cell["workload"],
                 "ending": cell.get("ending", "none"),
@@ -242,7 +250,8 @@ def main():
                     cmd = launcher(config, args, cell, e, cell.get("job_timeout", 900) if phase == "run" else 900)
                     cmd += [str(x).replace("{work_seconds}", str(cell.get("work_seconds", 10))) for x in w["command"]]
                     rec[f"{phase}_command"] = cmd
-                    job = Launched(cmd, folder / f"{phase}.log", timeout=cell.get("wall_s", 1020))
+                    rec[f"{phase}_env"] = e
+                    job = Launched(cmd, folder / f"{phase}.log", timeout=cell.get("wall_s", 1020), env=e)
                     action, trigger = None, None
                     if ending in ("ctrl_c", "kill_rank", "kill_daemon", "kill_all"):
                         trigger = both_ranks_opened if cell["workload"] == "W3" else both_ranks_up
