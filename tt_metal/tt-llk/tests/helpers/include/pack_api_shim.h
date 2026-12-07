@@ -349,6 +349,37 @@ inline void pack_hw_configure(const std::uint32_t pack_output, const std::uint32
 }
 #endif
 
+// The compute API's llk_pack_reconfig_data_format(new_output) (llk_pack_common_api.h): on the PR's LLK with its skip mask.
+template <bool is_fp32_dest_acc_en, bool gate = true, bool inl = false>
+inline void pack_reconfig_data_format_body(const std::uint32_t new_output)
+{
+    const std::uint32_t output_id  = get_output_id(new_output);
+    const std::uint32_t tile_c_dim = get_output_tile_c_dim(output_id);
+    const std::uint32_t num_faces  = get_output_num_faces(output_id);
+    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
+#if PACK_API_SHIM_PR
+    if constexpr (!gate)
+    {
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
+    }
+#ifdef LLK_PACK_RECONFIG_SKIP_ALL_API
+    constexpr std::uint32_t skip = ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+        pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+#else
+    constexpr std::uint32_t skip = 0; // the LLK of this tree has no skip mask to compute
+#endif
+    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, skip, inl>(
+#else
+    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(
+#endif
+        pack_src_format[output_id],
+        pack_dst_format[output_id],
+        get_local_cb_interface(output_id).fifo_page_size,
+        tile_c_dim,
+        num_faces,
+        false /* partial_face */);
+}
+
 #if PACK_API_SHIM_PR
 // The PR's pack_block<ntiles, acc, kt>: the form tables, or arm_form ('T', 'B', 'W') as a constant output that always takes it.
 template <std::uint32_t ntiles, bool is_fp32_dest_acc_en, std::uint32_t matmul_kt = 0, char arm_form = 0>

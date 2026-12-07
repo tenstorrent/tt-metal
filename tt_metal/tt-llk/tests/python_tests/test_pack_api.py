@@ -122,6 +122,44 @@ def test_pack_api(
     )
 
 
+# The smoke run takes every form in two configurations: a 16 bit DEST with half sync, a 32 bit DEST with full sync.
+@skip_for_wormhole
+@parametrize(
+    **{
+        **PACK_API_SWEEP,
+        "formats": [PACK_API_SWEEP["formats"][1], PACK_API_SWEEP["formats"][2]],
+        "dest_acc": lambda formats: (
+            DestAccumulation.Yes
+            if formats.input_format == DataFormat.Float32
+            else DestAccumulation.No
+        ),
+        "dest_sync": lambda dest_acc: (
+            DestSync.Full if dest_acc == DestAccumulation.Yes else DestSync.Half
+        ),
+    }
+)
+def test_pack_api_smoke(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    api_arm,
+):
+    test_pack_api(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        block_tiles,
+        api_arm,
+    )
+
+
 # Configurations paired with production ELFs instruction by instruction: bmm metal2 with pack_block<4> on its out DFB (2),
 # in a kernel with the matmul and pack-thread SFPU API headers.
 PACK_API_PRODUCTION = {
