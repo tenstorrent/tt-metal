@@ -44,3 +44,25 @@ This task submits no device job and changes no code on ltx-rt (no_push).
    seed (blx04 job 451, /home/smarton/fasth3/data/t1424, matched by start-noise sha256), the served clip and the Console row.
    Post `ROWS ref-s44`, then the verdict (A), (B) or (C) by RULE-REF4S.txt, naming CPU, seeds, frames and size.
 2. Record o569 progress every 2 h; `ttp obligation receipt o569` once the verdict is posted.
+
+## Run 5150, 02:35 PST 12-07 (fresh context; reads capped)
+- Committed exa1417.sh and exabox/sub1417.sh (feccaa5d4f53). wait1417.sh is the wait probe now (probe1417.sh is the old one).
+- blx04 render (card two-pass, seed 44, pid 924454, never stop it here): pieces.log has 3 small forwards ended (01:54 PST the
+  third), mean 3,421 s; forward 4 of 8 running; driver's projected end 23:22 PST 12-07 (estimate). pieces.seen = 3.
+  Its start noise is at the small size (video 9682883efd7ea22f, audio bec517d1413bda23): not the device twin's, by design.
+- Exabox, one read at 02:25 PST: b04u02 idle; b04u08 (our user's other job 260660) and b05u08 (sosborne) allocated; b03u02
+  excluded; every other listed node drained. Chain exa1417b (run 5142) ended rc 1: pre-check Slurm job 260790 on b04u02 ended
+  02:23 PST, PRECHECK_FAIL only on free hugepages 0 MiB of 1412 pages (160 GB memory free, 32 cores EPYC 9354P, load 4-8 on an
+  idle node). The charter's node rule names free hugepages, so b04u02 stays out until a later pre-check passes. Nothing else
+  submitted. Staging on exabox: folders only (ledger #7725); dl/up holds an empty .rsync-partial (the upscaler never arrived).
+- machines.allowed read at 02:30 PST names yyz2-c28u02, yyz2-c28u08, yyz2-c31u02 (ours) and d26u08, d30u08, d35u02 (#1420's).
+  This run was limited to four steps, so no ssh to them yet.
+- NEXT RUN (spec step 3), in this order: `ttp occupancy yyz2-c28u02 --step test`; one ssh look (nproc, lscpu model, free memory,
+  df /home, the two weka-pinned cores: `ps -eo pid,psr,comm | grep -i weka`); `ttp note --to Quad` (box, how long);
+  `ttp machines change add yyz2-c28u02 ... --undo "ssh yyz2-c28u02 rm -rf /home/smarton/fasth3-ref1417" --expires 3d`; push the
+  ComfyUI tree, venv requirements, q7a file, upscaler and inputs from blx04 with rsync under /home/smarton/fasth3-ref1417
+  (detached, temp name then mv); render (a) first: served recipe, seed 44, one pass, 4 full-size forwards, Euler, the device
+  twin's start noise 291b63a011ae4d3c / 52374fc7a3026b0c (ref1417.py's served4 path has never run: smoke it at a tiny shape
+  first); start it with `ttp detach --remote yyz2-c28u02 ...` under taskset off the weka cores; then `touch
+  tt-project/t1417/beanfield.started` and commit it, so wait1417.sh stops passing on the list alone. c28u08: card two-pass
+  seed 44 only if its forward rate beats blx04's 3,421 s; c31u02: served seed 42, then 43.
