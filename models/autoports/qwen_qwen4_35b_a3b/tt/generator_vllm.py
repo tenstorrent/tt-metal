@@ -57,6 +57,26 @@ _MAX_CONTEXT = 1048576
 _TP = 4  # QB2 mesh (1, 4)
 
 
+def _plugin_has_mamba_state():
+    """vllm-tt-plugin with MambaSpec recurrent-state blocks (plugin 557c89f, #346, and later)"""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("vllm_tt_plugin.mamba_state") is not None
+    except Exception:  # noqa: BLE001  (no plugin installed: host-only tests)
+        return True
+
+
+# QWEN4_STATE_IN_MODEL=1: GDN state stays in the model's slot rows for the whole request (attention specs only, no
+# MambaSpec, no prefix caching through vLLM): the only mode a plugin without MambaSpec support (the agentic-models pin
+# f6fe76b + its patches) can serve. auto (default): on when the installed plugin has no MambaSpec support.
+_STATE_IN_MODEL = {"1": True, "0": False}.get(os.environ.get("QWEN4_STATE_IN_MODEL", "auto"))
+if _STATE_IN_MODEL is None:
+    _STATE_IN_MODEL = not _plugin_has_mamba_state()
+if _STATE_IN_MODEL:
+    _PREFIX_CACHING = False
+
+
 def _mesh_tp():
     mesh = os.environ.get("MESH_DEVICE", "P300x2")
     return {"P300x2": 4, "P150x4": 4, "T3K": 8, "N300": 2, "P300": 2}.get(mesh, _TP)
@@ -92,6 +112,9 @@ class Qwen4TTForCausalLM:
         "max_device_top_k": 32,  # the device sampler's real candidate bound; greedy rows are unaffected
         "supports_device_penalties": False,  # penalties -> host sampling for the whole batch
         **({"fabric_config": _FABRIC} if _FABRIC else {}),
+        # state in the model: a continuing chunked prefill must keep the slot holding its GDN state (agentic-models
+        # plugin patch vllm-tt-plugin-prefill-state-slot-continuation)
+        **({"preserve_prefill_state_slots": True} if _STATE_IN_MODEL else {}),
     }
     decode_input_update_contract = (
         1  # plugin sends reload_inputs / reload_page_table / reload_sampling_params / reset_sampling_state
@@ -179,6 +202,15 @@ class Qwen4TTForCausalLM:
         block = max(32, int(cc.block_size or 32))
         while 2 * block * local_kv * head_dim * 2 < state_bytes:
             block *= 2
+        if _STATE_IN_MODEL:
+            # attention layers only, named by attention ordinal (the order the plugin hands them to
+            # allocate_kv_cache_per_layer); the block size stays the one the MambaSpec layout picks (the generator's VB)
+            # (num_head_slots is not a FullAttentionSpec field before vLLM 0.33; the pinned plugin divides num_kv_heads by
+            # the mesh size itself, _kv_cache_shape)
+            attn = FullAttentionSpec(block_size=block, num_kv_heads=n_kv, head_size=head_dim, dtype=torch.bfloat16)
+            specs = {f"model.layers.{j}.self_attn": attn for j in range(list(tc.layer_types).count("full_attention"))}
+            logger.info(f"Qwen4 KV spec: attention block {block}, page {attn.page_size_bytes} B, GDN state in the model")
+            return specs
         attn = FullAttentionSpec(
             block_size=block, num_kv_heads=n_kv, num_head_slots=local_kv, head_size=head_dim, dtype=torch.bfloat16
         )
