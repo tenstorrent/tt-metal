@@ -1744,10 +1744,11 @@ void py_module(nb::module_& mod) {
             of, from this process's control plane and without communicating, so ranks need not
             call it together.
 
-            The rank is relative to the mesh's communicator: the one its environment retained
-            when it was created, which was the current world then. Installing another current
-            world afterwards does not change the answer. Throws in a job split into
-            sub-contexts (``TT_RUN_SUBCONTEXT_ID``).
+            The rank is in the world communicator that the mesh's MetalEnv retained when the
+            MetalEnv was constructed: the current world at that time. It is not a rank in a
+            per-mesh or compute-only communicator, which can number ranks differently.
+            Installing another current world afterwards does not change the answer. Throws in a
+            job split into sub-contexts (``TT_RUN_SUBCONTEXT_ID``).
 
             Experimental API; may change.
 
@@ -1760,7 +1761,8 @@ void py_module(nb::module_& mod) {
 
             Raises:
                 RuntimeError: If ``mesh_coord`` has the wrong number of dimensions or is outside
-                    the mesh's shape, or if the job is split into sub-contexts.
+                    the mesh's shape, if the topology mapper has not mapped the coordinate's chip to
+                    a chip of the physical system, or if the job is split into sub-contexts.
         )doc");
     ttnn::pipeline_module::bind_blitz_decode_pipeline(m_experimental);
     ttnn::pipeline_module::bind_pipeline_builder(m_experimental);
