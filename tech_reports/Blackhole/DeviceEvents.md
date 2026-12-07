@@ -4,8 +4,8 @@ A core on a Blackhole chip can tell the host about an error within milliseconds,
 The core hands a record to ARC, ARC publishes it as a device event, and a tt-metal listener thread passes the event to
 the handler for its type. The first user is the L1 ECC halt: a Tensix BRISC that halts on an L1 double-bit error.
 
-The device side needs ARC firmware from tenstorrent/tt-system-firmware#1661 and KMD 2.14.0 or later
-(tenstorrent/tt-kmd#322). Without them nothing reaches the host, and each event type's fallback applies.
+The device side needs ARC firmware 19.18 or later and KMD 2.14.0 or later. Without them nothing reaches the host, and
+each event type's fallback applies.
 
 ## Scope
 
