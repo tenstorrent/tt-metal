@@ -56,7 +56,7 @@ inline void not_equal_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
  *
  * @tparam APPROXIMATION_MODE: Unused; kept for dispatcher signature symmetry.
  * @tparam COMP_MODE: One of the six comparison-to-zero SfpuType modes.
- * @tparam ITERATIONS: Number of Dest rows to process.
+ * @tparam ITERATIONS: Number of SFPU iterations (two Dest rows each).
  */
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp() {
@@ -73,7 +73,9 @@ inline void calculate_comp() {
     constexpr std::uint32_t BFLOAT16_INF = 0x7f80;
     constexpr std::uint32_t BFLOAT16_NEG_FLT_MIN = 0x8080;  // 0x80800000, the largest negative normal
     constexpr std::uint32_t BFLOAT16_NEG_ZERO = 0x8000;
-    constexpr std::uint32_t MASK_TO_VD = 8;  // SFPGT / SFPLE instr_mod1: write the lane mask to lreg_dest
+    // instr_mod1: write the lane mask to lreg_dest instead of setting the lane flags.
+    constexpr std::uint32_t SFPGT_MOD1_SET_VD = 8;
+    constexpr std::uint32_t SFPLE_MOD1_SET_VD = 8;
     constexpr std::uint32_t VC_MINUS_VD = sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE;
 
     // Constants, loaded once per call.
@@ -91,27 +93,28 @@ inline void calculate_comp() {
     for (int d = 0; d < ITERATIONS; d++) {
         TTI_SFPLOAD(V, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
 
+        // SFPSETSGN instr_mod1 = 1 takes the sign from imm12 (0): V = |v|.
         if constexpr (COMP_MODE == SfpuType::equal_zero) {
-            TTI_SFPSETSGN(0 /*imm12_math*/, V, V, 1 /*sign from imm12*/);
-            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, V, MASK_TO_VD);
+            TTI_SFPSETSGN(0 /*imm12_math*/, V, V, 1 /*instr_mod1*/);
+            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, V, SFPLE_MOD1_SET_VD);
         } else if constexpr (COMP_MODE == SfpuType::not_equal_zero) {
-            TTI_SFPSETSGN(0 /*imm12_math*/, V, V, 1 /*sign from imm12*/);
-            TTI_SFPGT(0 /*imm12_math*/, p_sfpu::LCONST_0, V, MASK_TO_VD);
+            TTI_SFPSETSGN(0 /*imm12_math*/, V, V, 1 /*instr_mod1*/);
+            TTI_SFPGT(0 /*imm12_math*/, p_sfpu::LCONST_0, V, SFPGT_MOD1_SET_VD);
         } else if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
             TTI_SFPIADD(0 /*imm12_math*/, p_sfpu::LCONST_0, V, VC_MINUS_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, MASK_TO_VD);
+            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, SFPLE_MOD1_SET_VD);
         } else if constexpr (COMP_MODE == SfpuType::less_than_zero) {
             TTI_SFPIADD(0 /*imm12_math*/, SIGN_BIT, V, VC_MINUS_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, MASK_TO_VD);
+            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, SFPLE_MOD1_SET_VD);
         } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {
             TTI_SFPMOV(0 /*imm12_math*/, V, NEG_V, sfpi::SFPMOV_MOD1_COMPSIGN);
-            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, NEG_V, MASK_TO_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, MASK_TO_VD);
+            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, NEG_V, SFPLE_MOD1_SET_VD);
+            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, SFPLE_MOD1_SET_VD);
             TTI_SFPAND(0 /*imm12_math*/, NEG_V, V, 0 /*instr_mod1*/);
         } else {
             TTI_SFPMOV(0 /*imm12_math*/, V, NEG_V, sfpi::SFPMOV_MOD1_COMPSIGN);
-            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, V, MASK_TO_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, NEG_V, MASK_TO_VD);
+            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, V, SFPLE_MOD1_SET_VD);
+            TTI_SFPLE(0 /*imm12_math*/, BOUND, NEG_V, SFPLE_MOD1_SET_VD);
             TTI_SFPAND(0 /*imm12_math*/, NEG_V, V, 0 /*instr_mod1*/);
         }
 
@@ -125,8 +128,8 @@ inline void calculate_comp() {
  * @brief Int32 comparison-to-zero over a tile, written as 1 / 0 Int32.
  *
  * None of the modes needs a predicated select:
- *  - gtz / lez are one compare against zero, taken as a lane mask (all ones or all zeros) and ANDed
- *    with 1. The compare orders sign-magnitude words, which agrees with two's complement on which
+ *  - gtz / lez are one compare against zero, taken as a lane mask (all ones or all zeros) and
+ *    shifted down to its top bit. The compare orders sign-magnitude words, which agrees with two's complement on which
  *    side of zero a word lies: every word with the sign bit set, INT32_MIN included, is <= 0.
  *  - ltz is the sign bit shifted down, gez the sign bit of the complement.
  *  - eqz is the leading-zero count shifted down by 5 (the count is 32 only for 0); nez is the sign
@@ -139,11 +142,6 @@ inline void calculate_comp_int() {
             COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
             COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
         "calculate_comp_int: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
-    constexpr bool is_mask_mode =
-        COMP_MODE == SfpuType::greater_than_zero || COMP_MODE == SfpuType::less_than_equal_zero;
-
-    // Integer 1, loaded once per call; only gtz / lez read it (0 emits nothing for the others).
-    const sfpi::vUInt one = is_mask_mode ? 1 : 0;
     const sfpi::vSMag zero = 0;
 
 #pragma GCC unroll 8
@@ -152,9 +150,9 @@ inline void calculate_comp_int() {
         sfpi::vUInt r;
 
         if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
-            r = sfpi::mask(sfpi::as<sfpi::vSMag>(v) > zero) & one;
+            r = sfpi::as<sfpi::vUInt>(sfpi::mask(sfpi::as<sfpi::vSMag>(v) > zero)) >> 31;
         } else if constexpr (COMP_MODE == SfpuType::less_than_equal_zero) {
-            r = sfpi::mask(sfpi::as<sfpi::vSMag>(v) <= zero) & one;
+            r = sfpi::as<sfpi::vUInt>(sfpi::mask(sfpi::as<sfpi::vSMag>(v) <= zero)) >> 31;
         } else if constexpr (COMP_MODE == SfpuType::less_than_zero) {
             r = sfpi::as<sfpi::vUInt>(v) >> 31;
         } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {

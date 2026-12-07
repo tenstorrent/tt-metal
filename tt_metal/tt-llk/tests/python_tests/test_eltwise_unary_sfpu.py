@@ -1786,7 +1786,9 @@ _COMPARE_ZERO_INT32_GOLDEN = {
 }
 
 
-@skip_for_wormhole  # not measured there: Wormhole's calculate_comp_int is a different kernel
+# Not run on Wormhole: its calculate_comp_int is a different kernel, and #60989 reports that it
+# loses INT32_MIN in gtz / lez. Drop the skip when that fix lands.
+@skip_for_wormhole
 @parametrize(
     mathop=_COMPARE_ZERO_OPS,
     dest_acc=[DestAccumulation.Yes],
