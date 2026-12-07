@@ -4,7 +4,44 @@ Look-only: nothing lands on ltx-rt, no serving recipe changes (`no_push`). Oblig
 `ttp obligation progress o569 "<evidence>"` at least every 2 h; `ttp obligation receipt o569 "<evidence>"` once the
 pairs and ROWS notes of both scenes exist and were checked).
 
-## State (01:50 PST 12-07)
+## State (03:45 PST 12-07, run 5164): both scenes rendered, measured, looked at and posted
+
+- Jobs: blx04 job 487 = motion (ended 02:49 PST), job 488 = hedgehog (ended 02:55 PST); both rc 0, 9 clips each, no
+  arm refused, warnings empty, first noise draw the same across the arms of a seed (T has its own second draw for
+  the refine). No further device job is needed.
+- Posted (03:41-03:44 PST): notes "ROWS cell-rerender motion 1/4..4/4", "ROWS cell-rerender hedgehog 1/4..4/4" and
+  "PICK cell-rerender" (texts kept in `/home/smarton/fasth3/data/t1427/tmp/notes/`). `judged-mo`, `judged-hh`,
+  `judged-all` exist.
+- Look files (scratch, `/home/smarton/fasth3/data/t1427/tmp/look/`): sheets (frames 8/24/120/236, D | L | T), strips
+  around each clip's biggest brightness step, hedgehog change maps, motion seed-43 strips (`mo-s43-<arm>-ghost.jpg`).
+  Made by `look1427.sh` under `fasth3-cpu` (`look-<s>.done` = its rc).
+- Reads:
+  - Motion: from the same noise each arm paints a different street (PSNR 13.5-15.2 dB, PCC 0.36-0.50), so the diff
+    videos and the fixed-window hair/edge ratios are not like for like; the whole-frame detail ratio is the sharpness
+    row: L 0.97-1.54 of D, T 0.57-0.79 of D (T visibly softer in all 3 seeds). One-frame brightness jumps on frames
+    52, 172, 196, 220 (4 + 24k) in every arm, D too, in s44 and s42: D +3.6 to +3.9, L +6.7 to +7.7, T +4.0 to +5.3
+    grey levels (steps.py's read; the table's own maxima are 3.1-3.4, 5.8-6.6, 3.5-4.5). Sign text garbled in all
+    arms. s43: see-through mannequins behind the glass in D and L alike. bgstab: no pair counts. T's audio 4-5 LU
+    quieter than D.
+  - Hedgehog: every arm sharp and clean. Still-region flicker D 0.340/0.335/0.325, L 0.381/0.382/0.368, T
+    0.331/0.328/0.309. Brightness dips every 17 frames (68..187) in every arm: D -1.0 to -1.25, L -0.9 to -1.25,
+    T -0.5 to -0.9. Fine dot grid of frame-to-frame change over the fur in every arm. bgstab not counted (camera
+    still). L +3.4 to +4.9 and T +1.2 to +3.5 grey levels brighter than D.
+  - Seconds, warm (motion / hedgehog): D 9.26 / 9.20, L 7.28 / 6.88, T 6.15 / 6.29.
+- Rule: (c) no miss for L or T in either scene; (i) no pair counts; (b) not run; (w) no clip of its seeds here.
+  (ii): VBench list `vb1427` (18 clips, imaging_quality, subject_consistency, background_consistency) started 03:35
+  PST through `fasth3-score --list /home/smarton/fasth3/data/t1427/tmp/vb.list` (exabox Slurm); logs
+  `<RES>/vb/<clip>-raw.log`; rc `tt-project/state/runs/5164/vb1427.rc`. Table: `python3 tt-project/t1427/vbrows1427.py`
+  (prints it, writes `<RES>/table-vb.txt`, exit 3 while rows are missing). T is visibly softer in the motion scene, so a
+  mean T minus D imaging_quality of -0.010 or lower there is a rule (ii) miss of T; L is not visibly softer anywhere.
+- Pick (a proposal only): D for what users see now; of the fast arms L, not T.
+
+## Next step at a wake (only if the VBench rows were not in at the hand-off)
+
+`python3 tt-project/t1427/vbrows1427.py | tail -n 40`; post `ttp note "ROWS cell-rerender vbench ..."` (under 1,100
+characters a part) with rule (ii) per arm and scene; a miss goes as rows with the pair paths. Nothing else is open.
+
+## Earlier state (01:50 PST 12-07, before the jobs ran)
 
 - Rule: `RULE.txt`, commit 27867518f4c2, before any clip. Never rewritten.
 - Tree rendered: origin/ltx-rt 74d30a3909cd (copy at `/home/smarton/fasth3/data/t1427/tree-74d30a3909cd`, build
@@ -31,7 +68,7 @@ pairs and ROWS notes of both scenes exist and were checked).
 No change of arms or rule. Each scene's pair files and its ROWS note go out as soon as its job ends: nothing waits
 for the other scene or for VBench. The post step itself posts the paths, model-free. My pick is a proposal.
 
-## Next step at a wake
+## Steps as planned before the jobs ran (done)
 
 For each scene with `post-<s>.done` and no `judged-<s>`:
 1. `tail -n 30 tt-project/t1427/post-<s>.log`; job log through the broker (`tt_device_job_logs`), first error line
