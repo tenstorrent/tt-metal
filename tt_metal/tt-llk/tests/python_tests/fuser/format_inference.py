@@ -98,12 +98,12 @@ def _infer_fpu(node, sources, output, config):
 
 
 def _infer_sfpu(node, sources, output, config):
-    # Sfpu Fill may initialize dest without an earlier producer.
-    fill = _dest_format(
-        infer_math_format(infer_unpack_out(output, output, config.dest_acc, True)),
-        config,
-    )
-    formats = {fill if source is node else source.dest_format for source in sources}
+    def fill():
+        # Sfpu Fill may initialize dest without an earlier producer.
+        unpacked = infer_unpack_out(output, output, config.dest_acc, True)
+        return _dest_format(infer_math_format(unpacked), config)
+
+    formats = {fill() if source is node else source.dest_format for source in sources}
     node.dest_format = dest = _single_format(formats)
     if not node.sfpu.supports_dest_format(dest):
         raise ValueError(f"{node.sfpu.operation.name} cannot use dest {dest.name}")

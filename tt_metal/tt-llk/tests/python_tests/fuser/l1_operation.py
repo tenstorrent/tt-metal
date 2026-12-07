@@ -213,15 +213,11 @@ class L1Operation:
         code = f"// Operation {self.stage_id}: Math Setup\n"
         fpu_ops = [cu for cu in self.math_nodes if isinstance(cu, FpuNode)]
         hoist = len(fpu_ops) == 1
-        first = self.first_math
+        entry_formats = self.first_math.alu_formats(config, previous)
         init_code = (
-            fpu_common.hw_configure_math(
-                config.dest_acc.cpp_enum_value, first.alu_formats(config)
-            )
+            fpu_common.hw_configure_math(config.dest_acc.cpp_enum_value, entry_formats)
             if previous is None
-            else self._math_reconfig(
-                config, previous.alu_formats(config), first.alu_formats(config)
-            )
+            else self._math_reconfig(config, previous, entry_formats)
         )
         init_code += fpu_common.math_pack_sync_init(config, self)
         init_code += fpu_common.math_dest_remap_config(
@@ -243,10 +239,10 @@ class L1Operation:
 
         def batch_body(planned: PlannedBlock, constants):
             body = fpu_common.math_wait_for_dest(config, self)
-            alu_formats = first.alu_formats(config)
+            alu_formats = entry_formats
             for cu in self.math_nodes:
                 block = planned.block_for(cu)
-                formats = cu.alu_formats(config)
+                formats = cu.alu_formats(config, alu_formats)
                 body += self._math_reconfig(config, alu_formats, formats)
                 alu_formats = formats
                 if isinstance(cu, FpuNode):
@@ -265,7 +261,7 @@ class L1Operation:
                         partial(cu.sfpu_call, self, config, block),
                     )
                     body += cu.sfpu_uninit(self, config, block)
-            body += self._math_reconfig(config, alu_formats, first.alu_formats(config))
+            body += self._math_reconfig(config, alu_formats, entry_formats)
             body += fpu_common.math_dest_section_done(config, self)
             return body
 

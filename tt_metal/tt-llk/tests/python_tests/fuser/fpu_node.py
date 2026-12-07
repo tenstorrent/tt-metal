@@ -75,7 +75,7 @@ class FpuNode:
             a, b = self.unpacker.physical_order(a, b)
         return infer_math_format(a, b)
 
-    def alu_formats(self, config: "GlobalConfig"):
+    def alu_formats(self, config: "GlobalConfig", current=None):
         reduce_dim = getattr(self.fpu, "reduce_dim", None)
         reduce_pool = getattr(self.fpu, "reduce_pool", None)
         # These cases move data through SrcB implicitly, so both ALU inputs use one format.

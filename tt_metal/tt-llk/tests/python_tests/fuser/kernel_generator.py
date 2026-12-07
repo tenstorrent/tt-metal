@@ -86,7 +86,7 @@ def _math_kernel(config: FuserConfig) -> str:
     previous = None
     for op, blocks in zip(config.pipeline, config.pipeline_plans):
         calls += op.do_math(config.global_config, blocks, previous)
-        previous = op.first_math
+        previous = op.first_math.alu_formats(config.global_config, previous)
     return render_kernel("MATH", headers, calls)
 
 

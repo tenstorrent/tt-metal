@@ -25,7 +25,11 @@ class SfpuNode:
         self.dest_format = None
         self.index_spec = index_spec
 
-    def alu_formats(self, config: "GlobalConfig"):
+    def alu_formats(self, config: "GlobalConfig", current=None):
+        # With dest_acc the SFPU loads and stores dest as 32-bit whatever the ALU source
+        # formats are, so it keeps the current ones instead of forcing a reconfig.
+        if config.dest_acc.value and current is not None:
+            return current
         fmt = self.dest_format
         if config.architecture == ChipArchitecture.QUASAR:
             fmt = quasar_sfpu_hardware_format(fmt)
