@@ -220,10 +220,11 @@ A HuggingFace model of a type ttml doesn't build yet:
 
 ## The run
 
-- `setup` loads the plug-ins, then runs every check that needs no device: the mesh, the model (its provider), the data
-  (at least one batch), the batch split over the data-parallel devices, the optimizer and the loss, the run's length,
-  and the state it resumes from. Only then does it open the device and build the model, the data loaders, the
-  optimizer and the trainer.
+- `setup` loads the plug-ins, then runs every check that needs no device: the mesh, the data's options (before the
+  model is fetched, so a misspelled one costs no download), the model (its provider), the data (at least one batch),
+  the batch split over the data-parallel devices, the optimizer and the loss, the run's length, and the state it
+  resumes from. Only then does it open the device and build the model, the data loaders, the optimizer and the
+  trainer.
 - `train` runs the trainer. It validates before the first step, every `eval_every` steps and after the last, and
   saves every `model_save_interval` steps and the last step: `sft_config`'s `eval_on_start`, `eval_on_end` and
   `checkpoint.save_last` set `SFTConfig`'s `eval_on_start`, `eval_on_end` and `save_on_end`. The epoch is the training data's own count

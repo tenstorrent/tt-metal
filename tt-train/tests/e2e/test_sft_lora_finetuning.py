@@ -5,7 +5,7 @@
 """The nightly fine-tuning leg: the Llama-3.2-1B SST-2 LoRA recipe through ``python -m ttml.training``, then its
 last adapter merged by ``peft`` onto the ``transformers`` model, as the inference server merges it.
 
-Needs the gated Llama-3.2-1B (a Hugging Face token) and GLUE; the leg runs in the nightly ``training`` category.
+Needs the gated Llama-3.2-1B (a Hugging Face token) and GLUE; the leg runs in the nightly ``finetuning`` category.
 torch, transformers and peft are imported outright: without them the leg fails instead of passing as skipped.
 """
 
