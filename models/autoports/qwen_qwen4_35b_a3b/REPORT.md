@@ -1,4 +1,4 @@
-STATUS: current item: plan + team start (branch qwen4-ab) | started at: 2026-12-07T10:40Z | next item: 8-bit KV + 1M context (qsa-long agent), decode buckets, fp32 131K reference, DeepSWE harness on this host | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
+STATUS: current item: six workstreams running (kv8, long1m, buckets, hang, ref131k, deepswe) | started at: 2026-12-07T10:55Z | next item: merge kv8 + long1m, then outcome measurements (decode / prefill / served incl. 1M), accuracy at 131K, gpqa10 + deepswe-short, then long evals by ~04:00Z 12-08 | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -23,6 +23,18 @@ exist; the run's own spec matches the prompt's goal (1M served at B 1, DeepSWE v
   development and measurements must finish before the long evals take it (~04:00Z 12-08).
 - Decode hang (A: ~1 per 250K B=8 steps, GR multicast): DeepSWE is ~4M steps, so it must be fixed or survived (server
   watchdog + harness retry).
+
+
+## Workstreams (agents in detached worktrees /home/ubuntu/bringup/wt/<name>; commits cherry-picked onto qwen4-ab)
+| name | goal | estimate (agent h / board h) | deadline (UTC) | notes |
+|---|---|---|---|---|
+| kv8 | bfp8 QSA K/V (decode + prefill + paging), pool ~2x | 6 / 2 | 12-07 23:00 | doc/AB_kv8.md |
+| long1m | QSA decode tile-row limit lifted, QSA prefill long path at 256K / 1M, served 1M at B 1 | 8 / 3 | 12-08 02:00 | doc/AB_long1m.md |
+| buckets | decode batch buckets in one server (one user near B=1 speed on a multi-user server) | 7 / 2 | 12-08 01:00 | doc/AB_buckets.md |
+| hang | decode hang fix (GR multicast) at <= 1 % cost + served watchdog | 4 / 3 | 12-08 01:00 | doc/AB_hang.md |
+| ref131k | fp32 reference at positions >= 131072 + served-path scorer | 5 (+ CPU hours) / 0.5 | 12-08 00:00 | doc/AB_ref131k.md |
+| deepswe | DeepSWE v1.1 harness (B's: Pier + mini-swe-agent 2.4.6) on this host, 113 task images, runner with retry | 5 / 0.5 | 12-07 22:00 | doc/AB_deepswe.md |
+Not started (board-bound, after the above): decode B=1 latency work (A's rpb 4, matvec 1b), prefill speed past QSA; GR bfp8 (dropped, see choices).
 
 # Run A record (inherited from branch `bringup`; numbers below are A's unless re-measured above)
 
