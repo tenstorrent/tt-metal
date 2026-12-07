@@ -13,6 +13,7 @@
 #include "llk_outputs.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
+#include "llk_io_pack.h"
 #include "llk_size_mode.h"
 #include "llk_pack_block_tile.h"
 #include "llk_copy_kernel.h"
@@ -235,6 +236,16 @@ inline void llk_pack_dest_init([[maybe_unused]] const std::uint32_t pack_output)
     _llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
 }
 
+// The skip masks (llk_pack_reconfig_skip*) assume hw_configure's values stay in every field that is the same for all pack CBs. That holds only
+// where the call's is_fp32_dest_acc_en is the one hw_configure used (the run time FP32 DEST switch writes only some of those fields) and
+// no hw cleanup or 2.0 descriptor writer ran (they configure fixed formats): elsewhere the call takes mask 0, main's full reconfigure.
+template <bool is_fp32_dest_acc_en>
+constexpr bool llk_pack_mask_ok() {
+    constexpr int t = static_cast<int>(is_fp32_dest_acc_en) * 0;
+    return is_fp32_dest_acc_en == static_cast<bool>(DST_ACCUM_MODE) && !ckernel::packer::pack_strides_writer<t + 4> &&
+           !ckernel::packer::pack_init_writer<t + 2>;
+}
+
 /**
  * Reconfigure the packer for a new output operand's data format.
  *
@@ -259,13 +270,21 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_in
         StateVal<Operand<Exu::Pack>::PartialFace>(false),
         StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
     LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
-    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, 0, inl, LLK_SIZE_MODE>(
+    if constexpr (!gate) {
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
+    }
+    {
+        constexpr std::uint32_t skip = llk_pack_mask_ok<is_fp32_dest_acc_en>() ? ckernel::packer::
+            llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+                pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) : 0;
+        _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, skip, inl, LLK_SIZE_MODE>(
             pack_src_format[output_id],
             pack_dst_format[output_id],
             get_local_cb_interface(output_id).fifo_page_size,
             tile_c_dim,
             num_faces,
             false /* partial_face */);
+    }
 }
 
 // A kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps the body as one out-of-line unit.
