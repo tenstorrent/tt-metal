@@ -68,7 +68,7 @@ No SUPPORTED change. The same streaming path serves c5, c20/c21, c22 and the lar
 
 **Outcome**: No code change, as the verifier note asks when Refinement 1 has already met the goal. c28 is 3 517 µs (Phase 0) → 2.41 ms today (BH p150, 110 cores, bit-exact). That is 1.15× of the 2.10 ms nominal bound (≈447 GB/s of combined DRAM traffic), inside the 1.35× goal. The gain came from Refinement 1's `BANK_RUN_BYTES = 2048` (2 KiB all-bank runs) plus `MIN_BLOCKS_PER_CORE = 2`. The refinement's block × depth co-tune, swept on the Refinement-1 page order, is a measured null: (`STAGE_DEPTH`, `STAGE_BUDGET_BYTES`) = (2, 1 MiB) 2.406 / 2.411, (3, 1 MiB) 2.412, (4, 1 MiB) 2.413, (8, 1 MiB) 2.425, (4, 256 KiB) 2.388, (2, 256 KiB) 2.396, (2, 1.25 MiB) 2.413, (2, 1 MiB, `MIN_BLOCKS_PER_CORE=1`) 2.412 ms, all within ±1% noise. Defaults stay (1 MiB, depth 2). The 1 MiB budget is also the largest swept value inside BB-05. Bottleneck: the DRAM rate, with the write half binding (same ablation result as c1 and c6 in Refinements 1 and 2). This shape moves so much data that per-block barrier/flush stalls are hidden: a 4× smaller block with a 2× deeper ring does not move it. Next would be the write path (`trid_double_issue` on writes, write issue order across banks). Not tried, because at ≈87% of nominal DRAM bandwidth the remaining ≤13% is below what a write-order lever has shown on c1.
 
-### [ ] Refinement W1 — g6_squeeze answers every ttnn.squeeze call itself
+### [ ] Refinement 4 — g6_squeeze answers every ttnn.squeeze call itself
 
 **Type**: feature
 
