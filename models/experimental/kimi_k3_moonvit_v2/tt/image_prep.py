@@ -12,8 +12,9 @@ of `merge_kernel_size * patch_size` (28 px), and after normalization that black 
 patches are real tokens. Layer 2, the zero rows up to `max_patches`, is `host_prep.prepare_host_inputs`.
 
 Every Pillow mode is accepted, converted as HF does: the image is resized in its own mode, and only
-then made RGB. An image with alpha (an alpha band, or a `transparency` entry in its info) is composited
-onto HF's chessboard (`chessboard`); any other mode is converted to RGB. The order matters, because Pillow
+then made RGB. HF leaves RGB pixels unchanged, even if a PNG names a transparent RGB color. In other
+modes, an alpha band or `transparency` metadata triggers compositing onto HF's chessboard (`chessboard`);
+otherwise the image is converted to RGB. The order matters, because Pillow
 resizes P and 1 with nearest neighbour and RGBA and LA with premultiplied alpha. The default `config.max_patches`
 holds the grid of every image size; with a smaller one, an image over it is rejected before the
 resize, never shrunk to fit. `tests/test_image_prep.py` checks the rest bit for bit against the HF copy.

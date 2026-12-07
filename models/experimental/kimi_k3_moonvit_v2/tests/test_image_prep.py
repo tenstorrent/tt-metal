@@ -46,7 +46,7 @@ def random_image(width: int, height: int, seed: int = 0) -> Image.Image:
 
 
 def mode_image(mode: str, width: int, height: int, transparency: bool = False, seed: int = 0) -> Image.Image:
-    """A random image of `mode`; with `transparency`, an info entry as a PNG's tRNS chunk gives a P or L image."""
+    """A random image of `mode`, optionally with the transparency information Pillow reads from a PNG tRNS chunk."""
     rng = np.random.default_rng(seed)
     if mode == "1":
         image = Image.fromarray(rng.integers(0, 2, (height, width), dtype=np.uint8) * 255).convert("1")
@@ -58,7 +58,8 @@ def mode_image(mode: str, width: int, height: int, transparency: bool = False, s
     if mode in ("P", "PA"):
         image.putpalette(rng.bytes(768))
     if transparency:
-        image.info["transparency"] = rng.bytes(256) if mode == "P" else 7
+        # A palette alpha table, or a color key (one gray level for L, a three-channel tuple for RGB).
+        image.info["transparency"] = rng.bytes(256) if mode == "P" else image.getpixel((0, 0))
     return image
 
 

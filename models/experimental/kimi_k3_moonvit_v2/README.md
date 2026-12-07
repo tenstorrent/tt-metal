@@ -64,9 +64,10 @@ out = tt_model.run(pixel_values, grid_thws)  # (h*w, 3, 14, 14), [[1, h, w]] -> 
 ```
 
 Any Pillow mode and any image size are accepted. As HF does, an image is resized in its own mode and only
-then made RGB: an image with alpha (an alpha band, or a `transparency` entry in its info) is composited onto
-HF's chessboard (8 px squares of 255 and 180, `reference/preprocessor_config.json`), and any other mode is
-converted. `resize_array` takes uint8 RGB pixels only: an image converted to RGB first has lost its alpha, and if it is
+then made RGB. RGB pixels are kept as-is, even when a PNG names a transparent RGB color (tRNS).
+Other modes with an alpha band or `transparency` metadata are composited onto HF's chessboard (8 px squares
+of 255 and 180, `reference/preprocessor_config.json`); the rest are converted to RGB.
+`resize_array` takes uint8 RGB pixels only: an image converted to RGB first has lost its alpha, and if it is
 resized it can differ from HF in other modes too (Pillow resizes P and 1 with nearest neighbour). HF's resize keeps
 the image's whole patches to `in_patch_limit` (65,536), but it rounds them down and pads to 28 px
 afterwards, so the padded grid can be larger: at most 67,320 patches (510x132, from a 1889x7377
