@@ -266,6 +266,11 @@ Scripts made ready in this run (none has run on exabox yet; self-tests on blx04 
 Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason; exit 1 until then).
 A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one per line: `post-<alias>-s<seed>`,
 `fail-<alias>-s<seed>`, `blx04-s44`), so the probe does not wake on it again.
+0. Since 03:52 PST the probe also wakes on seed 42's rows alone (`post-yyz2-d30u08-s42/DONE`, about 07:20 PST, estimate):
+   seed 42 runs alone and ends about two hours before the paired seeds 43 and 44 (about 09:45 PST, estimate). Read and
+   post it as step 1 says (`ROWS hyperflow-cpu s42`, its twins are in task 1419's clips), add `post-yyz2-d30u08-s42` to
+   `pieces.seen`, remove the folder on yyz2-d30u08 once `ref-yyz2-d30u08-s42/` holds the frames and forward files
+   (close change 7757, tell Quad the box is free), then wait on the probe again for seed 44.
 1. Probe line "rows ready: s44 ...": `/home/smarton/fasth3/data/t1420/post-yyz2-d35u02-s44/` holds the reference clip, the
    difference videos, the 2x crops and the measures beside the twins. Check in
    `/home/smarton/fasth3/data/t1420/ref-yyz2-d35u02-s44/run.log`: the `noise ...: the tree's ... equal` lines, the
