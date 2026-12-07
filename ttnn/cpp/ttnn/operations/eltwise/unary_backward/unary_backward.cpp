@@ -12,6 +12,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/permute/permute.hpp"
@@ -31,7 +32,7 @@
 #include "ttnn/operations/eltwise/binary/binary_composite.hpp"
 #include "tools/profiler/op_profiler.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <cstdint>
 
 namespace ttnn {
@@ -365,7 +366,7 @@ std::vector<std::optional<Tensor>> pow_bw(
     using ttnn::operations::unary::UnaryOpType;
     const float power_exponent = std::fabs(exponent - 1.0f);
     std::vector<EltwiseUnaryWithParam> power_ops;
-    if (static_cast<std::int32_t>(std::floor(power_exponent)) == power_exponent) {
+    if (ttnn::operations::unary::utils::is_int32_integer(power_exponent)) {
         const auto int_exponent = static_cast<std::int32_t>(power_exponent);
         if (int_exponent <= 3) {
             power_ops.emplace_back(UnaryOpType::POWER_ITERATIVE, static_cast<std::uint32_t>(int_exponent));
@@ -832,8 +833,9 @@ std::vector<Tensor> acosh_bw(
     Tensor in_rsqrt =
         ttnn::rsqrt(ttnn::subtract(in_sq, 1.0f, std::nullopt, output_mem_config), false, output_mem_config);
     Tensor grad_a = ttnn::multiply(grad, in_rsqrt, std::nullopt, output_mem_config);
-    float t_nan = tt::tt_metal::hal::get_nan();
-    float t_inf = tt::tt_metal::hal::get_inf();
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
+    float t_nan = props.sfpu_nan();
+    float t_inf = props.sfpu_inf();
 
     Tensor check_condition =
         ttnn::multiply(ttnn::signbit(grad, output_mem_config), -1.0f, std::nullopt, output_mem_config);

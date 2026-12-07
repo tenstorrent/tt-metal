@@ -135,6 +135,7 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    MINIMAX_H3_DEFAULT_ASPECT_RATIO,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -1902,6 +1903,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "mesh_shape": tuple(self.mesh_device.shape),
                 "mesh_device": self.mesh_device,
                 "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(self.weights_dir / "text_encoder"),
+                "create_cache": False,
             },
         )
         if self._audio_encoder is not None:
@@ -2180,7 +2182,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         last_image: Image.Image | None = None,
         references: Sequence[MiniMaxH3Reference] | None = None,
         num_frames: int | None = 124,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         height: int | None = None,
         width: int | None = None,
         reference_resize_mode: str = "match",
@@ -2238,7 +2240,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             height, width = self._resolve_explicit_canvas(height, width)
         else:
             # A keyframe's own dimensions decide the canvas; `aspect_ratio` only applies to t2va.
-            height, width = resolve_canvas_size(*(sources[0].size if sources else aspect_ratio))
+            height, width = resolve_canvas_size(
+                *(sources[0].size if sources else aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO)
+            )
         ratio = self.vae_config.spatial_compression_ratio
         num_frames = align_num_frames(num_frames)
         latent_height, latent_width = height // ratio, width // ratio
@@ -2338,7 +2342,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         *,
         references: Sequence[MiniMaxH3Reference],
         num_frames: int | None,
-        aspect_ratio: tuple[int, int],
+        aspect_ratio: tuple[int, int] | None,
         height: int | None,
         width: int | None,
         reference_resize_mode: str,
@@ -2366,7 +2370,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if height is not None:
             height, width = self._resolve_explicit_canvas(height, width)
         else:
-            height, width = resolve_canvas_size(*aspect_ratio)
+            height, width = resolve_canvas_size(*(aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO))
         ratio = self.vae_config.spatial_compression_ratio
 
         prepared, num_frames = prepare_references(
@@ -2655,7 +2659,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_frames: int | None = 124,
         height: int | None = None,
         width: int | None = None,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         rung_requests: Mapping[int, dict] | None = None,
     ) -> None:
         """
