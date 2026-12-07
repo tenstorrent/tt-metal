@@ -28,8 +28,9 @@ MARKER_KEY = "hyperflow"
 _REQUIRED_KEYS = ("hyperflow_version", "hyperflow_gate", "hyperflow_sigmas")
 
 #: Shorter grids a request may ask for: the adapter's grid points -> ``num_inference_steps`` -> the nodes kept.
-#: An entry is listed once its clips held against the full grid on the device. 9 -> 7 is six forwards: the
-#: adapter's last four, and its first four merged in pairs (a grid that drops a late node flickers).
+#: 9 -> 7 is six forwards: the adapter's last four, and its first four merged in pairs. On the device it does
+#: not hold against the full grid (a one-frame hitch on a tracking shot), so no serving recipe asks for it: it is
+#: here for A/B renders. An entry for serving is added only once its clips hold against the full grid.
 SUBGRIDS: dict[int, dict[int, tuple[int, ...]]] = {9: {7: (0, 2, 4, 5, 6, 7, 8)}}
 
 

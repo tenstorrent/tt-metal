@@ -18,8 +18,8 @@ there against the checkpoint's 12): a wrong shift is a valid schedule over the w
 
 A HyperFlow file does publish a contract (see `hyperflow_minimax_h3`): its own sigma grid, and
 interval `(t, r)` conditioning through a second, adapted time embedder. The step count then comes
-from the file and any other is refused, except during warmup, whose output is discarded and which
-keeps its short schedule. Both time embedders are float32 on device and the file ships their adapters
+from the file and any other is refused (but for a `hyperflow_minimax_h3.SUBGRIDS` entry), except during
+warmup, whose output is discarded and which keeps its short schedule. Both time embedders are float32 on device and the file ships their adapters
 in float32, so they are fused in float32 and never rounded to bfloat16.
 """
 
