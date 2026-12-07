@@ -1,0 +1,81 @@
+Recipe for arms L and L3 of task 1442 (ErosMax 50-step file + LightX2V), written 15:35 PST 12-07.
+Everything below is read from the job script (run1442.sh), the driver (drive_t1442.py) and the clip
+records of the rendered clips (out/L/*.json, out/L3/*.json). Nothing here is on a serving box.
+
+1. Tree
+   ltx-rt commit 74d30a3909cd40dedd637b3e458001c13a5e30f0
+   build (TT_METAL_HOME)      /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1442-build
+   Python tree (PYTHONPATH)   /home/smarton/fasth3/data/t1442/tree-74d30a3909cd
+   python                     /home/smarton/fasth3/tt-metal/python_env/bin/python
+   env  TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib
+        TT_METAL_RUNTIME_ROOT=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land
+          (a link to t1442-build: the kernel cache was built under that path, keep it)
+        TT_METAL_CACHE=/home/smarton/fasth3/data/t1442/jit   (kernel cache)
+
+2. Weights
+   ErosMax 50-step file (key v1n)  /home/sulphur/models/v1/v1n.safetensors
+       40222982192 bytes  sha256 a4c8fcefca0628f717ddfc91cadbce7bbef6a7da1fd470d144d81ef3ca4de33f
+   loaded as a folder  MINIMAX_H3_MODEL_PATH=/home/smarton/fasth3/data/t1442/h3-layout/v1n
+       532 tensors from the file, 4 time-embedder tensors from base /home/smarton/models/minimax-h3;
+       built by tt-project/t1442/hybrid1442.sh; SOURCE.json in the folder names both sources
+   LightX2V step adapter  /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+       1383677808 bytes  sha256 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b
+       given as lora_path with lora_strength=1.0
+   Converted weights  TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t1442/dit_cache-v1n
+       leaf minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+       (with it: weights load 97-148 s; without it the adapter is folded and converted once, several minutes)
+
+3. Load-time keys (both arms, the same load)
+   MINIMAX_H3_DYNAMIC_LENGTH=0  H3_SOL_ATTN=0  LTX_TRACED=1  MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
+   speed defaults, on:
+     MINIMAX_H3_QKV_MM_FIDELITY=hifi2
+     MINIMAX_H3_AGMM_MODE=balanced
+     MINIMAX_H3_FF_UP_MM_FIDELITY=lofi
+     MINIMAX_H3_SDPA_MM_FIDELITY=lofi
+     H3_VAE_TILE_OVERLAP=32
+   MINIMAX_H3_STEP_CACHE and H3_VAE_ASSEMBLE_BESIDE_DECODE are left unset (the tree's defaults)
+   pipeline: MiniMaxH3TurboPipeline.create_pipeline(mesh_device=..., weights_dir=<the v1n folder>,
+     task="t2va", vae_output_type="yuv420", warmup=False, bucket_ladder=LADDER (drive_t1442.py line 81),
+     lora_path=<LightX2V file>, lora_strength=1.0, video_shift=6.0, audio_shift=3.0)
+
+4. Per-request keys (both arms)
+   MINIMAX_H3_SAMPLER=euler  MINIMAX_H3_LOWRES_STEPS=0 (one pass)  MINIMAX_H3_PROMPT_KEYFRAMES=1
+   MINIMAX_H3_PROMPT_REUSE=0
+   call: pipeline(prompt, seed=<seed>, num_inference_steps=<forwards + 1>, num_frames=243,
+     height=768, width=1344, image=<first picture>, last_image=<last picture>)
+   No sigma list is passed: the lists below are the pipeline's own shift-6 (video) and shift-3 (audio)
+   grids for that step count.
+
+5. What differs between the arms: the step count only
+   arm L   4 forwards  num_inference_steps=5
+           video sigmas 1.0, 0.94737, 0.85714, 0.66667, 0.0
+           audio sigmas 1.0, 0.9, 0.75, 0.5, 0.0
+   arm L3  3 forwards  num_inference_steps=4
+           video sigmas 1.0, 0.92308, 0.75, 0.0
+           audio sigmas 1.0, 0.85714, 0.6, 0.0
+   Every forward is dense (H3_SOL_ATTN=0; the clip records hold sol_schedule None).
+
+6. The clips of task 1442
+   hedgehog ex4, first + last picture, 10 s = 243 frames, 1344x768, seeds 44, 42, 43
+   first picture /home/smarton/fasth3/data/t1442/frames/ex4-first.png
+       sha256 fa775f75695ceac3a41b5248808690089600e5eb3661428791af86c8fcee7ba9
+   last picture  /home/smarton/fasth3/data/t1442/frames/ex4-last.png
+       sha256 b7ceefb82f790081cc00572c36b60cd274b034db8b5a6bef3ae2a62183aa927e
+   prompt: case ex4 in /home/smarton/fasth3/data/t1442/cases.json
+   start noise of seed 44: video sha256 starts 66c38c4a, audio 71125d39 (the same as the served arm's)
+
+7. To render them again with this task's scripts (one broker job, 600 s, preemptable)
+   tt-project/t1442/blx04-submit.sh submits  bash tt-project/t1442/run1442.sh <label> <budget, at most 570> <plan>
+   arm L   label L   plan ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4-eu-s42,ex4fl-10-f4-eu-s43
+   arm L3  label L3  plan ex4fl-10-f3-eu-s44-w,ex4fl-10-f3-eu-s44,ex4fl-10-f3-eu-s42,ex4fl-10-f3-eu-s43
+   (-w is the warm-up clip, not timed: about 79 s; one model load per job)
+   Clips and records go to /home/smarton/fasth3/data/t1442/out/<label>/.
+   A chained test needs its own driver: drive_t1442.py takes its pictures from the frames folder by case
+   name, so a chain that starts each clip from the previous clip's last frame has to pass the pictures
+   itself; the keys and the call above are all it needs.
+
+8. Seconds on the device, warm (10 s clip)
+   arm L   9.74 s (4 forwards 7.54 s at 1.89 s each + 0.09 set-up + 0.02 tail + decode 1.11 + text encoder 0.37 + pictures 0.16 + audio 0.37 + other 0.09)
+   arm L3  7.85-7.96 s (3 forwards 5.71 s + decode 1.11 + text encoder 0.40 + pictures 0.16 + audio 0.36 + other 0.11)
+
+9. Rows: /home/smarton/fasth3/private/eros-adapters/ROWS-L.txt, ROWS-L3.txt, ROWS-L3-rule.txt, TIMES-L.txt, VERDICT.txt
