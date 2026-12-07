@@ -31,12 +31,18 @@ def load_text(text, d, ref_dir, names):
     else:
         ref = torch.load(f"{ref_dir}/{text}.pt", mmap=True)
         sc = ref["scored"].bool()
-        pos = ref["positions"][sc]
-        rl = ref["logits"][sc]
+        files = {n: torch.load(f"{d}/{text}_{n}.pt", mmap=True) for n in names}
+        # scored reference positions present in every variant file (device runs store a subset, e.g. from p0 on)
+        have = set(ref["positions"][sc].tolist())
+        for t in files.values():
+            have &= set(t["positions"].tolist())
+        keep = torch.tensor([bool(sc[i]) and int(p) in have for i, p in enumerate(ref["positions"].tolist())])
+        pos = ref["positions"][keep]
+        rl = ref["logits"][keep]
         asst = ref["categories"][pos + 1] == 2
 
         def get(n):
-            t = torch.load(f"{d}/{text}_{n}.pt", mmap=True)
+            t = files[n]
             assert torch.equal(t["token_ids"][: len(ref["token_ids"])], ref["token_ids"][: len(t["token_ids"])])
             idx = {int(p): i for i, p in enumerate(t["positions"].tolist())}
             return t["logits"][torch.tensor([idx[int(p)] for p in pos])]
@@ -46,6 +52,7 @@ def load_text(text, d, ref_dir, names):
     for n in names:
         tl = get(n).float()
         out[n] = (kl_rows(rl, tl), rl.argmax(-1) == tl.argmax(-1))
+    out["_pos"] = pos
     return out, asst
 
 
@@ -98,6 +105,7 @@ def main():
     ap.add_argument("--block", type=int, default=32)
     ap.add_argument("--json")
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--buckets", action="store_true", help="also pool by position bucket (reference/accuracy/score.py)")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     vs = a.variants.split(",")
@@ -108,6 +116,13 @@ def main():
         pools = {f"text {t}": [(data[t][0], torch.ones_like(data[t][1]))] for t in data}
         pools["ALL"] = [(dd, torch.ones_like(m)) for dd, m in data.values()]
         pools["ALL model-written"] = [(dd, m) for dd, m in data.values()]
+        if a.buckets:
+            from models.autoports.qwen_qwen4_35b_a3b.reference.accuracy.score import BUCKETS
+
+            for lo, hi in zip(BUCKETS[:-1], BUCKETS[1:]):
+                pools[f"pos {lo}-{hi if hi < 1 << 30 else 'inf'}"] = [
+                    (dd, (dd["_pos"] >= lo) & (dd["_pos"] < hi)) for dd, m in data.values()
+                ]
         for pname, pt in pools.items():
             pt = [(dd, m) for dd, m in pt if m.any()]
             if not pt:
