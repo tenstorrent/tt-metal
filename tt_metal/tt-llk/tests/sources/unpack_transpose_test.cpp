@@ -30,13 +30,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
-    const std::uint32_t NUM_BLOCKS          = params.NUM_BLOCKS;
-    const std::uint32_t NUM_TILES_IN_BLOCK  = params.NUM_TILES_IN_BLOCK;
-    const bool UNPACK_TRANSPOSE_FACES       = params.UNPACK_TRANSPOSE_FACES;
-    const bool UNPACK_TRANSPOSE_WITHIN_FACE = params.UNPACK_TRANSPOSE_WITHIN_FACE;
+    const std::uint32_t LOOP_FACTOR          = params.LOOP_FACTOR;
+    const std::uint32_t NUM_BLOCKS           = params.NUM_BLOCKS;
+    const std::uint32_t NUM_TILES_IN_BLOCK   = params.NUM_TILES_IN_BLOCK;
+    const bool UNPACK_TRANSPOSE_FACES        = params.UNPACK_TRANSPOSE_FACES;
+    const bool UNPACK_TRANSPOSE_WITHIN_FACE  = params.UNPACK_TRANSPOSE_WITHIN_FACE;
     const std::uint32_t UNPACK_REINIT_PERIOD = params.UNPACK_REINIT_PERIOD;
-    const Operand& buffer_A                 = params.buffer_A;
+    const Operand& buffer_A                  = params.buffer_A;
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /*tilize_en*/, num_tiles, TILE_NUM_FACES);
@@ -69,9 +69,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Production re-runs unpack_A_init before every tile or every few tiles; the period is the number of tiles between inits.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
+                // Not tile % UNPACK_REINIT_PERIOD: under SPEED_OF_LIGHT a constexpr 0 period fails -Werror=div-by-zero.
+                std::uint32_t tiles_until_reinit = 0;
                 for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
                 {
-                    if (tile % UNPACK_REINIT_PERIOD == 0)
+                    if (tiles_until_reinit == 0)
                     {
                         _llk_unpack_A_init_<>(
                             UNPACK_TRANSPOSE_FACES,
@@ -79,7 +81,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
                             formats.unpack_A_src,
                             formats.unpack_A_dst);
+                        tiles_until_reinit = UNPACK_REINIT_PERIOD;
                     }
+                    --tiles_until_reinit;
                     _llk_unpack_A_<>(L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
                 }
             }
