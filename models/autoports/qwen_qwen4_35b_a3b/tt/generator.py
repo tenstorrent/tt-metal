@@ -597,19 +597,23 @@ class Qwen4Generator:
         try:
             for bk in self.buckets[:-1]:
                 t0 = time.time()
-                env_old = os.environ.get("QMK_GR_XL")
+                # QWEN4_BUCKET_ENV="K=V,...": build-time switches for the smaller stacks only (e.g. QMK_XP_IDDEAL=1)
+                extra = dict(kv.split("=", 1) for kv in os.environ.get("QWEN4_BUCKET_ENV", "").split(",") if "=" in kv)
                 if xl and bk <= 8:
-                    os.environ["QMK_GR_XL"] = "1"
+                    extra.setdefault("QMK_GR_XL", "1")
+                env_old = {k: os.environ.get(k) for k in extra}
+                os.environ.update(extra)
                 st.ple_rings = rings[:bk]  # DecodeStack's set_ring: one ring per row of the stack
                 try:
                     ds = DecodeStack(self.mesh, bk, st, cache_dir=self.cache_dir, layers=dl, tiny=True, probe=False,
                                      head=True, gdn_pos=True, verbose=self.verbose, ple_table=top.ple_table)  # fmt: skip
                 finally:
                     st.ple_rings = rings
-                    if env_old is None:
-                        os.environ.pop("QMK_GR_XL", None)
-                    else:
-                        os.environ["QMK_GR_XL"] = env_old
+                    for k, v in env_old.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
                 ds.keep_shared = True
                 ds.park_l1()
                 self.stacks[bk] = ds
