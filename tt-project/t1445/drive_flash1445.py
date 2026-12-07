@@ -408,7 +408,7 @@ def _run(mesh_device):
             name, frames, kind = c["name"], c["frames"], (c["scene"], c["mode"], c["frames"])
             if c["warm"]:
                 # rendered again in every process, before the first row clip of its kind that is still to make
-                later = [x for x in todo[i + 1 :] if not x["warm"] and (x["scene"], x["mode"], x["frames"], x["forwards"]) == kind]
+                later = [x for x in todo[i + 1 :] if not x["warm"] and (x["scene"], x["mode"], x["frames"]) == kind]
                 if kind in seen or all((ROOT / f"{x['name']}.mp4").exists() for x in later):
                     continue
             elif (ROOT / f"{name}.mp4").exists():
