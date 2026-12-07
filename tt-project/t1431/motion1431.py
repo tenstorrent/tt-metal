@@ -241,6 +241,52 @@ def do_price(tag, arms):
     print("\n".join(ln[:260] for ln in lines))
 
 
+def copies(d, lim):
+    """near-copy frames (RULE.txt Addendum 6): t with d[t] under lim x the median of its neighbours, median >= 2.0."""
+    out = []
+    for i, v in enumerate(d):
+        nb = [d[j] for j in (i - 2, i - 1, i + 1, i + 2) if 0 <= j < len(d)]
+        med = float(np.median(nb))
+        if med >= 2.0 and v < lim * med:
+            out.append(i + 1)  # d[0] is frame 1
+    return out
+
+
+def do_copies(tag, cells):
+    """m6: near-copy frames of each exported clip, frames 1-12 and 13 to the end."""
+    lines = [
+        f"{tag}: near-copy frames (m6, RULE.txt Addendum 6): frame t whose whole-frame mean |frame - previous| is under "
+        f"0.25 of the median of frames t-2, t-1, t+1, t+2 when that median is 2.0 grey levels or more; "
+        f"count in frames 1-12 | 13-end (the same at 0.50, decides nothing); written {time.strftime('%Y-%m-%d %H:%M PST', time.gmtime(time.time() - 8 * 3600))}"  # fmt: skip
+    ]
+    res = {}
+    for cell, names in cells:
+        res[cell] = {}
+        for arm, name in names:
+            mp4 = X / "clips" / f"{name}.mp4"
+            if not mp4.exists():  # a clip of a seed the scene step left out (an arm missing): export it here
+                src = OUT / name.split("-")[0]
+                mp4 = ms.export(src, name, json.loads((src / f"{name}.json").read_text()), src / f"{name}.yuv")
+            d = mad(ms.grey(mp4))
+            c25, c50 = copies(d, 0.25), copies(d, 0.50)
+            a, b = [t for t in c25 if t <= 12], [t for t in c25 if t > 12]
+            a5, b5 = [t for t in c50 if t <= 12], [t for t in c50 if t > 12]
+            res[cell][arm] = {"name": name, "frames": len(d) + 1, "early": a, "late": b, "early50": a5, "late50": b5}
+            lines.append(
+                f"  {cell} {arm:<3} {len(a)} | {len(b)}  ({len(a5)} | {len(b5)})  frames 1-12: {a or '-'}  "
+                f"first of 13-end: {b[:8] or '-'}  [{name}]"
+            )
+            print(lines[-1], flush=True)
+        if "S" in res[cell] and "B1" in res[cell]:
+            s_, b_ = res[cell]["S"], res[cell]["B1"]
+            ok = len(b_["early"]) <= len(s_["early"]) + 1 and len(b_["late"]) <= len(s_["late"]) + 1
+            res[cell]["pass"] = ok
+            lines.append(f"  {cell} m6 B1 against S: {'pass' if ok else 'MISS'}")
+    (X / f"rows-copies-{tag}.txt").write_text("\n".join(lines) + "\n")
+    (X / f"rows-copies-{tag}.json").write_text(json.dumps(res, indent=1))
+    print("\n".join(lines[-len(cells):]))
+
+
 def main():
     cmd = sys.argv[1]
     if cmd == "grid":
@@ -251,6 +297,9 @@ def main():
     if cmd == "price":
         arms = [(n, *v.split(":")) for n, v in (a.split("=") for a in sys.argv[3:])]
         return do_price(sys.argv[2], arms)
+    if cmd == "copies":  # copies TAG CELL:ARM=clip,ARM=clip ...
+        cells = [(c, [tuple(a.split("=")) for a in v.split(",")]) for c, v in (x.split(":", 1) for x in sys.argv[3:])]
+        return do_copies(sys.argv[2], cells)
     raise SystemExit(__doc__)
 
 

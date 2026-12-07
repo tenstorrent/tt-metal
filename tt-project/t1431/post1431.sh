@@ -10,7 +10,26 @@ R=${T1431_R:-/home/smarton/fasth3/data/t1431}
 T=${T1431_X:-/home/smarton/fasth3/private/head-dip/t1431}
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 O=$R/out/$L
-case "$L" in v1td) echo "POST1431 $L: motion-scene clips (ex2), measured by motion1431.py at the worker's wake"; exit 0 ;; v1t | v1tb | v1tc) M=ErosMax ;; mys | mysb) M=Mystic ;; *) echo "POST1431 unknown label $L"; exit 3 ;; esac
+if [ "$L" = v1td ]; then
+  # ErosMax motion scene (ex2): motion1431.py scene (m1-m5 rows, sheets, exports) on the seeds that have S, B1 and the
+  # dense clip, then the near-copy count (m6) on every seed that has S and B1. The worker reads and judges the rows.
+  S3=; C=
+  for s in 44 43 42; do
+    [ -s "$O/$L-ex2s-10-f8-2p-s$s.json" ] && [ -s "$O/$L-ex2s-10-f8-2k-s$s.json" ] || continue
+    c="ErosMotion-s$s:S=$L-ex2s-10-f8-2p-s$s,B1=$L-ex2s-10-f8-2k-s$s"
+    if [ -s "$O/$L-ex2s-10-f8-lc-s$s.json" ]; then S3="$S3,$s"; c="$c,P=$L-ex2s-10-f8-lc-s$s"; fi
+    C="$C $c"
+  done
+  [ -n "$C" ] || { echo "POST1431 $L: no seed has S and B1 under $O"; exit 0; }
+  rc=0
+  if [ -n "$S3" ]; then
+    "$PY" -I "$D/motion1431.py" scene ErosMax $L lc "${S3#,}" > "$T/scene-ErosMax.log" 2>&1 || { rc=1; echo "POST1431 $L scene: failed ($(tail -1 "$T/scene-ErosMax.log" | cut -c1-200))"; }
+  fi
+  "$PY" -I "$D/motion1431.py" copies ErosMax-motion $C > "$T/copies-ErosMax-motion.log" 2>&1 || { rc=1; echo "POST1431 $L copies: failed ($(tail -1 "$T/copies-ErosMax-motion.log" | cut -c1-200))"; }
+  echo "POST1431 $L: scene seeds ${S3#,} -> $T/rows-motion-$L.txt; near-copy count -> $T/rows-copies-ErosMax-motion.txt (rc $rc)"
+  exit $rc
+fi
+case "$L" in v1t | v1tb | v1tc) M=ErosMax ;; mys | mysb) M=Mystic ;; *) echo "POST1431 unknown label $L"; exit 3 ;; esac
 [ -d "$O" ] || { echo "POST1431 no folder $O"; exit 3; }
 # while a job of this task is on the device this waits (at most 20 minutes): its load is kept out of that job's
 # seconds per clip (R8 reads them)
