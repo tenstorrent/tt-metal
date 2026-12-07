@@ -65,6 +65,41 @@ class _NoPool(dict):
         pass
 
 
+def _l1_diag(r, ds):
+    """restore_l1 failure: the live L1 tensors (gc scan) around the address that could not be placed"""
+    import gc
+
+    try:
+        mc = r["spec"][3]
+        sh = mc.shard_spec.shape if mc.shard_spec is not None else None
+        print(f"[l1_diag] want {r['addr']:#x} shape {list(r['spec'][0])} shard {list(sh) if sh else None} "
+              f"{r['spec'][1]}", flush=True)  # fmt: skip
+        mine = {id(x) for x in ds.l1_tensors()}
+        rows = []
+        for o in gc.get_objects():
+            if isinstance(o, ttnn.Tensor):
+                try:
+                    if o.storage_type() != ttnn.StorageType.DEVICE or not o.is_allocated():
+                        continue
+                    m = o.memory_config()
+                    if m.buffer_type != ttnn.BufferType.L1:
+                        continue
+                    s2 = m.shard_spec.shape if m.shard_spec is not None else None
+                    rows.append((int(o.buffer_address()), list(o.shape), list(s2) if s2 else None, str(o.dtype),
+                                 id(o) in mine))  # fmt: skip
+                except Exception:  # noqa: BLE001
+                    continue
+        for a, shp, s2, dt, m in sorted(rows):
+            if abs(a - r["addr"]) < 0x40000:
+                print(f"[l1_diag]   live {a:#x} {shp} shard {s2} {dt}{' (this stack)' if m else ''}", flush=True)
+        try:
+            print("[l1_diag] view", ttnn.get_memory_view(ds.mesh, ttnn.BufferType.L1), flush=True)
+        except Exception as ex:  # noqa: BLE001
+            print("[l1_diag] get_memory_view failed:", ex, flush=True)
+    except Exception as ex:  # noqa: BLE001
+        print("[l1_diag] failed:", ex, flush=True)
+
+
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
                  moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None,
@@ -261,6 +296,13 @@ class DecodeStack:
                     continue
                 seen.add(id(t))
                 out.append(t)
+        # the L1 arena (QMK_ARENA, B >= 16) is in no program's io (programs use slices of it by address): with several
+        # bucket stacks it is parked too, else a parked B 16 stack's arena holds L1 the B 32 stack's restore needs
+        # (served max 32 + bucket 16: "restore_l1: could not place a tensor at 0x16f580")
+        if getattr(self, "keep_shared", False) and self.arena is not None:
+            a = self.arena.base()
+            if a is not None and id(a) not in seen:
+                out.append(a)
         return out
 
     def park_l1(self, save: bool = True):
@@ -392,6 +434,7 @@ class DecodeStack:
                 pt["retries"] += 1
                 fillers.append(filler(a - r["addr"]))
             else:
+                _l1_diag(r, self)
                 raise RuntimeError(f"restore_l1: could not place a tensor at {r['addr']:#x}")
             new[id(r["old"])] = t
             pt["place"] += _t.time() - t2
