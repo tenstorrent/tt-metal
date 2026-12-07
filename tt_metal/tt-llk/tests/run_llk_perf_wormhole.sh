@@ -63,20 +63,36 @@ mkdir -p perf_data
 PYTEST_COMPILE_EXTRA="-q --override-ini=log_cli=false"
 PYTEST_RUN_EXTRA="-q --override-ini=log_cli=false"
 
+# SWEEP TRIAL: a fixed sample of tests at every code position of the 512-B period (4-B steps)
+NODES="$PWD/sweep_trial_nodes.txt"
+col() { pytest --collect-only -q -m "perf and not accuracy" -p no:cacheprovider "$1" 2>/dev/null | grep "::" || true; }
+{
+  col perf_math_matmul.py | awk 'NR%40==1' | head -40
+  col perf_matmul.py | awk 'NR%25==1' | head -30
+  col perf_reduce.py | awk 'NR%8==1' | head -27
+  col perf_eltwise_unary_datacopy.py | awk 'NR%50==1' | head -8
+  col perf_pack.py | awk 'NR%40==1' | head -8
+  col perf_eltwise_binary_sfpu.py | awk 'NR%50==1' | head -8
+} > "$NODES"
+echo "Sweep trial nodes: $(wc -l < "$NODES")"; cut -d: -f1 "$NODES" | sort | uniq -c
+mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
+export LLK_CODE_SHIFTS="$(seq -s ' ' 0 4 508)" LLK_WINDOW_HASH=1 PERF_KEEP_RUNS=0
+export LLK_PERF_RUN_TYPES="L1_TO_L1,MATH_ISOLATE"
+EXITFIRST_ARGS=()
 REPORT="pytest-report-wormhole-${GROUP}${LLK_PERF_REPORT_TAG:-}"
 COMPILE_XML="${REPORT}-compile.xml"
 RUN_XML="${REPORT}-run.xml"
 
 if [[ "$PHASE" != run ]]; then
-  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=60 \
+  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=1800 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-    --junitxml="$COMPILE_XML" -o "python_files=perf_*.py" .
+    --junitxml="$COMPILE_XML" --node-list="$NODES" "${TRIAL_FILES[@]}"
 fi
 [[ "$PHASE" == compile ]] && exit 0
 
-pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "perf and not accuracy" --timeout=60 \
+pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "perf and not accuracy" --timeout=1800 \
   --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-  --junitxml="$RUN_XML" -o "python_files=perf_*.py" .
+  --junitxml="$RUN_XML" --node-list="$NODES" "${TRIAL_FILES[@]}"
 if [[ -f "$COMPILE_XML" ]]; then
   junitparser merge "$COMPILE_XML" "$RUN_XML" "${REPORT}.xml"
 else
