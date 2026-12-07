@@ -57,7 +57,7 @@ for l in ${labels[@]+"${labels[@]}"}; do
 done
 for s in 44 42 43; do
   args=() tag=
-  for l in S O R sdpa qkv ffup agmm vaed; do
+  for l in S O R T1115 sdpa qkv ffup agmm vaed; do
     for c in $CL/$l-ex4-4-*-s$s.mp4; do
       case $c in *-diff.mp4) continue ;; esac
       [ -s "$c" ] && { args+=("$l=$c"); tag=$tag$l; }

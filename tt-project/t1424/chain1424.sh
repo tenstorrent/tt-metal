@@ -22,8 +22,8 @@ echo $$ > $PIDF
 # The task's cap is 20 jobs, counted over every chain's .ran file: S and O, the five one-switch loads, the
 # reference-picture load, the head test, and the earlier trees' pairs, each with one more for what the clock left.
 CAP=20
-SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0; TREE="ltx-rt"
-RUN=run1424.sh
+SHA=${T1424_SHA:-74d30a3909cd40dedd637b3e458001c13a5e30f0}; TREE="${T1424_TREE:-ltx-rt}"
+RUN=${T1424_RUN:-run1424.sh}  # T1424_RUN=runold1424.sh with T1424_SHA and T1424_TREE: an earlier python tree
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1

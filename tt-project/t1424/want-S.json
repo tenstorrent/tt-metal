@@ -1,0 +1,106 @@
+{
+ "ex4-10-srv-s44": {
+  "noise_sha256": {
+   "video": "3cf73970d8b8d41b",
+   "audio": "2661cf4b2d127018",
+   "cond": "d38d8f9668b903f9"
+  },
+  "video_sigmas": [
+   0.999,
+   0.972,
+   0.92215,
+   0.7992,
+   0.0
+  ],
+  "audio_sigmas": [
+   0.999,
+   0.8991,
+   0.74925,
+   0.4995,
+   0.0
+  ],
+  "latent_shape": [
+   73584,
+   96
+  ],
+  "num_inference_steps": 5
+ },
+ "ex4-4-srv-s42": {
+  "noise_sha256": {
+   "video": "983304346682b242",
+   "audio": "bb0049736757635b",
+   "cond": "ccf474aaa6d04b64"
+  },
+  "video_sigmas": [
+   0.999,
+   0.972,
+   0.92215,
+   0.7992,
+   0.0
+  ],
+  "audio_sigmas": [
+   0.999,
+   0.8991,
+   0.74925,
+   0.4995,
+   0.0
+  ],
+  "latent_shape": [
+   33264,
+   96
+  ],
+  "num_inference_steps": 5
+ },
+ "ex4-4-srv-s43": {
+  "noise_sha256": {
+   "video": "8507da4331f361f4",
+   "audio": "95aa470226dcbd33",
+   "cond": "e58f3456149161ee"
+  },
+  "video_sigmas": [
+   0.999,
+   0.972,
+   0.92215,
+   0.7992,
+   0.0
+  ],
+  "audio_sigmas": [
+   0.999,
+   0.8991,
+   0.74925,
+   0.4995,
+   0.0
+  ],
+  "latent_shape": [
+   33264,
+   96
+  ],
+  "num_inference_steps": 5
+ },
+ "ex4-4-srv-s44": {
+  "noise_sha256": {
+   "video": "291b63a011ae4d3c",
+   "audio": "52374fc7a3026b0c",
+   "cond": "d38d8f9668b903f9"
+  },
+  "video_sigmas": [
+   0.999,
+   0.972,
+   0.92215,
+   0.7992,
+   0.0
+  ],
+  "audio_sigmas": [
+   0.999,
+   0.8991,
+   0.74925,
+   0.4995,
+   0.0
+  ],
+  "latent_shape": [
+   33264,
+   96
+  ],
+  "num_inference_steps": 5
+ }
+}
