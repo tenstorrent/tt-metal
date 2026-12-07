@@ -19,7 +19,7 @@ SHA=${1:?commit}; LABEL=${2:?label}; BUDGET=${3:-570}; PLAN=${4:?plan}; OPT=${5:
 die() { echo "T1205 main: $*"; echo "T1205_EXIT=3"; exit 3; }
 [ "$BUDGET" = check ] || [ "$BUDGET" -le 570 ] || die "budget $BUDGET over 570"
 [ "$OPT" = - ] || PLAN="$PLAN,$OPT"
-for c in ${PLAN//,/ }; do [[ $c =~ ^w?(ex4s-n(107|243)-f[468]-[ea]|mos-n(107|243)-f[468]-t)-s4[234]$ ]] || die "unknown clip $c"; done
+for c in ${PLAN//,/ }; do [[ $c =~ ^w?(ex4s-n(107|124|243)-f[468]-[ea]|mos-n(107|124|243)-f[468]-t)-s4[234]$ ]] || die "unknown clip $c"; done
 G=/home/smarton/fasth3/tt-metal
 case $LABEL in
   flasha*) W=$R/tree-${SHA:0:12}; B=$P/worktrees/t1419-main; TREE=pshahflash; KEY=a

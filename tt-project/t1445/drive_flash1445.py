@@ -7,7 +7,7 @@ The python files of pshah/hyperflow-flash (4bf18ea1f153) laid over task #1419's 
 weights from MINIMAX_H3_FLASH_PATH (fl2va_bf16, safetensors only). One difference from the author's test, named in
 setup.jsonl: warmup=False (the constructor's warm-up walk does not fit a 570 s job); instead each kind of request
 (scene, mode, frame count) gets a warm-up clip, plan token with a leading w, before its row clips in every process.
-Plan tokens (T1205_PLAN): [w](ex4|mo)s-n(107|243)-f(4|6|8)-(e|a|t)-s(42|43|44); e = start + last picture,
+Plan tokens (T1205_PLAN): [w](ex4|mo)s-n(107|124|243)-f(4|6|8)-(e|a|t)-s(42|43|44); e = start + last picture,
 a = start picture only, t = text alone (the tracking shot, scene mo); f = forwards on the branch's own grid
 (num_inference_steps = forwards + 1). Sound always. 1344x768.
 From tt-project/t1419/drive_main1419.py: the load wrapper (a transformer with no converted leaf is converted in
@@ -74,7 +74,7 @@ ATTRS = (
 )
 
 
-TOKEN = re.compile(r"(w)?(ex4|mo)s-n(107|243)-f(4|6|8)-(e|a|t)-s(42|43|44)")
+TOKEN = re.compile(r"(w)?(ex4|mo)s-n(107|124|243)-f(4|6|8)-(e|a|t)-s(42|43|44)")
 
 
 def _plan():
