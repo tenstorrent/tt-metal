@@ -12,6 +12,21 @@
 // Harness-only form decisions: the tests cross-check the python mirror against them; production kernels do not read them.
 namespace ckernel
 {
+// Half sync cells with packer L1 accumulate where the fused section post (the post and the DEST flip in one stall) holds the packer longer than main's separate post,
+// and the HiFi2 Bfp4_b x Bfp8_b to Float32 1x1x1 cell without it.
+inline constexpr matmul_grid_main_cell matmul_unfused_post_cells[] = {
+    {MathFidelity::LoFi, true, true, DataFormat::Bfp4_b, DataFormat::Bfp8_b, DataFormat::Float32, 2, 1, 1, 0, true, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Bfp4_b, DataFormat::Float32, DataFormat::Float32, 2, 1, 8, 0, true, 1},
+    {MathFidelity::LoFi, true, false, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Float16_b, 1, 6, 8, 0, true, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Float16_b, 1, 2, 8, 0, true, 1},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Float32, 3, 1, 1, 0, true, 1},
+    {MathFidelity::HiFi2, true, false, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Float32, 1, 4, 3, 0, true, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Bfp4_b, DataFormat::Float32, DataFormat::Float32, 3, 1, 8, 0, true, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Float32, 1, 3, 8, 0, true, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Bfp4_b, DataFormat::Float32, DataFormat::Bfp4_b, 3, 1, 1, 0, true, 2},
+    {MathFidelity::HiFi2, true, true, DataFormat::Bfp4_b, DataFormat::Bfp8_b, DataFormat::Float32, 1, 1, 1, 0, false, 1},
+};
+
 // The 1x2 block of one K tile at LoFi from a Float32 in1 (the A key) and a Bfp8_b in0 (the B key) to Float16_b of full tiles: the per-tile pack reads 0.7 cycles ahead of the block run.
 constexpr bool matmul_pack_per_tile_cell(const MathFidelity fidelity, const bool half_sync, const std::uint32_t throttle, const DataFormat in1, const DataFormat in0, const DataFormat out,
                                          const std::uint32_t rt, const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t r0 = 32, const std::uint32_t c1 = 32)
@@ -904,4 +919,59 @@ constexpr int matmul_pack_form_k(const MathFidelity fidelity, const bool half_sy
 }
 
 
+// Whether a cell table holds the block (the cells of one table are a key, not a list of independent flags)
+template <std::size_t N>
+constexpr bool matmul_cell_in(const matmul_grid_main_cell (&cells)[N], const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0,
+                              const DataFormat out, const std::uint32_t rt, const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t throttle, const bool l1_acc, const std::uint32_t nb)
+{
+    for (const matmul_grid_main_cell& c : cells)
+    {
+        if (c.fidelity == fidelity && c.half_sync == half_sync && c.fp32_acc == fp32_acc && c.in1 == in1 && c.in0 == in0 && c.out == out && c.rt == rt && c.ct == ct && c.kt == kt &&
+            c.throttle == throttle && c.l1_acc == l1_acc && c.nb == nb)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Cells where the half sync DEST flip drops its base write (the next op sets it) instead of keeping it, which the keep rule below applies to every Bfp8_b output at LoFi and HiFi2: the
+// 2x4 block of a Float16_b in1 against a Bfp4_b in0 at throttle 2 reads 0.5 cycles faster without the write.
+inline constexpr matmul_grid_main_cell matmul_keep_flip_off_cells[] = {
+    {MathFidelity::LoFi, true, false, DataFormat::Float16_b, DataFormat::Bfp4_b, DataFormat::Bfp8_b, 2, 4, 8, 2, false, 1},
+};
+
+constexpr bool matmul_keep_flip_off(const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0, const DataFormat out, const std::uint32_t rt,
+                                    const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t throttle = 0, const bool l1_acc = false, const std::uint32_t nb = 1)
+{
+    return matmul_cell_in(matmul_keep_flip_off_cells, fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb);
+}
+
+// Whether the half sync DEST flip of a block keeps its base write: a Bfp8_b output below HiFi3 reads slower without it, except the cells above.
+constexpr bool matmul_keep_flip_write(const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0, const DataFormat out, const std::uint32_t rt,
+                                      const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t throttle = 0, const bool l1_acc = false, const std::uint32_t nb = 1)
+{
+    return out == DataFormat::Bfp8_b && (fidelity == MathFidelity::LoFi || fidelity == MathFidelity::HiFi2) &&
+           !matmul_keep_flip_off(fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb);
+}
+
+// Half sync cells that keep main's whole section end: the separate post and the DEST flip with its base write (the fused post and the skipped base write read slower).
+inline constexpr matmul_grid_main_cell matmul_main_flip_cells[] = {
+    {MathFidelity::LoFi, true, false, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 1, 7, 8, 0, false, 1},
+    {MathFidelity::LoFi, true, false, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Float16_b, 1, 7, 3, 0, false, 1},
+};
+
+constexpr bool matmul_main_flip(const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0, const DataFormat out,
+                                const std::uint32_t rt, const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t throttle = 0, const bool l1_acc = false,
+                                const std::uint32_t nb = 1)
+{
+    return matmul_cell_in(matmul_main_flip_cells, fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb);
+}
+
+constexpr bool matmul_unfused_post(const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0, const DataFormat out,
+                                   const std::uint32_t rt, const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t throttle = 0, const bool l1_acc = false,
+                                   const std::uint32_t nb = 1)
+{
+    return matmul_cell_in(matmul_unfused_post_cells, fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb);
+}
 } // namespace ckernel
