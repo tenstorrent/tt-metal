@@ -144,6 +144,14 @@ struct llk_pack_lofi_api<1>
 {
     static constexpr bool value = MATH_FIDELITY == MathFidelity::LoFi;
 };
+
+// in0 is unpacker B, in1 unpacker A (production's CB 0 and CB 1)
+template <>
+struct llk_pack_in0_only32<1>
+{
+    static constexpr bool value =
+        is_fp32_dest_acc_en && llk_pack_out32(static_cast<unsigned char>(UNPACK_B_IN)) && !llk_pack_out32(static_cast<unsigned char>(UNPACK_A_IN));
+};
 } // namespace ckernel::packer
 #endif
 #if PACK_API_SHIM_PR && defined(PACK_API_SHIM_SFPU)
@@ -159,6 +167,15 @@ struct llk_pack_sfpu_api<1>
 
 #if PACK_API_SHIM_PR
 #include "llk_pack_block.h"
+#endif
+
+#if PACK_API_SHIM_PR
+namespace ckernel::packer
+{
+// the shim runs production's release (llk_pack_common_api.h), for every kernel, matmul or not: main's order unless the call passes word bit 3
+template <>
+inline constexpr bool pack_release_after_push<DstSync::SyncHalf> = true;
+} // namespace ckernel::packer
 #endif
 
 #if __has_include("llk_fp32_dest_acc.h")
