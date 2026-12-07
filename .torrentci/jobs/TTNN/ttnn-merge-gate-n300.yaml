@@ -2,7 +2,6 @@
 # Merge Gate ttnn-merge-gate-tests: the n300 legs of ttnn_merge_gate_tests.yaml,
 # against release-build's wheel. GitHub installs only the wheel, not the build
 # tree. The wheel's dependencies the image lacks install from PyPI, so each job
-# declares temporary-direct-egress until the package mirror serves them
 # (tenstorrent/torrentci#2835).
 jobs:
   - id: ttnn-merge-gate-example-tests-n300
@@ -11,7 +10,6 @@ jobs:
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
-    temporary-direct-egress: "#2835"
     needs: [release-build]
     runs-on:
       kubernetes:
@@ -64,7 +62,6 @@ jobs:
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
     timeout: 15m
-    temporary-direct-egress: "#2835"
     needs: [release-build]
     runs-on:
       kubernetes:
@@ -125,7 +122,6 @@ jobs:
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
-    temporary-direct-egress: "#2835"
     needs: [release-build]
     runs-on:
       kubernetes:
