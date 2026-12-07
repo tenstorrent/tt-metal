@@ -35,7 +35,7 @@ PLACEHOLDER = PLACEHOLDER_TOKEN_ID
 SP_AXES = (0, 1)
 SP = 4
 MANIFESTS = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
-# kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 1, four 2560-token chunks per forward, traced) with media
+# kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 0, four 2560-token chunks per forward, traced) with media
 # on: the traced packed forward splices from buffers staged before each replay. The reader comes from the
 # deployment's env (PREFILL_MEDIA_STORE_*, or PREFILL_MEDIA_STUB_EMBEDDINGS=1 for a stand-in), not from the manifest.
 MEDIA_MANIFEST_BASE = "kimi_k3_1_packed"

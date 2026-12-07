@@ -262,9 +262,9 @@ def test_traced_splice_4x4_matches_torch(mesh_device, sp_axis):
 
 @pytest.mark.parametrize("mesh_device, device_params", [FOUR_BY_FOUR], indirect=True)
 def test_traced_splice_4x4_production_shape(mesh_device):
-    """kimi_k3_1_media.json's shape on one 4x4 block/stage (SP axis 1): hidden 7168, four 2560-token chunks. Bit-exact
-    on a multi-image forward, a full-coverage forward and a text-only one, and logs stage()'s host time (the pinned
-    table upload blocks, so this includes it), the upload's device completion and the replay, cold and warm."""
+    """kimi_k3_1_media.json's shape on one 4x4 block/stage, here on SP axis 1: hidden 7168, four 2560-token chunks.
+    Bit-exact on a multi-image forward, a full-coverage forward and a text-only one, and logs stage()'s host time (the
+    pinned table upload blocks, so this includes it), the upload's device completion and the replay, cold and warm."""
     rig = _Rig(mesh_device, 1, PROD_HIDDEN, PROD_CHUNK_LOCAL, captures=1)
     C = rig.chunk
     assert (rig.chunk, rig.traced.height) == (2560, 2592)

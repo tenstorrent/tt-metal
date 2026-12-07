@@ -4,8 +4,8 @@
 """4x4 bit-exact splice on both SP axes. Galaxy / manual only: not in the bh_p150 CI command.
 
 A 4x4 stage can carry SP on either mesh axis, TP taking the other (``PREFILL_SP_AXIS``):
-kimi_k3_1.json uses axis 0, kimi_k3_1_packed.json (the base of kimi_k3_1_media.json) and
-run_4x4_stage_tests.sh use axis 1, so this runs both. One image crosses the boundary between two
+kimi_k3_1.json and kimi_k3_1_packed.json (the base of kimi_k3_1_media.json) use axis 0,
+run_4x4_stage_tests.sh uses axis 1, so this runs both. One image crosses the boundary between two
 chunks. For each axis the id block and the embedding are sharded that way, the ids read back
 chip-major are checked against the refs, and the gathered hidden is compared as four TP slices.
 The splice runs no collective, so the 4x4 block's [LINE, RING] fabric serves either axis.
