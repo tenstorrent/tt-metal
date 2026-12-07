@@ -15,6 +15,10 @@ Times are PST. Nothing lands on ltx-rt (`no_push`), nothing changes on a serving
   plan `ex4-4-2pE-s44, ex4-4-2pE-s42, ex4-4-2pE-s43, ex4-4-2pL-s44`. Output: `/home/smarton/fasth3/data/t1443/out/P/`.
 - Data: `/home/smarton/fasth3/data/t1443` (ledger entry 7845 on blx04, undo `rm -rf`, expires 3 d).
 
+- After the chain: `after-j1.sh`, detached as `r1443a` (log `tt-project/state/runs/5247/r1443a.log`, rc file
+  `tt-project/state/runs/5247/r1443a.rc`): waits for `j1.done`, then runs `rows1443.sh` through fasth3-cpu. The wake
+  reads its log, then the sheets and pairs, then `judge.txt` (step 2 below is then already done).
+
 ## What the job's result means
 
 - `out/P/done`: the plan ran to its end (failed arms listed in it). `out/P/stopped`: SIGTERM or the job's time ran
