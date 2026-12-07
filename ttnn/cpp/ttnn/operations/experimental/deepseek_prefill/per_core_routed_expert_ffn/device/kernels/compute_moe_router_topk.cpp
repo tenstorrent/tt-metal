@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// moe_router top-k, compute: per row tile the top_k selected scores s_j (one fp32 tile each, column 0) ->
+// moe_router top-k, compute: per unit (half row tile; from the reader and the writer in turn: cb_selected,
+// cb_selected_odd) the top_k selected scores s_j (one fp32 tile each, column 0) ->
 // weights w_j = s_j * route_scale / sum_j s_j (fp32 SFPU adds in top-k order). Softmax routing: s_j = exp(l_j - l_0)
 // of the selected logits first (l_0, the first choice, as the shift).
 
@@ -22,6 +23,7 @@
 namespace {
 
 constexpr uint32_t cb_selected = get_named_compile_time_arg_val("cb_selected");
+constexpr uint32_t cb_selected_odd = get_named_compile_time_arg_val("cb_selected_odd");
 constexpr uint32_t cb_exp = get_named_compile_time_arg_val("cb_exp");
 constexpr uint32_t cb_scale = get_named_compile_time_arg_val("cb_scale");
 constexpr uint32_t cb_weights = get_named_compile_time_arg_val("cb_weights");
@@ -53,16 +55,18 @@ void kernel_main() {
     constexpr uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
     const uint32_t count = BASE + (me < REM ? 1 : 0);
 
-    CircularBuffer cbsel(cb_selected), cbexp(cb_exp), cbscale(cb_scale), cbw(cb_weights);
-    constexpr uint32_t cb_terms = softmax ? cb_exp : cb_selected;
+    CircularBuffer cbexp(cb_exp), cbscale(cb_scale), cbw(cb_weights);
     for (uint32_t u = 0; u < count; ++u) {
+        const uint32_t cb_sel = u % 2 == 0 ? cb_selected : cb_selected_odd;
+        const uint32_t cb_terms = softmax ? cb_exp : cb_sel;
+        CircularBuffer cbsel(cb_sel);
         cbsel.wait_front(top_k);
         if constexpr (softmax) {
             cbexp.reserve_back(top_k);
             for (uint32_t j = 0; j < top_k; ++j) {
                 tile_regs_acquire();
-                copy_to(cb_selected, 0, 0);
-                copy_to(cb_selected, j, 1);
+                copy_to(cb_sel, 0, 0);
+                copy_to(cb_sel, j, 1);
                 sub_binary_tile_init();
                 sub_binary_tile(1, 0, 1);
                 exp_tile_init<false>();

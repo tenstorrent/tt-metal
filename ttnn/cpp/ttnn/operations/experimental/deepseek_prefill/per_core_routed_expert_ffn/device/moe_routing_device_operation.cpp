@@ -319,7 +319,7 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
     const auto& ss = t.scores.padded_shape();
     const uint32_t experts = t.scores.logical_shape()[-1];
     const uint32_t row_tiles = ss[1] / TILE_DIM;
-    const uint32_t num_units = ss[0] * row_tiles;
+    const uint32_t num_units = 2 * ss[0] * row_tiles;  // half row tiles, alternately on the reader and the writer
     // packed: the routing tile tensor in both slots (the indices slot is not written)
     const Tensor& weights = out.front();
     const Tensor& indices = out.back();
@@ -327,19 +327,23 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
         op.packed || weights.buffer()->aligned_page_size() == indices.buffer()->aligned_page_size(),
         "weights and indices rows must have the same page size");
 
-    enum : uint32_t { CB_TILES, CB_SELECTED, CB_IDS, CB_EXP, CB_SCALE, CB_ROWS, CB_WEIGHTS = 16 };
-    const uint32_t rows_bytes = TILE_DIM * ROW_STRIDE;
+    enum : uint32_t { CB_TILES, CB_SELECTED, CB_IDS, CB_EXP, CB_SCALE, CB_ROWS, CB_SELECTED_ODD, CB_WEIGHTS = 16 };
+    const uint32_t ids_bytes = TILE_DIM / 2 * ROW_STRIDE;
+    // per data-movement RISC: a unit's half tiles of scores and biased scores (2 x 2 KB per expert tile)
     add_cb(desc, grid.cores, CB_TILES, 2 * experts / TILE_DIM, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_SELECTED, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE);
-    add_cb(desc, grid.cores, CB_IDS, 2, tt::DataFormat::UInt32, rows_bytes);
+    add_cb(desc, grid.cores, CB_SELECTED_ODD, op.top_k, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_IDS, 2, tt::DataFormat::UInt32, ids_bytes);
     add_cb(desc, grid.cores, CB_EXP, op.top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_SCALE, 2, tt::DataFormat::Float32, FP32_TILE);
-    add_cb(desc, grid.cores, CB_ROWS, 1, tt::DataFormat::UInt32, op.packed ? FP32_TILE : rows_bytes);
+    // the writer's: the output staging (2 KB), then its own units' ids
+    add_cb(desc, grid.cores, CB_ROWS, 1, tt::DataFormat::UInt32, FP32_TILE);
     add_cb(desc, grid.cores, CB_WEIGHTS, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE);
 
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_tiles", CB_TILES},
         {"cb_selected", CB_SELECTED},
+        {"cb_selected_odd", CB_SELECTED_ODD},
         {"cb_ids", CB_IDS},
         {"cb_exp", CB_EXP},
         {"cb_scale", CB_SCALE},
@@ -366,10 +370,12 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
     reader.emplace_common_runtime_args({t.scores.buffer(), t.biased_scores.buffer()});
 
     auto writer = kernel("writer_moe_router_topk.cpp", grid, named, WriterConfigDescriptor{});
-    for (auto* b : {weights.buffer(), indices.buffer()}) {
+    for (auto* b : {t.scores.buffer(), t.biased_scores.buffer(), weights.buffer(), indices.buffer()}) {
         TensorAccessorArgs(b).append_to(writer.compile_time_args);
     }
     KernelDescriptor::RTArgList writer_args;
+    writer_args.push_back(t.scores.buffer());
+    writer_args.push_back(t.biased_scores.buffer());
     writer_args.push_back(weights.buffer());
     if (op.packed) {
         writer_args.push_back(0u);  // no separate indices
@@ -382,7 +388,7 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
         "compute_moe_router_topk.cpp",
         grid,
         named,
-        compute_config(MathFidelity::HiFi4, false, {CB_SELECTED, CB_EXP, CB_SCALE}));
+        compute_config(MathFidelity::HiFi4, false, {CB_SELECTED, CB_SELECTED_ODD, CB_EXP, CB_SCALE}));
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
