@@ -94,6 +94,9 @@ def _to_device(torch_tensor, device, layout=ttnn.TILE_LAYOUT):
     )
 
 
+SUB_MUL_OPS = [(ttnn.subtract, torch.sub), (ttnn.multiply, torch.mul)]
+
+
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
 @pytest.mark.parametrize(
     "a_shape, b_shape",
@@ -108,7 +111,8 @@ def _to_device(torch_tensor, device, layout=ttnn.TILE_LAYOUT):
         (torch.Size([5]), torch.Size([1])),
     ],
 )
-def test_binary_sub_uint8(device, a_shape, b_shape, layout):
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8(device, ttnn_op, torch_op, a_shape, b_shape, layout):
     if a_shape == b_shape == torch.Size([256, 256]):
         values = torch.arange(0, 256, dtype=torch.int32)
         torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
@@ -117,10 +121,10 @@ def test_binary_sub_uint8(device, a_shape, b_shape, layout):
         torch.manual_seed(0)
         torch_input_tensor_a = torch.randint(0, 256, a_shape, dtype=torch.int32).to(torch.uint8)
         torch_input_tensor_b = torch.randint(0, 256, b_shape, dtype=torch.int32).to(torch.uint8)
-    torch_output_tensor = torch.sub(torch_input_tensor_a, torch_input_tensor_b)
+    torch_output_tensor = torch_op(torch_input_tensor_a, torch_input_tensor_b)
     assert torch_output_tensor.dtype == torch.uint8
 
-    output_tensor = ttnn.subtract(
+    output_tensor = ttnn_op(
         _to_device(torch_input_tensor_a, device, layout), _to_device(torch_input_tensor_b, device, layout)
     )
     assert output_tensor.dtype == ttnn.uint8
@@ -129,34 +133,37 @@ def test_binary_sub_uint8(device, a_shape, b_shape, layout):
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
 @pytest.mark.parametrize("scalar_pos", ["rhs", "lhs"])
-def test_binary_sub_uint8_scalar(device, scalar_pos, layout):
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8_scalar(device, ttnn_op, torch_op, scalar_pos, layout):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(8, 32).to(torch.uint8).contiguous()
     a = _to_device(torch_input_tensor_a, device, layout)
     for scalar in sorted({0, 1, 5, 254, 255}):
         if scalar_pos == "rhs":
-            torch_output_tensor = torch.sub(torch_input_tensor_a, torch.tensor(scalar, dtype=torch.uint8))
-            output_tensor = ttnn.subtract(a, scalar)
+            torch_output_tensor = torch_op(torch_input_tensor_a, torch.tensor(scalar, dtype=torch.uint8))
+            output_tensor = ttnn_op(a, scalar)
         else:
-            torch_output_tensor = torch.sub(torch.tensor(scalar, dtype=torch.uint8), torch_input_tensor_a)
-            output_tensor = ttnn.subtract(scalar, a)
+            torch_output_tensor = torch_op(torch.tensor(scalar, dtype=torch.uint8), torch_input_tensor_a)
+            output_tensor = ttnn_op(scalar, a)
         assert output_tensor.dtype == ttnn.uint8
         assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor), f"scalar={scalar}"
 
 
 @pytest.mark.parametrize("scalar", [float(256), -129.0, 2.5, float("inf")])
-def test_binary_sub_uint8_overflow_scalar(device, expect_error, scalar):
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_binary_sub_mul_uint8_overflow_scalar(device, expect_error, ttnn_op, scalar):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     with expect_error(RuntimeError, r"cannot represent the scalar"):
-        ttnn.subtract(a, scalar)
+        ttnn_op(a, scalar)
 
 
 @pytest.mark.parametrize("output_dtype", [ttnn.int32, ttnn.uint16, ttnn.bfloat16])
-def test_binary_sub_uint8_wider_out_dtype(device, expect_error, output_dtype):
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_binary_sub_mul_uint8_wider_out_dtype(device, expect_error, ttnn_op, output_dtype):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     with expect_error(RuntimeError, r"must match the input dtype"):
-        ttnn.subtract(a, b, dtype=output_dtype)
+        ttnn_op(a, b, dtype=output_dtype)
 
 
 @pytest.mark.parametrize(
@@ -167,13 +174,14 @@ def test_binary_sub_uint8_wider_out_dtype(device, expect_error, output_dtype):
         pytest.param(ttnn.UnaryOpType.SQUARE, torch.square, id="square"),
     ],
 )
-def test_binary_sub_uint8_post_activation(device, ttnn_activation, torch_activation):
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8_post_activation(device, ttnn_op, torch_op, ttnn_activation, torch_activation):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
     torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
-    torch_output_tensor = torch_activation(torch.sub(torch_input_tensor_a, torch_input_tensor_b))
+    torch_output_tensor = torch_activation(torch_op(torch_input_tensor_a, torch_input_tensor_b))
 
-    output_tensor = ttnn.subtract(
+    output_tensor = ttnn_op(
         _to_device(torch_input_tensor_a, device),
         _to_device(torch_input_tensor_b, device),
         activations=[ttnn_activation],
@@ -183,11 +191,12 @@ def test_binary_sub_uint8_post_activation(device, ttnn_activation, torch_activat
 
 
 @pytest.mark.parametrize("activation_arg", ["input_tensor_a_activations", "input_tensor_b_activations"])
-def test_binary_sub_uint8_rejects_activations(device, expect_error, activation_arg):
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_binary_sub_mul_uint8_rejects_activations(device, expect_error, ttnn_op, activation_arg):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
-    with expect_error(RuntimeError, r"Input activations are not supported for 8-bit subtract"):
-        ttnn.subtract(a, b, **{activation_arg: [ttnn.UnaryOpType.RELU]})
+    with expect_error(RuntimeError, r"Input activations are not supported for 8-bit subtract and multiply"):
+        ttnn_op(a, b, **{activation_arg: [ttnn.UnaryOpType.RELU]})
 
 
 def test_binary_subalpha_uint8_rejected(device, expect_error):
@@ -197,13 +206,14 @@ def test_binary_subalpha_uint8_rejected(device, expect_error):
         ttnn.subalpha(a, b, 2.0)
 
 
-def test_binary_sub_uint8_inplace(device):
+@pytest.mark.parametrize("ttnn_op, torch_op", [(ttnn.subtract_, torch.sub), (ttnn.multiply_, torch.mul)])
+def test_binary_sub_mul_uint8_inplace(device, ttnn_op, torch_op):
     torch.manual_seed(1)
     torch_input_tensor_a = torch.randint(0, 256, (1, 1, 64, 64), dtype=torch.int32).to(torch.uint8)
     torch_input_tensor_b = torch.randint(0, 256, (1, 1, 64, 64), dtype=torch.int32).to(torch.uint8)
     a = _to_device(torch_input_tensor_a, device)
-    ttnn.subtract_(a, _to_device(torch_input_tensor_b, device))
-    assert torch.equal(ttnn.to_torch(a), torch.sub(torch_input_tensor_a, torch_input_tensor_b))
+    ttnn_op(a, _to_device(torch_input_tensor_b, device))
+    assert torch.equal(ttnn.to_torch(a), torch_op(torch_input_tensor_a, torch_input_tensor_b))
 
 
 BCAST_SHAPES = [
@@ -225,15 +235,16 @@ BCAST_SHAPES = [
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
 @pytest.mark.parametrize("a_shape, b_shape", BCAST_SHAPES)
-def test_binary_sub_uint8_subtile_broadcast(device, layout, a_shape, b_shape):
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8_subtile_broadcast(device, ttnn_op, torch_op, layout, a_shape, b_shape):
     torch.manual_seed(3)
     torch_input_tensor_a = torch.randint(0, 256, a_shape, dtype=torch.int32).to(torch.uint8)
     torch_input_tensor_b = torch.randint(0, 256, b_shape, dtype=torch.int32).to(torch.uint8)
-    torch_output_tensor = torch.sub(torch_input_tensor_a, torch_input_tensor_b)
+    torch_output_tensor = torch_op(torch_input_tensor_a, torch_input_tensor_b)
 
     a = _to_device(torch_input_tensor_a, device, layout)
     b = _to_device(torch_input_tensor_b, device, layout)
-    output_tensor = ttnn.subtract(a, b)
+    output_tensor = ttnn_op(a, b)
     assert output_tensor.dtype == ttnn.uint8
     assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
 
@@ -246,7 +257,8 @@ SHARD_CASES = [
 
 
 @pytest.mark.parametrize("a_shape, b_shape, strategy, core_grid", SHARD_CASES)
-def test_binary_sub_uint8_sharded(device, a_shape, b_shape, strategy, core_grid):
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_binary_sub_mul_uint8_sharded(device, ttnn_op, torch_op, a_shape, b_shape, strategy, core_grid):
     torch.manual_seed(4)
     torch_input_tensor_a = torch.randint(0, 256, a_shape, dtype=torch.int32).to(torch.uint8)
     torch_input_tensor_b = torch.randint(0, 256, b_shape, dtype=torch.int32).to(torch.uint8)
@@ -256,12 +268,12 @@ def test_binary_sub_uint8_sharded(device, a_shape, b_shape, strategy, core_grid)
     a = ttnn.to_memory_config(a, mem_config)
     b = ttnn.to_memory_config(b, mem_config)
 
-    output_tensor = ttnn.subtract(a, b)
+    output_tensor = ttnn_op(a, b)
     assert output_tensor.memory_config().is_sharded()
-    assert torch.equal(ttnn.to_torch(output_tensor), torch.sub(torch_input_tensor_a, torch_input_tensor_b))
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_op(torch_input_tensor_a, torch_input_tensor_b))
 
     scalar = 7
-    output_tensor = ttnn.subtract(a, scalar)
+    output_tensor = ttnn_op(a, scalar)
     assert torch.equal(
-        ttnn.to_torch(output_tensor), torch.sub(torch_input_tensor_a, torch.tensor(scalar, dtype=torch.uint8))
+        ttnn.to_torch(output_tensor), torch_op(torch_input_tensor_a, torch.tensor(scalar, dtype=torch.uint8))
     )
