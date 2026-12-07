@@ -42,7 +42,7 @@ from models.experimental.glm53_flash_wh.tt.pipeline_parallel_prefill.weights imp
 N_LAYERS = int(os.environ.get("GLM_PP_PROFILE_LAYERS", "6"))
 CHUNK = int(os.environ.get("GLM_PP_PROFILE_CHUNK", "2048"))
 DECODE_STEPS = int(os.environ.get("GLM_PP_PROFILE_DECODE_STEPS", "3"))
-MAX_SEQ = 4096
+MAX_SEQ = int(os.environ.get("GLM_PP_PROFILE_MAX_SEQ", "4096"))  # sparse-DSA step cost scales with it
 CACHE = Path(os.environ.get("GLM_PP_CACHE", Path.home() / ".cache/ttnn/models/glm53_flash_pp"))
 PROMPT = "Explain, step by step and with worked examples, how a transformer language model generates text. " * 40
 

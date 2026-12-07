@@ -27,6 +27,8 @@ import ttnn
 from .common import (
     pad_rows32,
     DRAM,
+    DSA_DECODE_COMPACT,
+    GATHER_BLOCK,
     ChunkInfo,
     TPContext,
     WeightLoader,
@@ -284,16 +286,23 @@ class MLAPrefill:
         ctx = self.ctx
         kv_pad, width = info.kv_pad, info.pool_width
         qi = decode_mm(ctx, q_r, self.w_idx_q, ckc=ctx.hifi4)
-        qi = ttnn.reshape(ttnn.slice(qi, (0, 0, row, 0), (1, 1, row + 1, qi.shape[-1])), (1, self.n_idx, 1, self.d_idx))
-        sc = ttnn.matmul(
-            qi, pooled, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
-        )  # [1, heads, 1, P]
-        sc = ttnn.relu(ttnn.multiply(sc, self.d_idx**-0.5))
-        w = ttnn.permute(
-            ttnn.multiply(ttnn.slice(wts, (0, 0, row, 0), (1, 1, row + 1, self.n_idx)), self.n_idx**-0.5),
-            (0, 3, 2, 1),
-        )  # [1, heads, 1, 1]
-        score = ttnn.sum(ttnn.multiply(sc, w), dim=1, keepdim=True)  # [1, 1, 1, P]
+        qi = ttnn.slice(qi, (0, 0, row, 0), (1, 1, row + 1, qi.shape[-1]))
+        w = ttnn.multiply(ttnn.slice(wts, (0, 0, row, 0), (1, 1, row + 1, self.n_idx)), self.n_idx**-0.5)
+        if DSA_DECODE_COMPACT:  # heads as the rows of one tile row: [1, 1, heads, P]
+            qi = ttnn.reshape(qi, (1, 1, self.n_idx, self.d_idx))
+            sc = ttnn.matmul(
+                qi, pooled, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
+            )  # [1, 1, heads, P]
+            sc = ttnn.relu(ttnn.multiply(sc, self.d_idx**-0.5))
+            score = ttnn.sum(ttnn.multiply(sc, ttnn.transpose(w, -2, -1)), dim=-2, keepdim=True)  # [1, 1, 1, P]
+        else:
+            qi = ttnn.reshape(qi, (1, self.n_idx, 1, self.d_idx))
+            sc = ttnn.matmul(
+                qi, pooled, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
+            )  # [1, heads, 1, P]
+            sc = ttnn.relu(ttnn.multiply(sc, self.d_idx**-0.5))
+            w = ttnn.permute(w, (0, 3, 2, 1))  # [1, heads, 1, 1]
+            score = ttnn.sum(ttnn.multiply(sc, w), dim=1, keepdim=True)  # [1, 1, 1, P]
         pv = ttnn.slice(info.pool_valid(), (0, 0, 0, 0), (1, 1, 1, width))
         score = ttnn.where(pv, score, -1e30)
         higher = ttnn.gt(score, ttnn.transpose(score, -2, -1), dtype=ttnn.bfloat16)  # [P, P]: (i, j) = s_j > s_i
@@ -422,9 +431,19 @@ class MLAPrefill:
         """Recompute the pool holding ``pos`` from its (up to) ``kpool`` rows and write it into ``cache.pooled``
         (a pool still incomplete is masked by ``pool_valid`` and rewritten by the step that completes it)."""
         ctx = self.ctx
-        mov = lambda b: ttnn.matmul(
-            info.gather, b, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
-        )  # [32, 128]: rows 0 .. kpool - 1 the pool's rows (exact: one nonzero term)
+        if DSA_DECODE_COMPACT:  # block-major one-hot [1, B, 32, 128] @ the cache as [1, B, 128, 128], blocks summed
+
+            def mov(b):
+                blocks = ttnn.reshape(b, (1, b.shape[-2] // GATHER_BLOCK, GATHER_BLOCK, b.shape[-1]))
+                o = ttnn.matmul(
+                    info.gather, blocks, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
+                )
+                return ttnn.sum(o, dim=1, keepdim=True)  # [1, 1, 32, 128] (exact: one nonzero term)
+
+        else:
+            mov = lambda b: ttnn.matmul(
+                info.gather, b, dtype=ttnn.float32, compute_kernel_config=ctx.hifi4, memory_config=DRAM
+            )  # [32, 128]: rows 0 .. kpool - 1 the pool's rows (exact: one nonzero term)
         k4, logits = mov(cache.k), ttnn.add(mov(cache.gate), self.ape_rows)
         m = ttnn.max(logits, dim=-2, keepdim=True)
         e = ttnn.exp(ttnn.subtract(logits, m))

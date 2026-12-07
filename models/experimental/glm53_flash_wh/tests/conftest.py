@@ -14,14 +14,24 @@ import ttnn
 
 MESH_SHAPE = (8, 4)
 TRACE_REGION = int(os.environ.get("GLM_PP_TRACE_REGION", 128 << 20))  # bytes per chip, for the traced decode
+# an L1_SMALL region per core: the CCLs (all_reduce / all_gather) put their semaphores there instead of in
+# interleaved L1, where they stay (held by the program cache / traces) and fragment the top of L1
+L1_SMALL = int(os.environ.get("GLM_PP_L1_SMALL", 0))
+# fabric router max packet payload (bytes, 0 = the default): the CCLs move 2 KB bf16 tile pages and ask for 6144
+FABRIC_PACKET = int(os.environ.get("GLM_PP_FABRIC_PACKET", 0))
 
 
 @pytest.fixture(scope="session")
 def galaxy():
     if ttnn.get_num_devices() < MESH_SHAPE[0] * MESH_SHAPE[1]:
         pytest.skip(f"needs a {MESH_SHAPE[0]} x {MESH_SHAPE[1]} Galaxy")
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), trace_region_size=TRACE_REGION)
+    if FABRIC_PACKET:
+        rc = ttnn.FabricRouterConfig()
+        rc.max_packet_payload_size_bytes = FABRIC_PACKET
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D, router_config=rc)
+    else:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), trace_region_size=TRACE_REGION, l1_small_size=L1_SMALL)
     yield mesh
     ttnn.close_mesh_device(mesh)
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

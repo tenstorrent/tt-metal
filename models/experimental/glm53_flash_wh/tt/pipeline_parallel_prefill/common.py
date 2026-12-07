@@ -433,6 +433,23 @@ class WeightLoader:
 
 
 PACKET_WIDTH = 16  # int32 slots of a decode step packet: one 64 B (PCIe-aligned) row
+# sparse-DSA decode: the indexer scores with the heads as the rows of one tile row (one matmul reads the pooled keys
+# once; the elementwise ops touch 1/32 of the bytes of the [1, heads, 1, P] form, whose rows pad to 32) and the
+# step's pool rows gathered block-wise (cache viewed as max_seq / 128 blocks of 128 rows: a batched one-hot matmul
+# spread over the cores, then the blocks summed; the [32, max_seq] one-hot matmul ran on 4 cores with K = max_seq)
+DSA_DECODE_COMPACT = os.environ.get("GLM_PP_DSA_DECODE_COMPACT", "1") not in ("0", "", "false")
+GATHER_BLOCK = 128
+
+
+def gather_index_blocked(max_seq: int, kpool: int) -> torch.Tensor:
+    """fp32 [1, max_seq / 128, 32, 128]: block b, row r < kpool, column c holds ``b 128 + c - r`` (-1 elsewhere), so
+    ``eq(., pool_start)`` is the one-hot of row ``pool_start + r`` in block-major form."""
+    B = max_seq // GATHER_BLOCK
+    j = torch.arange(max_seq).float().reshape(B, 1, GATHER_BLOCK)
+    g = torch.full((1, B, 32, GATHER_BLOCK), -1.0)
+    for r in range(kpool):
+        g[0, :, r, :] = j[:, 0, :] - r
+    return g
 
 
 class DecodeInfo:
@@ -465,11 +482,14 @@ class DecodeInfo:
             self._pool_end = up(
                 (kpool * torch.arange(self.pool_width) + kpool - 1).float().expand(1, 1, t, -1).contiguous()
             )
-            gather = torch.full(
-                (1, 1, 32, max_seq), -1.0
-            )  # row r < kpool: j - r (= pool_start picks row pool_start + r)
-            gather[0, 0, :kpool] = j[None, :] - torch.arange(kpool).float()[:, None]
-            self._j_gather = up(gather)
+            if DSA_DECODE_COMPACT:
+                self._j_gather = up(gather_index_blocked(max_seq, kpool))
+            else:
+                gather = torch.full(
+                    (1, 1, 32, max_seq), -1.0
+                )  # row r < kpool: j - r (= pool_start picks row pool_start + r)
+                gather[0, 0, :kpool] = j[None, :] - torch.arange(kpool).float()[:, None]
+                self._j_gather = up(gather)
 
     @staticmethod
     def packet(token: int, pos: int, kpool: int = 4) -> torch.Tensor:
@@ -572,9 +592,12 @@ class VerifyInfo:
             self._pool_end = up(
                 (kpool * torch.arange(self.pool_width) + kpool - 1).float().expand(1, 1, 32, -1).contiguous()
             )
-            gather = torch.full((1, 1, 32, max_seq), -1.0)
-            gather[0, 0, :kpool] = j[None, :] - torch.arange(kpool).float()[:, None]
-            self._j_gather = up(gather)
+            if DSA_DECODE_COMPACT:
+                self._j_gather = up(gather_index_blocked(max_seq, kpool))
+            else:
+                gather = torch.full((1, 1, 32, max_seq), -1.0)
+                gather[0, 0, :kpool] = j[None, :] - torch.arange(kpool).float()[:, None]
+                self._j_gather = up(gather)
         self._tok = [_TokenInfo(self) for _ in range(n)]
 
     @staticmethod
