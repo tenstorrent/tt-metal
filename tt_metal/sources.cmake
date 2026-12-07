@@ -21,6 +21,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/legacy/circular_buffer_config.hpp
     api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
+    api/tt-metalium/discovery/metal_device_properties.hpp
     api/tt-metalium/discovery/metal_env.hpp
     api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
