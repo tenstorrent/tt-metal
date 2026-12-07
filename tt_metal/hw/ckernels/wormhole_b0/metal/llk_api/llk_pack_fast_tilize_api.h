@@ -48,7 +48,8 @@ inline void llk_pack_fast_tilize_uninit(const std::uint32_t pack_output) {
         StateVal<Operand<Exu::Pack>::PartialFace>(partial_face),
         StateVal<Operand<Exu::Pack>::NarrowTile>(narrow_tile)));
 
-    _llk_pack_fast_tilize_uninit_<DST_SYNC_MODE, is_fp32_dest_acc_en>(pack_dst_format[output_id], tensor_shape, partial_face);
+    _llk_pack_fast_tilize_uninit_<DST_SYNC_MODE, is_fp32_dest_acc_en>(
+        pack_dst_format[output_id], tensor_shape, partial_face);
 
     // The uninit tail-calls _llk_pack_init_, so seat OperationPack on llk_pack_init's num_tiles == 1 path.
     if (partial_face) {
