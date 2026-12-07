@@ -285,6 +285,7 @@ from ttnn.types import (
     gguf_q5_0,
     gguf_q5_1,
     gguf_tq1_0,
+    gguf_pq2_0,
     GGUF_DTYPES,
     gguf_iq2_xxs_expanded,
     gguf_iq1_s_expanded,

@@ -15,7 +15,7 @@ gguf = pytest.importorskip("gguf")
 # gguf-py quantizes these; the others get random bytes.
 QUANTIZED = {"Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "MXFP4", "TQ1_0", "TQ2_0"}
 # Formats gguf-py neither quantizes nor dequantizes: (block elements, block bytes), d (fp16) at byte 0.
-LOCAL = {"Q1_0": (128, 18), "Q2_0": (64, 18)}
+LOCAL = {"Q1_0": (128, 18), "Q2_0": (64, 18), "PQ2_0": (128, 34)}
 # Byte offsets of the fp16 scale fields in a block of each format that gguf-py cannot quantize.
 FP16_FIELDS = {
     "IQ4_NL": (0,),
@@ -44,6 +44,7 @@ K_UNIT = {
     "Q5_1": 64,
     "Q2_0": 64,
     "Q1_0": 128,
+    "PQ2_0": 128,
 }
 
 # Expanded layout -> its GGUF format.
@@ -100,7 +101,7 @@ def blocks(dtype, k, n, seed=0, raw=False):
 
 def dequantize(blocks, dtype):
     """The float32 values of GGUF blocks: gguf-py's dequantization, or ggml-quants.c's dequantize_row_q1_0 /
-    dequantize_row_q2_0 for the formats gguf-py lacks."""
+    dequantize_row_q2_0 for the formats gguf-py lacks (PQ2_0: Q2_0's with 128-element blocks)."""
     name = fmt(dtype)
     if name not in LOCAL:
         return gguf.quants.dequantize(blocks, qtype(dtype))

@@ -113,6 +113,7 @@ PREFILL_DTYPES = [
     ttnn.gguf_iq4_xs,
     ttnn.gguf_q1_0,
     ttnn.gguf_q2_0,
+    ttnn.gguf_pq2_0,
     ttnn.gguf_tq1_0,
     ttnn.gguf_iq2_xxs,
     ttnn.gguf_iq2_xs,

@@ -40,7 +40,8 @@ enum class DataType {
     MXINT4 = 16,
     MXINT2 = 17,
     // GGUF quantized weights, one value per format: TILE layout, each page one GGUF record, see
-    // experimental::GgufTraits.
+    // experimental::GgufTraits. PQ2_0: Q2_0's codec with one fp16 scale per 128 weights.
+    GGUF_PQ2_0 = 18,
     GGUF_Q8_0 = 19,
     GGUF_Q4_0 = 20,
     GGUF_IQ4_NL = 21,

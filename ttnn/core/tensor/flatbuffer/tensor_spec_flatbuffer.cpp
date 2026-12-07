@@ -54,6 +54,7 @@ tt::tt_metal::DataType from_flatbuffer(flatbuffer::DataType type) {
         case flatbuffer::DataType::MxInt8: return tt::tt_metal::DataType::MXINT8;
         case flatbuffer::DataType::MxInt4: return tt::tt_metal::DataType::MXINT4;
         case flatbuffer::DataType::MxInt2: return tt::tt_metal::DataType::MXINT2;
+        case flatbuffer::DataType::GgufPQ2_0: return tt::tt_metal::DataType::GGUF_PQ2_0;
         case flatbuffer::DataType::GgufQ8_0: return tt::tt_metal::DataType::GGUF_Q8_0;
         case flatbuffer::DataType::GgufQ4_0: return tt::tt_metal::DataType::GGUF_Q4_0;
         case flatbuffer::DataType::GgufIQ4_NL: return tt::tt_metal::DataType::GGUF_IQ4_NL;
@@ -113,6 +114,7 @@ flatbuffer::DataType to_flatbuffer(tt::tt_metal::DataType type) {
         case tt::tt_metal::DataType::MXINT8: return flatbuffer::DataType::MxInt8;
         case tt::tt_metal::DataType::MXINT4: return flatbuffer::DataType::MxInt4;
         case tt::tt_metal::DataType::MXINT2: return flatbuffer::DataType::MxInt2;
+        case tt::tt_metal::DataType::GGUF_PQ2_0: return flatbuffer::DataType::GgufPQ2_0;
         case tt::tt_metal::DataType::GGUF_Q8_0: return flatbuffer::DataType::GgufQ8_0;
         case tt::tt_metal::DataType::GGUF_Q4_0: return flatbuffer::DataType::GgufQ4_0;
         case tt::tt_metal::DataType::GGUF_IQ4_NL: return flatbuffer::DataType::GgufIQ4_NL;
