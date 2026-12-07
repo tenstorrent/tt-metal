@@ -1,4 +1,30 @@
-STATUS: current item: none, budget reached (wrap-up 11:47Z 12-06) | started at: 2026-12-06T11:47Z | next item: none. Branch `bringup` = the release: code 3021c6a2eea (final_release ALL PASS served_check at B 16/32/1/8, max_model_len 172032; gpqa10 10/10), later commits REPORT/docs + one measurement tool (tools/pf_prompt_score.py) only; unfinished work on branch `bringup-wip` (28da071663f). Open DEFECTs: decode hang ~1 per 227K B=8 steps (GR S7 NOC0 multicast, fix not built); 3 small served prompt-bucket accuracy rows (n 18-34) and 'long' alone | decode DRAM util @ b1 ctx32768: 0.30 (o1_final, 6.476 ms vs 1.972 ms floor)
+STATUS: current item: plan + team start (branch qwen4-ab) | started at: 2026-12-07T10:40Z | next item: 8-bit KV + 1M context (qsa-long agent), decode buckets, fp32 131K reference, DeepSWE harness on this host | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
+
+# Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
+
+Run spec: run_spec.json in this folder = /home/ubuntu/bringup/runs/qwen4-ab/run_spec.json (the run's RUN_SPEC; budget
+36 h from 2026-12-07T10:11Z, ends 2026-12-08T22:11Z; long evals start by 2026-12-08T04:11Z at the latest). The prompt
+names bringup/run_spec.json, but that file is run A's spec (48 h, swe100, no 1M served) and run_spec.A.json does not
+exist; the run's own spec matches the prompt's goal (1M served at B 1, DeepSWE v1.1 vs 61.8), so it is the one used.
+
+## Plan and choices (2026-12-07 10:40Z)
+- Base: A's code (one fused program per decode layer: 6.0 ms B=1 vs B's 9.7; B=1..32 served). From B: its long-context
+  results as ideas and evidence (8-bit KV, 1M decode, DeepSWE harness), re-implemented inside A's fused kernels.
+- 1M context memory: 8-bit (bfp8) QSA K/V on the device, n-gram (PLE) table kept on the device. Why: A's measured B=1
+  pool is ~653K tokens at 10.88 KB/token/chip (K+V of one KV head, 10 layers, bf16 = 10.24 KB + index keys 0.64 KB);
+  bfp8 K/V makes it ~6.1 KB, ~1.17M tokens in the same DRAM. B's alternative (41 GB n-gram table in host RAM, frees
+  10.24 GB/chip) needs host RAM this host lacks: the board driver holds ~170 GB, 79 GB available, 16 CPUs, and DeepSWE
+  needs that RAM for its task containers; it also puts a host lookup in every decode step. bf8 PLE table: rejected
+  by A's precision study (top-1 -1.8 pt on golden).
+- Gated residual stays bf16 (B: bfp8). Why: A's B=1 step is latency-bound (6.0 ms vs 1.96 ms floor); the 0.17 ms floor
+  saving would not move the step, and it is an accuracy risk with no memory need once K/V is 8-bit.
+- DeepSWE runs on this host with B's harness. Why: GitHub is not reachable from this host (no gh login, no git
+  credentials), so the agentic-models CI cannot be pushed to or dispatched. That makes the board the bottleneck: all
+  development and measurements must finish before the long evals take it (~04:00Z 12-08).
+- Decode hang (A: ~1 per 250K B=8 steps, GR multicast): DeepSWE is ~4M steps, so it must be fixed or survived (server
+  watchdog + harness retry).
+
+# Run A record (inherited from branch `bringup`; numbers below are A's unless re-measured above)
 
 # Qwen4-35B-A3B on QB2 (1x4 Blackhole, TP=4)
 
