@@ -11,11 +11,13 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
 
@@ -45,8 +47,6 @@ constexpr uint32_t CB_OUT = tt::CBIndex::c_16;
 constexpr uint32_t PLAN_UNIT_WORDS = 4;  // expert_plan::kUnitWords
 constexpr uint32_t PLAN_WEIGHT_COST = 6;  // expert_plan::kWeightCost
 
-uint32_t round_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
-
 // Units one core can get, at most (the plan page's capacity). With budget B a core runs at most min(E, B) pieces and
 // B row tiles, so at most min(E, B) + B / unit_tiles units. The greedy deal leaves a core only with less than half
 // its budget left, so any B >= 2 * cost / (ncores - 1) + 1 fits, and the smallest fitting budget is no larger.
@@ -57,6 +57,11 @@ uint32_t plan_capacity(uint32_t experts, uint32_t max_tiles_per_expert, uint32_t
     const uint64_t budget = ncores > 1 ? 2 * cost / (ncores - 1) + 1 : cost + PLAN_WEIGHT_COST + 1;
     return static_cast<uint32_t>(std::min<uint64_t>(experts, budget) + (budget + unit_tiles - 1) / unit_tiles + 1);
 }
+
+uint32_t plan_page_bytes(uint32_t capacity) { return tt::round_up(4 * (1 + PLAN_UNIT_WORDS * capacity), 64); }
+
+// The reader reads a unit's row ids from a 64-byte aligned start.
+uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * TILE * 4 + 128, 64); }
 
 }  // namespace
 
@@ -88,7 +93,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t weight_tile_bytes = tt::tile_size(weight_format);
 
     // Routing scratch: counts [G], offsets [G], ids [E], then per local expert rows, first row, row tiles.
-    const uint32_t routing_stride = round_up(std::max(num_global_experts, num_experts) * 4, 64);
+    const uint32_t routing_stride = tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
     const uint32_t routing_bytes = 6 * routing_stride;
 
     const auto grid = device->compute_with_storage_grid_size();
@@ -97,19 +102,18 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
     const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
-        const uint64_t plan_bytes =
-            round_up(4 * (1 + PLAN_UNIT_WORDS * plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores)), 64);
-        return 2ull * d_tiles * BF16_TILE_BYTES                              // x rows, two tile-rows
-               + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes        // gate / up, two blocks
-               + 2ull * block_tiles * d_tiles * weight_tile_bytes            // down, two blocks
-               + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES               // x tiles
-               + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES           // hidden
-               + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES               // partials
-               + 2ull * d_tiles * BF16_TILE_BYTES                            // output rows
-               + plan_bytes + routing_bytes + round_up(unit_tiles * TILE * 4 + 128, 64);  // row ids
+        const uint32_t plan_bytes =
+            plan_page_bytes(plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores));
+        return 2ull * d_tiles * BF16_TILE_BYTES                        // x rows, two tile-rows
+               + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes  // gate / up, two blocks
+               + 2ull * block_tiles * d_tiles * weight_tile_bytes      // down, two blocks
+               + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES         // x tiles
+               + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
+               + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
+               + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
+               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles);
     };
-    const uint32_t l1_base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const uint64_t l1_budget = device->l1_size_per_core() - l1_base - L1_MARGIN;
+    const uint64_t l1_budget = ttnn::operations::data_movement::get_static_l1_space(t.x) - L1_MARGIN;
     uint32_t unit_tiles = MAX_UNIT_TILES;
     while (unit_tiles > 0 && footprint(unit_tiles) > l1_budget) {
         --unit_tiles;
@@ -139,9 +143,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     add_cb(CB_HIDDEN, unit_tiles * block_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_PARTIAL, unit_tiles * d_tiles, tt::DataFormat::Float32, FP32_TILE_BYTES);
     add_cb(CB_OUT, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(CB_PLAN, 1, tt::DataFormat::UInt32, round_up(4 * (1 + PLAN_UNIT_WORDS * capacity), 64));
+    add_cb(CB_PLAN, 1, tt::DataFormat::UInt32, plan_page_bytes(capacity));
     add_cb(CB_ROUTING, 1, tt::DataFormat::UInt32, routing_bytes);
-    add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, round_up(unit_tiles * TILE * 4 + 128, 64));
+    add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, row_ids_bytes(unit_tiles));
 
     const KernelDescriptor::NamedCompileTimeArgs named_args = {
         {"cb_x_rm", CB_X_RM},
