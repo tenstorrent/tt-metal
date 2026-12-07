@@ -131,4 +131,25 @@ Fix: RB 16 row invariance with B <= 8, e.g. the B 16 stack as two RB 8 halves on
 with RB 16). Estimate 3-5 h (L1 fit of the halves uncertain; 6-10 h if NG 16 does not fit and the folds need a new
 order); expected B 16 step +0.5-1.5 ms (11.68 -> ~12.2-13.2 ms, 16-seat total ~ -4 to -11 %), not measured.
 
+## 1M window on the normal server (p05t02, firmware 19.11, tree 9d51fb51e89, pool 1052672, prefix caching on)
+
+Question (lead): can the normal 8- or 16-seat server also serve one 1M user? max_model_len 1048576, pool pinned 1M +
+4096, buckets below max_num_seqs, DRAM peak on, adapter defaults otherwise. A = 8 seats {1, 8}; B = 16 seats {1, 16};
+C = 16 seats {1, 8, 16} (only if B fits: skipped).
+
+| leg | result | where / how short |
+|---|---|---|
+| A:bf16 | DRAM OOM | prefill weights load; 33.12 GB per chip in use after the decode stacks; largest pool that would fit est. ~690K |
+| B:bf16 | DRAM OOM | bucket builds: the B 1 stack's ng16x GR weights (~0.76 GB) |
+| A:bfp8 | DRAM OOM, ~22 MB short | QSA prefill warm-up at the 1M bucket: 838 MB contiguous needed, largest free block 816 MB |
+| B:bfp8 | DRAM OOM, ~415 MB short | QSA prefill warm-up: 472 MB needed, 66 MB free (largest block 58 MB); 29.29 GB per chip after load |
+
+Options listed for A:bfp8 (estimated, not run): prefix caching off (~0.27 GB less), or 7 seats. Lead decision: neither
+is run; a 22 MB margin on a fragmented heap is not a release config. First ruling: 1M a separate 1-seat profile
+(experimental). Then (user: one release run, ideally one server config including the 1M benchmark): a single-config
+fit test, A:bfp8 + long1m's QSA_PF_KV_LATE=1 (4e3f9841c36, cherry-picked here as 7f4aabdb8ca; the warm-up transient
+~1 GB lower), below. Multi-user rows need normal lengths only (tti sweep to 128K at max concurrency: 8 x 128K = 1M, the
+same pool), so the pool cannot shrink below max_model_len + alignment (the adapter requires pool >= max_model_len);
+vLLM adds 7 blocks per seat + 1 on top in align mode (57 at 8 seats).
+
 ## Hours: estimated vs actual

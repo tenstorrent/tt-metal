@@ -149,6 +149,10 @@ class QsaPrefill:
         #                     QSA_PF_KVTILE_CHECK=1 also runs the unfused path and asserts the same bytes
         self.kvtile = os.environ.get("QSA_PF_KVTILE", "1") == "1"
         self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
+        #   QSA_PF_SDPA_PRESCALE=1 (opt-in until gated) q * SCALE and SDPA scale 1: no mask copy inside ttnn SDPA;
+        #                     QSA_PF_SDPA_PRESCALE_CHECK=1 also runs the scaled SDPA and asserts the same output bits
+        self.sdpa_prescale = os.environ.get("QSA_PF_SDPA_PRESCALE", "0") == "1"
+        self.sdpa_prescale_check = os.environ.get("QSA_PF_SDPA_PRESCALE_CHECK", "0") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
@@ -894,10 +898,33 @@ class QsaPrefill:
                     qq, Kc, Vc, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
                     compute_kernel_config=self.ck_sdpa)  # fmt: skip
             else:
-                o = ttnn.transformer.scaled_dot_product_attention(
-                    qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
-                    compute_kernel_config=self.ck_sdpa,
-                    attn_mask_block_map=self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+                bmd = self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                if self.sdpa_prescale:
+                    # ttnn SDPA multiplies the mask by 1 / scale into a COPY when scale != 1 (sdpa.cpp: n x Tp bfp8,
+                    # 1.13 GB per chip at a 1M bucket: the 1M warm-up's OOM). SCALE = 1/16 is a power of two: q * SCALE
+                    # and scale 1 give the same softmax arguments exactly, with no mask copy
+                    assert R.SCALE == 1 / 16
+                    o = ttnn.transformer.scaled_dot_product_attention(
+                        ttnn.multiply(qq, R.SCALE), Kc, Vc, is_causal=False, attn_mask=mask, scale=1.0,
+                        program_config=pc, compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
+                    if self.sdpa_prescale_check:
+                        o0 = ttnn.transformer.scaled_dot_product_attention(
+                            qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                            compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
+                        ta = ttnn.to_torch(o, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                        tb = ttnn.to_torch(o0, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(
+                            torch.int16
+                        )
+                        nd = int((ta != tb).sum())
+                        print(
+                            f"QSA_PF_SDPA_PRESCALE_CHECK L{L} T {P['T']} Tp {Tp} n {n}: {nd} differing values of {ta.numel()}"
+                        )
+                        assert nd == 0, f"QSA_PF_SDPA_PRESCALE: {nd} output values differ"
+                        ttnn.deallocate(o0)
+                else:
+                    o = ttnn.transformer.scaled_dot_product_attention(
+                        qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                        compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
             self._mark("sdpa")
             if dbg is not None:
                 dbg.setdefault("attn", []).append(o)
