@@ -121,7 +121,7 @@ inline void llk_pack_untilize(
         StateVal<Operand<Exu::Pack>::InputFormat>(pack_src_format[output_id]),
         StateVal<Operand<Exu::Pack>::OutputFormat>(pack_dst_format[output_id]),
         StateVal<Operand<Exu::Pack>::FaceHeight>(face_r_dim),
-        StateVal<Operand<Exu::Pack>::NumFaces>(num_faces),
+        StateVal<Operand<Exu::Pack>::NumFaces>(tensor_shape.total_num_faces()),
         StateDiscard<bool>(narrow_row),
         StateDiscard<std::uint32_t>(row_num_datums),
         StateDiscard<std::uint32_t>(block_rt_dim),
