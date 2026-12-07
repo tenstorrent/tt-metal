@@ -458,6 +458,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             chip = hung_chip(text, bdfs)
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
+            data["step"] = st.name  # verdict: a tray whose HSC latched in this step caused the hang
             _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=[chip] if chip else [], ip="asic")
             part_verdict(st, logs_dir, data, why, hung=True)
             call_hook(hook, "after", st.name, "fail", logs_dir, False, tt_metal)

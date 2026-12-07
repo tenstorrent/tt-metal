@@ -41,6 +41,7 @@ CLEAR_FAULTS = 0x03
 WORD_BITS = {0x40: "OFF", 0x10: "IOUT_OC_FAULT"}
 INPUT_BITS = {0x10: "VIN_UV_FAULT", 0x20: "VIN_UV_WARN"}
 TRIPS = frozenset(WORD_BITS.values())
+HSC_UNREAD = "did not answer"  # what tray_power writes for an HSC that gave no read; verdict_lines counts it unread
 VIN_LOW_V = 11.0  # under this, the tray's 12 V is not good, latch or not
 
 # The power bricks U1-U8, two per channel of the mux on the power board's bus.
@@ -291,15 +292,114 @@ def tray_causes(power: TrayPower, before: TrayPower) -> dict[int, TrayCause]:
     return out
 
 
-def check_tray_power(phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str) -> dict[int, TrayCause]:
+class Captured(NamedTuple):
+    """What the run's stage ends read of the HSCs (captures.hsc_record): a tray's trip or latch is judged from it when
+    the end read of tray_power could not run, and always names the step it was latched in."""
+
+    trips: dict[int, dict[int, list[str]]]  # tray -> HSC address -> the flags latched during the run
+    steps: dict[int, list[str]]  # tray -> the steps (bus-bar parts, else the stage) the latches were set in
+    unread: dict[tuple[int, int], str]  # (tray, HSC address) -> what its last stage-end read lacked
+    read: set[tuple[int, int]]  # (tray, HSC address) whose last stage-end read was complete
+
+    def notes(self, t: int) -> list[str]:
+        return [
+            f"HSC {a:#04x}: {'+'.join(f)} latched during {', '.join(self.steps[t])} (stage-end read)"
+            for a, f in sorted(self.trips.get(t, {}).items())
+        ]
+
+    def cause(self, t: int) -> TrayCause | None:
+        """POWER for a tray whose HSC latched a trip or an under-voltage during the run."""
+        if t not in self.trips:
+            return None
+        trip = any(TRIPS & set(f) for f in self.trips[t].values())
+        return TrayCause("POWER", f"UBB{t} 12 V: " + "; ".join(self.notes(t)), trip, {})
+
+    def judged(self, t: int) -> bool:
+        return all((t, a) in self.read for a in HSC_ADDRS)
+
+
+def captured(record: list[dict] | None) -> Captured:
+    cap = Captured({}, {}, {}, set())
+    for rec in record or ():
+        for k, v in rec.get("trips", {}).items():
+            t, a = int(k[0]), int(k[2:], 16)
+            flags = cap.trips.setdefault(t, {}).setdefault(a, [])
+            flags += [f for f in v["flags"] if f not in flags]
+            cap.steps.setdefault(t, []).extend(x for x in v["steps"] if x not in cap.steps.get(t, ()))
+        for k in rec.get("read", ()):
+            cap.read.add((int(k[0]), int(k[2:], 16)))
+            cap.unread.pop((int(k[0]), int(k[2:], 16)), None)
+        for k, why in rec.get("unread", {}).items():
+            key = (int(k[0]), int(k[2:], 16))
+            cap.read.discard(key)
+            cap.unread[key] = why
+    return cap
+
+
+def _from_captures(phase: Phase, cap: Captured, why: str) -> dict[int, TrayCause]:
+    """The end read could not run (*why*): judge each tray from the stage-end reads. FAIL with cause POWER for a
+    latched trip or under-voltage, WARN naming an HSC whose read was incomplete, PASS for the trays read clean; a SKIP
+    for the trays no stage end read, which verdict_lines counts as not read."""
+    causes, clean, missing = {}, [], []
+    for t in HSC_BUS:
+        if c := cap.cause(t):
+            causes[t] = c
+            phase.add(
+                Check(
+                    name=TRAY_POWER,
+                    status=FAIL,
+                    details=f"UBB{t}: {'; '.join(cap.notes(t))}",
+                    data={"steps": cap.steps[t], "trip": c.trip, "source": "stage-end reads"},
+                    ip="board",
+                    parts=tray_parts(t),
+                    cause="POWER",
+                )
+            )
+        elif bad := [(a, cap.unread[(t, a)]) for a in HSC_ADDRS if (t, a) in cap.unread]:
+            phase.add(
+                Check(
+                    name=TRAY_POWER,
+                    status=WARN,
+                    details=f"UBB{t}: "
+                    + "; ".join(f"HSC {a:#04x} {HSC_UNREAD} ({w} at the last stage end)" for a, w in bad),
+                    data={"source": "stage-end reads"},
+                    ip="board",
+                    parts=tray_parts(t),
+                )
+            )
+        elif cap.judged(t):
+            clean.append(t)
+        else:
+            missing.append(t)
+    if clean:
+        phase.add(
+            Check(
+                name=TRAY_POWER,
+                status=PASS,
+                details=f"{', '.join(f'UBB{t}' for t in clean)}: end read skipped ({why}); the stage-end reads of both "
+                "HSCs show no trip or under-voltage latch",
+                data={"source": "stage-end reads"},
+                ip="board",
+            )
+        )
+    if missing:  # no parts when no tray was read: the whole box is unread
+        parts = [] if len(missing) == len(HSC_BUS) else [b for t in missing for b in tray_parts(t)]
+        phase.add(Check(name=TRAY_POWER, status=SKIP, details=f"skipped: {why}", ip="board", parts=parts))
+    return causes
+
+
+def check_tray_power(
+    phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str, record: list[dict] | None = None
+) -> dict[int, TrayCause]:
     """One ``tray_power`` check per tray with a finding (FAIL: trip, low VIN, VR PG or an under-voltage latch set during
     the run; WARN: a latch already set before it, or no answer), else one PASS, then ``hsc_latch_clear`` unless *keep*
-    says why not. Returns the tray_causes()."""
+    says why not. Returns the tray_causes(). *record*: the stage-end reads (captures.hsc_record): their trips join each
+    tray's finding with the step they were latched in, and they judge the trays when the end read cannot run."""
+    cap = captured(record)
     after = read_power(bmc)
     if after is None or before is None:
         log(f"tray power: skipped: {bmc.why}")
-        phase.add(Check(name=TRAY_POWER, status=SKIP, details=f"skipped: {bmc.why}", ip="board"))
-        return {}
+        return _from_captures(phase, cap, bmc.why)
     for t in HSC_BUS:
         hscs = ", ".join(f"HSC {a:#04x} {after.hsc[(t, a)] or 'no answer'}" for a in HSC_ADDRS)
         pg = after.vr_pg[t]
@@ -308,6 +408,9 @@ def check_tray_power(phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str
         log("bricks: " + ", ".join(f"{n} {_brick(v, i)}" for n, (v, i) in after.bricks.items()))
 
     causes = tray_causes(after, before)
+    for t in HSC_BUS:
+        if t not in causes and (c := cap.cause(t)):
+            causes[t] = c
     found = False
     for t in HSC_BUS:
         notes, unread = [], []
@@ -315,7 +418,7 @@ def check_tray_power(phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str
         for a in HSC_ADDRS:
             pre, post = before.hsc.get((t, a)), after.hsc[(t, a)]
             if post is None:
-                unread.append(f"HSC {a:#04x} did not answer")
+                unread.append(f"HSC {a:#04x} {HSC_UNREAD}")
                 continue
             held = [f for f in post.flags if f not in new.get(a, ())]
             if a in new:
@@ -326,6 +429,7 @@ def check_tray_power(phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str
                 )
             if held:
                 notes.append(f"HSC {a:#04x}: {', '.join(held)} already set before the run")
+        notes += cap.notes(t)
         if not (notes or cause or unread):
             continue
         found = True
@@ -334,7 +438,8 @@ def check_tray_power(phase: Phase, bmc: Bmc, before: TrayPower | None, keep: str
                 name=TRAY_POWER,
                 status=FAIL if cause else WARN,
                 details=f"UBB{t}: {'; '.join(notes + unread + ([why] if cause == 'POWER-DOWNSTREAM' else []))}",
-                data={"before": _as_data(before, t), "after": _as_data(after, t), "trip": trip},
+                data={"before": _as_data(before, t), "after": _as_data(after, t), "trip": trip}
+                | ({"steps": cap.steps[t]} if t in cap.steps else {}),
                 ip="board",
                 parts=tray_parts(t),
                 cause=cause,

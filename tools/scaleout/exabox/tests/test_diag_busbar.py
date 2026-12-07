@@ -377,6 +377,7 @@ class TestStage(BusbarCase):
         stop.assert_called_once()
         self.assertEqual(by["busbar_hang"].parts, [format_bdf(BDFS[6])])
         self.assertIn("access stopped", by["busbar_hang"].details)
+        self.assertEqual(by["busbar_hang"].data["step"], STEPS[0].name)
         self.assertNotIn("busbar_chunk1m", by)  # the stage ends at the hang
 
     def test_after_says_fail_for_a_hung_step(self):

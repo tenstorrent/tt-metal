@@ -46,7 +46,7 @@ from .links import LINKS_PAIR, LINKS_SWEEP
 from .model import FAIL, SETUP_ERROR, SKIP, WARN
 from .resets import POST_RESET_STATE_STABLE, POST_TEST_RESET_OK, RECOUNT, RESET
 from .retest import RETEST_RESET_OK
-from .sensors import TRAY_POWER, TrayCause
+from .sensors import HSC_UNREAD, TRAY_POWER, TrayCause, tray_parts
 from .snapshot_checks import (
     ASIC_LOCATION_PER_UBB,
     ASIC_THERMAL_PRECHECK,
@@ -78,7 +78,6 @@ CAUSES = ("POWER", "POWER-DOWNSTREAM", "PCIE/LINK", "CHIP/BOARD", "UNKNOWN")
 TRAYS = (1, 2, 3, 4)
 CHIPS_PER_TRAY = 8
 CAP = 10  # faults printed per tray; the rest are counted in one line
-HSC_UNREAD = "did not answer"  # what tray_power writes for an HSC that gave no read (sensors.check_tray_power)
 
 
 class Row(NamedTuple):
@@ -154,7 +153,7 @@ def _latch_only(c: dict) -> bool:
 ROWS: dict[str, Row] = {
     "F01": Row(
         "tray loses 12 V under load",
-        (TRAY_POWER, BUSBAR_HSC_TRIP),
+        (TRAY_POWER, BUSBAR_HSC_TRIP, BUSBAR_HANG),
         "POWER",
         "replace that tray's bus bar set, then that tray if it still drops",
         lambda c: _power_fail(c) and not _latch_only(c),
@@ -433,16 +432,37 @@ def row_of(check: dict) -> tuple[str, Row | None]:
 
 def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
     """Give each WARN/FAIL lost-chip check its cause. A tray with a power finding (its tray_power cause, else a failed
-    check caused by power, like a bus-bar HSC trip): that cause, its reading first in the details. With every HSC read
-    and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD."""
+    check caused by power, like a bus-bar HSC trip): that cause, its reading first in the details. With the tray's HSC
+    read and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD. A bus-bar hang in a step where a tray's HSC
+    latched a trip or under-voltage is that tray's POWER, the hung chip (if one is named) being on it."""
     checks = [c for p in report["phases"].values() for c in p["checks"]]
     power = [c for c in checks if c["name"] == TRAY_POWER]
-    read = bool(power) and not any(c["status"] == SKIP or HSC_UNREAD in c["details"] for c in power)
+    unread = set(TRAYS) if not power else set()  # the trays whose 12 V feed was not judged
+    for c in power:
+        if c["status"] == SKIP or HSC_UNREAD in c["details"]:
+            unread |= set(_trays(c)) or set(TRAYS)
     found = dict(causes)
     for c in checks:
         if c["status"] == FAIL and c.get("cause") == "POWER":
             for t in _trays(c):
                 found.setdefault(t, TrayCause("POWER", c["details"], True, {}))
+    latched = {  # tray -> the steps its HSC latched in
+        t: set(c["data"]["steps"])
+        for c in checks
+        if _power_fail(c) and (c.get("data") or {}).get("steps")
+        for t in _trays(c)
+    }
+    for c in checks:
+        step = (c.get("data") or {}).get("step")
+        if c["status"] != FAIL or c.get("cause") or c["name"] != BUSBAR_HANG or not step:
+            continue
+        if trays := [
+            t for t in sorted(latched) if latched[t] & {step, "busbar"} and (not _trays(c) or t in _trays(c))
+        ]:  # "busbar": a trip outside any part
+            c["cause"] = "POWER"
+            c["details"] = "; ".join(found[t].why for t in trays) + " — " + c["details"].replace(" -> CHIP/BOARD", "")
+            if not c.get("parts"):  # no chip was named: the tray's chips stopped with its 12 V
+                c["parts"] = [b for t in trays for b in tray_parts(t)]
     for c in checks:
         if c["status"] not in (FAIL, WARN) or c.get("cause") or not _named(LOST + RESET_LOST, c["name"]):
             continue
@@ -450,7 +470,7 @@ def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
         if trays:
             c["cause"] = found[trays[0]].cause
             c["details"] = "; ".join(found[t].why for t in trays) + " — " + c["details"]
-        elif read and _trays(c):
+        elif _trays(c) and not set(_trays(c)) & unread:
             c["cause"] = "PCIE/LINK" if max(_trays(c).values()) >= CHIPS_PER_TRAY else "CHIP/BOARD"
 
 

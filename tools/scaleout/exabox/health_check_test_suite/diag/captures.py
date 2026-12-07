@@ -545,15 +545,20 @@ def _peak_lines(step: str, peaks: dict, pk: dict, lims: dict) -> list[str]:
 
 def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st: dict, args, pset: dict) -> list[str]:
     out, info, named, sag, fails, loaded, refs = [], [], set(st.setdefault("named", [])), {}, {}, {}, {}
+    rec: dict = {"step": step, "trips": {}, "read": [], "unread": {}}  # what the tray_power phase judges from
     feed = step == "busbar"  # the bus-bar stage judges its feeds
     lims = st["run"].get("regs", {})
     for k, a in after.items():
         b = before.get(k) or {}
         sw0, si0, sw1, si1 = b.get("STATUS_WORD"), b.get("STATUS_INPUT"), a["STATUS_WORD"], a["STATUS_INPUT"]
         s = samples.get(k, [])
-        if (u := _unread(a)) and k not in st.setdefault("unread", []):
-            st["unread"].append(k)
-            out.append(_incomplete(k, u, f"at the end of {step}", sw1))
+        if u := _unread(a):
+            rec["unread"][k] = " and ".join(u) + (" (comm fault CML set)" if (sw1 or 0) & CML else "")
+            if k not in st.setdefault("unread", []):
+                st["unread"].append(k)
+                out.append(_incomplete(k, u, f"at the end of {step}", sw1))
+        else:
+            rec["read"].append(k)
         vins = [x * VIN_LSB for x in (b.get("READ_VIN"), a["READ_VIN"]) if x and 6 <= x * VIN_LSB <= 15]
         vins = [v for v, _ in s] + vins
         uv = [n for bit, n in INPUT_BITS.items() if None not in (si0, si1) and si1 & bit and not si0 & bit]
@@ -573,6 +578,8 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
             why.append(f"VIN fell below the UV warn limit {lim} (58h) at least once, depth unknown ({pmin})")
         if wd:
             why.append(f"{'+'.join(wd)} set during {step} ({regs})")
+        if uv or wd:
+            rec["trips"][k] = {"flags": uv + wd}
         if why:
             parts = "; per-part reads: " + ", then ".join(pset[k]) if pset.get(k) else ""
             out.append(fails.setdefault(k, f"HSC FAIL {_where(k)}: {'; '.join(why)}{parts}"))
@@ -635,6 +642,7 @@ def _judge(step: str, before: dict, after: dict, peaks: dict, samples: dict, st:
             + f" (WARN over {SAG_MOHM:.1f}, information over {SAG_INFO_MOHM:.1f})"
         )
     st["named"] = sorted(named)
+    st["hsc_now"] = rec
     st["trip_trays"] = sorted({int(k[0]) for k in fails})
     uvl = [k for k, a in after.items() if (a["STATUS_INPUT"] or 0) & 0x30]
     judged = "UV latched: " + (", ".join(uvl) or "none")
@@ -1161,6 +1169,7 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
                 s["pset"].setdefault(k, []).append(
                     f"{step} ({_hhmm(t0)}-{_hhmm(time.time())}) set {'+'.join(sorted(new))}"
                 )
+                s.setdefault("pstep", {}).setdefault(k, []).append(step)
             if b := _bits(r):
                 set_now.append(f"{k} {'+'.join(sorted(b))}")
             s["last"][k] = {n: r[n] if r[n] is not None else last.get(n) for n in r}
@@ -1185,6 +1194,10 @@ def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> lis
         after = _regs(bmc, ("STATUS_WORD", "STATUS_INPUT", "READ_VIN", "READ_IOUT"))
         before = s["before"] if s else st["run"].get("cleared") or st["run"]["regs"]  # no stage-start: the whole run
         out += _judge(step, before, after, peaks, _vin_rows(d, s["t0"]) if s else {}, st, args, s["pset"] if s else {})
+        rec = st.pop("hsc_now")
+        for k, trip in rec["trips"].items():  # the parts whose reads set the bits, else the stage
+            trip["steps"] = (s or {}).get("pstep", {}).get(k) or [step]
+        st.setdefault("hsc", []).append(rec)
         _trip_dump(bmc, st, d, step, st.pop("trip_trays", []), args)
         if lines := st.pop("peak_lines", []):  # the peak lines for the caller's run log (info, never a finding)
             with suppress(OSError), (d / "peaks.live").open("a", encoding="utf-8") as f:
@@ -1213,6 +1226,15 @@ def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     last = st.get("aer_last") or (st.get("stage") or {}).get("aer")
     st["aer_last"] = now = aer.read_aer(PCI.parents[2])
     return aer.aer_lines(last, now, f"before {step}") if last is not None else []
+
+
+def hsc_record(outdir) -> list[dict]:
+    """What the run's stage ends judged of the tray HSCs, one record per stage end: {step, trips: {"<tray>:<addr>":
+    {flags, steps}}, read: [keys], unread: {key: why}}. [] when the run kept none."""
+    try:
+        return json.loads((Path(outdir) / "captures" / "state.json").read_text()).get("hsc", [])
+    except (OSError, ValueError):
+        return []
 
 
 def run_event(event: str, step: str, status: str, outdir, args, bmc: Bmc | None = None) -> list[str]:

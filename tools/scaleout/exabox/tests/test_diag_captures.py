@@ -357,6 +357,33 @@ class TestHscJudge(unittest.TestCase):
             ],
         )
 
+    def test_stage_ends_keep_what_the_health_check_judges_trays_from(self):
+        self.f.run("stage-start")
+        self.f.set(2, 0x40, 0x79, "40 00")  # OFF
+        self.f.set(4, 0x42, 0x7C, None)  # STATUS_INPUT: no answer
+        self.f.run("stage-end", "busbar")
+        end = captures.hsc_record(self.f.d / "out")
+        self.assertEqual(len(end), 1)
+        self.assertEqual(end[0]["step"], "busbar")
+        self.assertEqual(end[0]["trips"], {"2:0x40": {"flags": ["OFF"], "steps": ["busbar"]}})
+        self.assertEqual(list(end[0]["unread"]), ["4:0x42"])
+        self.assertNotIn("4:0x42", end[0]["read"])
+        self.assertIn("2:0x40", end[0]["read"])
+        self.f.run("stage-end", "C9")  # a stage end of its own: one more record
+        self.assertEqual([r["step"] for r in captures.hsc_record(self.f.d / "out")], ["busbar", "C9"])
+
+    def test_a_trip_is_kept_with_the_part_whose_read_set_it(self):
+        self.f.run("stage-start")
+        self.f.run("before", "part_mix")
+        self.f.set(2, 0x40, 0x79, "40 00")
+        self.f.run("after", "part_mix", "FAIL")
+        self.f.run("stage-end", "busbar")
+        (rec,) = captures.hsc_record(self.f.d / "out")
+        self.assertEqual(rec["trips"]["2:0x40"]["steps"], ["part_mix"])
+
+    def test_no_record_without_a_run(self):
+        self.assertEqual(captures.hsc_record(self.f.d / "nothing"), [])
+
     def test_every_stage_end_logs_each_feed_peak_and_its_warn_and_trip(self):
         self.f.run("stage-start")
         self.f.set(1, 0x40, 0xA6, "b8 0b")  # 3000 x 1/16 = 187.5 A, under the 219 A warn

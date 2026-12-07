@@ -53,6 +53,7 @@ from diag.captures import (  # noqa: E402
     capture_events,
     check_psu_ac,
     check_sel_thermal,
+    hsc_record,
     run_event,
     sel_lines,
 )
@@ -879,7 +880,11 @@ def run_diag(
     power_causes: dict = {}
 
     def _power() -> None:
-        power_causes.update(check_tray_power(power_phase, bmc, power_read.result(), keep))
+        power_causes.update(
+            check_tray_power(
+                power_phase, bmc, power_read.result(), keep, hsc_record(output_dir) if common.CAPTURE else []
+            )
+        )
 
     _guarded(power_phase, "tray_power", WARN, _power)
     _finish(report, power_phase, t0, summary=True, all_skip_stays_skip=True)
