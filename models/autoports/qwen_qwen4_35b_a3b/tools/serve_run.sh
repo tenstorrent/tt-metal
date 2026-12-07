@@ -10,7 +10,7 @@
 # Options: --tests  run the plugin tests/tt smoke suite against the live server
 #          --keep   leave the server running after the probe (YOU must stop it; never leave it idle)
 #          --probe-only  skip the plugin suite (default)
-# Env: SERVED_CHECK=1 (tools/served_check.py); HEARTBEAT_S (60: a metrics line while the server progresses); EVAL_CMD="..." runs an eval in eval_env against the live server ($URL,
+# Env: SERVE_WATCHDOG_S (0: off; > 0: engine-stall watchdog, restarts a stuck server, see watchdog()); SERVED_CHECK=1 (tools/served_check.py); HEARTBEAT_S (60: a metrics line while the server progresses); EVAL_CMD="..." runs an eval in eval_env against the live server ($URL,
 #      $MODEL_NAME exported), output in eval.log, before the server stops
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -105,32 +105,111 @@ SERVER_ARGS=(
 echo "[serve_run] profile=$PROFILE out=$OUT"
 echo "[serve_run] vllm serve ${SERVER_ARGS[*]}" | tee "$OUT/cmd.txt"
 T0=$(date +%s)
-setsid vllm serve "${SERVER_ARGS[@]}" > "$SERVER_LOG" 2>&1 &
-SPID=$!
-stop_server() {
-  # stop only the process group this script started
-  if kill -0 $SPID 2>/dev/null; then
-    kill -INT -- -$SPID 2>/dev/null
-    for i in $(seq 1 60); do kill -0 $SPID 2>/dev/null || break; sleep 1; done
-    kill -KILL -- -$SPID 2>/dev/null
+PIDF=$OUT/server.pid
+start_server() {  # the server's process group leader pid -> $PIDF (the watchdog restarts it with the same args)
+  setsid vllm serve "${SERVER_ARGS[@]}" >> "$SERVER_LOG" 2>&1 &
+  echo $! > "$PIDF"
+}
+kill_server() {  # the process group this script started (vllm serve + EngineCore); 0 once no process of it is left
+  local p; p=$(cat "$PIDF" 2>/dev/null) || return 0
+  if pgrep -g "$p" >/dev/null 2>&1; then
+    kill -INT -- -"$p" 2>/dev/null
+    for i in $(seq 1 ${1:-60}); do pgrep -g "$p" >/dev/null 2>&1 || break; sleep 1; done
+    kill -KILL -- -"$p" 2>/dev/null
+    for i in $(seq 1 30); do pgrep -g "$p" >/dev/null 2>&1 || break; sleep 1; done
   fi
-  wait $SPID 2>/dev/null
+  wait "$p" 2>/dev/null
+  ! pgrep -g "$p" >/dev/null 2>&1
+}
+WDPID=""
+stop_server() {
+  [ -n "$WDPID" ] && { kill "$WDPID" 2>/dev/null; wait "$WDPID" 2>/dev/null; }
+  kill_server 60
   sleep 3
   if lsof -t /dev/tenstorrent/* 2>/dev/null | grep -q .; then echo "[serve_run] WARNING: boards still held:"; lsof /dev/tenstorrent/* 2>/dev/null | grep -v WARNING | head; else echo "[serve_run] boards free"; fi
 }
+wait_healthy() {  # 0 once /health answers; 1 if the server died or HEALTH_TIMEOUT passed
+  local p; p=$(cat "$PIDF")
+  for i in $(seq 1 "$HEALTH_TIMEOUT"); do
+    if ! kill -0 "$p" 2>/dev/null; then echo "[serve_run] server died"; tail -40 "$SERVER_LOG"; return 1; fi
+    if curl -sf "http://localhost:$PORT/health" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+    [ $((i % 60)) = 0 ] && echo "[serve_run] still loading ($i s)"
+  done
+  echo "[serve_run] not healthy after ${HEALTH_TIMEOUT}s"; tail -40 "$SERVER_LOG"; return 1
+}
+start_server
 [ $KEEP = 1 ] || trap stop_server EXIT
 
 echo "[serve_run] waiting healthy (log $SERVER_LOG)"
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-1500}
-ok=0
-for i in $(seq 1 $HEALTH_TIMEOUT); do
-  if ! kill -0 $SPID 2>/dev/null; then echo "[serve_run] server died"; tail -40 "$SERVER_LOG"; exit 1; fi
-  if curl -sf "http://localhost:$PORT/health" >/dev/null 2>&1; then ok=1; break; fi
-  sleep 1
-done
-[ $ok = 1 ] || { echo "[serve_run] not healthy after ${HEALTH_TIMEOUT}s"; tail -40 "$SERVER_LOG"; exit 1; }
+wait_healthy || exit 1
 echo "[serve_run] healthy after $(( $(date +%s) - T0 ))s"
 grep -E "Applied TT_MODEL_CLASS_OVERRIDES|prefix caching|Prefix caching|async|supports_" "$SERVER_LOG" | head -12
+
+# Engine-stall watchdog (SERVE_WATCHDOG_S > 0, qwen4 profile; the decode hang: traced decode stops with no error, see
+# REPORT "Open defect: traced decode hangs"): progress = a new line in the adapter's step log (QWEN4_STEP_LOG: a
+# prefill_start line before every prefill chunk, a line after it, a line per decode step). Stalled = the engine has
+# requests (running + waiting > 0 on /metrics, which the API process still answers when the engine is stuck) and no
+# new step line for SERVE_WATCHDOG_S s (default 300 when on), or for SERVE_WATCHDOG_PREFILL_S (default 3600) when the
+# last line is a prefill_start (a long prefill chunk is progress, not a stall), or the server process is gone. Then:
+# kill the server's process group, tt-smi -r, wait 60 s, start it again with the same args, wait healthy; clients see
+# connection errors meanwhile and must retry. At most SERVE_WATCHDOG_MAX restarts (default 30). One line per event in
+# $OUT/watchdog.log and stdout; a line every 120 s while a long prefill or a restart runs (devjob's HANG_S then only
+# fires if the watchdog itself is stuck).
+watchdog() {
+  local stall=$SERVE_WATCHDOG_S pstall=${SERVE_WATCHDOG_PREFILL_S:-3600} max=${SERVE_WATCHDOG_MAX:-30} poll=${SERVE_WATCHDOG_POLL_S:-10}
+  local sl=$QWEN4_STEP_LOG last_n=-1 last_t=$(date +%s) restarts=0 note_t=0
+  wlog() { echo "[watchdog] $(date -u +%FT%TZ) $*" | tee -a "$OUT/watchdog.log"; }
+  wlog "armed: stall ${stall}s (prefill ${pstall}s), step log $sl, server pid $(cat "$PIDF")"
+  while sleep "$poll"; do
+    local now n p why="" age lim kind work m
+    now=$(date +%s); p=$(cat "$PIDF")
+    n=$(wc -l < "$sl" 2>/dev/null || echo 0)
+    if [ "$n" != "$last_n" ]; then last_n=$n; last_t=$now; continue; fi
+    age=$((now - last_t))
+    kind=$(tail -n 1 "$sl" 2>/dev/null | grep -o '"kind": "[a-z_]*"' | cut -d'"' -f4)
+    lim=$stall; [ "$kind" = prefill_start ] && lim=$pstall
+    if ! kill -0 "$p" 2>/dev/null; then
+      why="server process gone"
+    elif [ $age -ge "$stall" ]; then
+      m=$(curl -sf --max-time 10 "http://localhost:$PORT/metrics")
+      work=$(awk '/^vllm:num_requests_(running|waiting)[{ ]/{s+=$NF} END{printf "%d", s}' <<<"$m")
+      if [ -z "$m" ]; then
+        why="no step for ${age}s and /metrics does not answer"
+      elif [ "$work" -gt 0 ] && [ $age -ge "$lim" ]; then
+        why="no step for ${age}s with $work requests (last step: ${kind:-none})"
+      elif [ "$work" -gt 0 ] && [ $((now - note_t)) -ge 120 ]; then
+        note_t=$now; wlog "prefill in flight for ${age}s (limit ${lim}s), $work requests"
+      elif [ "$work" = 0 ]; then
+        last_t=$now  # idle: no requests, no steps expected
+      fi
+    fi
+    [ -z "$why" ] && continue
+    restarts=$((restarts + 1))
+    wlog "STALL ($why): restart $restarts of $max, step log lines $n, pid $p"
+    if [ $restarts -gt "$max" ]; then wlog "too many restarts: giving up (server left down)"; kill_server 20; return 1; fi
+    # the stuck process's Python stacks for the record (best effort, py-spy if present)
+    command -v py-spy >/dev/null && for q in $(pgrep -g "$p"); do timeout 30 py-spy dump --pid "$q" >> "$OUT/watchdog_stacks_$restarts.txt" 2>&1; done
+    kill_server 20 || wlog "WARNING: processes of group $p survive SIGKILL"
+    wlog "resetting boards (tt-smi -r)"
+    tt-smi -r >> "$OUT/watchdog.log" 2>&1 || wlog "WARNING: tt-smi -r rc=$?"
+    sleep 60
+    echo "===== [watchdog] restart $restarts $(date -u +%FT%TZ) =====" >> "$SERVER_LOG"
+    start_server
+    wlog "server restarted (pid $(cat "$PIDF")), waiting healthy"
+    local t1=$(date +%s)
+    if ! wait_healthy; then
+      wlog "restart $restarts not healthy; next poll retries"; last_t=0; continue
+    fi
+    wlog "healthy again after $(( $(date +%s) - t1 ))s"
+    last_n=$(wc -l < "$sl" 2>/dev/null || echo 0); last_t=$(date +%s)
+  done
+}
+if [ "${SERVE_WATCHDOG_S:-0}" -gt 0 ]; then
+  if [ "$PROFILE" = qwen4 ] && [ -n "${QWEN4_STEP_LOG:-}" ]; then watchdog & WDPID=$!
+  else echo "[serve_run] SERVE_WATCHDOG_S needs the qwen4 profile's step log: watchdog off"; fi
+fi
 
 RC=0
 if [ "$PROFILE" = qwen4 ]; then   # the adapter logs the backend class it built; no PASS from the wrong backend
@@ -190,5 +269,5 @@ if [ -n "${EVAL_CMD:-}" ]; then   # an eval against the live server (eval_env; U
   kill $HBPID 2>/dev/null; wait $HBPID 2>/dev/null
 fi
 echo "[serve_run] steps run in $(( $(date +%s) - T0 ))s total, rc=$RC"
-if [ $KEEP = 1 ]; then echo "[serve_run] --keep: server pid $SPID left running (stop it yourself)"; fi
+if [ $KEEP = 1 ]; then echo "[serve_run] --keep: server pid $(cat "$PIDF") left running (stop it yourself)"; fi
 exit $RC

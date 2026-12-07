@@ -380,6 +380,8 @@ class Qwen4TTForCausalLM:
         ends = torch.as_tensor(prompt_lens).reshape(-1).tolist()
         starts = [0] * len(ends) if start_pos is None else torch.as_tensor(start_pos).reshape(-1).tolist()
         slots = list(range(len(ends))) if empty_slots is None else [int(s) for s in empty_slots]
+        # engine progress for tools/serve_run.sh's stall watchdog: a prefill in flight (may take minutes) vs a stuck step
+        self._log_step(kind="prefill_start", rows=len(ends), tokens=int(sum(e - s for s, e in zip(starts, ends))))
         if self.real:
             return self._prefill_real(tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0,
                                       kw.get("prefill_sampling_mask"))  # fmt: skip
