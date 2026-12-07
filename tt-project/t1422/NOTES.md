@@ -69,3 +69,30 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
 4. `touch R/log/judged-<stage>`. After `all.done`: pass lines against arm 50, the O-vs-S bisect decision
    (`bash chain1422.sh ba ba <plan> - 2` etc. only if it triggers), the VBench block (scoring watch), the answer; `touch R/log/judged-vb` after the VBench read.
 5. `ttp obligation progress o569` every 2 h; `ttp obligation receipt o569` once the table is checked.
+
+## State (01:10 PST 12-07, run 5138: stage srv read and judged)
+- Stage srv (job 454, rendered 00:01-00:09 PST 12-07) is measured, looked at and judged (`R/log/judged-srv`). Notes
+  posted: `ROWS fast-vs-full erosmax s44`, `s42`, `s43`, `ROWS 4s-same-shape erosmax as served`, `CROSS-CHECK
+  fast-vs-full` (against the relayer's cb/b4 rows).
+- F against arm 5, three-seed means (raw export): P1 detail holds (+0.04/+0.27/+0.21 at 8/24/120), P2 flicker misses
+  on fur (+9.7%: s44 +5.4%, s42 -18.8%, s43 +51.1%; sign -14.0%, leaves +2.7%), P3 luma holds, P4 kept_min holds
+  (0.757 against 0.754). Steady seconds per clip: F 6.5-6.8, S 9.9-10.5, 5 11.8 (each arm's s44 clip was its first
+  of the job: S 70.4 s cold, F 8.7 s, 5 13.0 s; never quote the S mean 30.2 s).
+- Look (P5): F's fur is at least as sharp as S and 5 on all seeds; sign text and leaves are still in every arm and
+  F's sign is the steadiest (mean of diff frames 24-96, sign window: F 4.9-5.1, S 5.6-6.2, 5 5.3-5.8). One F-only
+  artifact: the blink near frame 120. Seed 43: half-closed eyes with rainbow colour fringes for about 5 frames
+  (118-122), `R/crops/eyes3x-s43.jpg`; seed 44: faint yellow lids at 124-128, `R/crops/eyesF-s42-s44.jpg` (rows F
+  s42, 5 s42, F s44, 5 s44); seed 42 clean. S and 5 blink clean on all three. The s43 fur-flicker excess is this
+  blink. Fine colour speckle in the fur window is 6-8% higher in F on every seed (p99.5 of |U,V - blur|: F
+  15.9-16.2, S and 5 14.9-15.4), with no spike frame; F's U shift (about -1.2 against -0.3) is not seen as a tint.
+- Cross-check: one pass matches the relayer's `so` rows; F matches `sf` at f8/f24, is 0.10 under at f120 on s44 and
+  s42. Not the export: frame 0 matches at 42.7 dB, later frames 23-37 dB in both recipes (`look1422.py psnr`), so
+  the front-door clips are other realisations; f120 sits in the head turn (120-128).
+- 4 s clips are 107 frames; `noise_sha256` in the clip's json is a list, pass 1 (small) then pass 2 (full).
+- New: `look1422.py` (modes mean, frames, chroma, psnr; run as `fasth3-cpu python_env/bin/python -I`; a batch of
+  sheets takes over 2 minutes, so start it with nohup and read its log).
+- Chain: v1n job 470 was queued at 01:01 PST; `chain1422`, `postwatch1422`, `scorewatch1422` run. `R/log/wake-by`
+  is set to about 03:00 PST.
+- Still open: arm 50 (pass lines against 50 and the look), arm O and the bisect decision, the VBench read, the
+  page clips with arm 50, the follow-up naming the cheapest arm that holds P2/P5 (candidates: arm 5 at 11.8 s, the
+  card's 8+3 two-pass, F with 2 refine steps: none rendered on this request except arm 5).
