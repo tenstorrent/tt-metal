@@ -54,7 +54,7 @@ void validate_compute_kernel_config(const std::optional<ttnn::DeviceComputeKerne
     if (!config.has_value()) {
         return;
     }
-    if (config->fp32_dest_acc_en) {  // precise mode (UnifiedRoutedExpertFfnParams::fp32_dest_acc_en)
+    if (config->fp32_dest_acc_en) {
         TT_FATAL(
             config->math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ||
                 config->math_fidelity == tt::tt_metal::MathFidelity::HiFi4,

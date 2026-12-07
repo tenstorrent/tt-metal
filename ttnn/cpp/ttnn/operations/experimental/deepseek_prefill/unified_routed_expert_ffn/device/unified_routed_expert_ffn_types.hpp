@@ -128,10 +128,9 @@ struct UnifiedRoutedExpertFfnParams {
     // program (part of the cache key).
     bool weights_tile_transposed = false;
 
-    // Precise mode (compute_kernel_config with fp32_dest_acc_en=True, at HiFi2 or HiFi4; set by the prim from the
-    // config): fp32 DEST, fp32 K-loop partials, bf16 tilized x and bf16 intermediates: the bf16-in / fp32-accumulate
-    // numerics of a reference expert. Default: LoFi, bf16 DEST and partials, bf8 x / intermediates. Both change the
-    // compute program (part of the cache key).
+    // Precise mode (compute_kernel_config with fp32_dest_acc_en=True, at HiFi2 or HiFi4): fp32 DEST and K-loop
+    // partials, bf16 tilized x and intermediates. Default: LoFi, bf16 DEST and partials, bf8 x and intermediates.
+    // Both change the compute program (part of the cache key).
     bool fp32_dest_acc_en = false;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
 

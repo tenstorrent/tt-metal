@@ -106,7 +106,9 @@ def test_precise_mode(mesh_device, device_params, activation, use_bias, emb, hid
         tok_of_row[offsets[e] : offsets[e] + count] = torch.randperm(NUM_TOKENS)[:count]
     with torch.no_grad():
         expected = [
-            _reference(x[tok_of_row[offsets[e] : offsets[e] + COUNTS[e]]].float(), weights[e], biases and biases[e], activation)
+            _reference(
+                x[tok_of_row[offsets[e] : offsets[e] + COUNTS[e]]].float(), weights[e], biases and biases[e], activation
+            )
             for e in range(E)
         ]
 
@@ -157,9 +159,8 @@ def test_precise_mode(mesh_device, device_params, activation, use_bias, emb, hid
         )
         return ttnn.to_torch(out, mesh_composer=composer)[:rows].float()
 
-    # (fidelity, fp32 DEST, PCC bar, RMSE / std bar); LoFi with bf16 DEST is the default mode, logged for comparison
-    # (Blackhole: RMSE / std 3.8-4.7 %). HiFi2's own matmul error gives 1.0 % (SwiGLU-OAI) to 1.3 % (SiLU). At HiFi4,
-    # SiLU's LUT sigmoid (fast_silu_glu_sfpu.h) sets the floor: 0.51 % against SwiGLU-OAI's 0.25 %.
+    # (fidelity, fp32 DEST, PCC bar, RMSE / std bar). The default LoFi / bf16 DEST mode is only logged. At HiFi4,
+    # SiLU's LUT sigmoid (fast_silu_glu_sfpu.h) sets the error floor.
     silu = activation == ttnn.RoutedExpertActivation.Silu
     modes = {
         "lofi_bf16_dest": (ttnn.MathFidelity.LoFi, False, None, None),
@@ -183,11 +184,15 @@ def test_precise_mode(mesh_device, device_params, activation, use_bias, emb, hid
 @pytest.mark.parametrize(
     "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
-def test_precise_mode_rejects_lofi(mesh_device, device_params):
-    """fp32 DEST runs at HiFi2 or HiFi4 only."""
+def test_precise_mode_rejects_lofi(mesh_device, device_params, expect_error):
     E, emb, hidden = 1, 256, 256
     table = _uint32(mesh_device, [0])
-    weights = [{k: torch.randn(*s) for k, s in (("gate_proj", (hidden, emb)), ("up_proj", (hidden, emb)), ("down_proj", (emb, hidden)))}]
+    weights = [
+        {
+            k: torch.randn(*s)
+            for k, s in (("gate_proj", (hidden, emb)), ("up_proj", (hidden, emb)), ("down_proj", (emb, hidden)))
+        }
+    ]
     expert = TtRoutedExpert(
         mesh_device=mesh_device,
         experts_per_chip=E,
@@ -202,7 +207,7 @@ def test_precise_mode_rejects_lofi(mesh_device, device_params):
     config = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=True
     )
-    with pytest.raises(RuntimeError, match="HiFi2 or HiFi4"):
+    with expect_error(RuntimeError, "HiFi2 or HiFi4"):
         ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             _rm(mesh_device, torch.randn(32, emb), ttnn.bfloat16),
             _uint32(mesh_device, [0]),

@@ -421,8 +421,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     //   * intermediates (gate/up_intermed, activated) are Bfp8_b: post-activation
     //     per-element values feeding the next matmul, not accumulators, so
     //     1KB/tile (half the bf16 cost) is enough and saves L1.
-    // Precise mode (fp32 DEST) keeps a reference expert's numerics: fp32 partials
-    // and bf16 intermediates.
+    // Precise mode (fp32 DEST) uses Float32 partials and Float16_b intermediates.
     const tt::DataFormat intermed_df = kFp32DestAccEn ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b;
     const tt::DataFormat partials_gu_df = kFp32DestAccEn ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const tt::DataFormat partials_d_df = partials_gu_df;
