@@ -171,6 +171,189 @@ inline void _llk_unpack_tilize_init_(
 }
 
 /**
+ * @brief Unpack and tilize a tile from L1 into SrcA or the dest register, with the unpack to dest handshake of main's math thread.
+ *
+ * Same unpack as @ref _llk_unpack_tilize_ (same arguments, same 8-bit and whole-tile paths), as a plain function: the math thread
+ * takes its MATH_DONE post back itself and, when unpacking 32-bit datums to dest, the unpack waits on UNPACK_TO_DEST
+ * (@ref _llk_unpack_tilize_ with math_risc_ack = true).
+ *
+ * @param base_address: L1 base address of the source tile buffer.
+ * @param tile_index: Column tile index selecting which tile to unpack.
+ * @param unpack_src_format: Source data format of the operand in L1.
+ * @param unpack_dst_format: Destination data format the operand is converted to.
+ * @param face_r_dim: Rows per face.
+ * @param num_faces: Number of faces in the tile, valid values = <2, 4>.
+ * @param narrow_tile: Whether the tile is narrow (single column of faces). Not supported on the 8-bit path.
+ * @note Call @ref _llk_unpack_tilize_init_ before this function, and
+ *       @ref _llk_unpack_tilize_uninit_ after it to restore modified state.
+ * @note The body is a copy of @ref _llk_unpack_tilize_ on purpose: it is defined where main's non-template function was, so its
+ *       out-of-line copy keeps that place in the object (a template instantiation is emitted later).
+ */
+inline void _llk_unpack_tilize_main_(
+    const std::uint32_t base_address,
+    const std::uint32_t tile_index,
+    std::uint32_t unpack_src_format                 = 0,
+    std::uint32_t unpack_dst_format                 = 0,
+    [[maybe_unused]] const std::uint32_t face_r_dim = FACE_R_DIM,
+    const std::uint32_t num_faces                   = 4,
+    const bool narrow_tile                          = false)
+{
+    LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for tilize");
+
+    volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer(); // get pointer to registers for current state ID
+
+    // In case of 32-bit numbers, we have to unpack into dest register
+    // For integers, always unpack to dest. For Float32, only if unpack_dst_format is Float32 (lossless tilize mode)
+    auto unpack_source_format = static_cast<DataFormat>(unpack_src_format);
+    auto unpack_dest_format   = static_cast<DataFormat>(unpack_dst_format);
+
+    const bool unpack_to_dest =
+        (unpack_source_format == DataFormat::UInt32) || (unpack_source_format == DataFormat::Int32) || (unpack_dest_format == DataFormat::Float32);
+
+    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (narrow_tile ? 0 : 1);
+
+    // 8-bit path: 2-context inline UNPACR sequence. AddrMode=0b00010001 advances BOTH
+    // Ch0.Z (L1 input read) and Ch1.Z (SrcA output write) so face N lands in SrcA rows
+    // 16*N..16*N+15 via the Zstride configured by configure_unpack_AB. This relies on
+    // SRCA_SET_SetOvrdWithAddr = 1 (letting OutAddr drive the SrcA row directly, without
+    // SrcRow being added). Contract: the bit is set to 1 by configure_unpack_AB at unpack
+    // init and is the resting state. It is transiently cleared to 0 only by
+    // set_dst_write_addr with a paired restore in unpack_to_dest_tile_done. Because this
+    // path asserts !unpack_to_dest at init, we can never be inside that transient window
+    // on entry -- the bit is guaranteed to be 1. NOTE: future FP8 unpack_to_dest support
+    // would enter with the bit cleared and must either restore it explicitly or use a
+    // different addressing scheme.
+    // The active context selects between REG3_Base_address (cntx0) and REG3_Base_cntx1
+    // _address for both the base-address cfg write and the CFGSHIFTMASK target.
+    //   num_faces==4: 4 UNPACRs (face 3 with SetDvalid) + CFGSHIFTMASK between top and
+    //                 bottom face pairs (Ch1.Z keeps advancing across the CFGSHIFTMASK
+    //                 since it touches REG3 only).
+    //   num_faces==2: 2 UNPACRs (top pair only, face 1 with SetDvalid). No CFGSHIFTMASK.
+    if (IS_8BIT_FORMAT(unpack_src_format))
+    {
+        const std::uint32_t address = base_address + top_face_offset_address;
+        LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
+
+        // Clear Z/W counters on UNP_A for both channels (Ch0 for L1 read, Ch1 for SrcA write)
+        TTI_SETADCZW(0b001, 0, 0, 0, 0, 0b1111);
+
+        // Wait for a free context (up to 2 tiles in flight)
+        wait_for_next_context(2);
+
+        // Write top-face base address to the active context's REG3
+        if (0 == unp_cfg_context)
+        {
+            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+        }
+        else
+        {
+            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        }
+        semaphore_post(semaphore::UNPACK_SYNC);
+
+        // Stall unpacker until pending CFG writes from Trisc have completed
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
+        if (num_faces == 4)
+        {
+            // Face 0: Ch0.Z=0, Ch1.Z=0 -> SrcA rows 0..15
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            // Face 1: Ch0.Z=1, Ch1.Z=1 -> SrcA rows 16..31
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+
+            // Shift the active context's Base_address by SCRATCH_SEC0_val (= bot_face_offset - 2
+            // in 16B words) so face 2/3 read correctly at Z=2/3 on the L1 side. CFGSHIFTMASK's
+            // target is an instruction immediate, so we pick the variant at compile time per context.
+            if (0 == unp_cfg_context)
+            {
+                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
+            }
+            else
+            {
+                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+            }
+            TTI_NOP;
+
+            // Face 2: Ch0.Z=2, Ch1.Z=2 -> SrcA rows 32..47
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            // Face 3: Ch0.Z=3, Ch1.Z=3 -> SrcA rows 48..63. SetDvalid flips the SrcA bank,
+            // handing the full 64-row tile to math.
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        }
+        else // num_faces == 2: top face pair only, no CFGSHIFTMASK
+        {
+            // Face 0: Ch0.Z=0, Ch1.Z=0 -> SrcA rows 0..15
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 0 /*no Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            // Face 1: Ch0.Z=1, Ch1.Z=1 -> SrcA rows 16..31. SetDvalid flips the SrcA bank.
+            TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*Ch0.Z+=1, Ch1.Z+=1*/, 0, 0, 0, 1, 1 /*Set Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        }
+
+        // SrcB DVALID + UNP_ZEROSRC. Required so math's ELWADD branch (dest_acc=Yes,
+        // is_int_fpu_en, or dst==UInt8) sees a zero SrcB; for the MOVA2D branch it's
+        // a no-op handshake but kept uniform across formats.
+        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+
+        // T6::SEMGET for context release
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+
+        // Flip to the other context for the next tile
+        switch_config_context(unp_cfg_context);
+    }
+    else
+    {
+        // Non-8-bit path: whole-tile unpack via BH workaround configuration (x_dim covers full tile).
+        std::uint32_t address = base_address + top_face_offset_address;
+        LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
+
+        // Clear z/w start counters
+        TTI_SETADCZW(0b001, 0, 0, 0, 0, 0b1111);
+
+        // Wait for free context
+        wait_for_next_context(2);
+
+        // Get tile address
+        if (0 == unp_cfg_context)
+        {
+            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+        }
+        else
+        {
+            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        }
+
+        // Trisc::SEMPOST for context acquire
+        semaphore_post(semaphore::UNPACK_SYNC);
+
+        if (unpack_to_dest)
+        {
+            // Unpack to dest
+            set_dst_write_addr(unp_cfg_context, unpack_src_format);
+            wait_for_dest_available_unpack_to_dest_max();
+        }
+
+        // Stall unpacker until pending CFG writes from Trisc have completed
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
+        // Run MOP
+        ckernel::ckernel_template::run();
+
+        if (unpack_to_dest)
+        {
+            // Pair with set_dst_write_addr above (both keyed on unpack_src_format), so the
+            // canonical Z-stride restore matches the value programmed on entry.
+            unpack_to_dest_tile_done(unp_cfg_context, unpack_src_format);
+        }
+
+        // T6::SEMGET for context release, after unpack_to_dest_tile_done's config writes so that
+        // configure_unpack_AB's wait_for_idle also waits for them
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+
+        // Switch unpacker config context
+        switch_config_context(unp_cfg_context);
+    }
+}
+
+/**
  * @brief Unpack and tilize a tile from L1 into SrcA or the dest register.
  *
  * Computes the L1 base address for the selected column tile and unpacks it into SrcA.
@@ -190,7 +373,9 @@ inline void _llk_unpack_tilize_init_(
  * @param narrow_tile: Whether the tile is narrow (single column of faces). Not supported on the 8-bit path.
  * @note Call @ref _llk_unpack_tilize_init_ before this function, and
  *       @ref _llk_unpack_tilize_uninit_ after it to restore modified state.
+ * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (main's handshake); the unpack waits on UNPACK_TO_DEST.
  */
+template <bool math_risc_ack = false>
 inline void _llk_unpack_tilize_(
     const std::uint32_t base_address,
     const std::uint32_t tile_index,
@@ -330,7 +515,14 @@ inline void _llk_unpack_tilize_(
         {
             // Unpack to dest
             set_dst_write_addr(unp_cfg_context, unpack_src_format);
-            wait_for_dest_available();
+            if constexpr (math_risc_ack)
+            {
+                wait_for_dest_available_unpack_to_dest_max();
+            }
+            else
+            {
+                wait_for_dest_available();
+            }
         }
 
         // Stall unpacker until pending CFG writes from Trisc have completed

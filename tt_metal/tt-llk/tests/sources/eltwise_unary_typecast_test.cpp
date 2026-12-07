@@ -48,6 +48,14 @@ static constexpr ckernel::DstSync DST_SYNC             = ckernel::DstSync::SyncH
 static constexpr std::uint32_t MAX_TILES_DEST          = ckernel::get_dest_max_tiles<DST_SYNC, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
 static constexpr ckernel::BroadcastType BROADCAST_TYPE = ckernel::BroadcastType::NONE;
 
+#if defined(ARCH_BLACKHOLE)
+// Production runs main's per-tile handshake in every kernel at this prefix (llk_size_mode.h LLK_U2D_MAIN_HANDSHAKE).
+constexpr bool u2d_main_handshake = true;
+#define TYPECAST_U2D_UNPACK_ARGS , false /*z_stride_per_tile*/, u2d_main_handshake
+#else
+#define TYPECAST_U2D_UNPACK_ARGS
+#endif
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_A.h"
@@ -101,7 +109,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    _llk_unpack_A_<BROADCAST_TYPE, UNPACK_ACC_TO_DEST, reuse_dest_type, unpack_to_dest>(
+                    _llk_unpack_A_<BROADCAST_TYPE, UNPACK_ACC_TO_DEST, reuse_dest_type, unpack_to_dest TYPECAST_U2D_UNPACK_ARGS>(
                         L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
                 }
             }
@@ -121,6 +129,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#if defined(ARCH_BLACKHOLE)
+template <>
+struct u2d_math_risc_ack<is_fp32_dest_acc_en>
+{
+    static constexpr bool value = u2d_main_handshake;
+};
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {

@@ -226,7 +226,18 @@ inline void unpack_chunk(
 // api/compute/transpose.h picks it.
 inline void unpack_transpose_tile(std::uint32_t l1_tile, std::uint32_t src_format, std::uint32_t dst_format)
 {
+#ifdef ARCH_BLACKHOLE
+    // main's handshake, as the isolate mocks, the chunk path and the math thread speak (u2d_math_risc_ack in the math thread)
+    _llk_unpack_A_<
+        BroadcastType::NONE,
+        false /* acc_to_dest */,
+        EltwiseBinaryReuseDestType::NONE,
+        unpack_to_dest,
+        false /* z_stride_per_tile */,
+        true /* math_risc_ack */>(L1_ADDRESS(l1_tile), src_format, dst_format);
+#else
     _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(L1_ADDRESS(l1_tile), src_format, dst_format);
+#endif
     if constexpr (unpack_to_dest)
     {
         _llk_unpack_set_srcb_dummy_valid_();
@@ -240,7 +251,7 @@ inline void top32_perf_unpack_mock()
         // Stand in only for unpack's half of the unpack-to-Dest protocol. Math still
         // executes the same transpose/copy helpers measured by L1_TO_L1.
         (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
+        wait_for_dest_available_unpack_to_dest_max();
         t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
         _llk_unpack_set_srcb_dummy_valid_();
     }
@@ -441,6 +452,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+#if defined(ARCH_BLACKHOLE)
+// main's unpack to dest handshake for the transpose copy: the math RISC takes its MATH_DONE post back itself, as in the drain below
+template <>
+struct u2d_math_risc_ack<is_fp32_dest_acc_en>
+{
+    static constexpr bool value = true;
+};
+#endif
+
 // The consumer's sort directions, named rather than passed as 0/1 like the kernel does.
 static constexpr bool DESCENDING = false;
 static constexpr bool ASCENDING  = true;
@@ -587,7 +607,7 @@ inline void sort_chunk(std::uint32_t dst_tile, bool direction)
 
 inline void top32_perf_math_drain_direct(std::uint32_t dst_tile)
 {
-    math_unpack_to_dest_math_ready();
+    math_unpack_to_dest_math_ready_risc_ack();
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_tile);
     math::math_unpack_to_dest_tile_ready();
 }
