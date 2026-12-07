@@ -617,7 +617,9 @@ The steps below install the harness itself; the LLK trees and the toolchain it b
    ```bash
    pip install -c requirements.txt tt_llk_test_harness-*.whl
    ```
-   The wheel requires what the harness needs (torch, tt-exalens, pytest, pytest-xdist, ...), unpinned. `requirements.txt` is tt-llk's own test environment, the versions the harness is tested with; as constraints (`-c`) it pins what the wheel pulls in and installs nothing else of that environment. It also names the package index the CPU build of torch comes from. `pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ tt-llk-test-harness==0.0.3` on its own works too (what the wheel requires is on PyPI), but takes the newest of every requirement and the default (CUDA) build of torch, which is not what the harness is tested with.
+   The wheel requires what the harness needs (torch, tt-exalens, pytest, pytest-xdist, ...), unpinned. `requirements.txt` is tt-llk's own test environment, the versions the harness is tested with; as constraints (`-c`) it pins what the wheel pulls in and installs nothing else of that environment. It also names the package index the CPU build of torch comes from.
+
+   > **Warning:** do not install in one command with both indexes (`--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/`, or the other way round). pip has no index priority: every requirement of the wheel would be looked up on TestPyPI too, where anyone can register an unclaimed name with a higher version, and `tt-llk-test-harness` itself would be looked up on pypi.org, where the name is not reserved. The two steps above take the harness alone from TestPyPI, by `--no-deps`, and everything else from the indexes of `requirements.txt`.
 
 3. In the suite's rootdir `conftest.py`, load the plugin and state the API the suite was written against:
    ```python
@@ -633,7 +635,7 @@ The steps below install the harness itself; the LLK trees and the toolchain it b
    LLK_HOME=<tree with the LLKs> LLK_SFPI_ROOT=<SFPI root> pytest --compile-consumer .
    ```
 
-To build a wheel from a checkout instead, run `tests/harness_wheel/make_wheel.py --out-dir dist` in tt-llk (it needs only git and the Python standard library); `tests/requirements.txt` is the constraints file to install it with. Such a build is not a release and says so in its version, `X.Y.Z+<commit time>.g<commit>`: it orders after the release `X.Y.Z` and names the commit it was built from (`pip show tt-llk-test-harness`). `tests/harness_wheel/verify_wheel.sh <wheel>` checks a wheel the way the release does.
+To build a wheel from a checkout instead, run `tests/harness_wheel/make_wheel.py --out-dir dist` in tt-llk (it needs only git and the Python standard library); `tests/requirements.txt` is the constraints file to install it with. Such a build is not a release and says so in its version, `X.Y.Z+<commit time>.g<commit>` (with `.dirty` at the end when tracked files had uncommitted changes): it orders after the release `X.Y.Z` and names the commit it was built from (`pip show tt-llk-test-harness`). `tests/harness_wheel/verify_wheel.sh <wheel>` checks a wheel the way the release does.
 
 #### Versions
 
@@ -649,7 +651,7 @@ A release that changes the API version says so in its pull request; a suite pins
 A release is a pull request that raises the number in `VERSION`. When it merges, the **LLK harness release** workflow (`.github/workflows/llk-harness-release.yaml`) builds the wheel of that commit, named by the number alone, verifies it (`verify_wheel.sh`: a new environment with only what the wheel requires, then the `tests/out_of_tree/` fixture on the installed copy for Wormhole and Blackhole) and publishes it to TestPyPI under that version.
 
 - Not every change to the harness is a release. `helpers` changes with the LLKs most days; raise the version when a suite outside this repository needs what changed.
-- A version is published once. The workflow refuses a number that is not greater than every release on TestPyPI, however the run was started, and TestPyPI never replaces a version it has, so a suite that pins a version keeps getting the same bytes.
+- A version is published once. The workflow refuses a number that is not greater than every release on TestPyPI, however the run was started, and TestPyPI never replaces a version it has, so a suite that pins a version keeps getting the same bytes. A pull request that changes `VERSION` is held to the same rule, so a number that cannot be released fails there and not on `main`.
 - A release is public and permanent: a version on TestPyPI cannot be replaced, and its number cannot be used again after it is deleted.
 - What gates a release is the pull request's own checks and the verification above, not the nightly e2e tests on silicon.
 

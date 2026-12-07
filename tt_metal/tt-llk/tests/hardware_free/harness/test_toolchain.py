@@ -264,6 +264,24 @@ def test_installer_does_not_replace_a_directory_that_is_not_sfpi(tmp_path):
     assert (tmp_path / "work/notes.txt").read_text() == "keep me"
 
 
+def test_installer_replaces_what_is_left_of_its_own_default(tmp_path):
+    """``tests/sfpi`` is the installer's own: an interrupted install of it must not need deleting by hand."""
+    (tmp_path / "install_sfpi.sh").symlink_to(LLK_ROOT / "tests/install_sfpi.sh")
+    info = tmp_path / "sfpi-info.sh"
+    # No package hash: the run ends where it would download, past the check of the destination.
+    info.write_text(f'#!/bin/sh\necho "sfpi_version={NEWER} sfpi_hash="\n')
+    info.chmod(0o755)
+    (tmp_path / "sfpi/compiler").mkdir(parents=True)
+    (tmp_path / "sfpi/compiler/half-extracted").write_text("")
+
+    result = subprocess.run(
+        ["bash", "./install_sfpi.sh"], cwd=tmp_path, capture_output=True, text=True
+    )
+
+    assert "not an SFPI install" not in result.stderr
+    assert result.returncode != 0 and "is not available" in result.stderr
+
+
 def test_installer_runs_from_a_checkout_path_with_a_space(tmp_path):
     """``sfpi-info.sh`` reads ``sfpi-version`` through an unquoted ``$0``, as the stand-in here does."""
     tests = tmp_path / "a checkout/tests"

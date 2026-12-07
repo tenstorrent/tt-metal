@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build the wheel of the tt-llk Python test harness.
 
-    tests/harness_wheel/make_wheel.py [--out-dir DIR] [--release [--after VERSION]]
+    tests/harness_wheel/make_wheel.py [--out-dir DIR] [--release] [--after VERSION]
 
 The wheel lets an out-of-tree suite install the harness it attaches to through
 ``tt_llk_harness`` instead of putting a tt-llk checkout on ``sys.path``
@@ -13,7 +13,7 @@ the Python (``PACKAGES``, ``MODULES``), the tt-llk files that Python needs
 or toolchain.
 
 ``--release`` names the wheel by the harness's ``VERSION`` file alone, which is
-what a release publishes. Any other build is ``X.Y.Z+<commit time>.g<commit>``.
+what a release publishes. Any other build is ``X.Y.Z+<commit time>.g<commit>[.dirty]``.
 
 The wheel is written directly (PEP 427: a zip archive with three metadata
 files), uncompressed and from the files git tracks, so building it needs only
@@ -151,7 +151,7 @@ def harness_version_number(llk_root: Path = LLK_ROOT) -> tuple[int, int, int]:
 
 
 class Version(NamedTuple):
-    """The wheel's version: ``X.Y.Z`` for a release, ``X.Y.Z+<commit time>.g<commit>`` for any other build."""
+    """The wheel's version: ``X.Y.Z`` for a release, ``X.Y.Z+<commit time>.g<commit>[.dirty]`` for any other build."""
 
     number: tuple[int, int, int]  # tt_llk_harness/VERSION
     committed: int  # commit time, seconds since the epoch
@@ -282,7 +282,7 @@ def main() -> int:
         "--after",
         metavar="VERSION",
         type=parse_version_number,
-        help="with --release: refuse to build unless the VERSION file is greater than this, the release before it",
+        help="refuse to build unless the VERSION file is greater than this, the newest release there is",
     )
     args = parser.parse_args()
     version = default_version(release=args.release)
