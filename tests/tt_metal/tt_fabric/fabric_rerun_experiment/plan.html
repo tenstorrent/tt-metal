@@ -42,6 +42,38 @@ a{color:var(--acc2)}
 </section>
 
 <section>
+<h2>Status<small>what is done, what is not (2026-12-07)</small></h2>
+<p>Two campaigns, one on hardware so far. The <strong>single-host</strong> one (a four-chip Blackhole QuietBox 2, December 4 and 6) ran the clean close only: all 45 immediate reruns passed with no reset, retrain or validation between. The <strong>two-host</strong> one (two cabled galaxies) has its tooling in the PR (<code>fabric_rerun_campaign.py</code>, <code>dual_host_probe.py</code>, the YAML, the sbatch) and has not run yet; cluster validation (<code>recover-hosts</code>) runs before each group of cells and never between a run and its rerun. The failure endings have run nowhere.</p>
+<div class="tbl"><table>
+<tr><th>hypothesis</th><th>single host (done)</th><th>two hosts (not run)</th></tr>
+<tr><td>H1 links stay trained through every ending</td><td class="ok">holds for the clean close: 16 endpoints up at all 135 checkpoints, retrain / CRC / uncorrected-FEC deltas 0</td><td>pending, cross-host links included</td></tr>
+<tr><td>H2 a clean close leaves every router TERMINATED, eth cores at base FW</td><td class="ok">holds: TERMINATED read on all 16 routers after each exit of the native 2D case</td><td>pending</td></tr>
+<tr><td>H3 after a death the routers are left running; the next open reclaims them</td><td>not run</td><td>pending (E1 E3 E4 E6), expected to fail on main</td></tr>
+<tr><td>H4 startup skew exceeds the 10 s sync window at times</td><td>not run</td><td>pending (V2)</td></tr>
+<tr><td>H5 a raise hangs until the clock; the survivor dies in close; the rerun opens</td><td>not run</td><td>pending (E2), expected to fail</td></tr>
+<tr><td>H6 stale traffic from a dead peer dirties the next session</td><td>not run</td><td>pending (E3 E5)</td></tr>
+<tr><td>H7 nothing survives any ending on either host</td><td class="ok">holds for the clean close: no device holder at any checkpoint</td><td>pending</td></tr>
+<tr><td>H8 repeated cycles do not degrade</td><td class="ok">holds: 50 idle opens (3.25 s on cycle 1, 0.13 s on cycle 50); a 30 min soak then a 0.14 s reopen</td><td>pending (S5, S6)</td></tr>
+<tr><td>H9 a clean close under traffic leaves Ethernet-side residue</td><td class="warn">partly: 128 all-gathers queued at close reopened fine; but TXQ Resends +7.1 M and RXQ Drops +907 M over the 50 idle opens, corrected FEC +140 M in a 10 s idle interval, no payload mismatch: the counters are not flat even idle</td><td>S1 S2 need the close-stress gtest, not built</td></tr>
+<tr><td>H10 a clean close cannot complete under a dead link</td><td>not run</td><td>S11 not built</td></tr>
+</table></div>
+<div class="tbl"><table>
+<tr><th>cell</th><th>single host</th><th>two hosts</th></tr>
+<tr><td>S0 plain clean close</td><td class="ok">10/10</td><td>campaign group S0: W1, W2, W3 x3</td></tr>
+<tr><td>S5 idle open/close loop</td><td class="ok">25 pairs, 50 opens</td><td>group S5, 10 pairs</td></tr>
+<tr><td>S6 soak then close</td><td class="ok">30 min, 9.25 M all-gathers</td><td>group S6, ~25 min traffic</td></tr>
+<tr><td>S7 single-ERISC</td><td class="ok">1/1</td><td>group S7</td></tr>
+<tr><td>S8 bounded waits / dispatch</td><td class="ok">op timeout 30 s: 1/1</td><td>group S8: op timeout on W1, slow dispatch on W3</td></tr>
+<tr><td>S9 1D vs 2D, mux</td><td class="ok">1D mux, 2D mux, native 2D: 3/3</td><td>group S9</td></tr>
+<tr><td>S10 skew at close</td><td>n/a</td><td>per-rank probe timestamps on every W3 cell</td></tr>
+<tr><td>two MPI ranks on one host</td><td class="ok">2 chips per rank 2/2; 1 chip per rank 1/1</td><td>the real thing</td></tr>
+<tr><td>S1 S2 S3 S4 traffic in flight / backpressure / open connection at close</td><td class="warn">queued-at-close only, 1/1</td><td class="bad">not built (the close-stress gtest)</td></tr>
+<tr><td>S11 link down under the close</td><td class="bad">not run</td><td class="bad">not built</td></tr>
+<tr><td>E1 to E6 the endings</td><td class="bad">not run</td><td>groups E4 E1 E3 E5 E6 E2 with <code>--include-failures</code>, expected to fail</td></tr>
+</table></div>
+</section>
+
+<section>
 <h2>What we are testing, and what we expect main to show</h2>
 <p>Reading the code (the trace in <a href="https://claude.ai/artifact/PSPKGV1YrxG92jau8WoEag">what is left</a>, group A): on main the device teardown runs on a clean exit only; on every other ending the ranks die with their routers running and their eth cores in metal firmware. The next open reclaims <strong>local</strong> chips (<code>exit_erisc_kernel</code>, return to base firmware, heartbeat wait, RISC reset, zeroed sender bookkeeping) and then handshakes with the peer host, whose routers that host's own open reclaims on its own clock. Nothing in metal touches link training at any point. So the hypotheses, each with the cell that tests it:</p>
 <div class="tbl"><table>

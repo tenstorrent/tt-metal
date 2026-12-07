@@ -1,0 +1,52 @@
+# The two-host campaign: the clean close under the S stresses, then the endings that expect to fail.
+# Every cell: census, the workload under the cell's ending, census, the same workload clean with no reset, census.
+# Cluster validation (recover-hosts: reset + validation) runs before each group, never inside one.
+mesh: tests/tt_metal/tt_fabric/custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto
+mock_binding: tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_bh_galaxy_experimental/dual_bh_galaxy_experimental_cluster_desc_mapping.yaml
+env:
+  TT_METAL_LOGGER_LEVEL: Info
+
+workloads:
+  W1:  # the CI's dual-galaxy row: control plane, fabric 2D on both meshes, a traffic sanity, clean close
+    command: [./build/test/tt_metal/tt_fabric/fabric_unit_tests, --gtest_filter=MultiHost.BHDualGalaxyFabric2DSanity]
+    rank_success: "[       OK ] MultiHost.BHDualGalaxyFabric2DSanity"
+    pattern: fabric_unit_tests
+  W2:  # sustained cross-host traffic
+    command: [./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric, --test_config, tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_stability_short_running.yaml]
+    rank_success: "All tests completed successfully"
+    require_traffic_count: true
+    pattern: test_tt_fabric
+  W2soak:  # the same traffic for longer (S6)
+    command: [./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric, --test_config, tests/tt_metal/tt_fabric/fabric_rerun_experiment/soak_multi_mesh.yaml]
+    rank_success: "All tests completed successfully"
+    require_traffic_count: true
+    pattern: test_tt_fabric
+  W3:  # the ttnn path: each rank opens its 4x8 mesh, checked all-gathers for {work_seconds}, close; probe events per rank
+    command: [python3, tests/tt_metal/tt_fabric/fabric_rerun_experiment/dual_host_probe.py, --work-seconds, "{work_seconds}"]
+    rank_success: "] exit t="
+    pattern: dual_host_probe.py
+
+cells:
+  # S0: the plain clean close, the baseline
+  - {id: S0-W1, group: S0, workload: W1}
+  - {id: S0-W2, group: S0, workload: W2}
+  - {id: S0-W3, group: S0, workload: W3, repeat: 3}
+  # S5: open/close with no traffic, repeated
+  - {id: S5-idle, group: S5, workload: W3, env: {TT_PROBE_CASE: idle}, repeat: 10}
+  # S7: single-ERISC mode
+  - {id: S7-single-erisc, group: S7, workload: W3, env: {TT_METAL_DISABLE_MULTI_AERISC: "1"}}
+  # S8: bounded dispatch waits; slow dispatch
+  - {id: S8-optimeout, group: S8, workload: W1, env: {TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}}
+  - {id: S8-slow-dispatch, group: S8, workload: W3, env: {TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  # S9: 1D, and 2D with the mux
+  - {id: S9-1d, group: S9, workload: W3, env: {TT_PROBE_FABRIC: FABRIC_1D}}
+  - {id: S9-2d-mux, group: S9, workload: W3, env: {TT_PROBE_MUX: "1"}}
+  # S6: the soak, then close
+  - {id: S6-soak, group: S6, workload: W2soak, wall_s: 2700, job_timeout: 2400}
+  # The endings: expected to fail on main (routers left running); run with --include-failures, after the clean cells.
+  - {id: E4-job-timeout, group: E4, workload: W2, ending: job_timeout, job_timeout: 90, expect: fail}
+  - {id: E1-ctrl-c, group: E1, workload: W3, ending: ctrl_c, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E3-kill-rank, group: E3, workload: W3, ending: kill_rank, host: 1, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E5-kill-daemon, group: E5, workload: W3, ending: kill_daemon, host: 1, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E6-kill-all, group: E6, workload: W3, ending: kill_all, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E2-raise, group: E2, workload: W3, env: {TT_PROBE_FAULT: raise, TT_PROBE_VICTIM: "1"}, work_seconds: 10, job_timeout: 180, wall_s: 400, expect: fail}

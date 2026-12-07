@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=fabric-rerun-campaign
+#SBATCH --nodes=2
+#SBATCH --ntasks-per-node=1
+#SBATCH --exclusive
+#SBATCH --time=08:00:00
+# The two-host campaign (fabric_rerun_campaign.yaml) on the allocated cabled pair, in ring order as allocated.
+# No reset is issued, before or after. FABRIC_CAMPAIGN_ARGS adds driver flags (--cells ..., --include-failures).
+set -uo pipefail
+cd "${TT_METAL_HOME:-$SLURM_SUBMIT_DIR}"
+export TT_METAL_HOME="$PWD"
+export PATH="${TT_METAL_HOME}/build/tools/scaleout:${MPI_HOME:-/opt/openmpi-v5.0.7-ulfm}/bin:$PATH"
+source "${PYTHON_ENV_DIR:?set PYTHON_ENV_DIR to a venv with ttnn deps and tt-exalens}/bin/activate"
+export PYTHONPATH="$PWD/ttnn:$PWD/tools:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export TT_METAL_CACHE="${TT_METAL_CACHE:-/data/rsong/jobs/kernel-cache-fabric-rerun}"; mkdir -p "$TT_METAL_CACHE"
+export TMPDIR=/data/rsong/jobs/tmp; mkdir -p "$TMPDIR"
+for v in $(env | grep -o "^\(OMPI_MCA\|PRTE_MCA\|PMIX_MCA\)[A-Za-z0-9_]*" | sort -u); do unset "$v"; done
+mapfile -t nodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
+[[ ${#nodes[@]} == 2 ]] || { echo "Expected a two-node allocation" >&2; exit 1; }
+E=tests/tt_metal/tt_fabric/fabric_rerun_experiment
+OUT="${FABRIC_RESULTS_DIR:-/data/rsong/jobs/fabric_rerun}/job-$SLURM_JOB_ID"
+echo "hosts ${nodes[*]} out $OUT commit $(git rev-parse --short HEAD) $(date -u +%FT%TZ)"
+srun --nodes=2 --ntasks=2 --ntasks-per-node=1 bash -c 'echo "$(hostname): $(ls /dev/tenstorrent | wc -l) devices; holders: $(fuser /dev/tenstorrent/* 2>/dev/null | tr -s " " | cut -c1-60)"'
+echo "=== W0: intermesh links as the cluster reports them"
+tt-run --mesh-graph-descriptor "$E/../custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto" \
+    --hosts "${nodes[0]},${nodes[1]}" --tcp-interface "${FABRIC_TCP_INTERFACE:-ens5f0np0}" --job-timeout 600 \
+    ./build/test/tt_metal/tt_fabric/test_system_health --gtest_filter=Cluster.ReportIntermeshLinks 2>&1 | tail -40
+echo "=== campaign"
+python "$E/fabric_rerun_campaign.py" "$E/fabric_rerun_campaign.yaml" --validate-command "${FABRIC_VALIDATE_COMMAND:-recover-hosts}" \
+    --hosts "${nodes[0]},${nodes[1]}" --tcp-interface "${FABRIC_TCP_INTERFACE:-ens5f0np0}" \
+    --output "$OUT" ${FABRIC_CAMPAIGN_ARGS:-}
+rc=$?
+echo "=== campaign rc=$rc $(date -u +%FT%TZ)"
+srun --nodes=2 --ntasks=2 --ntasks-per-node=1 bash -c 'echo "$(hostname): holders after: $(fuser /dev/tenstorrent/* 2>/dev/null | tr -s " " | cut -c1-60); procs: $(pgrep -u $USER -a "tt-run-rank|prted|fabric_unit_tests|test_tt_fabric|dual_host_prob[e]" | cut -c1-80 | tr "\n" ";")"'
+exit $rc
