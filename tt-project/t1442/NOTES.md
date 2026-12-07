@@ -223,3 +223,25 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
   (copy both forward). Next wake: unchanged from the 14:00 PST section (looks, `ROWS eros-adapters L3`,
   `touch R/log/judged-cC3`; at the end the one-switch and H rows, `du -sh`, `touch R/log/judged-c`, the final
   verdict and `ttp obligation receipt o569`), plus the one squeue call above.
+
+## State at 14:45 PST 12-07 (run 5332): the flash gate is out, sequencer restarted with its place kept
+
+- Update of 14:40 PST (message id 3833: device work goes on as soon as it is ready): `flash_wait` is removed
+  from `chain1442.sh` (commit 626da3318cc1). Left: one job of this task in blx04's line at a time
+  (`gate1442.sh`), the next submitted the moment the one before ends; the broker orders the line.
+- `seqc1442.sh` `run()` now skips a chain whose state file ends `end completed 0` and whose `.done` holds 0, so
+  a restart does not render a finished arm again (chain cC3's max is 2 jobs; without the skip a restart
+  would have submitted a second L3 job).
+- Stopped (watcher first, then the sequencer) and started again at 14:42 PST in run 5332: rc files
+  `state/runs/5332/seqc1442.rc` and `watchc1442.rc`; `probec1442.sh` reads those (commit aa07bf33045d). The rc
+  files of runs 5315 and 5326 hold the stop code: ignore them. `obl1442` (run 5315) still runs.
+- Arm L3: job 673 ended exit 0 at 14:39 PST, clips of seeds 44, 42, 43 exported. Warm clip seconds from the
+  records (`DD/out/L3/*.json`, `render_s`): 7.854 / 7.931 / 7.959 s (seeds 44 / 42 / 43), forwards about
+  1.88-1.97 s each, decode 1.11-1.13 s. Sigmas 1.0, 0.92308, 0.75, 0.0.
+  Seed 44 looks done in run 5332 (crops `c3-s44-*`, `c3-eyes-move-s44.jpg`): sign text, leaves, fur and eyes
+  of L3 read like L at 4 forwards; no blur or new artifact seen at frames 8, 24, 120 or at the head move
+  (frames 48-64). Seed-44 pulse (`R/pulse/c3-s44-table.txt`): still-area flicker L3 0.176 against L 0.173 and
+  S 0.272; sign 0.211 against L 0.248 and S 0.465; pulse amplitude +0.173 against L +0.134 and S +0.320.
+- Chain cC1 (Ls+Lf) adopted job 682: place 6 in blx04's line at 14:42 PST (behind jobs 676, 678-681).
+- Exabox job 262538 (4 motion-smoothness rows): PENDING at 14:41 PST; `score1442` not started.
+- Sulphur's twin: no clip paths by 14:41 PST.
