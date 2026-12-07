@@ -1575,6 +1575,7 @@ def main() -> None:
         mtp_levels=MTP_LEVELS,
         mtp_decode_levels=MTP_DECODE_LEVELS,
         forward_chunks=FORWARD_CHUNKS,
+        media_max_refs=MEDIA_MAX_REFS,
         weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
         tp_shard_kv=TP_SHARD_KV,
         sp_axis=SP_AXIS,

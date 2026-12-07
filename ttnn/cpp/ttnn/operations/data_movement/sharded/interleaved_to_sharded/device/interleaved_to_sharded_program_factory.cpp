@@ -15,7 +15,7 @@
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 using namespace tt::constants;
@@ -39,7 +39,8 @@ InterleavedToShardedScratch interleaved_to_sharded_row_major_scratch(
     constexpr uint32_t bank_runs_max_page_bytes = 256;
     constexpr uint32_t bank_runs_min_pages_per_bank = 8;
     constexpr uint32_t bank_runs_min_cores = 32;
-    const uint32_t dram_alignment = hal::get_dram_alignment();
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input.device()).dram_alignment();
     const auto& src_buffer = input.mesh_buffer();
     const bool src_is_dram = src_buffer.device_local_config().buffer_type == BufferType::DRAM;
     const uint32_t num_dram_banks = input.device()->allocator()->get_num_banks(BufferType::DRAM);
@@ -64,6 +65,7 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
     Tensor& output_tensor) {
     const auto& input = tensor_args.input_tensor;
     const auto& output = output_tensor;
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
     // Keep explicit bool init to match legacy behavior which forced it true
     bool keep_l1_aligned = true;  // operation_attributes.keep_l1_aligned;
 
@@ -138,7 +140,7 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
             input_unit_size - (tt::round_up(num_units_per_row, input_unit_size) - num_units_per_row);
         // Adjust accordingly to l1 alignment, do it for all archs
         if (keep_l1_aligned) {
-            padded_offset_bytes = tt::align(input_unit_size, hal::get_l1_alignment());
+            padded_offset_bytes = tt::align(input_unit_size, props.node_local_mem_alignment());
         } else {
             padded_offset_bytes = tt::align(input_unit_size, input.mesh_buffer().alignment());
         }
@@ -189,8 +191,8 @@ ttnn::device_operation::ProgramArtifacts InterleavedToShardedProgramFactory::cre
         });
     }
 
-    uint32_t dram_alignment = hal::get_dram_alignment();
-    uint32_t l1_alignment = hal::get_l1_alignment();
+    uint32_t dram_alignment = props.dram_alignment();
+    uint32_t l1_alignment = props.node_local_mem_alignment();
     uint32_t num_trids = interleaved_to_sharded_num_trids;
     const auto scratch = interleaved_to_sharded_row_major_scratch(
         input, input_unit_size, num_units_per_shard_height, shard_strategy, all_cores.num_cores());

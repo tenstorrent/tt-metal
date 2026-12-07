@@ -18,6 +18,8 @@
     pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit
     # Disabled due to issue https://github.com/tenstorrent/tt-metal/issues/41040
     # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
+    # GDN decode on a 1x2 mesh: every device runs its own batch rows.
+    pytest tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py
   skus:
     bh_quietbox_2:
       timeout: 15
@@ -54,6 +56,17 @@
     bh_quietbox_2:
       timeout: 40
   owner_id: U085GDCAZTN # Pavle Josipovic
+  team: ttnn
+  budget_type: sanity
+
+- name: ttnn all_to_all_matmul fast tests (QB2 only)
+  # The post_commit tier: one small accuracy case per direction (forward, q-stem, converse) and the refusals, on one
+  # shared 1x4 ring. The full suite and the perf gates run in the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul).
+  cmd: pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -m post_commit -v --timeout=300
+  skus:
+    bh_quietbox_2:
+      timeout: 5
+  owner_id: U0BCCPS862F # Milan Alimpic
   team: ttnn
   budget_type: sanity
 
