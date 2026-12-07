@@ -41,7 +41,7 @@ message = f"""**Nothing was left to land.** No finished, reviewed fix of FastH3 
 - Every LTX branch (LTX stop, message id 978): those of tenstorrent/tt-metal PR 60209, tenstorrent/tt-metal PR 65293, tenstorrent/tt-metal PR 65294, tenstorrent/tt-metal PR 65295, tenstorrent/tt-metal PR 65339 and tenstorrent/tt-metal PR 66518.
 - The draft PRs to main (tenstorrent/tt-metal PR 66680, tenstorrent/tt-metal PR 66703, tenstorrent/tt-metal PR 66861) were not changed: main needs your own word.
 
-**Not landed: each failed its review or its own rule.** The coordinator decided at 23:35 PST 12-06 that none of these lands.
+**Not landed: each failed its review or its own rule.** The coordinator decided at 23:30 PST 12-06 that none of these lands.
 - task #791, row-parallel to_out (138 lines): its review, task #809, failed.
 - task #900 (31 lines left off), task #901 (336 lines), task #924, task #925, task #926: sparse-ring and VAE-port study, paused by message id 1371, no review pass.
 - task #913, a VAE decode cut: output not bit-identical (PSNR 57.8 dB).
@@ -77,7 +77,7 @@ result = {
         "15 landing records that read dropped although their code is on ltx-rt now read as landed (the four named: "
         "#647 as 48aa8e0d444d, #769 as 006e48b30d37, #1104 as 1e65a37d3ef8, #1327 as 97b1dfc1ca), each checked with "
         "`ttp landed --task`. Class d (Sol on the last forward bd77b126e2a7, every LTX branch) was not touched. The "
-        "coordinator decided at 23:35 PST 12-06 that nothing of class c lands; for the one exception it named, task "
+        "coordinator decided at 23:30 PST 12-06 that nothing of class c lands; for the one exception it named, task "
         "#1405 part B (f1bfedcc79a4), the reason for the 05:15 PST hold still stands (the coordinator's own decision on "
         "unchanged rows; serving sets the prompt key itself, so it is no fix of what is served), so its rows were posted "
         "(ROWS part-b, 23:39 PST) with no commit: the coordinator decides. Notes posted: ROWS landing-inventory 22:47, "
@@ -136,7 +136,7 @@ result = {
     ],
     "context_gaps": [
         "The spec assumed a class b member (#1327's =full switch); task #1369's rows had already failed it on 5 seeds.",
-        "The 23:35 PST update called task #1405 part B 'the one fix of what is served'; sulphur's ltx_server/h3.py sets "
+        "The 23:30 PST update called task #1405 part B 'the one fix of what is served'; sulphur's ltx_server/h3.py sets "
         "MINIMAX_H3_PROMPT_KEYFRAMES on every H3 job with no length in its table, so the tree default changes nothing "
         "served.",
         "The 05:15 PST 12-06 hold on part B was the coordinator's own decision on rows that have not changed; the "

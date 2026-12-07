@@ -42,9 +42,10 @@ See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`
 - Three more refs are class a, not c: ttp/t767 and ttp/t840 (code on ltx-rt as 5cb1f0c2f2ef), ttp/t865-wip (landed
   form 2bf2a954ea51). First table: a 54, c 28. Four class c rows hold fewer lines off ltx-rt than the table said
   (#791 138, #900 31, #901 336, #1039 15). Details: scratch/INVENTORY.md, last sections; scratch/percommit.py.
-- Coordinator's decision 23:35 PST: nothing of class c lands, except task #1405 part B (f1bfedcc79a4) if its hold
+- Coordinator's decision (update of 23:30 PST 12-06): nothing of class c lands, except task #1405 part B (f1bfedcc79a4) if its hold
   no longer stood. It still stands: note ROWS part-b (scratch/note-part-b.txt). No commit, no device job, no push.
-- Nothing landed in this task; no device job ran. The notes branch is on origin since 23:50 PST 12-06 (head
-  39b42930ecfd; two earlier tries failed in the leak scan, whose git fetch of main's tip ran past 180 s).
+- Nothing landed in this task; no device job ran. The notes branch is on origin (39b42930ecfd since
+  23:50 PST, 71956bcaf95d since 23:56 PST 12-06; two earlier tries failed in the leak scan, whose git fetch of
+  main's tip ran past 180 s). A later notes commit is pushed the same way at hand-off.
 - Hand-off written 23:55 PST 12-06 (scratch/mkresult.py makes result.json). Nothing is left to do in this task;
   part B waits for the coordinator's decision.
