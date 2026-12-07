@@ -59,7 +59,11 @@ def ensure_caches(mesh):
         if need or need_head:
             t0 = time.time()
             logger.info(f"Qwen4 caches: building prefill weights in {PW.ROOT} (layers {need}, head {need_head})")
-            PW.build(need, head=need_head, root=PW.ROOT)
+            # served default: the routed experts come from the decode cache's banks (QWEN4_PREFILL_XP_FROM_DECODE=1,
+            # tt/generator.py), so their ~34 GB prefill copy is not built (Prefill skips xp_gu / xp_dn then)
+            from_decode = os.environ.get("QWEN4_PREFILL_XP", "kernel") == "kernel" and os.environ.get(
+                "QWEN4_PREFILL_XP_FROM_DECODE", "1") == "1"
+            PW.build(need, head=need_head, root=PW.ROOT, skip=("xp_gu", "xp_dn") if from_decode else ())
             logger.info(f"Qwen4 caches: prefill weights built in {time.time() - t0:.0f}s")
         # 3. decode weight cache (~40 GB; captured on the open mesh; resumable, fresh layers skipped)
         out = WC.default_dir("v1")

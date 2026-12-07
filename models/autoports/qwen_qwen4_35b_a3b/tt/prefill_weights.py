@@ -173,7 +173,7 @@ def dump_items(items, small, ldir, log=print):
     json.dump(dict(version=VERSION, items=man, prec=PREC), open(os.path.join(ldir, "manifest.json"), "w"), indent=1)
 
 
-def build(layers, head: bool, root: str = ROOT, force: bool = False):
+def build(layers, head: bool, root: str = ROOT, force: bool = False, skip=()):
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 
     ck = Checkpoint()
@@ -185,6 +185,7 @@ def build(layers, head: bool, root: str = ROOT, force: bool = False):
         t0 = time.time()
         W = ck.layer(L, dtype=None)
         items, small = layer_items(W, L)
+        items = [it for it in items if it[0] not in skip]  # skip: items the served path reads elsewhere
         dump_items(items, small, ldir)
         print(f"layer {L} done {time.time() - t0:.0f}s", flush=True)
     if head:
