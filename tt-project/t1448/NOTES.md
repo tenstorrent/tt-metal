@@ -48,26 +48,51 @@ Spec of 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, chained, sulph
   /tmp/h3_1448.txt (removed at 12:38 PST); nothing was written under /home/smarton/sulphur.
 - Slip already reported: job 634 was admitted at 12:17 PST while flash job 632 was still queued.
 
+## State at 13:27 PST 12-07 (run 5310, handed off waiting on the CPU read of the face clips)
+
+- Job 641 ended clean 13:14 PST: the text clip and 20 first+last face clips (S, F, X 2+2, A 3+2, B 4+1, L 3+1 at 0.2
+  on seeds 44/42/43; R one pass of 3 on 44/42) under /home/smarton/fasth3/data/t1448/out/srv (srv-fafl-10-*.yuv, 7.5G).
+- fa-first.png looked at (picture 1 of run 5310): a close-up of a woman's face, pores, freckles, folds beside the mouth.
+  'FACE WINDOWS' appended to the rule file 13:19 PST before any face clip was opened (sha256 a45e8d16eb6a...):
+  cheek 740,405,170,160 (F1, FG); mouth 490,600,330,140 (F2); eyes 370,270,440,110 and wall 1180,420,140,192 (listed).
+  Pass lines on the means of seeds 44 and 42; seed 43 and the three-seed means are listed beside.
+- Device seconds (render_s of each clip, /home/smarton/fasth3/data/t1448/face-seconds.txt): S 16.62/9.74/9.70;
+  F 10.56/6.56/7.53; X 8.09/7.79/7.79; A 8.42/8.50/8.43; B 7.67/7.48/13.89; L 6.66/6.55/6.90; R 7.80/7.81 (seeds
+  44/42/43 in render order 44, 42, then the optional 43s). Two seed-43 clips are slow for a reason outside the arm:
+  F s43's first small forward took 1.75 s (0.80 else: the arm switch after S), B s43's second small forward 7.24 s
+  (0.63 else; no cache miss). By the rule's letter (mean of the clips after the first) B reads 10.69 s: quote it with
+  7.48 (seed 42) and the hedgehog's 7.33 beside. Reconcile (F s42): steps 0.80+0.64+0.63+2.30 = 4.37 (the refine's
+  2.30 holds the 0.31 s upscale) + encoder 0.34 + picture encode 0.28 + audio 0.37 + decode 1.10 = 6.46 of 6.56,
+  0.10 s between stages.
+- CPU read running detached from run 5310: `postface1448.sh` (post1448.sh with the face windows, then the two-seed
+  tables) and `afterface1448.sh` (eye summary, digest, four crop sheets). Folder
+  R=/home/smarton/fasth3/private/fast-vs-full/headturn/face: ROWS-s44-42.txt, ROWS-all-seeds.txt, digest.txt (one
+  line per arm: cheek and mouth /S at 8/24/48/120 with hold/MISS, G, C, wall grain, residue), eyes-s44-42.txt,
+  eyes-all-seeds.txt, sheets/main-s44.jpg, main-s42.jpg (start, S, F, R, X), rest-s44.jpg, rest-s42.jpg (start, S, A,
+  B, L): each 1584 px wide, 3x, eye and mouth corner at frames 24 and 120, cheek at 120, crops follow the feature.
+  Markers R/postface.done, R/afterface.done. Host load was 70 (about 50 s a clip).
+
 ## Next steps, in order
 
-1. Step 4 (one run, at most 2 pictures looked at):
-   a. Hedgehog rows are read and posted (above): do not re-read the table; grep one line if a number is needed.
-   b. Face: check `cat tt-project/t1448/seq-face.done`, `tail -3 tt-project/t1448/face.results`, and the list of
-      face records (`ls /home/smarton/fasth3/data/t1448/out/srv/srv-fafl-*.json`). Look at fa-first.png (1344 px wide:
-      picture 1 of 2). If it is no close-up face with skin texture and mouth lines, say so in the note and change the
-      prompt; else append 'FACE WINDOWS' (cheek, mouth, eyes) to the rule file and record its sha256.
-   c. Run the read step for the face: post1448.sh with the face settings in the environment (see its header):
-      PAT='srv-fafl-10-*' R=/home/smarton/fasth3/private/fast-vs-full/headturn/face
-      FIRST=/home/smarton/fasth3/data/t1448/out/srv/fa-first.png PIC=<the same file>
-      WINS='cheek=x,y,w,h mouth=x,y,w,h' EYES=x,y,w,h HEDGE=0 FLABEL=F GB=<a grain folder under R> REF=- EZOOM=3; grain1448.py has the hedgehog's windows fixed
-      (FUR, SIGN, LEAVES, EYES): give it the cheek window. Detached (`ttp detach`), about 35 s a clip.
-   d. Look at one 3x crops picture (eyes and mouth beside the start picture; picture 2 of 2), then the note
-      `ROWS fast-stream face` (at most 3 parts under 1,100 characters; table path; `du -sh
-      /home/smarton/fasth3/data/t1448`; the gap, reconcile and model-card lines; saturation rows for task 1449).
-   e. Delete the measured lossless frames (each path literal, after looking at the list).
-2. Step 5: an arm that holds on both scenes gets the chained test (driver tokens `...-c1` to `-c4`; for the face the
-   last picture stays fa-last.png) beside F and S, then its keys to sulphur (`ttp note --to sulphur`, ends with
-   [Authored by AI]). None holds: rows only, the coordinator decides.
+1. Step 4, the rest (one run, 2 pictures):
+   a. `cat $R/afterface.done; grep -c FAILED $R/log/post.log; tail -c 300 <run 5310>/afterface1448.log`. A failure:
+      fix and rerun `bash tt-project/t1448/postface1448.sh` (idempotent) detached, then afterface1448.sh.
+   b. Numbers: `sed -n '1,8p' $R/digest.txt | cut -c1-330` (rule rows), then the rest of each line only where needed;
+      `cat $R/eyes-s44-42.txt`. Never print ROWS-*.txt whole.
+   c. Look at sheets/main-s44.jpg and one more (main-s42.jpg, or rest-s44.jpg if a two-pass arm leads); a subagent
+      may look at the other two and answer in under 150 words.
+   d. Note `ROWS fast-stream face` (at most 3 parts under 1,100 characters): per arm cheek, mouth, eyes, grain and
+      spread, wall grain, saturation, seconds; what the crops show; table path; `du -sh
+      /home/smarton/fasth3/data/t1448`; gap line (8.0 s target), reconcile line (above), model card line (the card's
+      recipe is 8 small + learned upscaler + 3 refines with LCM: no arm here is it); saturation rows for task 1449.
+      `ttp obligation progress o569 "<paths>"`.
+   e. Delete the 21 lossless clips (srv-fafl-10-*.yuv and srv-fat-10-f8r3-2p-s44.yuv), each path literal, after `ls`.
+2. Step 5 by the rule: an arm holds on both scenes only with the face lines and the hedgehog's H, K, B, G, C, T. On
+   the hedgehog (job 634) no arm held H: R -15.4 against -14.4, the two-pass arms -19 to -22. So unless the face
+   read changes that picture: rows only, the coordinator decides; `chained` and `sulphur-note` go in
+   `cells_unrunnable` with that reason. If the coordinator orders the chained test anyway: driver tokens
+   `fafl-10-<arm>-s44-c1` to `-c4` (the last picture stays fa-last.png), 12 clips for R, F, S in one job; raise CAP in
+   chain1448.sh first.
 
 ## Facts worth keeping
 
