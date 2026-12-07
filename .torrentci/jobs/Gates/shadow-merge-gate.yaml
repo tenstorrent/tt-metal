@@ -12,6 +12,31 @@ dashboards:
     member-conditions:
       evaluate-on: [pull-request, merge-queue]
     members:
+      # llk-unit-tests: the paths GitHub's per-architecture SKU allowlist selects on.
+      - job: llk-unit-tests-wh-fd-0
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-1
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-2
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-3
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-sd
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-fd-0
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-fd-1
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-sd
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
       # runtime-basic-tests, one card per SKU.
       - job: runtime-basic-n150-asan
         when:
@@ -33,31 +58,6 @@ dashboards:
       - job: check-sweeps-workflow
       - job: check-interleaved-addr-gen-usage
       - job: check-docker-bake-ci
-      # llk-unit-tests: the paths GitHub's per-architecture SKU allowlist selects on.
-      - job: llk-unit-tests-wh-fd-0
-        when:
-          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-wh-fd-1
-        when:
-          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-wh-fd-2
-        when:
-          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-wh-fd-3
-        when:
-          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-wh-sd
-        when:
-          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-bh-fd-0
-        when:
-          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-bh-fd-1
-        when:
-          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
-      - job: llk-unit-tests-bh-sd
-        when:
-          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci]
       # build (Release, Ubuntu 22.04).
       - job: release-build
         when:

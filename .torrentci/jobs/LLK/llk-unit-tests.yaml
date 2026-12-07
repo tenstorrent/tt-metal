@@ -51,6 +51,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
       - name: GTEST_TOTAL_SHARDS
@@ -120,6 +123,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
       - name: GTEST_TOTAL_SHARDS
@@ -189,6 +195,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
       - name: GTEST_TOTAL_SHARDS
@@ -258,6 +267,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
       - name: GTEST_TOTAL_SHARDS
@@ -327,6 +339,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
       - name: GTEST_TOTAL_SHARDS
@@ -396,6 +411,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
       - name: GTEST_TOTAL_SHARDS
@@ -465,6 +483,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
     steps:
@@ -530,6 +551,9 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
+      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      - name: TT_METAL_LLK_ASSERTS
+        value: '1'
       - name: GTEST_OUTPUT
         value: xml:/workspace/generated/test_reports/
     steps:
