@@ -33,3 +33,10 @@
    about 0.84 on the learned upscale) and the one device arm that would copy it, sized in seconds a clip.
    (B): the line 'old Eros softness is the model's own on this evidence' with its limits (one seed, 39 frames, an AI
    look, er_sde has no same-noise device twin).
+
+## Result (17:05 PST 12-06, run 5105)
+Chain rc 0; `post1412.sh` rc 0. Verdict by the rule: (B), the softness is the model's own on this evidence: card on CPU
+1.00 / 1.52 at frames 8 / 24 against b41 1.04 / 1.57 and f24 0.96 / 1.37 (served 1.14 / 1.54, Console 2.45 / 2.13).
+Everything is in /home/smarton/fasth3/private/blur-olderos/cardref/ (table.txt, crops, clips, run/, SHA256SUMS.txt).
+The task is finished: no step is left. The data folder /home/smarton/fasth3/data/t1412 is ledger entry 7582 on blx04
+(ends 12-13 18:00 PST).
