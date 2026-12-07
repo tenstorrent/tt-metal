@@ -1,0 +1,59 @@
+{
+ "used": [
+  {
+   "id": "DS41-526",
+   "how": "the wait this pick targets; traced its cause (CQ 0 order) to the contract and found the early read has no safe form, so no change was made",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-412",
+   "how": "its second-CQ idea checked against the mesh: no second CQ is opened by the spec or by tt-d-gen's runner",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-512",
+   "how": "the chain starts at the read's completion event (mesh_event_wait_handle), so only an earlier completion could move it; none is available",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-526",
+   "evidence": "Its 'Fix: open (read the input's ids on a second CQ)' is not feasible, and the wait is not a serving cost. (1) No second CQ: spec.yaml box.device_params has no num_command_queues; runner_utils.py:113 open_mesh_device has none. (2) A CQ 1 read needs a CQ 0 event recorded at the call, which fires after the previous chunk. (3) prefill_runner.py:458-467 + :324: the blocking metadata read before every forward leaves CQ 0 idle at the call. IV.1_report section 3a's 'also tt-d-gen's pattern' is wrong. DS41-541.",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "whether tt-d-gen's runner pipelines forwards: it does not (blocking metadata read in _socket_next), so b2b walls measure a pattern serving does not run; no entry said so",
+  "core.probe write cannot record a pick that has no safe form to measure (no_gain needs on/off numbers)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no code change; nothing padded or inflated"
+  }
+ ],
+ "cited_only": [
+  "DS41-541"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "EC.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T02:54:37",
+  "head": "805c32507e7",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/EC.1.perf.1.json"
+  ]
+ }
+}

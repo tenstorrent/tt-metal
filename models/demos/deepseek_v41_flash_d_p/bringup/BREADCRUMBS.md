@@ -2091,3 +2091,26 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
     - add `UC.1#test_uc1_host_clamp` to UC.1's gate;
     - add `isolation_reach: [models.demos.deepseek_v41_flash_d_p.tt.engram_host_cpp:build]` (hit at every engram
       load; it pushes the value into the C++ pool / chain-thread hook).
+
+## EC.1 (perf, attempt 1): IDS_READ_EARLY, read a chunk's ids before the device reaches it (IV.1 fix 2): not built
+
+- Expected saving, written before any code: serving 0 ms device and 0 ms host, because the serving call already
+  starts with CQ 0 idle (below). b2b walls: -1.5..-3.5 ms a chunk per IV.1, but only through an unsafe read (below).
+- Read: DS41-526 (the wait), DS41-412 (second-CQ idea for the uploads), DS41-512 / DS41-513 (the chain and its
+  wait), the serving runner (common/prefill/runners/prefill_runner.py, runner_utils.py), the contract doc.
+- Why no change (details in results/EC.1_report.md, DS41-541):
+  - 1 CQ only. Spec device_params (read-only here) and tt-d-gen's `open_mesh_device` set no `num_command_queues`.
+  - A CQ 1 read must wait for a CQ 0 event recorded at the call. In serving, a CQ 0 op writes the input
+    (`inbound_socket_service_sync`). That event fires after the previous chunk, the same time as today's read.
+    Skipping it is correct only because the walls write their inputs before the clock: test traffic only (rule 20 d).
+  - The host does not hold the ids in serving: they arrive through the H2D socket into device DRAM.
+  - Serving: `_socket_next` reads the drained metadata blocking before every forward. CQ 0 is idle at every call, so
+    IDS_READ_ASYNC's read does not wait there (IV.1 synced: host in L1 3.4-5.2 ms vs b2b 23.8-41.1).
+- No device run (rule 22: IV.1's recorded synced / b2b split answers the question). No Setting added, no code
+  touched.
+- Probe record: not written. `core.probe write --verdict no_gain` refuses a record without on/off numbers, and there
+  is no on side to measure. The orchestrator / owner must close the pick.
+- Per-chunk values (rule 20): none touched.
+- For the owner: an early read needs a contract change. Either the runner gets a second CQ and hands the runtime the
+  input write's own completion event, or the runner pipelines forwards. Otherwise the b2b walls overstate serving by
+  the synced prologue (1.8-3.5 ms a chunk).

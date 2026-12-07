@@ -1,0 +1,18 @@
+{
+ "task": "EC.1",
+ "attempt": 1,
+ "key": "f15bc98b506a56b7",
+ "verdict": "no_gain",
+ "evidence": "Overseer 2026-12-07 from the agent's code analysis (results/EC.1_report.md; verified in tt-d-gen jazpur/dsv4-disag prefill_runner._socket_next -> _decode_metadata, a blocking ttnn.to_torch before every forward): serving has one CQ and blocks on the metadata read before each forward, so CQ 0 is idle at every call and the ids read never waits behind a previous chunk; the layer-1 wait of DS41-526 exists only in the b2b walls. Serving's L1 host time is IV.1's synced 3.4-5.2 ms either way: nothing to gain; no code change.",
+ "op": [
+  {
+   "case": "host in layer-1 call, serving pattern (IV.1 synced, single 131072)",
+   "off_ms": 5.0,
+   "on_ms": 5.0
+  }
+ ],
+ "model": [],
+ "tests": [],
+ "written": "2026-12-07T02:55:22",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/EC.1_report.md"
+}
