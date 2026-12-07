@@ -550,7 +550,8 @@ void kernel_main() {
 
 #ifdef ROW_STATS_NORMALIZE
         {
-            // Each channel gets its group's mean (rows [0, per_core_N)) and 1/std (rows [per_core_N, 2 * per_core_N)).
+            // Each channel gets its group's mean in row_stats tiles [0, per_core_N)
+            // and its 1/std in tiles [per_core_N, 2 * per_core_N).
             for (uint32_t stat = 0; stat < 2; ++stat) {
                 const uint32_t stats_dfb_id = stat == 0 ? dfb_ex_global_id : dfb_ex2pe_id;
                 const uint32_t stats_tiles_per_entry = stat == 0 ? stats_tiles_per_group : 1;
