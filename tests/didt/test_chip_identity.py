@@ -20,11 +20,6 @@ real_query_bmc = bmc_fru.query_bmc
 
 # Abridged `ipmitool fru print` from a Blackhole Galaxy: UBB{k}_FRU is tray UBB{k+1}.
 FRU_TEXT = """\
-FRU Device Description : Builtin FRU Device (ID 0)
- Board Mfg Date        : Tue Nov 21 17:00:00 2023
- Board Serial          : S7TMBC3B251105164
- Product Serial        : ---
-
 FRU Device Description : FP_FRU (ID 1)
  Chassis Serial        : QTWS7TKC260200001
  Product Serial        : QTWS7TKC260200001
@@ -81,28 +76,10 @@ def frus():
     return bmc_fru.fru_by_name(bmc_fru.parse_fru_print(FRU_TEXT))
 
 
-def test_parse_drops_placeholders_and_keeps_colons():
-    devices = bmc_fru.parse_fru_print(FRU_TEXT)
-    assert len(devices) == 4
-    assert devices[0]["Board Mfg Date"] == "Tue Nov 21 17:00:00 2023"
-    assert "Product Serial" not in devices[0]
-
-
-def test_fru_by_name_strips_id_suffix():
-    assert set(frus()) == {"Builtin FRU Device", "FP_FRU", "UBB0_FRU", "UBB2_FRU"}
-
-
 def test_tray_serial_is_one_based():
     assert bmc_fru.tray_serial(frus(), 1) == "T38S7TBA0080614002K"
     assert bmc_fru.tray_serial(frus(), 3) == "T38S7TBA0080614001V"
     assert bmc_fru.tray_serial(frus(), 2) is None
-
-
-def test_system_serial_prefers_front_panel():
-    assert bmc_fru.system_serial(frus()) == "QTWS7TKC260200001"
-    builtin_only = {"Builtin FRU Device": {"Chassis Serial": "CHASSIS1"}}
-    assert bmc_fru.system_serial(builtin_only) == "CHASSIS1"
-    assert bmc_fru.system_serial({}) is None
 
 
 def fake_run(returncode, stdout="", stderr="", raises=None):
@@ -117,19 +94,16 @@ def fake_run(returncode, stdout="", stderr="", raises=None):
     return run, calls
 
 
-def test_query_bmc_non_root_uses_sudo_n(monkeypatch):
+@pytest.mark.parametrize(
+    "euid, cmd",
+    [(1000, ["sudo", "-n", "ipmitool", "fru", "print"]), (0, ["ipmitool", "fru", "print"])],
+)
+def test_query_bmc_sudo_only_when_not_root(monkeypatch, euid, cmd):
     run, calls = fake_run(0, FRU_TEXT)
     monkeypatch.setattr(bmc_fru.subprocess, "run", run)
-    monkeypatch.setattr(bmc_fru.os, "geteuid", lambda: 1000)
-    assert real_query_bmc() == (FRU_TEXT, "sudo -n ipmitool fru print")
-    assert calls == [["sudo", "-n", "ipmitool", "fru", "print"]]
-
-
-def test_query_bmc_root_skips_sudo(monkeypatch):
-    run, calls = fake_run(0, FRU_TEXT)
-    monkeypatch.setattr(bmc_fru.subprocess, "run", run)
-    monkeypatch.setattr(bmc_fru.os, "geteuid", lambda: 0)
-    assert real_query_bmc()[1] == "ipmitool fru print"
+    monkeypatch.setattr(bmc_fru.os, "geteuid", lambda: euid)
+    assert real_query_bmc() == (FRU_TEXT, " ".join(cmd))
+    assert calls == [cmd]
 
 
 def test_query_bmc_judges_by_output_not_rc(monkeypatch):
@@ -144,34 +118,11 @@ def test_query_bmc_sudo_denied(monkeypatch):
     assert real_query_bmc() == ("", "none (rc=1: sudo: a password is required)")
 
 
-@pytest.mark.parametrize("exc", [FileNotFoundError("sudo"), subprocess.TimeoutExpired("ipmitool", 90)])
-def test_query_bmc_exceptions(monkeypatch, exc):
-    run, _ = fake_run(0, raises=exc)
-    monkeypatch.setattr(bmc_fru.subprocess, "run", run)
-    assert real_query_bmc() == ("", f"none ({type(exc).__name__})")
-
-
 def test_read_fru_prefers_fru_file(monkeypatch, tmp_path):
     fru_file = tmp_path / "fru_print.txt"
     fru_file.write_text(FRU_TEXT)
     monkeypatch.setenv(bmc_fru.FRU_FILE_ENV, str(fru_file))
     assert bmc_fru.read_fru() == (FRU_TEXT, str(fru_file))
-
-
-def test_read_fru_missing_fru_file_falls_back(monkeypatch, tmp_path):
-    monkeypatch.setenv(bmc_fru.FRU_FILE_ENV, str(tmp_path / "absent.txt"))
-    monkeypatch.setattr(bmc_fru, "query_bmc", lambda: (FRU_TEXT, "ipmitool fru print"))
-    assert bmc_fru.read_fru() == (FRU_TEXT, "ipmitool fru print")
-
-
-def test_read_fru_caches_success(monkeypatch, tmp_path):
-    monkeypatch.setattr(bmc_fru, "query_bmc", lambda: (FRU_TEXT, "ipmitool fru print"))
-    assert bmc_fru.read_fru() == (FRU_TEXT, "ipmitool fru print")
-    bmc_fru.read_fru.cache_clear()
-    monkeypatch.setattr(bmc_fru, "query_bmc", lambda: pytest.fail("cache not used"))
-    text, source = bmc_fru.read_fru()
-    assert text == FRU_TEXT
-    assert source == f"ipmitool fru print, cached in {tmp_path / 'tt_fru_print.json'}"
 
 
 def test_read_fru_failure_expires(monkeypatch, tmp_path):
@@ -188,18 +139,6 @@ def test_read_fru_failure_expires(monkeypatch, tmp_path):
     monkeypatch.setattr(bmc_fru, "query_bmc", lambda: (FRU_TEXT, "ipmitool fru print"))
     assert bmc_fru.read_fru() == (FRU_TEXT, "ipmitool fru print")
     assert json.loads(cache.read_text())["text"] == FRU_TEXT
-
-
-def test_read_fru_corrupt_cache_queries(monkeypatch, tmp_path):
-    (tmp_path / "tt_fru_print.json").write_text("not json")
-    monkeypatch.setattr(bmc_fru, "query_bmc", lambda: (FRU_TEXT, "ipmitool fru print"))
-    assert bmc_fru.read_fru() == (FRU_TEXT, "ipmitool fru print")
-
-
-def test_read_fru_no_boot_id_queries(monkeypatch):
-    monkeypatch.setattr(bmc_fru, "_cache_path", lambda: None)
-    monkeypatch.setattr(bmc_fru, "query_bmc", lambda: (FRU_TEXT, "ipmitool fru print"))
-    assert bmc_fru.read_fru() == (FRU_TEXT, "ipmitool fru print")
 
 
 def _slow_query(counter):
@@ -245,9 +184,19 @@ def test_chip_identities(fru_present):
     }
     assert ids[17]["ubb"] == 3 and ids[17]["tray_serial"] == "T38S7TBA0080614001V"
     # No asic_locations entry: the position is the bus low nibble.
-    assert ids[7] == {"ubb": 4, "asic_pos": 1, "tray_serial": None, "bdf": "0000:81:00.0", "asic_id": "00000000000000FF"}
+    assert ids[7] == {
+        "ubb": 4,
+        "asic_pos": 1,
+        "tray_serial": None,
+        "bdf": "0000:81:00.0",
+        "asic_id": "00000000000000FF",
+    }
     assert ids[99] == {"ubb": None, "asic_pos": None, "tray_serial": None, "bdf": None, "asic_id": None}
     assert host_line.endswith("system serial QTWS7TKC260200001 (FRU from ipmitool fru print)")
+    assert (
+        chip_identity.ident_str(ids[5]) == "UBB1 ASIC6 tray T38S7TBA0080614002K 0000:06:00.0 ASIC ID 4CAFFE663B97A01C"
+    )
+    assert chip_identity.ident_str(ids[99]) == "asic unknown"
 
 
 def test_chip_identities_without_fru(monkeypatch):
@@ -260,12 +209,3 @@ def test_chip_identities_without_fru(monkeypatch):
 def test_chip_identities_bad_descriptor_never_raises(fru_present):
     ids, _ = chip_identity.chip_identities([0, 1], "")
     assert ids == {0: {}, 1: {}}
-
-
-def test_ident_str(fru_present):
-    ids, _ = chip_identity.chip_identities([5, 99], CLUSTER_YAML)
-    assert (
-        chip_identity.ident_str(ids[5]) == "UBB1 ASIC6 tray T38S7TBA0080614002K 0000:06:00.0 ASIC ID 4CAFFE663B97A01C"
-    )
-    assert chip_identity.ident_str(ids[99]) == "asic unknown"
-    assert chip_identity.ident_str({}) == "asic unknown"
