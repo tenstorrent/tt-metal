@@ -38,7 +38,9 @@ GOOD_VIN = 0x0180  # 12.0 V at 0.03125 V/count
 class FakeBmc:
     """The I2C devices behind ``ipmitool raw 0x06 0x52``: each HSC's registers, each
     tray CPLD's VR power-good, and a brick mux with two answering bricks.
-    CLEAR_FAULTS clears the latches unless ``sticky``."""
+    CLEAR_FAULTS clears the latches unless ``sticky``. ``moves`` makes the BMC move the brick mux off a channel
+    right after its select: the first select of each channel when ``moves`` is 1, every select when it is 2.
+    ``stale``: a brick read with the mux off its channel still answers, with zeros."""
 
     def __init__(self):
         good = {0x79: 0x0000, 0x7C: 0x00, 0x88: GOOD_VIN, 0x8C: 0x0100}
@@ -48,6 +50,7 @@ class FakeBmc:
         self.regs.update({(bus, sensors.TRAY_CPLD, sensors.CPLD_VR_PG): 0xFF for bus in sensors.HSC_BUS.values()})
         self.mux, self.sticky, self.cleared, self.calls = 0x00, set(), [], []
         self.refuse = ""  # stderr of a call that fails before reaching the bus
+        self.moves, self.stale, self.moved, self.brick_reads = 0, False, set(), []
 
     def run(self, cmd, **_kw):
         if cmd == ["sudo", "-n", "-l"]:  # raw_argv asks for the sudo list: nothing listed, so lower-case bytes
@@ -61,9 +64,16 @@ class FakeBmc:
         if bus == sensors.BRICK_BUS and addr == sensors.BRICK_MUX:
             if n != 1:
                 self.mux = code[0]
+                if code[0] and (self.moves == 2 or self.moves and code[0] not in self.moved):
+                    self.moved.add(code[0])
+                    self.mux = 1 << 3 if code[0] != 1 << 3 else 1 << 2  # the BMC moved it off our channel
             out = [self.mux] if n == 1 else []
-        elif bus == sensors.BRICK_BUS and self.mux == 1 << 1 and addr in (0xC0, 0xC2):
-            out = {0x20: [0x17], 0x8B: [0x00, 0x18], 0x8C: [0x20, 0xD3]}[code[0]][:n]  # VOUT_MODE, 0x1800, 0xD320
+        elif bus == sensors.BRICK_BUS and addr in (0xC0, 0xC2):
+            self.brick_reads.append((addr, code[0]))
+            if self.mux == 1 << 1:
+                out = {0x20: [0x17], 0x8B: [0x00, 0x18], 0x8C: [0x20, 0xD3]}[code[0]][:n]  # VOUT_MODE, 0x1800, 0xD320
+            elif self.stale and self.mux in (1 << 2, 1 << 3):  # the moved-off mux
+                out = [0] * n
         elif n == 0 and code == [sensors.CLEAR_FAULTS]:
             self.cleared.append((bus, addr))
             if (bus, addr) not in self.sticky:
@@ -116,6 +126,25 @@ class TestTrayPower(SensorCase):
         self.assertEqual(len(before.bricks), 8)
         self.assertAlmostEqual(before.bricks["U3"][0], 12.0)  # mux channel 1 only answers here
         self.assertEqual(before.bricks["U1"], (None, None))
+        self.assertEqual(self.fake.mux, 0x00, "the brick mux is written back")
+
+    def test_bricks_are_read_through_a_mux_the_bmc_moves(self):
+        """The BMC moves the mux between a select and the read: each read selects its channel again, and an answer
+        with the mux off the channel (zeros here) is a miss, not a reading."""
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                self.fake.moves, self.fake.stale, self.fake.moved = 1, stale, set()
+                before = self.power()
+                self.assertAlmostEqual(before.bricks["U3"][0], 12.0)
+                self.assertEqual(before.bricks["U3"][1], sensors.lin11(0xD320))
+                self.assertEqual(before.bricks["U1"], (None, None))
+                self.assertEqual(self.fake.mux, 0x00, "the brick mux is written back")
+
+    def test_a_brick_read_with_the_mux_stuck_off_is_tried_six_times(self):
+        self.fake.moves, self.fake.stale = 2, True
+        before = self.power()
+        self.assertEqual(before.bricks["U3"], (None, None))
+        self.assertEqual(self.fake.brick_reads.count((0xC0, 0x20)), 6 * 4, "6 tries of VOUT_MODE on each channel")
         self.assertEqual(self.fake.mux, 0x00, "the brick mux is written back")
         self.assertTrue(all(c[:3] == ["sudo", "-n", "ipmitool"] for c in self.fake.calls))
         tps, rest, causes = self.judge(before)

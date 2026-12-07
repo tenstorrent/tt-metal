@@ -48,6 +48,7 @@ BRICK_BUS, BRICK_MUX = 0x09, 0xEC
 BRICKS = {f"U{n}": ((n - 1) // 2, 0xC0 if n % 2 else 0xC2) for n in range(1, 9)}
 
 READ_TIMEOUT_S, LOCK_WAIT_S = 5, 10
+BRICK_TRIES = 6  # tries of each brick register read whose mux read-back is not our channel
 
 
 def lin11(x: int) -> float:
@@ -185,6 +186,18 @@ def read_hsc(bmc: Bmc, tray: int, addr: int, lock: bool = True) -> Hsc | None:
     return Hsc(word, inp, None if vin is None else vin * VIN_LSB, None if iout is None else iout * IOUT_LSB)
 
 
+def read_brick(bmc: Bmc, ch: int, addr: int, reg: tuple[int, int]) -> int | None:
+    """One brick register: its channel selected right before the read and the mux read back after it. The BMC can
+    move the mux between the two, so an answer with the mux off our channel is a miss; tried BRICK_TRIES times."""
+    for _ in range(BRICK_TRIES):
+        if bmc.raw(0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x00, 1 << ch, lock=False) is None:
+            continue
+        v = bmc.read(BRICK_BUS, addr, reg, lock=False)
+        if v is not None and bmc.raw(0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x01, lock=False) == [1 << ch]:
+            return v
+    return None
+
+
 def read_bricks(bmc: Bmc) -> dict[str, tuple[float | None, float | None]]:
     """Each brick's VOUT and IOUT, per mux channel under one lock hold, the mux restored; empty without one."""
     out = {}
@@ -194,12 +207,8 @@ def read_bricks(bmc: Bmc) -> dict[str, tuple[float | None, float | None]]:
             if not saved or len(saved) != 1:
                 return out  # no mux answering: no bricks on this box
             try:
-                if bmc.raw(0x06, 0x52, BRICK_BUS, BRICK_MUX, 0x00, 1 << ch, lock=False) is None:
-                    continue
                 for name, addr in ((n, a) for n, (c, a) in BRICKS.items() if c == ch):
-                    mode, vout, iout = (
-                        bmc.read(BRICK_BUS, addr, r, lock=False) for r in (VOUT_MODE, READ_VOUT, READ_IOUT)
-                    )
+                    mode, vout, iout = (read_brick(bmc, ch, addr, r) for r in (VOUT_MODE, READ_VOUT, READ_IOUT))
                     exp = None if mode is None or mode >> 5 else (mode & 31) - (32 if mode & 16 else 0)
                     out[name] = (
                         None if None in (exp, vout) else vout * 2.0**exp,
