@@ -130,7 +130,24 @@ if "batched" not in skip:
                 for i, p in enumerate(prompts)]  # fmt: skip
         batched = [f.result() for f in futs]
     bad = [i for i in range(args.n) if batched[i] != solo[i]]
-    rec("batched_equals_solo", not bad, mismatched=bad, solo0=solo[0][:200], batched0=batched[0][:200])
+    # a plain (not row-invariant) B 1 bucket stack (the generator logs QWEN4_BUCKET_PLAIN_BELOW=k > 1): solo runs on
+    # it, batched on a larger stack; not bitwise by design, a recorded known limit (user decision), not a gate. The
+    # within-stack check below stays a gate
+    import re as _re
+
+    plain = args.server_log and _re.findall(r"QWEN4_BUCKET_PLAIN_BELOW=(\d+)", open(args.server_log, errors="replace").read())
+    (rec_limit if plain and int(plain[-1]) > 1 else rec)("batched_equals_solo", not bad, mismatched=bad,
+                                                         solo0=solo[0][:200], batched0=batched[0][:200])  # fmt: skip
+    # within one stack: the prompts sent at once (admitted in one scheduler step: every row decodes on the same bucket
+    # from its first step), then again in reversed order (other neighbours, other slots): every row equal
+    def at_once(ps):
+        with cf.ThreadPoolExecutor(len(ps)) as ex:
+            return list(ex.map(lambda p: chat(p, args.max_tokens)[0], ps))
+
+    b1 = at_once(prompts)
+    batched2 = list(reversed(at_once(list(reversed(prompts)))))
+    bad2 = [i for i in range(args.n) if batched2[i] != b1[i]]
+    rec("batched_equals_batched_reordered", not bad2, mismatched=bad2)
     again = chat(prompts[0], args.max_tokens)[0]
     rec("solo_repeat_equal", again == solo[0])
 

@@ -621,6 +621,7 @@ class Qwen4Generator:
         rings = st.ple_rings
         xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
         top = self.ds
+        logger.info(f"QWEN4_BUCKET_PLAIN_BELOW={int(os.environ.get('QWEN4_BUCKET_INVARIANT_MIN', '1'))}")
         # QWEN4_BUCKET_KEEP_SYNC=1 (old): the lanes' sync block stays resident, shared by every stack's programs; it broke
         # the B >= 16 stacks' restore (probe_park: B 16 park + restore FAIL with it, OK without). Default: every stack
         # parks its own sync blocks (saved and restored with their counters; far_sync gives a stack built while another
