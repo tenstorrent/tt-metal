@@ -4,9 +4,13 @@
 
 #pragma once
 
+#include <optional>
+
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "conv3d_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -74,9 +78,21 @@ Conv3dL1Budget conv3d_l1_cb_budget(const tt::tt_metal::IDevice* device);
 // what create_descriptor builds.
 Conv3dL1Plan select_l1_plan(const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args);
 
+// The program depends on the attributes, the channel counts, the dtypes, the memory layouts and the grid, not on the
+// input's N, T, H and W: those, and each core's output rectangle, are runtime arguments.
 struct Conv3dProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args, Tensor& tensor_return_value);
+
+    // On a program-cache hit, rewrites every core's runtime arguments for this call: the buffer addresses, the input
+    // size and the output rectangles. The core roles, and with them the multicast arguments, are the cached
+    // program's.
+    static void override_runtime_arguments(
+        tt::tt_metal::Program& program,
+        const Conv3dParams& operation_attributes,
+        const Conv3dInputs& tensor_args,
+        Tensor& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate);
 };
 
 }  // namespace ttnn::experimental::prim

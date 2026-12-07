@@ -1043,3 +1043,121 @@ def test_prepare_conv3d_weights_rejects_zero_alignment(device, expect_error):
         ttnn.experimental.prepare_conv3d_weights(
             weight_tensor=weight, groups=1, C_in_block=32, alignment=0, device=device
         )
+
+
+def _conv3d_halo_pages(x, pad_h, pad_w):
+    """The halo buffer of an interior [N, T, H, W, C] block cut from x = [N, T, H + 2 pad_h, W + 2 pad_w, C]:
+    pages [H-top | H-bot | W-left | W-right], each section ordered by frame (n, t), row, column."""
+    C = x.shape[-1]
+    H = x.shape[2] - 2 * pad_h
+    W = x.shape[3] - 2 * pad_w
+    sections = [
+        x[:, :, :pad_h, pad_w : pad_w + W],
+        x[:, :, pad_h + H :, pad_w : pad_w + W],
+        x[:, :, :, :pad_w],
+        x[:, :, :, pad_w + W :],
+    ]
+    return torch.cat([s.reshape(-1, C) for s in sections])
+
+
+@pytest.mark.parametrize("use_halo", [False, True], ids=["plain", "halo"])
+@pytest.mark.parametrize("use_bias", [True, False], ids=["bias", "no_bias"])
+@pytest.mark.parametrize("c_in_block", [32, 64], ids=["c_in_split", "c_in_whole"])
+def test_conv3d_one_program_for_every_input_size(device, c_in_block, use_bias, use_halo):
+    """One conv3d layer at several input sizes compiles one program: the input's N, T, H and W are runtime
+    arguments. The sizes differ in T, H and W output blocks and in batch, and the first has fewer output blocks
+    than the program has spatial slots. Each output is checked against torch, and a program built for that size
+    alone must give the same bits as the cached one."""
+    C_in, C_out = 64, 64
+    kernel_size, stride, padding = (3, 3, 3), (1, 1, 1), (0, 1, 1)
+    pad_h, pad_w = padding[1], padding[2]
+    sizes = [(1, 3, 4, 8), (1, 3, 10, 36), (2, 5, 6, 20)]  # N, T, H, W
+
+    torch.manual_seed(0)
+    module = nn.Conv3d(C_in, C_out, kernel_size=kernel_size, stride=stride, padding=0, bias=use_bias)
+    config = create_conv3d_config(
+        T_out_block=1,
+        H_out_block=2,
+        W_out_block=4,
+        C_out_block=32,
+        C_in_block=c_in_block,
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+    )
+    kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    tt_weight = ttnn.experimental.prepare_conv3d_weights(
+        weight_tensor=ttnn.from_torch(module.weight.data, dtype=ttnn.bfloat16, pad_value=0),
+        groups=1,
+        C_in_block=c_in_block,
+        alignment=ALIGNMENT,
+        device=device,
+    )
+    # Tiled once here: conv3d tilizes a row-major weight on every call, which is a program of its own.
+    tt_weight = ttnn.to_layout(tt_weight, ttnn.TILE_LAYOUT)
+    tt_bias = (
+        ttnn.from_torch(
+            module.bias.data.reshape(1, -1), device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, pad_value=0
+        )
+        if use_bias
+        else None
+    )
+
+    # x holds the input with its spatial border: zeros without a halo, neighbour data with one.
+    inputs = []
+    for N, T, H, W in sizes:
+        x = torch.randn(N, T, H + 2 * pad_h, W + 2 * pad_w, C_in).bfloat16().float()
+        if not use_halo:
+            x[:, :, :pad_h] = 0
+            x[:, :, H + pad_h :] = 0
+            x[:, :, :, :pad_w] = 0
+            x[:, :, :, W + pad_w :] = 0
+        inputs.append(x)
+
+    def run(x):
+        """The output, and the program-cache entries the conv3d call added."""
+        interior = x[:, :, pad_h:-pad_h, pad_w:-pad_w].contiguous()
+        tt_input = ttnn.from_torch(interior, device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        halo = None
+        if use_halo:
+            halo = ttnn.from_torch(
+                _conv3d_halo_pages(x, pad_h, pad_w), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+        entries = device.num_program_cache_entries()
+        out = ttnn.experimental.conv3d(
+            input_tensor=tt_input,
+            weight_tensor=tt_weight,
+            bias_tensor=tt_bias,
+            device=device,
+            dtype=ttnn.bfloat16,
+            output_channels=C_out,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            padding_mode="zeros",
+            groups=1,
+            config=config,
+            compute_kernel_config=kernel_config,
+            halo_buffer=halo,
+        )
+        growth = device.num_program_cache_entries() - entries
+        return ttnn.to_torch(out).float(), growth
+
+    outputs = []
+    for i, x in enumerate(inputs):
+        out, growth = run(x)
+        assert growth == (1 if i == 0 else 0), f"size {sizes[i]}: program cache grew by {growth}"
+        expected = module(x.permute(0, 4, 1, 2, 3)).permute(0, 2, 3, 4, 1)
+        assert out.shape == expected.shape
+        pcc_passed, pcc_message = check_with_pcc(expected, out, pcc=0.999)
+        logger.info(f"size {sizes[i]}: conv3d vs torch {pcc_message}")
+        assert pcc_passed, pcc_message
+        outputs.append(out)
+
+    for i in range(1, len(inputs)):
+        device.clear_program_cache()
+        assert torch.equal(run(inputs[i])[0], outputs[i]), f"size {sizes[i]}: cached program differs from a fresh one"

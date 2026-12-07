@@ -41,28 +41,24 @@ void kernel_main() {
     constexpr uint32_t cb_matmul_interm_tiled = get_compile_time_arg_val(3);
     constexpr uint32_t cb_reduction_tiled = get_compile_time_arg_val(4);
     constexpr uint32_t cb_worker_ack_back = get_compile_time_arg_val(5);
-    constexpr uint32_t N = get_compile_time_arg_val(6);
-    constexpr uint32_t T_out = get_compile_time_arg_val(7);
-    constexpr uint32_t H_out = get_compile_time_arg_val(8);
-    constexpr uint32_t W_out = get_compile_time_arg_val(9);
-    constexpr uint32_t T_block_size = get_compile_time_arg_val(10);
-    constexpr uint32_t H_block_size = get_compile_time_arg_val(11);
-    constexpr uint32_t W_block_size = get_compile_time_arg_val(12);
-    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(13);
-    constexpr uint32_t matmul_M_t = get_compile_time_arg_val(14);
-    constexpr uint32_t matmul_K_t = get_compile_time_arg_val(15);
-    constexpr uint32_t matmul_N_t = get_compile_time_arg_val(16);
-    constexpr uint32_t num_patches_tile_padded = get_compile_time_arg_val(17);
-    constexpr uint32_t C_out_block_bytes = get_compile_time_arg_val(19);
-    constexpr bool use_bias = get_compile_time_arg_val(20) == 1;
-    constexpr uint32_t semaphore_id = get_compile_time_arg_val(21);
-    constexpr bool enable_streaming_output = get_compile_time_arg_val(22) == 1;
+    constexpr uint32_t T_block_size = get_compile_time_arg_val(6);
+    constexpr uint32_t H_block_size = get_compile_time_arg_val(7);
+    constexpr uint32_t W_block_size = get_compile_time_arg_val(8);
+    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(9);
+    constexpr uint32_t matmul_M_t = get_compile_time_arg_val(10);
+    constexpr uint32_t matmul_K_t = get_compile_time_arg_val(11);
+    constexpr uint32_t matmul_N_t = get_compile_time_arg_val(12);
+    constexpr uint32_t num_patches_tile_padded = get_compile_time_arg_val(13);
+    constexpr uint32_t C_out_block_bytes = get_compile_time_arg_val(15);
+    constexpr bool use_bias = get_compile_time_arg_val(16) == 1;
+    constexpr uint32_t semaphore_id = get_compile_time_arg_val(17);
+    constexpr bool enable_streaming_output = get_compile_time_arg_val(18) == 1;
     // Padded-output mode
     // 0 == compact (page index unchanged).
-    constexpr uint32_t output_pad_h = get_compile_time_arg_val(23);
-    constexpr uint32_t output_pad_w = get_compile_time_arg_val(24);
-    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(25);
-    constexpr bool operand_split = get_compile_time_arg_val(26) == 1;
+    constexpr uint32_t output_pad_h = get_compile_time_arg_val(19);
+    constexpr uint32_t output_pad_w = get_compile_time_arg_val(20);
+    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(21);
+    constexpr bool operand_split = get_compile_time_arg_val(22) == 1;
 
     uint32_t argidx = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
@@ -79,6 +75,10 @@ void kernel_main() {
     const uint32_t h_out_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
+    const uint32_t N = get_arg_val<uint32_t>(argidx++);
+    const uint32_t T_out = get_arg_val<uint32_t>(argidx++);
+    const uint32_t H_out = get_arg_val<uint32_t>(argidx++);
+    const uint32_t W_out = get_arg_val<uint32_t>(argidx++);
     const uint32_t is_reducer = get_arg_val<uint32_t>(argidx++);
     const uint32_t num_workers = get_arg_val<uint32_t>(argidx++);
 
@@ -97,7 +97,7 @@ void kernel_main() {
     experimental::CB cb_reduction(cb_reduction_tiled);
     experimental::CB cb_ack(cb_worker_ack_back);
     Semaphore<> sem(semaphore_id);
-    constexpr auto out_args = TensorAccessorArgs<27>();
+    constexpr auto out_args = TensorAccessorArgs<23>();
     constexpr auto weight_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
     constexpr auto weight_lo_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
@@ -130,9 +130,9 @@ void kernel_main() {
     constexpr uint32_t weight_tiles = matmul_K_t * matmul_N_t;
     constexpr uint32_t weight_bytes = weight_tiles * tile_bytes;
     constexpr uint32_t C_out_t = C_out_num_blocks * matmul_N_t;
-    constexpr uint32_t H_out_p = H_out + 2 * output_pad_h;
-    constexpr uint32_t W_out_p = W_out + 2 * output_pad_w;
-    constexpr uint32_t T_out_H_out_W_out = T_out * H_out_p * W_out_p;
+    const uint32_t H_out_p = H_out + 2 * output_pad_h;
+    const uint32_t W_out_p = W_out + 2 * output_pad_w;
+    const uint32_t T_out_H_out_W_out = T_out * H_out_p * W_out_p;
 
     uint32_t weight_round = 0;
     // Process each batch element

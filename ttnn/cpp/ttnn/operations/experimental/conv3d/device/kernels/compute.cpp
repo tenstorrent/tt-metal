@@ -436,43 +436,39 @@ void kernel_main() {
     constexpr uint32_t cb_matmul_result_rm = get_compile_time_arg_val(5);
     constexpr uint32_t cb_reduction_tiled = get_compile_time_arg_val(6);
     constexpr uint32_t cb_worker_ack_back = get_compile_time_arg_val(7);
-    constexpr uint32_t N = get_compile_time_arg_val(8);
 
-    constexpr uint32_t num_patches = get_compile_time_arg_val(9);
-    constexpr uint32_t matmul_M_t = get_compile_time_arg_val(10);
-    constexpr uint32_t matmul_K_t = get_compile_time_arg_val(11);
-    constexpr uint32_t matmul_N_t = get_compile_time_arg_val(12);
+    constexpr uint32_t num_patches = get_compile_time_arg_val(8);
+    constexpr uint32_t matmul_M_t = get_compile_time_arg_val(9);
+    constexpr uint32_t matmul_K_t = get_compile_time_arg_val(10);
+    constexpr uint32_t matmul_N_t = get_compile_time_arg_val(11);
 
-    constexpr bool use_bias = get_compile_time_arg_val(13) == 1;
-    constexpr uint32_t T_out = get_compile_time_arg_val(14);
-    constexpr uint32_t H_out = get_compile_time_arg_val(15);
-    constexpr uint32_t W_out = get_compile_time_arg_val(16);
-    constexpr uint32_t T_block_size = get_compile_time_arg_val(17);
-    constexpr uint32_t H_block_size = get_compile_time_arg_val(18);
-    constexpr uint32_t W_block_size = get_compile_time_arg_val(19);
-    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(20);
+    constexpr bool use_bias = get_compile_time_arg_val(12) == 1;
+    constexpr uint32_t T_block_size = get_compile_time_arg_val(13);
+    constexpr uint32_t H_block_size = get_compile_time_arg_val(14);
+    constexpr uint32_t W_block_size = get_compile_time_arg_val(15);
+    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(16);
 
     // matmul parameters
-    constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(21);
-    constexpr uint32_t in1_num_subblocks = get_compile_time_arg_val(22);
-    constexpr uint32_t in0_block_w = get_compile_time_arg_val(23);
-    constexpr uint32_t subblock_h = get_compile_time_arg_val(24);
-    constexpr uint32_t subblock_w = get_compile_time_arg_val(25);
+    constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(17);
+    constexpr uint32_t in1_num_subblocks = get_compile_time_arg_val(18);
+    constexpr uint32_t in0_block_w = get_compile_time_arg_val(19);
+    constexpr uint32_t subblock_h = get_compile_time_arg_val(20);
+    constexpr uint32_t subblock_w = get_compile_time_arg_val(21);
 
-    constexpr uint32_t semaphore_id = get_compile_time_arg_val(26);
+    constexpr uint32_t semaphore_id = get_compile_time_arg_val(22);
     // fp32-FORMAT partial CBs (multi-C_in-block with fp32 dest): format reconfigs required around
     // the interm reads even when the data dtype is bf16.
-    constexpr bool use_fp32_partials = get_compile_time_arg_val(27) == 1;
+    constexpr bool use_fp32_partials = get_compile_time_arg_val(23) == 1;
     // Stream final single-tile C_out rows through bias/untilize when the writer can overlap the compute tail.
-    constexpr bool enable_streaming_output = get_compile_time_arg_val(28) == 1;
+    constexpr bool enable_streaming_output = get_compile_time_arg_val(24) == 1;
     // fp32 running-partial accumulator for the exact reduction; 32 (invalid) when unused.
-    constexpr uint32_t cb_reduction_acc_tiled = get_compile_time_arg_val(29);
+    constexpr uint32_t cb_reduction_acc_tiled = get_compile_time_arg_val(25);
     // fp32-exact output path: SFPU reduction/bias + UnpackToDestFp32 CB reads (fp32 dtype + fp32 dest).
-    constexpr bool use_fp32_exact = get_compile_time_arg_val(30) == 1;
-    constexpr uint32_t cb_x_hi_tiled = get_compile_time_arg_val(31);
-    constexpr uint32_t cb_x_lo_tiled = get_compile_time_arg_val(32);
-    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(33);
-    constexpr bool operand_split = get_compile_time_arg_val(34) == 1;
+    constexpr bool use_fp32_exact = get_compile_time_arg_val(26) == 1;
+    constexpr uint32_t cb_x_hi_tiled = get_compile_time_arg_val(27);
+    constexpr uint32_t cb_x_lo_tiled = get_compile_time_arg_val(28);
+    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(29);
+    constexpr bool operand_split = get_compile_time_arg_val(30) == 1;
     constexpr uint32_t cb_matmul_in0 = operand_split ? cb_x_hi_tiled : cb_vol2col_tiled;
 
     constexpr uint32_t weight_tiles = matmul_K_t * matmul_N_t;
@@ -508,6 +504,7 @@ void kernel_main() {
     const uint32_t h_out_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
+    const uint32_t N = get_arg_val<uint32_t>(argidx++);
     const uint32_t is_reducer = get_arg_val<uint32_t>(argidx++);
     const uint32_t num_workers = get_arg_val<uint32_t>(argidx++);
 
@@ -684,9 +681,12 @@ void kernel_main() {
                         }
                     }
                 }
-                // Free space for next block of weights
+                // Free space for next block of weights. The wait covers a core whose output range is empty
+                // for this call: it still receives every weight block, but never waited on it above.
+                cb_weight_tiled_cb.wait_front(weight_tiles);
                 cb_weight_tiled_cb.pop_front(weight_tiles);
                 if constexpr (operand_split) {
+                    cb_weight_lo_tiled_cb.wait_front(weight_tiles);
                     cb_weight_lo_tiled_cb.pop_front(weight_tiles);
                 }
                 if constexpr (use_bias) {

@@ -337,6 +337,51 @@ void Conv3dDeviceOperation::validate_on_program_cache_miss(
     select_l1_plan(args, tensor_args);
 }
 
+namespace {
+// The spec of a row-major tensor whose pages are rows of channels, without the outer dims: what an interleaved
+// tensor accessor and the page-size derived quantities see.
+ttsl::hash::hash_t hash_spec_without_outer_dims(const tt::tt_metal::TensorSpec& spec) {
+    const auto& layout = spec.tensor_layout();
+    auto h = ttsl::hash::hash_objects_with_default_seed(
+        layout.get_data_type(),
+        layout.get_page_config(),
+        layout.get_memory_config(),
+        spec.logical_shape().rank(),
+        spec.logical_shape()[-1],
+        spec.padded_shape()[-1]);
+    for (const uint32_t a : layout.get_alignment().view()) {
+        h = ttsl::hash::hash_objects(h, a);
+    }
+    return h;
+}
+
+std::optional<tt::tt_metal::TensorSpec> spec_of(const std::optional<const Tensor>& tensor) {
+    return tensor.has_value() ? std::make_optional(tensor->tensor_spec()) : std::nullopt;
+}
+}  // namespace
+
+ttsl::hash::hash_t Conv3dDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    // A sharded accessor takes the tensor shape in pages as compile-time arguments, so a sharded input, halo or
+    // output keeps the full shape in the key.
+    const bool any_sharded =
+        tensor_args.input_tensor.memory_config().is_sharded() || args.output_mem_config.is_sharded() ||
+        (tensor_args.halo_buffer.has_value() && tensor_args.halo_buffer->memory_config().is_sharded());
+    if (any_sharded) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<Conv3dDeviceOperation>, args, tensor_args);
+    }
+    const auto& halo = tensor_args.halo_buffer;
+    return tt::tt_metal::operation::hash_operation<Conv3dDeviceOperation>(
+        args,
+        hash_spec_without_outer_dims(tensor_args.input_tensor.tensor_spec()),
+        tensor_args.weight_tensor.tensor_spec(),
+        spec_of(tensor_args.bias_tensor),
+        halo.has_value() ? std::make_optional(hash_spec_without_outer_dims(halo->tensor_spec())) : std::nullopt,
+        spec_of(tensor_args.pad_offset_tensor),
+        spec_of(tensor_args.weight_lo_tensor));
+}
+
 tt::tt_metal::TensorSpec Conv3dDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor_a = tensor_args.input_tensor;

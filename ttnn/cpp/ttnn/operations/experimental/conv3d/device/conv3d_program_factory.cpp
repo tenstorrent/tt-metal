@@ -18,6 +18,7 @@
 #include <array>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <hostdevcommon/common_values.hpp>
 
 namespace ttnn::experimental::prim {
@@ -252,6 +253,284 @@ Conv3dL1Plan select_l1_plan(const Conv3dParams& operation_attributes, const Conv
         derive_cb_geometry(operation_attributes, tensor_args), conv3d_l1_cb_budget(tensor_args.input_tensor.device()));
 }
 
+namespace {
+
+// A core's place in the program. Every member owns one (c_in, c_out) weight group and one spatial slot in it, for
+// every input size; which output rectangle the slot covers is decided per call.
+struct Conv3dCoreRole {
+    bool member = false;
+    uint32_t c_in_idx = 0;
+    uint32_t c_out_idx = 0;
+    uint32_t slot = 0;
+    uint32_t reduction_group_id = 0;  // c_out_idx * spatial_slots + slot; its members differ in c_in_idx only
+};
+
+// The per-core work layout of a conv3d program. It follows from the attributes, the channel counts and the grid,
+// never from the input's spatial size, so a cached program and a call at any size agree on it.
+struct Conv3dPlacement {
+    CoreCoord grid_size;
+    uint32_t num_cores = 0;
+    std::vector<CoreCoord> cores;  // row-major over the grid; core ids index this
+    uint32_t C_in_num_blocks = 0;
+    uint32_t C_out_num_blocks = 0;
+    uint32_t c_in_parallel_factor = 0;
+    uint32_t c_out_parallel_factor = 0;
+    uint32_t c_in_per_core = 0;
+    uint32_t c_out_per_core = 0;
+    uint32_t spatial_slots = 0;  // spatial work slots per (c_in, c_out) group
+    uint32_t num_groups = 0;
+    uint32_t rows_per_group = 0;
+    bool share_weights = false;
+    bool place_in_rectangles = false;
+    std::vector<Conv3dCoreRole> roles;  // by core id
+    // Per reduction group: the reducer (c_in_idx 0) and the workers, physical NoC coordinates.
+    std::vector<uint32_t> reducer_xs, reducer_ys;
+    std::vector<std::vector<uint32_t>> worker_xs, worker_ys;
+};
+
+Conv3dPlacement conv3d_placement(const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args) {
+    const auto& config = operation_attributes.config;
+    const auto& input_tensor = tensor_args.input_tensor;
+    auto* device = input_tensor.device();
+    Conv3dPlacement p;
+    p.grid_size = config.compute_with_storage_grid_size;
+    const auto core_grid = CoreRange({0, 0}, {p.grid_size.x - 1, p.grid_size.y - 1});
+    p.num_cores = core_grid.size();
+    p.cores = corerange_to_cores(core_grid, p.num_cores, true);
+
+    const uint32_t C_in = input_tensor.logical_shape()[4];
+    const uint32_t padded_C_out = tt::round_up(operation_attributes.output_channels, tt::constants::TILE_WIDTH);
+    const uint32_t C_out_block = config.C_out_block > 0 ? config.C_out_block : padded_C_out;
+    const uint32_t C_in_block = config.C_in_block > 0 ? config.C_in_block : C_in;
+    p.C_in_num_blocks = tt::div_up(C_in, C_in_block);
+    p.C_out_num_blocks = tt::div_up(padded_C_out, C_out_block);
+
+    // C_in is the outermost parallel dimension, then C_out; the cores left per output channel block are the
+    // spatial slots, all of them members whatever the size of a call.
+    p.c_in_parallel_factor = std::min(p.C_in_num_blocks, p.num_cores);
+    const uint32_t cores_per_output = std::max(1u, p.num_cores / p.c_in_parallel_factor);
+    p.c_out_parallel_factor = std::min(p.C_out_num_blocks, cores_per_output);
+    p.spatial_slots = cores_per_output / p.c_out_parallel_factor;
+    TT_FATAL(
+        p.c_in_parallel_factor * p.c_out_parallel_factor * p.spatial_slots <= p.num_cores,
+        "Parallelism must not exceed number of cores. Got {}, expected at most {}.",
+        p.c_in_parallel_factor * p.c_out_parallel_factor * p.spatial_slots,
+        p.num_cores);
+
+    p.c_in_per_core = tt::div_up(p.C_in_num_blocks, p.c_in_parallel_factor);
+    // When c_in_per_core > 1, a single core processes multiple C_in blocks sequentially.
+    // The writer overwrites (not accumulates) each block's output at the same DRAM address,
+    // and the bias is re-added on each iteration. Until the kernel supports accumulation
+    // across C_in blocks on a single core, restrict to 1 block per core.
+    TT_FATAL(
+        p.c_in_per_core == 1,
+        "Each core must handle exactly 1 C_in block, but got c_in_per_core={}. "
+        "C_in_num_blocks={}, c_in_parallel_factor={}, num_cores={}",
+        p.c_in_per_core,
+        p.C_in_num_blocks,
+        p.c_in_parallel_factor,
+        p.num_cores);
+    p.c_out_per_core = tt::div_up(p.C_out_num_blocks, p.c_out_parallel_factor);
+
+    // Weight groups have the same (C_in, C_out) slice. Prefer one full-width row strip per group when all strips
+    // fit; otherwise pack the members consecutively in row-major order.
+    p.num_groups = p.c_in_parallel_factor * p.c_out_parallel_factor;
+    p.share_weights = p.spatial_slots > 1 && !config.enable_fp32_operand_split;
+    p.rows_per_group = tt::div_up(p.spatial_slots, (uint32_t)p.grid_size.x);
+    p.place_in_rectangles = p.share_weights && (uint64_t)p.num_groups * p.rows_per_group <= p.grid_size.y;
+
+    // Members in C_in -> C_out -> slot order. A (c_in, c_out) pair whose C_out range is empty has no members.
+    p.roles.resize(p.num_cores);
+    uint32_t next_compact_core = 0;
+    std::vector<uint32_t> group_member_count(p.num_groups, 0);
+    for (uint32_t c_in_idx = 0; c_in_idx < p.c_in_parallel_factor; ++c_in_idx) {
+        for (uint32_t c_out_idx = 0; c_out_idx < p.c_out_parallel_factor; ++c_out_idx) {
+            const bool has_c_in = c_in_idx * p.c_in_per_core < p.C_in_num_blocks;
+            const bool has_c_out = c_out_idx * p.c_out_per_core < p.C_out_num_blocks;
+            if (!has_c_in || !has_c_out) {
+                continue;
+            }
+            const uint32_t gid = c_in_idx * p.c_out_parallel_factor + c_out_idx;
+            for (uint32_t slot = 0; slot < p.spatial_slots; ++slot) {
+                // Row strips stack along Y in group order and members fill their strip row-major, so reduction
+                // partners (same slot, other c_in strip) stay vertically aligned.
+                const uint32_t core_id =
+                    p.place_in_rectangles ? (gid * p.rows_per_group * p.grid_size.x) + slot : next_compact_core++;
+                p.roles[core_id] = Conv3dCoreRole{
+                    .member = true,
+                    .c_in_idx = c_in_idx,
+                    .c_out_idx = c_out_idx,
+                    .slot = slot,
+                    .reduction_group_id = (c_out_idx * p.spatial_slots) + slot};
+                group_member_count[gid]++;
+            }
+        }
+    }
+    if (p.place_in_rectangles) {
+        for (uint32_t count : group_member_count) {
+            TT_FATAL(count == p.spatial_slots, "Conv3D weight-sharing groups must have equal membership");
+        }
+    }
+
+    const uint32_t num_reduction_groups = p.c_out_parallel_factor * p.spatial_slots;
+    p.reducer_xs.assign(num_reduction_groups, 0);
+    p.reducer_ys.assign(num_reduction_groups, 0);
+    p.worker_xs.assign(num_reduction_groups, {});
+    p.worker_ys.assign(num_reduction_groups, {});
+    for (uint32_t core_id = 0; core_id < p.num_cores; ++core_id) {
+        const auto& role = p.roles[core_id];
+        if (!role.member) {
+            continue;
+        }
+        const auto physical = device->worker_core_from_logical_core(p.cores[core_id]);
+        if (role.c_in_idx == 0) {
+            p.reducer_xs[role.reduction_group_id] = (uint32_t)physical.x;
+            p.reducer_ys[role.reduction_group_id] = (uint32_t)physical.y;
+        } else {
+            p.worker_xs[role.reduction_group_id].push_back((uint32_t)physical.x);
+            p.worker_ys[role.reduction_group_id].push_back((uint32_t)physical.y);
+        }
+    }
+    return p;
+}
+
+struct Conv3dOutputRange {
+    uint32_t t_start = 0, t_end = 0;
+    uint32_t h_start = 0, h_end = 0;
+    uint32_t w_start = 0, w_end = 0;
+};
+
+// The output rectangle of each spatial slot for this call's output size. The T x H x W block grid is split over the
+// slots T first, then H, then W, in ceiling-sized chunks; the non-empty rectangles go to the first slots in order and
+// the remaining slots get an empty one.
+std::vector<Conv3dOutputRange> conv3d_slot_ranges(
+    const Conv3dPlacement& p, const Conv3dConfig& config, uint32_t T_out, uint32_t H_out, uint32_t W_out) {
+    const uint32_t T_out_blocks = tt::div_up(T_out, config.T_out_block);
+    const uint32_t H_out_blocks = tt::div_up(H_out, config.H_out_block);
+    const uint32_t W_out_blocks = tt::div_up(W_out, config.W_out_block);
+    const uint32_t t_factor = std::min(T_out_blocks, p.spatial_slots);
+    uint32_t remaining = p.spatial_slots / t_factor;
+    const uint32_t h_factor = std::min(H_out_blocks, remaining);
+    remaining /= h_factor;
+    const uint32_t w_factor = std::min(W_out_blocks, remaining);
+    const uint32_t t_per_slot = tt::div_up(T_out_blocks, t_factor);
+    const uint32_t h_per_slot = tt::div_up(H_out_blocks, h_factor);
+    const uint32_t w_per_slot = tt::div_up(W_out_blocks, w_factor);
+
+    std::vector<Conv3dOutputRange> ranges;
+    ranges.reserve(p.spatial_slots);
+    for (uint32_t t_idx = 0; t_idx < t_factor; ++t_idx) {
+        for (uint32_t h_idx = 0; h_idx < h_factor; ++h_idx) {
+            for (uint32_t w_idx = 0; w_idx < w_factor; ++w_idx) {
+                const uint32_t t_block_start = t_idx * t_per_slot;
+                const uint32_t h_block_start = h_idx * h_per_slot;
+                const uint32_t w_block_start = w_idx * w_per_slot;
+                Conv3dOutputRange r{
+                    .t_start = t_block_start * config.T_out_block,
+                    .t_end = std::min(std::min(t_block_start + t_per_slot, T_out_blocks) * config.T_out_block, T_out),
+                    .h_start = h_block_start * config.H_out_block,
+                    .h_end = std::min(std::min(h_block_start + h_per_slot, H_out_blocks) * config.H_out_block, H_out),
+                    .w_start = w_block_start * config.W_out_block,
+                    .w_end = std::min(std::min(w_block_start + w_per_slot, W_out_blocks) * config.W_out_block, W_out)};
+                if (r.t_end > r.t_start && r.h_end > r.h_start && r.w_end > r.w_start) {
+                    ranges.push_back(r);
+                }
+            }
+        }
+    }
+    ranges.resize(p.spatial_slots);
+    return ranges;
+}
+
+// Kernel order in the program: reader, compute, writer.
+constexpr uint32_t kReaderKernel = 0;
+constexpr uint32_t kComputeKernel = 1;
+constexpr uint32_t kWriterKernel = 2;
+
+// Every core's runtime arguments for this call, by kernel and core id. The writer's multicast arguments follow
+// these and are not part of them.
+std::array<std::vector<std::vector<uint32_t>>, 3> conv3d_runtime_args(
+    const Conv3dPlacement& p,
+    const Conv3dParams& operation_attributes,
+    const Conv3dInputs& tensor_args,
+    const Tensor& output_tensor) {
+    const auto& input_shape = tensor_args.input_tensor.logical_shape();
+    const uint32_t N = input_shape[0];
+    const uint32_t T_in = input_shape[1];
+    const uint32_t H_in = input_shape[2];
+    const uint32_t W_in = input_shape[3];
+    const auto [T_out, H_out, W_out] = detail::compute_output_dims(
+        T_in,
+        H_in,
+        W_in,
+        operation_attributes.padding,
+        operation_attributes.stride,
+        operation_attributes.kernel_size,
+        operation_attributes.dilation);
+    const auto ranges = conv3d_slot_ranges(p, operation_attributes.config, T_out, H_out, W_out);
+
+    const bool halo_mode = tensor_args.halo_buffer.has_value();
+    const bool mask_mode = tensor_args.pad_offset_tensor.has_value() &&
+                           (operation_attributes.logical_h_mask != 0 || operation_attributes.logical_w_mask != 0);
+    const uint32_t input_addr = tensor_args.input_tensor.buffer()->address();
+    const uint32_t output_addr = output_tensor.buffer()->address();
+    const uint32_t weight_addr = tensor_args.weight_tensor.buffer()->address();
+    const uint32_t bias_addr = tensor_args.bias_tensor.has_value() ? tensor_args.bias_tensor->buffer()->address() : 0;
+    const uint32_t weight_lo_addr =
+        operation_attributes.config.enable_fp32_operand_split ? tensor_args.weight_lo_tensor->buffer()->address() : 0;
+
+    std::array<std::vector<std::vector<uint32_t>>, 3> args;
+    for (auto& kernel_args : args) {
+        kernel_args.resize(p.num_cores);
+    }
+    for (uint32_t core_id = 0; core_id < p.num_cores; ++core_id) {
+        const auto& role = p.roles[core_id];
+        uint32_t c_in_start = 0, c_in_end = 0, c_out_start = 0, c_out_end = 0, num_workers = 0;
+        bool is_reducer = false;
+        Conv3dOutputRange r;
+        if (role.member) {
+            c_in_start = role.c_in_idx * p.c_in_per_core;
+            c_in_end = std::min(c_in_start + p.c_in_per_core, p.C_in_num_blocks);
+            c_out_start = role.c_out_idx * p.c_out_per_core;
+            c_out_end = std::min(c_out_start + p.c_out_per_core, p.C_out_num_blocks);
+            r = ranges[role.slot];
+            is_reducer = role.c_in_idx == 0;
+            num_workers = (uint32_t)p.worker_xs[role.reduction_group_id].size();
+        }
+        const std::array<uint32_t, 10> work = {
+            c_in_start, c_in_end, c_out_start, c_out_end, r.t_start, r.t_end, r.h_start, r.h_end, r.w_start, r.w_end};
+
+        auto& reader = args[kReaderKernel][core_id];
+        reader.push_back(input_addr);
+        reader.insert(reader.end(), work.begin(), work.end());
+        reader.insert(reader.end(), {N, T_in, H_in, W_in});
+        if (halo_mode) {
+            reader.push_back(tensor_args.halo_buffer->buffer()->address());
+        }
+        if (mask_mode) {
+            reader.push_back(tensor_args.pad_offset_tensor->buffer()->address());
+        }
+
+        auto& compute = args[kComputeKernel][core_id];
+        compute.insert(compute.end(), work.begin(), work.end());
+        compute.insert(compute.end(), {N, (uint32_t)is_reducer, num_workers});
+
+        auto& writer = args[kWriterKernel][core_id];
+        writer.insert(writer.end(), {output_addr, weight_addr, bias_addr, weight_lo_addr});
+        writer.insert(writer.end(), work.begin(), work.end());
+        writer.insert(writer.end(), {N, T_out, H_out, W_out, (uint32_t)is_reducer, num_workers});
+        if (num_workers > 0) {
+            const uint32_t g = role.reduction_group_id;
+            writer.insert(writer.end(), {p.reducer_xs[g], p.reducer_ys[g]});
+            writer.insert(writer.end(), p.worker_xs[g].begin(), p.worker_xs[g].end());
+            writer.insert(writer.end(), p.worker_ys[g].begin(), p.worker_ys[g].end());
+        }
+    }
+    return args;
+}
+
+}  // namespace
+
 tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args, Tensor& tensor_return_value) {
     using tt::tt_metal::CBDescriptor;
@@ -282,20 +561,8 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     auto grid_size = config.compute_with_storage_grid_size;
     auto core_grid = CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1});
     auto num_cores = core_grid.size();
-    auto input_tensor_shape = input_tensor.logical_shape();
-    uint32_t N = input_tensor_shape[0];
-    uint32_t T_in = input_tensor_shape[1];
-    uint32_t H_in = input_tensor_shape[2];
-    uint32_t W_in = input_tensor_shape[3];
-    uint32_t C_in = input_tensor_shape[4];
-    auto [T_out, H_out, W_out] = detail::compute_output_dims(
-        T_in,
-        H_in,
-        W_in,
-        operation_attributes.padding,
-        operation_attributes.stride,
-        operation_attributes.kernel_size,
-        operation_attributes.dilation);
+    // The input's spatial size reaches the kernels as runtime arguments only (conv3d_runtime_args).
+    uint32_t C_in = input_tensor.logical_shape()[4];
     uint32_t C_out = operation_attributes.output_channels;
     uint32_t padded_C_out = tt::round_up(C_out, tt::constants::TILE_WIDTH);
 
@@ -662,8 +929,7 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
             ? tt::div_up(W_shard_full_for_coalesce, device_num_dram_banks) * coalesced_read_row_bytes
             : 0;
 
-    log_debug(tt::LogOp, "Input tensor shape: N={}, T={}, H={}, W={}, C={}", N, T_in, H_in, W_in, C_in);
-    log_debug(tt::LogOp, "Output tensor shape: T={}, H={}, W={}, C={}", T_out, H_out, W_out, C_out);
+    log_debug(tt::LogOp, "Channels: C_in={}, C_out={}", C_in, C_out);
     log_debug(
         tt::LogOp,
         "Kernel size: {}x{}x{}",
@@ -714,95 +980,19 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         dram_read_scratch_page_bytes,
         cb_dram_read_scratch_id);
 
-    /**
-     * Compute parallelism for multi-core.
-     * We now parallelize across C_in as the outermost dimension, followed by
-     * C_out, T_out, H_out, and W_out dimensions. Cores working on the same output block
-     * but different C_in ranges will need to synchronize for reduction.
-     */
-
-    // Calculate number of blocks along each dimension
-    uint32_t T_out_blocks = tt::div_up(T_out, config.T_out_block);
-    uint32_t H_out_blocks = tt::div_up(H_out, config.H_out_block);
-    uint32_t W_out_blocks = tt::div_up(W_out, config.W_out_block);
-
-    // Define parallelization factors for each dimension
-    // C_in is the outermost parallelization dimension
-    uint32_t c_in_parallel_factor = std::min(C_in_num_blocks, (uint32_t)num_cores);
-
-    // Remaining cores per output block
-    uint32_t cores_per_output = std::max(1u, (uint32_t)(num_cores / c_in_parallel_factor));
-
-    // Distribute output parallelism across dimensions
-    uint32_t c_out_parallel_factor = std::min(C_out_num_blocks, cores_per_output);
-    uint32_t remaining_parallel = cores_per_output / c_out_parallel_factor;
-
-    uint32_t t_out_parallel_factor = std::min(T_out_blocks, remaining_parallel);
-    remaining_parallel = remaining_parallel / t_out_parallel_factor;
-
-    uint32_t h_out_parallel_factor = std::min(H_out_blocks, remaining_parallel);
-    remaining_parallel = remaining_parallel / h_out_parallel_factor;
-
-    uint32_t w_out_parallel_factor = std::min(W_out_blocks, remaining_parallel);
-
-    // Calculate total output blocks that will be processed in parallel
-    uint32_t total_output_parallel =
-        c_out_parallel_factor * t_out_parallel_factor * h_out_parallel_factor * w_out_parallel_factor;
-
-    // Verify parallelization is valid
-    TT_FATAL(
-        c_in_parallel_factor * total_output_parallel <= num_cores,
-        "Parallelism must not exceed number of cores. Got {}, expected at most {}.",
-        c_in_parallel_factor * total_output_parallel,
-        num_cores);
-
-    log_debug(tt::LogOp, "Parallelization scheme:");
-    log_debug(tt::LogOp, "C_in_num_blocks: {}, C_in_parallel_factor: {}", C_in_num_blocks, c_in_parallel_factor);
-    log_debug(tt::LogOp, "C_out_parallel_factor: {}", c_out_parallel_factor);
-    log_debug(tt::LogOp, "T_out_parallel_factor: {}", t_out_parallel_factor);
-    log_debug(tt::LogOp, "H_out_parallel_factor: {}", h_out_parallel_factor);
-    log_debug(tt::LogOp, "W_out_parallel_factor: {}", w_out_parallel_factor);
-    log_debug(tt::LogOp, "Total output parallel blocks: {}", total_output_parallel);
-
-    // Calculate blocks per core using ceiling division
-    const uint32_t c_in_per_core = tt::div_up(C_in_num_blocks, c_in_parallel_factor);
-
-    // When c_in_per_core > 1, a single core processes multiple C_in blocks sequentially.
-    // The writer overwrites (not accumulates) each block's output at the same DRAM address,
-    // and the bias is re-added on each iteration. Until the kernel supports accumulation
-    // across C_in blocks on a single core, restrict to 1 block per core.
-    TT_FATAL(
-        c_in_per_core == 1,
-        "Each core must handle exactly 1 C_in block, but got c_in_per_core={}. "
-        "C_in_num_blocks={}, c_in_parallel_factor={}, num_cores={}",
-        c_in_per_core,
-        C_in_num_blocks,
-        c_in_parallel_factor,
-        num_cores);
-
-    const uint32_t c_out_per_core = tt::div_up(C_out_num_blocks, c_out_parallel_factor);
-    const uint32_t t_out_per_core = tt::div_up(T_out_blocks, t_out_parallel_factor);
-    const uint32_t h_out_per_core = tt::div_up(H_out_blocks, h_out_parallel_factor);
-    const uint32_t w_out_per_core = tt::div_up(W_out_blocks, w_out_parallel_factor);
-
-    // Weight groups have the same (C_in, C_out) slice. Prefer one full-width row strip per
-    // group when all strips fit; otherwise pack active assignments consecutively in row-major
-    // order. The family chooses the transport from the resulting logical receiver sets.
-    // Ceiling-sized chunks can leave empty spatial partitions, so placement uses active counts.
-    auto active_slots = [](uint32_t blocks, uint32_t factor) { return tt::div_up(blocks, tt::div_up(blocks, factor)); };
-    const uint32_t group_size = active_slots(T_out_blocks, t_out_parallel_factor) *
-                                active_slots(H_out_blocks, h_out_parallel_factor) *
-                                active_slots(W_out_blocks, w_out_parallel_factor);
-    const uint32_t num_groups = c_in_parallel_factor * c_out_parallel_factor;
-    const bool share_weights = group_size > 1 && !operand_split;
-    const uint32_t rows_per_group = tt::div_up(group_size, (uint32_t)grid_size.x);
-    const bool place_in_rectangles = share_weights && (uint64_t)num_groups * rows_per_group <= grid_size.y;
+    // The per-core work layout follows from the attributes, the channels and the grid only; each call places its
+    // output rectangles on it (conv3d_slot_ranges), so one program serves every input size.
+    const Conv3dPlacement placement = conv3d_placement(operation_attributes, tensor_args);
     log_debug(
         tt::LogOp,
-        "Weight placement: row_strips={}, active group_size={}, num_groups={}",
-        place_in_rectangles,
-        group_size,
-        num_groups);
+        "Parallelization: C_in_num_blocks={}, c_in_parallel_factor={}, c_out_parallel_factor={}, spatial_slots={}, "
+        "row_strips={}, num_groups={}",
+        placement.C_in_num_blocks,
+        placement.c_in_parallel_factor,
+        placement.c_out_parallel_factor,
+        placement.spatial_slots,
+        placement.place_in_rectangles,
+        placement.num_groups);
 
     // Set up semaphore for synchronization. It is dual-purpose.
     // On the reducer core, it tracks the number of workers that are done with an output block.
@@ -870,14 +1060,7 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
 
     std::vector<uint32_t> reader_compile_time_args = {
         cb_vol2col_rm_id,
-        N,
-        T_in,
-        H_in,
-        W_in,
         C_in,
-        T_out,
-        H_out,
-        W_out,
         C_out,
         operation_attributes.padding[0],
         operation_attributes.padding[1],
@@ -963,15 +1146,11 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         cb_matmul_result_rm_id,
         cb_reduction_tiled_id,
         cb_worker_ack_back_id,
-        N,
         num_patches,
         matmul_M_t,
         matmul_K_t,
         matmul_N_t,
         (uint32_t)use_bias,
-        T_out,
-        H_out,
-        W_out,
         config.T_out_block,
         config.H_out_block,
         config.W_out_block,
@@ -1034,10 +1213,6 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         cb_matmul_interm_tiled_id,
         cb_reduction_tiled_id,
         cb_worker_ack_back_id,
-        N,
-        T_out,
-        H_out,
-        W_out,
         config.T_out_block,
         config.H_out_block,
         config.W_out_block,
@@ -1069,382 +1244,99 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     writer_desc.compile_time_args = std::move(writer_compile_time_args);
     writer_desc.config = WriterConfigDescriptor{};
 
-    tt::tt_metal::Buffer* input_buffer = input_tensor.buffer();
-    tt::tt_metal::Buffer* halo_buffer_ptr = halo_mode ? tensor_args.halo_buffer.value().buffer() : nullptr;
-    tt::tt_metal::Buffer* pad_offset_buffer_ptr = mask_mode ? tensor_args.pad_offset_tensor.value().buffer() : nullptr;
-    tt::tt_metal::Buffer* out_buffer = output_tensor.buffer();
-    tt::tt_metal::Buffer* weight_buffer = weight_tensor.buffer();
-    tt::tt_metal::Buffer* bias_buffer = bias_tensor.has_value() ? bias_tensor.value().buffer() : nullptr;
-    tt::tt_metal::Buffer* weight_lo_buffer = operand_split ? tensor_args.weight_lo_tensor.value().buffer() : nullptr;
-
-    // Per-core work assignments. Unassigned cores retain empty work ranges.
-    struct CoreWork {
-        bool has_work = false;
-        bool is_reducer = false;
-        uint32_t c_in_idx = 0;
-        uint32_t c_out_idx = 0;
-        uint32_t t_out_idx = 0;
-        uint32_t h_out_idx = 0;
-        uint32_t w_out_idx = 0;
-        uint32_t reduction_group_id = 0;
-        uint32_t mcast_group_id = 0;
-        uint32_t c_in_block_start = 0, c_in_block_end = 0;
-        uint32_t c_out_block_start = 0, c_out_block_end = 0;
-        uint32_t t_out_start = 0, t_out_end = 0;
-        uint32_t h_out_start = 0, h_out_end = 0;
-        uint32_t w_out_start = 0, w_out_end = 0;
-    };
-
-    auto cores = corerange_to_cores(core_grid, num_cores, true);
-    auto* device = input_tensor.device();
-    std::vector<CoreWork> core_work;
-    mcast::McastSenderConfig weight_senders = mcast::McastFixedSenderConfig{};
-
-    auto compute_block_ranges = [&](CoreWork& cw) {
-        cw.c_in_block_start = cw.c_in_idx * c_in_per_core;
-        cw.c_in_block_end = std::min(cw.c_in_block_start + c_in_per_core, C_in_num_blocks);
-        cw.c_out_block_start = cw.c_out_idx * c_out_per_core;
-        cw.c_out_block_end = std::min(cw.c_out_block_start + c_out_per_core, C_out_num_blocks);
-        const uint32_t t_block_start = cw.t_out_idx * t_out_per_core;
-        const uint32_t t_block_end = std::min(t_block_start + t_out_per_core, T_out_blocks);
-        const uint32_t h_block_start = cw.h_out_idx * h_out_per_core;
-        const uint32_t h_block_end = std::min(h_block_start + h_out_per_core, H_out_blocks);
-        const uint32_t w_block_start = cw.w_out_idx * w_out_per_core;
-        const uint32_t w_block_end = std::min(w_block_start + w_out_per_core, W_out_blocks);
-        cw.t_out_start = t_block_start * config.T_out_block;
-        cw.t_out_end = std::min(t_block_end * config.T_out_block, T_out);
-        cw.h_out_start = h_block_start * config.H_out_block;
-        cw.h_out_end = std::min(h_block_end * config.H_out_block, H_out);
-        cw.w_out_start = w_block_start * config.W_out_block;
-        cw.w_out_end = std::min(w_block_end * config.W_out_block, W_out);
-        cw.has_work = (cw.c_in_block_end > cw.c_in_block_start) && (cw.c_out_block_end > cw.c_out_block_start) &&
-                      (cw.t_out_end > cw.t_out_start) && (cw.h_out_end > cw.h_out_start) &&
-                      (cw.w_out_end > cw.w_out_start);
-        cw.is_reducer = cw.has_work && cw.c_in_idx == 0;
-        cw.reduction_group_id = cw.c_out_idx * (t_out_parallel_factor * h_out_parallel_factor * w_out_parallel_factor) +
-                                cw.t_out_idx * (h_out_parallel_factor * w_out_parallel_factor) +
-                                cw.h_out_idx * w_out_parallel_factor + cw.w_out_idx;
-        cw.mcast_group_id = cw.c_in_idx * c_out_parallel_factor + cw.c_out_idx;
-    };
-
-    // Collect active assignments in C_in -> C_out -> T -> H -> W order. Compact placement retains
-    // this order; rectangular placement arranges each weight-sharing group into a full-row strip.
-    const uint32_t hw_par = h_out_parallel_factor * w_out_parallel_factor;
-    const uint32_t num_slots = c_in_parallel_factor * total_output_parallel;
-    std::vector<CoreWork> active_work;
-    active_work.reserve(num_slots);
-    for (uint32_t slot = 0; slot < num_slots; ++slot) {
-        CoreWork cw;
-        const uint32_t output_idx = slot % total_output_parallel;
-        cw.c_in_idx = slot / total_output_parallel;
-        cw.c_out_idx = output_idx / (t_out_parallel_factor * hw_par);
-        const uint32_t rem0 = output_idx % (t_out_parallel_factor * hw_par);
-        cw.t_out_idx = rem0 / hw_par;
-        const uint32_t rem1 = rem0 % hw_par;
-        cw.h_out_idx = rem1 / w_out_parallel_factor;
-        cw.w_out_idx = rem1 % w_out_parallel_factor;
-        compute_block_ranges(cw);
-        if (cw.has_work) {
-            active_work.push_back(cw);
-        }
-    }
-    log_debug(
-        tt::LogOp,
-        "Core placement: {} active assignments out of {} nominal slots on {} cores",
-        active_work.size(),
-        num_slots,
-        num_cores);
-    // Compact row-major groups use their first member as sender by default.
-    if (place_in_rectangles) {
-        // Runtime args are emitted for every core. Rectangular placement fills only the
-        // active slots in each row strip; the remaining entries stay idle.
-        core_work.resize(num_cores);
-        // Row-strip placement: each (c_in_idx, c_out_idx) group occupies
-        // ceil(members / grid.x) contiguous full-width rows; strips stack along Y in group order.
-        // Members fill their strip row-major; unused tail slots receive writes but do not acknowledge.
-        // Every group has the same
-        // member count by the partitioning invariants above, so reduction partners (same slot,
-        // different c_in strip) stay vertically aligned. Cores beyond the last strip get no work
-        // and no role.
-        //
-        // Sender column staggering (SDPA-style): for each group we pick the sender slot inside
-        // the bbox whose physical column is furthest from the columns already chosen by
-        // previous groups' senders. This spreads DRAM weight reads (and ack convergence)
-        // across columns / DRAM channels instead of stacking every sender on column 0. The
-        // chosen slot still runs compute as a normal group member.
-
-        std::vector<std::vector<uint32_t>> group_members(num_groups);  // indices into active_work
-        for (uint32_t i = 0; i < active_work.size(); ++i) {
-            group_members[active_work[i].mcast_group_id].push_back(i);
-        }
-
-        // Track physical-x columns already used as senders so we can max-min the next pick.
-        std::vector<uint32_t> used_sender_phys_xs;
-        used_sender_phys_xs.reserve(num_groups);
-        mcast::McastExplicitFixedSenderConfig strip_senders;
-        strip_senders.senders_per_group.reserve(num_groups);
-
-        auto pick_sender_within_idx = [&](uint32_t bbox_y_start_log, uint32_t num_members) {
-            // Return a within-bbox active slot.  The first group keeps the historical top-left
-            // sender; later groups choose the active slot whose physical column is furthest from
-            // already-used sender columns.
-            uint32_t sender_within_idx = 0;
-            if (!used_sender_phys_xs.empty()) {
-                uint32_t best_min_dist = 0;
-                for (uint32_t cand_idx = 0; cand_idx < num_members; ++cand_idx) {
-                    const uint32_t cand_x = cand_idx % grid_size.x;
-                    const uint32_t cand_y = bbox_y_start_log + cand_idx / grid_size.x;
-                    const uint32_t cand_phys_x =
-                        (uint32_t)device->worker_core_from_logical_core(CoreCoord{cand_x, cand_y}).x;
-                    uint32_t min_dist = UINT32_MAX;
-                    for (uint32_t used_x : used_sender_phys_xs) {
-                        const uint32_t d = cand_phys_x > used_x ? cand_phys_x - used_x : used_x - cand_phys_x;
-                        min_dist = std::min(min_dist, d);
-                    }
-                    if (min_dist > best_min_dist) {
-                        best_min_dist = min_dist;
-                        sender_within_idx = cand_idx;
-                    }
-                }
-            }
-            return sender_within_idx;
-        };
-
-        uint32_t next_row = 0;
-        for (uint32_t gid = 0; gid < num_groups; ++gid) {
-            const auto& members = group_members[gid];
-            const uint32_t num_members = (uint32_t)members.size();
-            TT_FATAL(num_members == group_size, "Conv3D weight-sharing groups must have equal active membership");
-            const uint32_t rows_this_group = tt::div_up(num_members, (uint32_t)grid_size.x);
-            const uint32_t c_in_idx = gid / c_out_parallel_factor;
-            const uint32_t c_out_idx = gid % c_out_parallel_factor;
-
-            const uint32_t bbox_y_start_log = next_row;
-            const uint32_t bbox_y_end_log = bbox_y_start_log + rows_this_group - 1;
-            const uint32_t bbox_x_end_log = grid_size.x - 1;
-            const uint32_t bbox_num_cores = grid_size.x * rows_this_group;
-            next_row += rows_this_group;
-
-            const uint32_t sender_within_idx = pick_sender_within_idx(bbox_y_start_log, num_members);
-            const uint32_t sender_x_log = sender_within_idx % grid_size.x;
-            const uint32_t sender_y_log = bbox_y_start_log + sender_within_idx / grid_size.x;
-            const auto sender_phys = device->worker_core_from_logical_core(CoreCoord{sender_x_log, sender_y_log});
-            used_sender_phys_xs.push_back((uint32_t)sender_phys.x);
-
-            strip_senders.senders_per_group.push_back(CoreCoord{sender_x_log, sender_y_log});
-
-            // Weight CB storage is allocated across core_grid, including the unused row tails.
-            // Leave those cores idle: hardware can land payloads there without a receiving kernel.
-            for (uint32_t within_idx = 0; within_idx < num_members; ++within_idx) {
-                const uint32_t x = within_idx % grid_size.x;
-                const uint32_t y = bbox_y_start_log + within_idx / grid_size.x;
-                const uint32_t target_core_id = y * grid_size.x + x;
-                core_work[target_core_id] = active_work[members[within_idx]];
-            }
-
-            log_debug(
-                tt::LogOp,
-                "Weight group {} (c_in={}, c_out={}): {} members + {} passive; bbox logical(0,{})..({},{}); "
-                "sender logical({},{}) phys_x={} within_idx={}",
-                gid,
-                c_in_idx,
-                c_out_idx,
-                num_members,
-                bbox_num_cores - num_members,
-                bbox_y_start_log,
-                bbox_x_end_log,
-                bbox_y_end_log,
-                sender_x_log,
-                sender_y_log,
-                sender_phys.x,
-                sender_within_idx);
-        }
-        weight_senders = std::move(strip_senders);
-    } else {
-        // Compact placement preserves active row-major assignments, then appends idle entries.
-        core_work = std::move(active_work);
-        core_work.resize(num_cores);
-    }
-
-    std::optional<mcast::Mcast> weights_mcast;
-    if (share_weights) {
-        std::vector<CoreRange> active_ranges;
-        for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
-            if (core_work[core_id].has_work) {
-                active_ranges.emplace_back(cores[core_id], cores[core_id]);
-            }
-        }
-        const CoreRangeSet active_cores(std::move(active_ranges));
-        const CoreRangeSet receivers =
-            place_in_rectangles ? CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, num_groups * rows_per_group - 1}))
-                                : active_cores;
-        weights_mcast.emplace(
-            *device,
-            mcast::McastConfig{
-                .noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch()),
-                .handshake_cores = place_in_rectangles ? std::make_optional(active_cores) : std::nullopt,
-                .irregular_receiver_set_mode = dataflow_kernel_lib::TransferMode::ChainUnicast},
-            receivers,
-            /*receiver_group_size=*/place_in_rectangles ? rows_per_group * grid_size.x : group_size,
-            weight_senders);
-    }
-
-    // Build reduction groups from logical reduction keys (c_out_idx, t_out_idx, h_out_idx, w_out_idx).
-    const uint32_t num_reduction_groups = total_output_parallel;
-    std::vector<std::vector<uint32_t>> reduction_groups(num_reduction_groups);
-    std::vector<uint32_t> reducer_core_ids(num_reduction_groups, UINT32_MAX);
-    std::vector<std::vector<uint32_t>> worker_core_ids(num_reduction_groups);
-    std::vector<uint32_t> reducer_core_physical_xs(num_reduction_groups, 0);
-    std::vector<uint32_t> reducer_core_physical_ys(num_reduction_groups, 0);
-    std::vector<std::vector<uint32_t>> worker_core_physical_xs(num_reduction_groups);
-    std::vector<std::vector<uint32_t>> worker_core_physical_ys(num_reduction_groups);
-
-    for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
-        const CoreWork& cw = core_work[core_id];
-        if (!cw.has_work) {
-            continue;
-        }
-        CoreCoord core = cores.at(core_id);
-        const auto core_physical = device->worker_core_from_logical_core(core);
-        const uint32_t group_id = cw.reduction_group_id;
-        reduction_groups[group_id].push_back(core_id);
-        if (cw.is_reducer) {
-            reducer_core_ids[group_id] = core_id;
-            reducer_core_physical_xs[group_id] = (uint32_t)core_physical.x;
-            reducer_core_physical_ys[group_id] = (uint32_t)core_physical.y;
-        } else {
-            worker_core_ids[group_id].push_back(core_id);
-            worker_core_physical_xs[group_id].push_back((uint32_t)core_physical.x);
-            worker_core_physical_ys[group_id].push_back((uint32_t)core_physical.y);
-        }
-    }
-
-    // Log reduction groups.
-    for (uint32_t group_id = 0; group_id < reduction_groups.size(); group_id++) {
-        const auto& group = reduction_groups[group_id];
-        if (!group.empty()) {
-            std::string cores_str;
-            for (uint32_t core_id : group) {
-                CoreCoord core = cores.at(core_id);
-                if (!cores_str.empty()) {
-                    cores_str += ", ";
-                }
-                cores_str += "(" + std::to_string(core.x) + "," + std::to_string(core.y) + ")";
-            }
-            log_debug(
-                tt::LogOp,
-                "Reduction Group {}: {} cores [{}], ReducerPhysical: ({},{})",
-                group_id,
-                group.size(),
-                cores_str,
-                reducer_core_physical_xs[group_id],
-                reducer_core_physical_ys[group_id]);
-        }
-    }
-
-    // Build and set runtime args.
+    const auto runtime_args = conv3d_runtime_args(placement, operation_attributes, tensor_args, output_tensor);
     reader_desc.runtime_args.reserve(num_cores);
     compute_desc.runtime_args.reserve(num_cores);
     writer_desc.runtime_args.reserve(num_cores);
     for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
-        CoreCoord core = cores.at(core_id);
-        const CoreWork& cw = core_work[core_id];
-        const uint32_t group_id = cw.reduction_group_id;
-
-        const uint32_t num_workers = cw.has_work ? (uint32_t)worker_core_ids[group_id].size() : 0u;
-
-        // Reader pos[0] is the input buffer address (patched on cache hit via emplace_runtime_args).
-        // Trailing halo buffer address (halo mode only) is read by the reader when its halo_mode CT flag set.
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.reserve(12);
-        reader_args.push_back(input_buffer);
-        reader_args.push_back(cw.c_in_block_start);
-        reader_args.push_back(cw.c_in_block_end);
-        reader_args.push_back(cw.c_out_block_start);
-        reader_args.push_back(cw.c_out_block_end);
-        reader_args.push_back(cw.t_out_start);
-        reader_args.push_back(cw.t_out_end);
-        reader_args.push_back(cw.h_out_start);
-        reader_args.push_back(cw.h_out_end);
-        reader_args.push_back(cw.w_out_start);
-        reader_args.push_back(cw.w_out_end);
-        if (halo_mode) {
-            reader_args.push_back(halo_buffer_ptr);
-        }
-        if (mask_mode) {
-            reader_args.push_back(pad_offset_buffer_ptr);
-        }
-        reader_desc.emplace_runtime_args(core, reader_args);
-
-        compute_desc.runtime_args.emplace_back(
-            core,
-            std::vector<uint32_t>{
-                cw.c_in_block_start,
-                cw.c_in_block_end,
-                cw.c_out_block_start,
-                cw.c_out_block_end,
-                cw.t_out_start,
-                cw.t_out_end,
-                cw.h_out_start,
-                cw.h_out_end,
-                cw.w_out_start,
-                cw.w_out_end,
-                (uint32_t)cw.is_reducer,
-                num_workers});
-
-        // Writer pos[0..2] are the output, weight, and bias buffer addresses. nullptr bias becomes
-        // an embedded 0 so the kernel-side address is still well-defined.
-        KernelDescriptor::RTArgList writer_args;
-        writer_args.reserve(27 + (num_workers > 0 ? 2 + 2 * num_workers : 0));
-        writer_args.push_back(out_buffer);
-        writer_args.push_back(weight_buffer);
-        if (bias_buffer != nullptr) {
-            writer_args.push_back(bias_buffer);
-        } else {
-            writer_args.push_back(uint32_t{0});
-        }
-        if (weight_lo_buffer != nullptr) {
-            writer_args.push_back(weight_lo_buffer);
-        } else {
-            writer_args.push_back(uint32_t{0});
-        }
-        writer_args.push_back(cw.c_in_block_start);
-        writer_args.push_back(cw.c_in_block_end);
-        writer_args.push_back(cw.c_out_block_start);
-        writer_args.push_back(cw.c_out_block_end);
-        writer_args.push_back(cw.t_out_start);
-        writer_args.push_back(cw.t_out_end);
-        writer_args.push_back(cw.h_out_start);
-        writer_args.push_back(cw.h_out_end);
-        writer_args.push_back(cw.w_out_start);
-        writer_args.push_back(cw.w_out_end);
-        writer_args.push_back((uint32_t)cw.is_reducer);
-        writer_args.push_back(num_workers);
-        if (num_workers > 0) {
-            writer_args.push_back(reducer_core_physical_xs[group_id]);
-            writer_args.push_back(reducer_core_physical_ys[group_id]);
-            for (uint32_t v : worker_core_physical_xs[group_id]) {
-                writer_args.push_back(v);
-            }
-            for (uint32_t v : worker_core_physical_ys[group_id]) {
-                writer_args.push_back(v);
-            }
-        }
-
+        const CoreCoord& core = placement.cores[core_id];
+        const auto& role = placement.roles[core_id];
         log_debug(
             tt::LogOp,
-            "Core ({},{}): HasWork={}, IsReducer={}, "
-            "ReductionGroup={}, C_in_idx={}, C_out_idx={}, NumWorkers={}",
+            "Core ({},{}): member={}, c_in_idx={}, c_out_idx={}, slot={}, reduction_group={}",
             core.x,
             core.y,
-            cw.has_work,
-            cw.is_reducer,
-            group_id,
-            cw.c_in_idx,
-            cw.c_out_idx,
-            num_workers);
+            role.member,
+            role.c_in_idx,
+            role.c_out_idx,
+            role.slot,
+            role.reduction_group_id);
+        reader_desc.runtime_args.emplace_back(core, runtime_args[kReaderKernel][core_id]);
+        compute_desc.runtime_args.emplace_back(core, runtime_args[kComputeKernel][core_id]);
+        writer_desc.runtime_args.emplace_back(core, runtime_args[kWriterKernel][core_id]);
+    }
 
-        writer_desc.emplace_runtime_args(core, writer_args);
+    std::optional<mcast::Mcast> weights_mcast;
+    if (placement.share_weights) {
+        auto* device = input_tensor.device();
+        const auto& grid = placement.grid_size;
+        std::vector<CoreRange> member_ranges;
+        for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
+            if (placement.roles[core_id].member) {
+                member_ranges.emplace_back(placement.cores[core_id], placement.cores[core_id]);
+            }
+        }
+        const CoreRangeSet member_cores(std::move(member_ranges));
+        // Compact groups use their first member as sender.
+        mcast::McastSenderConfig weight_senders = mcast::McastFixedSenderConfig{};
+        if (placement.place_in_rectangles) {
+            // Sender column staggering (SDPA-style): for each group pick the slot inside its strip whose physical
+            // column is furthest from the columns already chosen by previous groups' senders. This spreads DRAM
+            // weight reads (and ack convergence) across columns / DRAM channels instead of stacking every sender
+            // on column 0. The first group keeps the top-left sender. The sender still runs compute as a normal
+            // group member. Strip cells beyond the members receive the weights but do not acknowledge.
+            std::vector<uint32_t> used_sender_phys_xs;
+            used_sender_phys_xs.reserve(placement.num_groups);
+            mcast::McastExplicitFixedSenderConfig strip_senders;
+            strip_senders.senders_per_group.reserve(placement.num_groups);
+            for (uint32_t gid = 0; gid < placement.num_groups; ++gid) {
+                const uint32_t strip_y_start = gid * placement.rows_per_group;
+                uint32_t sender_slot = 0;
+                if (!used_sender_phys_xs.empty()) {
+                    uint32_t best_min_dist = 0;
+                    for (uint32_t slot = 0; slot < placement.spatial_slots; ++slot) {
+                        const CoreCoord cand{slot % grid.x, strip_y_start + (slot / grid.x)};
+                        const uint32_t cand_phys_x = (uint32_t)device->worker_core_from_logical_core(cand).x;
+                        uint32_t min_dist = UINT32_MAX;
+                        for (uint32_t used_x : used_sender_phys_xs) {
+                            min_dist =
+                                std::min(min_dist, cand_phys_x > used_x ? cand_phys_x - used_x : used_x - cand_phys_x);
+                        }
+                        if (min_dist > best_min_dist) {
+                            best_min_dist = min_dist;
+                            sender_slot = slot;
+                        }
+                    }
+                }
+                const CoreCoord sender{sender_slot % grid.x, strip_y_start + (sender_slot / grid.x)};
+                used_sender_phys_xs.push_back((uint32_t)device->worker_core_from_logical_core(sender).x);
+                strip_senders.senders_per_group.push_back(sender);
+                log_debug(
+                    tt::LogOp,
+                    "Weight group {}: {} members in rows {}..{}, sender logical({},{})",
+                    gid,
+                    placement.spatial_slots,
+                    strip_y_start,
+                    strip_y_start + placement.rows_per_group - 1,
+                    sender.x,
+                    sender.y);
+            }
+            weight_senders = std::move(strip_senders);
+        }
+        const CoreRangeSet receivers =
+            placement.place_in_rectangles
+                ? CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, (placement.num_groups * placement.rows_per_group) - 1}))
+                : member_cores;
+        weights_mcast.emplace(
+            *device,
+            mcast::McastConfig{
+                .noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch()),
+                .handshake_cores = placement.place_in_rectangles ? std::make_optional(member_cores) : std::nullopt,
+                .irregular_receiver_set_mode = dataflow_kernel_lib::TransferMode::ChainUnicast},
+            receivers,
+            /*receiver_group_size=*/placement.place_in_rectangles ? placement.rows_per_group * grid.x
+                                                                  : placement.spatial_slots,
+            weight_senders);
     }
 
     desc.kernels.push_back(std::move(reader_desc));
@@ -1458,6 +1350,31 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     desc.kernels.push_back(std::move(writer_desc));
 
     return desc;
+}
+
+void Conv3dProgramFactory::override_runtime_arguments(
+    tt::tt_metal::Program& program,
+    const Conv3dParams& operation_attributes,
+    const Conv3dInputs& tensor_args,
+    Tensor& tensor_return_value,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    const Conv3dPlacement placement = conv3d_placement(operation_attributes, tensor_args);
+    const auto runtime_args = conv3d_runtime_args(placement, operation_attributes, tensor_args, tensor_return_value);
+    for (uint32_t kernel : {kReaderKernel, kComputeKernel, kWriterKernel}) {
+        for (uint32_t core_id = 0; core_id < placement.num_cores; ++core_id) {
+            const auto& args = runtime_args[kernel][core_id];
+            auto& cached = tt::tt_metal::GetRuntimeArgs(program, kernel, placement.cores[core_id]);
+            TT_FATAL(
+                args.size() <= cached.size(),
+                "conv3d: kernel {} core ({},{}) takes {} runtime args but the cached program has {}",
+                kernel,
+                placement.cores[core_id].x,
+                placement.cores[core_id].y,
+                args.size(),
+                cached.size());
+            std::copy(args.begin(), args.end(), cached.data());
+        }
+    }
 }
 
 }  // namespace ttnn::experimental::prim

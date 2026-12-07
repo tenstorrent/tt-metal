@@ -16,6 +16,20 @@ uint32_t g_mask_h_start = 0;
 uint32_t g_mask_w_start = 0;
 }  // namespace
 
+// The input's spatial extent and the halo section bases that follow from it. Runtime arguments, so one program
+// serves every input size.
+struct InputDims {
+    uint32_t T_in;
+    uint32_t H_in;
+    uint32_t W_in;
+    uint32_t H_in_W_in;
+    uint32_t halo_h_total;
+    uint32_t halo_htop_base;
+    uint32_t halo_hbot_base;
+    uint32_t halo_wleft_base;
+    uint32_t halo_wright_base;
+};
+
 // Pre-zero CB pages so tile-alignment padding is zero.
 template <uint32_t padded_page_bytes, typename Dst>
 FORCE_INLINE void pre_zero_pages(Noc noc, const Dst& dst, uint32_t offset, uint32_t num_pages) {
@@ -329,23 +343,14 @@ template <
     bool is_padding_zeros,
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
-    uint32_t T_in,
-    uint32_t H_in,
-    uint32_t W_in,
-    uint32_t H_in_W_in,
     uint32_t in_row_size_bytes,
     bool check_padding,
     uint32_t N_TRIDS,
     bool EnableDramReadStaging,
     uint32_t dram_read_alignment,
     bool halo_mode,
-    uint32_t halo_h_total,
     uint32_t halo_padding_h,
     uint32_t halo_padding_w,
-    uint32_t halo_htop_base,
-    uint32_t halo_hbot_base,
-    uint32_t halo_wleft_base,
-    uint32_t halo_wright_base,
     bool mask_mode,
     uint32_t logical_h_mask,
     uint32_t logical_w_mask,
@@ -353,6 +358,7 @@ template <
     typename HaloReader>
 void gather_rows_to_shard(
     Noc noc,
+    const InputDims& dims,
     const Reader& in_reader,
     const HaloReader& halo_reader,
     uint32_t halo_frame_base,
@@ -368,6 +374,10 @@ void gather_rows_to_shard(
     int32_t w_shard_start,
     uint32_t w_col_start,
     uint32_t w_count) {
+    [[maybe_unused]] const uint32_t T_in = dims.T_in;
+    [[maybe_unused]] const uint32_t H_in = dims.H_in;
+    [[maybe_unused]] const uint32_t W_in = dims.W_in;
+    [[maybe_unused]] const uint32_t H_in_W_in = dims.H_in_W_in;
     // N_TRIDS == 0 is a compile-time sentinel: the host-side classifier disabled the trid
     // ring for this shape (compute-bound or scratch-backed reader mode — see
     // conv3d_program_factory.cpp).  In that case all ring code is constexpr-elided and the
@@ -449,20 +459,22 @@ void gather_rows_to_shard(
                                     const uint32_t hrow =
                                         static_cast<uint32_t>(h_in + static_cast<int32_t>(halo_padding_h));
                                     if (w_in < 0) {
-                                        halo_page = halo_wleft_base + (frame * halo_h_total + hrow) * halo_padding_w +
+                                        halo_page = dims.halo_wleft_base +
+                                                    (frame * dims.halo_h_total + hrow) * halo_padding_w +
                                                     static_cast<uint32_t>(w_in + static_cast<int32_t>(halo_padding_w));
                                     } else {
-                                        halo_page = halo_wright_base + (frame * halo_h_total + hrow) * halo_padding_w +
+                                        halo_page = dims.halo_wright_base +
+                                                    (frame * dims.halo_h_total + hrow) * halo_padding_w +
                                                     static_cast<uint32_t>(w_in - static_cast<int32_t>(W_in));
                                     }
                                 } else if (h_in < 0) {
-                                    halo_page = halo_htop_base +
+                                    halo_page = dims.halo_htop_base +
                                                 (frame * halo_padding_h +
                                                  static_cast<uint32_t>(h_in + static_cast<int32_t>(halo_padding_h))) *
                                                     W_in +
                                                 static_cast<uint32_t>(w_in);
                                 } else {
-                                    halo_page = halo_hbot_base +
+                                    halo_page = dims.halo_hbot_base +
                                                 (frame * halo_padding_h +
                                                  static_cast<uint32_t>(h_in - static_cast<int32_t>(H_in))) *
                                                     W_in +
@@ -583,12 +595,11 @@ template <
     uint32_t C_in_block_bytes,
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
-    uint32_t W_in,
-    uint32_t H_in_W_in,
     uint32_t GatherTrids,
     typename Reader>
 void gather_rows_to_shard_coalesced(
     Noc noc,
+    const InputDims& dims,
     const Reader& in_reader,
     const experimental::CB& shard_cb,
     uint32_t shard_l1_base,
@@ -627,8 +638,8 @@ void gather_rows_to_shard_coalesced(
             const uint32_t h_local = h_start + row_linear - t_local * h_count;
             const int32_t t_in = t_shard_start + static_cast<int32_t>(t_local);
             const int32_t h_in = h_shard_start + static_cast<int32_t>(h_local);
-            const uint32_t page_base = batch_page_base + static_cast<uint32_t>(t_in) * H_in_W_in +
-                                       static_cast<uint32_t>(h_in) * W_in + static_cast<uint32_t>(w_shard_start);
+            const uint32_t page_base = batch_page_base + static_cast<uint32_t>(t_in) * dims.H_in_W_in +
+                                       static_cast<uint32_t>(h_in) * dims.W_in + static_cast<uint32_t>(w_shard_start);
             const uint32_t scratch_base = scratch_row_offset + scratch_row * scratch_row_bytes;
 
             for (uint32_t slot = 0; slot < NUM_DRAM_BANKS; slot++) {
@@ -683,23 +694,14 @@ template <
     bool is_padding_zeros,
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
-    uint32_t T_in,
-    uint32_t H_in,
-    uint32_t W_in,
-    uint32_t H_in_W_in,
     uint32_t in_row_size_bytes,
     uint32_t GatherTrids,
     bool EnableCoalescedShardReads,
     bool EnableDramReadStaging,
     uint32_t dram_read_alignment,
     bool halo_mode,
-    uint32_t halo_h_total,
     uint32_t halo_padding_h,
     uint32_t halo_padding_w,
-    uint32_t halo_htop_base,
-    uint32_t halo_hbot_base,
-    uint32_t halo_wleft_base,
-    uint32_t halo_wright_base,
     bool mask_mode,
     uint32_t logical_h_mask,
     uint32_t logical_w_mask,
@@ -707,6 +709,7 @@ template <
     typename HaloReader>
 void gather_rows_to_shard_selected(
     Noc noc,
+    const InputDims& dims,
     const Reader& in_reader,
     const HaloReader& halo_reader,
     uint32_t halo_frame_base,
@@ -730,14 +733,9 @@ void gather_rows_to_shard_selected(
     if constexpr (EnableCoalescedShardReads) {
         if (use_coalesced) {
             ASSERT(all_in_bounds);
-            gather_rows_to_shard_coalesced<
-                C_in_block_bytes,
-                H_shard_max_W_shard_max,
-                W_shard_max,
-                W_in,
-                H_in_W_in,
-                GatherTrids>(
+            gather_rows_to_shard_coalesced<C_in_block_bytes, H_shard_max_W_shard_max, W_shard_max, GatherTrids>(
                 noc,
+                dims,
                 in_reader,
                 shard_cb,
                 shard_l1_base,
@@ -767,27 +765,19 @@ void gather_rows_to_shard_selected(
             is_padding_zeros,
             H_shard_max_W_shard_max,
             W_shard_max,
-            T_in,
-            H_in,
-            W_in,
-            H_in_W_in,
             in_row_size_bytes,
             decltype(check_padding_v)::value,
             GatherTrids,
             EnableDramReadStaging,
             dram_read_alignment,
             halo_mode,
-            halo_h_total,
             halo_padding_h,
             halo_padding_w,
-            halo_htop_base,
-            halo_hbot_base,
-            halo_wleft_base,
-            halo_wright_base,
             mask_mode,
             logical_h_mask,
             logical_w_mask>(
             noc,
+            dims,
             in_reader,
             halo_reader,
             halo_frame_base,
@@ -813,60 +803,53 @@ void gather_rows_to_shard_selected(
 
 void kernel_main() {
     constexpr uint32_t cb_vol2col = get_compile_time_arg_val(0);
-    constexpr uint32_t N = get_compile_time_arg_val(1);
-    constexpr uint32_t T_in = get_compile_time_arg_val(2);
-    constexpr uint32_t H_in = get_compile_time_arg_val(3);
-    constexpr uint32_t W_in = get_compile_time_arg_val(4);
-    constexpr uint32_t C_in = get_compile_time_arg_val(5);
-    constexpr uint32_t T_out = get_compile_time_arg_val(6);
-    constexpr uint32_t H_out = get_compile_time_arg_val(7);
-    constexpr uint32_t W_out = get_compile_time_arg_val(8);
-    constexpr uint32_t C_out = get_compile_time_arg_val(9);
-    constexpr uint32_t padding_t = get_compile_time_arg_val(10);
-    constexpr uint32_t padding_h = get_compile_time_arg_val(11);
-    constexpr uint32_t padding_w = get_compile_time_arg_val(12);
-    constexpr uint32_t kT = get_compile_time_arg_val(13);
-    constexpr uint32_t kH = get_compile_time_arg_val(14);
-    constexpr uint32_t kW = get_compile_time_arg_val(15);
-    constexpr uint32_t T_block_size = get_compile_time_arg_val(16);
-    constexpr uint32_t H_block_size = get_compile_time_arg_val(17);
-    constexpr uint32_t W_block_size = get_compile_time_arg_val(18);
-    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(19);
-    constexpr uint32_t in_row_size_bytes = get_compile_time_arg_val(20);
-    constexpr uint32_t C_in_block_bytes = get_compile_time_arg_val(21);
-    constexpr uint32_t out_row_size_bytes = get_compile_time_arg_val(22);
-    constexpr bool is_padding_zeros = get_compile_time_arg_val(23) == 1;
-    constexpr uint32_t semaphore_id = get_compile_time_arg_val(24);
-    constexpr uint32_t stride_t = get_compile_time_arg_val(25);
-    constexpr uint32_t stride_h = get_compile_time_arg_val(26);
-    constexpr uint32_t stride_w = get_compile_time_arg_val(27);
-    constexpr uint32_t dilation_t = get_compile_time_arg_val(28);
-    constexpr uint32_t dilation_h = get_compile_time_arg_val(29);
-    constexpr uint32_t dilation_w = get_compile_time_arg_val(30);
+    constexpr uint32_t C_in = get_compile_time_arg_val(1);
+    constexpr uint32_t C_out = get_compile_time_arg_val(2);
+    constexpr uint32_t padding_t = get_compile_time_arg_val(3);
+    constexpr uint32_t padding_h = get_compile_time_arg_val(4);
+    constexpr uint32_t padding_w = get_compile_time_arg_val(5);
+    constexpr uint32_t kT = get_compile_time_arg_val(6);
+    constexpr uint32_t kH = get_compile_time_arg_val(7);
+    constexpr uint32_t kW = get_compile_time_arg_val(8);
+    constexpr uint32_t T_block_size = get_compile_time_arg_val(9);
+    constexpr uint32_t H_block_size = get_compile_time_arg_val(10);
+    constexpr uint32_t W_block_size = get_compile_time_arg_val(11);
+    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(12);
+    constexpr uint32_t in_row_size_bytes = get_compile_time_arg_val(13);
+    constexpr uint32_t C_in_block_bytes = get_compile_time_arg_val(14);
+    constexpr uint32_t out_row_size_bytes = get_compile_time_arg_val(15);
+    constexpr bool is_padding_zeros = get_compile_time_arg_val(16) == 1;
+    constexpr uint32_t semaphore_id = get_compile_time_arg_val(17);
+    constexpr uint32_t stride_t = get_compile_time_arg_val(18);
+    constexpr uint32_t stride_h = get_compile_time_arg_val(19);
+    constexpr uint32_t stride_w = get_compile_time_arg_val(20);
+    constexpr uint32_t dilation_t = get_compile_time_arg_val(21);
+    constexpr uint32_t dilation_h = get_compile_time_arg_val(22);
+    constexpr uint32_t dilation_w = get_compile_time_arg_val(23);
     // L1 prefetch buffer parameters
-    constexpr uint32_t cb_input_shard = get_compile_time_arg_val(31);
-    constexpr uint32_t T_shard_max = get_compile_time_arg_val(32);
-    constexpr uint32_t H_shard_max = get_compile_time_arg_val(33);
-    constexpr uint32_t W_shard_max = get_compile_time_arg_val(34);
+    constexpr uint32_t cb_input_shard = get_compile_time_arg_val(24);
+    constexpr uint32_t T_shard_max = get_compile_time_arg_val(25);
+    constexpr uint32_t H_shard_max = get_compile_time_arg_val(26);
+    constexpr uint32_t W_shard_max = get_compile_time_arg_val(27);
 
     // Padding bytes to append after each patch row to reach tile-aligned CB page width
-    constexpr uint32_t patch_pad_bytes = get_compile_time_arg_val(35);
+    constexpr uint32_t patch_pad_bytes = get_compile_time_arg_val(28);
     // Trid-ring depth for gather_rows_to_shard.  See plan in conv3d_gather_trid_pipeline_plan.md.
-    constexpr uint32_t gather_trids = get_compile_time_arg_val(36);
-    constexpr bool enable_coalesced_shard_reads = get_compile_time_arg_val(37) == 1;
-    constexpr uint32_t coalesced_scratch_rows = get_compile_time_arg_val(38);
-    constexpr uint32_t cb_dram_read_scratch = get_compile_time_arg_val(39);
-    constexpr bool enable_dram_read_staging = get_compile_time_arg_val(40) == 1;
-    constexpr uint32_t dram_read_alignment = get_compile_time_arg_val(41);
+    constexpr uint32_t gather_trids = get_compile_time_arg_val(29);
+    constexpr bool enable_coalesced_shard_reads = get_compile_time_arg_val(30) == 1;
+    constexpr uint32_t coalesced_scratch_rows = get_compile_time_arg_val(31);
+    constexpr uint32_t cb_dram_read_scratch = get_compile_time_arg_val(32);
+    constexpr bool enable_dram_read_staging = get_compile_time_arg_val(33) == 1;
+    constexpr uint32_t dram_read_alignment = get_compile_time_arg_val(34);
     // The staged DRAM read issues untagged reads; the factory never pairs it with the trid ring.
     static_assert(
         !(enable_dram_read_staging && gather_trids != 0), "DRAM read staging and the trid ring are exclusive");
-    constexpr bool halo_mode = get_compile_time_arg_val(42) == 1;
+    constexpr bool halo_mode = get_compile_time_arg_val(35) == 1;
     // Logical-pad masking
-    constexpr bool mask_mode = get_compile_time_arg_val(43) == 1;
-    constexpr uint32_t logical_h_mask = get_compile_time_arg_val(44);
-    constexpr uint32_t logical_w_mask = get_compile_time_arg_val(45);
-    constexpr uint32_t cb_pad_offset = get_compile_time_arg_val(46);
+    constexpr bool mask_mode = get_compile_time_arg_val(36) == 1;
+    constexpr uint32_t logical_h_mask = get_compile_time_arg_val(37);
+    constexpr uint32_t logical_w_mask = get_compile_time_arg_val(38);
+    constexpr uint32_t cb_pad_offset = get_compile_time_arg_val(39);
     constexpr uint32_t padded_page_bytes = kT * kH * kW * C_in_block_bytes + patch_pad_bytes;
 
     // Load input/output addresses and range parameters
@@ -882,12 +865,16 @@ void kernel_main() {
     const uint32_t h_out_end = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
     const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
+    const uint32_t N = get_arg_val<uint32_t>(argidx++);
+    const uint32_t T_in = get_arg_val<uint32_t>(argidx++);
+    const uint32_t H_in = get_arg_val<uint32_t>(argidx++);
+    const uint32_t W_in = get_arg_val<uint32_t>(argidx++);
     // Trailing halo buffer address (halo mode only), then the per-device offset addr (mask mode only).
     const uint32_t halo_addr = halo_mode ? get_arg_val<uint32_t>(argidx++) : 0u;
     const uint32_t pad_offset_addr = mask_mode ? get_arg_val<uint32_t>(argidx++) : 0u;
 
-    // Tensor accessor for input tensor (CT args 42..46 are scalar flags; input accessor starts at 47).
-    constexpr auto in_args = TensorAccessorArgs<47>();
+    // Tensor accessor for input tensor (CT args 35..39 are scalar flags; input accessor starts at 40).
+    constexpr auto in_args = TensorAccessorArgs<40>();
     const auto in_reader = TensorAccessor(in_args, in_addr);
     // Halo buffer accessor follows the input accessor.
     constexpr auto halo_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
@@ -912,18 +899,26 @@ void kernel_main() {
     }
 
     // Compact halo section bases (pages), layout [H-top | H-bot | W-left | W-right]
-    constexpr uint32_t halo_outer = N * T_in;
-    constexpr uint32_t halo_h_total = H_in + 2 * padding_h;
-    constexpr uint32_t halo_htop_base = 0;
-    constexpr uint32_t halo_hbot_base = halo_outer * padding_h * W_in;
-    constexpr uint32_t halo_wleft_base = 2 * halo_outer * padding_h * W_in;
-    constexpr uint32_t halo_wright_base = halo_wleft_base + halo_outer * padding_w * halo_h_total;
+    const uint32_t halo_outer = N * T_in;
+    const uint32_t halo_h_total = H_in + 2 * padding_h;
+    const uint32_t halo_wleft_base = 2 * halo_outer * padding_h * W_in;
+    const InputDims dims{
+        .T_in = T_in,
+        .H_in = H_in,
+        .W_in = W_in,
+        .H_in_W_in = H_in * W_in,
+        .halo_h_total = halo_h_total,
+        .halo_htop_base = 0,
+        .halo_hbot_base = halo_outer * padding_h * W_in,
+        .halo_wleft_base = halo_wleft_base,
+        .halo_wright_base = halo_wleft_base + halo_outer * padding_w * halo_h_total,
+    };
 
     Noc noc;
 
     constexpr uint32_t num_patches = T_block_size * H_block_size * W_block_size;
-    constexpr uint32_t H_in_W_in = H_in * W_in;
-    constexpr uint32_t T_in_H_in_W_in = T_in * H_in * W_in;
+    const uint32_t H_in_W_in = dims.H_in_W_in;
+    const uint32_t T_in_H_in_W_in = T_in * H_in_W_in;
 
     // L1 prefetch: enabled when the host allocated a shard buffer (T_shard_max > 0).
     // The host decides based on kernel size, dilation, and L1 budget.
@@ -1033,27 +1028,19 @@ void kernel_main() {
                                         is_padding_zeros,
                                         H_shard_max_W_shard_max,
                                         W_shard_max,
-                                        T_in,
-                                        H_in,
-                                        W_in,
-                                        H_in_W_in,
                                         in_row_size_bytes,
                                         gather_trids,
                                         enable_coalesced_shard_reads,
                                         enable_dram_read_staging,
                                         dram_read_alignment,
                                         halo_mode,
-                                        halo_h_total,
                                         padding_h,
                                         padding_w,
-                                        halo_htop_base,
-                                        halo_hbot_base,
-                                        halo_wleft_base,
-                                        halo_wright_base,
                                         mask_mode,
                                         logical_h_mask,
                                         logical_w_mask>(
                                         noc,
+                                        dims,
                                         in_reader,
                                         halo_reader,
                                         batch_idx * T_in,
@@ -1092,27 +1079,19 @@ void kernel_main() {
                                                 is_padding_zeros,
                                                 H_shard_max_W_shard_max,
                                                 W_shard_max,
-                                                T_in,
-                                                H_in,
-                                                W_in,
-                                                H_in_W_in,
                                                 in_row_size_bytes,
                                                 gather_trids,
                                                 enable_coalesced_shard_reads,
                                                 enable_dram_read_staging,
                                                 dram_read_alignment,
                                                 halo_mode,
-                                                halo_h_total,
                                                 padding_h,
                                                 padding_w,
-                                                halo_htop_base,
-                                                halo_hbot_base,
-                                                halo_wleft_base,
-                                                halo_wright_base,
                                                 mask_mode,
                                                 logical_h_mask,
                                                 logical_w_mask>(
                                                 noc,
+                                                dims,
                                                 in_reader,
                                                 halo_reader,
                                                 batch_idx * T_in,
