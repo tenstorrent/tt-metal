@@ -166,7 +166,7 @@ next-token distribution from the exact (MXFP4 checkpoint) model:
 `V41_WEIGHT_CACHE` at an empty directory; an existing GPTQ cache holds the Dec 4 codes), then check NLL and timing once
 (section 10).
 
-Where it is: Hugging Face, private repo `jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts`.
+Where it is: Hugging Face, public repo [`jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts`](https://huggingface.co/jerrywangTT/DeepSeek-V4.1-Flash-1017-GPTQ-BFP4-experts).
 `layers_00-19/` (143 GB) is what this runner uses; `layers_20-39/` (143 GB) is the same fit for the decoder layers
 (for a bfp4 decoder or the decode ring). Download the encoder half and point the flag at it:
 
