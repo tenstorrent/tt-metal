@@ -181,28 +181,9 @@ class Layer:
         )
         return index, x_all
 
-    def combine_reduce_scatter(self, y, index, w_all, num_batches=HEADS_PER_DEVICE, **rs):
-        """The combine and the reduce-scatter in one program, a batch (head) at a time (rs: reduce-scatter
-        settings over the CCL manager's)."""
-        ccl = self.ccl
-        out = ops.moe_routed_combine_reduce_scatter(
-            [y],
-            index[3],
-            w_all,
-            RING_AXIS,
-            ccl.get_rs_ping_pong_semaphore(RING_AXIS),
-            barrier_semaphore=ccl.get_barrier_semaphore(RING_AXIS),
-            num_links=ccl.num_links,
-            topology=ccl.topology,
-            num_batches=num_batches,
-            **{**ccl.get_rs_hyperparams(None), **rs},
-        )
-        return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.rows, D])
-
-    def layer(self, x, pack_x=False, pack_routing=False, overlap=False, fuse_back=0, **back):
+    def layer(self, x, pack_x=False, pack_routing=False, overlap=False):
         """pack_x: x's rows packed into tile pages before the all-gather (the experts read them, no untilize);
-        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels;
-        fuse_back: the combine and the reduce-scatter in one program, in that many batches of rows.
+        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels.
         """
         x_moved = ops.moe_pack_rows(x) if pack_x else x
         if pack_routing:
@@ -220,8 +201,6 @@ class Layer:
             x_all = self.gather_rows(x_moved)
             index = self.index(ids_all)
         y = self.experts(x_all if pack_x else self.untilize(x_all), index)
-        if fuse_back:
-            return self.combine_reduce_scatter(y, index, w_all, fuse_back, **back)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
     def stage_times(self):
@@ -271,9 +250,6 @@ class Layer:
             "experts (packed x)": t(lambda: self.experts(x_all, index)),
             "combine (packed routing)": t(lambda: self.combine(y, index, routing_all)),
             "combine, then reduce-scatter": t(lambda: self.reduce_scatter(self.combine(y, index, routing_all))),
-            "combine + reduce-scatter (one program, 3 batches)": t(
-                lambda: self.combine_reduce_scatter(y, index, routing_all)
-            ),
         }
 
     def to_host(self, out):
@@ -290,19 +266,6 @@ VARIANTS = {
     "overlap": lambda layer, x: layer.layer(x, pack_x=True, overlap=True),
     "pack_routing": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True),
     "all": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True),
-    "fuse_back": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=3),
-    # reduce-scatter settings of the fused back end
-    **{
-        f"rs_workers{w}": (
-            lambda w: lambda layer, x: layer.layer(
-                x, pack_x=True, pack_routing=True, overlap=True, fuse_back=3, num_workers_per_link=w
-            )
-        )(w)
-        for w in (3, 4, 5, 6)
-    },
-    "rs_workers4_sync4": lambda layer, x: layer.layer(
-        x, pack_x=True, pack_routing=True, overlap=True, fuse_back=3, num_workers_per_link=4, chunks_per_sync=4
-    ),
 }
 
 
@@ -317,13 +280,13 @@ def pcc_rmse(got, want):
     "variants",
     [
         "base",
-        "base,pack_x,overlap,pack_routing,all,fuse_back",
-        "base,fuse_back",
-        "fuse_back,rs_workers3,rs_workers4,rs_workers5,rs_workers6,rs_workers4_sync4",
+        "base,pack_x,overlap,pack_routing,all",
+        "base,all",
     ],
-    ids=["baseline_stages", "variants", "opt", "rs_sweep"],
+    ids=["baseline_stages", "variants", "opt"],
 )
-@pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
+# (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
+@pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
@@ -341,7 +304,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         except RuntimeError as e:  # a setting the mesh does not support (e.g. more links than it has)
             logger.warning(f"MOE LAYER {name}: not run ({str(e).splitlines()[0]})")
             continue
-        if os.environ.get("MOE_LAYER_DUMP") and name == names[-1] == "fuse_back":  # compared across builds
+        if os.environ.get("MOE_LAYER_DUMP") and name == names[-1] == "all":  # compared across builds
             torch.save(out.bfloat16(), os.environ["MOE_LAYER_DUMP"])
         if ref is None:
             ref = out
@@ -352,8 +315,6 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
             msg = f"vs {names[0]}: PCC {pcc:.7f}, RMSE/std {rmse:.4%}, bit-identical {exact}"
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
-    if variants.startswith("fuse_back,"):
-        return
     stages = layer.stage_times() if variants == "base" else layer.opt_stage_times()
     if stages:
         for k, v in stages.items():

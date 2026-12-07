@@ -690,17 +690,14 @@ MoeRoutedCombineDeviceOperation::tensor_return_value_t MoeRoutedCombineDeviceOpe
 
 ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
     const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& out) {
-    return routed_combine_descriptor(
-        op, t, out, t.combine_row_index.device()->compute_with_storage_grid_size(), 1, std::nullopt);
+    return routed_combine_descriptor(op, t, out, t.combine_row_index.device()->compute_with_storage_grid_size());
 }
 
 ProgramDescriptor routed_combine_descriptor(
     const MoeRoutedCombineDeviceOperation::operation_attributes_t& op,
     const MoeRoutedCombineDeviceOperation::tensor_args_t& t,
     Tensor& out,
-    CoreCoord grid_size,
-    uint32_t num_batches,
-    const std::optional<CombineSignal>& signal) {
+    CoreCoord grid_size) {
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.combine_row_index, grid_size);
     const auto& y0 = t.expert_outputs.front();
@@ -753,20 +750,7 @@ ProgramDescriptor routed_combine_descriptor(
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
 
     const uint32_t num_units = tt::div_up(rows, TILE_DIM);
-    TT_FATAL(
-        num_batches == 1 || rows % (num_batches * TILE_DIM) == 0,
-        "moe_routed_combine: {} rows do not split into {} batches of whole tiles",
-        rows,
-        num_batches);
-    // the signal's semaphore on the combine cores: each core's "batch written" count lands on core 0
-    const uint32_t sem_done =
-        signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
     const KernelDescriptor::NamedCompileTimeArgs named = {
-        {"num_batches", num_batches},
-        {"signal", signal.has_value() ? 1u : 0u},
-        {"sem_done", sem_done},
-        {"rs_sem", signal.has_value() ? signal->semaphore : 0u},
-        {"num_rs_cores", signal.has_value() ? static_cast<uint32_t>(signal->cores.size()) : 0u},
         {"cb_rows", CB_ROWS},
         {"cb_weights", CB_WEIGHTS},
         {"cb_meta", CB_META},
@@ -813,13 +797,6 @@ ProgramDescriptor routed_combine_descriptor(
     TensorAccessorArgs(out.buffer()).append_to(writer.compile_time_args);
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(out.buffer());
-    if (signal.has_value()) {
-        const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
-        writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0))));
-        for (const auto& core : signal->cores) {
-            writer_args.push_back(noc_xy(core));
-        }
-    }
     writer.emplace_common_runtime_args(writer_args);
 
     auto compute =

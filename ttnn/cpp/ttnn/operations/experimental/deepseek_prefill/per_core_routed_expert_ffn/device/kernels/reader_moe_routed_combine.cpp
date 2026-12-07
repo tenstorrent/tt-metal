@@ -31,7 +31,6 @@ constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
 constexpr uint32_t DB = get_named_compile_time_arg_val("block_tiles");
 constexpr uint32_t Q_MAX = get_named_compile_time_arg_val("max_choices");
 constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
-constexpr uint32_t num_batches = get_named_compile_time_arg_val("num_batches");
 constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t ROUTE_PAGE = get_named_compile_time_arg_val("route_page_bytes");
@@ -81,17 +80,15 @@ void kernel_main() {
     const uint64_t zero_noc = get_noc_addr(base + O_ZERO);
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    // the token tiles of each batch (num_units / num_batches) dealt over the cores, batch after batch
-    constexpr uint32_t UB = num_units / num_batches;
-    constexpr uint32_t BASE = UB / num_cores, REM = UB % num_cores;
+    // the token tiles dealt over the cores
+    constexpr uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
     const uint32_t count = BASE + (me < REM ? 1 : 0);
     const uint32_t start = me * BASE + (me < REM ? me : REM);
 
     uint32_t* pair_row = reinterpret_cast<uint32_t*>(base + O_PAIRS);  // [32][K]
     uint32_t* pair_weight = pair_row + 32 * K;                         // [32][K]
     uint32_t* pairs = pair_weight + 32 * K;                            // [32]
-    for (uint32_t u_all = 0; u_all < num_batches * count; ++u_all) {
-        const uint32_t u = (u_all / count) * UB + start + u_all % count;
+    for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t t0 = u * 32;
         const uint32_t tokens = N - t0 < 32 ? N - t0 : 32;
         if constexpr (W_FACES) {

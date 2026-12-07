@@ -117,32 +117,11 @@ ttnn::Tensor moe_routed_combine(
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
-// moe_routed_combine and a reduce-scatter of its output in one program (Blackhole), the way
-// matmul_reduce_scatter_async pairs a matmul with it: the combine's rows are num_batches equal batches ([B, 1, T, d],
-// T = rows / B), written batch after batch, and reduce_scatter_minimal_async's ring kernels (on their own cores)
-// reduce-scatter each batch along T over cluster_axis while the next is combined. Returns the reduce-scatter's output
-// [B, 1, T / ring, d]. The same combine arguments, then the reduce-scatter's (as reduce_scatter_minimal_async).
-ttnn::Tensor moe_routed_combine_reduce_scatter(
-    const std::vector<ttnn::Tensor>& expert_outputs,
-    const ttnn::Tensor& combine_row_index,
-    const ttnn::Tensor& weights,
-    uint32_t cluster_axis,
-    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
-    const std::optional<GlobalSemaphore>& barrier_semaphore = std::nullopt,
-    uint32_t num_links = 1,
-    ttnn::ccl::Topology topology = ttnn::ccl::Topology::Ring,
-    uint32_t num_batches = 1,
-    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    std::optional<uint32_t> chunks_per_sync = std::nullopt,
-    uint32_t num_workers_per_link = 2,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
-
 }  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
 
 namespace ttnn {
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_pack_rows;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routed_combine;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routed_combine_reduce_scatter;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router_packed;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index;
