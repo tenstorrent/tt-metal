@@ -158,7 +158,8 @@ class QsaPrefill:
         self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
         #   QSA_PF_SDPA_PRESCALE=1 (opt-in until gated) q * SCALE and SDPA scale 1: no mask copy inside ttnn SDPA;
         #                     QSA_PF_SDPA_PRESCALE_CHECK=1 also runs the scaled SDPA and asserts the same output bits
-        self.sdpa_prescale = os.environ.get("QSA_PF_SDPA_PRESCALE", "0") == "1"
+        # default since l1m_serve1m: SDPA output bitwise equal at 32768 / 262144 / 100003 (permuted block table)
+        self.sdpa_prescale = os.environ.get("QSA_PF_SDPA_PRESCALE", "1") == "1"
         self.sdpa_prescale_check = os.environ.get("QSA_PF_SDPA_PRESCALE_CHECK", "0") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
