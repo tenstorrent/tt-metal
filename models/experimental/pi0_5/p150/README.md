@@ -76,15 +76,14 @@ test does not run.
 
 The result is the `Per-chunk avg` line.
 
-| Config | `pi05_base`, reference | `pi05_base`, BH Galaxy | `pi05_libero`, BH Galaxy |
-|---|---|---|---|
-| 2 cams, 5 steps | 35.76 ms | 36.45 ms | **33.35 ms** |
-| 3 cams, 5 steps | 41.11 ms | 42.58 ms | **39.72 ms** |
-| 2 cams, 10 steps | 50.13 ms | 51.58 ms | **45.28 ms** |
-| 3 cams, 10 steps | 56.93 ms | 59.01 ms | **53.00 ms** |
+| Config | `pi05_base`, BH Galaxy | `pi05_libero`, BH Galaxy |
+|---|---|---|
+| 2 cams, 5 steps | 36.45 ms | **33.35 ms** |
+| 3 cams, 5 steps | 42.58 ms | **39.72 ms** |
+| 2 cams, 10 steps | 51.58 ms | **45.28 ms** |
+| 3 cams, 10 steps | 59.01 ms | **53.00 ms** |
 
-"Reference" is the author's single BH chip. The two "BH Galaxy" columns were measured on one chip
-of a 32-chip BH Galaxy on 2026-12-07, so compare them with each other. Horizon 10 pads the
+Both columns were measured on one chip of a 32-chip BH Galaxy on 2026-12-07. Horizon 10 pads the
 action suffix to one tile (32 rows) instead of two (64), which makes every denoise step cheaper.
 
 ## PCC
