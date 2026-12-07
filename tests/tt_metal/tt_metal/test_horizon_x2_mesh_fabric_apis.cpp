@@ -134,6 +134,7 @@ void HorizonFabricUnicastCommon(
             .source = OVERRIDE_KERNEL_PREFIX
             "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_mesh_unicast_write_sender.cpp",
             .num_threads = 1,
+            .compiler_options = {.defines = {{"FABRIC_2D", "1"}}},
             .runtime_arg_schema =
                 {.runtime_arg_names =
                      {"src_l1_addr",
@@ -291,51 +292,56 @@ void HorizonConnectionManagerCommon(
         "tests/tt_metal/tt_metal/test_kernels/dataflow/"
         "horizon_mesh_connection_manager_unicast_write_sender.cpp",
         .num_threads = 1,
-        .runtime_arg_schema = {.runtime_arg_names = {"src_l1_addr",     "dst_noc_x",       "dst_noc_y",
-                                                     "dst_l1_addr_a_0", "dst_l1_addr_b_0", "dst_l1_addr_a_1",
-                                                     "dst_l1_addr_b_1", "chunk_size_a",    "total_size",
-                                                     "noc_pkt_type",    "with_state",      "cm_s0_w0",
-                                                     "cm_s0_w1",        "cm_s0_w2",        "cm_s0_w3",
-                                                     "cm_s1_w0",        "cm_s1_w1",        "cm_s1_w2",
-                                                     "cm_s1_w3",        "cm_my_chip",      "cm_my_mesh",
-                                                     "cm_s0_dst_dev",   "cm_s0_dst_mesh",  "cm_s1_dst_dev",
-                                                     "cm_s1_dst_mesh"}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"src_l1_addr",
+                  "dst_noc_x",
+                  "dst_noc_y",
+                  "dst_l1_addr_a_0",
+                  "dst_l1_addr_b_0",
+                  "dst_l1_addr_a_1",
+                  "dst_l1_addr_b_1",
+                  "chunk_size_a",
+                  "total_size",
+                  "noc_pkt_type",
+                  "with_state"}},
         .hw_config = DataMovementHardwareConfig{},
     };
 
-    tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
-        src_device,
-        src_node,
-        {dst_node, dst_node},
-        {},
-        sender_kernel_spec,
-        logical_core,
-        sender_rt_args,
-        tt::tt_fabric::FabricApiType::Mesh);
+    using tt::tt_metal::experimental::Fabric2DTargets;
+    using tt::tt_metal::experimental::FabricConnectionBinding;
+    using tt::tt_metal::experimental::FabricConnectionsSpec;
+    using tt::tt_metal::experimental::FabricConnectionsSpecName;
+    const FabricConnectionsSpecName CM_CONN_NAME{"cm_conn"};
+    sender_kernel_spec.advanced_options.fabric_connection_bindings = {
+        FabricConnectionBinding{.fabric_connections_spec_name = CM_CONN_NAME, .accessor_name = "conn"}};
+
+    FabricConnectionsSpec cm_conn{
+        .unique_id = CM_CONN_NAME, .targets = Fabric2DTargets{dst_node, dst_node}, .links = {{logical_core, 0}}};
 
     ProgramSpec sender_spec{
         .name = "horizon_mesh_cm_write",
         .kernels = {std::move(sender_kernel_spec)},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = logical_core}},
     };
+    sender_spec.advanced_options.fabric_connections = {std::move(cm_conn)};
     Program sender_prog(src_device, sender_spec);
     ProgramRunArgs sender_run;
     sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = SENDER,
         .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-            logical_core, {{"src_l1_addr", sender_rt_args[0]},     {"dst_noc_x", sender_rt_args[1]},
-                           {"dst_noc_y", sender_rt_args[2]},       {"dst_l1_addr_a_0", sender_rt_args[3]},
-                           {"dst_l1_addr_b_0", sender_rt_args[4]}, {"dst_l1_addr_a_1", sender_rt_args[5]},
-                           {"dst_l1_addr_b_1", sender_rt_args[6]}, {"chunk_size_a", sender_rt_args[7]},
-                           {"total_size", sender_rt_args[8]},      {"noc_pkt_type", sender_rt_args[9]},
-                           {"with_state", sender_rt_args[10]},     {"cm_s0_w0", sender_rt_args[11]},
-                           {"cm_s0_w1", sender_rt_args[12]},       {"cm_s0_w2", sender_rt_args[13]},
-                           {"cm_s0_w3", sender_rt_args[14]},       {"cm_s1_w0", sender_rt_args[15]},
-                           {"cm_s1_w1", sender_rt_args[16]},       {"cm_s1_w2", sender_rt_args[17]},
-                           {"cm_s1_w3", sender_rt_args[18]},       {"cm_my_chip", sender_rt_args[19]},
-                           {"cm_my_mesh", sender_rt_args[20]},     {"cm_s0_dst_dev", sender_rt_args[21]},
-                           {"cm_s0_dst_mesh", sender_rt_args[22]}, {"cm_s1_dst_dev", sender_rt_args[23]},
-                           {"cm_s1_dst_mesh", sender_rt_args[24]}}),
+            logical_core,
+            {{"src_l1_addr", sender_rt_args[0]},
+             {"dst_noc_x", sender_rt_args[1]},
+             {"dst_noc_y", sender_rt_args[2]},
+             {"dst_l1_addr_a_0", sender_rt_args[3]},
+             {"dst_l1_addr_b_0", sender_rt_args[4]},
+             {"dst_l1_addr_a_1", sender_rt_args[5]},
+             {"dst_l1_addr_b_1", sender_rt_args[6]},
+             {"chunk_size_a", sender_rt_args[7]},
+             {"total_size", sender_rt_args[8]},
+             {"noc_pkt_type", sender_rt_args[9]},
+             {"with_state", sender_rt_args[10]}}),
     }};
     sender_prog.set_program_run_args(sender_run);
     distributed::MeshWorkload sender_workload;
@@ -397,6 +403,142 @@ void HorizonConnectionManagerCommon(
     cluster.read_core(r1.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), result_buf_1->address());
     EXPECT_EQ(r0[0], 1u) << "CM checker slot0 failed: 0x" << std::hex << r0[0];
     EXPECT_EQ(r1[0], 1u) << "CM checker slot1 failed: 0x" << std::hex << r1[0];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HorizonTtsimUnicastCommon
+//
+// Single-chip ttsim variant: sender at D0 logical {0,0}, checker at D1 logical
+// {2,0}. Both run on chip 0; D1 tiles live in NOC columns 4..5 on ttsim.
+// dst_dev_id=1 triggers the api_impl.h ttsim bypass which returns att_noc_addr
+// unchanged, so the write resolves to a standard intra-chip NOC write to tile
+// {2,0}.
+// ─────────────────────────────────────────────────────────────────────────────
+void HorizonTtsimUnicastCommon(
+    distributed::MeshDevice& device,
+    CoreCoord sender_logical,
+    CoreCoord recv_logical,
+    uint32_t dst_dev_id,
+    uint32_t noc_packet_type,
+    bool with_state) {
+    auto& cluster = MetalContext::instance().get_cluster();
+    distributed::MeshCommandQueue& cq = device.mesh_command_queue();
+
+    const ChipId chip = 0;
+
+    const CoreCoord recv_virt =
+        cluster.get_virtual_coordinate_from_logical_coordinates(chip, recv_logical, CoreType::WORKER);
+    // Device-local base coords for sender args: D1 core {0,0} = NOC (2,2). Routing adds dev offset.
+    const CoreCoord sender_dst_virt =
+        cluster.get_virtual_coordinate_from_logical_coordinates(chip, {0, 0}, CoreType::WORKER);
+
+    const uint32_t chunk_size_a = (noc_packet_type == NOC_UNICAST_SCATTER_WRITE) ? HALF_BYTES : TEST_BYTES;
+    const uint32_t chunk_words_a = (noc_packet_type == NOC_UNICAST_SCATTER_WRITE) ? HALF_WORDS : TEST_WORDS;
+
+    auto src_buf = make_l1_buffer(device, sender_logical);
+    auto recv_buf_a = make_l1_buffer(device, recv_logical);
+    auto recv_buf_b = make_l1_buffer(device, recv_logical);
+    auto result_buf = make_l1_buffer(device, recv_logical);
+
+    const uint32_t base = 0xC0FE0200u;
+    auto pattern = make_pattern(base);
+    distributed::EnqueueWriteMeshBuffer(cq, src_buf, pattern, true);
+    zero_l1(chip, recv_virt, recv_buf_a->address());
+    zero_l1(chip, recv_virt, recv_buf_b->address());
+    zero_l1(chip, recv_virt, result_buf->address());
+
+    // ── Sender ───────────────────────────────────────────────────────────────
+    const KernelSpecName SENDER{"ttsim_unicast_sender"};
+    ProgramSpec sender_spec{
+        .name = "horizon_ttsim_unicast_sender",
+        .kernels = {KernelSpec{
+            .unique_id = SENDER,
+            .source = OVERRIDE_KERNEL_PREFIX
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_mesh_unicast_write_sender.cpp",
+            .num_threads = 1,
+            .compiler_options = {.defines = {{"FABRIC_2D", "1"}}},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"src_l1_addr",
+                      "dst_noc_x",
+                      "dst_noc_y",
+                      "dst_dev_id",
+                      "dst_l1_addr_a",
+                      "dst_l1_addr_b",
+                      "chunk_size_a",
+                      "total_size",
+                      "noc_packet_type",
+                      "with_state"}},
+            .hw_config = DataMovementHardwareConfig{},
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = sender_logical}},
+    };
+    Program sender_prog(device, sender_spec);
+    ProgramRunArgs sender_run;
+    sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = SENDER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            sender_logical,
+            {{"src_l1_addr", src_buf->address()},
+             {"dst_noc_x", static_cast<uint32_t>(sender_dst_virt.x)},
+             {"dst_noc_y", static_cast<uint32_t>(sender_dst_virt.y)},
+             {"dst_dev_id", dst_dev_id},
+             {"dst_l1_addr_a", recv_buf_a->address()},
+             {"dst_l1_addr_b", recv_buf_b->address()},
+             {"chunk_size_a", chunk_size_a},
+             {"total_size", TEST_BYTES},
+             {"noc_packet_type", noc_packet_type},
+             {"with_state", static_cast<uint32_t>(with_state)}}),
+    }};
+    sender_prog.set_program_run_args(sender_run);
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(distributed::MeshCoordinateRange(device.shape()), std::move(sender_prog));
+    distributed::EnqueueMeshWorkload(cq, sender_workload, true);
+
+    // ── Checker ──────────────────────────────────────────────────────────────
+    const KernelSpecName CHECKER{"ttsim_unicast_checker"};
+    ProgramSpec checker_spec{
+        .name = "horizon_ttsim_unicast_checker",
+        .kernels = {KernelSpec{
+            .unique_id = CHECKER,
+            .source = OVERRIDE_KERNEL_PREFIX
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_mesh_unicast_write_checker.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"recv_l1_addr_a",
+                      "recv_l1_addr_b",
+                      "num_words",
+                      "base_value",
+                      "result_l1_addr",
+                      "chunk_words_a",
+                      "noc_packet_type"}},
+            .hw_config = DataMovementHardwareConfig{},
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {CHECKER}, .target_nodes = recv_logical}},
+    };
+    Program checker_prog(device, checker_spec);
+    ProgramRunArgs checker_run;
+    checker_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = CHECKER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            recv_logical,
+            {{"recv_l1_addr_a", recv_buf_a->address()},
+             {"recv_l1_addr_b", recv_buf_b->address()},
+             {"num_words", TEST_WORDS},
+             {"base_value", base},
+             {"result_l1_addr", result_buf->address()},
+             {"chunk_words_a", chunk_words_a},
+             {"noc_packet_type", noc_packet_type}}),
+    }};
+    checker_prog.set_program_run_args(checker_run);
+    distributed::MeshWorkload checker_workload;
+    checker_workload.add_program(distributed::MeshCoordinateRange(device.shape()), std::move(checker_prog));
+    distributed::EnqueueMeshWorkload(cq, checker_workload, true);
+
+    std::vector<uint32_t> result(1, 0);
+    cluster.read_core(result.data(), sizeof(uint32_t), tt_cxy_pair(chip, recv_virt), result_buf->address());
+    EXPECT_EQ(result[0], 1u) << "checker failed: 0x" << std::hex << result[0];
 }
 
 }  // namespace
