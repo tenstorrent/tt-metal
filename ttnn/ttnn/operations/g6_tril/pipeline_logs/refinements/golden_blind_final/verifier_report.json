@@ -1,0 +1,142 @@
+{
+  "summary": {
+    "total": 14,
+    "supported_pass": 12,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 2
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op[1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op[1x1x2048x2048-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op[1x1x32x32-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op[1x1x512x512-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose0-plain-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose1-special_values-1x1x32x32-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose2-special_values-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose3-diagonals-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose4-diagonals-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose5-diagonals-shape-1x1x64x96-d5-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose6-refuse-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_golden.py::test_op_loose[loose7-count_ops-1x1x512x512-d0-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "alignment": "tile_aligned"
+        },
+        "status": "passed"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_regression.py::test_one_cut_tile",
+        "test_name": "test_one_cut_tile",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_tril/test_regression.py::test_input_untouched",
+        "test_name": "test_input_untouched",
+        "status": "passed"
+      }
+    ]
+  }
+}
