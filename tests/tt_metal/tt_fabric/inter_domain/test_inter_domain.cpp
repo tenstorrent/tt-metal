@@ -26,14 +26,12 @@
 
 #include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <distributed/mesh_device_view_impl.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric/inter_domain.hpp>
@@ -113,10 +111,23 @@ using CableFlowSnapshot = std::map<CableKey, std::vector<uint32_t>>;
 
 struct LocalChip {
     distributed::MeshCoordinate coord{0, 0};
-    IDevice* device = nullptr;
+    ChipId id = 0;
     FabricNodeId node{MeshId{0}, 0};
 };
 using LocalChipMap = std::map<uint64_t, LocalChip>;
+
+void write_worker_l1(ChipId chip, CoreCoord logical_core, uint32_t addr, const std::vector<uint32_t>& data) {
+    const auto& cluster = MetalContext::instance().get_cluster();
+    const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip, logical_core, CoreType::WORKER);
+    cluster.write_core(chip, core, data, addr);
+    cluster.l1_barrier(chip, {core});
+}
+
+std::vector<uint32_t> read_worker_l1(ChipId chip, CoreCoord logical_core, uint32_t addr, uint32_t bytes) {
+    const auto& cluster = MetalContext::instance().get_cluster();
+    const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip, logical_core, CoreType::WORKER);
+    return cluster.read_core(chip, core, addr, bytes);
+}
 
 // One worker per sending chip and cable, sending to each destination in `to` in turn.
 struct SendSpec {
@@ -427,9 +438,9 @@ private:
         for (const auto& coord : control_plane.get_mesh_graph().get_coord_range(MeshId{my_mesh_}, my_rank)) {
             const auto node = mesh_->get_fabric_node_id(coord);
             const uint64_t asic = *tt::tt_metal::internal::get_chip_unique_id_from_fabric_node_id(*mesh_, node);
-            IDevice* dev = mesh_->get_view().impl().get_device(coord);
-            chips_.emplace(asic, LocalChip{.coord = coord, .device = dev, .node = node});
-            log_info(tt::LogTest, "domain {}: {} is device {}, asic {}", domain_, node, dev->id(), asic);
+            const ChipId chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(node);
+            chips_.emplace(asic, LocalChip{.coord = coord, .id = chip_id, .node = node});
+            log_info(tt::LogTest, "domain {}: {} is device {}, asic {}", domain_, node, chip_id, asic);
         }
     }
 
@@ -473,11 +484,12 @@ private:
 
     // Exchanges RxInfo across `world_` (EXCHANGE_METADATA_HOST) and indexes `local_rx_` and `peer_rx_` by ASIC ID.
     void exchange_metadata_host_rx() {
+        const auto& cluster = MetalContext::instance().get_cluster();
+        const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
         std::vector<RxInfo> my_rx;
         my_rx.reserve(chips_.size());
         for (const auto& [asic, chip] : chips_) {
-            const uint32_t base = chip.device->allocator()->get_base_allocator_addr(HalMemType::L1);
-            const auto core = chip.device->worker_core_from_logical_core(kCore);
+            const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip.id, kCore, CoreType::WORKER);
             my_rx.push_back(RxInfo{
                 .asic = asic,
                 .x = static_cast<uint32_t>(core.x),
@@ -567,7 +579,7 @@ private:
         const auto it =
             std::find_if(chips_.begin(), chips_.end(), [&](const auto& kv) { return kv.second.node == port.node; });
         TT_FATAL(it != chips_.end(), "cable port {} is not on a local device", port.node);
-        const ChipId chip = it->second.device->id();
+        const ChipId chip = it->second.id;
         const auto router_xy = tt_cxy_pair(chip, cluster.get_virtual_eth_core_from_channel(chip, port.eth_chan));
 
         const uint32_t overlay_base = hal.get_noc_overlay_start_addr();
@@ -620,7 +632,7 @@ private:
     void clear_local_rx_buffers() const {
         std::vector<uint32_t> zeros(peer_rx_.size() * kWords, 0);
         for (const auto& [asic, chip] : chips_) {
-            tt::tt_metal::detail::WriteToDeviceL1(chip.device, kCore, local_rx_.at(asic).addr, zeros);
+            write_worker_l1(chip.id, kCore, local_rx_.at(asic).addr, zeros);
         }
     }
 
@@ -683,9 +695,9 @@ private:
         Program& program, uint32_t slot, uint32_t round, const SendSpec& send, std::vector<SentRecord>& my_sent) const {
         const auto& from_chip = chips_.at(send.from);
         const uint32_t k = 1 + slot;
-        const auto grid = from_chip.device->compute_with_storage_grid_size();
+        const auto grid = mesh_->compute_with_storage_grid_size();
         const CoreCoord core{k % grid.x, k / grid.x};
-        const uint32_t base = from_chip.device->allocator()->get_base_allocator_addr(HalMemType::L1);
+        const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
 
         std::vector<uint32_t> data;
         data.reserve(send.to.size() * kWords);
@@ -694,7 +706,7 @@ private:
                 data.push_back(pattern(domain_, send.from, to, round, i));
             }
         }
-        tt::tt_metal::detail::WriteToDeviceL1(from_chip.device, core, base + kSrcOffset, data);
+        write_worker_l1(from_chip.id, core, base + kSrcOffset, data);
 
         const auto kernel = CreateKernel(
             program,
@@ -824,8 +836,7 @@ private:
             const uint32_t slot_addr = local_rx_.at(to).addr + slot_of(peer_rx_, from) * kBytes;
             uint32_t wrong = 0;
             while (true) {
-                std::vector<uint32_t> got;
-                tt::tt_metal::detail::ReadFromDeviceL1(chip_it->second.device, kCore, slot_addr, kBytes, got);
+                const std::vector<uint32_t> got = read_worker_l1(chip_it->second.id, kCore, slot_addr, kBytes);
                 wrong = 0;
                 for (uint32_t i = 0; i < kWords; ++i) {
                     wrong += got[i] != pattern(peer_domain_, from, to, round, i);
