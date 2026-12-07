@@ -316,10 +316,6 @@ inline void trigger_sync_register_init() { subordinate_sync->neo0_trisc0 = RUN_S
 inline void init_quiesce_slot() {
     invalidate_l2_cache_range(MEM_QUIESCE_BASE, MEM_QUIESCE_SIZE);
     volatile tt_l1_ptr quiesce_msg_t* slot = quiesce_slot();
-    for (uint32_t i = 0; i < QUIESCE_MAX_CQS; ++i) {
-        slot->target_op_count[i] = 0U;
-        slot->op_started_count[i] = 0U;
-    }
     slot->control = QUIESCE_CTRL_NONE;
     slot->status = QUIESCE_STATUS_RUNNING;
     asm volatile("fence" ::: "memory");
@@ -496,7 +492,7 @@ extern "C" uint32_t _start1() {
                     // txn is not issued. dispatch_s only puts RUN_MSG_GO on the FDS wire, so this always uses NOC.
                     // The ack also frees the slot the reset arrived in, before the dispatcher sends the next go.
                     signal_dispatch_core_done(go_message, /*worker_completion_group=*/0);
-                } else if (quiesce_park_ready()) {
+                } else if (quiesce_requested()) {
                     quiesce_and_park_worker_tile();
                 }
             }

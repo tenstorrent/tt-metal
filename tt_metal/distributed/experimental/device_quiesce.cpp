@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -24,9 +23,7 @@
 #include "device/device_manager.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "fabric/fabric_host_utils.hpp"
-#include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/dispatch/dispatch_engine_cores.hpp"
-#include "impl/dispatch/dispatch_query_manager.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/hal/generated/dev_msgs.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -45,23 +42,6 @@ dev_msgs::quiesce_msg_t read_quiesce_slot(MetalContext& ctx, const QuiesceCoreTa
     auto msg = ctx.hal().get_dev_msgs_factory(target.prog_type).create<dev_msgs::quiesce_msg_t>();
     ctx.get_cluster().read_core(msg.data(), msg.size(), tt_cxy_pair(target.chip_id, target.virtual_core), addr);
     return msg;
-}
-
-void write_quiesce_target_op_count(
-    MetalContext& ctx, const QuiesceCoreTarget& target, uint32_t slot, uint32_t target_op_count) {
-    TT_ASSERT(slot < dev_msgs::QUIESCE_MAX_CQS);
-    const auto factory = ctx.hal().get_dev_msgs_factory(target.prog_type);
-    const uint64_t base_addr = ctx.hal().get_dev_addr(target.prog_type, HalL1MemAddrType::QUIESCE);
-    const uint64_t target_addr =
-        base_addr + factory.offset_of<dev_msgs::quiesce_msg_t>(dev_msgs::quiesce_msg_t::Field::target_op_count) +
-        (slot * sizeof(uint32_t));
-    const tt_cxy_pair core_cxy(target.chip_id, target.virtual_core);
-    ctx.get_cluster().write_core(&target_op_count, sizeof(target_op_count), core_cxy, target_addr);
-    tt_driver_atomics::sfence();
-    // Non-posted MMIO readback from the same core drains posted NOC2AXI writes into L1 without
-    // touching UMD's MemBarFlag (which throws on CoreType::DISPATCH and mutates Tensix L1).
-    uint32_t readback = 0;
-    ctx.get_cluster().read_core(&readback, sizeof(readback), core_cxy, target_addr);
 }
 
 void write_quiesce_control(MetalContext& ctx, const QuiesceCoreTarget& target, uint32_t control_val) {
@@ -134,8 +114,6 @@ bool poll_until_all_quiesced(
                         .core_type = targets[i].prog_type,
                         .raw_status = msg.view().status(),
                         .control = msg.view().control(),
-                        .op_started_count_cq0 = msg.view().op_started_count()[0],
-                        .op_started_count_cq1 = msg.view().op_started_count()[1],
                     });
                 }
             }
@@ -180,6 +158,10 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
         !options.timeout.has_value() || options.timeout->count() > 0,
         "quiesce_for_soft_reset() requires a positive timeout when specified (got {} ms).",
         options.timeout->count());
+    TT_FATAL(
+        !tt::tt_fabric::is_tt_fabric_config(ctx.get_fabric_config()),
+        "quiesce_for_soft_reset() does not support TT-Fabric: chips are quiesced independently, so a cross-chip "
+        "collective could be cut on one chip but not its peer.");
     TT_FATAL(
         !mesh_impl.has_active_tensor_prefetcher(),
         "quiesce_for_soft_reset() cannot run while an experimental DRISC TensorPrefetcher is active; call "
@@ -232,69 +214,9 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
             }
         }
 
-        const bool use_fabric_at_op_count =
-            (local_devices.size() > 1) && tt::tt_fabric::is_tt_fabric_config(ctx.get_fabric_config());
-
-        if (use_fabric_at_op_count) {
-            // Synchronize multi-chip cutoff at a common remaining-op offset so cross-chip Fabric collectives
-            // never straddle a boundary where one chip executes an op and its peer skips it.
-            constexpr uint32_t kFabricOpSafetyMargin = 2U;
-            const uint8_t num_cqs = mesh_device.num_hw_cqs();
-            const uint32_t num_cqs_per_core = ctx.get_dispatch_query_manager().cq_dispatch_layout().num_cqs_per_core;
-            const CoreType dispatch_core_type = ctx.get_dispatch_core_manager().get_dispatch_core_type();
-
-            std::unordered_set<tt_cxy_pair> prefetcher_cores;
-            for (uint8_t cq_id = 0; cq_id < num_cqs; ++cq_id) {
-                const uint32_t slot = (num_cqs_per_core > 1) ? cq_id : 0U;
-                struct PerChipCounts {
-                    QuiesceCoreTarget target;
-                    uint32_t enqueued = 0;
-                    uint32_t remaining = 0;
-                };
-                std::vector<PerChipCounts> chip_counts;
-                chip_counts.reserve(local_devices.size());
-                uint32_t min_remaining = std::numeric_limits<uint32_t>::max();
-
-                for (auto* dev : local_devices) {
-                    const uint16_t channel = cluster.get_assigned_channel_for_device(dev->id());
-                    const tt_cxy_pair logical_prefetch =
-                        ctx.get_dispatch_core_manager().prefetcher_core(dev->id(), channel, cq_id);
-                    const ChipId servicing_chip_id = static_cast<ChipId>(logical_prefetch.chip);
-                    const CoreCoord virtual_prefetch = cluster.get_virtual_coordinate_from_logical_coordinates(
-                        servicing_chip_id, CoreCoord(logical_prefetch.x, logical_prefetch.y), dispatch_core_type);
-                    auto* servicing_dev = ctx.device_manager()->get_active_device(servicing_chip_id);
-                    QuiesceCoreTarget target{
-                        .chip_id = servicing_chip_id,
-                        .virtual_core = virtual_prefetch,
-                        .prog_type = servicing_dev->get_programmable_core_type(virtual_prefetch),
-                    };
-                    prefetcher_cores.insert(tt_cxy_pair(target.chip_id, target.virtual_core));
-
-                    auto msg = read_quiesce_slot(ctx, target);
-                    const uint32_t started = msg.view().op_started_count()[slot];
-                    const uint32_t enqueued = mesh_impl.enqueued_program_seq_count_for_device(cq_id, dev->id());
-                    const uint32_t rem = (enqueued >= started) ? (enqueued - started) : 0U;
-                    min_remaining = std::min(min_remaining, rem);
-                    chip_counts.push_back(PerChipCounts{.target = target, .enqueued = enqueued, .remaining = rem});
-                }
-
-                const uint32_t target_remaining =
-                    (min_remaining > kFabricOpSafetyMargin) ? (min_remaining - kFabricOpSafetyMargin) : 0U;
-                for (const auto& entry : chip_counts) {
-                    const uint32_t target_op = entry.enqueued - target_remaining;
-                    write_quiesce_target_op_count(ctx, entry.target, slot, target_op);
-                }
-            }
-
-            for (const auto& target : phase1_targets) {
-                const bool is_prefetcher = prefetcher_cores.contains(tt_cxy_pair(target.chip_id, target.virtual_core));
-                write_quiesce_control(
-                    ctx, target, is_prefetcher ? dev_msgs::QUIESCE_CTRL_AT_OP_COUNT : dev_msgs::QUIESCE_CTRL_NEXT_OP);
-            }
-        } else {
-            for (const auto& target : phase1_targets) {
-                write_quiesce_control(ctx, target, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-            }
+        // Each CQ on each chip stops independently at its next program boundary.
+        for (const auto& target : phase1_targets) {
+            write_quiesce_control(ctx, target, dev_msgs::QUIESCE_CTRL_NEXT_OP);
         }
 
         std::vector<QuiesceCoreDiagnostic> unquiesced;
@@ -314,19 +236,9 @@ QuiesceResult quiesce_for_soft_reset(distributed::MeshDevice& mesh_device, const
     }
 
     // -------------------------------------------------------------------------
-    // Phase 1.5: Shut down RT/streaming profilers and terminate TT-Fabric routers
+    // Phase 1.5: Shut down RT/streaming profilers
     // -------------------------------------------------------------------------
     mesh_impl.shutdown_profilers_for_quiesce();
-    if (!ctx.device_manager()->quiesce_fabric(deadline)) {
-        ctx.set_quiesce_context_state(MetalContext::QuiesceContextState::QuiesceTimedOut);
-        ctx.detach_debug_servers_for_quiesce();
-        log_warning(tt::LogMetal, "quiesce_for_soft_reset() timed out in Phase 1.5 (TT-Fabric router termination).");
-        return QuiesceResult{
-            .status = QuiesceStatus::TimedOutInFabric,
-            .elapsed = elapsed_since(start_time),
-            .unquiesced_cores = {},
-        };
-    }
 
     // -------------------------------------------------------------------------
     // Phase 2: Park all TENSIX workers + any remaining booted DISPATCH tiles

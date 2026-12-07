@@ -100,10 +100,6 @@ inline void wait_subordinates() {
 inline void init_quiesce_slot() {
     invalidate_l2_cache_range(MEM_QUIESCE_BASE, MEM_QUIESCE_SIZE);
     volatile tt_l1_ptr quiesce_msg_t* slot = quiesce_slot();
-    for (uint32_t i = 0; i < QUIESCE_MAX_CQS; ++i) {
-        slot->target_op_count[i] = 0U;
-        slot->op_started_count[i] = 0U;
-    }
     slot->control = QUIESCE_CTRL_NONE;
     slot->status = QUIESCE_STATUS_RUNNING;
     asm volatile("fence" ::: "memory");
@@ -208,7 +204,7 @@ extern "C" uint32_t _start1() {
                         DEBUG_SANITIZE_NOC_ADDR(noc_index, dispatch_addr, 4);
                         notify_dispatch_core_done(dispatch_addr, noc_index);
                     }
-                } else if (quiesce_park_ready()) {
+                } else if (quiesce_requested()) {
                     quiesce_and_park_dispatch_tile();
                 }
             }

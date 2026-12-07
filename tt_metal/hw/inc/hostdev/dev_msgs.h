@@ -426,21 +426,17 @@ struct l1_ecc_halt_slot_t {
 
 // Quasar Tensix and Dispatch tiles only, at MEM_QUIESCE_BASE.
 // Host-written and device-written fields occupy separate 32-bit words to avoid RMW races.
-constexpr uint32_t QUIESCE_MAX_CQS = 2;
 constexpr uint32_t QUIESCE_CTRL_NONE = 0;
 constexpr uint32_t QUIESCE_CTRL_NEXT_OP = 0x51550001u;
-constexpr uint32_t QUIESCE_CTRL_AT_OP_COUNT = 0x51550002u;
 constexpr uint32_t QUIESCE_STATUS_UNINIT = 0;
 constexpr uint32_t QUIESCE_STATUS_RUNNING = 0x51551001u;
 constexpr uint32_t QUIESCE_STATUS_QUIESCED = 0x5155DEADu;
 
 struct quiesce_msg_t {
-    volatile uint32_t target_op_count[QUIESCE_MAX_CQS];
-    volatile uint32_t control;
-    volatile uint32_t op_started_count[QUIESCE_MAX_CQS];
-    volatile uint32_t status;
+    volatile uint32_t control;  // host-written
+    volatile uint32_t status;   // device-written
 };
-static_assert(sizeof(quiesce_msg_t) == 24);
+static_assert(sizeof(quiesce_msg_t) == 8);
 
 // NOC alignment max from BH
 constexpr uint32_t TT_ARCH_MAX_NOC_WRITE_ALIGNMENT = 16;

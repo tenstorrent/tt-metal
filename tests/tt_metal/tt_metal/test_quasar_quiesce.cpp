@@ -6,13 +6,13 @@
 #include "context/metal_context.hpp"
 #include "device/device_manager.hpp"
 #include "distributed/mesh_device_impl.hpp"
-#include "impl/dispatch/dispatch_core_manager.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/hal/generated/dev_msgs.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/device_quiesce.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
@@ -90,15 +90,6 @@ protected:
 
     ChipId chip_id() { return this->device().get_device_ids()[0]; }
 
-    CoreCoord prefetcher_virtual_core(uint8_t cq_id = 0) {
-        auto& ctx = MetalContext::instance();
-        const uint16_t channel = ctx.get_cluster().get_assigned_channel_for_device(chip_id());
-        const CoreType dispatch_core_type = ctx.get_dispatch_core_manager().get_dispatch_core_type();
-        const tt_cxy_pair logical_prefetch = ctx.get_dispatch_core_manager().prefetcher_core(chip_id(), channel, cq_id);
-        return ctx.get_cluster().get_virtual_coordinate_from_logical_coordinates(
-            chip_id(), CoreCoord(logical_prefetch.x, logical_prefetch.y), dispatch_core_type);
-    }
-
     HalProgrammableCoreType programmable_type_for_virtual_core(const CoreCoord& virtual_core) {
         return this->device().get_programmable_core_type(virtual_core);
     }
@@ -118,24 +109,11 @@ protected:
         return read_quiesce_slot_virtual(virtual_core);
     }
 
-    void write_quiesce_control_virtual(
-        const CoreCoord& virtual_core,
-        uint32_t control_val,
-        std::optional<uint32_t> target_op_count_slot0 = std::nullopt) {
+    void write_quiesce_control_virtual(const CoreCoord& virtual_core, uint32_t control_val) {
         auto& ctx = MetalContext::instance();
         const auto prog_type = programmable_type_for_virtual_core(virtual_core);
         const auto factory = ctx.hal().get_dev_msgs_factory(prog_type);
         const uint64_t base_addr = ctx.hal().get_dev_addr(prog_type, HalL1MemAddrType::QUIESCE);
-
-        if (target_op_count_slot0.has_value()) {
-            const uint64_t target_addr =
-                base_addr + factory.offset_of<dev_msgs::quiesce_msg_t>(dev_msgs::quiesce_msg_t::Field::target_op_count);
-            const uint32_t target_val = *target_op_count_slot0;
-            ctx.get_cluster().write_core(
-                &target_val, sizeof(target_val), tt_cxy_pair(chip_id(), virtual_core), target_addr);
-            ctx.get_cluster().l1_barrier(chip_id());
-        }
-
         const uint64_t ctrl_addr =
             base_addr + factory.offset_of<dev_msgs::quiesce_msg_t>(dev_msgs::quiesce_msg_t::Field::control);
         ctx.get_cluster().write_core(
@@ -194,6 +172,121 @@ protected:
         return wl;
     }
 
+    // Gate kernel layout (offsets from DEFAULT_UNRESERVED): handshake words [0] = started, [1] = gate on the gate
+    // worker, 7 * 16B staging slots on the gate worker, and 7 * 16B destination slots on the peer worker.
+    static constexpr uint32_t kGateHandshakeOffset = 0U;
+    static constexpr uint32_t kGateStageOffset = 64U;
+    static constexpr uint32_t kGateOutputOffset = 256U;
+    static constexpr uint32_t kGateNumWrites = 7U;
+    static constexpr uint32_t kKernelStartedMagic = 0xB007ED01U;
+    static constexpr uint32_t kGateOpenMagic = 0x6A7E0001U;
+
+    static uint32_t unreserved_l1_base() {
+        return MetalContext::instance().hal().get_dev_addr(
+            HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    }
+
+    // The gate kernel spins on DM2 and DM3 until open_gate(), then issues 7 tagged NOC writes (TRIDs 1..7) from
+    // gate_worker to peer_worker without a kernel-side barrier.
+    distributed::MeshWorkload make_gate_workload(
+        const NodeCoord& gate_worker, const NodeCoord& peer_worker, const std::string& tag) {
+        const uint32_t base_l1 = unreserved_l1_base();
+        const CoreCoord peer_noc = this->device().virtual_noc0_coordinate(
+            NOC::NOC_0, this->device().worker_core_from_logical_core(peer_worker));
+        distributed::MeshWorkload wl;
+        distributed::MeshCoordinateRange device_range(this->device().shape());
+        const KernelSpecName kName{tag};
+        KernelSpec spec_k{
+            .unique_id = kName,
+            .source = kTaggedNocQuiesceKernel,
+            .num_threads = 2,
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"handshake_addr", "src_stage_addr", "dst_noc_x", "dst_noc_y", "dst_l1_addr"}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        WorkUnitSpec wu{.name = "main", .kernels = {kName}, .target_nodes = gate_worker};
+        ProgramSpec pspec{.name = "quiesce_gate_" + tag, .kernels = {spec_k}, .work_units = {wu}};
+        Program prog(this->device(), pspec);
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+            .kernel = kName,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                gate_worker,
+                {{"handshake_addr", base_l1 + kGateHandshakeOffset},
+                 {"src_stage_addr", base_l1 + kGateStageOffset},
+                 {"dst_noc_x", peer_noc.x},
+                 {"dst_noc_y", peer_noc.y},
+                 {"dst_l1_addr", base_l1 + kGateOutputOffset}}),
+        }};
+        prog.set_program_run_args(run_args);
+        wl.add_program(device_range, std::move(prog));
+        return wl;
+    }
+
+    void reset_gate(const NodeCoord& gate_worker, const NodeCoord& peer_worker) {
+        std::vector<uint32_t> zero_handshake(2, 0U);
+        std::vector<uint32_t> zero_output(kGateNumWrites * 4, 0U);
+        slow_dispatch::WriteToL1(
+            this->device(), gate_worker, unreserved_l1_base() + kGateHandshakeOffset, zero_handshake);
+        slow_dispatch::WriteToL1(this->device(), peer_worker, unreserved_l1_base() + kGateOutputOffset, zero_output);
+    }
+
+    bool wait_for_gate_kernel_started(const NodeCoord& gate_worker) {
+        auto& cluster = MetalContext::instance().get_cluster();
+        const tt_cxy_pair core(chip_id(), this->device().worker_core_from_logical_core(gate_worker));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        uint32_t started_word = 0U;
+        while (std::chrono::steady_clock::now() < deadline) {
+            cluster.read_core(&started_word, sizeof(started_word), core, unreserved_l1_base() + kGateHandshakeOffset);
+            cluster.advance_device_execution(chip_id());
+            if (started_word == kKernelStartedMagic) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Without the barrier the gate kernel may still be running when the caller's next action starts.
+    void open_gate(const NodeCoord& gate_worker, bool barrier = true) {
+        auto& cluster = MetalContext::instance().get_cluster();
+        const tt_cxy_pair core(chip_id(), this->device().worker_core_from_logical_core(gate_worker));
+        cluster.write_core(
+            &kGateOpenMagic,
+            sizeof(kGateOpenMagic),
+            core,
+            unreserved_l1_base() + kGateHandshakeOffset + sizeof(uint32_t));
+        if (barrier) {
+            cluster.l1_barrier(chip_id());
+        }
+    }
+
+    static void expect_gate_writes_landed(ChipId cid, const CoreCoord& peer_virtual) {
+        std::vector<uint32_t> words(kGateNumWrites * 4, 0U);
+        MetalContext::instance().get_cluster().read_core(
+            words.data(),
+            words.size() * sizeof(uint32_t),
+            tt_cxy_pair(cid, peer_virtual),
+            unreserved_l1_base() + kGateOutputOffset);
+        for (uint32_t i = 0; i < kGateNumWrites; ++i) {
+            EXPECT_EQ(words[i * 4], 0x721D0001U + i) << "Tagged NOC write on TRID " << (i + 1);
+        }
+    }
+
+    // Ops write first_value + i to 16B slot i. Quiesce may cut a queue of ops anywhere between programs, so the ops
+    // that ran must form a prefix of the queue; returns its length.
+    static uint32_t expect_ran_ops_form_prefix(
+        const std::vector<uint32_t>& slot_words, uint32_t num_ops, uint32_t first_value) {
+        uint32_t ran = 0;
+        while (ran < num_ops && slot_words[ran * 4] != 0U) {
+            EXPECT_EQ(slot_words[ran * 4], first_value + ran) << "Op " << ran;
+            ++ran;
+        }
+        for (uint32_t op = ran; op < num_ops; ++op) {
+            EXPECT_EQ(slot_words[op * 4], 0U) << "Op " << op << " ran after op " << ran << " was skipped";
+        }
+        return ran;
+    }
+
     void reset_and_reopen_device() {
         if (cores_parked_ &&
             MetalContext::instance().quiesce_context_state() == MetalContext::QuiesceContextState::None) {
@@ -217,6 +310,11 @@ protected:
     bool cores_parked_ = false;
 };
 
+class QuasarDeviceQuiesceMultiCQFixture : public QuasarDeviceQuiesceFixture {
+protected:
+    size_t num_command_queues() const override { return 2; }
+};
+
 TEST_F(QuasarDeviceQuiesceFixture, BootInitializesQuiesceSlotRunning) {
     const auto& hal = MetalContext::instance().hal();
     EXPECT_EQ(hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::QUIESCE), 64U);
@@ -231,10 +329,6 @@ TEST_F(QuasarDeviceQuiesceFixture, BootInitializesQuiesceSlotRunning) {
             auto view = msg.view();
             EXPECT_EQ(view.status(), 0x51551001U) << "Worker (" << x << "," << y << ")";
             EXPECT_EQ(view.control(), 0U) << "Worker (" << x << "," << y << ")";
-            EXPECT_EQ(view.target_op_count()[0], 0U);
-            EXPECT_EQ(view.target_op_count()[1], 0U);
-            EXPECT_EQ(view.op_started_count()[0], 0U);
-            EXPECT_EQ(view.op_started_count()[1], 0U);
         }
     }
 
@@ -252,10 +346,6 @@ TEST_F(QuasarDeviceQuiesceFixture, BootInitializesQuiesceSlotRunning) {
             auto view = msg.view();
             EXPECT_EQ(view.status(), 0x51551001U) << "Dispatch core " << disp_core.str();
             EXPECT_EQ(view.control(), 0U) << "Dispatch core " << disp_core.str();
-            EXPECT_EQ(view.target_op_count()[0], 0U);
-            EXPECT_EQ(view.target_op_count()[1], 0U);
-            EXPECT_EQ(view.op_started_count()[0], 0U);
-            EXPECT_EQ(view.op_started_count()[1], 0U);
         }
     }
 }
@@ -326,65 +416,14 @@ TEST_F(QuasarDeviceQuiesceFixture, SlowDispatchMidKernelQuiesceFinishesOpAndDrai
 
     const NodeCoord src_worker{0, 0};
     const NodeCoord dst_worker{1, 0};
-    const CoreCoord dst_noc =
-        this->device().virtual_noc0_coordinate(NOC::NOC_0, this->device().worker_core_from_logical_core(dst_worker));
-
-    const uint32_t base_l1 = MetalContext::instance().hal().get_dev_addr(
-        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
-    const uint32_t handshake_addr = base_l1;          // 2 words: [0] = started, [1] = gate
-    const uint32_t src_stage_addr = base_l1 + 64U;    // 7 * 16B staging slots on src_worker
-    const uint32_t dst_output_addr = base_l1 + 256U;  // 7 * 16B destination slots on dst_worker
-
-    std::vector<uint32_t> zero_handshake(2, 0U);
-    std::vector<uint32_t> zero_dst(7 * 4, 0U);
-    slow_dispatch::WriteToL1(this->device(), src_worker, handshake_addr, zero_handshake);
-    slow_dispatch::WriteToL1(this->device(), dst_worker, dst_output_addr, zero_dst);
-
-    distributed::MeshWorkload wl;
-    distributed::MeshCoordinateRange device_range(this->device().shape());
-    const KernelSpecName kName{"tagged_noc_quiesce"};
-    KernelSpec spec_k{
-        .unique_id = kName,
-        .source = kTaggedNocQuiesceKernel,
-        .num_threads = 2,  // Runs concurrently on DM2 and DM3
-        .runtime_arg_schema =
-            {.runtime_arg_names = {"handshake_addr", "src_stage_addr", "dst_noc_x", "dst_noc_y", "dst_l1_addr"}},
-        .hw_config = DataMovementHardwareConfig{},
-    };
-    WorkUnitSpec wu{.name = "main", .kernels = {kName}, .target_nodes = src_worker};
-    ProgramSpec pspec{.name = "mid_kernel_quiesce", .kernels = {spec_k}, .work_units = {wu}};
-    Program prog(this->device(), pspec);
-    ProgramRunArgs run_args;
-    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
-        .kernel = kName,
-        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-            src_worker,
-            {{"handshake_addr", handshake_addr},
-             {"src_stage_addr", src_stage_addr},
-             {"dst_noc_x", dst_noc.x},
-             {"dst_noc_y", dst_noc.y},
-             {"dst_l1_addr", dst_output_addr}}),
-    }};
-    prog.set_program_run_args(run_args);
-    wl.add_program(device_range, std::move(prog));
+    reset_gate(src_worker, dst_worker);
 
     // Launch non-blocking so host can write QUIESCE_CTRL_NEXT_OP while the kernel is mid-execution.
+    auto wl = make_gate_workload(src_worker, dst_worker, "tagged_noc_quiesce");
     distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/false);
 
-    auto& cluster = MetalContext::instance().get_cluster();
-    const CoreCoord src_virtual = this->device().worker_core_from_logical_core(src_worker);
-
-    // 1. Wait until the kernel has entered kernel_main() and published KERNEL_STARTED_MAGIC (0xB007ED01).
-    const auto start_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    uint32_t started_word = 0U;
-    while (std::chrono::steady_clock::now() < start_deadline) {
-        cluster.read_core(&started_word, sizeof(started_word), tt_cxy_pair(chip_id(), src_virtual), handshake_addr);
-        cluster.advance_device_execution(chip_id());
-        if (started_word == 0xB007ED01U) {
-            break;
-        }
-    }
-    ASSERT_EQ(started_word, 0xB007ED01U) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
+    // 1. Wait until the kernel has entered kernel_main() and published KERNEL_STARTED_MAGIC.
+    ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
 
     // 2. Write QUIESCE_CTRL_NEXT_OP while the kernel is actively spinning inside kernel_main().
     write_worker_quiesce_control(src_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
@@ -395,221 +434,258 @@ TEST_F(QuasarDeviceQuiesceFixture, SlowDispatchMidKernelQuiesceFinishesOpAndDrai
     }
 
     // 3. Open the gate so DM2 and DM3 issue tagged NOC writes on TRIDs 1..7 and return from kernel_main().
-    const uint32_t open_gate = 0x6A7E0001U;
-    cluster.write_core(
-        &open_gate, sizeof(open_gate), tt_cxy_pair(chip_id(), src_virtual), handshake_addr + sizeof(uint32_t));
-    cluster.l1_barrier(chip_id());
+    open_gate(src_worker);
 
     // 4. Finish() waits on RUN_MSG_DONE; afterwards DM0 loops back to GW, drains all TRIDs, parks, and sets QUIESCED.
     distributed::Finish(this->device().mesh_command_queue());
     wait_for_worker_quiesced(src_worker);
 
     // 5. Verify all 7 tagged NOC writes (TRIDs 1..7) landed intact on dst_worker.
-    std::vector<uint32_t> dst_words(7 * 4, 0U);
-    slow_dispatch::ReadFromL1(
-        this->device(), dst_worker, dst_output_addr, dst_words.size() * sizeof(uint32_t), dst_words);
-    EXPECT_EQ(dst_words[0 * 4], 0x721D0001U);
-    EXPECT_EQ(dst_words[1 * 4], 0x721D0002U);
-    EXPECT_EQ(dst_words[2 * 4], 0x721D0003U);
-    EXPECT_EQ(dst_words[3 * 4], 0x721D0004U);
-    EXPECT_EQ(dst_words[4 * 4], 0x721D0005U);
-    EXPECT_EQ(dst_words[5 * 4], 0x721D0006U);
-    EXPECT_EQ(dst_words[6 * 4], 0x721D0007U);
+    expect_gate_writes_landed(chip_id(), this->device().worker_core_from_logical_core(dst_worker));
 }
 
-TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidStreamAtOpCountAndUnpoppedCompletionQueue) {
+TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidStreamQuiesceRunsPrefixAndDropsQueuedWork) {
     if (this->IsSlowDispatch()) {
         GTEST_SKIP() << "Fast Dispatch mid-stream quiesce test requires Fast Dispatch (e.g. Quasar RTL simulator)";
     }
 
-    const NodeCoord worker0{0, 0};
-    const uint32_t base_l1 = MetalContext::instance().hal().get_dev_addr(
-        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    const NodeCoord gate_worker{0, 0};
+    const NodeCoord peer_worker{1, 0};
+    const uint32_t results_addr = unreserved_l1_base() + 512U;
+    constexpr uint32_t kQueuedOps = 8U;
+    constexpr uint32_t kLateOps = 4U;
+    constexpr uint32_t kTotalOps = kQueuedOps + kLateOps;
+    constexpr uint32_t kFirstValue = 0xABCD0001U;
 
-    constexpr uint32_t kTotalEnqueuedOps = 10U;
-    constexpr uint32_t kStopAtOpCount = 4U;
-
-    std::vector<uint32_t> zero_slots(kTotalEnqueuedOps * 4, 0U);
-    slow_dispatch::WriteToL1(this->device(), worker0, base_l1, zero_slots);
-
-    // Preset QUIESCE_CTRL_AT_OP_COUNT with target_op_count[0] = 4 on cq_prefetch and QUIESCE_CTRL_NEXT_OP on
-    // downstream dispatch core(s) before streaming 10 ops.
-    const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
-    ASSERT_FALSE(dispatch_cores.empty());
-    const CoreCoord virtual_prefetch = prefetcher_virtual_core();
-    for (const CoreCoord& disp_core : dispatch_cores) {
-        if (disp_core == virtual_prefetch) {
-            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_AT_OP_COUNT, kStopAtOpCount);
-        } else {
-            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-        }
-    }
-
-    // Stop host completion-queue reader threads so completion queue pages remain un-popped while cq_dispatch
-    // executes ops 0..3 and exercises the D2H sink / un-popped completion-queue path during quiesce.
-    this->device().impl().stop_command_queue_readers_for_quiesce();
+    reset_gate(gate_worker, peer_worker);
+    std::vector<uint32_t> zero_slots(kTotalOps * 4, 0U);
+    slow_dispatch::WriteToL1(this->device(), gate_worker, results_addr, zero_slots);
 
     distributed::DeviceLocalBufferConfig local_cfg{.page_size = 64, .buffer_type = BufferType::L1};
     distributed::ReplicatedBufferConfig repl_cfg{.size = 64};
     auto mesh_buf = distributed::MeshBuffer::create(repl_cfg, local_cfg, &this->device());
-    std::vector<std::vector<uint32_t>> host_sinks(kTotalEnqueuedOps, std::vector<uint32_t>(16, 0U));
+    std::vector<uint32_t> pre_gate_sink(16, 0U);
+    std::vector<std::vector<uint32_t>> host_sinks(kQueuedOps, std::vector<uint32_t>(16, 0U));
 
     auto& cq = this->device().mesh_command_queue();
-    for (uint32_t op = 0; op < kTotalEnqueuedOps; ++op) {
-        auto wl = make_simple_write_workload(
-            worker0, base_l1 + op * 16U, 0xABCD0001U + op, "fd_stream_" + std::to_string(op));
-        distributed::EnqueueMeshWorkload(cq, wl, /*blocking=*/false);
+    auto gate_wl = make_gate_workload(gate_worker, peer_worker, "fd_stream_gate");
+    std::vector<distributed::MeshWorkload> op_wls;
+    op_wls.reserve(kTotalOps);
+    for (uint32_t op = 0; op < kTotalOps; ++op) {
+        op_wls.push_back(make_simple_write_workload(
+            gate_worker, results_addr + op * 16U, kFirstValue + op, "fd_stream_" + std::to_string(op)));
+    }
+
+    // Stop host completion-queue reader threads before issuing the initial read so completion-queue pages remain
+    // genuinely un-popped when cq_dispatch quiesces.
+    this->device().impl().stop_command_queue_readers_for_quiesce();
+
+    // Queue an initial read ahead of the gate so at least one D2H completion write lands un-popped, followed by ops
+    // (each paired with a read) behind the gate kernel.
+    distributed::ReadShard(cq, pre_gate_sink, mesh_buf, distributed::MeshCoordinate{0, 0}, /*blocking=*/false);
+    distributed::EnqueueMeshWorkload(cq, gate_wl, /*blocking=*/false);
+    for (uint32_t op = 0; op < kQueuedOps; ++op) {
+        distributed::EnqueueMeshWorkload(cq, op_wls[op], /*blocking=*/false);
         distributed::ReadShard(cq, host_sinks[op], mesh_buf, distributed::MeshCoordinate{0, 0}, /*blocking=*/false);
     }
     this->device().wait_for_thread_pool();
     this->device().impl().stop_command_queue_readers_for_quiesce();
+    ASSERT_TRUE(wait_for_gate_kernel_started(gate_worker)) << "Gate kernel did not signal KERNEL_STARTED_MAGIC";
 
-    // Phase 1: Wait for dispatch core(s) to stop at op 4, drain in-flight workers, and reach QUIESCED.
+    const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
+    ASSERT_FALSE(dispatch_cores.empty());
+    for (const CoreCoord& disp_core : dispatch_cores) {
+        write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    }
+
+    // Ops enqueued after the request sit behind wherever the prefetcher stops, so they must never run.
+    for (uint32_t op = kQueuedOps; op < kTotalOps; ++op) {
+        distributed::EnqueueMeshWorkload(cq, op_wls[op], /*blocking=*/false);
+    }
+    this->device().wait_for_thread_pool();
+
+    // Phase 1: release the gate; dispatch drains the in-flight programs and parks.
+    open_gate(gate_worker);
     for (const CoreCoord& disp_core : dispatch_cores) {
         wait_for_quiesced_virtual(disp_core);
     }
-    EXPECT_EQ(read_quiesce_slot_virtual(virtual_prefetch).view().op_started_count()[0], kStopAtOpCount);
 
-    // Phase 2: Park workers.
-    write_worker_quiesce_control(worker0, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-    wait_for_worker_quiesced(worker0);
+    // Phase 2: park workers.
+    write_worker_quiesce_control(gate_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    write_worker_quiesce_control(peer_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    wait_for_worker_quiesced(gate_worker);
+    wait_for_worker_quiesced(peer_worker);
 
-    // Verify ops 0..3 ran and ops 4..9 never executed.
-    std::vector<uint32_t> slot_results(kTotalEnqueuedOps * 4, 0U);
-    slow_dispatch::ReadFromL1(this->device(), worker0, base_l1, slot_results.size() * sizeof(uint32_t), slot_results);
-    EXPECT_EQ(slot_results[0 * 4], 0xABCD0001U);
-    EXPECT_EQ(slot_results[1 * 4], 0xABCD0002U);
-    EXPECT_EQ(slot_results[2 * 4], 0xABCD0003U);
-    EXPECT_EQ(slot_results[3 * 4], 0xABCD0004U);
-    EXPECT_EQ(slot_results[4 * 4], 0U);
-    EXPECT_EQ(slot_results[9 * 4], 0U);
+    expect_gate_writes_landed(chip_id(), this->device().worker_core_from_logical_core(peer_worker));
+
+    std::vector<uint32_t> slot_results(kTotalOps * 4, 0U);
+    slow_dispatch::ReadFromL1(
+        this->device(), gate_worker, results_addr, slot_results.size() * sizeof(uint32_t), slot_results);
+    const uint32_t ran = expect_ran_ops_form_prefix(slot_results, kTotalOps, kFirstValue);
+    // Each read stalls the prefetcher until the op before it completes, so the prefetcher cannot have relayed the
+    // whole queue while the gate was closed.
+    EXPECT_LT(ran, kQueuedOps);
+    RecordProperty("queued_ops_run", static_cast<int>(ran));
 }
 
-TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidTraceExecBufQuiesce) {
+TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidTraceQuiesceRunsPrefixAndDropsQueuedWork) {
     if (this->IsSlowDispatch()) {
         GTEST_SKIP() << "Fast Dispatch trace quiesce test requires Fast Dispatch (e.g. Quasar RTL simulator)";
     }
 
-    const NodeCoord worker0{0, 0};
-    const uint32_t base_l1 = MetalContext::instance().hal().get_dev_addr(
-        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    const NodeCoord gate_worker{0, 0};
+    const NodeCoord peer_worker{1, 0};
+    const uint32_t results_addr = unreserved_l1_base() + 512U;
+    constexpr uint32_t kTraceOps = 8U;
+    constexpr uint32_t kTotalOps = kTraceOps + 1U;  // plus one op enqueued after the quiesce request
+    constexpr uint32_t kFirstValue = 0x10000001U;
 
     auto& cq = this->device().mesh_command_queue();
-    auto wl0 = make_simple_write_workload(worker0, base_l1 + 0U, 0x10000001U, "trace_op0");
-    auto wl1 = make_simple_write_workload(worker0, base_l1 + 16U, 0x10000002U, "trace_op1");
-    auto wl2 = make_simple_write_workload(worker0, base_l1 + 32U, 0x10000003U, "trace_op2");
+    auto gate_wl = make_gate_workload(gate_worker, peer_worker, "trace_gate");
+    std::vector<distributed::MeshWorkload> op_wls;
+    op_wls.reserve(kTraceOps);
+    for (uint32_t op = 0; op < kTraceOps; ++op) {
+        op_wls.push_back(make_simple_write_workload(
+            gate_worker, results_addr + op * 16U, kFirstValue + op, "trace_op" + std::to_string(op)));
+    }
+    auto late_wl = make_simple_write_workload(
+        gate_worker, results_addr + kTraceOps * 16U, kFirstValue + kTraceOps, "trace_late_op");
 
-    // Warmup & capture 3-op trace (warmups advance op_started_count to 3).
-    distributed::EnqueueMeshWorkload(cq, wl0, /*blocking=*/true);
-    distributed::EnqueueMeshWorkload(cq, wl1, /*blocking=*/true);
-    distributed::EnqueueMeshWorkload(cq, wl2, /*blocking=*/true);
-
-    std::vector<uint32_t> zeros(12, 0U);
-    slow_dispatch::WriteToL1(this->device(), worker0, base_l1, zeros);
+    // Warm up, then capture a trace of [gate, op0..op7] so the gate holds the replay back mid-trace.
+    reset_gate(gate_worker, peer_worker);
+    distributed::EnqueueMeshWorkload(cq, gate_wl, /*blocking=*/false);
+    for (auto& wl : op_wls) {
+        distributed::EnqueueMeshWorkload(cq, wl, /*blocking=*/false);
+    }
+    ASSERT_TRUE(wait_for_gate_kernel_started(gate_worker)) << "Warmup gate kernel did not start";
+    open_gate(gate_worker);
+    distributed::Finish(cq);
 
     distributed::MeshTraceId trace_id = this->device().begin_mesh_trace(cq);
-    distributed::EnqueueMeshWorkload(cq, wl0, /*blocking=*/false);
-    distributed::EnqueueMeshWorkload(cq, wl1, /*blocking=*/false);
-    distributed::EnqueueMeshWorkload(cq, wl2, /*blocking=*/false);
+    distributed::EnqueueMeshWorkload(cq, gate_wl, /*blocking=*/false);
+    for (auto& wl : op_wls) {
+        distributed::EnqueueMeshWorkload(cq, wl, /*blocking=*/false);
+    }
     this->device().end_mesh_trace(cq, trace_id);
 
-    // Stop mid-trace right after the 2nd op of the trace replay (op_completed_count == 3 warmup + 2 trace = 5).
-    const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
-    ASSERT_FALSE(dispatch_cores.empty());
-    const CoreCoord virtual_prefetch = prefetcher_virtual_core();
-    for (const CoreCoord& disp_core : dispatch_cores) {
-        if (disp_core == virtual_prefetch) {
-            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_AT_OP_COUNT, 5U);
-        } else {
-            write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-        }
-    }
+    reset_gate(gate_worker, peer_worker);
+    std::vector<uint32_t> zero_slots(kTotalOps * 4, 0U);
+    slow_dispatch::WriteToL1(this->device(), gate_worker, results_addr, zero_slots);
 
     this->device().replay_mesh_trace(cq, trace_id, /*blocking=*/false);
     this->device().wait_for_thread_pool();
+    ASSERT_TRUE(wait_for_gate_kernel_started(gate_worker)) << "Traced gate kernel did not start";
 
+    const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
+    ASSERT_FALSE(dispatch_cores.empty());
+    for (const CoreCoord& disp_core : dispatch_cores) {
+        write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    }
+
+    distributed::EnqueueMeshWorkload(cq, late_wl, /*blocking=*/false);
+    this->device().wait_for_thread_pool();
+
+    open_gate(gate_worker);
     for (const CoreCoord& disp_core : dispatch_cores) {
         wait_for_quiesced_virtual(disp_core);
     }
-    EXPECT_EQ(read_quiesce_slot_virtual(virtual_prefetch).view().op_started_count()[0], 5U);
 
-    write_worker_quiesce_control(worker0, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-    wait_for_worker_quiesced(worker0);
+    write_worker_quiesce_control(gate_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    write_worker_quiesce_control(peer_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    wait_for_worker_quiesced(gate_worker);
+    wait_for_worker_quiesced(peer_worker);
 
-    std::vector<uint32_t> results(12, 0U);
-    slow_dispatch::ReadFromL1(this->device(), worker0, base_l1, results.size() * sizeof(uint32_t), results);
-    EXPECT_EQ(results[0], 0x10000001U);
-    EXPECT_EQ(results[4], 0x10000002U);
-    EXPECT_EQ(results[8], 0U);
+    expect_gate_writes_landed(chip_id(), this->device().worker_core_from_logical_core(peer_worker));
+
+    std::vector<uint32_t> slot_results(kTotalOps * 4, 0U);
+    slow_dispatch::ReadFromL1(
+        this->device(), gate_worker, results_addr, slot_results.size() * sizeof(uint32_t), slot_results);
+    const uint32_t ran = expect_ran_ops_form_prefix(slot_results, kTotalOps, kFirstValue);
+    EXPECT_LE(ran, kTraceOps) << "Op enqueued after the quiesce request ran";
+    RecordProperty("trace_ops_run", static_cast<int>(ran));
 
     this->device().release_mesh_trace(trace_id);
+}
+
+TEST_F(QuasarDeviceQuiesceMultiCQFixture, FastDispatchCrossCQEventWaitDoesNotBlockQuiesce) {
+    if (this->IsSlowDispatch()) {
+        GTEST_SKIP() << "Cross-CQ event quiesce test requires Fast Dispatch (e.g. Quasar RTL simulator)";
+    }
+
+    const NodeCoord gate_worker{0, 0};
+    const NodeCoord peer_worker{1, 0};
+    const uint32_t producer_addr = unreserved_l1_base() + 512U;
+    const uint32_t consumer_addr = unreserved_l1_base() + 528U;
+    constexpr uint32_t kProducerValue = 0x2C000001U;
+    constexpr uint32_t kConsumerValue = 0x2C000002U;
+
+    reset_gate(gate_worker, peer_worker);
+    std::vector<uint32_t> zero_slots(8, 0U);
+    slow_dispatch::WriteToL1(this->device(), gate_worker, producer_addr, zero_slots);
+
+    auto& cq0 = this->device().mesh_command_queue(0);
+    auto& cq1 = this->device().mesh_command_queue(1);
+    auto gate_wl = make_gate_workload(gate_worker, peer_worker, "cross_cq_gate");
+    auto producer_wl = make_simple_write_workload(gate_worker, producer_addr, kProducerValue, "cross_cq_producer");
+    auto consumer_wl = make_simple_write_workload(gate_worker, consumer_addr, kConsumerValue, "cross_cq_consumer");
+
+    // The first record stalls CQ0's prefetcher until the gate kernel completes, so quiesce cuts CQ0 right after it,
+    // before the producer and the record CQ1 waits on. CQ1 takes sub-device ownership via enqueue_wait_for_event()
+    // and queues consumer_wl on the same worker; quiesce must release the event wait and drop consumer_wl without
+    // corrupting gate_worker while gate_wl is still running.
+    distributed::EnqueueMeshWorkload(cq0, gate_wl, /*blocking=*/false);
+    (void)cq0.enqueue_record_event();
+    distributed::EnqueueMeshWorkload(cq0, producer_wl, /*blocking=*/false);
+    const distributed::MeshEvent producer_done = cq0.enqueue_record_event();
+
+    const distributed::MeshEvent cq1_reached_wait = cq1.enqueue_record_event_to_host();
+    cq1.enqueue_wait_for_event(producer_done);
+    distributed::EnqueueMeshWorkload(cq1, consumer_wl, /*blocking=*/false);
+    this->device().wait_for_thread_pool();
+    distributed::EventSynchronize(cq1_reached_wait);
+    ASSERT_TRUE(wait_for_gate_kernel_started(gate_worker)) << "Gate kernel did not signal KERNEL_STARTED_MAGIC";
+
+    const auto dispatch_cores = MetalContext::instance().device_manager()->get_virtual_dispatch_cores(chip_id());
+    ASSERT_FALSE(dispatch_cores.empty());
+    for (const CoreCoord& disp_core : dispatch_cores) {
+        write_quiesce_control_virtual(disp_core, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    }
+    open_gate(gate_worker);
+
+    // CQ1's dispatcher is spinning on an event CQ0 will now never record; it must release the wait, drop consumer_wl,
+    // and reach its TERMINATE cleanly.
+    for (const CoreCoord& disp_core : dispatch_cores) {
+        wait_for_quiesced_virtual(disp_core);
+    }
+
+    write_worker_quiesce_control(gate_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    write_worker_quiesce_control(peer_worker, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+    wait_for_worker_quiesced(gate_worker);
+    wait_for_worker_quiesced(peer_worker);
+
+    expect_gate_writes_landed(chip_id(), this->device().worker_core_from_logical_core(peer_worker));
+    std::vector<uint32_t> out_slots(8, 0U);
+    slow_dispatch::ReadFromL1(
+        this->device(), gate_worker, producer_addr, out_slots.size() * sizeof(uint32_t), out_slots);
+    EXPECT_EQ(out_slots[0], 0U) << "CQ0 ran past the quiesce cut, so this test did not exercise the event wait";
+    EXPECT_EQ(out_slots[4], 0U) << "CQ1 ran consumer_wl past an unfulfilled cross-CQ event wait";
 }
 
 TEST_F(QuasarDeviceQuiesceFixture, HostApiQuiescesMidKernelClosesAndReopensCleanly) {
     const NodeCoord src_worker{0, 0};
     const NodeCoord dst_worker{1, 0};
     const ChipId cid = chip_id();
-    const CoreCoord src_virtual = this->device().worker_core_from_logical_core(src_worker);
     const CoreCoord dst_virtual = this->device().worker_core_from_logical_core(dst_worker);
-    const CoreCoord dst_noc = this->device().virtual_noc0_coordinate(NOC::NOC_0, dst_virtual);
+    const uint32_t base_l1 = unreserved_l1_base();
+    reset_gate(src_worker, dst_worker);
 
-    const uint32_t base_l1 = MetalContext::instance().hal().get_dev_addr(
-        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
-    const uint32_t handshake_addr = base_l1;
-    const uint32_t src_stage_addr = base_l1 + 64U;
-    const uint32_t dst_output_addr = base_l1 + 256U;
-
-    std::vector<uint32_t> zero_handshake(2, 0U);
-    std::vector<uint32_t> zero_dst(7 * 4, 0U);
-    slow_dispatch::WriteToL1(this->device(), src_worker, handshake_addr, zero_handshake);
-    slow_dispatch::WriteToL1(this->device(), dst_worker, dst_output_addr, zero_dst);
-
-    distributed::MeshWorkload wl;
-    distributed::MeshCoordinateRange device_range(this->device().shape());
-    const KernelSpecName kName{"host_api_tagged_noc_quiesce"};
-    KernelSpec spec_k{
-        .unique_id = kName,
-        .source = kTaggedNocQuiesceKernel,
-        .num_threads = 2,
-        .runtime_arg_schema =
-            {.runtime_arg_names = {"handshake_addr", "src_stage_addr", "dst_noc_x", "dst_noc_y", "dst_l1_addr"}},
-        .hw_config = DataMovementHardwareConfig{},
-    };
-    WorkUnitSpec wu{.name = "main", .kernels = {kName}, .target_nodes = src_worker};
-    ProgramSpec pspec{.name = "host_api_mid_kernel_quiesce", .kernels = {spec_k}, .work_units = {wu}};
-    Program prog(this->device(), pspec);
-    ProgramRunArgs run_args;
-    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
-        .kernel = kName,
-        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-            src_worker,
-            {{"handshake_addr", handshake_addr},
-             {"src_stage_addr", src_stage_addr},
-             {"dst_noc_x", dst_noc.x},
-             {"dst_noc_y", dst_noc.y},
-             {"dst_l1_addr", dst_output_addr}}),
-    }};
-    prog.set_program_run_args(run_args);
-    wl.add_program(device_range, std::move(prog));
-
+    auto wl = make_gate_workload(src_worker, dst_worker, "host_api_tagged_noc_quiesce");
     distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/false);
-
-    auto& cluster = MetalContext::instance().get_cluster();
-    const auto start_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    uint32_t started_word = 0U;
-    while (std::chrono::steady_clock::now() < start_deadline) {
-        cluster.read_core(&started_word, sizeof(started_word), tt_cxy_pair(cid, src_virtual), handshake_addr);
-        cluster.advance_device_execution(cid);
-        if (started_word == 0xB007ED01U) {
-            break;
-        }
-    }
-    ASSERT_EQ(started_word, 0xB007ED01U) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
+    ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
 
     // Release the spin gate without advancing simulator cycles or calling Finish() so the kernel is still
     // in-flight when quiesce_for_soft_reset() writes QUIESCE_CTRL_NEXT_OP and begins polling.
-    const uint32_t open_gate = 0x6A7E0001U;
-    cluster.write_core(&open_gate, sizeof(open_gate), tt_cxy_pair(cid, src_virtual), handshake_addr + sizeof(uint32_t));
+    open_gate(src_worker, /*barrier=*/false);
 
     auto res = experimental::quiesce_for_soft_reset(
         this->device(), experimental::QuiesceOptions{.timeout = std::chrono::seconds{15}});
@@ -624,16 +700,7 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiQuiescesMidKernelClosesAndReopensClean
     EXPECT_ANY_THROW((void)experimental::quiesce_for_soft_reset(this->device()));
 
     // Verify all 7 tagged NOC writes (TRIDs 1..7) landed intact before the worker parked.
-    std::vector<uint32_t> dst_words(7 * 4, 0U);
-    cluster.read_core(
-        dst_words.data(), dst_words.size() * sizeof(uint32_t), tt_cxy_pair(cid, dst_virtual), dst_output_addr);
-    EXPECT_EQ(dst_words[0 * 4], 0x721D0001U);
-    EXPECT_EQ(dst_words[1 * 4], 0x721D0002U);
-    EXPECT_EQ(dst_words[2 * 4], 0x721D0003U);
-    EXPECT_EQ(dst_words[3 * 4], 0x721D0004U);
-    EXPECT_EQ(dst_words[4 * 4], 0x721D0005U);
-    EXPECT_EQ(dst_words[5 * 4], 0x721D0006U);
-    EXPECT_EQ(dst_words[6 * 4], 0x721D0007U);
+    expect_gate_writes_landed(cid, dst_virtual);
 
     // Reopen a fresh MeshDevice in the same process WITHOUT manually calling MetalContext::teardown():
     // QuiescedForSoftReset + force_reinit_ must silently tear down host state, reset cores, relaunch FW,
@@ -663,59 +730,11 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiTimesOutOnStuckKernelAndFailsSafely) {
     const NodeCoord dst_worker{1, 0};
     const ChipId cid = chip_id();
     const CoreCoord src_virtual = this->device().worker_core_from_logical_core(src_worker);
-    const CoreCoord dst_virtual = this->device().worker_core_from_logical_core(dst_worker);
-    const CoreCoord dst_noc = this->device().virtual_noc0_coordinate(NOC::NOC_0, dst_virtual);
+    reset_gate(src_worker, dst_worker);
 
-    const uint32_t base_l1 = MetalContext::instance().hal().get_dev_addr(
-        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
-    const uint32_t handshake_addr = base_l1;
-    const uint32_t src_stage_addr = base_l1 + 64U;
-    const uint32_t dst_output_addr = base_l1 + 256U;
-
-    std::vector<uint32_t> zero_handshake(2, 0U);
-    slow_dispatch::WriteToL1(this->device(), src_worker, handshake_addr, zero_handshake);
-
-    distributed::MeshWorkload wl;
-    distributed::MeshCoordinateRange device_range(this->device().shape());
-    const KernelSpecName kName{"stuck_kernel_timeout_quiesce"};
-    KernelSpec spec_k{
-        .unique_id = kName,
-        .source = kTaggedNocQuiesceKernel,
-        .num_threads = 2,
-        .runtime_arg_schema =
-            {.runtime_arg_names = {"handshake_addr", "src_stage_addr", "dst_noc_x", "dst_noc_y", "dst_l1_addr"}},
-        .hw_config = DataMovementHardwareConfig{},
-    };
-    WorkUnitSpec wu{.name = "main", .kernels = {kName}, .target_nodes = src_worker};
-    ProgramSpec pspec{.name = "stuck_kernel_quiesce", .kernels = {spec_k}, .work_units = {wu}};
-    Program prog(this->device(), pspec);
-    ProgramRunArgs run_args;
-    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
-        .kernel = kName,
-        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
-            src_worker,
-            {{"handshake_addr", handshake_addr},
-             {"src_stage_addr", src_stage_addr},
-             {"dst_noc_x", dst_noc.x},
-             {"dst_noc_y", dst_noc.y},
-             {"dst_l1_addr", dst_output_addr}}),
-    }};
-    prog.set_program_run_args(run_args);
-    wl.add_program(device_range, std::move(prog));
-
+    auto wl = make_gate_workload(src_worker, dst_worker, "stuck_kernel_timeout_quiesce");
     distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/false);
-
-    auto& cluster = MetalContext::instance().get_cluster();
-    const auto start_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    uint32_t started_word = 0U;
-    while (std::chrono::steady_clock::now() < start_deadline) {
-        cluster.read_core(&started_word, sizeof(started_word), tt_cxy_pair(cid, src_virtual), handshake_addr);
-        cluster.advance_device_execution(cid);
-        if (started_word == 0xB007ED01U) {
-            break;
-        }
-    }
-    ASSERT_EQ(started_word, 0xB007ED01U) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
+    ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
 
     // Intentionally DO NOT open the gate — src_worker spins indefinitely inside kernel_main(), simulating a
     // deadlocked / infinite-loop workload.

@@ -584,13 +584,6 @@ void MeshDeviceImpl::stop_command_queue_readers_for_quiesce() {
     }
 }
 
-uint32_t MeshDeviceImpl::enqueued_program_seq_count_for_device(uint8_t cq_id, ChipId device_id) const {
-    if (cq_id >= mesh_command_queues_.size() || !mesh_command_queues_[cq_id]) {
-        return 0U;
-    }
-    return mesh_command_queues_[cq_id]->enqueued_program_seq_count_for_device(device_id);
-}
-
 void MeshDeviceImpl::shutdown_profilers_for_quiesce() {
     if (realtime_profiler_) {
         realtime_profiler_->shutdown();

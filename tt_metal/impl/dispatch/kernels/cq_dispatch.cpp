@@ -1141,10 +1141,12 @@ static void process_wait() {
         // Worker completion counter, incremented by workers with a NoC atomic.
         volatile tt_l1_ptr uint32_t* sem_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_uncached_addr(addr));
         // DPRINT("DISPATCH WAIT 0x{:08x} count {}\n", addr, count);
+        // WAIT_MEMORY waits on an event recorded by another CQ, which quiesce may have cut before the record; give up
+        // so this CQ can still reach its TERMINATE.
         do {
             invalidate_l1_cache();
             IDLE_ERISC_HEARTBEAT_AND_RETURN(heartbeat);
-        } while (!wrap_ge(*sem_addr, count));
+        } while (!wrap_ge(*sem_addr, count) && !quiesce_requested());
     }
     if (wait_stream) {
         last_wait_count = count;

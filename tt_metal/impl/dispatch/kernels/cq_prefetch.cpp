@@ -678,21 +678,17 @@ static uint32_t fetch_q_inflight_count = 0U;
 static uint32_t fetch_q_inflight_head = 0U;
 
 #if defined(ARCH_QUASAR)
-static uint32_t quiesce_slot_idx = 0U;
 static bool in_program_sequence = false;
 static bool in_noflush_sequence = false;
 static bool quiesce_aborted = false;
-static uint32_t op_completed_count = 0U;
 
+// A program's command sequence runs from its SET_WRITE_OFFSET preamble to its SEND_GO_SIGNAL and may span several
+// fetch_q entries, so quiesce must not cut between the two.
 FORCE_INLINE void note_relayed_dispatch_cmd_id(CQDispatchCmdId dispatch_cmd_id) {
     if (dispatch_cmd_id == CQ_DISPATCH_CMD_SET_WRITE_OFFSET) {
         in_program_sequence = true;
-        quiesce_slot()->op_started_count[quiesce_slot_idx] = op_completed_count + 1U;
     } else if (dispatch_cmd_id == CQ_DISPATCH_CMD_SEND_GO_SIGNAL) {
-        if (in_program_sequence) {
-            in_program_sequence = false;
-            ++op_completed_count;
-        }
+        in_program_sequence = false;
     }
 }
 
@@ -708,14 +704,7 @@ FORCE_INLINE bool should_quiesce_at_boundary() {
             return false;
         }
     }
-    const uint32_t ctrl = quiesce_slot()->control;
-    if (ctrl == QUIESCE_CTRL_NEXT_OP) {
-        return true;
-    }
-    if (ctrl == QUIESCE_CTRL_AT_OP_COUNT) {
-        return op_completed_count >= quiesce_slot()->target_op_count[quiesce_slot_idx];
-    }
-    return false;
+    return quiesce_requested();
 }
 
 FORCE_INLINE void drain_inflight_fetch_q_reads() {
@@ -3467,10 +3456,6 @@ void kernel_main() {
     my_dev_id = get_arg_val<uint32_t>(OFFSETOF_MY_DEV_ID);
     to_dev_id = get_arg_val<uint32_t>(OFFSETOF_TO_DEV_ID);
     router_direction = get_arg_val<uint32_t>(OFFSETOF_ROUTER_DIRECTION);
-#if defined(ARCH_QUASAR) && defined(OFFSETOF_QUIESCE_SLOT)
-    quiesce_slot_idx = get_arg_val<uint32_t>(OFFSETOF_QUIESCE_SLOT);
-    ASSERT(quiesce_slot_idx < QUIESCE_MAX_CQS);
-#endif
 
     if constexpr (specialize_paged_read_loop) {
         dram_bank_offsets_uniform = InterleavedBankWalker<true>::scan_offsets_uniform();

@@ -116,7 +116,7 @@ public:
         rd_(region_ptr<uint32_t>(region.base, fifo::fifo_rd_offset(TENSOR_PREFETCHER_KERNEL_INDEX))),
         rd_count_(*rd_) {}
 
-    FORCE_INLINE bool terminate_requested() const { return *terminate_ != 0 || quiesce_park_ready(); }
+    FORCE_INLINE bool terminate_requested() const { return *terminate_ != 0 || quiesce_requested(); }
 
     // Waits for the next unretired slot. Returns nullptr if termination was requested first.
     FORCE_INLINE volatile tt_l1_ptr fifo::SlotHeader* wait_for_slot() const {

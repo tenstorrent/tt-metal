@@ -25,7 +25,7 @@ namespace tt::tt_metal::experimental {
  * @brief Outcome of quiesce_for_soft_reset().
  */
 enum class QuiesceStatus : uint8_t {
-    // All dispatch, fabric (if active), and worker tiles reached QUIESCE_STATUS_QUIESCED,
+    // All dispatch and worker tiles reached QUIESCE_STATUS_QUIESCED,
     // all host background pollers stopped, and zero NOC / NOC2AXI traffic remains.
     Quiesced,
 
@@ -33,10 +33,6 @@ enum class QuiesceStatus : uint8_t {
     // drain in-flight workers, and park. Indicates a hung/deadlocked kernel or dispatcher.
     // AI-IP soft-reset is UNSAFE.
     TimedOutInDispatch,
-
-    // Timed out waiting for Fabric muxes / ERISC routers to terminate after Phase 1.
-    // AI-IP soft-reset is UNSAFE.
-    TimedOutInFabric,
 
     // Timed out in Phase 2 waiting for worker or idle dispatch tiles to drain TRIDs and park
     // (e.g., hung kernel in Slow Dispatch mode). AI-IP soft-reset is UNSAFE.
@@ -52,8 +48,6 @@ struct QuiesceCoreDiagnostic {
     HalProgrammableCoreType core_type = HalProgrammableCoreType::TENSIX;
     uint32_t raw_status = 0;
     uint32_t control = 0;
-    uint32_t op_started_count_cq0 = 0;
-    uint32_t op_started_count_cq1 = 0;
 };
 
 /**
@@ -83,10 +77,17 @@ struct QuiesceResult {
 /**
  * @brief Gracefully quiesce and park all tiles on a Quasar MeshDevice in preparation for an AI-IP soft-reset.
  *
+ * Queued work is abandoned: every command queue on every chip stops independently at its next program boundary,
+ * programs already handed to the dispatcher run to completion, and everything after the cut is dropped. Quiesce is
+ * guaranteed to complete unless a kernel hangs, or a kernel waits on a kernel from a separately launched program
+ * (e.g. through a global semaphore); such workloads may time out. Cross-CQ event waits are released on quiesce and
+ * any commands queued behind an unfulfilled event wait are dropped.
+ *
  * Preconditions (checked via TT_FATAL):
  * - `mesh_device.arch() == tt::ARCH::QUASAR` and target is not Mock or Emule.
  * - `mesh_device.is_initialized()` and owns all open devices in its context (`is_parent_mesh()` or a standalone
  *   unit mesh from `open_unit_mesh` / `create_unit_mesh`, not a carved submesh).
+ * - TT-Fabric is disabled (chips are quiesced independently, so cross-chip collectives are not supported).
  * - `options.timeout`, if engaged, is strictly greater than 0 ms.
  * - Caller is not concurrently invoking Enqueue* / Finish / close() on `mesh_device` or its submeshes
  *   from another host thread.

@@ -316,11 +316,6 @@ void FDMeshCommandQueue::stop_completion_queue_reader_for_quiesce() {
     in_use_ = false;
 }
 
-uint32_t FDMeshCommandQueue::enqueued_program_seq_count_for_device(ChipId device_id) const {
-    const auto it = enqueued_program_seq_count_per_device_.find(device_id);
-    return it != enqueued_program_seq_count_per_device_.end() ? it->second : 0U;
-}
-
 void FDMeshCommandQueue::populate_read_descriptor_queue() {
     for (auto device_id : mesh_device_->get_device_ids()) {
         read_descriptors_.emplace(
@@ -1399,9 +1394,6 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     ProgramCommandSequence& program_cmd_seq,
     bool stall_first,
     bool stall_before_program) {
-    for (auto* device : devices) {
-        enqueued_program_seq_count_per_device_[device->id()]++;
-    }
     if (host_transfer_stats_->enabled() && !devices.empty()) {
         const auto target = this->get_target_device_type();
         if (target != tt::TargetDevice::Mock && target != tt::TargetDevice::Emule) {
@@ -1572,9 +1564,6 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     if (local_devices.empty()) {
         return;
     }
-    for (const auto& [_coord_index, device] : local_devices) {
-        enqueued_program_seq_count_per_device_[device->id()]++;
-    }
     const auto size = program_cmd_seq.get_one_shot_fetch_size(stall_first, stall_before_program, true);
     if (host_transfer_stats_->enabled()) {
         const auto target = this->get_target_device_type();
@@ -1662,9 +1651,6 @@ void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blockin
     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
     in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
-    for (const auto& [chip_id, count] : trace_inst->desc->num_programs_per_device) {
-        enqueued_program_seq_count_per_device_[chip_id] += count;
-    }
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
     if (blocking) {
         this->finish_nolock();
@@ -1687,14 +1673,6 @@ void FDMeshCommandQueue::enqueue_command_list(
         before_submit();
     }
     in_use_ = true;
-    uint32_t list_program_count = 0;
-    for (const auto& [_sub_dev, desc] : worker_descriptors) {
-        list_program_count +=
-            desc.num_traced_programs_needing_go_signal_multicast + desc.num_traced_programs_needing_go_signal_unicast;
-    }
-    for (auto* device : mesh_device_->impl().get_devices()) {
-        enqueued_program_seq_count_per_device_[device->id()] += list_program_count;
-    }
     submit_replay_buffer(worker_descriptors, sub_device_ids, buffer);
     if (blocking) {
         this->finish_nolock();
@@ -1897,15 +1875,11 @@ void FDMeshCommandQueue::record_end() {
     // Restrict to the local mesh partition so that multi-host traces only process locally-owned devices.
     auto local_mesh_range = mesh_device_->get_view().get_local_mesh_coord_range();
     std::vector<MeshCoordinateRange> device_ranges{local_mesh_range};
-    trace_ctx_->num_programs_per_device.clear();
     for (auto& trace_node : trace_nodes_) {
         for (auto& [device_range, program] : trace_node.trace_nodes) {
             auto local_device_range = local_mesh_range.intersection(device_range);
             if (!local_device_range.has_value()) {
                 continue;
-            }
-            for (auto* dev : mesh_device_->impl().get_local_devices(*local_device_range)) {
-                trace_ctx_->num_programs_per_device[dev->id()]++;
             }
             partition_mesh_coordinate_ranges(device_ranges, *local_device_range);
         }

@@ -590,7 +590,6 @@ public:
     std::unique_lock<std::mutex> acquire_api_unique_lock() { return std::unique_lock<std::mutex>(api_mutex_); }
     bool has_active_tensor_prefetcher() const;
     void stop_command_queue_readers_for_quiesce();
-    uint32_t enqueued_program_seq_count_for_device(uint8_t cq_id, ChipId device_id) const;
     void shutdown_profilers_for_quiesce();
     static std::shared_ptr<MeshDevice> create(
         const MeshDeviceConfig& config,
