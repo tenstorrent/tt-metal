@@ -101,6 +101,7 @@ def prep_data(inp: torch.Tensor, tt_model: Flux2VaeDecoder) -> ttnn.Tensor:
 # The VAE splits rows over mesh axis 1, and channels (tp_h) or columns (h_w)
 # over axis 0.
 @pytest.mark.parametrize("split", ["tp_h", "h_w"])
+@pytest.mark.parametrize("use_conv3d", [False, True], ids=["conv2d", "conv3d"])
 def test_vae_flux2_decoder(
     *,
     mesh_device: ttnn.Device,
@@ -108,6 +109,7 @@ def test_vae_flux2_decoder(
     height: int,
     width: int,
     split: str,
+    use_conv3d: bool,
 ) -> None:
     torch.manual_seed(0)
 
@@ -135,7 +137,7 @@ def test_vae_flux2_decoder(
         device=mesh_device,
         parallel_config=vae_parallel_config,
         ccl_manager=ccl_manager,
-        use_conv3d=False,
+        use_conv3d=use_conv3d,
     )
     tt_model.load_torch_state_dict(torch_model.state_dict())
 
@@ -159,6 +161,62 @@ def test_vae_flux2_decoder(
     tt_out_torch = tensor.to_torch(tt_out, mesh_axes=[None, h_mesh_axis, w_mesh_axis, None]).permute(0, 3, 1, 2)
     tt_out_torch = tt_out_torch[:, :, :height, :width]
     assert_quality(torch_output, tt_out_torch, pcc=0.9978, relative_rmse=0.034)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [[(4, 8), line_params_flux2]],
+    ids=["4x8"],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize("use_conv3d", [False, True], ids=["conv2d", "conv3d"])
+def test_vae_flux2_decoder_new_sizes_compile_nothing(*, mesh_device: ttnn.Device, use_conv3d: bool) -> None:
+    """After one decode, decodes at new sizes add no program-cache entry, on either conv path. The second size
+    pads its latent rows over the devices. The weights are random: the outputs are checked against the reference
+    decoder with the same weights, at a tolerance random weights meet on the conv2d path."""
+    torch.manual_seed(0)
+    torch_model = reference.AutoencoderKLFlux2(layers_per_block=_LAYERS_PER_BLOCK).eval()
+    with torch.no_grad():
+        torch_model.bn.running_mean.normal_(0, 0.5)
+        torch_model.bn.running_var.uniform_(0.5, 2.0)
+
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
+    vae_parallel_config = Flux2VaeParallelConfig.from_axes(mesh_device, tp_axis=0, h_axis=1)
+    tt_model = Flux2VaeDecoder(
+        out_channels=torch_model.config.out_channels,
+        block_out_channels=list(torch_model.config.block_out_channels),
+        layers_per_block=_LAYERS_PER_BLOCK,
+        z_channels=torch_model.config.latent_channels,
+        device=mesh_device,
+        parallel_config=vae_parallel_config,
+        ccl_manager=ccl_manager,
+        use_conv3d=use_conv3d,
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+
+    h_mesh_axis = vae_parallel_config.h_parallel.mesh_axis
+    f = 16  # VAE scale 8 times patch size 2
+    for i, (height, width) in enumerate([(1024, 1024), (720, 1280), (2048, 1088)]):
+        inp = torch.randn(1, torch_model.config.latent_channels * 4, height // f, width // f)
+        torch_output = _torch_decode_reference(torch_model, inp)
+
+        entries = mesh_device.num_program_cache_entries()
+        tt_inp = prep_data(inp, tt_model)
+        latent_hw = {"height": inp.shape[2] * 2, "width": inp.shape[3] * 2}
+        tt_out = tt_model.forward(
+            tt_inp, tt_model.padding_masks(**latent_hw), tt_model.padded_to_real_ratio(**latent_hw)
+        )
+        tt_out = flat_to_row_major(
+            tt_out, tt_model.output_hw((tt_inp.shape[1], tt_inp.shape[2])), runtime_shapes=tt_model.runtime_shapes
+        )
+        ttnn.synchronize_device(mesh_device)
+        growth = mesh_device.num_program_cache_entries() - entries
+        if i > 0:
+            assert growth == 0, f"{height}x{width}: {growth} program-cache entries added"
+
+        tt_out_torch = tensor.to_torch(tt_out, mesh_axes=[None, h_mesh_axis, None, None]).permute(0, 3, 1, 2)
+        tt_out_torch = tt_out_torch[:, :, :height, :width]
+        assert_quality(torch_output, tt_out_torch, pcc=0.998, relative_rmse=0.06)
 
 
 @pytest.mark.parametrize(

@@ -144,8 +144,9 @@ class Flux2VaeDecoder(Module):
         # Every conv uses fixed 2D slices. Each conv then runs as slices of one
         # output size per level at every image size, and adds no program-cache
         # entries at a new size. Their flatten's entries are built here, one per
-        # channel count, as the warm size never runs it.
-        if self.fixed_slice_hw_per_level is not None:
+        # channel count, as the warm size never runs it. The conv3d path has no
+        # slices: its program serves every size as it is.
+        if self.fixed_slice_hw_per_level is not None and not use_conv3d:
             for level, modules in enumerate(self._conv_levels()):
                 for module in modules:
                     configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])

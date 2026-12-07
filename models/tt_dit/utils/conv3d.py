@@ -637,6 +637,32 @@ _SPLIT_BLOCKINGS = {
     ("bh", 4, 4, 320, 640, (1, 3, 3)): (160, 128, 1, 8, 4),
     ("bh", 4, 4, 640, 640, (1, 3, 3)): (320, 128, 1, 32, 1),
     ("bh", 4, 4, 640, 48, (1, 3, 3)): (128, 64, 1, 4, 4),  # encoder conv_out
+    # Flux.2 VAE, conv2d run as conv3d with T = 1, channel TP 4, keyed on each device's input channels and the
+    # layer's logical output channels. Swept at 4096² on the per-size core placement that conv3d used before its
+    # placement became size-independent, each entry the fastest over the shapes the pair runs at, weighted by
+    # calls. Every C_in_block is the full C_in, as in the fallback, so all splits share one prepared weight.
+    # BH Galaxy: H split 8 ways (decoder and encoder).
+    ("bh", 8, 1, 32, 128, (1, 3, 3)): (32, 128, 1, 2, 32),
+    ("bh", 8, 1, 128, 512, (1, 3, 3)): (128, 256, 1, 16, 4),
+    ("bh", 8, 1, 64, 256, (1, 3, 3)): (64, 256, 1, 16, 16),
+    ("bh", 8, 1, 128, 256, (1, 3, 3)): (128, 256, 1, 32, 4),
+    ("bh", 8, 1, 64, 128, (1, 3, 3)): (64, 128, 1, 2, 32),
+    ("bh", 8, 1, 128, 3, (1, 3, 3)): (128, 32, 1, 2, 32),  # decoder conv_out
+    ("bh", 8, 1, 32, 32, (1, 3, 3)): (32, 32, 1, 16, 16),  # encoder conv_in
+    ("bh", 8, 1, 128, 64, (1, 3, 3)): (128, 64, 1, 16, 16),
+    ("bh", 8, 1, 256, 128, (1, 3, 3)): (256, 128, 1, 16, 2),
+    ("bh", 8, 1, 512, 32, (1, 3, 3)): (512, 32, 1, 8, 4),  # encoder conv_out
+    # BH Galaxy: W split 8 ways (decoder and encoder).
+    ("bh", 1, 8, 32, 128, (1, 3, 3)): (32, 128, 1, 4, 32),
+    ("bh", 1, 8, 128, 512, (1, 3, 3)): (128, 256, 1, 2, 32),
+    ("bh", 1, 8, 64, 256, (1, 3, 3)): (64, 256, 1, 4, 32),
+    ("bh", 1, 8, 128, 256, (1, 3, 3)): (128, 256, 1, 2, 32),
+    ("bh", 1, 8, 64, 128, (1, 3, 3)): (64, 128, 1, 4, 32),
+    ("bh", 1, 8, 128, 3, (1, 3, 3)): (128, 32, 1, 4, 32),  # decoder conv_out
+    ("bh", 1, 8, 32, 32, (1, 3, 3)): (32, 32, 1, 8, 32),  # encoder conv_in
+    ("bh", 1, 8, 128, 64, (1, 3, 3)): (128, 64, 1, 2, 32),
+    ("bh", 1, 8, 256, 128, (1, 3, 3)): (256, 128, 1, 2, 32),
+    ("bh", 1, 8, 512, 32, (1, 3, 3)): (512, 32, 1, 16, 2),  # encoder conv_out
 }
 
 
