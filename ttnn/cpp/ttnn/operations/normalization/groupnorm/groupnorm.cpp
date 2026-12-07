@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
@@ -425,7 +426,48 @@ bool default_in_place(const Tensor& input, bool has_output_tensor, std::optional
            !(output_layout.has_value() && *output_layout != input.layout());
 }
 
-ResolvedCall resolve_call(
+namespace {
+
+bool trace_capture_active(const Tensor& input) {
+    return ttnn::core::current_mesh_command_queue(*input.device()).trace_id().has_value();
+}
+
+// The rank that skips the store and plans against the live free L1.
+constexpr uint32_t kLiveBudget = std::numeric_limits<uint32_t>::max();
+
+// Thrown by measure_budget when the store has samples for the call but none can serve the capture.
+struct NoWarmedBudget {
+    std::string refusal;
+};
+
+// Measures the free L1 for `params`' plan and sets params.l1_budget to it. Under trace capture the budget is held
+// steady (planner::stable_budget, the rank-th choice); `warmed` is set when it came from a recorded warm-up.
+void measure_budget(
+    GroupNormParams& params,
+    const GroupNormInputs& tensors,
+    const std::optional<Tensor>& excluded_output,
+    bool capturing,
+    uint32_t rank,
+    bool& warmed) {
+    params.l1_budget = l1_budget_before_output(tensors.input, excluded_output);
+    if (!capturing) {
+        return;
+    }
+    if (rank == kLiveBudget) {
+        return;
+    }
+    const planner::StableBudget stable =
+        planner::stable_budget(plan_inputs(params, tensors), capturing, tensors.input.device()->id(), rank);
+    if (stable.exhausted) {
+        throw NoWarmedBudget{stable.refusal};
+    }
+    params.l1_budget = stable.budget;
+    warmed = warmed || stable.warmed;
+}
+
+// One resolution of the call against the rank-th warmed budget (rank 0 outside capture). nullopt: under capture, the
+// budget came from a warm-up whose program is no longer in the program cache, so the next rank should be tried.
+std::optional<ResolvedCall> resolve_attempt(
     const Tensor& input,
     int num_groups,
     float epsilon,
@@ -433,7 +475,9 @@ ResolvedCall resolve_call(
     const std::optional<Tensor>& bias,
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output_tensor) {
+    const std::optional<Tensor>& output_tensor,
+    bool capturing,
+    uint32_t rank) {
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
     // Native's default output memory config is the input's; the op's own default for an interleaved input is DRAM.
     const bool native_default = !memory_config.has_value() && !output_tensor.has_value() && !input.is_sharded();
@@ -467,10 +511,11 @@ ResolvedCall resolve_call(
     TT_FATAL(
         !(in_place && output_tensor.has_value()),
         "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");
+    const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+    bool warmed = false;
     // The planner takes the output's own bytes off the budget itself, so the budget is measured before the prim
     // allocates the output.
-    call.params.l1_budget = l1_budget_before_output(input, output_tensor);
-    const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+    measure_budget(call.params, tensors, output_tensor, capturing, rank, warmed);
     if (padded_sticks) {
         call.sharded_fallback = ShardedFallback::PaddedSticks;
     } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
@@ -483,7 +528,8 @@ ResolvedCall resolve_call(
         call.params.in_place = false;
         call.params.output_memory_config = ttnn::DRAM_MEMORY_CONFIG;
         call.params.out_l1 = false;
-        call.params.l1_budget = l1_budget_before_output(input, std::nullopt);
+        measure_budget(call.params, tensors, std::nullopt, capturing, rank, warmed);
+        // The prim runs on a DRAM copy of the input that does not exist yet, so its program cannot be looked up.
         return call;
     }
     std::optional<planner::Plan> l1_plan;
@@ -513,7 +559,46 @@ ResolvedCall resolve_call(
             call.move_output_to = native_default ? input.memory_config() : *memory_config;
         }
     }
+    if ((warmed || rank == kLiveBudget) && !program_cached(call.params, tensors)) {
+        return std::nullopt;
+    }
     return call;
+}
+
+}  // namespace
+
+ResolvedCall resolve_call(
+    const Tensor& input,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    bool in_place,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor) {
+    const bool capturing = trace_capture_active(input);
+    // Outside capture the first attempt is the answer. Under capture each rank is another warmed budget, until one
+    // has its program cached. With none left the live budget is the last resort: a program cached for it is a hit, as
+    // it is without the store. Only when that is not cached either does the capture refuse.
+    std::string refusal;
+    for (uint32_t rank = 0;; ++rank) {
+        try {
+            if (std::optional<ResolvedCall> call = resolve_attempt(
+                    input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, rank);
+                call.has_value()) {
+                return *std::move(call);
+            }
+        } catch (const NoWarmedBudget& none) {
+            refusal = none.refusal;
+            break;
+        }
+    }
+    if (std::optional<ResolvedCall> call = resolve_attempt(
+            input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, kLiveBudget);
+        call.has_value()) {
+        return *std::move(call);
+    }
+    TT_THROW("{}", refusal);
 }
 
 }  // namespace ttnn::operations::normalization::group_norm
