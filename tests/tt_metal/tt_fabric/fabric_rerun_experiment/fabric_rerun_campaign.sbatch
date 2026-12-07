@@ -19,7 +19,7 @@ if [[ $(df -Pk /tmp | awk 'NR==2{print $4}') -gt 2000000 ]]; then export TMPDIR=
 mkdir -p "$TMPDIR"; echo "TMPDIR=$TMPDIR ($(df -Ph "$TMPDIR" | awk 'NR==2{print $4}') free)"
 # The kernel cache is node-local too: both ranks build the same kernel directories, and on a shared NFS cache one
 # host's rebuild leaves the other with a stale file handle on a generated header (job 260583).
-export TT_METAL_CACHE="${TT_METAL_CACHE:-$TMPDIR/kernel-cache}"; mkdir -p "$TT_METAL_CACHE"
+export TT_METAL_CACHE="${TT_METAL_CACHE:-$TMPDIR/kernel-cache}"; mkdir -p "$TT_METAL_CACHE"; echo "kernel cache $TT_METAL_CACHE: $(find "$TT_METAL_CACHE" -maxdepth 3 -type d 2>/dev/null | wc -l) dirs from earlier jobs"
 for v in $(env | grep -o "^\(OMPI_MCA\|PRTE_MCA\|PMIX_MCA\)[A-Za-z0-9_]*" | sort -u); do unset "$v"; done
 mapfile -t nodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
 [[ ${#nodes[@]} == 2 ]] || { echo "Expected a two-node allocation" >&2; exit 1; }
