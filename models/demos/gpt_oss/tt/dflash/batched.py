@@ -1158,6 +1158,14 @@ class BatchedDraft:
         return out
 
     # -- prompt context ---------------------------------------------------------------------------------------------
+    def use_small_hidden_norm(self):
+        """The prompt context's hidden norm with a TILE-layout weight (ttnn.rms_norm then streams the row when its
+        full-width circular buffers do not fit below a batch-1 DFlash runner's resident L1; rms_norm.tile_weight).
+        Call before any trace capture."""
+        from ..rms_norm import tile_weight
+
+        self.small_hidden_norm = tile_weight(self.hidden_norm)
+
     def add_prompt_context(self, features, user, n, chunk=2048, start=0):
         """The prompt's context K / V (prefill-style, paged_fill_cache of block-aligned chunks). features: the target
         features of prompt positions start .. n - 1, [1, 1, >= n - start rows, ctx_in] BF16 on the device
@@ -1192,9 +1200,22 @@ class BatchedDraft:
                 tx = txp
             ctx = self._linear(tx, self.fc_full)
             free(tx)
-            ctx = ttnn.rms_norm(ctx, epsilon=self.eps, weight=self.hidden_norm, compute_kernel_config=self.ck)
-            cos = self.rope.cos_matrix_prefill[:, :, s0 : s0 + rows, :]
-            sin = self.rope.sin_matrix_prefill[:, :, s0 : s0 + rows, :]
+            w = getattr(self, "small_hidden_norm", None)
+            normed = ttnn.rms_norm(ctx, epsilon=self.eps, weight=self.hidden_norm if w is None else w,
+                                   compute_kernel_config=self.ck)  # fmt: skip
+            ctx.deallocate(True)
+            ctx = normed
+            rg = getattr(self, "_rope_rm", None)
+            if rg is not None and s0 > 0:  # (rows by index: no programme per start position)
+                idx = _replicate(mesh, torch.arange(s0, s0 + rows, dtype=torch.int32)[None], ttnn.uint32)
+                cos, sin = (ttnn.reshape(ttnn.embedding(idx, m, layout=ttnn.TILE_LAYOUT), [1, 1, rows, m.shape[-1]])
+                            for m in rg)  # fmt: skip
+                idx.deallocate(True)
+                gathered = (cos, sin)
+            else:
+                cos = self.rope.cos_matrix_prefill[:, :, s0 : s0 + rows, :]
+                sin = self.rope.sin_matrix_prefill[:, :, s0 : s0 + rows, :]
+                gathered = ()
             trans = self.rope.get_both_trans_mats()["prefill"]
             b0 = s0 // self.block_size
             chunk_pt = _replicate(mesh, pt_host[:, b0 : b0 + rows // self.block_size].contiguous(), ttnn.int32)
@@ -1212,6 +1233,14 @@ class BatchedDraft:
                 qkv.deallocate(True)
             chunk_pt.deallocate(True)
             ctx.deallocate(True)
+            for m in gathered:
+                m.deallocate(True)
+
+    def use_rope_gather(self):
+        """add_prompt_context's RoPE rows from a start past 0 by index (ttnn.embedding over row-major copies of the
+        prefill tables) instead of a slice, whose programme depends on the start: before any trace capture."""
+        self._rope_rm = tuple(ttnn.to_layout(m, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                              for m in (self.rope.cos_matrix_prefill, self.rope.sin_matrix_prefill))  # fmt: skip
 
     # -- passes -----------------------------------------------------------------------------------------------------
     def context(self, features, pos, rot):
@@ -1298,9 +1327,14 @@ class BatchedDraft:
             mlp.deallocate(True)
             h2.deallocate(True)
         h.deallocate(True)
-        # rows 0 .. users - 1 (each user's last token, i = 0) draft nothing: the LM head on the other rows only
-        x8r = ttnn.slice(x8, [0, 0, self.users, 0], [1, 1, self.rows, self.hidden])
-        x8.deallocate(True)
+        # rows 0 .. users - 1 (each user's last token, i = 0) draft nothing: the LM head on the other rows only, from
+        # a whole row tile (fewer than 32 users: every row)
+        s0 = (self.users // TILE) * TILE
+        if s0:
+            x8r = ttnn.slice(x8, [0, 0, s0, 0], [1, 1, self.rows, self.hidden])
+            x8.deallocate(True)
+        else:
+            x8r = x8
         logits = ttnn.matmul(
             x8r, self.lm_head, dtype=self.logits_dt, program_config=_matmul_config(x8r, self.lm_head, True)
         )
@@ -1356,6 +1390,8 @@ class _UserBlockAttention:
                 window=window,
                 swin=swin,
                 users=n,
+                shared_mask_lib=True,  # (fixed contents: one per mesh for every runner's instances)
+                io_buffers=False,  # (q and out are always passed in)
             )
             for n, s in sorted({(n, s) for _, n, s in self.programs})
         }
@@ -1383,8 +1419,9 @@ class BatchedVerify:
     """The target's 256-row verify pass for 32 users on the batched decode model's layers (DecoderLayer.batched_decode):
     every op over all 256 rows at once, the residual block sharded on 10 x 8 cores."""
 
-    def __init__(self, model, page_table, kv_cache, users, block, capture_layers, moe_copies=True):
-        """moe_copies: the interleaved MoE weight copies GroupedMoE relays out (False: the grouped MoE is shared)."""
+    def __init__(self, model, page_table, kv_cache, users, block, capture_layers, moe_copies=True, sinks=None):
+        """moe_copies: the interleaved MoE weight copies GroupedMoE relays out (False: the grouped MoE is shared).
+        sinks: another BatchedVerify's L1 copies of the heads' sink tiles (runners sharing a drafter)."""
         self.model = model
         self.mesh = model.mesh_device
         self.users, self.block = users, block
@@ -1446,7 +1483,7 @@ class BatchedVerify:
         # history slices each (96 cores): 24 layers' attention at 16K context 47.9 -> 18.1 ms (16 x 1: 20.3, 4 x 6:
         # 20.6), at 300 11.3 -> 10.9 ms
         # the heads' sink tiles in L1 (every slice-0 core of a program reads them: one DRAM page each)
-        self.sinks = [
+        self.sinks = sinks or [
             ttnn.to_memory_config(l.self_attn.weights.decode_sinks, ttnn.L1_MEMORY_CONFIG) for l in model.layers
         ]
         # (users x slices measured at ISL 256 / 4K / 16K: 8 x 3 18.9 / 21.4 / 26.4 ms per round, 12 x 2 18.5 / 21.0 /
@@ -1657,7 +1694,8 @@ class BatchedDFlashRunner:
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         self.page_table = _replicate(mesh, page_table[:users].contiguous(), ttnn.int32)
         self.verify = BatchedVerify(model, self.page_table, kv, users, B, self.draft.target_layer_ids,
-                                    moe_copies=share is None)  # fmt: skip
+                                    moe_copies=share is None,
+                                    sinks=share.verify.sinks if share is not None else None)  # fmt: skip
         self.verify.trans_rows = self.draft.rope.get_both_trans_mats()["prefill"]  # (the target's RoPE)
         from .grouped_moe import GroupedMoE
 
@@ -1852,17 +1890,34 @@ class BatchedDFlashRunner:
         self.release_traces()
         for lane in self.lanes:  # (compile)
             self._use(lane)
-            for t in self._round_pass():
+            for i, t in enumerate(self._round_pass()):
+                if getattr(lane, "out_bufs", None) is not None:
+                    ttnn.copy(t, lane.out_bufs[i])
                 t.deallocate(True)
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         for lane in self.lanes:
             self._use(lane)
-            lane.round_out = self._round_pass()
+            outs = self._round_pass()
+            if getattr(lane, "out_bufs", None) is not None:  # (alloc_round_out: the ids copied into resident tensors)
+                for o, b in zip(outs, lane.out_bufs):
+                    ttnn.copy(o, b)
+                    o.deallocate(True)
+                outs = lane.out_bufs
+            lane.round_out = outs
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         self._use(self.lanes[0])
         self.round_out = self.lanes[0].round_out
         self.traces = (tid,)
         hold_prefill_l1(self.model)  # (the passes' first run allocated more resident L1: all-reduce scratch, outputs)
+
+    def alloc_round_out(self):
+        """Resident tensors for the traced round's token ids (one eager round's outputs, kept), allocated before any
+        trace is captured: with several runners sharing a drafter (one trace each), an output allocated by a later
+        capture could sit in memory an earlier trace's intermediates use when it replays."""
+        for lane in self.lanes:
+            self._use(lane)
+            lane.out_bufs = self._round_pass()
+        self._use(self.lanes[0])
 
     def release_traces(self):
         if self.traces is not None:

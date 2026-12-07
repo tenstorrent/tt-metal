@@ -73,6 +73,57 @@ class RetainedProposal:
         return self.posterior[k], self.anchor_position + k + 1
 
 
+# the prefill taps' rows stay on the device until the forward ends (one host read per tap after it, instead of a
+# blocking read inside the forward per tapped layer: each stalled the device while the host caught up)
+TAP_DEFER = os.environ.get("DFLASH_TAP_DEFER", "1") != "0"
+
+
+class _TapSegment:
+    """n tapped rows on the device: rows row0 .. row0 + n - 1 of the gathered tap g ([1, 1, R, hidden], the same on
+    every device); read to the host only by the host path (resolve)."""
+
+    def __init__(self, g, row0, n):
+        self.g, self.row0, self.n, self.host = g, row0, n, None
+
+    def resolve(self):
+        if self.host is None:
+            x = ttnn.to_torch(ttnn.get_device_tensors(self.g)[0]).float()
+            self.host = x.reshape(-1, x.shape[-1])[self.row0 : self.row0 + self.n]
+        return self.host
+
+    def release(self):
+        if self.g is not None and self.g.is_allocated():
+            self.g.deallocate(True)
+        self.g = None
+
+
+def _gather_tap(t, ranges, a32, b32, rows_split, hidden, base, row_off=0):
+    """Rows [a32, b32) of every device's part of t, gathered to every device; returns [(global position, segment)]
+    of the rows within each device's range (x, y). rows_split: device d's local row j is global base(d) + j (the
+    rows gathered along dim 2, device-major); else every device holds every row (base(0) + j), the hidden TP-sharded
+    (gathered along dim 3) or whole. row_off: the rows' offset in t (a batched prefill's prompt)."""
+    # (a slice of every row is t itself: never free it, the model still holds it)
+    whole = (row_off + a32, row_off + b32) == (0, t.shape[2])
+    part = t if whole else ttnn.slice(t, [0, 0, row_off + a32, 0], [1, 1, row_off + b32, t.shape[-1]],
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    m = b32 - a32
+    if rows_split:
+        g = ttnn.all_gather(part, dim=2, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        if not whole:
+            part.deallocate(True)
+        return [(base(d) + x, _TapSegment(g, d * m + x - a32, y - x)) for d, (x, y) in ranges.items()]
+    if t.shape[-1] != hidden:
+        g = ttnn.all_gather(part, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        if not whole:
+            part.deallocate(True)
+    else:
+        g = ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG) if whole else part
+    (x, y) = next(iter(ranges.values()))
+    return [(base(0) + x, _TapSegment(g, x - a32, y - x))]
+
+
 class GptOssDFlashForCausalLM(GptOssForCausalLM):
     model_capabilities = {
         **GptOssForCausalLM.model_capabilities,
@@ -196,6 +247,9 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
             return
         a32 = (min(a for a, _ in ranges.values()) // 32) * 32
         b32 = min(-(-max(b for _, b in ranges.values()) // 32) * 32, S_d)
+        if TAP_DEFER:  # (gathered on the device now; the features are built there after the forward)
+            pieces.extend(_gather_tap(t, ranges, a32, b32, rows_split, hidden, lambda d: off + d * S_d))
+            return
         part = t if (a32, b32) == (0, S_d) else ttnn.slice(t, [0, 0, a32, 0], [1, 1, b32, t.shape[-1]])
         devs = ttnn.get_device_tensors(part)
         if rows_split:
@@ -216,12 +270,64 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         for L in self._tap_layers:
             f = torch.zeros(hi - lo, hidden)
             for g0, x in self._tap_rows.get(L, []):
+                x = x.resolve() if isinstance(x, _TapSegment) else x
                 a, b = max(g0, lo), min(g0 + x.shape[0], hi)
                 if a < b:
                     f[a - lo : b - lo] = x[a - g0 : b - g0, :hidden]
             out.append(f)
-        self._tap_rows = {}
+        self._release_taps()
         return torch.cat(out, dim=-1)
+
+    def _release_taps(self):
+        for pieces in self._tap_rows.values():
+            for _, x in pieces:
+                if isinstance(x, _TapSegment):
+                    x.release()
+        self._tap_rows = {}
+
+    def _tap_features_device(self, block, keep=False):
+        """The tapped features of prompt positions [lo, hi) built on the device: [1, 1, R, len(layers) * hidden] BF16
+        replicated, R = hi - lo rounded up to `block` (zero rows after hi), from the gathered segments (TAP_DEFER).
+        None when a layer's segments do not cover [lo, hi) (the host path then fills the gaps with zeros). keep: leave
+        the segments for a later _tap_features (the check)."""
+        lo, hi = self._tap_range
+        hidden = self._dflash.capture.hidden
+        per_layer, made = [], []
+        rm = {}
+        for L in self._tap_layers:
+            segs = sorted((g0, x) for g0, x in self._tap_rows.get(L, []) if isinstance(x, _TapSegment))
+            parts, at = [], lo
+            for g0, x in segs:
+                a, b = max(g0, at), min(g0 + x.n, hi)
+                if a >= b:
+                    continue
+                if a != at:
+                    break
+                if id(x.g) not in rm:
+                    rm[id(x.g)] = ttnn.to_layout(x.g, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    made.append(rm[id(x.g)])
+                r0 = x.row0 + a - g0
+                parts.append(ttnn.slice(rm[id(x.g)], [0, 0, r0, 0], [1, 1, r0 + b - a, hidden]))
+                made.append(parts[-1])
+                at = b
+            if at != hi:
+                for t in made:
+                    t.deallocate(True)
+                return None
+            per_layer.append(parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2))
+            if len(parts) > 1:
+                made.append(per_layer[-1])
+        f = per_layer[0] if len(per_layer) == 1 else ttnn.concat(per_layer, dim=-1)
+        rows = -(-(hi - lo) // block) * block
+        if rows != hi - lo:
+            f = ttnn.pad(f, [(0, 0), (0, 0), (0, rows - (hi - lo)), (0, 0)], value=0.0)
+        out = ttnn.typecast(ttnn.to_layout(f, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG), ttnn.bfloat16)
+        for t in made:
+            if t.is_allocated():
+                t.deallocate(True)
+        if not keep:
+            self._release_taps()
+        return out
 
     def _seed_round_inputs(self):
         """Valid round inputs (anchor at position 0) for the passes before any request: the inputs start at position -1,

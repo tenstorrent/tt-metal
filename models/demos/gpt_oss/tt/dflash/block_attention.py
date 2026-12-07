@@ -44,6 +44,8 @@ def _f32_bits(v):
 
 
 class BlockAttention:
+    _shared_mask_libs = {}  # id(mesh) -> the mask library (shared_mask_lib)
+
     def __init__(
         self,
         mesh_device,
@@ -60,6 +62,8 @@ class BlockAttention:
         min_chunks=None,
         swin=0,
         users=1,
+        shared_mask_lib=False,
+        io_buffers=True,
     ):
         """cores: cores_needed(n_kv, rows, slices) logical cores: (kv head g, tile group t, slice s) = cores[(g Tt + t)
         slices + s], each tile group (packed Q tile t, one per core) with its own slices and merge tree.
@@ -69,6 +73,8 @@ class BlockAttention:
         swin (not uniform): a sliding window, row r attends [pos[r] + 1 - swin, pos[r]] (with the sinks).
         users (batch-32 verify, parts(user=...)): users side by side in one kernel set, cores user-major
         (cores_needed cores each).
+        shared_mask_lib: one mask library per mesh for every instance asking for it (its contents are fixed); io_buffers:
+        allocate the instance's packed Q / output tensors (False: the caller always passes q and out).
         """
         assert head_dim == 64 and n_heads // n_kv == 8 and rows in (1, 2, 4, 8)
         assert uniform or not window
@@ -89,29 +95,37 @@ class BlockAttention:
         self.rounds = max(1, (slices - 1).bit_length())
         # one 256-byte segment per page, interleaved over L1 (as one DRAM page every core of a program read its masks
         # from one bank: a 16-user verify program 57 us vs 37 with 8 users)
-        self.mask_lib = ttnn.from_torch(
-            self._mask_lib().reshape(1, 1, -1, 64),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh_device,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-        )
+        key = id(mesh_device)
+        if shared_mask_lib and key in BlockAttention._shared_mask_libs:
+            self.mask_lib = BlockAttention._shared_mask_libs[key]
+        else:
+            self.mask_lib = ttnn.from_torch(
+                self._mask_lib().reshape(1, 1, -1, 64),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            if shared_mask_lib:
+                BlockAttention._shared_mask_libs[key] = self.mask_lib
         # the packed Q (a producer writes it in this layout: the verify QKV with spec_tt) and the packed output (o_proj
         # reads it with spec_tt), both in L1 (the consumer's reads skip DRAM latency; o_proj reads rows straight from
         # an L1 source, a DRAM one is staged first)
         rep = ttnn.ReplicateTensorToMesh(mesh_device)
-        self.q, self.out = (
-            ttnn.from_torch(
-                torch.zeros(1, n_kv, self.Tt * TILE, head_dim),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh_device,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                mesh_mapper=rep,
+        self.q = self.out = None
+        if io_buffers:
+            self.q, self.out = (
+                ttnn.from_torch(
+                    torch.zeros(1, n_kv, self.Tt * TILE, head_dim),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh_device,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                    mesh_mapper=rep,
+                )
+                for _ in range(2)
             )
-            for _ in range(2)
-        )
 
     @staticmethod
     def _mask_lib():

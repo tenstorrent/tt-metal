@@ -21,6 +21,16 @@ PREFILL_NORM_COMPUTE = (
 )
 
 
+def tile_weight(w):
+    """A ROW_MAJOR [.., hidden / 32, 32] norm weight as TILE-layout [1, 1, 1, hidden] (lets ttnn.rms_norm stream the row
+    when full-width circular buffers do not fit in the free L1; see RMSNorm.set_small)."""
+    h = 1
+    for d in w.shape:
+        h *= int(d)
+    r = ttnn.reshape(ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT), [1, 1, 1, h])
+    return ttnn.to_layout(r, ttnn.TILE_LAYOUT)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, mesh_device, hf_config, state_dict, tensor_cache_path=None, mesh_config=None):
         super().__init__()
@@ -46,6 +56,19 @@ class RMSNorm(nn.Module):
 
         self.eps = hf_config.rms_norm_eps
         self.mesh_device = mesh_device
+        self.small_w = None  # TILE-layout [1, 1, 1, hidden] weight of the streaming form (set_small)
+
+    def set_small(self, on):
+        """Run forward (prefill) with a TILE-layout weight. ttnn.rms_norm's interleaved programme sizes its circular
+        buffers from the allocator's free L1 and streams the row in blocks when full-width ones do not fit, but only
+        for a TILE-layout weight: with the ROW_MAJOR one it keeps full-width buffers (ending near 1 MB of L1 for
+        gpt-oss-20b's hidden size), which clash with a caller's resident L1 below that (the batched DFlash runners with
+        the batch-1 one). Allocates the weight now (before any trace capture)."""
+        if on and self.small_w is None:
+            self.small_w = tile_weight(self.tt_weight)
+        elif not on and self.small_w is not None:
+            self.small_w.deallocate(True)
+            self.small_w = None
 
     def forward(self, x):
         if self.is_distributed:
@@ -93,6 +116,8 @@ class RMSNorm(nn.Module):
             )
             ttnn.deallocate(tt_gathered_stats)
             return tt_output
+        elif self.small_w is not None and not x.is_sharded():
+            return ttnn.rms_norm(x, weight=self.small_w, epsilon=self.eps, compute_kernel_config=PREFILL_NORM_COMPUTE)
         else:
             tt_output = ttnn.rms_norm(
                 x,
