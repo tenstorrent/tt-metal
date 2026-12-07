@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import (
+from tests.ttnn.unit_tests.operations.fused.sdxl_group_norm_cases import (
     run_sdxl_base_group_norm,
     run_sdxl_base_group_norm_negative_mask,
     run_sdxl_base_group_norm_test,

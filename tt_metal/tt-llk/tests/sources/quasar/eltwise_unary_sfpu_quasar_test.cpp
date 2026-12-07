@@ -249,7 +249,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             dest_sync,
                             is_fp32_dest_acc_en,
                             APPROX_MODE,
-                            SFPU_ITERATIONS,
+                            SFPU_TEST_ITERATIONS,
                             TYPECAST_IN_FORMAT,
                             TYPECAST_OUT_FORMAT>(DST_INDEX + i, sfpu_in_format);
                     }
