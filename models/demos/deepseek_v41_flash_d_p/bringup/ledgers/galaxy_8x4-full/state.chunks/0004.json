@@ -2104,6 +2104,32 @@
    "PL.12#test_skip_positions.3.0": "PASS"
   }
  },
+ "PL.13": {
+  "attempts": 0,
+  "duration_s": 1457.1,
+  "history": [
+   {
+    "s": 1457.1,
+    "status": "PASS",
+    "t": "2026-12-07T23:19:18"
+   }
+  ],
+  "last_run": "2026-12-07T23:19:15",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/PL.13.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [],
+   "units": {
+    "PL.13": "df8370d7c6f10b8f"
+   }
+  },
+  "started": "2026-12-07T22:54:58",
+  "status": "PASS",
+  "units": {
+   "PL.13": "PASS"
+  }
+ },
  "PL.7": {
   "attempts": 0,
   "duration_s": 1374.1,
