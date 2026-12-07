@@ -523,6 +523,8 @@ void kernel_main() {
                                 single_tile_size_bytes,
                                 {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = l1_read_addr_ex},
                                 {});
+                            // The per-block releases read this word as their source; let them leave first.
+                            noc.async_writes_flushed();
                             reduce_sender_sem.set(VALID + 1);
 
                             if (has_mid_receivers) {
