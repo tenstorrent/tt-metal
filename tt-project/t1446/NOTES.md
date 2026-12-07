@@ -1,3 +1,49 @@
+# Addendum 14:50 PST 12-07 (run 5325): read this first, it is the newest
+
+Posted in this run: `ROWS flash-cpu s43` (1/2, 2/2, luma), `ROWS flash-cpu 3seeds` (2 parts), `ROWS flash-cpu s42 split`
+(3 parts, 14:46 PST). All seven cells are done. Orders in force: coordinator updates of 14:26 PST and 14:39 PST.
+
+Seed 42 split (the miss stands as written; no line of RULE-cpu.txt is rewritten; no verdict from one seed):
+- Export ruled out: lossless frames give the same flicker gap (text 0.600 ref / 1.688 A, leaves 0.484 / 1.173).
+- Start noise equal on all three seeds (sha256 of the reference's record = the twin's record, task 1445 flasha2/noise).
+- The device clip's still background moves as a whole on seed 42 (up to 5.25 px, 0.27 px a frame; reference 0.05 px;
+  seeds 44 and 43 under 0.08 px both sides). With the shift out, A's flicker is 1.24x (text) and 1.48x (leaves) of the
+  reference: that rest is not explained. Script bgshift1446.py (numpy phase correlation; the venv has no cv2, so
+  bgstab.py fails), outputs /home/smarton/fasth3/data/t1446/split/bgshift-s{42,44,43}.json. Run it as
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I tt-project/t1446/bgshift1446.py OUT.json REF_FRAMES_DIR name=CLIP.yuv`.
+- Task 1445 at 10 s (arm A, first+last pictures): text / leaves 0.162 / 0.142 (s42), 0.158 / 0.166 (s43), 0.164 / 0.175 (s44).
+  4 s twins of arms O and S do not exist; the ask is posted (`ask for task #1445`, 14:48 PST) and is a follow-up.
+
+Boxes at 14:50 PST:
+- yyz2-b20u20: nothing of ours. The paused half-size run (44-124f-trackhalf, 1 of 6 forwards) was ended at 14:35 PST
+  under the 14:26 order and the raid folder removed; entries 7919 and 7972 closed; Quad told (note 0b72ef6d8b5b276b).
+  The 14:39 update ("let it end") came after that: no restart, so there is no `ROWS flash-cpu hitch half` (said in a
+  note at 14:45 PST). Chains gotrack-yyz2-b20u20 (run 5303) and resume-yyz2-b20u20 (run 5325) were stopped with
+  `ttp detach --stop`; key end-gotrack-yyz2-b20u20 is in pieces.seen.
+- yyz2-c28u02: home folder removed, entry 7906 closed. The full-size tracking render (44-124f-track, 124 frames
+  1344x768, seed 44, 6 forwards) runs from /mnt/raid/smarton/fasth3-ref1446 (entry 7956 open), pid 2364172, set to
+  nice 19 at 14:38 PST (it had started at nice 0), CPUs 4-31. Forward 1: 25.9 min (ended 14:35 PST); end about
+  17:05 PST. Chain gotrack-yyz2-c28u02 (run folder 5303) fetches it and runs hitch1446.sh, which posts
+  `ROWS flash-cpu hitch` and touches /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s44-124f-track/DONE.
+- yyz2-d30u08: only our idle home folder /home/smarton/fasth3-ref1446 (entry 7905 open; seed 44's copies on blx04
+  have equal sha256, 107 frames). Not removed: the box had load 44 at 14:38 PST (not ours) and did not answer ssh
+  within 60 s at 14:41 PST. Remove it (nice 19, ionice -c 3) when it answers and Quad's row is free, then close 7905.
+
+hitch1446.py now reads frames 52, 60, 76, 84, 108 (commit f71f153d13a4). On task 1445's 124-frame device clip
+(flasha4/flashA-mos-n124-f6-t-s44.mp4) it gives 1.51 1.46 1.42 at 60, 84, 108 and 1.09, 0.96 at 52, 76
+(task 1445: 1.50 1.44 1.38; limit 1.61).
+
+VBench (pairs1446's list, /home/smarton/fasth3/data/t1446/vb/list.txt, 12 rows): 5 rows scored at 14:40 PST. Post the
+`VB` lines (`grep -h '^VB' /home/smarton/fasth3/data/t1446/vb/*.log`) when all 12 are there.
+
+Next step for the waking run:
+1. `bash tt-project/t1446/probe1446.sh`; `head -c 3000 /home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s44-124f-track/rows.txt`;
+   look at stack-ref*.mp4 frames around 60, 84, 108. Say whether the authors' code jumps there (device: 1.51 1.46 1.42)
+   and not at 52 and 76. Post the read (the chain posts the rows themselves).
+2. Remove /mnt/raid/smarton/fasth3-ref1446 on yyz2-c28u02 once the frames are on blx04 (hashes), close 7956; the
+   d30u08 home folder as above, close 7905; one note to Quad. Add hitch-44-124f-track to pieces.seen.
+3. VBench lines; 4 s twins of O and S when task 1445 has them; then `ttp obligation receipt o569`.
+
 # Addendum 14:10 PST 12-07 (run 5303): read this before the section below
 
 - Seed 42 is read and posted: notes `ROWS flash-cpu luma s42` and `ROWS flash-cpu s42` (1/2, 2/2). Against arm A
