@@ -10,11 +10,13 @@ import json
 import math
 
 import numpy as np
+import pytest
 from pydantic import ValidationError
 
+from ttml.training.checkpoint import validated_save
 from ttml.training.sft import CheckpointFormat
 from ttml.trainers import DcpCheckpointing
-from ttml.trainers.dcp_checkpointing import measured_at, recorded_metrics, select_checkpoints
+from ttml.trainers.dcp_checkpointing import measured_at, recorded_metrics, select_checkpoints, unrecorded_metric
 
 
 def test_without_a_policy_every_checkpoint_stays():
@@ -78,3 +80,29 @@ def test_the_policies_are_checked(expect_error):
         CheckpointFormat(format="tt", best_mode="median")
     settings = CheckpointFormat(format="tt", keep_best=2, best_metric="score", best_mode="max")
     assert (settings.keep_best, settings.best_metric, settings.best_mode) == (2, "score", "max")
+
+
+@pytest.mark.parametrize(
+    "eval_every, eval_on_end, save_every, save_last, steps, validated",
+    [
+        (10, False, 5, False, 30, True),  # steps 10, 20 and 30 are both
+        (3, False, 5, False, 10, False),  # validated at 3, 6, 9; saved at 5, 10
+        (3, True, 5, False, 10, True),  # the last step: validated at the end, saved on its interval
+        (3, False, 5, True, 10, False),  # the last step is saved, but not validated
+        (4, False, None, True, 12, True),  # the last step: on the validation interval, saved at the end
+        (0, True, 5, True, 7, True),  # only the last step, validated and saved at the end
+        (0, False, 5, True, 30, False),  # never validated
+    ],
+)
+def test_a_saved_step_is_validated(eval_every, eval_on_end, save_every, save_last, steps, validated):
+    assert validated_save(eval_every, eval_on_end, save_every, save_last, steps) is validated
+
+
+def test_a_metric_the_trainer_does_not_record_is_named():
+    class Trainer:
+        metrics = {"train_loss": 1.0, "score": 2.0}
+
+    assert unrecorded_metric(Trainer(), "val_loss") is None, "the trainer records it at each validation"
+    assert unrecorded_metric(Trainer(), "score") is None, "a callback set it"
+    problem = unrecorded_metric(Trainer(), "val_los")
+    assert "best_metric 'val_los' is not a metric the trainer records (score, train_loss, val_loss so far)" in problem
