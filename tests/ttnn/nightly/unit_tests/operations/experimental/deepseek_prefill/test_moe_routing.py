@@ -469,3 +469,51 @@ def test_moe_end_to_end_ring_mesh(mesh_device, device_params):
     loads = loads.sum(-1).tolist()
     logger.info(f"ring on {RING} chips: loads {loads}, PCC {pcc:.6f}, RMSE/std {rmse:.4%}")
     assert pcc >= 0.9999 and rmse <= 0.0125, (pcc, rmse)
+
+
+@pytest.mark.parametrize("heads, tokens, top_k", [(2, 300, 6), (1, 64, 10)], ids=["top6", "top10"])
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
+    """moe_router_packed's routing tile holds moe_router's ids and weights; moe_routing_index and moe_routed_combine
+    give the same outputs from it as from the row-major pair, bit for bit."""
+    case = MoeCase(heads=heads, tokens=tokens, top_k=top_k, skew=0.4)
+    weights, ids = case.route(mesh_device)
+    gate = ttnn.to_device(
+        ttnn.experimental.deepseek_prefill.prepare_moe_router_gate(ttnn.from_torch(case.gate, dtype=ttnn.float32)),
+        mesh_device,
+    )
+    routing = ttnn.experimental.deepseek_prefill.moe_router_packed(
+        dev(mesh_device, case.x, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        gate,
+        dev(mesh_device, case.bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT),
+        top_k,
+        route_scale=case.route_scale,
+    )
+    assert list(routing.shape) == [heads, tokens, 2 * top_k] and routing.layout == ttnn.TILE_LAYOUT
+    packed = host_u32(routing).reshape(-1, 2 * top_k)
+    assert torch.equal(packed[:, :top_k], host_u32(ids)), "ids"
+    w_bits = packed[:, top_k:].to(torch.int32).view(torch.float32)
+    assert torch.equal(w_bits, ttnn.to_torch(weights).float()), "weights"
+
+    table = uint32_row(mesh_device, list(range(case.num_experts)))
+    index = ttnn.experimental.deepseek_prefill.moe_routing_index(ids, table, case.num_experts)
+    index_packed = ttnn.experimental.deepseek_prefill.moe_routing_index(routing, table, case.num_experts)
+    counts, offsets, xri, cri = (host_u32(t).flatten() for t in index)
+    for name, a, b in zip(
+        ("counts", "offsets", "combine_row_index"),
+        (counts, offsets, cri),
+        (index_packed[0], index_packed[1], index_packed[3]),
+    ):
+        assert torch.equal(a, host_u32(b).flatten()), name
+    xri_packed = host_u32(index_packed[2]).flatten()
+    for o, c in zip(offsets.tolist(), counts.tolist()):  # the routed regions (the rest is not written)
+        assert torch.equal(xri[o : o + c], xri_packed[o : o + c]), "x_row_index"
+
+    x_rows = dev(mesh_device, case.x.reshape(-1, case.d), ttnn.bfloat16)
+    w = [dev(mesh_device, t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in case.w]
+    ys = case.experts_out(mesh_device, x_rows, index, table, w)
+    outs = [
+        ttnn.to_torch(ttnn.experimental.deepseek_prefill.moe_routed_combine(ys, index[3], wt, dtype=ttnn.float32))
+        for wt in (weights, routing)
+    ]
+    assert torch.equal(outs[0], outs[1]), "combine"

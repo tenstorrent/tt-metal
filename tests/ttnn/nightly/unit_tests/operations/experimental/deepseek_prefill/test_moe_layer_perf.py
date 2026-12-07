@@ -180,12 +180,20 @@ class Layer:
         )
         return index, x_all
 
-    def layer(self, x, pack_x=False, overlap=False):
+    def layer(self, x, pack_x=False, pack_routing=False, overlap=False):
         """pack_x: x's rows packed into tile pages before the all-gather (the experts read them, no untilize);
-        overlap: the routing index while x travels."""
+        pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels.
+        """
         x_moved = ops.moe_pack_rows(x) if pack_x else x
-        weights, ids = self.route(x)
-        ids_all, w_all = self.gather_routing(ids), self.gather_routing(weights)
+        if pack_routing:
+            routing = ops.moe_router_packed(
+                ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D]), self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE
+            )
+            routing = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 2 * TOP_K]))
+            ids_all = w_all = routing
+        else:
+            weights, ids = self.route(x)
+            ids_all, w_all = self.gather_routing(ids), self.gather_routing(weights)
         if overlap:
             index, x_all = self.index_gather_rows(ids_all, x_moved)
         else:
@@ -224,14 +232,19 @@ class Layer:
         """The stages the optimised layer changes, each alone, traced."""
         x = self.x
         x_packed = ops.moe_pack_rows(x)
-        weights, ids = self.route(x)
-        ids_all = self.gather_routing(ids)
-        index, x_all = self.index_gather_rows(ids_all, x_packed)
+        x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
+        routing = ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)
+        routing4 = ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 2 * TOP_K])
+        routing_all = self.gather_rows(routing4)
+        index, x_all = self.index_gather_rows(routing_all, x_packed)
         t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
         return {
             "pack x": t(lambda: ops.moe_pack_rows(x)),
+            "packed router": t(lambda: ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)),
+            "packed routing all-gather": t(lambda: self.gather_rows(routing4)),
             "packed x all-gather": t(lambda: self.gather_rows(x_packed)),
-            "index + x all-gather": t(lambda: self.index_gather_rows(ids_all, x_packed)),
+            "index (packed routing)": t(lambda: self.index(routing_all)),
+            "index + x all-gather": t(lambda: self.index_gather_rows(routing_all, x_packed)),
             "experts (packed x)": t(lambda: self.experts(x_all, index)),
         }
 
@@ -247,6 +260,8 @@ VARIANTS = {
     "base": lambda layer, x: layer.layer(x),
     "pack_x": lambda layer, x: layer.layer(x, pack_x=True),
     "overlap": lambda layer, x: layer.layer(x, pack_x=True, overlap=True),
+    "pack_routing": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True),
+    "all": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True),
 }
 
 
@@ -257,7 +272,7 @@ def pcc_rmse(got, want):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
-@pytest.mark.parametrize("variants", ["base", "base,pack_x,overlap"])
+@pytest.mark.parametrize("variants", ["base", "base,pack_x,overlap,pack_routing,all"])
 @pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",

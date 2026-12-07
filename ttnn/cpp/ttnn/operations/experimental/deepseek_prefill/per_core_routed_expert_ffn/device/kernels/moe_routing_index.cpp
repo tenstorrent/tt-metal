@@ -55,7 +55,13 @@ constexpr uint32_t O_EXPERTS = get_named_compile_time_arg_val("o_experts");  // 
 constexpr uint32_t SEM_ARRIVE = get_named_compile_time_arg_val("sem_arrive");
 constexpr uint32_t SEM_GO = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t COUNTS_STRIDE = get_named_compile_time_arg_val("counts_stride");
-constexpr uint32_t IDS_PAGE = get_named_compile_time_arg_val("ids_page_bytes");  // aligned row pages
+constexpr uint32_t IDS_PAGE = get_named_compile_time_arg_val("ids_page_bytes");  // aligned row pages, or tiles
+// ids_tiled: the ids are moe_router_packed's UINT32 TILE routing ([..., T, 2 K], ids in columns [0, K))
+constexpr bool IDS_TILED = get_named_compile_time_arg_val("ids_tiled") != 0;
+constexpr uint32_t IDS_T = get_named_compile_time_arg_val("ids_rows");  // T
+constexpr uint32_t IDS_T_TILES = (IDS_T + 31) / 32;
+// whole tiles hold whole batches (the host makes the chunks tile-aligned): a batch's ids are two 1 KB faces
+constexpr bool IDS_FACES = IDS_TILED && IDS_T % 32 == 0;
 constexpr uint32_t CRI_PAGE = get_named_compile_time_arg_val("cri_page_bytes");
 
 constexpr uint32_t NO_SLOT = 0xFFFF;
@@ -120,9 +126,34 @@ void kernel_main() {
     const auto for_rows = [&](auto&& fn) {
         for (uint32_t r = row0; r < row1; r += B) {
             const uint32_t n = row1 - r < B ? row1 - r : B;
-            for (uint32_t i = 0; i < n; ++i) {
-                noc.async_read(
-                    ids_acc, CoreLocalMem<uint32_t>(base + O_ROWS + i * ROW_STRIDE), K * 4, {.page_id = r + i}, {});
+            if constexpr (IDS_FACES) {
+                // columns 0-15 of rows 0-15 (face 0) and 16-31 (face 2): the rows at ROW_STRIDE = 64 bytes
+                static_assert(B == 32 && ROW_STRIDE == 64);
+                const uint32_t page = (r / IDS_T) * IDS_T_TILES + (r % IDS_T) / 32;
+                for (uint32_t f = 0; f < (n + 15) / 16; ++f) {
+                    noc.async_read(
+                        ids_acc,
+                        CoreLocalMem<uint32_t>(base + O_ROWS + f * 1024),
+                        1024,
+                        {.page_id = page, .offset_bytes = f * 2048},
+                        {});
+                }
+            }
+            for (uint32_t i = 0; i < n && !IDS_FACES; ++i) {
+                if constexpr (IDS_TILED) {
+                    // row t of a tile: face (t / 16) * 2 (columns 0-15), face row t % 16 (64 bytes)
+                    const uint32_t row = r + i, t = row % IDS_T;
+                    noc.async_read(
+                        ids_acc,
+                        CoreLocalMem<uint32_t>(base + O_ROWS + i * ROW_STRIDE),
+                        64,
+                        {.page_id = (row / IDS_T) * IDS_T_TILES + t / 32,
+                         .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64},
+                        {});
+                } else {
+                    noc.async_read(
+                        ids_acc, CoreLocalMem<uint32_t>(base + O_ROWS + i * ROW_STRIDE), K * 4, {.page_id = r + i}, {});
+                }
             }
             noc.async_read_barrier();
             asm volatile("fence" ::: "memory");

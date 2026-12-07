@@ -52,6 +52,17 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
     float route_scale = 1.0f,
     const std::string& score_func = "sigmoid");
 
+// moe_router with the routing packed for a tile transport: one UINT32 TILE tensor [T, 2 k] or [H, T, 2 k], the ids in
+// columns [0, k) and the weights' fp32 bits in [k, 2 k). moe_routing_index takes it as its indices and
+// moe_routed_combine as its weights.
+ttnn::Tensor moe_router_packed(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    float route_scale = 1.0f,
+    const std::string& score_func = "sigmoid");
+
 // Routing index (Blackhole): indices [..., k] uint32 ROW_MAJOR (row r = token row r of the expert input x; an id >=
 // num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for
 // per_core_routed_expert_moe). Returns, uint32 ROW_MAJOR:
@@ -110,6 +121,7 @@ namespace ttnn {
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_pack_rows;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routed_combine;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router;
+using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router_packed;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index_all_gather;
 using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::prepare_moe_router_gate;

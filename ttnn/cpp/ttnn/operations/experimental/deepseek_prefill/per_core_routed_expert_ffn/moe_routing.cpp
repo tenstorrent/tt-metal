@@ -65,13 +65,17 @@ ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate) {
             TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), MemoryConfig{})));
 }
 
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
+namespace {
+
+// The router's two programs (scores, then top-k and weights): [weights, indices] or, packed, [routing].
+std::vector<ttnn::Tensor> route(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& bias,
     uint32_t n_activated_experts,
     float route_scale,
-    const std::string& score_func) {
+    const std::string& score_func,
+    bool packed) {
     TT_FATAL(
         score_func == "sigmoid" || score_func == "softmax",
         "score_func must be \"sigmoid\" or \"softmax\", got \"{}\"",
@@ -80,20 +84,46 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
     TT_FATAL(xs.rank() == 2 || xs.rank() == 3, "x must be [tokens, d] or [heads, tokens, d], got {}", xs);
     const uint32_t tokens = xs[-2];
     const uint32_t experts = gate.logical_shape()[-1];
-    const bool single = xs.rank() == 2;
-    const ttnn::Tensor x3 = single ? ttnn::reshape(x, ttnn::Shape({1, tokens, xs[-1]})) : x;
+    const ttnn::Tensor x3 = xs.rank() == 2 ? ttnn::reshape(x, ttnn::Shape({1, tokens, xs[-1]})) : x;
     const ttnn::Tensor bias3 =
         bias.logical_shape().rank() == 2 ? ttnn::reshape(bias, ttnn::Shape({1, 1, experts})) : bias;
     auto [scores, biased] = ttnn::prim::moe_router_scores(x3, gate, bias3, score_func == "sigmoid");
-    auto [weights, indices] =
-        ttnn::prim::moe_router_topk(scores, biased, n_activated_experts, tokens, route_scale, score_func == "softmax");
+    auto out = ttnn::prim::moe_router_topk(
+        scores, biased, n_activated_experts, tokens, route_scale, score_func == "softmax", packed);
     scores.deallocate();
     biased.deallocate();
-    if (single) {
-        const ttnn::Shape rows({tokens, n_activated_experts});
-        return {ttnn::reshape(weights, rows), ttnn::reshape(indices, rows)};
+    return out;
+}
+
+}  // namespace
+
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    float route_scale,
+    const std::string& score_func) {
+    auto out = route(x, gate, bias, n_activated_experts, route_scale, score_func, false);
+    if (x.logical_shape().rank() == 2) {
+        const ttnn::Shape rows({x.logical_shape()[-2], n_activated_experts});
+        return {ttnn::reshape(out[0], rows), ttnn::reshape(out[1], rows)};
     }
-    return {weights, indices};
+    return {out[0], out[1]};
+}
+
+ttnn::Tensor moe_router_packed(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    uint32_t n_activated_experts,
+    float route_scale,
+    const std::string& score_func) {
+    auto out = route(x, gate, bias, n_activated_experts, route_scale, score_func, true);
+    if (x.logical_shape().rank() == 2) {
+        return ttnn::reshape(out[0], ttnn::Shape({x.logical_shape()[-2], 2 * n_activated_experts}));
+    }
+    return out[0];
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(

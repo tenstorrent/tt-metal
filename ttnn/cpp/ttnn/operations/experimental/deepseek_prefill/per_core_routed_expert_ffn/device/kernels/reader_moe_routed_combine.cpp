@@ -35,6 +35,12 @@ constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t ROUTE_PAGE = get_named_compile_time_arg_val("route_page_bytes");
 constexpr uint32_t ROW_STRIDE = get_named_compile_time_arg_val("row_stride");
+// weights_tiled: the weights are moe_router_packed's UINT32 TILE routing ([..., T, 2 K], weight bits in [K, 2 K))
+constexpr bool W_TILED = get_named_compile_time_arg_val("weights_tiled") != 0;
+constexpr uint32_t W_PAGE = get_named_compile_time_arg_val("weights_page_bytes");
+constexpr uint32_t W_T = get_named_compile_time_arg_val("weights_rows");
+constexpr uint32_t W_T_TILES = (W_T + 31) / 32;
+constexpr uint32_t W_STRIDE = 2 * ROW_STRIDE;  // per token: up to 32 words of weights (or a routing row)
 // scratch layout (bytes)
 constexpr uint32_t O_INDEX = get_named_compile_time_arg_val("o_index");    // 32 combine_row_index rows
 constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");  // 32 weight rows
@@ -51,7 +57,7 @@ void kernel_main() {
     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
     constexpr auto y_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
     const auto index_acc = TensorAccessor(index_args, get_common_arg_val<uint32_t>(0), ROUTE_PAGE);
-    const auto weight_acc = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(1), ROUTE_PAGE);
+    const auto weight_acc = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(1), W_PAGE);
 
     Noc noc;
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cbs(cb_scratch);
@@ -78,8 +84,23 @@ void kernel_main() {
         for (uint32_t i = 0; i < tokens; ++i) {
             noc.async_read(
                 index_acc, CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
-            noc.async_read(
-                weight_acc, CoreLocalMem<uint32_t>(base + O_WEIGHT + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
+            if constexpr (W_TILED) {
+                // row t of a tile: columns 0-15 in face (t / 16) * 2, 16-31 in the next face, 64 bytes each
+                const uint32_t row = t0 + i, t = row % W_T;
+                const uint32_t page = (row / W_T) * W_T_TILES + t / 32;
+                const uint32_t at = ((t % 32) / 16) * 2048 + (t % 16) * 64;
+                for (uint32_t f = 0; f < (2 * K + 15) / 16; ++f) {
+                    noc.async_read(
+                        weight_acc,
+                        CoreLocalMem<uint32_t>(base + O_WEIGHT + i * W_STRIDE + f * 64),
+                        64,
+                        {.page_id = page, .offset_bytes = at + f * 1024},
+                        {});
+                }
+            } else {
+                noc.async_read(
+                    weight_acc, CoreLocalMem<uint32_t>(base + O_WEIGHT + i * W_STRIDE), K * 4, {.page_id = t0 + i}, {});
+            }
         }
         noc.async_read_barrier();
         asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines; keep the loads below after it
@@ -91,7 +112,8 @@ void kernel_main() {
                 continue;
             }
             const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
-            const uint32_t* weight = reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * ROW_STRIDE);
+            const uint32_t* weight =
+                reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * W_STRIDE) + (W_TILED ? K : 0);
             for (uint32_t j = 0; j < K; ++j) {
                 if (index[j] < Y_ROWS) {  // else not routed to an expert here
                     pair_row[i * K + pairs[i]] = index[j];

@@ -147,6 +147,28 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("route_scale") = 1.0f,
         nb::arg("score_func") = "sigmoid");
 
+    ttnn::bind_function<"moe_router_packed", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        moe_router with the routing packed for a tile transport (an all-gather of tiles moves it fast; a
+        row-major one does not): the same selection and weights in one tensor.
+
+        Args and keyword args: as moe_router.
+
+        Returns:
+            ttnn.Tensor: UINT32 TILE (tokens, 2 * n_activated_experts) or (heads, tokens, 2 * n_activated_experts):
+            the expert ids (head h's are h * experts + e) in columns [0, k), the weights' FLOAT32 bits in [k, 2 k).
+            moe_routing_index takes it as indices, moe_routed_combine as weights.
+        )doc",
+        &per_core_routed_expert_ffn::moe_router_packed,
+        nb::arg("x").noconvert(),
+        nb::arg("gate").noconvert(),
+        nb::arg("bias").noconvert(),
+        nb::arg("n_activated_experts"),
+        nb::kw_only(),
+        nb::arg("route_scale") = 1.0f,
+        nb::arg("score_func") = "sigmoid");
+
     ttnn::bind_function<"moe_routing_index", "ttnn.experimental.deepseek_prefill.">(
         mod,
         R"doc(
@@ -155,7 +177,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
 
         Args:
             indices (ttnn.Tensor): UINT32 ROW_MAJOR (..., k): row r is token row r of the experts' x. An id >=
-                num_experts is not routed.
+                num_experts is not routed. Or moe_router_packed's routing, UINT32 TILE (..., 2 k).
             global_expert_idx_table (ttnn.Tensor): UINT32 ROW_MAJOR, one row: local expert -> global expert.
             num_experts (int): global experts.
 
@@ -232,7 +254,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             expert_outputs (List[ttnn.Tensor]): BFLOAT16 ROW_MAJOR (rows, d): one expert output, or the partial
                 outputs of hidden slices of the experts (same rows); each pair's partial rows get its weight.
             combine_row_index (ttnn.Tensor): UINT32 ROW_MAJOR (..., k), as moe_routing_index returns it.
-            weights (ttnn.Tensor): FLOAT32 ROW_MAJOR (..., k).
+            weights (ttnn.Tensor): FLOAT32 ROW_MAJOR (..., k), or moe_router_packed's routing (its weights).
 
         Keyword Args:
             dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.

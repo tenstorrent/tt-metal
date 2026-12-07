@@ -42,24 +42,28 @@ struct MoeRouterScoresDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
-// (scores, biased scores) [H, T, E] fp32 TILE -> (weights fp32, indices uint32) [H, rows_per_head, top_k] ROW_MAJOR.
+// (scores, biased scores) [H, T, E] fp32 TILE -> (weights fp32, indices uint32) [H, rows_per_head, top_k] ROW_MAJOR,
+// or packed: (routing) [H, rows_per_head, 2 top_k] UINT32 TILE, the ids then the weights' fp32 bits.
 struct MoeRouterTopkDeviceOperation {
     struct operation_attributes_t {
         uint32_t top_k = 0;
         uint32_t rows_per_head = 0;
         float route_scale = 1.0f;
         bool softmax = false;
+        bool packed = false;
 
         static constexpr auto attribute_names =
-            std::forward_as_tuple("top_k", "rows_per_head", "route_scale", "softmax");
-        auto attribute_values() const { return std::forward_as_tuple(top_k, rows_per_head, route_scale, softmax); }
+            std::forward_as_tuple("top_k", "rows_per_head", "route_scale", "softmax", "packed");
+        auto attribute_values() const {
+            return std::forward_as_tuple(top_k, rows_per_head, route_scale, softmax, packed);
+        }
     };
     struct tensor_args_t {
         Tensor scores;
         Tensor biased_scores;
     };
-    using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
-    using tensor_return_value_t = std::tuple<Tensor, Tensor>;
+    using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
+    using tensor_return_value_t = std::vector<Tensor>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
@@ -152,13 +156,14 @@ namespace ttnn::prim {
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
     const ttnn::Tensor& x, const ttnn::Tensor& gate, const ttnn::Tensor& bias, bool apply_sigmoid);
 
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_topk(
+std::vector<ttnn::Tensor> moe_router_topk(
     const ttnn::Tensor& scores,
     const ttnn::Tensor& biased_scores,
     uint32_t top_k,
     uint32_t rows_per_head,
     float route_scale,
-    bool softmax);
+    bool softmax,
+    bool packed);
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(
     const ttnn::Tensor& indices,
