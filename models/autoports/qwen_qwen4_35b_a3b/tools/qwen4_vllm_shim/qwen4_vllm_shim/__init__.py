@@ -49,7 +49,15 @@ def register() -> None:
 
 def _register_mamba_cache_config() -> None:
     """vLLM only switches mamba_cache_mode to 'align' (needed for prefix caching over MambaSpec GDN state) for
-    architectures in MODELS_CONFIG_MAP; our custom architecture name is not there, so add it."""
+    architectures in MODELS_CONFIG_MAP; our custom architecture name is not there, so add it. Not with the GDN state in
+    the model (QWEN4_STATE_IN_MODEL, auto when the plugin has no MambaSpec support, e.g. the agentic-models pin): then
+    the model is plain attention to vLLM."""
+    import importlib.util
+    import os
+
+    mode = os.environ.get("QWEN4_STATE_IN_MODEL", "auto")
+    if mode == "1" or (mode == "auto" and importlib.util.find_spec("vllm_tt_plugin.mamba_state") is None):
+        return
     try:
         from vllm.model_executor.models.config import MODELS_CONFIG_MAP, MambaModelConfig
 
