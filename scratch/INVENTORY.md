@@ -126,7 +126,7 @@ main = branch of a draft PR to tt-metal main (not for ltx-rt); notes = no code.
 | archive/t1405-lengths-narrowing | f1bfedcc79a4 | 14 | c | f1bfedcc79a4 (14 lines): ErosMax 8+3 text-only default narrowed to 5, 10, 15 s; held by the coordinator's decision of 05:15 PST 12-06, never reviewed |
 | ttp/t1408-speed-up-the-landing-checks-under-5-0-mi | 0358f3c62f37 | 0 | notes | notes, drivers or marks only: no code to land |
 
-tally: a 54, c 28, d 5, main 13, notes 17 (corrected 23:25 PST and again 23:55 PST 12-06, see the last two sections)
+tally: a 54, c 28, d 5, main 13, notes 17 (corrected 23:25 PST and again 23:41 PST 12-06, see the last two sections)
 
 ## Finished code tasks whose landing record does not read as on ltx-rt
 
@@ -230,7 +230,7 @@ tally: a 54, c 28, d 5, main 13, notes 17 (corrected 23:25 PST and again 23:55 P
 | #1369 | abandoned | c | arm A 9c0abb1b68b5 fails R1 on 5 seeds; coordinator 16:34 PST 12-05: nothing of arm A goes to ltx-rt |
 | #1408 | branch not on ltx-rt | notes | notes, drivers or marks only: no code to land |
 
-tally: a 13, c 13, d 16, main 21, notes 34 (corrected 23:55 PST 12-06: #840 left class c)
+tally: a 13, c 13, d 16, main 21, notes 34 (corrected 23:41 PST 12-06: #840 left class c)
 
 ## Records fixed in this task (12-06, 22:50 to 23:10 PST)
 
@@ -277,7 +277,7 @@ ee7659400135 and was withdrawn on 12-02 by 8b988449e157); 814a22463987 (#1136: l
 (#1187: only two draft notes files are off); cbfd1b181c06 (#1385's version before its rebase; the narrower reviewed form
 landed); c9a6bddb721d (#1388: only notes files at the repo root are off).
 
-## Second correction (23:55 PST 12-06), from the commit-by-commit check (scratch/percommit.py)
+## Second correction (23:41 PST 12-06), from the commit-by-commit check (scratch/percommit.py)
 
 - ttp/t767 and ttp/t840 (head 43c58ec30684) are class a: the code is on ltx-rt as 5cb1f0c2f2ef (11-28).
 - ttp/t865-wip (790e9c7bbd0d) is class a: a draft of the AdaLN schedule rows that landed as 2bf2a954ea51.

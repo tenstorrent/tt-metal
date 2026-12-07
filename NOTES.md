@@ -38,7 +38,7 @@ See the class c and d rows of `scratch/INVENTORY.md` and `scratch/note-done.txt`
   main 13, notes 17.
 - Posted as `scratch/note-correction.txt`.
 
-## Second correction and part B (23:55 PST 12-06)
+## Second correction and part B (23:41 PST 12-06)
 - Three more refs are class a, not c: ttp/t767 and ttp/t840 (code on ltx-rt as 5cb1f0c2f2ef), ttp/t865-wip (landed
   form 2bf2a954ea51). First table: a 54, c 28. Four class c rows hold fewer lines off ltx-rt than the table said
   (#791 138, #900 31, #901 336, #1039 15). Details: scratch/INVENTORY.md, last sections; scratch/percommit.py.
