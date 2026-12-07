@@ -21,7 +21,7 @@
 //   * Must be called before the first reserve_back / push_back on this
 //     DFB. At that point no consumer has read from it yet, so writing zeros
 //     into the full L1 region is race-free.
-//   * dfb_id refers to a local DFB on this core.
+//   * dfb refers to a local DFB on this core.
 //
 // Sizing:
 //   The function reads the DFB's full byte size from the DFB itself
@@ -29,13 +29,13 @@
 //   parameters from the caller.
 //
 // Args:
-//   dfb_id:
-//     ID of a local dataflow buffer on this core. Its full L1 backing region
-//     will be overwritten with zeros.
+//   dfb:
+//     The kernel's DataflowBuffer for a local DFB on this core. Its full L1
+//     backing region will be overwritten with zeros.
 //   noc:
 //     NOC handle to use for the async writes and the trailing barrier.
-inline void zero_whole_dfb(uint32_t dfb_id, const Noc& noc) {
-    const DataflowBuffer dfb(static_cast<uint16_t>(dfb_id));
+template <typename DFB>
+inline void zero_whole_dfb(DFB& dfb, const Noc& noc) {
     noc.async_write_zeros(dfb, dfb.get_total_size_bytes());
     noc.write_zeros_l1_barrier();
 }
