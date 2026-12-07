@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include "cyclic_sdpa_bw_program_factory.hpp"
 
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include <algorithm>
 #include <bit>
