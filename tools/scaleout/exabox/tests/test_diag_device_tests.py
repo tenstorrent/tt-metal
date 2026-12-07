@@ -32,6 +32,8 @@ from diag.device_tests import (  # noqa: E402
     DIDT_RUNNER,
     DIDT_RUNNERS,
     DEPLOYMENT_BIN_CANDIDATES,
+    DRAM_TEST_ENV_KEYS,
+    GDDR_TESTS,
     MEM_BENCH_CANDIDATES,
     MGD,
     PYTESTS,
@@ -68,7 +70,7 @@ fi
 
 
 class TestGtestGrading(unittest.TestCase):
-    def run_fake(self, names, **environ):
+    def run_fake(self, names, dry_run=False, env=None, **kwargs):
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             binary = tt_metal / DEPLOYMENT_BIN_CANDIDATES[0]
@@ -79,8 +81,10 @@ class TestGtestGrading(unittest.TestCase):
             with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 os.environ.pop("TT_METAL_SLOW_DISPATCH_MODE", None)
                 os.environ.pop("TT_MESH_GRAPH_DESC_PATH", None)
-                os.environ.update(environ)
-                run_tests(tt_metal, names, phase, dry_run=False, logs_dir=tt_metal / "logs")
+                for key in DRAM_TEST_ENV_KEYS:
+                    os.environ.pop(key, None)
+                os.environ.update(env or {})
+                run_tests(tt_metal, names, phase, dry_run=dry_run, logs_dir=tt_metal / "logs", **kwargs)
         return {c.name: c for c in phase.checks}
 
     def test_check_names_are_the_test_names(self):
@@ -117,7 +121,7 @@ class TestGtestGrading(unittest.TestCase):
             self.assertEqual(grade(0, 3, 0, log, "d")[0], PASS)
 
     def test_a_suite_setup_that_throws_is_not_run(self):
-        check = self.run_fake(["eth_link_up"], TT_MESH_GRAPH_DESC_PATH="")["eth_link_up"]
+        check = self.run_fake(["eth_link_up"], env={"TT_MESH_GRAPH_DESC_PATH": ""})["eth_link_up"]
         self.assertEqual(check.status, FAIL)
         self.assertTrue(check.details.startswith("not run: suite setup failed: Resource busy"), check.details)
 
@@ -492,6 +496,35 @@ class TestDidtRunnerGrading(unittest.TestCase):
         self.assertLess(time.time() - start, 60)
         self.assertEqual(check.status, FAIL)
         self.assertIn("timeout after 1 s", check.details)
+
+
+class TestGddrMbytes(unittest.TestCase):
+    run_fake = TestGtestGrading.run_fake
+
+    def test_default_leaves_test_size_unset(self):
+        check = self.run_fake(["gddr_fast"], dry_run=True)["gddr_fast"]
+        self.assertNotIn("DRAM_TEST_MBYTES", check.data["env_overrides"])
+        self.assertEqual(check.data["env_overrides"]["DRAM_TEST_FAST"], "1")
+
+    def test_gddr_mbytes_reaches_gddr_tests_only(self):
+        checks = self.run_fake(["gddr_fast", "gddr_full", "eth_link_up"], dry_run=True, gddr_mbytes=1024)
+        for name in GDDR_TESTS:
+            with self.subTest(name):
+                self.assertEqual(checks[name].data["env_overrides"]["DRAM_TEST_MBYTES"], "1024")
+                self.assertIn("DRAM_TEST_MBYTES=1024", checks[name].data["command"])
+        self.assertNotIn("DRAM_TEST_MBYTES", checks["eth_link_up"].data["env_overrides"])
+
+    def test_ambient_dram_knobs_are_recorded(self):
+        env = {"DRAM_TEST_MBYTES": "256", "DRAM_TEST_LOOPS": "3"}
+        check = self.run_fake(["gddr_full"], dry_run=True, env=env)["gddr_full"]
+        self.assertEqual(check.data["env_overrides"]["DRAM_TEST_MBYTES"], "256")
+        self.assertEqual(check.data["env_overrides"]["DRAM_TEST_LOOPS"], "3")
+
+    def test_flag_overrides_ambient(self):
+        check = self.run_fake(["gddr_full"], dry_run=True, env={"DRAM_TEST_MBYTES": "256"}, gddr_mbytes=2048)[
+            "gddr_full"
+        ]
+        self.assertEqual(check.data["env_overrides"]["DRAM_TEST_MBYTES"], "2048")
 
 
 if __name__ == "__main__":

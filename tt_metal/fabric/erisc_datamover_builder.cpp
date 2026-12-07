@@ -118,9 +118,7 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
              (vc2_forwards || (vc2_sender_channels == 1 && arg("DISABLE_RX_CH2_FORWARDING") != 0))),
         "VC2 is supported as neighbour exchange on 2D routers, or forwarding on inter-domain fabrics");
     TT_FATAL(!vc2_forwards || (!udm_mode && !tensix_mux_mode), "VC2 forwards on fabrics without UDM or the mux");
-    TT_FATAL(
-        arg("ENABLE_FIRST_LEVEL_ACK_VC1") == 0 && arg("ENABLE_FIRST_LEVEL_ACK_VC2") == 0,
-        "first-level acks on VC1 / VC2 are not supported");
+    TT_FATAL(arg("ENABLE_FIRST_LEVEL_ACK_VC2") == 0, "first-level acks on VC2 are not supported");
     TT_FATAL(arg("VC2_CROSSOVER_TO_VC1") == 0, "VC2's crossover onto VC1 is not supported");
     // UDM as connect_to_local_tensix_builder builds it: one ERISC, 2D meshes, one local Tensix connection (the relay).
     TT_FATAL(
@@ -975,6 +973,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         on_domain_edge_ = graph_inputs->on_domain_edge;
         vc2_domain_ = graph_inputs->vc2_domain;
         link_peer_ = graph_inputs->link_peer;
+        graph_first_level_ack_ = graph_inputs->first_level_ack;
     }
 
     TT_FATAL(
@@ -1331,7 +1330,26 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     const bool vc1_forwards = actual_sender_channels_vc1 > 0;
     const bool final_enable_deadlock_avoidance = deadlock_avoidance_after_trim(
         base_enable_deadlock_avoidance, vc0_is_terminal_or_source_only_after_trim, vc1_forwards);
+    const auto fabric_topology = fabric_context.get_fabric_topology();
+    // Bubble flow control counts the far receiver's free slots, which first-level ACKs return on arrival.
     const bool final_enable_first_level_ack_vc0 = final_enable_deadlock_avoidance;
+    const bool final_enable_first_level_ack_vc1 =
+        final_enable_deadlock_avoidance && builder_config::bubble_flow_control_enabled_on_vc(1, fabric_topology);
+    // The fabric graph validated its first-level ACKs; the kernel must run the same (the graph models no trim).
+    if (!vc0_is_terminal_or_source_only_after_trim) {
+        const std::array<bool, 2> kernel = {final_enable_first_level_ack_vc0, final_enable_first_level_ack_vc1};
+        for (size_t vc = 0; vc < kernel.size(); ++vc) {
+            TT_FATAL(
+                !graph_first_level_ack_[vc].has_value() || kernel[vc] == *graph_first_level_ack_[vc],
+                "Router at fabric node {}, Ethernet channel {}: VC{} first-level ACKs are {} but the fabric graph has "
+                "them {}",
+                this->local_fabric_node_id,
+                this->my_eth_channel,
+                vc,
+                kernel[vc] ? "on" : "off",
+                graph_first_level_ack_[vc].value_or(false) ? "on" : "off");
+        }
+    }
     TT_FATAL(
         !(this->udm_mode && final_enable_deadlock_avoidance),
         "The fabric router does not support UDM (FabricTensixConfig::UDM) with deadlock avoidance (a torus or ring "
@@ -1341,11 +1359,10 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
 
     // Bubble flow control, per VC: each VC's injection threshold comes from its own far receiver.
     std::array<uint32_t, builder_config::MAX_NUM_VCS> bubble_flow_control_injection_min_free_slots{};
-    const bool inter_domain_fabric = fabric_context.get_builder_context().get_intermesh_vc_config().inter_domain;
     if (final_enable_deadlock_avoidance) {
         constexpr size_t k_receiver_channel = 0;
         for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric) ||
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, fabric_topology) ||
                 peer_layout.receivers[vc].empty()) {
                 continue;
             }
@@ -1475,12 +1492,8 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["CHANNEL_BUFFER_SIZE"] = static_cast<uint32_t>(this->channel_buffer_size);
     named_args["FABRIC_TENSIX_EXTENSION_MUX_MODE"] = this->has_tensix_extension;
     named_args["ENABLE_FIRST_LEVEL_ACK_VC0"] = final_enable_first_level_ack_vc0 ? 1 : 0;
-    // VC1 does not use bubble flow control, and enabling first-level ack anyway compiles the ack paths
-    // into all four VC1 sender steps and the VC1 receiver step, pushing the router past the ACTIVE_ETH
-    // kernel config window (25648 against a 25600 limit on an intermesh-bearing rank). This must also
-    // agree across every VC1 link, since the acking receiver and upstream sender are on different
-    // routers, so it cannot be enabled per-router.
-    named_args["ENABLE_FIRST_LEVEL_ACK_VC1"] = 0;
+    // Sender and receiver of a link must agree; the fabric graph checks it.
+    named_args["ENABLE_FIRST_LEVEL_ACK_VC1"] = final_enable_first_level_ack_vc1 ? 1 : 0;
     // VC2 (neighbour exchange): one hop and no bubble flow control, so no first-level acks.
     named_args["ENABLE_FIRST_LEVEL_ACK_VC2"] = 0;
     // Whether VC2's receiver forwards onto VC1's downstream routers here (crossover, as FABRIC_2D_VC0_CROSSOVER_TO_VC1

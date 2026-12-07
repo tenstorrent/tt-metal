@@ -599,6 +599,19 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
 
 
 @dataclass
+class SFPU_TEST_ITERATIONS(TemplateParameter):
+    """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
+
+    A macro because sfpu_operations_quasar.h falls back on ``#ifndef``, like RAND_SEED.
+    """
+
+    sfpu_test_iterations: int = 8
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_TEST_ITERATIONS {self.sfpu_test_iterations}"
+
+
+@dataclass
 class SFPU_POWER_ITERATIVE_EXPONENT(TemplateParameter):
     """Exponent for power_iterative on Quasar; ``power_iterative_runtime`` has the harness pass it
     through a volatile, so the kernel takes its runtime-exponent path."""
@@ -1527,6 +1540,7 @@ class TOPK_XL(TemplateParameter):
     chunk_base: int = 0
     fused_e2e: bool = False
     seg_base: int = 0
+    first_chunk: int = 0
     sort_mode: TopKXLSortMode = TopKXLSortMode.Dispatch
     lsb_row_major: bool = False
     reinit_after_copy: bool = False
@@ -1548,6 +1562,7 @@ class TOPK_XL(TemplateParameter):
             f"constexpr std::uint32_t TOPK_XL_CHUNK_BASE = {self.chunk_base};",
             f"constexpr bool TOPK_XL_FUSED_E2E = {str(self.fused_e2e).lower()};",
             f"constexpr std::uint32_t TOPK_XL_SEG_BASE = {self.seg_base};",
+            f"constexpr std::uint32_t TOPK_XL_FIRST_CHUNK = {self.first_chunk};",
             f"constexpr std::uint32_t TOPK_XL_SORT_MODE = {self.sort_mode.value};",
             f"constexpr bool TOPK_XL_LSB_ROW_MAJOR = {str(self.lsb_row_major).lower()};",
             f"constexpr bool TOPK_XL_REINIT_AFTER_COPY = {str(self.reinit_after_copy).lower()};",
@@ -1773,19 +1788,24 @@ class BLOCK_MAX8_PARAMS(RuntimeParameter):
 
 @dataclass
 class BLOCK_MAX8_FPU_PARAMS(RuntimeParameter):
-    """Number of FPU block-max calls per DST acquire and the optional DST denormal probe."""
+    """Number of FPU block-max calls per DST acquire, the optional DST denormal probe, and the out-of-place entry point."""
 
     calls: int
     inject_denormal: int
+    out_of_place: int = 0
 
     def convert_to_cpp(self):
         return (
             f"constexpr unsigned FPU_CALLS = {self.calls};"
             f"constexpr unsigned INJECT_DENORMAL = {self.inject_denormal};"
+            f"constexpr unsigned OUT_OF_PLACE = {self.out_of_place};"
         )
 
     def convert_to_struct_fields(self):
-        return "unsigned FPU_CALLS; unsigned INJECT_DENORMAL;", "II"
+        return (
+            "unsigned FPU_CALLS; unsigned INJECT_DENORMAL; unsigned OUT_OF_PLACE;",
+            "III",
+        )
 
 
 def generate_input_dim(

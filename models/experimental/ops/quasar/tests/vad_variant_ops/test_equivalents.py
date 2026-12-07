@@ -159,6 +159,7 @@ def test_moreh_getitem_query_gather(ttnn_mesh_device, reset_seeds, num_idx):
 def test_scatter_add_slots(ttnn_mesh_device, reset_seeds, max_len):
     """Stock form of the SCA scatter: scatter_add rows of the per-camera attention
     output into slots (10000 + 1 sentinel row, 256), padded indices routed to the sentinel."""
+    U.xfail_uint32_on_quasar()
     mesh = ttnn_mesh_device
     slots = U.torch_rand((Q + 1, E))
     idx_rows = []
@@ -169,7 +170,7 @@ def test_scatter_add_slots(ttnn_mesh_device, reset_seeds, max_len):
     src = U.torch_rand((U.NUM_CAMS * max_len, E))
 
     tt_slots = U.to_tt(slots, mesh)
-    tt_idx = U.to_tt(idx.to(torch.int32), mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    tt_idx = U.to_tt(idx.to(torch.int32), mesh, dtype=U.uint32_dtype(), layout=ttnn.ROW_MAJOR_LAYOUT)
     tt_src = U.to_tt(src, mesh)
 
     out = ttnn.scatter_add(tt_slots, 0, tt_idx, tt_src)

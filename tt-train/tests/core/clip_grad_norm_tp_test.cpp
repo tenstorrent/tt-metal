@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -24,7 +25,12 @@
 #include "autograd/tensor.hpp"
 #include "core/clip_grad_norm.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "modules/distributed/gpt_block.hpp"
+#include "init/cpu_initializers.hpp"
+#include "modules/module_base.hpp"
+#include "ops/binary_ops.hpp"
+#include "ops/distributed/comm_ops.hpp"
+#include "ops/linear_op.hpp"
+#include "ops/unary_ops.hpp"
 #include "test_utils/mesh_utils.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
@@ -253,6 +259,46 @@ void poison_padding(serialization::NamedParameters& params) {
     }
 }
 
+// A tensor-parallel MLP built from the ops that ttml.modules' ColumnParallelLinear and RowParallelLinear call: fc1
+// takes the replicated input and keeps its output sharded, then GELU, then fc2 all-reduces its partial products and
+// adds the replicated bias. fc1's weight and bias are sharded, fc2's weight is sharded and its bias is replicated.
+class TpMlp : public modules::ModuleBase {
+public:
+    explicit TpMlp(uint32_t embedding_size) {
+        const uint32_t hidden_size = embedding_size * 4U;
+        m_fc1_weight = make_weight({1U, 1U, hidden_size, embedding_size}, embedding_size, *shard_mapper(2));
+        m_fc1_bias = make_weight({1U, 1U, 1U, hidden_size}, embedding_size, *shard_mapper(3));
+        m_fc2_weight = make_weight({1U, 1U, embedding_size, hidden_size}, hidden_size, *shard_mapper(3));
+        m_fc2_bias = make_weight({1U, 1U, 1U, embedding_size}, hidden_size, *replicate_mapper());
+        create_name("tp_mlp");
+        register_tensor(m_fc1_weight, "fc1_weight");
+        register_tensor(m_fc1_bias, "fc1_bias");
+        register_tensor(m_fc2_weight, "fc2_weight");
+        register_tensor(m_fc2_bias, "fc2_bias");
+    }
+
+    autograd::TensorPtr operator()(const autograd::TensorPtr& input) override {
+        constexpr auto tp_axis = static_cast<uint32_t>(kTpAxis);
+        auto hidden = ops::linear_op(ops::distributed::broadcast(input, tp_axis), m_fc1_weight, m_fc1_bias);
+        auto partial = ops::linear_op(ops::gelu(hidden), m_fc2_weight, /*bias=*/nullptr);
+        return ops::add(ops::distributed::all_reduce(partial, /*noop_backward=*/true, tp_axis), m_fc2_bias);
+    }
+
+private:
+    // Uniform in +-1/sqrt(fan_in), as the TP linears initialise their weights.
+    static autograd::TensorPtr make_weight(
+        std::initializer_list<uint32_t> shape, uint32_t fan_in, const ttnn::distributed::TensorToMesh& mapper) {
+        const float bound = 1.0F / std::sqrt(static_cast<float>(fan_in));
+        return autograd::create_tensor(
+            distribute(init::uniform_init(ttnn::Shape(shape), init::UniformRange{-bound, bound}), mapper));
+    }
+
+    autograd::TensorPtr m_fc1_weight;
+    autograd::TensorPtr m_fc1_bias;
+    autograd::TensorPtr m_fc2_weight;
+    autograd::TensorPtr m_fc2_bias;
+};
+
 }  // namespace
 
 class ClipGradNormTpTest : public test_utils::Mesh1x2Fixture, public ::testing::WithParamInterface<ClipGradNormTpCase> {
@@ -330,7 +376,8 @@ TEST_F(ClipGradNormTpTest, UnalignedShapes) {
     clip_and_verify(grads);
 }
 
-// Sharded grads whose params carry a single placement for the whole mesh, as GPT-2's TP linears produce.
+// Sharded grads whose params carry a single placement for the whole mesh, as a mapper built without a cluster axis
+// gives.
 TEST_F(ClipGradNormTpTest, CollapsedShardPlacement) {
     auto grads = make_grads(2, 2, /*cluster_axis=*/std::nullopt);
     ASSERT_EQ(grads.params.at("sharded_0")->get_value().tensor_topology().placements().size(), 1U);
@@ -338,12 +385,12 @@ TEST_F(ClipGradNormTpTest, CollapsedShardPlacement) {
     clip_and_verify(grads);
 }
 
-// A real TP block rather than synthetic grads: DistributedGPTMLP's column- and row-parallel linears after a forward
-// and backward pass, against the host norm of their gathered grads. Which parameters are sharded comes from the
-// block's structure here, not from the placements clip_grad_norm reads.
-TEST_F(ClipGradNormTpTest, DistributedGptMlpMatchesGatheredGrads) {
+// A real TP block rather than synthetic grads: TpMlp after a forward and backward pass, against the host norm of its
+// gathered grads. Which parameters are sharded comes from the block's structure here, not from the placements
+// clip_grad_norm reads.
+TEST_F(ClipGradNormTpTest, TpMlpMatchesGatheredGrads) {
     constexpr uint32_t kEmbedding = 64U;
-    modules::distributed::DistributedGPTMLP mlp(kEmbedding, /*dropout_prob=*/0.0F);
+    TpMlp mlp(kEmbedding);
     const auto replicated = replicate_mapper();
     auto input = autograd::create_tensor(distribute(random_bf16_exact({2U, 1U, 32U, kEmbedding}), *replicated));
     auto output = mlp(input);
@@ -352,8 +399,8 @@ TEST_F(ClipGradNormTpTest, DistributedGptMlpMatchesGatheredGrads) {
 
     // The dim each sharded parameter is split on; fc2's bias is the block's one replicated parameter.
     const std::map<std::string, int> sharded_dims = {
-        {"gpt_mlp/fc1/weight", 2}, {"gpt_mlp/fc1/bias", 3}, {"gpt_mlp/fc2/weight", 3}};
-    const std::string replicated_name = "gpt_mlp/fc2/bias";
+        {"tp_mlp/fc1_weight", 2}, {"tp_mlp/fc1_bias", 3}, {"tp_mlp/fc2_weight", 3}};
+    const std::string replicated_name = "tp_mlp/fc2_bias";
     Grads grads;
     grads.params = mlp.parameters();
     ASSERT_EQ(grads.params.size(), sharded_dims.size() + 1U);

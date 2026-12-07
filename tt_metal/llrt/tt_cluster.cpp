@@ -40,6 +40,8 @@
 #include <tt-umd/firmware/firmware_utils.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/tt_device/simulation_tt_device.hpp>
+#include <tt-umd/simulation/simulation_server_protocol.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
 #include <tt-umd/types/arch.hpp>
@@ -86,7 +88,11 @@ std::unordered_set<ChipId> Cluster::simulator_target_devices(const std::filesyst
     // Open every chip UMD discovery finds for wh/bh.
     const bool umd_discovers_topology = simulator_dir.extension() == ".so" && arch != tt::ARCH::QUASAR;
     std::error_code error;  // An unreadable directory counts as no layout, rather than throwing.
-    if (umd_discovers_topology || std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
+    // A simulation server's directory (UMD sim_server) serves every chip of its host's cluster: open them all, as the
+    // host process would.
+    const bool simulation_server = std::filesystem::exists(simulator_dir / "tt-umd-sim-0.sock", error);
+    if (umd_discovers_topology || simulation_server ||
+        std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
         return {};
     }
     return {0};
@@ -235,6 +241,18 @@ Cluster::Cluster(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
     this->detect_arch_and_target();
 
     this->initialize_device_drivers();
+
+    if (this->target_type_ == tt::TargetDevice::Simulator) {
+        // A simulation server's directory doesn't say whether its host runs ttsim or an RTL build; the served
+        // devices do.
+        const auto chip_ids = this->driver_->get_target_device_ids();
+        auto* simulation_device =
+            chip_ids.empty()
+                ? nullptr
+                : dynamic_cast<umd::SimulationTTDevice*>(this->driver_->get_chip(*chip_ids.begin())->get_tt_device());
+        rtoptions.set_simulation_backend_is_ttsim(
+            simulation_device != nullptr && simulation_device->backend_type() == umd::SimulationBackendType::TTSIM);
+    }
 
     this->initialize_ethernet_cores_router_mode();
 

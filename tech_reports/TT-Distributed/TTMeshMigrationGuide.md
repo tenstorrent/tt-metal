@@ -2,6 +2,8 @@
 
 April 23, 2025
 
+> Snapshot as of April 23, 2025. `aggregate_as_tensor`, `DistributedTensorConfig` and the `DeviceStorage{buffer, config, spec_map}` constructor have since been removed; see `ttnn/api/ttnn/tensor/storage.hpp` for the current `DeviceStorage(MeshTensor[, coords])`.
+
 # Introduction
 
 There is a major change being merged to TT-Metal & TTNN in relation to working with multiple devices. Currently, TTNN manages multi-device tensors and operations by creating a tensor on each of user exposed device and deploying the same OP on each device with a lot of non-trivial multi-threading and synchronization involved.
@@ -103,7 +105,6 @@ auto  input_tensor = allocate_tensor_on_device(tensor_spec, device.get());
 
 // New tensor_impl::allocate_device_buffer
 auto input_buffer = tt::tt_metal::tensor_impl::allocate_device_buffer(device, tensor_spec);
-auto storage = tt::tt_metal::DeviceStorage{input_buffer,  DistributedTensorConfig{},  {{tt::tt_metal::distributed::MeshCoordinate{0,  0},  tensor_spec}}};
 
 // Old EnqueueProgram
 tt::tt_metal::EnqueueProgram(device->command_queue(), program, true);
