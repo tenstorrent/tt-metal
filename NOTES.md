@@ -1,6 +1,6 @@
 # t1434: take the v1t 10 s text 4-forward cell out of LOWRES_DEFAULTS
 
-State at 2026-12-07 10:35 PST: finished. Commit 9ef37adb150f is on ltx-rt (pushed 10:20 PST by `ttp push`,
+State at 2026-12-07 10:25 PST: finished. Commit 9ef37adb150f is on ltx-rt (pushed 10:19 PST by `ttp push`,
 marker `tt-project/state/pushes/t1434-20261207-181705-1222920.json`; 750 passed, 3 skipped in the push checks).
 
 ## Rows (blx04 jobs 597 and 598 on 9ef37adb150f, ended 10:07 and 10:09 PST, both completed, exit 0)
@@ -29,7 +29,7 @@ rows hold: True
   9ef37adb150f 1434`, tp-commit c9b16d6ded15; gap left 7.12 s.
 - Ponytail lane (opus, fresh context) on the final diff 74d30a3909cd..9ef37adb150f: pass, notes only.
 - Data: `/home/smarton/fasth3/data/t1434` now holds only `out/` and `tmp/` (626 M; ledger entry 7791, ends 12-14);
-  the kernel cache, weights cache and tree copy (12.5 G) were deleted at 10:33 PST.
+  the kernel cache, weights cache and tree copy (12.5 G) were deleted at 10:22 PST.
 
 ## Earlier
 - Step 1: on origin/ltx-rt 74d30a3909cd the cell `(EROS_MAX_V1_TURBO, 72, 48, 84, 4): (2, "2/3")` was in the table.
