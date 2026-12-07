@@ -164,6 +164,14 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
 }
 
 /**
+ * @brief Undo the stride mask the tiny tile path of @ref _llk_unpack_reduce_col_tilizeA_strided_init_ sets.
+ */
+inline void _llk_unpack_reduce_col_tilizeA_strided_uninit_()
+{
+    _llk_unpack_clear_stride_mask_();
+}
+
+/**
  * @brief Unpacks and tilizes one tile for SrcA and unpacks a single face for SrcB (scalar), compatible with math reduce column kernels.
  *
  * Drives whichever MOP @ref _llk_unpack_reduce_col_tilizeA_strided_init_ programmed for the tile shape.

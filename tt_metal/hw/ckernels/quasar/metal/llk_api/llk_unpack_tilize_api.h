@@ -284,8 +284,10 @@ inline void llk_unpack_tilizeA_B_block(
 
 /**
  * Tear down the combined tilize-A / unpack-B configuration so a subsequent operation can reprogram
- * the unpacker. -> No-op for Quasar.
+ * the unpacker. Clears the stride mask the tiny tile init leaves set.
  *
  * @param operand Input circular buffer / operand index.
  */
-inline void llk_unpack_tilizeA_B_uninit([[maybe_unused]] const std::uint32_t operand) {}
+inline void llk_unpack_tilizeA_B_uninit([[maybe_unused]] const std::uint32_t operand) {
+    _llk_unpack_reduce_col_tilizeA_strided_uninit_();
+}

@@ -207,3 +207,18 @@ constexpr std::uint32_t nop_insn_for_unused_unpacker_engine()
     constexpr auto unpacr_engine = UNP_SEL == p_unpacr::UNP_A ? p_unpacr::UNP_B : p_unpacr::UNP_A;
     return TT_OP_UNPACR_NOP(unpacr_engine, 1 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
 }
+
+/**
+ * @brief Clear STRIDE_NO_WRITE and the row mask on unpacker 0.
+ *
+ * The tiny tile path of @ref _llk_unpack_reduce_col_tilizeA_strided_init_ sets them. Left set, later unpacks skip the
+ * masked rows, also in the next program on the same core.
+ */
+inline void _llk_unpack_clear_stride_mask_()
+{
+    // Earlier unpacks must finish before their stride config changes.
+    TTI_STALLWAIT(p_stall::STALL_CFG, 0 /*wait_res_idx_2*/, 0 /*wait_res_idx_1*/, p_stall::UNPACK0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    // ROW_MASK1 is the only row mask an unpack init sets.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
+}
