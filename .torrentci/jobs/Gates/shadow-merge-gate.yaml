@@ -100,6 +100,19 @@ dashboards:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-metal-kernel-count
       - job: check-forbidden-imports
+      # llk-perf-merge-gate-measure, blackhole legs.
+      - job: llk-perf-merge-gate-p150b-g1
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g2
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g3
+        when:
+          changed: [llk-perf]
+      - job: llk-perf-merge-gate-p150b-g4
+        when:
+          changed: [llk-perf]
       - job: check-symlinks-valid
       - job: check-sweeps-workflow
       # triage-tests, one card per SKU; GitHub runs it with the build.
