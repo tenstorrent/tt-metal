@@ -13,11 +13,15 @@ and 11×10-grid numbers, the PCC investigation and the 1×8 / real-robot demo ar
 
 | | `pi05_base` (horizon 50) | upstream openpi `pi05_libero` (horizon 10) |
 |---|---|---|
-| e2e latency, 3 cams / 5 steps (BH Galaxy chip) | 42.58 ms | 39.72 ms |
+| e2e latency, 2 cams, 5 steps | 36.45 ms | 33.35 ms |
+| e2e latency, 3 cams, 5 steps | 42.58 ms | 39.72 ms |
+| e2e latency, 2 cams, 10 steps | 51.58 ms | 45.28 ms |
+| e2e latency, 3 cams, 10 steps | 59.01 ms | 53.00 ms |
 | Full-model PCC vs torch (10 steps) | 0.926 (gate 0.92) | 0.9966 |
 | LIBERO, 400 episodes | not fine-tuned for LIBERO | 389/400 (97.25%) |
 
-The lerobot `pi05_libero_finetuned` checkpoint scores 388/400 (97.0%) on LIBERO. Full tables
+Latency is measured on one chip of a BH Galaxy. The lerobot `pi05_libero_finetuned` checkpoint
+scores 388/400 (97.0%) on LIBERO. Full tables
 are under [Perf](#perf), [PCC](#pcc) and [LIBERO](#libero).
 
 ## Checkpoints
@@ -52,19 +56,24 @@ to the author's machine, so **always export your own `PI05_CHECKPOINT_DIR` after
 
 ## Perf
 
-End-to-end `sample_actions` with trace + 2CQ (mean of 20 timed chunks, D2H included).
-2 cameras need `PI0_VLM_CHUNK_SIZE=768`; 3 cameras use the env-file default of 1024.
+End-to-end `sample_actions` with trace + 2CQ (mean of 20 timed chunks, D2H included). The test
+applies `common/pi05_production.env` itself (5 denoise steps, `PI0_VLM_CHUNK_SIZE=1024`) and runs on
+device 0 unless `TT_VISIBLE_DEVICES` is set, so only the checkpoint, the camera count and, for 10
+steps, `PI05_NUM_DENOISE_STEPS` need setting. The chunk size does not need changing for 2 cameras:
+1024 measures the same as 768 (36.41 vs 36.45 ms). No reset is needed between runs.
 
 ```bash
-source models/experimental/pi0_5/p150/common/pi05_production.env
-export PI05_CHECKPOINT_DIR=$PWD/models/experimental/pi0_5/p150/weights/pi05_base   # or the upstream dir
+export PI05_CHECKPOINT_DIR=$PWD/models/experimental/pi0_5/p150/weights/pi05_base   # or the upstream dir; required
 T=models/experimental/pi0_5/p150/tests/perf/test_perf_ttnn_full_e2e_trace_2cq.py
 
-TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 PI05_NUM_DENOISE_STEPS=5  python_env/bin/pytest -sq $T
-TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=3                        PI05_NUM_DENOISE_STEPS=5  python_env/bin/pytest -sq $T
-TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 PI05_NUM_DENOISE_STEPS=10 python_env/bin/pytest -sq $T
-TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=3                        PI05_NUM_DENOISE_STEPS=10 python_env/bin/pytest -sq $T
+PI0_NUM_CAMERAS=3 python_env/bin/python -m pytest $T -x -q -s                            # 3 cams, 5 steps
+PI0_NUM_CAMERAS=2 python_env/bin/python -m pytest $T -x -q -s                            # 2 cams, 5 steps
+PI0_NUM_CAMERAS=3 PI05_NUM_DENOISE_STEPS=10 python_env/bin/python -m pytest $T -x -q -s  # 3 cams, 10 steps
+PI0_NUM_CAMERAS=2 PI05_NUM_DENOISE_STEPS=10 python_env/bin/python -m pytest $T -x -q -s  # 2 cams, 10 steps
 ```
+
+Without the `PI05_CHECKPOINT_DIR` export the env file's path (the author's machine) is used and the
+test does not run.
 
 The result is the `Per-chunk avg` line.
 
