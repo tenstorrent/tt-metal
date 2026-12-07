@@ -1,0 +1,8 @@
+RULE-1418-ADDENDUM-PROMPTARMS-4S: 4 s clips of the prompt arms of task #1418.
+Written 01:21 PST 2026-12-07, before any frame of the prompt arms exists. Nothing earlier is rewritten.
+User's words (verbatim, message id 3556): "let's compare the same shapes. let's say 4s." The order asks one 4 s
+1344x768 clip per seed (44, 42, 43) of the served arm and of the passing arm, if any. Which prompt arm passes is not
+known before the job, so the job renders, when its clock allows, 4 s clips of N, NT and T (tokens ex4nc-4-S,
+ex4ncst-4-S, ex4st-4-S; keys as arm S, the text alone differs) as optional clips.
+Read only for an arm that passes its 10 s lines: fur detail at frames 8 / 24 / 96 beside arm S at 4 s, and the start
+noise sha256 (equal to S's at 4 s per seed, else void). They judge no pass line.

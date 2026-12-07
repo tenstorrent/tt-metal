@@ -14,6 +14,7 @@ log() { echo "[post1418 $(TZ=America/Los_Angeles date +%H:%M:%S) PST] $*" | tee 
 X264="colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0"
 DIFF="format=gbrp,tblend=all_mode=difference,lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p"
 E=$R/log/post.err
+exec 9> "$T/post.lock"; flock 9  # one post step at a time (postwatch1418.sh and go1418p.sh both run it)
 
 names() {  # <label>: every clip with a record and all its lossless frames (243 frames at 10 s, 107 at 4 s)
     local j n s

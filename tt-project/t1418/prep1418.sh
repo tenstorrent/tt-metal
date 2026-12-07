@@ -42,6 +42,18 @@ cases = {}
 for case, (text, sha) in want.items():
     assert hashlib.sha256(text.encode()).hexdigest() == sha, f"T1418_INPUT the prompt of {case} is not the rule's"
     cases[case] = {"video_prompt": text, "chars": len(text), "sha256": sha}
+# prompt arms (RULE-1418-ADDENDUM-PROMPTARMS): the text alone differs; ex4nc is task 1117's clause cut, ex4st adds one
+# still-camera sentence after the second sentence, ex4ncst has both, ex4fs is ex4's text on the first+last job
+CLAUSE = " that highlights the lush potted green plants on the metal shelving in the softly blurred background"
+SHOT = "The camera frames a steady, well-lit medium shot of a wooden display counter."
+STILL = (" The camera is locked off on a tripod and stays completely still, so the framing and the whole background stay"
+         " the same from the first frame to the last.")
+assert ex4.count(CLAUSE) == 1 and ex4.count(SHOT) == 1
+nc = ex4.replace(CLAUSE, "")
+assert nc == json.loads((D / "t1117/cases.json").read_text())["ex4nc"]["video_prompt"]
+assert hashlib.sha256(nc.encode()).hexdigest() == "9c05b2fabf1edc47cc799063a430afbe5514fb426caedb660917c32644005f67"
+for case, text in (("ex4nc", nc), ("ex4st", ex4.replace(SHOT, SHOT + STILL)), ("ex4ncst", nc.replace(SHOT, SHOT + STILL)), ("ex4fs", ex4)):
+    cases[case] = {"video_prompt": text, "chars": len(text), "sha256": hashlib.sha256(text.encode()).hexdigest()}
 out = R / "cases.json"
 new = json.dumps(cases, indent=1, sort_keys=True) + "\n"
 assert not out.exists() or out.read_text() == new, "T1418_INPUT cases.json differs from the staged prompts"

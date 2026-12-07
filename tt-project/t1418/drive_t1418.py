@@ -148,6 +148,8 @@ ARMS.update({
 RES_ARMS = ("S", "Sk", "KS", "KSk")  # rendered inside h3_sampler.use(pipeline, RES_MULTISTEP)
 SHIFT_OF = {"KE": 10.0, "KEk": 10.0, "KL": 10.0, "KS": 10.0, "KSk": 10.0}  # pipeline.video_shift for the request
 CASE_ARMS = {"ex4": ("S", "E", "L", "KE", "KL", "KS"), "ex4fl": ("Sk", "Ek", "S", "E", "L", "KEk", "KE", "KL", "KSk", "KS")}
+# Prompt arms (RULE-1418-ADDENDUM-PROMPTARMS): a case whose job is ex4's or ex4fl's and whose text alone differs.
+JOB_OF = {"ex4": "ex4", "ex4nc": "ex4", "ex4st": "ex4", "ex4ncst": "ex4", "ex4fl": "ex4fl", "ex4fs": "ex4fl"}
 WEIGHTS = {"mys": policy.EROS_MAX_V1_TURBO_MYSTIC_025, "m75": policy.EROS_MAX_V1_TURBO_MYSTIC}
 LAST_ARMS = ("fl", "st31u", "st4u", "st31one", "st4one")  # first+last requests
 # shape: (seconds, width, height, start picture)
@@ -222,23 +224,24 @@ def _sha(path):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex4fl|ex4)-(10|4)-(%s)-s(\d+)" % "|".join(sorted(ARMS, key=len, reverse=True)), token)
+    m = re.fullmatch(r"(%s)-(10|4)-(%s)-s(\d+)" % ("|".join(sorted(JOB_OF, key=len, reverse=True)), "|".join(sorted(ARMS, key=len, reverse=True))), token)  # fmt: skip
     assert m, f"bad plan token {token}"
     case, shape, arm, seed = m.group(1), m.group(2), m.group(3), int(m.group(4))
+    job = JOB_OF[case]
     dur, width, height, picture = SHAPES[shape]
-    assert LABEL in WEIGHTS and arm in CASE_ARMS[case], f"{token}: arm {arm} is not one of case {case}"
+    assert LABEL in WEIGHTS and arm in CASE_ARMS[job], f"{token}: arm {arm} is not one of case {case}"
     forwards, env, ran, draws, node = ARMS[arm]
     env = dict(env)
     two = env.get("MINIMAX_H3_LOWRES_STEPS", "0") != "0"
     fr = os.environ["T1418_FRAMES"]
     files = {"image": f"{fr}/ex4-{picture}"}
-    if case == "ex4fl":
+    if job == "ex4fl":
         files["last_image"] = f"{fr}/ex4-last.png"
-    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "first+last" if case == "ex4fl" else "start picture",
+    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "first+last" if job == "ex4fl" else "start picture",
             "res": arm in RES_ARMS, "shift": SHIFT_OF.get(arm),
             "frames": policy.get_num_frames(dur), "forwards": forwards, "env": env, "ran": ran, "draws": draws,
             "node": node, "arm": arm, "seed": seed, "shape": shape, "width": width, "height": height, "warm": f"{case}-{shape}-{arm}",
-            "group": f"{case}-{shape}-{'two' if two else 'one'}", "two": two, "files": files}  # fmt: skip
+            "group": f"{job}-{shape}-{'two' if two else 'one'}", "two": two, "files": files}  # fmt: skip
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])

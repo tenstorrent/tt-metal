@@ -1,0 +1,41 @@
+RULE-1418-ADDENDUM-PROMPTARMS: prompt arms of task #1418 (Mystic 8 against Chili, hedgehog ex4).
+Written 01:15 PST 2026-12-07, before any frame of these arms exists. RULE-1418.txt and its
+earlier addenda are not rewritten; their pass lines P1..P7 hold as written.
+
+Why. The first arms (S, L, KE, KL; note ROWS mystic-chili arms, 01:09 PST 12-07) all miss P4 on seed 44: the sign
+wall is swapped for plant shelves in one frame (frame 101 to 102 in S and KE, 111 to 112 in L and KL), and all push
+in on seeds 42 and 43. Sampler, grid and shift are not the cell. Chili's job record says prompt_enhancement True, so
+Chili renders a rewritten text. The staged text asks for "lush potted green plants on the metal shelving in the
+softly blurred background", which the start picture does not show. These arms test the text.
+
+Arms. Each is arm S exactly as served (res_multistep over the tree's Euler loop, 8 forwards, shift 12, prompt as text
+alone on the start-picture job, one pass), label mys (v1tm025), start-picture job, 10 s 1344x768, seeds 44, 42, 43,
+from the same start noise as arm S (the records' start-noise sha256 must equal S's per seed; else the clip is void).
+Only the prompt text differs:
+  N   case ex4nc: the staged ex4 text with the words "that highlights the lush potted green plants on the metal
+      shelving in the softly blurred background" and the one space before them dropped (task #1117's text, 1115
+      characters, sha256 9c05b2fabf1edc47cc799063a430afbe5514fb426caedb660917c32644005f67).
+  T   case ex4st: the staged ex4 text with one sentence added after its second sentence: "The camera is locked off
+      on a tripod and stays completely still, so the framing and the whole background stay the same from the first
+      frame to the last."
+  NT  case ex4ncst: both edits.
+Control (no arm that can pass):
+  Q   case ex4fs: arm Sk as served on the first+last job (pictures in the prompt), sent the staged ex4 text, which
+      has no camera-drift words (the pinned arms of RULE-1418-ADDENDUM-PROMPT sent Chili's text, which asks for a
+      slow sideways drift). Q answers one question: do our raw pinned clips on a no-drift text read like the
+      relayer's served pinned clips (sign / leaves / fur 0.267 / 0.170 / 0.697) or like Chili's (2.553 / 1.493 /
+      3.150)? Reported beside both, with the look.
+
+Lines for N, T, NT (start-picture clips, so P1..P3 do not judge them):
+  P4  as in the RULE: kept_min per seed not under Chili's (0.477 / 0.312 / 0.292) and, in the look, the seed-44 wall
+      kept through frame 200; push-in on seeds 42 and 43 at frame 200 judged by eye against arm S and Chili.
+  C1  new, counted with P4: no one-frame cut: the largest whole-frame |frame - previous| of the clip stays under 10
+      (arm S seed 44 reads 28.5 at its cut; every clip without a cut read 8.4 or less), confirmed in the diff video.
+  P5, P6, P7 as in the RULE, against arm S.
+  Flicker (sign, leaves, fur) is reported beside S and Chili; a rise over S of more than 3% is named.
+
+What a pass means. A prompt is not a tree cell: if N, T or NT passes, the cell named is the request text, no code
+lands under step 3b for it, and the text edit with its rows goes to the coordinator and sulphur, who decide. If
+none passes, the rows say which defect each edit moves (cut on seed 44; push-in on 42 / 43).
+B (best two cells together) stays as the RULE defines it; with no single-cell arm keeping P4..P6 it is undefined,
+and NT is the only two-edit arm of this addendum.
