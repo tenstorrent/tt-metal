@@ -15,6 +15,10 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
+# Coordinator's update of 09:40 PST 12-07: the HyperFlow Flash jobs go first. No job of this task enters the line while
+# a flash job waits, nor before one has started or ended (from 11:30 PST on: only while one waits). flashwait.sh reads
+# the broker's job rows; its refusal line is the same each time, so the chain notes it once.
+bash "$(dirname "$0")/flashwait.sh" gate >/dev/null || { echo "blx04: the flash gate is closed (a flash job waits in line, or none has started and it is before 11:30 PST): no job of task 1429 enters the line meanwhile"; exit 75; }
 # No task-holds-a-device check in this script: FastH3 device tasks hold no blx04 tag (coordinator's
 # decision of 12-05; settled for tasks #1203, #1342, #1351, #1352, #1356, #1357): admission is the broker,
 # device-lint.sh (which also runs the disk check, bin/fasth3-blx04-disk) and the lock below.

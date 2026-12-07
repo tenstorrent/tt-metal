@@ -105,6 +105,8 @@ for d in "$D"/out/*/; do
         cs=${k#$l-}; nf=${cs#*s-n}; nf=${nf%%-*}; cs=${cs%%s-n[0-9]*}    # ex4 or mo; the clip's frames (243, 124)
         key=$l-$ms; at=8,24,60,120,180,235
         [ "$nf" = 243 ] || { key=$l-n$nf-$ms; at=8,24,48,72,96,118; }    # a shorter clip: a sheet of its own, frames inside it
+        # a job with both scenes in one mode: the tracking shot's sheets and arms list get the scene in their name
+        [ "$cs" = ex4 ] || [ ! -s "$R/clips/$l-ex4s-n$nf-S-$ms-raw.mp4" ] || key=$key-$cs
         A="S=$sc"
         for c in "$R"/clips/$l-${cs}s-n$nf-*-$ms-raw.mp4; do
             a=$(basename "$c" -raw.mp4); a=${a#$l-${cs}s-n$nf-}; a=${a%-$ms}

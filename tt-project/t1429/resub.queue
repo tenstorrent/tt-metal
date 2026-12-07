@@ -1,0 +1,2 @@
+# chain|label|required plan|optional plan|max jobs|crisp1429.sh args or -|bg1429.sh args or -   (one job of task 1429 in line at a time; coordinator 10:36 PST 12-07: one job, R5 and S on the tracking shot)
+hffp1|hffp1|mos-n243-S-e-s44,mos-n243-R5-e-s44,mos-n243-C62-e-s44,mos-n243-F31-e-s44|mos-n243-B6-e-s44,mos-n243-S-t-s44,mos-n243-M1-t-s44,mos-n243-M2-t-s44,mos-n243-B5-e-s44,mos-n243-R4-e-s44,mos-n243-C33-e-s44,mos-n243-M1-e-s44,mos-n243-M2-e-s44|1|-|hffp1:hffp1-e-s44 hffp1:hffp1-t-s44

@@ -118,6 +118,14 @@ ARMS1429 = {
     # the tracking shot (job 567; S and C62, on all 9 nodes, have none): which merged pair makes it. M1 merges the
     # first pair alone (1.0 -> 0.839), M2 the second alone (0.839 -> 0.5); 7 dense forwards each.
     "M1": {"nodes": [0, 2, 3, 4, 5, 6, 7, 8]}, "M2": {"nodes": [0, 1, 2, 4, 5, 6, 7, 8]},
+    # wave 6 (10:50 PST 12-07; coordinator's update of 09:15 PST: rank next the arms that keep all 8 grid points).
+    # C53, C44: small-first on all 9 nodes (5 small + 3 full, 4 small + 4 full); D3: the step cache at a loose
+    # threshold (D1 and D2 reused no forward). X5, X4 (task #1432's ask): 5 and 4 dense forwards whose last forward
+    # starts at shifted sigma 0.30 (a node off the adapter's grid: 0.30 / (12 - 11 * 0.30) = 0.034483 before the shift;
+    # a float in `nodes` is such a value, an int an index into the grid). They merge the first grid pairs, so they
+    # count only if their tracking-shot clip shows no hitch.
+    "C53": {"low": 5}, "C44": {"low": 4}, "D3": {"env": {"MINIMAX_H3_STEP_CACHE": "0.5"}},
+    "X5": {"nodes": [0, 2, 4, 6, 0.034483, 8]}, "X4": {"nodes": [0, 3, 6, 0.034483, 8]},
 }
 ARM_KEYS = ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES",
             "MINIMAX_H3_STEP_CACHE")
@@ -639,7 +647,7 @@ def test_t1205(mesh_device):
                 os.environ.pop(k, None)
             os.environ.update(want)
             if "nodes" in spec:
-                pipeline.hyperflow = dataclasses.replace(contract0, sigmas=tuple(contract0.sigmas[n] for n in spec["nodes"]))
+                pipeline.hyperflow = dataclasses.replace(contract0, sigmas=tuple(contract0.sigmas[n] if isinstance(n, int) else float(n) for n in spec["nodes"]))
             tail.update(n=int(spec.get("tail_dense", 0)), last=forwards)
         asked_schedule = pipeline._requested_sol_schedule()
         variant = c.get("variant") or {}
