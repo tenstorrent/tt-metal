@@ -36,8 +36,9 @@
  * caller reserved in `dfb`.
  *
  * Wormhole / Blackhole: a NOC read whose source is this core's own SRAM (a loopback).
- * Quasar: a NOC transfer from a core to itself can stall or lose the data, so the RISC copies the tile. The
- * scoped locks keep the copy coherent with the data cache and order the stores before the caller's push_back.
+ * Quasar: on the Quasar emulator a NOC transfer from a core to itself can stall or lose the data (see
+ * local_l1_copy.hpp), so the RISC copies the tile. The scoped locks keep the copy coherent with the data cache and
+ * order the stores before the caller's push_back.
  */
 template <typename DFB_T>
 FORCE_INLINE void read_shard_tile(

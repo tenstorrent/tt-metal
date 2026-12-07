@@ -47,8 +47,9 @@
  * waits for the entry before the call and pops it after.
  *
  * Wormhole / Blackhole: a NOC write whose destination is this core's own SRAM (a loopback).
- * Quasar: a NOC transfer from a core to itself can stall or lose the data, so the RISC copies the tile. The
- * scoped locks keep the copy coherent with the data cache: the tile is in SRAM when the shard lock is released.
+ * Quasar: on the Quasar emulator a NOC transfer from a core to itself can stall or lose the data (see
+ * local_l1_copy.hpp), so the RISC copies the tile. The scoped locks keep the copy coherent with the data cache: the
+ * tile is in SRAM when the shard lock is released.
  */
 template <typename DFB_T>
 FORCE_INLINE void write_shard_tile(
