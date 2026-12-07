@@ -1,0 +1,25 @@
+# round 3
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-64k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-128k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-256k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify-main mainlog blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-64k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-128k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-256k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify-main mainlog blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-512k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-512k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-128k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-128k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify-main mainlog blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-128k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-128k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify-main mainlog blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-256k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-256k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-256k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-256k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-512k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-512k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify-main mainlog blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-512k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-512k
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-ring4 v-ring4.patch
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-ring4 blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-512k
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-nores v-nores.patch
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-nores blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-128k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-128k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-nores blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-256k
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-bs11 v-bs11.patch
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-bs11 blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-128k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-64k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-128k
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-bs11 blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-512k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-512k
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-bs9 v-bs9.patch
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-bs9 blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-512k
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-samp4x16 v-samp4x16.patch
+RUN /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify v-samp4x16 blackhole-galaxy-4x4-subtorus-kimi_k3_1-L11-max-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-64k blackhole-galaxy-4x4-subtorus-kimi_k3_1-L31-median-512k blackhole-galaxy-4x4-subtorus-glm_5_3-L42-max-512k
+VARIANT /home/mvasilijevic/repos/tt-metal.worktrees/oqie-verify prlog
