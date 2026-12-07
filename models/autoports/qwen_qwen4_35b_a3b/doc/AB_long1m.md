@@ -124,3 +124,15 @@ The 1M schedule has 583 calls per layer (1024 x 352, 2048 x 168, 4096 x 42, 8192
 
 A fused gather (paged rows -> tiled K / V in one kernel) bounds the gather at ~2 min, so ~29 min in total. Under that,
 8192 chunks at 1M are needed (the sparse SDPA kernel).
+
+## Fused K/V gather (QSA_PF_KVTILE, default 1)
+
+- l1m_kvtile: K and V bytes are equal to the unfused path at T 32768 / 100003 / 262144 / 1048576 (permuted block table).
+  The 262K rand selection is unchanged.
+- Gather per call: 896 -> 10.4 ms at 1M, 139 -> 3.0 ms at 262K.
+- Per call: 1M n1024 1223 -> 330 ms; 262K n4096 322 -> 170 ms.
+- 1M prefill estimate: ~86 -> ~31 min.
+- Served 262K (l1m_serve262k_c, d884fe5cdf1, serve_logs/l1m_serve262k_20261207T152226):
+  - 223038 prompt tokens, TTFT 81.9 s (0.367 ms/token; before: 96.3 s for 214231, 0.450 ms/token);
+  - decode 61.4 tok/s, needle found;
+  - DRAM peak 33.492 GB (unchanged).
