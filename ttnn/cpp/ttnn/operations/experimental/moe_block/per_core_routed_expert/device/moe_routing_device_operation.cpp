@@ -23,7 +23,7 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 using namespace tt::tt_metal;
 
@@ -36,7 +36,7 @@ constexpr uint32_t ROUTING_L1_MARGIN = 16 * 1024;
 constexpr uint32_t MAX_TOP_K = 16;  // one 64-byte L1 row per token's ids / weights
 constexpr uint32_t ROW_STRIDE = 64;
 constexpr const char* KERNELS =
-    "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_core_routed_expert_ffn/device/kernels/";
+    "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
 
 struct Grid {
     CoreRangeSet cores;
@@ -874,11 +874,11 @@ ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
     return desc;
 }
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn::prim {
 
-namespace pc = ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn;
+namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
     const ttnn::Tensor& x, const ttnn::Tensor& gate, const ttnn::Tensor& bias, bool apply_sigmoid) {

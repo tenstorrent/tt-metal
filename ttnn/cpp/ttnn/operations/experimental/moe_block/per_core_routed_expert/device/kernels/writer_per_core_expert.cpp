@@ -49,7 +49,8 @@ void kernel_main() {
             cbdn.reserve_back(DN_TILES);
             const uint32_t page = (e * hidden_tiles + (FIRST_BLOCK + j) * block_tiles) * d_tiles;
             for (uint32_t i = 0; i < DN_TILES; ++i) {
-                noc.async_read(down_acc, cbdn, weight_tile_bytes, {.page_id = page + i}, {.offset_bytes = i * weight_tile_bytes});
+                noc.async_read(
+                    down_acc, cbdn, weight_tile_bytes, {.page_id = page + i}, {.offset_bytes = i * weight_tile_bytes});
             }
             noc.async_read_barrier();
             cbdn.push_back(DN_TILES);

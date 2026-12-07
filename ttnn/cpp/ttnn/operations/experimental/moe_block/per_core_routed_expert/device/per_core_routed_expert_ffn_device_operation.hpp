@@ -13,7 +13,7 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 struct PerCoreRoutedExpertFfnDeviceOperation {
     using operation_attributes_t = PerCoreRoutedExpertFfnParams;
@@ -28,7 +28,7 @@ struct PerCoreRoutedExpertFfnDeviceOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn::prim {
 
@@ -43,7 +43,7 @@ ttnn::Tensor per_core_routed_expert_moe(
     const ttnn::Tensor& output,
     const std::optional<ttnn::Tensor>& x_row_index,
     uint32_t max_rows_per_expert,
-    ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::RoutedExpertActivation activation,
+    ttnn::operations::experimental::moe_block::per_core_routed_expert::RoutedExpertActivation activation,
     tt::tt_metal::MathFidelity math_fidelity,
     uint32_t hidden_offset,
     uint32_t hidden_size);

@@ -23,7 +23,7 @@
 // mux cores in the last rows of the grid, the routing index on the rows above them. The two do not depend on each
 // other, so the index is computed while the rows travel (e.g. the expert input x, gathered over the ring that the
 // routing was gathered over before).
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 struct MoeRoutingIndexAllGatherParams {
     MoeRoutingIndexDeviceOperation::operation_attributes_t index;
@@ -100,7 +100,7 @@ struct MoeRoutingIndexAllGatherDeviceOperation {
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn::prim {
 

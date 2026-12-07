@@ -108,7 +108,7 @@ def setup(mesh_device, zipf, seed=3):
 def per_core_call(t, fidelity, blocked=True):
     weights = [*t["w_blocked"], t["w"][2]] if blocked else t["w"]
     cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
-    return lambda: ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(
+    return lambda: ttnn.experimental.moe_block.per_core_routed_expert_moe(
         t["x"],
         t["offsets"],
         t["counts"],

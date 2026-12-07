@@ -127,7 +127,7 @@ def run_case(
         device=mesh_device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    y_tt = ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(
+    y_tt = ttnn.experimental.moe_block.per_core_routed_expert_moe(
         x_tt,
         uint32_row(mesh_device, offsets),
         uint32_row(mesh_device, counts),
@@ -266,9 +266,7 @@ def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
     kw = dict(activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=uint32_row(mesh_device, row_index.tolist()))
 
     def run(**slice_kw):
-        return ttnn.to_torch(
-            ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(*args, **kw, **slice_kw)
-        ).float()
+        return ttnn.to_torch(ttnn.experimental.moe_block.per_core_routed_expert_moe(*args, **kw, **slice_kw)).float()
 
     full = run()
     parts = run(hidden_offset=0, hidden_size=384) + run(hidden_offset=384, hidden_size=256)
@@ -289,7 +287,7 @@ def test_moe_pack_rows(mesh_device, device_params, d):
     """moe_pack_rows: the 2 KB pages hold the rows row-major, in order (each page's bytes as a row-major view)."""
     x = torch.randn(2, 3, 96, d, generator=torch.Generator().manual_seed(2)).bfloat16()
     x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    packed = ttnn.experimental.deepseek_prefill.moe_pack_rows(x_tt)
+    packed = ttnn.experimental.moe_block.moe_pack_rows(x_tt)
     assert list(packed.shape) == [2, 3, 96 * d // 32, 32], packed.shape
     # a TILE -> host conversion reorders each page's 1024 values from faces to rows: undo it per page
     pages = ttnn.to_torch(packed).reshape(-1, 32, 32)
@@ -327,9 +325,9 @@ def test_per_core_routed_expert_packed_x(mesh_device, device_params):
         cap,
     )
     kw = dict(activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=uint32_row(mesh_device, row_index.tolist()))
-    packed = ttnn.experimental.deepseek_prefill.moe_pack_rows(dev(x, ttnn.bfloat16, ttnn.TILE_LAYOUT))
+    packed = ttnn.experimental.moe_block.moe_pack_rows(dev(x, ttnn.bfloat16, ttnn.TILE_LAYOUT))
     outs = [
-        ttnn.to_torch(ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(x_in, *rest, **kw))
+        ttnn.to_torch(ttnn.experimental.moe_block.per_core_routed_expert_moe(x_in, *rest, **kw))
         for x_in in (dev(x, ttnn.bfloat16), packed)
     ]
     valid = torch.zeros(experts * cap, dtype=torch.bool)

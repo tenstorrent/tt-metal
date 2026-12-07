@@ -16,7 +16,7 @@
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_default_program_factory.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 namespace {
 
@@ -202,7 +202,7 @@ ttsl::hash::hash_t MoeRoutingIndexAllGatherDeviceOperation::compute_program_hash
         t);
 }
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn::prim {
 
@@ -222,7 +222,7 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel) {
-    namespace pc = ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn;
+    namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutingIndexAllGatherDeviceOperation;
     auto [ag, ag_inputs] = ttnn::experimental::prim::all_gather_async_build_operation_args(
         x,

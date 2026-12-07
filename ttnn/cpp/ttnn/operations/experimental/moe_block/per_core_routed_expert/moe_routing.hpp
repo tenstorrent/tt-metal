@@ -23,7 +23,7 @@
 // The caller moves rows between devices (e.g. all-gather x and the ids before the index, reduce-scatter after the
 // combine). With ring balancing each device also holds its ring predecessor's experts and the index moves whole
 // overloaded experts to the successor per call.
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // Row packing (Blackhole): x [..., rows, d] bf16 TILE (rows a multiple of 32, d a multiple of 32 dividing 1024) ->
 // [..., rows * d / 32, 32] bf16 TILE whose 2 KB pages hold x's rows row-major, 1024 / d per page, in order. A tile
@@ -117,14 +117,14 @@ ttnn::Tensor moe_routed_combine(
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn {
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_pack_rows;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routed_combine;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_router_packed;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::moe_routing_index_all_gather;
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::prepare_moe_router_gate;
+using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows;
+using operations::experimental::moe_block::per_core_routed_expert::moe_routed_combine;
+using operations::experimental::moe_block::per_core_routed_expert::moe_router;
+using operations::experimental::moe_block::per_core_routed_expert::moe_router_packed;
+using operations::experimental::moe_block::per_core_routed_expert::moe_routing_index;
+using operations::experimental::moe_block::per_core_routed_expert::moe_routing_index_all_gather;
+using operations::experimental::moe_block::per_core_routed_expert::prepare_moe_router_gate;
 }  // namespace ttnn

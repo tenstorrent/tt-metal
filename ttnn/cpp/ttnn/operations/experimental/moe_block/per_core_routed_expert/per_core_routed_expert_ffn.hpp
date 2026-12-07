@@ -12,7 +12,7 @@
 
 #include "device/per_core_routed_expert_ffn_types.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // Routed-expert MoE FFN for many small experts (Blackhole): every core runs whole experts (or large slices of one) on
 // its own, instead of all cores working on one expert at a time as unified_routed_expert_moe does. The row tiles of
@@ -59,8 +59,8 @@ ttnn::Tensor per_core_routed_expert_moe(
     uint32_t hidden_offset = 0,
     uint32_t hidden_size = 0);
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn {
-using operations::experimental::deepseek_prefill::per_core_routed_expert_ffn::per_core_routed_expert_moe;
+using operations::experimental::moe_block::per_core_routed_expert::per_core_routed_expert_moe;
 }  // namespace ttnn

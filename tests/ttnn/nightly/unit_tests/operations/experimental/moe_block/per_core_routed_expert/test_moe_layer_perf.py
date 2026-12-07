@@ -27,7 +27,7 @@ HEAD_AXIS, RING_AXIS = 0, 1
 HEADS_PER_DEVICE, EXPERTS, TOP_K, D, HIDDEN, BLOCK = 3, 256, 6, 256, 1280, 128
 ROUTE_SCALE = 4.9
 
-ops = ttnn.experimental.deepseek_prefill
+ops = ttnn.experimental.moe_block
 
 
 def traced_ms(mesh_device, fn, reps=3, runs=5):

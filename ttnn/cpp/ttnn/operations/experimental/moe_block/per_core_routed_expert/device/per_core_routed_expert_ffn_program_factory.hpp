@@ -8,7 +8,7 @@
 
 #include "per_core_routed_expert_ffn_types.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 struct PerCoreRoutedExpertFfnProgramFactory {
     // One program on the whole compute grid; every buffer address is a common runtime arg bound to its buffer, so a
@@ -19,4 +19,4 @@ struct PerCoreRoutedExpertFfnProgramFactory {
         ttnn::Tensor& tensor_return_value);
 };
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

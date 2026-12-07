@@ -19,7 +19,7 @@
 
 #include "ttnn/operations/data_movement/common/common.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 using namespace tt::tt_metal;
 
@@ -125,7 +125,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     }
     TT_FATAL(
         unit_tiles > 0,
-        "per_core_routed_expert_moe: one expert's blocks (d {}, hidden block {} tiles) do not fit in a core's L1 ({} B); "
+        "per_core_routed_expert_moe: one expert's blocks (d {}, hidden block {} tiles) do not fit in a core's L1 ({} "
+        "B); "
         "use unified_routed_expert_moe (all cores on one expert) for experts this large",
         d,
         block_tiles,
@@ -192,7 +193,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
 
     KernelDescriptor reader;
     reader.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_core_routed_expert_ffn/device/kernels/"
+        "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/"
         "reader_per_core_expert.cpp";
     reader.core_ranges = cores;
     reader.named_compile_time_args = named_args;
@@ -223,7 +224,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
 
     KernelDescriptor writer;
     writer.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_core_routed_expert_ffn/device/kernels/"
+        "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/"
         "writer_per_core_expert.cpp";
     writer.core_ranges = cores;
     writer.named_compile_time_args = named_args;
@@ -239,7 +240,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     unpack_modes[CB_PARTIAL] = UnpackToDestMode::UnpackToDestFp32;  // the fp32 partials straight to dest
     KernelDescriptor compute;
     compute.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_core_routed_expert_ffn/device/kernels/"
+        "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/"
         "compute_per_core_expert.cpp";
     compute.core_ranges = cores;
     compute.named_compile_time_args = named_args;
@@ -256,4 +257,4 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     return desc;
 }
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

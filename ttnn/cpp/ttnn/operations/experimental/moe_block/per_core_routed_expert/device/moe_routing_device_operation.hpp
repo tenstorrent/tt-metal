@@ -17,7 +17,7 @@
 // The routing ops around per_core_routed_expert_moe (moe_routing.hpp): router scores and top-k, routing index,
 // combine, and the row packing of x for its transport. One program each on the whole compute grid; buffer addresses are
 // common runtime args bound to their buffers, so a cache hit only patches addresses.
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
 // (scores, biased scores) [H, T, E] fp32 TILE.
@@ -157,7 +157,7 @@ tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
     Tensor& out,
     CoreCoord grid_size);
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn::prim {
 

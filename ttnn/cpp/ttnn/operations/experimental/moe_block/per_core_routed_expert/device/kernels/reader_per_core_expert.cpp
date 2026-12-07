@@ -79,7 +79,8 @@ void kernel_main() {
     noc.async_read(counts_acc, CoreLocalMem<uint32_t>(routing_l1), num_global_experts * 4, {.page_id = 0}, {});
     noc.async_read(
         offsets_acc, CoreLocalMem<uint32_t>(routing_l1 + routing_stride), num_global_experts * 4, {.page_id = 0}, {});
-    noc.async_read(idx_acc, CoreLocalMem<uint32_t>(routing_l1 + 2 * routing_stride), num_experts * 4, {.page_id = 0}, {});
+    noc.async_read(
+        idx_acc, CoreLocalMem<uint32_t>(routing_l1 + 2 * routing_stride), num_experts * 4, {.page_id = 0}, {});
     noc.async_read_barrier();
     // Blackhole: this RISC's L1 cache may hold these addresses from an earlier kernel; the NoC does not update it.
     invalidate_l1_cache();
@@ -144,7 +145,8 @@ void kernel_main() {
             const uint32_t start = first_byte & ~63u;
             uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
             nbytes = start + nbytes > row_index_bytes ? row_index_bytes - start : nbytes;
-            noc.async_read(row_index_acc, CoreLocalMem<uint32_t>(ids_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
+            noc.async_read(
+                row_index_acc, CoreLocalMem<uint32_t>(ids_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
             noc.async_read_barrier();
             invalidate_l1_cache();
             ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (first_byte - start));

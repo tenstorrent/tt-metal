@@ -7,7 +7,7 @@
 #include "device/per_core_routed_expert_ffn_device_operation.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 ttnn::Tensor per_core_routed_expert_moe(
     const ttnn::Tensor& dispatched_buffer,
@@ -34,19 +34,19 @@ ttnn::Tensor per_core_routed_expert_moe(
         math_fidelity = compute_kernel_config->math_fidelity;
     }
     const uint32_t d = down_proj.logical_shape()[-1];
-    ttnn::Tensor out = output.has_value()
-                           ? *output
-                           : ttnn::empty(
-                                 ttnn::Shape(
-                                     {x_row_index.has_value() ? x_row_index->logical_shape()[-1]
-                                                              : static_cast<uint32_t>(
-                                                                    dispatched_buffer.logical_shape().volume() / d),
-                                      d}),
-                                 tt::tt_metal::DataType::BFLOAT16,
-                                 tt::tt_metal::Layout::ROW_MAJOR,
-                                 dispatched_buffer.device(),
-                                 tt::tt_metal::MemoryConfig{
-                                     tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM});
+    ttnn::Tensor out =
+        output.has_value()
+            ? *output
+            : ttnn::empty(
+                  ttnn::Shape(
+                      {x_row_index.has_value() ? x_row_index->logical_shape()[-1]
+                                               : static_cast<uint32_t>(dispatched_buffer.logical_shape().volume() / d),
+                       d}),
+                  tt::tt_metal::DataType::BFLOAT16,
+                  tt::tt_metal::Layout::ROW_MAJOR,
+                  dispatched_buffer.device(),
+                  tt::tt_metal::MemoryConfig{
+                      tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM});
     return ttnn::prim::per_core_routed_expert_moe(
         dispatched_buffer,
         gate_proj,
@@ -64,4 +64,4 @@ ttnn::Tensor per_core_routed_expert_moe(
         hidden_size != 0 ? hidden_size : static_cast<uint32_t>(down_proj.logical_shape()[-2]) - hidden_offset);
 }
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

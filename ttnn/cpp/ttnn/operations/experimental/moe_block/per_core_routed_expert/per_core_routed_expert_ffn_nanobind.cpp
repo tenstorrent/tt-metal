@@ -14,11 +14,16 @@
 #include "moe_routing.hpp"
 #include "per_core_routed_expert_ffn.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::detail {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
-void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
+namespace {
+
+// The ops, their Python names under NS (ttnn.experimental.moe_block. and, for their earlier callers,
+// ttnn.experimental.deepseek_prefill.).
+template <ttnn::unique_string NS>
+void bind_ops(::nanobind::module_& mod) {
     namespace nb = ::nanobind;
-    ttnn::bind_function<"per_core_routed_expert_moe", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"per_core_routed_expert_moe", NS>(
         mod,
         R"doc(
         Routed-expert MoE FFN for many small experts (Blackhole). The per-core path of the
@@ -62,7 +67,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         Returns:
             ttnn.Tensor: the output, ROW_MAJOR bf16 (x_row_index length or dispatched_buffer rows, d) unless given.
         )doc",
-        &per_core_routed_expert_ffn::per_core_routed_expert_moe,
+        &per_core_routed_expert_moe,
         nb::arg("dispatched_buffer").noconvert(),
         nb::arg("expert_region_offsets").noconvert(),
         nb::arg("expert_token_counts").noconvert(),
@@ -73,13 +78,13 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("max_dispatched_tokens_per_expert"),
         nb::kw_only(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("activation") = per_core_routed_expert_ffn::RoutedExpertActivation::Silu,
+        nb::arg("activation") = RoutedExpertActivation::Silu,
         nb::arg("x_row_index") = nb::none(),
         nb::arg("output") = nb::none(),
         nb::arg("hidden_offset") = 0,
         nb::arg("hidden_size") = 0);
 
-    ttnn::bind_function<"moe_pack_rows", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"moe_pack_rows", NS>(
         mod,
         R"doc(
         Packs x's rows row-major into 2 KB tile pages (Blackhole), for a tile transport that
@@ -92,10 +97,10 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             ttnn.Tensor: TILE BFLOAT16 (..., rows * d / 32, 32): page i holds rows i * P ... i * P + P - 1 of x,
             row-major (P = 1024 / d). A tile all-gather along dim -2 of it gives the gathered rows in device order.
         )doc",
-        &per_core_routed_expert_ffn::moe_pack_rows,
+        &moe_pack_rows,
         nb::arg("x").noconvert());
 
-    ttnn::bind_function<"prepare_moe_router_gate", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"prepare_moe_router_gate", NS>(
         mod,
         R"doc(
         Splits a router gate into the bf16 pieces moe_router reads (once per gate, on the host).
@@ -106,10 +111,10 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         Returns:
             ttnn.Tensor: host TILE BFLOAT16 (heads, 7 * d, experts), to move to the device (or shard like the gate).
         )doc",
-        &per_core_routed_expert_ffn::prepare_moe_router_gate,
+        &prepare_moe_router_gate,
         nb::arg("gate"));
 
-    ttnn::bind_function<"moe_router", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"moe_router", NS>(
         mod,
         R"doc(
         MoE router (Blackhole): exact fp32 routing logits on the matrix unit, scores, top-k and routing weights in
@@ -138,7 +143,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             (tokens, n_activated_experts) or (heads, tokens, n_activated_experts). Head h's ids are
             h * experts + e.
         )doc",
-        &per_core_routed_expert_ffn::moe_router,
+        &moe_router,
         nb::arg("x").noconvert(),
         nb::arg("gate").noconvert(),
         nb::arg("bias").noconvert(),
@@ -147,7 +152,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("route_scale") = 1.0f,
         nb::arg("score_func") = "sigmoid");
 
-    ttnn::bind_function<"moe_router_packed", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"moe_router_packed", NS>(
         mod,
         R"doc(
         moe_router with the routing packed for a tile transport (an all-gather of tiles moves it fast; a
@@ -160,7 +165,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             the expert ids (head h's are h * experts + e) in columns [0, k), the weights' FLOAT32 bits in [k, 2 k).
             moe_routing_index takes it as indices, moe_routed_combine as weights.
         )doc",
-        &per_core_routed_expert_ffn::moe_router_packed,
+        &moe_router_packed,
         nb::arg("x").noconvert(),
         nb::arg("gate").noconvert(),
         nb::arg("bias").noconvert(),
@@ -169,7 +174,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("route_scale") = 1.0f,
         nb::arg("score_func") = "sigmoid");
 
-    ttnn::bind_function<"moe_routing_index", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"moe_routing_index", NS>(
         mod,
         R"doc(
         MoE routing index (Blackhole): from every token's top-k expert ids to per_core_routed_expert_moe's inputs
@@ -195,7 +200,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
             regions), x_row_index (1, entries) (per output row its token row), combine_row_index (..., k) (per
             pair its output row, 0xFFFFFFFF if it is not computed here).
         )doc",
-        &per_core_routed_expert_ffn::moe_routing_index,
+        &moe_routing_index,
         nb::arg("indices").noconvert(),
         nb::arg("global_expert_idx_table").noconvert(),
         nb::arg("num_experts"),
@@ -203,7 +208,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("ring_size") = 1,
         nb::arg("experts_per_device") = 0);
 
-    ttnn::bind_function<"moe_routing_index_all_gather", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"moe_routing_index_all_gather", NS>(
         mod,
         R"doc(
         moe_routing_index and an all-gather of x in one program (Blackhole): the all-gather (all_gather_async's
@@ -225,7 +230,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         Returns:
             Tuple: moe_routing_index's four tensors, then the gathered x.
         )doc",
-        &per_core_routed_expert_ffn::moe_routing_index_all_gather,
+        &moe_routing_index_all_gather,
         nb::arg("indices").noconvert(),
         nb::arg("global_expert_idx_table").noconvert(),
         nb::arg("num_experts"),
@@ -243,7 +248,7 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none());
 
-    ttnn::bind_function<"moe_routed_combine", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"moe_routed_combine", NS>(
         mod,
         R"doc(
         MoE combine (Blackhole): per token row r, sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]]
@@ -263,13 +268,25 @@ void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
         Returns:
             ttnn.Tensor: TILE (rows of combine_row_index, d).
         )doc",
-        &per_core_routed_expert_ffn::moe_routed_combine,
+        &moe_routed_combine,
         nb::arg("expert_outputs"),
         nb::arg("combine_row_index").noconvert(),
         nb::arg("weights").noconvert(),
         nb::kw_only(),
         nb::arg("dtype") = nb::none(),
         nb::arg("memory_config") = nb::none());
+}
+
+}  // namespace
+
+void bind_per_core_routed_expert(::nanobind::module_& mod) { bind_ops<"ttnn.experimental.moe_block.">(mod); }
+
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
+
+namespace ttnn::operations::experimental::deepseek_prefill::detail {
+
+void bind_per_core_routed_expert_ffn(::nanobind::module_& mod) {
+    moe_block::per_core_routed_expert::bind_ops<"ttnn.experimental.deepseek_prefill.">(mod);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::detail

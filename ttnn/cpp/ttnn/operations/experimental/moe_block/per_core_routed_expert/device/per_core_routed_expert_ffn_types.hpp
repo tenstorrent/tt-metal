@@ -12,9 +12,9 @@
 #include "ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
-namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn {
+namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
-using unified_routed_expert_ffn::RoutedExpertActivation;
+using deepseek_prefill::unified_routed_expert_ffn::RoutedExpertActivation;
 
 struct PerCoreRoutedExpertFfnParams {
     // Rows of one expert the op reads at most (counts above it are clipped): the region size of each expert.
@@ -56,4 +56,4 @@ struct PerCoreRoutedExpertFfnInputs {
     std::optional<Tensor> x_row_index;
 };
 
-}  // namespace ttnn::operations::experimental::deepseek_prefill::per_core_routed_expert_ffn
+}  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
