@@ -47,8 +47,8 @@ def test_read_ahead_stops_cleanly_on_early_exit(tmp_path):
     assert not _read_ahead_threads()
 
 
-def test_read_ahead_rejects_zero_depth(tmp_path):
-    with pytest.raises(ValueError):
+def test_read_ahead_rejects_zero_depth(tmp_path, expect_error):
+    with expect_error(ValueError, "depth must be at least 1"):
         with ttnn.read_ahead(_write_files(tmp_path, 1), depth=0):
             pass
 
