@@ -320,6 +320,24 @@ COMPUTED = [0]
 
 BLK = {"resume": -1, "h": None, "tag": "", "n": 0, "key": "", "spent": 0.0, "t0": 0.0}
 DEADLINE = float(os.environ.get("REF1417_DEADLINE", "0") or 0)  # epoch seconds; 0: a piece never stops inside a forward
+YIELD_CMD = os.environ.get("REF1417_YIELD_CMD", "")  # exabox: prints a line per other user's job pending for this node
+
+
+def yield_to_others(tag, n, steps):
+    """Before a computed forward on a shared node: when another user's job waits for it, end here (exit 9, state kept)."""
+    if not YIELD_CMD:
+        return
+    import subprocess
+
+    try:
+        out = subprocess.run(YIELD_CMD, shell=True, capture_output=True, text=True, timeout=90).stdout.strip()
+    except Exception as e:  # the queue could not be read: the forward goes on
+        say(f"{tag} forward {n + 1}/{steps}: the queue could not be read ({e!r})")
+        return
+    if out:
+        say(f"{tag} forward {n + 1}/{steps} is left for the next piece (exit 9): another user's job waits for this node: " + out.splitlines()[0][:200])
+        sys.stdout.flush()
+        os._exit(9)
 
 
 def install_block_checkpoint(m):
@@ -400,6 +418,7 @@ def run_pass(tag, latent, sigmas):
                 say(f"{tag} forward {n + 1}/{steps}: replayed from disk")
                 return load(f"{tag}-fwd-{n}").to(x.dtype)
             say(f"{tag} forward {n + 1}/{steps}: the kept forward has another input; computed again")
+        yield_to_others(tag, n, steps)
         if a.max_forwards and COMPUTED[0] >= a.max_forwards:
             say(f"{tag} forward {n + 1}/{steps} is left for the next piece (exit 7); " + mem())
             sys.stdout.flush()
