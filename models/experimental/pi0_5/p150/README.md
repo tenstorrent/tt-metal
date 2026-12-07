@@ -17,7 +17,6 @@ and 11×10-grid numbers, the PCC investigation and the 1×8 / real-robot demo ar
 | e2e latency, 3 cams, 5 steps | 42.58 ms | 39.72 ms |
 | e2e latency, 2 cams, 10 steps | 51.58 ms | 45.28 ms |
 | e2e latency, 3 cams, 10 steps | 59.01 ms | 53.00 ms |
-| Full-model PCC vs torch (10 steps) | 0.926 (gate 0.92) | 0.9966 |
 | LIBERO, 400 episodes | not fine-tuned for LIBERO | 389/400 (97.25%) |
 
 Latency is measured on one chip of a BH Galaxy. The lerobot `pi05_libero_finetuned` checkpoint
@@ -41,7 +40,7 @@ changes between checkpoints.
 # 1. Build tt-metal from this branch and create the venv
 git clone -b sdawle/pi05_p150_pi05_base_model --recurse-submodules https://github.com/tenstorrent/tt-metal.git
 cd tt-metal
-./install_dependencies.sh        # needs sudo
+sudo ./install_dependencies.sh   # must run as root
 ./build_metal.sh
 ./create_venv.sh                 # creates python_env/ (uv-managed)
 export TT_METAL_HOME=$PWD PYTHONPATH=$PWD
@@ -169,7 +168,7 @@ uv pip install "robosuite==1.4.0" "mujoco==3.2.3" bddl easydict cloudpickle gym 
 uv pip install --no-deps -e $PI05_SIM/libero_repo
 
 # 6. LIBERO's first import asks a Y/N question on stdin; answer it once (writes ~/.libero/config.yaml)
-echo n | python_env/bin/python -c "import libero.libero"
+echo n | PYTHONPATH=$PWD:$PI05_SIM/libero_repo python_env/bin/python -c "import libero.libero"
 ```
 
 ### Run
