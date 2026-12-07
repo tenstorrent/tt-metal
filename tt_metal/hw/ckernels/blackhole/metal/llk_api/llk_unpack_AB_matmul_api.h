@@ -17,12 +17,17 @@
 // matmul_kernel_ttsync of the kernel's JIT inputs
 constexpr bool llk_unpack_AB_matmul_kernel_ttsync() {
     // a kernel bound by the kernel config buffer keeps the polling unpack at LoFi (the ttsync unpack is larger); a LoFi
-    // half-sync kernel of long-K one-tile calls takes it (its poll binds the call)
+    // half-sync kernel of long-K one-tile calls takes it (its poll binds the call). The chunk gated delta kernels
+    // (32 or 33 CBs at HiFi4 with a 32-bit DEST: chunk_gdn_prep, prepare_chunk_recurrence) sit under 4 KB from the
+    // kernel config buffer limit and keep it at any fidelity.
     return (matmul_kernel_ttsync(
                 MATH_FIDELITY, DST_SYNC_MODE == DstSync::SyncFull, DST_ACCUM_MODE, unpack_src_format) ||
             (MATH_FIDELITY == MathFidelity::LoFi && DST_SYNC_MODE == DstSync::SyncHalf &&
              llk_unpack_AB_matmul_named_1x1_long_k())) &&
-           !(MATH_FIDELITY == MathFidelity::LoFi && LLK_SIZE_MODE);
+           !(MATH_FIDELITY == MathFidelity::LoFi && LLK_SIZE_MODE) &&
+           !(MATH_FIDELITY == MathFidelity::HiFi4 && DST_ACCUM_MODE &&
+             (::ckernel::llk_configured_cbs(unpack_src_format) == ::ckernel::llk_size_mode_gdn_cbs ||
+              ::ckernel::llk_configured_cbs(unpack_src_format) == ::ckernel::llk_size_mode_gdn_cbs + 1));
 }
 
 // Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is
@@ -41,7 +46,10 @@ inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t kt_dim,
     const ckernel::TensorShape in0_tensor_shape,
     const ckernel::TensorShape in1_tensor_shape) {
-    _llk_unpack_AB_matmul_init_<0, 0, 0, stream_narrow, stream_z, reuse_dir>(
+    static_assert(
+        auto_ttsync == 0 || auto_ttsync == 3 || llk_unpack_AB_matmul_kernel_ttsync(),
+        "only a kernel the firmware restores may turn Auto TTSync on");
+    _llk_unpack_AB_matmul_init_<0, 0, auto_ttsync, stream_narrow, stream_z, reuse_dir>(
         transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
 }
 
@@ -69,11 +77,14 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim,
     const std::uint32_t held_a = matmul_held_a_init) {
+    static_assert(
+        auto_ttsync == 0 || auto_ttsync == 3 || llk_unpack_AB_matmul_kernel_ttsync(),
+        "the ttsync matmul unpack runs only where every matmul init turns it on");
     WAYPOINT("UPMW");
     _llk_unpack_AB_matmul_<
         0,
         0,
-        0,
+        auto_ttsync,
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
         false,
         // max_row_tiles: the DEST capacity, so a row of 9 to 16 tiles gets the full context 1 mask
