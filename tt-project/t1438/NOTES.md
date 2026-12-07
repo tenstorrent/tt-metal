@@ -17,17 +17,17 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
 - Detached jobs of run 5207: `prep1438` (text state, small noise, small dry run; ends with `prep.ok` in the data folder) and
   `go1438b` (bean/go1438.sh: waits for the dry run's first forward, its end checked in the background, marker DRY-FAILED, and for a box task 1417 has left, yyz2-c31u02 first, then yyz2-c28u02; tells Quad,
   records the machine change, stages, starts `bean1438` on the box, then watch1438.sh clip, marker CLIP-POSTED, then all).
-  Logs: `tt-project/state/runs/5207/go1438b.log`, `/home/smarton/fasth3/data/t1438/watch-<box>.log`, state `go.state`.
+  Logs: `tt-project/state/runs/5238/go1438c.log`, `/home/smarton/fasth3/data/t1438/watch-<box>.log`, state `go.state`.
   The box it took: `grep ^box= /home/smarton/fasth3/data/t1438/go.state`.
 - To make the render leave at its next saved forward: `touch /home/smarton/fasth3/data/t1438/LEAVE-REQUEST` on blx04.
   A relaunch: remove `/home/smarton/fasth3-ref1438/LEAVE` on the box, then the `ttp detach --remote` line of go1438.sh.
 
 ## Next step at the wake after CLIP-POSTED (the watcher has posted RATE and FIRST PASS)
-1. One call: `tail -n 15 tt-project/state/runs/5207/go1438b.log`; `cat /home/smarton/fasth3/data/t1438/post-test.log | tail`;
+1. One call: `tail -n 15 tt-project/state/runs/5238/go1438c.log`; `cat /home/smarton/fasth3/data/t1438/post-test.log | tail`;
    `cat /home/smarton/fasth3/private/pulse/held-ref/ROWS.txt`; then look at 2-3 of `sheet-A-B.jpg` and `difftile-ref-A-B.jpg`,
    `difftile-twin-A-B.jpg` there (Read tool) at the ranges with most held frames (RANGES.txt.best).
 2. Judge R1 and R2 of RULE.txt; `ttp note "ROWS held-ref (1/2): ..."` (under 1,100 characters, table path in the note);
-   `ttp obligation progress o569 ...`; hand off `waiting` on `ttp detach --check tt-project/state/runs/5207/go1438b.rc`.
+   `ttp obligation progress o569 ...`; hand off `waiting` on `ttp detach --check tt-project/state/runs/5238/go1438c.rc`.
 ## Next step at the wake after go1438 ended (rc file)
 1. ROWS.txt again (R3 lines), `sheet-forwards-A-B.jpg`; note `ROWS held-ref (2/2)`; per-forward latents are kept in
    `/home/smarton/fasth3/data/t1438/ref-fetch/` (x0-fK.pt, forwardNN.pt, final-latents.pt).
@@ -40,3 +40,14 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
 - `prog1438` (prog1438.sh, detached): records one o569 progress line when the render has started; ends with the chain.
 - Marker `/home/smarton/fasth3/data/t1438/DRY-FAILED`: the small dry run on blx04 did not end as expected. Read its text, `/home/smarton/fasth3/data/t1438/dry-small.log` and `tt-project/state/runs/5207/prep1438.log`. Forwards saved on the box stay valid: fix the tool, copy it to the box, rerun the tail with `--replay-only`.
 - The wait probe passes on CLIP-POSTED, on DRY-FAILED or when go1438b has ended; after a DRY-FAILED wake leave that marker out of the next probe.
+
+## Added 09:02 PST (run 5238, the spec's update: take yyz2-c28u08)
+- Box: yyz2-c28u08 (bh-glx-803-c28u08, AMD EPYC 9354P, 64 threads, 507 GB available). Read-only look at 08:58 PST: no
+  /home/smarton/fasth3-ref* folder, no process but the weka client (pinned to cores 1 and 2) and system services,
+  `ttp occupancy yyz2-c28u08 --step test` free, `machines.allowed` names it. Quad told (note 7512ddf8481003f1), machine change 7830.
+- The chain was stopped as go1438b (`ttp detach --stop`) and relaunched as `go1438c` from run 5238 with yyz2-c28u08 first in
+  the box list of bean/go1438.sh; the serving guard (a process not ours stops the render at once) now covers yyz2-c28u08
+  too. Log `tt-project/state/runs/5238/go1438c.log`, rc `tt-project/state/runs/5238/go1438c.rc`; state `go.state` as before.
+- prep1438 (the small dry run on blx04) still runs from run 5207: its first forward took 22.8 min at 4 threads and all four
+  noise draws were equal; `post1438.sh` on the twin waits behind it for the task's one fasth3-cpu place.
+- prog1438 ended with go1438b; the o569 progress line for the start is recorded by hand in run 5238.

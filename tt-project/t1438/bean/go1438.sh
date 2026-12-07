@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Task 1438, blx04: the start of the reference render and its watch, as one detached chain:
 #   tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
-#     go1438b -- bash /home/smarton/fasth3/tt-metal/tt-project/t1438/bean/go1438.sh
+#     go1438c -- bash /home/smarton/fasth3/tt-metal/tt-project/t1438/bean/go1438.sh
 # 1. waits for the small dry run's first forward (its end is checked in the background); 2. tries post1438.sh on the twin as a stand-in reference (in the
 # background); 3. waits for yyz2-c31u02 or yyz2-c28u02 to be left by task 1417, looks at the box read-only, tells Quad,
 # records the machine change, stages and starts the render; 4. watches it: clip (marker CLIP-POSTED), then all.
@@ -57,7 +57,7 @@ if ! has box; then
       sleep 60; continue
     fi
     [ -e "$D/DRY-FAILED" ] && { say "the small dry run failed ($(head -c 200 "$D/DRY-FAILED")): not starting"; exit 4; }
-    for b in yyz2-c31u02 yyz2-c28u02; do
+    for b in yyz2-c28u08 yyz2-c31u02 yyz2-c28u02; do  # yyz2-c28u08 first: the spec update of 08:57 PST 12-07
       rsh $b "test ! -d /home/smarton/fasth3-ref1417 && test ! -e $T/setup.ok" || continue
       why=
       "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$b\"" || why="machines.allowed does not name it"
@@ -109,7 +109,7 @@ guard() {  # asks the render to leave when the box is wanted; on the reserve ser
     if timeout 60 "$TTP" occupancy $b --should-stop bean1438 > /dev/null 2>&1 && [ ! -e "$D/LEAVE-REQUEST" ]; then
       echo "ttp occupancy $b --should-stop bean1438 said stop" > "$D/LEAVE-REQUEST"; say "guard: should-stop, leave asked"
     fi
-    [ $b = yyz2-c28u02 ] || continue
+    [ $b = yyz2-c28u02 ] || [ $b = yyz2-c28u08 ] || continue  # both are reserve serving boxes
     look=$(look_at $b) || continue
     hit=$(echo "$look" | grep "^process not ours" | head -n 1); [ -n "$hit" ] || continue
     rsh $b "echo 'serving guard' > $T/LEAVE; p=\$(head -1 $T/ref-s44/pid 2> /dev/null); [ -n \"\$p\" ] && grep -q ref1438.py /proc/\$p/cmdline 2> /dev/null && kill \$p"
