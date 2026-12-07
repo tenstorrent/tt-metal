@@ -163,6 +163,10 @@ KNOWN = {
         "PACKED_LANES",
     ): "values per packed row [value | float(id)]: not a batch size",
     ("ttnn/qsa_stock.py", "SCRATCH_ROWS"): "KV rows reserved per user region for the draft passes: not a batch size",
+    (
+        "ttnn/fused/moe_block/__init__.py",
+        "STREAM_MAX_ROWS",
+    ): "K2 stream path limit, live rows <= 8 (D-253: rows 16 / 32 run the stock block): a measured kernel property, not a batch size",
 }
 
 
