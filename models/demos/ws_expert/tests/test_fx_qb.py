@@ -86,6 +86,7 @@ def eth_chan(mesh, src, dst, link):
 
     fm = ttnn.experimental.fabric_mux
     mcfg = fm.Config(
+        mesh_device=mesh,
         num_full_size_channels=1,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=2,
@@ -95,6 +96,7 @@ def eth_chan(mesh, src, dst, link):
     )
     a = list(
         mcfg.kernel_runtime_args(
+            mesh_device=mesh,
             source_node_id=node(mesh, src),
             destination_node_id=node(mesh, dst),
             link_index=link,

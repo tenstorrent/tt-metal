@@ -31,6 +31,7 @@ def launch(mesh, NC, nbuf, NPKT, PB, flush, mux=(6, 0)):
     cnt = words(1)
     st = words(4)
     cfg = fabric_mux.Config(
+        mesh_device=mesh,
         num_full_size_channels=NC,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=nbuf,
@@ -72,6 +73,7 @@ def launch(mesh, NC, nbuf, NPKT, PB, flush, mux=(6, 0)):
     p = ttnn.ProgramDescriptor(kernels=[client, muxk], semaphores=[], cbs=[])
     p.kernels[1].runtime_args[mux[0]][mux[1]].extend(
         cfg.kernel_runtime_args(
+            mesh_device=mesh,
             source_node_id=node(mesh, (0, 0)),
             destination_node_id=dst,
             link_index=0,
@@ -124,7 +126,8 @@ def launch(mesh, NC, nbuf, NPKT, PB, flush, mux=(6, 0)):
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [FAB], indirect=True)
 @pytest.mark.parametrize(
-    "NC,nbuf,flush", [(20, 2, 1), (20, 3, 1), (20, 2, 0), (10, 4, 1), (4, 4, 1), (1, 4, 1)],
+    "NC,nbuf,flush",
+    [(20, 2, 1), (20, 3, 1), (20, 2, 0), (10, 4, 1), (4, 4, 1), (1, 4, 1)],
     ids=["c20b2", "c20b3", "c20b2_noflush", "c10b4", "c4b4", "c1b4"],
 )
 def test_mux_bench(mesh_device, NC, nbuf, flush):
