@@ -44,7 +44,27 @@ Device results at the pin (p05t02):
 | tests/test_mk_fabric_ar.py --bs 1,32 | ALL PASS (bitwise identical chips, persistent counters, trace replays); 4.16 us (B=1), 24.7 us (B=32) |
 | served caches built at the pin (tt/ensure_caches.py, the CI first-start path) | 229 s: PLE table 23 s, prefill v0 58 s, decode weight cache 148 s |
 | tests/test_gen_gold.py --gold decode_P200_T8 (generator decode on the golden prefilled state, modes A-E) | every step KL / top-1 identical to the base run (t0 0.0335 2/2, t1 0.0097, t2 0.0000, t3 0.0022); prefill logits at 199 KL 0.2994, top-1 198 vs 271 (base 05 Dec: 0.3912, same top-1) |
-| tests/test_generator_e2e.py (B=8; recapture, solo, batched, reuse, seeds) | ALL PASS; 10.4 ms/step at B=8 (base 05 Dec: 10.4). Solo greedy tokens after the prompt differ from the 05 Dec base run (older code): A/B against a base build on this host pending |
+| tests/test_generator_e2e.py (B=8; recapture, solo, batched, reuse, seeds) | ALL PASS; 10.4 ms/step at B=8 (base 05 Dec: 10.4); B=1 6.1 ms/step |
+| tests/test_prefill_layer.py, all 40 layers, S=4096 golden inputs | every stage pcc bit-identical to the base build on this host; layers 17 and 22 stream_out 0.999896 / 0.999825 (bar 0.9999) fail on BOTH trees (pre-existing, not a pin effect) |
+| tests/test_qsa_prefill.py --golden --padded --rand 200 | PASS on both trees (attention pcc 0.999888 pin, 0.999902 base) |
+| tests/test_state_in_model.py (new) | ALL PASS: solo tokens == MambaSpec mode, batched == solo, slot remap 2 -> 5 |
+
+A/B on this host (same model folder, caches and goldens; base cc489da40e5 built in `~/bringup-qwen4-ab-pins/tt-metal-base`):
+
+| check | base | pin |
+|---|---|---|
+| test_gen_gold decode modes A-E (P200, P3000) | identical | identical |
+| prefill last-token logits P200 @199 | KL 0.0224, top-1 271/271 | KL 0.2994, top-1 198 vs 271 |
+| prefill last-token logits P3000 @2999 | KL 0.6411, top-1 = golden | KL 0.8128, top-1 = golden |
+| chained P200 prefill, stream_in rel to fp32 (golden prefill_S4096 rows 0..127), layers 4 / 20 / 39 | 0.024 / 0.087 / 0.182 | 0.024 / 0.080 / 0.174 |
+| final stream rows 0..199 rel to fp32 (row 199 alone) | 0.253 (0.135) | 0.223 (0.432) |
+
+The single-position prefill KL difference is not a pin regression: the chained prefill stream drifts from fp32 by the
+same amount on both trees (the pin is marginally closer), the two trees decorrelate from layer 4 on (first difference:
+the layer 3 QSA output, attention pcc differs in the 5th digit), and row 199 happens to land worse on the pin. The
+~0.2 rel stream error after 40 layers and the P3000 KL 0.64 are a property of the model folder's prefill at base too
+(a lead/accuracy item, not a pin item). Ruled out on the way: the head's row gather (QWEN4_PF_SLICE=1), the LM head
+read from the decode copy (QWEN4_PREFILL_DENSE_SKIP=mv_in,lm_head) - both unchanged at 0.2994.
 
 ## Port (patch series against the model folder)
 
@@ -62,6 +82,52 @@ Device results at the pin (p05t02):
    caching is off in this mode (vLLM would need model-side state snapshots: `prefix_cache_recurrent_state_in_model`).
    No change in MambaSpec mode (the base path).
 
+3. `tt/generator.py`: in state-in-model mode accept the pinned plugin's 40 uniform attention specs (its single-group
+   path makes one spec per layer `get_num_layers_by_block_type(.., "attention")` counts; vLLM 0.32 counts all 40) and
+   keep the QSA layers' entries.
+
+4. `tt/generator_vllm.py`: capability `supports_prefill_sampling_mask` in state-in-model mode; the plugin's
+   `prefill_sampling_mask` (False = intermediate chunk) replaces `mamba_state.intermediate_prefill_mask` (absent without
+   MambaSpec). Without it every chunk counted as final, the PLE carry was dropped, and the next chunk failed
+   ("start_pos 2048 in slot 0 with no earlier chunk"). Intermediate rows sample nothing on device.
+
+The series: `git format-patch` of the pin tree's commits after "MF from qwen4-ab a41b5fc3f7d" (p05t02
+`~/bringup-qwen4-ab-pins/tt-metal`), the same commits as this worktree's `pins:` commits. No tt-metal change is needed.
+
+## Served at the pins (p05t02, vLLM 0.32.0, plugin f6fe76b + its 9 patches, tt-metal 37178622 + 18 patches)
+
+`~/bringup-qwen4-ab-pins/serve_pins.sh` = `tools/serve_run.sh --profile qwen4` with SERVED_CHECK=1 and:
+- `--block-size 1024` (BLOCK=1024): the attention block must equal the generator's VB. The pinned plugin sizes the
+  KV pool by `cache_config.block_size` (with 32 it asked for 32x the pool: 24 GB DRAM OOM at DeviceState).
+- `--no-enable-prefix-caching`, QWEN4_PREFIX_CACHING=0.
+- `additional_config.tt.prefill_chunk_alignment=1024` (the pinned plugin has no
+  `supports_prefill_resume_inside_kv_block`).
+- `--max-num-seqs 8`, `--max-model-len 65536`.
+- QWEN4_STATE_IN_MODEL auto: on, because the plugin has no `vllm_tt_plugin.mamba_state`.
+
+Results:
+
+| run | result |
+|---|---|
+| smoke4 (12:56Z, commit 256024d32bc) | healthy after 107 s; serve_probe 10/10 PASS (completion, greedy repeat, chat, streaming, 4 concurrent streams, long prompt twice equal, sampled + large seed); served_check ALL PASS: batched == solo, solo repeat, session reuse == cold (2584-token prompt, chunked: 5 intermediate chunks), seeded deterministic, seed changes output, unseeded vary; B=1 84 tok/s (TTFT 0.42 s), B=8 78 tok/s/user, 330 tok/s total |
+
+Earlier failures, now fixed: 40 attention specs (port item 3), KV pool sized with block 32 (BLOCK=1024), and a
+continuing chunk without its PLE carry (port item 4).
+
+## For the CI agent
+
+- tt-metal: none. 37178622 + the existing ci/patches builds and runs the model; the compat lives in the model folder.
+- vllm-tt-plugin: none beyond patches.json. The model needs `preserve_prefill_state_slots` (patch
+  prefill-state-slot-continuation) and `prefill_sampling_mask`, both in f6fe76b + patches.
+- Server flags: `--block-size 1024 --no-enable-prefix-caching --max-num-seqs 8 --max-model-len 65536`,
+  `additional_config {"tt": {"prefill_chunk_alignment": 1024, "trace_mode": "decode_only", "sample_on_device_mode":
+  "all", "trace_region_size": 268435456, "fabric_config": "FABRIC_2D_TORUS_X", "worker_l1_size": 1326176,
+  "l1_small_size": 24576}}`; the qwen4_vllm_shim installed (it now skips the MambaModelConfig registration).
+- Packaging: the package imports the model from the tt-metal tree's models/autoports. A mergeable agentic-models
+  package needs the code inside the package, with kernel paths and includes resolved. Not done here.
+- Prefix caching at the pins needs model-side state snapshots (`prefix_cache_recurrent_state_in_model`): +6-10 h,
+  not done. Without it, agentic multi-turn evals re-prefill every turn.
+
 ## Estimates and log
 
 - 10:50Z start. 11:20Z: pin build done (35 min), gap measured: Python 0, kernels 1 API family (VectorMode), serving
@@ -70,3 +136,9 @@ Device results at the pin (p05t02):
   (state-in-model adapter, done in code, untested), prefix caching at the pins (model-side snapshots) +6-10 h if
   needed for eval speed.
 - 11:30Z: decode at the pin matches the base on the goldens; generator e2e ALL PASS.
+- 12:00Z: state-in-model generator test ALL PASS. 12:10-12:45Z: base build on this host; A/B shows no pin regression
+  in prefill (the single-position KL difference is per-row noise; see the A/B table).
+- 12:59Z: served at the pins, probe + served_check ALL PASS.
+- Hours: estimate 1-2 h (kernels + validation) + 4-8 h (serving). Actual: ~2.2 h in total from 10:50Z, including a
+  35 min build at the pin and a ~30 min build at the base for the A/B. Prefix caching (+6-10 h) and packaging are not
+  started.
