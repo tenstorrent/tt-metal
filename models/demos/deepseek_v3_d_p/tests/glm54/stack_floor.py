@@ -27,18 +27,23 @@ empty caches (cross-chunk state lost). Run (CPU only, about 23 GB of RAM for the
 
 import argparse
 import contextlib
+import hashlib
 import json
+import os
 import time
+from pathlib import Path
 from typing import Callable
 
 import torch
 from loguru import logger
 
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import loop as loop_ref
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_schedule
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import Bar, check
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config, glm54_tier1_weights
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 
 SP = 8
@@ -306,6 +311,91 @@ def free_running_tokens(config) -> torch.Tensor:
 def run_reference(config, weights, x: torch.Tensor, chunk: int):
     layers = list(weights.state_dict["layers"])
     return glm54_stack_reference(config, layers, weights.gates, x, chunk_size=chunk)
+
+
+# The reference's stream taps are cached on disk under STACK_REF_CACHE_ENV (default /tmp/glm54_stack_ref_cache), one
+# file per key. The key is a SHA-256 over everything the result depends on, so any change misses (and recomputes)
+# instead of reusing a stale result: the tier-1 weights' provenance (generator, seed, gate seeds), the config, the
+# input rows' bytes, the chunk size, the taps, the torch version, the MoE implementation the reference mirrors
+# (moe_block_enabled, which MOE_IMPL can switch), and the source of every module of the reference package, of
+# tt/moe_impl.py and of the weight generators. The whole reference package is hashed, not only the modules GLM-5.4
+# imports, so a change elsewhere in it costs a recompute but a new dependency can never leave a stale entry. Bump
+# STACK_REF_CACHE_VERSION for a change the key cannot see. One entry is ~0.75 GB (six bf16 taps of 10240 x 6144).
+STACK_REF_CACHE_ENV = "TT_GLM54_STACK_REF_CACHE"
+STACK_REF_CACHE_VERSION = 1
+_REPO_MODELS = Path(__file__).resolve().parents[2]  # models/demos/deepseek_v3_d_p
+_KEY_SOURCES = (
+    _REPO_MODELS / "reference",
+    _REPO_MODELS / "tt" / "moe_impl.py",
+    _REPO_MODELS / "tests" / "glm54_weights.py",
+    _REPO_MODELS / "tests" / "glm_synthetic_weights.py",
+    Path(__file__).resolve(),
+)
+
+
+def _sha256(t: torch.Tensor) -> str:
+    return hashlib.sha256(memoryview(t.detach().contiguous().view(torch.uint8).numpy())).hexdigest()
+
+
+def stack_reference_key(config, weights, x: torch.Tensor, chunk: int) -> str:
+    """The cache key of ``reference_streams(run_reference(config, weights, x, chunk))``."""
+    h = hashlib.sha256()
+    for part in (
+        f"v{STACK_REF_CACHE_VERSION}",
+        json.dumps(weights.provenance, sort_keys=True, default=str),
+        json.dumps(vars(config), sort_keys=True, default=str),
+        f"{x.dtype} {tuple(x.shape)} {_sha256(x)}",
+        str(chunk),
+        json.dumps(STREAM_TAPS, sort_keys=True),
+        torch.__version__,
+        f"moe_block={moe_block_enabled(GLM53Config)}",
+    ):
+        h.update(part.encode())
+        h.update(b"\0")
+    for root in _KEY_SOURCES:
+        for path in sorted(root.rglob("*.py")) if root.is_dir() else [root]:
+            h.update(str(path.relative_to(_REPO_MODELS)).encode())
+            h.update(path.read_bytes())
+    return h.hexdigest()[:32]
+
+
+def stack_reference_streams(config, weights, x: torch.Tensor, chunk: int) -> dict[str, torch.Tensor]:
+    """``reference_streams(run_reference(...))``, loaded from the cache when its key is present, else computed and
+    stored. The cache only saves time: a missing or unwritable directory, or an unreadable or inconsistent entry, is
+    logged and the reference is computed."""
+    path = Path(os.environ.get(STACK_REF_CACHE_ENV, "/tmp/glm54_stack_ref_cache")) / (
+        f"stack_ref_{stack_reference_key(config, weights, x, chunk)}.pt"
+    )
+    shape = (x.shape[1], x.shape[2])
+    if path.exists():
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            streams = payload["streams"]
+            assert set(streams) == set(STREAM_TAPS), f"taps {sorted(streams)}"
+            for name, t in streams.items():
+                assert tuple(t.shape) == shape, f"{name} shape {tuple(t.shape)} != {shape}"
+                assert _sha256(t) == payload["digests"][name], f"{name} checksum mismatch"
+            logger.info(f"stack reference cache hit: {path}")
+            return {name: t.float() for name, t in streams.items()}
+        except Exception as error:  # a damaged entry costs a recompute, never a result
+            logger.warning(f"stack reference cache entry {path} unusable ({error}); computing")
+    result = run_reference(config, weights, x, chunk)
+    streams = {
+        name: (result.output if key is None else result.checkpoints[key])[0].contiguous()
+        for name, key in STREAM_TAPS.items()
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            torch.save({"streams": streams, "digests": {n: _sha256(t) for n, t in streams.items()}}, tmp)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        logger.info(f"stack reference cache miss, stored: {path}")
+    except OSError as error:
+        logger.warning(f"stack reference cache not written to {path} ({error})")
+    return {name: t.float() for name, t in streams.items()}
 
 
 def main() -> None:

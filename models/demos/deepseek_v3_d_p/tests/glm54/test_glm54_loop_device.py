@@ -64,9 +64,9 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     STREAM_TAPS,
     free_running_inputs,
     free_running_tokens,
-    reference_streams,
     run_reference,
     site_errors,
+    stack_reference_streams,
     step_names,
     teacher_forced,
 )
@@ -344,7 +344,8 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
 
     Then the model-level bar: the tier-1 looped stack runs free on device (each step fed the device's previous output)
     over one slot's prompt in FREE_CHUNKS, against ``glm54_stack_reference`` on the same weights and tokens, chunked
-    the same way, over all rows. Two bars, from one composition (stack_floor.py):
+    the same way, over all rows (``stack_reference_streams``: computed, or loaded from its content-addressed cache).
+    Two bars, from one composition (stack_floor.py):
 
     * Sites (``accuracy.BARS["stack.site.<step>"]``): every step teacher-forced over the whole context (the CPU step
       fed the device's input of that step and chunk, ``teacher_forced``): a layer's contribution and a gate's update
@@ -431,7 +432,7 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
     assert not step_failures, step_failures
 
     # --- the model-level bar, whole context.
-    reference = reference_streams(run_reference(config, weights, x, chunk))
+    reference = stack_reference_streams(config, weights, x, chunk)
     _stage("reference stack done", t0)
     with teacher_forced(config, device, FREE_CHUNKS) as forced:
         run_reference(config, weights, x, chunk)

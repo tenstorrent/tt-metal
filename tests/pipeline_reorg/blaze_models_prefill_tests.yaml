@@ -1131,7 +1131,8 @@
 # through the CPU reference stack (~2 min CPU, ~23 GB host RAM; here because the LB op job has no time left). Its other
 # host tests run in the LB leg of ops_unit_tests.yaml, and the SC4 perf leg is the GLM-5.4 entry of the disaggregated
 # prefill section.
-# Measured on one BH Galaxy at this leg's environment (CI=true, torus_xy profile), one pytest process, warm JIT:
+# Measured at the PR head before the review trim, on one BH Galaxy at this leg's environment (CI=true, torus_xy
+# profile), one pytest process, warm JIT:
 # 21 items in 1531 s (25.5 min; free-running stack 7.2 with its two CPU reference stacks, stage 4.3, loop 4.7, two-bank
 # 7.6, damp gate + handoff + output checks 1.2 min of it); the tier-1 reference stack adds ~2 min of CPU. The 40 min
 # bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
@@ -1139,6 +1140,9 @@
   fabric_profile: torus_xy
   cmd: |
     export MESH_DEVICE=TG
+    # The free-running test's CPU reference stack (~3 min) is cached here, keyed by everything it depends on
+    # (stack_floor.stack_reference_streams); a missing or unwritable directory only means it is computed.
+    export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
     timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
