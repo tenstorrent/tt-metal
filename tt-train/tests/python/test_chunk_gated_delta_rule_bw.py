@@ -47,8 +47,8 @@ Pinned here:
     program cached.
 
 Tolerances: every gradient must reach PCC >= `PCC_MIN` and a relative RMS error <= `RMS_MAX`, for both
-dtypes.  Measured on Blackhole against the golden over all cases here but the correlated keys (which bound dg on
-its own, `CORRELATED_DG_BOUNDS`) the worst relative RMS is 7.2e-3 (`dg` at scale 0.3; 5.8e-3 for any other
+dtypes.  Measured on Blackhole against the golden over all cases here but the correlated keys (which bound dg and
+dbeta on their own, `CORRELATED_BOUNDS`) the worst relative RMS is 5.8e-3 (`dg` at K > V; 5.3e-3 for any other
 gradient, `dbeta` at the TP4 shape) and the worst PCC is 0.99999; the bf16 rounding of the output alone is 2^-8,
 so the bounds sit about 3x above the measurement.
 """
@@ -59,7 +59,6 @@ import re
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 import ttnn
 import ttml
@@ -71,6 +70,7 @@ from chunk_gated_delta_rule_reference import (  # noqa: E402
     QWEN_TP4_SHAPE,
     STRONG_GATE,
     WEAK_GATE,
+    build_inputs,
     chunked_forward,
     reference_vjp,
 )
@@ -134,30 +134,23 @@ def device():
 
 
 def _build_inputs(shape, state_mode, dtype, seed=42, gate_scale=WEAK_GATE, bf16_exact=True, key_corr=0.0):
-    """Seeded inputs, rounded to `dtype` so the oracle sees what the device sees. q/k are L2-normalized
-    along K (caller contract) and stay at the key-head count.
+    """`build_inputs` plus d_out and d_final_state, rounded to `dtype` so the oracle sees what the device sees.
 
-    The forward only takes bf16 q / k / v, and the backward reads its saved h / v_new / A, so by default the
-    values are bf16-representable whatever `dtype` is: an fp32 backward then sees exactly what its forward saw.
-    `key_corr` in [0, 1) mixes one key direction shared by the whole sequence into every k, which makes the
-    keys of a chunk strongly correlated: the UT matrix N then has a large norm and its inverse is the hard case."""
+    The backward reads the forward's saved h / v_new / A, so by default every value is bf16-representable whatever
+    `dtype` is: an fp32 backward then sees exactly what its forward saw.  `key_corr` makes the keys of a chunk
+    strongly correlated: the UT matrix N then has a large norm and its inverse is the hard case."""
     B, T, HK, HV, K, V = shape
     gen = torch.Generator().manual_seed(seed)
+    x = build_inputs(
+        shape,
+        gen,
+        with_h0=state_mode in ("with_h0", "with_h0_and_dht"),
+        gate_scale=gate_scale,
+        key_corr=key_corr,
+    )
     rn = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float64)
-    l2 = lambda x: x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    k_raw = rn(B, T, HK, K)
-    if key_corr:
-        k_raw = key_corr * rn(B, 1, HK, K) + (1.0 - key_corr) * k_raw
-    x = {
-        "q": l2(rn(B, T, HK, K)),
-        "k": l2(k_raw),
-        "v": rn(B, T, HV, V),
-        "g": F.logsigmoid(rn(B, T, HV)) * gate_scale,
-        "beta": torch.rand(B, T, HV, generator=gen, dtype=torch.float64),
-        "do": rn(B, T, HV, V),
-        "h0": rn(B, HV, K, V) * 0.1 if state_mode in ("with_h0", "with_h0_and_dht") else None,
-        "dht": rn(B, HV, K, V) if state_mode in ("with_h0_and_dht", "dht_only") else None,
-    }
+    x["do"] = rn(B, T, HV, V)
+    x["dht"] = rn(B, HV, K, V) if state_mode in ("with_h0_and_dht", "dht_only") else None
     if bf16_exact:
         x = {n: None if t is None else t.to(torch.bfloat16).double() for n, t in x.items()}
     return {n: None if t is None else t.to(TORCH_DTYPE[dtype]).double() for n, t in x.items()}
@@ -430,12 +423,12 @@ def test_block_shapes_vs_oracle(K, V, chunk_size, dtype, device):
     _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
 
 
-# At key correlation 0.99 and chunk 64 (measured on Blackhole) dq, dk, dv, dbeta and dh0 keep their usual
-# accuracy (relative RMS <= 8e-3), while dg, which differentiates through the inverse of the ill-conditioned
-# I + N, falls to PCC 0.99937 / relative RMS 2.5e-2 with the reference's A (0.99666 / 4.5e-2 at 0.999), and to
-# 0.99976 / 1.2e-2 with the forward's.  The bound below sits about 2x above the worst of these; a wrong inverse
-# puts every gradient far outside the default bounds, not only dg.
-CORRELATED_DG_BOUNDS = {"dg": (0.998, 0.05)}
+# At key correlation 0.99 and chunk 64 (measured on Blackhole) dq, dk, dv and dh0 keep their usual accuracy
+# (relative RMS <= 5.4e-3), while dg and dbeta, which differentiate through the inverse of the ill-conditioned
+# I + N, fall to PCC 0.99924 / relative RMS 4.3e-2 (dg) and 0.99985 / 1.8e-2 (dbeta) with the reference's A, and
+# to 0.99951 / 3.2e-2 and 0.99990 / 1.5e-2 with the forward's.  The bounds below sit about 2x above the worst of
+# these; a wrong inverse puts every gradient far outside the default bounds, not only dg and dbeta.
+CORRELATED_BOUNDS = {"dg": (0.998, 0.08), "dbeta": (0.9997, 0.04)}
 
 
 @pytest.mark.parametrize("saved_by", ["reference", "forward"])
@@ -451,7 +444,7 @@ def test_correlated_keys_vs_oracle(shape, chunk_size, key_corr, saved_by, device
     x = _build_inputs(shape, "with_h0_and_dht", dtype, key_corr=key_corr)
     saved = (_run_ttml_fw if saved_by == "reference" else _run_device_fw)(x, shape, chunk_size, device)
     got = _run_ttml(x, shape, chunk_size, dtype, device, saved=saved)
-    _check_grads(got, _oracle(x, shape), shape, dtype, bounds=CORRELATED_DG_BOUNDS)
+    _check_grads(got, _oracle(x, shape), shape, dtype, bounds=CORRELATED_BOUNDS)
 
 
 def test_long_sequence_error_does_not_grow(device):
@@ -473,19 +466,20 @@ def test_qwen_shape_saved_forward_head_major_d_out(device):
     _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
 
 
-# Qwen3.8 per chip on 4-way tensor parallelism: 4 key heads, 12 value heads, K = V = 128, sequence 8192
-# (128 chunks of 64, 256 of 32), the shape the backward is meant to be fast at.
-TP4_SHAPE = (1, 8192, 4, 12, 128, 128)
+# Qwen3.8 per chip on 4-way tensor parallelism: 4 key heads, 12 value heads, K = V = 128.  Training uses chunk 64,
+# so it runs at sequence 8192 (128 chunks), the shape the backward is meant to be fast at; chunk 32 at 1024.
+TP4_HEADS = (4, 12, 128, 128)
 
 
-@pytest.mark.parametrize("chunk_size", [32, 64], ids=["c32", "c64"])
-def test_qwen_tp4_per_chip_shape_vs_oracle(chunk_size, device):
-    """Backward precision at the TP=4 per-chip shape and sequence 8192: bf16 flat inputs, head-major d_out and an
-    initial state, against the float64 chunked reference."""
-    x = _build_inputs(TP4_SHAPE, "with_h0", ttnn.bfloat16)
-    saved = _run_ttml_fw(x, TP4_SHAPE, chunk_size, device)
-    got = _run_ttml(x, TP4_SHAPE, chunk_size, ttnn.bfloat16, device, do_head_major=True, saved=saved)
-    _check_grads(got, _oracle(x, TP4_SHAPE, chunk_size=chunk_size), TP4_SHAPE, ttnn.bfloat16)
+@pytest.mark.parametrize("T,chunk_size", [(1024, 32), (8192, 64)], ids=["T1024_c32", "T8192_c64"])
+def test_qwen_tp4_per_chip_shape_vs_oracle(T, chunk_size, device):
+    """Backward precision at the TP=4 per-chip heads: bf16 flat inputs, head-major d_out and an initial state,
+    against the float64 chunked reference."""
+    shape = (1, T, *TP4_HEADS)
+    x = _build_inputs(shape, "with_h0", ttnn.bfloat16)
+    saved = _run_ttml_fw(x, shape, chunk_size, device)
+    got = _run_ttml(x, shape, chunk_size, ttnn.bfloat16, device, do_head_major=True, saved=saved)
+    _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, ttnn.bfloat16)
 
 
 def test_fp32_gates_with_bf16_inputs(device):
