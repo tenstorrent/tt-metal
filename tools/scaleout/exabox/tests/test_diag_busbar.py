@@ -180,7 +180,6 @@ class TestHashVote(unittest.TestCase):
         text = self._log([(d, x, 0, 8 if d == 0 else 7) for d in range(3) for x in range(6)])
         self.assertTrue(busbar.numeric_faults(text, {})["device 0"].endswith("on core 0,0, 1,0, 2,0, 3,0 and 2 more"))
 
-
     def test_max_util_runs_under_slow_dispatch_and_ends_before_its_hang_timeout(self):
         # Fast dispatch refuses the active-ETH kernels the test streams DRAM from, so it runs as the DIDT runner's
         # maxutil step does (tests/didt/runner_configs/weekly.json).

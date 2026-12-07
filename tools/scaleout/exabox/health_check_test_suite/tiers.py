@@ -155,7 +155,18 @@ SMOKE_S = 2
 PART_WRAPPER = (str(GALAXY_DIR / "part.py"), "--out", "{out}", "--")
 DIDT_OPS = "16k_hifi2,16k_bf8_lofi"
 DIDT_X_OPS = "16k_hifi4,16k_bfp4_lofi,16k_bf8_hifi2,16k_bfp4_hifi3,8k_fp32_hifi4,8k_int32_eltwise"
-_BURST = ("--heavy", "lofi_all", "--burst-gap-ms", "50", "--burst-steps", "8", "--sfpu-par", "1", "--sfpu-act", "gelu:1")
+_BURST = (
+    "--heavy",
+    "lofi_all",
+    "--burst-gap-ms",
+    "50",
+    "--burst-steps",
+    "8",
+    "--sfpu-par",
+    "1",
+    "--sfpu-act",
+    "gelu:1",
+)
 
 
 def _max_util_chunks(*mins: int) -> tuple[Step, ...]:
@@ -177,7 +188,9 @@ def _loads(mode: str) -> tuple[Step, ...]:
 def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
     """The galaxy/ program steps of *mode*: qb, mix (its chunks *chunks_s* long), step and heavy. Smoke runs each
     for SMOKE_S; full runs heavy and its extra ops 750 s each."""
-    s = lambda plain, full=None: min(SMOKE_S, plain) if mode == "smoke" else full if mode == "full" and full else plain  # noqa: E731
+    s = (
+        lambda plain, full=None: min(SMOKE_S, plain) if mode == "smoke" else full if mode == "full" and full else plain
+    )  # noqa: E731
     qq, qb, gap, sq, sb, hv = s(60), s(30), s(10), s(10), s(90), s(90, 750)
     xs, q = min(s(10, 750), hv), 1 if mode == "smoke" else 10
     chunks = tuple(s(c) for c in chunks_s)
@@ -189,7 +202,18 @@ def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
 
     def ub0(idle: int, burst: int, *extra: str) -> tuple[str, ...]:
         quiet = ("--wait-quiet-min", "0", "--idle-s", str(idle), "--burst-s", str(burst))
-        return ("ub0_repro.py", "--load", "ub0", *_BURST, *extra, *quiet, "--result", "{out}/result.json", "--telem", "{out}/telem.csv")
+        return (
+            "ub0_repro.py",
+            "--load",
+            "ub0",
+            *_BURST,
+            *extra,
+            *quiet,
+            "--result",
+            "{out}/result.json",
+            "--telem",
+            "{out}/telem.csv",
+        )
 
     mins = ",".join(f"{c / 60:g}" for c in chunks)
     mix = ("chunk_load.py", "--chunk-min", mins, *load("heavy,h3,mm,sfpu,dram,pcie"), "--heavy-check-each", "1")
