@@ -252,7 +252,7 @@ void kernel_main() {
                         }
                         reduce_receiver_sem.up(noc, mcast_sender_noc_x, mcast_sender_noc_y, 1);
 
-                        reduce_sender_sem.wait(VALID);
+                        reduce_sender_sem.wait_min(VALID);
                         if (cur_read_iteration == 0) {
                             dfb_ex_partial.pop_front(1);
                         } else {
@@ -306,14 +306,13 @@ void kernel_main() {
                 }
 
                 if (cur_read_iteration == 0 || cur_read_iteration == 1) {
-                    reduce_sender_sem.set(INVALID);
                     if (cur_read_iteration == 0) {
                         dfb_ex_global.reserve_back(1);
-                        reduce_sender_sem.wait(VALID);
+                        reduce_sender_sem.wait(VALID + 1);
                         dfb_ex_global.push_back(1);
                     } else if (cur_read_iteration == 1) {
                         dfb_ex2_global.reserve_back(1);
-                        reduce_sender_sem.wait(VALID);
+                        reduce_sender_sem.wait(VALID + 1);
                         dfb_ex2_global.push_back(1);
                     }
                 }
