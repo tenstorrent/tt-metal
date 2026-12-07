@@ -12,12 +12,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <flatbuffers/verifier.h>
@@ -58,15 +60,22 @@ public:
 
     size_t size() const { return threads_.size(); }
 
-    // Runs `job(thread_index)` on every thread and returns when all of them have finished.
+    // Runs `job(thread_index)` on every thread and returns when all of them have finished. Rethrows the first
+    // exception a thread's share threw, once every thread is done.
     void run_all(const std::function<void(size_t)>& job) {
+        // Loads onto different devices share these threads, so their batches take turns.
+        std::lock_guard batch_lock(batch_mutex_);
         std::unique_lock lock(mutex_);
         job_ = &job;
         remaining_ = threads_.size();
+        error_ = nullptr;
         generation_++;
         work_cv_.notify_all();
         done_cv_.wait(lock, [this] { return remaining_ == 0; });
         job_ = nullptr;
+        if (error_) {
+            std::rethrow_exception(std::exchange(error_, nullptr));
+        }
     }
 
 private:
@@ -80,8 +89,16 @@ private:
                 seen = generation_;
                 job = job_;
             }
-            (*job)(index);
+            std::exception_ptr error;
+            try {
+                (*job)(index);
+            } catch (...) {
+                error = std::current_exception();
+            }
             std::lock_guard lock(mutex_);
+            if (error && !error_) {
+                error_ = error;
+            }
             if (--remaining_ == 0) {
                 done_cv_.notify_one();
             }
@@ -89,12 +106,14 @@ private:
     }
 
     std::vector<std::thread> threads_;
+    std::mutex batch_mutex_;
     std::mutex mutex_;
     std::condition_variable work_cv_;
     std::condition_variable done_cv_;
     const std::function<void(size_t)>* job_ = nullptr;
     size_t remaining_ = 0;
     uint64_t generation_ = 0;
+    std::exception_ptr error_;
 };
 
 // Host memory for one shard. `typed_buffer` keeps the memory's pin alive, so the pin cache keeps its pin of this

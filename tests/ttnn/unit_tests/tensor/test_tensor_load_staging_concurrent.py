@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+import threading
+
+import pytest
+import torch
+
+import ttnn
+
+
+@pytest.mark.parametrize("mesh_device", [pytest.param((1, 2), id="1x2")], indirect=True)
+def test_concurrent_large_loads_onto_two_submeshes(tmp_path, mesh_device):
+    # Large loads onto different devices each have their own staging buffers but share the reader threads.
+    # Loading onto two submeshes from two threads at once must still give each load its own file's bytes.
+    submeshes = mesh_device.create_submeshes(ttnn.MeshShape(1, 1))[:2]
+    shape = (1, 1, 1024, 9216)  # 36 MiB of float32, so every load is staged
+    expected = []
+    files = []
+    for i in range(2):
+        tensor = (torch.arange(shape[-1] * shape[-2], dtype=torch.float32) * (i + 1)).reshape(shape)
+        file_name = tmp_path / f"large_{i}.tensorbin"
+        ttnn.dump_tensor(str(file_name), ttnn.from_torch(tensor, dtype=ttnn.float32))
+        expected.append(tensor)
+        files.append(str(file_name))
+
+    mismatches = []
+    errors = []
+
+    def load_repeatedly(i):
+        try:
+            for _ in range(6):
+                result = ttnn.to_torch(ttnn.load_tensor(files[i], device=submeshes[i]))
+                if not torch.equal(result, expected[i]):
+                    mismatches.append(i)
+        except Exception as e:  # surfaced below, since a thread's exception would otherwise be lost
+            errors.append(e)
+
+    threads = [threading.Thread(target=load_repeatedly, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors, errors
+    assert not mismatches, f"loads onto submeshes {mismatches} returned another file's bytes"
