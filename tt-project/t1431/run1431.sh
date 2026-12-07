@@ -5,7 +5,7 @@
 # (drive_t1431.py), kept as lossless yuv420p frames. Rule: /home/smarton/fasth3/private/head-dip/RULE.txt.
 # A copy of task #1369's run1369.sh. Tree: the ltx-rt tip 74d30a3909cd, taken from git by prep1431.sh; the build is
 # task 1140's worktree t1140-land (its C++ sources match the tree); weights and kernel caches staged by prep1431.sh.
-#   labels  v1t, v1tb   the ErosMax file /home/sulphur/models/v1/v1t.safetensors
+#   labels  v1t, v1tb, v1tc   the ErosMax file /home/sulphur/models/v1/v1t.safetensors
 #           mys, mysb   the Mystic 0.25 file /home/sulphur/models/v1/v1tm025.safetensors
 # Load switches, as serving sets them for these modes (sulphur ltx_server/h3.py at github/main d0dc070d2):
 # H3_SOL_ATTN=0, MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_AGMM_MODE=balanced, MINIMAX_H3_FF_UP_MM_FIDELITY=lofi,
@@ -47,7 +47,7 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
-v1t | v1tb) STEM=v1t; DRIVER=$D/drive_t1431.py; CASES=$R/cases.json ;;
+v1t | v1tb | v1tc) STEM=v1t; DRIVER=$D/drive_t1431.py; CASES=$R/cases.json ;;
 mys | mysb) STEM=v1tm025; DRIVER=$D/drive_t1431.py; CASES=$R/cases.json ;;
 *) echo "T1431_INPUT unknown label $LABEL"; exit 2 ;;
 esac

@@ -12,7 +12,10 @@ means task 1369. Every arm here sends MINIMAX_H3_PROMPT_KEYFRAMES=0, as serving 
        latent before the refine (done in this driver's hand-off hook; the tree has no such switch).
   Every two-pass arm records how far latent frame 0 of the hand-off is from that clean encode (handoff_first_latent).
   Arms 2a and 2l (MINIMAX_H3_FIRST_LATENT_HOLD=full) belong to task 1369's unlanded branch: never planned here.
-  Labels: v1t, v1tb (ErosMax, the v1t file); mys, mysb (Mystic 0.25, the v1tm025 file).
+  2d   B3 (RULE.txt Addendum 3): arm 2p with MINIMAX_H3_REFINE_DENOISE=0.5 (the tree's limit; 0.3 when unset).
+  2s   B4: arm 2p with MINIMAX_H3_LOWRES_SCALE=1/2 (the small pass at 672x384, latent 24x42).
+  2t   B5: arm 2p with 12 small forwards instead of 8 (the token keeps f8: it names the cell; 12 + 3 forwards run).
+  Labels: v1t, v1tb, v1tc (ErosMax, the v1t file); mys, mysb (Mystic 0.25, the v1tm025 file).
 The older text follows.
 Task #1369 (its number reads 1431 below), the device rows of the first-latent hold in the full-size forwards only (rule
 /home/smarton/fasth3/private/head-dip-rate/RULE-HOLD.txt, arm A, and RULE-HOLD-ADD-1431.txt). This file is task 1356's
@@ -124,12 +127,15 @@ ARMS = {"eu": "euler", "2p": "lcm", "2e": "euler",  # task 1271: 2e = the two-pa
         "2b": "euler", "2q": "lcm", "se": "euler", "sl": "lcm",  # task 1317: bicubic two-pass arms, one-pass small arms
         "lc": "lcm", "me": "euler", "ml": "lcm",
         "sh": "euler", "2h": "euler", "2a": "euler", "2l": "lcm",
-        "2m": "lcm", "2k": "lcm", "2f": "lcm"}  # task 1431; task 1324: one pass at full size under LCM; one pass at 1120x640
-TWO = ("2p", "2e", "2b", "2q", "2h", "2a", "2l", "2m", "2k", "2f")
+        "2m": "lcm", "2k": "lcm", "2f": "lcm", "2d": "lcm", "2s": "lcm", "2t": "lcm"}  # task 1431; task 1324: one pass at full size under LCM; one pass at 1120x640
+TWO = ("2p", "2e", "2b", "2q", "2h", "2a", "2l", "2m", "2k", "2f", "2d", "2s", "2t")
 SMALL = ("se", "sl", "me", "ml", "sh")  # one pass at a small pass's size from the small pass's inputs (task 1324: me, ml)
 UPSCALE = {"2b": "bicubic", "2q": "bicubic"}  # the other two-pass arms: learned
 USHOT = ()  # task 1431: no decode of the hand-off latent
-SCALE_OF = {"2m": "5/6"}  # the small pass's size; the other two-pass arms: 2/3
+SCALE_OF = {"2m": "5/6", "2s": "1/2"}  # the small pass's size; the other two-pass arms: 2/3
+DENOISE_OF = {"2d": "0.5"}  # the refine's denoise (policy: above 0 and at most 0.5; 0.3 when unset)
+STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
+HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
 PUTBACK = ("2f",)  # the clean full-size start-picture latent put back at latent frame 0 before the refine
 HOLD, HOLD_FULL = ("sh", "2h", "2k"), ("2a", "2l")  # task 1431: the clean-keyframe switch; the first-latent hold  # the learned two-pass arms also decode their hand-off latent (the rule's U)
 SMALL_SIZE, SMALL_LATENT, FULL_LATENT = (896, 512), (32, 56), (48, 84)  # (width, height); latent (height, width)
@@ -137,7 +143,7 @@ MID_SIZE, MID_LATENT = (1120, 640), (40, 70)  # task 1324, rule addition A1: the
 SIZE_OF = {"se": (SMALL_SIZE, SMALL_LATENT), "sl": (SMALL_SIZE, SMALL_LATENT), "me": (MID_SIZE, MID_LATENT), "ml": (MID_SIZE, MID_LATENT),
            "sh": (SMALL_SIZE, SMALL_LATENT)}  # fmt: skip
 FAMILY = {**{a: "two" for a in TWO}, "se": "small", "sl": "small", "me": "mid", "ml": "mid", "lc": "eu",
-          "sh": "smallh", "2h": "twoh", "2a": "twoa", "2l": "twoa", "2m": "twom", "2k": "twoh"}  # arms that share compiled shapes
+          "sh": "smallh", "2h": "twoh", "2a": "twoa", "2l": "twoa", "2m": "twom", "2k": "twoh", "2s": "twos"}  # arms that share compiled shapes
 REFINE = 3
 # task 1106's L1344 (task 1104's request): the card's recipe as one request; MINIMAX_H3_LOWRES_STEPS = the forwards
 TWO_PASS = {"MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_REFINE_STEPS": str(REFINE), "MINIMAX_H3_LOWRES_UPSCALE": "learned"}
@@ -236,7 +242,7 @@ def _sha(path):
 def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
     # task 1260: -w2 a second warm-up, -c1..-c4 the clips of a chain
-    m = re.fullmatch(r"(ex4|ex1|ex2)(s|fl)-10-f(3|4|6|8)(?:r(2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f)-s(\d+)(-w2?|-wr|-c[1-4])?", token)
+    m = re.fullmatch(r"(ex4|ex1|ex2)(s|fl)-10-f(3|4|6|8)(?:r(2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t)-s(\d+)(-w2?|-wr|-c[1-4])?", token)
     assert m, f"bad plan token {token}"
     case, shape, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), m.group(5), int(m.group(6))
     refine = int(m.group(4) or REFINE)
@@ -490,7 +496,7 @@ def test_t1431(mesh_device):
         return False
 
     def render(c):
-        name, forwards = c["name"], c["forwards"]
+        name, forwards = c["name"], STEPS_OF.get(c["arm"], c["forwards"])
         steps, marks, lines = [], {}, []
 
         def on_event(event):
@@ -535,6 +541,8 @@ def test_t1431(mesh_device):
                        MINIMAX_H3_LOWRES_UPSCALE=upscale)  # fmt: skip
         if c["arm"] in SCALE_OF:
             env["MINIMAX_H3_LOWRES_SCALE"] = SCALE_OF[c["arm"]]
+        if c["arm"] in DENOISE_OF:
+            env["MINIMAX_H3_REFINE_DENOISE"] = DENOISE_OF[c["arm"]]
         if c["arm"] in HOLD:
             env["MINIMAX_H3_FIRST_LATENT_HOLD"] = "1"
         if c["arm"] in HOLD_FULL:
@@ -615,7 +623,7 @@ def test_t1431(mesh_device):
             warnings.append("the log's sampler line does not match the arm")
         # task 1431: one noising call for the request's keyframe rows and one for the low-res stage's; under the switch
         # the stage's rows skip the call (arm 2n) or come back as encoded (arm sn); the hold doubles the block
-        low_latent = MID_LATENT if c["arm"] in SCALE_OF else SMALL_LATENT
+        low_latent = {"2s": HALF_LATENT}.get(c["arm"], MID_LATENT) if c["arm"] in SCALE_OF else SMALL_LATENT
         calls, block = req.get("keyframe_noise", []), low_latent[0] * low_latent[1] // 4
         if two and low and low.group(3) not in (f"{low_latent[0]}x{low_latent[1]}", f"{low_latent[1]}x{low_latent[0]}"):
             warnings.append(f"the low-res stage ran at latent {low.group(3)}, the arm's is {low_latent[0]}x{low_latent[1]}")
@@ -679,7 +687,7 @@ def test_t1431(mesh_device):
         # process is cold, a warm two-pass clip 14 s and 36.5 s cold); an arm with the hold has shapes no job compiled
         cold = 0.0 if shape in compiled else {"small": 25.0, "smallh": 80.0, "two": 30.0, "twoh": 110.0, "twoa": 110.0, "twom": 130.0}.get(shape[1], 90.0)
         if c["arm"] in TWO:  # low-res forwards, the upscaler, the refine forwards
-            return 5.0 + c["forwards"] * (1.3 if c["arm"] in SCALE_OF else 0.75) + c["refine"] * 2.0 + cold
+            return 5.0 + STEPS_OF.get(c["arm"], c["forwards"]) * (1.3 if c["arm"] in SCALE_OF else 0.75) + c["refine"] * 2.0 + cold
         if c["arm"] in SMALL:  # the forwards of the small size
             per = 1.0 if FAMILY[c["arm"]] in ("small", "smallh") else 1.6  # task 1324: 1120x640 has 700 tokens a frame to 448
             return 2.0 + c["forwards"] * per + cold
