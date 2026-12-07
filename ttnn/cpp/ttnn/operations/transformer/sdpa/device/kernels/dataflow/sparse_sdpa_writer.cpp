@@ -67,6 +67,7 @@ constexpr sparse_sdpa::kv_stage::Alignment stage_align{
     get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_L1_ALIGNMENT),
     get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_DRAM_ALIGNMENT)};
 constexpr uint32_t stage_block_shift = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_BLOCK_SHIFT);
+constexpr bool stage_stats = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_STATS) != 0;
 static_assert(
     stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
 constexpr auto out_args = TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
@@ -267,6 +268,7 @@ void kernel_main() {
             } else if constexpr (scaled_kv) {
                 sparse_sdpa::gather_scaled_rows<
                     staging,
+                    stage_stats,
                     block_cyclic,
                     bc_chunk_local,
                     bc_sp,
@@ -343,5 +345,10 @@ void kernel_main() {
             noc.async_write_barrier();
             out_cb.pop_front(vDHt);
         }
+    }
+    if constexpr (stage_stats) {  // this RISC's core index, picks and staged hits (profiler data; see the reader)
+        DeviceTimestampedData("STAGE_CORE", get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX));
+        DeviceTimestampedData("STAGE_PICKS", sparse_sdpa::StageStats::picks);
+        DeviceTimestampedData("STAGE_HITS", sparse_sdpa::StageStats::hits);
     }
 }

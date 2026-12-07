@@ -32,6 +32,10 @@ struct SparseSDPAOperation {
             uint32_t k_slabs = 0;      // 32-row slabs in the scaled-KV cb_k_rm (0 for BF16 / FP8 KV)
             uint32_t stage_pages = 0;  // KV staging CB pages per core (0: no staging; see kv_stage)
             uint32_t block_shift = 0;  // kv_stage::block_shift of the cache when staging
+            // Tooling overrides (environment, see stage_override in the factory), part of the program hash.
+            uint32_t stage_force = 0xFFFFFFFFu;  // kv_stage::FORCE_AUTO, or the block count core 0 stages
+            bool stage_stats = false;            // count picks and staged hits (profiler data)
+            uint32_t stats_free_l1 = 0;          // with stage_stats: the free L1 planned with, reported by the reader
         };
         static Plan select_plan(const operation_attributes_t& attrs, const tensor_args_t& t);
 

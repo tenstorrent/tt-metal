@@ -18,6 +18,7 @@
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <bit>
 #include <string>
 #include <vector>
@@ -249,6 +250,43 @@ uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
     return bytes;
 }
 
+// Tooling overrides of the KV staging, read from the environment on every dispatch (select_plan feeds the program
+// hash, so a changed setting builds its own program):
+//   TT_SPARSE_SDPA_STAGE=off|auto|<N>  off: no staging (no staging CB, the K FIFO as for an unstageable kv); auto (or
+//                                       unset): the plan's own choice; N: core 0 stages N blocks
+//                                       (kv_stage::FORCE_AUTO).
+//   TT_SPARSE_SDPA_STAGE_STATS=1       count picks and staged hits per RISC (profiler data, see the reader).
+struct StageOverride {
+    bool off = false;
+    uint32_t force = ::sparse_sdpa::kv_stage::FORCE_AUTO;
+    bool stats = false;
+};
+
+StageOverride stage_override() {
+    StageOverride o;
+    if (const char* v = std::getenv("TT_SPARSE_SDPA_STAGE"); v != nullptr && *v != '\0') {
+        const std::string mode(v);
+        if (mode == "off") {
+            o.off = true;
+        } else if (mode != "auto") {
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(v, &end, 10);
+            TT_FATAL(
+                *end == '\0' && end != v && n <= ::sparse_sdpa::kv_stage::MAX_STAGED_BLOCKS,
+                "TT_SPARSE_SDPA_STAGE must be off, auto or a block count <= {} (got '{}')",
+                ::sparse_sdpa::kv_stage::MAX_STAGED_BLOCKS,
+                mode);
+            o.force = static_cast<uint32_t>(n);
+        }
+    }
+    if (const char* v = std::getenv("TT_SPARSE_SDPA_STAGE_STATS"); v != nullptr) {
+        const std::string stats(v);
+        TT_FATAL(stats == "0" || stats == "1", "TT_SPARSE_SDPA_STAGE_STATS must be 0 or 1 (got '{}')", stats);
+        o.stats = stats == "1";
+    }
+    return o;
+}
+
 // KV staging: L1 left unused below the lowest L1 tensor, and the step its page count is rounded down to (both keep
 // the program, a cache key, unchanged when that tensor moves a little).
 constexpr uint64_t STAGE_L1_HEADROOM_BYTES = 16 * 1024;
@@ -315,6 +353,9 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     if (!attrs.has_scaled_kv()) {
         return plan;
     }
+    const StageOverride override = stage_override();
+    plan.stage_stats = override.stats;
+    plan.stats_free_l1 = override.stats ? static_cast<uint32_t>(free_l1) : 0u;
     // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
     // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
     // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block, or when the grid is more
@@ -324,7 +365,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
     const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     const bool can_stage =
-        !t.kv.memory_config().is_sharded() &&
+        !override.off && !t.kv.memory_config().is_sharded() &&
         attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
         ks::supported(bc, chunk_local, banks);
     const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
@@ -385,6 +426,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         settled = blocks >= want;
     }
     plan.block_shift = plan.stage_pages > 0 ? shift : 0u;
+    plan.stage_force = plan.stage_pages > 0 ? override.force : ks::FORCE_AUTO;
     return plan;
 }
 
@@ -436,6 +478,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         stage_alignment().l1,
         stage_alignment().dram,
         plan.block_shift};
+    const auto stage_stats = static_cast<uint32_t>(plan.stage_stats);
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's
@@ -470,7 +513,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         reader_ct.end(),
         {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
-    reader_ct.push_back(dq_slab_group);
+    reader_ct.insert(reader_ct.end(), {dq_slab_group, plan.stage_force, stage_stats, plan.stats_free_l1});
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -504,6 +547,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          fused_dequant,
          q_elem_bytes});
     writer_ct.insert(writer_ct.end(), stage_ct.begin(), stage_ct.end());
+    writer_ct.push_back(stage_stats);
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");

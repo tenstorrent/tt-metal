@@ -245,6 +245,13 @@ struct KvStage {
     }
 };
 
+// Staging counters (tooling, the STAGE_STATS compile-time arg): this RISC's gathered picks and those read from staged
+// rows. The kernel reports them at its end as profiler data (DeviceTimestampedData), so they need a profiler build.
+struct StageStats {
+    static inline uint32_t picks = 0;
+    static inline uint32_t hits = 0;
+};
+
 // Per-pick K reads issue one small read per row, so per-call overhead dominates the op. Standard calls make the op
 // 9.7% slower (GLM-5.3 L42 512K real data, 4x4 subtorus: 419 vs 382 us). Dedicated NoC mode only; the caller adds its
 // reads to noc_reads_num_issued and restores trid 0 so the standard barriers still work.
@@ -287,6 +294,7 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    bool Stats,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather_staged(
@@ -319,6 +327,9 @@ FORCE_INLINE void trid_ring_gather_staged(
         const uint32_t staged = stage.staged_row(n);
         uint32_t coord, src;
         if (staged < stage.rows) {
+            if constexpr (Stats) {
+                ++StageStats::hits;
+            }
             stage.slot_src(staged, coord, src);
         } else {
             const uint32_t page =
@@ -356,6 +367,7 @@ FORCE_INLINE void trid_ring_gather_staged(
 // reader and the writer gather disjoint rows of the same destination and scale tiles.
 template <
     bool Staging,
+    bool Stats,
     bool BlockCyclic,
     uint32_t ChunkLocal,
     uint32_t Sp,
@@ -377,6 +389,9 @@ FORCE_INLINE void gather_scaled_rows(
     uint32_t hi,
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
+    if constexpr (Stats) {
+        StageStats::picks += hi - lo;
+    }
     if constexpr (Staging) {
         trid_ring_gather_staged<
             BlockCyclic,
@@ -387,7 +402,8 @@ FORCE_INLINE void gather_scaled_rows(
             tuning::SCALED_K_TRID_RING,
             FusedDequant,
             PackedRowBytes,
-            LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
+            LatentRowBytes,
+            Stats>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
     } else {
         trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::SCALED_K_TRID_RING>(
             noc, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
@@ -435,7 +451,14 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
 // notes the distinct blocks, then how many blocks have each count; whole count levels are taken from the top. Pass 2
 // lists the blocks above the cut level, then fills up from the cut level. Returns the staged block count. The counts
 // live in the RISC's local memory (zeroed at launch).
-template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks, uint32_t BlockShift>
+// Force != kv_stage::FORCE_AUTO (tooling override) stages min(Force, CapBlocks, whole blocks) blocks instead: whole
+// count levels from the top, the cut level filled in first-sampled order, then the lowest-id unsampled whole blocks.
+template <
+    uint32_t Samplers,
+    uint32_t SlotBytes,
+    uint32_t CapBlocks,
+    uint32_t BlockShift,
+    uint32_t Force = kv_stage::FORCE_AUTO>
 struct BlockPlan {
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
@@ -486,9 +509,30 @@ struct BlockPlan {
                 level[level_of(seen[i])]++;
             }
         }
+        uint32_t best_level = LEVELS, best_blocks = 0;
+        if constexpr (Force != kv_stage::FORCE_AUTO) {
+            const uint32_t cap = CapBlocks < nblocks ? CapBlocks : nblocks;
+            const uint32_t want = Force < cap ? Force : cap;
+            uint32_t taken = 0;
+            for (uint32_t v = LEVELS - 1; v >= 1 && taken < want; --v) {
+                if (level[v] == 0) {
+                    continue;
+                }
+                taken += level[v];
+                best_level = v;
+            }
+            best_blocks = taken < want ? taken : want;
+            uint32_t k = list_blocks(list, nseen, best_level, best_blocks);
+            for (uint32_t b = 0; b < nblocks && k < want; ++b) {  // unsampled whole blocks, lowest id first
+                if (counts[b] == 0) {
+                    list[k++] = b;
+                }
+            }
+            return k;
+        }
         // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division.
         const uint32_t knee = tuning::KNEE_PCT * total;
-        uint32_t best_cost = tuning::MISS_COST * knee, best_level = LEVELS, best_blocks = 0;
+        uint32_t best_cost = tuning::MISS_COST * knee;
         uint32_t taken = 0, covered = 0;
         for (uint32_t v = LEVELS - 1; v >= 1 && taken < CapBlocks; --v) {
             const uint32_t take = level[v] < CapBlocks - taken ? level[v] : CapBlocks - taken;
@@ -505,12 +549,18 @@ struct BlockPlan {
                 best_cost = cost, best_level = v, best_blocks = taken;
             }
         }
+        return list_blocks(list, nseen, best_level, best_blocks);
+    }
+
+    // The staged list: the blocks above the cut level, then the cut level, `blocks` in all, in first-sampled order.
+    static FORCE_INLINE uint32_t
+    list_blocks(volatile tt_l1_ptr kv_stage::BlockId* list, uint32_t nseen, uint32_t cut_level, uint32_t blocks) {
         uint32_t k = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {  // above the cut level, then the cut level
-            for (uint32_t i = 0; i < nseen && k < best_blocks; ++i) {
+            for (uint32_t i = 0; i < nseen && k < blocks; ++i) {
                 const uint32_t b = seen[i];
                 const uint32_t v = level_of(b);
-                if (b != kv_stage::MAX_BLOCKS && (pass == 0 ? v > best_level : v == best_level)) {
+                if (b != kv_stage::MAX_BLOCKS && (pass == 0 ? v > cut_level : v == cut_level)) {
                     list[k++] = b;
                 }
             }

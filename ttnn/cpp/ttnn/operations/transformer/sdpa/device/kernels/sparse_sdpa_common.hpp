@@ -228,6 +228,9 @@ constexpr uint32_t WRITER_SEMAPHORE_ID = 2;  // local: the writer's runs landed
 // Core 0's staging multicast flag: the staged block count + 1 with the list, then LIVE once every core's copy landed
 // (above any count, so it is waited for with observe_signal(LIVE)).
 constexpr uint32_t LIVE = MAX_STAGED_BLOCKS + 2;
+// Staging override (tooling; the host reads it from TT_SPARSE_SDPA_STAGE): the plan's own choice, or a forced block
+// count (core 0 takes the hottest sampled blocks, then the lowest unsampled ones, at most the capacity).
+constexpr uint32_t FORCE_AUTO = 0xFFFFFFFFu;
 }  // namespace kv_stage
 // Values the HEAD sender adds to core i-1's semaphore.
 constexpr uint32_t SPLIT_PARTIAL_EMPTY = 1;  // the HEAD had no active chunk (sentinel tail): nothing to merge
@@ -271,6 +274,9 @@ enum : uint32_t {
     STAGE_DRAM_ALIGNMENT,
     STAGE_BLOCK_SHIFT,  // kv_stage::block_shift of the cache
     GATHER_SLABS,       // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
+    STAGE_FORCE,        // staged blocks core 0's plan takes (kv_stage::FORCE_AUTO: the plan's own choice)
+    STAGE_STATS,        // 1: count picks and staged hits, report them as profiler data (StageStats)
+    STAGE_FREE_L1,      // with STAGE_STATS: the free L1 the host planned with (reported, not used)
     END,
 };
 }  // namespace reader_ct_arg
@@ -319,6 +325,7 @@ enum : uint32_t {
     STAGE_L1_ALIGNMENT,
     STAGE_DRAM_ALIGNMENT,
     STAGE_BLOCK_SHIFT,
+    STAGE_STATS,
     END,
 };
 }  // namespace writer_ct_arg

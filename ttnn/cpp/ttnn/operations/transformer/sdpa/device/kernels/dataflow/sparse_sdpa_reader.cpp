@@ -103,6 +103,8 @@ static_assert(
     stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
 constexpr uint32_t stage_block_shift = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_BLOCK_SHIFT);
 constexpr uint32_t gather_slabs = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::GATHER_SLABS);
+constexpr uint32_t stage_force = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_FORCE);
+constexpr bool stage_stats = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_STATS) != 0;
 
 // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
 // spans both the compile-time AND common-runtime arg streams. Thread both offsets through all three.
@@ -154,7 +156,7 @@ __attribute__((cold, noinline)) void stage_kv(
     namespace ks = sparse_sdpa::kv_stage;
     constexpr uint32_t samplers = ks::sampling_cores(stage_num_cores);
     constexpr uint32_t sample_slot = ks::sample_slot_bytes(stage_align);
-    using Plan = sparse_sdpa::BlockPlan<samplers, sample_slot, stage_cap_blocks, stage_block_shift>;
+    using Plan = sparse_sdpa::BlockPlan<samplers, sample_slot, stage_cap_blocks, stage_block_shift, stage_force>;
     const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
     const uint32_t nblocks = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS) >> stage_block_shift;
     const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
@@ -186,6 +188,10 @@ __attribute__((cold, noinline)) void stage_kv(
     if (core == 0) {
         sparse_sdpa::wait_sem_at_least(get_semaphore(ks::COUNT_SEMAPHORE_ID), samplers);
         const uint32_t planned = Plan::plan(meta, nblocks, list);
+        if constexpr (stage_stats) {
+            DeviceTimestampedData("STAGE_N", planned);
+            DeviceTimestampedData("STAGE_NBLOCKS", nblocks);
+        }
         // An empty list still sends one aligned word (unread), so the plan has one send path.
         dataflow_kernel_lib::l1_stores_landed(list_l1 + (planned > 0 ? planned - 1 : 0) * sizeof(ks::BlockId));
         stage_sender->send(list_l1, list_l1, ks::list_bytes(planned > 0 ? planned : 1, stage_align.l1), planned + 1);
@@ -259,6 +265,7 @@ struct KGather {
         // disjoint rows of the same scale broadcast tiles. With nothing staged every pick reads DRAM.
         sparse_sdpa::gather_scaled_rows<
             staging,
+            stage_stats,
             block_cyclic,
             bc_chunk_local,
             bc_sp,
@@ -284,6 +291,23 @@ struct KGather {
         scale_bcast_cb.push_back(gather_slabs * scale_blocks);
     }
 };
+
+// STAGE_STATS: this RISC's core index, picks and staged hits; core 0 also the staging geometry the host planned
+// (STAGE_N and STAGE_NBLOCKS come from the plan). Profiler data, so a profiler build reports them and any other build
+// drops them.
+FORCE_INLINE void report_stage_stats() {
+    const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
+    DeviceTimestampedData("STAGE_CORE", core);
+    DeviceTimestampedData("STAGE_PICKS", sparse_sdpa::StageStats::picks);
+    DeviceTimestampedData("STAGE_HITS", sparse_sdpa::StageStats::hits);
+    if (core == 0) {
+        DeviceTimestampedData("STAGE_PAGES", stage_pages);
+        DeviceTimestampedData("STAGE_CAP", staging ? stage_cap_blocks : 0u);
+        DeviceTimestampedData("STAGE_SHIFT", stage_block_shift);
+        DeviceTimestampedData("STAGE_FORCE", stage_force);
+        DeviceTimestampedData("STAGE_FREE_L1", get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_FREE_L1));
+    }
+}
 
 void kernel_main() {
     const uint32_t q_addr = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::Q_ADDRESS);
@@ -479,5 +503,8 @@ void kernel_main() {
     }
     if constexpr (staging) {
         noc_async_atomic_barrier();  // the SAMPLES / STAGED counts on core 0
+    }
+    if constexpr (stage_stats) {
+        report_stage_stats();
     }
 }
