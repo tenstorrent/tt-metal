@@ -1,0 +1,36 @@
+{
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE0]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR0]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE1]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)",
+    "dirty_destination": true
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR1]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)",
+    "dirty_destination": true
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_5_133_2-dtype=FLOAT32-layout=TILE]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  },
+  "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_m7_121_4-dtype=FLOAT32-layout=TILE]": {
+    "math_fidelity": null,
+    "tolerance": "('exact', None)"
+  }
+}
