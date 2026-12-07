@@ -1,5 +1,47 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
+## State after run 5172 (04:20 PST 12-07): the three renders run; what is left is mechanical. Read this first.
+
+- blx04 no longer renders (stopped 04:07 PST by `ttp detach --stop`: `queue1417b`, `refchain1417a`, `watch1417`). The card clip's
+  small forwards 1-4 were computed on blx04 (8 threads), forward 5 onward on yyz2-c28u08 (26 threads): say so in its row.
+- Rate row posted for yyz2-c28u08 (small forward 563 s; blx04 3,462-3,842 s). The rate rows of yyz2-c28u02 and yyz2-c31u02 are
+  due at their first full-size forward (both started 03:51:44 PST; estimate 04:35-04:45 PST): the probe wakes on the RATE row.
+  Then: post `ROWS olderos-cpu <alias>-rate`, set the box's count in bf.seen (`grep -vc " NOISE \| DONE " results.txt` there;
+  the FAILED row of 03:49 PST on yyz2-c28u02 is the 1 already counted: an earlier start, fixed in run 5157), hand the wait back.
+- Seed 44 served stays on yyz2-c28u02 (the 03:50 PST update wanted it on yyz2-c31u02 unless it already ran elsewhere): both
+  served renders started in the same second, and a swap would have thrown away forward 1 on both. Seed 42 is on yyz2-c31u02.
+- Reserve boxes (yyz2-c28u02, yyz2-c28u08): `guard1417.sh` runs on each (pid in job/guard.pid). Every 30 s it looks for a
+  process that is not ours and not weka and that holds a chip (/dev/tenstorrent*) or over 6 GB. A new one: it stops the driver
+  (TERM to its group, by the recorded pid), writes a YIELD row (the probe wakes) and job/guard.hit. At its start both lists were
+  empty (job/guard.base.txt). yyz2-c31u02 has no guard: there the rule is to stop at the next saved forward when Quad asks.
+- Export: the frames are PNG on the box. `bfenc1417.sh KEY` encodes there with the static ffmpeg 7.0.2 of imageio-ffmpeg 0.6.0
+  (in the render's own venv) at the twins' settings (libx264 veryfast crf 17 mbtree=0 yuv420p 24 fps), on cpus 3-5.
+- Watcher `bfpost1417` (detached from run 5172; log and rc in tt-project/state/runs/5172/): every 3 min, for each line of
+  bf-post.txt whose box has the DONE row: the encode on the box, the copy of mp4 and records to
+  /home/smarton/fasth3/data/t1417/bf/<KEY>/, then post1417.sh (diff video, stack, 2x crop sheet, perframe/first/dark/pub tables)
+  into /home/smarton/fasth3/data/t1417/post/<NAME>/ with DONE there (GIVEUP after 5 failed tries). The probe wakes on a NAME that
+  post.seen lacks. If the watcher has ended (bfpost.rcpath names its rc file) and lines are open, start it again from the root:
+  `ttp detach bfpost1417 --idle-ok "waits on the Beanfield renders over ssh" -- $PWD/tt-project/t1417/bfpost1417.sh`
+  and write the new rc path into bfpost.rcpath.
+- At a post/<NAME>/DONE: read pub.txt, first.txt and perframe.txt (capped), look at crops-<NAME>.png and at frames of
+  diff-<NAME>.mp4, post `ROWS olderos-cpu <recipe> s<seed>`, add NAME to post.seen, `ttp obligation progress o569`.
+  Seed 44's twin in post1417's smoke run (post/_smoke): fur detail 8/24/96 = 1.20/1.39/2.66 (as on record), flicker 5.71.
+  The served clips push the camera in: judge softness on frames 8 and 24 and keep the push-in apart.
+- q7r: serving's /home/sulphur/models/q7/q7r.safetensors has sha256
+  5aa6145ef7c4d4e611b2847f9d0c58c8a1016ccc169233fc3b91b6caaefc1c6a; the published 10Eros_Max_h3_ref2va_beta2_pruned.safetensors
+  (f2b985d2...) has the same size and other bytes. The box renders the published file: name it by its sha in the row and say
+  that serving's build differs. `bfnext1417.sh` waits on yyz2-c28u02 (pid 3980806, job/next.pid, log job/driver.out): when the
+  driver has ended with seed 44 done, and the guard runs and sees nothing, it links the file and starts the driver on the arm of
+  arms-later.txt (bf1417.sh reads arms.txt once, at its start). bf-post.txt has the cpu-q7r line with the served seed-44 clip
+  beside it: that is a start-picture clip of another file (q7a), same noise, not a twin. Look for a device clip of q7r's shape
+  before the row and rerun post1417.sh with it if there is one; else say so in the row.
+- `bfrun1417.sh <alias> <script>` copies a script of this folder to a box and runs it there (the hook refuses inline ssh
+  commands that write files). bfpush1417.sh is the first set-up copy, unchanged.
+- When a box is done and its files are back (the watcher copies them): stop driver, guard and next by their pids,
+  `rm -rf /home/smarton/fasth3-ref1417` there, `ttp machines change close` 7769 (yyz2-c28u02) / 7770 (yyz2-c28u08) /
+  7771 (yyz2-c31u02). yyz2-c31u02 first: Quad wants it back for a 12 h soak.
+- bf.deadline is 09:16 PST 12-07, a safety net: set a new one at each wake.
+
 ## State after run 5157 (03:45 PST 12-07): the renders are set up on the three Beanfield boxes. Read this first.
 
 UPDATE 03:54 PST (same run): all three renders run.
