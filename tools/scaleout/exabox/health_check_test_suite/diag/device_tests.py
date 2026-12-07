@@ -105,6 +105,7 @@ PYTESTS = {
     # descriptor (HEALTH_CHECK.md). --timeout 1200 overrides pytest.ini's
     # repo-wide 300 s pytest-timeout while still bounding a wedged standalone run.
     "fabric_all_gather_matmul_galaxy": {
+        "ip": "eth",
         "target": "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/"
         "test_all_gather_minimal_matmul_fabric2d_bh.py",
         "args": [

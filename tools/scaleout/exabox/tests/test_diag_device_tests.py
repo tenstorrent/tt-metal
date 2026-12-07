@@ -41,7 +41,7 @@ from diag.device_tests import (  # noqa: E402
     run_tests,
 )
 from diag.galaxy import format_link_end  # noqa: E402
-from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Phase  # noqa: E402
+from diag.model import FAIL, IP_ORDER, PASS, SETUP_ERROR, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS as VERDICT_ROWS, verdict_lines  # noqa: E402
 from diag_runner import overall_status  # noqa: E402
 
@@ -298,6 +298,12 @@ class TestPytestEntries(unittest.TestCase):
         for name, spec in PYTESTS.items():
             with self.subTest(name):
                 self.assertTrue((REPO_ROOT / spec["target"].split("::")[0]).is_file(), spec["target"])
+
+    def test_every_step_names_a_known_ip(self):
+        # A spec without "ip" raised KeyError when its check was recorded.
+        for name, spec in {**TESTS, **PYTESTS}.items():
+            with self.subTest(name):
+                self.assertIn(spec.get("ip"), IP_ORDER)
 
 
 # Stands in for tests/didt/didt_runner.py: FAKE_RUNNER picks what it does. It prints the run dir line and writes
