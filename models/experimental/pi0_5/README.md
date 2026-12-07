@@ -250,7 +250,7 @@ PI0_NUM_CAMERAS=2 PI05_NUM_DENOISE_STEPS=5 pytest …
 | `PI0_VLM_MLP_MINIMAL` | `1` | VLM gate/up routed through `ttnn.experimental.minimal_matmul`. |
 | `PI0_VLM_MINIMAL_CFG` | `4,8,8,1,8` | `minimal_matmul` tile config: `M,K,N,subblock_h,subblock_w`. |
 | **Checkpoint** | | |
-| `PI05_CHECKPOINT_DIR` | `/home/tt-admin/pi05_cache/pi05_libero_upstream` | Checkpoint directory (machine-specific; override in your shell rc if path differs). |
+| `PI05_CHECKPOINT_DIR` | the author's path | Checkpoint directory. Machine-specific: `export` your own **after** sourcing the env file, or it is overwritten. |
 | **NOT in env file — set explicitly per run** | | |
 | `PI05_NUM_DENOISE_STEPS` | *(unset → 10)* | Diffusion solver step count. **10 is the openpi training default.** Set to `5` for the perf-tuned path (~45 ms inference, validated 97.2% LIBERO, halves device time at <0.4% accuracy cost). |
 | `PI0_TOKENIZER_PATH` | *(no default)* | PaliGemma tokenizer path; needed only by `eval/libero_rollout.py`. |
@@ -755,9 +755,9 @@ and `PYTHONPATH`/`TT_METAL_HOME` are machine-specific. **Always start from a cle
 at PCC ~0.98 instead of ~50 ms at PCC 1.0.
 
 ```bash
-cd /home/tt-admin/sdawle/tt-metal
+cd <your tt-metal clone>
 
-export PI05_CHECKPOINT_DIR=/home/tt-admin/sdawle/tt-metal/models/experimental/pi0_5/weights/pi05_libero_upstream
+export PI05_CHECKPOINT_DIR=$HOME/pi05_cache/pi05_libero_upstream   # see 16-chip "Setup" for the conversion
 export PYTHONPATH=$PWD TT_METAL_HOME=$PWD
 
 python_env/bin/tt-smi -glx_reset                 # clean device state — do this before EVERY run
@@ -824,8 +824,11 @@ curl -L -o $PI05_BASE/tokenizer/paligemma_tokenizer.model \
 # 2. pi05 checkpoint — pick ONE:
 #    (a) lerobot/pi05_base finetuned weights (recommended for accuracy testing):
 #        https://huggingface.co/lerobot/pi05_libero_finetuned    [public]
-#    (b) openpi pi05_libero_upstream (recommended for upstream parity):
+#    (b) openpi pi05_libero_upstream (recommended for upstream parity; the 16-chip
+#        pipeline needs this one):
 #        https://huggingface.co/openpi/pi05_libero               [gated; needs HF auth]
+#        or, without HF auth, convert the public GCS original — see the 16-chip
+#        "Setup" section above; it writes config.json and assets/ for you.
 #
 #    Expected layout under <ckpt_dir>:
 #      model.safetensors                                      ~7.2 GB, bf16 weights
@@ -857,7 +860,7 @@ sudo apt install -y libosmesa6 libegl1-mesa xvfb ffmpeg
 # 5. Python deps — install LIBERO's runtime deps INTO python_env.
 #    This venv is uv-managed; use uv pip (not pip). Both tt-metal-cache and
 #    uv-cache must be redirected because $HOME/.cache may be a dangling symlink
-#    on shared hosts (see [[reference_libero_config]] memory).
+#    on shared hosts.
 #    DO NOT pass 'numpy<2' or similar version pins — they would downgrade
 #    tt-metal's numpy 1.26 and break ttnn imports.
 #    robosuite 1.4.0 is REQUIRED (newer 1.5.x moved single_arm_env and breaks
@@ -892,30 +895,33 @@ print('libero env import: ok')
 
 ### Running a rollout
 
+Run from the root of your tt-metal clone, with `$PI05_BASE` from the setup above. The env file
+sets `PI05_CHECKPOINT_DIR` to the author's machine, so export yours **after** sourcing it.
+
 ```bash
-cd /home/tt-admin/sdawle/pi0/tt-metal
+export TT_METAL_HOME=$PWD
+source _bench_runs/pi05_production.env                          # perf flags
+export PI05_CHECKPOINT_DIR=$HOME/pi05_cache/pi05_libero_upstream   # yours, after the source
 
-# All 15 perf flags + PI05_CHECKPOINT_DIR come from one source of truth.
-source _bench_runs/pi05_production.env
+LIBERO_ENV="PI0_TOKENIZER_PATH=$PI05_BASE/tokenizer/paligemma_tokenizer.model \
+  LIBERO_REPO_PATH=$PI05_BASE/libero_repo MUJOCO_GL=osmesa \
+  TT_METAL_CACHE=$PWD/.tt_metal_cache PYTHONPATH=$PWD:$PI05_BASE/libero_repo"
+ROLL="models/experimental/pi0_5/eval/libero_rollout.py --checkpoint $PI05_CHECKPOINT_DIR \
+  --action-horizon 10 --state-in-prompt false --steps-sweep 5 --replan-steps 5 \
+  --suites libero_spatial libero_object libero_goal libero_10 --task-range 0 9"
 
-PI0_TOKENIZER_PATH=$PI05_BASE/tokenizer/paligemma_tokenizer.model \
-LIBERO_REPO_PATH=$PI05_BASE/libero_repo \
-MUJOCO_GL=osmesa \
-TT_METAL_CACHE=$PWD/.tt_metal_cache \
-TT_METAL_HOME=$PWD \
-PYTHONPATH=$PWD:$PI05_BASE/libero_repo \
-python_env/bin/python -u models/experimental/pi0_5/eval/libero_rollout.py \
-  --checkpoint $PI05_CHECKPOINT_DIR \
-  --suites libero_spatial libero_object libero_goal libero_10 \
-  --task-range 0 9 \
-  --num-episodes 1 \
-  --steps-sweep 10 \
-  --backend ttnn \
-  --action-horizon 10 \
-  --state-in-prompt false \
-  --replan-steps 5 \
-  --video-dir $PI05_BASE/libero_videos --video-fps 20
+# 16-chip pipeline (rows 0-1 of the Galaxy; chips are picked automatically, do not set
+# TT_VISIBLE_DEVICES). Start from a clean `tt-smi -glx_reset`.
+env $LIBERO_ENV python_env/bin/python -u $ROLL --backend ttnn_16_decode --num-episodes 1    # 40 episodes
+env $LIBERO_ENV python_env/bin/python -u $ROLL --backend ttnn_16_decode --num-episodes 10   # 400 episodes
+
+# single chip, same checkpoint (pin one chip that the 16-chip run is not using)
+env $LIBERO_ENV TT_VISIBLE_DEVICES=<chip> python_env/bin/python -u $ROLL --backend ttnn --num-episodes 10
 ```
+
+Add `--video-dir $PI05_BASE/libero_videos --video-fps 20` for per-episode mp4s. The
+`ttnn_16_decode` rollout path is not traced yet (~200 ms/chunk at 5 steps); the single-chip
+`ttnn` backend replays a trace (~50 ms/chunk).
 
 Required env vars NOT in `pi05_production.env` (machine/task-specific):
 - `PI0_TOKENIZER_PATH` — PaliGemma SentencePiece model file.
@@ -926,8 +932,8 @@ Required env vars NOT in `pi05_production.env` (machine/task-specific):
 CLI flag notes:
 - `--state-in-prompt false --action-horizon 10` — correct for the **upstream
   openpi pi05_libero** checkpoint. Use `true / 50` for the lerobot finetune.
-- `--steps-sweep 10` runs at the openpi training default (10 denoise steps).
-  Use `--steps-sweep 5` for the perf-tuned path (~half the device time).
+- `--steps-sweep 5` is the perf-tuned path the env file targets. `--steps-sweep 10` runs at
+  the openpi training default (10 denoise steps, ~2x the denoise time).
 
 ### CLI flags
 
@@ -1181,7 +1187,7 @@ env step cap.
 - KV cache remains `bfloat16` intentionally; it is read on every expert step and the precision was preserved as a hot-path concession.
 - `fp32_dest_acc_en` is `True` for SigLIP / SDPA and `False` for Gemma matmuls + sharded LN. The sharded LN needs the DST budget for the 8×2 sharding.
 - Only the **SigLIP** biases were flipped to `bfloat8_b` in `df531eeb9d6`; PaliGemma / Gemma biases (`ttnn_paligemma.py:230/310/592/636`) remain `bfloat16`.
-- More bf8 is not strictly better — see the LIBERO regression discussion in `[[pi0_5 accuracy levers]]`. Always re-run a LIBERO sweep before committing dtype flips, not just PCC.
+- More bf8 is not strictly better. Always re-run a LIBERO sweep before committing dtype flips, not just PCC.
 
 ---
 
