@@ -113,32 +113,32 @@ enum class SemaphoreCondition : std::uint8_t
 
 inline constexpr StallTarget operator|(const StallTarget lhs, const StallTarget rhs)
 {
-    return static_cast<StallTarget>(static_cast<std::uint16_t>(lhs) | static_cast<std::uint16_t>(rhs));
+    return static_cast<StallTarget>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
 }
 
 inline constexpr StallTarget operator&(const StallTarget lhs, const StallTarget rhs)
 {
-    return static_cast<StallTarget>(static_cast<std::uint16_t>(lhs) & static_cast<std::uint16_t>(rhs));
+    return static_cast<StallTarget>(hal::to_underlying(lhs) & hal::to_underlying(rhs));
 }
 
 inline constexpr StallCondition operator|(const StallCondition lhs, const StallCondition rhs)
 {
-    return static_cast<StallCondition>(static_cast<std::uint16_t>(lhs) | static_cast<std::uint16_t>(rhs));
+    return static_cast<StallCondition>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
 }
 
 inline constexpr StallCondition operator&(const StallCondition lhs, const StallCondition rhs)
 {
-    return static_cast<StallCondition>(static_cast<std::uint16_t>(lhs) & static_cast<std::uint16_t>(rhs));
+    return static_cast<StallCondition>(hal::to_underlying(lhs) & hal::to_underlying(rhs));
 }
 
 inline constexpr SemaphoreCondition operator|(const SemaphoreCondition lhs, const SemaphoreCondition rhs)
 {
-    return static_cast<SemaphoreCondition>(static_cast<std::uint8_t>(lhs) | static_cast<std::uint8_t>(rhs));
+    return static_cast<SemaphoreCondition>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
 }
 
 inline constexpr SemaphoreCondition operator&(const SemaphoreCondition lhs, const SemaphoreCondition rhs)
 {
-    return static_cast<SemaphoreCondition>(static_cast<std::uint8_t>(lhs) & static_cast<std::uint8_t>(rhs));
+    return static_cast<SemaphoreCondition>(hal::to_underlying(lhs) & hal::to_underlying(rhs));
 }
 
 namespace detail

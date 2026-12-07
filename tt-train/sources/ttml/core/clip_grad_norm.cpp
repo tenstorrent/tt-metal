@@ -19,6 +19,7 @@
 #include "core/parameter_dtype.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "serialization/serializable.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -110,14 +111,14 @@ void for_each_launch(const std::vector<ttnn::Tensor>& grads, Launch&& launch) {
     }
 }
 
-// Sum[|g|^p] over every element of every gradient on each device, as a [1, 1, 1, 1] tensor.
+// Sum[|g|^p] over every element of every gradient on each device, as a [1, 1, 1, 1] fp32 tensor.
 ttnn::Tensor pow_sum(
     const std::vector<ttnn::Tensor>& grads, float p, const ttnn::DeviceComputeKernelConfig& compute_config) {
     const auto& reference = grads.front();
-    // One tile per gradient, each holding that gradient's sum.
+    // One fp32 tile per gradient, each holding that gradient's sum, so the sums are added up without rounding to bf16.
     auto per_grad = ttnn::empty(
         ttnn::Shape({static_cast<uint32_t>(grads.size()), 1U, 1U, 1U}),
-        reference.dtype(),
+        ttnn::DataType::FLOAT32,
         ttnn::Layout::TILE,
         reference.device(),
         reference.memory_config());
@@ -142,8 +143,8 @@ autograd::TensorPtr clip_grad_norm(
         throw std::logic_error("clip_grad_norm: no gradients to clip");
     }
 
-    // step1/step3 currently ignore this (their factories build a default compute config) and accumulate
-    // Sum[|g|^p] in bf16, so the norm is underestimated for gradients of more than ~1k tiles per device (#63505).
+    // With fp32 dest accumulation step1 adds each gradient's Sum[|g|^p] in fp32. The sums, the norm and the
+    // coefficient stay in fp32.
     const auto compute_config = ComputeKernelConfig::precise();
 
     // A gradient's pieces along its sharded axes add up to its sum; along the other axes each device holds a copy that
@@ -175,14 +176,16 @@ autograd::TensorPtr clip_grad_norm(
         }
     }
 
-    // clip_coef = min(max_norm / (total_norm + 1e-6), 1), as in moreh_clip_grad_norm.
-    const auto clip_coef = ttnn::minimum(ttnn::div(max_norm, ttnn::add(total_norm, 1e-6F)), 1.0F);
-
     // All gradients share one coefficient, so step3 launches over them together.
     std::vector<ttnn::Tensor> all_grads;
     for (const auto& [_, grads] : groups) {
         all_grads.insert(all_grads.end(), grads.begin(), grads.end());
     }
+
+    // clip_coef = min(max_norm / (total_norm + 1e-6), 1), as in moreh_clip_grad_norm. step3 takes it in the gradients'
+    // dtype.
+    const auto clip_coef = ttnn::typecast(
+        ttnn::minimum(ttnn::div(max_norm, ttnn::add(total_norm, 1e-6F)), 1.0F), all_grads.front().dtype());
     for_each_launch(all_grads, [&](const std::vector<ttnn::Tensor>& launch_grads, uint32_t /* offset */) {
         ttnn::prim::moreh_clip_grad_norm_step3(launch_grads, clip_coef, std::nullopt, compute_config);
     });

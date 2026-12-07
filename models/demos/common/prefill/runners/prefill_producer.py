@@ -22,7 +22,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
-from models.demos.common.prefill.media_stub import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
     SHUTDOWN_WORD,
     MediaRef,

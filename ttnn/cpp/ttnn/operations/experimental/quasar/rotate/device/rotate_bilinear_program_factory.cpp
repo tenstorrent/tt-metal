@@ -173,7 +173,8 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::BilinearProgramF
     // Quasar: the fused tilize + reduce (unpack_tilizeA_B / reduce_tile_math) takes its tile shape from the DFB
     // metadata and needs a full 32x32 (4-face) SrcA tile and a single 1x16 face for the SrcB weights, as in the
     // Quasar pool copy. The reader writes only the first REDUCTION_SIZE rows of each input page; the remaining
-    // rows were zeroed by the reader at start and are never written, so summing them adds nothing.
+    // rows were zeroed by the reader at start and are never written, so summing them adds nothing. Likewise the
+    // reader writes only the first REDUCTION_SIZE weights of each scalar row and zeroes the rest at start.
     const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
     const tt::tt_metal::Tile input_tile =
         is_quasar ? tt::tt_metal::Tile() : tile_for_face_geometry(input_face_r_dim, input_num_faces);

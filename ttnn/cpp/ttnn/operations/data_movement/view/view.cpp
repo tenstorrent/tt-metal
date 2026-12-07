@@ -43,7 +43,8 @@ ttnn::Tensor view(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
         tensor_shape_second_last_dim,
         shape_second_last_dim);
     // Perform the View
-    return operations::data_movement::PerformView(tensor, shape, shape, tile_first_dim, tile_second_dim);
+    return operations::data_movement::PerformView(
+        tensor, shape, shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
 }
 
 ttnn::Tensor view(const ttnn::Tensor& tensor, ttsl::Span<const int32_t> shape_vector) {

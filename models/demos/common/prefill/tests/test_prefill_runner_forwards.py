@@ -155,25 +155,29 @@ def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_for
     return runtime, forwards, raws, record, acks
 
 
-@pytest.mark.parametrize("forward_chunks", [1, F])
-def test_first_rank_decodes_media_refs_and_acks_only_the_chunks(monkeypatch, forward_chunks):
-    """The request loop decodes each forward's refs from its H2D metadata bytes and passes them to prefill_forward, or
-    to prefill_chunk at one chunk per forward. The D2H ack holds only the forward's chunk records, in one record built
-    on the first forward and refilled after."""
+def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
+    """At one chunk per forward the request loop decodes each forward's refs from its H2D metadata bytes and passes
+    them to prefill_chunk with the chunk's 12 B D2H ack record, built on the first forward and refilled after."""
+    runtime, forwards, _, record, acks = _run_media_loop(
+        monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object()
+    )
+    assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
+    assert acks == [forward_metadata_words(chunks, 1) for chunks in forwards]
+    assert all(len(words) == 3 for words in acks)
+
+
+@pytest.mark.parametrize(
+    "forward_chunks, d2h_service",
+    [(F, None), (F, object()), (1, None)],
+    ids=["packed_host_acks", "packed_d2h_acks", "one_chunk_host_acks"],
+)
+def test_first_rank_with_media_passes_the_received_metadata(monkeypatch, forward_chunks, d2h_service):
+    """Unless one chunk per forward is acked over D2H, the runtime gets each forward's refs with the metadata it
+    received, and no ack record is built: a packed forward builds its per-chunk acks itself."""
     sources = FORWARDS[:2] if forward_chunks > 1 else [FORWARDS[0][:1], FORWARDS[1]]
-    runtime, forwards, _, record, acks = _run_media_loop(monkeypatch, forward_chunks, sources, d2h_service=object())
+    runtime, _, raws, _, acks = _run_media_loop(monkeypatch, forward_chunks, sources, d2h_service=d2h_service)
     entry = "prefill_forward" if forward_chunks > 1 else "prefill_chunk"
-    assert runtime.calls == [(entry, MEDIA_REFS[0], record), (entry, MEDIA_REFS[1], record)]
-    # One chunk per forward acks a single 12 B chunk record.
-    assert acks == [forward_metadata_words(chunks, forward_chunks) for chunks in forwards]
-    assert forward_chunks > 1 or all(len(words) == 3 for words in acks)
-
-
-def test_host_callback_acks_still_pass_media_refs(monkeypatch):
-    """Without a D2H ack service the runtime still gets each forward's refs, with the metadata it received; no ack
-    record is built."""
-    runtime, _, raws, _, acks = _run_media_loop(monkeypatch, F, FORWARDS[:2])
-    assert runtime.calls == [("prefill_forward", MEDIA_REFS[k], raws[k]) for k in range(2)]
+    assert runtime.calls == [(entry, MEDIA_REFS[k], raws[k]) for k in range(2)]
     assert acks == []
 
 
@@ -659,3 +663,49 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 1, 0, 0)},
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 0, 0, 0)},
     ]
+
+
+def _failing_release():
+    raise RuntimeError("release failed")
+
+
+def test_a_failed_serve_still_releases_the_trace_and_logs_a_failed_release(monkeypatch, expect_error):
+    logged = []
+    monkeypatch.setattr(runner, "logger", SimpleNamespace(exception=logged.append))
+
+    def serve(*args):
+        raise RuntimeError("serve failed")
+
+    monkeypatch.setattr(runner, "_serve_request", serve)
+    with expect_error(RuntimeError, "serve failed"):
+        runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+    assert logged == ["[prefill] release_trace after a failed serve"]
+
+
+def test_a_served_runtime_releases_the_trace_it_has_after_serving(monkeypatch):
+    released = []
+
+    def serve(runtime, *args):
+        runtime.release_trace = lambda: released.append(True)
+
+    monkeypatch.setattr(runner, "_serve_request", serve)
+    runner._serve_then_release(SimpleNamespace(), None, None, None, None, 0, True)
+    assert released == [True]
+
+
+def test_a_failed_release_after_a_served_runtime_raises(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "_serve_request", lambda *args: None)
+    with expect_error(RuntimeError, "release failed"):
+        runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+
+
+def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 8)
+    rank0 = []
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
+    runner._assert_ranks_agree_on_config(0, 2)
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
+    with expect_error(RuntimeError, "DIFFERENT prefill configs"):
+        runner._assert_ranks_agree_on_config(1, 2)

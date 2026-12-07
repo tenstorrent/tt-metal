@@ -178,6 +178,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/sfpu_binary_bcast_pack.h
     inc/api/compute/experimental/sdpa_weighted_reduce.h
     inc/api/compute/experimental/semaphore_compute_impl.h
+    inc/api/compute/experimental/sfpu.h
     inc/api/compute/experimental/sinkhorn.h
     inc/api/compute/experimental/softmax_k.h
     inc/api/compute/experimental/sum_reduce_scalar.h
@@ -260,14 +261,21 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/fabric_edm_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
+    inc/internal/profiler/capture_hold_back.hpp
     inc/internal/profiler/event_metadata.hpp
     inc/internal/profiler/fabric_event_profiler.hpp
     inc/internal/profiler/kernel_profiler_streaming.hpp
+    inc/internal/profiler/noc_counters.hpp
     inc/internal/profiler/noc_debugging_metadata.hpp
     inc/internal/profiler/noc_debugging_profiler.hpp
     inc/internal/profiler/noc_event_profiler.hpp
     inc/internal/profiler/perf_counters.hpp
+    inc/internal/profiler/riscv_pmc.hpp
+    inc/internal/profiler/router_counters.hpp
     inc/internal/profiler/synchronization_event_profiler.hpp
+    inc/internal/profiler/tile_counter_markers.hpp
+    inc/internal/profiler/tile_counters.hpp
+    inc/internal/profiler/ts_data_marker.hpp
     inc/internal/atomic_rwptr.h
     inc/internal/bit_utils.h
     inc/internal/circular_buffer_interface.h
@@ -276,6 +284,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/prefetcher_pipe_init.h
     inc/internal/prefetcher_pipe_dram_sender.h
     inc/internal/cross_node_dfb_interface.h
+    inc/internal/crt1.h
     inc/internal/firmware_common.h
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h
@@ -340,104 +349,6 @@ set(HW_JIT_API_HEADERS
     inc/internal/noc_zero_dram.inl
     inc/internal/tt-1xx/dataflow_buffer.inl
     inc/internal/tt-1xx/noc_zero_l1.inl
-    inc/internal/tt-2xx/dataflow_buffer.inl
-    inc/internal/tt-2xx/noc_zero_l1.inl
-    inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h
-    inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_init.h
-    inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_interface.h
-    inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_isr.h
-    inc/internal/tt-2xx/quasar/cache.h
-    inc/internal/tt-2xx/quasar/core_config.h
-    inc/internal/tt-2xx/quasar/dev_mem_map.h
-    inc/internal/tt-2xx/quasar/device_print_mem.h
-    inc/internal/tt-2xx/quasar/eth_chan_noc_mapping.h
-    inc/internal/tt-2xx/quasar/eth_fw_api.h
-    inc/internal/tt-2xx/quasar/eth_l1_address_map.h
-    inc/internal/tt-2xx/quasar/noc/att/att.h
-    inc/internal/tt-2xx/quasar/noc/att/att_address.h
-    inc/internal/tt-2xx/quasar/noc/att/att_config.h
-    inc/internal/tt-2xx/quasar/noc/att/noc_address_backend_att.h
-    inc/internal/tt-2xx/quasar/noc/att/configs/grendel_qsr1_att_config.h
-    inc/internal/tt-2xx/quasar/noc/att/configs/horizon_2x3_att_config.h
-    inc/internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h
-    inc/internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h
-    inc/internal/tt-2xx/quasar/noc/att/temporary_programming/att_program.h
-    inc/internal/tt-2xx/quasar/noc/att/temporary_programming/att_program_data.h
-    inc/internal/tt-2xx/quasar/noc/att/temporary_programming/att_program_types.h
-    inc/internal/tt-2xx/quasar/noc/att/temporary_programming/grendel_qsr1_att_data.h
-    inc/internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_aether_2x3_att_data.h
-    inc/internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_aether_2x3_uncapped_att_data.h
-    inc/internal/tt-2xx/quasar/noc/noc.h
-    inc/internal/tt-2xx/quasar/noc/noc_overlay_parameters.h
-    inc/internal/tt-2xx/quasar/noc/noc_parameters.h
-    inc/internal/tt-2xx/quasar/noc/tt_tensix_noc_overlay_reg.h
-    inc/internal/tt-2xx/quasar/noc_address_backend.h
-    inc/internal/tt-2xx/quasar/noc_cmd_buf_common.h
-    inc/internal/tt-2xx/quasar/noc_nonblocking_api.h
-    inc/internal/tt-2xx/quasar/noc_nonblocking_api_v1.h
-    inc/internal/tt-2xx/quasar/noc_nonblocking_api_v2.h
-    inc/internal/tt-2xx/quasar/noc_nonblocking_api_v3.h
-    inc/internal/tt-2xx/quasar/semaphore_cached_pool.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/fds_registers/tt_fds_dispatch_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/fds_registers/tt_fds_tensixneo_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/overlay_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/memory_port_cacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/memory_port_noncacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_cache_controller_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_cluster_clint_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_cluster_ctrl_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_cluster_ctrl_t6_l1_csr_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_cluster_plic_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_overlay_llk_tile_counters_reg.h
-    inc/internal/tt-2xx/tt-2.0.0/meta/registers/tt_rocc_accel_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/fds_registers/tt_fds_dispatch_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/fds_registers/tt_fds_tensixneo_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/overlay_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/memory_port_cacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/memory_port_noncacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_cache_controller_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_cluster_clint_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_cluster_ctrl_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_cluster_ctrl_t6_l1_csr_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_cluster_plic_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_overlay_llk_tile_counters_reg.h
-    inc/internal/tt-2xx/tt-2.0.1/meta/registers/tt_rocc_accel_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/fds_registers/tt_fds_dispatch_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/fds_registers/tt_fds_tensixneo_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/overlay_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/memory_port_cacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/memory_port_noncacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_cache_controller_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_cluster_clint_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_cluster_ctrl_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_cluster_ctrl_t6_l1_csr_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_cluster_plic_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_overlay_llk_tile_counters_reg.h
-    inc/internal/tt-2xx/tt-2.0.2/meta/registers/tt_rocc_accel_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/fds_registers/tt_fds_dispatch_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/fds_registers/tt_fds_tensixneo_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/overlay_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/memory_port_cacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/memory_port_noncacheable_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_cache_controller_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_cluster_clint_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_cluster_ctrl_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_cluster_ctrl_t6_l1_csr_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_cluster_plic_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_overlay_llk_tile_counters_reg.h
-    inc/internal/tt-2xx/tt-2.0.3/meta/registers/tt_rocc_accel_reg.h
-    inc/internal/tt-2xx/quasar/overlay/addrgen_api.hpp
-    inc/internal/tt-2xx/quasar/overlay/addrgen_state.h
-    inc/internal/tt-2xx/quasar/overlay/cmdbuff_api.hpp
-    inc/internal/tt-2xx/quasar/overlay/overlay_addresses.h
-    inc/internal/tt-2xx/quasar/overlay/rocc_instructions.hpp
-    inc/internal/tt-2xx/quasar/overlay/xcustom_test.hpp
-    inc/internal/tt-2xx/quasar/stream_interface.h
-    inc/internal/tt-2xx/quasar/stream_io_map.h
-    inc/internal/tt-2xx/quasar/tdma_xmov.h
-    inc/internal/tt-2xx/quasar/tensor/addrgen_sequencer.h
-    inc/internal/tt-2xx/quasar/tensix.h
-    inc/internal/tt-2xx/quasar/tensix_types.h
     inc/internal/tt-1xx/noc_address_backend.h
     inc/internal/tt-1xx/risc_common.h
     inc/internal/tt-1xx/wormhole/c_tensix_core.h
