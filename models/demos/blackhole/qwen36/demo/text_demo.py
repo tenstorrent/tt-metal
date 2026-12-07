@@ -738,6 +738,7 @@ def _run_tp_generation(model, tokenizer, token_ids, max_generated_tokens, num_bl
             # top_k then top_p (vLLM order); multinomial takes unnormalized weights.
             if _top_k > 0:
                 probs[probs < torch.topk(probs, min(_top_k, probs.numel())).values[-1]] = 0
+                probs = probs / probs.sum()  # renormalize survivors before the top-p cutoff
             if _top_p < 1.0:
                 srt, idx = torch.sort(probs, descending=True)
                 remove = torch.cumsum(srt, dim=-1) > _top_p
@@ -1273,6 +1274,7 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
             # top_k then top_p (vLLM order); multinomial takes unnormalized weights.
             if _top_k > 0:
                 probs[probs < torch.topk(probs, min(_top_k, probs.numel())).values[-1]] = 0
+                probs = probs / probs.sum()  # renormalize survivors before the top-p cutoff
             if _top_p < 1.0:
                 srt, idx = torch.sort(probs, descending=True)
                 remove = torch.cumsum(srt, dim=-1) > _top_p
@@ -1348,8 +1350,12 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
     _mode = os.environ.get("QWEN36_BATCHED_DECODE_MODE", "shard")
     if _mode == "sample" and model.sampling is None:
         _mode = "host"
-    # Host temperature sampling (or any host penalty) cannot run on the device token-id paths.
-    if _host_pick or (_temp > 0 and _mode != "sample"):
+    # Device sample mode is pinned to greedy (see the SamplingParams below). Any sampling knob
+    # needs the full logit row, so keep every non-greedy run on the host per-row _pick.
+    _sampling_knobs_set = (
+        _temp > 0 or _rep_pen != 1.0 or _no_repeat != 0 or _top_k != 0 or _top_p != 1.0 or _presence > 0.0
+    )
+    if _sampling_knobs_set:
         _mode = "host"
         _host_pick = True
     if _mode == "shard":
@@ -1396,24 +1402,13 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
         from models.common.sampling.generator import SamplingParams
 
         _sbatch = model.sampling.tt_sampling.max_batch_size
-        if _temp > 0:
-            # Honour QWEN35_TEMP / TOP_K / TOP_P / PRESENCE. No seed: a seed baked into the folded
-            # trace would draw the same token every step (see _run_tp_generation).
-            _sp = SamplingParams(
-                temperature=[_temp] * _sbatch,
-                top_k=[_top_k] * _sbatch,
-                top_p=[_top_p] * _sbatch,
-                presence_penalty=[_presence] * _sbatch,
-            )
-        else:
-            _sp = SamplingParams(
-                temperature=[1.0] * _sbatch, top_k=[1] * _sbatch, top_p=[1.0] * _sbatch, seed=[0] * _sbatch
-            )
+        _greedy_params = SamplingParams(
+            temperature=[1.0] * _sbatch, top_k=[1] * _sbatch, top_p=[1.0] * _sbatch, seed=[0] * _sbatch
+        )
         model.sampling.apply_decode_state(
-            [_sp],
+            [_greedy_params],
             reload_sampling_params=True,
             reset_sampling_state=True,
-            output_tokens=torch.tensor(nxt, dtype=torch.int64).reshape(B, 1) if _presence > 0.0 else None,
         )
 
     _sharded_logits_mode = _mode in ("shard", "sample")
