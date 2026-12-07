@@ -233,13 +233,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < static_cast<std::uint32_t>(NUM_BLOCKS); ++block)
                 {
-                    // Production reconfigures the packer between blocks; PACK_RECONFIG 0 keeps the loop unchanged.
-                    if constexpr (PACK_RECONFIG == 1)
+                    // Production reconfigures the packer between blocks; PackReconfig::No keeps the loop unchanged.
+                    if constexpr (PACK_RECONFIG == PackReconfig::DataFormat)
                     {
                         _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
                             formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
                     }
-                    else if constexpr (PACK_RECONFIG == 3)
+                    else if constexpr (PACK_RECONFIG == PackReconfig::Relu)
                     {
                         _llk_pack_relu_config_(ckernel::ReluConfig::zero());
                     }
@@ -267,13 +267,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < static_cast<std::uint32_t>(NUM_BLOCKS); ++block)
                 {
                     _llk_packer_wait_for_math_done_();
-                    // Production reconfigures the packer between blocks; PACK_RECONFIG 0 keeps the loop unchanged.
-                    if constexpr (PACK_RECONFIG == 1)
+                    // Production reconfigures the packer between blocks; PackReconfig::No keeps the loop unchanged.
+                    if constexpr (PACK_RECONFIG == PackReconfig::DataFormat)
                     {
                         _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
                             formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
                     }
-                    else if constexpr (PACK_RECONFIG == 3)
+                    else if constexpr (PACK_RECONFIG == PackReconfig::Relu)
                     {
                         _llk_pack_relu_config_(ckernel::ReluConfig::zero());
                     }

@@ -315,7 +315,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (PACK_RECONFIG == 2)
+                    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
                     {
                         _llk_pack_reconfig_l1_acc_(L1_ACC);
                     }
@@ -330,7 +330,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
                     _llk_packer_wait_for_math_done_();
-                    if constexpr (PACK_RECONFIG == 2)
+                    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
                     {
                         _llk_pack_reconfig_l1_acc_(L1_ACC);
                     }

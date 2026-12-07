@@ -507,10 +507,6 @@ class PackReconfig(Enum):
     L1Acc = "L1Acc"
     Relu = "Relu"
 
-    @property
-    def cpp_enum_value(self):
-        return str(list(PackReconfig).index(self))
-
 
 class PackerReluType(Enum):
     """

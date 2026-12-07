@@ -2421,12 +2421,16 @@ class RELU_TYPE(TemplateParameter):
 
 @dataclass
 class PACK_RECONFIG(TemplateParameter):
-    """Packer reconfiguration done before every block: 0 none, 1 data format, 2 L1 accumulation, 3 relu."""
+    """Packer reconfiguration done before every block (the C++ ``PackReconfig`` mirrors the Python enum)."""
 
     pack_reconfig: PackReconfig = PackReconfig.No
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr int PACK_RECONFIG = {self.pack_reconfig.cpp_enum_value};"
+        members = ", ".join(member.name for member in PackReconfig)
+        return (
+            f"enum class PackReconfig {{ {members} }};\n"
+            f"constexpr PackReconfig PACK_RECONFIG = PackReconfig::{self.pack_reconfig.name};"
+        )
 
 
 @dataclass
