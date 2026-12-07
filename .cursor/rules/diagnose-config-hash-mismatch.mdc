@@ -26,7 +26,7 @@ The four components:
 | Component | Source | What it contains |
 |-----------|--------|------------------|
 | `operation` | `op_name` | e.g. `"ttnn.concat"` |
-| `arguments` | Raw `op_args` dict | All tensor args (`arg0`, `arg1`, …) with `original_shape`, `original_dtype`, `layout`, `storage_type`, `memory_config` (including `hash`), `tensor_placement`; all named kwargs (`dim`, `num_links`, etc.) |
+| `arguments` | `op_args` after `_normalize_for_hash` | All tensor args (`arg0`, `arg1`, …) with `original_shape`, `original_dtype`, `layout`, `storage_type`, `memory_config` (including `hash`), `tensor_placement`; all named kwargs (`dim`, `num_links`, etc.) |
 | `hardware` | `machine_info` | Tuple: `(board_type, device_series, card_count)` |
 | `mesh` | `machine_info.tensor_placements[0]` | `{mesh_shape, placement_type, shard_dim}` or `None` if no top-level `tensor_placements` |
 
@@ -149,15 +149,11 @@ Matched configs analyzed: N
     MATCH ✓
 
   Component: arguments
-    DIFF at arguments.arg0[0].memory_config.hash:
-      Model: 46082544174525093
-      Sweep: 12345678901234567
-      Category: 1 (memory_config.hash — excluded from the hash; stale stored hash, recompute)
-
-    DIFF at arguments.arg0[0].memory_config.shard_spec:
-      Model: "None" (string)
-      Sweep: null (JSON null)
-      Category: 2 (shard_spec serialization — normalized before hashing; stale stored hash, recompute)
+    Normalized hash inputs: MATCH ✓
+    Raw-value differences removed by _normalize_for_hash (informational):
+      arguments.arg0[0].memory_config.hash: 46082544174525093 vs 12345678901234567 (Category 1)
+      arguments.arg0[0].memory_config.shard_spec: "None" (string) vs null (JSON null) (Category 2)
+    Stored config_hash differs although normalized inputs match: stale stored hash
 
   Root causes: Category 1, Category 2
   Fixable in sweep module: No (recompute the stored hashes)
@@ -177,14 +173,14 @@ Root cause breakdown:
   ...
 
 Actionable in sweep module: Z pairs (Categories 3, 6, 7)
-Requires tracer fix: X pairs (Categories 1, 2)
+Requires stored-hash recomputation: X pairs (Categories 1, 2)
 Environment-dependent: W pairs (Categories 4, 5)
 ```
 
 ## Important Notes
 
 - Use the config_id mapping from `validate-sweep-trace.mdc` to pair model and sweep configs. Only analyze matched pairs.
-- The `arguments` comparison must be done on **raw** values (not normalized). This is the opposite of `validate-sweep-trace.mdc` which strips ignored keys.
-- `memory_config.hash` is almost always different and is the most common reason for hash mismatch. If this is the ONLY difference, note that the configs are functionally identical and the mismatch is expected until the tracer is updated.
+- Compare `arguments` after `_normalize_for_hash`, not after validation's ignored-key filtering in `validate-sweep-trace.mdc`. Raw-value differences that normalization removes (Categories 1, 2) can be listed for information, but they do not change `config_hash`.
+- If the normalized hash inputs match but the stored hashes differ, the stored hashes are stale: run `model_tracer/config_hash_preflight.py <trace.json>` to identify them and recompute them with `recompute_config_hashes(<trace.json>)`.
 - When multiple categories apply to a single pair, list all of them.
 - `json.dumps(obj, sort_keys=True)` is deterministic for the same Python object, so any byte-level difference in the serialized form means the input objects differ structurally.
