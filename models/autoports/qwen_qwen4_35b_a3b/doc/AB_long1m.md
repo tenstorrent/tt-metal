@@ -136,3 +136,23 @@ A fused gather (paged rows -> tiled K / V in one kernel) bounds the gather at ~2
   - 223038 prompt tokens, TTFT 81.9 s (0.367 ms/token; before: 96.3 s for 214231, 0.450 ms/token);
   - decode 61.4 tok/s, needle found;
   - DRAM peak 33.492 GB (unchanged).
+
+## Served 1M (l1m_serve1m, 2026-12-07 18:37-19:20Z, wt/c1m 4d50adf2759, serve_logs/l1m_serve1m_20261207T183736)
+
+Config:
+- env: QWEN4_PLE_FMT=bfp8 QSA_PF_KV_LATE=1 QSA_PF_SDPA_PRESCALE=1 QWEN4_KV_POOL_TOKENS=1052672 (pinned);
+- flags: --max-model-len 1048576 --max-num-seqs 1 --max-num-batched-tokens 8192.
+
+Two warm-up OOMs came before this run:
+- The dense K/V was live during the selection. Fixed by QSA_PF_KV_LATE (gather after the selection, scores freed).
+- ttnn SDPA copies the mask (multiply by 1/scale, 1.13 GB at 1M). Fixed by QSA_PF_SDPA_PRESCALE: q * 1/16 and scale 1.
+  The SDPA output is bitwise equal at 32K / 262K / 100003.
+
+Results:
+- Healthy 13 min after start.
+- DRAM peak 33.619 of 33.910 GB (headroom 0.27 GB, under the planner's 0.5 GB margin, so pin the pool) -> entry
+  "1@1048576/ple_bfp8".
+- Needle: 1,033,497 prompt tokens, TTFT 1701 s (28.3 min), decode 77.7 tok/s, pass phrase found.
+- Short request (817-token prompt, 768 out) after the needle: TTFT 1.22 s, decode 112 tok/s.
+  Before the needle it ran with min_tokens=600: 19 tok/s, because an active min_tokens logits processor takes the
+  host-logits path.

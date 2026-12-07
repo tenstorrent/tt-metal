@@ -40,6 +40,21 @@
   "tag": "prefill",
   "total_bytes": 33910295552
  },
+ "1@1048576/ple_bfp8": {
+  "kv_bytes_per_token": 10880,
+  "max_model_len": 1048576,
+  "min_free_bytes": 291559424,
+  "min_largest_free_bytes": 268851200,
+  "num_vblocks": 1036,
+  "peak_alloc_bytes": 33618736128,
+  "pool_tokens": 1052672,
+  "samples": 756442,
+  "source": "l1m_serve1m_20261207T1837",
+  "steady_bytes": 30519915520,
+  "tag": "prefill",
+  "total_bytes": 33910295552,
+  "variant": "ple_bfp8"
+ },
  "8": {
   "kv_bytes_per_token": 10880,
   "min_free_bytes": 1424400384,
