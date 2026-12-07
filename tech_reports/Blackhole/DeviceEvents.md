@@ -38,12 +38,25 @@ These values are shared with ARC firmware and change only together with it.
 | Item | Layout |
 |---|---|
 | Event type | 16 bits. `0x0000`–`0x0FFF` ARC, `0x1000`–`0x1FFF` tt-metal, `0x2000`–`0x7FFF` spare, `0x8000`–`0xFFFF` KMD (`0x8000` = ARC lost events). ARC forwards a tile record's type unchanged. |
-| Event source | 16 bits. Kind in bits 15:12 (1 = tile), then the tile's **translated** y in 11:6 and x in 5:0. ARC converts the message's NOC0 x, y to translated coordinates; KMD and UMD pass the source on unchanged. |
+| Event source | 16 bits. Kind of sender in bits 15:12, the sender within that kind in 11:0 (see below). For a tile, the tile's **translated** y in 11:6 and x in 5:0. ARC converts the message's NOC0 x, y to translated coordinates; KMD and UMD pass the source on unchanged. |
 | Tile record | The first 24 bytes, which ARC reads: magic `0x54455654` ("TEVT"), type in the low half of word 1, cause, 3 data words. A record can be longer; the host reads the rest from L1. 512-byte aligned and below 128 KB. |
 | PMM message | **NOC0 (physical)** x in 31:26 and y in 25:20, flag0 at bit 12, record address >> 9 in bits 7:0. The core reads its NOC0 x, y from `NOC_NODE_ID` on NOC0. Its translated coordinates would name another tile's word (Tensix past a harvested column) or fall outside the 17 x 12 grid and be dropped (Ethernet, DRAM). Build it with `arc_pmm_record_message()`, which sets nothing else. |
 
 A tile has one PMM mailbox word, shared by all its RISCs, so it can have one record in flight: a second message replaces
 the first until ARC takes it.
+
+Source kinds, as ARC firmware defines them:
+
+| Kind | Sender | Bits 11:0 | Raised by |
+|---|---|---|---|
+| 0 | None | 0 | KMD's own events |
+| 1 | Tile: Tensix, ERISC, DRISC | translated `x \| y << 6` | ARC, for each tile record |
+| 2 | ARC, about ARC or the whole chip | 0 | nothing yet |
+| 3 | GDDR controller | instance, 0-7 | nothing yet |
+| 4-15 | Reserved | | |
+
+ARC's test command copies the source from the host's request, so a test event can carry any value. tt-metal defines only
+the tile kind; the halt listener decodes x, y only for a tile source.
 
 ## Host side
 
