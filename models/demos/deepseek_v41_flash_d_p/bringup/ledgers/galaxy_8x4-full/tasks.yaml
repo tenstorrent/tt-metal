@@ -2421,3 +2421,34 @@ tasks:
       the ladder (owner: steady = back to back only) if it costs time; keep b2b steady. Fresh positions and slots every timed
       chunk; 0 program builds after warm-up. Test code only, no model change. The gate is the full ladder of the current head
       with these columns (it is the measurement: do not run anything else on the device).'
+- id: HW.3
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - IL.1
+  title: 'The remaining host stalls: MMIO back-pressure on fetch_queue_write (slow L2 / L8 / L14 calls 3.2-4.5 ms) and the engram upload holding the mesh
+    api mutex: mechanism, then a fix within the rules (investigation first)'
+  brief:
+    prior_work: 'results/HW.2_report.md (sections 1-4: after uclamp the windows that remain are MMIO store stalls in tt::umd::write32_to_device <- SystemMemoryManager::fetch_queue_write,
+      57 % of slow calls coincide with the device pulling an engram upload (53 MB a chunk), the rest unexplained; the upload holds MeshDeviceImpl::api_mutex_
+      for the whole per-chip write), results/UC.1_report.md, tests/perf/test_hw2_stall.py, hw2_sampler.c'
+    details: 'Owner: the ladder must be stable; the stalls are the cause. HW.2 left two mechanisms. (1) MMIO back-pressure: a posted 32-bit store to the
+      prefetcher''s fetch queue stalls 0.25-2 ms when the chips'' PCIe inbound path is busy. Find what keeps it busy in the slow L2 / L8 / L14 calls: the
+      engram upload''s DMA (53 MB a chunk pulled from host memory) and anything else (other H2D writes, the KV manager''s data mover, D2H acks, the ids
+      read), with device-side and host-side timestamps on one clock; say which transfer overlaps each slow store. Then candidates within the rules (no engram
+      upload via H2D stream / DRISC; serving never rebuilds; tt-d-gen contract unchanged; do not touch the MoE): schedule the engram upload where the dispatch
+      is not issuing (e.g. right after a layer''s launches are queued, or split into smaller pieces between layers), or reduce its bytes. (2) The upload
+      holding the mesh api mutex during L0''s dispatch (0.5-0.9 ms a run): a narrower lock or moving the upload''s enqueue. Prototype the most promising
+      in the probe and measure on vs off interleaved (>= 21 rounds; stall rate, walls, device layer waits). Use HOST_UCLAMP on (shipped). Report results/HW.3_report.md;
+      the shipped change becomes its own perf task.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.3_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
