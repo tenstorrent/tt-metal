@@ -18,6 +18,7 @@ from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
     MathOperation,
+    PerfRunType,
     UnpackerEngine,
     format_dict,
 )
@@ -162,7 +163,14 @@ def _run_sfpu_binop_scalar_quasar(
     mathop: MathOperation,
     scalar,
     input_dimensions=(32, 32),
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
 ):
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
     torch.manual_seed(0)
     formats = variant.formats
     is_int32 = mathop in _INT32_OPS
@@ -208,7 +216,7 @@ def _run_sfpu_binop_scalar_quasar(
             NUM_FACES(MAX_NUM_FACES),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(1),
+            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -227,9 +235,15 @@ def _run_sfpu_binop_scalar_quasar(
         "dest_acc": variant.dest_acc,
     }
     configuration = create_test_or_perf_config(
-        is_perf=False, run_types=None, test_config_kwargs=test_config_kwargs
+        is_perf=is_perf,
+        run_types=run_types if is_perf else None,
+        test_config_kwargs=test_config_kwargs,
     )
     variant.apply_formats(configuration.formats_config)
+
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
