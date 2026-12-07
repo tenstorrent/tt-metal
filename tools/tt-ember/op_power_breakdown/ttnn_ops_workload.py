@@ -49,7 +49,7 @@ from pathlib import Path
 
 # common.py lives one directory up.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from common import legacy_mode  # noqa: E402
+from common import legacy_mode, tt_metal_env_enabled  # noqa: E402
 
 if not os.environ.get("TT_METAL_HOME"):
     sys.stderr.write(
@@ -237,15 +237,26 @@ def emit_summary_rows(rows):
     print("Test Passed")
 
 
+# What tt-metal raises when an op's buffers do not fit: the allocator (bank_manager.cpp,
+# free_list_opt.cpp) and the L1 circular/dataflow-buffer checks (program.cpp, dataflow_buffer.cpp).
+DOES_NOT_FIT_MESSAGES = (
+    "Out of Memory:",
+    "beyond max L1 size",
+    "clash with L1 buffers",
+)
+
+
 def is_out_of_memory(e: Exception) -> bool:
-    text = str(e).lower()
-    return "memory" in text or "alloc" in text
+    """Whether e says the op's buffers did not fit. Only the message is checked, not the backtrace
+    tt-metal appends (its frames name MemoryConfig and std::allocator, so any error would match)."""
+    message = str(e).split("backtrace:", 1)[0]
+    return any(m in message for m in DOES_NOT_FIT_MESSAGES)
 
 
 def refuse_profiler():
     # The device profiler adds work to every kernel, and auto.py would hand its CSV to the parser,
     # which expects long_matmul's markers. probe_op_core_grids.py is the profiler pass.
-    if os.environ.get("TT_METAL_DEVICE_PROFILER", "0") not in ("", "0"):
+    if tt_metal_env_enabled("TT_METAL_DEVICE_PROFILER"):
         raise SystemExit("Unset TT_METAL_DEVICE_PROFILER for power runs; probe_op_core_grids.py is the profiler pass.")
 
 

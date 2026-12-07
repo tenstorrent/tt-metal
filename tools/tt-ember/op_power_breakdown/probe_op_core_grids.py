@@ -97,6 +97,13 @@ def main():
     try:
         factories = wl.make_factories(device, args.seq, args.hidden, args.ffn, args.heads, legacy)
         batches = [int(b) for b in args.batches.split(",")] if args.batches else []
+        # One batch per op, in this mode's op order: a list written for the other mode would put
+        # every batch from matmul_ffn_gate on on the wrong op.
+        if batches and len(batches) != len(factories):
+            raise SystemExit(
+                f"--batches has {len(batches)} entries, but LONG_MATMUL_MODE={'legacy' if legacy else 'updated'} "
+                f"runs {len(factories)} ops; give one batch per op, from the run's # OP lines."
+            )
         seen_before = 0
 
         for idx, (name, factory) in enumerate(factories, start=1):

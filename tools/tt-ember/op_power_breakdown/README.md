@@ -155,7 +155,7 @@ the published figures used); it defaults to `$LONG_MATMUL_MODE`.
 
 ## 3. Wormhole n150 notes
 
-The workload adapts itself, but two differences matter.
+The workload adapts itself, but these differences matter.
 
 **Less DRAM.** n150 has 12 GB against p100a's 28 GB. Batch sizes are chosen at runtime and the
 script halves the batch and retries on allocation failure, printing `# NOTE <op>: retrying at
@@ -285,9 +285,12 @@ python3 auto.py --telemetry-exe "$TT_METAL_HOME"/build_Release/tools/umd/telemet
 ```
 
 `probe_op_core_grids.py` counts how many Tensix cores each op occupies, from the device
-profiler, outside a power run (see its docstring for the batches of the published run):
+profiler, outside a power run. Occupancy depends on the batch (at batch 1, `rms_norm` at seq
+1024 has only 32 tile rows), so give it the batches the power run chose, one per op from the
+run's `# OP` lines, and the same `LONG_MATMUL_MODE` (12 ops in `legacy`, 14 in `updated`).
+These are the published p100a run's:
 
 ```bash
-TT_METAL_DEVICE_PROFILER=1 python3 op_power_breakdown/probe_op_core_grids.py \
-  --seq 1024 --hidden 2048 --ffn 8192 --heads 16
+TT_METAL_DEVICE_PROFILER=1 LONG_MATMUL_MODE=legacy python3 op_power_breakdown/probe_op_core_grids.py \
+  --seq 1024 --hidden 2048 --ffn 8192 --heads 16 --batches 32,7,7,7,3,14,21,35,5,9,10,5
 ```
