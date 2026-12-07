@@ -1,6 +1,7 @@
 #!/bin/bash
 # devjob.sh NAME TIMEOUT_S CMD... : run one device job under the board lock.
 #  - flock on /home/ubuntu/bringup/devjob.lock (one device job at a time across all agents)
+#  - a job that stopped a hung device itself (e.g. a server stopped after a stall) prints DEVJOB_UNCLEAN so the boards get reset
 #  - per-job timeout; hang watchdog: no new output in the log for HANG_S (default 600) -> kill
 #  - unclean exit (signal/timeout/TT_THROW/TT_FATAL in log) -> tt-smi -r, wait 60 s
 #  - one line per job in /home/ubuntu/bringup/devjobs.log (name, start, end, rc, commit, log)
@@ -77,7 +78,7 @@ kill $WD 2>/dev/null
 END=$(date -u +%FT%TZ)
 UNCLEAN=0
 [ $RC -ge 124 ] && UNCLEAN=1
-grep -q -E "TT_THROW|TT_FATAL|HANG: no output" $LOG && UNCLEAN=1
+grep -q -E "TT_THROW|TT_FATAL|HANG: no output|potential hang detected|DEVJOB_UNCLEAN" $LOG && UNCLEAN=1
 # leftover holders started by this job's session
 sleep 2
 if [ $UNCLEAN = 1 ]; then
