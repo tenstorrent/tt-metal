@@ -67,6 +67,7 @@ Served (tools/served_check.py via serve_run.sh, QWEN4_DECODE_BUCKETS=auto, defau
 | bk_cross16 15:46 (ffcd8b4f8bf) | 16, strict cross check | cross repeat-equal FAIL (9 / 12 differ), rest PASS | 134.2, 0.47 s | 78.2 / 313, 3.28 s | 67.0 / 402, 6.39 s |
 | bk_ar16 leg 1 15:54 (3c23ceb4ff7), ASYNC_READ=0 | 16 | near-tie gate FAIL (8 equal, 0 accepted, 4 rejected; device strict 10 / 12 differ), rest PASS | 135.0, 0.47 s | 78.8 / 314, 3.28 s | 67.4 / 409, 6.22 s |
 | bk_ar16 leg 2 15:59, ASYNC_READ=1 | 16 | near-tie gate FAIL (7 equal, 0 accepted, 5 rejected; device strict 11 / 12 differ), rest PASS | 151.3, 0.45 s | 84.0 / 325, 3.26 s | 71.6 / 427, 6.02 s |
+| bk_default16 16:08 (qwen4-ab d07c6f9ea82 + series ed97886e3c9), CI default: buckets none, ASYNC_READ=1 | 16: one bucket | ALL PASS (cross repeats 12 / 12 equal on one stack) | 74.7, 0.43 s | 66.4 / 304, 2.89 s | 71.6 / 433, 5.89 s |
 
 Host gap (step b): the served step log (QWEN4_STEP_LOG) at max 16, 1 user: submit N+1 -> read N 6.53 ms, read N -> submit
 N+2 0.58-0.88 ms. The blocking read of step N queued behind trace N+1 on CQ0, so the device idled through the read and
