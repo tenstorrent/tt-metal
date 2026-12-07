@@ -12,7 +12,7 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import KDAConfig, KDAReferenceState, kda_forward_reference
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     LayerNrmseThresholds,
     assert_matches_reference,
@@ -27,6 +27,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     to_sp_input,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import run_kda_chunk
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
     KdaContractGeometry,
     KdaStates,
@@ -224,10 +225,10 @@ def test_k3_padding_eager_and_trace_continue_exact_carries(mesh_device, sp_axis,
                 deallocate_state(committed)
                 if traced:
                     for eager, replayed in zip(eager_results[case_index], observed, strict=True):
-                        assert_bit_identical(eager, replayed, name="K3 eager versus traced continuation")
+                        assert_equal(eager, replayed, name="K3 eager versus traced continuation", bitwise=True)
                 else:
                     for native, adapted in zip(native_result, observed, strict=True):
-                        assert_bit_identical(native, adapted, name="K3 versus direct KDA")
+                        assert_equal(native, adapted, name="K3 versus direct KDA", bitwise=True)
                     eager_results.append(observed)
                     ttnn.deallocate(output)
     finally:

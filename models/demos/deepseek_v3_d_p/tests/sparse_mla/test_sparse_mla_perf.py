@@ -19,11 +19,12 @@ distinct seeded synthetic chunks before timing so that the indexer scores the hi
 10 after 10 warm-up (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode)
 is gated two-sided against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports). Traced and untraced
 outputs must match (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
-sparse KV push plan and the next layer's prefix push where the fabric supports the push; one layer is timed.
+sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
-test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers on a captured prompt. Galaxy 8x4 gates 64K and 512K
-and reports 128K and 256K. LoudBox reports 64K and 128K when the capture and checkpoint are available. Both use the
-same absolute prompt positions and pretrained indexer layers (median and maximum distinct KV rows on Galaxy).
+test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers and Kimi-K3.1 DSA layers on a captured prompt. Galaxy
+8x4 gates 64K and 512K and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when
+the capture and checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (the
+median and maximum distinct KV rows on Galaxy at long context).
 
 test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
 GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse with a BF16 or
@@ -46,13 +47,12 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     GATE_CASES,
     LONG_CACHE_TOKENS,
     REAL_DATA_CASES,
-    REAL_DATA_LAYERS,
     SCENARIO_CACHE_TOKENS,
     WARM_CACHE_TOKENS,
-    RealData,
     build_sparse_perf_case,
     detect_box,
     gate_params,
+    real_data_for,
     real_data_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
@@ -68,40 +68,54 @@ MODES = ("untraced", "traced")
 # process per model). Each value is the mean over runs of that run's measurement: the fastest untraced sample, the
 # traced replay. Galaxy 4x4: the tray-half stage on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg.
 # Galaxy 4x4 subtorus: GLM-5.3 on the GLM chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a
-# subtorus-cabled Galaxy.
+# subtorus-cabled Galaxy. GLM-5.3 Galaxy and Galaxy 4x4 subtorus, and K3.1 Galaxy and Galaxy 4x4: mean of CI runs on
+# the SC1 high-power legs. GLM-5.3 Galaxy 4x4, K3.1 Galaxy 4x4 subtorus and LoudBox: estimates scaled from one Galaxy;
+# LoudBox by the Galaxy 8x4 ratios.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.80, 2.38, 6.27, 5.93),
-        "glm_5_3": (2.91, 2.35, 6.44, 5.99),
-        "glm_5_3-no_indexer": (2.20, 1.80, 2.21, 1.82),
+        "kimi_k3_1": (2.19, 1.82, 5.78, 5.47),
+        "glm_5_3": (2.37, 1.79, 5.98, 5.52),
+        "glm_5_3-no_indexer": (1.52, 1.16, 1.52, 1.16),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (3.01, 2.80, 7.00, 6.76),
-        "glm_5_3": (2.91, 2.60, 6.96, 6.59),
-        "glm_5_3-no_indexer": (2.23, 2.01, 2.15, 2.02),
+        "kimi_k3_1": (2.27, 2.07, 6.26, 5.96),
+        "glm_5_3": (2.49, 2.16, 6.41, 5.99),
+        "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
     },
     "Galaxy 4x4 subtorus": {
-        "kimi_k3_1": (2.97, 2.80, 6.62, 6.37),
-        "glm_5_3": (2.65, 2.31, 6.39, 6.03),
-        "glm_5_3-no_indexer": (1.94, 1.69, 1.95, 1.74),
+        "kimi_k3_1": (2.42, 2.24, 6.04, 5.86),
+        "glm_5_3": (2.16, 1.83, 6.08, 5.71),
+        "glm_5_3-no_indexer": (1.32, 1.10, 1.35, 1.14),
     },
     "LoudBox": {
         # Mean across three runs with a populated, seeded synthetic prefix.
-        "kimi_k3_1": (2.28, 2.09, 3.40, 3.22),
-        "glm_5_3": (2.17, 1.89, 3.24, 2.95),
-        "glm_5_3-no_indexer": (1.71, 1.64, 2.40, 2.32),
+        "kimi_k3_1": (1.89, 1.69, 3.17, 3.01),
+        "glm_5_3": (2.00, 1.52, 3.00, 2.68),
+        "glm_5_3-no_indexer": (1.30, 1.22, 1.90, 1.62),
     },
 }
-# Real-data cases (Galaxy 8x4 only), per case and layer: (untraced, traced) at 64k and 512k; 128k and 256k only report.
+# Cases whose run-to-run spread on CI exceeds MARGIN[mode]: (case, box, scenario, mode) -> margin. GLM-5.3 shared layer,
+# subtorus long, untraced: the fastest of 10 measured 1.901 and 2.138 ms in two runs of the same commit's chunked perf leg.
+# GLM-5.3 full layer, subtorus: CI hosts differ by more than MARGIN (up to ~13% apart); its targets are the mean across
+# hosts.
+MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10} | {
+    ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
+}
+# Real-data cases, gated on Galaxy 8x4 (the subtorus only reports), per case and layer: (untraced, traced) at 64k and
+# 512k; 128k and 256k only report. Mean of CI runs, as for the Galaxy entries of _TARGETS_MS.
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.95, 2.43, 6.69, 6.18),
-        "L42-max": (3.07, 2.63, 8.34, 7.84),
+        "L58-median": (2.51, 2.01, 6.27, 5.80),
+        "L42-max": (2.51, 2.02, 6.98, 6.52),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (2.01, 1.58, 2.28, 1.88),
-        "L42-max": (2.11, 1.78, 3.88, 3.52),
+        "L58-median": (1.58, 1.19, 1.69, 1.23),
+        "L42-max": (1.65, 1.23, 2.34, 1.95),
+    },
+    "kimi_k3_1": {
+        "L31-median": (2.30, 2.00, 6.05, 5.70),
+        "L11-max": (2.42, 2.11, 6.10, 5.81),
     },
 }
 PERF_TARGETS_MS = {
@@ -217,7 +231,8 @@ def _measure_and_gate(
     results = {}
     for mode in MODES:
         measured, target = min(samples[mode]), PERF_TARGETS_MS.get((case_name, box, scenario, mode))
-        results[mode] = (samples[mode], measured, target, MARGIN[mode])
+        margin = MARGIN_OVERRIDES.get((case_name, box, scenario, mode), MARGIN[mode])
+        results[mode] = (samples[mode], measured, target, margin)
         emit_perf_metrics(
             f"{case_name.replace('-', '_')}_sparse_mla_{box.lower().replace(' ', '_')}_{scenario}_{mode}",
             f"{label} ({mode})",
@@ -241,8 +256,8 @@ def _measure_and_gate(
                 "samples_ms": samples[mode],
                 "measured_ms": measured,
                 "target_ms": target,
-                "margin_pct": MARGIN[mode] * 100.0,
-                "within_band": target is not None and band_failure(mode, measured, target, MARGIN[mode]) is None,
+                "margin_pct": margin * 100.0,
+                "within_band": target is not None and band_failure(mode, measured, target, margin) is None,
             },
         )
     correctness = []
@@ -265,7 +280,7 @@ def _measure_and_gate(
     indirect=["mesh_device", "device_params", "variant"],
 )
 def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant, case_name, layer, data, config_only):
-    real_data = RealData(REAL_DATA_LAYERS[layer])
+    real_data = real_data_for(variant.name, layer)
     if reason := real_data.missing():
         # Galaxy CI gates the real prompt. LoudBox always gates the filled synthetic prefix.
         (pytest.fail if CI_RUN and BOX.name == "Galaxy" else pytest.skip)(reason)

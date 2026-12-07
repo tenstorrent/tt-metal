@@ -101,8 +101,8 @@ inline void _bcast_cols_op_()
  *                   callers (e.g. the fuser LoopBlockRow driver) advance this per block-row so each row
  *                   lands on its own dest slots; single-tile-row callers leave it at 0.
  * @note Canonical description of the shared blocked bcast-col mechanism; other files reference this one.
- * @note Programs ADDR_MOD_7 (+8/+8/+8) for the walk and restores its zero-advance invariant on return.
- *       Every later op depends on that restore: nothing else re-establishes slot 7.
+ * @note Programs ADDR_MOD_1/2/4/5 on every call and leaves the ADDR_MOD_6/7 invariants untouched, so nothing is
+ *       restored on return. ADDR_MOD_3 is not used: the SDPA reduce's minimal reinit expects it preserved.
  * @note Call @ref _llk_math_eltwise_binary_init_custom_ first; re-run it after any op that leaves the Src zero flag
  *       at keep.
  */
@@ -131,14 +131,14 @@ inline void _llk_math_bcast_cols_reuse_custom_(
         .srcb = {.incr = 8},
         .dest = {.incr = 8},
     }
-        .set(ADDR_MOD_7);
+        .set(ADDR_MOD_1);
 
     addr_mod_t {
         .srca = {.incr = 8},
         .srcb = {.incr = 24},
         .dest = {.incr = 8},
     }
-        .set(ADDR_MOD_6);
+        .set(ADDR_MOD_2);
 
     addr_mod_t {
         .srca = {.incr = 8},
@@ -166,7 +166,7 @@ inline void _llk_math_bcast_cols_reuse_custom_(
 
     // Per tile: walk srcA/dest across 4 faces while srcB reuses one face per pair (F0/F1 -> srcB face
     // 0, F2/F3 -> srcB face 2). Comments are dest/srcA counter values. ADDR_MOD_5 rewinds srcB -8 so
-    // the pair's 2nd op rereads the same srcB face; ADDR_MOD_6 then jumps srcB +24 to the next pair.
+    // the pair's 2nd op rereads the same srcB face; ADDR_MOD_2 then jumps srcB +24 to the next pair.
     for (std::uint32_t i = 0; i < ct_dim; i++)
     {
         // Position the dest write pointer at the start of this tile's 32x32 dest
@@ -183,20 +183,20 @@ inline void _llk_math_bcast_cols_reuse_custom_(
             for (std::uint32_t face_row = 0; face_row < num_face_rows; face_row++)
             {
                 // Even face (F0 / F2): op then rewind srcB by one face (ADDR_MOD_5) so the odd face reads it.
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_7>(); // srcB: 0 -> 8
+                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_1>(); // srcB: 0 -> 8
                 _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_5>(); // srcB: 8 -> 0
 
-                // Odd face (F1 / F3): op then advance srcB +24 (ADDR_MOD_6) to the next face-row / tile,
+                // Odd face (F1 / F3): op then advance srcB +24 (ADDR_MOD_2) to the next face-row / tile,
                 // or, on the last face-row of a non-final fidelity phase, rewind to the tile start and
                 // step the phase (ADDR_MOD_4) so the next walk re-reads the same srcA/srcB block.
-                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_7>(); // srcB: 0 -> 8
+                _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_1>(); // srcB: 0 -> 8
                 if (num_phases > 1 && phase + 1 < num_phases && face_row + 1 == num_face_rows)
                 {
                     _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_4>(); // srcA/srcB/dest -> 0, phase + 1
                 }
                 else
                 {
-                    _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_6>(); // srcB: 8 -> 32 (next face-row)
+                    _bcast_cols_op_<eltwise_binary_type, ADDR_MOD_2>(); // srcB: 8 -> 32 (next face-row)
                 }
             }
         }
@@ -211,10 +211,6 @@ inline void _llk_math_bcast_cols_reuse_custom_(
 
     // Restore the dest base offset so the next op starts from tile slot 0.
     math::clear_dst_reg_addr();
-
-    // Restore the ADDR_MOD_7 and ADDR_MOD_6 invariants (zero advance, dest += 2) for the next op.
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 /**

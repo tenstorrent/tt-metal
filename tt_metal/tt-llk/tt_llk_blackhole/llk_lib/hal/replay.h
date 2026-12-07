@@ -9,7 +9,6 @@
 
 #include "ckernel.h"
 #include "llk_assert.h"
-#include "lltt.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
 
@@ -46,9 +45,9 @@ constexpr bool is_valid(const BufferRange range)
     return range.start < BUFFER_SIZE && range.count >= 1 && range.count <= BUFFER_SIZE - range.start;
 }
 
-constexpr lltt::ExecBool exec_while_recording(const RecordBehavior behavior)
+constexpr bool exec_while_recording(const RecordBehavior behavior)
 {
-    return behavior == RecordBehavior::RecordAndExecute ? lltt::Exec : lltt::NoExec;
+    return behavior == RecordBehavior::RecordAndExecute;
 }
 
 constexpr std::uint32_t get_operation(const BufferRange range)
@@ -59,13 +58,13 @@ constexpr std::uint32_t get_operation(const BufferRange range)
 template <BufferRange Range, RecordBehavior Behavior>
 inline __attribute__((always_inline)) void begin_recording()
 {
-    lltt::record<exec_while_recording(Behavior)>(Range.start, Range.count);
+    TTI_REPLAY(Range.start, Range.count, exec_while_recording(Behavior), 1);
 }
 
 template <RecordBehavior Behavior>
 inline __attribute__((always_inline)) void begin_recording(const BufferRange range)
 {
-    lltt::record<exec_while_recording(Behavior)>(range.start, range.count);
+    TT_REPLAY(range.start, range.count, exec_while_recording(Behavior), 1);
 }
 
 template <typename BeginRecording, typename Callable, typename... Args>
@@ -148,7 +147,7 @@ inline __attribute__((always_inline)) void run()
 {
     static_assert(detail::is_valid(Range), "Replay range requires count >= 1 and start + count <= 32");
 
-    lltt::replay(Range.start, Range.count);
+    TTI_REPLAY(Range.start, Range.count, 0, 0);
 }
 
 /**
@@ -161,7 +160,7 @@ inline __attribute__((always_inline)) void run(const BufferRange range)
 {
     LLK_ASSERT(detail::is_valid(range), "Replay range requires count >= 1 and start + count <= 32");
 
-    lltt::replay(range.start, range.count);
+    TT_REPLAY(range.start, range.count, 0, 0);
 }
 
 /**
