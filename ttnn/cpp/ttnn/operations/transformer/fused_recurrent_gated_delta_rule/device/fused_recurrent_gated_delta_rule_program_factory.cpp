@@ -105,8 +105,8 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     };
     // A state CB: one allocation under its two ids, `utd` (UnpackToDestFp32, all the flow control, read by copy_tile)
     // and `mm` (the read-pass matmul's format view, never pushed or popped). A ring CB holds exactly one state, so the
-    // pointers of both ids address the same tiles every token. S holds state_S_nbuf states, and the compute syncs its
-    // view before the read pass; see fused_recurrent_gdn_cb.hpp.
+    // pointers of both ids address the same tiles every token. S holds state_S_nbuf states when a core runs several
+    // units, else one, and the compute syncs its view before the read pass; see fused_recurrent_gdn_cb.hpp.
     auto add_state_cb = [&](cb::StateCb s, uint32_t n_tiles, uint32_t nbuf = 1) {
         TT_FATAL(n_tiles == kvs, "a state CB holds whole unit states ({} tiles each), got {}", kvs, n_tiles);
         desc.cbs.push_back(CBDescriptor{
@@ -131,7 +131,7 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     add_cb(cb::v16, Vs, cb::token_cb_nbuf);
     add_cb(cb::gcol32, 1, cb::token_cb_nbuf);
     add_cb(cb::bcol16, 1, cb::token_cb_nbuf);
-    add_state_cb(cb::state_S, kvs, cb::state_S_nbuf);
+    add_state_cb(cb::state_S, kvs, attrs.units_per_core > 1 ? cb::state_S_nbuf : 1u);
     add_cb(cb::ones32, 1);
     add_cb(cb::zero32, 1);
     // compute -> compute (c_10 r16 and c_12 ccol32 are not allocated: the fused read+vector pass keeps r in DEST

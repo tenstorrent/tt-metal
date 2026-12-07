@@ -54,8 +54,9 @@
 // every id, every token. The unpack thread waits on the utd id before it unpacks through the mm view, and that wait is
 // the only ordering the view needs. The factory checks the one-state sizing (add_state_cb); the compute passes check
 // the pointers under LLK asserts (gdn_decode::check_state_views).
-// S holds two states (state_S_nbuf), so the reader lands the next unit's state while this unit runs. Its states sit
-// at the base and one state in, in turn, so the view cannot stay at the base: the compute copies the utd id's read
+// When a core runs several units, S holds two states (state_S_nbuf), so the reader lands the next unit's state while
+// this unit runs; with one unit a core it holds one, as the ring CBs do. Two states sit at the base and one state in,
+// in turn, so the view cannot stay at the base: the compute copies the utd id's read
 // pointer into the view before the read pass of token 0 (gdn_decode::sync_cb_view, as qk16's utd view does).
 // (The reader pushes a t = 0 state in column groups of Kt tiles as the columns land and the read pass waits for it
 // column by column; the pushes move the write pointer only.)
@@ -111,7 +112,8 @@ constexpr std::array<StateCb, 3> state_cbs = {{state_S, state_s2, state_s3}};
 constexpr StateCb state_cur(uint32_t t) { return t == 0 ? state_S : ((t & 1u) ? state_s2 : state_s3); }
 constexpr StateCb state_next(uint32_t t) { return (t & 1u) ? state_s3 : state_s2; }
 
-// States the S CB holds: this unit's and the next unit's (a core can run several units, one after the other).
+// States the S CB holds when a core runs several units, one after the other: this unit's and the next unit's. A core
+// with one unit holds one state, which saves a state's L1.
 constexpr uint32_t state_S_nbuf = 2;
 
 // The reader's per-token CBs (qk16, kT16, qcol32, v16, gcol32, bcol16) hold this many tokens, so the reader builds
