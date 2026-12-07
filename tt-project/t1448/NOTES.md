@@ -72,27 +72,31 @@ Spec of 12:21 PST 12-07 (steps: rule-face, scene, job, rows-face, chained, sulph
   B, L): each 1584 px wide, 3x, eye and mouth corner at frames 24 and 120, cheek at 120, crops follow the feature.
   Markers R/postface.done, R/afterface.done. Host load was 70 (about 50 s a clip).
 
+## State at 13:45 PST 12-07 (run 5318: step 4 done, handed off done)
+
+- The CPU read ended clean 13:33 PST (0 FAILED). Rule file unchanged (sha256 a45e8d16eb6a...).
+- Face rule rows, means of seeds 44 and 42 against S (digest.txt): no arm holds. Every two-pass split misses grain
+  FG (F 1.17, X 1.27, A 1.23, B 1.19, L 1.17 against 1.10); F, X, A, L miss mouth F2 at one frame (0.87, 0.66,
+  0.89, 0.84), B misses cheek F1 at frame 8 (0.943), A misses T (8.46 s). R (one pass of 3, 7.81 s) holds FG (1.00),
+  FC and F2 (0.96-0.98) and misses F1 at frame 8 only (0.927; 1.01/0.98/1.00 after). Saturation: every arm 0.99-1.00
+  of S; S itself 2-3 % over the start picture.
+- Eyes /S (mean of frames 8-242): F 1.06, X 1.09, A 1.07, B 1.07, L 1.04, R 1.00: no arm softer than S on a face.
+- Crops (main-s44.jpg and main-s42.jpg looked at; rest-* by a subagent): eyes equal at frame 120; pores of the start
+  picture mostly gone in every arm, S included; two-pass cheeks a little mottled on seed 44; no repainting; the
+  mouth-window misses follow the mouth being open or shut (two-pass arms move differently from S, R like S).
+- Notes `ROWS fast-stream face` 1/3-3/3 posted 13:38 PST (part 1 twice by mistake, part 2 21 characters over the
+  cap: slip note posted). Obligation progress recorded.
+- The 21 lossless clips are deleted (the text clip got a raw export first: face/clips/srv-fat-10-f8r3-2p-s44-raw.mp4);
+  /home/smarton/fasth3/data/t1448 is 122M; the read folder is 894M (diff videos 730M).
+- Step 5 by the rule: no arm holds on both scenes, so no chained test and no note to sulphur; rows posted, the
+  coordinator decides. Follow-up offered in the hand-off: the chained test of R beside F and S.
+
 ## Next steps, in order
 
-1. Step 4, the rest (one run, 2 pictures):
-   a. `cat $R/afterface.done; grep -c FAILED $R/log/post.log; tail -c 300 <run 5310>/afterface1448.log`. A failure:
-      fix and rerun `bash tt-project/t1448/postface1448.sh` (idempotent) detached, then afterface1448.sh.
-   b. Numbers: `sed -n '1,8p' $R/digest.txt | cut -c1-330` (rule rows), then the rest of each line only where needed;
-      `cat $R/eyes-s44-42.txt`. Never print ROWS-*.txt whole.
-   c. Look at sheets/main-s44.jpg and one more (main-s42.jpg, or rest-s44.jpg if a two-pass arm leads); a subagent
-      may look at the other two and answer in under 150 words.
-   d. Note `ROWS fast-stream face` (at most 3 parts under 1,100 characters): per arm cheek, mouth, eyes, grain and
-      spread, wall grain, saturation, seconds; what the crops show; table path; `du -sh
-      /home/smarton/fasth3/data/t1448`; gap line (8.0 s target), reconcile line (above), model card line (the card's
-      recipe is 8 small + learned upscaler + 3 refines with LCM: no arm here is it); saturation rows for task 1449.
-      `ttp obligation progress o569 "<paths>"`.
-   e. Delete the 21 lossless clips (srv-fafl-10-*.yuv and srv-fat-10-f8r3-2p-s44.yuv), each path literal, after `ls`.
-2. Step 5 by the rule: an arm holds on both scenes only with the face lines and the hedgehog's H, K, B, G, C, T. On
-   the hedgehog (job 634) no arm held H: R -15.4 against -14.4, the two-pass arms -19 to -22. So unless the face
-   read changes that picture: rows only, the coordinator decides; `chained` and `sulphur-note` go in
-   `cells_unrunnable` with that reason. If the coordinator orders the chained test anyway: driver tokens
-   `fafl-10-<arm>-s44-c1` to `-c4` (the last picture stays fa-last.png), 12 clips for R, F, S in one job; raise CAP in
-   chain1448.sh first.
+None in this task unless the coordinator orders the chained test: driver tokens `fafl-10-<arm>-s44-c1` to `-c4`
+(the last picture stays fa-last.png), 12 clips for R (`f3-eu`), F (`f3r1-2e`), S (`f4-eu`) in one job; raise CAP in
+chain1448.sh first; post1448.sh skips `-c[1-4]` clips, so the joins need their own read (frames 240-242 of clip n
+against frames 0-2 of clip n+1: luma step, detail step, a 3x crop row).
 
 ## Facts worth keeping
 
