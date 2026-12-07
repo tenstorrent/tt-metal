@@ -85,13 +85,17 @@ K1_LEVERS = frozenset(
 HC_LEVERS = (("QWEN4_HC_ABSORB", "1"), ("QWEN4_HC_R_L1", "1"))
 HC_LEVER_NAMES = tuple(n for n, _ in HC_LEVERS)
 HC_MAX_LIVE = 16
+# D-226: the V2 round's absorbed HC chain (``QWEN4_V2_ABSORB``: the HC writes ride on the next HC read, ``hc_chain.HcChain``) is ON by default for 2 <= B <= 16 at k = 1 only: D-85 M4 / M8 +299 / +291 us (gate 230),
+# G1' bit-equal at B = 4 / 8 / 16 (traced L40, four draft variants), pre-capture canary intact, L1 margin 231,424 B (need 8,192).  B = 1 (no V2 round) and B = 32 (the HC pair is off there) stay as they were.
+V2_ABSORB_LEVER = ("QWEN4_V2_ABSORB", "1")
+V2_ABSORB_LIVE = (2, HC_MAX_LIVE)
 _PRINTED: set = set()
 
 
 def apply_lever_defaults(live: int | None = None) -> tuple:
     """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
     ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
-    (``QWEN4_GDN_P3=0``: packed taps need it).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
+    (``QWEN4_GDN_P3=0``: packed taps need it).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
     """
     env = os.environ
     live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
@@ -100,15 +104,18 @@ def apply_lever_defaults(live: int | None = None) -> tuple:
         if (name in K1_LEVERS and not k1) or (name == "QWEN4_GDN_TAPS_PACKED" and env.get("QWEN4_GDN_P3", "1") != "1"):
             continue
         env.setdefault(name, value)
-    if live <= HC_MAX_LIVE and env.get("QWEN4_GDN_DEPTH_IN_ITEMS") == "1":
+    depth = env.get("QWEN4_GDN_DEPTH_IN_ITEMS") == "1"
+    if live <= HC_MAX_LIVE and depth:
         for name, value in HC_LEVERS:
             env.setdefault(name, value)
-    on = tuple(f"{n}={env[n]}" for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS) if env.get(n, "0") != "0")
+    if k1 and depth and V2_ABSORB_LIVE[0] <= live <= V2_ABSORB_LIVE[1]:
+        env.setdefault(*V2_ABSORB_LEVER)
+    on = tuple(f"{n}={env[n]}" for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER) if env.get(n, "0") != "0")
     key = (live, on)
     if key not in _PRINTED:
         _PRINTED.add(key)
         note = (
-            "  [HC_ABSORB / HC_R_L1: plain decode only; on the MTP V2 round they stay inert until QWEN4_V2_ABSORB=1 (ported into MtpV2Model._stage_body, ring G1' + A/B pending)]"
+            "  [HC_ABSORB / HC_R_L1: plain decode; on the MTP V2 round they act through QWEN4_V2_ABSORB (default on for 2 <= B <= 16 at k = 1, D-226)]"
             if any(n.startswith("QWEN4_HC_") and n.split("=")[0] in HC_LEVER_NAMES for n in on)
             else ""
         )

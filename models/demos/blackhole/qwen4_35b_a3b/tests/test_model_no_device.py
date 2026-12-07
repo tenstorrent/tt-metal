@@ -896,6 +896,7 @@ def _clear_levers(monkeypatch):
     for k in (
         *LEVERS,
         *M.HC_LEVER_NAMES,
+        M.V2_ABSORB_LEVER[0],
         "QWEN4_B",
         "QWEN4_MTP_K",
         "QWEN4_GDN_P3",
@@ -993,6 +994,43 @@ def test_hc_absorb_and_r_l1_follow_the_live_batch(monkeypatch, capsys):
     )
     M.apply_lever_defaults(4)
     assert capsys.readouterr().out == "" and "QWEN4_HC_ABSORB=1" in on
+
+
+def test_v2_absorb_default_follows_the_batch_and_k(monkeypatch, capsys):
+    """D-226: ``QWEN4_V2_ABSORB=1`` is a default for 2 <= B <= 16 at k = 1 only (B = 1: no V2 round; B = 32: no HC pair), with DEPTH_IN_ITEMS on, and an explicit value wins."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
+
+    name = M.V2_ABSORB_LEVER[0]
+    for live in (1, 2, 4, 8, 16, 32):
+        _clear_levers(monkeypatch)
+        M.ModelOptions.best(live=live)
+        want = 2 <= live <= 16
+        assert (os.environ.get(name) == "1") is want and mtp_v2.v2_absorb_on() is want, live
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_B", "4")  # the env batch counts like the keyword
+    M.ModelOptions.best()
+    assert mtp_v2.v2_absorb_on()
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_MTP_K", "2")  # the k = 2 | 3 rounds were never gated with the chain
+    M.apply_lever_defaults(4)
+    assert name not in os.environ
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv("QWEN4_GDN_DEPTH_IN_ITEMS", "0")  # R in L1 needs the freed CBs (``check_absorb_fits``)
+    M.apply_lever_defaults(4)
+    assert name not in os.environ
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv(name, "0")  # an explicit 0 opts out
+    M.apply_lever_defaults(4)
+    assert os.environ[name] == "0" and not mtp_v2.v2_absorb_on()
+    _clear_levers(monkeypatch)
+    M._PRINTED.clear()
+    capsys.readouterr()
+    M.apply_lever_defaults(4)
+    assert "QWEN4_V2_ABSORB=1" in capsys.readouterr().out
+    _clear_levers(monkeypatch)
+    M._PRINTED.clear()
+    M.apply_lever_defaults(32)
+    assert "QWEN4_V2_ABSORB" not in capsys.readouterr().out
 
 
 def test_read0_default_on_prints_and_skips_other_k(monkeypatch, capsys):
