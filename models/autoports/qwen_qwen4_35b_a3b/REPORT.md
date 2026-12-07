@@ -751,14 +751,16 @@ fixed 03:35Z so run_cost.py can attribute items).
 - PLE table bfp8 (1M setup only, opt-in): measured accuracy cost on the served path at B 1, top-1 -0.18 pt [-0.47,
   +0.10] and KL +1.4% vs the bf16 table; not accepted by doc/AB_dtypes.md's rule (marginal, see Choices). A setup
   serving 1M with it (and any eval run on that setup) carries this cost.
-- Decode buckets with max_num_seqs > 8 (QWEN4_DECODE_BUCKETS on; not the shipped default, which is one bucket, until
-  the RB 16 fix lands): a request that crosses the 8 -> 16 bucket switch under load is not reproducible run to run
-  (bk_cross16: 9 / 12 staggered greedy outputs differ between repeats, all coherent); the 16-seat server without
-  buckets is. Cause: the B 16 stack is not bitwise to B <= 8 (GR glue NG 32 vs 16, top-1 agreement 97.9 %), and the
-  switch step depends on arrival times. served_check reports it every run when buckets cross 8 -> 16
-  (cross_bucket_repeat_equal, KNOWN-LIMIT) and gates on A's near-tie rule (cross_bucket_repeat_near_tie: FAILS today,
-  0 accepted / 4-5 rejected per run). Fix: RB 16 row invariance with B <= 8, est. 3-5 h (6-10 h if NG 16 does not fit
-  L1), expected B 16 step +0.5-1.5 ms (not measured).
+- Decode buckets across 8 <-> 16 (served default since the user's decision of 2026-12-07: buckets auto up to
+  max_num_seqs 16; evals passing is the hard limit, everything else may change for speed): a request that crosses the
+  8 <-> 16 bucket switch under load is not reproducible run to run (bk_cross16: 9 / 12 staggered greedy outputs differ
+  between repeats, all coherent; bk_ar16: near-tie rule 0 accepted / 4-5 rejected per run, gaps 0.2-0.8 nat, one
+  2.24). The 16-seat server without buckets is reproducible (bk_default16: 12 / 12). Cause: the B 16 stack is not
+  bitwise to B <= 8 (GR glue NG 32 vs 16; top-1 agreement 97.9 %, accuracy against fp32 equal within noise). The user
+  ruled it acceptable because B 16 is as accurate as B <= 8 against fp32 and the buckets give one user 151 tok/s vs 75;
+  the release evals re-validate it. served_check keeps both lines every run: cross_bucket_repeat_equal and
+  cross_bucket_repeat_near_tie, KNOWN-LIMIT at max > 8 (a gate at max <= 8). The RB 16 fix (bitwise 8 <-> 16, est.
+  3-5 h, B 16 step +0.5-1.5 ms) is dropped.
 - Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
   DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
   outlier-driven: every served interval contains its bound, and no paired served - v1 difference is

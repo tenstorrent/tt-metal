@@ -104,6 +104,11 @@ Equal within noise: KL differences are below 1.1 se in every case, the top-1 dis
 35, z +0.9). Not a defect of the B 16 stack. The long bucket stays under the long rule at both B (the known prefill-built
 long defect, REPORT.md / PRECISION.md); buckets do not change it.
 
+User decision (2026-12-07, via the coordinator): evals passing is the hard limit; everything else may change for
+speed. Buckets auto up to max_num_seqs 16 are the served default (9606d82fdbb); the 8 <-> 16 non-reproducibility below is
+a recorded known limit, ruled acceptable (B 16 equals B <= 8 against fp32 within noise; one user 151 vs 75 tok/s); the
+near-tie line is KNOWN-LIMIT at max > 8 and still a gate at max <= 8; the RB 16 fix is dropped.
+
 Known limit (cross_bucket, tools/served_check.py): with buckets, a request that crosses the 8 -> 16 switch under load is
 not reproducible run to run; the 16-seat server without buckets (one B 16 stack) was. Cause: the B 16 stack is not
 bitwise to B <= 8 (GR glue NG 32 at RB 16 vs NG 16 at RB <= 8: a different fold / reduction order; top-1 agreement
