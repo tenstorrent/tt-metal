@@ -174,6 +174,31 @@ def test_custom_fill_values(device, fill, interpolation_mode, dtype):
     assert comparison_passed, f"Fill value test failed for fill={fill}, mode={interpolation_mode}, dtype={dtype}"
 
 
+# Bilinear reduces up to 8 channel tiles per Dest acquire; with a Float32 output on Quasar that needs the full-sync
+# 32-bit Dest (half-sync holds 4). A 90° turn is exact, and the per-tile offset makes a wrong tile miss by >= 8.
+@pytest.mark.parametrize("channels", [160, 256])
+def test_bilinear_float32_wide_channels(device, channels):
+    torch.manual_seed(0)
+
+    input_shape = (1, 16, 16, channels)
+    angle = 90.0
+    tile_offset = 8.0 * (torch.arange(channels) // 32)
+    torch_input_nhwc = torch.randn(input_shape, dtype=torch.float32) + tile_offset
+
+    golden_function = ttnn.get_golden_function(ttnn.rotate)
+    torch_output_nhwc = golden_function(torch_input_nhwc, angle=angle, interpolation_mode="bilinear")
+
+    ttnn_input = ttnn.from_torch(torch_input_nhwc, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, dtype=ttnn.float32)
+    ttnn_output = ttnn.experimental.quasar.rotate(ttnn_input, angle=angle, interpolation_mode="bilinear")
+    ttnn_output_torch = ttnn.to_torch(ttnn_output)
+
+    # rtol covers Wormhole and Blackhole, where a Float32 output still goes through a 16-bit Dest.
+    max_diff = (ttnn_output_torch - torch_output_nhwc).abs().max().item()
+    assert torch.allclose(
+        torch_output_nhwc, ttnn_output_torch, atol=0.05, rtol=0.01
+    ), f"Float32 bilinear 90-degree rotation with {channels} channels differs by {max_diff}"
+
+
 @pytest.mark.parametrize(
     "angle",
     [90, 180, 270, -90, -180],
